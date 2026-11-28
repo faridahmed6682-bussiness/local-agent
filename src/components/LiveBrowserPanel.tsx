@@ -88,6 +88,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const [starting, setStarting] = useState(false);
   const [busy, setBusy] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  // Bumps to re-run the stream effect (Restart session button).
+  const [streamNonce, setStreamNonce] = useState(0);
 
   // Esc exits fullscreen.
   useEffect(() => {
@@ -108,6 +110,19 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   useEffect(() => {
     setUrlInput(activeTabUrl);
   }, [activeTabId, activeTabUrl]);
+
+  // Restart the live stream after a dead-stream error: clear the stale
+  // frame/error and reconnect (new EventSource). If the worker session
+  // itself is gone, the error comes back and the tab can be closed and
+  // reopened.
+  const restartStream = useCallback(() => {
+    setFrame(null);
+    setFrameSize(null);
+    hadFrameRef.current = false;
+    setErrorMsg(null);
+    setStatus('connecting');
+    setStreamNonce((n) => n + 1);
+  }, []);
 
   // (Re)connect the screencast stream for the ACTIVE tab only, whenever it
   // changes. Inactive tabs fetch no frames.
@@ -148,7 +163,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       }
     };
     return () => es.close();
-  }, [activeTabId]);
+  }, [activeTabId, streamNonce]);
 
   const sendInput = useCallback(async (event: Record<string, any>) => {
     if (!activeTabId) return;
@@ -338,7 +353,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           <span className="flex-1 min-w-0 truncate text-[11px] text-slate-300" title={activeTab?.url}>
             {activeTab?.url || 'Live browser'}
           </span>
-          <span className="text-[10px] text-slate-500 flex-shrink-0 hidden sm:inline">
+          <span className="text-[10px] text-slate-500 flex-shrink-0">
             {status === 'live' ? (takenOver ? 'You are driving' : 'Live')
               : status === 'error' ? 'Stream error' : 'Connecting…'}
           </span>
@@ -413,6 +428,13 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             <div className="text-center px-4">
               <AlertTriangle className="w-6 h-6 text-rose-400 mx-auto mb-1" />
               <p className="text-slate-500 text-[11px]">{errorMsg || 'Live stream unavailable.'}</p>
+              <button
+                onClick={() => restartStream()}
+                className="mt-2 px-2.5 py-1 bg-slate-700 hover:bg-slate-600 text-white rounded-md text-[11px] font-semibold transition-colors cursor-pointer inline-flex items-center gap-1"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Restart session
+              </button>
             </div>
           )}
           {frame && (
@@ -425,6 +447,41 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             />
           )}
         </div>
+
+        {/* Compact type box (touch phones): the mini frame never opens
+            the soft keyboard, so without this there is no way to type
+            into the page at all from the mini panel. Same handlers as
+            the full bottom bar; locked while the agent drives. */}
+        {activeTab && (
+          <div className="flex items-center gap-1.5 px-2 py-1.5 border-t border-slate-800">
+            <Keyboard className="w-3.5 h-3.5 text-slate-400 flex-shrink-0" />
+            <input
+              value={typeText}
+              onChange={(e) => setTypeText(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') void handleType(); }}
+              placeholder="Type into the page…"
+              spellCheck={false}
+              disabled={userInputLocked}
+              className="flex-1 min-w-0 bg-[#131722] border border-slate-700 rounded-lg px-2 py-1 text-[11px] text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-indigo-400 disabled:opacity-50"
+            />
+            <button
+              onClick={() => void handleType()}
+              disabled={!typeText || userInputLocked}
+              className="px-2 py-1 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-white rounded-md text-[11px] font-semibold transition-colors cursor-pointer flex-shrink-0"
+            >
+              Type
+            </button>
+            <button
+              onClick={() => void handlePressEnter()}
+              disabled={userInputLocked}
+              className="px-2 py-1 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-white rounded-md text-[11px] font-semibold transition-colors cursor-pointer flex items-center gap-1 flex-shrink-0"
+              title="Press Enter on the page"
+            >
+              <CornerDownLeft className="w-3 h-3" />
+              Enter
+            </button>
+          </div>
+        )}
       </div>
     );
   }
@@ -583,6 +640,13 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             <AlertTriangle className="w-8 h-8 text-rose-400 mx-auto mb-2" />
             <p className="text-slate-300 text-sm font-semibold mb-1">Live stream unavailable</p>
             <p className="text-slate-500 text-xs leading-relaxed">{errorMsg || 'The browser worker did not return frames.'}</p>
+            <button
+              onClick={() => restartStream()}
+              className="mt-3 px-3 py-1.5 bg-slate-700 hover:bg-slate-600 text-white rounded-lg text-xs font-semibold transition-colors cursor-pointer inline-flex items-center gap-1.5"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Restart session
+            </button>
           </div>
         )}
         {frame && (

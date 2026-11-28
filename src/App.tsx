@@ -1,7 +1,7 @@
 /**
  * Nexus AI - Intelligent Builder & Orchestrator
  */
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { 
   Send, 
   Bot, 
@@ -61,6 +61,7 @@ import { GitHubConnectButton } from './components/GitHubConnectButton';
 import { DeployButton } from './components/DeployButton';
 import { FirebaseConnectButton, AddFirebaseButton } from './components/FirebaseConnectButton';
 import { Dashboard } from './components/Dashboard';
+import { LiveBrowserPanel } from './components/LiveBrowserPanel';
 import { VoiceInput } from './components/VoiceInput';
 import { TeamStatus, type AgentStatus } from './components/TeamStatus';
 import { OfflineIndicator } from './components/OfflineIndicator';
@@ -162,6 +163,12 @@ export default function App() {
   const [currentActiveKeyInfo, setCurrentActiveKeyInfo] = useState<KeyMetadata | null>(null);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
+  // Ref mirror of currentSessionId: async turn endings (handleSend's
+  // finally) read the ref so they can tell whether the user has already
+  // moved to another session — a stale finally must never persist the
+  // cleared/foreign messages into the old session (New Chat / session
+  // switch during a run).
+  const currentSessionIdRef = useRef<string | null>(null);
   // Vision (build from image), team status, usage display, unified dashboard.
   const [attachedImage, setAttachedImage] = useState<{ dataUrl: string; base64: string; mime: string } | null>(null);
   const [teamStatuses, setTeamStatuses] = useState<AgentStatus[]>([]);
@@ -170,6 +177,10 @@ export default function App() {
   const [showTeamPanel, setShowTeamPanel] = useState(false);
   const [lastUsage, setLastUsage] = useState<any>(null);
   const [dashboardOpen, setDashboardOpen] = useState(false);
+  // Mini live-browser panel in the Image/Search fallback view (bug 9):
+  // LiveBrowserPanel only lived in CoderView, so a live session opened
+  // from here had no visible UI at all.
+  const [fallbackMiniOpen, setFallbackMiniOpen] = useState(false);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const [currentSessionTitle, setCurrentSessionTitle] = useState('Live Canvas');
   const [currentSessionHtml, setCurrentSessionHtml] = useState<string | null>(null);
@@ -185,7 +196,6 @@ export default function App() {
   const [cachedBuild, setCachedBuild] = useState<{ model?: string; cacheHits?: number } | null>(null);
   const [activeMode, setActiveMode] = useState<'general' | 'coding' | 'image' | 'search'>('general');
   const [showModeMenu, setShowModeMenu] = useState(false);
-  const [activeCoderTab, setActiveCoderTab] = useState<'chat' | 'preview' | 'artifacts'>('chat');
   const [isWorkingExpanded, setIsWorkingExpanded] = useState(false);
   const [executionDuration, setExecutionDuration] = useState<number>(0);
   const [lastRunDuration, setLastRunDuration] = useState<number>(156);
@@ -348,42 +358,57 @@ export default function App() {
     runningJobRef.current = runningJob;
   }, [runningJob]);
 
+  // Keep the current session id in a ref (see its declaration) so async
+  // turn endings can tell whether the user has already moved on.
+  useEffect(() => {
+    currentSessionIdRef.current = currentSessionId;
+  }, [currentSessionId]);
+
+  // Fetch the background-job list and keep the running job for the current
+  // session. A job is 'running' until the server reports it done/failed,
+  // so the Stop button stays a Stop button until the work has actually
+  // stopped (no optimistic clear — clearing early would let a new turn
+  // start while the old job still runs and clear its session cancel flag
+  // before the loop sees it). Extracted (not inline in the effect) so
+  // handleSend's finally can refresh it immediately when a turn ends —
+  // otherwise a job queued by the turn stays invisible for up to 5 s.
+  const refreshRunningJob = useCallback(async () => {
+    if (!currentSessionId) {
+      setRunningJob(null);
+      runningJobRef.current = null;
+      return null;
+    }
+    try {
+      const r = await fetch('/api/jobs');
+      const d = await r.json();
+      const job = (d.jobs || []).find(
+        (j: any) =>
+          j.sessionId === currentSessionId &&
+          (j.status === 'queued' || j.status === 'working')
+      );
+      const next = job ? { id: job.id, sessionId: job.sessionId, status: job.status } : null;
+      setRunningJob(next);
+      // Sync the ref immediately (not via the effect): callers that await
+      // this refresh and then stop the work need the fresh value now.
+      runningJobRef.current = next;
+      return next;
+    } catch {
+      // Network blip: keep the last known state; the next poll retries.
+      return runningJobRef.current;
+    }
+  }, [currentSessionId]);
+
   // Poll the background-job list for a job running under the current
-  // session. Runs only while a session exists; a job is 'running' until
-  // the server reports it done/failed, so the Stop button stays a Stop
-  // button until the work has actually stopped (no optimistic clear —
-  // clearing early would let a new turn start while the old job still
-  // runs and clear its session cancel flag before the loop sees it).
+  // session (5 s, like the Dashboard's Jobs tab).
   useEffect(() => {
     if (!currentSessionId) {
       setRunningJob(null);
       return;
     }
-    let stopped = false;
-    const refresh = async () => {
-      try {
-        const r = await fetch('/api/jobs');
-        const d = await r.json();
-        if (stopped) return;
-        const job = (d.jobs || []).find(
-          (j: any) =>
-            j.sessionId === currentSessionId &&
-            (j.status === 'queued' || j.status === 'working')
-        );
-        setRunningJob(
-          job ? { id: job.id, sessionId: job.sessionId, status: job.status } : null
-        );
-      } catch {
-        // Network blip: keep the last known state; the next poll retries.
-      }
-    };
-    refresh();
-    const t = setInterval(refresh, 5000);
-    return () => {
-      stopped = true;
-      clearInterval(t);
-    };
-  }, [currentSessionId]);
+    refreshRunningJob();
+    const t = setInterval(refreshRunningJob, 5000);
+    return () => clearInterval(t);
+  }, [currentSessionId, refreshRunningJob]);
 
   const formatDuration = (sec: number) => {
     if (sec < 60) return `${sec}s`;
@@ -464,6 +489,9 @@ export default function App() {
   // (isLoading) or a background job (runningJob). The Send button shows
   // Stop and handleSend refuses new turns while this is true.
   const isWorkRunning = isLoading || runningJob !== null;
+
+  // The live tab currently visible in the Browser tab / mini panel.
+  const activeLiveBrowserTab = liveBrowserTabs.find((t) => t.id === activeLiveBrowserTabId) ?? null;
 
   // Stop intent in a chat message (Bengali + English) — see
   // src/lib/stopRequest.ts. While work is running, a stop message cancels
@@ -740,6 +768,10 @@ export default function App() {
       setIsLoading(false);
       setPendingQuestion(null);
       setActionLog(null);
+      // A job queued by this turn may already be running — refresh now
+      // instead of waiting up to 5 s for the next poll, so the Stop
+      // button / Jobs tab never show a stale "nothing running".
+      void refreshRunningJob();
       const finalSteps = actionStepsRef.current;
       const finalFiles = modifiedFilesRef.current;
       const finalDuration = executionDurationRef.current || 1;
@@ -760,8 +792,12 @@ export default function App() {
         }
         return prev;
       });
-      // Final sync to IndexedDB & HTML auto-extraction check
-      if (sessionId) {
+      // Final sync to IndexedDB & HTML auto-extraction check — only for
+      // the session this turn belongs to. If the user started a new chat
+      // or switched sessions mid-turn, the messages state now belongs to
+      // the new session; persisting them under the old sessionId would
+      // wipe that session's saved history.
+      if (sessionId && sessionId === currentSessionIdRef.current) {
         setMessages(finalMsgs => {
           const extractedHtml = extractHtmlFromChatMessages(finalMsgs);
           if (extractedHtml) {
@@ -897,7 +933,19 @@ export default function App() {
     }
   };
 
-  const handleNewChat = () => {
+  const handleNewChat = async () => {
+    // Refresh the job list first: a job queued moments ago (e.g. from the
+    // Dashboard) may not have reached the 5 s poll yet — without this the
+    // UI would not know it exists and could not stop it.
+    await refreshRunningJob();
+    // Stop any running turn/job FIRST: starting a new chat must never
+    // orphan work — the job would keep running server-side with no Stop
+    // button anywhere (the poll clears runningJob when the session id
+    // becomes null), and the stream would keep appending into the
+    // cleared chat. stopCurrentTurn aborts the stream and cancels the
+    // job; the poll clears runningJob only once the server confirms it.
+    if (isLoading || runningJobRef.current) stopCurrentTurn();
+    setActionLog(null);
     setCurrentSessionId(null);
     setCurrentSessionTitle('New Canvas');
     setCurrentSessionHtml(null);
@@ -912,6 +960,15 @@ export default function App() {
   };
 
   const handleSelectSession = async (id: string) => {
+    // Same as New Chat: never switch away while work runs — refresh the
+    // job list first (a just-queued job may not have reached the poll),
+    // then stop the turn/job so it does not keep running under the old
+    // session with no way to stop it. Re-selecting the current session
+    // is a no-op.
+    if (id !== currentSessionId) {
+      await refreshRunningJob();
+      if (isLoading || runningJobRef.current) stopCurrentTurn();
+    }
     try {
       const session = await getSession(id);
       if (session) {
@@ -1137,17 +1194,24 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            {/* Quick New Chat Button */}
+          {/* Right side: New Chat (+) and Dashboard stay pinned at 360px;
+              Settings/Logs/Preview/connect/install scroll in the middle
+              (the whole row used to overflow with no scroll — Dashboard
+              sat at x=703, unreachable on a phone). */}
+          <div className="flex items-center gap-2 min-w-0 flex-1 justify-end">
+            {/* Quick New Chat Button — icon-only at 360px (was hidden
+                below sm, so there was no way to start a new chat on a
+                phone without opening the drawer). */}
             <button
               onClick={handleNewChat}
-              className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-300 hover:text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-all border border-slate-800"
+              className="flex items-center gap-1.5 px-2 sm:px-3 py-1.5 text-xs font-semibold text-slate-300 hover:text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-all border border-slate-800 shrink-0"
               title="Start New Chat Session"
             >
               <Plus className="w-3.5 h-3.5 text-indigo-400" />
-              <span>New Chat</span>
+              <span className="hidden sm:inline">New Chat</span>
             </button>
 
+            <div className="flex items-center gap-2 min-w-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             {/* Settings button */}
             <button 
               onClick={() => setShowSettingsModal(true)}
@@ -1188,9 +1252,10 @@ export default function App() {
             <DeployButton sessionId={currentSessionId} />
             <FirebaseConnectButton />
             <AddFirebaseButton sessionId={currentSessionId} />
+            </div>
             <button
               onClick={() => setDashboardOpen(true)}
-              className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-semibold transition-all border border-slate-700"
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-semibold transition-all border border-slate-700 shrink-0"
               title="Dashboard — Keys, Usage, Chain, Projects, Jobs"
             >
               <LayoutDashboard className="w-3.5 h-3.5" />
@@ -1465,6 +1530,47 @@ export default function App() {
           </div>
         )}
 
+        {/* Live browser (Image / Search modes): the same mini panel as the
+            coding view — LiveBrowserPanel only lived in CoderView, so a
+            live session opened from here had no visible UI at all. Pill
+            when closed, mini panel when open; Expand switches to General
+            mode, where the full Browser tab lives. */}
+        {liveBrowserTabs.length > 0 && !fallbackMiniOpen && (
+          <div className="px-6 pt-2 flex-shrink-0">
+            <div className="max-w-4xl mx-auto">
+              <button
+                onClick={() => setFallbackMiniOpen(true)}
+                className="w-full flex items-center gap-2 px-3 py-2 rounded-xl bg-slate-900/60 hover:bg-slate-900 border border-slate-800 text-xs text-slate-300 transition-colors cursor-pointer"
+                title="Show the live browser inside the chat"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse flex-shrink-0" />
+                <Globe className="w-3.5 h-3.5 text-slate-400 flex-shrink-0" />
+                <span className="flex-1 min-w-0 truncate text-left">
+                  Live browser{activeLiveBrowserTab?.url ? `: ${activeLiveBrowserTab.url}` : ''}{liveBrowserTabs.length > 1 ? ` · ${liveBrowserTabs.length} tabs` : ''}
+                </span>
+                <span className="text-indigo-300 font-semibold flex-shrink-0">Show</span>
+              </button>
+            </div>
+          </div>
+        )}
+        {liveBrowserTabs.length > 0 && fallbackMiniOpen && (
+          <div className="px-6 pt-2 flex-shrink-0">
+            <div className="max-w-4xl mx-auto">
+              <LiveBrowserPanel
+                variant="mini"
+                tabs={liveBrowserTabs}
+                activeTabId={activeLiveBrowserTabId}
+                onTabsChange={setLiveBrowserTabs}
+                onActiveTabChange={setActiveLiveBrowserTabId}
+                onTakeOver={() => stopCurrentTurn()}
+                isAgentRunning={isWorkRunning}
+                onExpand={() => setActiveMode('general')}
+                onCollapse={() => setFallbackMiniOpen(false)}
+              />
+            </div>
+          </div>
+        )}
+
         {/* Input */}
         <div className="p-6 bg-gradient-to-t from-[#020617] via-[#020617] to-transparent">
           <div className="max-w-4xl mx-auto relative flex flex-col gap-2">
@@ -1643,6 +1749,7 @@ export default function App() {
             <Dashboard
               open={dashboardOpen}
               onClose={() => setDashboardOpen(false)}
+              currentSessionId={currentSessionId}
               onSelectProject={(sid) => {
                 setCurrentSessionId(sid);
                 setPreviewUrl(`${window.location.origin}/projects/${sid}/index.html?t=${Date.now()}`);

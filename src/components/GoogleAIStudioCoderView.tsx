@@ -656,7 +656,12 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        {/* Right side: connect/install buttons scroll in the middle at
+            360px; the mode badge + New Chat (+) stay pinned right and
+            never scroll off-screen (they used to sit inside this same
+            scrolling row, with no affordance). */}
+        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1 justify-end">
+          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
           {/* Mobile & Desktop PWA Install App Button */}
           <PWAInstallButton />
           <GitHubConnectButton />
@@ -695,6 +700,10 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             </button>
           )}
 
+          </div>
+
+          {/* Pinned right slot — mode badge + New Chat (+) never scroll. */}
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           {/* Mode Badge — opens the 4-mode menu (General / Coder / Image / Search) */}
           <div className="relative">
             <button
@@ -744,11 +753,12 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
           {/* Plus (New Chat) Button matching screenshot top right */}
           <button
             onClick={handleNewChat}
-            className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800/80 rounded-lg transition-colors cursor-pointer"
+            className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800/80 rounded-lg transition-colors cursor-pointer shrink-0"
             title="New Chat (+)"
           >
             <Plus className="w-5 h-5" />
           </button>
+          </div>
         </div>
       </header>
 
@@ -972,7 +982,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     onTabsChange={(t) => onLiveBrowserTabsChange?.(t)}
                     onActiveTabChange={(id) => onActiveLiveBrowserTabChange?.(id)}
                     onTakeOver={() => onStopTurn?.()}
-                    isAgentRunning={isLoading}
+                    isAgentRunning={isBusy}
                     onExpand={() => setActiveCoderTab('browser')}
                     onCollapse={() => setMiniBrowserOpen(false)}
                   />
@@ -994,6 +1004,20 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     </span>
                     <span className="text-indigo-300 font-semibold flex-shrink-0">Show</span>
                   </button>
+                </div>
+              </div>
+            )}
+
+            {/* Live narration: the agent's current action, one line above
+                the input while a turn runs — the same line the fallback
+                view shows. actionLog was passed in but never rendered
+                here, so "🌐 ব্রাউজার খোলা হয়েছে" never painted even
+                with a real key. */}
+            {isLoading && (
+              <div className="px-4 pt-2 flex-shrink-0">
+                <div className="max-w-2xl mx-auto flex items-center gap-2 text-xs text-slate-400">
+                  <span className="w-2 h-2 rounded-full bg-indigo-500 animate-pulse flex-shrink-0" />
+                  <span className="truncate font-mono">{actionLog || 'Thinking & Executing Tools...'}</span>
                 </div>
               </div>
             )}
@@ -1026,7 +1050,12 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                       <PlusCircle className="w-5 h-5" />
                     </button>
 
-                    <div className="relative">
+                    {/* Persona popover: positioned against the input row
+                        (the `relative` flex row above), NOT the button —
+                        anchoring to the button pushed its Done button off
+                        the right edge at 360px. Width is capped to the
+                        viewport so it always fits. */}
+                    <div>
                       <button
                         onClick={() => {
                           setShowPersonaPopover(!showPersonaPopover);
@@ -1048,7 +1077,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                       </button>
 
                       {showPersonaPopover && (
-                        <div className="absolute bottom-full mb-2 left-0 bg-[#1c1d22] border border-slate-700 rounded-2xl p-3.5 shadow-2xl z-50 w-80 space-y-3">
+                        <div className="absolute bottom-full mb-2 left-0 bg-[#1c1d22] border border-slate-700 rounded-2xl p-3.5 shadow-2xl z-50 w-80 max-w-[calc(100vw-32px)] space-y-3">
                           <div className="flex items-center justify-between border-b border-slate-800 pb-2">
                             <span className="text-xs font-bold text-white">System Instructions & Format</span>
                             <button
@@ -1561,7 +1590,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             onTabsChange={(t) => onLiveBrowserTabsChange?.(t)}
             onActiveTabChange={(id) => onActiveLiveBrowserTabChange?.(id)}
             onTakeOver={() => onStopTurn?.()}
-            isAgentRunning={isLoading}
+            isAgentRunning={isBusy}
           />
         )}
       </main>

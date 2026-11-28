@@ -14,9 +14,13 @@ interface DashboardProps {
   open: boolean;
   onClose: () => void;
   onSelectProject: (sessionId: string) => void;
+  /** Current chat session — jobs queued from here are bound to it, so the
+      chat's job poll (and Stop button) sees them. Without this the server
+      invents a fresh session id and the job is invisible to the chat. */
+  currentSessionId?: string | null;
 }
 
-export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectProject }) => {
+export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectProject, currentSessionId }) => {
   const [tab, setTab] = useState<Tab>('keys');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -146,7 +150,10 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
     await fetch('/api/jobs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt: jobPrompt.trim() }),
+      body: JSON.stringify({
+        prompt: jobPrompt.trim(),
+        ...(currentSessionId ? { sessionId: currentSessionId } : {}),
+      }),
     });
     setJobPrompt('');
     load();
@@ -192,12 +199,12 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
           <h3 className="text-white font-bold">Dashboard</h3>
           <button onClick={onClose} className="text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
         </div>
-        <div className="flex gap-1 px-5 pt-3">
+        <div className="flex gap-1 px-5 pt-3 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
           {tabs.map((t) => (
             <button
               key={t.id}
               onClick={() => setTab(t.id)}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold ${tab === t.id ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold flex-shrink-0 whitespace-nowrap ${tab === t.id ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
             >
               {t.icon} {t.label}
             </button>
