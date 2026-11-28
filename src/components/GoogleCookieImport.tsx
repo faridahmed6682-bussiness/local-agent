@@ -1,0 +1,270 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Cookie, ChevronDown, Upload, Trash2, RefreshCw, CheckCircle2, AlertTriangle } from 'lucide-react';
+import { cn } from '../lib/utils';
+
+/**
+ * Google sign-in cookie import for the live browser.
+ *
+ * Google refuses to sign in inside the worker browser ("This browser or
+ * app may not be secure"), so the reliable path is: the user signs in to
+ * Google in his OWN Chrome, exports cookies.txt with the free "Get
+ * cookies.txt LOCALLY" extension, and imports it here. The site proxies
+ * to the worker (the worker key never reaches the client); the worker
+ * stores the cookies server-side and applies them to every new live
+ * session before navigation, so AI Studio opens already signed in.
+ *
+ * Privacy: cookie VALUES are never displayed, logged, or stored in the
+ * browser. A chosen file's content is kept only in a ref (never
+ * rendered) and only its name + line count are shown; the paste box is
+ * cleared the moment an import finishes. Status shows counts and domain
+ * NAMES only — the worker never returns values.
+ */
+interface GoogleCookiesStatus {
+  stored: boolean;
+  domains: string[];
+  count: number;
+}
+
+type Msg = { kind: 'ok' | 'err'; text: string } | null;
+
+async function callGoogleCookies(
+  method: 'GET' | 'POST' | 'DELETE',
+  body?: { cookiesText: string },
+): Promise<GoogleCookiesStatus> {
+  const res = await fetch('/api/browser/live/google-cookies', {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(json?.error || `Google cookie ${method.toLowerCase()} failed (${res.status})`);
+  const domains = Array.isArray(json?.domains) ? json.domains.map(String) : [];
+  const count = typeof json?.count === 'number' ? json.count : domains.length;
+  return { stored: Boolean(json?.stored ?? count > 0), domains, count };
+}
+
+export const GoogleCookieImport: React.FC = () => {
+  const [open, setOpen] = useState(false);
+  const [status, setStatus] = useState<GoogleCookiesStatus | null>(null);
+  const [statusUnavailable, setStatusUnavailable] = useState<string | null>(null);
+  const [pasteText, setPasteText] = useState('');
+  const [fileName, setFileName] = useState<string | null>(null);
+  const [fileLines, setFileLines] = useState(0);
+  const [importing, setImporting] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [msg, setMsg] = useState<Msg>(null);
+  // The chosen file's content lives ONLY in this ref — it is never
+  // rendered, logged, or stored anywhere in the browser.
+  const fileContentRef = useRef('');
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const refreshStatus = async () => {
+    setRefreshing(true);
+    try {
+      const s = await callGoogleCookies('GET');
+      setStatus(s);
+      setStatusUnavailable(null);
+    } catch (err: any) {
+      setStatus(null);
+      setStatusUnavailable(err?.message || 'Could not check stored cookies.');
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  useEffect(() => { void refreshStatus(); }, []);
+
+  const clearInputs = () => {
+    setPasteText('');
+    setFileName(null);
+    setFileLines(0);
+    fileContentRef.current = '';
+    if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  const handleFile = async (file: File | undefined) => {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      fileContentRef.current = text;
+      setFileName(file.name);
+      setFileLines(text.split('\n').filter((l) => l.trim() && !l.trim().startsWith('#')).length);
+      setMsg(null);
+    } catch {
+      setMsg({ kind: 'err', text: 'ফাইলটি পড়া যায়নি — আবার চেষ্টা করুন।' });
+    }
+  };
+
+  const handleImport = async () => {
+    const cookiesText = fileContentRef.current || pasteText;
+    if (!cookiesText.trim()) {
+      setMsg({ kind: 'err', text: 'প্রথমে cookies.txt ফাইলটি বেছে নিন, অথবা নিচের বাক্সে তার বিষয়বস্তু পেস্ট করুন।' });
+      return;
+    }
+    setImporting(true);
+    setMsg(null);
+    try {
+      const s = await callGoogleCookies('POST', { cookiesText });
+      setStatus(s);
+      clearInputs();
+      if (s.count > 0) {
+        setMsg({
+          kind: 'ok',
+          text: `সফল হয়েছে — ${s.count}টি Google cookie সংরক্ষিত হয়েছে (${s.domains.length}টি ডোমেইন)। এখন AI Studio খুললে সাইন-ইন করা থাকবে।`,
+        });
+      } else {
+        setMsg({
+          kind: 'err',
+          text: 'কোনো Google cookie পাওয়া যায়নি — google.com-এ গিয়ে সাইন-ইন করে সেখান থেকে export করেছেন তো? শুধু Google-এর cookie-ই রাখা হয়।',
+        });
+      }
+    } catch (err: any) {
+      setMsg({ kind: 'err', text: err?.message || 'Import করা যায়নি — আবার চেষ্টা করুন।' });
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleClear = async () => {
+    setClearing(true);
+    setMsg(null);
+    try {
+      await callGoogleCookies('DELETE');
+      setStatus({ stored: false, domains: [], count: 0 });
+      setMsg({ kind: 'ok', text: 'সংরক্ষিত Google cookie মুছে ফেলা হয়েছে।' });
+    } catch (err: any) {
+      setMsg({ kind: 'err', text: err?.message || 'মুছতে পারা যায়নি — আবার চেষ্টা করুন।' });
+    } finally {
+      setClearing(false);
+    }
+  };
+
+  const hasInput = Boolean(fileContentRef.current || pasteText.trim());
+
+  return (
+    <div className="border-b border-slate-800 bg-[#0d1117] flex-shrink-0">
+      {/* Collapsed header: always visible, one line */}
+      <button
+        onClick={() => setOpen((v) => !v)}
+        className="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-slate-800/40 transition-colors cursor-pointer"
+        title="Google সাইন-ইন cookie import — নিজের Chrome-এর সাইন-ইন করা সেশন live ব্রাউজারে আনুন"
+      >
+        <Cookie className="w-3.5 h-3.5 text-amber-400 flex-shrink-0" />
+        <span className="text-xs font-semibold text-slate-200">Google সাইন-ইন</span>
+        <span className="text-[11px] text-slate-500 truncate flex-1">
+          {statusUnavailable
+            ? 'অবস্থা দেখা যাচ্ছে না'
+            : status
+              ? status.stored
+                ? `সংরক্ষিত: ${status.count}টি cookie · ${status.domains.length}টি ডোমেইন`
+                : 'কোনো cookie সংরক্ষিত নেই — import করলে AI Studio সাইন-ইন করা থাকবে'
+              : 'যাচাই করা হচ্ছে…'}
+        </span>
+        <ChevronDown className={cn('w-3.5 h-3.5 text-slate-400 transition-transform flex-shrink-0', open && 'rotate-180')} />
+      </button>
+
+      {open && (
+        <div className="px-3 pb-3 pt-1 space-y-2">
+          {/* Bengali help — the 4 steps from the worker's GOOGLE_SIGNIN.md */}
+          <p className="text-[11px] text-slate-400 leading-relaxed">
+            Google live ব্রাউজারে সরাসরি সাইন-ইন করতে দেয় না — তাই নিজের Chrome-এর সাইন-ইন করা সেশন
+            এখানে আনতে হয়: ① নিজের Chrome-এ Google / AI Studio-তে সাইন ইন করুন ② ফ্রি এক্সটেনশন
+            “Get cookies.txt LOCALLY” দিয়ে google.com-এ থেকে export করুন ③ নিচে সেই cookies.txt
+            import করুন ④ এরপর AI Studio খুললেই সাইন-ইন করা থাকবে। Cookie-র মেয়াদ শেষ হলে আবার
+            import করতে হবে — পাসওয়ার্ড কখনো চাওয়া হয় না।
+          </p>
+
+          {/* File picker — content goes to a ref only, never rendered */}
+          <div className="flex items-center gap-2 flex-wrap">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".txt,text/plain"
+              className="hidden"
+              onChange={(e) => void handleFile(e.target.files?.[0])}
+            />
+            <button
+              onClick={() => fileInputRef.current?.click()}
+              className="px-3 py-1.5 bg-slate-700 hover:bg-slate-600 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              cookies.txt বেছে নিন
+            </button>
+            {fileName && (
+              <span className="text-[11px] text-slate-400">
+                {fileName} · {fileLines}টি cookie লাইন
+              </span>
+            )}
+            <button
+              onClick={() => void refreshStatus()}
+              disabled={refreshing}
+              className="p-1.5 text-slate-400 hover:text-white rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+              title="অবস্থা আবার যাচাই করুন"
+            >
+              <RefreshCw className={cn('w-3.5 h-3.5', refreshing && 'animate-spin')} />
+            </button>
+          </div>
+
+          {/* Paste fallback */}
+          <textarea
+            value={pasteText}
+            onChange={(e) => setPasteText(e.target.value)}
+            placeholder="অথবা এখানে cookies.txt-এর বিষয়বস্তু পেস্ট করুন…"
+            spellCheck={false}
+            rows={3}
+            className="w-full bg-[#131722] border border-slate-700 rounded-lg px-3 py-2 text-[11px] text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-indigo-400 font-mono resize-y"
+          />
+
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              onClick={() => void handleImport()}
+              disabled={importing || !hasInput}
+              className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg text-xs font-semibold transition-colors cursor-pointer"
+            >
+              {importing ? 'Import হচ্ছে…' : 'Import করুন'}
+            </button>
+            {status?.stored && (
+              <button
+                onClick={() => void handleClear()}
+                disabled={clearing}
+                className="px-3 py-1.5 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {clearing ? 'মুছছে…' : 'মুছে ফেলুন'}
+              </button>
+            )}
+            {status?.stored && status.domains.length > 0 && (
+              <span className="text-[11px] text-slate-500 truncate">
+                ডোমেইন: {status.domains.join(', ')}
+              </span>
+            )}
+          </div>
+
+          {statusUnavailable && (
+            <p className="text-[11px] text-amber-400 flex items-start gap-1.5">
+              <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0 mt-px" />
+              <span>{statusUnavailable}</span>
+            </p>
+          )}
+          {msg && (
+            <p className={cn(
+              'text-[11px] flex items-start gap-1.5',
+              msg.kind === 'ok' ? 'text-emerald-400' : 'text-rose-400',
+            )}>
+              {msg.kind === 'ok'
+                ? <CheckCircle2 className="w-3.5 h-3.5 flex-shrink-0 mt-px" />
+                : <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0 mt-px" />}
+              <span>{msg.text}</span>
+            </p>
+          )}
+          <p className="text-[11px] text-slate-500 leading-relaxed">
+            Google তাও আটকালে এজেন্ট সেটা সরাসরি জানাবে আর Take over দিয়ে ব্রাউজার আপনার হাতে দেবে —
+            সাইন-ইন কখনো জাল করা হয় না। Worker redeploy হলে সংরক্ষিত cookie মুছে যেতে পারে, তখন
+            আবার import করতে হবে।
+          </p>
+        </div>
+      )}
+    </div>
+  );
+};
