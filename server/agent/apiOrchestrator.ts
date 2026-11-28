@@ -8,7 +8,7 @@ import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHist
 import { routeTurnModel, turnReasoningEffort, classifyTask, pickPlanningEffort, planningChain, cheapChain, codingChain, chatOnce, chatChain, type PlanningEffort } from "./llmClient.ts";
 import { getRouterApiKey, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE } from "../router/keys.ts";
 import { decideIntent, CASUAL_SYSTEM } from "./intentGate.ts";
-import { matchDirectCommand, matchBrowserWork, getCachedToolResult, setCachedToolResult, applyDirectEdit } from "./directTools.ts";
+import { matchDirectCommand, resolveBrowserWork, getCachedToolResult, setCachedToolResult, applyDirectEdit } from "./directTools.ts";
 import { buildCacheKey, getBuildCacheEntry, setBuildCacheEntry, normalizeBuildPrompt, BUILD_CACHE_MAX_HTML_BYTES } from "./buildCache.ts";
 import { readUserMemory, saveChatTurn, loadChat, listProjects, listChats } from "./memory.ts";
 import { splitHistoryWindow, ensureRollingSummary, summaryTurn } from "./historyWindow.ts";
@@ -16,7 +16,8 @@ import { readLessons, recordLesson } from "./lessons.ts";
 import { newTurnUsage, addLlmStep, addToolCall, usageTotals, recordTurnUsage, costTierOfModel, estimateTokens, toolsSchemaTokensEstimate, sessionUsageSummary, type TurnUsage } from "./usage.ts";
 import { parseSseUsageChunk } from "../router/index.ts";
 import { tryRunParallelBuild, clearParallelBuildForSession } from "./parallelBuild.ts";
-import { describeImage, asksAboutImage } from "./vision.ts";
+import { describeImage, describeLiveView, asksAboutImage } from "./vision.ts";
+import { getLiveFrame } from "./browserWorker.ts";
 import { CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import {
   getChainForTask, nextAfterFailure, noteModelAttempt, recordModelSuccess, recordModelFailure,
@@ -1107,12 +1108,28 @@ function mapToolToActionStep(toolName: string, args: any): { kind: ActionStepKin
   return { kind, label, detail, filePath };
 }
 
+// ANY-SITE BROWSER WORK (2026-11-29) — vision-in-the-loop driving.
+// After a driving action in a browser-work turn the model is shown what the
+// page looks like NOW (a short live-view description attached to the tool
+// result), so it decides its next action from the visible page — Muse-like
+// driving instead of acting blind. Bounds: at most 12 driving actions and
+// 6 live views per turn, frames over ~150 KB are skipped (tokens).
+const BROWSER_DRIVE_TOOLS = new Set(['browser_goto', 'browser_click', 'browser_type', 'browser_press_key']);
+const BROWSER_DRIVE_STEP_CAP = 12;
+const LIVE_VIEW_MAX_PER_TURN = 6;
+const LIVE_VIEW_MAX_FRAME_BYTES = 150 * 1024;
+
 async function executeToolWithLiveEvents(
   callName: string,
   callArgs: any,
   sendEvent: (data: any) => void,
   execCtx: ToolExecutionContext
 ): Promise<any> {
+  // Drive budget: a browser-work turn that already used its actions must
+  // summarize instead of looping forever on an uncooperative page.
+  if (BROWSER_DRIVE_TOOLS.has(callName) && execCtx.browserWork && (execCtx.browserDriveSteps || 0) >= BROWSER_DRIVE_STEP_CAP) {
+    return { error: `BROWSER DRIVE BUDGET USED UP: ${BROWSER_DRIVE_STEP_CAP} browser actions already used this turn. Do NOT call another browser_* tool — summarize what happened in the browser so far and what is still left to do.` };
+  }
   const mapped = mapToolToActionStep(callName, callArgs);
   const stepId = `step_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const startTime = Date.now();
@@ -1176,6 +1193,26 @@ async function executeToolWithLiveEvents(
         previewUrl: pb.previewUrl,
         deployedHtml: pb.deployedHtml,
       };
+    }
+  }
+
+  // VISION-IN-THE-LOOP: after a successful driving action, describe what
+  // the page looks like NOW and attach it FIRST to the tool result
+  // (truncateToolOutput keeps the head, so it survives the cut). A failed
+  // view never fails the turn — the tool result stands alone.
+  if (BROWSER_DRIVE_TOOLS.has(callName) && execCtx.browserWork && !toolResult?.error && toolResult?.success !== false) {
+    execCtx.browserDriveSteps = (execCtx.browserDriveSteps || 0) + 1;
+    if ((execCtx.liveViewCount || 0) < LIVE_VIEW_MAX_PER_TURN && execCtx.liveSessionId && toolResult && typeof toolResult === 'object') {
+      try {
+        const frame = await getLiveFrame(execCtx.liveSessionId);
+        const b64 = String(frame.image || '').replace(/^data:image\/\w+;base64,/, '');
+        const byteLen = Math.floor(b64.length * 0.75);
+        if (b64 && byteLen <= LIVE_VIEW_MAX_FRAME_BYTES) {
+          const view = await describeLiveView(b64, execCtx.browserWork.task);
+          execCtx.liveViewCount = (execCtx.liveViewCount || 0) + 1;
+          if (view?.text) toolResult = { liveView: view.text.slice(0, 1200), ...toolResult };
+        }
+      } catch { /* no view this round — drive on from the tool result */ }
     }
   }
 
@@ -3020,7 +3057,11 @@ export async function handleOrchestratedChat(
   // unaffected. A failed browser open ends the turn with a plain-words
   // error — it must NOT fall through to the build pipeline, which would
   // silently do the wrong thing.
-  const browserWork = matchBrowserWork(initialLastMessage);
+  // ANY-SITE (2026-11-29): resolveBrowserWork also handles UNKNOWN site
+  // names (web search → URL, else a search-results page) — a clear
+  // browser-work request never falls through to the build pipeline just
+  // because the site is not in the known list.
+  const browserWork = await resolveBrowserWork(initialLastMessage);
   let browserWorkLiveSessionId: string | undefined;
   if (browserWork) {
     const isBn = /[\u0980-\u09FF]/.test(initialLastMessage);
@@ -3032,9 +3073,37 @@ export async function handleOrchestratedChat(
       }
       browserWorkLiveSessionId = gotoResult.liveSessionId as string;
       sendEvent({ type: 'live_browser', sessionId: browserWorkLiveSessionId, url: gotoResult.liveSessionUrl || browserWork.url });
-      sendEvent({ type: 'action', action: isBn ? `🌐 ব্রাউজার খোলা হয়েছে: ${browserWork.site} — সেখানেই কাজ করছি।` : `🌐 Live browser opened: ${browserWork.site} — working there now.` });
+      const openedNote = browserWork.resolvedVia === 'search-page'
+        ? (isBn ? `🌐 ব্রাউজার খোলা হয়েছে: ${browserWork.site}-এর সার্চ পেজ — ঠিক সাইটটা খুঁজে সেখানেই কাজ করছি।` : `🌐 Live browser opened: search page for ${browserWork.site} — finding the right site and working there.`)
+        : browserWork.resolvedVia === 'guess'
+          ? (isBn ? `🌐 ব্রাউজার খোলা হয়েছে: ${browserWork.site} (${browserWork.url}) — ঠিকানাটা নাম থেকে আন্দাজ করা হয়েছে, ঠিক সাইট কিনা দেখে নিচ্ছি।` : `🌐 Live browser opened: ${browserWork.site} (${browserWork.url}) — address guessed from the name, checking it is the right site.`)
+          : browserWork.resolvedVia === 'search'
+          ? (isBn ? `🌐 ব্রাউজার খোলা হয়েছে: ${browserWork.site} (${browserWork.url}) — সেখানেই কাজ করছি।` : `🌐 Live browser opened: ${browserWork.site} (${browserWork.url}) — working there now.`)
+          : (isBn ? `🌐 ব্রাউজার খোলা হয়েছে: ${browserWork.site} — সেখানেই কাজ করছি।` : `🌐 Live browser opened: ${browserWork.site} — working there now.`);
+      sendEvent({ type: 'action', action: openedNote });
       systemOptions.browserWork = { site: browserWork.site, url: browserWork.url, task: browserWork.action };
       lastMessage += `\n\n[BROWSER-WORK TURN — the live browser is ALREADY OPEN at ${browserWork.url} (${browserWork.site}). Do the requested work IN that browser with the browser_* tools. Do NOT call omo_coordinate and do NOT write any workspace files.]`;
+      if (browserWork.resolvedVia === 'search-page') {
+        lastMessage += `\n[The site was NOT found directly — the browser opened the search-results page for "${browserWork.site}" instead. Your FIRST step is to open the right result from that page, then do the task there. If no result looks like the right site, say so plainly and stop.]`;
+      } else if (browserWork.resolvedVia === 'guess') {
+        lastMessage += `\n[The site address was GUESSED from its name (${browserWork.url}) — the web search knew the name but did not return the official homepage. Check the opened page carefully: if it is clearly the WRONG site, search again once from the browser, then tell the user plainly if it still looks wrong.]`;
+      } else if (browserWork.resolvedVia === 'search') {
+        lastMessage += `\n[The site URL came from a web search for "${browserWork.site}" — if the opened page is clearly the WRONG site, search again once from the browser, then tell the user plainly if it still looks wrong.]`;
+      }
+      // VISION-IN-THE-LOOP: show the model the just-opened page once, so
+      // its first action is decided from what is visible (fail-soft — a
+      // missing view never blocks the turn).
+      try {
+        const frame = await getLiveFrame(browserWorkLiveSessionId);
+        const b64 = String(frame.image || '').replace(/^data:image\/\w+;base64,/, '');
+        if (b64 && Math.floor(b64.length * 0.75) <= LIVE_VIEW_MAX_FRAME_BYTES) {
+          const view = await describeLiveView(b64, browserWork.action);
+          if (view?.text) {
+            lastMessage += `\n\n[LIVE VIEW — what is visible in the browser right now:\n${view.text.slice(0, 1200)}]`;
+            addLlmStep(usageLedger, { kind: 'vision', model: view.model, tier: costTierOfModel(view.model), promptTokens: 1000, completionTokens: estimateTokens(view.text), estimated: true, note: 'live view on browser open' });
+          }
+        }
+      } catch { /* no initial view — the model drives from tool results */ }
     } catch (err: any) {
       const why = String(err?.message || err).slice(0, 300);
       const errText = isBn
@@ -3506,6 +3575,10 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           liveSessions,
           liveSessionId: activeTab?.id,
           liveSessionUrl: activeTab?.url,
+          // ANY-SITE browser work: marks this turn's execCtx so the
+          // vision-in-the-loop hook + drive-step budget in
+          // executeToolWithLiveEvents apply to its browser_* calls.
+          browserWork: browserWork ? { site: browserWork.site, url: browserWork.url, task: browserWork.action } : undefined,
           llmInvoker: invoker,
           onAskQuestion: (questions) => {
             const questionId = `q_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;

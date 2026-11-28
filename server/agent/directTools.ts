@@ -33,6 +33,7 @@
 import fs from 'fs/promises';
 import fsSync from 'fs';
 import path from 'path';
+import { searchWorkerSites, type WorkerSearchResult } from './browserWorker.ts';
 
 export type DirectKind = 'tool' | 'local' | 'edit' | 'browser';
 
@@ -178,6 +179,11 @@ export interface BrowserWorkRequest {
   url: string;
   /** The user's full request — the action to perform in the site. */
   action: string;
+  /** How the site was resolved: explicit URL, known site, web search, a
+   * guessed <name>.com address (the search knew the name but returned no
+   * matching homepage), or a search page (site name unknown to the search
+   * — the agent drives from the results page). */
+  resolvedVia?: 'url' | 'known' | 'search' | 'guess' | 'search-page';
 }
 
 // The request must name opening the browser (Bengali "ব্রাউজার খুলে" is the
@@ -222,11 +228,178 @@ export function matchBrowserWork(prompt: string): BrowserWorkRequest | null {
   // A workspace file path means workspace work, not browser work.
   if (FILE_PATH_RE.test(p)) return null;
   const url = extractOpenUrl(p);
-  if (url) return { site: hostnameOf(url), url, action: p };
+  if (url) return { site: hostnameOf(url), url, action: p, resolvedVia: 'url' };
   for (const s of KNOWN_BROWSER_SITES) {
-    if (s.re.test(p)) return { site: s.site, url: s.url, action: p };
+    if (s.re.test(p)) return { site: s.site, url: s.url, action: p, resolvedVia: 'known' };
   }
   return null;
+}
+
+// --- Any-site resolution: unknown site names --------------------------------
+// matchBrowserWork only fires for known sites or explicit URLs. An unknown
+// site name (e.g. "canva", "stack overflow") must NOT fall through to the
+// build pipeline when the message clearly asks for browser work — the site
+// is resolved with a web search instead, exactly like Muse would.
+
+// Words that can never be (part of) a site name: task verbs, connectors,
+// and nouns that name the workspace/preview instead of a website. The
+// candidate is the run of non-stopword tokens right after the browser-open
+// phrase ("ব্রাউজার খুলে <NAME> ..." / "open the browser and use <NAME> ...").
+const SITE_NAME_STOPWORDS = new Set([
+  'কে', 'তে', 'এ', 'র', 'এর', 'দিয়ে', 'থেকে', 'জন্য', 'গিয়ে', 'একটা', 'এক', 'টা', 'টি',
+  'ওয়েবসাইট', 'সাইট', 'পেজ', 'প্রজেক্ট', 'প্রজেক্টটা', 'প্রজেক্টটি', 'প্রিভিউ',
+  'বানাও', 'বানান', 'বানিয়ে', 'করো', 'কর', 'করুন', 'খোঁজো', 'খুঁজে', 'সার্চ', 'প্রম্পট',
+  'লিখে', 'লিখো', 'দেখাও', 'দেখো', 'খোলো', 'খুলে', 'যাও', 'যান', 'আমাকে', 'আমার',
+  'একটু', 'করে', 'নাও', 'নিন', 'দাও', 'দিন', 'এটা', 'এটি', 'ওই', 'ওইটা', 'সেটা',
+  'to', 'and', 'for', 'in', 'on', 'with', 'use', 'using', 'give', 'make', 'build',
+  'create', 'search', 'find', 'open', 'go', 'the', 'a', 'an', 'website', 'site',
+  'page', 'prompt', 'me', 'my', 'please', 'then', 'there', 'that', 'this', 'it',
+  'is', 'do', 'now', 'via', 'through', 'project', 'preview',
+]);
+
+/** The site-name candidate from a browser-work message: up to 3 tokens
+ * right after the browser-open phrase. '' when there is no name (only task
+ * words) — then there is nothing to resolve and the caller falls through. */
+export function extractSiteNameCandidate(prompt: string): string {
+  const p = cleanPrompt(prompt);
+  if (!p) return '';
+  const m = BROWSER_OPEN_PHRASE_RE.exec(p);
+  if (!m) return '';
+  const rest = p.slice(m.index + m[0].length);
+  const tokens = rest.split(/\s+/).filter(Boolean);
+  const name: string[] = [];
+  for (const raw of tokens) {
+    const t = raw.replace(/^[("'"'“‘]+|[)"'"'”’।!?,.;:]+$/g, '');
+    if (!t) continue;
+    const low = t.toLowerCase();
+    if (SITE_NAME_STOPWORDS.has(low) || SITE_NAME_STOPWORDS.has(t)) {
+      if (name.length > 0) break; // task word after the name: name is done
+      continue; // leading connector: skip it, the name follows
+    }
+    if (name.length >= 3) break;
+    name.push(t);
+  }
+  return name.join(' ').trim();
+}
+
+function normHost(url: string): string {
+  try { return new URL(url).hostname.replace(/^www\./, '').toLowerCase(); } catch { return ''; }
+}
+
+function candidateTokens(candidate: string): string[] {
+  return candidate.toLowerCase().split(/[\s._\-/]+/).filter((t) => t.length >= 2 && !/^(ai|app|the|official|website|site)$/.test(t));
+}
+
+/** Score a result hostname against the name tokens: 3 = exactly the main
+ * site (token + one TLD, e.g. stackoverflow.com), 2 = the token is the
+ * main label under another TLD or a prefix of it (stackoverflow.blog),
+ * 1 = the token is a non-first dot-segment (docs.google.com for
+ * "google"). 0 = no relation. */
+function hostScore(host: string, toks: string[]): number {
+  const segs = host.split('.');
+  const main = segs[0];
+  const MAIN_TLDS = ['com', 'org', 'net', 'io', 'dev', 'app', 'bd', 'ai', 'xyz', 'me', 'info', 'so', 'md', 'tv', 'cc', 'fm', 'ly', 'gg', 'sh', 'to', 'is', 'in'];
+  let best = 0;
+  // Multi-word names join into one label: "stack overflow" → stackoverflow.com.
+  const joined = toks.join('');
+  if (joined.length >= 4) {
+    if (MAIN_TLDS.some((d) => host === `${joined}.${d}`)) best = Math.max(best, 3);
+    else if (main === joined) best = Math.max(best, 2);
+  }
+  for (const t of toks) {
+    if (MAIN_TLDS.some((d) => host === `${t}.${d}`)) best = Math.max(best, 3);
+    else if (main === t) best = Math.max(best, 2);
+    else if (segs.includes(t)) best = Math.max(best, 1);
+    else if (t.length >= 4 && main.startsWith(t)) best = Math.max(best, 2);
+    else if (t.length >= 4 && main.length >= 4 && t.startsWith(main)) best = Math.max(best, 2);
+  }
+  return best;
+}
+
+/** How confident the hostname match is for a site name (0–3, see
+ * hostScore): 3 means the result IS the site's main address. */
+export function scoreSiteResult(url: string, candidate: string): number {
+  const host = normHost(url || '');
+  if (!host) return 0;
+  const toks = candidateTokens(candidate).filter((t) => t.length >= 3);
+  if (!toks.length) return 0;
+  return hostScore(host, toks);
+}
+
+/** Pick the search result for a site name: the highest hostname-score
+ * wins (the exact main site beats its blog/subdomains, which beat
+ * aggregator pages). Null when no result scores — search legs also return
+ * their own aggregator pages (e.g. Tavily knowledge URLs), which must
+ * never be mistaken for the site; the caller then opens the
+ * search-results page instead of guessing a URL. */
+export function pickSiteResult(results: WorkerSearchResult[], candidate: string): WorkerSearchResult | null {
+  if (!results.length) return null;
+  const toks = candidateTokens(candidate).filter((t) => t.length >= 3);
+  if (!toks.length) return null;
+  let best: WorkerSearchResult | null = null;
+  let bestScore = 0;
+  for (const r of results) {
+    const host = normHost(r.url || '');
+    if (!host) continue;
+    const s = hostScore(host, toks);
+    if (s > bestScore) {
+      bestScore = s;
+      best = r;
+    }
+  }
+  return best;
+}
+
+/** DuckDuckGo HTML search page — the fallback when a site name cannot be
+ * resolved to a URL: the live browser opens the results page and the agent
+ * drives from there (clicks the right result) instead of guessing a URL. */
+export function searchPageUrl(candidate: string): string {
+  return `https://html.duckduckgo.com/html/?q=${encodeURIComponent(candidate)}`;
+}
+
+/**
+ * Resolve a browser-work request for ANY site. Sync match first (explicit
+ * URL / known site); for an unknown site name, resolve it with the worker's
+ * web search ("<name> official website"); when the search finds nothing,
+ * open the search-results page for the name and let the agent drive from
+ * there. Returns null only when the message is not browser work at all
+ * (no browser-open phrase, a workspace file path, or no site name) — a
+ * clear browser-work request NEVER falls through to the build pipeline
+ * just because the site is unknown.
+ */
+export async function resolveBrowserWork(prompt: string): Promise<BrowserWorkRequest | null> {
+  const direct = matchBrowserWork(prompt);
+  if (direct) return direct;
+  const p = cleanPrompt(prompt);
+  if (!p || !BROWSER_OPEN_PHRASE_RE.test(p) || FILE_PATH_RE.test(p)) return null;
+  const candidate = extractSiteNameCandidate(p);
+  if (!candidate || candidate.length < 2) return null;
+  try {
+    const results = await searchWorkerSites(`${candidate} official website`);
+    const pick = pickSiteResult(results, candidate);
+    const toks = candidateTokens(candidate).filter((t) => t.length >= 3);
+    const mentioned = toks.length > 0 && results.some((r) => {
+      const hay = `${r.title || ''} ${r.snippet || ''}`.toLowerCase();
+      return toks.every((t) => hay.includes(t));
+    });
+    // A score-3 result IS the site's main address — use it.
+    if (pick && scoreSiteResult(pick.url, candidate) >= 3) {
+      return { site: candidate, url: pick.url, action: p, resolvedVia: 'search' };
+    }
+    // A weaker match (a sibling property such as stackoverflow.blog) is
+    // NOT the site when the search itself knows the real name — the
+    // obvious <name>.com address is the better next step; the browser +
+    // live view will show whether it is right, and the model searches
+    // again if it is not.
+    if (mentioned) {
+      return { site: candidate, url: `https://${toks.join('')}.com`, action: p, resolvedVia: 'guess' };
+    }
+    // Nothing even mentions the name: take the weak match if there is
+    // one, else open the search-results page instead of guessing a
+    // domain that may belong to a squatter.
+    if (pick) return { site: candidate, url: pick.url, action: p, resolvedVia: 'search' };
+  } catch { /* search unavailable — fall through to the search page */ }
+  return { site: candidate, url: searchPageUrl(candidate), action: p, resolvedVia: 'search-page' };
 }
 
 /** Match a deterministic command. Returns null when the request needs the model. */

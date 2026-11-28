@@ -10,6 +10,7 @@
 // The uploaded image is shown in the conversation (client) and stored with
 // the chat turn (server memory), never sent anywhere except the model call.
 import { chatOnce, planningChain } from './llmClient.ts';
+import { verifyLive } from './modelChain.ts';
 
 const VISION_SYSTEM = `You are a UI designer describing a screenshot/design image so a website builder can recreate it as a working site. Describe ONLY what you can see. Be concrete and structured:
 
@@ -42,6 +43,40 @@ export async function describeImage(imageBase64: string, mime = 'image/jpeg'): P
   const brief = (text || '').trim();
   if (!brief) throw new Error('Vision model returned an empty description.');
   return { brief, model };
+}
+
+// --- Vision-in-the-loop: the driving model SEES the live browser ---------
+// browse_vision answers one question about a page; describeLiveView is the
+// automatic counterpart for browser-work turns — after each browser action
+// the agent gets a short description of what is visible NOW, so it can
+// decide its next click/type from the page itself (Muse-like driving)
+// instead of acting blind. The prompt is UI-driving, not a design brief:
+// exact visible labels matter, because the agent clicks them by text
+// (browser_click with selector "text=<label>").
+const LIVE_VIEW_SYSTEM = `You are the eyes of a browser-driving agent. Look at this screenshot of a live web page and describe ONLY what is visible, briefly and concretely, so the driver can decide its next click or keystroke:
+1. Page title / main heading (quote it).
+2. The main visible content in one line.
+3. Interactive elements with their EXACT visible labels: buttons, links, text inputs (with placeholder text), dropdowns. Quote labels exactly.
+4. Any sign-in, CAPTCHA, OTP, payment wall, or error message — quote it.
+5. Whether the page looks fully loaded or still loading.
+Keep it under ~150 words. Do not invent elements, labels, or text that are not visible. If text is unreadable, say so.`;
+
+/** Describe the current live-browser frame for the driving model. Same free
+ * vision chain as browse_vision (cheap flash first, Hydrogen fallback).
+ * Throws when no model answers — callers treat that as "no view this round"
+ * and drive on from the tool result alone. */
+export async function describeLiveView(imageBase64: string, task: string): Promise<{ text: string; model: string }> {
+  const chain = [...verifyLive(['gemini-3.8-flash', 'gemini-4-hydrogen']), 'auto:smart'];
+  const { text, model } = await chatOnce({
+    system: LIVE_VIEW_SYSTEM,
+    user: `The agent is doing this in the browser: "${task}". Describe what is visible now so it can choose its next action.`,
+    imageBase64,
+    imageMime: 'image/jpeg',
+    chain,
+    maxTokens: 800,
+    timeoutMs: 60000,
+  });
+  return { text: (text || '').trim(), model };
 }
 
 // STEP 17 (P2/F6): does this message ask about the uploaded image itself?

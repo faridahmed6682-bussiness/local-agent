@@ -45,6 +45,16 @@ export interface ToolExecutionContext {
    * re-run them (the module-level session guard in parallelBuild.ts is the
    * durable guard across key rotations; this is the fast path). */
   parallelBuildRan?: boolean;
+  /** Browser-work turn marker (set by the orchestrator's browser-work
+   * branch): this turn happens in the live browser. Drives the
+   * vision-in-the-loop hook and the drive-step budget in
+   * executeToolWithLiveEvents — a turn without this marker never pays
+   * for a live view. */
+  browserWork?: { site: string; url: string; task: string };
+  /** Auto-vision ("live view") calls used this browser-work turn. */
+  liveViewCount?: number;
+  /** Browser driving actions (goto/click/type/press_key) used this turn. */
+  browserDriveSteps?: number;
   onAgentStep?: (step: {
     id: string;
     kind: 'agent' | 'thought' | 'qc' | 'command';
