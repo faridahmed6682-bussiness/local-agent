@@ -141,8 +141,15 @@ const NEEDS_USER = new Set(['paused', 'paused-needs-user', 'needs-user', 'waitin
  * Create a job on the worker and poll it (5 s interval, up to 10 min).
  * Heavy/long jobs prefer the secondary worker when one is configured;
  * a job is always polled on the worker that created it.
+ *
+ * MEDIUM bug fix: the old poll ignored cancellation (a stopped turn kept
+ * polling up to 10 min) and swallowed EVERY transport error forever
+ * (`continue` with no counter), so a dead worker hung the turn for the
+ * full 10 min. Now: `opts.isCancelled` is checked before every poll and
+ * the poll returns immediately as 'cancelled'; after 5 CONSECUTIVE
+ * transport errors the poll fails fast instead of waiting out the deadline.
  */
-export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSecondary?: boolean }): Promise<BrowseJobResult> {
+export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSecondary?: boolean; isCancelled?: () => boolean }): Promise<BrowseJobResult> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!input.url) throw new Error('browse_job requires a url.');
@@ -162,13 +169,28 @@ export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSeconda
   const jobId = created?.jobId || created?.id || '';
   if (!jobId) throw new Error('Browser worker did not return a job id.');
   const deadline = Date.now() + 10 * 60 * 1000;
+  const MAX_CONSECUTIVE_TRANSPORT_ERRORS = 5;
+  let consecutiveErrors = 0;
   let last: any = {};
   while (Date.now() < deadline) {
+    if (opts?.isCancelled?.()) {
+      return { jobId, workerUrl: base, status: 'cancelled', error: 'Cancelled by the user.' };
+    }
     await new Promise((r) => setTimeout(r, 5000));
+    if (opts?.isCancelled?.()) {
+      return { jobId, workerUrl: base, status: 'cancelled', error: 'Cancelled by the user.' };
+    }
     try {
       last = await workerFetch(cfg, base, `/api/job/${encodeURIComponent(jobId)}`, {}, 30000);
+      consecutiveErrors = 0;
     } catch (err: any) {
-      // Transport error: keep polling until the deadline.
+      // Transport error: a few are tolerated (Render free sleeps, worker
+      // restarts), but a dead worker must fail fast instead of hanging
+      // the turn for the full 10 minutes.
+      consecutiveErrors++;
+      if (consecutiveErrors >= MAX_CONSECUTIVE_TRANSPORT_ERRORS) {
+        return { jobId, workerUrl: base, status: 'error', error: `Browser worker unreachable after ${consecutiveErrors} consecutive poll failures: ${String(err?.message || err).slice(0, 200)}` };
+      }
       continue;
     }
     const status = String(last?.status || '').toLowerCase();

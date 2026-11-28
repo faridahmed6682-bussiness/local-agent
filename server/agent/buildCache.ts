@@ -100,7 +100,9 @@ function saveCacheSoon(): void {
     saveTimer = null;
     fs.mkdir(DATA_DIR, { recursive: true })
       .then(() => fs.writeFile(CACHE_FILE, JSON.stringify(Object.fromEntries(entries), null, 2), 'utf-8'))
-      .catch(() => {});
+      // LOW bug (silent write failure): the old `.catch(() => {})` dropped
+      // cache data without a trace. Log it as an error.
+      .catch((e) => console.error('[build-cache] Failed to persist cache:', e));
   }, 5000);
   saveTimer.unref?.();
 }

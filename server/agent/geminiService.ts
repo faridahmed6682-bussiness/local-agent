@@ -1,5 +1,5 @@
 import { GoogleGenAI, Type, type FunctionDeclaration } from "@google/genai";
-import { exec, spawn, type ChildProcess } from "child_process";
+import { exec, execFile, spawn, type ChildProcess } from "child_process";
 import { promisify } from "util";
 import fs from "fs/promises";
 import path from "path";
@@ -45,6 +45,10 @@ export interface ToolExecutionContext {
    * re-run them (the module-level session guard in parallelBuild.ts is the
    * durable guard across key rotations; this is the fast path). */
   parallelBuildRan?: boolean;
+  /** Cancel check for long polls (browse_job): the orchestrator sets this
+   * to () => isTurnCancelled(sessionId), so a background browse job stops
+   * polling the moment the user stops the turn instead of hanging 10 min. */
+  isCancelled?: () => boolean;
   onAgentStep?: (step: {
     id: string;
     kind: 'agent' | 'thought' | 'qc' | 'command';
@@ -56,6 +60,7 @@ export interface ToolExecutionContext {
 }
 
 const execPromise = promisify(exec);
+const execFilePromise = promisify(execFile);
 
 interface BackgroundTask {
   id: string;
@@ -1152,7 +1157,7 @@ export async function runDebugErrorAnalysis(errorMessage?: string, targetFile?: 
   if (targetFile) {
     try {
       const { abs, relative } = resolveSafePath(targetFile);
-      if (abs.startsWith(process.cwd())) {
+      if (isPathInside(process.cwd(), abs) && !isSecretRelativePath(relative)) {
         const content = await fs.readFile(abs, 'utf-8');
         const lines = content.split('\n').slice(0, 120).map((l, i) => `${i + 1}: ${l}`).join('\n');
         filePreview = `File /${relative} (first 120 lines):\n${lines}`;
@@ -1613,7 +1618,7 @@ export async function runLazyCodex(task: string, targetFiles: string[] = [], max
 }
 
 // Helper to normalize file paths safely within workspace
-function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false): { abs: string; relative: string; isProtected: boolean } {
+function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false): { abs: string; relative: string; isProtected: boolean; isSecret: boolean } {
   let cleaned = (userPath || '').trim().replace(/^[/\\]+/, '');
   if (!cleaned) cleaned = '.';
 
@@ -1626,7 +1631,33 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false): { 
   const relative = path.relative(process.cwd(), abs);
   const isProtected = ['server.ts', 'vite.config.ts', 'tsconfig.json'].includes(relative);
 
-  return { abs, relative, isProtected };
+  return { abs, relative, isProtected, isSecret: isSecretRelativePath(relative) };
+}
+
+/** Secret stores — never readable, writable, greppable or deletable by
+ * model tools (HIGH bug, live-proven: a prompt-injected model could read
+ * .secrets.json / data/router-keys.json / .env and exfiltrate every API
+ * key in chat). Matched against the workspace-relative path; the basename
+ * rule also covers copies in subdirectories. */
+const SECRET_FILE_NAMES = new Set(['.secrets.json', '.env', '.env.local', '.env.production', '.nexus_sticky_key.json', '.server-auth-token']);
+const SECRET_REL_PATHS = new Set(['data/router-keys.json']);
+function isSecretRelativePath(relative: string): boolean {
+  const rel = (relative || '').replace(/\\/g, '/');
+  if (SECRET_REL_PATHS.has(rel)) return true;
+  const base = rel.split('/').pop() || '';
+  if (SECRET_FILE_NAMES.has(base)) return true;
+  if (base.endsWith('.pem')) return true;
+  return false;
+}
+
+/** Directory-confinement check (LOW bug: `abs.startsWith(process.cwd())`
+ * is a prefix check, not a directory check — a sibling like /app-evil
+ * passes for cwd /app). A path is inside only when it IS the dir or starts
+ * with dir + separator. */
+function isPathInside(dir: string, target: string): boolean {
+  const d = path.resolve(dir);
+  const t = path.resolve(target);
+  return t === d || t.startsWith(d + path.sep);
 }
 
 // Server-side tool executor
@@ -1728,8 +1759,11 @@ export async function executeServerTool(
       case 'fileRead': {
         const targetPath = args.AbsolutePath || args.filePath;
         if (!targetPath) return { error: "Path is required" };
-        const { abs, relative } = resolveSafePath(targetPath);
-        if (!abs.startsWith(process.cwd())) return { error: "Access denied" };
+        const { abs, relative, isSecret } = resolveSafePath(targetPath);
+        if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
+        // HIGH bug: model tools must never read secret files — a
+        // prompt-injected model could otherwise exfiltrate every API key.
+        if (isSecret) return { error: "Access denied — secret files cannot be read. API keys live in the Keys tab, never in files." };
 
         try {
           const content = await fs.readFile(abs, 'utf-8');
@@ -1752,8 +1786,9 @@ export async function executeServerTool(
         if (!rawTarget) return { error: "TargetFile is required" };
         if (typeof code !== 'string') return { error: "CodeContent string is required" };
 
-        const { abs, relative, isProtected } = resolveSafePath(rawTarget, true);
-        if (!abs.startsWith(process.cwd())) return { error: "Access denied" };
+        const { abs, relative, isProtected, isSecret } = resolveSafePath(rawTarget, true);
+        if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
+        if (isSecret) return { error: `Access denied — secret file ${relative} cannot be overwritten.` };
         if (isProtected) {
           return { error: `Protected file: writing to system root file ${relative} is prohibited. Write inside 'projects/' or 'src/'.` };
         }
@@ -1797,8 +1832,9 @@ export async function executeServerTool(
           return { error: "Missing required arguments: TargetFile, TargetContent, and ReplacementContent" };
         }
 
-        const { abs, relative } = resolveSafePath(rawTarget, false);
-        if (!abs.startsWith(process.cwd())) return { error: "Access denied" };
+        const { abs, relative, isSecret } = resolveSafePath(rawTarget, false);
+        if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
+        if (isSecret) return { error: `Access denied — secret file ${relative} cannot be edited.` };
 
         let content = await fs.readFile(abs, 'utf-8');
         if (!content.includes(targetText)) {
@@ -1840,8 +1876,9 @@ export async function executeServerTool(
           return { error: "TargetFile and ReplacementChunks array are required" };
         }
 
-        const { abs, relative } = resolveSafePath(rawTarget, false);
-        if (!abs.startsWith(process.cwd())) return { error: "Access denied" };
+        const { abs, relative, isSecret } = resolveSafePath(rawTarget, false);
+        if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
+        if (isSecret) return { error: `Access denied — secret file ${relative} cannot be edited.` };
 
         let content = await fs.readFile(abs, 'utf-8');
         for (let i = 0; i < chunks.length; i++) {
@@ -1878,7 +1915,7 @@ export async function executeServerTool(
       case 'listDir': {
         const dir = args.DirectoryPath || args.dirPath || '.';
         const { abs, relative } = resolveSafePath(dir);
-        if (!abs.startsWith(process.cwd())) return { error: "Access denied" };
+        if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
 
         const entries = await fs.readdir(abs, { withFileTypes: true });
         const items = entries.map(e => ({
@@ -1943,13 +1980,22 @@ export async function executeServerTool(
         const pattern = (args.Pattern || '').trim();
         if (!pattern) return { error: 'Pattern is required' };
         const searchTarget = args.SearchPath ? resolveSafePath(args.SearchPath).relative || '.' : '.';
-        const safePattern = pattern.replace(/"/g, '\\"');
+        // HIGH bug: never grep secret files — matches would leak key
+        // material into the model's context. Also argv-array execFile (bug 4):
+        // the old shell string executed $(...) / backticks in the pattern.
+        if (isSecretRelativePath(searchTarget)) return { error: 'Access denied — secret files cannot be searched.' };
         try {
-          const { stdout } = await execPromise(
-            `grep -rnE "${safePattern}" "${searchTarget}" --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=dist | head -n 80`,
-            { cwd: process.cwd() }
+          const { stdout } = await execFilePromise(
+            'grep',
+            ['-rnE', pattern, '--exclude-dir=node_modules', '--exclude-dir=.git', '--exclude-dir=dist', '--', searchTarget],
+            { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024 }
           );
-          const matches = stdout.trim().split('\n').filter(Boolean);
+          const matches = stdout.trim().split('\n').filter(Boolean)
+            .map((m) => m.replace(/^\.\//, ''))
+            // Drop any match that landed in a secret file (e.g. a grep
+            // across '.' that hit .secrets.json) — never show key material.
+            .filter((m) => !isSecretRelativePath(m.split(':')[0]))
+            .slice(0, 80);
           return { pattern, count: matches.length, matches };
         } catch (err: any) {
           if (err.code === 1) return { pattern, count: 0, matches: [] };
@@ -1960,13 +2006,18 @@ export async function executeServerTool(
       case 'find_by_name': {
         const pattern = (args.Pattern || '*').trim();
         const dir = args.SearchDirectory ? resolveSafePath(args.SearchDirectory).relative || '.' : '.';
-        const safePattern = pattern.replace(/"/g, '\\"');
+        if (isSecretRelativePath(dir)) return { error: 'Access denied — secret paths cannot be searched.' };
         try {
-          const { stdout } = await execPromise(
-            `find "${dir}" -name "${safePattern}" -not -path "*/node_modules/*" -not -path "*/.git/*" -not -path "*/dist/*" | head -n 100`,
-            { cwd: process.cwd() }
+          // argv-array execFile (bug 4): the old shell string executed
+          // $(...) / backticks in the pattern.
+          const { stdout } = await execFilePromise(
+            'find',
+            [dir, '-name', pattern, '-not', '-path', '*/node_modules/*', '-not', '-path', '*/.git/*', '-not', '-path', '*/dist/*'],
+            { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024 }
           );
-          const files = stdout.trim().split('\n').filter(Boolean).map(f => f.replace(/^\.\//, ''));
+          const files = stdout.trim().split('\n').filter(Boolean).map(f => f.replace(/^\.\//, ''))
+            .filter((f) => !isSecretRelativePath(f))
+            .slice(0, 100);
           return { pattern, count: files.length, files };
         } catch (err: any) {
           return { error: err.message, files: [] };
@@ -1977,7 +2028,11 @@ export async function executeServerTool(
       case 'bash': {
         const cmd = args.CommandLine || args.command;
         if (!cmd) return { error: "CommandLine is required" };
+        // HIGH bug: Cwd used to be resolved with no confinement — a model
+        // could run commands anywhere on the host (e.g. Cwd: '/etc').
+        // Confine it to the workspace.
         const cwd = args.Cwd ? path.resolve(process.cwd(), args.Cwd) : process.cwd();
+        if (!isPathInside(process.cwd(), cwd)) return { error: "Access denied — run_command Cwd must stay inside the workspace." };
         const waitMs = Math.min(Math.max(args.WaitMsBeforeAsync || 8000, 500), 15000);
 
         if (args.IsDaemon) {
@@ -2033,16 +2088,21 @@ export async function executeServerTool(
       case 'installPackage': {
         const packages = args.PackageNames || (args.packageName ? [args.packageName] : []);
         if (!packages || packages.length === 0) return { error: "PackageNames is required" };
-        const flag = (args.IsDevDependency || args.isDev) ? '-D' : '';
-        const installCmd = `npm install ${flag} ${packages.join(' ')}`;
+        // Bug 4: the old code interpolated package names into a shell
+        // string (`npm install ${flag} ${packages.join(' ')}`), so a name
+        // like `x; rm -rf /` executed. Validate each name (npm shape) and
+        // pass them as argv to execFile — no shell at all.
+        const bad = (packages as unknown[]).find((p) => typeof p !== 'string' || !/^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*(@[a-z0-9-._~]+)?$/.test(p));
+        if (bad !== undefined) return { error: `Invalid package name: ${String(bad).slice(0, 80)}` };
+        const argv = ['install', ...((args.IsDevDependency || args.isDev) ? ['-D'] : []), ...(packages as string[])];
 
         try {
-          const { stdout } = await execPromise(installCmd, { cwd: process.cwd() });
-          return { 
-            success: true, 
-            packages, 
-            message: `Installed [${packages.join(', ')}] successfully`, 
-            stdout: stdout.trim() 
+          const { stdout } = await execFilePromise('npm', argv, { cwd: process.cwd(), timeout: 120000 });
+          return {
+            success: true,
+            packages,
+            message: `Installed [${packages.join(', ')}] successfully`,
+            stdout: stdout.trim()
           };
         } catch (instErr: any) {
           return { error: `npm install failed: ${instErr.message}`, stderr: instErr.stderr };
@@ -2053,13 +2113,14 @@ export async function executeServerTool(
         // FIX (2026-11-27): this used to always run in the agent service's
         // own directory. A cloned/imported project needs its OWN install.
         const rawDir = typeof (args.path || args.Path) === 'string' ? String(args.path || args.Path) : '.';
-        let installDir = process.cwd();
-        try {
-          const { abs } = resolveSafePath(rawDir);
-          installDir = abs;
-        } catch {
+        // MEDIUM bug: resolveSafePath never throws, so the try/catch below
+        // never fired — ANY absolute path (e.g. '/etc') was accepted and
+        // `npm install` ran there. Confine the install dir to the workspace.
+        const { abs } = resolveSafePath(rawDir);
+        if (!isPathInside(process.cwd(), abs)) {
           return { error: `install_applet_dependencies: path '${rawDir}' is outside the workspace.` };
         }
+        const installDir = abs;
         try {
           const { stdout } = await execPromise('npm install', { cwd: installDir, timeout: 120000 });
           return { success: true, message: `Installed all package.json dependencies via npm install (${installDir}).`, stdout: stdout.trim() };
@@ -2109,8 +2170,9 @@ export async function executeServerTool(
       case 'delete_file':
       case 'fileDelete': {
         const rawTarget = args.TargetFile || args.filePath;
-        const { abs, relative, isProtected } = resolveSafePath(rawTarget);
-        if (!abs.startsWith(process.cwd())) return { error: "Access denied" };
+        const { abs, relative, isProtected, isSecret } = resolveSafePath(rawTarget);
+        if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
+        if (isSecret) return { error: `Access denied — secret file ${relative} cannot be deleted.` };
         if (isProtected) return { error: `Protected file: cannot delete ${relative}` };
 
         await fs.unlink(abs);
@@ -2119,9 +2181,13 @@ export async function executeServerTool(
 
       case 'delete_dir': {
         const rawTarget = args.DirectoryPath;
-        const { abs, relative } = resolveSafePath(rawTarget);
-        if (!abs.startsWith(process.cwd())) return { error: "Access denied" };
-        if (['src', 'server', 'node_modules', '.'].includes(relative)) {
+        const { abs, relative, isSecret } = resolveSafePath(rawTarget);
+        if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
+        if (isSecret) return { error: `Access denied — secret path ${relative} cannot be deleted.` };
+        // MEDIUM bug: the protected set missed data/ (the key pool, jobs,
+        // usage, cache) and .git — a model could wipe the whole key store
+        // with one delete_dir. data/ and .git are never deletable.
+        if (['src', 'server', 'node_modules', '.', 'data', '.git'].includes(relative)) {
           return { error: `Protected directory: cannot delete ${relative}` };
         }
 
@@ -2135,7 +2201,7 @@ export async function executeServerTool(
         const dest = args.DestinationPath || args.destinationPath;
         const absSrc = path.resolve(process.cwd(), src);
         const absDest = path.resolve(process.cwd(), dest);
-        if (!absSrc.startsWith(process.cwd()) || !absDest.startsWith(process.cwd())) return { error: "Access denied" };
+        if (!isPathInside(process.cwd(), absSrc) || !isPathInside(process.cwd(), absDest)) return { error: "Access denied" };
 
         await fs.mkdir(path.dirname(absDest), { recursive: true });
         await fs.rename(absSrc, absDest);
@@ -2519,8 +2585,9 @@ export async function executeServerTool(
         if (paths.length === 0) return { error: 'FilePaths array is required' };
         const files = await Promise.all(
           paths.map(async (p) => {
-            const { abs, relative } = resolveSafePath(p);
-            if (!abs.startsWith(process.cwd())) return { path: p, error: 'Access denied' };
+            const { abs, relative, isSecret } = resolveSafePath(p);
+            if (!isPathInside(process.cwd(), abs)) return { path: p, error: 'Access denied' };
+            if (isSecret) return { path: `/${relative}`, error: 'Access denied — secret files cannot be read.' };
             try {
               const content = await fs.readFile(abs, 'utf-8');
               const lines = content.split('\n');
@@ -2541,7 +2608,8 @@ export async function executeServerTool(
         const rawTarget = args.TargetFile;
         if (!rawTarget) return { error: 'TargetFile is required' };
         const { abs, relative } = resolveSafePath(rawTarget);
-        if (!abs.startsWith(process.cwd())) return { error: 'Access denied' };
+        if (!isPathInside(process.cwd(), abs)) return { error: 'Access denied' };
+        if (isSecretRelativePath(relative)) return { error: 'Access denied — secret files cannot be diffed.' };
 
         if (typeof args.ProposedContent === 'string') {
           const tmpDir = path.join('/tmp', `nexus_diff_${Date.now()}`);
@@ -2549,14 +2617,17 @@ export async function executeServerTool(
           const proposedPath = path.join(tmpDir, 'proposed');
           await fs.writeFile(proposedPath, args.ProposedContent, 'utf-8');
           try {
-            const { stdout } = await execPromise(`diff -u "${abs}" "${proposedPath}" || true`, { cwd: process.cwd() });
+            // argv array: the old `diff -u "${abs}" ...` shell string
+            // executed $(...) in a crafted TargetFile. diff exits 1 when
+            // the files differ, so its stdout is read from the rejection.
+            const { stdout } = await execFilePromise('diff', ['-u', abs, proposedPath], { cwd: process.cwd() }).catch((e: any) => ({ stdout: e.stdout || '' }));
             return { file: `/${relative}`, diff: stdout.trim() || 'No differences detected.' };
           } finally {
             await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
           }
         } else {
           try {
-            const { stdout } = await execPromise(`git diff -- "${relative}" || true`, { cwd: process.cwd() });
+            const { stdout } = await execFilePromise('git', ['diff', '--', relative], { cwd: process.cwd() });
             return { file: `/${relative}`, diff: stdout.trim() || 'No uncommitted git diff for this file.' };
           } catch (err: any) {
             return { error: err.message };

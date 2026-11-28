@@ -3,12 +3,12 @@ import http from 'http';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import fs from 'fs/promises';
-import { exec } from 'child_process';
+import { exec, execFile } from 'child_process';
 import { promisify } from 'util';
-import cors from 'cors';
 import dotenv from 'dotenv';
 import { Octokit } from 'octokit';
 import AdmZip from 'adm-zip';
+import { initServerAuth, requireServerAuth, checkServerAuthToken, setServerAuthCookie, clearServerAuthCookie, SERVER_AUTH_REQUIRED_CODE } from './server/auth.ts';
 import {
   handleServerGeminiChat,
   executeServerTool,
@@ -55,6 +55,17 @@ import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame
 dotenv.config();
 
 const execPromise = promisify(exec);
+const execFilePromise = promisify(execFile);
+
+// Path-confinement helper (LOW bug: `absolutePath.startsWith(process.cwd())`
+// is a prefix check, not a directory check — a sibling like
+// /app-evil passes for cwd /app. A path is inside only when it IS the dir
+// or starts with dir + separator).
+function isPathInside(dir: string, target: string): boolean {
+  const d = path.resolve(dir);
+  const t = path.resolve(target);
+  return t === d || t.startsWith(d + path.sep);
+}
 
 function resolvePort(): number {
   const portFlagIdx = process.argv.findIndex((arg) => arg === '--port' || arg === '-p');
@@ -78,8 +89,73 @@ async function startServer() {
   await fs.mkdir(path.join(process.cwd(), 'projects'), { recursive: true }).catch(() => {});
   await fs.mkdir(path.join(process.cwd(), 'public', 'generated'), { recursive: true }).catch(() => {});
 
-  app.use(cors());
+  // CORS (CRITICAL bug fix): the old `app.use(cors())` allowed ANY website
+  // to call /api/* from the user's browser. Now only this site's own origin
+  // (same host as the request, the Render external URL, or localhost dev
+  // origins) gets cross-origin access. Direct requests still go through
+  // the server-auth middleware below.
+  const allowedCorsOrigins = [
+    (process.env.RENDER_EXTERNAL_URL || '').replace(/\/$/, ''),
+    'http://localhost:3000',
+    'http://localhost:5173',
+    'http://127.0.0.1:3000',
+    'http://127.0.0.1:5173',
+  ].filter(Boolean);
+  app.use((req, res, next) => {
+    const origin = req.headers.origin as string | undefined;
+    if (origin) {
+      const host = req.headers.host || '';
+      const allowed = allowedCorsOrigins.includes(origin)
+        || origin === `https://${host}`
+        || origin === `http://${host}`;
+      if (allowed) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+      }
+      if (req.method === 'OPTIONS') {
+        if (allowed) {
+          res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+          res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+          res.setHeader('Access-Control-Max-Age', '86400');
+        }
+        return res.status(allowed ? 204 : 403).end();
+      }
+    }
+    next();
+  });
   app.use(express.json({ limit: '50mb' }));
+
+  // SERVER LOCK (CRITICAL bug fix): every /api/* call needs the per-install
+  // token (Bearer header or the paired cookie), except /api/health and the
+  // OAuth redirects (see server/auth.ts). The token is boot-generated and
+  // printed once in the startup log; set SERVER_AUTH_TOKEN for a token that
+  // survives redeploys.
+  const serverAuthToken = await initServerAuth();
+  if (!process.env.SERVER_AUTH_TOKEN) {
+    console.log('[auth] Server lock ON — /api/* needs the per-install token. Paste this token once in the app lock screen (Render dashboard -> Logs shows it at every boot):');
+    console.log(`[auth] SERVER TOKEN: ${serverAuthToken}`);
+    console.log('[auth] Durable fix: set SERVER_AUTH_TOKEN to this value in Render env vars so it never changes on redeploy.');
+  } else {
+    console.log('[auth] Server lock ON — /api/* needs the SERVER_AUTH_TOKEN env token.');
+  }
+  app.use('/api', requireServerAuth);
+
+  // Pair / unpair the browser with the server lock: POST the token once,
+  // the server sets the HttpOnly cookie (and the UI stores the token in
+  // localStorage for the Authorization header). No auth needed here — this
+  // endpoint IS the way in (it checks the token itself).
+  app.post('/api/auth/pair', (req, res) => {
+    const token = String((req.body || {}).token || '').trim();
+    if (!token || !checkServerAuthToken(token)) {
+      return res.status(401).json({ success: false, error: 'Wrong token.', code: SERVER_AUTH_REQUIRED_CODE });
+    }
+    setServerAuthCookie(res);
+    res.json({ success: true });
+  });
+  app.post('/api/auth/unpair', (_req, res) => {
+    clearServerAuthCookie(res);
+    res.json({ success: true });
+  });
 
   // MERGE: the embedded FreeLLMAPI-compatible router on this same service
   // (POST /v1/chat/completions, GET /v1/models, GET /v1/router/status).
@@ -116,7 +192,16 @@ async function startServer() {
     const rawParam = (req.params as any)[0] || '';
     const cleanParam = rawParam.replace(/^\/+/, '');
     const requestedFile = cleanParam || 'index.html';
-    let filePath = path.join(process.cwd(), 'projects', requestedFile);
+    // CRITICAL bug fix: the old code did path.join(cwd, 'projects',
+    // requestedFile) with no confinement — /projects/../data/router-keys.json
+    // served any workspace file, including secrets. Confine the resolved
+    // path under projects/ before serving anything.
+    const projectsRoot = path.resolve(process.cwd(), 'projects');
+    const resolved = path.resolve(projectsRoot, requestedFile);
+    if (!isPathInside(projectsRoot, resolved)) {
+      return res.status(403).send('Access denied');
+    }
+    let filePath = resolved;
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     if (requestedFile.endsWith('.js')) {
       res.setHeader('Service-Worker-Allowed', '/');
@@ -429,17 +514,29 @@ async function startServer() {
     try {
       const zip = new AdmZip();
       const ignoreList = ['node_modules', 'dist', '.git', '.next', 'nexus-project.zip'];
-      
-      const addFilesToZip = async (dir: string, zipPath: string) => {
+      // CRITICAL bug fix: the ZIP used to include the secret stores
+      // (.secrets.json, data/router-keys.json, .env) — anyone with the
+      // download got every API key. Deny secret files by basename at ANY
+      // depth, and the top-level data/ dir (key pool, usage, jobs, cache).
+      const secretNames = new Set(['.secrets.json', '.env', '.env.local', '.env.production', '.nexus_sticky_key.json', '.server-auth-token']);
+      const isSecretEntry = (name: string, isDir: boolean, isTopLevel: boolean): boolean => {
+        if (ignoreList.includes(name)) return true;
+        if (secretNames.has(name)) return true;
+        if (!isDir && name.endsWith('.pem')) return true;
+        if (isDir && isTopLevel && name === 'data') return true;
+        return false;
+      };
+
+      const addFilesToZip = async (dir: string, zipPath: string, isTopLevel = false) => {
         const entries = await fs.readdir(dir, { withFileTypes: true });
         for (const entry of entries) {
-          if (ignoreList.includes(entry.name)) continue;
-          
+          if (isSecretEntry(entry.name, entry.isDirectory(), isTopLevel)) continue;
+
           const fullPath = path.join(dir, entry.name);
           const relativePath = path.join(zipPath, entry.name);
-          
+
           if (entry.isDirectory()) {
-            await addFilesToZip(fullPath, relativePath);
+            await addFilesToZip(fullPath, relativePath, false);
           } else {
             const content = await fs.readFile(fullPath);
             zip.addFile(relativePath, content);
@@ -447,7 +544,7 @@ async function startServer() {
         }
       };
 
-      await addFilesToZip(process.cwd(), "");
+      await addFilesToZip(process.cwd(), "", true);
       const buffer = zip.toBuffer();
       
       res.set('Content-Type', 'application/zip');
@@ -465,7 +562,7 @@ async function startServer() {
       if (!filePath) return res.status(400).json({ error: 'filePath is required' });
       
       const absolutePath = path.resolve(process.cwd(), filePath);
-      if (!absolutePath.startsWith(process.cwd())) {
+      if (!isPathInside(process.cwd(), absolutePath)) {
         return res.status(403).json({ error: 'Access denied' });
       }
 
@@ -483,7 +580,7 @@ async function startServer() {
       if (!filePath || content === undefined) return res.status(400).json({ error: 'filePath and content are required' });
 
       const absolutePath = path.resolve(process.cwd(), filePath);
-      if (!absolutePath.startsWith(process.cwd())) {
+      if (!isPathInside(process.cwd(), absolutePath)) {
         return res.status(403).json({ error: 'Access denied' });
       }
 
@@ -518,7 +615,7 @@ async function startServer() {
     try {
       const { filePath, oldText, newText } = req.body;
       const absolutePath = path.resolve(process.cwd(), filePath);
-      if (!absolutePath.startsWith(process.cwd())) return res.status(403).json({ error: 'Access denied' });
+      if (!isPathInside(process.cwd(), absolutePath)) return res.status(403).json({ error: 'Access denied' });
 
       const content = await fs.readFile(absolutePath, 'utf-8');
       if (!content.includes(oldText)) {
@@ -533,12 +630,15 @@ async function startServer() {
     }
   });
 
-  // Glob (File Search)
+  // Glob (File Search) — argv array via execFile, never a shell string:
+  // the old `find . -name "${pattern}"` executed $(...) / backticks in the
+  // pattern. The pattern is one argv to -name, so shell metacharacters are
+  // inert. A pattern starting with '-' is still just -name's argument.
   app.post('/api/tools/glob', async (req, res) => {
     try {
       const { pattern } = req.body;
-      // Using a simple find command for glob-like behavior
-      const { stdout } = await execPromise(`find . -name "${pattern}" -not -path "*/node_modules/*" -not -path "*/.git/*"`, { cwd: process.cwd() });
+      if (!pattern || typeof pattern !== 'string') return res.status(400).json({ error: 'pattern is required' });
+      const { stdout } = await execFilePromise('find', ['.', '-name', pattern, '-not', '-path', '*/node_modules/*', '-not', '-path', '*/.git/*'], { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024 });
       const files = stdout.split('\n').filter(f => f.trim() !== '').map(f => f.replace('./', ''));
       res.json({ files });
     } catch (error: any) {
@@ -546,19 +646,22 @@ async function startServer() {
     }
   });
 
-  // Grep (Content Search with line numbers)
+  // Grep (Content Search with line numbers) — argv array via execFile.
+  // The old code interpolated pattern + path into a shell string (only
+  // double quotes were escaped), so $(...) / backticks executed. `--`
+  // ends option parsing so a searchPath starting with '-' cannot become
+  // a grep flag; output is capped to 100 lines in JS instead of `| head`.
   app.post('/api/tools/grep', async (req, res) => {
     try {
       const { pattern, searchPath = '.' } = req.body;
       if (!pattern) return res.status(400).json({ error: 'pattern is required' });
-      const safePattern = String(pattern).replace(/"/g, '\\"');
-      const safePath = String(searchPath).replace(/"/g, '\\"');
       try {
-        const { stdout } = await execPromise(
-          `grep -rnE "${safePattern}" "${safePath}" --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=dist | head -n 100`,
-          { cwd: process.cwd() }
+        const { stdout } = await execFilePromise(
+          'grep',
+          ['-rnE', String(pattern), '--exclude-dir=node_modules', '--exclude-dir=.git', '--exclude-dir=dist', '--', String(searchPath)],
+          { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024 }
         );
-        const matches = stdout.split('\n').filter(f => f.trim() !== '').map(f => f.replace(/^\.\//, ''));
+        const matches = stdout.split('\n').filter(f => f.trim() !== '').map(f => f.replace(/^\.\//, '')).slice(0, 100);
         res.json({ matches, files: Array.from(new Set(matches.map(m => m.split(':')[0]))) });
       } catch (err: any) {
         if (err.code === 1) return res.json({ matches: [], files: [] });
@@ -733,21 +836,30 @@ async function startServer() {
         }
       }
 
-      // Configure git locally
-      await execPromise(`git config --global --add safe.directory '*' || true`, { cwd: process.cwd() });
-      await execPromise(`git init -b main || git checkout -B main`, { cwd: process.cwd() });
-      await execPromise(`git config user.name "${(user.name || user.login).replace(/"/g, '')}"`, { cwd: process.cwd() });
-      await execPromise(`git config user.email "${(user.email || user.login + '@users.noreply.github.com').replace(/"/g, '')}"`, { cwd: process.cwd() });
-      
-      // Stage files and commit
-      await execPromise(`git add -A`, { cwd: process.cwd() });
-      await execPromise(`git commit -m "${commitMessage.replace(/"/g, '\\"')}" || echo "No changes to commit"`, { cwd: process.cwd() });
+      // Configure git locally — argv arrays via execFile. The old code
+      // interpolated user.name / user.email / commitMessage / the token
+      // remote URL into shell strings (only quotes escaped), so $(...) /
+      // backticks in any of them executed as shell.
+      await execFilePromise('git', ['config', '--global', '--add', 'safe.directory', '*'], { cwd: process.cwd() }).catch(() => {});
+      try {
+        await execFilePromise('git', ['init', '-b', 'main'], { cwd: process.cwd() });
+      } catch {
+        await execFilePromise('git', ['checkout', '-B', 'main'], { cwd: process.cwd() });
+      }
+      await execFilePromise('git', ['config', 'user.name', String(user.name || user.login)], { cwd: process.cwd() });
+      await execFilePromise('git', ['config', 'user.email', String(user.email || user.login + '@users.noreply.github.com')], { cwd: process.cwd() });
 
-      // Configure remote and push
+      // Stage files and commit
+      await execFilePromise('git', ['add', '-A'], { cwd: process.cwd() });
+      await execFilePromise('git', ['commit', '-m', String(commitMessage)], { cwd: process.cwd() }).catch(() => { /* nothing to commit */ });
+
+      // Configure remote and push (the token rides in the remote URL as an
+      // argv value — never through a shell — and is stored in .git/config
+      // exactly as before; this endpoint stays disabled by default).
       const remoteUrl = `https://x-access-token:${token}@github.com/${user.login}/${repoName}.git`;
-      await execPromise(`git remote remove origin 2>/dev/null || true`, { cwd: process.cwd() });
-      await execPromise(`git remote add origin ${remoteUrl}`, { cwd: process.cwd() });
-      const { stdout, stderr } = await execPromise(`git push -u origin main --force`, { cwd: process.cwd() });
+      await execFilePromise('git', ['remote', 'remove', 'origin'], { cwd: process.cwd() }).catch(() => {});
+      await execFilePromise('git', ['remote', 'add', 'origin', remoteUrl], { cwd: process.cwd() });
+      const { stdout, stderr } = await execFilePromise('git', ['push', '-u', 'origin', 'main', '--force'], { cwd: process.cwd() });
 
       res.json({
         success: true,
@@ -1096,7 +1208,7 @@ service cloud.firestore {
       const { filePath } = req.body;
       if (!filePath) return res.status(400).json({ error: 'filePath is required' });
       const absolutePath = path.resolve(process.cwd(), filePath);
-      if (!absolutePath.startsWith(process.cwd())) return res.status(403).json({ error: 'Access denied' });
+      if (!isPathInside(process.cwd(), absolutePath)) return res.status(403).json({ error: 'Access denied' });
       
       const stat = await fs.stat(absolutePath);
       if (stat.isDirectory()) {
@@ -1115,7 +1227,7 @@ service cloud.firestore {
     try {
       const { dirPath = '.' } = req.body;
       const targetDir = path.resolve(process.cwd(), dirPath);
-      if (!targetDir.startsWith(process.cwd())) return res.status(403).json({ error: 'Access denied' });
+      if (!isPathInside(process.cwd(), targetDir)) return res.status(403).json({ error: 'Access denied' });
 
       const entries = await fs.readdir(targetDir, { withFileTypes: true });
       const items = entries.map(entry => ({
@@ -1138,7 +1250,7 @@ service cloud.firestore {
       }
       const absSrc = path.resolve(process.cwd(), sourcePath);
       const absDest = path.resolve(process.cwd(), destinationPath);
-      if (!absSrc.startsWith(process.cwd()) || !absDest.startsWith(process.cwd())) {
+      if (!isPathInside(process.cwd(), absSrc) || !isPathInside(process.cwd(), absDest)) {
         return res.status(403).json({ error: 'Access denied' });
       }
 
@@ -1150,13 +1262,20 @@ service cloud.firestore {
     }
   });
 
-  // Install Package
+  // Install Package — argv array via execFile. The package name is
+  // validated against the npm name shape (optionally scoped, optionally
+  // with @version); anything else is rejected before it reaches npm, so
+  // `; rm -rf` / $(...) / flags like --ignore-scripts can never be smuggled
+  // in. The old code interpolated it straight into a shell string.
   app.post('/api/tools/install-package', async (req, res) => {
     try {
       const { packageName, isDev = false } = req.body;
-      if (!packageName) return res.status(400).json({ error: 'packageName is required' });
-      const flag = isDev ? '-D' : '';
-      const { stdout, stderr } = await execPromise(`npm install ${flag} ${packageName}`, { cwd: process.cwd() });
+      if (!packageName || typeof packageName !== 'string') return res.status(400).json({ error: 'packageName is required' });
+      if (!/^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*(@[a-z0-9-._~]+)?$/.test(packageName)) {
+        return res.status(400).json({ error: 'Invalid package name.' });
+      }
+      const argv = ['install', ...(isDev ? ['-D'] : []), packageName];
+      const { stdout, stderr } = await execFilePromise('npm', argv, { cwd: process.cwd() });
       res.json({ success: true, message: `Installed ${packageName}`, stdout, stderr });
     } catch (error: any) {
       res.status(500).json({ error: error.message, stderr: error.stderr });
@@ -1215,13 +1334,15 @@ service cloud.firestore {
     }
   });
 
-  // Git Commit
+  // Git Commit — argv arrays via execFile. The old code interpolated the
+  // message into `git commit -m "..."` (only quotes escaped), so $(...) /
+  // backticks in a commit message executed as shell.
   app.post('/api/tools/git-commit', async (req, res) => {
     try {
       const { message } = req.body;
       if (!message) return res.status(400).json({ error: 'Commit message is required' });
-      await execPromise('git add .', { cwd: process.cwd() });
-      const { stdout } = await execPromise(`git commit -m "${message.replace(/"/g, '\\"')}" || echo "Nothing to commit"`, { cwd: process.cwd() });
+      await execFilePromise('git', ['add', '.'], { cwd: process.cwd() });
+      const { stdout } = await execFilePromise('git', ['commit', '-m', String(message)], { cwd: process.cwd() }).catch((e: any) => ({ stdout: e.stdout || 'Nothing to commit' }));
       res.json({ success: true, stdout: stdout.trim() });
     } catch (error: any) {
       res.status(500).json({ error: error.message });
@@ -1270,11 +1391,13 @@ service cloud.firestore {
     }
   });
 
-  // Set Environment Variable
+  // Set Environment Variable — the key used to be interpolated straight
+  // into a RegExp (`new RegExp(`^${key}=.*$`)`), so a key like `.*` matched
+  // (and overwrote) the wrong line. Validate the key shape and escape it.
   app.post('/api/tools/set-env-variable', async (req, res) => {
     try {
       const { key, value } = req.body;
-      if (!key) return res.status(400).json({ error: 'key is required' });
+      if (!key || typeof key !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) return res.status(400).json({ error: 'key must be a valid env var name (letters, digits, underscore).' });
       const envPath = path.resolve(process.cwd(), '.env');
       let envContent = '';
       try {
@@ -1282,7 +1405,8 @@ service cloud.firestore {
       } catch {
         envContent = '';
       }
-      const regex = new RegExp(`^${key}=.*$`, 'm');
+      const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(`^${escapedKey}=.*$`, 'm');
       if (regex.test(envContent)) {
         envContent = envContent.replace(regex, `${key}=${value}`);
       } else {

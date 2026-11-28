@@ -539,7 +539,10 @@ export async function loadSecrets(): Promise<KeyConfig[]> {
       }
     }
     if (modified) {
-      await fs.writeFile(SECRETS_FILE, JSON.stringify(parsed, null, 2), 'utf-8').catch(() => {});
+      // Migration write: a failure here is not fatal (the normalized list
+      // is returned in memory and the migration retries on the next load),
+      // but it must not fail silently — log it as an error.
+      await fs.writeFile(SECRETS_FILE, JSON.stringify(parsed, null, 2), 'utf-8').catch((e) => console.error('[secrets] Failed to persist normalized key models:', e));
     }
   } catch {
     parsed = [];
@@ -570,20 +573,19 @@ export async function loadSecrets(): Promise<KeyConfig[]> {
   return head.length ? [...head, ...withoutEnv] : withoutEnv;
 }
 
-// Save secrets to disk
+// Save secrets to disk — a failed write MUST throw: the old code caught
+// the error and only console.error'd it, so POST /api/secrets returned
+// success while the keys were never persisted (silent data loss on the
+// next restart). Callers (the /api/secrets route) surface the 500.
 export async function saveSecrets(keys: KeyConfig[]): Promise<void> {
-  try {
-    // Never persist env-seeded keys: env vars own them (FreeLLMAPI key and
-    // the GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS lists).
-    // Persisted copies would leak key material.
-    const toSave = keys.filter(k => k.id !== 'env-freellmapi' && !k.id.startsWith('env-gemini-') && !k.id.startsWith('env-groq-') && !k.id.startsWith('env-openrouter-'));
-    for (const k of toSave) {
-      k.model = normalizeModelName(k.provider, k.model);
-    }
-    await fs.writeFile(SECRETS_FILE, JSON.stringify(toSave, null, 2), 'utf-8');
-  } catch (err) {
-    console.error("Failed to save secrets to disk:", err);
+  // Never persist env-seeded keys: env vars own them (FreeLLMAPI key and
+  // the GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS lists).
+  // Persisted copies would leak key material.
+  const toSave = keys.filter(k => k.id !== 'env-freellmapi' && !k.id.startsWith('env-gemini-') && !k.id.startsWith('env-groq-') && !k.id.startsWith('env-openrouter-'));
+  for (const k of toSave) {
+    k.model = normalizeModelName(k.provider, k.model);
   }
+  await fs.writeFile(SECRETS_FILE, JSON.stringify(toSave, null, 2), 'utf-8');
 }
 
 // Clean old timestamps and return stats
@@ -3507,6 +3509,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           liveSessionId: activeTab?.id,
           liveSessionUrl: activeTab?.url,
           llmInvoker: invoker,
+          // Browse-job cancel: long worker polls check this every round so
+          // a stopped turn ends the poll instead of hanging up to 10 min.
+          isCancelled: () => isTurnCancelled(sessionId),
           onAskQuestion: (questions) => {
             const questionId = `q_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
             return new Promise((resolve) => {
@@ -3904,7 +3909,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               existing.isActive = false;
               existing.status = 'error';
               existing.lastError = 'Invalid API key format or unauthorized';
-              saveSecrets(allSecrets).catch(() => {});
+              saveSecrets(allSecrets).catch((e) => console.error("[secrets] Failed to persist key state:", e));
             }
           }).catch(() => {});
           recordKeyCooldown(key.id, 86400, "Invalid API key");
@@ -3923,7 +3928,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               const existing = allSecrets.find(k => k.id === key.id);
               if (existing) {
                 existing.model = 'gemini-3.1-flash-lite';
-                saveSecrets(allSecrets).catch(() => {});
+                saveSecrets(allSecrets).catch((e) => console.error("[secrets] Failed to persist key state:", e));
               }
             }).catch(() => {});
             addSystemLog({

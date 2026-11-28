@@ -197,11 +197,8 @@ export function splitPlanIntoParts(planText: string, maxParts: number = PARALLEL
  */
 export async function assignDistinctKeys(partCount: number): Promise<RouterKey[]> {
   const providers: RouterProvider[] = ['gemini', 'groq', 'openrouter'];
-  // SEQUENTIAL awaits, not Promise.all: loadKeys() has a first-load race —
-  // concurrent callers before the first load finishes see an empty pool
-  // (keysLoaded is set before `keys` is assigned), so the first call must
-  // complete before the others read. Production's routeChatCompletion
-  // happens to call listRouterKeys sequentially and never hits this.
+  // SEQUENTIAL awaits, not Promise.all: listRouterKeys is cheap here and
+  // sequential keeps the per-provider ordering deterministic.
   const perProvider: RouterKey[][] = [];
   for (const p of providers) {
     perProvider.push(await listRouterKeys(p).catch(() => [] as RouterKey[]));
@@ -321,10 +318,16 @@ export async function runParallelCoders(opts: {
   const coderFn = opts.coderFn ?? defaultCoderFn;
   const onAgentStep = opts.execCtx.onAgentStep;
 
+  // MEDIUM bug: every onAgentStep call generated a FRESH id
+  // (`parallel_coder_${i}_${Date.now()}`), so the same coder's launch /
+  // progress / completion steps could never be correlated by the UI — each
+  // update looked like a new step. One stable id per coder per run.
+  const stepIds = parts.map((_, i) => `parallel_coder_${i}_${startedAt}`);
+
   // Background status only — workers never talk to the user.
   parts.forEach((part, i) => {
     onAgentStep?.({
-      id: `parallel_coder_${i}_${Date.now()}`,
+      id: stepIds[i],
       kind: 'agent',
       label: `Parallel coder ${i + 1}/${n} — ${part.title}`,
       detail: part.files.join(', '),
@@ -393,7 +396,7 @@ export async function runParallelCoders(opts: {
       failedFiles.push(...part.files);
       partResults.push(base);
       onAgentStep?.({
-        id: `parallel_coder_${i}_${Date.now()}`,
+        id: stepIds[i],
         kind: 'agent',
         label: `Parallel coder ${i + 1}/${n} failed — ${part.title}`,
         detail: String((s as any).reason?.message || (s as any).reason || 'coder call failed').slice(0, 120),
@@ -434,7 +437,7 @@ export async function runParallelCoders(opts: {
     }
     partResults.push({ ...base, status: wroteAny ? 'done' : 'failed' });
     onAgentStep?.({
-      id: `parallel_coder_${i}_${Date.now()}`,
+      id: stepIds[i],
       kind: 'agent',
       label: wroteAny
         ? `Parallel coder ${i + 1}/${n} wrote ${part.files.filter((f) => !failedFiles.includes(f)).length}/${part.files.length} file(s)`

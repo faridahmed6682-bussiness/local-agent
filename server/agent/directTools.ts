@@ -260,10 +260,10 @@ export function matchDirectCommand(prompt: string, sessionId?: string, origin?: 
 
   // --- Git -----------------------------------------------------------------
   if (/^git\s+status\b/i.test(p)) {
-    return { kind: 'tool', tool: 'git_status', args: {}, label: '⚡ Git status (direct — no model call)', cacheable: true };
+    return { kind: 'tool', tool: 'git_status', args: {}, label: '⚡ Git status (direct — no model call)', cacheable: false };
   }
   if (/^git\s+diff\b/i.test(p)) {
-    return { kind: 'tool', tool: 'git_diff', args: {}, label: '⚡ Git diff (direct — no model call)', cacheable: true };
+    return { kind: 'tool', tool: 'git_diff', args: {}, label: '⚡ Git diff (direct — no model call)', cacheable: false };
   }
 
   // --- Read a file ----------------------------------------------------------
@@ -397,7 +397,9 @@ export async function applyDirectEdit(cmd: DirectCommand): Promise<string> {
   const edit = cmd.edit;
   if (!edit) throw new Error('Direct edit has no edit spec.');
   const abs = path.resolve(edit.file);
-  if (!abs.startsWith(process.cwd())) throw new Error('Edit target is outside the workspace.');
+  // LOW bug: prefix check, not a directory check — confine properly.
+  const cwd = path.resolve(process.cwd());
+  if (abs !== cwd && !abs.startsWith(cwd + path.sep)) throw new Error('Edit target is outside the workspace.');
   let content: string;
   try {
     content = await fs.readFile(abs, 'utf-8');
@@ -488,7 +490,9 @@ function schedulePersistCache(): void {
   if (cacheSaveTimer) return;
   cacheSaveTimer = setTimeout(() => {
     cacheSaveTimer = null;
-    cacheSaveChain = cacheSaveChain.then(persistCacheNow).catch(() => {});
+    // LOW bug (silent write failure): the old `.catch(() => {})` dropped
+    // the persisted tool-result cache without a trace.
+    cacheSaveChain = cacheSaveChain.then(persistCacheNow).catch((e) => console.error('[direct-cache] Failed to persist tool-result cache:', e));
   }, 300);
 }
 
@@ -516,15 +520,19 @@ async function persistCacheNow(): Promise<void> {
 /** Test/ops helper: flush any pending persisted-cache write now. */
 export async function flushDirectCache(): Promise<void> {
   if (cacheSaveTimer) { clearTimeout(cacheSaveTimer); cacheSaveTimer = null; }
-  cacheSaveChain = cacheSaveChain.then(persistCacheNow).catch(() => {});
+  cacheSaveChain = cacheSaveChain.then(persistCacheNow).catch((e) => console.error('[direct-cache] Failed to persist tool-result cache:', e));
   await cacheSaveChain;
 }
 
 const CACHEABLE_TOOLS = new Set([
-  'view_file', 'fileRead', 'list_dir', 'grep_search', 'find_by_name', 'git_status', 'git_diff',
+  'view_file', 'fileRead', 'list_dir', 'grep_search', 'find_by_name',
   'read_skill', 'file_grep', 'local_rag', 'vector_store', 'public_api_discovery',
   'free_tier_directory', 'desh_api', 'list_skills', 'list_projects', 'list_chats', 'show_memory',
 ]);
+// LOW bug: git_status / git_diff are LIVE state — caching them (even for
+// 30 s) serves stale answers right after a commit or a file change. They
+// are deliberately NOT in CACHEABLE_TOOLS, and matchDirectCommand marks
+// them cacheable: false too (belt and braces).
 
 function cacheKey(tool: string, args: Record<string, unknown>): string {
   return `${tool}:${JSON.stringify(args || {})}`;
@@ -566,7 +574,7 @@ export async function setCachedToolResult(tool: string, args: Record<string, unk
   if (!CACHEABLE_TOOLS.has(tool)) return;
   await loadPersistedCache();
   const fp = await fileFingerprint(args);
-  const ttlMs = tool === 'git_status' || tool === 'git_diff' ? 30_000 : 120_000;
+  const ttlMs = 120_000;
   if (CACHE.size >= CACHE_MAX) {
     const oldest = CACHE.keys().next().value;
     if (oldest) CACHE.delete(oldest);

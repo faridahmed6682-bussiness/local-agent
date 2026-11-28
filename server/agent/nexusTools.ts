@@ -1569,14 +1569,14 @@ async function execBrowseTask(args: any): Promise<any> {
   }
 }
 
-async function execBrowseJob(args: any): Promise<any> {
+async function execBrowseJob(args: any, execCtx?: LiveExecCtx): Promise<any> {
   try {
     const result = await runBrowseJob({
       type: args.type ? String(args.type) : 'read',
       url: String(args.url || ''),
       selector: args.selector ? String(args.selector) : undefined,
       submit: Boolean(args.submit),
-    });
+    }, { isCancelled: execCtx?.isCancelled });
     if (['done', 'completed', 'success'].includes(result.status)) {
       return { success: true, message: result.result || '(Job finished with no result text.)' };
     }
@@ -1643,7 +1643,7 @@ async function execBrowseResume(args: any): Promise<any> {
 export const MAX_LIVE_TABS = 4;
 
 type LiveTab = { id: string; url?: string };
-type LiveExecCtx = { sessionId?: string; liveSessionId?: string; liveSessionUrl?: string; liveSessions?: LiveTab[] };
+type LiveExecCtx = { sessionId?: string; liveSessionId?: string; liveSessionUrl?: string; liveSessions?: LiveTab[]; isCancelled?: () => boolean };
 
 /** The turn's tab list, kept in sync with the legacy single-session fields
  * (liveSessionId/liveSessionUrl = the ACTIVE tab, for back-compat). */
@@ -2028,7 +2028,7 @@ export async function executeNexusTool(
       case 'free_tier_directory': return execFreeTierDirectory(args);
       case 'desh_api': return execDeshApi(args);
       case 'browse_task': return execBrowseTask(args);
-      case 'browse_job': return execBrowseJob(args);
+      case 'browse_job': return execBrowseJob(args, execCtx);
       case 'browse_vision': return execBrowseVision(args);
       case 'browse_resume': return execBrowseResume(args);
       case 'browser_goto': return execBrowserGoto(args, execCtx);

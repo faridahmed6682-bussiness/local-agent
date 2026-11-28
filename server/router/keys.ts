@@ -58,6 +58,18 @@ export interface RouterKeyStatus {
 
 let keys: RouterKey[] = [];
 let keysLoaded = false;
+// MEDIUM bug: loadKeys() used to set keysLoaded = true BEFORE the async
+// file read finished, so a concurrent caller during the first load saw an
+// empty pool (and assignDistinctKeys had to call listRouterKeys
+// sequentially to dodge it). All callers now await one shared load promise
+// — the same pattern jobs.ts already uses.
+let keysLoadPromise: Promise<void> | null = null;
+
+async function loadKeys(): Promise<void> {
+  if (keysLoaded) return;
+  if (!keysLoadPromise) keysLoadPromise = doLoadKeys();
+  await keysLoadPromise;
+}
 
 // No provider keys at all: the chat must say so in Bengali and point at
 // the Keys tab — never rotate through keyless providers and never offer a
@@ -141,9 +153,7 @@ function parseEnvList(value: string | undefined): string[] {
   return (value || '').split(',').map((k) => k.trim()).filter(Boolean);
 }
 
-async function loadKeys(): Promise<void> {
-  if (keysLoaded) return;
-  keysLoaded = true;
+async function doLoadKeys(): Promise<void> {
   const next: RouterKey[] = [];
   const seen = new Set<string>();
   const add = (provider: RouterProvider, key: string, source: 'env' | 'dashboard', id?: string) => {
@@ -173,12 +183,16 @@ async function loadKeys(): Promise<void> {
     }
   } catch { /* no dashboard keys yet */ }
   keys = next;
+  keysLoaded = true;
 }
 
 async function saveDashboardKeys(): Promise<void> {
   await fs.mkdir(DATA_DIR, { recursive: true });
   const stored = keys.filter((k) => k.source === 'dashboard').map((k) => ({ id: k.id, provider: k.provider, key: k.key }));
-  await fs.writeFile(KEYS_FILE, JSON.stringify(stored, null, 2), 'utf-8').catch(() => {});
+  // LOW bug (silent write failure): the old code swallowed write errors
+  // (`.catch(() => {})`), so addRouterKey reported success while the key
+  // was never persisted. Let the error propagate to the caller.
+  await fs.writeFile(KEYS_FILE, JSON.stringify(stored, null, 2), 'utf-8');
 }
 
 /** Add a provider key from the dashboard. Returns the key id (never the value). */
@@ -296,9 +310,15 @@ export async function recordRouterKeySuccess(keyId: string): Promise<void> {
   await loadKeys();
   const k = keys.find((x) => x.id === keyId);
   if (!k) {
+    // MEDIUM bug: the `uses` counter was never incremented, so key
+    // selection (least-used first) never rotated and the dashboard always
+    // showed 0 uses. Count every successful use — router pool and secrets
+    // pool alike.
+    secretsUses.set(keyId, (secretsUses.get(keyId) || 0) + 1);
     secretsCooldownUntil.delete(keyId);
     return;
   }
+  k.uses++;
   k.cooldownUntil = 0;
   k.limitKind = null;
   k.lastError = undefined;
