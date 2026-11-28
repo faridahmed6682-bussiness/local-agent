@@ -367,3 +367,55 @@ export async function getLiveFrame(sessionId: string): Promise<{ image: string; 
   if (!buf.length) throw new Error('Browser worker returned no live frame.');
   return { image: `data:image/jpeg;base64,${buf.toString('base64')}` };
 }
+
+// ---------------------------------------------------------------------------
+// Google sign-in cookies (cookie import) — the reliable path when Google
+// refuses to sign in inside the worker browser ("This browser or app may
+// not be secure"). The user signs in to Google in his OWN Chrome, exports
+// cookies.txt ("Get cookies.txt LOCALLY"), and imports it here; the worker
+// stores it server-side and applies it to every new live session before
+// navigation, so Google opens already signed in. Cookie VALUES are never
+// logged or returned — status is counts/domains only. See
+// nexus-browser-server/docs/GOOGLE_SIGNIN.md.
+// ---------------------------------------------------------------------------
+
+export interface GoogleCookiesStatus {
+  stored: boolean;
+  domains: string[];
+  count: number;
+}
+
+function normalizeGoogleCookiesStatus(body: any): GoogleCookiesStatus {
+  const domains = Array.isArray(body?.domains) ? body.domains.map(String) : [];
+  const count = typeof body?.count === 'number' ? body.count : domains.length;
+  return { stored: Boolean(body?.stored ?? count > 0), domains, count };
+}
+
+/** GET /api/live/google-cookies — status only (counts/domains, never values). */
+export async function getGoogleCookiesStatus(): Promise<GoogleCookiesStatus> {
+  const cfg = getWorkerConfig();
+  if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  const body = await workerFetch(cfg, cfg.primaryUrl, '/api/live/google-cookies', {}, 15000);
+  return normalizeGoogleCookiesStatus(body);
+}
+
+/** POST /api/live/google-cookies {cookiesText} — import a Netscape cookies.txt.
+ * Only Google sign-in domains are kept; everything else is dropped by the worker. */
+export async function importGoogleCookies(cookiesText: string): Promise<GoogleCookiesStatus> {
+  const cfg = getWorkerConfig();
+  if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  if (!cookiesText || !cookiesText.trim()) throw new Error('Paste or choose a cookies.txt file first.');
+  const body = await workerFetch(cfg, cfg.primaryUrl, '/api/live/google-cookies', {
+    method: 'POST',
+    body: JSON.stringify({ cookiesText }),
+  }, 30000);
+  return normalizeGoogleCookiesStatus(body);
+}
+
+/** DELETE /api/live/google-cookies — clear the stored Google cookies. */
+export async function clearGoogleCookies(): Promise<boolean> {
+  const cfg = getWorkerConfig();
+  if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  await workerFetch(cfg, cfg.primaryUrl, '/api/live/google-cookies', { method: 'DELETE' }, 15000);
+  return true;
+}

@@ -50,7 +50,7 @@ import {
   getSystemLogs,
   clearSystemLogs
 } from './server/agent/apiOrchestrator.ts';
-import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, setLiveSessionPaused, isPoolFullError } from './server/agent/browserWorker.ts';
+import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, setLiveSessionPaused, isPoolFullError, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies } from './server/agent/browserWorker.ts';
 
 dotenv.config();
 
@@ -306,6 +306,53 @@ async function startServer() {
     const timer = setInterval(sendFrame, 600);
     timer.unref?.();
     await sendFrame();
+  });
+
+  // --- Google sign-in cookies for the live browser: the user signs in to
+  // Google in his own Chrome, exports cookies.txt ("Get cookies.txt
+  // LOCALLY"), and imports it here. The site proxies to the worker — the
+  // worker key never reaches the client, and cookie VALUES are never
+  // logged or returned (status = counts/domains only). The worker may
+  // not have the endpoint yet if its deploy is still pending — a 404
+  // from the worker becomes a plain "deploy pending" message, not a
+  // stack trace. ---------------------------------------------------------
+  const googleCookiesPending = 'The browser worker does not support cookie import yet — its deploy is still pending. Try again after the worker redeploys.';
+  app.get('/api/browser/live/google-cookies', async (req, res) => {
+    try {
+      const status = await getGoogleCookiesStatus();
+      res.json({ success: true, stored: status.stored, domains: status.domains, count: status.count });
+    } catch (err: any) {
+      if (err?.status === 404) return res.status(502).json({ success: false, error: googleCookiesPending });
+      res.status(502).json({ success: false, error: err.message || 'Failed to check stored Google cookies' });
+    }
+  });
+
+  app.post('/api/browser/live/google-cookies', async (req, res) => {
+    try {
+      const { cookiesText } = req.body || {};
+      if (!cookiesText || typeof cookiesText !== 'string' || !cookiesText.trim()) {
+        return res.status(400).json({ success: false, error: 'Paste or choose a cookies.txt file first.' });
+      }
+      // A cookies.txt export is a few KB — refuse absurd payloads.
+      if (cookiesText.length > 200_000) {
+        return res.status(400).json({ success: false, error: 'That file is too large to be a cookies.txt export.' });
+      }
+      const status = await importGoogleCookies(cookiesText);
+      res.json({ success: true, stored: status.stored, domains: status.domains, count: status.count });
+    } catch (err: any) {
+      if (err?.status === 404) return res.status(502).json({ success: false, error: googleCookiesPending });
+      res.status(502).json({ success: false, error: err.message || 'Failed to import Google cookies' });
+    }
+  });
+
+  app.delete('/api/browser/live/google-cookies', async (req, res) => {
+    try {
+      await clearGoogleCookies();
+      res.json({ success: true, stored: false, domains: [], count: 0 });
+    } catch (err: any) {
+      if (err?.status === 404) return res.status(502).json({ success: false, error: googleCookiesPending });
+      res.status(502).json({ success: false, error: err.message || 'Failed to clear stored Google cookies' });
+    }
   });
 
   // Secrets: Get stored keys with masked values and real-time status
