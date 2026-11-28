@@ -91,7 +91,9 @@ function saveUsageSoon(): void {
     saveTimer = null;
     fs.mkdir(DATA_DIR, { recursive: true })
       .then(() => fs.writeFile(USAGE_FILE, JSON.stringify(Object.fromEntries(usageByModel), null, 2), 'utf-8'))
-      .catch(() => {});
+      // LOW bug (silent write failure): the old `.catch(() => {})` dropped
+      // usage data without a trace. Log it as an error.
+      .catch((e) => console.error('[router] Failed to persist usage:', e));
   }, 5000);
   saveTimer.unref?.();
 }

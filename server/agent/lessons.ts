@@ -41,7 +41,7 @@ export async function readLessons(): Promise<string> {
     return await fs.readFile(LESSONS_FILE, 'utf-8');
   } catch {
     await ensureDataDir();
-    await fs.writeFile(LESSONS_FILE, DEFAULT_LESSONS, 'utf-8').catch(() => {});
+    await fs.writeFile(LESSONS_FILE, DEFAULT_LESSONS, 'utf-8').catch((e) => console.error('[lessons] Failed to persist default lessons:', e));
     return DEFAULT_LESSONS;
   }
 }
