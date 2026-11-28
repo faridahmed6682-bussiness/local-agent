@@ -367,3 +367,27 @@ export async function getLiveFrame(sessionId: string): Promise<{ image: string; 
   if (!buf.length) throw new Error('Browser worker returned no live frame.');
   return { image: `data:image/jpeg;base64,${buf.toString('base64')}` };
 }
+
+export interface WorkerSearchResult { title: string; url: string; snippet: string; }
+
+/** POST /api/search {q} — the worker's 11-leg web search (Tavily → … →
+ * DuckDuckGo → Wikipedia). Returns [] when unconfigured or on any error —
+ * callers fall back to opening a search page in the live browser. */
+export async function searchWorkerSites(query: string): Promise<WorkerSearchResult[]> {
+  const cfg = getWorkerConfig();
+  if (!cfg) return [];
+  const q = (query || '').trim();
+  if (!q) return [];
+  try {
+    const body = await workerFetch(cfg, cfg.primaryUrl, '/api/search', {
+      method: 'POST',
+      body: JSON.stringify({ q }),
+    }, 30000);
+    const results = Array.isArray(body?.results) ? body.results : [];
+    return results
+      .filter((r: any) => typeof r?.url === 'string' && r.url)
+      .map((r: any) => ({ title: String(r.title || ''), url: String(r.url), snippet: String(r.snippet || '') }));
+  } catch {
+    return [];
+  }
+}
