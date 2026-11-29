@@ -25,6 +25,7 @@ import {
   Menu,
   Zap,
   Key,
+  LayoutDashboard,
   ShoppingBag,
   BarChart3,
   Gamepad2,
@@ -81,6 +82,10 @@ interface GoogleAIStudioCoderViewProps {
   onOpenTools: () => void;
   onOpenSecrets?: () => void;
   onOpenLogs?: () => void;
+  /** Open the Dashboard (Keys / Usage / Jobs) — without this the
+      Dashboard is unreachable in General/Coding mode: its only opener
+      was the fallback-view header (image/search modes). */
+  onOpenDashboard?: () => void;
   activeKeysCount?: number;
   currentActiveKeyInfo?: any;
   activeMode: string;
@@ -198,6 +203,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   onOpenTools,
   onOpenSecrets,
   onOpenLogs,
+  onOpenDashboard,
   activeKeysCount = 0,
   currentActiveKeyInfo,
   activeMode,
@@ -758,6 +764,19 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
           >
             <Plus className="w-5 h-5" />
           </button>
+
+          {/* Dashboard (Keys / Usage / Jobs) — the per-agent usage and
+              task history live here. Pinned right so it never scrolls
+              off-screen at 360px. */}
+          {onOpenDashboard && (
+            <button
+              onClick={onOpenDashboard}
+              className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800/80 rounded-lg transition-colors cursor-pointer shrink-0"
+              title="Dashboard — Keys, Usage, Chain, Projects, Jobs"
+            >
+              <LayoutDashboard className="w-5 h-5" />
+            </button>
+          )}
           </div>
         </div>
       </header>

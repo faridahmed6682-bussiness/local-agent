@@ -1019,6 +1019,26 @@ export default function App() {
     handleSend(promptText);
   };
 
+  // Dashboard modal — shared by BOTH return branches below (the early
+  // coding/general return and the fallback image/search return are mutually
+  // exclusive, so exactly one copy mounts at a time). It must NOT live
+  // inside either branch's JSX alone: it used to sit only in the fallback
+  // branch, so the CoderView header button set dashboardOpen=true with
+  // nothing mounted to render it.
+  const dashboardModal = (
+    <Dashboard
+      open={dashboardOpen}
+      onClose={() => setDashboardOpen(false)}
+      currentSessionId={currentSessionId}
+      onSelectSession={(sid) => { handleSelectSession(sid); setDashboardOpen(false); }}
+      onSelectProject={(sid) => {
+        setCurrentSessionId(sid);
+        setPreviewUrl(`${window.location.origin}/projects/${sid}/index.html?t=${Date.now()}`);
+        setShowCodePreview(true);
+      }}
+    />
+  );
+
   // GENERAL ASSISTANT (2026-11-29): general mode uses the same full
   // CoderView (Chat / Preview / Artifacts / Browser tabs, mini browser,
   // Stop) as coding mode — the old fallback chat view had no Browser tab
@@ -1052,6 +1072,7 @@ export default function App() {
           handleCopyCode={handleCopyCode}
           copiedCode={copiedCode}
           onOpenDrawer={() => setIsDrawerOpen(true)}
+          onOpenDashboard={() => setDashboardOpen(true)}
           onOpenSettings={() => setShowSettingsModal(true)}
           onOpenTools={() => setShowToolsModal(true)}
           onOpenSecrets={() => setShowSecretsModal(true)}
@@ -1151,6 +1172,8 @@ export default function App() {
           onSubmit={handleSubmitQuestionAnswers}
           onSkip={handleSkipQuestion}
         />
+
+        {dashboardModal}
 
         <OfflineIndicator />
       </>
@@ -1746,17 +1769,6 @@ export default function App() {
                 Nexus AI v4 • {activeMode} mode
               </span>
             </div>
-            <Dashboard
-              open={dashboardOpen}
-              onClose={() => setDashboardOpen(false)}
-              currentSessionId={currentSessionId}
-              onSelectSession={(sid) => { handleSelectSession(sid); setDashboardOpen(false); }}
-              onSelectProject={(sid) => {
-                setCurrentSessionId(sid);
-                setPreviewUrl(`${window.location.origin}/projects/${sid}/index.html?t=${Date.now()}`);
-                setShowCodePreview(true);
-              }}
-            />
           </div>
         </div>
       </div>
@@ -2078,6 +2090,10 @@ export default function App() {
         onSubmit={handleSubmitQuestionAnswers}
         onSkip={handleSkipQuestion}
       />
+
+      {/* Dashboard (Keys / Usage / Chain / Projects / Jobs) — shared modal,
+          see the definition above the early return. */}
+      {dashboardModal}
 
       <OfflineIndicator />
     </div>
