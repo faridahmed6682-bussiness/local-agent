@@ -36,6 +36,7 @@ import { readUserMemory, appendUserMemory, setUserMemory, loadChat, listChats, l
 import { readLessons } from './server/agent/lessons.ts';
 import { createJob, listJobs, getJob, cancelJob, startJobWorker, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
+import { agentUsageSummary } from './server/agent/usage.ts';
 import { addRouterKey, removeRouterKey, routerKeyStatus, getRouterApiKey } from './server/router/keys.ts';
 import { 
   handleOrchestratedChat, 
@@ -1170,6 +1171,12 @@ service cloud.firestore {
   });
   app.get('/api/router/status', async (_req, res) => { res.json(await routerStatus()); });
   app.get('/api/router/usage', async (_req, res) => { res.json(await routerUsageSummary()); });
+
+  // ---- Per-agent usage (Feature 1): tokens per agent + per-turn history --
+  // Persisted per-turn ledger (data/agent-usage.json). Auth-gated like the
+  // other /api/* routes (requireServerAuth is mounted on /api above).
+  // Cost is always $0.00 — free tiers only (Gemini + Groq + OpenRouter).
+  app.get('/api/agent-usage', async (_req, res) => { res.json(await agentUsageSummary()); });
 
   // ---- Memory / chats / projects / backup / lessons ------------------------
   app.get('/api/memory', async (_req, res) => { res.json({ memory: await readUserMemory() }); });

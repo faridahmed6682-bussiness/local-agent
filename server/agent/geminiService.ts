@@ -15,6 +15,7 @@ import { readLessons, recordLesson } from "./lessons.ts";
 import { createJob } from "./jobs.ts";
 import { chatOnce, cheapChain } from "./llmClient.ts";
 import { loadStore, saveStoreSoon, newId } from "./nexusStore.ts";
+import { addLlmStep, costTierOfModel, estimateTokens, type TurnUsage } from "./usage.ts";
 
 export interface AskQuestionItem {
   question: string;
@@ -45,6 +46,11 @@ export interface ToolExecutionContext {
    * re-run them (the module-level session guard in parallelBuild.ts is the
    * durable guard across key rotations; this is the fast path). */
   parallelBuildRan?: boolean;
+  /** Per-turn usage ledger (usage.ts) — the orchestrator sets this on the
+   * execCtx it builds per turn, so sub-agent calls made through tools
+   * (OmO planner, parallel coders, vision-in-the-loop) can record their
+   * tokens against the turn instead of dropping them. */
+  usageLedger?: TurnUsage;
   /** Browser-work turn marker (set by the orchestrator's browser-work
    * branch): this turn happens in the live browser. Drives the
    * vision-in-the-loop hook and the drive-step budget in
@@ -1389,16 +1395,30 @@ export async function runOmoCoordinate(
   // them at the same time on distinct keys. "PARTS: none" (single file, or
   // parts that cannot be independent) keeps the turn on the serial path.
   let planText: string | null = null;
+  const plannerUser = `Task: ${task}\n${context ? `Context: ${context}\n` : ''}${workspaceSnapshot}\n\nRespond in exactly three sections:\nARCHITECTURE: Provide a concise, concrete architectural specification (target files, components/routes, data flow, and verification criteria). Keep it under 180 words.\nFILE OPERATIONS: List the exact files to create/edit via write_to_file or replace_file_content, and exact packages/commands if needed. Keep under 160 words.\nPARTS: Split the work into 2-4 independent parts that can be built in parallel. Each part is a disjoint set of files — no file in two parts, and no part depends on another part's output. If the build is a single file or the parts cannot be independent, write "PARTS: none". Format exactly:\nPARTS:\n1. <short title> — files: <path1>, <path2>\n2. <short title> — files: <path3>`;
   try {
-    const { text, model } = await chatOnce({
+    const { text, model, usage } = await chatOnce({
       system: 'You are the Planner Sub-Agent in a multi-agent engineering pipeline. Output a concrete plan only: an architectural specification, then the exact workspace file operations, then the parallel-work split.',
-      user: `Task: ${task}\n${context ? `Context: ${context}\n` : ''}${workspaceSnapshot}\n\nRespond in exactly three sections:\nARCHITECTURE: Provide a concise, concrete architectural specification (target files, components/routes, data flow, and verification criteria). Keep it under 180 words.\nFILE OPERATIONS: List the exact files to create/edit via write_to_file or replace_file_content, and exact packages/commands if needed. Keep under 160 words.\nPARTS: Split the work into 2-4 independent parts that can be built in parallel. Each part is a disjoint set of files — no file in two parts, and no part depends on another part's output. If the build is a single file or the parts cannot be independent, write "PARTS: none". Format exactly:\nPARTS:\n1. <short title> — files: <path1>, <path2>\n2. <short title> — files: <path3>`,
+      user: plannerUser,
       chain: cheapChain(),
       maxTokens: OMO_PLAN_MAX_TOKENS,
       timeoutMs: OMO_PLAN_TIMEOUT_MS,
     });
     planText = text?.trim() || null;
     if (planText) console.log(`[OmO] planner call used cheap model ${model} (max_tokens=${OMO_PLAN_MAX_TOKENS})`);
+    // Per-agent usage: the planner call used to drop its usage entirely
+    // (only {text, model} were kept). Record it on the turn ledger when
+    // the orchestrator threaded one through execCtx — kind 'plan', agent
+    // 'planner'; provider-reported tokens when present, else an estimate
+    // labelled as such.
+    if (planText && execCtx?.usageLedger) {
+      addLlmStep(execCtx.usageLedger, {
+        kind: 'plan', agent: 'planner', model, tier: costTierOfModel(model),
+        promptTokens: usage?.prompt_tokens ?? estimateTokens(plannerUser),
+        completionTokens: usage?.completion_tokens ?? estimateTokens(planText),
+        estimated: !usage, note: 'OmO planner (cheap chain)',
+      });
+    }
   } catch (e) {
     console.warn('OmO cheap planner call failed — falling back to static plan:', e);
   }

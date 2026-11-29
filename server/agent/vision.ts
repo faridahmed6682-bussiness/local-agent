@@ -26,12 +26,15 @@ Keep it under ~300 words. Do not invent text or features that are not visible. I
 export interface ImageBrief {
   brief: string;
   model: string;
+  /** Provider-reported usage when the provider returns it (undefined when
+   * it does not — callers estimate then, and label it as an estimate). */
+  usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
 }
 
 /** Describe an uploaded image as a build brief. Throws when no model answers. */
 export async function describeImage(imageBase64: string, mime = 'image/jpeg'): Promise<ImageBrief> {
   const chain = planningChain();
-  const { text, model } = await chatOnce({
+  const { text, model, usage } = await chatOnce({
     system: VISION_SYSTEM,
     user: 'Describe this design image as a website build brief.',
     imageBase64,
@@ -42,7 +45,7 @@ export async function describeImage(imageBase64: string, mime = 'image/jpeg'): P
   });
   const brief = (text || '').trim();
   if (!brief) throw new Error('Vision model returned an empty description.');
-  return { brief, model };
+  return { brief, model, usage };
 }
 
 // --- Vision-in-the-loop: the driving model SEES the live browser ---------
@@ -65,9 +68,9 @@ Keep it under ~150 words. Do not invent elements, labels, or text that are not v
  * vision chain as browse_vision (cheap flash first, Hydrogen fallback).
  * Throws when no model answers — callers treat that as "no view this round"
  * and drive on from the tool result alone. */
-export async function describeLiveView(imageBase64: string, task: string): Promise<{ text: string; model: string }> {
+export async function describeLiveView(imageBase64: string, task: string): Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } }> {
   const chain = [...verifyLive(['gemini-3.8-flash', 'gemini-4-hydrogen']), 'auto:smart'];
-  const { text, model } = await chatOnce({
+  const { text, model, usage } = await chatOnce({
     system: LIVE_VIEW_SYSTEM,
     user: `The agent is doing this in the browser: "${task}". Describe what is visible now so it can choose its next action.`,
     imageBase64,
@@ -76,7 +79,7 @@ export async function describeLiveView(imageBase64: string, task: string): Promi
     maxTokens: 800,
     timeoutMs: 60000,
   });
-  return { text: (text || '').trim(), model };
+  return { text: (text || '').trim(), model, usage };
 }
 
 // STEP 17 (P2/F6): does this message ask about the uploaded image itself?

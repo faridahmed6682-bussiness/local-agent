@@ -29,6 +29,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   const [newProvider, setNewProvider] = useState('gemini');
   const [newKey, setNewKey] = useState('');
   const [usage, setUsage] = useState<any>(null);
+  const [agentUsage, setAgentUsage] = useState<any>(null);
   const [chainTask, setChainTask] = useState('coding');
   const [chain, setChain] = useState<any>(null);
   const [projects, setProjects] = useState<any[]>([]);
@@ -46,6 +47,12 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
       } else if (tab === 'usage') {
         const r = await fetch('/api/router/usage');
         setUsage(await r.json());
+        // Per-agent usage (main-loop turns) — a failure here must not hide
+        // the router usage above, so it has its own try/catch.
+        try {
+          const ar = await fetch('/api/agent-usage');
+          setAgentUsage(await ar.json());
+        } catch { setAgentUsage(null); }
       } else if (tab === 'chain') {
         const r = await fetch(`/api/models/chain?task=${chainTask}`);
         setChain(await r.json());
@@ -182,6 +189,38 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
     }
   };
 
+  // ---- Per-agent usage helpers (Usage tab) -------------------------------
+  // Aggregate one turn's steps per agent: in/out tokens, models used,
+  // request count, and whether any step was estimated (provider gave no
+  // usage). Used for both the totals and the per-turn rows.
+  type AgentRow = { in: number; out: number; models: Set<string>; estimated: boolean; requests: number };
+  const agentRowsForTurn = (turn: any): Array<[string, AgentRow]> => {
+    const map = new Map<string, AgentRow>();
+    for (const s of turn.steps || []) {
+      const a = map.get(s.agent) || { in: 0, out: 0, models: new Set<string>(), estimated: false, requests: 0 };
+      a.in += s.promptTokens || 0;
+      a.out += s.completionTokens || 0;
+      if (s.model) a.models.add(s.model);
+      if (s.estimated) a.estimated = true;
+      a.requests += s.requests || 1;
+      map.set(s.agent, a);
+    }
+    return [...map.entries()].sort((a, b) => (b[1].in + b[1].out) - (a[1].in + a[1].out));
+  };
+  const agentTotals = (turns: any[]): Array<[string, AgentRow]> => {
+    const map = new Map<string, AgentRow>();
+    for (const t of turns || []) {
+      for (const [agent, row] of agentRowsForTurn(t)) {
+        const a = map.get(agent) || { in: 0, out: 0, models: new Set<string>(), estimated: false, requests: 0 };
+        a.in += row.in; a.out += row.out; a.requests += row.requests;
+        row.models.forEach((m) => a.models.add(m));
+        if (row.estimated) a.estimated = true;
+        map.set(agent, a);
+      }
+    }
+    return [...map.entries()].sort((a, b) => (b[1].in + b[1].out) - (a[1].in + a[1].out));
+  };
+
   if (!open) return null;
 
   const tabs: Array<{ id: Tab; label: string; icon: React.ReactNode }> = [
@@ -315,6 +354,53 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                 ))}
               </div>
               <p className="text-[11px] text-slate-500 mt-3">Token counts come from the provider when reported; streaming steps report requests only. Per-turn usage (which model served each step) is shown under each chat reply.</p>
+
+              {/* Per-agent usage (Feature 1): the main agent loop bypasses
+                  the router, so its tokens never appear in the per-model
+                  list above. These come from the persisted per-turn ledger
+                  (data/agent-usage.json). Cost stays $0.00 — free tiers only. */}
+              {agentUsage && (
+                <div className="mt-5 border-t border-slate-800 pt-4">
+                  <p className="text-xs font-semibold text-white mb-1">Per-agent tokens</p>
+                  <p className="text-[11px] text-slate-500 mb-2 leading-relaxed">
+                    Main-loop turns the router store never sees — planner, coder, reviewer, parallel coders, vision. “~est” means the provider did not report usage, so the number is a character-count estimate. Tester makes no model calls, so it is always 0.
+                  </p>
+                  <div className="space-y-1.5 mb-4">
+                    {agentTotals(agentUsage.turns || []).map(([agent, a]) => (
+                      <div key={agent} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+                        <span className="text-white font-medium">{agent}{a.estimated ? ' ~est' : ''}</span>
+                        <span className="text-slate-500 font-mono truncate max-w-[45%]">{[...a.models].join(', ') || '—'}</span>
+                        <span className="text-slate-400 shrink-0">{a.requests} req · {(a.in + a.out).toLocaleString()} tok ({a.in.toLocaleString()} in / {a.out.toLocaleString()} out)</span>
+                      </div>
+                    ))}
+                    <div className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+                      <span className="text-white font-medium">tester</span>
+                      <span className="text-slate-500">no model calls — 0 by design</span>
+                      <span className="text-slate-400 shrink-0">0 req · 0 tok</span>
+                    </div>
+                  </div>
+                  <p className="text-xs font-semibold text-white mb-2">Per-turn history ({agentUsage.turnCount || 0} turns)</p>
+                  {(agentUsage.turns || []).length === 0 && <p className="text-xs text-slate-500">No turns recorded yet — send a message and it appears here, per agent and per step.</p>}
+                  <div className="space-y-2">
+                    {(agentUsage.turns || []).slice(0, 20).map((t: any, i: number) => (
+                      <div key={`${t.startedAt}-${i}`} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="text-white font-medium truncate" title={t.sessionId}>{String(t.sessionId || '').slice(0, 20)}</span>
+                          <span className="text-slate-400 shrink-0">{t.startedAt ? new Date(t.startedAt).toLocaleString() : '—'} · {Number(t.totalTokens || 0).toLocaleString()} tok</span>
+                        </div>
+                        {agentRowsForTurn(t).map(([agent, a]) => (
+                          <div key={agent} className="flex items-center justify-between gap-2 text-[11px] mt-1">
+                            <span className="text-slate-300 font-medium shrink-0">{agent}{a.estimated ? ' ~est' : ''}</span>
+                            <span className="text-slate-500 font-mono truncate">{[...a.models].join(', ') || '—'}</span>
+                            <span className="text-slate-400 shrink-0">{a.requests} req · {a.in.toLocaleString()} in / {a.out.toLocaleString()} out</span>
+                          </div>
+                        ))}
+                        {t.directServed && <p className="text-[11px] text-slate-500 mt-1">Direct (Tier 0) — no model calls this turn.</p>}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

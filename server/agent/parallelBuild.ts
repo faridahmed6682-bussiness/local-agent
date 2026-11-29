@@ -38,6 +38,7 @@ import { chatOnce, cheapChain } from './llmClient.ts';
 import { listRouterKeys, type RouterKey, type RouterProvider } from '../router/keys.ts';
 import { executeServerTool, type ToolExecutionContext } from './geminiService.ts';
 import { deployHtmlFile } from './websiteDeployer.ts';
+import { addLlmStep, costTierOfModel, estimateTokens, type TurnUsage } from './usage.ts';
 
 /** Parallel coder cap — default 4, tunable via PARALLEL_CODERS_MAX (1..8). */
 export const PARALLEL_CODERS_MAX: number = (() => {
@@ -66,6 +67,12 @@ export interface ParallelCoderPartResult {
   durationMs: number;
   startedAt: number;
   endedAt: number;
+  /** Tokens this coder spent (0 when the call failed before reporting —
+   * never invented). `estimated` is true only when the provider gave no
+   * usage and the numbers are a character-count estimate. */
+  promptTokens: number;
+  completionTokens: number;
+  estimated: boolean;
 }
 
 export interface ParallelBuildResult {
@@ -233,7 +240,7 @@ export type CoderFn = (opts: {
   pinKeyId?: string;
   maxTokens: number;
   timeoutMs: number;
-}) => Promise<{ text: string; model: string }>;
+}) => Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } }>;
 
 const defaultCoderFn: CoderFn = (opts) =>
   chatOnce({
@@ -303,6 +310,10 @@ export async function runParallelCoders(opts: {
   sendEvent?: (data: any) => void;
   isCancelled?: () => boolean;
   coderFn?: CoderFn;
+  /** Per-turn usage ledger — each coder's tokens are recorded on it as
+   * kind 'llm', agent 'parallel-coder', with the part index/title in the
+   * note. When absent (standalone use), usage is only on the part results. */
+  usageLedger?: TurnUsage;
 }): Promise<ParallelBuildResult> {
   const startedAt = Date.now();
   const empty: ParallelBuildResult = {
@@ -339,17 +350,37 @@ export async function runParallelCoders(opts: {
   const settled = await Promise.allSettled(
     parts.map(async (part, i) => {
       const s = Date.now();
-      const { text, model } = await coderFn({
+      const userPrompt = coderUserPrompt(opts.task, opts.architecture, i, n, part);
+      const { text, model, usage } = await coderFn({
         system: CODER_SYSTEM,
-        user: coderUserPrompt(opts.task, opts.architecture, i, n, part),
+        user: userPrompt,
         chain: cheapChain(),
         pinKeyId: keys[i].id,
         maxTokens: PARALLEL_CODER_MAX_TOKENS,
         timeoutMs: PARALLEL_CODER_TIMEOUT_MS,
       });
-      return { text, model, startedAt: s, endedAt: Date.now() };
+      return { text, model, usage, userPrompt, startedAt: s, endedAt: Date.now() };
     }),
   );
+
+  // Per-agent usage: record each coder's tokens on the turn ledger (the
+  // old code destructured only {text, model} and dropped usage entirely).
+  // Provider-reported when present; otherwise a character-count estimate
+  // labelled as such. A rejected call reports nothing — never invented.
+  if (opts.usageLedger) {
+    settled.forEach((s, i) => {
+      if (s.status !== 'fulfilled') return;
+      const v = (s as any).value;
+      if (!v) return;
+      const u = v.usage;
+      addLlmStep(opts.usageLedger!, {
+        kind: 'llm', agent: 'parallel-coder', model: v.model, tier: costTierOfModel(v.model),
+        promptTokens: u?.prompt_tokens ?? estimateTokens(v.userPrompt),
+        completionTokens: u?.completion_tokens ?? estimateTokens(v.text),
+        estimated: !u, note: `parallel coder ${i + 1}/${n} — ${parts[i].title}`,
+      });
+    });
+  }
 
   // Stop: never write files after the user stopped the turn (same
   // round-boundary semantics as the main loops — in-flight calls finish,
@@ -364,6 +395,7 @@ export async function runParallelCoders(opts: {
         title: part.title, files: part.files, keyId: keys[i].id, provider: keys[i].provider,
         model: settled[i].status === 'fulfilled' ? (settled[i] as any).value.model : 'unknown',
         status: 'skipped' as const, durationMs: 0, startedAt, endedAt: Date.now(),
+        promptTokens: 0, completionTokens: 0, estimated: false,
       })),
     };
   }
@@ -391,6 +423,9 @@ export async function runParallelCoders(opts: {
       status: 'failed', durationMs,
       startedAt: s.status === 'fulfilled' ? (s as any).value.startedAt : startedAt,
       endedAt: s.status === 'fulfilled' ? (s as any).value.endedAt : Date.now(),
+      promptTokens: s.status === 'fulfilled' ? ((s as any).value.usage?.prompt_tokens ?? estimateTokens((s as any).value.userPrompt)) : 0,
+      completionTokens: s.status === 'fulfilled' ? ((s as any).value.usage?.completion_tokens ?? estimateTokens((s as any).value.text || '')) : 0,
+      estimated: s.status === 'fulfilled' ? !(s as any).value.usage : false,
     };
     if (s.status === 'rejected') {
       failedFiles.push(...part.files);
@@ -492,6 +527,7 @@ export async function tryRunParallelBuild(opts: {
   sendEvent?: (data: any) => void;
   isCancelled?: () => boolean;
   coderFn?: CoderFn;
+  usageLedger?: TurnUsage;
 }): Promise<ParallelBuildResult | null> {
   if (!opts.planText || hasParallelBuildRun(opts.sessionId) || opts.execCtx.parallelBuildRan) return null;
   const parts = splitPlanIntoParts(opts.planText);
@@ -514,6 +550,7 @@ export async function tryRunParallelBuild(opts: {
     sendEvent: opts.sendEvent,
     isCancelled: opts.isCancelled,
     coderFn: opts.coderFn,
+    usageLedger: opts.usageLedger ?? opts.execCtx.usageLedger,
   });
   if (result.ran && !result.cancelled) {
     markParallelBuildDone(opts.sessionId);

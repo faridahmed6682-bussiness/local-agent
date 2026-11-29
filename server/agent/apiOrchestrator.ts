@@ -1176,6 +1176,7 @@ async function executeToolWithLiveEvents(
       execCtx,
       sendEvent,
       isCancelled: () => isTurnCancelled(execCtx.sessionId),
+      usageLedger: execCtx.usageLedger,
     });
     if (pb && pb.ran && !pb.cancelled) {
       const summary = {
@@ -1213,6 +1214,12 @@ async function executeToolWithLiveEvents(
           const view = await describeLiveView(b64, execCtx.browserWork.task);
           execCtx.liveViewCount = (execCtx.liveViewCount || 0) + 1;
           if (view?.text) toolResult = { liveView: view.text.slice(0, 1200), ...toolResult };
+          // Per-agent usage: this live view used to drop its tokens
+          // entirely (no ledger step). Provider-reported when present;
+          // otherwise the image-token estimate, labelled as such.
+          if (view?.text && execCtx.usageLedger) {
+            addLlmStep(execCtx.usageLedger, { kind: 'vision', agent: 'vision', model: view.model, tier: costTierOfModel(view.model), promptTokens: view.usage?.prompt_tokens ?? 1000, completionTokens: view.usage?.completion_tokens ?? estimateTokens(view.text), estimated: !view.usage, note: 'live view after browser action' });
+          }
         }
       } catch { /* no view this round — drive on from the tool result */ }
     }
@@ -1832,7 +1839,7 @@ async function runReviewerPass(
     const text = String(json?.choices?.[0]?.message?.content || '').trim();
     if (usageLedger && text) {
       const ru = json?.usage;
-      addLlmStep(usageLedger, { kind: 'review', model, tier: costTierOfModel(model), promptTokens: ru?.prompt_tokens ?? estimateTokens(reviewBrief), completionTokens: ru?.completion_tokens ?? estimateTokens(text), estimated: !ru, note: 'reviewer pass' });
+      addLlmStep(usageLedger, { kind: 'review', agent: 'reviewer', model, tier: costTierOfModel(model), promptTokens: ru?.prompt_tokens ?? estimateTokens(reviewBrief), completionTokens: ru?.completion_tokens ?? estimateTokens(text), estimated: !ru, note: 'reviewer pass' });
     }
     if (!text) return { approved: true, findings: '' };
     if (/^approved\b/i.test(text)) return { approved: true, findings: '' };
@@ -2407,9 +2414,9 @@ The server will execute it immediately and send back the result so you can conti
     if (roundText && usageLedger) {
       const toolsSentThisRound = sendToolsThisRound;
       if (streamUsage) {
-        addLlmStep(usageLedger, { kind: 'llm', model: targetModel, provider: trackedKey?.provider, keyName: trackedKey?.name, tier: costTierOfModel(targetModel), promptTokens: streamUsage.promptTokens, completionTokens: streamUsage.completionTokens, estimated: false, note: 'provider-reported stream usage' });
+        addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, provider: trackedKey?.provider, keyName: trackedKey?.name, tier: costTierOfModel(targetModel), promptTokens: streamUsage.promptTokens, completionTokens: streamUsage.completionTokens, estimated: false, note: 'provider-reported stream usage' });
       } else {
-        addLlmStep(usageLedger, { kind: 'llm', model: targetModel, provider: trackedKey?.provider, keyName: trackedKey?.name, tier: costTierOfModel(targetModel), promptTokens: estimateTokens(JSON.stringify(openAiMessages).slice(-20000)) + (toolsSentThisRound ? toolsSchemaTokens : 0), completionTokens: estimateTokens(roundText), estimated: true, note: toolsSentThisRound ? `estimate, incl. ~${toolsSchemaTokens} tool-schema tokens` : 'estimate (no usage reported by provider)' });
+        addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, provider: trackedKey?.provider, keyName: trackedKey?.name, tier: costTierOfModel(targetModel), promptTokens: estimateTokens(JSON.stringify(openAiMessages).slice(-20000)) + (toolsSentThisRound ? toolsSchemaTokens : 0), completionTokens: estimateTokens(roundText), estimated: true, note: toolsSentThisRound ? `estimate, incl. ~${toolsSchemaTokens} tool-schema tokens` : 'estimate (no usage reported by provider)' });
       }
     }
     syncCheckpoint();
@@ -2765,9 +2772,9 @@ export async function runGeminiAgentLoop(
   if (usageLedger && committedText) {
     const schemaTokens = toolsSchemaTokensEstimate(JSON.stringify(filterCoreTools(serverTools)).length);
     if (geminiUsage) {
-      addLlmStep(usageLedger, { kind: 'llm', model: targetModel, tier: costTierOfModel(targetModel), promptTokens: geminiUsage.promptTokens, completionTokens: geminiUsage.completionTokens, estimated: false, note: 'direct Gemini loop (aggregate, provider-reported)' });
+      addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, tier: costTierOfModel(targetModel), promptTokens: geminiUsage.promptTokens, completionTokens: geminiUsage.completionTokens, estimated: false, note: 'direct Gemini loop (aggregate, provider-reported)' });
     } else {
-      addLlmStep(usageLedger, { kind: 'llm', model: targetModel, tier: costTierOfModel(targetModel), promptTokens: estimateTokens(JSON.stringify(history).slice(-20000) + lastMessage) + (allowTools ? schemaTokens : 0), completionTokens: estimateTokens(committedText), estimated: true, note: `direct Gemini loop (aggregate estimate, incl. ~${schemaTokens} tool-schema tokens)` });
+      addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, tier: costTierOfModel(targetModel), promptTokens: estimateTokens(JSON.stringify(history).slice(-20000) + lastMessage) + (allowTools ? schemaTokens : 0), completionTokens: estimateTokens(committedText), estimated: true, note: `direct Gemini loop (aggregate estimate, incl. ~${schemaTokens} tool-schema tokens)` });
     }
   }
   // FIX (2026-11-27): see the same guard in streamOpenAICompatible — an
@@ -3042,7 +3049,7 @@ export async function handleOrchestratedChat(
     }
     await saveChatTurn(sessionId || 'default', initialLastMessage, finalAssistantText || '(direct command)').catch(() => {});
     const totals = usageTotals(usageLedger);
-    recordTurnUsage(sessionId || 'default', totals);
+    recordTurnUsage(sessionId || 'default', totals, usageLedger.startedAt);
     sendEvent({ type: 'usage_summary', usage: totals });
     res.end();
     return;
@@ -3102,7 +3109,7 @@ export async function handleOrchestratedChat(
           const view = await describeLiveView(b64, browserWork.action);
           if (view?.text) {
             lastMessage += `\n\n[LIVE VIEW — what is visible in the browser right now:\n${view.text.slice(0, 1200)}]`;
-            addLlmStep(usageLedger, { kind: 'vision', model: view.model, tier: costTierOfModel(view.model), promptTokens: 1000, completionTokens: estimateTokens(view.text), estimated: true, note: 'live view on browser open' });
+            addLlmStep(usageLedger, { kind: 'vision', agent: 'vision', model: view.model, tier: costTierOfModel(view.model), promptTokens: view.usage?.prompt_tokens ?? 1000, completionTokens: view.usage?.completion_tokens ?? estimateTokens(view.text), estimated: !view.usage, note: 'live view on browser open' });
           }
         }
       } catch { /* no initial view — the model drives from tool results */ }
@@ -3116,7 +3123,7 @@ export async function handleOrchestratedChat(
       sendEvent({ type: 'done', fullText: errText, direct: true, apiCalls: 0 });
       await saveChatTurn(sessionId || 'default', initialLastMessage, errText).catch(() => {});
       const totals = usageTotals(usageLedger);
-      recordTurnUsage(sessionId || 'default', totals);
+      recordTurnUsage(sessionId || 'default', totals, usageLedger.startedAt);
       sendEvent({ type: 'usage_summary', usage: totals });
       res.end();
       return;
@@ -3156,7 +3163,7 @@ export async function handleOrchestratedChat(
       sendEvent({ type: 'done', fullText: hit.reply, model: hit.builtByModel || hit.model, cached: true, cacheHits: hit.hits, apiCalls: 0 });
       await saveChatTurn(sessionId || 'default', initialLastMessage, hit.reply).catch(() => {});
       const totals = usageTotals(usageLedger);
-      recordTurnUsage(sessionId || 'default', totals);
+      recordTurnUsage(sessionId || 'default', totals, usageLedger.startedAt);
       sendEvent({ type: 'usage_summary', usage: totals });
       res.end();
       return;
@@ -3193,9 +3200,9 @@ export async function handleOrchestratedChat(
   if (imageBase64 && (!isConversationalPrompt || asksAboutImage(initialLastMessage))) {
     try {
       sendEvent({ type: 'action', action: '🖼️ Image received — describing the design...' });
-      const { brief, model } = await describeImage(imageBase64, imageMime || 'image/jpeg');
+      const { brief, model, usage: visionUsage } = await describeImage(imageBase64, imageMime || 'image/jpeg');
       lastMessage += `\n\n[IMAGE DESIGN BRIEF — the user uploaded a design image. Build a site matching this design:\n${brief}]`;
-      addLlmStep(usageLedger, { kind: 'vision', model, tier: costTierOfModel(model), promptTokens: 1000, completionTokens: estimateTokens(brief), estimated: true, note: 'vision description (image tokens estimated)' });
+      addLlmStep(usageLedger, { kind: 'vision', agent: 'vision', model, tier: costTierOfModel(model), promptTokens: visionUsage?.prompt_tokens ?? 1000, completionTokens: visionUsage?.completion_tokens ?? estimateTokens(brief), estimated: !visionUsage, note: visionUsage ? 'vision description (provider-reported)' : 'vision description (image tokens estimated)' });
     } catch (err: any) {
       sendEvent({ type: 'action', action: `⚠️ Could not describe the uploaded image (${String(err?.message || err).slice(0, 120)}). Building from your text instead.` });
     }
@@ -3223,13 +3230,13 @@ export async function handleOrchestratedChat(
         res.end();
         return;
       }
-      addLlmStep(usageLedger, { kind: 'llm', model, tier: costTierOfModel(model), promptTokens: usage?.prompt_tokens ?? estimateTokens(initialLastMessage), completionTokens: usage?.completion_tokens ?? estimateTokens(text), estimated: !usage });
+      addLlmStep(usageLedger, { kind: 'llm', agent: 'main', model, tier: costTierOfModel(model), promptTokens: usage?.prompt_tokens ?? estimateTokens(initialLastMessage), completionTokens: usage?.completion_tokens ?? estimateTokens(text), estimated: !usage });
       sendEvent({ type: 'text', text });
       finalAssistantText = text;
       sendEvent({ type: 'done', fullText: text, model, direct: false, apiCalls: 1 });
       await saveChatTurn(sessionId || 'default', initialLastMessage, text).catch(() => {});
       const totals = usageTotals(usageLedger);
-      recordTurnUsage(sessionId || 'default', totals);
+      recordTurnUsage(sessionId || 'default', totals, usageLedger.startedAt);
       sendEvent({ type: 'usage_summary', usage: totals });
       res.end();
       return;
@@ -3244,7 +3251,7 @@ export async function handleOrchestratedChat(
         sendEvent({ type: 'done', fullText: NO_PROVIDER_KEYS_MESSAGE, direct: true, apiCalls: 0 });
         await saveChatTurn(sessionId || 'default', initialLastMessage, NO_PROVIDER_KEYS_MESSAGE).catch(() => {});
         const totals = usageTotals(usageLedger);
-        recordTurnUsage(sessionId || 'default', totals);
+        recordTurnUsage(sessionId || 'default', totals, usageLedger.startedAt);
         sendEvent({ type: 'usage_summary', usage: totals });
         res.end();
         return;
@@ -3266,7 +3273,7 @@ export async function handleOrchestratedChat(
       finalAssistantText = casualFailureMessage;
       await saveChatTurn(sessionId || 'default', initialLastMessage, casualFailureMessage).catch(() => {});
       const totals = usageTotals(usageLedger);
-      recordTurnUsage(sessionId || 'default', totals);
+      recordTurnUsage(sessionId || 'default', totals, usageLedger.startedAt);
       sendEvent({ type: 'usage_summary', usage: totals });
       res.end();
       return;
@@ -3581,6 +3588,10 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // vision-in-the-loop hook + drive-step budget in
           // executeToolWithLiveEvents apply to its browser_* calls.
           browserWork: browserWork ? { site: browserWork.site, url: browserWork.url, task: browserWork.action } : undefined,
+          // Per-agent usage: sub-agent calls made through tools (OmO
+          // planner, parallel coders, vision-in-the-loop) record their
+          // tokens on this turn's ledger instead of dropping them.
+          usageLedger,
           llmInvoker: invoker,
           // Browse-job cancel: long worker polls check this every round so
           // a stopped turn ends the poll instead of hanging up to 10 min.
@@ -3862,7 +3873,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
                 if (subRes.ok && content) {
                   recordModelSuccess(model);
                   const pu = j?.usage;
-                  addLlmStep(usageLedger, { kind: 'plan', model, tier: costTierOfModel(model), promptTokens: pu?.prompt_tokens ?? estimateTokens(sys + usr), completionTokens: pu?.completion_tokens ?? estimateTokens(content), estimated: !pu, note: 'planner sub-call' });
+                  addLlmStep(usageLedger, { kind: 'plan', agent: 'planner', model, tier: costTierOfModel(model), promptTokens: pu?.prompt_tokens ?? estimateTokens(sys + usr), completionTokens: pu?.completion_tokens ?? estimateTokens(content), estimated: !pu, note: 'planner sub-call' });
                   return content;
                 }
                 recordModelFailure(model, subRes.status, subRes.headers.get('retry-after'));
@@ -4288,7 +4299,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     await saveChatTurn(sessionId || 'default', initialLastMessage, finalAssistantText).catch(() => {});
   }
   const totals = usageTotals(usageLedger);
-  recordTurnUsage(sessionId || 'default', totals);
+  recordTurnUsage(sessionId || 'default', totals, usageLedger.startedAt);
   sendEvent({ type: 'usage_summary', usage: totals });
 
   res.end();
