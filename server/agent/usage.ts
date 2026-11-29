@@ -162,15 +162,55 @@ export function toolsSchemaTokensEstimate(toolsPayloadChars: number): number {
 // ---------------------------------------------------------------------------
 const sessionTurns = new Map<string, UsageTotals[]>();
 
+// Last-turn startedAt per session, alongside sessionTurns — lets a caller
+// (the background-job runner, Feature 2) tell the just-finished turn
+// apart from a stale record left by an earlier turn in the same session.
+const lastTurnStartedAt = new Map<string, number>();
+
 export function recordTurnUsage(sessionId: string, totals: UsageTotals, startedAt?: number): void {
   if (!sessionId) return;
   const list = sessionTurns.get(sessionId) || [];
   list.push(totals);
   if (list.length > 20) list.splice(0, list.length - 20);
   sessionTurns.set(sessionId, list);
+  lastTurnStartedAt.set(sessionId, startedAt || Date.now());
   // Persist to disk for the Dashboard Usage tab (per-agent history).
   // Fire-and-forget: a save failure is logged, never fails the turn.
   persistTurnUsage(sessionId, totals, startedAt).catch((e) => console.error('[agent-usage] Failed to persist turn usage:', e));
+}
+
+/** The most recent finished turn for a session, with its start time —
+// the background-job runner reads the job turn's usage back out here
+// (recordTurnUsage runs before res.end(), so it is recorded by the time
+// the runner's fake Response ends). Null when the session has no turn
+// yet; the caller must check startedAt against the job's start, so a
+// stale turn from an earlier chat in the same session is never shown as
+// this job's usage. */
+export function lastTurnUsage(sessionId: string): { totals: UsageTotals; startedAt: number } | null {
+  const list = sessionTurns.get(sessionId);
+  if (!list || !list.length) return null;
+  return { totals: list[list.length - 1], startedAt: lastTurnStartedAt.get(sessionId) ?? 0 };
+}
+
+/** Per-agent in/out split for one turn's totals (from its steps) — the
+ * shape stored on a finished Job. Zero-filled for every agent, so the
+ * tester (zero model calls by construction) shows 0, never a fake number. */
+export function byAgentPromptCompletion(totals: UsageTotals): Record<AgentName, { promptTokens: number; completionTokens: number }> {
+  const byAgent: Record<AgentName, { promptTokens: number; completionTokens: number }> = {
+    planner: { promptTokens: 0, completionTokens: 0 },
+    coder: { promptTokens: 0, completionTokens: 0 },
+    reviewer: { promptTokens: 0, completionTokens: 0 },
+    tester: { promptTokens: 0, completionTokens: 0 },
+    'parallel-coder': { promptTokens: 0, completionTokens: 0 },
+    main: { promptTokens: 0, completionTokens: 0 },
+    vision: { promptTokens: 0, completionTokens: 0 },
+  };
+  for (const s of totals.steps) {
+    const a = byAgent[s.agent] || byAgent.main;
+    a.promptTokens += s.promptTokens;
+    a.completionTokens += s.completionTokens;
+  }
+  return byAgent;
 }
 
 export function sessionUsageSummary(sessionId: string): {

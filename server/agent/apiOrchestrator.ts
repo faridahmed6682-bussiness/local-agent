@@ -1745,6 +1745,28 @@ export function newTurnCheckpoint(): TurnCheckpoint {
     geminiHasProgress: false,
   };
 }
+
+// Last-turn files changed, per session (Feature 2 — task history): the
+// turn checkpoint accumulates every file the loops write; the main turn
+// end records the list here so the background-job runner can attach it
+// to the finished Job. In-memory only, last 50 sessions. A job turn that
+// never reaches the turn end (thrown out of the loop) records nothing —
+// the runner checks endedAt against the job's start time, so a stale
+// record from an earlier turn in the same session is never shown as this
+// job's files.
+const lastTurnFilesBySession = new Map<string, { filesChanged: string[]; endedAt: number }>();
+
+export function getLastTurnFiles(sessionId: string): { filesChanged: string[]; endedAt: number } | null {
+  return lastTurnFilesBySession.get(sessionId) || null;
+}
+
+function recordLastTurnFiles(sessionId: string, filesChanged: string[]): void {
+  lastTurnFilesBySession.set(sessionId, { filesChanged: [...filesChanged], endedAt: Date.now() });
+  if (lastTurnFilesBySession.size > 50) {
+    const oldest = lastTurnFilesBySession.keys().next().value;
+    if (oldest) lastTurnFilesBySession.delete(oldest);
+  }
+}
 // FreeLLMAPI auto strategies to rotate through when the router errors.
 const FREELLMAPI_AUTO_STRATEGIES = ['auto:balanced', 'auto:fast', 'auto:reliable', 'auto:smart', 'auto:cheap'];
 
@@ -3164,6 +3186,9 @@ export async function handleOrchestratedChat(
       await saveChatTurn(sessionId || 'default', initialLastMessage, hit.reply).catch(() => {});
       const totals = usageTotals(usageLedger);
       recordTurnUsage(sessionId || 'default', totals, usageLedger.startedAt);
+      // Feature 2: a cache hit rewrites the session preview file, so that
+      // is the file this turn changed (zero model calls, but a real write).
+      recordLastTurnFiles(sessionId || 'default', [sessionPreviewTarget]);
       sendEvent({ type: 'usage_summary', usage: totals });
       res.end();
       return;
@@ -4300,6 +4325,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   }
   const totals = usageTotals(usageLedger);
   recordTurnUsage(sessionId || 'default', totals, usageLedger.startedAt);
+  // Feature 2 — task history: the files this turn wrote (from the
+  // checkpoint), for the background-job runner to attach to the Job.
+  recordLastTurnFiles(sessionId || 'default', turnCheckpoint.mutatedFiles);
   sendEvent({ type: 'usage_summary', usage: totals });
 
   res.end();

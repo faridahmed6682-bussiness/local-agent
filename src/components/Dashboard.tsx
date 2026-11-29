@@ -5,7 +5,7 @@
 // continue, edit, redeploy) + Jobs (background jobs).
 // The FreeLLMAPI standalone dashboard is not needed day-to-day.
 import React, { useState, useEffect, useCallback } from 'react';
-import { X, Key, BarChart3, Link2, FolderOpen, Clock, Plus, Trash2, Play, ExternalLink, Loader2, Copy } from 'lucide-react';
+import { X, Key, BarChart3, Link2, FolderOpen, Clock, Plus, Trash2, Play, ExternalLink, Loader2, Copy, ChevronRight, ArrowLeft, MessageSquare } from 'lucide-react';
 import { DeployButton } from './DeployButton';
 
 type Tab = 'keys' | 'usage' | 'chain' | 'projects' | 'jobs';
@@ -14,13 +14,16 @@ interface DashboardProps {
   open: boolean;
   onClose: () => void;
   onSelectProject: (sessionId: string) => void;
+  /** Open a session's chat (loads its messages) — the job detail view's
+      "Open chat" link. Falls back to onSelectProject when unset. */
+  onSelectSession?: (sessionId: string) => void;
   /** Current chat session — jobs queued from here are bound to it, so the
       chat's job poll (and Stop button) sees them. Without this the server
       invents a fresh session id and the job is invisible to the chat. */
   currentSessionId?: string | null;
 }
 
-export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectProject, currentSessionId }) => {
+export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectProject, onSelectSession, currentSessionId }) => {
   const [tab, setTab] = useState<Tab>('keys');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -35,6 +38,11 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   const [projects, setProjects] = useState<any[]>([]);
   const [jobs, setJobs] = useState<any[]>([]);
   const [jobPrompt, setJobPrompt] = useState('');
+  // Feature 2 — task history: the job whose detail view is open (null =
+  // the list). Derived from the polled `jobs` list, so the detail stays
+  // live while a job runs — no separate fetch needed.
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const selectedJob = selectedJobId ? jobs.find((j: any) => j.id === selectedJobId) || null : null;
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -189,6 +197,27 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
     }
   };
 
+  // ---- Job detail helpers (Feature 2 — task history) ------------------
+  // Duration is finishedAt - startedAt, computed — never stored.
+  const formatDuration = (ms?: number | null): string => {
+    if (ms == null || ms < 0) return '—';
+    const s = Math.floor(ms / 1000);
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    if (m < 60) return `${m}m ${s % 60}s`;
+    const h = Math.floor(m / 60);
+    return `${h}h ${m % 60}m`;
+  };
+  const formatTime = (ts?: number | null): string => (ts ? new Date(ts).toLocaleString() : '—');
+  // Tokens by agent for one job, most tokens first (tester is 0 by
+  // design — it makes no model calls).
+  const jobAgentRows = (job: any): Array<[string, { promptTokens: number; completionTokens: number }]> => {
+    const byAgent = job?.tokenUsage?.byAgent || {};
+    return Object.entries(byAgent)
+      .map(([agent, t]: [string, any]) => [agent, { promptTokens: t?.promptTokens || 0, completionTokens: t?.completionTokens || 0 }] as [string, { promptTokens: number; completionTokens: number }])
+      .sort((a, b) => (b[1].promptTokens + b[1].completionTokens) - (a[1].promptTokens + a[1].completionTokens));
+  };
+
   // ---- Per-agent usage helpers (Usage tab) -------------------------------
   // Aggregate one turn's steps per agent: in/out tokens, models used,
   // request count, and whether any step was estimated (provider gave no
@@ -242,7 +271,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
           {tabs.map((t) => (
             <button
               key={t.id}
-              onClick={() => setTab(t.id)}
+              onClick={() => { setTab(t.id); setSelectedJobId(null); }}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold flex-shrink-0 whitespace-nowrap ${tab === t.id ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
             >
               {t.icon} {t.label}
@@ -460,37 +489,171 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
 
           {tab === 'jobs' && (
             <div>
-              <div className="flex gap-2 mb-4">
-                <input
-                  value={jobPrompt}
-                  onChange={(e) => setJobPrompt(e.target.value)}
-                  placeholder='e.g. "Build me a shop website by morning"'
-                  className="flex-1 bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none"
-                />
-                <button onClick={createJob} disabled={!jobPrompt.trim()} className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold">Queue job</button>
-              </div>
-              <p className="text-[11px] text-slate-500 mb-3">Jobs run in the background; the agent works while you do other things. On Render free the service sleeps after 15 min idle, so long jobs need a keep-alive or Termux — see README.</p>
-              {jobs.length === 0 && <p className="text-xs text-slate-500">No background jobs yet.</p>}
-              <div className="space-y-2">
-                {jobs.map((j: any) => (
-                  <div key={j.id} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2.5 text-xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-white font-medium truncate">{j.prompt}</span>
-                      <span className={`shrink-0 px-2 py-0.5 rounded-md ${j.status === 'done' ? 'bg-emerald-500/10 text-emerald-300' : j.status === 'failed' ? 'bg-rose-500/10 text-rose-300' : j.status === 'working' ? 'bg-sky-500/10 text-sky-300' : 'bg-slate-700 text-slate-300'}`}>{j.status}</span>
+              {/* Feature 2 — task history: tapping a row opens its detail
+                  view (timeline, duration, files, tokens, summary, links).
+                  The 5 s poll keeps both the list and the open detail live. */}
+              {selectedJob ? (
+                <div>
+                  <button onClick={() => setSelectedJobId(null)} className="text-xs text-sky-300 hover:text-sky-200 flex items-center gap-1 mb-3">
+                    <ArrowLeft className="w-3.5 h-3.5" /> All jobs
+                  </button>
+                  <div className="flex items-start justify-between gap-2 mb-3">
+                    <p className="text-sm text-white font-medium break-words">{selectedJob.prompt}</p>
+                    <span className={`shrink-0 px-2 py-0.5 rounded-md text-xs ${selectedJob.status === 'done' ? 'bg-emerald-500/10 text-emerald-300' : selectedJob.status === 'failed' ? 'bg-rose-500/10 text-rose-300' : selectedJob.status === 'working' ? 'bg-sky-500/10 text-sky-300' : 'bg-slate-700 text-slate-300'}`}>{selectedJob.status}</span>
+                  </div>
+
+                  {/* Status timeline (queued → working → done/failed) */}
+                  <p className="text-xs font-semibold text-white mb-1.5">Timeline</p>
+                  <div className="space-y-1.5 mb-4 text-xs">
+                    <div className="flex items-center gap-2">
+                      <span className="w-2 h-2 rounded-full bg-slate-400 shrink-0" />
+                      <span className="text-slate-300 shrink-0">Queued</span>
+                      <span className="text-slate-500 truncate">{formatTime(selectedJob.createdAt)}</span>
                     </div>
-                    {j.summary && <p className="text-slate-400 mt-1 line-clamp-2">{j.summary}</p>}
-                    {j.previewUrl && (
-                      <a href={j.previewUrl} target="_blank" rel="noreferrer" className="text-sky-300 underline inline-flex items-center gap-1 mt-1">
-                        Preview <ExternalLink className="w-3 h-3" />
-                      </a>
-                    )}
-                    {j.error && <p className="text-rose-400 mt-1">{j.error}</p>}
-                    {j.status === 'queued' && (
-                      <button onClick={() => cancelJob(j.id)} className="text-slate-400 hover:text-rose-400 mt-1 block">Cancel</button>
+                    <div className="flex items-center gap-2">
+                      <span className={`w-2 h-2 rounded-full shrink-0 ${selectedJob.startedAt ? 'bg-sky-400' : 'bg-slate-700'}`} />
+                      <span className="text-slate-300 shrink-0">Started</span>
+                      <span className="text-slate-500 truncate">{selectedJob.startedAt ? formatTime(selectedJob.startedAt) : 'not started yet'}</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className={`w-2 h-2 rounded-full shrink-0 ${selectedJob.status === 'done' ? 'bg-emerald-400' : selectedJob.status === 'failed' ? 'bg-rose-400' : 'bg-slate-700'}`} />
+                      <span className="text-slate-300 shrink-0">{selectedJob.status === 'failed' ? 'Failed' : 'Finished'}</span>
+                      <span className="text-slate-500 truncate">{selectedJob.finishedAt ? formatTime(selectedJob.finishedAt) : selectedJob.status === 'working' ? `running for ${formatDuration(Date.now() - (selectedJob.startedAt || Date.now()))}…` : '—'}</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="w-2 h-2 rounded-full bg-indigo-400 shrink-0" />
+                      <span className="text-slate-300 shrink-0">Duration</span>
+                      <span className="text-slate-400">
+                        {selectedJob.startedAt && selectedJob.finishedAt
+                          ? formatDuration(selectedJob.finishedAt - selectedJob.startedAt)
+                          : selectedJob.startedAt
+                            ? `${formatDuration(Date.now() - selectedJob.startedAt)} so far`
+                            : '—'}
+                      </span>
+                    </div>
+                    {selectedJob.note && <p className="text-[11px] text-amber-300/90 pl-4">{selectedJob.note}</p>}
+                  </div>
+
+                  {/* Files changed */}
+                  <p className="text-xs font-semibold text-white mb-1.5">Files changed ({(selectedJob.filesChanged || []).length})</p>
+                  <div className="mb-4">
+                    {(selectedJob.filesChanged || []).length > 0 ? (
+                      <div className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 max-h-32 overflow-y-auto">
+                        {(selectedJob.filesChanged || []).slice(0, 50).map((f: string) => (
+                          <p key={f} className="text-[11px] text-slate-300 font-mono break-all">{f}</p>
+                        ))}
+                        {(selectedJob.filesChanged || []).length > 50 && (
+                          <p className="text-[11px] text-slate-500">+{(selectedJob.filesChanged || []).length - 50} more</p>
+                        )}
+                      </div>
+                    ) : (
+                      <p className="text-xs text-slate-500">{selectedJob.status === 'done' ? 'No files changed this turn — or no file list was recorded (jobs finished before this update have none).' : 'No files recorded yet.'}</p>
                     )}
                   </div>
-                ))}
-              </div>
+
+                  {/* Tokens by agent */}
+                  <p className="text-xs font-semibold text-white mb-1.5">Tokens by agent</p>
+                  <div className="mb-4">
+                    {selectedJob.tokenUsage ? (
+                      <div className="space-y-1.5">
+                        <div className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-x-2">
+                          <span className="text-white font-medium">Total</span>
+                          <span className="text-slate-400">{((selectedJob.tokenUsage.promptTokens || 0) + (selectedJob.tokenUsage.completionTokens || 0)).toLocaleString()} tok ({(selectedJob.tokenUsage.promptTokens || 0).toLocaleString()} in / {(selectedJob.tokenUsage.completionTokens || 0).toLocaleString()} out)</span>
+                        </div>
+                        {jobAgentRows(selectedJob).map(([agent, t]) => (
+                          <div key={agent} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-x-2">
+                            <span className="text-slate-300 font-medium">{agent}</span>
+                            <span className="text-slate-400">{(t.promptTokens + t.completionTokens).toLocaleString()} tok ({t.promptTokens.toLocaleString()} in / {t.completionTokens.toLocaleString()} out)</span>
+                          </div>
+                        ))}
+                        <p className="text-[11px] text-slate-500">Cost $0.00 — free tiers only. Tester is 0 by design (no model calls).</p>
+                      </div>
+                    ) : (
+                      <p className="text-xs text-slate-500">{selectedJob.status === 'done' ? 'No token data recorded for this turn (jobs finished before this update have none).' : 'No token data yet.'}</p>
+                    )}
+                  </div>
+
+                  {/* Summary / preview / error */}
+                  {selectedJob.summary && (
+                    <div className="mb-4">
+                      <p className="text-xs font-semibold text-white mb-1.5">Summary</p>
+                      <p className="text-xs text-slate-400 leading-relaxed whitespace-pre-wrap break-words">{selectedJob.summary}</p>
+                    </div>
+                  )}
+                  {selectedJob.previewUrl && (
+                    <a href={selectedJob.previewUrl} target="_blank" rel="noreferrer" className="text-xs text-sky-300 underline inline-flex items-center gap-1 mb-4">
+                      Preview <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                  {selectedJob.error && <p className="text-xs text-rose-400 mb-4">{selectedJob.error}</p>}
+
+                  {/* Open the session (chat) and its project */}
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      onClick={() => { if (onSelectSession) { onSelectSession(selectedJob.sessionId); } else { onSelectProject(selectedJob.sessionId); } onClose(); }}
+                      className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-semibold flex items-center gap-1"
+                    >
+                      <MessageSquare className="w-3.5 h-3.5" /> Open chat
+                    </button>
+                    <button
+                      onClick={() => { onSelectProject(selectedJob.sessionId); onClose(); }}
+                      className="px-3 py-2 bg-slate-700 hover:bg-slate-600 text-white rounded-xl text-xs font-semibold flex items-center gap-1"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" /> Open project
+                    </button>
+                    {(selectedJob.status === 'queued' || selectedJob.status === 'working') && (
+                      <button onClick={() => cancelJob(selectedJob.id)} className="px-3 py-2 bg-slate-800 hover:bg-rose-500/20 text-rose-300 rounded-xl text-xs font-semibold">Cancel job</button>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div className="flex gap-2 mb-4">
+                    <input
+                      value={jobPrompt}
+                      onChange={(e) => setJobPrompt(e.target.value)}
+                      placeholder='e.g. "Build me a shop website by morning"'
+                      className="flex-1 bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none"
+                    />
+                    <button onClick={createJob} disabled={!jobPrompt.trim()} className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold">Queue job</button>
+                  </div>
+                  <p className="text-[11px] text-slate-500 mb-3">Jobs run in the background; the agent works while you do other things. On Render free the service sleeps after 15 min idle, so long jobs need a keep-alive or Termux — see README. Tap a job to see its timeline, files and tokens.</p>
+                  {jobs.length === 0 && <p className="text-xs text-slate-500">No background jobs yet.</p>}
+                  <div className="space-y-2">
+                    {jobs.map((j: any) => (
+                      <div
+                        key={j.id}
+                        onClick={() => setSelectedJobId(j.id)}
+                        role="button"
+                        tabIndex={0}
+                        onKeyDown={(e) => { if (e.key === 'Enter') setSelectedJobId(j.id); }}
+                        className="bg-slate-800 border border-slate-700 hover:border-slate-500 cursor-pointer rounded-xl px-3 py-2.5 text-xs"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-white font-medium truncate">{j.prompt}</span>
+                          <span className="flex items-center gap-1 shrink-0">
+                            <span className={`px-2 py-0.5 rounded-md ${j.status === 'done' ? 'bg-emerald-500/10 text-emerald-300' : j.status === 'failed' ? 'bg-rose-500/10 text-rose-300' : j.status === 'working' ? 'bg-sky-500/10 text-sky-300' : 'bg-slate-700 text-slate-300'}`}>{j.status}</span>
+                            <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
+                          </span>
+                        </div>
+                        {j.startedAt && j.finishedAt && (
+                          <p className="text-slate-500 mt-1">{formatDuration(j.finishedAt - j.startedAt)}{j.tokenUsage ? ` · ${((j.tokenUsage.promptTokens || 0) + (j.tokenUsage.completionTokens || 0)).toLocaleString()} tok` : ''}{j.filesChanged ? ` · ${j.filesChanged.length} file${j.filesChanged.length === 1 ? '' : 's'}` : ''}</p>
+                        )}
+                        {j.summary && <p className="text-slate-400 mt-1 line-clamp-2">{j.summary}</p>}
+                        {j.previewUrl && (
+                          <a href={j.previewUrl} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()} className="text-sky-300 underline inline-flex items-center gap-1 mt-1">
+                            Preview <ExternalLink className="w-3 h-3" />
+                          </a>
+                        )}
+                        {j.error && <p className="text-rose-400 mt-1">{j.error}</p>}
+                        {j.status === 'queued' && (
+                          <button onClick={(e) => { e.stopPropagation(); cancelJob(j.id); }} className="text-slate-400 hover:text-rose-400 mt-1 block">Cancel</button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
             </div>
           )}
         </div>

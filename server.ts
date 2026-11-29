@@ -36,12 +36,13 @@ import { readUserMemory, appendUserMemory, setUserMemory, loadChat, listChats, l
 import { readLessons } from './server/agent/lessons.ts';
 import { createJob, listJobs, getJob, cancelJob, startJobWorker, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
-import { agentUsageSummary } from './server/agent/usage.ts';
+import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion } from './server/agent/usage.ts';
 import { addRouterKey, removeRouterKey, routerKeyStatus, getRouterApiKey } from './server/router/keys.ts';
 import { 
   handleOrchestratedChat, 
   resolvePendingQuestion,
   cancelTurn,
+  getLastTurnFiles,
   loadSecrets, 
   saveSecrets, 
   testApiKey, 
@@ -1735,7 +1736,7 @@ service cloud.firestore {
   // Background-job runner: a queued job runs the same orchestrated chat
   // with a fake Response that buffers SSE events. The job's chat history is
   // saved under its sessionId, so the user can reopen it like any chat.
-  async function runJobTurn(job: Job): Promise<{ summary: string; previewUrl?: string }> {
+  async function runJobTurn(job: Job): Promise<{ summary: string; previewUrl?: string; filesChanged?: string[]; tokenUsage?: Job['tokenUsage'] }> {
     return new Promise((resolve, reject) => {
       const chunks: string[] = [];
       let previewUrl: string | undefined;
@@ -1785,7 +1786,25 @@ service cloud.firestore {
             reject(new Error(lastError.slice(0, 500)));
             return;
           }
-          resolve({ summary: chunks.join('').slice(0, 2000) || 'Job finished.', previewUrl });
+          // Feature 2 — task history: attach the turn's files + tokens.
+          // Both are read back from the per-session ledgers the turn
+          // recorded just before res.end() (usage via recordTurnUsage,
+          // files via the turn checkpoint). The startedAt/endedAt guards
+          // reject a stale record from an earlier turn in this session —
+          // a turn that threw out of the loop records nothing at all, so
+          // a failed job simply has no files/tokens.
+          const since = job.startedAt || 0;
+          const lastUsage = lastTurnUsage(job.sessionId);
+          const lastFiles = getLastTurnFiles(job.sessionId);
+          const tokenUsage = lastUsage && lastUsage.startedAt >= since
+            ? {
+                promptTokens: lastUsage.totals.promptTokens,
+                completionTokens: lastUsage.totals.completionTokens,
+                byAgent: byAgentPromptCompletion(lastUsage.totals),
+              }
+            : undefined;
+          const filesChanged = lastFiles && lastFiles.endedAt >= since ? lastFiles.filesChanged : undefined;
+          resolve({ summary: chunks.join('').slice(0, 2000) || 'Job finished.', previewUrl, filesChanged, tokenUsage });
         },
       };
       handleOrchestratedChat({ messages: [{ role: 'user', parts: [{ text: job.prompt }] }], sessionId: job.sessionId }, fakeRes as any).catch((e) => {

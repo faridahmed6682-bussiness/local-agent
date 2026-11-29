@@ -1750,6 +1750,7 @@ export default function App() {
               open={dashboardOpen}
               onClose={() => setDashboardOpen(false)}
               currentSessionId={currentSessionId}
+              onSelectSession={(sid) => { handleSelectSession(sid); setDashboardOpen(false); }}
               onSelectProject={(sid) => {
                 setCurrentSessionId(sid);
                 setPreviewUrl(`${window.location.origin}/projects/${sid}/index.html?t=${Date.now()}`);

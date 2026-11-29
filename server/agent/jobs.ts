@@ -20,6 +20,15 @@ const JOBS_FILE = path.join(DATA_DIR, 'jobs.json');
 
 export type JobStatus = 'queued' | 'working' | 'done' | 'failed';
 
+/** Tokens one finished job turn spent, with the per-agent in/out split
+ * (Feature 1 ledger). Cost is never stored: free tiers only, cost is
+ * always $0.00 — "cost" here means tokens/quota, never dollars. */
+export interface JobTokenUsage {
+  promptTokens: number;
+  completionTokens: number;
+  byAgent?: Record<string, { promptTokens: number; completionTokens: number }>;
+}
+
 export interface Job {
   id: string;
   prompt: string;
@@ -32,6 +41,12 @@ export interface Job {
   previewUrl?: string;
   error?: string;
   note?: string;
+  /** Files the turn wrote (from the turn checkpoint) — set on success.
+   * Jobs finished before this feature, and turns that never reached the
+   * turn end, have no file list. */
+  filesChanged?: string[];
+  /** Tokens the turn spent (Feature 1 ledger) — set on success. */
+  tokenUsage?: JobTokenUsage;
   // Stop support (2026-11-29): the user must be able to stop a RUNNING
   // job, not just a queued one. cancelJob() sets this flag on a 'working'
   // job; the job's turn loop also gets the session cancel flag (see the
@@ -40,7 +55,7 @@ export interface Job {
   cancelRequested?: boolean;
 }
 
-export type JobRunner = (job: Job) => Promise<{ summary: string; previewUrl?: string }>;
+export type JobRunner = (job: Job) => Promise<{ summary: string; previewUrl?: string; filesChanged?: string[]; tokenUsage?: JobTokenUsage }>;
 
 let jobs: Job[] = [];
 let jobsLoaded = false;
@@ -204,10 +219,17 @@ async function pump(): Promise<void> {
           job.error = 'Cancelled by the user.';
           job.summary = undefined;
           job.previewUrl = undefined;
+          // Same as summary/preview: a cancelled job carries no result,
+          // so its files/tokens are cleared too (the files themselves
+          // stay on disk — only the job record drops them).
+          job.filesChanged = undefined;
+          job.tokenUsage = undefined;
         } else {
           job.status = 'done';
           job.summary = result.summary;
           job.previewUrl = result.previewUrl;
+          job.filesChanged = result.filesChanged;
+          job.tokenUsage = result.tokenUsage;
         }
       } catch (err: any) {
         job.status = 'failed';
