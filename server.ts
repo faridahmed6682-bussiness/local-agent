@@ -678,6 +678,76 @@ async function startServer() {
     }
   });
 
+  // S2 (AI Studio parity): Per-project Download (ZIP) — GET /api/projects/:id/download
+  // Zips ONLY projects/<id>/ — the endpoint above zips the whole repo, which
+  // is the wrong scope for handing a single built site to someone (or to the
+  // Nexus app's site-build client). Exclusion logic mirrors the whole-repo
+  // endpoint exactly: node_modules/dist/.git/.next skipped, secret files
+  // denied by basename at ANY depth, .pem/.key denied, so a project ZIP can
+  // never leak API keys. Path traversal: :id must be a plain project id —
+  // any '/' '\' or '..' is rejected with 400, and the resolved dir is
+  // asserted inside projects/ via isPathInside before anything is read.
+  // Unknown ids (missing dir / not a directory) return 404.
+  app.get('/api/projects/:id/download', async (req, res) => {
+    try {
+      const rawId = req.params.id || '';
+      if (!rawId || rawId.includes('/') || rawId.includes('\\') || rawId.includes('..')) {
+        return res.status(400).json({ error: 'Invalid project id.' });
+      }
+      const projectsDir = path.resolve(process.cwd(), 'projects');
+      const projectDir = path.resolve(projectsDir, rawId);
+      if (!isPathInside(projectsDir, projectDir)) {
+        return res.status(400).json({ error: 'Invalid project id.' });
+      }
+      let stat;
+      try {
+        stat = await fs.stat(projectDir);
+      } catch {
+        return res.status(404).json({ error: 'Project not found.' });
+      }
+      if (!stat.isDirectory()) {
+        return res.status(404).json({ error: 'Project not found.' });
+      }
+
+      const zip = new AdmZip();
+      const ignoreList = ['node_modules', 'dist', '.git', '.next', 'nexus-project.zip'];
+      // Same secret deny-list as /api/project/download above — keep the two
+      // in sync: a project ZIP must never carry keys either.
+      const secretNames = new Set(['.secrets.json', '.env', '.env.local', '.env.production', '.nexus_sticky_key.json', '.server-auth-token', 'google-services.json']);
+      const isSecretEntry = (name: string, isDir: boolean): boolean => {
+        if (ignoreList.includes(name)) return true;
+        if (secretNames.has(name)) return true;
+        if (!isDir && name.endsWith('.pem')) return true;
+        if (!isDir && name.endsWith('.key')) return true;
+        return false;
+      };
+
+      const addFilesToZip = async (dir: string, zipPath: string) => {
+        const entries = await fs.readdir(dir, { withFileTypes: true });
+        for (const entry of entries) {
+          if (isSecretEntry(entry.name, entry.isDirectory())) continue;
+          const fullPath = path.join(dir, entry.name);
+          const relativePath = path.join(zipPath, entry.name);
+          if (entry.isDirectory()) {
+            await addFilesToZip(fullPath, relativePath);
+          } else {
+            const content = await fs.readFile(fullPath);
+            zip.addFile(relativePath, content);
+          }
+        }
+      };
+
+      await addFilesToZip(projectDir, '');
+      const buffer = zip.toBuffer();
+      const safeName = rawId.replace(/[^a-zA-Z0-9_-]/g, '_');
+      res.set('Content-Type', 'application/zip');
+      res.set('Content-Disposition', `attachment; filename=project-${safeName}.zip`);
+      res.send(buffer);
+    } catch (error: any) {
+      res.status(500).json({ error: error.message });
+    }
+  });
+
   // File Read
   app.post('/api/tools/file-read', async (req, res) => {
     try {
