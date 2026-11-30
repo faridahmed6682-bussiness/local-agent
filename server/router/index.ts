@@ -350,7 +350,9 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         if (res.status === 404 || res.status === 400) { modelUnavailable = true; break; }
         // 429 / 5xx / other: try the next key, SAME model.
       } catch (err: any) {
-        const isTimeout = err?.name === 'AbortError';
+        // AbortSignal.timeout aborts with a TimeoutError, not an
+        // AbortError — both are timeouts for cooldown purposes.
+        const isTimeout = err?.name === 'AbortError' || err?.name === 'TimeoutError';
         recordModelFailure(model, isTimeout ? 408 : undefined, null, err?.message || '');
         await recordRouterKeyFailure(key.id, isTimeout ? 408 : undefined, null, err?.message || '');
         lastErr = err;

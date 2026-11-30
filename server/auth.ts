@@ -46,14 +46,23 @@ export async function initServerAuth(): Promise<string> {
     serverAuthToken = env;
     return env;
   }
+  let existing: string | null = null;
   try {
-    const raw = await fs.readFile(TOKEN_FILE, 'utf-8');
-    const saved = raw.trim();
+    existing = await fs.readFile(TOKEN_FILE, 'utf-8');
+  } catch { /* no token file yet — generate one below */ }
+  if (existing !== null) {
+    const saved = existing.trim();
     if (saved.length >= 32) {
       serverAuthToken = saved;
       return saved;
     }
-  } catch { /* no token file yet — generate one below */ }
+    // D15: a token file that exists but is too short/corrupt used to be
+    // silently overwritten by the generated token below — the old value
+    // vanished with no trace. Preserve it for inspection first.
+    const backup = `${TOKEN_FILE}.corrupt-${Date.now()}`;
+    await fs.rename(TOKEN_FILE, backup).catch((e) => console.error('[auth] Could not preserve corrupt server auth token as ' + backup + ':', e));
+    console.error(`[auth] Server auth token file is corrupt (too short) — preserved as ${backup}; generating a new token. Clients must re-pair with the new token.`);
+  }
   const generated = crypto.randomBytes(32).toString('hex');
   try {
     await fs.mkdir(DATA_DIR, { recursive: true });
@@ -81,7 +90,12 @@ function parseCookies(req: Request): Record<string, string> {
   for (const part of String(req.headers.cookie || '').split(';')) {
     const idx = part.indexOf('=');
     if (idx === -1) continue;
-    out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+    // R-LOW-3: an undecodable cookie value (bad % escape) used to throw
+    // out of decodeURIComponent and 500 the request — treat it as absent
+    // (401) instead.
+    try {
+      out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+    } catch { /* undecodable cookie — ignore it */ }
   }
   return out;
 }

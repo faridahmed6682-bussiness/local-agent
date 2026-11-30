@@ -32,22 +32,74 @@ const EMPTY: NexusStoreShape = { goals: [], reminders: [], watches: [], vectorSt
 let cache: NexusStoreShape | null = null;
 let saveTimer: NodeJS.Timeout | null = null;
 
+/** D13: the vector store is capped at 200 entries (LRU-evicted — oldest
+ * dropped first). Enforced on load and on every save, so a runaway
+ * ingest can never grow the file without bound. */
+const MAX_VECTOR_ENTRIES = 200;
+
+/** D13: drop expired Desh API cache entries. Returns true when anything
+ * was pruned. Runs on load and on the periodic sweep in
+ * startNexusScheduler below. */
+function pruneDeshCache(store: NexusStoreShape): boolean {
+  const now = Date.now();
+  let changed = false;
+  for (const [k, v] of Object.entries(store.deshCache)) {
+    if (!v || typeof v.expiresAt !== 'number' || v.expiresAt <= now) {
+      delete store.deshCache[k];
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 export async function loadStore(): Promise<NexusStoreShape> {
   if (cache) return cache;
+  let parsed: Partial<NexusStoreShape> | null = null;
   try {
     const raw = await fs.readFile(STORE_FILE, 'utf-8');
-    const parsed = JSON.parse(raw) as Partial<NexusStoreShape>;
-    cache = { ...EMPTY, ...parsed };
+    try {
+      const p = JSON.parse(raw) as Partial<NexusStoreShape>;
+      if (!p || typeof p !== 'object' || Array.isArray(p)) throw new Error('nexus-store.json is not an object');
+      parsed = p;
+    } catch (parseErr) {
+      // D6: a corrupt store used to be silently reset to EMPTY — goals,
+      // reminders and watches vanished with no trace (same pattern as
+      // jobs.ts). Preserve the corrupt file for inspection instead.
+      const backup = `${STORE_FILE}.corrupt-${Date.now()}`;
+      await fs.rename(STORE_FILE, backup).catch((e) => console.error('[nexus-store] Could not preserve corrupt nexus-store.json as ' + backup + ':', e));
+      console.error(`[nexus-store] nexus-store.json is corrupt JSON — preserved as ${backup}, starting from empty:`, parseErr);
+      parsed = null;
+    }
   } catch {
-    cache = { ...EMPTY };
+    parsed = null; // no store file yet — start empty
   }
+  cache = { ...EMPTY, ...(parsed || {}) };
+  pruneDeshCache(cache);
+  if (cache.vectorStore.length > MAX_VECTOR_ENTRIES) cache.vectorStore = cache.vectorStore.slice(-MAX_VECTOR_ENTRIES);
   return cache;
 }
 
 export async function saveStore(): Promise<void> {
   if (!cache) return;
+  // D13: enforce the vector-store cap at write time too (callers push
+  // directly onto the array, so the cap cannot live only in loadStore).
+  if (cache.vectorStore.length > MAX_VECTOR_ENTRIES) cache.vectorStore = cache.vectorStore.slice(-MAX_VECTOR_ENTRIES);
   await fs.mkdir(DATA_DIR, { recursive: true });
-  await fs.writeFile(STORE_FILE, JSON.stringify(cache, null, 2), 'utf-8');
+  // D6: atomic tmp+rename (jobs.ts saveJobs pattern) — a crash mid-write
+  // used to corrupt the file, and the next load then discarded it.
+  const tmp = `${STORE_FILE}.tmp-${process.pid}`;
+  await fs.writeFile(tmp, JSON.stringify(cache, null, 2), 'utf-8');
+  await fs.rename(tmp, STORE_FILE);
+}
+
+/** Flush any debounced save immediately (used by the SIGTERM/SIGINT
+ * shutdown handler so a pending save is not lost on exit). */
+export async function flushStoreSave(): Promise<void> {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  await saveStore();
 }
 
 /** Debounced save — call after every mutation; writes at most once per 2 s. */
@@ -55,7 +107,9 @@ export function saveStoreSoon(): void {
   if (saveTimer) return;
   saveTimer = setTimeout(() => {
     saveTimer = null;
-    saveStore().catch(() => {});
+    // D6: a failed save must be logged, never swallowed (`.catch(()=>{})`
+    // hid write failures while the caller believed the store was saved).
+    saveStore().catch((e) => console.error('[nexus-store] Failed to save nexus store:', e));
   }, 2000);
 }
 
@@ -111,4 +165,12 @@ export function startNexusScheduler(): void {
       saveStoreSoon();
     } catch { /* ignore */ }
   }, 5 * 60 * 1000);
+  // D13: hourly sweep — prune expired Desh cache entries so the store
+  // does not accumulate dead entries between loads.
+  setInterval(async () => {
+    try {
+      const store = await loadStore();
+      if (pruneDeshCache(store)) saveStoreSoon();
+    } catch { /* ignore */ }
+  }, 60 * 60 * 1000);
 }
