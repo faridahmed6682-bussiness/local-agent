@@ -390,6 +390,8 @@ export async function deployHtmlFile(
     }
 
     // Inject lightweight Runtime Error Bridge for Nexus Live Preview parent iframe inspection
+    // (S3: the same injected script also carries annotation mode — click
+    // capture is inert until the parent enables it via postMessage).
     if (!enrichedHtml.includes('__nexusErrorBridge')) {
       const runtimeBridgeScript = `
   <!-- Nexus Runtime Error Bridge (Auto-injected by Nexus AI) -->
@@ -421,6 +423,103 @@ export async function deployHtmlFile(
           col: 0
         });
       });
+      // S3 annotation mode: the parent (Live Preview) enables this with
+      // postMessage { type: 'nexus-annotation-mode', enabled: true }.
+      // While enabled, clicks are captured (never followed) and reported
+      // to the parent as { type: 'nexus-preview-annotate', payload }, so
+      // the chat can pre-fill "change this element: <selector>".
+      // Off by default: normal preview interaction is untouched, and the
+      // error listeners above keep working exactly as before.
+      var annotationEnabled = false;
+      var annotationHoverEl = null;
+      function annotationSelector(el) {
+        var parts = [];
+        var node = el;
+        var depth = 0;
+        while (node && node.nodeType === 1 && node.tagName && depth < 6) {
+          var tag = String(node.tagName).toLowerCase();
+          if (tag === 'html' || tag === 'body') { parts.unshift(tag); break; }
+          var seg = tag;
+          if (node.id && typeof node.id === 'string' && node.id) {
+            seg = tag + '#' + node.id.replace(/[^A-Za-z0-9_-]/g, '');
+            parts.unshift(seg);
+            break;
+          }
+          var cls = '';
+          if (typeof node.className === 'string' && node.className) {
+            cls = node.className.split(/\s+/).filter(function(c) { return c && /^[A-Za-z_-][A-Za-z0-9_-]*$/.test(c); })[0] || '';
+          }
+          if (cls) seg += '.' + cls;
+          var parent = node.parentElement;
+          if (parent) {
+            var idx = 1;
+            var sib = node;
+            while ((sib = sib.previousElementSibling)) {
+              if (String(sib.tagName).toLowerCase() === tag) idx++;
+            }
+            if (!cls) seg += ':nth-of-type(' + idx + ')';
+          }
+          parts.unshift(seg);
+          node = parent;
+          depth++;
+        }
+        return parts.join(' > ');
+      }
+      function annotationText(el) {
+        var t = '';
+        try { t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim(); } catch (e) {}
+        return t.slice(0, 120);
+      }
+      function annotationClearHover() {
+        if (annotationHoverEl) {
+          try {
+            annotationHoverEl.style.outline = annotationHoverEl.__nexusPrevOutline || '';
+            annotationHoverEl.style.outlineOffset = annotationHoverEl.__nexusPrevOutlineOffset || '';
+          } catch (e) {}
+          annotationHoverEl = null;
+        }
+      }
+      window.addEventListener('message', function(event) {
+        var data = event.data || {};
+        if (data.type !== 'nexus-annotation-mode') return;
+        annotationEnabled = !!data.enabled;
+        if (!annotationEnabled) annotationClearHover();
+      });
+      document.addEventListener('click', function(event) {
+        if (!annotationEnabled) return;
+        var el = event.target;
+        if (!el || el.nodeType !== 1) return;
+        event.preventDefault();
+        event.stopPropagation();
+        annotationClearHover();
+        var payload = {
+          selector: annotationSelector(el),
+          tag: String(el.tagName || '').toLowerCase(),
+          text: annotationText(el)
+        };
+        try {
+          if (window.parent && window.parent !== window) {
+            window.parent.postMessage({ type: 'nexus-preview-annotate', payload: payload }, '*');
+          }
+        } catch (e) {}
+      }, true);
+      document.addEventListener('mouseover', function(event) {
+        if (!annotationEnabled) return;
+        var el = event.target;
+        if (!el || el.nodeType !== 1 || el === annotationHoverEl) return;
+        annotationClearHover();
+        annotationHoverEl = el;
+        try {
+          el.__nexusPrevOutline = el.style.outline;
+          el.__nexusPrevOutlineOffset = el.style.outlineOffset;
+          el.style.outline = '2px dashed #6366f1';
+          el.style.outlineOffset = '1px';
+        } catch (e) {}
+      }, true);
+      document.addEventListener('mouseout', function(event) {
+        if (!annotationEnabled) return;
+        if (event.target === annotationHoverEl) annotationClearHover();
+      }, true);
     })();
   </script>
 `;

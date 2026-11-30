@@ -19,6 +19,7 @@ import {
   ExternalLink, 
   RefreshCw, 
   Monitor, 
+  MousePointerClick,
   Smartphone, 
   FileCode, 
   FolderArchive,
@@ -357,6 +358,23 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     ? `projects/${currentSessionId}/index.html`
     : 'projects/index.html';
   const [previewErrors, setPreviewErrors] = useState<Array<{ message: string; source?: string; line?: number; col?: number }>>([]);
+  // S3 annotation mode: while on, clicks in the Live Preview iframe are
+  // captured by the injected bridge script (server/agent/websiteDeployer.ts)
+  // and reported here as 'nexus-preview-annotate'; the captured element
+  // pre-fills the chat input so the user just adds what to change.
+  // One-shot: a capture turns the mode off again. Off by default, so
+  // normal preview interaction (links, buttons, scrolling) is untouched.
+  const [annotationMode, setAnnotationMode] = useState(false);
+  const previewIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const chatInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const sendAnnotationModeToPreview = (enabled: boolean) => {
+    try {
+      previewIframeRef.current?.contentWindow?.postMessage(
+        { type: 'nexus-annotation-mode', enabled },
+        '*',
+      );
+    } catch { /* preview not mounted yet — iframe onLoad re-syncs */ }
+  };
   // No project built yet: no generated HTML and no files modified in this
   // session — show a friendly Bengali empty state instead of a blank white
   // iframe (live QA 2026-11-27).
@@ -394,10 +412,35 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
           return [...prev.slice(-4), event.data.payload];
         });
       }
+      // S3 annotation capture: the bridge reports the clicked element's
+      // selector + visible text. Pre-fill the chat prompt (do NOT
+      // auto-send — the user adds what to change), switch to chat and
+      // focus the input. The prompt then routes through the existing
+      // agent loop unchanged; the model edits via replace_file_content.
+      if (event.data?.type === 'nexus-preview-annotate' && event.data?.payload?.selector) {
+        const p = event.data.payload;
+        const label = `${String(p.selector)}${p.text ? ` — "${String(p.text).slice(0, 120)}"` : ''}`;
+        const line = `এই এলিমেন্টটি বদলাও: ${label} — `;
+        setInput((prev) => (prev.trim() ? `${prev.trim()}\n${line}` : line));
+        setAnnotationMode(false);
+        setActiveCoderTab('chat');
+        setTimeout(() => chatInputRef.current?.focus(), 60);
+      }
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
   }, []);
+
+  // S3: push the annotation flag into the preview iframe whenever the
+  // mode flips or the preview (re)mounts — the iframe may already be
+  // loaded (toggle pressed while viewing it), so onLoad alone is not
+  // enough; onLoad covers the mount-while-on case.
+  useEffect(() => {
+    if (activeCoderTab === 'preview') sendAnnotationModeToPreview(annotationMode);
+    // sendAnnotationModeToPreview is a stable-shape local helper; the
+    // deps that matter are the mode, the tab and the preview remount.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [annotationMode, activeCoderTab, previewKey]);
 
   const effectiveModel = selectedModel ?? selectedModelLabel;
   const handleSelectModel = (modelId: string) => {
@@ -1256,6 +1299,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             <div className="px-4 py-3 bg-[#131314] flex-shrink-0">
               <div className="max-w-2xl mx-auto bg-[#1e2024] border border-slate-700/60 rounded-3xl p-3 shadow-2xl flex flex-col gap-2">
                 <textarea
+                  ref={chatInputRef}
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
                   onKeyDown={(e) => {
@@ -1517,6 +1561,26 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
                 <div className="w-px h-4 bg-slate-800 mx-1" />
 
+                {/* S3 annotation mode: pick an element in the preview to
+                    change it. Icon-only at 360px (label shows ≥sm). While
+                    on, preview clicks are captured, not followed. */}
+                <button
+                  onClick={() => setAnnotationMode((v) => !v)}
+                  disabled={noProjectYet}
+                  aria-pressed={annotationMode}
+                  className={cn(
+                    "flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-semibold transition-colors",
+                    annotationMode
+                      ? "bg-amber-500 text-white"
+                      : "text-slate-400 hover:text-white",
+                    noProjectYet && "opacity-40 cursor-not-allowed"
+                  )}
+                  title={noProjectYet ? "প্রথমে একটি প্রজেক্ট বানান" : annotationMode ? "অ্যানোটেট বন্ধ করুন" : "অ্যানোটেট: প্রিভিউতে ক্লিক করে এলিমেন্ট বাছুন"}
+                >
+                  <MousePointerClick className="w-4 h-4" />
+                  <span className="hidden sm:inline">অ্যানোটেট</span>
+                </button>
+
                 {/* Reload */}
                 <button
                   onClick={() => setPreviewKey(k => k + 1)}
@@ -1611,6 +1675,23 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
               </div>
             )}
 
+            {/* S3 annotation-mode hint: what a preview click does, and how
+                to cancel. Wraps at 360px; the preview itself is untouched. */}
+            {annotationMode && (
+              <div className="bg-amber-500/10 border-b border-amber-500/30 px-4 py-2 flex items-center justify-between gap-3 flex-shrink-0">
+                <p className="text-xs text-amber-200 leading-relaxed min-w-0">
+                  <span className="font-bold">অ্যানোটেট চালু</span> — প্রিভিউতে যেকোনো এলিমেন্টে ক্লিক করুন; সেটি চ্যাটে যোগ হবে, তারপর কী বদলাতে চান লিখুন।
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setAnnotationMode(false)}
+                  className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-white text-[11px] font-bold flex-shrink-0 transition-colors cursor-pointer"
+                >
+                  বন্ধ করুন
+                </button>
+              </div>
+            )}
+
             {/* Frame Body */}
             <div className={cn(
               "flex-1 overflow-auto flex items-center justify-center",
@@ -1634,6 +1715,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   {currentSessionHtml ? (
                     <iframe
                       key={`mob-${previewKey}`}
+                      ref={previewIframeRef}
+                      onLoad={() => sendAnnotationModeToPreview(annotationMode)}
                       srcDoc={currentSessionHtml}
                       className="w-full h-full border-none bg-white pt-4"
                       title="Mobile Preview"
@@ -1642,6 +1725,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   ) : (
                     <iframe
                       key={`mob-url-${previewKey}`}
+                      ref={previewIframeRef}
+                      onLoad={() => sendAnnotationModeToPreview(annotationMode)}
                       src={previewUrl || '/projects/index.html'}
                       className="w-full h-full border-none bg-white pt-4"
                       title="Mobile Preview"
@@ -1653,6 +1738,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 currentSessionHtml ? (
                   <iframe
                     key={`desk-${previewKey}`}
+                    ref={previewIframeRef}
+                    onLoad={() => sendAnnotationModeToPreview(annotationMode)}
                     srcDoc={currentSessionHtml}
                     className="w-full h-full border-none bg-white"
                     title="Live Preview"
@@ -1661,6 +1748,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 ) : (
                   <iframe
                     key={`desk-url-${previewKey}`}
+                    ref={previewIframeRef}
+                    onLoad={() => sendAnnotationModeToPreview(annotationMode)}
                     src={previewUrl || '/projects/index.html'}
                     className="w-full h-full border-none bg-white"
                     title="Live Preview"
