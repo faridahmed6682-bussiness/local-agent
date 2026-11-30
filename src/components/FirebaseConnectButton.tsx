@@ -87,18 +87,18 @@ export const FirebaseConnectButton: React.FC = () => {
         <span className="hidden sm:inline">Connect Firebase</span>
       </button>
       {open && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={() => setOpen(false)}>
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5" onClick={(e) => e.stopPropagation()}>
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={() => { setOpen(false); }}>
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5" onClick={(e) => { e.stopPropagation(); }}>
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-white font-bold flex items-center gap-2"><Flame className="w-5 h-5 text-amber-400" /> Connect Firebase</h3>
-              <button onClick={() => setOpen(false)} className="text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
+              <button onClick={() => { setOpen(false); }} className="text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
             </div>
             <p className="text-xs text-slate-400 mb-3 leading-relaxed">
               Paste your Firebase web config (Project settings → Your apps → Web app → firebaseConfig) or the whole google-services.json. It is validated + tested, then stored encrypted on the server. The API key is never shown or logged.
             </p>
             <textarea
               value={text}
-              onChange={(e) => setText(e.target.value)}
+              onChange={(e) => { setText(e.target.value); }}
               placeholder='{"apiKey": "AIza…", "authDomain": "…", "projectId": "…"}'
               rows={7}
               className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white placeholder:text-slate-500 focus:outline-none font-mono mb-3"

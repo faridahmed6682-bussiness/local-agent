@@ -240,7 +240,7 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
       try {
         noteModelAttempt(model);
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        const timer = setTimeout(() => { controller.abort(); }, timeoutMs);
         let res: Response;
         try {
           res = await fetch(`${baseUrl}/chat/completions`, {

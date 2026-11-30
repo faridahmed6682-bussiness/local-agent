@@ -460,7 +460,7 @@ export function buildEnvGeminiKeys(): KeyConfig[] {
     });
   };
   const list = (process.env.GEMINI_API_KEYS || '').split(',');
-  list.forEach((k, i) => push(k, i + 1));
+  list.forEach((k, i) => { push(k, i + 1); });
   if (process.env.GEMINI_API_KEY) push(process.env.GEMINI_API_KEY, out.length + 1);
   return out;
 }
@@ -543,7 +543,7 @@ export async function loadSecrets(): Promise<KeyConfig[]> {
       // Migration write: a failure here is not fatal (the normalized list
       // is returned in memory and the migration retries on the next load),
       // but it must not fail silently — log it as an error.
-      await fs.writeFile(SECRETS_FILE, JSON.stringify(parsed, null, 2), 'utf-8').catch((e) => console.error('[secrets] Failed to persist normalized key models:', e));
+      await fs.writeFile(SECRETS_FILE, JSON.stringify(parsed, null, 2), 'utf-8').catch((e) => { console.error('[secrets] Failed to persist normalized key models:', e); });
     }
   } catch {
     parsed = [];
@@ -798,7 +798,7 @@ export function recordKeyRateLimit(keyId: string, kind: RateLimitKind, retryAfte
   }
   if (errorMsg) {
     // Keep the provider detail in the log only via the caller; the UI shows limitLabel.
-    void errorMsg;
+    errorMsg;
   }
 }
 
@@ -1147,7 +1147,7 @@ async function executeToolWithLiveEvents(
   let toolResult = await executeServerTool(
     callName,
     callArgs,
-    (action) => sendEvent({ type: "action", action }),
+    (action) => { sendEvent({ type: "action", action }); },
     execCtx
   );
 
@@ -1165,7 +1165,7 @@ async function executeToolWithLiveEvents(
   // verify-then-fix + reviewer gates check the merged result as today; the
   // existing branches below emit file_modified / preview_ready for them.
   if (callName === 'omo_coordinate' && toolResult && !toolResult.error) {
-    const phases = (toolResult as any)?.coordinationPhases;
+    const phases = (toolResult)?.coordinationPhases;
     const planText = Array.isArray(phases)
       ? phases.map((p: any) => String(p?.output || '')).join('\n')
       : '';
@@ -1208,7 +1208,7 @@ async function executeToolWithLiveEvents(
     if ((execCtx.liveViewCount || 0) < LIVE_VIEW_MAX_PER_TURN && execCtx.liveSessionId && toolResult && typeof toolResult === 'object') {
       try {
         const frame = await getLiveFrame(execCtx.liveSessionId);
-        const b64 = String(frame.image || '').replace(/^data:image\/\w+;base64,/, '');
+        const b64 = frame.image || ''.replace(/^data:image\/\w+;base64,/, '');
         const byteLen = Math.floor(b64.length * 0.75);
         if (b64 && byteLen <= LIVE_VIEW_MAX_FRAME_BYTES) {
           const view = await describeLiveView(b64, execCtx.browserWork.task);
@@ -1440,7 +1440,7 @@ function extractAndStripTextToolCalls(rawText: string): {
     if (endIdx !== -1) {
       const slice = cleaned.slice(jsonStartIdx, endIdx);
       if (tryParseToolJsonBlock(slice)) {
-        let after = cleaned.slice(endIdx).replace(/^\s*`{1,3}/, '');
+        const after = cleaned.slice(endIdx).replace(/^\s*`{1,3}/, '');
         cleaned = (cleaned.slice(0, startIdx) + after).trim();
       }
     } else {
@@ -2714,12 +2714,12 @@ export async function runGeminiAgentLoop(
           if (!call.name) return null;
           if (FILE_WRITE_TOOL_NAMES.has(call.name)) didMutateFiles = true;
           const toolResult = await executeToolWithLiveEvents(call.name, call.args, sendEvent, execCtx);
-          const fp = (toolResult as any)?.cleanPath || call.args?.TargetFile || call.args?.filePath || call.args?.path || '';
+          const fp = (toolResult)?.cleanPath || call.args?.TargetFile || call.args?.filePath || call.args?.path || '';
           if (fp) mutatedFiles.add(String(fp));
           // Parallel build: files the background coders wrote (attached to
           // the omo_coordinate result as modifiedFiles) count as mutations
           // for the checkpoint, so verify / reviewer see the merged result.
-          const pbFiles = (toolResult as any)?.modifiedFiles;
+          const pbFiles = (toolResult)?.modifiedFiles;
           if (Array.isArray(pbFiles) && pbFiles.length) {
             didMutateFiles = true;
             for (const f of pbFiles) mutatedFiles.add(String(f));
@@ -2747,10 +2747,10 @@ export async function runGeminiAgentLoop(
       for (const tc of textParsedCalls) {
         if (FILE_WRITE_TOOL_NAMES.has(tc.name)) didMutateFiles = true;
         const toolResult = await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
-        const fp = (toolResult as any)?.cleanPath || tc.args?.TargetFile || tc.args?.filePath || tc.args?.path || '';
+        const fp = (toolResult)?.cleanPath || tc.args?.TargetFile || tc.args?.filePath || tc.args?.path || '';
         if (fp) mutatedFiles.add(String(fp));
         // Parallel build: see the functionCalls branch above.
-        const pbFiles = (toolResult as any)?.modifiedFiles;
+        const pbFiles = (toolResult)?.modifiedFiles;
         if (Array.isArray(pbFiles) && pbFiles.length) {
           didMutateFiles = true;
           for (const f of pbFiles) mutatedFiles.add(String(f));
@@ -3034,16 +3034,16 @@ export async function handleOrchestratedChat(
         // the Browser tab (same event the agent loop emits for browser_*
         // tools). The reply is a short confirmation in the user's language.
         const browserExecCtx: ToolExecutionContext = { sessionId };
-        const browserResult = await executeServerTool('browser_goto', direct.args, (a) => sendEvent({ type: 'action', action: a }), browserExecCtx);
+        const browserResult = await executeServerTool('browser_goto', direct.args, (a) => { sendEvent({ type: 'action', action: a }); }, browserExecCtx);
         const isBn = /[\u0980-\u09FF]/.test(initialLastMessage);
         const targetUrl = String((direct.args as any)?.url || '');
-        if (browserResult && typeof browserResult === 'object' && (browserResult as any).liveSessionId) {
-          sendEvent({ type: 'live_browser', sessionId: (browserResult as any).liveSessionId, url: (browserResult as any).liveSessionUrl || targetUrl });
+        if (browserResult && typeof browserResult === 'object' && (browserResult).liveSessionId) {
+          sendEvent({ type: 'live_browser', sessionId: (browserResult).liveSessionId, url: (browserResult).liveSessionUrl || targetUrl });
         }
-        if (browserResult && typeof browserResult === 'object' && (browserResult as any).error) {
+        if (browserResult && typeof browserResult === 'object' && (browserResult).error) {
           resultText = isBn
-            ? `⚠️ ব্রাউজারে খুলতে পারিনি: ${String((browserResult as any).error).slice(0, 300)}`
-            : `⚠️ Could not open in the browser: ${String((browserResult as any).error).slice(0, 300)}`;
+            ? `⚠️ ব্রাউজারে খুলতে পারিনি: ${String((browserResult).error).slice(0, 300)}`
+            : `⚠️ Could not open in the browser: ${String((browserResult).error).slice(0, 300)}`;
         } else {
           resultText = isBn
             ? `✅ ব্রাউজার ট্যাবে খোলা হয়েছে: ${targetUrl}`
@@ -3055,7 +3055,7 @@ export async function handleOrchestratedChat(
           servedFromCache = true;
           resultText = formatDirectResult(direct.tool, cached.result);
         } else {
-          const result = await executeServerTool(direct.tool, direct.args, (a) => sendEvent({ type: 'action', action: a }), { sessionId });
+          const result = await executeServerTool(direct.tool, direct.args, (a) => { sendEvent({ type: 'action', action: a }); }, { sessionId });
           await setCachedToolResult(direct.tool, direct.args, result);
           resultText = formatDirectResult(direct.tool, result);
         }
@@ -3098,7 +3098,7 @@ export async function handleOrchestratedChat(
     const isBn = /[\u0980-\u09FF]/.test(initialLastMessage);
     try {
       const bwCtx: ToolExecutionContext = { sessionId };
-      const gotoResult: any = await executeServerTool('browser_goto', { url: browserWork.url }, (a) => sendEvent({ type: 'action', action: a }), bwCtx);
+      const gotoResult: any = await executeServerTool('browser_goto', { url: browserWork.url }, (a) => { sendEvent({ type: 'action', action: a }); }, bwCtx);
       if (!gotoResult || gotoResult.error || !gotoResult.liveSessionId) {
         throw new Error(String(gotoResult?.error || 'live browser session could not be started'));
       }
@@ -3126,7 +3126,7 @@ export async function handleOrchestratedChat(
       // missing view never blocks the turn).
       try {
         const frame = await getLiveFrame(browserWorkLiveSessionId);
-        const b64 = String(frame.image || '').replace(/^data:image\/\w+;base64,/, '');
+        const b64 = frame.image || ''.replace(/^data:image\/\w+;base64,/, '');
         if (b64 && Math.floor(b64.length * 0.75) <= LIVE_VIEW_MAX_FRAME_BYTES) {
           const view = await describeLiveView(b64, browserWork.action);
           if (view?.text) {
@@ -4018,7 +4018,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               existing.isActive = false;
               existing.status = 'error';
               existing.lastError = 'Invalid API key format or unauthorized';
-              saveSecrets(allSecrets).catch((e) => console.error("[secrets] Failed to persist key state:", e));
+              saveSecrets(allSecrets).catch((e) => { console.error("[secrets] Failed to persist key state:", e); });
             }
           }).catch(() => {});
           recordKeyCooldown(key.id, 86400, "Invalid API key");
@@ -4037,7 +4037,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               const existing = allSecrets.find(k => k.id === key.id);
               if (existing) {
                 existing.model = 'gemini-3.1-flash-lite';
-                saveSecrets(allSecrets).catch((e) => console.error("[secrets] Failed to persist key state:", e));
+                saveSecrets(allSecrets).catch((e) => { console.error("[secrets] Failed to persist key state:", e); });
               }
             }).catch(() => {});
             addSystemLog({
@@ -4053,7 +4053,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // the next key has a fresh per-minute budget, so the request goes
           // through with no wait. RPD: parked until midnight Pacific.
           // The UI never sees a raw 429 — only the plain-words label.
-          const kind = limitKind ?? (isDailyFreeLimit ? 'rpd' as RateLimitKind : null);
+          const kind = limitKind ?? (isDailyFreeLimit ? 'rpd' : null);
           let cooldownSec: number;
           if (kind) {
             recordKeyRateLimit(key.id, kind, kind === 'rpd' ? null : lastRetryAfterSec, errMsg);

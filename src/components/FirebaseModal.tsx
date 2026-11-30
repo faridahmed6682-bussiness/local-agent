@@ -118,7 +118,7 @@ export const FirebaseModal: React.FC<FirebaseModalProps> = ({ isOpen, onClose })
               <input
                 type="text"
                 value={projectId}
-                onChange={(e) => setProjectId(e.target.value)}
+                onChange={(e) => { setProjectId(e.target.value); }}
                 placeholder="my-firebase-project"
                 className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-white text-xs focus:outline-none focus:border-amber-500"
               />
@@ -150,7 +150,7 @@ export const FirebaseModal: React.FC<FirebaseModalProps> = ({ isOpen, onClose })
             <textarea
               rows={8}
               value={rules}
-              onChange={(e) => setRules(e.target.value)}
+              onChange={(e) => { setRules(e.target.value); }}
               placeholder="rules_version = '2'; service cloud.firestore { ... }"
               className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-white font-mono text-[11px] focus:outline-none focus:border-amber-500 resize-none leading-relaxed"
             />

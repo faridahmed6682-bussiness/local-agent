@@ -176,7 +176,7 @@ export function recordTurnUsage(sessionId: string, totals: UsageTotals, startedA
   lastTurnStartedAt.set(sessionId, startedAt || Date.now());
   // Persist to disk for the Dashboard Usage tab (per-agent history).
   // Fire-and-forget: a save failure is logged, never fails the turn.
-  persistTurnUsage(sessionId, totals, startedAt).catch((e) => console.error('[agent-usage] Failed to persist turn usage:', e));
+  persistTurnUsage(sessionId, totals, startedAt).catch((e) => { console.error('[agent-usage] Failed to persist turn usage:', e); });
 }
 
 /** The most recent finished turn for a session, with its start time —
@@ -303,7 +303,7 @@ async function doLoadPersistedTurns(): Promise<void> {
       parsed = JSON.parse(raw);
     } catch (parseErr) {
       const backup = `${AGENT_USAGE_FILE}.corrupt-${Date.now()}`;
-      await fs.rename(AGENT_USAGE_FILE, backup).catch((e) => console.error('[agent-usage] Could not preserve corrupt agent-usage.json as ' + backup + ':', e));
+      await fs.rename(AGENT_USAGE_FILE, backup).catch((e) => { console.error('[agent-usage] Could not preserve corrupt agent-usage.json as ' + backup + ':', e); });
       console.error(`[agent-usage] agent-usage.json is corrupt JSON — preserved as ${backup}, starting empty:`, parseErr);
       persistedTurns = [];
       persistedLoaded = true;

@@ -302,7 +302,7 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
     k.lastError = limitLabel(kind, ra ?? undefined);
   } else {
     k.cooldownUntil = Date.now() + 60_000;
-    k.lastError = message ? String(message).slice(0, 120) : `HTTP ${status || 'error'}`;
+    k.lastError = message ? message.slice(0, 120) : `HTTP ${status || 'error'}`;
   }
 }
 

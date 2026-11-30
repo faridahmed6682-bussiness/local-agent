@@ -33,7 +33,7 @@ async function workerFetch(
   timeoutMs = 30000,
 ): Promise<any> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(() => { controller.abort(); }, timeoutMs);
   try {
     const res = await fetch(`${baseUrl}${path}`, {
       ...opts,
@@ -48,7 +48,7 @@ async function workerFetch(
       // plain-text response
     }
     if (!res.ok) {
-      const err: any = new Error(`Browser worker HTTP ${res.status}: ${String(text).slice(0, 200)}`);
+      const err: any = new Error(`Browser worker HTTP ${res.status}: ${text.slice(0, 200)}`);
       err.status = res.status;
       throw err;
     }
@@ -66,7 +66,7 @@ async function workerFetchBinary(
   timeoutMs = 15000,
 ): Promise<Buffer> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(() => { controller.abort(); }, timeoutMs);
   try {
     const res = await fetch(`${baseUrl}${path}`, {
       headers: { 'x-api-key': cfg.apiKey },
@@ -74,7 +74,7 @@ async function workerFetchBinary(
     });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
-      const err: any = new Error(`Browser worker HTTP ${res.status}: ${String(text).slice(0, 200)}`);
+      const err: any = new Error(`Browser worker HTTP ${res.status}: ${text.slice(0, 200)}`);
       err.status = res.status;
       throw err;
     }

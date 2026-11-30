@@ -323,8 +323,8 @@ try {
 
   const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
   await new Promise<void>((resolve, reject) => {
-    ws.onopen = () => resolve();
-    ws.onerror = () => reject(new Error('CDP websocket failed to open'));
+    ws.onopen = () => { resolve(); };
+    ws.onerror = () => { reject(new Error('CDP websocket failed to open')); };
   });
   let msgId = 0;
   const pending = new Map<number, { resolve: (v: any) => void; reject: (e: any) => void }>();

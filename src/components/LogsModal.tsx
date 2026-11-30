@@ -115,7 +115,7 @@ export const LogsModal: React.FC<LogsModalProps> = ({ isOpen, onClose, onOpenSec
             {(['all', 'error', 'warn', 'info'] as const).map(f => (
               <button
                 key={f}
-                onClick={() => setFilter(f)}
+                onClick={() => { setFilter(f); }}
                 className={`px-2.5 py-1 rounded-lg capitalize font-medium text-[11px] transition-colors ${
                   filter === f ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:bg-slate-800'
                 }`}

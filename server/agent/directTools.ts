@@ -665,7 +665,7 @@ function schedulePersistCache(): void {
     cacheSaveTimer = null;
     // LOW bug (silent write failure): the old `.catch(() => {})` dropped
     // the persisted tool-result cache without a trace.
-    cacheSaveChain = cacheSaveChain.then(persistCacheNow).catch((e) => console.error('[direct-cache] Failed to persist tool-result cache:', e));
+    cacheSaveChain = cacheSaveChain.then(persistCacheNow).catch((e) => { console.error('[direct-cache] Failed to persist tool-result cache:', e); });
   }, 300);
 }
 
@@ -693,7 +693,7 @@ async function persistCacheNow(): Promise<void> {
 /** Test/ops helper: flush any pending persisted-cache write now. */
 export async function flushDirectCache(): Promise<void> {
   if (cacheSaveTimer) { clearTimeout(cacheSaveTimer); cacheSaveTimer = null; }
-  cacheSaveChain = cacheSaveChain.then(persistCacheNow).catch((e) => console.error('[direct-cache] Failed to persist tool-result cache:', e));
+  cacheSaveChain = cacheSaveChain.then(persistCacheNow).catch((e) => { console.error('[direct-cache] Failed to persist tool-result cache:', e); });
   await cacheSaveChain;
 }
 

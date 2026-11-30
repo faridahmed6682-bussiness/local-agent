@@ -65,13 +65,13 @@ type Captured = { events: any[]; callsAtError: number | null };
 function runTurn(sessionId: string, text: string): Promise<Captured> {
   return new Promise((resolve, reject) => {
     const captured: Captured = { events: [], callsAtError: null };
-    const timer = setTimeout(() => reject(new Error(`turn "${text}" timed out after 180s`)), 180_000);
+    const timer = setTimeout(() => { reject(new Error(`turn "${text}" timed out after 180s`)); }, 180_000);
     const res: any = {
       setHeader() {},
       on() {},
       once() {},
       write(chunk: string) {
-        for (const line of String(chunk).split('\n')) {
+        for (const line of chunk.split('\n')) {
           if (!line.startsWith('data: ')) continue;
           try {
             const ev = JSON.parse(line.slice(6));

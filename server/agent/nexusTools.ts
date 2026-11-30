@@ -65,7 +65,7 @@ function stripHtmlToText(html: string): string {
 
 async function fetchText(url: string, timeoutMs = 20000): Promise<string> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(() => { controller.abort(); }, timeoutMs);
   try {
     const res = await fetch(url, {
       headers: { 'User-Agent': 'Mozilla/5.0 (Linux; Android 14) NexusAI/1.1' },
@@ -1940,7 +1940,7 @@ async function execScheduledBrowse(args: any): Promise<any> {
   const store = await loadStore();
   if (action === 'add') {
     const url = String(args.url || '').trim();
-    const kind = (String(args.kind || 'offer').toLowerCase() === 'price' ? 'price' : 'offer') as 'price' | 'offer';
+    const kind: 'price' | 'offer' = (String(args.kind || 'offer').toLowerCase() === 'price' ? 'price' : 'offer');
     if (!url) return { error: 'scheduled_browse add needs a url.' };
     const interval = Math.max(15, Number(args.intervalMinutes) || 60);
     if (kind === 'price' && args.targetPrice === undefined) return { error: 'A price watch needs targetPrice.' };
@@ -1987,7 +1987,7 @@ export function wireNexusScheduler(): void {
   });
   onWatchHit((w) => {
     checkWatchNow(w.id)
-      .then((msg) => console.log(`[nexus-watch] ${w.id}: ${msg}`))
+      .then((msg) => { console.log(`[nexus-watch] ${w.id}: ${msg}`); })
       .catch(() => {});
   });
 }

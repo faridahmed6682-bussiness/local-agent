@@ -137,7 +137,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({ isOpen, onClos
                 <input
                   type="password"
                   value={token}
-                  onChange={(e) => setToken(e.target.value)}
+                  onChange={(e) => { setToken(e.target.value); }}
                   placeholder="ghp_xxxxxxxxxxxxxxxxxxxx"
                   className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
                 />
@@ -157,7 +157,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({ isOpen, onClos
             <input
               type="text"
               value={repo}
-              onChange={(e) => setRepo(e.target.value)}
+              onChange={(e) => { setRepo(e.target.value); }}
               placeholder="username/my-nexus-app"
               className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-white text-xs focus:outline-none focus:border-indigo-500"
             />
@@ -168,7 +168,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({ isOpen, onClos
             <input
               type="text"
               value={commitMessage}
-              onChange={(e) => setCommitMessage(e.target.value)}
+              onChange={(e) => { setCommitMessage(e.target.value); }}
               className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-white text-xs focus:outline-none focus:border-indigo-500"
             />
           </div>

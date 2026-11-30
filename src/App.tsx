@@ -294,7 +294,7 @@ export default function App() {
       } else {
         setPreviewUrl(`${window.location.origin}/projects/index.html`);
       }
-    }).catch(err => console.warn("Failed to load initial session from IndexedDB:", err));
+    }).catch(err => { console.warn("Failed to load initial session from IndexedDB:", err); });
   }, []);
 
   // Self-heal after a server redeploy wiped .secrets.json: if this browser
@@ -325,7 +325,7 @@ export default function App() {
         setCooldown(prev => prev - 1);
       }, 1000);
     }
-    return () => clearInterval(timer);
+    return () => { clearInterval(timer); };
   }, [cooldown]);
 
   useEffect(() => {
@@ -407,7 +407,7 @@ export default function App() {
     }
     refreshRunningJob();
     const t = setInterval(refreshRunningJob, 5000);
-    return () => clearInterval(t);
+    return () => { clearInterval(t); };
   }, [currentSessionId, refreshRunningJob]);
 
   const formatDuration = (sec: number) => {
@@ -433,8 +433,8 @@ export default function App() {
         setInput(prev => prev ? `${prev} ${transcript}` : transcript);
         setIsListening(false);
       };
-      recognition.onerror = () => setIsListening(false);
-      recognition.onend = () => setIsListening(false);
+      recognition.onerror = () => { setIsListening(false); };
+      recognition.onend = () => { setIsListening(false); };
       recognition.start();
     } catch {
       setIsListening(false);
@@ -443,7 +443,7 @@ export default function App() {
 
   const handleCheckpoint = () => {
     setCheckpointToast("✓ Checkpoint saved at this step");
-    setTimeout(() => setCheckpointToast(null), 3000);
+    setTimeout(() => { setCheckpointToast(null); }, 3000);
   };
 
   const handleDownloadZip = () => {
@@ -454,7 +454,7 @@ export default function App() {
     if (!currentSessionHtml) return;
     navigator.clipboard.writeText(currentSessionHtml);
     setCopiedCode(true);
-    setTimeout(() => setCopiedCode(false), 2500);
+    setTimeout(() => { setCopiedCode(false); }, 2500);
   };
 
   // Stop the running turn (Send button becomes Stop while loading; the
@@ -566,7 +566,7 @@ export default function App() {
         updatedAt: Date.now(),
         messages: newMessages,
         mode: activeMode,
-      }).catch(err => console.warn("IndexedDB save error:", err));
+      }).catch(err => { console.warn("IndexedDB save error:", err); });
     } else {
       getSession(sessionId).then(sess => {
         if (sess) {
@@ -688,8 +688,8 @@ export default function App() {
           imageMime: imageForThisTurn?.mime,
           // STEP 13 (P1): "rebuild anyway" bypasses the build cache.
           bypassCache: options?.bypassCache,
-          onCachedBuild: (info) => setCachedBuild(info),
-          onUsage: (u) => setLastUsage(u),
+          onCachedBuild: (info) => { setCachedBuild(info); },
+          onUsage: (u) => { setLastUsage(u); },
           onAgentStatus: (st) => {
             setTeamStatuses((prev) => {
               const idx = prev.findIndex((x) => x.role === st.agent);
@@ -803,7 +803,7 @@ export default function App() {
           if (extractedHtml) {
             setCurrentSessionHtml(extractedHtml);
           }
-          getSession(sessionId!).then(sess => {
+          getSession(sessionId).then(sess => {
             if (sess) {
               saveSession({ 
                 ...sess, 
@@ -1028,7 +1028,7 @@ export default function App() {
   const dashboardModal = (
     <Dashboard
       open={dashboardOpen}
-      onClose={() => setDashboardOpen(false)}
+      onClose={() => { setDashboardOpen(false); }}
       currentSessionId={currentSessionId}
       onSelectSession={(sid) => { handleSelectSession(sid); setDashboardOpen(false); }}
       onSelectProject={(sid) => {
@@ -1071,12 +1071,12 @@ export default function App() {
           handleDownloadHtml={handleDownloadHtml}
           handleCopyCode={handleCopyCode}
           copiedCode={copiedCode}
-          onOpenDrawer={() => setIsDrawerOpen(true)}
-          onOpenDashboard={() => setDashboardOpen(true)}
-          onOpenSettings={() => setShowSettingsModal(true)}
-          onOpenTools={() => setShowToolsModal(true)}
-          onOpenSecrets={() => setShowSecretsModal(true)}
-          onOpenLogs={() => setShowLogsModal(true)}
+          onOpenDrawer={() => { setIsDrawerOpen(true); }}
+          onOpenDashboard={() => { setDashboardOpen(true); }}
+          onOpenSettings={() => { setShowSettingsModal(true); }}
+          onOpenTools={() => { setShowToolsModal(true); }}
+          onOpenSecrets={() => { setShowSecretsModal(true); }}
+          onOpenLogs={() => { setShowLogsModal(true); }}
           activeKeysCount={activeKeysCount}
           currentActiveKeyInfo={currentActiveKeyInfo}
           activeMode={activeMode}
@@ -1094,7 +1094,7 @@ export default function App() {
           setOutputFormat={setOutputFormat}
           multiAgent={multiAgent}
           setMultiAgent={setMultiAgent}
-          onToggleTeamPanel={() => setShowTeamPanel(v => !v)}
+          onToggleTeamPanel={() => { setShowTeamPanel(v => !v); }}
           showTeamPanel={showTeamPanel}
           teamStatuses={teamStatuses}
           onAnalyzeError={handleAnalyzeError}
@@ -1114,46 +1114,46 @@ export default function App() {
 
         <SidebarDrawer
           isOpen={isDrawerOpen}
-          onClose={() => setIsDrawerOpen(false)}
+          onClose={() => { setIsDrawerOpen(false); }}
           currentSessionId={currentSessionId}
           onSelectSession={handleSelectSession}
           onNewChat={handleNewChat}
-          onOpenSettings={() => setShowSettingsModal(true)}
-          onOpenSecrets={() => setShowSecretsModal(true)}
-          onOpenGitHub={() => setShowGitHubModal(true)}
-          onOpenFirebase={() => setShowFirebaseModal(true)}
-          onOpenTools={() => setShowToolsModal(true)}
-          onOpenLogs={() => setShowLogsModal(true)}
-          onTogglePreview={() => setShowCodePreview(!showCodePreview)}
+          onOpenSettings={() => { setShowSettingsModal(true); }}
+          onOpenSecrets={() => { setShowSecretsModal(true); }}
+          onOpenGitHub={() => { setShowGitHubModal(true); }}
+          onOpenFirebase={() => { setShowFirebaseModal(true); }}
+          onOpenTools={() => { setShowToolsModal(true); }}
+          onOpenLogs={() => { setShowLogsModal(true); }}
+          onTogglePreview={() => { setShowCodePreview(!showCodePreview); }}
           activeKeysCount={activeKeysCount}
         />
 
         <ToolsModal 
           isOpen={showToolsModal} 
-          onClose={() => setShowToolsModal(false)} 
+          onClose={() => { setShowToolsModal(false); }} 
         />
 
         <GitHubSyncModal 
           isOpen={showGitHubModal} 
-          onClose={() => setShowGitHubModal(false)} 
+          onClose={() => { setShowGitHubModal(false); }} 
         />
 
         <FirebaseModal
           isOpen={showFirebaseModal}
-          onClose={() => setShowFirebaseModal(false)}
+          onClose={() => { setShowFirebaseModal(false); }}
         />
 
         <SettingsModal
           isOpen={showSettingsModal}
-          onClose={() => setShowSettingsModal(false)}
-          onOpenSecrets={() => setShowSecretsModal(true)}
-          onOpenGitHub={() => setShowGitHubModal(true)}
-          onOpenFirebase={() => setShowFirebaseModal(true)}
+          onClose={() => { setShowSettingsModal(false); }}
+          onOpenSecrets={() => { setShowSecretsModal(true); }}
+          onOpenGitHub={() => { setShowGitHubModal(true); }}
+          onOpenFirebase={() => { setShowFirebaseModal(true); }}
         />
 
         <SecretsModal
           isOpen={showSecretsModal}
-          onClose={() => setShowSecretsModal(false)}
+          onClose={() => { setShowSecretsModal(false); }}
           onKeysUpdated={() => {
             const keys = getLocalKeys();
             setActiveKeysCount(keys.filter(k => k.isActive).length);
@@ -1162,8 +1162,8 @@ export default function App() {
 
         <LogsModal
           isOpen={showLogsModal}
-          onClose={() => setShowLogsModal(false)}
-          onOpenSecrets={() => setShowSecretsModal(true)}
+          onClose={() => { setShowLogsModal(false); }}
+          onOpenSecrets={() => { setShowSecretsModal(true); }}
         />
 
         <AskQuestionModal
@@ -1192,7 +1192,7 @@ export default function App() {
           <div className="flex items-center gap-3">
             {/* Left Hamburger Button matching screenshot */}
             <button
-              onClick={() => setIsDrawerOpen(true)}
+              onClick={() => { setIsDrawerOpen(true); }}
               className="w-10 h-10 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white border border-slate-800 flex items-center justify-center transition-all shadow-sm focus:outline-none"
               title="Open Navigation Menu (মেনু খুলুন)"
             >
@@ -1237,7 +1237,7 @@ export default function App() {
             <div className="flex items-center gap-2 min-w-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             {/* Settings button */}
             <button 
-              onClick={() => setShowSettingsModal(true)}
+              onClick={() => { setShowSettingsModal(true); }}
               className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-100 bg-slate-900 hover:bg-slate-800 rounded-lg transition-all border border-indigo-500/40 hover:border-indigo-500 shadow-sm"
               title="Settings (সেটিংস: এপিআই সিক্রেটস ও গিটহাব)"
             >
@@ -1253,7 +1253,7 @@ export default function App() {
 
             {/* Logs Button */}
             <button 
-              onClick={() => setShowLogsModal(true)}
+              onClick={() => { setShowLogsModal(true); }}
               className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-rose-300 bg-slate-900 hover:bg-rose-950/40 rounded-lg transition-all border border-rose-500/30 hover:border-rose-500/60 shadow-sm"
               title="সিস্টেম সমস্যা ও এরর লগ"
             >
@@ -1263,7 +1263,7 @@ export default function App() {
 
             {/* Preview Toggle */}
             <button 
-              onClick={() => setShowCodePreview(!showCodePreview)}
+              onClick={() => { setShowCodePreview(!showCodePreview); }}
               className="flex items-center gap-1.5 px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-semibold transition-all shadow-lg shadow-indigo-600/20"
               title="Toggle Live Website Canvas Preview"
             >
@@ -1277,7 +1277,7 @@ export default function App() {
             <AddFirebaseButton sessionId={currentSessionId} />
             </div>
             <button
-              onClick={() => setDashboardOpen(true)}
+              onClick={() => { setDashboardOpen(true); }}
               className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-semibold transition-all border border-slate-700 shrink-0"
               title="Dashboard — Keys, Usage, Chain, Projects, Jobs"
             >
@@ -1543,7 +1543,7 @@ export default function App() {
             <div className="p-3 bg-rose-500/10 border border-rose-500/25 rounded-2xl text-rose-300 text-xs flex items-center justify-between gap-3 shadow-lg">
               <div className="flex-1 whitespace-pre-wrap">{error}</div>
               <button
-                onClick={() => setShowLogsModal(true)}
+                onClick={() => { setShowLogsModal(true); }}
                 className="px-2.5 py-1 bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border border-rose-500/30 rounded-lg font-bold text-[11px] flex-shrink-0 flex items-center gap-1.5 transition-all cursor-pointer"
               >
                 <ScrollText className="w-3.5 h-3.5 text-rose-400" />
@@ -1562,7 +1562,7 @@ export default function App() {
           <div className="px-6 pt-2 flex-shrink-0">
             <div className="max-w-4xl mx-auto">
               <button
-                onClick={() => setFallbackMiniOpen(true)}
+                onClick={() => { setFallbackMiniOpen(true); }}
                 className="w-full flex items-center gap-2 px-3 py-2 rounded-xl bg-slate-900/60 hover:bg-slate-900 border border-slate-800 text-xs text-slate-300 transition-colors cursor-pointer"
                 title="Show the live browser inside the chat"
               >
@@ -1585,10 +1585,10 @@ export default function App() {
                 activeTabId={activeLiveBrowserTabId}
                 onTabsChange={setLiveBrowserTabs}
                 onActiveTabChange={setActiveLiveBrowserTabId}
-                onTakeOver={() => stopCurrentTurn()}
+                onTakeOver={() => { stopCurrentTurn(); }}
                 isAgentRunning={isWorkRunning}
-                onExpand={() => setActiveMode('general')}
-                onCollapse={() => setFallbackMiniOpen(false)}
+                onExpand={() => { setActiveMode('general'); }}
+                onCollapse={() => { setFallbackMiniOpen(false); }}
               />
             </div>
           </div>
@@ -1608,7 +1608,7 @@ export default function App() {
                 
                 <div className="relative">
                   <button 
-                    onClick={() => setShowModeMenu(!showModeMenu)}
+                    onClick={() => { setShowModeMenu(!showModeMenu); }}
                     className={cn(
                       "p-2 rounded-xl transition-all flex items-center gap-2",
                       (activeMode as string) === 'general' 
@@ -1674,7 +1674,7 @@ export default function App() {
               
               <input 
                 value={input}
-                onChange={(e) => setInput(e.target.value)}
+                onChange={(e) => { setInput(e.target.value); }}
                 onKeyDown={(e) => e.key === 'Enter' && handleSend()}
                 placeholder={
                   (activeMode as string) === 'coding' ? "যেকোনো ওয়েবসাইটের লিংক (URL) অথবা অ্যাপের আইডিয়া লিখুন..." :
@@ -1689,7 +1689,7 @@ export default function App() {
                 <div className="relative shrink-0">
                   <img src={attachedImage.dataUrl} className="w-11 h-11 rounded-xl object-cover border border-slate-700" alt="Attached design" />
                   <button
-                    onClick={() => setAttachedImage(null)}
+                    onClick={() => { setAttachedImage(null); }}
                     className="absolute -top-1.5 -right-1.5 w-4 h-4 bg-rose-600 rounded-full flex items-center justify-center text-white"
                     title="Remove image"
                   >
@@ -1733,7 +1733,7 @@ export default function App() {
               </button>
               <VoiceInput
                 disabled={isLoading || cooldown > 0}
-                onTranscript={(text) => setInput((prev) => (prev ? prev + ' ' + text : text))}
+                onTranscript={(text) => { setInput((prev) => (prev ? prev + ' ' + text : text)); }}
               />
               <div className="px-3">
                 {/* Same Stop behaviour as the coding view: while ANY work
@@ -1828,7 +1828,7 @@ export default function App() {
                 {/* Canvas vs Code View Mode Toggle */}
                 <div className="flex items-center bg-slate-950 p-0.5 rounded-lg border border-slate-800 text-[11px] font-semibold">
                   <button
-                    onClick={() => setPreviewTab('canvas')}
+                    onClick={() => { setPreviewTab('canvas'); }}
                     className={cn(
                       "px-2.5 py-1 rounded-md transition-all",
                       previewTab === 'canvas' ? "bg-indigo-600 text-white shadow-sm" : "text-slate-400 hover:text-white"
@@ -1837,7 +1837,7 @@ export default function App() {
                     ক্যানভাস
                   </button>
                   <button
-                    onClick={() => setPreviewTab('code')}
+                    onClick={() => { setPreviewTab('code'); }}
                     className={cn(
                       "px-2.5 py-1 rounded-md transition-all flex items-center gap-1",
                       previewTab === 'code' ? "bg-indigo-600 text-white shadow-sm" : "text-slate-400 hover:text-white"
@@ -1904,7 +1904,7 @@ export default function App() {
 
                 {/* Reload Preview Button */}
                 <button
-                  onClick={() => setPreviewKey(k => k + 1)}
+                  onClick={() => { setPreviewKey(k => k + 1); }}
                   className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-all"
                   title="Reload Website Preview (রিফ্রেশ)"
                 >
@@ -1943,7 +1943,7 @@ export default function App() {
 
                 {/* Close Preview */}
                 <button 
-                  onClick={() => setShowCodePreview(false)} 
+                  onClick={() => { setShowCodePreview(false); }} 
                   className="p-1.5 hover:bg-slate-800 rounded-lg text-slate-400 hover:text-white transition-all ml-1"
                   title="Close Preview (প্রিভিউ বন্ধ করুন)"
                 >
@@ -2032,46 +2032,46 @@ export default function App() {
       {/* Left-side Hamburger Drawer matching Google AI Studio screenshot */}
       <SidebarDrawer
         isOpen={isDrawerOpen}
-        onClose={() => setIsDrawerOpen(false)}
+        onClose={() => { setIsDrawerOpen(false); }}
         currentSessionId={currentSessionId}
         onSelectSession={handleSelectSession}
         onNewChat={handleNewChat}
-        onOpenSettings={() => setShowSettingsModal(true)}
-        onOpenSecrets={() => setShowSecretsModal(true)}
-        onOpenGitHub={() => setShowGitHubModal(true)}
-        onOpenFirebase={() => setShowFirebaseModal(true)}
-        onOpenTools={() => setShowToolsModal(true)}
-        onOpenLogs={() => setShowLogsModal(true)}
-        onTogglePreview={() => setShowCodePreview(!showCodePreview)}
+        onOpenSettings={() => { setShowSettingsModal(true); }}
+        onOpenSecrets={() => { setShowSecretsModal(true); }}
+        onOpenGitHub={() => { setShowGitHubModal(true); }}
+        onOpenFirebase={() => { setShowFirebaseModal(true); }}
+        onOpenTools={() => { setShowToolsModal(true); }}
+        onOpenLogs={() => { setShowLogsModal(true); }}
+        onTogglePreview={() => { setShowCodePreview(!showCodePreview); }}
         activeKeysCount={activeKeysCount}
       />
 
       <ToolsModal 
         isOpen={showToolsModal} 
-        onClose={() => setShowToolsModal(false)} 
+        onClose={() => { setShowToolsModal(false); }} 
       />
 
       <GitHubSyncModal 
         isOpen={showGitHubModal} 
-        onClose={() => setShowGitHubModal(false)} 
+        onClose={() => { setShowGitHubModal(false); }} 
       />
 
       <FirebaseModal
         isOpen={showFirebaseModal}
-        onClose={() => setShowFirebaseModal(false)}
+        onClose={() => { setShowFirebaseModal(false); }}
       />
 
       <SettingsModal
         isOpen={showSettingsModal}
-        onClose={() => setShowSettingsModal(false)}
-        onOpenSecrets={() => setShowSecretsModal(true)}
-        onOpenGitHub={() => setShowGitHubModal(true)}
-        onOpenFirebase={() => setShowFirebaseModal(true)}
+        onClose={() => { setShowSettingsModal(false); }}
+        onOpenSecrets={() => { setShowSecretsModal(true); }}
+        onOpenGitHub={() => { setShowGitHubModal(true); }}
+        onOpenFirebase={() => { setShowFirebaseModal(true); }}
       />
 
       <SecretsModal
         isOpen={showSecretsModal}
-        onClose={() => setShowSecretsModal(false)}
+        onClose={() => { setShowSecretsModal(false); }}
         onKeysUpdated={() => {
           const keys = getLocalKeys();
           setActiveKeysCount(keys.filter(k => k.isActive).length);
@@ -2080,8 +2080,8 @@ export default function App() {
 
       <LogsModal
         isOpen={showLogsModal}
-        onClose={() => setShowLogsModal(false)}
-        onOpenSecrets={() => setShowSecretsModal(true)}
+        onClose={() => { setShowLogsModal(false); }}
+        onOpenSecrets={() => { setShowSecretsModal(true); }}
       />
 
       <AskQuestionModal

@@ -401,7 +401,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
     if (!output) return;
     navigator.clipboard.writeText(output);
     setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    setTimeout(() => { setCopied(false); }, 2000);
   };
 
   return (
@@ -585,7 +585,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                 {skills.map((skill) => (
                   <button
                     key={skill.name}
-                    onClick={() => setSelectedSkill(skill)}
+                    onClick={() => { setSelectedSkill(skill); }}
                     className={`w-full text-left p-2.5 rounded-xl border transition-all cursor-pointer ${
                       selectedSkill?.name === skill.name
                         ? 'bg-indigo-600/20 border-indigo-500/40 text-white'
@@ -705,7 +705,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                 <textarea
                   rows={2}
                   value={clawTaskInput}
-                  onChange={(e) => setClawTaskInput(e.target.value)}
+                  onChange={(e) => { setClawTaskInput(e.target.value); }}
                   placeholder="Describe project feature or goal to coordinate across agents..."
                   className="w-full bg-slate-900 border border-slate-700 rounded-xl p-2.5 text-white text-xs focus:outline-none focus:border-indigo-500 resize-none"
                 />
@@ -771,7 +771,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
               <textarea
                 rows={8}
                 value={sandboxCode}
-                onChange={(e) => setSandboxCode(e.target.value)}
+                onChange={(e) => { setSandboxCode(e.target.value); }}
                 spellCheck={false}
                 className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-slate-100 font-mono text-xs focus:outline-none focus:border-indigo-500 resize-y leading-relaxed"
               />
@@ -794,7 +794,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                 {registeredTools.map((tool: any) => (
                   <button
                     key={tool.name}
-                    onClick={() => setSelectedTool(tool)}
+                    onClick={() => { setSelectedTool(tool); }}
                     className={`w-full text-left p-2.5 rounded-xl border transition-all cursor-pointer ${
                       selectedTool?.name === tool.name
                         ? 'bg-indigo-600/20 border-indigo-500/40 text-white'
@@ -834,7 +834,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
               <textarea
                 rows={4}
                 value={debugErrorLog}
-                onChange={(e) => setDebugErrorLog(e.target.value)}
+                onChange={(e) => { setDebugErrorLog(e.target.value); }}
                 placeholder="Paste error log or stack trace (e.g. TypeError at src/App.tsx:120:5)..."
                 className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-slate-100 font-mono text-xs focus:outline-none focus:border-indigo-500 resize-y"
               />
@@ -842,7 +842,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                 <input
                   type="text"
                   value={debugFilePath}
-                  onChange={(e) => setDebugFilePath(e.target.value)}
+                  onChange={(e) => { setDebugFilePath(e.target.value); }}
                   placeholder="Optional target file path (e.g. src/App.tsx)"
                   className="flex-1 min-w-[200px] bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
                 />
@@ -874,7 +874,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                   <input
                     type="text"
                     value={grepPattern}
-                    onChange={(e) => setGrepPattern(e.target.value)}
+                    onChange={(e) => { setGrepPattern(e.target.value); }}
                     onKeyDown={(e) => e.key === 'Enter' && runGrep()}
                     className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
                   />
@@ -895,7 +895,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                   <input
                     type="text"
                     value={globPattern}
-                    onChange={(e) => setGlobPattern(e.target.value)}
+                    onChange={(e) => { setGlobPattern(e.target.value); }}
                     onKeyDown={(e) => e.key === 'Enter' && runGlob()}
                     className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
                   />
@@ -933,7 +933,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                 <input
                   type="text"
                   value={command}
-                  onChange={(e) => setCommand(e.target.value)}
+                  onChange={(e) => { setCommand(e.target.value); }}
                   onKeyDown={(e) => e.key === 'Enter' && runBash()}
                   placeholder="e.g. ls -la, git status, npm run build"
                   className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
@@ -992,7 +992,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                 <input
                   type="text"
                   value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onChange={(e) => { setSearchQuery(e.target.value); }}
                   onKeyDown={(e) => e.key === 'Enter' && runWebSearch()}
                   className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-white text-xs focus:outline-none focus:border-indigo-500"
                 />
@@ -1015,7 +1015,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                 <textarea
                   rows={2}
                   value={sqlQuery}
-                  onChange={(e) => setSqlQuery(e.target.value)}
+                  onChange={(e) => { setSqlQuery(e.target.value); }}
                   className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500 resize-none"
                 />
                 <button

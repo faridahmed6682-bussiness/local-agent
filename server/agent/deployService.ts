@@ -193,7 +193,7 @@ export async function startDeploy(opts: {
         isPrivate: opts.isPrivate,
       });
       update({
-        repo: `${push.repoUrl.split('github.com/')[1] || repoName}`,
+        repo: push.repoUrl.split('github.com/')[1] || repoName,
         repoUrl: push.repoUrl,
         commitUrl: push.commitUrl,
         message: `Pushed ${push.filesPushed} file(s) to GitHub.${skipped.length ? ` Skipped ${skipped.length} large file(s).` : ''}`,

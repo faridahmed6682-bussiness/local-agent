@@ -104,7 +104,7 @@ async function startServer() {
     'http://127.0.0.1:5173',
   ].filter(Boolean);
   app.use((req, res, next) => {
-    const origin = req.headers.origin as string | undefined;
+    const origin = req.headers.origin;
     if (origin) {
       const host = req.headers.host || '';
       const allowed = allowedCorsOrigins.includes(origin)
@@ -218,7 +218,7 @@ async function startServer() {
         stat = await fs.stat(filePath);
       }
       if (stat.size > 20) {
-        return res.sendFile(filePath);
+        res.sendFile(filePath); return;
       }
     } catch {}
 
@@ -227,7 +227,7 @@ async function startServer() {
       const fallbackPath = path.join(process.cwd(), 'projects', 'index.html');
       const fbStat = await fs.stat(fallbackPath);
       if (fbStat.size > 20) {
-        return res.sendFile(fallbackPath);
+        res.sendFile(fallbackPath); return;
       }
     } catch {}
     res.send(`<!DOCTYPE html>
@@ -895,8 +895,8 @@ async function startServer() {
       } catch {
         await execFilePromise('git', ['checkout', '-B', 'main'], { cwd: process.cwd() });
       }
-      await execFilePromise('git', ['config', 'user.name', String(user.name || user.login)], { cwd: process.cwd() });
-      await execFilePromise('git', ['config', 'user.email', String(user.email || user.login + '@users.noreply.github.com')], { cwd: process.cwd() });
+      await execFilePromise('git', ['config', 'user.name', user.name || user.login], { cwd: process.cwd() });
+      await execFilePromise('git', ['config', 'user.email', user.email || user.login + '@users.noreply.github.com'], { cwd: process.cwd() });
 
       // Stage files and commit
       await execFilePromise('git', ['add', '-A'], { cwd: process.cwd() });
@@ -1095,15 +1095,15 @@ service cloud.firestore {
   app.get('/api/github/oauth/callback', async (req, res) => {
     const { code, state } = req.query as Record<string, string>;
     const origin = getOAuthCallbackUrl((req.headers.origin as string) || '').replace(/\/api\/github\/oauth\/callback$/, '');
-    const redirect = (params: string) => res.redirect(`${origin}/?github=${params}`);
-    if (!code || !state || !consumeOAuthState(state)) return redirect('error=invalid_state');
+    const redirect = (params: string) => { res.redirect(`${origin}/?github=${params}`); };
+    if (!code || !state || !consumeOAuthState(state)) { redirect('error=invalid_state'); return; }
     try {
       const callbackUrl = getOAuthCallbackUrl((req.headers.origin as string) || '');
       const token = await exchangeCodeForToken(code, callbackUrl);
       await storeGitHubToken(token, 'oauth');
-      return redirect('connected');
+      redirect('connected'); return;
     } catch (err: any) {
-      return redirect('error=' + encodeURIComponent(String(err?.message || 'exchange_failed').slice(0, 120)));
+      redirect('error=' + encodeURIComponent(String(err?.message || 'exchange_failed').slice(0, 120))); return;
     }
   });
   app.post('/api/github/connect-pat', async (req, res) => {
@@ -1246,7 +1246,7 @@ service cloud.firestore {
       if (!groqKey) return res.status(400).json({ error: 'No Groq key configured (GROQ_API_KEYS env). Voice transcription needs a free Groq key.' });
       if (!req.body || !(req.body instanceof Buffer) || req.body.length === 0) return res.status(400).json({ error: 'No audio received.' });
       const form = new FormData();
-      form.append('file', new Blob([req.body], { type: (req.headers['content-type'] as string) || 'audio/webm' }), 'voice.webm');
+      form.append('file', new Blob([req.body], { type: (req.headers['content-type']) || 'audio/webm' }), 'voice.webm');
       form.append('model', 'whisper-large-v3-turbo');
       form.append('language', 'bn');
       form.append('response_format', 'json');
@@ -1762,7 +1762,7 @@ service cloud.firestore {
           return this;
         },
         write(chunk: string) {
-          for (const line of String(chunk).split('\n')) {
+          for (const line of chunk.split('\n')) {
             if (!line.startsWith('data: ')) continue;
             try {
               const ev = JSON.parse(line.slice(6));
@@ -1807,7 +1807,7 @@ service cloud.firestore {
           resolve({ summary: chunks.join('').slice(0, 2000) || 'Job finished.', previewUrl, filesChanged, tokenUsage });
         },
       };
-      handleOrchestratedChat({ messages: [{ role: 'user', parts: [{ text: job.prompt }] }], sessionId: job.sessionId }, fakeRes as any).catch((e) => {
+      handleOrchestratedChat({ messages: [{ role: 'user', parts: [{ text: job.prompt }] }], sessionId: job.sessionId }, fakeRes).catch((e) => {
         if (!finished) { finished = true; reject(e); }
       });
     });

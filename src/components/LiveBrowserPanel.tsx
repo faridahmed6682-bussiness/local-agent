@@ -96,14 +96,14 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     if (!isFullscreen) return;
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setIsFullscreen(false); };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    return () => { window.removeEventListener('keydown', onKey); };
   }, [isFullscreen]);
   const frameWrapRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
   const hadFrameRef = useRef(false);
 
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
-  const takenOver = activeTabId ? Boolean(takenOverById[activeTabId]) : false;
+  const takenOver = activeTabId ? takenOverById[activeTabId] : false;
 
   // Keep the URL bar in step with the active tab (agent navigations too).
   const activeTabUrl = activeTab?.url || '';
@@ -162,7 +162,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         setErrorMsg('Could not connect to the live browser stream. Is the browser worker running?');
       }
     };
-    return () => es.close();
+    return () => { es.close(); };
   }, [activeTabId, streamNonce]);
 
   const sendInput = useCallback(async (event: Record<string, any>) => {
@@ -411,7 +411,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           onPointerDown={handleFramePointerDown}
           onKeyDown={handleFrameKeyDown}
           onWheel={handleWheel}
-          onContextMenu={(e) => e.preventDefault()}
+          onContextMenu={(e) => { e.preventDefault(); }}
           className="h-44 sm:h-56 flex items-center justify-center overflow-hidden outline-none focus:ring-1 focus:ring-indigo-500/50 touch-none"
           title={activeTab ? (takenOver ? 'You are driving — click / type to control the page' : 'Agent is driving — click Take over to drive it yourself') : 'No live browser session'}
         >
@@ -429,7 +429,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               <AlertTriangle className="w-6 h-6 text-rose-400 mx-auto mb-1" />
               <p className="text-slate-500 text-[11px]">{errorMsg || 'Live stream unavailable.'}</p>
               <button
-                onClick={() => restartStream()}
+                onClick={() => { restartStream(); }}
                 className="mt-2 px-2.5 py-1 bg-slate-700 hover:bg-slate-600 text-white rounded-md text-[11px] font-semibold transition-colors cursor-pointer inline-flex items-center gap-1"
               >
                 <RefreshCw className="w-3 h-3" />
@@ -457,7 +457,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             <Keyboard className="w-3.5 h-3.5 text-slate-400 flex-shrink-0" />
             <input
               value={typeText}
-              onChange={(e) => setTypeText(e.target.value)}
+              onChange={(e) => { setTypeText(e.target.value); }}
               onKeyDown={(e) => { if (e.key === 'Enter') void handleType(); }}
               placeholder="Type into the page…"
               spellCheck={false}
@@ -498,7 +498,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           return (
             <div
               key={tab.id}
-              onClick={() => onActiveTabChange(tab.id)}
+              onClick={() => { onActiveTabChange(tab.id); }}
               className={cn(
                 "flex items-center gap-1.5 pl-2 pr-1 py-1 rounded-t-lg text-xs cursor-pointer border border-b-0 flex-shrink-0",
                 isActive ? "bg-[#131722] text-white border-slate-700" : "text-slate-400 hover:text-slate-200 border-transparent"
@@ -536,7 +536,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         <Globe className="w-4 h-4 text-slate-400 flex-shrink-0" />
         <input
           value={urlInput}
-          onChange={(e) => setUrlInput(e.target.value)}
+          onChange={(e) => { setUrlInput(e.target.value); }}
           onKeyDown={(e) => { if (e.key === 'Enter') void handleGo(); }}
           placeholder="https://example.com — open in the live browser"
           spellCheck={false}
@@ -582,7 +582,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         )}
         {activeTab && (
           <button
-            onClick={() => setIsFullscreen((v) => !v)}
+            onClick={() => { setIsFullscreen((v) => !v); }}
             className="p-1.5 text-slate-400 hover:text-white rounded-lg transition-colors cursor-pointer"
             title={isFullscreen ? 'Exit fullscreen (Esc)' : 'Fullscreen — fill the whole screen (Esc to exit)'}
           >
@@ -614,7 +614,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         onPointerDown={handleFramePointerDown}
         onKeyDown={handleFrameKeyDown}
         onWheel={handleWheel}
-        onContextMenu={(e) => e.preventDefault()}
+        onContextMenu={(e) => { e.preventDefault(); }}
         className="flex-1 min-h-0 flex items-center justify-center overflow-hidden outline-none focus:ring-1 focus:ring-indigo-500/50 touch-none"
         title={activeTab ? (takenOver ? 'You are driving — click / type to control the page' : 'Agent is driving — click Take over to drive it yourself') : 'Start a live browser session above'}
       >
@@ -641,7 +641,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             <p className="text-slate-300 text-sm font-semibold mb-1">Live stream unavailable</p>
             <p className="text-slate-500 text-xs leading-relaxed">{errorMsg || 'The browser worker did not return frames.'}</p>
             <button
-              onClick={() => restartStream()}
+              onClick={() => { restartStream(); }}
               className="mt-3 px-3 py-1.5 bg-slate-700 hover:bg-slate-600 text-white rounded-lg text-xs font-semibold transition-colors cursor-pointer inline-flex items-center gap-1.5"
             >
               <RefreshCw className="w-3.5 h-3.5" />
@@ -666,11 +666,11 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           <Keyboard className="w-4 h-4 text-slate-400 flex-shrink-0" />
           <input
             value={typeText}
-            onChange={(e) => setTypeText(e.target.value)}
+            onChange={(e) => { setTypeText(e.target.value); }}
             onKeyDown={(e) => { if (e.key === 'Enter') void handleType(); }}
             placeholder="Type into the page…"
             spellCheck={false}
-            disabled={takenOver === false && isAgentRunning}
+            disabled={!takenOver && isAgentRunning}
             className="flex-1 min-w-[140px] bg-[#131722] border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-indigo-400 disabled:opacity-50"
           />
           <button

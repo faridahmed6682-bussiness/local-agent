@@ -93,7 +93,7 @@ function saveUsageSoon(): void {
       .then(() => fs.writeFile(USAGE_FILE, JSON.stringify(Object.fromEntries(usageByModel), null, 2), 'utf-8'))
       // LOW bug (silent write failure): the old `.catch(() => {})` dropped
       // usage data without a trace. Log it as an error.
-      .catch((e) => console.error('[router] Failed to persist usage:', e));
+      .catch((e) => { console.error('[router] Failed to persist usage:', e); });
   }, 5000);
   saveTimer.unref?.();
 }
@@ -355,7 +355,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         await recordRouterKeyFailure(key.id, isTimeout ? 408 : undefined, null, err?.message || '');
         lastErr = err;
       }
-      void modelUnavailable;
+      modelUnavailable;
     }
   }
   throw lastErr;
@@ -380,8 +380,8 @@ export async function routerStatus(): Promise<{
 // ---------------------------------------------------------------------------
 export function mountRouter(app: Express): void {
   const requireRouterKey = (req: Request, res: ExpressResponse, next: () => void): void => {
-    const auth = String(req.headers.authorization || '');
-    if (auth === `Bearer ${getRouterApiKey()}`) return next();
+    const auth = req.headers.authorization || '';
+    if (auth === `Bearer ${getRouterApiKey()}`) { next(); return; }
     res.status(401).json({ error: { message: 'Invalid router API key. Set ROUTER_API_KEY env (or use the agent itself, which calls this endpoint internally).', type: 'invalid_request_error' } });
   };
 
@@ -421,7 +421,7 @@ export function mountRouter(app: Express): void {
         }
         // Fallback: pipe the web stream.
         const nodeStream = (Response as any).prototype;
-        void nodeStream;
+        nodeStream;
         res.status(502).json({ error: { message: 'Upstream stream could not be relayed.', type: 'server_error' } });
         return;
       }

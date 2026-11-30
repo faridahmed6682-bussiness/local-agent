@@ -59,7 +59,7 @@ async function googleFetch(url: string, opts: RequestInit = {}): Promise<any> {
   let body: any = text;
   try { body = JSON.parse(text); } catch { /* plain text */ }
   if (!res.ok) {
-    throw new Error(`Google API error (HTTP ${res.status}): ${String(text).slice(0, 200)}`);
+    throw new Error(`Google API error (HTTP ${res.status}): ${text.slice(0, 200)}`);
   }
   return body;
 }

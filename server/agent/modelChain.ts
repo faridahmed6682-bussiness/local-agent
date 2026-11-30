@@ -642,7 +642,7 @@ export function noteModelAttempt(model: string, keyId?: string): void {
     if (openRouterPoolDay.dayKey !== day) openRouterPoolDay = { dayKey: day, count: 0 };
     openRouterPoolDay.count++;
   }
-  void keyId; // per-key rotation is tracked by the orchestrator's key pool
+  keyId; // per-key rotation is tracked by the orchestrator's key pool
 }
 
 export function recordModelSuccess(model: string): void {

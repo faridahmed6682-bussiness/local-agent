@@ -112,16 +112,16 @@ export const GitHubConnectButton: React.FC = () => {
         <span className="hidden sm:inline">Connect GitHub</span>
       </button>
       {notice && (
-        <span className="fixed bottom-4 right-4 z-50 px-3 py-2 bg-emerald-600 text-white text-xs rounded-xl shadow-lg" onClick={() => setNotice(null)}>
+        <span className="fixed bottom-4 right-4 z-50 px-3 py-2 bg-emerald-600 text-white text-xs rounded-xl shadow-lg" onClick={() => { setNotice(null); }}>
           {notice}
         </span>
       )}
       {open && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={() => setOpen(false)}>
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5" onClick={(e) => e.stopPropagation()}>
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={() => { setOpen(false); }}>
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5" onClick={(e) => { e.stopPropagation(); }}>
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-white font-bold flex items-center gap-2"><Github className="w-5 h-5" /> Connect GitHub</h3>
-              <button onClick={() => setOpen(false)} className="text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
+              <button onClick={() => { setOpen(false); }} className="text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
             </div>
             <p className="text-xs text-slate-400 mb-4 leading-relaxed">
               One click to connect — after that, every push is one click. The token is stored encrypted on the server, never shown anywhere.
@@ -141,7 +141,7 @@ export const GitHubConnectButton: React.FC = () => {
                 <input
                   type="password"
                   value={pat}
-                  onChange={(e) => setPat(e.target.value)}
+                  onChange={(e) => { setPat(e.target.value); }}
                   placeholder="ghp_… / github_pat_… (repo scope)"
                   className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2.5 text-sm text-white placeholder:text-slate-500 focus:outline-none mb-3"
                 />
