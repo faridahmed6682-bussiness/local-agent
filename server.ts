@@ -34,6 +34,7 @@ import { deployHtmlFile } from './server/agent/websiteDeployer.ts';
 import { initModelChain, getChainForTask, catalogStatus, modelChainStatus } from './server/agent/modelChain.ts';
 import { wireNexusScheduler } from './server/agent/nexusTools.ts';
 import { readUserMemory, appendUserMemory, setUserMemory, loadChat, listChats, listProjects, cloneProject, exportBackup } from './server/agent/memory.ts';
+import { listVersions, restoreVersion } from './server/agent/versions.ts';
 import { readLessons } from './server/agent/lessons.ts';
 import { createJob, listJobs, getJob, cancelJob, startJobWorker, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
@@ -1295,6 +1296,28 @@ service cloud.firestore {
       res.json({ success: true, ...cloned });
     } catch (e: any) {
       res.status(500).json({ error: e?.message || 'Clone failed.' });
+    }
+  });
+  // ---- S1: Version checkpoints + restore (AI Studio-style Versions) ----
+  // Snapshots live in data/versions/<sessionId>/<versionId>/ (see
+  // server/agent/versions.ts). List is newest-first; restore copies the
+  // snapshot back over projects/<id>/ (pre-restore state auto-saved).
+  // These sit under the /api requireServerAuth mount above, like the
+  // other /api/projects routes.
+  app.get('/api/projects/:id/versions', async (req, res) => {
+    try {
+      res.json({ versions: await listVersions(req.params.id) });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || 'Could not list versions.' });
+    }
+  });
+  app.post('/api/projects/:id/versions/:v/restore', async (req, res) => {
+    try {
+      const restored = await restoreVersion(req.params.id, req.params.v);
+      if (!restored) return res.status(404).json({ error: 'Version not found.' });
+      res.json({ success: true, version: restored, previewUrl: `/projects/${req.params.id}/index.html` });
+    } catch (e: any) {
+      res.status(400).json({ error: e?.message || 'Restore failed.' });
     }
   });
   app.get('/api/backup', async (_req, res) => {
