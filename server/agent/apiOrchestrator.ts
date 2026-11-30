@@ -17,8 +17,8 @@ import { readLessons, recordLesson } from "./lessons.ts";
 import { newTurnUsage, addLlmStep, addToolCall, usageTotals, recordTurnUsage, costTierOfModel, estimateTokens, toolsSchemaTokensEstimate, sessionUsageSummary, type TurnUsage } from "./usage.ts";
 import { parseSseUsageChunk } from "../router/index.ts";
 import { tryRunParallelBuild, clearParallelBuildForSession } from "./parallelBuild.ts";
-import { describeImage, describeLiveView, asksAboutImage } from "./vision.ts";
-import { getLiveFrame } from "./browserWorker.ts";
+import { describeImage, describeLiveView, visualQACheck, asksAboutImage } from "./vision.ts";
+import { getLiveFrame, getScreenshot } from "./browserWorker.ts";
 import { CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import {
   getChainForTask, nextAfterFailure, noteModelAttempt, recordModelSuccess, recordModelFailure,
@@ -1860,6 +1860,56 @@ function truncateToolOutput(value: unknown): string {
     `\n…[truncated: ${text.length - TOOL_RESULT_MAX_CHARS} more chars omitted — use grep_search / view_file on a narrow target instead of dumping whole files]`;
 }
 
+// S4 Visual QA: screenshot the live preview via the browser worker and
+// have the cheap free vision chain judge it for visible defects (layout
+// breaks, overflow, unreadable text, misalignment). Runs ONLY after the
+// deterministic checks passed — a page that does not load is repaired
+// first, not screenshotted. NEVER fails verification on its own: worker
+// down / unconfigured, no public URL for the worker to reach, oversize
+// screenshot, or a vision error all degrade to { ran: false } and the
+// deterministic result stands, so visual QA can never break a build turn.
+// The screenshot URL must be public — the worker is a separate server and
+// cannot load localhost or a relative path — so the base resolves like
+// resolveBrowserOpenUrl: request origin, then RENDER_EXTERNAL_URL /
+// SITE_URL / PUBLIC_URL. One QA call per verification at most; repair
+// rounds (max 2) bound it per turn.
+// Exported for the visual-QA proof (scripts/visual-qa-proof.mts).
+export async function runVisualQA(
+  targetUrl: string,
+  sendEvent: (data: any) => void,
+  execCtx: ToolExecutionContext
+): Promise<{ ran: boolean; passed: boolean; brief: string }> {
+  const skipped = (reason: string): { ran: boolean; passed: boolean; brief: string } => {
+    console.warn(`[visual-qa] skipped: ${reason}`);
+    return { ran: false, passed: true, brief: '' };
+  };
+  try {
+    const base = (execCtx.origin || process.env.RENDER_EXTERNAL_URL || process.env.SITE_URL || process.env.PUBLIC_URL || '').trim().replace(/\/+$/, '');
+    const publicUrl = targetUrl.startsWith('http://') || targetUrl.startsWith('https://')
+      ? targetUrl
+      : base
+        ? `${base}${targetUrl.startsWith('/') ? targetUrl : `/${targetUrl}`}`
+        : '';
+    if (!publicUrl) return skipped('no public URL for the preview (no request origin and no RENDER_EXTERNAL_URL/SITE_URL/PUBLIC_URL)');
+    const shot = await getScreenshot(publicUrl);
+    const b64 = String(shot.jpegBase64 || '');
+    const byteLen = Math.floor(b64.length * 0.75);
+    if (!b64 || byteLen > LIVE_VIEW_MAX_FRAME_BYTES) {
+      return skipped(!b64 ? 'worker returned an empty screenshot' : `screenshot too large for vision (${Math.round(byteLen / 1024)} KB > ${Math.round(LIVE_VIEW_MAX_FRAME_BYTES / 1024)} KB cap)`);
+    }
+    const qa = await visualQACheck(b64, `live preview of ${targetUrl}`);
+    if (execCtx.usageLedger) {
+      addLlmStep(execCtx.usageLedger, { kind: 'vision', agent: 'vision', model: qa.model, tier: costTierOfModel(qa.model), promptTokens: qa.usage?.prompt_tokens ?? 1000, completionTokens: qa.usage?.completion_tokens ?? estimateTokens(qa.findings), estimated: !qa.usage, note: 'visual QA after verify_live_preview' });
+    }
+    if (qa.passed) return { ran: true, passed: true, brief: '' };
+    sendEvent({ type: 'action', action: `👁️ Visual QA found issues in the live preview — repair round next...` });
+    return { ran: true, passed: false, brief: qa.findings.slice(0, 1200) };
+  } catch (err: any) {
+    // Worker down, no key, timeout, vision chain exhausted — degrade.
+    return skipped(err?.message || String(err));
+  }
+}
+
 // Deterministic build verification: live-preview check of the built site.
 async function verifyBuiltSite(
   targetUrl: string,
@@ -1869,7 +1919,14 @@ async function verifyBuiltSite(
   try {
     const result: any = await executeToolWithLiveEvents('verify_live_preview', { targetUrl, checkAssets: true }, sendEvent, execCtx);
     if (result?.ok) {
-      return { ok: true, brief: `Preview OK (HTTP ${result.status}, ${result.htmlBytes} bytes, ${result.scriptsChecked} inline scripts, ${result.assetsCheckedCount} assets).` };
+      // S4: deterministic checks passed — now LOOK at the page. Visual
+      // findings feed the same repair rounds as a failed check: the brief
+      // goes back to the model with the usual "fix every issue" prompt.
+      const visual = await runVisualQA(targetUrl, sendEvent, execCtx);
+      if (visual.ran && !visual.passed) {
+        return { ok: false, brief: `Preview loads OK (HTTP ${result.status}, ${result.htmlBytes} bytes), but VISUAL QA found issues:\n- ${visual.brief}` };
+      }
+      return { ok: true, brief: `Preview OK (HTTP ${result.status}, ${result.htmlBytes} bytes, ${result.scriptsChecked} inline scripts, ${result.assetsCheckedCount} assets)${visual.ran ? ' — visual QA passed.' : ''}` };
     }
     const problems: string[] = [];
     if (result?.error) problems.push(`fetch error: ${result.error}`);
@@ -3871,6 +3928,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           : seededActive;
         return {
           sessionId,
+          // S4 visual QA: the request origin resolves the public preview
+          // URL for the remote browser worker's screenshot.
+          origin: (req as any).origin,
           liveSessions,
           liveSessionId: activeTab?.id,
           liveSessionUrl: activeTab?.url,
