@@ -1,0 +1,367 @@
+// S4 visual-QA proof — mocks/stubs ONLY, no real API keys, no network.
+// Run: npx tsx scripts/visual-qa-proof.mts
+// Proves the verify-loop visual QA (server/agent/apiOrchestrator.ts
+// runVisualQA + server/agent/vision.ts visualQACheck):
+//  1. No public URL for the preview (no request origin, no
+//     RENDER_EXTERNAL_URL/SITE_URL/PUBLIC_URL) -> skipped ({ ran: false }),
+//     no throw, no vision call.
+//  2. Public URL via request origin but the browser worker is not
+//     configured -> skipped ({ ran: false }), no throw.
+//  3. Worker configured (stubbed /api/screenshot) + vision stub answers
+//     ISSUES: -> { ran: true, passed: false }, the finding is in the
+//     brief, and a "Visual QA found issues" action event is emitted.
+//  4. Same setup but vision answers PASS -> { ran: true, passed: true },
+//     empty brief, no issues event.
+//  5. Worker screenshot endpoint fails (HTTP 500) -> skipped
+//     ({ ran: false }), no throw — visual QA never breaks a build turn.
+//  6. visualQACheck verdict parsing: a PASS reply passes, an ISSUES:
+//     reply fails with the marker stripped from the findings.
+import assert from 'node:assert';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
+// --- Fake keys (obviously not real) ---------------------------------------
+process.env.GEMINI_API_KEYS = 'AIzaFAKEKEYONE';
+delete process.env.GROQ_API_KEYS;
+delete process.env.OPENROUTER_API_KEYS;
+delete process.env.OPENROUTER_API_KEY;
+delete process.env.FREE_LLM_API_URL;
+delete process.env.FREE_LLM_API_KEY;
+delete process.env.GEMINI_API_KEY; // no studio fallback
+process.env.FREE_LLM_API_ROUTING = 'off'; // routeTurnModel -> configured model
+delete process.env.RENDER_EXTERNAL_URL;
+delete process.env.SITE_URL;
+delete process.env.PUBLIC_URL;
+delete process.env.BROWSER_WORKER_URL;
+delete process.env.BROWSER_WORKER_KEY;
+
+const { runVisualQA } = await import('../server/agent/apiOrchestrator.ts');
+const { visualQACheck } = await import('../server/agent/vision.ts');
+
+// Tiny 1x1 white JPEG (base64) — the vision call is stubbed, so the pixels
+// do not matter; it only has to pass the size cap and be non-empty.
+const FAKE_JPEG_B64 =
+  '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAUAQEAAAAAAAAAAAAAAAAAAAAA/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AvwH/2Q==';
+
+let passed = 0;
+const ok = async (name: string, fn: () => Promise<void> | void) => {
+  await fn();
+  passed++;
+  console.log(`  PASS ${name}`);
+};
+
+const realFetch = globalThis.fetch;
+
+function collectEvents() {
+  const events: any[] = [];
+  return { events, sendEvent: (e: any) => { events.push(e); } };
+}
+
+// Stub fetch: the worker screenshot endpoint + the Gemini OpenAI-compatible
+// endpoint the embedded router calls for the vision chain. Anything else is
+// an error — the proof must not touch the real network.
+function makeFetchStub(opts: { screenshot?: 'ok' | 'fail'; visionText: string; visionCalls: { n: number } }) {
+  return (async (input: any, init?: any) => {
+    const url = String(input);
+    if (url.startsWith('https://worker.test/api/screenshot')) {
+      if (opts.screenshot === 'fail') {
+        return new Response('worker exploded', { status: 500 });
+      }
+      return new Response(JSON.stringify({ jpegBase64: FAKE_JPEG_B64, width: 1280, height: 800 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.startsWith('https://generativelanguage.googleapis.com/v1beta/openai/')) {
+      if (url.includes('/models')) {
+        return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      opts.visionCalls.n++;
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: opts.visionText }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 1100, completion_tokens: 25, total_tokens: 1125 },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    throw new Error('Unexpected fetch: ' + url);
+  }) as any;
+}
+
+try {
+  // --- 1. No public URL -> skipped -----------------------------------------
+  console.log('runVisualQA degradation:');
+  await ok('no public URL (no origin, no env) -> { ran: false }, no fetch at all', async () => {
+    const calls = { n: 0 };
+    globalThis.fetch = makeFetchStub({ screenshot: 'ok', visionText: 'PASS', visionCalls: calls });
+    const { events, sendEvent } = collectEvents();
+    const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof' } as any);
+    assert.deepEqual(r, { ran: false, passed: true, brief: '' });
+    assert.equal(calls.n, 0, 'vision must not be called when there is no public URL');
+    assert.equal(events.length, 0);
+  });
+
+  // --- 2. Worker not configured -> skipped ----------------------------------
+  await ok('public URL via origin but worker unconfigured -> { ran: false }, no throw', async () => {
+    const calls = { n: 0 };
+    globalThis.fetch = makeFetchStub({ screenshot: 'ok', visionText: 'PASS', visionCalls: calls });
+    const { events, sendEvent } = collectEvents();
+    const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof', origin: 'https://site.test' } as any);
+    assert.deepEqual(r, { ran: false, passed: true, brief: '' });
+    assert.equal(calls.n, 0, 'vision must not be called when the worker is down/unconfigured');
+    assert.equal(events.length, 0);
+  });
+
+  // Worker configured from here on (stubbed URL + fake key).
+  process.env.BROWSER_WORKER_URL = 'https://worker.test';
+  process.env.BROWSER_WORKER_KEY = 'fake-key-for-proof-only';
+
+  // --- 3. Vision finds issues -> repair signal ------------------------------
+  await ok('ISSUES verdict -> { ran: true, passed: false }, finding in brief + action event', async () => {
+    const calls = { n: 0 };
+    globalThis.fetch = makeFetchStub({
+      screenshot: 'ok',
+      visionText: 'ISSUES:\n- hero heading overlaps the nav button\n- footer text is clipped on the right edge',
+      visionCalls: calls,
+    });
+    const { events, sendEvent } = collectEvents();
+    const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof', origin: 'https://site.test' } as any);
+    assert.equal(r.ran, true);
+    assert.equal(r.passed, false);
+    assert.ok(r.brief.includes('hero heading overlaps the nav button'), `brief missing finding: ${r.brief}`);
+    assert.ok(r.brief.includes('footer text is clipped'), `brief missing finding: ${r.brief}`);
+    assert.equal(calls.n, 1, `expected exactly 1 vision call, got ${calls.n}`);
+    assert.ok(
+      events.some((e) => e.type === 'action' && typeof e.action === 'string' && e.action.includes('Visual QA found issues')),
+      'expected a "Visual QA found issues" action event',
+    );
+  });
+
+  // --- 4. Vision passes -> no repair -----------------------------------------
+  await ok('PASS verdict -> { ran: true, passed: true }, empty brief, no event', async () => {
+    const calls = { n: 0 };
+    globalThis.fetch = makeFetchStub({ screenshot: 'ok', visionText: 'PASS', visionCalls: calls });
+    const { events, sendEvent } = collectEvents();
+    const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof', origin: 'https://site.test' } as any);
+    assert.deepEqual(r, { ran: true, passed: true, brief: '' });
+    assert.equal(calls.n, 1);
+    assert.equal(events.length, 0);
+  });
+
+  // --- 5. Worker screenshot fails -> skipped ----------------------------------
+  await ok('screenshot endpoint HTTP 500 -> { ran: false }, no throw, no vision call', async () => {
+    const calls = { n: 0 };
+    globalThis.fetch = makeFetchStub({ screenshot: 'fail', visionText: 'PASS', visionCalls: calls });
+    const { events, sendEvent } = collectEvents();
+    const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof', origin: 'https://site.test' } as any);
+    assert.deepEqual(r, { ran: false, passed: true, brief: '' });
+    assert.equal(calls.n, 0, 'vision must not be called when the screenshot fails');
+    assert.equal(events.length, 0);
+  });
+
+  // --- 6. visualQACheck verdict parsing ---------------------------------------
+  console.log('visualQACheck parsing:');
+  await ok('PASS reply -> passed:true, empty findings', async () => {
+    const calls = { n: 0 };
+    globalThis.fetch = makeFetchStub({ screenshot: 'ok', visionText: 'PASS', visionCalls: calls });
+    const qa = await visualQACheck(FAKE_JPEG_B64, 'proof page');
+    assert.equal(qa.passed, true);
+    assert.equal(qa.findings, '');
+    assert.equal(calls.n, 1);
+  });
+  await ok('ISSUES: reply -> passed:false, marker stripped from findings', async () => {
+    const calls = { n: 0 };
+    globalThis.fetch = makeFetchStub({ screenshot: 'ok', visionText: 'ISSUES:\n- text overflows the card on mobile', visionCalls: calls });
+    const qa = await visualQACheck(FAKE_JPEG_B64, 'proof page');
+    assert.equal(qa.passed, false);
+    assert.ok(qa.findings.includes('text overflows the card on mobile'));
+    assert.ok(!qa.findings.startsWith('ISSUES:'), 'ISSUES: marker must be stripped');
+    assert.equal(calls.n, 1);
+  });
+
+  // --- 7. End-to-end: visual findings drive a repair round -----------------
+  // Scripted model writes a small page, says done; deterministic verify
+  // passes, vision says ISSUES -> a repair round runs (model writes the
+  // fix); verify re-runs, vision says PASS -> done. The reviewer pass also
+  // runs (verification failed-and-was-fixed) and approves. Mirrors
+  // scripts/reviewer-gate-proof.mts: stubbed OpenRouter provider, fake key,
+  // local 127.0.0.1 file serving for verify_live_preview.
+  console.log('end-to-end turn (stubbed OpenRouter, fake key):');
+  const SMALL_HTML =
+    '<!DOCTYPE html>\n<html lang="en">\n<head><meta charset="utf-8"><title>Tiny proof page</title></head>\n' +
+    '<body>\n<h1>Hello from the proof</h1>\n<p>' + 'Small clean build. '.repeat(20) + '</p>\n</body>\n</html>';
+  const FIXED_HTML = SMALL_HTML.replace('Hello from the proof', 'Hello from the proof (fixed)');
+
+  const sseText = (content: string): string =>
+    `data: ${JSON.stringify({ choices: [{ delta: { content }, finish_reason: null }] })}\n\n` +
+    `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n` +
+    `data: [DONE]\n\n`;
+  const sseToolCall = (id: string, name: string, args: any): string =>
+    `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id, type: 'function', function: { name, arguments: JSON.stringify(args) } }] }, finish_reason: null }] })}\n\n` +
+    `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n` +
+    `data: [DONE]\n\n`;
+  function sseResponse(body: string): Response {
+    return new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+  }
+
+  const sessionE2E = 'visual-qa-proof-turn';
+  const writeCall = (html: string) =>
+    sseToolCall(`call-write-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, 'write_to_file', {
+      TargetFile: `projects/${sessionE2E}/index.html`,
+      CodeContent: html,
+      Description: 'Proof page write',
+    });
+  const planCall = () => sseToolCall('call-plan-e2e', 'read_skill', { SkillName: 'list' });
+
+  // Snapshot the tracked files deployHtmlFile overwrites (global projects/).
+  const tracked = ['projects/index.html', 'projects/manifest.webmanifest', 'projects/sw.js'];
+  const snapshots = new Map<string, string | null>();
+  for (const f of tracked) {
+    snapshots.set(f, await fs.readFile(path.resolve(process.cwd(), f), 'utf-8').catch(() => null));
+  }
+  const lessonsBefore = await fs.readFile(path.resolve(process.cwd(), 'data/lessons.md'), 'utf-8').catch(() => null);
+  // Stash for the finally cleanup below.
+  (globalThis as any).__visualQaProofCleanup = async () => {
+    for (const [f, content] of snapshots) {
+      if (content !== null) await fs.writeFile(path.resolve(process.cwd(), f), content, 'utf-8').catch(() => {});
+    }
+    await fs.rm(path.resolve(process.cwd(), 'projects', sessionE2E), { recursive: true, force: true }).catch(() => {});
+    await fs.rm(path.resolve(process.cwd(), 'data', 'chats', `${sessionE2E}.json`), { force: true }).catch(() => {});
+    await fs.rm(path.resolve(process.cwd(), 'data', 'versions', sessionE2E), { recursive: true, force: true }).catch(() => {});
+    if (lessonsBefore !== null) {
+      await fs.writeFile(path.resolve(process.cwd(), 'data/lessons.md'), lessonsBefore, 'utf-8').catch(() => {});
+    }
+  };
+
+  const { handleOrchestratedChat } = await import('../server/agent/apiOrchestrator.ts');
+  const fakeKey = {
+    id: 'fake-openrouter-1',
+    provider: 'openrouter',
+    name: 'Fake OpenRouter',
+    apiKey: 'sk-fake-key-for-proof-only',
+    model: 'fake/test-model-free',
+    isActive: true,
+    rpmLimit: 60,
+  } as any;
+
+  function runTurn(sessionId: string, text: string): Promise<any[]> {
+    return new Promise((resolve, reject) => {
+      const events: any[] = [];
+      const timer = setTimeout(() => reject(new Error(`turn "${text}" timed out after 120s`)), 120_000);
+      const res: any = {
+        setHeader() {},
+        on() {},
+        once() {},
+        write(chunk: string) {
+          for (const line of String(chunk).split('\n')) {
+            if (!line.startsWith('data: ')) continue;
+            try { events.push(JSON.parse(line.slice(6))); } catch { /* heartbeat */ }
+          }
+        },
+        end() { clearTimeout(timer); resolve(events); },
+      };
+      handleOrchestratedChat(
+        { messages: [{ role: 'user', parts: [{ text }] }], userKeys: [fakeKey], sessionId, origin: 'https://site.test' },
+        res,
+      ).catch((err: any) => { clearTimeout(timer); reject(err); });
+    });
+  }
+
+  // Prior build so the reviewer gate's "first build" condition stays off;
+  // the reviewer still runs because verification failed-and-was-fixed.
+  await fs.mkdir(path.resolve(process.cwd(), 'projects', sessionE2E), { recursive: true });
+  await fs.writeFile(
+    path.resolve(process.cwd(), 'projects', sessionE2E, 'index.html'),
+    '<!DOCTYPE html><html><head><title>Prior</title></head><body><h1>Prior build</h1></body></html>',
+    'utf-8',
+  );
+  const reviewerE2E = { n: 0 };
+  const visionE2E = { n: 0 };
+  const queue = [
+    planCall(),
+    writeCall(SMALL_HTML),
+    sseText('Done — tiny page built.'),
+    writeCall(FIXED_HTML),
+    sseText('Fixed the visual issues.'),
+  ];
+  globalThis.fetch = (async (input: any, init?: any) => {
+    const url = String(input);
+    if (url === 'https://openrouter.ai/api/v1/models') {
+      return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url === 'https://openrouter.ai/api/v1/chat/completions') {
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      if (body.stream === false) {
+        reviewerE2E.n++;
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: 'APPROVED' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 100, completion_tokens: 1, total_tokens: 101 },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (body.stream === true) {
+        const next = queue.shift();
+        if (next !== undefined) return sseResponse(next);
+        return sseResponse(sseText('Done.'));
+      }
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: 'Stub plan: build the page, then verify.' }, finish_reason: 'stop' }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.startsWith('https://worker.test/api/screenshot')) {
+      return new Response(JSON.stringify({ jpegBase64: FAKE_JPEG_B64, width: 1280, height: 800 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.startsWith('https://generativelanguage.googleapis.com/v1beta/openai/')) {
+      if (url.includes('/models')) {
+        return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      visionE2E.n++;
+      // First visual QA (after the first build) finds an issue; the
+      // re-check after the repair passes.
+      const visionText = visionE2E.n === 1
+        ? 'ISSUES:\n- hero heading overlaps the nav button'
+        : 'PASS';
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: visionText }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 1100, completion_tokens: 25, total_tokens: 1125 },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.startsWith('http://127.0.0.1:')) {
+      const pathname = new URL(url).pathname;
+      if (pathname.startsWith('/projects/')) {
+        const file = await fs.readFile(path.resolve(process.cwd(), `.${pathname}`), 'utf-8').catch(() => null);
+        if (file === null) return new Response('not found', { status: 404 });
+        return new Response(file, { status: 200, headers: { 'Content-Type': 'text/html' } });
+      }
+      return new Response('', { status: 200 });
+    }
+    throw new Error('Unexpected fetch: ' + url);
+  }) as any;
+
+  const eventsE2E = await runTurn(sessionE2E, 'build a tiny landing page');
+  await ok('visual ISSUES fail verification -> repair round runs, fix written, re-check PASS -> done', async () => {
+    assert.equal(visionE2E.n, 2, `expected 2 vision calls (fail + re-check), got ${visionE2E.n}`);
+    assert.equal(reviewerE2E.n, 1, `expected 1 reviewer call (failed-and-fixed), got ${reviewerE2E.n}`);
+    assert.ok(
+      eventsE2E.some((e) => e.type === 'action' && typeof e.action === 'string' && e.action.includes('Visual QA found issues')),
+      'expected a "Visual QA found issues" action event',
+    );
+    assert.ok(
+      eventsE2E.some((e) => e.type === 'action' && typeof e.action === 'string' && e.action.includes('Verification failed')),
+      'expected a verification-failed repair action event',
+    );
+    assert.ok(eventsE2E.find((e) => e.type === 'done'), 'expected a done event');
+    const finalHtml = await fs.readFile(path.resolve(process.cwd(), 'projects', sessionE2E, 'index.html'), 'utf-8');
+    assert.ok(finalHtml.includes('(fixed)'), 'expected the repair round to have written the fixed page');
+  });
+} finally {
+  globalThis.fetch = realFetch;
+  delete process.env.BROWSER_WORKER_URL;
+  delete process.env.BROWSER_WORKER_KEY;
+  if ((globalThis as any).__visualQaProofCleanup) {
+    await (globalThis as any).__visualQaProofCleanup();
+    delete (globalThis as any).__visualQaProofCleanup;
+  }
+}
+
+console.log(`\nVISUAL-QA PROOF (S4): ${passed} checks passed, 0 failed.`);
