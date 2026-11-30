@@ -40,7 +40,8 @@ import {
   Pencil,
   Save,
   AlertTriangle,
-  X
+  X,
+  History
 } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { motion, AnimatePresence } from 'motion/react';
@@ -282,6 +283,73 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   // C-MED-9: whether a real checkpoint exists for this session (drives the
   // Restore button — it only renders when there is something to restore).
   const [hasCheckpoint, setHasCheckpoint] = useState(false);
+  // S1: per-turn version checkpoints (server snapshots of
+  // projects/<sessionId>/, newest first) + 1-click restore.
+  interface ProjectVersion {
+    id: string;
+    createdAt: number;
+    label: string;
+    files: number;
+    sizeBytes: number;
+  }
+  const [versions, setVersions] = useState<ProjectVersion[]>([]);
+  const [versionsLoading, setVersionsLoading] = useState(false);
+  const [restoringVersionId, setRestoringVersionId] = useState<string | null>(null);
+  const [versionNotice, setVersionNotice] = useState<string | null>(null);
+  const loadVersions = async (sessionId: string) => {
+    setVersionsLoading(true);
+    try {
+      const res = await fetch(`/api/projects/${encodeURIComponent(sessionId)}/versions`);
+      const data = await res.json();
+      setVersions(Array.isArray(data.versions) ? data.versions : []);
+    } catch {
+      setVersions([]);
+    } finally {
+      setVersionsLoading(false);
+    }
+  };
+  // Refresh the list whenever the Artifacts tab opens for a session —
+  // a turn that just finished has already snapshotted on the server.
+  useEffect(() => {
+    if (activeCoderTab !== 'artifacts' || !currentSessionId) {
+      if (!currentSessionId) setVersions([]);
+      return;
+    }
+    loadVersions(currentSessionId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeCoderTab, currentSessionId]);
+  const handleRestoreVersion = async (version: ProjectVersion) => {
+    if (!currentSessionId || restoringVersionId) return;
+    setRestoringVersionId(version.id);
+    setVersionNotice(null);
+    try {
+      const res = await fetch(
+        `/api/projects/${encodeURIComponent(currentSessionId)}/versions/${encodeURIComponent(version.id)}/restore`,
+        { method: 'POST' },
+      );
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Restore failed.');
+      // Preview remount: the iframe renders currentSessionHtml via
+      // srcDoc when set, so sync it from the restored index.html, then
+      // bump previewKey so the URL-served iframe reloads too.
+      try {
+        const htmlRes = await fetch(`/projects/${encodeURIComponent(currentSessionId)}/index.html?restore=${version.id}`);
+        if (htmlRes.ok) {
+          const html = await htmlRes.text();
+          onArtifactSaved?.(sessionIndexPath, html);
+        }
+      } catch { /* preview sync is best-effort — disk restore already succeeded */ }
+      setPreviewKey((k) => k + 1);
+      setVersionNotice('✅ ভার্সন ফিরিয়ে আনা হয়েছে — প্রিভিউ আপডেট হচ্ছে');
+      setTimeout(() => setVersionNotice(null), 4000);
+      await loadVersions(currentSessionId);
+    } catch (err: any) {
+      setVersionNotice(`⚠ ফেরানো যায়নি: ${err?.message || 'অজানা ত্রুটি'}`);
+      setTimeout(() => setVersionNotice(null), 4000);
+    } finally {
+      setRestoringVersionId(null);
+    }
+  };
   // C-HIGH-1: the session-scoped index.html path — the Artifacts tree
   // entry and the edit-save target for this session's site, so an edit
   // never lands in another session's (or the shared) projects/index.html.
@@ -1681,6 +1749,71 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     </span>
                   </button>
                 ))}
+
+              {/* S1: Version checkpoints — one snapshot per build turn,
+                  newest first, 1-click restore. 360px-safe: full-width
+                  column on mobile, buttons wrap, labels truncate. */}
+              <div className="border-t border-slate-800 pt-3 mt-1">
+                <div className="flex items-center justify-between px-2 mb-2">
+                  <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
+                    <History className="w-3.5 h-3.5 text-amber-400" />
+                    ভার্সন
+                  </span>
+                  <button
+                    onClick={() => currentSessionId && loadVersions(currentSessionId)}
+                    className="text-[10px] text-slate-400 hover:text-slate-200 flex items-center gap-1 cursor-pointer"
+                    title="ভার্সন তালিকা রিফ্রেশ করুন"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span>রিফ্রেশ</span>
+                  </button>
+                </div>
+                <p className="text-[10px] text-slate-500 px-2 mb-2 leading-relaxed">
+                  প্রতিটি টার্নের পর প্রজেক্টের একটি কপি সংরক্ষিত হয় (সর্বোচ্চ ২০টি)। যেকোনো ভার্সনে ফিরতে “ফেরান” চাপুন।
+                </p>
+                {versionNotice && (
+                  <p className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg px-2.5 py-1.5 mx-1 mb-2 break-words">
+                    {versionNotice}
+                  </p>
+                )}
+                {!currentSessionId ? (
+                  <p className="text-[11px] text-slate-500 px-2">এখনো কোনো প্রজেক্ট বানানো হয়নি।</p>
+                ) : versionsLoading && versions.length === 0 ? (
+                  <p className="text-[11px] text-slate-500 px-2">ভার্সন লোড হচ্ছে…</p>
+                ) : versions.length === 0 ? (
+                  <p className="text-[11px] text-slate-500 px-2">এখনো কোনো ভার্সন নেই — প্রথম বিল্ড শেষ হলে এখানে দেখা যাবে।</p>
+                ) : (
+                  <div className="space-y-1">
+                    {versions.map((v, idx) => (
+                      <div
+                        key={v.id}
+                        className="w-full px-2.5 py-2 rounded-xl bg-slate-800/40 border border-slate-800 flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-semibold text-slate-200 truncate">
+                            ভার্সন {versions.length - idx}
+                            {idx === 0 && <span className="ml-1.5 text-[9px] px-1.5 py-0.5 rounded bg-emerald-600/20 text-emerald-300 font-bold">সর্বশেষ</span>}
+                          </div>
+                          <div className="text-[10px] text-slate-400 truncate" title={v.label}>{v.label}</div>
+                          <div className="text-[10px] text-slate-500">
+                            {new Date(v.createdAt).toLocaleString('bn-BD', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}
+                            {' · '}{v.files} ফাইল
+                          </div>
+                        </div>
+                        <button
+                          onClick={() => handleRestoreVersion(v)}
+                          disabled={restoringVersionId !== null}
+                          className="flex-shrink-0 px-2.5 py-1.5 bg-amber-600 hover:bg-amber-500 disabled:bg-slate-700 disabled:text-slate-500 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer"
+                          title="এই ভার্সনে প্রজেক্ট ফিরিয়ে আনুন"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>{restoringVersionId === v.id ? 'ফেরানো হচ্ছে…' : 'ফেরান'}</span>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
               </div>
 
               {/* Code Inspection Column */}

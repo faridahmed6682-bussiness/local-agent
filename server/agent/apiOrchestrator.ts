@@ -11,6 +11,7 @@ import { decideIntent, CASUAL_SYSTEM } from "./intentGate.ts";
 import { matchDirectCommand, resolveBrowserWork, getCachedToolResult, setCachedToolResult, applyDirectEdit } from "./directTools.ts";
 import { buildCacheKey, getBuildCacheEntry, setBuildCacheEntry, normalizeBuildPrompt, BUILD_CACHE_MAX_HTML_BYTES } from "./buildCache.ts";
 import { readUserMemory, saveChatTurn, loadChat, listProjects, listChats } from "./memory.ts";
+import { createVersion } from "./versions.ts";
 import { splitHistoryWindow, ensureRollingSummary, summaryTurn } from "./historyWindow.ts";
 import { readLessons, recordLesson } from "./lessons.ts";
 import { newTurnUsage, addLlmStep, addToolCall, usageTotals, recordTurnUsage, costTierOfModel, estimateTokens, toolsSchemaTokensEstimate, sessionUsageSummary, type TurnUsage } from "./usage.ts";
@@ -3325,6 +3326,8 @@ export async function handleOrchestratedChat(
       sendEvent({ type: 'error', error: `Direct command failed: ${String(err?.message || err).slice(0, 200)}` });
     }
     await saveChatTurn(sessionId || 'default', initialLastMessage, finalAssistantText || '(direct command)').catch(() => {});
+    // S1: a direct command may edit project files (applyDirectEdit) — snapshot the result.
+    await createVersion(sessionId || 'default', initialLastMessage).catch(() => {});
     const totals = usageTotals(usageLedger);
     recordTurnUsage(sessionId || 'default', totals, usageLedger.startedAt);
     sendEvent({ type: 'usage_summary', usage: totals });
@@ -3439,6 +3442,8 @@ export async function handleOrchestratedChat(
       sendEvent({ type: 'preview_ready', url: cachedPreviewUrl, sessionId, html: hit.html, timestamp: Date.now(), cached: true });
       sendEvent({ type: 'done', fullText: hit.reply, model: hit.builtByModel || hit.model, cached: true, cacheHits: hit.hits, apiCalls: 0 });
       await saveChatTurn(sessionId || 'default', initialLastMessage, hit.reply).catch(() => {});
+      // S1: a cache hit rewrites the session preview file — snapshot the restored build.
+      await createVersion(sessionId || 'default', initialLastMessage).catch(() => {});
       const totals = usageTotals(usageLedger);
       recordTurnUsage(sessionId || 'default', totals, usageLedger.startedAt);
       // Feature 2: a cache hit rewrites the session preview file, so that
@@ -4588,6 +4593,15 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   // Save the turn to server chat history + record usage for the UI.
   if (finalAssistantText) {
     await saveChatTurn(sessionId || 'default', initialLastMessage, finalAssistantText).catch(() => {});
+  }
+  // S1 — version checkpoint: snapshot projects/<sessionId>/ after a
+  // successful turn. createVersion is a no-op when there is no project
+  // dir, dedupes unchanged content (no duplicate version), caps at 20
+  // per project, and never throws — a failed snapshot must never fail
+  // the turn. Only successful turns snapshot, so a failed turn cannot
+  // overwrite the last good version with a broken state.
+  if (succeeded && sessionId) {
+    await createVersion(sessionId, initialLastMessage).catch(() => {});
   }
   const totals = usageTotals(usageLedger);
   recordTurnUsage(sessionId || 'default', totals, usageLedger.startedAt);
