@@ -262,6 +262,9 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   };
 
   const handleDeleteKey = (id: string) => {
+    // C-LOW-17: confirm before a destructive delete — a key delete is
+    // irreversible and one stray tap used to wipe it silently.
+    if (!window.confirm('Delete this API key? This cannot be undone.')) return;
     removeLocalKey(id);
     loadKeys();
     onKeysUpdated?.();

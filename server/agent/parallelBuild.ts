@@ -34,6 +34,8 @@
 // Hydrogen; coding turns already reserve Hydrogen for planning/review), and
 // models are never hardcoded — the router's live chain decides. No key or
 // token value is ever logged (only key ids / provider names).
+import fs from 'fs/promises';
+import path from 'path';
 import { chatOnce, cheapChain } from './llmClient.ts';
 import { listRouterKeys, type RouterKey, type RouterProvider } from '../router/keys.ts';
 import { executeServerTool, type ToolExecutionContext } from './geminiService.ts';
@@ -409,6 +411,18 @@ export async function runParallelCoders(opts: {
   // The index page's own content, as written (not re-read from disk — a
   // later .html part overwrites the deployed index.html, see below).
   let indexContent: string | undefined;
+  // L1: snapshot the PREVIOUS session index.html BEFORE any part writes.
+  // Every .html write calls deployHtmlFile(), which overwrites the session
+  // index.html with THAT file's content — so if no part writes index.html,
+  // the preview would be left showing a sub-page. The snapshot is
+  // re-deployed below in that case (best-effort; files on disk stay correct).
+  let previousIndexContent: string | undefined;
+  try {
+    const prevPath = opts.sessionId
+      ? path.join(process.cwd(), 'projects', opts.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_'), 'index.html')
+      : path.join(process.cwd(), 'projects', 'index.html');
+    previousIndexContent = await fs.readFile(prevPath, 'utf-8');
+  } catch { /* no previous index — nothing to restore */ }
 
   for (let i = 0; i < n; i++) {
     const part = parts[i];
@@ -489,10 +503,13 @@ export async function runParallelCoders(opts: {
   // shop.html's content served as index.html). After the merge, re-deploy
   // the real index page's own content (kept from the merge, not re-read
   // from disk — the disk copy was already overwritten) so the preview shows
-  // the site's entry point. Best-effort: the files on disk are already correct.
-  if (indexContent !== undefined && !opts.isCancelled?.()) {
+  // the site's entry point. When no part wrote index.html at all, re-deploy
+  // the PREVIOUS session index.html (L1 snapshot above) for the same reason.
+  // Best-effort: the files on disk are already correct.
+  const restoreContent = indexContent ?? previousIndexContent;
+  if (restoreContent !== undefined && !opts.isCancelled?.()) {
     try {
-      const redeployed = await deployHtmlFile(indexContent, opts.sessionId);
+      const redeployed = await deployHtmlFile(restoreContent, opts.sessionId);
       if (redeployed.success && redeployed.url) {
         previewUrl = redeployed.url;
         deployedHtml = redeployed.html;

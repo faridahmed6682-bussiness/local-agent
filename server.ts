@@ -1,4 +1,5 @@
 import express from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import http from 'http';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
@@ -27,7 +28,7 @@ import {
 } from './server/agent/geminiService.ts';
 import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsRegistry.ts';
 import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
-import { getGitHubConnection, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthState, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, readStoredGitHubToken, deleteStoredGitHubToken, revokeOAuthToken } from './server/agent/githubAuth.ts';
+import { getGitHubConnection, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthState, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, readStoredGitHubToken, getGitHubTokenReadError, deleteStoredGitHubToken, revokeOAuthToken } from './server/agent/githubAuth.ts';
 import { startDeploy, getDeployJob, deployStatus } from './server/agent/deployService.ts';
 import { deployHtmlFile } from './server/agent/websiteDeployer.ts';
 import { initModelChain, getChainForTask, catalogStatus, modelChainStatus } from './server/agent/modelChain.ts';
@@ -37,7 +38,7 @@ import { readLessons } from './server/agent/lessons.ts';
 import { createJob, listJobs, getJob, cancelJob, startJobWorker, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion } from './server/agent/usage.ts';
-import { addRouterKey, removeRouterKey, routerKeyStatus, getRouterApiKey } from './server/router/keys.ts';
+import { addRouterKey, removeRouterKey, routerKeyStatus, routerKeyCounts, getRouterApiKey } from './server/router/keys.ts';
 import { 
   handleOrchestratedChat, 
   resolvePendingQuestion,
@@ -49,10 +50,12 @@ import {
   fetchLiveProviderModels,
   getKeyPoolStatus,
   getLastSuccessfulKeyId,
+  getFreeLLMAPIUrl,
   getSystemLogs,
   clearSystemLogs
 } from './server/agent/apiOrchestrator.ts';
 import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, setLiveSessionPaused, isPoolFullError, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies } from './server/agent/browserWorker.ts';
+import { flushStoreSave } from './server/agent/nexusStore.ts';
 
 dotenv.config();
 
@@ -82,6 +85,11 @@ function resolvePort(): number {
   }
   return Number(process.env.PORT) || 3000;
 }
+
+// R-MED-6: cap for buffered fetch bodies in the generic tool endpoints
+// (~1 MB) — an unbounded response.text() could OOM the 512 MB Render
+// instance. Callers report `truncated: true` when the cap bites.
+const FETCH_BODY_LIMIT = 1024 * 1024;
 
 async function startServer() {
   const app = express();
@@ -164,13 +172,45 @@ async function startServer() {
   // Protected by the internal router key (env ROUTER_API_KEY or boot-generated).
   mountRouter(app);
 
-  // Render / Cloud health check
-  app.get('/api/health', (_req, res) => {
+  // Render / Cloud health check — D7: 'ok' ONLY when the built frontend
+  // exists; otherwise 'degraded' (the API may still work, but the SPA
+  // cannot load). Never blocks on network fetches. Still HTTP 200 so the
+  // Render health check does not flap on a missing dist.
+  app.get('/api/health', async (_req, res) => {
+    let distOk = false;
+    try {
+      await fs.access(path.join(process.cwd(), 'dist', 'index.html'));
+      distOk = true;
+    } catch { /* dist missing — degraded */ }
     res.json({
-      status: 'ok',
+      status: distOk ? 'ok' : 'degraded',
       uptime: Math.round(process.uptime()),
       port: PORT,
       env: process.env.NODE_ENV || 'development',
+      timestamp: Date.now(),
+    });
+  });
+
+  // D7: readiness probe (auth-gated like every other /api route —
+  // requireServerAuth is mounted on /api above): catalog size, key-pool
+  // counts, and whether data/ is writable.
+  app.get('/api/ready', async (_req, res) => {
+    const catalog = catalogStatus();
+    const keyCounts = await routerKeyCounts();
+    let dataWritable = false;
+    try {
+      await fs.mkdir(path.join(process.cwd(), 'data'), { recursive: true });
+      await fs.access(path.join(process.cwd(), 'data'), fs.constants.W_OK);
+      dataWritable = true;
+    } catch { /* not writable */ }
+    const ready = catalog.total > 0 && dataWritable;
+    res.status(ready ? 200 : 503).json({
+      ready,
+      catalogTotal: catalog.total,
+      catalogFetchedAt: catalog.fetchedAt,
+      keyPools: keyCounts,
+      dataWritable,
+      uptime: Math.round(process.uptime()),
       timestamp: Date.now(),
     });
   });
@@ -211,9 +251,13 @@ async function startServer() {
     } else if (requestedFile.endsWith('.webmanifest') || requestedFile.endsWith('.json')) {
       res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
     }
+    // D10: remember whether the request resolved to a directory — a bare
+    // directory request is an index request even without a trailing slash.
+    let wasDirectory = false;
     try {
       let stat = await fs.stat(filePath);
       if (stat.isDirectory()) {
+        wasDirectory = true;
         filePath = path.join(filePath, 'index.html');
         stat = await fs.stat(filePath);
       }
@@ -221,6 +265,18 @@ async function startServer() {
         return res.sendFile(filePath);
       }
     } catch {}
+
+    // D10: a MISSING asset (e.g. /projects/<id>/missing.png) must 404 —
+    // the old code served the global projects/index.html for ANY miss,
+    // so a broken asset silently rendered the wrong page. The global
+    // fallback stays ONLY for directory / index.html requests.
+    const isIndexRequest = wasDirectory
+      || requestedFile === 'index.html'
+      || requestedFile.endsWith('/index.html')
+      || requestedFile.endsWith('/');
+    if (!isIndexRequest) {
+      return res.status(404).send('Project file not found');
+    }
 
     // If file doesn't exist or is empty, try global projects/index.html
     try {
@@ -374,20 +430,31 @@ async function startServer() {
     res.setHeader('Connection', 'keep-alive');
     let closed = false;
     let failures = 0;
+    // R-HIGH-2: the 600 ms interval could overlap getLiveFrame calls
+    // (slow worker → concurrent frames, out-of-order writes, writes after
+    // the client disconnected). One frame in flight at a time, and every
+    // write re-checks that the response is still open.
+    let inFlight = false;
     res.on('close', () => { closed = true; clearInterval(timer); });
+    res.on('error', () => { /* client gone — 'close' handles teardown */ });
     const sendFrame = async () => {
-      if (closed) return;
+      if (closed || inFlight) return;
+      inFlight = true;
       try {
         const frame = await getLiveFrame(sessionId);
         failures = 0;
+        if (closed || res.writableEnded) return;
         res.write(`data: ${JSON.stringify({ type: 'frame', image: frame.image, width: frame.width, height: frame.height })}\n\n`);
       } catch (err: any) {
+        if (closed || res.writableEnded) return;
         failures++;
         if (failures >= 5) {
           res.write(`data: ${JSON.stringify({ type: 'error', error: err.message || 'Live browser frame unavailable' })}\n\n`);
           clearInterval(timer);
           res.end();
         }
+      } finally {
+        inFlight = false;
       }
     };
     const timer = setInterval(sendFrame, 600);
@@ -530,7 +597,11 @@ async function startServer() {
         envOpenRouterKeyCount: poolStatus.filter((p: any) => String(p.id).startsWith('env-openrouter-')).length,
         // FreeLLMAPI router status (env-seeded key only; the key value is never exposed)
         hasEnvFreeLLMAPIKey: !!process.env.FREE_LLM_API_KEY,
-        freeLLMAPIUrl: (process.env.FREE_LLM_API_URL || 'http://localhost:3001/v1').trim(),
+        // D18: show the URL the server actually uses (env override, else
+        // the embedded router on this same port) — the old hardcoded
+        // localhost:3001 default was a different service that no longer
+        // exists since the merge.
+        freeLLMAPIUrl: getFreeLLMAPIUrl(),
         freeLLMAPIEnvModel: (process.env.FREE_LLM_API_MODEL || 'auto:balanced').trim()
       });
     } catch (err: any) {
@@ -567,11 +638,13 @@ async function startServer() {
       // (.secrets.json, data/router-keys.json, .env) — anyone with the
       // download got every API key. Deny secret files by basename at ANY
       // depth, and the top-level data/ dir (key pool, usage, jobs, cache).
-      const secretNames = new Set(['.secrets.json', '.env', '.env.local', '.env.production', '.nexus_sticky_key.json', '.server-auth-token']);
+      const secretNames = new Set(['.secrets.json', '.env', '.env.local', '.env.production', '.nexus_sticky_key.json', '.server-auth-token', 'google-services.json']);
       const isSecretEntry = (name: string, isDir: boolean, isTopLevel: boolean): boolean => {
         if (ignoreList.includes(name)) return true;
         if (secretNames.has(name)) return true;
         if (!isDir && name.endsWith('.pem')) return true;
+        // R-LOW-5: private keys by extension, at any depth.
+        if (!isDir && name.endsWith('.key')) return true;
         if (isDir && isTopLevel && name === 'data') return true;
         return false;
       };
@@ -738,9 +811,12 @@ async function startServer() {
     try {
       const { url } = req.body;
       if (!url) return res.status(400).json({ error: 'url is required' });
-      const response = await fetch(url);
-      const data = await response.text();
-      res.json({ data });
+      // R-MED-6: 15 s timeout + ~1 MB body cap (with a truncation note)
+      // instead of an unbounded fetch + response.text().
+      const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      const raw = await response.text();
+      const truncated = raw.length > FETCH_BODY_LIMIT;
+      res.json({ data: truncated ? raw.slice(0, FETCH_BODY_LIMIT) : raw, truncated });
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
@@ -810,6 +886,13 @@ async function startServer() {
   // GitHub Status
   app.get('/api/github/status', async (_req, res) => {
     try {
+      // D15: a stored token that failed to decrypt used to read as plain
+      // "not connected" — surface the failure so the UI can say the token
+      // is unreadable and must be reconnected. (The read itself is a
+      // cheap local decrypt attempt; it populates the error state.)
+      await readStoredGitHubToken();
+      const readError = getGitHubTokenReadError();
+      if (readError) return res.json({ configured: false, error: readError });
       const token = process.env.GITHUB_TOKEN;
       if (!token) return res.json({ configured: false });
       const octokit = new Octokit({ auth: token });
@@ -1084,21 +1167,23 @@ service cloud.firestore {
 
   // ---- GitHub one-click connect (OAuth App or PAT fallback) ------------
   app.get('/api/github/oauth/config', (req, res) => {
-    res.json({ configured: isOAuthConfigured(), callbackUrl: getOAuthCallbackUrl((req.headers.origin as string) || '') });
+    res.json({ configured: isOAuthConfigured(), callbackUrl: getOAuthCallbackUrl((req.headers.origin as string) || '', req.headers.host as string) });
   });
-  app.get('/api/github/oauth/start', (req, res) => {
+  app.get('/api/github/oauth/start', async (req, res) => {
     if (!isOAuthConfigured()) return res.status(400).json({ error: 'GitHub OAuth App is not configured (GITHUB_OAUTH_CLIENT_ID / GITHUB_OAUTH_CLIENT_SECRET). Use the PAT fallback instead.' });
-    const state = newOAuthState();
-    const callbackUrl = getOAuthCallbackUrl((req.headers.origin as string) || '');
+    const state = await newOAuthState();
+    // R-HIGH-1: pass the request Host so the callback URL falls back to
+    // RENDER_EXTERNAL_URL, then https://<host> — never Origin alone.
+    const callbackUrl = getOAuthCallbackUrl((req.headers.origin as string) || '', req.headers.host as string);
     res.redirect(buildAuthorizeUrl(callbackUrl, state));
   });
   app.get('/api/github/oauth/callback', async (req, res) => {
     const { code, state } = req.query as Record<string, string>;
-    const origin = getOAuthCallbackUrl((req.headers.origin as string) || '').replace(/\/api\/github\/oauth\/callback$/, '');
+    const origin = getOAuthCallbackUrl((req.headers.origin as string) || '', req.headers.host as string).replace(/\/api\/github\/oauth\/callback$/, '');
     const redirect = (params: string) => res.redirect(`${origin}/?github=${params}`);
-    if (!code || !state || !consumeOAuthState(state)) return redirect('error=invalid_state');
+    if (!code || !state || !(await consumeOAuthState(state))) return redirect('error=invalid_state');
     try {
-      const callbackUrl = getOAuthCallbackUrl((req.headers.origin as string) || '');
+      const callbackUrl = getOAuthCallbackUrl((req.headers.origin as string) || '', req.headers.host as string);
       const token = await exchangeCodeForToken(code, callbackUrl);
       await storeGitHubToken(token, 'oauth');
       return redirect('connected');
@@ -1137,6 +1222,12 @@ service cloud.firestore {
     try {
       const { sessionId, repo, branch, isPrivate, commitMessage } = req.body || {};
       if (!repo) return res.status(400).json({ error: 'repo is required (e.g. "my-shop").' });
+      // H1 (defense in depth — the main sanitization lives in
+      // deployService.ts): a sessionId with path separators or `..`
+      // must never reach the deployer.
+      if (typeof sessionId === 'string' && (sessionId.includes('/') || sessionId.includes('\\') || sessionId.includes('..'))) {
+        return res.status(400).json({ error: 'Invalid sessionId.' });
+      }
       const job = await startDeploy({ sessionId, repo, branch, isPrivate, commitMessage });
       res.status(202).json({ jobId: job.id, stage: job.stage });
     } catch (err: any) { res.status(400).json({ error: err.message }); }
@@ -1242,18 +1333,47 @@ service cloud.firestore {
   // ---- Voice input (Bengali-first, free Groq Whisper) -----------------------
   app.post('/api/voice/transcribe', express.raw({ type: 'audio/*', limit: '10mb' }), async (req, res) => {
     try {
-      const groqKey = (process.env.GROQ_API_KEYS || '').split(',').map((k) => k.trim()).filter(Boolean)[0] || process.env.GROQ_API_KEY || '';
-      if (!groqKey) return res.status(400).json({ error: 'No Groq key configured (GROQ_API_KEYS env). Voice transcription needs a free Groq key.' });
+      // R-MED-3: iterate the WHOLE Groq key list — env lists plus the
+      // secrets-pool Groq keys — retrying Whisper on 429/5xx. The old code
+      // used only the first env key, so one rate-limited key killed voice.
+      const groqKeys: string[] = [];
+      const seenGroq = new Set<string>();
+      const addGroqKey = (k: string) => {
+        const clean = (k || '').trim();
+        if (clean && !seenGroq.has(clean)) { seenGroq.add(clean); groqKeys.push(clean); }
+      };
+      for (const k of (process.env.GROQ_API_KEYS || '').split(',')) addGroqKey(k);
+      addGroqKey(process.env.GROQ_API_KEY || '');
+      for (const k of await loadSecrets()) {
+        if (k.provider === 'groq' && k.isActive !== false) addGroqKey(k.apiKey);
+      }
+      if (!groqKeys.length) return res.status(400).json({ error: 'No Groq key configured (GROQ_API_KEYS env). Voice transcription needs a free Groq key.' });
       if (!req.body || !(req.body instanceof Buffer) || req.body.length === 0) return res.status(400).json({ error: 'No audio received.' });
-      const form = new FormData();
-      form.append('file', new Blob([req.body], { type: (req.headers['content-type'] as string) || 'audio/webm' }), 'voice.webm');
-      form.append('model', 'whisper-large-v3-turbo');
-      form.append('language', 'bn');
-      form.append('response_format', 'json');
-      const r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: `Bearer ${groqKey}` }, body: form, signal: AbortSignal.timeout(60000) });
-      const j: any = await r.json().catch(() => null);
-      if (!r.ok) return res.status(r.status).json({ error: j?.error?.message || `Groq Whisper failed (HTTP ${r.status}).` });
-      res.json({ text: j?.text || '', language: j?.language || 'bn' });
+      let lastError: { status: number; message: string } | null = null;
+      for (const groqKey of groqKeys) {
+        const form = new FormData();
+        form.append('file', new Blob([req.body], { type: (req.headers['content-type'] as string) || 'audio/webm' }), 'voice.webm');
+        form.append('model', 'whisper-large-v3-turbo');
+        form.append('language', 'bn');
+        form.append('response_format', 'json');
+        let r: Awaited<ReturnType<typeof fetch>>;
+        try {
+          r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: `Bearer ${groqKey}` }, body: form, signal: AbortSignal.timeout(60000) });
+        } catch (err: any) {
+          // Network/timeout failure — try the next key.
+          lastError = { status: 502, message: err?.message || 'Groq Whisper request failed.' };
+          continue;
+        }
+        const j: any = await r.json().catch(() => null);
+        if (r.ok) return res.json({ text: j?.text || '', language: j?.language || 'bn' });
+        // 429 / 5xx: the key (or Groq) is throttled — try the next key.
+        if (r.status === 429 || r.status >= 500) {
+          lastError = { status: r.status, message: j?.error?.message || `Groq Whisper failed (HTTP ${r.status}).` };
+          continue;
+        }
+        return res.status(r.status).json({ error: j?.error?.message || `Groq Whisper failed (HTTP ${r.status}).` });
+      }
+      return res.status(lastError?.status === 429 ? 429 : 502).json({ error: lastError?.message || 'Groq Whisper failed on every configured key.' });
     } catch (err: any) { res.status(500).json({ error: err.message }); }
   });
 
@@ -1419,14 +1539,22 @@ service cloud.firestore {
     try {
       const { url, method = 'GET', headers = {}, body } = req.body;
       if (!url) return res.status(400).json({ error: 'url is required' });
+      // R-MED-6: 15 s timeout + ~1 MB body cap (with a truncation note).
       const response = await fetch(url, {
         method,
         headers,
-        body: body ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined
+        body: body ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined,
+        signal: AbortSignal.timeout(15000),
       });
       const contentType = response.headers.get('content-type') || '';
-      const responseData = contentType.includes('application/json') ? await response.json() : await response.text();
-      res.json({ status: response.status, statusText: response.statusText, data: responseData });
+      const rawText = await response.text();
+      const truncated = rawText.length > FETCH_BODY_LIMIT;
+      const capped = truncated ? rawText.slice(0, FETCH_BODY_LIMIT) : rawText;
+      let responseData: any = capped;
+      if (contentType.includes('application/json')) {
+        try { responseData = JSON.parse(capped); } catch { /* truncated JSON — return the capped text */ }
+      }
+      res.json({ status: response.status, statusText: response.statusText, data: responseData, truncated });
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
@@ -1438,7 +1566,8 @@ service cloud.firestore {
       const { url } = req.body;
       if (!url) return res.status(400).json({ error: 'url is required' });
       const start = Date.now();
-      const response = await fetch(url);
+      // R-MED-6: 15 s timeout instead of an unbounded fetch.
+      const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
       const latency = Date.now() - start;
       res.json({ status: response.status, latencyMs: latency, reachable: response.ok });
     } catch (error: any) {
@@ -1453,6 +1582,9 @@ service cloud.firestore {
     try {
       const { key, value } = req.body;
       if (!key || typeof key !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) return res.status(400).json({ error: 'key must be a valid env var name (letters, digits, underscore).' });
+      // R-LOW-6: a value with a newline would inject extra lines into
+      // .env (a second KEY=value line) — reject it outright.
+      if (typeof value !== 'string' || /[\r\n]/.test(value)) return res.status(400).json({ error: 'value must not contain newlines.' });
       const envPath = path.resolve(process.cwd(), '.env');
       let envContent = '';
       try {
@@ -1528,10 +1660,13 @@ service cloud.firestore {
       const { webhookUrl, message, payload = {} } = req.body;
       if (!webhookUrl) return res.status(400).json({ error: 'webhookUrl is required' });
       const body = { content: message, text: message, ...payload };
+      // R-MED-6: webhooks get the 30 s timeout (they may be slow) instead
+      // of an unbounded fetch.
       const response = await fetch(webhookUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(30000),
       });
       res.json({ success: response.ok, status: response.status });
     } catch (error: any) {
@@ -1813,6 +1948,25 @@ service cloud.firestore {
     });
   }
 
+  // D10: unknown /api/* paths must get a JSON 404 — registered BEFORE
+  // the Vite middleware / SPA catch-all below, which would otherwise
+  // answer them with index.html (200 + HTML for a mistyped API route).
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API route not found.' });
+  });
+
+  // D11: fail loudly at startup when the production build is missing —
+  // otherwise the SPA catch-all serves nothing and /api/health reports
+  // 'degraded' with no error in the log.
+  if (process.env.NODE_ENV === 'production') {
+    try {
+      await fs.access(path.join(process.cwd(), 'dist', 'index.html'));
+    } catch {
+      console.error('[startup] FATAL: dist/index.html is missing — the frontend build did not produce output. Refusing to start (run `npm run build` first).');
+      throw new Error('dist/index.html is missing');
+    }
+  }
+
   // Vite Middleware
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
@@ -1832,15 +1986,85 @@ service cloud.firestore {
     });
   }
 
+  // D11: final error middleware — logs the error and returns JSON for
+  // /api/* (instead of Express's default HTML error page).
+  app.use((err: any, req: Request, res: Response, next: NextFunction) => {
+    console.error('[api-error]', req.method, req.path, err);
+    if (res.headersSent) return next(err);
+    if (req.path.startsWith('/api')) {
+      return res.status(500).json({ error: err?.message || 'Internal server error' });
+    }
+    return res.status(500).send('Internal server error');
+  });
+
   // Startup: live model catalog, Nexus scheduler (reminders/watches),
   // background-job worker.
-  initModelChain();
+  // D12: the catalog refresh does network fetches — race it against a
+  // ~25 s timeout so a hung refresh can never block listen() forever.
+  // The refresh keeps running in the background when it times out.
+  const catalogPromise = initModelChain();
+  catalogPromise.catch((e) => console.error('[startup] Model catalog refresh failed:', e));
+  const catalogReady = await Promise.race([
+    catalogPromise.then(() => true),
+    new Promise<false>((resolve) => setTimeout(() => resolve(false), 25000)),
+  ]);
+  if (catalogReady) {
+    console.log(`[startup] Model catalog ready: ${catalogStatus().total} models`);
+  } else {
+    console.log('[startup] Model catalog refresh timed out after 25 s — starting with persisted/empty catalog.');
+  }
   wireNexusScheduler();
   startJobWorker(runJobTurn);
+
+  // D9: log memory at boot so an OOM on Render free (512 MB) can be
+  // diagnosed from the log (NODE_OPTIONS caps old-space at 384 MB).
+  const bootMem = process.memoryUsage();
+  console.log(`[startup] memory rss=${Math.round(bootMem.rss / 1048576)} MB heapUsed=${Math.round(bootMem.heapUsed / 1048576)} MB heapTotal=${Math.round(bootMem.heapTotal / 1048576)} MB (Render limit 512 MB)`);
+
+  // D8: HTTP server errors must be logged, not crash silently.
+  httpServer.on('error', (err) => {
+    console.error('[server] HTTP server error:', err);
+  });
+
+  // D8: graceful shutdown — stop accepting connections, flush pending
+  // saves, then exit. Render sends SIGTERM on redeploy/sleep.
+  let shuttingDown = false;
+  const gracefulShutdown = async (signal: string): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[shutdown] ${signal} received — stopping...`);
+    try {
+      await flushStoreSave();
+    } catch (e) {
+      console.error('[shutdown] Failed to flush nexus store:', e);
+    }
+    httpServer.close(() => {
+      console.log('[shutdown] HTTP server closed.');
+      process.exit(0);
+    });
+    setTimeout(() => {
+      console.error('[shutdown] Forced exit after 10 s grace.');
+      process.exit(0);
+    }, 10000).unref();
+  };
+  process.once('SIGTERM', () => void gracefulShutdown('SIGTERM'));
+  process.once('SIGINT', () => void gracefulShutdown('SIGINT'));
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://localhost:${PORT}`);
   });
 }
 
-startServer();
+// D8: never let an unhandled rejection / uncaught exception die silently
+// (and never crash the process without a log line explaining why).
+process.on('unhandledRejection', (reason) => {
+  console.error('[unhandledRejection]', reason);
+});
+process.on('uncaughtException', (err) => {
+  console.error('[uncaughtException]', err);
+});
+
+startServer().catch((err) => {
+  console.error('[startup] Fatal server error:', err);
+  process.exit(1);
+});

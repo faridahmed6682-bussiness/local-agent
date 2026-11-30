@@ -1240,7 +1240,7 @@ export async function runClawDoctor(runNetworkCheck: boolean = false) {
   const rssMb = Math.round(mem.rss / 1024 / 1024);
   checks.push({
     name: 'Process Memory & Uptime',
-    status: rssMb > 800 ? 'warn' : 'ok',
+    status: rssMb > 400 ? 'warn' : 'ok',
     message: `Heap: ${heapMb}MB, RSS: ${rssMb}MB, Uptime: ${Math.round(process.uptime())}s`,
   });
 
@@ -1671,7 +1671,7 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false): { 
  * rule also covers copies in subdirectories. */
 const SECRET_FILE_NAMES = new Set(['.secrets.json', '.env', '.env.local', '.env.production', '.nexus_sticky_key.json', '.server-auth-token']);
 const SECRET_REL_PATHS = new Set(['data/router-keys.json']);
-function isSecretRelativePath(relative: string): boolean {
+export function isSecretRelativePath(relative: string): boolean {
   const rel = (relative || '').replace(/\\/g, '/');
   if (SECRET_REL_PATHS.has(rel)) return true;
   const base = rel.split('/').pop() || '';

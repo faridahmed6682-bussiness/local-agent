@@ -223,12 +223,21 @@ export async function collectProjectDir(dir: string): Promise<{ files: PushFileI
     if (files.length >= 500) return;
     const entries = await fs.readdir(current, { withFileTypes: true });
     for (const entry of entries) {
+      // L5-cap: re-check the 500-file cap INSIDE the walk loop — the
+      // entry-only check above let one readdir batch push far past 500.
+      if (files.length >= 500) return;
       const relPath = rel ? `${rel}/${entry.name}` : entry.name;
       const abs = path.join(current, entry.name);
       if (entry.isDirectory()) {
         if (!skipDirs.has(entry.name)) await walk(abs, relPath);
       } else if (entry.isFile()) {
         if (entry.name === '.DS_Store') continue;
+        // R-LOW-8: the skip list used to apply to directories only — a
+        // FILE named e.g. .nexus_sticky_key.json was pushed to the repo.
+        if (skipDirs.has(entry.name)) {
+          skipped.push(`${relPath} (skipped)`);
+          continue;
+        }
         const buf = await fs.readFile(abs);
         if (buf.length > 1024 * 1024) {
           skipped.push(`${relPath} (>1 MB)`);

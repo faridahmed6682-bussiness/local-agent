@@ -208,7 +208,14 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
   ];
   if (useEmbeddedRouter) {
     const { routeChatCompletion } = await import('../router/index.ts');
-    const { response, model: usedModel } = await routeChatCompletion({
+    // M2: the embedded router takes no abort signal (RouterChatRequest has
+    // no signal field — that would be a server/router change, outside this
+    // fix's files), so race it against the same timeoutMs the external
+    // path enforces with AbortSignal.timeout. NOTE: a timeout here only
+    // rejects chatOnce — the in-flight router call keeps running in the
+    // background until the provider answers; a true abort needs the router
+    // to accept a signal.
+    const routePromise = routeChatCompletion({
       model: chain[0],
       messages,
       max_tokens: opts.maxTokens || 4000,
@@ -216,6 +223,21 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
       stream: false,
       pinKeyId: opts.pinKeyId,
     });
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeoutId = setTimeout(() => {
+        const err: any = new Error(`Embedded router timed out after ${timeoutMs}ms`);
+        err.name = 'AbortError';
+        reject(err);
+      }, timeoutMs);
+    });
+    let response: Response;
+    let usedModel: string;
+    try {
+      ({ response, model: usedModel } = await Promise.race([routePromise, timeoutPromise]));
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+    }
     const text = await response.text();
     if (!response.ok) {
       throw new Error(`Embedded router failed (HTTP ${response.status}): ${text.slice(0, 200)}`);
@@ -276,7 +298,18 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
           }
           throw new Error(`LLM request failed (HTTP ${res.status}): ${text.slice(0, 200)}`);
         }
-        const body = JSON.parse(text);
+        // M3: a SyntaxError from JSON.parse is a MODEL failure (the model
+        // returned unparseable JSON), not a fatal error — record it and
+        // move to the next model instead of rethrowing and abandoning
+        // the whole chain.
+        let body: any;
+        try {
+          body = JSON.parse(text);
+        } catch (parseErr: any) {
+          recordModelFailure(model, res.status, null, text.slice(0, 200));
+          lastErr = new Error(`Model ${model} returned unparseable JSON; trying next in chain.`);
+          break; // next model
+        }
         const content = body?.choices?.[0]?.message?.content;
         const out = typeof content === 'string' ? content : Array.isArray(content)
           ? content.map((p: any) => p?.text || '').join('')
@@ -295,6 +328,14 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
           lastErr = new Error(`Model ${model} timed out after ${timeoutMs}ms; trying next in chain.`);
           break; // next model (don't retry a timeout with/without effort)
         }
+        // M3 (catch path): a SyntaxError from JSON.parse is a model
+        // failure, not a fatal error — record it and move to the next
+        // model instead of rethrowing and abandoning the chain.
+        if (err?.name === 'SyntaxError') {
+          recordModelFailure(model, 502, null, err?.message || 'unparseable JSON');
+          lastErr = new Error(`Model ${model} returned unparseable JSON; trying next in chain.`);
+          break; // next model
+        }
         lastErr = err;
         // Transport errors: try the next model once, then give up.
         if (/fetch failed|ECONNREFUSED|ENOTFOUND|EAI_AGAIN/i.test(err?.message || '')) break;
@@ -309,7 +350,7 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
 export function classifyTask(prompt: string): 'coding' | 'reasoning' | 'chat' {
   const p = (prompt || '').toLowerCase();
   const codingRe =
-    /(build|make|create|website|web ?site|web ?app|app|page|landing|shop|store|dashboard|portfolio|game|code|coding|fix|bug|error|debug|deploy|html|css|javascript|typescript|react|component|function|api|database|firebase|button|form|layout|design|clone|import|repo|github|preview|edit|change|update|add|remove|style|responsive|pwa|install)/;
+    /(build|make|create|website|web ?site|web ?app|\bapp\b|\bpage\b|landing|shop|store|dashboard|portfolio|game|code|coding|fix|bug|error|debug|deploy|html|css|javascript|typescript|react|component|function|api|database|firebase|button|form|layout|design|clone|import|repo|github|preview|edit|change|update|add|remove|style|responsive|pwa|install)/;
   const reasoningRe =
     /(why|compare|versus|vs\.?|analyse|analyze|reason|think|plan|decide|which is better|pros and cons|trade-?off|proof|calculate|math|research|strategy|should i|what if|evaluate|review my)/;
   // NOTE (STEP 7, P1/F4): "explain" is deliberately NOT here. Pure

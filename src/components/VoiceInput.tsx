@@ -60,7 +60,10 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({ onTranscript, disabled }
           if (text) onTranscript(text);
         };
         recog.onerror = () => { setState('error'); setError('Speech recognition failed — try again.'); };
-        recog.onend = () => { if (state !== 'idle') setState((s) => (s === 'listening' ? 'idle' : s)); };
+        // C-MED-10: onend ALWAYS resets listening → idle. The old
+        // `if (state !== 'idle')` read a stale closure, so the button
+        // could stick in the listening state after a result arrived.
+        recog.onend = () => { setState((s) => (s === 'listening' ? 'idle' : s)); };
         recog.start();
         setState('listening');
         return;
@@ -87,23 +90,37 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({ onTranscript, disabled }
     }
   };
 
+  // C-MED-10: recognition errors render VISIBLY near the button (a bubble
+  // above it), not in an sr-only span nobody can see.
   return (
-    <button
-      onClick={start}
-      disabled={disabled}
-      title={state === 'listening' ? 'Tap to stop recording' : 'Voice input (Bengali) — tap and speak'}
-      className={`p-2.5 rounded-xl transition-all flex items-center justify-center min-w-[44px] ${
-        state === 'listening' ? 'bg-rose-600 hover:bg-rose-500' : 'bg-slate-800 hover:bg-slate-700'
-      } disabled:opacity-50`}
-    >
-      {state === 'transcribing' ? (
-        <Loader2 className="w-5 h-5 text-white animate-spin" />
-      ) : state === 'listening' ? (
-        <Square className="w-5 h-5 text-white" />
-      ) : (
-        <Mic className="w-5 h-5 text-white" />
+    <div className="relative shrink-0">
+      {error && state === 'error' && (
+        <div className="absolute bottom-full right-0 mb-2 w-56 z-50 px-3 py-2 bg-rose-950/95 border border-rose-500/40 rounded-xl text-[11px] text-rose-200 leading-snug shadow-2xl">
+          {error}
+          <button
+            onClick={(e) => { e.stopPropagation(); setError(''); setState('idle'); }}
+            className="block mt-1 text-rose-300 underline text-[10px]"
+          >
+            Dismiss
+          </button>
+        </div>
       )}
-      {error && <span className="sr-only">{error}</span>}
-    </button>
+      <button
+        onClick={start}
+        disabled={disabled}
+        title={state === 'listening' ? 'Tap to stop recording' : 'Voice input (Bengali) — tap and speak'}
+        className={`p-2.5 rounded-xl transition-all flex items-center justify-center min-w-[44px] ${
+          state === 'listening' ? 'bg-rose-600 hover:bg-rose-500' : 'bg-slate-800 hover:bg-slate-700'
+        } disabled:opacity-50`}
+      >
+        {state === 'transcribing' ? (
+          <Loader2 className="w-5 h-5 text-white animate-spin" />
+        ) : state === 'listening' ? (
+          <Square className="w-5 h-5 text-white" />
+        ) : (
+          <Mic className="w-5 h-5 text-white" />
+        )}
+      </button>
+    </div>
   );
 };

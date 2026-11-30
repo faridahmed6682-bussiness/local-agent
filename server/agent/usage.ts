@@ -390,7 +390,7 @@ export async function agentUsageSummary(): Promise<{
     totalTokens += t.totalTokens;
     for (const s of t.steps) {
       const a = byAgent[s.agent] || byAgent.main;
-      a.requests += s.requests || 1;
+      a.requests += s.requests ?? 0;
       a.tokens += s.promptTokens + s.completionTokens;
     }
   }

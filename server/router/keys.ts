@@ -41,6 +41,9 @@ export interface RouterKey {
   cooldownUntil: number;
   limitKind?: RateLimitKind | null;
   lastError?: string;
+  /** R-MED-1: a 401 (invalid key) parks the key long-term and reports it
+   * as `limited`, not a transient `cooldown`. Cleared by a later success. */
+  invalidKey?: boolean;
   uses: number;
 }
 
@@ -135,6 +138,10 @@ async function readSecretsPool(): Promise<SecretsPoolEntry[]> {
 // from disk, so their cooldowns and use counts live here.
 const secretsCooldownUntil = new Map<string, number>();
 const secretsUses = new Map<string, number>();
+// R-MED-1: secrets-pool keys parked for an invalid key (HTTP 401) —
+// reported as `limited` in routerKeyStatus, like the router pool's
+// `invalidKey` flag. Cleared by a later success.
+const secretsInvalidKey = new Set<string>();
 
 /** True when at least one real provider key is configured (env, dashboard, or the synced secrets pool). */
 export async function hasAnyRouterKey(): Promise<boolean> {
@@ -177,7 +184,21 @@ async function doLoadKeys(): Promise<void> {
   if (process.env.OPENROUTER_API_KEY) add('openrouter', process.env.OPENROUTER_API_KEY, 'env');
   try {
     const raw = await fs.readFile(KEYS_FILE, 'utf-8');
-    const stored = JSON.parse(raw) as Array<{ id: string; provider: RouterProvider; key: string }>;
+    let stored: Array<{ id: string; provider: RouterProvider; key: string }> | null = null;
+    try {
+      const parsed = JSON.parse(raw) as Array<{ id: string; provider: RouterProvider; key: string }>;
+      if (!Array.isArray(parsed)) throw new Error('router-keys.json is not an array');
+      stored = parsed;
+    } catch (parseErr) {
+      // D4: a corrupt router-keys.json used to be silently discarded
+      // (`catch {}` → empty pool) — the whole dashboard key list vanished
+      // with no trace (same pattern as jobs.ts). Preserve the corrupt
+      // file for inspection and start with env keys only.
+      const backup = `${KEYS_FILE}.corrupt-${Date.now()}`;
+      await fs.rename(KEYS_FILE, backup).catch((e) => console.error('[router-keys] Could not preserve corrupt router-keys.json as ' + backup + ':', e));
+      console.error(`[router-keys] router-keys.json is corrupt JSON — preserved as ${backup}, starting with env keys only:`, parseErr);
+      stored = [];
+    }
     for (const s of stored || []) {
       if (s?.key && s?.provider) add(s.provider, s.key, 'dashboard', s.id);
     }
@@ -267,6 +288,14 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
   if (!k) {
     // Secrets-pool key (not in the router pool): record the cooldown in the
     // secrets runtime map so selection skips it until the cooldown passes.
+    // R-MED-1: HTTP 401 means the key itself is invalid — park it
+    // long-term (24 h) and report it as `limited`, not a 60 s cooldown
+    // that keeps retrying a dead key. (403 stays at 60 s.)
+    if (status === 401) {
+      secretsCooldownUntil.set(keyId, Date.now() + 24 * 3600 * 1000);
+      secretsInvalidKey.add(keyId);
+      return;
+    }
     // 429: same rule as the router pool (RPD parks until midnight Pacific).
     if (status === 429) {
       const kind = classifyRateLimit(status, message);
@@ -300,6 +329,12 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
       k.cooldownUntil = Date.now() + Math.max(65, ra ?? 0) * 1000;
     }
     k.lastError = limitLabel(kind, ra ?? undefined);
+  } else if (status === 401) {
+    // R-MED-1: the key itself is invalid — park it long-term (24 h) and
+    // report it as `limited` with a plain-words error. (403 stays at 60 s.)
+    k.cooldownUntil = Date.now() + 24 * 3600 * 1000;
+    k.invalidKey = true;
+    k.lastError = 'Invalid API key — check the key';
   } else {
     k.cooldownUntil = Date.now() + 60_000;
     k.lastError = message ? String(message).slice(0, 120) : `HTTP ${status || 'error'}`;
@@ -316,12 +351,14 @@ export async function recordRouterKeySuccess(keyId: string): Promise<void> {
     // pool alike.
     secretsUses.set(keyId, (secretsUses.get(keyId) || 0) + 1);
     secretsCooldownUntil.delete(keyId);
+    secretsInvalidKey.delete(keyId);
     return;
   }
   k.uses++;
   k.cooldownUntil = 0;
   k.limitKind = null;
   k.lastError = undefined;
+  k.invalidKey = undefined;
 }
 
 export async function routerKeyStatus(): Promise<RouterKeyStatus[]> {
@@ -334,7 +371,7 @@ export async function routerKeyStatus(): Promise<RouterKeyStatus[]> {
       provider: k.provider,
       name: k.name,
       source: k.source,
-      status: k.cooldownUntil > now ? (k.limitKind === 'rpd' ? 'limited' : 'cooldown') : 'live',
+      status: k.cooldownUntil > now ? (k.limitKind === 'rpd' || k.invalidKey ? 'limited' : 'cooldown') : 'live',
       limitKind: k.limitKind || null,
       limitLabel: k.lastError || undefined,
       retryInSec: retryInSec || undefined,
@@ -348,12 +385,14 @@ export async function routerKeyStatus(): Promise<RouterKeyStatus[]> {
   // the Dashboard only offers delete for source 'dashboard').
   for (const s of await readSecretsPool()) {
     const cd = secretsCooldownUntil.get(s.id) || 0;
+    const invalid = secretsInvalidKey.has(s.id);
     list.push({
       id: s.id,
       provider: s.provider,
       name: s.name || `${s.provider} key (secrets)`,
       source: 'secrets',
-      status: cd > now ? 'cooldown' : 'live',
+      status: cd > now ? (invalid ? 'limited' : 'cooldown') : 'live',
+      limitLabel: invalid ? 'Invalid API key — check the key' : undefined,
       retryInSec: cd > now ? Math.ceil((cd - now) / 1000) : undefined,
       uses: secretsUses.get(s.id) || 0,
     });

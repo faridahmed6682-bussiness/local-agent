@@ -36,6 +36,8 @@ async function getAccessToken(): Promise<string> {
       refresh_token: process.env.GOOGLE_OAUTH_REFRESH_TOKEN || '',
       grant_type: 'refresh_token',
     }),
+    // R-MED-4: a hung token refresh used to block the call forever.
+    signal: AbortSignal.timeout(30000),
   });
   const body = (await res.json()) as { access_token?: string; expires_in?: number; error?: string; error_description?: string };
   if (!res.ok || !body.access_token) {
@@ -49,15 +51,23 @@ async function getAccessToken(): Promise<string> {
   return body.access_token;
 }
 
-async function googleFetch(url: string, opts: RequestInit = {}): Promise<any> {
+async function googleFetch(url: string, opts: RequestInit = {}, _retried = false): Promise<any> {
   const token = await getAccessToken();
   const res = await fetch(url, {
     ...opts,
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    // R-MED-4: a hung Google API call used to block the tool forever.
+    signal: AbortSignal.timeout(30000),
   });
   const text = await res.text();
   let body: any = text;
   try { body = JSON.parse(text); } catch { /* plain text */ }
+  // R-MED-4: a 401 means the cached token is stale (revoked/expired) —
+  // clear it and retry once with a fresh token instead of failing.
+  if (res.status === 401 && !_retried) {
+    cachedAccessToken = null;
+    return googleFetch(url, opts, true);
+  }
   if (!res.ok) {
     throw new Error(`Google API error (HTTP ${res.status}): ${String(text).slice(0, 200)}`);
   }

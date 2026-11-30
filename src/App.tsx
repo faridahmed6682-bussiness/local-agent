@@ -84,7 +84,8 @@ import {
   saveSession, 
   generateSessionTitle,
   extractHtmlFromChatMessages,
-  ChatSession
+  ChatSession,
+  Checkpoint
 } from './lib/db';
 
 const STARTER_PROMPTS = [
@@ -231,12 +232,16 @@ export default function App() {
   const executionDurationRef = useRef<number>(0);
   const [pendingQuestion, setPendingQuestion] = useState<PendingQuestionPrompt | null>(null);
   const [isSubmittingAnswer, setIsSubmittingAnswer] = useState(false);
+  // C-LOW-19: submit/skip failure message — the modal stays OPEN with
+  // this error instead of closing and losing the user's answers.
+  const [questionSubmitError, setQuestionSubmitError] = useState<string | null>(null);
 
   const handleSubmitQuestionAnswers = async (answers: Record<string, string[]>, notes: string) => {
     if (!pendingQuestion) return;
     setIsSubmittingAnswer(true);
+    setQuestionSubmitError(null);
     try {
-      await fetch('/api/gemini/answer-question', {
+      const res = await fetch('/api/gemini/answer-question', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -246,19 +251,25 @@ export default function App() {
           skipped: false,
         }),
       });
+      if (!res.ok) throw new Error(`Server returned HTTP ${res.status}`);
+      // Success only: the modal closes. On failure the modal stays open
+      // (C-LOW-19) with the error below — never clear pendingQuestion in
+      // finally on failure.
+      setPendingQuestion(null);
     } catch (err) {
       console.warn('Failed to submit answer-question response:', err);
+      setQuestionSubmitError('উত্তর পাঠানো যায়নি — আবার চেষ্টা করুন। (Could not send your answers — please try again.)');
     } finally {
       setIsSubmittingAnswer(false);
-      setPendingQuestion(null);
     }
   };
 
   const handleSkipQuestion = async () => {
     if (!pendingQuestion) return;
     setIsSubmittingAnswer(true);
+    setQuestionSubmitError(null);
     try {
-      await fetch('/api/gemini/answer-question', {
+      const res = await fetch('/api/gemini/answer-question', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -267,17 +278,23 @@ export default function App() {
           skipped: true,
         }),
       });
+      if (!res.ok) throw new Error(`Server returned HTTP ${res.status}`);
+      setPendingQuestion(null);
     } catch (err) {
       console.warn('Failed to skip question:', err);
+      setQuestionSubmitError('Skip করা যায়নি — আবার চেষ্টা করুন। (Could not skip — please try again.)');
     } finally {
       setIsSubmittingAnswer(false);
-      setPendingQuestion(null);
     }
   };
 
   // Load latest chat session from IndexedDB on startup
   useEffect(() => {
     getAllSessions().then(sessions => {
+      // C-LOW-21(k): mount race — if a session was already chosen (e.g. a
+      // turn created one before this slow IndexedDB read resolved), the
+      // stale "latest session" must not overwrite the live one.
+      if (currentSessionIdRef.current) return;
       if (sessions.length > 0) {
         const latest = sessions[0];
         setCurrentSessionId(latest.id);
@@ -720,6 +737,7 @@ export default function App() {
         },
         (questionPayload) => {
           setPendingQuestion(questionPayload);
+          setQuestionSubmitError(null);
         }
       );
     } catch (err: any) {
@@ -956,6 +974,15 @@ export default function App() {
     setActivityLogs([]);
     setActionSteps([]);
     setModifiedFiles([]);
+    // C-MED-4: a new chat must not inherit the old session's live tabs,
+    // pending question, usage, team status or attached image.
+    setLiveBrowserTabs([]);
+    setActiveLiveBrowserTabId(null);
+    setPendingQuestion(null);
+    setQuestionSubmitError(null);
+    setLastUsage(null);
+    setTeamStatuses([]);
+    setAttachedImage(null);
     setPreviewKey(k => k + 1);
   };
 
@@ -994,9 +1021,42 @@ export default function App() {
         const sessionUrl = session.previewUrl || `/projects/${session.id}/index.html`;
         setPreviewUrl(`${window.location.origin}${sessionUrl}?t=${Date.now()}`);
         setPreviewKey(k => k + 1);
+        // C-MED-4: switching sessions must not carry the old session's
+        // live tabs, pending question, usage, team status or attached
+        // image into the new one.
+        setLiveBrowserTabs([]);
+        setActiveLiveBrowserTabId(null);
+        setPendingQuestion(null);
+        setQuestionSubmitError(null);
+        setLastUsage(null);
+        setTeamStatuses([]);
+        setAttachedImage(null);
       }
     } catch (err) {
       console.warn("Failed to switch session:", err);
+    }
+  };
+
+  // C-MED-9: apply a restored checkpoint (from CoderView) — messages,
+  // HTML, modified files and action steps — and persist it to the
+  // session so a reload keeps the restored state.
+  const handleRestoreCheckpoint = (cp: Checkpoint) => {
+    setMessages(cp.messages || []);
+    setCurrentSessionHtml(cp.currentSessionHtml || null);
+    setModifiedFiles(cp.modifiedFiles || []);
+    setActionSteps(cp.actionSteps || []);
+    setPreviewKey((k) => k + 1);
+    if (cp.id) {
+      getSession(cp.id).then((sess) => {
+        if (sess) {
+          saveSession({
+            ...sess,
+            messages: cp.messages || [],
+            generatedHtml: cp.currentSessionHtml || sess.generatedHtml,
+            updatedAt: Date.now(),
+          }).catch(() => {});
+        }
+      }).catch(() => {});
     }
   };
 
@@ -1106,10 +1166,13 @@ export default function App() {
           isBackgroundJobRunning={runningJob !== null}
           // Step 12 (P1): the preview iframe renders currentSessionHtml via
           // srcDoc, so a disk-only save would never show in preview — sync
-          // the in-memory copy when the edited artifact is projects/index.html.
+          // the in-memory copy when the edited artifact is an index.html
+          // (C-MED-6: any session-scoped path, not only the shared
+          // 'projects/index.html').
           onArtifactSaved={(filePath, content) => {
-            if (filePath === 'projects/index.html') setCurrentSessionHtml(content);
+            if (filePath.endsWith('/index.html')) setCurrentSessionHtml(content);
           }}
+          onRestoreCheckpoint={handleRestoreCheckpoint}
         />
 
         <SidebarDrawer
@@ -1169,6 +1232,7 @@ export default function App() {
         <AskQuestionModal
           pendingQuestion={pendingQuestion}
           isSubmitting={isSubmittingAnswer}
+          submitError={questionSubmitError}
           onSubmit={handleSubmitQuestionAnswers}
           onSkip={handleSkipQuestion}
         />
@@ -1242,7 +1306,7 @@ export default function App() {
               title="Settings (সেটিংস: এপিআই সিক্রেটস ও গিটহাব)"
             >
               <Settings className="w-3.5 h-3.5 text-indigo-400" />
-              <span className="hidden xs:inline">সেটিংস</span>
+              <span className="hidden sm:inline">সেটিংস</span>
               {activeKeysCount > 0 && (
                 <span className="flex items-center gap-1 ml-0.5 px-1.5 py-0.2 rounded-full text-[10px] bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
@@ -1258,7 +1322,7 @@ export default function App() {
               title="সিস্টেম সমস্যা ও এরর লগ"
             >
               <ScrollText className="w-3.5 h-3.5 text-rose-400" />
-              <span className="hidden xs:inline">লগ</span>
+              <span className="hidden sm:inline">লগ</span>
             </button>
 
             {/* Preview Toggle */}
@@ -1420,13 +1484,13 @@ export default function App() {
                   "px-4 py-3 rounded-2xl text-sm leading-relaxed",
                   m.role === 'user' ? "bg-slate-800 text-white rounded-tr-none" : m.isError ? "bg-rose-500/10 border border-rose-500/30 text-rose-200 rounded-tl-none" : "bg-slate-900 border border-slate-800 rounded-tl-none"
                 )}>
-                  {m.parts[0].text}
+                  {m.parts[0]?.text || ''}
                 </div>
                 {m.imageUrl && (
                   <img src={m.imageUrl} className="rounded-xl w-full max-w-sm border border-slate-800 shadow-2xl" alt="Generated" />
                 )}
                 {/* Instant Live Preview Button inside message when website code is generated */}
-                {m.role === 'model' && (m.parts[0].text.includes('```html') || m.parts[0].text.includes('<!DOCTYPE') || m.parts[0].text.includes('projects/index.html')) && (
+                {m.role === 'model' && ((m.parts[0]?.text || '').includes('```html') || (m.parts[0]?.text || '').includes('<!DOCTYPE') || (m.parts[0]?.text || '').includes('projects/index.html')) && (
                   <button
                     onClick={() => {
                       const extracted = extractHtmlFromChatMessages([m]);
@@ -1600,6 +1664,7 @@ export default function App() {
             <div className="relative flex items-center bg-slate-900/80 border border-slate-800 rounded-2xl focus-within:border-indigo-500 transition-all shadow-xl">
               <div className="flex items-center gap-1 px-3 py-2 border-r border-slate-800">
                 <button 
+                  onClick={() => imageInputRef.current?.click()}
                   className="p-2 text-slate-400 hover:text-indigo-400 hover:bg-indigo-500/10 rounded-xl transition-all group/upload"
                   title="Upload File"
                 >
@@ -1760,7 +1825,7 @@ export default function App() {
             {lastUsage && (
               <div className="flex justify-center">
                 <span className="text-[10px] text-slate-500">
-                  This turn: {lastUsage.requests ?? 0} requests · {(lastUsage.inputTokens ?? 0).toLocaleString()} in / {(lastUsage.outputTokens ?? 0).toLocaleString()} out tokens · ${'{'}0.00{'}'} — free tiers only
+                  This turn: {lastUsage.requests ?? 0} requests · {(lastUsage.inputTokens ?? 0).toLocaleString()} in / {(lastUsage.outputTokens ?? 0).toLocaleString()} out tokens · $0.00 — free tiers only
                 </span>
               </div>
             )}
@@ -2087,6 +2152,7 @@ export default function App() {
       <AskQuestionModal
         pendingQuestion={pendingQuestion}
         isSubmitting={isSubmittingAnswer}
+        submitError={questionSubmitError}
         onSubmit={handleSubmitQuestionAnswers}
         onSkip={handleSkipQuestion}
       />

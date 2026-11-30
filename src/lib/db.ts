@@ -1,3 +1,5 @@
+import { ActionStep } from '../types/secrets';
+
 export interface ChatSession {
   id: string;
   title: string;
@@ -9,9 +11,20 @@ export interface ChatSession {
   previewUrl?: string;
 }
 
+export interface Checkpoint {
+  /** Keyed by session id — one checkpoint per session (latest wins). */
+  id: string;
+  savedAt: number;
+  messages: any[];
+  currentSessionHtml: string | null;
+  modifiedFiles: string[];
+  actionSteps: ActionStep[];
+}
+
 const DB_NAME = 'nexus_ai_studio_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_NAME = 'sessions';
+const CHECKPOINT_STORE = 'checkpoints';
 
 function openDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -26,6 +39,10 @@ function openDB(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         const store = db.createObjectStore(STORE_NAME, { keyPath: 'id' });
         store.createIndex('updatedAt', 'updatedAt', { unique: false });
+      }
+      // v2: checkpoints — one saved snapshot per session (C-MED-9).
+      if (!db.objectStoreNames.contains(CHECKPOINT_STORE)) {
+        db.createObjectStore(CHECKPOINT_STORE, { keyPath: 'id' });
       }
     };
 
@@ -143,6 +160,33 @@ export async function duplicateSession(source: ChatSession, newId: string, newTi
   };
   await saveSession(copy);
   return copy;
+}
+
+/** Save a checkpoint snapshot for a session (C-MED-9): the chat, the
+ * current HTML, modified files and action steps — restorable later via
+ * getCheckpoint. Overwrites the previous checkpoint for this session. */
+export async function saveCheckpoint(cp: Checkpoint): Promise<void> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(CHECKPOINT_STORE, 'readwrite');
+    const request = transaction.objectStore(CHECKPOINT_STORE).put(cp);
+    request.onsuccess = () => resolve();
+    request.onerror = () => reject(request.error);
+  });
+}
+
+export async function getCheckpoint(sessionId: string): Promise<Checkpoint | null> {
+  try {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const transaction = db.transaction(CHECKPOINT_STORE, 'readonly');
+      const request = transaction.objectStore(CHECKPOINT_STORE).get(sessionId);
+      request.onsuccess = () => resolve(request.result || null);
+      request.onerror = () => reject(request.error);
+    });
+  } catch {
+    return null;
+  }
 }
 
 export function generateSessionTitle(prompt: string): string {
