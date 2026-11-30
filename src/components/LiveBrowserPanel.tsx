@@ -9,6 +9,11 @@ export interface LiveBrowserSession {
   url?: string;
 }
 
+/** Functional tabs updater (C-MED-8): the panel upserts against the latest
+ * tabs, so an agent-opened tab can't be dropped by a stale prop snapshot
+ * after an awaited network call. The parent passes its setState directly. */
+export type LiveBrowserTabsUpdater = (prev: LiveBrowserSession[]) => LiveBrowserSession[];
+
 /** The worker pool holds 4 browser contexts — a 5th live tab has none. */
 export const MAX_LIVE_TABS = 4;
 
@@ -19,7 +24,9 @@ interface LiveBrowserPanelProps {
   tabs: LiveBrowserSession[];
   /** Which tab is visible. */
   activeTabId: string | null;
-  onTabsChange: (tabs: LiveBrowserSession[]) => void;
+  /** Accepts a functional updater (C-MED-8) — tab changes upsert against
+   * the latest state, never a stale prop snapshot. */
+  onTabsChange: (tabs: LiveBrowserSession[] | LiveBrowserTabsUpdater) => void;
   onActiveTabChange: (id: string | null) => void;
   /** Called when the user takes over — the parent stops the agent turn. */
   onTakeOver: () => void;
@@ -33,7 +40,7 @@ interface LiveBrowserPanelProps {
   onCollapse?: () => void;
 }
 
-type StreamStatus = 'idle' | 'connecting' | 'live' | 'error';
+type StreamStatus = 'idle' | 'connecting' | 'live' | 'error' | 'stalled';
 
 async function postLive(path: string, body: any): Promise<any> {
   const res = await fetch(`/api/browser/live/${path}`, {
@@ -101,6 +108,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const frameWrapRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
   const hadFrameRef = useRef(false);
+  // C-LOW-14: timestamp of the last frame received — the watchdog below
+  // uses it to spot a frozen stream (frames stop but the badge says Live).
+  const lastFrameAtRef = useRef(0);
 
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
   const takenOver = activeTabId ? Boolean(takenOverById[activeTabId]) : false;
@@ -119,6 +129,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     setFrame(null);
     setFrameSize(null);
     hadFrameRef.current = false;
+    lastFrameAtRef.current = 0;
     setErrorMsg(null);
     setStatus('connecting');
     setStreamNonce((n) => n + 1);
@@ -130,6 +141,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     setFrame(null);
     setFrameSize(null);
     hadFrameRef.current = false;
+    lastFrameAtRef.current = 0;
     setErrorMsg(null);
     if (!activeTabId) {
       setStatus('idle');
@@ -142,6 +154,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         const data = JSON.parse(ev.data);
         if (data.type === 'frame' && data.image) {
           hadFrameRef.current = true;
+          lastFrameAtRef.current = Date.now();
           setFrame(data.image);
           if (data.width && data.height) setFrameSize({ w: data.width, h: data.height });
           setStatus('live');
@@ -160,10 +173,29 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       if (!hadFrameRef.current) {
         setStatus('error');
         setErrorMsg('Could not connect to the live browser stream. Is the browser worker running?');
+      } else {
+        // C-LOW-14: frames arrived before, then the stream died — the
+        // last frame is now frozen. Mark it stalled (never leave a "Live"
+        // badge on a frozen frame); the next frame heals it back to live.
+        setStatus('stalled');
+        setErrorMsg('Stream stalled — the live picture stopped updating. Restart to reconnect.');
       }
     };
     return () => es.close();
   }, [activeTabId, streamNonce]);
+
+  // C-LOW-14: frame-age watchdog — even without an EventSource error, a
+  // stream that stops sending frames for 10 s is stalled, not live.
+  useEffect(() => {
+    if (status !== 'live') return;
+    const t = setInterval(() => {
+      if (Date.now() - lastFrameAtRef.current > 10000) {
+        setStatus('stalled');
+        setErrorMsg('Stream stalled — no new frames for 10s. Restart to reconnect.');
+      }
+    }, 5000);
+    return () => clearInterval(t);
+  }, [status, activeTabId]);
 
   const sendInput = useCallback(async (event: Record<string, any>) => {
     if (!activeTabId) return;
@@ -235,11 +267,13 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     try {
       if (activeTab) {
         await postLive('action', { sessionId: activeTab.id, action: 'goto', url });
-        onTabsChange(tabs.map((t) => (t.id === activeTab.id ? { ...t, url } : t)));
+        // C-MED-8: functional upsert — the awaited call above means the
+        // `tabs` prop may be stale (an agent-opened tab arrived meanwhile).
+        onTabsChange((prev) => prev.map((t) => (t.id === activeTab.id ? { ...t, url } : t)));
       } else {
         const started = await postLive('start', { url });
         const tab = { id: started.sessionId, url: started.url || url };
-        onTabsChange([...tabs, tab]);
+        onTabsChange((prev) => [...prev, tab]);
         onActiveTabChange(tab.id);
       }
     } catch (err: any) {
@@ -261,7 +295,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       const url = urlInput.trim() || undefined;
       const started = await postLive('start', { ...(url ? { url } : {}) });
       const tab = { id: started.sessionId, url: started.url || url };
-      onTabsChange([...tabs, tab]);
+      // C-MED-8: functional upsert (see handleGo).
+      onTabsChange((prev) => [...prev, tab]);
       onActiveTabChange(tab.id);
     } catch (err: any) {
       setErrorMsg(err?.message || 'Could not open a new live tab.');
@@ -312,7 +347,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       delete next[id];
       return next;
     });
-    onTabsChange(remaining);
+    // C-MED-8: functional upsert — the awaited close above means the
+    // `tabs` prop may be stale (an agent-opened tab arrived meanwhile).
+    onTabsChange((prev) => prev.filter((t) => t.id !== id));
     if (activeTabId === id) {
       // Activate the tab to the left, else the new first tab, else none.
       const idx = tabs.findIndex((t) => t.id === id);
@@ -348,14 +385,16 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           <span className={cn(
             "w-1.5 h-1.5 rounded-full flex-shrink-0",
             status === 'live' ? "bg-emerald-400 animate-pulse" :
-            status === 'error' ? "bg-rose-400" : "bg-slate-400 animate-pulse"
+            status === 'error' ? "bg-rose-400" :
+            status === 'stalled' ? "bg-amber-400" : "bg-slate-400 animate-pulse"
           )} />
           <span className="flex-1 min-w-0 truncate text-[11px] text-slate-300" title={activeTab?.url}>
             {activeTab?.url || 'Live browser'}
           </span>
           <span className="text-[10px] text-slate-500 flex-shrink-0">
             {status === 'live' ? (takenOver ? 'You are driving' : 'Live')
-              : status === 'error' ? 'Stream error' : 'Connecting…'}
+              : status === 'error' ? 'Stream error'
+              : status === 'stalled' ? 'Stalled — Restart' : 'Connecting…'}
           </span>
           {activeTab && !takenOver && (
             <button
@@ -412,7 +451,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           onKeyDown={handleFrameKeyDown}
           onWheel={handleWheel}
           onContextMenu={(e) => e.preventDefault()}
-          className="h-44 sm:h-56 flex items-center justify-center overflow-hidden outline-none focus:ring-1 focus:ring-indigo-500/50 touch-none"
+          className="h-44 sm:h-56 relative flex items-center justify-center overflow-hidden outline-none focus:ring-1 focus:ring-indigo-500/50 touch-none"
           title={activeTab ? (takenOver ? 'You are driving — click / type to control the page' : 'Agent is driving — click Take over to drive it yourself') : 'No live browser session'}
         >
           {!activeTab && (
@@ -445,6 +484,20 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               draggable={false}
               className="max-w-full max-h-full object-contain select-none"
             />
+          )}
+          {/* C-LOW-14: stalled overlay — the frame below is frozen; say so
+              and offer Restart instead of leaving a "Live" badge on it. */}
+          {status === 'stalled' && frame && (
+            <div className="absolute inset-x-0 bottom-0 bg-amber-950/90 border-t border-amber-500/40 px-3 py-2 flex items-center justify-between gap-2">
+              <span className="text-[11px] text-amber-200">Stream stalled — showing the last frame.</span>
+              <button
+                onClick={() => restartStream()}
+                className="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 text-black rounded-md text-[11px] font-semibold transition-colors cursor-pointer inline-flex items-center gap-1 flex-shrink-0"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Restart
+              </button>
+            </div>
           )}
         </div>
 
@@ -594,10 +647,11 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             "inline-flex items-center gap-1.5 px-2 py-1 rounded-full text-[11px] font-semibold",
             status === 'live' ? "bg-emerald-500/10 text-emerald-400" :
             status === 'error' ? "bg-rose-500/10 text-rose-400" :
+            status === 'stalled' ? "bg-amber-500/10 text-amber-400" :
             "bg-slate-500/10 text-slate-400"
           )}>
-            <span className={cn("w-1.5 h-1.5 rounded-full", status === 'live' ? "bg-emerald-400 animate-pulse" : status === 'error' ? "bg-rose-400" : "bg-slate-400 animate-pulse")} />
-            {status === 'live' ? (takenOver ? 'You are driving' : 'Live') : status === 'error' ? 'Stream error' : status === 'connecting' ? 'Connecting…' : 'Idle'}
+            <span className={cn("w-1.5 h-1.5 rounded-full", status === 'live' ? "bg-emerald-400 animate-pulse" : status === 'error' ? "bg-rose-400" : status === 'stalled' ? "bg-amber-400" : "bg-slate-400 animate-pulse")} />
+            {status === 'live' ? (takenOver ? 'You are driving' : 'Live') : status === 'error' ? 'Stream error' : status === 'stalled' ? 'Stalled' : status === 'connecting' ? 'Connecting…' : 'Idle'}
           </span>
         )}
       </div>
@@ -615,7 +669,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         onKeyDown={handleFrameKeyDown}
         onWheel={handleWheel}
         onContextMenu={(e) => e.preventDefault()}
-        className="flex-1 min-h-0 flex items-center justify-center overflow-hidden outline-none focus:ring-1 focus:ring-indigo-500/50 touch-none"
+        className="flex-1 min-h-0 relative flex items-center justify-center overflow-hidden outline-none focus:ring-1 focus:ring-indigo-500/50 touch-none"
         title={activeTab ? (takenOver ? 'You are driving — click / type to control the page' : 'Agent is driving — click Take over to drive it yourself') : 'Start a live browser session above'}
       >
         {!activeTab && (
@@ -657,6 +711,20 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             draggable={false}
             className="max-w-full max-h-full object-contain select-none"
           />
+        )}
+        {/* C-LOW-14: stalled overlay — the frame below is frozen; say so
+            and offer Restart instead of leaving a "Live" badge on it. */}
+        {status === 'stalled' && frame && (
+          <div className="absolute inset-x-0 bottom-0 bg-amber-950/90 border-t border-amber-500/40 px-4 py-2.5 flex items-center justify-between gap-3">
+            <span className="text-xs text-amber-200">Stream stalled — showing the last frame. {errorMsg || ''}</span>
+            <button
+              onClick={() => restartStream()}
+              className="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-black rounded-lg text-xs font-semibold transition-colors cursor-pointer inline-flex items-center gap-1.5 flex-shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Restart
+            </button>
+          </div>
         )}
       </div>
 
