@@ -41,6 +41,13 @@ import { listRouterKeys, type RouterKey, type RouterProvider } from '../router/k
 import { executeServerTool, type ToolExecutionContext } from './geminiService.ts';
 import { deployHtmlFile } from './websiteDeployer.ts';
 import { addLlmStep, costTierOfModel, estimateTokens, type TurnUsage } from './usage.ts';
+import {
+  AIDER_EDIT_FORMAT_INSTRUCTIONS,
+  applyAiderEdits,
+  parseAiderEdits,
+  stripViewFileLineNumbers,
+  type AiderEdit,
+} from './aiderEditFormat.ts';
 
 /** Parallel coder cap — default 4, tunable via PARALLEL_CODERS_MAX (1..8). */
 export const PARALLEL_CODERS_MAX: number = (() => {
@@ -261,6 +268,11 @@ const CODER_SYSTEM = [
   '<complete file content>',
   '--- END FILE ---',
   'Rules: output ONLY the file blocks (no explanation, no markdown fences, no code in chat). Write complete, working files — never truncate or summarise. Follow the shared design in the architecture spec so your files match the other parts. Do not write any file outside your assigned list.',
+  '',
+  // Aider SEARCH/REPLACE (diff-fenced — Aider's Gemini-family format):
+  // small edits to EXISTING files as exact SEARCH/REPLACE blocks instead
+  // of whole-file rewrites. The merge loop applies them (see below).
+  AIDER_EDIT_FORMAT_INSTRUCTIONS,
 ].join('\n');
 
 function coderUserPrompt(task: string, architecture: string, partIndex: number, partCount: number, part: BuildPart): string {
@@ -455,9 +467,38 @@ export async function runParallelCoders(opts: {
       continue;
     }
     const parsed = parseCoderOutput((s as any).value.text, part.files);
+    // Aider SEARCH/REPLACE blocks (diff-fenced): a worker may patch an
+    // EXISTING file instead of rewriting it whole. Whole-file blocks win
+    // when both formats cover the same file. An edit whose SEARCH text is
+    // missing or ambiguous fails that file (exact-match only, per Aider —
+    // no fuzzy apply), and the main agent finishes it.
+    const aiderByFile = new Map<string, AiderEdit[]>();
+    for (const e of parseAiderEdits((s as any).value.text, part.files)) {
+      const list = aiderByFile.get(e.file) ?? [];
+      list.push(e);
+      aiderByFile.set(e.file, list);
+    }
     let wroteAny = false;
     for (const f of part.files) {
-      const content = parsed.get(f);
+      let content = parsed.get(f);
+      if (content === undefined) {
+        const edits = aiderByFile.get(f.replace(/^[/\\]+/, ''));
+        if (edits?.length) {
+          try {
+            const viewed: any = await executeServerTool(
+              'view_file',
+              { AbsolutePath: f },
+              (a) => opts.sendEvent?.({ type: 'action', action: a }),
+              opts.execCtx,
+            );
+            const base = typeof viewed === 'string' ? stripViewFileLineNumbers(viewed) : null;
+            if (base === null) throw new Error(`cannot read ${f} for Aider edits`);
+            content = applyAiderEdits(base, edits);
+          } catch {
+            content = undefined;
+          }
+        }
+      }
       if (content === undefined) {
         failedFiles.push(f);
         continue;
