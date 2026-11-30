@@ -64,8 +64,8 @@ export const PWAInstallButton: React.FC = () => {
         title="মোবাইলে Nexus AI অ্যাপ ইন্সটল করুন"
       >
         <Download className="w-3.5 h-3.5" />
-        <span className="hidden xs:inline sm:inline">Install App</span>
-        <span className="xs:hidden sm:hidden">Install</span>
+        <span className="hidden sm:inline">Install App</span>
+        <span className="sm:hidden">Install</span>
       </button>
 
       {showGuideModal && (

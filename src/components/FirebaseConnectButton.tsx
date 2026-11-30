@@ -123,6 +123,34 @@ export const AddFirebaseButton: React.FC<{ sessionId?: string | null }> = ({ ses
   const [hosting, setHosting] = useState<'idle' | 'working' | 'done' | 'setup-needed' | 'error'>('idle');
   const [hostingMsg, setHostingMsg] = useState('');
 
+  // C-LOW-21(f): the "added" state used to live only in mount-local state,
+  // so after a reload the Deploy-to-Hosting button vanished (and the state
+  // could even linger across sessions). Persist it per session in
+  // localStorage — the hosting button stays reachable after reload — and
+  // reset it when the session changes.
+  useEffect(() => {
+    if (!sessionId) {
+      setState('idle');
+      setMsg('');
+      setHosting('idle');
+      setHostingMsg('');
+      return;
+    }
+    try {
+      if (localStorage.getItem(`nexus-firebase-added-${sessionId}`) === '1') {
+        setState('done');
+        setMsg('Firebase already wired into this project.');
+      } else {
+        setState('idle');
+        setMsg('');
+        setHosting('idle');
+        setHostingMsg('');
+      }
+    } catch {
+      /* storage unavailable — fall back to mount-local state */
+    }
+  }, [sessionId]);
+
   const add = async () => {
     setState('working');
     setMsg('');
@@ -136,6 +164,10 @@ export const AddFirebaseButton: React.FC<{ sessionId?: string | null }> = ({ ses
       if (!res.ok) throw new Error(data.error || 'Failed to add Firebase');
       setState('done');
       setMsg(`Firebase wired into this project (${(data.files || []).join(', ')}).${data.needsInstall ? ' Run npm install in the project to install the Firebase SDK.' : ''}`);
+      // Persist so the hosting button survives a reload (see above).
+      if (sessionId) {
+        try { localStorage.setItem(`nexus-firebase-added-${sessionId}`, '1'); } catch {}
+      }
     } catch (e: any) {
       setState('error');
       setMsg(e.message);

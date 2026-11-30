@@ -52,6 +52,13 @@ export const GitHubConnectButton: React.FC = () => {
     }
   }, []);
 
+  // C-LOW-15: notices auto-dismiss after 4 s, in both branches.
+  useEffect(() => {
+    if (!notice) return;
+    const t = setTimeout(() => setNotice(null), 4000);
+    return () => clearTimeout(t);
+  }, [notice]);
+
   const connectPat = async () => {
     if (!pat.trim()) return;
     setLoading(true);
@@ -96,7 +103,14 @@ export const GitHubConnectButton: React.FC = () => {
         <button onClick={disconnect} disabled={loading} title="Disconnect GitHub" className="p-1.5 text-slate-400 hover:text-rose-400 rounded-lg transition-colors">
           <LogOut className="w-3.5 h-3.5" />
         </button>
-        {notice && <span className="hidden" />}
+        {/* C-LOW-15: the notice toast renders in the connected branch too
+            (it used to be a hidden span here, so "Connected as @x" after a
+            PAT connect was never seen). Auto-dismisses via the effect. */}
+        {notice && (
+          <span className="fixed bottom-4 right-4 z-50 px-3 py-2 bg-emerald-600 text-white text-xs rounded-xl shadow-lg" onClick={() => setNotice(null)}>
+            {notice}
+          </span>
+        )}
       </div>
     );
   }

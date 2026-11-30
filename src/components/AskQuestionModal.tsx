@@ -16,6 +16,8 @@ export interface PendingQuestionPrompt {
 interface AskQuestionModalProps {
   pendingQuestion: PendingQuestionPrompt | null;
   isSubmitting?: boolean;
+  /** C-LOW-19: submit/skip failure — shown inside the still-open modal. */
+  submitError?: string | null;
   onSubmit: (answers: Record<string, string[]>, notes: string) => void;
   onSkip: () => void;
 }
@@ -23,6 +25,7 @@ interface AskQuestionModalProps {
 export const AskQuestionModal: React.FC<AskQuestionModalProps> = ({
   pendingQuestion,
   isSubmitting = false,
+  submitError = null,
   onSubmit,
   onSkip,
 }) => {
@@ -30,13 +33,16 @@ export const AskQuestionModal: React.FC<AskQuestionModalProps> = ({
   const [customMap, setCustomMap] = useState<Record<number, string>>({});
   const [notes, setNotes] = useState('');
 
+  // C-LOW-21(d): reset answers whenever a question arrives — even when
+  // the new question carries the SAME id as the previous one (depend on
+  // the prompt object itself, not just its id).
   useEffect(() => {
     if (pendingQuestion) {
       setSelectedMap({});
       setCustomMap({});
       setNotes('');
     }
-  }, [pendingQuestion?.questionId]);
+  }, [pendingQuestion]);
 
   if (!pendingQuestion) return null;
 
@@ -166,6 +172,11 @@ export const AskQuestionModal: React.FC<AskQuestionModalProps> = ({
           </div>
 
           <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-800">
+            {submitError && (
+              <p className="flex-1 text-left text-[11px] text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-lg px-3 py-2 mr-auto">
+                {submitError}
+              </p>
+            )}
             <button
               type="button"
               onClick={onSkip}

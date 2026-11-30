@@ -65,6 +65,10 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
 
   const handleDeleteSession = async (e: React.MouseEvent, id: string) => {
     e.stopPropagation();
+    // C-LOW-17: confirm before a destructive delete — one stray tap used
+    // to wipe the whole session (chat + saved history) silently.
+    const title = sessions.find((s) => s.id === id)?.title || 'Untitled Project';
+    if (!window.confirm(`Delete "${title}"? Its chat history will be lost. This cannot be undone.`)) return;
     await deleteSession(id);
     loadSessions();
     if (currentSessionId === id) {
@@ -186,7 +190,15 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
                     </span>
                   </div>
 
-                  <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                  {/* C-LOW-20: Clone/Delete must be reachable on a touch-only
+                      phone — hover doesn't exist there, so the buttons were
+                      invisible (opacity-0 until group-hover). Always show
+                      them on coarse pointers, and for the selected row. */}
+                  <div className={`flex items-center gap-0.5 transition-opacity ${
+                    isSelected
+                      ? 'opacity-100'
+                      : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100'
+                  }`}>
                     <button
                       onClick={(e) => handleCloneSession(e, sess.id)}
                       className="p-1 text-slate-500 hover:text-indigo-400 rounded transition-opacity"
