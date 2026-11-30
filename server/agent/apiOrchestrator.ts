@@ -77,6 +77,46 @@ export function clearTurnCancellation(sessionId?: string): void {
   if (sessionId) cancelledTurns.delete(sessionId);
 }
 
+// H4: per-round abort wiring — one AbortSignal that fires on (a) a
+// wall-clock timeout (default 120 s) or (b) the user stopping the turn
+// (Stop / Take over / client disconnect). Loops pass this signal into the
+// round fetch / chat.sendMessageStream so Stop aborts the in-flight stream
+// immediately instead of waiting for the next round boundary. Callers MUST
+// call dispose() when the round's stream phase ends (it is called in a
+// finally-equivalent spot after the reader loop); the timers are unref'd,
+// so even a missed dispose only costs a bounded ≤120 s of 250 ms polls.
+// Exported for the black-hole stall tests (scripts / ad-hoc verification).
+export function makeTurnAbortSignal(sessionId: string | undefined, timeoutMs: number): { signal: AbortSignal; dispose: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error(`Request timed out after ${timeoutMs}ms`)), timeoutMs);
+  timer.unref?.();
+  const poll = setInterval(() => {
+    if (isTurnCancelled(sessionId)) controller.abort(new Error('Turn cancelled by user'));
+  }, 250);
+  poll.unref?.();
+  return {
+    signal: controller.signal,
+    dispose: () => { clearTimeout(timer); clearInterval(poll); },
+  };
+}
+
+// H4: read one stream chunk, racing the read against a stall timer — a
+// provider that accepts the request and then never sends another byte used
+// to hang the turn forever in the unbounded while(true) reader loop.
+// Exported for the black-hole stall tests.
+export async function readStreamChunkWithStallTimeout<T>(reader: ReadableStreamDefaultReader<T>, stallMs = 60_000): Promise<ReadableStreamReadResult<T>> {
+  let timer: ReturnType<typeof setTimeout> | undefined = undefined;
+  const stall = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Stream stalled — no data for ${stallMs / 1000}s`)), stallMs);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([reader.read(), stall]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export interface SystemLogEntry {
   id: string;
   timestamp: number;
@@ -785,12 +825,14 @@ async function paceAndTrackKeyRound(
   freshStats.lastUsedAt = Date.now();
 }
 
-// Record successful request on key and remember it persistently
+// Record successful request on key and remember it persistently.
+// L10: do NOT push a second RPM timestamp here — paceAndTrackKeyRound
+// already pushed one for this round, and a second push made the key look
+// twice as loaded as it really was (RPM pacing throttled it early).
 export function recordKeySuccess(keyId: string) {
   persistStickyKeyId(keyId);
   const stats = getOrCreateStats(keyId);
   const now = Date.now();
-  stats.timestamps.push(now);
   stats.totalRequests++;
   stats.lastUsedAt = now;
   stats.cooldownUntil = 0;
@@ -1642,7 +1684,11 @@ const FILE_WRITE_TOOL_NAMES = new Set([
 const PLAN_TOOLS = new Set(['omo_coordinate', 'ask_question', 'plan', 'read_skill']);
 // Short-brief discipline: tool results are truncated to this many chars
 // before entering model context (override with TOOL_RESULT_MAX_CHARS).
-const TOOL_RESULT_MAX_CHARS = Number(process.env.TOOL_RESULT_MAX_CHARS || 3000);
+// L8: Number.isFinite guard with fallback (mirror
+// AGENT_LOOP_MAX_OUTPUT_TOKENS just below it) — a non-numeric env value
+// used to become NaN and truncate every tool result to nothing.
+const _toolResultMaxChars = Number(process.env.TOOL_RESULT_MAX_CHARS || 3000);
+const TOOL_RESULT_MAX_CHARS = Number.isFinite(_toolResultMaxChars) && _toolResultMaxChars > 0 ? Math.floor(_toolResultMaxChars) : 3000;
 // STEP 10 (P1): per-round output cap for the two main agent loops —
 // buildPayload (OpenAI-compatible path) sets max_tokens and the Gemini
 // loop sets maxOutputTokens. One round must be able to emit a whole
@@ -2092,6 +2138,10 @@ export async function streamOpenAICompatible(
     }
     await paceAndTrackKeyRound(trackedKey, round, sendEvent);
     noteModelAttempt(targetModel, trackedKey?.id);
+    // H4: the round fetch + stream share one abort signal — 120 s wall
+    // timeout, and Stop aborts the in-flight stream immediately.
+    // Disposed after the reader loop below (and before the !res.ok throw).
+    const turnAbort = makeTurnAbortSignal(execCtx.sessionId, 120_000);
     // STEP 15 (c): the final round is the summary round — like the Gemini
     // loop since step 4, it sends NO tools (the full schema is ~8,700–
     // 10,400 tokens). Any tool call made here would be executed blind:
@@ -2125,6 +2175,7 @@ export async function streamOpenAICompatible(
         'Content-Type': 'application/json',
         ...headers
       },
+      signal: turnAbort.signal,
       body: buildPayload(targetModel, sendToolsThisRound)
     });
 
@@ -2168,6 +2219,7 @@ The server will execute it immediately and send back the result so you can conti
             'Content-Type': 'application/json',
             ...headers
           },
+          signal: turnAbort.signal,
           body: buildPayload(targetModel, false)
         });
       } else if (slugMatch && slugMatch[1] && slugMatch[1] !== targetModel) {
@@ -2183,6 +2235,7 @@ The server will execute it immediately and send back the result so you can conti
             'Content-Type': 'application/json',
             ...headers
           },
+          signal: turnAbort.signal,
           body: buildPayload(targetModel, sendToolsThisRound)
         });
       } else if (
@@ -2204,6 +2257,7 @@ The server will execute it immediately and send back the result so you can conti
               'Content-Type': 'application/json',
               ...headers
             },
+            signal: turnAbort.signal,
             body: buildPayload(targetModel, sendToolsThisRound)
           });
         }
@@ -2225,6 +2279,7 @@ The server will execute it immediately and send back the result so you can conti
               'Content-Type': 'application/json',
               ...headers
             },
+            signal: turnAbort.signal,
             body: buildPayload(targetModel, sendToolsThisRound)
           });
         } else {
@@ -2238,6 +2293,7 @@ The server will execute it immediately and send back the result so you can conti
                 'Content-Type': 'application/json',
                 ...headers
               },
+              signal: turnAbort.signal,
               body: buildPayload(targetModel, sendToolsThisRound)
             });
           }
@@ -2249,6 +2305,7 @@ The server will execute it immediately and send back the result so you can conti
         const finalMsg = secondError?.error?.message || msg;
         const err = new Error(finalMsg);
         (err as any).status = res.status;
+        turnAbort.dispose();
         throw err;
       }
     }
@@ -2266,7 +2323,26 @@ The server will execute it immediately and send back the result so you can conti
     const toolCallsMap = new Map<number, { id: string; type: 'function'; function: { name: string; arguments: string } }>();
 
     while (true) {
-      const { done, value } = await reader.read();
+      // H4: each read races a 60 s stall timer, and a Stop aborts the
+      // in-flight read at once via turnAbort.signal (reader.cancel() then
+      // ends the turn at the check after this loop — no tool call from a
+      // stopped turn ever executes). A genuine stall throws so the outer
+      // catch rotates to the next key.
+      let readResult: ReadableStreamReadResult<Uint8Array>;
+      try {
+        readResult = await readStreamChunkWithStallTimeout(reader);
+      } catch (readErr: any) {
+        // Break ONLY on a real user cancel — a 120 s wall-timeout abort
+        // must throw (outer catch rotates to the next key), not end the
+        // turn silently as if the model had finished.
+        if (isTurnCancelled(execCtx.sessionId)) {
+          try { await reader.cancel(); } catch { /* already closed */ }
+          break;
+        }
+        turnAbort.dispose();
+        throw readErr;
+      }
+      const { done, value } = readResult;
       if (done) break;
 
       buffer += decoder.decode(value, { stream: true });
@@ -2328,6 +2404,12 @@ The server will execute it immediately and send back the result so you can conti
       }
       if (streamError) break;
     }
+
+    // H4: the stream phase is over — release the abort timers. A Stop
+    // pressed mid-stream ends the turn here, before any tool call from
+    // the half-read round is executed.
+    turnAbort.dispose();
+    if (isTurnCancelled(execCtx.sessionId)) break;
 
     if (streamError) {
       const isAccountDailyCap = /free-models-per-day/i.test(streamError.message);
@@ -2668,9 +2750,17 @@ export async function runGeminiAgentLoop(
     const files = [...mutatedFiles].join(', ') || 'none';
     nextPayload = `[RESUMED AFTER KEY ROTATION — the previous key hit its limit mid-turn. Progress is preserved; do NOT redo completed work. Text produced so far: ${committedText || '(none)'}. Files already written: ${files}. Last tool results: ${checkpoint.geminiLastToolResults || 'none'}. Continue from here.]`;
   }
-  // STEP 15 (b): provider-reported usage from the stream chunks'
-  // usageMetadata (last non-null wins — it is a turn total, never summed).
-  let geminiUsage: { promptTokens: number; completionTokens: number } | null = null;
+  // STEP 15 (b) / M5: provider-reported usage from the stream chunks'
+  // usageMetadata. usageMetadata is PER-REQUEST (one round), not a turn
+  // total — the SDK defines promptTokenCount as the tokens in THAT
+  // request's prompt and candidatesTokenCount as the tokens generated for
+  // THAT request (@google/genai GenerateContentResponseUsageMetadata). So
+  // completion tokens SUM across rounds, and prompt tokens take the MAX
+  // (each round's prompt includes the growing history, so the last round
+  // is usually the largest). Within one round the last non-null chunk
+  // wins, so a usageMetadata repeated across chunks is never double-counted.
+  let geminiPromptTokens = 0;
+  let geminiCompletionTokens = 0;
   const syncCheckpoint = (): void => {
     if (!checkpoint) return;
     checkpoint.committedText = committedText;
@@ -2681,12 +2771,18 @@ export async function runGeminiAgentLoop(
     checkpoint.geminiHasProgress = geminiHasProgress;
   };
   let continuationNudges = 0;
+  // H3: plan-first + verify-then-fix state, mirroring streamOpenAICompatible.
+  // planCompleted tracks whether a plan step ran this turn; verificationDone
+  // / repairRounds / lastVerificationBrief drive the repair loop below.
+  let planCompleted = false;
+  let verificationDone = false;
+  let repairRounds = 0;
+  let lastVerificationBrief = '';
   const requiresImplementation = isActionOrBuildPrompt(rawUserPrompt);
   // BROWSER WORK: the model works in the live browser, never in workspace
-  // files — so the file-write nudges below must not fire. (The Gemini
-  // loop has no server-side plan-first guard, so the browser-work system
-  // instruction is the guard here — it forbids omo_coordinate and all
-  // file writes for this turn.)
+  // files — so the file-write nudges below must not fire. (H3: the Gemini
+  // loop now has the same server-side plan-first guard as the OpenAI loop,
+  // so a stray file write is refused even here.)
   const browserWorkMode = Boolean(systemOptions.browserWork);
   // STEP 15 (a): total rounds across key rotations are capped at 16.
   const maxRounds = allowTools ? Math.max(1, 16 - (checkpoint?.roundsCompleted ?? 0)) : 1;
@@ -2699,6 +2795,10 @@ export async function runGeminiAgentLoop(
       break;
     }
     await paceAndTrackKeyRound(trackedKey, round, sendEvent);
+    // H4: the round stream shares one abort signal — 120 s wall timeout,
+    // and Stop aborts the in-flight stream immediately. Disposed after the
+    // chunk loop below.
+    const turnAbort = makeTurnAbortSignal(execCtx.sessionId, 120_000);
     // STEP 4 (P0): the final round is the summary round — the model only
     // writes its closing text, and any tool call it made here would be
     // executed blind (its result is discarded when the loop exits), so no
@@ -2708,21 +2808,57 @@ export async function runGeminiAgentLoop(
     // planning phase, and restricting round 0 to read/planning tools
     // would block turns that legitimately write on round 0.)
     const isFinalRound = allowTools && round === maxRounds - 1;
-    const currentResult = isFinalRound
-      // STEP 10 (P1): a per-request config replaces the chat config
-      // wholesale, so the output cap must be repeated here or the final
-      // round would be uncapped.
-      ? await chat.sendMessageStream({ message: nextPayload, config: { systemInstruction, maxOutputTokens: AGENT_LOOP_MAX_OUTPUT_TOKENS } })
-      : await chat.sendMessageStream({ message: nextPayload });
+    // H4: every round passes an explicit per-request config — the SDK
+    // httpOptions.timeout (120 s) and abortSignal (Stop) live there.
+    // The config replaces the chat config wholesale, so tools must be
+    // repeated on non-final rounds or the model would get no tools at all.
+    const roundConfig: any = {
+      systemInstruction,
+      maxOutputTokens: AGENT_LOOP_MAX_OUTPUT_TOKENS,
+      httpOptions: { timeout: 120_000 },
+      abortSignal: turnAbort.signal,
+      ...(allowTools && !isFinalRound ? { tools: [{ functionDeclarations: filterCoreTools(serverTools) }] } : {}),
+    };
+    const currentResult = await chat.sendMessageStream({ message: nextPayload, config: roundConfig });
     let roundText = '';
     const functionCalls: any[] = [];
+    // M5: this round's usage (last non-null usageMetadata wins within the
+    // round — folded into the turn totals after the chunk loop).
+    let roundPromptTokens = 0;
+    let roundCompletionTokens = 0;
 
-    for await (const chunk of currentResult) {
-      // STEP 15 (b): capture provider-reported usage when the SDK reports
-      // it (usageMetadata on the final chunk). Last non-null wins.
+    // H4: manual async-iterator pull (not for await) so each chunk races a
+    // 60 s stall timer and Stop aborts the in-flight stream at once via
+    // turnAbort.signal — a stalled provider used to hang the turn forever.
+    const streamIter = currentResult[Symbol.asyncIterator]();
+    for (;;) {
+      let iterResult: IteratorResult<any>;
+      let stallTimer: ReturnType<typeof setTimeout> | undefined = undefined;
+      try {
+        const stall = new Promise<never>((_, reject) => {
+          stallTimer = setTimeout(() => reject(new Error('Gemini stream stalled — no chunk for 60s')), 60_000);
+          stallTimer.unref?.();
+        });
+        iterResult = await Promise.race([streamIter.next(), stall]);
+      } catch (chunkErr: any) {
+        // Break ONLY on a real user cancel — a 120 s wall-timeout abort
+        // must throw (outer catch rotates to the next key), not end the
+        // turn silently as if the model had finished.
+        if (isTurnCancelled(execCtx.sessionId)) break;
+        turnAbort.dispose();
+        throw chunkErr;
+      } finally {
+        if (stallTimer) clearTimeout(stallTimer);
+      }
+      if (iterResult.done) break;
+      const chunk = iterResult.value;
+      // STEP 15 (b) / M5: capture provider-reported usage when the SDK
+      // reports it (usageMetadata on the final chunk). Last non-null wins
+      // within this round.
       const usageMeta: any = (chunk as any)?.usageMetadata;
       if (usageMeta && typeof usageMeta.promptTokenCount === 'number') {
-        geminiUsage = { promptTokens: usageMeta.promptTokenCount, completionTokens: typeof usageMeta.candidatesTokenCount === 'number' ? usageMeta.candidatesTokenCount : 0 };
+        roundPromptTokens = usageMeta.promptTokenCount;
+        roundCompletionTokens = typeof usageMeta.candidatesTokenCount === 'number' ? usageMeta.candidatesTokenCount : 0;
       }
       if (chunk.text) {
         roundText += chunk.text;
@@ -2735,6 +2871,15 @@ export async function runGeminiAgentLoop(
         functionCalls.push(...chunk.functionCalls);
       }
     }
+    // M5: fold this round's usage into the turn totals — completion tokens
+    // SUM across rounds, prompt tokens take the MAX.
+    geminiPromptTokens = Math.max(geminiPromptTokens, roundPromptTokens);
+    geminiCompletionTokens += roundCompletionTokens;
+    // H4: the stream phase is over — release the abort timers. A Stop
+    // pressed mid-stream ends the turn here, before any tool call from
+    // the half-read round is executed.
+    turnAbort.dispose();
+    if (isTurnCancelled(execCtx.sessionId)) break;
 
     const { calls: textParsedCalls, cleanedText: cleanRoundText } = extractAndStripTextToolCalls(roundText);
     if (cleanRoundText) {
@@ -2745,10 +2890,28 @@ export async function runGeminiAgentLoop(
 
     if (functionCalls.length > 0) {
       calledAnyTool = true;
+      // H3: plan-first (mirror streamOpenAICompatible) — a plan step in
+      // the SAME batch counts, so pre-scan before executing anything.
+      for (const call of functionCalls) {
+        if (PLAN_TOOLS.has(call.name)) planCompleted = true;
+      }
       const toolResponses = await Promise.all(
         functionCalls.map(async (call) => {
           if (!call.name) return null;
-          if (FILE_WRITE_TOOL_NAMES.has(call.name)) didMutateFiles = true;
+          // PLAN-FIRST guard: refuse the first code write until a plan step ran.
+          if (requiresImplementation && !planCompleted && FILE_WRITE_TOOL_NAMES.has(call.name)) {
+            sendEvent({ type: 'action', action: '⛔ Plan-first: write blocked until omo_coordinate / read_skill runs.' });
+            return {
+              functionResponse: {
+                name: call.name,
+                response: { output: JSON.stringify({ error: 'PLAN-FIRST: no plan step has run yet. Before writing any code, call omo_coordinate with the task (Architect → Executor → Reviewer) and read_skill for each relevant skill. Only call ask_question if the request is genuinely ambiguous — otherwise plan with sensible defaults and proceed.' }) }
+              }
+            };
+          }
+          if (FILE_WRITE_TOOL_NAMES.has(call.name)) {
+            didMutateFiles = true;
+            verificationDone = false;
+          }
           const toolResult = await executeToolWithLiveEvents(call.name, call.args, sendEvent, execCtx);
           const fp = (toolResult as any)?.cleanPath || call.args?.TargetFile || call.args?.filePath || call.args?.path || '';
           if (fp) mutatedFiles.add(String(fp));
@@ -2758,6 +2921,7 @@ export async function runGeminiAgentLoop(
           const pbFiles = (toolResult as any)?.modifiedFiles;
           if (Array.isArray(pbFiles) && pbFiles.length) {
             didMutateFiles = true;
+            verificationDone = false;
             for (const f of pbFiles) mutatedFiles.add(String(f));
           }
           return {
@@ -2781,7 +2945,18 @@ export async function runGeminiAgentLoop(
       calledAnyTool = true;
       const results: any[] = [];
       for (const tc of textParsedCalls) {
-        if (FILE_WRITE_TOOL_NAMES.has(tc.name)) didMutateFiles = true;
+        if (PLAN_TOOLS.has(tc.name)) planCompleted = true;
+        // H3: plan-first (mirror streamOpenAICompatible) — refuse the
+        // write and report the refusal instead of executing it.
+        if (requiresImplementation && !planCompleted && FILE_WRITE_TOOL_NAMES.has(tc.name)) {
+          results.push({ tool: tc.name, result: { error: 'PLAN-FIRST: call omo_coordinate (and read_skill for relevant skills) before writing any code.' } });
+          sendEvent({ type: 'action', action: '⛔ Plan-first: write blocked until omo_coordinate / read_skill runs.' });
+          continue;
+        }
+        if (FILE_WRITE_TOOL_NAMES.has(tc.name)) {
+          didMutateFiles = true;
+          verificationDone = false;
+        }
         const toolResult = await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
         const fp = (toolResult as any)?.cleanPath || tc.args?.TargetFile || tc.args?.filePath || tc.args?.path || '';
         if (fp) mutatedFiles.add(String(fp));
@@ -2789,6 +2964,7 @@ export async function runGeminiAgentLoop(
         const pbFiles = (toolResult as any)?.modifiedFiles;
         if (Array.isArray(pbFiles) && pbFiles.length) {
           didMutateFiles = true;
+          verificationDone = false;
           for (const f of pbFiles) mutatedFiles.add(String(f));
         }
         results.push({ tool: tc.name, result: truncateToolOutput(toolResult) });
@@ -2819,7 +2995,48 @@ export async function runGeminiAgentLoop(
       continue;
     }
 
+    // H3: VERIFY-THEN-FIX (deterministic, server-side — mirrors
+    // streamOpenAICompatible): never present a broken build as done.
+    // Runs when the turn wrote files and verification has not passed yet;
+    // on failure the brief goes back to the model for a repair round
+    // (max MAX_REPAIR_ROUNDS in total). No reviewer pass here — the task
+    // for H3 is verification + repair only.
+    if (didMutateFiles && repairRounds < MAX_REPAIR_ROUNDS) {
+      const previewTarget = systemOptions.sessionId
+        ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
+        : '/projects/index.html';
+      if (!verificationDone) {
+        const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
+        if (!verification.ok) {
+          lastVerificationBrief = verification.brief;
+          repairRounds++;
+          nextPayload = `[BUILD VERIFICATION FAILED — repair round ${repairRounds}/${MAX_REPAIR_ROUNDS}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.`;
+          sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${repairRounds}...` });
+          continue;
+        }
+        verificationDone = true;
+      }
+    }
+
     break;
+  }
+
+  // Final check when rounds ran out before the hook above could run
+  // (mirrors streamOpenAICompatible): one last verification so a broken
+  // build is never silently presented as done.
+  if (didMutateFiles && !verificationDone) {
+    const previewTarget = systemOptions.sessionId
+      ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
+      : '/projects/index.html';
+    const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
+    if (verification.ok) {
+      verificationDone = true;
+    } else {
+      lastVerificationBrief = verification.brief;
+    }
+  }
+  if (didMutateFiles && !verificationDone && lastVerificationBrief) {
+    committedText += `\n\n[⚠️ Note: live preview verification still failing after ${MAX_REPAIR_ROUNDS} repair rounds — ${lastVerificationBrief}]`;
   }
 
   // Usage ledger (aggregate for the direct-Gemini loop). STEP 15 (b):
@@ -2829,8 +3046,10 @@ export async function runGeminiAgentLoop(
   // as input tokens on every round that offers tools).
   if (usageLedger && committedText) {
     const schemaTokens = toolsSchemaTokensEstimate(JSON.stringify(filterCoreTools(serverTools)).length);
-    if (geminiUsage) {
-      addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, tier: costTierOfModel(targetModel), promptTokens: geminiUsage.promptTokens, completionTokens: geminiUsage.completionTokens, estimated: false, note: 'direct Gemini loop (aggregate, provider-reported)' });
+    // M5: prompt tokens = MAX across rounds, completion tokens = SUM
+    // across rounds (usageMetadata is per-request, not a turn total).
+    if (geminiPromptTokens > 0 || geminiCompletionTokens > 0) {
+      addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, tier: costTierOfModel(targetModel), promptTokens: geminiPromptTokens, completionTokens: geminiCompletionTokens, estimated: false, note: 'direct Gemini loop (aggregate, provider-reported; prompt=max across rounds, completion=sum across rounds)' });
     } else {
       addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, tier: costTierOfModel(targetModel), promptTokens: estimateTokens(JSON.stringify(history).slice(-20000) + lastMessage) + (allowTools ? schemaTokens : 0), completionTokens: estimateTokens(committedText), estimated: true, note: `direct Gemini loop (aggregate estimate, incl. ~${schemaTokens} tool-schema tokens)` });
     }
@@ -3406,9 +3625,14 @@ When modifying or adding features to the current session app, FIRST inspect the 
   // Auto-detect reference website URLs and scrape their structure, layout & copy.
   // Skipped for browser-work turns: the URL there is the site to WORK IN,
   // not a reference to build a similar site from.
+  // M4: only when the prompt ALSO carries build/similar intent
+  // (similar | like this | clone | inspired | recreate | build … like) —
+  // a bare URL (bug report, pasted link, "look at this") must NOT trigger
+  // the scrape + "build a similar site" directive.
+  const BUILD_SIMILAR_RE = /(similar|like this|clone|inspired|recreate|build[^.\n]{0,60}\blike\b|make[^.\n]{0,60}\blike\b)/i;
   const urlRegex = /(https?:\/\/[^\s<>'"]+)/gi;
   const foundUrls = initialLastMessage.match(urlRegex);
-  if (foundUrls && foundUrls.length > 0 && !browserWork) {
+  if (foundUrls && foundUrls.length > 0 && !browserWork && BUILD_SIMILAR_RE.test(initialLastMessage)) {
     const rawTargetUrl = foundUrls[0].replace(/[),.]+$/, '');
     sendEvent({
       type: "action",
@@ -4010,7 +4234,10 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         const isDailyFreeLimit = /free-models-per-day/i.test(errMsg);
         const is429 = err.status === 429 || errMsg.includes("429") || /quota|rate limit|free-models-per-day/i.test(errMsg);
         const is503 = err.status === 503 || err.status === 502 || /503|502|high demand|provider returned error|unavailable/i.test(errMsg);
-        const is404Model = err.status === 404 || /not found|not supported for generateContent/i.test(errMsg);
+        // M1: a model is "not supported" ONLY on a real 404 or the explicit
+        // "not supported for generateContent" message — a bare "not found"
+        // in a 503/overload body is transient, not a dead model.
+        const isModelNotSupported = err.status === 404 || /not supported for generateContent/i.test(errMsg);
         const isQuotaExceeded = is429 || /quota exceeded|resource_exhausted/i.test(errMsg);
         const isAuthError = err.status === 401 || err.code === 401 || /401|API key not valid|UNAUTHENTICATED|User not found|ACCESS_TOKEN_TYPE_UNSUPPORTED/i.test(errMsg);
         const isNetworkError = isNetworkErrorMessage(errMsg);
@@ -4063,10 +4290,13 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             action: `❌ ${key.name}: Invalid API Key (Unauthorized). Key has been disabled.`
           });
         } else {
-          // Auto-heal ONLY when the model itself is unavailable (404/503).
-          // A quota 429 must NEVER rewrite the key's model to Flash-Lite:
-          // rotation to the next key keeps the SAME model (Hydrogen-first).
-          if ((is404Model || is503) && key.provider === 'gemini' && key.model !== 'gemini-3.1-flash-lite') {
+          // Auto-heal ONLY when the model itself is unavailable (404 /
+          // "not supported for generateContent"). A quota 429 must NEVER
+          // rewrite the key's model to Flash-Lite: rotation to the next
+          // key keeps the SAME model (Hydrogen-first). A 503 is transient
+          // overload — it only rotates/cools down the key this turn (see
+          // the cooldown below), never rewrites key.model (M1).
+          if (isModelNotSupported && key.provider === 'gemini' && key.model !== 'gemini-3.1-flash-lite') {
             const oldModel = key.model;
             key.model = 'gemini-3.1-flash-lite';
             loadSecrets().then((allSecrets) => {
@@ -4366,5 +4596,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   recordLastTurnFiles(sessionId || 'default', turnCheckpoint.mutatedFiles);
   sendEvent({ type: 'usage_summary', usage: totals });
 
+  // L10: prune this turn's cancellation flag at turn end so a stopped turn
+  // never leaves a stale entry in cancelledTurns (the next turn also
+  // clears it at start, but the set should not grow unboundedly).
+  clearTurnCancellation(sessionId);
   res.end();
 }

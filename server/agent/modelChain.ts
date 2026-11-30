@@ -472,9 +472,11 @@ export async function refreshCatalog(): Promise<{ freellmapi: number; openrouter
   try {
     const ids = await fetchFreeLLMAPI();
     let excluded = 0;
+    const keptFreellmapi = new Set<string>();
     for (const id of ids) {
       // Paid-only / retired models never enter the catalog (no billing).
       if (isModelExcluded(id)) { excluded++; continue; }
+      keptFreellmapi.add(id);
       const prev = catalog.get(id) || { id, providers: [], source: 'freellmapi' };
       if (!prev.providers.includes('freellmapi')) prev.providers.push('freellmapi');
       prev.source = 'freellmapi';
@@ -483,14 +485,22 @@ export async function refreshCatalog(): Promise<{ freellmapi: number; openrouter
     counts.freellmapi = ids.length - excluded;
     if (excluded) console.log(`[model-chain] FreeLLMAPI: dropped ${excluded} paid/retired models (argon/neon/carbon/pro-preview/media/retired)`);
     if (ids.length) sources.push('freellmapi');
+    // M6: prune stale freellmapi entries the new list no longer contains —
+    // same as the gemini-live prune above. Only on a SUCCESSFUL fetch, so
+    // a failed fetch never wipes the catalog.
+    for (const [id, entry] of [...catalog]) {
+      if (entry.source === 'freellmapi' && !keptFreellmapi.has(id)) catalog.delete(id);
+    }
   } catch (err: any) {
     console.warn(`[model-chain] FreeLLMAPI catalog fetch failed: ${err?.message || String(err)}`);
   }
   try {
     const models = await fetchOpenRouter();
     let excluded = 0;
+    const keptOpenRouter = new Set<string>();
     for (const m of models) {
       if (isModelExcluded(m.id)) { excluded++; continue; }
+      keptOpenRouter.add(m.id);
       const prev = catalog.get(m.id) || { id: m.id, providers: [], source: 'openrouter', contextLength: m.contextLength };
       if (!prev.providers.includes('openrouter')) prev.providers.push('openrouter');
       catalog.set(m.id, prev);
@@ -498,6 +508,10 @@ export async function refreshCatalog(): Promise<{ freellmapi: number; openrouter
     counts.openrouter = models.length - excluded;
     if (excluded) console.log(`[model-chain] OpenRouter: dropped ${excluded} paid/retired models`);
     if (models.length) sources.push('openrouter');
+    // M6: same stale-entry prune for openrouter (successful fetch only).
+    for (const [id, entry] of [...catalog]) {
+      if (entry.source === 'openrouter' && !keptOpenRouter.has(id)) catalog.delete(id);
+    }
   } catch (err: any) {
     console.warn(`[model-chain] OpenRouter catalog fetch failed: ${err?.message || String(err)}`);
   }

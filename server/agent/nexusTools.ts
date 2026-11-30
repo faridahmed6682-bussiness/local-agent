@@ -18,7 +18,7 @@ import { chatOnce, codingChain } from './llmClient.ts';
 import { verifyLive } from './modelChain.ts';
 import { loadStore, saveStoreSoon, newId, startNexusScheduler, onReminder, onWatchHit, type VectorEntry } from './nexusStore.ts';
 import * as googleApis from './googleApis.ts';
-import { startDeploy, getDeployJob, resolveProjectDir } from './deployService.ts';
+import { startDeploy, resolveProjectDir } from './deployService.ts';
 
 // ---------------------------------------------------------------------------
 // Bundled data (loaded once; empty arrays on failure — tools degrade cleanly)
@@ -632,7 +632,7 @@ export const nexusTools: FunctionDeclaration[] = [
   },
   {
     name: 'deploy_site',
-    description: 'One-click deploy of the current built project: build-check → push to GitHub → trigger the Render deploy hook → report the live URL. Needs GitHub connected (or GITHUB_TOKEN). If the Render deploy hook is not configured, the tool reports the exact one-time setup instead of pretending to deploy.',
+    description: 'One-click deploy of the current built project: build-check → push to GitHub → trigger the Render deploy hook. Returns IMMEDIATELY after starting the deploy job with its job id — the deploy itself runs in the background and the UI polls its live status (job reaches live/triggered/setup-needed/error). Needs GitHub connected (or GITHUB_TOKEN). If the Render deploy hook is not configured, the job reports the exact one-time setup instead of pretending to deploy.',
     parameters: { type: Type.OBJECT, properties: {
       repo: S('GitHub repo: owner/repo or a plain name (uses the connected account).'),
       branch: S('Branch (default main).'),
@@ -1229,19 +1229,12 @@ async function execDeploySite(args: any): Promise<any> {
     branch: args.branch ? String(args.branch) : 'main',
     commitMessage: 'Deploy site from Nexus AI Studio',
   });
-  const deadline = Date.now() + 6 * 60 * 1000;
-  while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 3000));
-    const current = getDeployJob(job.id);
-    if (!current) break;
-    if (['live', 'triggered', 'setup-needed', 'error'].includes(current.stage)) {
-      const base = `${current.message}${current.repoUrl ? ` Repo: ${current.repoUrl}.` : ''}${current.liveUrl ? ` Live: ${current.liveUrl}.` : ''}${current.dashboardUrl ? ` Dashboard: ${current.dashboardUrl}.` : ''}`;
-      const setup = current.setupNeeded ? `\nSetup still needed:\n${current.setupNeeded.join('\n')}` : '';
-      const err = current.error ? `\nError: ${current.error}` : '';
-      return { success: current.stage !== 'error', message: base + setup + err };
-    }
-  }
-  return { success: true, message: `Deploy started (job ${job.id}) and is still running — check the Deploy button in the UI for live status.` };
+  // L6: return immediately with the job id — do NOT block the turn polling
+  // the job for up to 6 minutes. The UI's Deploy button already polls
+  // the job status, and the model can check it via the deploy job id.
+  // (Narration change: the reply now says the deploy STARTED, not that it
+  // finished — the live URL arrives when the job reaches 'live'.)
+  return { success: true, message: `Deploy started (job ${job.id}). The Deploy button in the UI polls live status — the site goes live once the job reaches 'live'.` };
 }
 
 async function execWebSearch(args: any): Promise<any> {
@@ -1306,6 +1299,13 @@ async function execGenerateImage(args: any): Promise<any> {
 async function execFileGrep(args: any): Promise<any> {
   const query = String(args.query || '').toLowerCase();
   if (!query) return { error: 'file_grep needs a query.' };
+  // H2: secret-file guard shared with geminiService (grep_search there).
+  // Dynamic import, NOT a static one: geminiService imports nexusTools
+  // and spreads it at module top level, so a static import back would
+  // crash with a TDZ ReferenceError whenever nexusTools loads first
+  // (proven: `Cannot access 'nexusTools' before initialization`). At
+  // call time both modules are fully initialised, so this resolves.
+  const { isSecretRelativePath } = await import('./geminiService.ts');
   const skipDirs = new Set(['node_modules', 'dist', '.git', 'data']);
   const hits: string[] = [];
   async function walk(dir: string, rel: string) {
@@ -1317,6 +1317,10 @@ async function execFileGrep(args: any): Promise<any> {
       if (e.isDirectory()) {
         if (!skipDirs.has(e.name)) await walk(path.join(dir, e.name), rel ? `${rel}/${e.name}` : e.name);
       } else if (e.isFile()) {
+        // H2: never grep secret files — a match would leak key material
+        // into the model's context (mirrors geminiService grep_search).
+        const fileRel = rel ? `${rel}/${e.name}` : e.name;
+        if (isSecretRelativePath(fileRel)) continue;
         const ext = e.name.split('.').pop()?.toLowerCase() || '';
         if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'ico', 'mp3', 'mp4', 'zip', 'apk'].includes(ext)) continue;
         try {
