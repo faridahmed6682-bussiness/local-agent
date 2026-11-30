@@ -18,7 +18,8 @@ import { chatOnce, codingChain } from './llmClient.ts';
 import { verifyLive } from './modelChain.ts';
 import { loadStore, saveStoreSoon, newId, startNexusScheduler, onReminder, onWatchHit, type VectorEntry } from './nexusStore.ts';
 import * as googleApis from './googleApis.ts';
-import { startDeploy, resolveProjectDir } from './deployService.ts';
+import { startDeploy, getDeployJob, resolveProjectDir } from './deployService.ts';
+import { parseBoltActions, BoltActionRunner, normalizeBoltAction } from './boltActions.ts';
 
 // ---------------------------------------------------------------------------
 // Bundled data (loaded once; empty arrays on failure — tools degrade cleanly)
@@ -621,6 +622,14 @@ export const nexusTools: FunctionDeclaration[] = [
     }, required: ['description'] },
   },
   {
+    name: 'bolt_actions',
+    description: 'Run a bolt.diy-style action artifact against the current project: parses <boltArtifact><boltAction type="file|shell|start|build|supabase">…</boltAction></boltArtifact> text and executes the actions in order. file writes into projects/<session>/ (200 KB cap, no .git/node_modules, no escape); start resolves the Live Preview URL; build checks the entry point. shell is NOT executed (no sandbox on this host — refused with the reason) and supabase has no target here (this site uses Firebase). Use it to apply a model-produced artifact in one call instead of one write_to_file call per file.',
+    parameters: { type: Type.OBJECT, properties: {
+      artifact: S('The full <boltArtifact title="…">…</boltArtifact> text, with one <boltAction> per action. file actions need filePath="…" and the file content as the tag body.'),
+      sessionId: S('Session project to apply to; omit for the current session.'),
+    }, required: ['artifact'] },
+  },
+  {
     name: 'build_site',
     description: 'Build a full site through an external builder (Google AI Studio or Lovable) driven by the browser worker: the worker opens the builder, pastes the prompt, waits for the build (up to ~10 min), downloads the ZIP and imports it into projects/<name>/. Needs BROWSER_WORKER_URL + BROWSER_WORKER_KEY and a signed-in Google/Lovable session in the worker browser. If the builder shows a login page, the build stops with LOGIN_REQUIRED.',
     parameters: { type: Type.OBJECT, properties: {
@@ -1173,6 +1182,59 @@ async function execBuildPage(args: any): Promise<any> {
   } catch (err: any) {
     return { error: err.message || String(err) };
   }
+}
+
+async function execBoltActions(args: any, execCtx?: { sessionId?: string }): Promise<any> {
+  const artifact = String(args.artifact || '').trim();
+  if (!artifact) return { error: 'bolt_actions needs the <boltArtifact>…</boltArtifact> text.' };
+  if (artifact.length > 500 * 1024) return { error: 'Artifact too large (500 KB cap).' };
+  const sessionId = typeof args.sessionId === 'string' && args.sessionId
+    ? args.sessionId
+    : execCtx?.sessionId;
+  const parsed = parseBoltActions(artifact);
+  const actions = parsed.flatMap((a) => a.actions);
+  if (actions.length === 0) {
+    return { error: 'No <boltAction> found in the artifact — expected <boltArtifact title="…"><boltAction type="file" filePath="…">…</boltAction></boltArtifact>.' };
+  }
+  const alerts: { type: string; title: string; description: string }[] = [];
+  const runner = new BoltActionRunner({
+    sessionId,
+    onAlert: (a) => alerts.push({ type: a.type, title: a.title, description: a.description }),
+  });
+  const states = await runner.runAll(actions);
+  const lines = states.map((s) => {
+    const label = s.action.type === 'file'
+      ? `file ${(s.action as { filePath?: string }).filePath || ''}`
+      : s.action.type;
+    if (s.status === 'complete') {
+      const extra = s.action.type === 'start' && s.result
+        ? ` -> preview ${(s.result as { previewUrl: string }).previewUrl}`
+        : s.action.type === 'build' && s.result
+          ? ` (${(s.result as { files: number }).files} files)`
+          : s.action.type === 'file' && s.result
+            ? ` (${(s.result as { bytes: number }).bytes} bytes)`
+            : '';
+      return `• ${label}: done${extra}`;
+    }
+    return `• ${label}: ${s.status}${s.error ? ` — ${s.error}` : ''}`;
+  });
+  const failed = states.filter((s) => s.status === 'failed').length;
+  const wrote = states.filter((s) => s.status === 'complete' && s.action.type === 'file').length;
+  return {
+    success: failed === 0,
+    message: `Bolt artifact: ${states.length} action(s), ${states.filter((s) => s.status === 'complete').length} done, ${failed} failed. ${wrote} file(s) written to ${path.relative(process.cwd(), runner.getProjectDir()) || 'projects/'}.`
+      + (failed > 0 ? ' Refused actions (shell/supabase) are listed below — they were not executed.' : '')
+      + '\n' + lines.join('\n'),
+    actions: states.map((s) => ({
+      type: s.action.type,
+      status: s.status,
+      filePath: s.action.type === 'file' ? (s.action as { filePath?: string }).filePath : undefined,
+      error: s.error,
+      result: s.result,
+      normalized: normalizeBoltAction(s.action).kind,
+    })),
+    alerts,
+  };
 }
 
 async function execBuildSite(args: any): Promise<any> {
@@ -2020,6 +2082,7 @@ export async function executeNexusTool(
       case 'github_code_search': return execGithubCodeSearch(args);
       case 'github_import': return execGithubImport(args, execCtx);
       case 'build_page': return execBuildPage(args);
+      case 'bolt_actions': return execBoltActions(args, execCtx);
       case 'build_site': return execBuildSite(args);
       case 'deploy_site': return execDeploySite(args);
       case 'web_search': return execWebSearch(args);

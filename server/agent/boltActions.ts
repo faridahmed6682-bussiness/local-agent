@@ -1,0 +1,474 @@
+/**
+ * server/agent/boltActions.ts — bolt.diy's action model, adopted as a
+ * PATTERN (stackblitz-labs/bolt.diy, ~20k stars, MIT). No bolt.diy code
+ * is imported and no WebContainer runs here: the action types, the
+ * <boltArtifact>/<boltAction> streaming parser, and the sequential
+ * runner are re-implemented against this site's own file tools, Live
+ * Preview, and deploy — the three things bolt.diy's executor does for
+ * its apps, mapped onto what this server already has.
+ *
+ * WHAT WAS ADOPTED (bolt.diy main, app/types/actions.ts,
+ * app/lib/runtime/message-parser.ts, app/lib/runtime/action-runner.ts,
+ * read 2026-12-01):
+ *  - ACTION TYPES: file | shell | supabase (+ start | build in the
+ *    BoltAction union). The model emits them inside
+ *    <boltArtifact title="..."><boltAction type="file"
+ *    filePath="...">content</boltAction>…</boltArtifact>.
+ *  - STREAMING PARSER: the parser scans for action tags as text
+ *    arrives (bolt's MessageParser); file actions are complete once
+ *    their close tag arrives, shell actions only then.
+ *  - SEQUENTIAL RUNNER: actions run one at a time in order through a
+ *    chained promise (bolt's #currentExecutionPromise); each action
+ *    carries status pending | running | complete | aborted | failed,
+ *    an abort() via AbortController, and an executed flag. A failed
+ *    shell/build action raises an alert (type/title/description/
+ *    content/source) instead of failing silently.
+ *
+ * MAPPING ONTO THIS SITE (normalizeBoltAction):
+ *  - file    -> write_to_file on projects/<session>/… (this server's
+ *               file tool; same traversal guard + size cap as the
+ *               GitHub-import path: 200 KB/file, no .git, no
+ *               node_modules, no escape from the project dir).
+ *  - start   -> Live Preview: no dev server is spawned (the site
+ *               serves static projects); the action resolves the
+ *               preview URL /projects/<session>/index.html and fails
+ *               clearly when nothing is built yet.
+ *  - build   -> build check: entry point + file inventory of the
+ *               project dir. No host shell build is run for it.
+ *  - shell   -> UNSUPPORTED, recorded as failed with the reason.
+ *               Deliberate: bolt.diy runs shell inside a WebContainer
+ *               sandbox; this server has no sandbox, so executing
+ *               model-chosen shell on the Render host would be remote
+ *               code execution. The command is preserved in the action
+ *               record so the UI can show what was refused.
+ *  - supabase -> UNSUPPORTED, recorded as failed with the reason.
+ *               This site's backend is Firebase (see firebaseConnect),
+ *               not Supabase; a migration/query has no target here.
+ *
+ * WHAT WAS DELIBERATELY NOT DONE:
+ *  - No WebContainers: they need COOP/COEP headers + desktop Chrome
+ *    and the WebContainer API carries separate commercial licensing
+ *    for for-profit production — wrong for Render Free.
+ *  - No host shell execution, for the reason above.
+ *  - No Supabase client, migration runner, or query path.
+ *
+ * Wiring: the `bolt_actions` Nexus tool (server/agent/nexusTools.ts)
+ * parses model-supplied artifact text with parseBoltActions and runs
+ * it through BoltActionRunner. The parser is also exported for reuse
+ * by any loop that wants to consume bolt-style model output.
+ */
+
+import fs from 'fs/promises';
+import path from 'path';
+import { resolveProjectDir } from './deployService.ts';
+
+// ---------------------------------------------------------------------------
+// Types — mirrors bolt.diy's app/types/actions.ts
+// ---------------------------------------------------------------------------
+
+export type BoltActionType = 'file' | 'shell' | 'supabase' | 'start' | 'build';
+
+export interface FileAction {
+  type: 'file';
+  filePath: string;
+  content: string;
+}
+
+export interface ShellAction {
+  type: 'shell';
+  content: string;
+}
+
+export interface StartAction {
+  type: 'start';
+  content: string;
+}
+
+export interface BuildAction {
+  type: 'build';
+  content: string;
+}
+
+export interface SupabaseAction {
+  type: 'supabase';
+  operation: 'migration' | 'query';
+  filePath?: string;
+  content: string;
+}
+
+export type BoltAction = FileAction | ShellAction | StartAction | BuildAction | SupabaseAction;
+
+export type BoltActionStatus = 'pending' | 'running' | 'complete' | 'aborted' | 'failed';
+
+export interface BoltActionState {
+  id: string;
+  action: BoltAction;
+  status: BoltActionStatus;
+  executed: boolean;
+  error?: string;
+  result?: unknown;
+}
+
+export interface BoltActionAlert {
+  type: string;
+  title: string;
+  description: string;
+  content: string;
+  source?: 'terminal' | 'preview';
+}
+
+export const BOLT_ACTION_TYPES: ReadonlySet<string> = new Set(['file', 'shell', 'supabase', 'start', 'build']);
+
+/** Max bytes written by one file action (same 200 KB cap as GitHub import). */
+export const BOLT_MAX_FILE_BYTES = 200 * 1024;
+
+// ---------------------------------------------------------------------------
+// Parsing — mirrors bolt.diy's MessageParser (<boltArtifact> blocks)
+// ---------------------------------------------------------------------------
+
+export interface ParsedBoltArtifact {
+  title: string;
+  actions: BoltAction[];
+}
+
+const ARTIFACT_OPEN_RE = /<boltArtifact[^>]*title="([^"]*)"[^>]*>/;
+const ACTION_RE =
+  /<boltAction\s+type="([^"]+)"(?:\s+filePath="([^"]*)")?(?:\s+operation="([^"]*)")?\s*>([\s\S]*?)<\/boltAction>/g;
+
+/** Parse complete artifact text into its title + actions. Unknown types are skipped. */
+export function parseBoltActions(text: string): ParsedBoltArtifact[] {
+  const artifacts: ParsedBoltArtifact[] = [];
+  if (typeof text !== 'string' || !text) return artifacts;
+  const blocks = text.split('</boltArtifact>');
+  for (const block of blocks) {
+    const open = block.match(ARTIFACT_OPEN_RE);
+    if (!open) continue;
+    const actions: BoltAction[] = [];
+    ACTION_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = ACTION_RE.exec(block)) !== null) {
+      const action = actionFromMatch(m);
+      if (action) actions.push(action);
+    }
+    artifacts.push({ title: open[1] || '', actions });
+  }
+  return artifacts;
+}
+
+function actionFromMatch(m: RegExpExecArray): BoltAction | null {
+  const type = m[1];
+  const filePath = m[2] || '';
+  const operation = m[3] || '';
+  const content = m[4] || '';
+  if (!BOLT_ACTION_TYPES.has(type)) return null;
+  if (type === 'file') return { type: 'file', filePath, content };
+  if (type === 'shell') return { type: 'shell', content };
+  if (type === 'start') return { type: 'start', content };
+  if (type === 'build') return { type: 'build', content };
+  if (type === 'supabase') {
+    if (operation !== 'migration' && operation !== 'query') return null;
+    return { type: 'supabase', operation, filePath: filePath || undefined, content };
+  }
+  return null;
+}
+
+/**
+ * Streaming parser (bolt's MessageParser shape): feed chunks with
+ * parseChunk(); each time a </boltAction> close tag arrives the completed
+ * action is delivered to onAction. A tag split across chunks is held in
+ * the buffer until its close tag arrives — actions are never emitted
+ * half-parsed.
+ */
+export class BoltActionParser {
+  private buffer = '';
+  private onAction: (action: BoltAction, artifactTitle: string) => void;
+  private artifactTitle = '';
+
+  constructor(onAction: (action: BoltAction, artifactTitle: string) => void) {
+    this.onAction = onAction;
+  }
+
+  parseChunk(chunk: string): void {
+    this.buffer += typeof chunk === 'string' ? chunk : '';
+    const titleMatch = this.buffer.match(ARTIFACT_OPEN_RE);
+    if (titleMatch && !this.artifactTitle) this.artifactTitle = titleMatch[1] || '';
+    ACTION_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    let lastEnd = 0;
+    while ((m = ACTION_RE.exec(this.buffer)) !== null) {
+      const action = actionFromMatch(m);
+      if (action) this.onAction(action, this.artifactTitle);
+      lastEnd = ACTION_RE.lastIndex;
+    }
+    // Keep only the unparsed tail (a possibly split tag) in the buffer.
+    if (lastEnd > 0) this.buffer = this.buffer.slice(lastEnd);
+    // Bound the buffer: a single action body larger than 1 MB is not a
+    // bolt action, it is a paste — drop the head so memory stays flat.
+    if (this.buffer.length > 1024 * 1024) this.buffer = this.buffer.slice(-1024 * 1024);
+  }
+
+  /** Flush any trailing complete action (call at end of stream). */
+  finish(): void {
+    this.parseChunk('');
+    this.buffer = '';
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Normalization — bolt.diy action types onto this site's tool model
+// ---------------------------------------------------------------------------
+
+export type SiteActionKind = 'write_file' | 'preview' | 'build_check' | 'unsupported_shell' | 'unsupported_supabase';
+
+export interface NormalizedBoltAction {
+  kind: SiteActionKind;
+  action: BoltAction;
+  /** The site tool this maps to (null when there is none). */
+  tool: string | null;
+  /** Human-readable reason when kind is unsupported. */
+  reason?: string;
+}
+
+const REASON_SHELL =
+  'Shell actions are not executed on this server: bolt.diy runs them inside a WebContainer sandbox, and this Render host has no sandbox — running model-chosen shell here would be remote code execution. Use write_to_file for file changes, or describe the command for the agent to do another way.';
+const REASON_SUPABASE =
+  'Supabase actions have no target here: this site uses Firebase as its backend (see firebaseConnect), not Supabase. A migration/query cannot run; use the Firebase tools instead.';
+
+/** Map one bolt action onto the site's tool/action model. Never throws. */
+export function normalizeBoltAction(action: BoltAction): NormalizedBoltAction {
+  switch (action.type) {
+    case 'file':
+      return { kind: 'write_file', action, tool: 'write_to_file' };
+    case 'start':
+      return { kind: 'preview', action, tool: 'preview' };
+    case 'build':
+      return { kind: 'build_check', action, tool: 'build_check' };
+    case 'shell':
+      return { kind: 'unsupported_shell', action, tool: null, reason: REASON_SHELL };
+    case 'supabase':
+      return { kind: 'unsupported_supabase', action, tool: null, reason: REASON_SUPABASE };
+    default:
+      return { kind: 'unsupported_shell', action: action as BoltAction, tool: null, reason: `Unknown bolt action type: ${(action as { type?: string }).type}` };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Runner — mirrors bolt.diy's ActionRunner (sequential, abortable)
+// ---------------------------------------------------------------------------
+
+export interface BoltRunnerOptions {
+  /** Session whose project dir the file actions write to. */
+  sessionId?: string;
+  /** Override the project dir (tests). Defaults to resolveProjectDir(sessionId). */
+  projectDir?: string;
+  onUpdate?: (state: BoltActionState) => void;
+  onAlert?: (alert: BoltActionAlert) => void;
+}
+
+function sanitizeProjectPath(filePath: string): string | null {
+  if (typeof filePath !== 'string' || !filePath.trim()) return null;
+  if (filePath.includes('\0')) return null;
+  if (path.isAbsolute(filePath)) return null;
+  const clean = filePath.replace(/\\/g, '/').split('/').filter((seg) => seg !== '' && seg !== '.');
+  if (clean.some((seg) => seg === '..')) return null;
+  if (clean[0] === '.git' || clean.includes('.git') || clean.includes('node_modules')) return null;
+  const joined = clean.join('/');
+  return joined || null;
+}
+
+export class BoltActionRunner {
+  private projectDir: string;
+  private sessionId?: string;
+  private onUpdate?: (state: BoltActionState) => void;
+  private onAlert?: (alert: BoltActionAlert) => void;
+  private states = new Map<string, BoltActionState>();
+  private abortControllers = new Map<string, AbortController>();
+  private chain: Promise<void> = Promise.resolve();
+  private nextId = 0;
+
+  constructor(opts: BoltRunnerOptions = {}) {
+    this.sessionId = opts.sessionId;
+    this.projectDir = opts.projectDir || resolveProjectDir(opts.sessionId);
+    this.onUpdate = opts.onUpdate;
+    this.onAlert = opts.onAlert;
+  }
+
+  getProjectDir(): string {
+    return this.projectDir;
+  }
+
+  listActions(): BoltActionState[] {
+    return [...this.states.values()];
+  }
+
+  addAction(action: BoltAction): BoltActionState {
+    const id = String(this.nextId++);
+    const controller = new AbortController();
+    const state: BoltActionState = {
+      id,
+      action,
+      status: 'pending',
+      executed: false,
+    };
+    this.states.set(id, state);
+    this.abortControllers.set(id, controller);
+    return state;
+  }
+
+  abortAll(): void {
+    for (const [id, controller] of this.abortControllers) {
+      controller.abort();
+      const state = this.states.get(id);
+      if (state && (state.status === 'pending' || state.status === 'running')) {
+        state.status = 'aborted';
+        this.emit(state);
+      }
+    }
+  }
+
+  /** Run actions sequentially, in order (bolt's chained-promise shape). */
+  async runAll(actions: BoltAction[]): Promise<BoltActionState[]> {
+    const states = actions.map((a) => this.addAction(a));
+    for (const state of states) {
+      this.chain = this.chain.then(() => this.executeOne(state));
+      await this.chain;
+    }
+    return states;
+  }
+
+  private emit(state: BoltActionState): void {
+    try {
+      this.onUpdate?.({ ...state });
+    } catch {
+      // Update hooks must never break the run.
+    }
+  }
+
+  private alert(alert: BoltActionAlert): void {
+    try {
+      this.onAlert?.(alert);
+    } catch {
+      // Alert hooks must never break the run.
+    }
+  }
+
+  private async executeOne(state: BoltActionState): Promise<void> {
+    const controller = this.abortControllers.get(state.id);
+    if (controller?.signal.aborted) {
+      state.status = 'aborted';
+      this.emit(state);
+      return;
+    }
+    state.status = 'running';
+    this.emit(state);
+    try {
+      const normalized = normalizeBoltAction(state.action);
+      let result: unknown;
+      switch (normalized.kind) {
+        case 'write_file':
+          result = await this.runFileAction(state.action as FileAction);
+          break;
+        case 'preview':
+          result = await this.runStartAction();
+          break;
+        case 'build_check':
+          result = await this.runBuildAction();
+          break;
+        case 'unsupported_shell':
+        case 'unsupported_supabase': {
+          const reason = normalized.reason || 'Unsupported action.';
+          state.status = 'failed';
+          state.error = reason;
+          state.executed = true;
+          this.emit(state);
+          this.alert({
+            type: 'error',
+            title: normalized.kind === 'unsupported_shell' ? 'Shell action not run' : 'Supabase action not run',
+            description: reason,
+            content: (state.action as ShellAction | SupabaseAction).content || '',
+            source: 'terminal',
+          });
+          return;
+        }
+      }
+      state.result = result;
+      state.executed = true;
+      state.status = controller?.signal.aborted ? 'aborted' : 'complete';
+    } catch (err) {
+      state.status = 'failed';
+      state.error = err instanceof Error ? err.message : String(err);
+      state.executed = true;
+      this.alert({
+        type: 'error',
+        title: 'Action failed',
+        description: state.error,
+        content: (state.action as { content?: string }).content || '',
+        source: 'terminal',
+      });
+    }
+    this.emit(state);
+  }
+
+  private async runFileAction(action: FileAction): Promise<{ filePath: string; bytes: number }> {
+    const clean = sanitizeProjectPath(action.filePath);
+    if (!clean) {
+      throw new Error(`Refused file path (must stay inside the project dir, no .git / node_modules): ${action.filePath}`);
+    }
+    const bytes = Buffer.byteLength(action.content || '', 'utf8');
+    if (bytes > BOLT_MAX_FILE_BYTES) {
+      throw new Error(`File too large (${bytes} bytes > ${BOLT_MAX_FILE_BYTES} cap): ${clean}`);
+    }
+    const abs = path.join(this.projectDir, clean);
+    const root = path.resolve(this.projectDir);
+    if (!path.resolve(abs).startsWith(root + path.sep) && path.resolve(abs) !== root) {
+      throw new Error(`Refused file path (escapes the project dir): ${action.filePath}`);
+    }
+    await fs.mkdir(path.dirname(abs), { recursive: true });
+    await fs.writeFile(abs, action.content || '', 'utf8');
+    return { filePath: clean, bytes };
+  }
+
+  private async runStartAction(): Promise<{ previewUrl: string }> {
+    const entry = path.join(this.projectDir, 'index.html');
+    try {
+      const stat = await fs.stat(entry);
+      if (!stat.isFile()) throw new Error('not a file');
+    } catch {
+      throw new Error('Nothing to preview yet — no index.html in this project. Ask the agent to build the site first.');
+    }
+    const prefix = this.sessionId ? `/projects/${this.sessionId}/index.html` : '/projects/index.html';
+    return { previewUrl: prefix };
+  }
+
+  private async runBuildAction(): Promise<{ entry: boolean; files: number }> {
+    let entry = false;
+    try {
+      entry = (await fs.stat(path.join(this.projectDir, 'index.html'))).isFile();
+    } catch {
+      entry = false;
+    }
+    if (!entry) {
+      throw new Error('No built project found yet — ask the agent to build the site first, then deploy.');
+    }
+    const files = await this.countFiles(this.projectDir, 0);
+    return { entry, files };
+  }
+
+  private async countFiles(dir: string, depth: number): Promise<number> {
+    if (depth > 4) return 0;
+    let entries;
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      return 0;
+    }
+    let n = 0;
+    for (const e of entries) {
+      if (e.name === 'node_modules' || e.name === '.git') continue;
+      if (e.isDirectory()) n += await this.countFiles(path.join(dir, e.name), depth + 1);
+      else if (e.isFile()) n += 1;
+      if (n > 500) break;
+    }
+    return n;
+  }
+}

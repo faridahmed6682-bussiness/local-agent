@@ -1,0 +1,154 @@
+// Bolt.diy action-model proof tests — stubs ONLY, no real API keys, no network.
+// Run: npx tsx scripts/bolt-actions-proof.mts
+// Proves:
+//  1. parseBoltActions parses <boltArtifact>/<boltAction> text (file, shell,
+//     start, build, supabase) and skips unknown action types.
+//  2. BoltActionParser delivers the same actions when the artifact arrives
+//     in small streaming chunks (split tags included).
+//  3. normalizeBoltAction maps file->write_to_file, start->preview,
+//     build->build_check, shell->unsupported_shell, supabase->unsupported_supabase.
+//  4. BoltActionRunner writes file actions into the project dir, refuses
+//     traversal escapes, refuses shell (failed + alert, nothing executed),
+//     refuses supabase (Firebase is this site's backend), resolves the
+//     Live Preview URL for start once index.html exists, and counts files
+//     for build.
+//  5. The wired `bolt_actions` Nexus tool runs an artifact end-to-end into
+//     a session project dir (via executeNexusTool).
+import assert from 'node:assert';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import {
+  parseBoltActions,
+  BoltActionParser,
+  BoltActionRunner,
+  normalizeBoltAction,
+} from '../server/agent/boltActions.ts';
+import { executeNexusTool } from '../server/agent/nexusTools.ts';
+
+const ARTIFACT = `<boltArtifact title="Test shop">
+<boltAction type="file" filePath="index.html"><html><body>hi</body></html></boltAction>
+<boltAction type="file" filePath="style.css">body { color: red; }</boltAction>
+<boltAction type="shell">npm install left-pad</boltAction>
+<boltAction type="start">npm run dev</boltAction>
+<boltAction type="build">npm run build</boltAction>
+<boltAction type="supabase" operation="migration">create table t (id int);</boltAction>
+<boltAction type="teleport">beam me up</boltAction>
+</boltArtifact>`;
+
+let passed = 0;
+function ok(name: string, fn: () => void | Promise<void>): Promise<void> {
+  return Promise.resolve()
+    .then(fn)
+    .then(() => {
+      passed += 1;
+      console.log(`PASS  ${name}`);
+    })
+    .catch((err) => {
+      console.error(`FAIL  ${name}: ${err instanceof Error ? err.message : String(err)}`);
+      process.exitCode = 1;
+    });
+}
+
+async function main(): Promise<void> {
+  await ok('1. parseBoltActions: 6 known actions, unknown type skipped', () => {
+    const parsed = parseBoltActions(ARTIFACT);
+    assert.equal(parsed.length, 1);
+    assert.equal(parsed[0].title, 'Test shop');
+    assert.equal(parsed[0].actions.length, 6);
+    assert.deepEqual(
+      parsed[0].actions.map((a) => a.type),
+      ['file', 'file', 'shell', 'start', 'build', 'supabase'],
+    );
+    assert.equal((parsed[0].actions[0] as { filePath: string }).filePath, 'index.html');
+    assert.equal((parsed[0].actions[5] as { operation: string }).operation, 'migration');
+    assert.equal(parseBoltActions('no artifact here').length, 0);
+  });
+
+  await ok('2. BoltActionParser: same actions from 7-char streaming chunks', async () => {
+    const seen: string[] = [];
+    const parser = new BoltActionParser((action) => seen.push(action.type));
+    for (let i = 0; i < ARTIFACT.length; i += 7) {
+      parser.parseChunk(ARTIFACT.slice(i, i + 7));
+    }
+    parser.finish();
+    assert.deepEqual(seen, ['file', 'file', 'shell', 'start', 'build', 'supabase']);
+  });
+
+  await ok('3. normalizeBoltAction: file/start/build map, shell/supabase unsupported', () => {
+    const parsed = parseBoltActions(ARTIFACT)[0].actions;
+    const kinds = parsed.map((a) => normalizeBoltAction(a).kind);
+    assert.deepEqual(kinds, ['write_file', 'write_file', 'unsupported_shell', 'preview', 'build_check', 'unsupported_supabase']);
+    assert.equal(normalizeBoltAction(parsed[0]).tool, 'write_to_file');
+    assert.equal(normalizeBoltAction(parsed[2]).tool, null);
+    assert.match(normalizeBoltAction(parsed[2]).reason || '', /WebContainer/);
+    assert.match(normalizeBoltAction(parsed[5]).reason || '', /Firebase/);
+  });
+
+  await ok('4. BoltActionRunner: files written, shell/supabase refused, preview + build work', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'bolt-proof-'));
+    try {
+      const alerts: { title: string }[] = [];
+      const runner = new BoltActionRunner({ projectDir: dir, onAlert: (a) => alerts.push(a) });
+      const parsed = parseBoltActions(ARTIFACT)[0].actions;
+      // start/build run BEFORE index.html exists: both must fail cleanly.
+      const early = await runner.runAll([parsed[3], parsed[4]]);
+      assert.equal(early[0].status, 'failed');
+      assert.equal(early[1].status, 'failed');
+      const states = await runner.runAll(parsed);
+      const byType = new Map(states.map((s) => [s.action.type + ':' + ((s.action as { filePath?: string }).filePath || ''), s]));
+      assert.equal(byType.get('file:index.html')?.status, 'complete');
+      assert.equal(await readFile(path.join(dir, 'index.html'), 'utf8'), '<html><body>hi</body></html>');
+      assert.equal(byType.get('file:style.css')?.status, 'complete');
+      assert.equal(byType.get('shell:')?.status, 'failed');
+      assert.match(byType.get('shell:')?.error || '', /not executed/);
+      assert.equal(byType.get('supabase:')?.status, 'failed');
+      assert.equal(byType.get('start:')?.status, 'complete');
+      assert.equal((byType.get('start:')?.result as { previewUrl: string }).previewUrl, '/projects/index.html');
+      assert.equal(byType.get('build:')?.status, 'complete');
+      assert.equal((byType.get('build:')?.result as { files: number }).files, 2);
+      assert.ok(alerts.some((a) => a.title === 'Shell action not run'));
+      assert.ok(alerts.some((a) => a.title === 'Supabase action not run'));
+      // Traversal escape is refused, nothing written outside.
+      const evil = await runner.runAll([
+        { type: 'file', filePath: '../../evil.txt', content: 'x' },
+        { type: 'file', filePath: '/abs.txt', content: 'x' },
+      ]);
+      assert.equal(evil[0].status, 'failed');
+      assert.equal(evil[1].status, 'failed');
+      await assert.rejects(stat(path.join(tmpdir(), 'evil.txt')));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  await ok('5. bolt_actions tool: artifact runs end-to-end into a session project', async () => {
+    const sessionId = `bolt-proof-${Date.now().toString(36)}`;
+    const sessionDir = path.resolve(process.cwd(), 'projects', sessionId);
+    try {
+      const result = await executeNexusTool(
+        'bolt_actions',
+        {
+          artifact: `<boltArtifact title="Tool test"><boltAction type="file" filePath="index.html"><html><body>tool</body></html></boltAction><boltAction type="start">npm run dev</boltAction></boltArtifact>`,
+          sessionId,
+        },
+        { sessionId },
+      );
+      assert.equal(result.success, true, JSON.stringify(result));
+      assert.equal(await readFile(path.join(sessionDir, 'index.html'), 'utf8'), '<html><body>tool</body></html>');
+      assert.match(result.message, /2 action\(s\), 2 done/);
+      const bad = await executeNexusTool('bolt_actions', { artifact: 'nothing here' }, { sessionId });
+      assert.match(String(bad.error || ''), /No <boltAction> found/);
+    } finally {
+      await rm(sessionDir, { recursive: true, force: true });
+    }
+  });
+
+  console.log(`\n${passed}/5 bolt-actions proofs passed`);
+  if (process.exitCode) console.log('SOME PROOFS FAILED');
+}
+
+main().catch((err) => {
+  console.error('FAIL  bolt-actions proof harness:', err instanceof Error ? err.message : String(err));
+  process.exit(1);
+});
