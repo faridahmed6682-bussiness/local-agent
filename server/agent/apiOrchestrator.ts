@@ -530,7 +530,20 @@ export async function loadSecrets(): Promise<KeyConfig[]> {
   let parsed: KeyConfig[] = [];
   try {
     const raw = await fs.readFile(SECRETS_FILE, 'utf-8');
-    parsed = JSON.parse(raw);
+    try {
+      const p = JSON.parse(raw);
+      if (!Array.isArray(p)) throw new Error('.secrets.json is not an array');
+      parsed = p;
+    } catch (parseErr) {
+      // D5: a corrupt .secrets.json used to be silently discarded
+      // (`catch { parsed = [] }`) — every synced key vanished with no
+      // trace (same pattern as jobs.ts). Preserve the corrupt file for
+      // inspection and start from an empty persisted list.
+      const backup = `${SECRETS_FILE}.corrupt-${Date.now()}`;
+      await fs.rename(SECRETS_FILE, backup).catch((e) => console.error('[secrets] Could not preserve corrupt .secrets.json as ' + backup + ':', e));
+      console.error(`[secrets] .secrets.json is corrupt JSON — preserved as ${backup}, starting with an empty persisted key list:`, parseErr);
+      parsed = [];
+    }
     let modified = false;
     for (const k of parsed) {
       const normalized = normalizeModelName(k.provider, k.model);
@@ -543,10 +556,10 @@ export async function loadSecrets(): Promise<KeyConfig[]> {
       // Migration write: a failure here is not fatal (the normalized list
       // is returned in memory and the migration retries on the next load),
       // but it must not fail silently — log it as an error.
-      await fs.writeFile(SECRETS_FILE, JSON.stringify(parsed, null, 2), 'utf-8').catch((e) => console.error('[secrets] Failed to persist normalized key models:', e));
+      await writeSecretsAtomic(parsed).catch((e) => console.error('[secrets] Failed to persist normalized key models:', e));
     }
   } catch {
-    parsed = [];
+    parsed = []; // no secrets file yet — start empty
   }
   // Env-seeded FreeLLMAPI key always comes first and is never stale:
   // the env var is the source of truth, so drop any persisted copy.
@@ -574,6 +587,20 @@ export async function loadSecrets(): Promise<KeyConfig[]> {
   return head.length ? [...head, ...withoutEnv] : withoutEnv;
 }
 
+// D5: atomic secrets write — tmp file + rename (jobs.ts saveJobs
+// pattern), so a crash mid-write can never leave a half-written
+// .secrets.json behind for the next load to discard.
+async function writeSecretsAtomic(toSave: KeyConfig[]): Promise<void> {
+  const tmp = `${SECRETS_FILE}.tmp-${process.pid}`;
+  await fs.writeFile(tmp, JSON.stringify(toSave, null, 2), 'utf-8');
+  await fs.rename(tmp, SECRETS_FILE);
+}
+
+// D5: saves are serialised through one in-process promise chain — two
+// concurrent saveSecrets calls used to interleave their writes and the
+// loser silently overwrote the winner's keys.
+let saveSecretsQueue: Promise<void> = Promise.resolve();
+
 // Save secrets to disk — a failed write MUST throw: the old code caught
 // the error and only console.error'd it, so POST /api/secrets returned
 // success while the keys were never persisted (silent data loss on the
@@ -586,7 +613,11 @@ export async function saveSecrets(keys: KeyConfig[]): Promise<void> {
   for (const k of toSave) {
     k.model = normalizeModelName(k.provider, k.model);
   }
-  await fs.writeFile(SECRETS_FILE, JSON.stringify(toSave, null, 2), 'utf-8');
+  const task = saveSecretsQueue.then(() => writeSecretsAtomic(toSave));
+  // The chain itself must never break on a failure — the caller still
+  // sees the rejection via `task`, while the next save runs normally.
+  saveSecretsQueue = task.catch(() => {});
+  return task;
 }
 
 // Clean old timestamps and return stats
@@ -820,7 +851,10 @@ export async function testApiKey(
           httpOptions: {
             headers: {
               'User-Agent': 'aistudio-build'
-            }
+            },
+            // R-MED-2: a hung Gemini call used to block the test forever —
+            // cap it at 30 s (the SDK aborts the request on timeout).
+            timeout: 30000,
           }
         });
         const res = await client.models.generateContent({
@@ -838,7 +872,7 @@ export async function testApiKey(
             const vertexClient = new GoogleGenAI({
               vertexai: true,
               apiKey: cleanKey,
-              httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
+              httpOptions: { headers: { 'User-Agent': 'aistudio-build' }, timeout: 30000 }
             });
             const vRes = await vertexClient.models.generateContent({
               model: targetModel,
@@ -880,6 +914,8 @@ export async function testApiKey(
           messages: [{ role: 'user', content: 'Reply with one word: OK' }],
           max_tokens: 10,
         }),
+        // R-MED-2: a hung provider call used to block the test forever.
+        signal: AbortSignal.timeout(30000),
       });
       const latencyMs = Date.now() - start;
       if (!res.ok) {

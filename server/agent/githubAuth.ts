@@ -57,12 +57,21 @@ async function getEncryptionKey(): Promise<Buffer> {
     console.warn('[github-auth] GITHUB_TOKEN_ENCRYPTION_KEY is set but not a 32-byte hex/base64 value; ignoring it.');
   }
   await fs.mkdir(DATA_DIR, { recursive: true });
+  let existing: string | null = null;
   try {
-    const raw = await fs.readFile(KEY_FILE, 'utf-8');
-    const parsed = parseKey(raw);
-    if (parsed) return parsed;
+    existing = await fs.readFile(KEY_FILE, 'utf-8');
   } catch {
-    // fall through to generation
+    // no key file yet — generate one below
+  }
+  if (existing !== null) {
+    const parsed = parseKey(existing);
+    if (parsed) return parsed;
+    // D15: a key file that exists but is unparseable used to be silently
+    // overwritten by the generated key below — and every token encrypted
+    // with the old key became undecryptable with no trace. Preserve it.
+    const backup = `${KEY_FILE}.corrupt-${Date.now()}`;
+    await fs.rename(KEY_FILE, backup).catch((e) => console.error('[github-auth] Could not preserve corrupt encryption key as ' + backup + ':', e));
+    console.error(`[github-auth] GitHub encryption key file is corrupt (unparseable) — preserved as ${backup}; generating a new key. Any stored GitHub token encrypted with the old key can no longer be decrypted and must be reconnected.`);
   }
   const generated = crypto.randomBytes(32);
   await fs.writeFile(KEY_FILE, generated.toString('hex'), { mode: 0o600 });
@@ -109,14 +118,36 @@ export async function storeGitHubToken(
   return meta;
 }
 
+/** Last stored-token read failure, if any (null = no token file, or the
+ * last read succeeded). Set by readStoredGitHubToken on a parse/decrypt
+ * failure — surfaced in /api/github/status instead of a silent null. */
+let lastTokenReadError: string | null = null;
+export function getGitHubTokenReadError(): string | null {
+  return lastTokenReadError;
+}
+
 export async function readStoredGitHubToken(): Promise<{ token: string; meta: GitHubConnectionMeta } | null> {
+  let raw: string;
   try {
-    const raw = await fs.readFile(TOKEN_FILE, 'utf-8');
+    raw = await fs.readFile(TOKEN_FILE, 'utf-8');
+  } catch {
+    // No stored token yet — not an error.
+    lastTokenReadError = null;
+    return null;
+  }
+  try {
     const stored = JSON.parse(raw) as StoredTokenFile;
     const key = await getEncryptionKey();
     const token = decryptToken(key, stored);
+    lastTokenReadError = null;
     return { token, meta: stored.meta };
-  } catch {
+  } catch (err) {
+    // D15: a stored token that cannot be decrypted used to return null
+    // silently — the UI just said "not connected" while a token file sat
+    // there unreadable. Record the failure loudly and surface it via
+    // getGitHubTokenReadError() / /api/github/status instead.
+    lastTokenReadError = 'Stored GitHub token could not be decrypted (key changed or file corrupt). Reconnect GitHub.';
+    console.error('[github-auth] Stored GitHub token is unreadable — decryption failed:', err);
     return null;
   }
 }
@@ -139,7 +170,8 @@ export async function getGitHubToken(): Promise<{ token: string; source: GitHubT
 }
 
 export async function getGitHubConnection(): Promise<
-  { connected: true; source: GitHubTokenSource; login: string; avatarUrl?: string; createdAt?: string } | { connected: false }
+  | { connected: true; source: GitHubTokenSource; login: string; avatarUrl?: string; createdAt?: string }
+  | { connected: false; error?: string }
 > {
   const stored = await readStoredGitHubToken();
   if (stored) {
@@ -150,6 +182,11 @@ export async function getGitHubConnection(): Promise<
       avatarUrl: stored.meta.avatarUrl,
       createdAt: stored.meta.createdAt,
     };
+  }
+  // D15: a stored token that failed to decrypt is a real problem, not
+  // "not connected" — surface it so the UI can say so.
+  if (lastTokenReadError) {
+    return { connected: false, error: lastTokenReadError };
   }
   const envToken = process.env.GITHUB_TOKEN;
   if (envToken) {
@@ -172,24 +209,97 @@ export function isOAuthConfigured(): boolean {
   return Boolean(process.env.GITHUB_OAUTH_CLIENT_ID && process.env.GITHUB_OAUTH_CLIENT_SECRET);
 }
 
-export function getOAuthCallbackUrl(reqOrigin: string): string {
+/**
+ * Absolute OAuth callback URL. Fallback chain (R-HIGH-1):
+ *   APP_URL → RENDER_EXTERNAL_URL → https://<request Host> → Origin.
+ * Never rely on `Origin` for a navigation/redirect flow — browsers often
+ * omit it on top-level navigations, and it is the least trustworthy of
+ * the three. The Host header is used ONLY to build this absolute URL,
+ * never for anything else. Localhost hosts get http://, anything else
+ * gets https://.
+ */
+export function getOAuthCallbackUrl(reqOrigin: string, reqHost?: string): string {
   const appUrl = (process.env.APP_URL || '').replace(/\/$/, '');
-  const origin = appUrl || reqOrigin.replace(/\/$/, '');
-  return `${origin}/api/github/oauth/callback`;
+  if (appUrl) return `${appUrl}/api/github/oauth/callback`;
+  const renderUrl = (process.env.RENDER_EXTERNAL_URL || '').replace(/\/$/, '');
+  if (renderUrl) return `${renderUrl}/api/github/oauth/callback`;
+  const host = (reqHost || '').trim();
+  if (host) {
+    const scheme = host.startsWith('localhost') || host.startsWith('127.0.0.1') ? 'http' : 'https';
+    return `${scheme}://${host}/api/github/oauth/callback`;
+  }
+  const origin = (reqOrigin || '').replace(/\/$/, '');
+  if (/^https?:\/\//i.test(origin)) return `${origin}/api/github/oauth/callback`;
+  return '/api/github/oauth/callback';
 }
 
 // One-time state values (10 min expiry) to prevent CSRF on the callback.
+// R-LOW-10: states live in memory AND in data/github-oauth-states.json,
+// so a server restart between /oauth/start and /oauth/callback does not
+// invalidate the state. Expired entries are pruned on every call.
+const STATES_FILE = path.join(DATA_DIR, 'github-oauth-states.json');
 const oauthStates = new Map<string, number>();
+let oauthStatesLoadPromise: Promise<void> | null = null;
 
-export function newOAuthState(): string {
+async function loadOAuthStates(): Promise<void> {
+  if (!oauthStatesLoadPromise) {
+    oauthStatesLoadPromise = (async () => {
+      try {
+        const raw = await fs.readFile(STATES_FILE, 'utf-8');
+        const parsed = JSON.parse(raw) as Record<string, number>;
+        if (parsed && typeof parsed === 'object') {
+          const now = Date.now();
+          for (const [s, exp] of Object.entries(parsed)) {
+            if (typeof exp === 'number' && exp > now) oauthStates.set(s, exp);
+          }
+        }
+      } catch {
+        // No persisted states yet (or corrupt — start empty; a corrupt
+        // states file only costs a re-click on the connect button).
+      }
+    })();
+  }
+  await oauthStatesLoadPromise;
+}
+
+function pruneOAuthStates(): void {
+  const now = Date.now();
+  for (const [s, exp] of oauthStates) {
+    if (exp <= now) oauthStates.delete(s);
+  }
+}
+
+async function persistOAuthStates(): Promise<void> {
+  try {
+    await fs.mkdir(DATA_DIR, { recursive: true });
+    const obj: Record<string, number> = {};
+    const now = Date.now();
+    for (const [s, exp] of oauthStates) {
+      if (exp > now) obj[s] = exp;
+    }
+    const tmp = `${STATES_FILE}.tmp-${process.pid}`;
+    await fs.writeFile(tmp, JSON.stringify(obj), 'utf-8');
+    await fs.rename(tmp, STATES_FILE);
+  } catch (e) {
+    console.error('[github-auth] Failed to persist OAuth states:', e);
+  }
+}
+
+export async function newOAuthState(): Promise<string> {
+  await loadOAuthStates();
+  pruneOAuthStates();
   const state = crypto.randomBytes(24).toString('hex');
   oauthStates.set(state, Date.now() + 10 * 60 * 1000);
+  await persistOAuthStates();
   return state;
 }
 
-export function consumeOAuthState(state: string): boolean {
+export async function consumeOAuthState(state: string): Promise<boolean> {
+  await loadOAuthStates();
+  pruneOAuthStates();
   const expiry = oauthStates.get(state);
   oauthStates.delete(state);
+  await persistOAuthStates();
   return Boolean(expiry && expiry > Date.now());
 }
 
@@ -214,9 +324,12 @@ export async function exchangeCodeForToken(code: string, redirectUri: string): P
       redirect_uri: redirectUri,
     }),
   });
-  const body = (await res.json()) as { access_token?: string; error?: string; error_description?: string };
-  if (!res.ok || !body.access_token) {
-    throw new Error(body.error_description || body.error || `GitHub token exchange failed (HTTP ${res.status})`);
+  // R-LOW-9: a non-JSON error body (e.g. an HTML error page) used to
+  // throw a raw SyntaxError from res.json() — parse leniently and throw
+  // the HTTP status instead, so the caller gets a usable message.
+  const body = (await res.json().catch(() => null)) as { access_token?: string; error?: string; error_description?: string } | null;
+  if (!res.ok || !body?.access_token) {
+    throw new Error(body?.error_description || body?.error || `GitHub token exchange failed (HTTP ${res.status})`);
   }
   return body.access_token;
 }

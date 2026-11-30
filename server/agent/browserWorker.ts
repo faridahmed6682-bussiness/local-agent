@@ -233,11 +233,15 @@ export async function getScreenshot(url: string, selector?: string): Promise<{ j
   return { jpegBase64, width: body?.width, height: body?.height };
 }
 
-/** POST /api/job/:id/resume {cookies} — resume a paused job after the user solved a challenge. */
-export async function resumeBrowseJob(jobId: string, cookies: Array<{ name: string; value: string; domain?: string }>): Promise<boolean> {
+/** POST /api/job/:id/resume {cookies} — resume a paused job after the user solved a challenge.
+ * R-LOW-7: accepts the worker URL the job actually runs on — a job
+ * started on the secondary worker used to be resumed on the primary,
+ * where the job id does not exist. Defaults to the primary URL. */
+export async function resumeBrowseJob(jobId: string, cookies: Array<{ name: string; value: string; domain?: string }>, workerUrl?: string): Promise<boolean> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
-  await workerFetch(cfg, cfg.primaryUrl, `/api/job/${encodeURIComponent(jobId)}/resume`, {
+  const base = (workerUrl || '').replace(/\/$/, '') || cfg.primaryUrl;
+  await workerFetch(cfg, base, `/api/job/${encodeURIComponent(jobId)}/resume`, {
     method: 'POST',
     body: JSON.stringify({ cookies }),
   }, 30000);
@@ -337,7 +341,10 @@ export async function liveInput(
   if (ev.type === 'click') {
     out = { type: 'mouse', kind: 'click', x: Number(ev.x) || 0, y: Number(ev.y) || 0, button: ev.button || 'left', ...(ev.clickCount ? { clickCount: ev.clickCount } : {}) };
   } else if (ev.type === 'scroll') {
-    out = { type: 'mouse', kind: 'wheel', x: Number(ev.x) || 683, y: Number(ev.y) || 384, deltaX: Number(ev.deltaX) || 0, deltaY: Number(ev.deltaY) || 0 };
+    // R-LOW-4: `Number(ev.x) || 683` treated x=0 (a valid left-edge
+    // point) as missing and jumped to the centre. Only fall back when the
+    // value is not a finite number.
+    out = { type: 'mouse', kind: 'wheel', x: Number.isFinite(Number(ev.x)) ? Number(ev.x) : 683, y: Number.isFinite(Number(ev.y)) ? Number(ev.y) : 384, deltaX: Number(ev.deltaX) || 0, deltaY: Number(ev.deltaY) || 0 };
   } else if (ev.type === 'key') {
     out = { type: 'key', key: ev.key, ...(ev.kind ? { kind: ev.kind } : {}) };
   } else if (ev.type === 'type') {

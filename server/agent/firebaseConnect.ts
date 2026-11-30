@@ -32,10 +32,10 @@
 import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
-import { exec } from 'child_process';
+import { execFile } from 'child_process';
 import { promisify } from 'util';
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const CONFIG_FILE = path.join(DATA_DIR, 'firebase-config.enc.json');
@@ -156,6 +156,14 @@ export async function testFirebaseConfig(config: FirebaseWebConfig): Promise<{ o
       { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}), signal: AbortSignal.timeout(15000) },
     );
     const body: any = await res.json().catch(() => null);
+    // R-MED-5: never default to valid. A null/non-JSON body means the
+    // probe could not be interpreted, and an unrecognised error means the
+    // key was NOT proven good — both are {ok:false}. Only the documented
+    // probe signals (MISSING_EMAIL etc. — the key was accepted and the
+    // project exists, nothing was created) count as valid.
+    if (!body || typeof body !== 'object') {
+      return { ok: false, error: 'Firebase did not return a recognisable response — the key could not be verified. Check the network and try again.' };
+    }
     const msg = String(body?.error?.message || '');
     if (/API key not valid|API_KEY_INVALID/i.test(msg)) {
       return { ok: false, error: 'The Firebase API key is not valid. Copy the web config again from Firebase console → Project settings → Your apps.' };
@@ -163,8 +171,14 @@ export async function testFirebaseConfig(config: FirebaseWebConfig): Promise<{ o
     if (/PROJECT_NOT_FOUND|PERMISSION_DENIED|has been deleted/i.test(msg)) {
       return { ok: false, error: `Firebase project "${config.projectId}" was not accepted: ${msg.slice(0, 160)}` };
     }
-    // MISSING_EMAIL / INVALID_EMAIL / WEAK_PASSWORD etc. all mean the key was
-    // accepted and the project exists — the probe creates nothing.
+    if (!res.ok) {
+      // MISSING_EMAIL / INVALID_EMAIL / WEAK_PASSWORD etc. all mean the key was
+      // accepted and the project exists — the probe creates nothing.
+      if (/MISSING_EMAIL|INVALID_EMAIL|WEAK_PASSWORD|MISSING_PASSWORD|INVALID_PASSWORD|EMAIL_EXISTS|OPERATION_NOT_ALLOWED/i.test(msg)) {
+        return { ok: true };
+      }
+      return { ok: false, error: `Firebase returned an unrecognised error (HTTP ${res.status}): ${msg.slice(0, 160) || 'unknown error'} — the key could not be verified.` };
+    }
     return { ok: true };
   } catch (err: any) {
     return { ok: false, error: `Could not reach Google to test the key (${err?.message || 'network error'}). Check the network and try again.` };
@@ -368,8 +382,12 @@ export async function deployFirebaseHosting(sessionId?: string): Promise<
   const dirName = sessionId ? `projects/${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}` : 'projects';
   const dir = path.resolve(process.cwd(), dirName);
   try {
-    const { stdout, stderr } = await execAsync(
-      `npx -y firebase-tools@latest deploy --only hosting --token "${token.replace(/"/g, '')}" --non-interactive`,
+    // R-LOW-1: argv array via execFile — the token used to be interpolated
+    // into a shell string (only quotes stripped), so a crafted token could
+    // execute arbitrary shell. As an argv value it can never become code.
+    const { stdout, stderr } = await execFileAsync(
+      'npx',
+      ['-y', 'firebase-tools@latest', 'deploy', '--only', 'hosting', '--token', token, '--non-interactive'],
       { cwd: dir, timeout: 300000, maxBuffer: 1024 * 1024 },
     );
     const out = `${stdout}\n${stderr}`.slice(-3000);

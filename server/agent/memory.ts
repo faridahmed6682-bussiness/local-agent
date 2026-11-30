@@ -199,19 +199,15 @@ export async function listProjects(): Promise<Array<{ sessionId: string; title: 
       const st = await fs.stat(dir);
       if (!st.isDirectory()) continue;
       await fs.stat(path.join(dir, 'index.html'));
-      const files = await fs.readdir(dir);
-      let sizeBytes = 0;
-      for (const f of files) {
-        try {
-          sizeBytes += (await fs.stat(path.join(dir, f))).size;
-        } catch { /* ignore */ }
-      }
+      // L9: count files + bytes RECURSIVELY — a project with nested
+      // assets/ subdirectories used to report only its top-level files.
+      const { files, sizeBytes } = await walkProjectDir(dir);
       const chat = await loadChat(name);
       out.push({
         sessionId: name,
         title: chat?.title || name,
         updatedAt: Math.max(st.mtimeMs, chat?.updatedAt || 0),
-        files: files.length,
+        files,
         sizeBytes,
         url: `/projects/${name}/index.html`,
       });
@@ -219,6 +215,35 @@ export async function listProjects(): Promise<Array<{ sessionId: string; title: 
   }
   out.sort((a, b) => b.updatedAt - a.updatedAt);
   return out;
+}
+
+/** L9: recursive file count + byte total for one project directory
+ * (same walk shape as copyDirRecursive below; skips oversized files). */
+async function walkProjectDir(dir: string): Promise<{ files: number; sizeBytes: number }> {
+  let files = 0;
+  let sizeBytes = 0;
+  let entries: import('fs').Dirent[];
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true });
+  } catch {
+    return { files, sizeBytes };
+  }
+  for (const e of entries) {
+    const fp = path.join(dir, e.name);
+    try {
+      if (e.isDirectory()) {
+        const sub = await walkProjectDir(fp);
+        files += sub.files;
+        sizeBytes += sub.sizeBytes;
+      } else if (e.isFile()) {
+        const st = await fs.stat(fp);
+        if (st.size > 10 * 1024 * 1024) continue;
+        files++;
+        sizeBytes += st.size;
+      }
+    } catch { /* ignore */ }
+  }
+  return { files, sizeBytes };
 }
 
 // ---------------------------------------------------------------------------
@@ -276,8 +301,33 @@ export async function cloneProject(sourceId: string): Promise<{ sessionId: strin
 }
 
 // ---------------------------------------------------------------------------
-// Backup / export (zip: memory.md + chats + projects)
+// Backup / export (zip: memory.md + chats + projects + key material)
 // ---------------------------------------------------------------------------
+/** L9: add a whole project directory to the zip RECURSIVELY, preserving
+ * nested paths — subdirectories used to be silently dropped from backups. */
+async function addProjectDirToZip(zip: AdmZip, dir: string, zipPrefix: string): Promise<void> {
+  let entries: import('fs').Dirent[];
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const e of entries) {
+    const fp = path.join(dir, e.name);
+    const zp = `${zipPrefix}/${e.name}`;
+    if (e.isDirectory()) {
+      await addProjectDirToZip(zip, fp, zp);
+    } else if (e.isFile()) {
+      try {
+        const st = await fs.stat(fp);
+        if (st.size <= 5 * 1024 * 1024) {
+          zip.addFile(zp, await fs.readFile(fp));
+        }
+      } catch { /* skip */ }
+    }
+  }
+}
+
 export async function exportBackup(): Promise<Buffer> {
   const zip = new AdmZip();
   const memory = await readUserMemory();
@@ -293,19 +343,23 @@ export async function exportBackup(): Promise<Buffer> {
   } catch { /* no chats yet */ }
   const projects = await listProjects();
   for (const p of projects) {
-    const dir = path.join(PROJECTS_DIR, p.sessionId);
+    await addProjectDirToZip(zip, path.join(PROJECTS_DIR, p.sessionId), `projects/${p.sessionId}`);
+  }
+  // D2 (partial): the backup now also includes the key material + job
+  // store, so a restore can bring back the whole server state.
+  // SECURITY: this zip contains API keys — it is only served by the
+  // auth-gated GET /api/backup route; never share the zip file itself.
+  // (The restore/import endpoint is NOT included — deferred to the morning.)
+  const keyMaterial: Array<[string, string]> = [
+    [path.join(DATA_DIR, 'router-keys.json'), 'keys/router-keys.json'],
+    [path.resolve(process.cwd(), '.secrets.json'), 'keys/secrets.json'],
+    [path.join(DATA_DIR, 'nexus-store.json'), 'keys/nexus-store.json'],
+    [path.join(DATA_DIR, 'jobs.json'), 'keys/jobs.json'],
+  ];
+  for (const [diskPath, zipPath] of keyMaterial) {
     try {
-      const files = await fs.readdir(dir);
-      for (const f of files) {
-        const fp = path.join(dir, f);
-        try {
-          const st = await fs.stat(fp);
-          if (st.isFile() && st.size <= 5 * 1024 * 1024) {
-            zip.addFile(`projects/${p.sessionId}/${f}`, await fs.readFile(fp));
-          }
-        } catch { /* skip */ }
-      }
-    } catch { /* skip */ }
+      zip.addFile(zipPath, await fs.readFile(diskPath));
+    } catch { /* not present yet — skip */ }
   }
   return zip.toBuffer();
 }
