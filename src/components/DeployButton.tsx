@@ -43,6 +43,45 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
   // dead disabled Deploy button with no explanation.
   const [statusError, setStatusError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  // S2: the live URL used to vanish the moment the modal closed (or the
+  // page reloaded) — the job lives only in this component's state, and the
+  // server's job map is in-memory too. Remember the last live URL per
+  // project in localStorage so reopening Deploy always shows where the
+  // published site is.
+  const [lastLiveUrl, setLastLiveUrl] = useState<string | null>(null);
+  const liveUrlKey = `nexus-deploy-live-url:${sessionId || 'default'}`;
+  const rememberLiveUrl = (url?: string | null) => {
+    if (!url) return;
+    setLastLiveUrl(url);
+    try { localStorage.setItem(liveUrlKey, url); } catch {}
+  };
+  const copyLiveUrl = (url: string) => {
+    navigator.clipboard.writeText(url).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    }).catch(() => {});
+  };
+  // S2: explicit Copy + Open buttons for a live URL (Bengali-first, 360px-safe:
+  // flex-wrap row, break-all URL text). The URL itself stays a link too.
+  const liveUrlActions = (url: string) => (
+    <div className="mt-2 flex flex-wrap gap-2">
+      <button
+        onClick={() => copyLiveUrl(url)}
+        className="px-3 py-1.5 bg-slate-700 hover:bg-slate-600 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+      >
+        <Copy className="w-3.5 h-3.5" /> কপি করুন
+      </button>
+      <a
+        href={url}
+        target="_blank"
+        rel="noreferrer"
+        className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5"
+      >
+        <ExternalLink className="w-3.5 h-3.5" /> খুলুন
+      </a>
+      {copied && <span className="text-[11px] text-emerald-400 self-center">কপি হয়েছে</span>}
+    </div>
+  );
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const loadStatus = async () => {
@@ -57,7 +96,10 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
   };
 
   useEffect(() => {
-    if (open) loadStatus();
+    if (open) {
+      loadStatus();
+      try { setLastLiveUrl(localStorage.getItem(liveUrlKey)); } catch {}
+    }
     return () => { if (timer.current) clearInterval(timer.current); };
   }, [open ]);
 
@@ -68,6 +110,7 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
         const r = await fetch(`/api/deploy/${jobId}`);
         const j = await r.json();
         setJob(j);
+        rememberLiveUrl(j.liveUrl);
         if (TERMINAL.has(j.stage)) {
           if (timer.current) clearInterval(timer.current);
         }
@@ -92,6 +135,7 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
       const r = await fetch(`/api/deploy/${data.jobId}`);
       const j = await r.json();
       setJob(j);
+      rememberLiveUrl(j.liveUrl);
       if (!TERMINAL.has(j.stage)) poll(data.jobId);
     } catch (e: any) {
       setError(e.message);
@@ -184,18 +228,12 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
                 </p>
                 <p className="text-xs text-slate-400 mt-1">{job.message}</p>
                 {job.liveUrl && (
-                  <div className="mt-2 flex items-center gap-2">
-                    <a href={job.liveUrl} target="_blank" rel="noreferrer" className="text-xs text-emerald-300 underline flex items-center gap-1 break-all">
-                      {job.liveUrl} <ExternalLink className="w-3 h-3 shrink-0" />
+                  <div className="mt-2">
+                    <p className="text-[11px] text-slate-400 mb-1">লাইভ URL</p>
+                    <a href={job.liveUrl} target="_blank" rel="noreferrer" className="text-xs text-emerald-300 underline break-all">
+                      {job.liveUrl}
                     </a>
-                    <button
-                      onClick={() => { navigator.clipboard.writeText(job.liveUrl!); setCopied(true); setTimeout(() => setCopied(false), 1500); }}
-                      className="p-1 text-slate-400 hover:text-white"
-                      title="Copy live URL"
-                    >
-                      <Copy className="w-3.5 h-3.5" />
-                    </button>
-                    {copied && <span className="text-[11px] text-emerald-400">Copied</span>}
+                    {liveUrlActions(job.liveUrl)}
                   </div>
                 )}
                 {job.repoUrl && <a href={job.repoUrl} target="_blank" rel="noreferrer" className="text-xs text-sky-300 underline block mt-1">View repo on GitHub</a>}
@@ -208,6 +246,16 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
                   </div>
                 )}
                 {job.error && <p className="text-xs text-rose-400 mt-2">{job.error}</p>}
+              </div>
+            )}
+            {!job?.liveUrl && lastLiveUrl && (
+              <div className="mt-4 border border-slate-700 rounded-xl p-3">
+                <p className="text-sm text-white font-semibold">সর্বশেষ লাইভ URL</p>
+                <p className="text-xs text-slate-400 mt-1">আগের Deploy থেকে — সাইটটি এখনও এই ঠিকানায় লাইভ থাকতে পারে।</p>
+                <a href={lastLiveUrl} target="_blank" rel="noreferrer" className="text-xs text-emerald-300 underline break-all block mt-2">
+                  {lastLiveUrl}
+                </a>
+                {liveUrlActions(lastLiveUrl)}
               </div>
             )}
             {error && <p className="text-xs text-rose-400 mt-3 flex items-center gap-1.5"><AlertCircle className="w-3.5 h-3.5" /> {error}</p>}
