@@ -384,6 +384,9 @@ export const CODING_SKILLS_REGISTRY: SkillDefinition[] = [
 
 export function getSkillByName(name: string): SkillDefinition | undefined {
   const normalized = (name || '').trim().toLowerCase();
+  // L10: empty name must not match everything — ''.includes('') is true
+  // for every skill name, so find() would return the first skill.
+  if (!normalized) return undefined;
   return CODING_SKILLS_REGISTRY.find(
     s => s.name.toLowerCase() === normalized || s.name.toLowerCase().includes(normalized)
   );

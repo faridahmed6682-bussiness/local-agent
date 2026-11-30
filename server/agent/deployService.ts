@@ -71,7 +71,7 @@ function parseServiceIdFromHook(hookUrl: string): string | null {
 }
 
 async function triggerRenderHook(hookUrl: string): Promise<{ deployId?: string }> {
-  const res = await fetch(hookUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  const res = await fetch(hookUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(30_000) });
   const text = await res.text();
   if (!res.ok) throw new Error(`Render deploy hook failed (HTTP ${res.status}): ${text.slice(0, 200)}`);
   let body: any = {};
@@ -86,6 +86,7 @@ async function pollRenderDeploy(serviceId: string, deployId: string, apiKey: str
     try {
       const res = await fetch(`https://api.render.com/v1/services/${serviceId}/deploys/${deployId}`, {
         headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+        signal: AbortSignal.timeout(30_000),
       });
       if (!res.ok) continue;
       const body: any = await res.json();
@@ -103,6 +104,7 @@ async function fetchRenderServiceUrl(serviceId: string, apiKey: string): Promise
   try {
     const res = await fetch(`https://api.render.com/v1/services/${serviceId}`, {
       headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+      signal: AbortSignal.timeout(30_000),
     });
     if (!res.ok) return null;
     const body: any = await res.json();
@@ -112,10 +114,28 @@ async function fetchRenderServiceUrl(serviceId: string, apiKey: string): Promise
   }
 }
 
+/** Directory-confinement check (same semantics as geminiService.ts):
+ * a path is inside only when it IS the dir or starts with dir + separator
+ * — a plain prefix check would let a sibling like /projects-evil pass. */
+function isPathInside(dir: string, target: string): boolean {
+  const d = path.resolve(dir);
+  const t = path.resolve(target);
+  return t === d || t.startsWith(d + path.sep);
+}
+
 export function resolveProjectDir(sessionId?: string): string {
   const projectsDir = path.resolve(process.cwd(), 'projects');
   if (sessionId) {
-    return path.join(projectsDir, sessionId);
+    // H1: sessionId is model-controlled (execDeploySite passes it straight
+    // through) — sanitize like memory.ts safeSessionId so '..' / '/' can
+    // never escape projects/, then assert containment before any
+    // stat/write/collect on the result.
+    const safe = String(sessionId).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const resolved = path.join(projectsDir, safe);
+    if (!isPathInside(projectsDir, resolved)) {
+      throw new Error('Invalid session id — resolved project dir escapes projects/.');
+    }
+    return resolved;
   }
   return projectsDir;
 }

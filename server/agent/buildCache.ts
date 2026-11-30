@@ -48,6 +48,33 @@ export interface BuildCacheEntry {
 
 const entries = new Map<string, BuildCacheEntry>();
 let cacheLoaded = false;
+// L4: shared load promise (jobs.ts pattern) — the old code set
+// cacheLoaded = true BEFORE the async read finished, so a concurrent
+// caller proceeded with an empty cache and a later write could clobber
+// the just-loaded entries.
+let cacheLoadPromise: Promise<void> | null = null;
+
+async function loadCache(): Promise<void> {
+  if (cacheLoaded) return;
+  if (!cacheLoadPromise) cacheLoadPromise = doLoadCache();
+  await cacheLoadPromise;
+}
+
+async function doLoadCache(): Promise<void> {
+  try {
+    const raw = await fs.readFile(CACHE_FILE, 'utf-8');
+    const parsed = JSON.parse(raw) as Record<string, BuildCacheEntry>;
+    const now = Date.now();
+    for (const [k, v] of Object.entries(parsed || {})) {
+      if (!v || typeof v.html !== 'string' || typeof v.reply !== 'string') continue;
+      if (now - (v.createdAt || 0) > BUILD_CACHE_MAX_AGE_MS) continue; // expired
+      entries.set(k, v);
+    }
+    // Enforce the entry bound on load (oldest-served first out).
+    trimToMaxEntries();
+  } catch { /* no cache yet */ }
+  cacheLoaded = true;
+}
 const CACHE_STATS = { hits: 0, misses: 0 };
 
 /** Normalise a build prompt so trivial rephrasings hit the same entry. */
@@ -66,23 +93,6 @@ export function buildCacheKey(prompt: string, model: string, task: string): stri
   return createHash('sha256')
     .update(`build-cache-v1\n${task}\n${model}\n${normalized}`, 'utf-8')
     .digest('hex');
-}
-
-async function loadCache(): Promise<void> {
-  if (cacheLoaded) return;
-  cacheLoaded = true;
-  try {
-    const raw = await fs.readFile(CACHE_FILE, 'utf-8');
-    const parsed = JSON.parse(raw) as Record<string, BuildCacheEntry>;
-    const now = Date.now();
-    for (const [k, v] of Object.entries(parsed || {})) {
-      if (!v || typeof v.html !== 'string' || typeof v.reply !== 'string') continue;
-      if (now - (v.createdAt || 0) > BUILD_CACHE_MAX_AGE_MS) continue; // expired
-      entries.set(k, v);
-    }
-    // Enforce the entry bound on load (oldest-served first out).
-    trimToMaxEntries();
-  } catch { /* no cache yet */ }
 }
 
 function trimToMaxEntries(): void {

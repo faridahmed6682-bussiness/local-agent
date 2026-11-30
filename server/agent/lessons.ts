@@ -69,5 +69,9 @@ export async function recordLesson(error: string, fix: string, context?: string)
     }
     next = [...lines.slice(0, headerEnd), ...body].join('\n');
   }
-  await fs.writeFile(LESSONS_FILE, next, 'utf-8').catch(() => {});
+  // L4: atomic save — write to a tmp file and rename, so a crash mid-write
+  // can never leave a half-written lessons.md behind.
+  const tmp = `${LESSONS_FILE}.tmp-${process.pid}`;
+  await fs.writeFile(tmp, next, 'utf-8').catch(() => {});
+  await fs.rename(tmp, LESSONS_FILE).catch(() => {});
 }

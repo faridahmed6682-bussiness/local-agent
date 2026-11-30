@@ -493,6 +493,14 @@ export function matchDirectCommand(prompt: string, sessionId?: string, origin?: 
   }
 
   // --- Search / grep --------------------------------------------------------
+  // L2: the "find … file …" pattern is checked BEFORE the generic grep
+  // branch — the grep regex also starts with "find", so "find file
+  // index.html" used to reach grep_search (searching for the literal text
+  // "file index.html") instead of find_by_name.
+  const findM = /^(find|locate)\b.*\bfile\b\s+["']?([A-Za-z0-9_*?.\-/]+)["']?\s*$/i.exec(p);
+  if (findM) {
+    return { kind: 'tool', tool: 'find_by_name', args: { Pattern: findM[2] }, label: `⚡ Find file "${findM[2]}" (direct — no model call)`, cacheable: true };
+  }
   const grepM = /^(search|grep|find|খুঁজে|খোঁজো)\b\s+(?:for\s+)?["']?(.+?)["']?\s*(?:in\s+([A-Za-z0-9_.\-\/]+))?\s*$/i.exec(p);
   if (grepM && grepM[2] && grepM[2].length >= 2 && !/^(file|files?)$/i.test(grepM[2])) {
     return {
@@ -502,10 +510,6 @@ export function matchDirectCommand(prompt: string, sessionId?: string, origin?: 
       label: `⚡ Search "${grepM[2]}" (direct — no model call)`,
       cacheable: true,
     };
-  }
-  const findM = /^(find|locate)\b.*\bfile\b\s+["']?([A-Za-z0-9_*?.\-/]+)["']?\s*$/i.exec(p);
-  if (findM) {
-    return { kind: 'tool', tool: 'find_by_name', args: { Pattern: findM[2] }, label: `⚡ Find file "${findM[2]}" (direct — no model call)`, cacheable: true };
   }
 
   // --- Read a skill by name -------------------------------------------------
@@ -686,7 +690,11 @@ async function persistCacheNow(): Promise<void> {
       json = JSON.stringify(entries);
     }
     await fs.mkdir(path.dirname(CACHE_FILE), { recursive: true });
-    await fs.writeFile(CACHE_FILE, json, 'utf-8');
+    // L4: atomic save — tmp file + rename, so a crash mid-write can never
+    // leave a half-written cache file behind.
+    const tmp = `${CACHE_FILE}.tmp-${process.pid}`;
+    await fs.writeFile(tmp, json, 'utf-8');
+    await fs.rename(tmp, CACHE_FILE);
   } catch { /* persistence is best-effort — the in-memory cache still works */ }
 }
 
