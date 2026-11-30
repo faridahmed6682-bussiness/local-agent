@@ -1,6 +1,6 @@
 export interface SkillDefinition {
   name: string;
-  category: 'design' | 'migration' | 'backend' | 'ai' | 'realtime' | 'spatial' | 'workflow';
+  category: 'design' | 'migration' | 'backend' | 'ai' | 'realtime' | 'spatial' | 'workflow' | 'superpowers';
   description: string;
   triggers: string[];
   instructions: string;
@@ -379,6 +379,192 @@ export const CODING_SKILLS_REGISTRY: SkillDefinition[] = [
 3. Fonts: system font stack first; if a web font is needed, use font-display: swap and at most two weights.
 4. First paint: critical CSS inline, scripts deferred (defer/async), no render-blocking third-party scripts.
 5. Before presenting a build, check the preview: total page weight, image sizes, and whether the page renders without waiting on slow requests. Fix the obvious bloat — a slow build is not a finished build.`
+  },
+  // ---- Superpowers skills (obra/superpowers v7.0.2, MIT) ----
+  // Verbatim Markdown lives under server/agent/skills/superpowers/<name>/.
+  // Registry instructions below are condensed summaries in the existing
+  // registry style; the worker loads the full verbatim SKILL.md with
+  // view_file before following the skill.
+  {
+    name: 'using-superpowers',
+    category: 'superpowers',
+    description: 'Meta-skill: at the start of any conversation, check whether a skill applies and invoke it before responding — even before clarifying questions. If there is even a 1% chance a skill applies, invoke it.',
+    triggers: ['skill', 'skills', 'superpowers', 'use a skill'],
+    instructions: `# Using Superpowers Skill
+1. Before ANY response — including clarifying questions — check whether a skill applies to what the user is doing. If there is even a 1% chance one applies, invoke it.
+2. Skill priority: invoke the most specific matching skill first; invoke supporting skills when the work crosses into their area.
+3. Red flags: answering without checking skills, asking clarifying questions before invoking an obvious skill, treating a skill as optional guidance instead of a procedure to follow.
+4. Subagents dispatched to execute a specific task ignore this skill — it applies to the main session only.
+5. Full verbatim text: server/agent/skills/superpowers/using-superpowers/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'brainstorming',
+    category: 'superpowers',
+    description: 'Use before any creative work — new features, components, behaviour changes, or planning anything new: find out what the user actually wants, and why, before anything gets built.',
+    triggers: ['brainstorm', 'brainstorming', 'new feature', 'new idea', 'before building', 'what do you want', 'explore options'],
+    instructions: `# Brainstorming Skill
+1. Do NOT start building on first belief about what the user wants — that belief is usually thinner than it feels. Ask first: what do they actually want, and why?
+2. First message: ask what they know, look before asking (check the existing code/docs), then hold a conversation to pin down the goal, constraints, and non-goals.
+3. Play the understanding back to the user and get confirmation before writing anything.
+4. Size the work, then produce a written design the user approves.
+5. Red flags: building without asking, assuming requirements, skipping the playback step.
+6. Full verbatim text: server/agent/skills/superpowers/brainstorming/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'writing-plans',
+    category: 'superpowers',
+    description: 'Write implementation plans for a multi-step task from a spec: bite-sized tasks with exact files, names, signatures, and the tests that prove each task, for an engineer who has not seen the codebase.',
+    triggers: ['implementation plan', 'write a plan', 'make a plan', 'spec', 'break down', 'breakdown', 'plan the work'],
+    instructions: `# Writing Plans Skill
+1. Scope check first: confirm the spec/requirements are complete enough to plan from; if not, ask.
+2. Write for an engineer who has not seen this codebase or spec: exact files, exact names and signatures, exact values from the spec, exact tests that prove each task. DRY. YAGNI. TDD. Frequent commits.
+3. Right-size tasks (bite-sized, each independently verifiable) with clear step granularity and a plan-document header stating the feature, constraints, and review focus.
+4. Self-review the plan for gaps and ambiguity before handing it off; state how execution should proceed.
+5. Full verbatim text: server/agent/skills/superpowers/writing-plans/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'subagent-driven-development',
+    category: 'superpowers',
+    description: 'Execute an implementation plan by dispatching a fresh implementer subagent per task, with a task review after each and a broad whole-branch review at the end.',
+    triggers: ['subagent', 'subagents', 'implement the plan', 'execute the plan', 'delegate the plan', 'implementer'],
+    instructions: `# Subagent-Driven Development Skill
+1. Core principle: fresh subagent per task + task review (spec compliance + code quality) + broad final review = high quality, fast iteration.
+2. Per task: dispatch a fresh implementer with precisely crafted context — never the session history. Handle its report, review the task, run the fix loop on failures, then complete the task.
+3. Choose the right model per task; keep your own context for coordination only.
+4. Final review of the whole branch at the end, then finish per the finishing-a-development-branch skill.
+5. Full verbatim text: server/agent/skills/superpowers/subagent-driven-development/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'executing-plans',
+    category: 'superpowers',
+    description: 'Execute an implementation plan inline in the current session, task by task, when no subagent tool is available or the user chose inline execution; one fresh-context review of the whole branch at the end.',
+    triggers: ['execute plan', 'follow the plan', 'work the plan', 'inline execution', 'do the plan myself'],
+    instructions: `# Executing Plans Skill
+1. Execute the plan yourself, task by task, in this session: no implementer subagent per task, no reviewer per task.
+2. Task loop: take the task, work its steps, honour the completion contract, complete the task — then move to the next.
+3. One fresh-context review of the whole branch at the end, then finish.
+4. Common rationalizations to reject: skipping the completion contract, batching tasks to save time, reviewing as you go instead of a final review.
+5. Full verbatim text: server/agent/skills/superpowers/executing-plans/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'test-driven-development',
+    category: 'superpowers',
+    description: 'Write the test first, watch it fail, write minimal code to pass. If you did not watch the test fail, you do not know if it tests the right thing.',
+    triggers: ['tdd', 'test-driven', 'test first', 'red green refactor', 'write a failing test', 'test before code'],
+    instructions: `# Test-Driven Development Skill
+1. RED: write a failing test first. Verify RED — watch it fail. If it does not fail, the test is wrong.
+2. GREEN: write minimal code to pass. Verify GREEN — watch it pass.
+3. REFACTOR: clean up, keeping tests green. Repeat.
+4. Good tests: small, focused, deterministic, testing behaviour not implementation. On a bug fix, write the failing test that reproduces the bug before fixing.
+5. Red flags: writing implementation first, tests that never failed, tests that pass for the wrong reason.
+6. Full verbatim text: server/agent/skills/superpowers/test-driven-development/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'using-git-worktrees',
+    category: 'superpowers',
+    description: 'Start feature work in an isolated workspace: detect existing isolation first, prefer native worktree tools, fall back to manual git worktrees; verify a clean baseline.',
+    triggers: ['worktree', 'worktrees', 'isolated workspace', 'separate workspace', 'isolate the work'],
+    instructions: `# Using Git Worktrees Skill
+1. Detect existing isolation first: if already in an isolated workspace, work there — never fight the harness.
+2. Prefer native worktree tools; fall back to manual git worktrees only when no native tool exists.
+3. Set up the project in the new workspace (install, configure), then verify a clean baseline before starting work.
+4. Report the workspace path and baseline state.
+5. Full verbatim text: server/agent/skills/superpowers/using-git-worktrees/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'dispatching-parallel-agents',
+    category: 'superpowers',
+    description: 'Use for 2+ independent tasks with no shared state or sequential dependencies: dispatch focused agents in parallel with precisely crafted context, then review and integrate.',
+    triggers: ['parallel', 'independent tasks', 'multiple tasks at once', 'at the same time', 'concurrent', 'in parallel'],
+    instructions: `# Dispatching Parallel Agents Skill
+1. Identify independent domains: tasks with no shared state and no sequential dependencies. Sequential work must stay sequential.
+2. Create focused agent tasks with precisely crafted instructions and exactly the context each needs — never the session history.
+3. Dispatch in parallel, then review each result and integrate.
+4. When NOT to use: tasks sharing state, tasks depending on each other results, or work where coordination cost exceeds the saving.
+5. Full verbatim text: server/agent/skills/superpowers/dispatching-parallel-agents/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'requesting-code-review',
+    category: 'superpowers',
+    description: 'Dispatch a code reviewer subagent to catch issues before they cascade; review early, review often — before completing tasks, major features, or merging.',
+    triggers: ['code review', 'review my code', 'review the code', 'check my work', 'before merging', 'get a review'],
+    instructions: `# Requesting Code Review Skill
+1. Review early, review often: request review when completing tasks, implementing major features, or before merging.
+2. Dispatch a reviewer subagent with precisely crafted context for evaluation — never the session history.
+3. Core principle: catch issues before they cascade; a review that finds nothing is still worth it.
+4. Red flags: skipping review to save time, reviewing only at the end, handing the reviewer the whole session instead of a focused brief.
+5. Full verbatim text: server/agent/skills/superpowers/requesting-code-review/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'receiving-code-review',
+    category: 'superpowers',
+    description: 'When receiving code review feedback: verify before implementing, ask before assuming — technical correctness over performative agreement or blind implementation.',
+    triggers: ['review feedback', 'reviewer said', 'review comments', 'address review', 'reviewer feedback', 'respond to review'],
+    instructions: `# Receiving Code Review Skill
+1. Core principle: verify before implementing. Ask before assuming. Technical correctness over social comfort.
+2. Forbidden responses: performative agreement, blind implementation, defensive dismissal.
+3. Handling unclear feedback: ask what the reviewer means before changing code. Source-specific handling: weigh feedback from the user, external reviewers, and automated tools differently.
+4. YAGNI check for "professional" features the reviewer suggests; push back with evidence when the feedback is wrong, and acknowledge correct feedback plainly.
+5. Full verbatim text: server/agent/skills/superpowers/receiving-code-review/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'verification-before-completion',
+    category: 'superpowers',
+    description: 'Before claiming work is complete, fixed, or passing: run the verification commands and confirm the output. Evidence before assertions, always.',
+    triggers: ['done', 'complete', 'finished', 'fixed it', 'passing', 'claim complete', 'is it done'],
+    instructions: `# Verification Before Completion Skill
+1. Iron law: evidence before claims, always. Never claim work is complete, fixed, or passing without running the verification commands and reading their output.
+2. The gate: run the applicable checks (build, tests, preview) and confirm success in the output before any success claim, commit, or PR.
+3. Common failures: claiming from memory, trusting a partial run, verifying a different thing than the claim.
+4. Red flags: "should be done", "probably works", presenting without verifying.
+5. Full verbatim text: server/agent/skills/superpowers/verification-before-completion/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'systematic-debugging',
+    category: 'superpowers',
+    description: 'When facing any bug, test failure, or unexpected behaviour: find the root cause before attempting fixes. Symptom fixes are failure.',
+    triggers: ['bug', 'debug', 'debugging', 'error', 'failing', 'broken', 'not working', 'unexpected', 'root cause', 'why is it failing'],
+    instructions: `# Systematic Debugging Skill
+1. Iron law: ALWAYS find root cause before attempting fixes. Symptom fixes are failure.
+2. Four phases: (1) root cause investigation — reproduce and observe; (2) pattern analysis — what changed, what is common; (3) hypothesis and testing — one hypothesis at a time, tested; (4) implementation — fix the cause, verify the fix.
+3. Red flags: guessing a fix, changing several things at once, fixing without reproducing.
+4. When the process reveals no root cause, say so and widen the investigation instead of inventing one.
+5. Full verbatim text: server/agent/skills/superpowers/systematic-debugging/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'finishing-a-development-branch',
+    category: 'superpowers',
+    description: 'When implementation is complete and tests pass: verify tests, detect environment, determine base branch, present merge options (merge locally / push + PR / keep as-is), execute, clean up.',
+    triggers: ['finish the branch', 'merge the branch', 'create a pr', 'open a pull request', 'wrap up', 'integrate the work', 'ship it'],
+    instructions: `# Finishing a Development Branch Skill
+1. Verify tests first, then detect the environment, then determine the base branch.
+2. Present options to the user: merge locally, push and create a PR, or keep as-is — and execute the choice. If asked to discard the work, confirm explicitly first.
+3. After merging, verify tests on the merged result before cleaning up the workspace.
+4. Announce at start that this skill is being used.
+5. Full verbatim text: server/agent/skills/superpowers/finishing-a-development-branch/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'writing-skills',
+    category: 'superpowers',
+    description: 'Create, edit, or verify skills: writing skills is TDD applied to process documentation — test the skill with subagents before deploying.',
+    triggers: ['write a skill', 'new skill', 'create a skill', 'edit a skill', 'skill design', 'test a skill'],
+    instructions: `# Writing Skills Skill
+1. Writing skills IS test-driven development applied to process documentation: the iron law is the same — test before deploying.
+2. Skill types: technique (how-to), pattern (mental model), reference (documentation/API). Match the form to the failure the skill prevents.
+3. Directory structure: SKILL.md plus references/, prompts/, templates/ as needed; keep the skill self-contained where possible.
+4. Test all skill types with subagents before deployment; common rationalization to reject: "this skill is too simple to test".
+5. Full verbatim text: server/agent/skills/superpowers/writing-skills/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'diagnosing-superpowers',
+    category: 'superpowers',
+    description: 'Use when a superpowers session went wrong and the user wants to know why — repeated work, ignored plans, stumbles, poor results, a skill that did not fire — or wants a bug report for the superpowers maintainers.',
+    triggers: ['went wrong', 'why did it take so long', 'too expensive', 'repeated work', 'ignored the plan', 'skill did not fire', 'diagnose the session', 'bug report'],
+    instructions: `# Diagnosing Superpowers Skill
+1. Pin down with the user what went wrong in the session — repeated work, ignored plans, stumbles, poor results, a skill that did not fire, cost/time complaints — for the current session or a past one identified by id or path.
+2. Read the transcripts on disk and report what happened with evidence. You report; you do not diagnose superpowers — whoever triages the bundle or issue decides the cause.
+3. Hard rules: evidence over speculation, quote the transcript, never invent what happened.
+4. Full verbatim text: server/agent/skills/superpowers/diagnosing-superpowers/SKILL.md — read it with view_file before following this skill.`
   }
 ];
 
