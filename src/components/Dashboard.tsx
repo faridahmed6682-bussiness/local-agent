@@ -104,6 +104,8 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   };
 
   const removeKey = async (id: string) => {
+    // C-LOW-17: confirm before a destructive delete.
+    if (!window.confirm('Remove this provider key? This cannot be undone.')) return;
     await fetch(`/api/router/keys/${id}`, { method: 'DELETE' });
     load();
   };
@@ -160,18 +162,27 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
     load();
   };
 
+  // C-LOW-21(i): in-flight guard — a double-click must not queue the
+  // same job twice.
+  const [creatingJob, setCreatingJob] = useState(false);
+
   const createJob = async () => {
-    if (!jobPrompt.trim()) return;
-    await fetch('/api/jobs', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        prompt: jobPrompt.trim(),
-        ...(currentSessionId ? { sessionId: currentSessionId } : {}),
-      }),
-    });
-    setJobPrompt('');
-    load();
+    if (!jobPrompt.trim() || creatingJob) return;
+    setCreatingJob(true);
+    try {
+      await fetch('/api/jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: jobPrompt.trim(),
+          ...(currentSessionId ? { sessionId: currentSessionId } : {}),
+        }),
+      });
+      setJobPrompt('');
+      load();
+    } finally {
+      setCreatingJob(false);
+    }
   };
 
   const cancelJob = async (id: string) => {
@@ -589,15 +600,24 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
 
                   {/* Open the session (chat) and its project */}
                   <div className="flex flex-wrap gap-2">
+                    {/* C-LOW-21(j): guard — a job with no sessionId must
+                        never call onSelectSession(undefined). */}
                     <button
-                      onClick={() => { if (onSelectSession) { onSelectSession(selectedJob.sessionId); } else { onSelectProject(selectedJob.sessionId); } onClose(); }}
-                      className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-semibold flex items-center gap-1"
+                      onClick={() => {
+                        if (!selectedJob.sessionId) return;
+                        if (onSelectSession) { onSelectSession(selectedJob.sessionId); } else { onSelectProject(selectedJob.sessionId); }
+                        onClose();
+                      }}
+                      disabled={!selectedJob.sessionId}
+                      className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold flex items-center gap-1"
+                      title={selectedJob.sessionId ? 'Open this job’s chat session' : 'This job has no chat session to open'}
                     >
                       <MessageSquare className="w-3.5 h-3.5" /> Open chat
                     </button>
                     <button
-                      onClick={() => { onSelectProject(selectedJob.sessionId); onClose(); }}
-                      className="px-3 py-2 bg-slate-700 hover:bg-slate-600 text-white rounded-xl text-xs font-semibold flex items-center gap-1"
+                      onClick={() => { if (!selectedJob.sessionId) return; onSelectProject(selectedJob.sessionId); onClose(); }}
+                      disabled={!selectedJob.sessionId}
+                      className="px-3 py-2 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-white rounded-xl text-xs font-semibold flex items-center gap-1"
                     >
                       <FolderOpen className="w-3.5 h-3.5" /> Open project
                     </button>
@@ -615,7 +635,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                       placeholder='e.g. "Build me a shop website by morning"'
                       className="flex-1 bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none"
                     />
-                    <button onClick={createJob} disabled={!jobPrompt.trim()} className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold">Queue job</button>
+                    <button onClick={createJob} disabled={!jobPrompt.trim() || creatingJob} className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold">{creatingJob ? 'Queueing…' : 'Queue job'}</button>
                   </div>
                   <p className="text-[11px] text-slate-500 mb-3">Jobs run in the background; the agent works while you do other things. On Render free the service sleeps after 15 min idle, so long jobs need a keep-alive or Termux — see README. Tap a job to see its timeline, files and tokens.</p>
                   {jobs.length === 0 && <p className="text-xs text-slate-500">No background jobs yet.</p>}

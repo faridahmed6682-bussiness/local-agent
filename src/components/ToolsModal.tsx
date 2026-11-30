@@ -754,6 +754,13 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                     <button
                       key={lang}
                       onClick={() => {
+                        // C-LOW-21(h): warn before discarding user edits —
+                        // switching language resets the snippet to the
+                        // starter, so confirm first when the user has
+                        // changed the current one.
+                        if (lang !== sandboxLang && sandboxCode !== SANDBOX_STARTERS[sandboxLang]) {
+                          if (!window.confirm('Switching language will discard your edits in the current snippet. Continue?')) return;
+                        }
                         setSandboxLang(lang);
                         setSandboxCode(SANDBOX_STARTERS[lang]);
                       }}

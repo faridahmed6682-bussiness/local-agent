@@ -51,12 +51,13 @@ import { DeployButton } from './DeployButton';
 import { FirebaseConnectButton, AddFirebaseButton } from './FirebaseConnectButton';
 import { ActionStep } from '../types/secrets';
 import { TeamStatus, type AgentStatus } from './TeamStatus';
-import { LiveBrowserPanel } from './LiveBrowserPanel';
+import { LiveBrowserPanel, type LiveBrowserTabsUpdater } from './LiveBrowserPanel';
+import { getCheckpoint, saveCheckpoint, type Checkpoint } from '../lib/db';
 
 interface GoogleAIStudioCoderViewProps {
   messages: any[];
   input: string;
-  setInput: (val: string) => void;
+  setInput: React.Dispatch<React.SetStateAction<string>>;
   isLoading: boolean;
   actionLog: string | null;
   activityLogs: string[];
@@ -114,11 +115,18 @@ interface GoogleAIStudioCoderViewProps {
   // parent can sync any in-memory copy (e.g. currentSessionHtml, which the
   // preview iframe renders via srcDoc) with the edited content.
   onArtifactSaved?: (filePath: string, content: string) => void;
+  // Restore a saved checkpoint (C-MED-9): the parent owns messages /
+  // currentSessionHtml / modifiedFiles / actionSteps, so it applies the
+  // snapshot; this view only loads it from IndexedDB and hands it over.
+  onRestoreCheckpoint?: (checkpoint: Checkpoint) => void;
   // Live Browser tab: the live tabs open in the panel (max 4 — the worker
   // pool cap). Empty = no session yet. The active id is the visible tab.
   liveBrowserTabs?: Array<{ id: string; url?: string }>;
   activeLiveBrowserTabId?: string | null;
-  onLiveBrowserTabsChange?: (tabs: Array<{ id: string; url?: string }>) => void;
+  // Accepts a functional updater too (C-MED-8): the panel upserts tabs
+  // against the latest state, so an agent-opened tab can't be dropped by
+  // a stale prop snapshot after an awaited network call.
+  onLiveBrowserTabsChange?: (tabs: Array<{ id: string; url?: string }> | LiveBrowserTabsUpdater) => void;
   onActiveLiveBrowserTabChange?: (id: string | null) => void;
   // Stop the running agent turn (Stop button / Browser-tab "Take over").
   onStopTurn?: () => void;
@@ -223,6 +231,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   teamStatuses = [],
   onAnalyzeError,
   onArtifactSaved,
+  onRestoreCheckpoint,
   liveBrowserTabs = [],
   activeLiveBrowserTabId = null,
   onLiveBrowserTabsChange,
@@ -264,7 +273,21 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   const [editedArtifactContent, setEditedArtifactContent] = useState('');
   const [artifactSaveStatus, setArtifactSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const [artifactSaveError, setArtifactSaveError] = useState<string | null>(null);
+  // C-MED-5: true only after a real file read succeeds (or the in-memory
+  // currentSessionHtml backs an index.html view). Edit/Save stay blocked
+  // while loading or when the read failed — never seed the editor from a
+  // "Loading file..." / error placeholder.
+  const [artifactLoaded, setArtifactLoaded] = useState(false);
   const [checkpointToast, setCheckpointToast] = useState<string | null>(null);
+  // C-MED-9: whether a real checkpoint exists for this session (drives the
+  // Restore button — it only renders when there is something to restore).
+  const [hasCheckpoint, setHasCheckpoint] = useState(false);
+  // C-HIGH-1: the session-scoped index.html path — the Artifacts tree
+  // entry and the edit-save target for this session's site, so an edit
+  // never lands in another session's (or the shared) projects/index.html.
+  const sessionIndexPath = currentSessionId
+    ? `projects/${currentSessionId}/index.html`
+    : 'projects/index.html';
   const [previewErrors, setPreviewErrors] = useState<Array<{ message: string; source?: string; line?: number; col?: number }>>([]);
   // No project built yet: no generated HTML and no files modified in this
   // session — show a friendly Bengali empty state instead of a blank white
@@ -333,13 +356,39 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   const executionTimerRef = useRef<any>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
+  // C-HIGH-1: when a session is active, the generic projects/index.html
+  // selection follows it to the session-scoped path — the tree no longer
+  // lists the shared file, so the selection must not point at it either.
+  useEffect(() => {
+    if (currentSessionId && selectedArtifact === 'projects/index.html') {
+      setSelectedArtifact(sessionIndexPath);
+    }
+    // Only the session id drives this; sessionIndexPath is derived from it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentSessionId]);
+
+  // Whether a checkpoint exists for this session (C-MED-9 restore button).
+  useEffect(() => {
+    if (!currentSessionId) {
+      setHasCheckpoint(false);
+      return;
+    }
+    let cancelled = false;
+    getCheckpoint(currentSessionId)
+      .then((cp) => { if (!cancelled) setHasCheckpoint(Boolean(cp)); })
+      .catch(() => { if (!cancelled) setHasCheckpoint(false); });
+    return () => { cancelled = true; };
+  }, [currentSessionId]);
+
   useEffect(() => {
     if (activeCoderTab !== 'artifacts') return;
     if (selectedArtifact.includes('index.html') && currentSessionHtml) {
       setArtifactContent(currentSessionHtml);
+      setArtifactLoaded(true);
       return;
     }
     setArtifactContent('Loading file...');
+    setArtifactLoaded(false);
     fetch('/api/tools/file-read', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -347,10 +396,18 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     })
       .then(res => res.json())
       .then(data => {
-        if (data.content !== undefined) setArtifactContent(data.content);
-        else setArtifactContent(`// ${selectedArtifact}\n// ${data.error || 'File ready in workspace'}`);
+        if (data.content !== undefined) {
+          setArtifactContent(data.content);
+          setArtifactLoaded(true);
+        } else {
+          setArtifactContent(`// ${selectedArtifact}\n// ${data.error || 'File ready in workspace'}`);
+          setArtifactLoaded(false);
+        }
       })
-      .catch(() => setArtifactContent(`// Failed to read ${selectedArtifact}`));
+      .catch(() => {
+        setArtifactContent(`// Failed to read ${selectedArtifact}`);
+        setArtifactLoaded(false);
+      });
   }, [activeCoderTab, selectedArtifact, currentSessionHtml]);
 
   // Step 12 (P1): switching files exits edit mode and clears the save status.
@@ -368,6 +425,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         : `// ${selectedArtifact}\n// Active in workspace`);
 
   const handleStartEditingArtifact = () => {
+    // C-MED-5: never seed the editor from a loading / error placeholder —
+    // only a real read (or the in-memory session HTML) is editable.
+    if (!artifactLoaded || artifactContent === 'Loading file...') return;
     setEditedArtifactContent(displayedArtifactContent);
     setArtifactSaveStatus('idle');
     setArtifactSaveError(null);
@@ -376,15 +436,25 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
   const handleSaveArtifact = async () => {
     if (artifactSaveStatus === 'saving') return;
+    // C-MED-5: block Save until a real read succeeds — saving the
+    // placeholder text would overwrite the real file with an error note.
+    if (!artifactLoaded) {
+      setArtifactSaveStatus('error');
+      setArtifactSaveError('File has not loaded yet — wait for the real content before saving.');
+      return;
+    }
     setArtifactSaveStatus('saving');
     setArtifactSaveError(null);
     try {
       // Existing endpoint only (server.ts: /api/tools/file-write) — no new
       // server code, no model call. Writes the whole edited file.
+      // C-HIGH-1: pass currentSessionId so the server deploys the save
+      // into this session's projects/<sessionId>/ copy (and preview), not
+      // just the shared projects/index.html.
       const res = await fetch('/api/tools/file-write', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ filePath: selectedArtifact, content: editedArtifactContent }),
+        body: JSON.stringify({ filePath: selectedArtifact, content: editedArtifactContent, sessionId: currentSessionId || undefined }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.success !== true) {
@@ -436,7 +506,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   const handleVoiceInput = () => {
     const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (!SpeechRecognition) {
-      alert("ভয়েস টাইপিংয়ের জন্য Chrome বা поддержиকারী ব্রাউজার ব্যবহার করুন।");
+      alert("ভয়েস টাইপিংয়ের জন্য Chrome ব্রাউজার ব্যবহার করুন।");
       return;
     }
     try {
@@ -446,7 +516,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       setIsListening(true);
       recognition.onresult = (event: any) => {
         const transcript = event.results[0][0].transcript;
-        setInput(input ? `${input} ${transcript}` : transcript);
+        // C-MED-11: functional update — text typed mid-dictation survives
+        // instead of being overwritten by the stale `input` closure.
+        setInput((prev) => (prev ? `${prev} ${transcript}` : transcript));
         setIsListening(false);
       };
       recognition.onerror = () => setIsListening(false);
@@ -457,9 +529,64 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     }
   };
 
-  const handleCheckpoint = () => {
-    setCheckpointToast("✓ Checkpoint saved at this step");
+  // C-HIGH-3: Redo / Retry resends the LAST USER message's text — the same
+  // lookup handleRebuildAnyway uses in App.tsx. No-op when there is no
+  // user message yet. Never send the model's own reply as a prompt.
+  const handleRedoRetry = () => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m: any = messages[i];
+      if (m?.role === 'user') {
+        const text = m?.parts?.map((p: any) => p?.text || '').join(' ').trim()
+          || (typeof m?.text === 'string' ? m.text : '');
+        if (text) handleSend(text);
+        return;
+      }
+    }
+  };
+
+  // C-MED-9: real checkpoint — persist {messages, currentSessionHtml,
+  // modifiedFiles, actionSteps} to IndexedDB under this session id, so the
+  // state can actually be restored (Restore button, same action row, last
+  // message only). Without a session there is nothing to key it under.
+  const handleCheckpoint = async () => {
+    if (!currentSessionId) {
+      setCheckpointToast("⚠ No session yet — send a message first, then save a checkpoint");
+      setTimeout(() => setCheckpointToast(null), 3000);
+      return;
+    }
+    try {
+      await saveCheckpoint({
+        id: currentSessionId,
+        savedAt: Date.now(),
+        messages,
+        currentSessionHtml,
+        modifiedFiles,
+        actionSteps,
+      });
+      setHasCheckpoint(true);
+      setCheckpointToast("✓ Checkpoint saved at this step");
+    } catch {
+      setCheckpointToast("⚠ Checkpoint could not be saved (storage unavailable)");
+    }
     setTimeout(() => setCheckpointToast(null), 3000);
+  };
+
+  const handleRestoreCheckpoint = async () => {
+    if (!currentSessionId || !onRestoreCheckpoint) return;
+    try {
+      const cp = await getCheckpoint(currentSessionId);
+      if (!cp) {
+        setCheckpointToast("⚠ No checkpoint saved for this session yet");
+        setTimeout(() => setCheckpointToast(null), 3000);
+        return;
+      }
+      onRestoreCheckpoint(cp);
+      setCheckpointToast("✓ Checkpoint restored");
+      setTimeout(() => setCheckpointToast(null), 3000);
+    } catch {
+      setCheckpointToast("⚠ Checkpoint could not be restored (storage unavailable)");
+      setTimeout(() => setCheckpointToast(null), 3000);
+    }
   };
 
   const handleDownloadZip = () => {
@@ -846,6 +973,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
               {/* Message List */}
               {messages.map((m, i) => {
                 const isUser = m.role === 'user';
+                const isLastMessage = i === messages.length - 1;
                 const isLatestStreamingModel = isLoading && i === messages.length - 1 && !isUser;
                 const msgSteps: ActionStep[] = isLatestStreamingModel
                   ? actionSteps
@@ -901,14 +1029,29 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
                         {/* Action buttons matching screenshot: ⚑ Checkpoint | Copy | Redo */}
                         <div className="pt-2 flex items-center justify-between text-xs text-slate-400 border-t border-slate-800/40">
-                          <button
-                            onClick={handleCheckpoint}
-                            className="inline-flex items-center gap-1.5 hover:text-white transition-colors cursor-pointer"
-                            title="Save Checkpoint"
-                          >
-                            <Flag className="w-3.5 h-3.5 text-slate-400" />
-                            <span>Checkpoint</span>
-                          </button>
+                          <div className="flex items-center gap-3">
+                            <button
+                              onClick={handleCheckpoint}
+                              className="inline-flex items-center gap-1.5 hover:text-white transition-colors cursor-pointer"
+                              title="Save Checkpoint"
+                            >
+                              <Flag className="w-3.5 h-3.5 text-slate-400" />
+                              <span>Checkpoint</span>
+                            </button>
+                            {/* C-MED-9: restore the saved checkpoint — only
+                                on the last message, and only when one exists
+                                for this session. */}
+                            {isLastMessage && hasCheckpoint && onRestoreCheckpoint && (
+                              <button
+                                onClick={handleRestoreCheckpoint}
+                                className="inline-flex items-center gap-1.5 hover:text-white transition-colors cursor-pointer"
+                                title="Restore the saved checkpoint (chat, HTML, files, steps)"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5 text-slate-400" />
+                                <span>Restore</span>
+                              </button>
+                            )}
+                          </div>
 
                           <div className="flex items-center gap-3">
                             <button
@@ -923,9 +1066,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                               <Copy className="w-4 h-4" />
                             </button>
                             <button
-                              onClick={() => handleSend(m.parts[0]?.text)}
+                              onClick={handleRedoRetry}
                               className="p-1 hover:text-white transition-colors cursor-pointer"
-                              title="Redo / Retry"
+                              title="Redo / Retry — resend your last message"
                             >
                               <RotateCcw className="w-4 h-4" />
                             </button>
@@ -1188,21 +1331,30 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                       </button>
 
                       {showModelDropdown && (
-                        <div className="absolute bottom-full mb-2 right-0 bg-[#1c1d22] border border-slate-700 rounded-xl p-1.5 shadow-2xl z-50 min-w-[240px]">
-                          {MODEL_OPTIONS.map((m) => (
-                            <button
-                              key={m.id}
-                              onClick={() => handleSelectModel(m.id)}
-                              className="w-full text-left px-3 py-2 rounded-lg text-xs hover:bg-slate-800 text-slate-200 flex items-center justify-between gap-2 cursor-pointer"
-                            >
-                              <div>
-                                <div className="font-medium text-white">{m.label}</div>
-                                <div className="text-[10px] text-slate-400">{m.desc}</div>
-                              </div>
-                              {effectiveModel === m.id && <Check className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />}
-                            </button>
-                          ))}
-                        </div>
+                        <>
+                          {/* C-LOW-16: outside-click close (backdrop button,
+                              like the persona popover and the mode menu). */}
+                          <button
+                            className="fixed inset-0 z-40 cursor-default"
+                            aria-label="Close model menu"
+                            onClick={() => setShowModelDropdown(false)}
+                          />
+                          <div className="absolute bottom-full mb-2 right-0 bg-[#1c1d22] border border-slate-700 rounded-xl p-1.5 shadow-2xl z-50 min-w-[240px]">
+                            {MODEL_OPTIONS.map((m) => (
+                              <button
+                                key={m.id}
+                                onClick={() => handleSelectModel(m.id)}
+                                className="w-full text-left px-3 py-2 rounded-lg text-xs hover:bg-slate-800 text-slate-200 flex items-center justify-between gap-2 cursor-pointer"
+                              >
+                                <div>
+                                  <div className="font-medium text-white">{m.label}</div>
+                                  <div className="text-[10px] text-slate-400">{m.desc}</div>
+                                </div>
+                                {effectiveModel === m.id && <Check className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />}
+                              </button>
+                            ))}
+                          </div>
+                        </>
                       )}
                     </div>
 
@@ -1220,21 +1372,27 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
                     {/* Circular Send / Stop button — Stop while ANY work
                         runs (chat turn or background job); clicking it
-                        stops the work and never sends the input text. */}
+                        stops the work and never sends the input text.
+                        C-MED-7: disabled during cooldown (like the fallback
+                        view) and shows the remaining seconds on the button. */}
                     <button
                       onClick={() => handleSend()}
-                      disabled={!isBusy && !input.trim()}
+                      disabled={(!isBusy && !input.trim()) || cooldown > 0}
                       className={cn(
                         "w-8 h-8 rounded-full flex items-center justify-center transition-all",
-                        isBusy
-                          ? "bg-slate-800 text-white hover:bg-slate-700"
-                          : input.trim()
-                            ? "bg-white text-slate-900 hover:bg-slate-200 shadow-md cursor-pointer"
-                            : "bg-slate-800 text-slate-500 cursor-not-allowed"
+                        cooldown > 0
+                          ? "bg-slate-800 text-slate-400 cursor-not-allowed"
+                          : isBusy
+                            ? "bg-slate-800 text-white hover:bg-slate-700"
+                            : input.trim()
+                              ? "bg-white text-slate-900 hover:bg-slate-200 shadow-md cursor-pointer"
+                              : "bg-slate-800 text-slate-500 cursor-not-allowed"
                       )}
-                      title={isBusy ? "Stop" : "Send"}
+                      title={cooldown > 0 ? `Wait ${cooldown}s — rate limit cooldown` : isBusy ? "Stop" : "Send"}
                     >
-                      {isBusy ? (
+                      {cooldown > 0 ? (
+                        <span className="text-[11px] font-bold">{cooldown}s</span>
+                      ) : isBusy ? (
                         <Square className="w-3.5 h-3.5 fill-current" />
                       ) : (
                         <ArrowUp className="w-4 h-4 stroke-[2.5]" />
@@ -1477,6 +1635,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   ...modifiedFiles
                     .filter((fp) => ![
                       'projects/index.html',
+                      sessionIndexPath,
                       'projects/manifest.webmanifest',
                       'projects/sw.js',
                       'server/skillsRegistry.ts',
@@ -1491,7 +1650,10 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                       badge: 'Edited',
                       desc: fp,
                     })),
-                  { path: 'projects/index.html', label: 'index.html', badge: 'HTML / PWA', desc: 'Main Web App' },
+                  // C-HIGH-1: the index.html tree entry is the
+                  // SESSION-scoped path, so opening / editing it targets
+                  // this session's site, not the shared projects/index.html.
+                  { path: sessionIndexPath, label: 'index.html', badge: 'HTML / PWA', desc: 'Main Web App' },
                   { path: 'projects/manifest.webmanifest', label: 'manifest.webmanifest', badge: 'PWA', desc: 'App Manifest' },
                   { path: 'projects/sw.js', label: 'sw.js', badge: 'Worker', desc: 'Offline Service Worker' },
                   { path: 'server/skillsRegistry.ts', label: 'skillsRegistry.ts', badge: 'Skills', desc: '29 Coding Skills' },
@@ -1552,7 +1714,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                         </button>
                         <button
                           onClick={handleSaveArtifact}
-                          disabled={artifactSaveStatus === 'saving' || editedArtifactContent === artifactContent}
+                          disabled={artifactSaveStatus === 'saving' || !artifactLoaded || editedArtifactContent === artifactContent}
                           className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 disabled:text-slate-500 text-white rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors"
                         >
                           <Save className="w-3.5 h-3.5" />
@@ -1561,10 +1723,14 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                       </>
                     ) : (
                       <>
+                        {/* C-MED-5: Edit is disabled while the file is still
+                            loading or the read failed — there is no real
+                            content to edit yet. */}
                         <button
                           onClick={handleStartEditingArtifact}
-                          className="px-3 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors"
-                          title="Edit this file"
+                          disabled={!artifactLoaded || artifactContent === 'Loading file...'}
+                          className="px-3 py-1 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed text-slate-200 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors"
+                          title={!artifactLoaded ? 'Waiting for the file to load…' : 'Edit this file'}
                         >
                           <Pencil className="w-3.5 h-3.5" />
                           <span>Edit</span>

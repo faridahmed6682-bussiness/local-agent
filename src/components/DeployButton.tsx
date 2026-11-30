@@ -38,14 +38,22 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
   const [job, setJob] = useState<DeployJob | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // C-LOW-13: the deploy-status fetch can fail (server asleep / offline).
+  // Track it so the modal says so with a retry — instead of a permanently
+  // dead disabled Deploy button with no explanation.
+  const [statusError, setStatusError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const loadStatus = async () => {
     try {
       const r = await fetch('/api/deploy/status');
+      if (!r.ok) throw new Error(`Deploy status check failed (HTTP ${r.status})`);
       setStatus(await r.json());
-    } catch {}
+      setStatusError(null);
+    } catch (e: any) {
+      setStatusError(e?.message || "Couldn't check deploy status.");
+    }
   };
 
   useEffect(() => {
@@ -115,6 +123,18 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
               <button onClick={() => setOpen(false)} className="text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
             </div>
 
+            {statusError && !status && (
+              <div className="flex items-center justify-between gap-2 mb-3 px-3 py-2 bg-amber-500/10 border border-amber-500/30 rounded-xl text-[11px] text-amber-300">
+                <span>Couldn't check deploy status — {statusError}</span>
+                <button
+                  onClick={() => void loadStatus()}
+                  className="px-2 py-1 bg-amber-500/20 hover:bg-amber-500/30 rounded-lg font-semibold flex-shrink-0 cursor-pointer"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+
             {status && (
               <div className="flex flex-wrap gap-1.5 mb-3 text-[11px]">
                 <span className={`px-2 py-0.5 rounded-md border ${status.githubConnected ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25' : 'bg-rose-500/10 text-rose-300 border-rose-500/25'}`}>
@@ -143,7 +163,11 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
 
             <button
               onClick={deploy}
-              disabled={loading || !status?.githubConnected}
+              // C-LOW-13: only disable when we KNOW GitHub isn't connected.
+              // When the status check itself failed (status null), the
+              // button stays usable — the server reports setup-needed
+              // instead of a permanently dead button.
+              disabled={loading || (status !== null && !status.githubConnected)}
               className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-xl text-sm font-semibold flex items-center justify-center gap-2"
             >
               {loading && <Loader2 className="w-4 h-4 animate-spin" />} Deploy now

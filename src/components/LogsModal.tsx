@@ -20,16 +20,24 @@ interface LogsModalProps {
 export const LogsModal: React.FC<LogsModalProps> = ({ isOpen, onClose, onOpenSecrets }) => {
   const [logs, setLogs] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+  // C-LOW-18: fetch failure message — shown instead of "No logs recorded
+  // for this filter" when the fetch itself failed.
+  const [fetchError, setFetchError] = useState<string | null>(null);
   const [filter, setFilter] = useState<'all' | 'error' | 'warn' | 'info'>('all');
 
   const fetchLogs = async () => {
     setIsLoading(true);
     try {
       const res = await fetch('/api/system-logs');
+      // C-LOW-18: check res.ok BEFORE touching logs — a failed fetch must
+      // never wipe the list to [] and masquerade as "no logs".
+      if (!res.ok) throw new Error(`Logs request failed (HTTP ${res.status})`);
       const data = await res.json();
       setLogs(Array.isArray(data) ? data : (data.logs || []));
-    } catch (err) {
+      setFetchError(null);
+    } catch (err: any) {
       console.warn("Failed to fetch logs:", err);
+      setFetchError(err?.message || 'Could not load logs — check the server and retry.');
     } finally {
       setIsLoading(false);
     }
@@ -138,7 +146,20 @@ export const LogsModal: React.FC<LogsModalProps> = ({ isOpen, onClose, onOpenSec
 
         {/* Log Entries */}
         <div className="p-4 overflow-y-auto space-y-2 flex-1 font-mono text-[11px]">
-          {filteredLogs.length === 0 ? (
+          {fetchError ? (
+            <div className="p-4 text-center">
+              <p className="text-rose-300 font-sans text-xs flex items-center justify-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5" /> {fetchError}
+              </p>
+              <button
+                onClick={fetchLogs}
+                disabled={isLoading}
+                className="mt-3 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg font-sans text-xs cursor-pointer disabled:opacity-50"
+              >
+                Retry
+              </button>
+            </div>
+          ) : filteredLogs.length === 0 ? (
             <div className="p-8 text-center text-slate-500 font-sans text-xs">
               No logs recorded for this filter.
             </div>

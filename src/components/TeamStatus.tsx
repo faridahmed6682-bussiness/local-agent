@@ -4,7 +4,10 @@
 import React from 'react';
 
 export interface AgentStatus {
-  role: 'planner' | 'coder' | 'reviewer' | 'tester';
+  // C-LOW-21(g): the server also emits parallel-coder and vision agents
+  // (server/agent/usage.ts AgentName) — render them instead of dropping
+  // their status updates on the floor.
+  role: 'planner' | 'coder' | 'reviewer' | 'tester' | 'parallel-coder' | 'vision';
   status: 'working' | 'done' | 'failed';
   detail?: string;
 }
@@ -14,13 +17,16 @@ const ROLES: Array<{ role: AgentStatus['role']; label: string }> = [
   { role: 'coder', label: 'Coder' },
   { role: 'reviewer', label: 'Reviewer' },
   { role: 'tester', label: 'Tester' },
+  { role: 'parallel-coder', label: 'Parallel Coder' },
+  { role: 'vision', label: 'Vision' },
 ];
 
 export const TeamStatus: React.FC<{ statuses: AgentStatus[] }> = ({ statuses }) => {
-  // No early return on empty: the panel shows all four agents with grey
+  // No early return on empty: the panel shows all agents with grey
   // (idle) dots when no run is active — the Multi-Agent button opens this
   // panel even before the first build (live QA 2026-11-27: the button
-  // showed no panel at all).
+  // showed no panel at all). Roles with no status yet render idle, so
+  // Parallel Coder / Vision only light up when the server reports them.
   const byRole = new Map(statuses.map((s) => [s.role, s]));
   return (
     <div className="flex flex-wrap items-center gap-2 max-w-4xl mx-auto w-full px-1 py-1">

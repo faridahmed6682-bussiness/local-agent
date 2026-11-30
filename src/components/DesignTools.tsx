@@ -120,14 +120,15 @@ export const DesignTools: React.FC = () => {
       ctx.drawImage(img, 0, 0, w, h);
       canvas.toBlob((blob) => {
         if (!blob) { setCompressing(false); return; }
-        const url = URL.createObjectURL(blob);
+        // C-LOW-21(e): the compressed bytes go out via FileReader — no
+        // object URL is created at all (previously an unused one was
+        // created and never revoked, leaking one per run).
         const reader = new FileReader();
         reader.onload = () => {
           setOutInfo({ size: blob.size, width: w, height: h, dataUrl: String(reader.result || '') });
           setCompressing(false);
         };
         reader.readAsDataURL(blob);
-        void url;
       }, 'image/jpeg', quality);
     };
     img.src = srcDataUrl;
