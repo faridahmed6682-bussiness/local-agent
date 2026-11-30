@@ -84,7 +84,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   useEffect(() => {
     if (!open || tab !== 'jobs') return;
     const t = setInterval(load, 5000);
-    return () => clearInterval(t);
+    return () => { clearInterval(t); };
   }, [open, tab, load]);
 
   const addKey = async () => {
@@ -273,7 +273,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={onClose}>
-      <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-2xl max-h-[85vh] flex flex-col" onClick={(e) => e.stopPropagation()}>
+      <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-2xl max-h-[85vh] flex flex-col" onClick={(e) => { e.stopPropagation(); }}>
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800">
           <h3 className="text-white font-bold">Dashboard</h3>
           <button onClick={onClose} className="text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
@@ -318,7 +318,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                 ))}
               </div>
               <div className="flex gap-2">
-                <select value={newProvider} onChange={(e) => setNewProvider(e.target.value)} className="bg-slate-800 border border-slate-700 rounded-xl px-2 py-2 text-xs text-white">
+                <select value={newProvider} onChange={(e) => { setNewProvider(e.target.value); }} className="bg-slate-800 border border-slate-700 rounded-xl px-2 py-2 text-xs text-white">
                   <option value="gemini">Gemini</option>
                   <option value="groq">Groq</option>
                   <option value="openrouter">OpenRouter</option>
@@ -326,7 +326,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                 <input
                   type="password"
                   value={newKey}
-                  onChange={(e) => setNewKey(e.target.value)}
+                  onChange={(e) => { setNewKey(e.target.value); }}
                   placeholder="Paste a provider API key…"
                   className="flex-1 bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none"
                 />
@@ -343,7 +343,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                 </p>
                 <textarea
                   value={bulkText}
-                  onChange={(e) => setBulkText(e.target.value)}
+                  onChange={(e) => { setBulkText(e.target.value); }}
                   placeholder={'AIza… / AQ.…\ngsk_…\nsk-or-v1-…'}
                   rows={4}
                   className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none font-mono resize-y"
@@ -449,7 +449,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
               <div className="flex items-center gap-2 mb-3">
                 <span className="text-xs text-slate-400">Task:</span>
                 {['coding', 'planning', 'chat'].map((t) => (
-                  <button key={t} onClick={() => setChainTask(t)} className={`px-2.5 py-1 rounded-lg text-xs font-semibold ${chainTask === t ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300'}`}>{t}</button>
+                  <button key={t} onClick={() => { setChainTask(t); }} className={`px-2.5 py-1 rounded-lg text-xs font-semibold ${chainTask === t ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300'}`}>{t}</button>
                 ))}
                 <span className="text-xs text-slate-500 ml-2">Catalog: {chain.catalog?.total || 0} live models ({(chain.catalog?.sources || []).join(', ')})</span>
               </div>
@@ -505,7 +505,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   The 5 s poll keeps both the list and the open detail live. */}
               {selectedJob ? (
                 <div>
-                  <button onClick={() => setSelectedJobId(null)} className="text-xs text-sky-300 hover:text-sky-200 flex items-center gap-1 mb-3">
+                  <button onClick={() => { setSelectedJobId(null); }} className="text-xs text-sky-300 hover:text-sky-200 flex items-center gap-1 mb-3">
                     <ArrowLeft className="w-3.5 h-3.5" /> All jobs
                   </button>
                   <div className="flex items-start justify-between gap-2 mb-3">
@@ -631,7 +631,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   <div className="flex gap-2 mb-4">
                     <input
                       value={jobPrompt}
-                      onChange={(e) => setJobPrompt(e.target.value)}
+                      onChange={(e) => { setJobPrompt(e.target.value); }}
                       placeholder='e.g. "Build me a shop website by morning"'
                       className="flex-1 bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none"
                     />
@@ -643,7 +643,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                     {jobs.map((j: any) => (
                       <div
                         key={j.id}
-                        onClick={() => setSelectedJobId(j.id)}
+                        onClick={() => { setSelectedJobId(j.id); }}
                         role="button"
                         tabIndex={0}
                         onKeyDown={(e) => { if (e.key === 'Enter') setSelectedJobId(j.id); }}
@@ -661,7 +661,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                         )}
                         {j.summary && <p className="text-slate-400 mt-1 line-clamp-2">{j.summary}</p>}
                         {j.previewUrl && (
-                          <a href={j.previewUrl} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()} className="text-sky-300 underline inline-flex items-center gap-1 mt-1">
+                          <a href={j.previewUrl} target="_blank" rel="noreferrer" onClick={(e) => { e.stopPropagation(); }} className="text-sky-300 underline inline-flex items-center gap-1 mt-1">
                             Preview <ExternalLink className="w-3 h-3" />
                           </a>
                         )}

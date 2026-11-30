@@ -139,7 +139,7 @@ export async function saveChatTurn(sessionId: string, userText: string, assistan
   };
   push({ role: 'user', text: userText, at: now, ...(image ? { image } : {}) });
   push({ role: 'model', text: assistantText, at: now });
-  void last;
+  last;
   // Cap history at 500 messages (oldest dropped) so the file stays small.
   if (chat.messages.length > 500) chat.messages = chat.messages.slice(-500);
   chat.updatedAt = now;

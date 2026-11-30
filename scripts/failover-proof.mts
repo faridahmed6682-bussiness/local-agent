@@ -116,7 +116,7 @@ ok('nextAfterFailure returns the entry AFTER the failed model', () => {
   const next = nextAfterFailure(first, 'coding');
   assert.ok(next && next.model !== first, `next after ${first} must differ, got ${next?.model}`);
   const idx = chain.findIndex((e) => e.model === first);
-  const nextIdx = chain.findIndex((e) => e.model === next!.model);
+  const nextIdx = chain.findIndex((e) => e.model === next.model);
   assert.ok(nextIdx > idx, `next (${nextIdx}) must come after failed (${idx}) in chain`);
 });
 
@@ -149,7 +149,7 @@ const key = geminiKeys[0];
 assert.ok(key, 'expected a gemini key');
 const httpDate = new Date(Date.now() + 300_000).toUTCString(); // 300 s out
 await recordRouterKeyFailure(key.id, 429, httpDate, 'rate limit');
-const status = (await routerKeyStatus()).find((k) => k.id === key!.id)!;
+const status = (await routerKeyStatus()).find((k) => k.id === key.id)!;
 console.log('  key cooldown retryInSec for HTTP-date Retry-After (300s):', status.retryInSec);
 ok('HTTP-date Retry-After honoured (~300 s, not the 65 s floor)', () => {
   assert.ok(status.retryInSec! > 200 && status.retryInSec! <= 300,

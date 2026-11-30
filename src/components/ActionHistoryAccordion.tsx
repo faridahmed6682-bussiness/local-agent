@@ -74,7 +74,7 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
     <div className="w-full rounded-2xl bg-slate-900/90 border border-slate-800 shadow-xl overflow-hidden text-xs transition-all">
       {/* Header bar */}
       <button
-        onClick={() => setIsOpen(!isOpen)}
+        onClick={() => { setIsOpen(!isOpen); }}
         className="w-full px-4 py-3 flex items-center justify-between hover:bg-slate-800/60 transition-colors cursor-pointer text-left gap-2"
       >
         <div className="flex items-center gap-2.5 min-w-0">

@@ -131,13 +131,13 @@ const fakeKey = {
 function runTurn(sessionId: string, text: string): Promise<any[]> {
   return new Promise((resolve, reject) => {
     const events: any[] = [];
-    const timer = setTimeout(() => reject(new Error(`turn "${text}" timed out after 120s`)), 120_000);
+    const timer = setTimeout(() => { reject(new Error(`turn "${text}" timed out after 120s`)); }, 120_000);
     const res: any = {
       setHeader() {},
       on() {},
       once() {},
       write(chunk: string) {
-        for (const line of String(chunk).split('\n')) {
+        for (const line of chunk.split('\n')) {
           if (!line.startsWith('data: ')) continue;
           try { events.push(JSON.parse(line.slice(6))); } catch { /* heartbeat */ }
         }

@@ -386,7 +386,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                 <label className="text-[10px] text-slate-400 mb-1 block">Free API Provider:</label>
                 <select
                   value={newProvider}
-                  onChange={(e) => handleProviderChange(e.target.value as ApiProviderId)}
+                  onChange={(e) => { handleProviderChange(e.target.value as ApiProviderId); }}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white text-xs focus:outline-none focus:border-indigo-500"
                 >
                   {PROVIDER_CATALOG.map((p) => (
@@ -400,7 +400,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                 <input
                   type="text"
                   value={newKeyName}
-                  onChange={(e) => setNewKeyName(e.target.value)}
+                  onChange={(e) => { setNewKeyName(e.target.value); }}
                   placeholder={`e.g. My ${newProvider.toUpperCase()} Free Key`}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white text-xs focus:outline-none focus:border-indigo-500"
                 />
@@ -432,7 +432,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                   </button>
                   <button
                     type="button"
-                    onClick={() => setUseCustomModelInput(!useCustomModelInput)}
+                    onClick={() => { setUseCustomModelInput(!useCustomModelInput); }}
                     className="text-[10px] text-indigo-400 hover:text-indigo-300 underline cursor-pointer"
                   >
                     {useCustomModelInput ? 'Preset List' : 'Custom Model ID'}
@@ -444,14 +444,14 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                 <input
                   type="text"
                   value={customModelId}
-                  onChange={(e) => setCustomModelId(e.target.value)}
+                  onChange={(e) => { setCustomModelId(e.target.value); }}
                   placeholder="Enter exact model slug (e.g. qwen/qwen3-coder:free)"
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
                 />
               ) : (
                 <select
                   value={newModel}
-                  onChange={(e) => setNewModel(e.target.value)}
+                  onChange={(e) => { setNewModel(e.target.value); }}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
                 >
                   {availableModels.map((m) => (
@@ -470,7 +470,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                 <input
                   type="text"
                   value={newBaseUrl}
-                  onChange={(e) => setNewBaseUrl(e.target.value)}
+                  onChange={(e) => { setNewBaseUrl(e.target.value); }}
                   placeholder="https://models.inference.ai.azure.com"
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
                 />
@@ -483,7 +483,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
               <input
                 type="password"
                 value={newApiKey}
-                onChange={(e) => setNewApiKey(e.target.value)}
+                onChange={(e) => { setNewApiKey(e.target.value); }}
                 placeholder={activePreset.keyPlaceholder}
                 className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
               />
@@ -535,7 +535,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
             </p>
             <textarea
               value={bulkText}
-              onChange={(e) => setBulkText(e.target.value)}
+              onChange={(e) => { setBulkText(e.target.value); }}
               placeholder={'AIza… / AQ.…\ngsk_…\nsk-or-v1-…'}
               rows={4}
               className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white placeholder:text-slate-500 focus:outline-none font-mono text-xs resize-y"
@@ -652,7 +652,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                     <div className="flex items-center justify-between gap-3">
                       <div className="flex items-center gap-2.5 flex-1 overflow-hidden">
                         <button
-                          onClick={() => handleToggleKey(k.id)}
+                          onClick={() => { handleToggleKey(k.id); }}
                           className="text-slate-400 hover:text-white cursor-pointer"
                           title={k.isActive ? 'Deactivate' : 'Activate'}
                         >
@@ -704,7 +704,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                         </button>
 
                         <button
-                          onClick={() => handleDeleteKey(k.id)}
+                          onClick={() => { handleDeleteKey(k.id); }}
                           className="p-1 text-slate-500 hover:text-rose-400 rounded-lg cursor-pointer"
                           title="Delete key"
                         >

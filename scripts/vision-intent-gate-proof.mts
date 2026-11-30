@@ -61,10 +61,10 @@ for (const q of [
 
 // 2. Intent classification of the same turns (cheap/local, no model call) ---
 console.log('classifyIntentLocal:');
-ok('"hi" is casual', () => assert.equal(classifyIntentLocal('hi'), 'casual'));
-ok('"what\'s in this image?" is casual (explain-style question)', () => assert.equal(classifyIntentLocal("what's in this image?"), 'casual'));
-ok('"describe this image" is casual', () => assert.equal(classifyIntentLocal('describe this image'), 'casual'));
-ok('"build a landing page like this design" is a task', () => assert.equal(classifyIntentLocal('build a landing page like this design'), 'task'));
+ok('"hi" is casual', () => { assert.equal(classifyIntentLocal('hi'), 'casual'); });
+ok('"what\'s in this image?" is casual (explain-style question)', () => { assert.equal(classifyIntentLocal("what's in this image?"), 'casual'); });
+ok('"describe this image" is casual', () => { assert.equal(classifyIntentLocal('describe this image'), 'casual'); });
+ok('"build a landing page like this design" is a task', () => { assert.equal(classifyIntentLocal('build a landing page like this design'), 'task'); });
 
 // 3. End-to-end through handleOrchestratedChat ------------------------------
 const FAKE_IMAGE = 'FAKEIMAGEBYTES';
@@ -121,13 +121,13 @@ const fakeKey = {
 function runTurn(sessionId: string, text: string, imageBase64?: string): Promise<any[]> {
   return new Promise((resolve, reject) => {
     const events: any[] = [];
-    const timer = setTimeout(() => reject(new Error(`turn "${text}" timed out after 120s`)), 120_000);
+    const timer = setTimeout(() => { reject(new Error(`turn "${text}" timed out after 120s`)); }, 120_000);
     const res: any = {
       setHeader() {},
       on() {},
       once() {},
       write(chunk: string) {
-        for (const line of String(chunk).split('\n')) {
+        for (const line of chunk.split('\n')) {
           if (!line.startsWith('data: ')) continue;
           try { events.push(JSON.parse(line.slice(6))); } catch { /* heartbeat */ }
         }

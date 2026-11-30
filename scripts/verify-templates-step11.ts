@@ -32,7 +32,7 @@ const BANNED = [
 ];
 const MODEL_ID_HINT = /gemini-[0-9]|gpt-[0-9]|claude|llama-[0-9]/i;
 
-let failures: string[] = [];
+const failures: string[] = [];
 let checks = 0;
 function check(ok: boolean, label: string) {
   checks++;
@@ -73,7 +73,7 @@ if (base) {
       }),
     });
     check(res.ok, `${t.id}: file-write HTTP ${res.status}`);
-    const data = (await res.json().catch(() => ({}))) as any;
+    const data = await res.json().catch(() => ({}));
     check(data?.success === true, `${t.id}: file-write success:true`);
     check(typeof data?.previewUrl === 'string' && data.previewUrl.includes(sessionId), `${t.id}: PWA deploy returned session previewUrl`);
     check(typeof data?.deployedHtml === 'string' && data.deployedHtml.includes('serviceWorker.register'), `${t.id}: deployed HTML has PWA service-worker injection`);

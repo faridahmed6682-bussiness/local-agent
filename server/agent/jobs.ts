@@ -86,7 +86,7 @@ async function doLoadJobs(): Promise<void> {
       // (`jobs = []`) — the whole job list vanished with no trace. Preserve
       // the corrupt file for inspection and start from an empty list.
       const backup = `${JOBS_FILE}.corrupt-${Date.now()}`;
-      await fs.rename(JOBS_FILE, backup).catch((e) => console.error('[jobs] Could not preserve corrupt jobs.json as ' + backup + ':', e));
+      await fs.rename(JOBS_FILE, backup).catch((e) => { console.error('[jobs] Could not preserve corrupt jobs.json as ' + backup + ':', e); });
       console.error(`[jobs] jobs.json is corrupt JSON — preserved as ${backup}, starting with an empty job list:`, parseErr);
       jobs = [];
       jobsLoaded = true;
@@ -94,7 +94,7 @@ async function doLoadJobs(): Promise<void> {
     }
     if (!Array.isArray(parsed)) {
       const backup = `${JOBS_FILE}.corrupt-${Date.now()}`;
-      await fs.rename(JOBS_FILE, backup).catch((e) => console.error('[jobs] Could not preserve corrupt jobs.json as ' + backup + ':', e));
+      await fs.rename(JOBS_FILE, backup).catch((e) => { console.error('[jobs] Could not preserve corrupt jobs.json as ' + backup + ':', e); });
       console.error(`[jobs] jobs.json is not an array — preserved as ${backup}, starting with an empty job list.`);
       jobs = [];
       jobsLoaded = true;
@@ -120,7 +120,7 @@ async function doLoadJobs(): Promise<void> {
     }
     // The re-queue save is NOT inside the read try/catch: a save failure
     // must never fall into `jobs = []` and wipe the in-memory list.
-    if (changed) await saveJobs().catch((e) => console.error('[jobs] Failed to persist re-queued jobs:', e));
+    if (changed) await saveJobs().catch((e) => { console.error('[jobs] Failed to persist re-queued jobs:', e); });
   } catch {
     // No jobs file yet (first boot) — start empty. (Corrupt JSON is
     // handled above, inside the try, and never reaches this catch.)
@@ -209,7 +209,7 @@ async function pump(): Promise<void> {
       job.note = undefined;
       // saveJobs throws on failure now; inside the pump a failed persist
       // must be logged, not fatal — the job itself still runs.
-      await saveJobs().catch((e) => console.error('[jobs] Failed to persist job state:', e));
+      await saveJobs().catch((e) => { console.error('[jobs] Failed to persist job state:', e); });
       try {
         const result = await runner(job);
         if (job.cancelRequested) {
@@ -238,7 +238,7 @@ async function pump(): Promise<void> {
           : String(err?.message || err || 'Job failed').slice(0, 500);
       }
       job.finishedAt = Date.now();
-      await saveJobs().catch((e) => console.error('[jobs] Failed to persist job state:', e));
+      await saveJobs().catch((e) => { console.error('[jobs] Failed to persist job state:', e); });
     }
   } finally {
     workerRunning = false;

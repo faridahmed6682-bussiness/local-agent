@@ -53,7 +53,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
 
   const loadSessions = () => {
     getAllSessions()
-      .then(res => setSessions(res))
+      .then(res => { setSessions(res); })
       .catch(() => {});
   };
 
