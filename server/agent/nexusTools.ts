@@ -12,7 +12,7 @@ import path from 'path';
 import { Octokit } from 'octokit';
 import AdmZip from 'adm-zip';
 import { pushFilesToGitHub, resolveGitHubToken, sanitizeRepoPath } from './githubPush.ts';
-import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, isPoolFullError, liveFindText, livePageText, getLiveSessionCookies, adoptLiveSession, livePermissionLabel, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT } from './browserWorker.ts';
+import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, isPoolFullError, liveFindText, livePageText, getLiveSessionCookies, adoptLiveSession, livePermissionLabel, liveReaderText, liveSetViewport, MOBILE_VIEWPORT, DESKTOP_VIEWPORT } from './browserWorker.ts';
 import { translateLivePage, normalizeTranslateLang, TRANSLATE_TARGET_LANGS } from './liveTranslate.ts';
 import { searchWeb, formatSearchResults } from './webSearch.ts';
 import { chatOnce, codingChain } from './llmClient.ts';

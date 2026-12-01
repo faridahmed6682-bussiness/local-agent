@@ -33,7 +33,7 @@
 //     (S18-H8, sliced); the panel renders popup + permission banners
 //     and answers them; the matrix DRIVE BUDGET says 40 actions /
 //     10 minutes and the live-browser line names popups + permissions;
-//     CORE_TOOL_NAMES is still 93 (no new tools).
+//     CORE_TOOL_NAMES is 96 (Phase 6 added three tools after this phase).
 //   /api/agent/browse is NOT added (plan item 2): no Phase 5 item
 //     needs a server-side browse entry point — the live-session tools
 //     + the per-task budget cover long tasks, and the one-shot
@@ -352,7 +352,7 @@ await check('panel: popup + permission banners, WS popup notice, poll + answer h
   assert.ok(panelSrc.includes('{phase5Banners}'), 'both panel variants must render the Phase 5 banners');
 });
 
-await check('matrix + instruction: 40 actions / 10 minutes; popups + permissions named; CORE still 93, no new tools', () => {
+await check('matrix + instruction: 40 actions / 10 minutes; popups + permissions named; CORE is 96 (three tools added in Phase 6, after this phase)', () => {
   const instruction = getNexusSystemInstruction('general');
   // The DRIVE BUDGET line lives in the browser-work section, which
   // only renders when the turn opened a browser — ask for it directly.
@@ -361,8 +361,8 @@ await check('matrix + instruction: 40 actions / 10 minutes; popups + permissions
   assert.ok(!browserWorkInstruction.includes('at most 12 browser actions'), 'the stale 12-action wording must be gone');
   assert.ok(instruction.includes('A popup the page opens becomes a new live tab (never silently lost'), 'the matrix must say popups become tabs');
   assert.ok(instruction.includes('NEVER decide a permission yourself'), 'the matrix must forbid the agent deciding permissions');
-  assert.ok(instruction.includes('93 core tools'), 'the matrix must still say 93 core tools');
-  assert.strictEqual(CORE_TOOL_NAMES.size, 93, `CORE_TOOL_NAMES must be 93, got ${String(CORE_TOOL_NAMES.size)}`);
+  assert.ok(instruction.includes('96 core tools'), 'the matrix must still say 96 core tools');
+  assert.strictEqual(CORE_TOOL_NAMES.size, 96, `CORE_TOOL_NAMES must be 96, got ${String(CORE_TOOL_NAMES.size)}`);
 });
 
 await check('/api/agent/browse is NOT added: no Phase 5 item needs it', () => {
