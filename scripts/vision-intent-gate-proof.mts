@@ -16,6 +16,8 @@
 //     the brief text). A plain casual turn without an image is unchanged
 //     (1 cheap call, 0 vision calls).
 import assert from 'node:assert';
+import type { KeyConfig } from '../server/agent/apiOrchestrator.ts';
+import { asString, fetchInputUrl, makeSseSink } from './proof-helpers.ts';
 
 // --- Fake keys (obviously not real) ---------------------------------------
 process.env.GEMINI_API_KEYS = 'AIzaFAKEKEYONE';
@@ -76,18 +78,18 @@ const visionCalls = () => providerCalls.filter((c) => c.body.includes(FAKE_IMAGE
 const briefUses = () => providerCalls.filter((c) => c.body.includes(VISION_BRIEF));
 
 const realFetch = globalThis.fetch;
-globalThis.fetch = (async (input: any, init?: any) => {
-  const url = String(input);
-  const body = init?.body ? String(init.body) : '';
+globalThis.fetch = (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+  const url = fetchInputUrl(input);
+  const body = typeof init?.body === 'string' ? init.body : '';
   if (url.startsWith('https://generativelanguage.googleapis.com/v1beta/models?key=')) {
-    return new Response(JSON.stringify({ models: [
+    return Promise.resolve(new Response(JSON.stringify({ models: [
       { name: 'models/gemini-4-hydrogen', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-3.1-flash-lite', supportedGenerationMethods: ['generateContent'] },
-    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
   if (url === 'https://openrouter.ai/api/v1/models') {
-    return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    return Promise.resolve(new Response(JSON.stringify({ data: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
   if (/generativelanguage\.googleapis\.com|api\.groq\.com|openrouter\.ai/.test(url)) {
     providerCalls.push({ url, body });
@@ -97,18 +99,18 @@ globalThis.fetch = (async (input: any, init?: any) => {
     const text = body.includes(FAKE_IMAGE)
       ? VISION_BRIEF
       : 'Stub answer: a short direct reply.';
-    return new Response(JSON.stringify({
+    return Promise.resolve(new Response(JSON.stringify({
       candidates: [{ content: { parts: [{ text }] } }],
       choices: [{ message: { content: text, tool_calls: null }, finish_reason: 'stop' }],
       usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
-    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
-  throw new Error('Unexpected fetch: ' + url);
-}) as any;
+  return Promise.reject(new Error('Unexpected fetch: ' + url));
+};
 
 const { handleOrchestratedChat } = await import('../server/agent/apiOrchestrator.ts');
 
-const fakeKey = {
+const fakeKey: KeyConfig = {
   id: 'fake-gemini-1',
   provider: 'gemini',
   name: 'Fake Gemini',
@@ -116,28 +118,16 @@ const fakeKey = {
   model: 'gemini-3.1-flash-lite',
   isActive: true,
   rpmLimit: 60,
-} as any;
+};
 
-function runTurn(sessionId: string, text: string, imageBase64?: string): Promise<any[]> {
+function runTurn(sessionId: string, text: string, imageBase64?: string): Promise<Array<Record<string, unknown>>> {
   return new Promise((resolve, reject) => {
-    const events: any[] = [];
     const timer = setTimeout(() => { reject(new Error(`turn "${text}" timed out after 120s`)); }, 120_000);
-    const res: any = {
-      setHeader() {},
-      on() {},
-      once() {},
-      write(chunk: string) {
-        for (const line of chunk.split('\n')) {
-          if (!line.startsWith('data: ')) continue;
-          try { events.push(JSON.parse(line.slice(6))); } catch { /* heartbeat */ }
-        }
-      },
-      end() { clearTimeout(timer); resolve(events); },
-    };
+    const sink = makeSseSink(() => { clearTimeout(timer); resolve(sink.events); });
     handleOrchestratedChat(
       { messages: [{ role: 'user', parts: [{ text }] }], userKeys: [fakeKey], sessionId, imageBase64, imageMime: 'image/jpeg' },
-      res,
-    ).catch((err: any) => { clearTimeout(timer); reject(err); });
+      sink.res,
+    ).catch((err: unknown) => { clearTimeout(timer); reject(err instanceof Error ? err : new Error('turn failed')); });
   });
 }
 
@@ -146,50 +136,50 @@ providerCalls.length = 0;
 const casualImgEvents = await runTurn('step17-proof-casual-img', 'hi', FAKE_IMAGE);
 const casualImgDone = casualImgEvents.find((e) => e.type === 'done');
 const casualImgKeyActive = casualImgEvents.filter((e) => e.type === 'key_active');
-console.log(`  provider calls: ${providerCalls.length}, vision calls: ${visionCalls().length}, key_active: ${casualImgKeyActive.length}, done: ${JSON.stringify(casualImgDone)}`);
+console.log(`  provider calls: ${String(providerCalls.length)}, vision calls: ${String(visionCalls().length)}, key_active: ${String(casualImgKeyActive.length)}, done: ${JSON.stringify(casualImgDone)}`);
 ok('casual + image makes ZERO vision calls (no request carries the image bytes)', () => {
-  assert.equal(visionCalls().length, 0, `expected 0 vision calls, got ${visionCalls().length}`);
+  assert.equal(visionCalls().length, 0, `expected 0 vision calls, got ${String(visionCalls().length)}`);
 });
 ok('casual + image still gets its one direct cheap-model answer', () => {
-  assert.equal(providerCalls.length, 1, `expected 1 provider call, got ${providerCalls.length}`);
+  assert.equal(providerCalls.length, 1, `expected 1 provider call, got ${String(providerCalls.length)}`);
   assert.ok(casualImgDone, 'expected a done event');
-  assert.ok(casualImgDone.model && !String(casualImgDone.model).includes('hydrogen'),
-    `expected a cheap model, got ${casualImgDone.model}`);
+  assert.ok(asString(casualImgDone.model) && !asString(casualImgDone.model).includes('hydrogen'),
+    `expected a cheap model, got ${asString(casualImgDone.model)}`);
 });
 ok('casual + image never starts the agent loop (zero key_active)', () => {
-  assert.equal(casualImgKeyActive.length, 0, `expected 0 key_active, got ${casualImgKeyActive.length}`);
+  assert.equal(casualImgKeyActive.length, 0, `expected 0 key_active, got ${String(casualImgKeyActive.length)}`);
 });
 
 console.log('end-to-end task turn with an image ("build a landing page like this design" + image):');
 providerCalls.length = 0;
 const taskImgEvents = await runTurn('step17-proof-task-img', 'build a landing page like this design', FAKE_IMAGE);
 const taskImgKeyActive = taskImgEvents.filter((e) => e.type === 'key_active');
-console.log(`  provider calls: ${providerCalls.length}, vision calls: ${visionCalls().length}, brief uses: ${briefUses().length}, key_active: ${taskImgKeyActive.length}`);
+console.log(`  provider calls: ${String(providerCalls.length)}, vision calls: ${String(visionCalls().length)}, brief uses: ${String(briefUses().length)}, key_active: ${String(taskImgKeyActive.length)}`);
 ok('task + image still gets its vision description (a request carries the image bytes)', () => {
-  assert.ok(visionCalls().length >= 1, `expected >= 1 vision call, got ${visionCalls().length}`);
+  assert.ok(visionCalls().length >= 1, `expected >= 1 vision call, got ${String(visionCalls().length)}`);
 });
 ok('task + image feeds the vision brief into the agent loop', () => {
-  assert.ok(briefUses().length >= 1, `expected the brief in a later call, got ${briefUses().length} uses`);
+  assert.ok(briefUses().length >= 1, `expected the brief in a later call, got ${String(briefUses().length)} uses`);
 });
 ok('task + image still enters the agent loop (key_active events emitted)', () => {
-  assert.ok(taskImgKeyActive.length >= 1, `expected >= 1 key_active, got ${taskImgKeyActive.length}`);
+  assert.ok(taskImgKeyActive.length >= 1, `expected >= 1 key_active, got ${String(taskImgKeyActive.length)}`);
 });
 
 console.log('end-to-end image-question casual turn ("what\'s in this image?" + image):');
 providerCalls.length = 0;
 const askImgEvents = await runTurn('step17-proof-ask-img', "what's in this image?", FAKE_IMAGE);
 const askImgDone = askImgEvents.find((e) => e.type === 'done');
-console.log(`  provider calls: ${providerCalls.length}, vision calls: ${visionCalls().length}, brief uses: ${briefUses().length}, done: ${JSON.stringify(askImgDone)}`);
+console.log(`  provider calls: ${String(providerCalls.length)}, vision calls: ${String(visionCalls().length)}, brief uses: ${String(briefUses().length)}, done: ${JSON.stringify(askImgDone)}`);
 ok('image question DOES get a vision call (the answer needs the image content)', () => {
-  assert.equal(visionCalls().length, 1, `expected exactly 1 vision call, got ${visionCalls().length}`);
+  assert.equal(visionCalls().length, 1, `expected exactly 1 vision call, got ${String(visionCalls().length)}`);
 });
 ok('image question feeds the brief to the cheap casual answer', () => {
-  assert.ok(briefUses().length >= 1, `expected the brief in the casual answer call, got ${briefUses().length} uses`);
+  assert.ok(briefUses().length >= 1, `expected the brief in the casual answer call, got ${String(briefUses().length)} uses`);
   assert.ok(askImgDone, 'expected a done event');
-  assert.ok(String(askImgDone.fullText || '').includes('Stub answer'), 'done fullText must carry the direct answer');
+  assert.ok(asString(askImgDone.fullText).includes('Stub answer'), 'done fullText must carry the direct answer');
 });
 ok('image question costs exactly 2 provider calls (vision + one cheap answer, no loop)', () => {
-  assert.equal(providerCalls.length, 2, `expected 2 provider calls, got ${providerCalls.length}`);
+  assert.equal(providerCalls.length, 2, `expected 2 provider calls, got ${String(providerCalls.length)}`);
   assert.equal(askImgEvents.filter((e) => e.type === 'key_active').length, 0, 'agent loop must not start');
 });
 
@@ -197,12 +187,12 @@ console.log('end-to-end plain casual turn without an image ("hi", regression che
 providerCalls.length = 0;
 const casualEvents = await runTurn('step17-proof-casual', 'hi');
 const casualDone = casualEvents.find((e) => e.type === 'done');
-console.log(`  provider calls: ${providerCalls.length}, vision calls: ${visionCalls().length}`);
+console.log(`  provider calls: ${String(providerCalls.length)}, vision calls: ${String(visionCalls().length)}`);
 ok('plain casual turn is unchanged (1 cheap call, 0 vision calls)', () => {
-  assert.equal(providerCalls.length, 1, `expected 1 provider call, got ${providerCalls.length}`);
-  assert.equal(visionCalls().length, 0, `expected 0 vision calls, got ${visionCalls().length}`);
+  assert.equal(providerCalls.length, 1, `expected 1 provider call, got ${String(providerCalls.length)}`);
+  assert.equal(visionCalls().length, 0, `expected 0 vision calls, got ${String(visionCalls().length)}`);
   assert.ok(casualDone, 'expected a done event');
 });
 
 globalThis.fetch = realFetch;
-console.log(`\nVISION-INTENT-GATE PROOF (STEP 17): ${passed} checks passed, 0 failed.`);
+console.log(`\nVISION-INTENT-GATE PROOF (STEP 17): ${String(passed)} checks passed, 0 failed.`);
