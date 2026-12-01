@@ -1,0 +1,865 @@
+// Voice Live proxy — Slice B of the website-builder site calling system.
+//
+// The server holds a WebSocket to Google's Gemini Live API (`ai.live.connect`)
+// and relays audio + transcripts to/from the browser over WS /api/voice/live.
+// API keys NEVER leave the server: the browser only ever sees relayed audio,
+// transcripts and status messages.
+//
+// Design doc: ~/workspace/wba-site-calling/docs/voice-calling-design.md
+// (endpoint shapes, failover reuse, file list). Reference: the Nexus-ai6 app
+// calling system, FIXED design (20 s setup watchdog, cancellation handlers,
+// mic-leak / lease-release on every close path) — not its bugs.
+//
+// Wire protocol (browser <-> this server; the Slice-3 client implements it):
+//   browser -> server (JSON):
+//     { type: 'config', conversationId?: string }   // first message, optional
+//     { type: 'audio', data: '<base64 PCM16 mono 16 kHz>' }
+//     { type: 'text', text: string }                // typed fallback input
+//     { type: 'end' }                              // client ends the call
+//   server -> browser (JSON):
+//     { type: 'ready' }                            // Live session is open
+//     { type: 'audio', data: '<base64 PCM16>', mimeType, sampleRate: 24000 }
+//     { type: 'transcript', role: 'user' | 'model', text, final: true }
+//     { type: 'interrupted' }                      // barge-in: stop playback
+//     { type: 'turn-complete' }
+//     { type: 'status', message }                  // e.g. wake-retry notice
+//     { type: 'error', code, message, fallback: 'push-to-talk' }
+//     { type: 'ended', reason }
+//   No message in either direction ever carries an API key or a model name.
+//
+// Auth: WS cannot set an Authorization header, so the upgrade is accepted on
+// the paired `nexus_auth` cookie (same credential as /api/*) or a one-time
+// `?token=` query param, checked with checkServerAuthToken. The token is
+// never logged (req.url is never logged on this path).
+//
+// Failover: keys come from the modelChain pool (env + dashboard + secrets
+// pool — the same list the chat chain uses) via readGeminiKeysFromStores,
+// never the single-key geminiService client. Each attempt leases its key
+// (10-min keyState lease); on 401 the key is parked 24 h, on 429 it is
+// parked per keyState rules, and the next key/model is tried. A call never
+// dies on one model's failure: models are tried in VOICE_LIVE_MODELS order
+// (free models only), keys within each model, with bounded retries inside
+// the 20 s setup watchdog.
+//
+// Render Free sleep: the server-side connect retries transient failures with
+// backoff inside the watchdog budget; the wake itself is the client's job —
+// the Slice-3 client retries the WS connect like LiveBrowserPanel retries
+// the browser worker (3x, 5 s / 15 s / 30 s), which wakes a sleeping server.
+//
+// Recording: at session end, when any transcript exists, the full transcript
+// is saved with saveChatTurn (the normal chat-history path, so it is never
+// lost) and then recordChatTurn once (toolsUsed: ['voice-live'] so the turn
+// is actually recorded — a casual no-work turn would otherwise record
+// nothing). Both calls are best-effort and never throw into close().
+//
+// Concurrency: one Live session per browser connection, capped at 4
+// (Render Free, 512 MB — same as the browser-worker tab cap). Extras get a
+// clean 503 at upgrade, never a crash. SIGTERM closes live sessions first
+// (server.ts calls closeAllVoiceLiveSessions() in gracefulShutdown).
+import http from 'node:http';
+import type { Duplex } from 'node:stream';
+import {
+  GoogleGenAI,
+  Modality,
+  type LiveConnectConfig,
+  type LiveSendClientContentParameters,
+  type LiveSendRealtimeInputParameters,
+  type LiveServerMessage,
+} from '@google/genai';
+import { WebSocketServer, WebSocket } from 'ws';
+import { checkServerAuthToken, SERVER_AUTH_COOKIE } from '../auth.ts';
+import { readGeminiKeysFromStores } from './modelChain.ts';
+import {
+  isKeyUsable,
+  isKeyOverDailyBudget,
+  leaseKey,
+  releaseKey,
+  recordKeySuccess,
+  recordKeyFailure,
+  KEY_LEASE_TTL_MS,
+} from './keyState.ts';
+import { saveChatTurn } from './memory.ts';
+import { recordChatTurn } from './perChatMemory.ts';
+
+export const VOICE_LIVE_PATH = '/api/voice/live';
+/** Free Live models only, in try order (design doc). No paid model anywhere. */
+export const VOICE_LIVE_MODELS: readonly string[] = [
+  'gemini-3.8-live',
+  'gemini-3.8-live-extended-thinking',
+];
+/** V1 (app fix): setup must complete in 20 s or the call fails over to
+ * push-to-talk instead of hanging on "connecting" forever. */
+export const VOICE_LIVE_SETUP_WATCHDOG_MS = 20_000;
+/** Render Free cap: same as the browser-worker tab cap. */
+export const VOICE_LIVE_MAX_SESSIONS = 4;
+export const VOICE_LIVE_INPUT_SAMPLE_RATE = 16000;
+export const VOICE_LIVE_OUTPUT_SAMPLE_RATE = 24000;
+/** Backoff between full key/model rounds, inside the watchdog budget. */
+export const VOICE_LIVE_RETRY_DELAYS_MS: readonly number[] = [3000, 7000];
+/** Largest single audio chunk accepted from the browser (~2 s of 16 kHz
+ * mono PCM16). Oversize chunks are dropped, never buffered unboundedly. */
+const MAX_AUDIO_CHUNK_BYTES = 64000;
+
+const VOICE_LIVE_SYSTEM_INSTRUCTION =
+  'You are the voice interface of this website-builder agent. ' +
+  'The user speaks Bengali (Bangla) — reply in Bengali unless they speak English. ' +
+  'Keep replies short and spoken-friendly: one or two sentences at a time.';
+
+// ---------------------------------------------------------------------------
+// Inbound Live message (structural subset — the real SDK message is mapped
+// onto this, and tests stub it with plain objects).
+// ---------------------------------------------------------------------------
+export interface LiveInboundMessage {
+  setupComplete?: boolean;
+  serverContent?: {
+    modelTurn?: {
+      parts?: Array<{
+        inlineData?: { mimeType?: string; data?: string };
+        text?: string;
+      }>;
+    };
+    turnComplete?: boolean;
+    interrupted?: boolean;
+    inputTranscription?: { text?: string };
+    outputTranscription?: { text?: string };
+  };
+}
+
+function mapLiveServerMessage(msg: LiveServerMessage): LiveInboundMessage {
+  const sc = msg.serverContent;
+  const out: LiveInboundMessage = {};
+  if (msg.setupComplete) out.setupComplete = true;
+  if (!sc) return out;
+  out.serverContent = {
+    modelTurn: sc.modelTurn
+      ? {
+          parts: (sc.modelTurn.parts ?? []).map((p) => ({
+            inlineData: p.inlineData
+              ? { mimeType: p.inlineData.mimeType, data: p.inlineData.data }
+              : undefined,
+            text: p.text,
+          })),
+        }
+      : undefined,
+    turnComplete: sc.turnComplete ?? undefined,
+    interrupted: sc.interrupted ?? undefined,
+    inputTranscription: sc.inputTranscription?.text
+      ? { text: sc.inputTranscription.text }
+      : undefined,
+    outputTranscription: sc.outputTranscription?.text
+      ? { text: sc.outputTranscription.text }
+      : undefined,
+  };
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Error classification — the SDK throws plain Errors whose message may
+// carry the HTTP status; props win over message sniffing.
+// ---------------------------------------------------------------------------
+export function classifyLiveError(err: unknown): { status?: number; message: string } {
+  const e = err as { status?: unknown; code?: unknown; message?: unknown } | null;
+  const message = typeof e?.message === 'string' && e.message ? e.message : 'Live error';
+  let status: number | undefined;
+  if (typeof e?.status === 'number') status = e.status;
+  else if (typeof e?.code === 'number') status = e.code;
+  else {
+    const m = /\b(401|429|404|500|502|503)\b/.exec(message);
+    if (m) status = Number(m[1]);
+  }
+  return { status, message };
+}
+
+// ---------------------------------------------------------------------------
+// Injectable dependencies (production defaults below; tests inject fakes so
+// no real key, file, or Google socket is ever touched by the test file).
+// ---------------------------------------------------------------------------
+export interface LiveKeyStore {
+  isUsable(apiKey: string): Promise<boolean>;
+  isOverBudget(apiKey: string): Promise<boolean>;
+  lease(apiKey: string, holder: string): Promise<boolean>;
+  release(apiKey: string, holder: string): Promise<void>;
+  recordSuccess(apiKey: string): Promise<void>;
+  recordFailure(apiKey: string, status?: number, message?: string | null): Promise<void>;
+}
+
+export const defaultLiveKeyStore: LiveKeyStore = {
+  isUsable: (key) => isKeyUsable('gemini', key),
+  isOverBudget: (key) => isKeyOverDailyBudget('gemini', key),
+  lease: (key, holder) => leaseKey('gemini', key, holder, KEY_LEASE_TTL_MS),
+  release: (key, holder) => releaseKey('gemini', key, holder),
+  recordSuccess: (key) => recordKeySuccess('gemini', key).then(() => undefined),
+  recordFailure: (key, status, message) =>
+    recordKeyFailure('gemini', key, { status, message }).then(() => undefined),
+};
+
+export interface LiveRecorder {
+  /** Normal chat-history path (saveChatTurn) — the transcript survives. */
+  saveTurn(conversationId: string, userText: string, assistantText: string): Promise<void>;
+  /** Per-chat memory (recordChatTurn, once per session). */
+  recordTurn(conversationId: string, userText: string, assistantText: string): Promise<void>;
+}
+
+export const defaultLiveRecorder: LiveRecorder = {
+  saveTurn: (conversationId, userText, assistantText) =>
+    saveChatTurn(conversationId, userText, assistantText),
+  recordTurn: (conversationId, userText, assistantText) =>
+    recordChatTurn(conversationId, {
+      userText,
+      assistantText,
+      toolsUsed: ['voice-live'],
+    }).then(() => undefined),
+};
+
+export interface LiveSessionHandle {
+  sendRealtimeInput(params: LiveSendRealtimeInputParameters): void;
+  sendClientContent(params: LiveSendClientContentParameters): void;
+  close(): void;
+}
+
+export interface LiveConnectCallbacks {
+  onopen?: () => void;
+  onmessage: (msg: LiveInboundMessage) => void;
+  onerror?: (err: Error) => void;
+  onclose?: () => void;
+}
+
+export interface LiveConnectInput {
+  apiKey: string;
+  model: string;
+  config: LiveConnectConfig;
+  callbacks: LiveConnectCallbacks;
+}
+
+export type LiveConnectFn = (input: LiveConnectInput) => Promise<LiveSessionHandle>;
+
+export function defaultLiveConnect(input: LiveConnectInput): Promise<LiveSessionHandle> {
+  const ai = new GoogleGenAI({ apiKey: input.apiKey });
+  return ai.live
+    .connect({
+      model: input.model,
+      config: input.config,
+      callbacks: {
+        onopen: () => {
+          input.callbacks.onopen?.();
+        },
+        onmessage: (msg: LiveServerMessage) => {
+          input.callbacks.onmessage(mapLiveServerMessage(msg));
+        },
+        onerror: (e) => {
+          input.callbacks.onerror?.(new Error(e.message || 'Live connection error'));
+        },
+        onclose: () => {
+          input.callbacks.onclose?.();
+        },
+      },
+    })
+    .then((session) => ({
+      sendRealtimeInput: (params) => {
+        session.sendRealtimeInput(params);
+      },
+      sendClientContent: (params) => {
+        session.sendClientContent(params);
+      },
+      close: () => {
+        session.close();
+      },
+    }));
+}
+
+export interface VoiceLiveOptions {
+  watchdogMs?: number;
+  retryDelaysMs?: readonly number[];
+  maxSessions?: number;
+  models?: readonly string[];
+  listKeys?: () => Promise<string[]>;
+  keyStore?: LiveKeyStore;
+  connectLive?: LiveConnectFn;
+  recorder?: LiveRecorder;
+}
+
+interface ResolvedDeps {
+  watchdogMs: number;
+  retryDelaysMs: readonly number[];
+  maxSessions: number;
+  models: readonly string[];
+  listKeys: () => Promise<string[]>;
+  keyStore: LiveKeyStore;
+  connectLive: LiveConnectFn;
+  recorder: LiveRecorder;
+}
+
+function resolveDeps(options: VoiceLiveOptions): ResolvedDeps {
+  return {
+    watchdogMs: options.watchdogMs ?? VOICE_LIVE_SETUP_WATCHDOG_MS,
+    retryDelaysMs: options.retryDelaysMs ?? VOICE_LIVE_RETRY_DELAYS_MS,
+    maxSessions: options.maxSessions ?? VOICE_LIVE_MAX_SESSIONS,
+    models: options.models ?? VOICE_LIVE_MODELS,
+    listKeys: options.listKeys ?? readGeminiKeysFromStores,
+    keyStore: options.keyStore ?? defaultLiveKeyStore,
+    connectLive: options.connectLive ?? defaultLiveConnect,
+    recorder: options.recorder ?? defaultLiveRecorder,
+  };
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+// ---------------------------------------------------------------------------
+// Auth for the WS upgrade: paired cookie first, else one-time ?token=.
+// Browsers cannot set an Authorization header on a WebSocket handshake.
+// req.url is NEVER logged — it may contain the token.
+// ---------------------------------------------------------------------------
+export function checkVoiceLiveAuth(req: {
+  headers: { cookie?: string | string[] };
+  url?: string;
+}): boolean {
+  const rawCookie = Array.isArray(req.headers.cookie) ? req.headers.cookie.join('; ') : req.headers.cookie || '';
+  for (const part of rawCookie.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    let value = '';
+    try {
+      value = decodeURIComponent(part.slice(idx + 1).trim());
+    } catch {
+      continue;
+    }
+    if (part.slice(0, idx).trim() === SERVER_AUTH_COOKIE && checkServerAuthToken(value)) return true;
+  }
+  try {
+    const token = new URL(req.url || '', 'http://localhost').searchParams.get('token') || '';
+    if (token && checkServerAuthToken(token)) return true;
+  } catch {
+    /* malformed URL — unauthenticated */
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// One browser connection <-> one Live session.
+// ---------------------------------------------------------------------------
+export type VoiceLiveState = 'connecting' | 'live' | 'closed';
+
+export class VoiceLiveSession {
+  readonly id: string;
+  private readonly holder: string;
+  private readonly socket: WebSocket;
+  private readonly deps: ResolvedDeps;
+  private state: VoiceLiveState = 'connecting';
+  private liveHandle: LiveSessionHandle | null = null;
+  private leasedKey: string | null = null;
+  private watchdog: NodeJS.Timeout | null = null;
+  private setupWaiter: ((result: { ok: boolean; status?: number; message?: string }) => void) | null = null;
+  private ready = false;
+  private conversationId = 'default';
+  private userLines: string[] = [];
+  private assistantLines: string[] = [];
+  private pendingUser = '';
+  private pendingAssistant = '';
+
+  constructor(socket: WebSocket, options: VoiceLiveOptions = {}, conversationId?: string) {
+    this.socket = socket;
+    this.deps = resolveDeps(options);
+    this.id = `live-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    this.holder = `voice-live:${this.id}`;
+    if (conversationId && conversationId.trim()) {
+      this.conversationId = conversationId.trim().slice(0, 128);
+    }
+  }
+
+  getState(): VoiceLiveState {
+    return this.state;
+  }
+
+  getConversationId(): string {
+    return this.conversationId;
+  }
+
+  isClosed(): boolean {
+    return this.state === 'closed';
+  }
+
+  // -- setup ---------------------------------------------------------------
+  async start(): Promise<void> {
+    this.armWatchdog();
+    const result = await this.connectWithFailover();
+    if (this.isClosed()) return;
+    if (result.ok) return; // ready: setupComplete cleared the watchdog
+    await this.failSetup(result.code, result.message);
+  }
+
+  private armWatchdog(): void {
+    this.clearWatchdog();
+    this.watchdog = setTimeout(() => {
+      void this.failSetup(
+        'setup-timeout',
+        'Live session did not open within 20 s — falling back to push-to-talk.',
+      );
+    }, this.deps.watchdogMs);
+  }
+
+  private clearWatchdog(): void {
+    if (this.watchdog) {
+      clearTimeout(this.watchdog);
+      this.watchdog = null;
+    }
+  }
+
+  private liveConfig(): LiveConnectConfig {
+    return {
+      responseModalities: [Modality.AUDIO],
+      inputAudioTranscription: {},
+      outputAudioTranscription: {},
+      systemInstruction: { parts: [{ text: VOICE_LIVE_SYSTEM_INSTRUCTION }] },
+    };
+  }
+
+  /**
+   * Try every (model, key) pair until one opens, retrying whole rounds with
+   * backoff while the watchdog budget remains. Returns the first failure
+   * reason when the budget is spent or no usable key exists at all.
+   */
+  private async connectWithFailover(): Promise<
+    { ok: true } | { ok: false; code: string; message: string }
+  > {
+    const deadline = Date.now() + this.deps.watchdogMs;
+    let round = 0;
+    for (;;) {
+      let keys: string[] = [];
+      try {
+        keys = await this.deps.listKeys();
+      } catch (err) {
+        console.error('[voice-live] Could not list Gemini keys:', err);
+      }
+      let triedAny = false;
+      for (const model of this.deps.models) {
+        for (const key of keys) {
+          if (this.isClosed() || Date.now() >= deadline) {
+            return { ok: false, code: 'setup-timeout', message: 'Live session did not open within 20 s — falling back to push-to-talk.' };
+          }
+          if (!(await this.deps.keyStore.isUsable(key).catch(() => false))) continue;
+          if (await this.deps.keyStore.isOverBudget(key).catch(() => false)) continue;
+          if (!(await this.deps.keyStore.lease(key, this.holder).catch(() => false))) continue;
+          this.leasedKey = key;
+          triedAny = true;
+          const attempt = await this.attemptConnect(key, model, deadline);
+          if (this.isClosed()) return { ok: false, code: 'closed', message: 'Session closed.' };
+          if (attempt.ok) return { ok: true };
+          // Failed attempt: close the half-open Live session so its late
+          // messages can never mark a later attempt ready.
+          const stale = this.liveHandle;
+          this.liveHandle = null;
+          try {
+            stale?.close();
+          } catch {
+            /* already closed */
+          }
+          // 401/429 (or any failure): park the key per keyState rules and
+          // move on — the call must never die on one key/model.
+          await this.deps.keyStore
+            .recordFailure(key, attempt.status, attempt.message)
+            .catch(() => undefined);
+          await this.releaseLease();
+          if (Date.now() >= deadline) {
+            return { ok: false, code: 'setup-timeout', message: 'Live session did not open within 20 s — falling back to push-to-talk.' };
+          }
+        }
+      }
+      if (!triedAny) {
+        return {
+          ok: false,
+          code: 'no-keys',
+          message: 'No usable Gemini key is configured for live calls.',
+        };
+      }
+      // Whole round failed (transient Google failure / Render waking up):
+      // back off and retry while the watchdog budget remains.
+      const delay = this.deps.retryDelaysMs[Math.min(round, this.deps.retryDelaysMs.length - 1)];
+      round += 1;
+      const waitMs = Math.min(delay, Math.max(0, deadline - Date.now()));
+      if (waitMs <= 0) {
+        return { ok: false, code: 'setup-timeout', message: 'Live session did not open within 20 s — falling back to push-to-talk.' };
+      }
+      this.sendToBrowser({ type: 'status', message: 'Live is waking up — retrying…' });
+      await sleep(waitMs);
+    }
+  }
+
+  /**
+   * One connect attempt. Resolves true on setupComplete, false on any
+   * pre-setup error/close/timeout. After setup, the same callbacks keep
+   * routing messages to the live handlers.
+   */
+  private attemptConnect(
+    apiKey: string,
+    model: string,
+    deadline: number,
+  ): Promise<{ ok: boolean; status?: number; message?: string }> {
+    return new Promise((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        settle({ ok: false, message: 'Live connect timed out before setup.' });
+      }, Math.max(0, deadline - Date.now()));
+      const settle = (result: { ok: boolean; status?: number; message?: string }): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.setupWaiter = null;
+        resolve(result);
+      };
+      this.setupWaiter = settle;
+      void this.deps
+        .connectLive({
+          apiKey,
+          model,
+          config: this.liveConfig(),
+          callbacks: {
+            onopen: () => {
+              /* socket open — setupComplete still pending */
+            },
+            onmessage: (msg) => {
+              this.onLiveMessage(msg, settle);
+            },
+            onerror: (err) => {
+              const classified = classifyLiveError(err);
+              if (!this.ready) {
+                settle({ ok: false, status: classified.status, message: classified.message });
+              } else {
+                this.sendToBrowser({
+                  type: 'error',
+                  code: 'live-error',
+                  message: 'Live connection error — falling back to push-to-talk.',
+                  fallback: 'push-to-talk',
+                });
+                void this.close('live-error');
+              }
+            },
+            onclose: () => {
+              if (!this.ready) {
+                settle({ ok: false, message: 'Live connection closed before setup.' });
+              } else {
+                void this.close('live-closed');
+              }
+            },
+          },
+        })
+        .then((handle) => {
+          this.liveHandle = handle;
+        })
+        .catch((err: unknown) => {
+          const classified = classifyLiveError(err);
+          settle({ ok: false, status: classified.status, message: classified.message });
+        });
+    });
+  }
+
+  private onLiveMessage(
+    msg: LiveInboundMessage,
+    setupSettle: (result: { ok: boolean; status?: number; message?: string }) => void,
+  ): void {
+    if (this.isClosed()) return;
+    if (!this.ready) {
+      // Only the attempt currently awaiting setup may complete it — a late
+      // setupComplete from an already-failed attempt must not mark us live.
+      if (msg.setupComplete && this.setupWaiter) {
+        this.ready = true;
+        this.state = 'live';
+        this.clearWatchdog();
+        if (this.leasedKey) {
+          void this.deps.keyStore.recordSuccess(this.leasedKey).catch(() => undefined);
+        }
+        this.sendToBrowser({ type: 'ready' });
+        setupSettle({ ok: true });
+      }
+      return; // pre-setup chatter is ignored
+    }
+    const sc = msg.serverContent;
+    if (!sc) return;
+    for (const part of sc.modelTurn?.parts ?? []) {
+      if (part.inlineData?.data) {
+        this.sendToBrowser({
+          type: 'audio',
+          data: part.inlineData.data,
+          mimeType: part.inlineData.mimeType ?? 'audio/pcm;rate=24000',
+          sampleRate: VOICE_LIVE_OUTPUT_SAMPLE_RATE,
+        });
+      }
+      if (part.text) this.pendingAssistant += part.text;
+    }
+    if (sc.inputTranscription?.text) this.pendingUser += sc.inputTranscription.text;
+    if (sc.outputTranscription?.text) this.pendingAssistant += sc.outputTranscription.text;
+    if (sc.interrupted) {
+      // Barge-in: the client must stop playback; keep the partial turn.
+      this.flushTurn();
+      this.sendToBrowser({ type: 'interrupted' });
+    }
+    if (sc.turnComplete) {
+      this.flushTurn();
+      this.sendToBrowser({ type: 'turn-complete' });
+    }
+  }
+
+  /** Move the current turn's transcripts into the session transcript and
+   * forward them to the browser as final transcript messages. */
+  private flushTurn(): void {
+    const user = this.pendingUser.trim();
+    const assistant = this.pendingAssistant.trim();
+    this.pendingUser = '';
+    this.pendingAssistant = '';
+    if (user) {
+      this.userLines.push(user);
+      this.sendToBrowser({ type: 'transcript', role: 'user', text: user, final: true });
+    }
+    if (assistant) {
+      this.assistantLines.push(assistant);
+      this.sendToBrowser({ type: 'transcript', role: 'model', text: assistant, final: true });
+    }
+  }
+
+  // -- browser messages ------------------------------------------------------
+  handleBrowserMessage(data: unknown): void {
+    if (this.isClosed()) return;
+    let msg: unknown;
+    try {
+      msg = JSON.parse(String(data));
+    } catch {
+      this.sendToBrowser({ type: 'error', code: 'bad-message', message: 'Expected a JSON message.' });
+      return;
+    }
+    if (!isRecord(msg)) return;
+    switch (msg.type) {
+      case 'config': {
+        if (typeof msg.conversationId === 'string' && msg.conversationId.trim()) {
+          this.conversationId = msg.conversationId.trim().slice(0, 128);
+        }
+        break;
+      }
+      case 'audio': {
+        if (this.state !== 'live' || !this.liveHandle) break; // drop pre-ready audio
+        if (typeof msg.data !== 'string' || !msg.data) break;
+        let buf: Buffer;
+        try {
+          buf = Buffer.from(msg.data, 'base64');
+        } catch {
+          break;
+        }
+        if (buf.length === 0 || buf.length > MAX_AUDIO_CHUNK_BYTES) break;
+        try {
+          this.liveHandle.sendRealtimeInput({
+            audio: { data: buf.toString('base64'), mimeType: `audio/pcm;rate=${VOICE_LIVE_INPUT_SAMPLE_RATE.toString()}` },
+          });
+        } catch {
+          /* a failed send surfaces as a Live error/close via callbacks */
+        }
+        break;
+      }
+      case 'text': {
+        if (this.state !== 'live' || !this.liveHandle) break;
+        if (typeof msg.text !== 'string' || !msg.text.trim()) break;
+        try {
+          this.liveHandle.sendClientContent({
+            turns: [{ role: 'user', parts: [{ text: msg.text.trim().slice(0, 4000) }] }],
+          });
+        } catch {
+          /* surfaces via Live callbacks */
+        }
+        break;
+      }
+      case 'end': {
+        void this.close('client-ended');
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  // -- teardown (every path releases the lease) -------------------------------
+  private async failSetup(code: string, message: string): Promise<void> {
+    if (this.isClosed()) return;
+    this.clearWatchdog();
+    await this.releaseLease();
+    this.sendToBrowser({ type: 'error', code, message, fallback: 'push-to-talk' });
+    await this.close('setup-failed');
+  }
+
+  private async releaseLease(): Promise<void> {
+    const key = this.leasedKey;
+    this.leasedKey = null;
+    if (!key) return;
+    try {
+      await this.deps.keyStore.release(key, this.holder);
+    } catch (err) {
+      // Never log the key value; the holder identifies the session.
+      console.error('[voice-live] Failed to release key lease for', this.holder, err);
+    }
+  }
+
+  private sendToBrowser(msg: Record<string, unknown>): void {
+    try {
+      if (this.socket.readyState === WebSocket.OPEN) {
+        this.socket.send(JSON.stringify(msg));
+      }
+    } catch {
+      /* socket going away — close() handles teardown */
+    }
+  }
+
+  /**
+   * Idempotent close from ANY path (client disconnect, End, Live close,
+   * watchdog, shutdown). Cancels the Live session, releases the key lease,
+   * records the transcript, then closes the browser socket.
+   */
+  async close(reason: string): Promise<void> {
+    if (this.state === 'closed') return;
+    this.state = 'closed';
+    this.clearWatchdog();
+    // Unblock a connect attempt still awaiting setup, so the loop exits
+    // promptly instead of waiting out its timer.
+    const waiter = this.setupWaiter;
+    this.setupWaiter = null;
+    waiter?.({ ok: false, message: 'Session closed.' });
+    // Flush the in-progress turn so a mid-turn disconnect keeps its words.
+    this.flushTurn();
+    const handle = this.liveHandle;
+    this.liveHandle = null;
+    try {
+      handle?.close();
+    } catch {
+      /* already closed */
+    }
+    await this.releaseLease();
+    const userText = this.userLines.join('\n');
+    const assistantText = this.assistantLines.join('\n');
+    if (userText || assistantText) {
+      try {
+        await this.deps.recorder.saveTurn(this.conversationId, userText, assistantText);
+      } catch (err) {
+        console.error('[voice-live] Failed to save voice turn to chat history:', err);
+      }
+      try {
+        await this.deps.recorder.recordTurn(this.conversationId, userText, assistantText);
+      } catch (err) {
+        console.error('[voice-live] Failed to record voice turn in per-chat memory:', err);
+      }
+    }
+    try {
+      if (this.socket.readyState === WebSocket.OPEN) {
+        this.sendToBrowser({ type: 'ended', reason });
+        this.socket.close(1000, reason);
+      } else if (
+        this.socket.readyState === WebSocket.CONNECTING ||
+        this.socket.readyState === WebSocket.CLOSING
+      ) {
+        try {
+          this.socket.close(1000, reason);
+        } catch {
+          /* already closing */
+        }
+      }
+    } catch {
+      /* socket already gone */
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Mounting on the existing http server.
+// ---------------------------------------------------------------------------
+const liveSessions = new Set<VoiceLiveSession>();
+const attachedServers = new WeakMap<object, { closeAll(): Promise<void>; activeCount(): number }>();
+
+export function activeVoiceLiveCount(): number {
+  return liveSessions.size;
+}
+
+export async function closeAllVoiceLiveSessions(): Promise<void> {
+  await Promise.all([...liveSessions].map((s) => s.close('server-shutdown')));
+}
+
+function rejectUpgrade(
+  socket: Duplex,
+  status: number,
+  statusText: string,
+  message: string,
+): void {
+  try {
+    socket.write(
+      `HTTP/1.1 ${status.toString()} ${statusText}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n${JSON.stringify({ error: message })}`,
+    );
+  } catch {
+    /* socket already gone */
+  }
+  try {
+    socket.destroy();
+  } catch {
+    /* already destroyed */
+  }
+}
+
+/**
+ * Attach WS /api/voice/live to the existing httpServer (same port, dev +
+ * prod). Uses `noServer: true` + a manual 'upgrade' listener that ONLY
+ * handles this path and returns otherwise — the design doc's
+ * `new WebSocketServer({ server, path })` would 400-abort every other
+ * upgrade, which breaks Vite HMR in dev (HMR shares this same server).
+ * Attaching twice to the same server is a no-op returning the first handle.
+ */
+export function attachVoiceLive(
+  httpServer: http.Server,
+  options: VoiceLiveOptions = {},
+): { closeAll(): Promise<void>; activeCount(): number } {
+  const existing = attachedServers.get(httpServer);
+  if (existing) return existing;
+  const deps = resolveDeps(options);
+  const wss = new WebSocketServer({ noServer: true });
+  httpServer.on('upgrade', (req, socket, head) => {
+    let pathname = '';
+    let conversationId: string | undefined;
+    try {
+      const url = new URL(req.url || '', 'http://localhost');
+      pathname = url.pathname;
+      conversationId = url.searchParams.get('conversationId') || undefined;
+    } catch {
+      try {
+        socket.destroy();
+      } catch {
+        /* already destroyed */
+      }
+      return;
+    }
+    if (pathname !== VOICE_LIVE_PATH) return; // not ours — Vite HMR etc.
+    if (!checkVoiceLiveAuth(req)) {
+      rejectUpgrade(socket, 401, 'Unauthorized', 'Server lock: pair this browser first.');
+      return;
+    }
+    if (liveSessions.size >= deps.maxSessions) {
+      rejectUpgrade(socket, 503, 'Service Unavailable', 'Too many live voice sessions — close one and retry.');
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      const session = new VoiceLiveSession(ws, options, conversationId);
+      liveSessions.add(session);
+      ws.on('message', (data) => {
+        session.handleBrowserMessage(data);
+      });
+      ws.on('close', () => {
+        liveSessions.delete(session);
+        void session.close('client-disconnected');
+      });
+      ws.on('error', () => {
+        liveSessions.delete(session);
+        void session.close('client-error');
+      });
+      void session.start();
+    });
+  });
+  const handle = { closeAll: closeAllVoiceLiveSessions, activeCount: activeVoiceLiveCount };
+  attachedServers.set(httpServer, handle);
+  return handle;
+}
