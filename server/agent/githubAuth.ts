@@ -70,7 +70,7 @@ async function getEncryptionKey(): Promise<Buffer> {
     // overwritten by the generated key below — and every token encrypted
     // with the old key became undecryptable with no trace. Preserve it.
     const backup = `${KEY_FILE}.corrupt-${Date.now()}`;
-    await fs.rename(KEY_FILE, backup).catch((e) => console.error('[github-auth] Could not preserve corrupt encryption key as ' + backup + ':', e));
+    await fs.rename(KEY_FILE, backup).catch((e) => { console.error('[github-auth] Could not preserve corrupt encryption key as ' + backup + ':', e); });
     console.error(`[github-auth] GitHub encryption key file is corrupt (unparseable) — preserved as ${backup}; generating a new key. Any stored GitHub token encrypted with the old key can no longer be decrypted and must be reconnected.`);
   }
   const generated = crypto.randomBytes(32);

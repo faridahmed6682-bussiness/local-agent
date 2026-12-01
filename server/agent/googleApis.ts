@@ -69,7 +69,7 @@ async function googleFetch(url: string, opts: RequestInit = {}, _retried = false
     return googleFetch(url, opts, true);
   }
   if (!res.ok) {
-    throw new Error(`Google API error (HTTP ${res.status}): ${String(text).slice(0, 200)}`);
+    throw new Error(`Google API error (HTTP ${res.status}): ${text.slice(0, 200)}`);
   }
   return body;
 }

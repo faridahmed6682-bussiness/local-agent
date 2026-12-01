@@ -205,5 +205,5 @@ export function downloadTextFile(filename: string, text: string, mime = 'text/pl
   a.href = url;
   a.download = filename;
   a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => { URL.revokeObjectURL(url); }, 1000);
 }

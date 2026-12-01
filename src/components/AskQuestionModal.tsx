@@ -122,7 +122,7 @@ export const AskQuestionModal: React.FC<AskQuestionModalProps> = ({
                       <button
                         key={oIdx}
                         type="button"
-                        onClick={() => toggleOption(qIdx, opt, q.is_multi_select)}
+                        onClick={() => { toggleOption(qIdx, opt, q.is_multi_select); }}
                         className={cn(
                           "text-left px-3 py-2.5 rounded-xl border text-xs font-medium transition-all flex items-center justify-between gap-2 cursor-pointer",
                           isActive
@@ -150,7 +150,7 @@ export const AskQuestionModal: React.FC<AskQuestionModalProps> = ({
                 <input
                   type="text"
                   value={customMap[qIdx] || ''}
-                  onChange={(e) => setCustomMap((prev) => ({ ...prev, [qIdx]: e.target.value }))}
+                  onChange={(e) => { setCustomMap((prev) => ({ ...prev, [qIdx]: e.target.value })); }}
                   placeholder="অন্য কোনো পছন্দ থাকলে লিখুন (ঐচ্ছিক)..."
                   className="w-full bg-[#1c1d22] border border-slate-800 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none"
                 />
@@ -165,7 +165,7 @@ export const AskQuestionModal: React.FC<AskQuestionModalProps> = ({
             <textarea
               rows={2}
               value={notes}
-              onChange={(e) => setNotes(e.target.value)}
+              onChange={(e) => { setNotes(e.target.value); }}
               placeholder="কোনো অতিরিক্ত ডিজাইন বা টেকনিক্যাল নির্দেশনা..."
               className="w-full bg-[#131314] border border-slate-800 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none resize-none"
             />

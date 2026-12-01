@@ -77,7 +77,7 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({ onTranscript, disabled }
       chunksRef.current = [];
       recorder.ondataavailable = (e) => { if (e.data.size) chunksRef.current.push(e.data); };
       recorder.onstop = () => {
-        stream.getTracks().forEach((t) => t.stop());
+        stream.getTracks().forEach((t) => { t.stop(); });
         const blob = new Blob(chunksRef.current, { type: recorder.mimeType || 'audio/webm' });
         if (blob.size) transcribeBlob(blob);
         else setState('idle');

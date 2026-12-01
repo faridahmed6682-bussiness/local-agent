@@ -15,9 +15,9 @@ export default function ServerLock() {
 
   useEffect(() => {
     if (!getServerToken()) setVisible(true);
-    const onRequired = () => setVisible(true);
+    const onRequired = () => { setVisible(true); };
     window.addEventListener('nexus:auth-required', onRequired);
-    return () => window.removeEventListener('nexus:auth-required', onRequired);
+    return () => { window.removeEventListener('nexus:auth-required', onRequired); };
   }, []);
 
   if (!visible) return null;
@@ -54,7 +54,7 @@ export default function ServerLock() {
         <input
           type="password"
           value={token}
-          onChange={(e) => setToken(e.target.value)}
+          onChange={(e) => { setToken(e.target.value); }}
           onKeyDown={(e) => { if (e.key === 'Enter') unlock(); }}
           placeholder="টোকেনটি এখানে বসান (paste the server token)"
           className="mt-4 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-slate-100 outline-none placeholder:text-slate-600 focus:border-indigo-500"

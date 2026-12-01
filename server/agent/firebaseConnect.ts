@@ -72,7 +72,7 @@ async function getOrCreateEncryptionKey(): Promise<Buffer> {
   // LOW bug (silent write failure): if this write fails, the key is lost
   // on restart and every stored Firebase config becomes undecryptable.
   // Log it loudly instead of swallowing it.
-  await fs.writeFile(KEY_FILE, key.toString('base64'), { mode: 0o600 }).catch((e) => console.error('[firebase] Failed to persist the encryption key — stored configs will be undecryptable after restart:', e));
+  await fs.writeFile(KEY_FILE, key.toString('base64'), { mode: 0o600 }).catch((e) => { console.error('[firebase] Failed to persist the encryption key — stored configs will be undecryptable after restart:', e); });
   return key;
 }
 

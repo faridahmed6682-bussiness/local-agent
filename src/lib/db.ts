@@ -46,8 +46,8 @@ function openDB(): Promise<IDBDatabase> {
       }
     };
 
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    request.onsuccess = () => { resolve(request.result); };
+    request.onerror = () => { reject(request.error); };
   });
 }
 
@@ -65,7 +65,7 @@ export async function getAllSessions(): Promise<ChatSession[]> {
         results.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
         resolve(results);
       };
-      request.onerror = () => reject(request.error);
+      request.onerror = () => { reject(request.error); };
     });
   } catch (err) {
     console.warn('IndexedDB getAllSessions failed, falling back to localStorage:', err);
@@ -86,8 +86,8 @@ export async function getSession(id: string): Promise<ChatSession | null> {
       const store = transaction.objectStore(STORE_NAME);
       const request = store.get(id);
 
-      request.onsuccess = () => resolve(request.result || null);
-      request.onerror = () => reject(request.error);
+      request.onsuccess = () => { resolve(request.result || null); };
+      request.onerror = () => { reject(request.error); };
     });
   } catch (err) {
     console.warn('IndexedDB getSession failed, checking fallback:', err);
@@ -108,8 +108,8 @@ export async function saveSession(session: ChatSession): Promise<void> {
       const store = transaction.objectStore(STORE_NAME);
       const request = store.put(session);
 
-      request.onsuccess = () => resolve();
-      request.onerror = () => reject(request.error);
+      request.onsuccess = () => { resolve(); };
+      request.onerror = () => { reject(request.error); };
     });
   } catch (err) {
     console.warn('IndexedDB saveSession failed, saving to fallback:', err);
@@ -134,8 +134,8 @@ export async function deleteSession(id: string): Promise<void> {
       const store = transaction.objectStore(STORE_NAME);
       const request = store.delete(id);
 
-      request.onsuccess = () => resolve();
-      request.onerror = () => reject(request.error);
+      request.onsuccess = () => { resolve(); };
+      request.onerror = () => { reject(request.error); };
     });
   } catch (err) {
     console.warn('IndexedDB deleteSession failed:', err);
@@ -170,8 +170,8 @@ export async function saveCheckpoint(cp: Checkpoint): Promise<void> {
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(CHECKPOINT_STORE, 'readwrite');
     const request = transaction.objectStore(CHECKPOINT_STORE).put(cp);
-    request.onsuccess = () => resolve();
-    request.onerror = () => reject(request.error);
+    request.onsuccess = () => { resolve(); };
+    request.onerror = () => { reject(request.error); };
   });
 }
 
@@ -181,8 +181,8 @@ export async function getCheckpoint(sessionId: string): Promise<Checkpoint | nul
     return new Promise((resolve, reject) => {
       const transaction = db.transaction(CHECKPOINT_STORE, 'readonly');
       const request = transaction.objectStore(CHECKPOINT_STORE).get(sessionId);
-      request.onsuccess = () => resolve(request.result || null);
-      request.onerror = () => reject(request.error);
+      request.onsuccess = () => { resolve(request.result || null); };
+      request.onerror = () => { reject(request.error); };
     });
   } catch {
     return null;

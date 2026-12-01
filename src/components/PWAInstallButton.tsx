@@ -82,7 +82,7 @@ export const PWAInstallButton: React.FC = () => {
                 </div>
               </div>
               <button
-                onClick={() => setShowGuideModal(false)}
+                onClick={() => { setShowGuideModal(false); }}
                 className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
               >
                 <X className="w-4 h-4" />
@@ -123,7 +123,7 @@ export const PWAInstallButton: React.FC = () => {
             )}
 
             <button
-              onClick={() => setShowGuideModal(false)}
+              onClick={() => { setShowGuideModal(false); }}
               className="w-full py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold cursor-pointer"
             >
               বুঝেছি (Close)

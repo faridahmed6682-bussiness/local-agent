@@ -66,7 +66,7 @@ export async function loadStore(): Promise<NexusStoreShape> {
       // reminders and watches vanished with no trace (same pattern as
       // jobs.ts). Preserve the corrupt file for inspection instead.
       const backup = `${STORE_FILE}.corrupt-${Date.now()}`;
-      await fs.rename(STORE_FILE, backup).catch((e) => console.error('[nexus-store] Could not preserve corrupt nexus-store.json as ' + backup + ':', e));
+      await fs.rename(STORE_FILE, backup).catch((e) => { console.error('[nexus-store] Could not preserve corrupt nexus-store.json as ' + backup + ':', e); });
       console.error(`[nexus-store] nexus-store.json is corrupt JSON — preserved as ${backup}, starting from empty:`, parseErr);
       parsed = null;
     }
@@ -109,7 +109,7 @@ export function saveStoreSoon(): void {
     saveTimer = null;
     // D6: a failed save must be logged, never swallowed (`.catch(()=>{})`
     // hid write failures while the caller believed the store was saved).
-    saveStore().catch((e) => console.error('[nexus-store] Failed to save nexus store:', e));
+    saveStore().catch((e) => { console.error('[nexus-store] Failed to save nexus store:', e); });
   }, 2000);
 }
 

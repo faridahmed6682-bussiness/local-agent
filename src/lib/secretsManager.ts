@@ -178,8 +178,8 @@ export async function restoreServerKeysFromLocal(): Promise<boolean> {
       const ct = res.headers.get('content-type') || '';
       if (!ct.includes('application/json')) return null;
       const data = await res.json().catch(() => null);
-      if (!data || !Array.isArray((data as any).pool)) return null;
-      return (data as any).pool;
+      if (!data || !Array.isArray((data).pool)) return null;
+      return (data).pool;
     } catch {
       return null;
     }

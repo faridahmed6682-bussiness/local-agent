@@ -65,7 +65,7 @@ const sseWithUsage = [
   'data: [DONE]',
   '',
 ].join('\n');
-const metered = meterStreamUsage('probe-model-step15', { model: 'probe-model-step15', messages: [{ role: 'user', content: 'hi' }] } as any,
+const metered = meterStreamUsage('probe-model-step15', { model: 'probe-model-step15', messages: [{ role: 'user', content: 'hi' }] },
   new Response(sseWithUsage, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
 const relayed = await metered.text();
 assert.ok(relayed.includes('Hello '), 'metered stream must pass content through unchanged');
@@ -84,7 +84,7 @@ const sseNoUsage = [
   'data: [DONE]',
   '',
 ].join('\n');
-const metered2 = meterStreamUsage('probe-model-step15-est', { model: 'probe-model-step15-est', messages: [{ role: 'user', content: 'hello there, this is a longer prompt' }] } as any,
+const metered2 = meterStreamUsage('probe-model-step15-est', { model: 'probe-model-step15-est', messages: [{ role: 'user', content: 'hello there, this is a longer prompt' }] },
   new Response(sseNoUsage, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
 await metered2.text();
 summary = await routerUsageSummary();

@@ -220,7 +220,7 @@ export async function ensureRollingSummary(
       summary = next;
       summaryUpTo = dropped.length;
       refreshed = true;
-      await updateChatSummary(sessionId, summary, summaryUpTo).catch((e) => console.error('[history] Failed to persist rolling summary:', e));
+      await updateChatSummary(sessionId, summary, summaryUpTo).catch((e) => { console.error('[history] Failed to persist rolling summary:', e); });
     }
   }
   return { summary, summaryUpTo, coversBeyondWindow: dropped.length > 0, refreshed };

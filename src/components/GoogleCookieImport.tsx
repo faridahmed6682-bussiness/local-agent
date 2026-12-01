@@ -146,7 +146,7 @@ export const GoogleCookieImport: React.FC = () => {
     <div className="border-b border-slate-800 bg-[#0d1117] flex-shrink-0">
       {/* Collapsed header: always visible, one line */}
       <button
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => { setOpen((v) => !v); }}
         className="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-slate-800/40 transition-colors cursor-pointer"
         title="Google সাইন-ইন cookie import — নিজের Chrome-এর সাইন-ইন করা সেশন live ব্রাউজারে আনুন"
       >
@@ -209,7 +209,7 @@ export const GoogleCookieImport: React.FC = () => {
           {/* Paste fallback */}
           <textarea
             value={pasteText}
-            onChange={(e) => setPasteText(e.target.value)}
+            onChange={(e) => { setPasteText(e.target.value); }}
             placeholder="অথবা এখানে cookies.txt-এর বিষয়বস্তু পেস্ট করুন…"
             spellCheck={false}
             rows={3}

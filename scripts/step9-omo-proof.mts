@@ -78,7 +78,7 @@ const result = await runOmoCoordinate(
       throw new Error('llmInvoker must not be called (Step 9)');
     },
     onAgentStep: () => {},
-  } as any
+  }
 );
 
 assert.strictEqual(requests.length, 1, `exactly ONE planner sub-call expected, got ${requests.length}`);

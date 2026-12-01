@@ -93,7 +93,7 @@ try {
     const calls = { n: 0 };
     globalThis.fetch = makeFetchStub({ screenshot: 'ok', visionText: 'PASS', visionCalls: calls });
     const { events, sendEvent } = collectEvents();
-    const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof' } as any);
+    const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof' });
     assert.deepEqual(r, { ran: false, passed: true, brief: '' });
     assert.equal(calls.n, 0, 'vision must not be called when there is no public URL');
     assert.equal(events.length, 0);
@@ -104,7 +104,7 @@ try {
     const calls = { n: 0 };
     globalThis.fetch = makeFetchStub({ screenshot: 'ok', visionText: 'PASS', visionCalls: calls });
     const { events, sendEvent } = collectEvents();
-    const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof', origin: 'https://site.test' } as any);
+    const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof', origin: 'https://site.test' });
     assert.deepEqual(r, { ran: false, passed: true, brief: '' });
     assert.equal(calls.n, 0, 'vision must not be called when the worker is down/unconfigured');
     assert.equal(events.length, 0);
@@ -123,7 +123,7 @@ try {
       visionCalls: calls,
     });
     const { events, sendEvent } = collectEvents();
-    const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof', origin: 'https://site.test' } as any);
+    const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof', origin: 'https://site.test' });
     assert.equal(r.ran, true);
     assert.equal(r.passed, false);
     assert.ok(r.brief.includes('hero heading overlaps the nav button'), `brief missing finding: ${r.brief}`);
@@ -140,7 +140,7 @@ try {
     const calls = { n: 0 };
     globalThis.fetch = makeFetchStub({ screenshot: 'ok', visionText: 'PASS', visionCalls: calls });
     const { events, sendEvent } = collectEvents();
-    const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof', origin: 'https://site.test' } as any);
+    const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof', origin: 'https://site.test' });
     assert.deepEqual(r, { ran: true, passed: true, brief: '' });
     assert.equal(calls.n, 1);
     assert.equal(events.length, 0);
@@ -151,7 +151,7 @@ try {
     const calls = { n: 0 };
     globalThis.fetch = makeFetchStub({ screenshot: 'fail', visionText: 'PASS', visionCalls: calls });
     const { events, sendEvent } = collectEvents();
-    const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof', origin: 'https://site.test' } as any);
+    const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof', origin: 'https://site.test' });
     assert.deepEqual(r, { ran: false, passed: true, brief: '' });
     assert.equal(calls.n, 0, 'vision must not be called when the screenshot fails');
     assert.equal(events.length, 0);
@@ -245,7 +245,7 @@ try {
   function runTurn(sessionId: string, text: string): Promise<any[]> {
     return new Promise((resolve, reject) => {
       const events: any[] = [];
-      const timer = setTimeout(() => reject(new Error(`turn "${text}" timed out after 120s`)), 120_000);
+      const timer = setTimeout(() => { reject(new Error(`turn "${text}" timed out after 120s`)); }, 120_000);
       const res: any = {
         setHeader() {},
         on() {},

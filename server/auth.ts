@@ -60,7 +60,7 @@ export async function initServerAuth(): Promise<string> {
     // silently overwritten by the generated token below — the old value
     // vanished with no trace. Preserve it for inspection first.
     const backup = `${TOKEN_FILE}.corrupt-${Date.now()}`;
-    await fs.rename(TOKEN_FILE, backup).catch((e) => console.error('[auth] Could not preserve corrupt server auth token as ' + backup + ':', e));
+    await fs.rename(TOKEN_FILE, backup).catch((e) => { console.error('[auth] Could not preserve corrupt server auth token as ' + backup + ':', e); });
     console.error(`[auth] Server auth token file is corrupt (too short) — preserved as ${backup}; generating a new token. Clients must re-pair with the new token.`);
   }
   const generated = crypto.randomBytes(32).toString('hex');
@@ -87,7 +87,7 @@ export function checkServerAuthToken(presented: string): boolean {
 
 function parseCookies(req: Request): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const part of String(req.headers.cookie || '').split(';')) {
+  for (const part of req.headers.cookie || ''.split(';')) {
     const idx = part.indexOf('=');
     if (idx === -1) continue;
     // R-LOW-3: an undecodable cookie value (bad % escape) used to throw
@@ -114,12 +114,12 @@ const AUTH_EXEMPT_PATHS = new Set([
 /** Express middleware: require the per-install token on /api/*. Mounted as
  * `app.use('/api', requireServerAuth)` — req.path is relative to /api. */
 export function requireServerAuth(req: Request, res: Response, next: NextFunction): void {
-  if (req.method === 'OPTIONS') return next(); // CORS preflight carries no auth
-  if (AUTH_EXEMPT_PATHS.has(req.path)) return next();
-  const auth = String(req.headers.authorization || '');
+  if (req.method === 'OPTIONS') { next(); return; } // CORS preflight carries no auth
+  if (AUTH_EXEMPT_PATHS.has(req.path)) { next(); return; }
+  const auth = req.headers.authorization || '';
   const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
   const cookie = parseCookies(req)[SERVER_AUTH_COOKIE] || '';
-  if (checkServerAuthToken(bearer) || checkServerAuthToken(cookie)) return next();
+  if (checkServerAuthToken(bearer) || checkServerAuthToken(cookie)) { next(); return; }
   res.status(401).json({
     error: 'This server is locked — paste the per-install token once (see the lock screen, or set SERVER_AUTH_TOKEN).',
     code: SERVER_AUTH_REQUIRED_CODE,
