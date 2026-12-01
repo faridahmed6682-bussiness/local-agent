@@ -10,18 +10,81 @@ interface VoiceInputProps {
   disabled?: boolean;
 }
 
+/** Web Speech API (Chrome-only, webkit-prefixed) — typed structurally
+    because lib.dom ships no SpeechRecognition declarations. */
+interface SpeechRecognitionAlternative {
+  transcript: string;
+}
+
+interface SpeechRecognitionResult {
+  0: SpeechRecognitionAlternative;
+  readonly length: number;
+  [index: number]: SpeechRecognitionAlternative;
+}
+
+interface SpeechRecognitionResultList {
+  0: SpeechRecognitionResult;
+  readonly length: number;
+  [index: number]: SpeechRecognitionResult;
+}
+
+interface SpeechRecognitionEvent extends Event {
+  readonly results: SpeechRecognitionResultList;
+}
+
+interface SpeechRecognitionInstance {
+  lang: string;
+  interimResults: boolean;
+  maxAlternatives: number;
+  onresult: ((event: SpeechRecognitionEvent) => void) | null;
+  onerror: (() => void) | null;
+  onend: (() => void) | null;
+  start(): void;
+  stop(): void;
+}
+
+interface SpeechRecognitionConstructor {
+  new (): SpeechRecognitionInstance;
+}
+
+interface WindowWithSpeechRecognition extends Window {
+  SpeechRecognition?: SpeechRecognitionConstructor;
+  webkitSpeechRecognition?: SpeechRecognitionConstructor;
+}
+
+// ---- Unknown-value narrowing helpers ------------------------------------
+// fetch().json() returns `any` and catch variables are `unknown`; every
+// access below goes through these guards so an untyped value never flows
+// into state or the UI.
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function errorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'string') return err;
+  // DOMException (e.g. getUserMedia denial) is not an Error instance but
+  // still carries a string message.
+  if (isRecord(err) && typeof err.message === 'string') return err.message;
+  return 'Unknown error';
+}
+
 export const VoiceInput: React.FC<VoiceInputProps> = ({ onTranscript, disabled }) => {
   const [state, setState] = useState<'idle' | 'listening' | 'transcribing' | 'error'>('idle');
   const [error, setError] = useState('');
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
-  const recogRef = useRef<any>(null);
+  const recogRef = useRef<SpeechRecognitionInstance | null>(null);
 
   const stopAll = () => {
-    try { recogRef.current?.stop(); } catch {}
+    try { recogRef.current?.stop(); } catch { /* recognition may already be stopped */ }
     try {
       if (recorderRef.current?.state === 'recording') recorderRef.current.stop();
-    } catch {}
+    } catch { /* recorder may already be stopped */ }
   };
 
   const transcribeBlob = async (blob: Blob) => {
@@ -32,13 +95,14 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({ onTranscript, disabled }
         headers: { 'Content-Type': blob.type || 'audio/webm' },
         body: blob,
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Transcription failed');
-      if (data.text) onTranscript(data.text);
+      const data: unknown = await res.json();
+      if (!res.ok) throw new Error((isRecord(data) ? asString(data.error) : undefined) || 'Transcription failed');
+      const text = isRecord(data) ? asString(data.text) : undefined;
+      if (text) onTranscript(text);
       else setError('No speech detected.');
-      setState(data.text ? 'idle' : 'error');
-    } catch (e: any) {
-      setError(e.message);
+      setState(text ? 'idle' : 'error');
+    } catch (e: unknown) {
+      setError(errorMessage(e));
       setState('error');
     }
   };
@@ -46,7 +110,8 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({ onTranscript, disabled }
   const start = async () => {
     if (state === 'listening' || state === 'transcribing') { stopAll(); setState('idle'); return; }
     setError('');
-    const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    const win = window as unknown as WindowWithSpeechRecognition;
+    const SR = win.SpeechRecognition || win.webkitSpeechRecognition;
     if (SR) {
       try {
         const recog = new SR();
@@ -54,8 +119,8 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({ onTranscript, disabled }
         recog.lang = 'bn-BD';
         recog.interimResults = false;
         recog.maxAlternatives = 1;
-        recog.onresult = (ev: any) => {
-          const text = ev.results?.[0]?.[0]?.transcript || '';
+        recog.onresult = (ev: SpeechRecognitionEvent) => {
+          const text = ev.results[0][0].transcript || '';
           setState('idle');
           if (text) onTranscript(text);
         };
@@ -79,13 +144,13 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({ onTranscript, disabled }
       recorder.onstop = () => {
         stream.getTracks().forEach((t) => { t.stop(); });
         const blob = new Blob(chunksRef.current, { type: recorder.mimeType || 'audio/webm' });
-        if (blob.size) transcribeBlob(blob);
+        if (blob.size) void transcribeBlob(blob);
         else setState('idle');
       };
       recorder.start();
       setState('listening');
-    } catch (e: any) {
-      setError('Microphone unavailable: ' + (e.message || 'permission denied'));
+    } catch (e: unknown) {
+      setError('Microphone unavailable: ' + (errorMessage(e) || 'permission denied'));
       setState('error');
     }
   };
@@ -106,7 +171,7 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({ onTranscript, disabled }
         </div>
       )}
       <button
-        onClick={start}
+        onClick={() => void start()}
         disabled={disabled}
         title={state === 'listening' ? 'Tap to stop recording' : 'Voice input (Bengali) — tap and speak'}
         className={`p-2.5 rounded-xl transition-all flex items-center justify-center min-w-[44px] ${
