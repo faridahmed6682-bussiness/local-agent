@@ -715,7 +715,7 @@ export const MAX_LIVE_PAGE_TEXT_CHARS = 8000;
 export function buildFindExpression(query: string, index: number): string {
   return `(() => {
   const q = ${JSON.stringify(query)};
-  const target = ${Math.trunc(index) || 0};
+  const target = ${String(Math.trunc(index) || 0)};
   if (!q || !document.body) return { count: 0, index: -1, found: false };
   const needle = q.toLowerCase();
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, { acceptNode: (n) => {

@@ -1034,6 +1034,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           ta.style.opacity = '0';
           document.body.appendChild(ta);
           ta.select();
+          // eslint-disable-next-line @typescript-eslint/no-deprecated -- execCommand('copy') is the fallback for browsers where the async Clipboard API is unavailable; no drop-in replacement exists for a sync copy from a transient element.
           done = document.execCommand('copy');
           document.body.removeChild(ta);
         } catch {
@@ -1069,9 +1070,10 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       const base64 = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => {
-          const result = String(reader.result || '');
-          const comma = result.indexOf(',');
-          resolve(comma >= 0 ? result.slice(comma + 1) : result);
+          const result = reader.result;
+          const text = typeof result === 'string' ? result : '';
+          const comma = text.indexOf(',');
+          resolve(comma >= 0 ? text.slice(comma + 1) : text);
         };
         reader.onerror = () => { reject(new Error('Could not read the file.')); };
         reader.readAsDataURL(file);
