@@ -1634,8 +1634,8 @@ service cloud.firestore {
   // Keys stay server-side (modelChain pool + keyState failover, see
   // server/agent/voiceTts.ts); auth comes from the /api requireServerAuth
   // mount above, like /api/voice/transcribe.
-  app.post('/api/voice/speak', async (req, res) => {
-    await handleVoiceSpeak(req, res);
+  app.post('/api/voice/speak', (req, res) => {
+    void handleVoiceSpeak(req, res);
   });
 
   // File Delete
