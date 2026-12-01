@@ -24,11 +24,13 @@ import {
   Link2,
   Timer,
   Calendar,
+  Image,
   type LucideIcon,
 } from 'lucide-react';
 import { SHOP_FILES, SHOP_INDEX_HTML } from './shopTemplate';
 import { BLOG_FILES, BLOG_INDEX_HTML } from './blogTemplate';
 import { BUSINESS_FILES, BIZ_INDEX_HTML } from './businessTemplate';
+import { GALLERY_FILES, GALLERY_INDEX_HTML } from './mediaTemplate';
 
 export interface StaticTemplate {
   id: string;
@@ -728,6 +730,17 @@ function rsvpNow(e){e.preventDefault();document.getElementById('done').style.dis
     color: 'from-teal-500/20 to-emerald-500/20 border-teal-500/30 text-teal-300',
     html: BIZ_INDEX_HTML,
     files: BUSINESS_FILES,
+  },
+  {
+    id: 'gallery',
+    title: 'ছবির গ্যালারি',
+    kind: 'Gallery',
+    badge: 'টেমপ্লেট • ফ্রি',
+    description: 'মাল্টি-পেজ গ্যালারি: ক্যাটাগরি ফিল্টার, কীবোর্ড-চালিত লাইটবক্স, আলো/অন্ধকার থিম — ছবি lazy-load হয়।',
+    icon: Image,
+    color: 'from-sky-500/20 to-indigo-500/20 border-sky-500/30 text-sky-300',
+    html: GALLERY_INDEX_HTML,
+    files: GALLERY_FILES,
   },
   {
     id: 'link-in-bio',
