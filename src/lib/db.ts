@@ -1,11 +1,23 @@
 import { ActionStep } from '../types/secrets';
 
+/** One part of a stored chat message — the only field db.ts reads is `text`. */
+export interface StoredMessagePart {
+  text?: string;
+}
+
+/** One stored chat message — db.ts only reads `role` and `parts`.
+ * Callers pass their richer ChatMessage shapes; those are assignable here. */
+export interface StoredChatMessage {
+  role?: string;
+  parts?: StoredMessagePart[];
+}
+
 export interface ChatSession {
   id: string;
   title: string;
   createdAt: number;
   updatedAt: number;
-  messages: any[];
+  messages: StoredChatMessage[];
   mode?: string;
   generatedHtml?: string;
   previewUrl?: string;
@@ -15,7 +27,7 @@ export interface Checkpoint {
   /** Keyed by session id — one checkpoint per session (latest wins). */
   id: string;
   savedAt: number;
-  messages: any[];
+  messages: StoredChatMessage[];
   currentSessionHtml: string | null;
   modifiedFiles: string[];
   actionSteps: ActionStep[];
@@ -28,14 +40,14 @@ const CHECKPOINT_STORE = 'checkpoints';
 
 function openDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    if (typeof window === 'undefined' || !window.indexedDB) {
+    if (typeof window === 'undefined') {
       reject(new Error('IndexedDB not supported in this environment'));
       return;
     }
     const request = indexedDB.open(DB_NAME, DB_VERSION);
 
-    request.onupgradeneeded = (event: any) => {
-      const db = event.target.result;
+    request.onupgradeneeded = (event: IDBVersionChangeEvent) => {
+      const db = (event.target as IDBOpenDBRequest).result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         const store = db.createObjectStore(STORE_NAME, { keyPath: 'id' });
         store.createIndex('updatedAt', 'updatedAt', { unique: false });
@@ -47,31 +59,31 @@ function openDB(): Promise<IDBDatabase> {
     };
 
     request.onsuccess = () => { resolve(request.result); };
-    request.onerror = () => { reject(request.error); };
+    request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
   });
 }
 
 export async function getAllSessions(): Promise<ChatSession[]> {
   try {
     const db = await openDB();
-    return new Promise((resolve, reject) => {
+    return await new Promise((resolve, reject) => {
       const transaction = db.transaction(STORE_NAME, 'readonly');
       const store = transaction.objectStore(STORE_NAME);
-      const request = store.getAll();
+      const request = store.getAll() as IDBRequest<ChatSession[]>;
 
       request.onsuccess = () => {
-        const results: ChatSession[] = request.result || [];
+        const results: ChatSession[] = request.result;
         // Sort descending by updatedAt
         results.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
         resolve(results);
       };
-      request.onerror = () => { reject(request.error); };
+      request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
     });
   } catch (err) {
     console.warn('IndexedDB getAllSessions failed, falling back to localStorage:', err);
     try {
       const raw = localStorage.getItem('nexus_sessions_fallback');
-      return raw ? JSON.parse(raw) : [];
+      return raw ? (JSON.parse(raw) as ChatSession[]) : [];
     } catch {
       return [];
     }
@@ -81,13 +93,13 @@ export async function getAllSessions(): Promise<ChatSession[]> {
 export async function getSession(id: string): Promise<ChatSession | null> {
   try {
     const db = await openDB();
-    return new Promise((resolve, reject) => {
+    return await new Promise((resolve, reject) => {
       const transaction = db.transaction(STORE_NAME, 'readonly');
       const store = transaction.objectStore(STORE_NAME);
-      const request = store.get(id);
+      const request = store.get(id) as IDBRequest<ChatSession | undefined>;
 
-      request.onsuccess = () => { resolve(request.result || null); };
-      request.onerror = () => { reject(request.error); };
+      request.onsuccess = () => { resolve(request.result ?? null); };
+      request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
     });
   } catch (err) {
     console.warn('IndexedDB getSession failed, checking fallback:', err);
@@ -103,14 +115,15 @@ export async function getSession(id: string): Promise<ChatSession | null> {
 export async function saveSession(session: ChatSession): Promise<void> {
   try {
     const db = await openDB();
-    return new Promise((resolve, reject) => {
+    await new Promise<void>((resolve, reject) => {
       const transaction = db.transaction(STORE_NAME, 'readwrite');
       const store = transaction.objectStore(STORE_NAME);
       const request = store.put(session);
 
       request.onsuccess = () => { resolve(); };
-      request.onerror = () => { reject(request.error); };
+      request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
     });
+    return;
   } catch (err) {
     console.warn('IndexedDB saveSession failed, saving to fallback:', err);
     try {
@@ -122,28 +135,35 @@ export async function saveSession(session: ChatSession): Promise<void> {
         all.unshift(session);
       }
       localStorage.setItem('nexus_sessions_fallback', JSON.stringify(all));
-    } catch {}
+    } catch {
+      // Fallback write failed (e.g. storage full or unavailable);
+      // the session change is dropped silently.
+    }
   }
 }
 
 export async function deleteSession(id: string): Promise<void> {
   try {
     const db = await openDB();
-    return new Promise((resolve, reject) => {
+    await new Promise<void>((resolve, reject) => {
       const transaction = db.transaction(STORE_NAME, 'readwrite');
       const store = transaction.objectStore(STORE_NAME);
       const request = store.delete(id);
 
       request.onsuccess = () => { resolve(); };
-      request.onerror = () => { reject(request.error); };
+      request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
     });
+    return;
   } catch (err) {
     console.warn('IndexedDB deleteSession failed:', err);
     try {
       const all = await getAllSessions();
       const filtered = all.filter(s => s.id !== id);
       localStorage.setItem('nexus_sessions_fallback', JSON.stringify(filtered));
-    } catch {}
+    } catch {
+      // Fallback write failed (e.g. storage full or unavailable);
+      // the stale fallback entry is left in place.
+    }
   }
 }
 
@@ -167,22 +187,22 @@ export async function duplicateSession(source: ChatSession, newId: string, newTi
  * getCheckpoint. Overwrites the previous checkpoint for this session. */
 export async function saveCheckpoint(cp: Checkpoint): Promise<void> {
   const db = await openDB();
-  return new Promise((resolve, reject) => {
+  await new Promise<void>((resolve, reject) => {
     const transaction = db.transaction(CHECKPOINT_STORE, 'readwrite');
     const request = transaction.objectStore(CHECKPOINT_STORE).put(cp);
     request.onsuccess = () => { resolve(); };
-    request.onerror = () => { reject(request.error); };
+    request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
   });
 }
 
 export async function getCheckpoint(sessionId: string): Promise<Checkpoint | null> {
   try {
     const db = await openDB();
-    return new Promise((resolve, reject) => {
+    return await new Promise((resolve, reject) => {
       const transaction = db.transaction(CHECKPOINT_STORE, 'readonly');
-      const request = transaction.objectStore(CHECKPOINT_STORE).get(sessionId);
-      request.onsuccess = () => { resolve(request.result || null); };
-      request.onerror = () => { reject(request.error); };
+      const request = transaction.objectStore(CHECKPOINT_STORE).get(sessionId) as IDBRequest<Checkpoint | undefined>;
+      request.onsuccess = () => { resolve(request.result ?? null); };
+      request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
     });
   } catch {
     return null;
@@ -196,12 +216,10 @@ export function generateSessionTitle(prompt: string): string {
   return clean.slice(0, 32) + '...';
 }
 
-export function extractHtmlFromChatMessages(messages: any[]): string | null {
-  if (!Array.isArray(messages)) return null;
-
+export function extractHtmlFromChatMessages(messages: StoredChatMessage[]): string | null {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
-    if (m && m.role === 'model') {
+    if (m.role === 'model') {
       const text = m.parts?.[0]?.text || '';
       // Look for ```html ... ```
       const htmlBlockMatch = text.match(/```html\s*([\s\S]*?)```/i);
