@@ -69,8 +69,8 @@ async function getEncryptionKey(): Promise<Buffer> {
     // D15: a key file that exists but is unparseable used to be silently
     // overwritten by the generated key below — and every token encrypted
     // with the old key became undecryptable with no trace. Preserve it.
-    const backup = `${KEY_FILE}.corrupt-${Date.now()}`;
-    await fs.rename(KEY_FILE, backup).catch((e) => { console.error('[github-auth] Could not preserve corrupt encryption key as ' + backup + ':', e); });
+    const backup = `${KEY_FILE}.corrupt-${String(Date.now())}`;
+    await fs.rename(KEY_FILE, backup).catch((e: unknown) => { console.error('[github-auth] Could not preserve corrupt encryption key as ' + backup + ':', e); });
     console.error(`[github-auth] GitHub encryption key file is corrupt (unparseable) — preserved as ${backup}; generating a new key. Any stored GitHub token encrypted with the old key can no longer be decrypted and must be reconnected.`);
   }
   const generated = crypto.randomBytes(32);
@@ -246,7 +246,7 @@ async function loadOAuthStates(): Promise<void> {
     oauthStatesLoadPromise = (async () => {
       try {
         const raw = await fs.readFile(STATES_FILE, 'utf-8');
-        const parsed = JSON.parse(raw) as Record<string, number>;
+        const parsed: unknown = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') {
           const now = Date.now();
           for (const [s, exp] of Object.entries(parsed)) {
@@ -277,7 +277,7 @@ async function persistOAuthStates(): Promise<void> {
     for (const [s, exp] of oauthStates) {
       if (exp > now) obj[s] = exp;
     }
-    const tmp = `${STATES_FILE}.tmp-${process.pid}`;
+    const tmp = `${STATES_FILE}.tmp-${String(process.pid)}`;
     await fs.writeFile(tmp, JSON.stringify(obj), 'utf-8');
     await fs.rename(tmp, STATES_FILE);
   } catch (e) {
@@ -329,7 +329,7 @@ export async function exchangeCodeForToken(code: string, redirectUri: string): P
   // the HTTP status instead, so the caller gets a usable message.
   const body = (await res.json().catch(() => null)) as { access_token?: string; error?: string; error_description?: string } | null;
   if (!res.ok || !body?.access_token) {
-    throw new Error(body?.error_description || body?.error || `GitHub token exchange failed (HTTP ${res.status})`);
+    throw new Error(body?.error_description || body?.error || `GitHub token exchange failed (HTTP ${String(res.status)})`);
   }
   return body.access_token;
 }
