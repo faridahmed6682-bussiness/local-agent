@@ -2224,33 +2224,39 @@ export async function executeServerTool(
 
       case 'install_applet_package':
       case 'installPackage': {
-        const packages = args.PackageNames || (args.packageName ? [args.packageName] : []);
-        if (!packages || packages.length === 0) return { error: "PackageNames is required" };
+        const toolArgs = args as Record<string, unknown>;
+        const rawPackages: unknown = toolArgs.PackageNames || (toolArgs.packageName ? [toolArgs.packageName] : []);
+        const packages: unknown[] = Array.isArray(rawPackages) ? rawPackages : [];
+        if (packages.length === 0) return { error: "PackageNames is required" };
         // Bug 4: the old code interpolated package names into a shell
         // string (`npm install ${flag} ${packages.join(' ')}`), so a name
         // like `x; rm -rf /` executed. Validate each name (npm shape) and
         // pass them as argv to execFile — no shell at all.
-        const bad = (packages as unknown[]).find((p) => typeof p !== 'string' || !/^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*(@[a-z0-9-._~]+)?$/.test(p));
-        if (bad !== undefined) return { error: `Invalid package name: ${String(bad).slice(0, 80)}` };
-        const argv = ['install', ...((args.IsDevDependency || args.isDev) ? ['-D'] : []), ...(packages as string[])];
+        const bad = packages.find((p) => typeof p !== 'string' || !/^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*(@[a-z0-9-._~]+)?$/.test(p));
+        if (bad !== undefined) return { error: `Invalid package name: ${(typeof bad === 'string' ? bad : JSON.stringify(bad) || 'invalid').slice(0, 80)}` };
+        const stringPackages = packages.filter((p): p is string => typeof p === 'string');
+        const argv = ['install', ...(toolArgs.IsDevDependency || toolArgs.isDev ? ['-D'] : []), ...stringPackages];
 
         try {
           const { stdout } = await execFilePromise('npm', argv, { cwd: process.cwd(), timeout: 120000 });
           return {
             success: true,
-            packages,
-            message: `Installed [${packages.join(', ')}] successfully`,
+            packages: stringPackages,
+            message: `Installed [${stringPackages.join(', ')}] successfully`,
             stdout: stdout.trim()
           };
-        } catch (instErr: any) {
-          return { error: `npm install failed: ${instErr.message}`, stderr: instErr.stderr };
+        } catch (instErr: unknown) {
+          const message = instErr instanceof Error ? instErr.message : String(instErr);
+          const stderr = instErr instanceof Error && 'stderr' in instErr && typeof instErr.stderr === 'string' ? instErr.stderr : undefined;
+          return { error: `npm install failed: ${message}`, stderr };
         }
       }
 
       case 'install_applet_dependencies': {
         // FIX (2026-11-27): this used to always run in the agent service's
         // own directory. A cloned/imported project needs its OWN install.
-        const rawDir = typeof (args.path || args.Path) === 'string' ? String(args.path || args.Path) : '.';
+        const toolArgs = args as Record<string, unknown>;
+        const rawDir = typeof (toolArgs.path || toolArgs.Path) === 'string' ? String(toolArgs.path || toolArgs.Path) : '.';
         // MEDIUM bug: resolveSafePath never throws, so the try/catch below
         // never fired — ANY absolute path (e.g. '/etc') was accepted and
         // `npm install` ran there. Confine the install dir to the workspace.
@@ -2262,12 +2268,14 @@ export async function executeServerTool(
         try {
           const { stdout } = await execPromise('npm install', { cwd: installDir, timeout: 120000 });
           return { success: true, message: `Installed all package.json dependencies via npm install (${installDir}).`, stdout: stdout.trim() };
-        } catch (instErr: any) {
+        } catch {
           try {
             const { stdout } = await execPromise('npm install --legacy-peer-deps', { cwd: installDir, timeout: 120000 });
             return { success: true, message: `Installed dependencies with --legacy-peer-deps (${installDir}).`, stdout: stdout.trim() };
-          } catch (legacyErr: any) {
-            return { error: `npm install failed: ${legacyErr.message}`, stderr: legacyErr.stderr };
+          } catch (legacyErr: unknown) {
+            const message = legacyErr instanceof Error ? legacyErr.message : String(legacyErr);
+            const stderr = legacyErr instanceof Error && 'stderr' in legacyErr && typeof legacyErr.stderr === 'string' ? legacyErr.stderr : undefined;
+            return { error: `npm install failed: ${message}`, stderr };
           }
         }
       }
@@ -2277,11 +2285,14 @@ export async function executeServerTool(
         try {
           const { stdout } = await execPromise('npx tsc --noEmit', { cwd: process.cwd() });
           return { success: true, message: "Build succeeded - the applet is compiled", stdout: stdout.trim() };
-        } catch (compErr: any) {
-          return { 
-            success: false, 
-            message: "Build failed with TypeScript/compilation errors", 
-            output: compErr.stdout || compErr.stderr || compErr.message 
+        } catch (compErr: unknown) {
+          const stdout = compErr instanceof Error && 'stdout' in compErr && typeof compErr.stdout === 'string' ? compErr.stdout : '';
+          const stderr = compErr instanceof Error && 'stderr' in compErr && typeof compErr.stderr === 'string' ? compErr.stderr : '';
+          const message = compErr instanceof Error ? compErr.message : String(compErr);
+          return {
+            success: false,
+            message: "Build failed with TypeScript/compilation errors",
+            output: stdout || stderr || message
           };
         }
       }
@@ -2291,11 +2302,14 @@ export async function executeServerTool(
         try {
           const { stdout } = await execPromise('npm run lint', { cwd: process.cwd() });
           return { success: true, message: "Linting completed successfully", output: stdout.trim() };
-        } catch (lintErr: any) {
-          return { 
-            success: false, 
-            message: "Lint errors detected", 
-            output: lintErr.stdout || lintErr.stderr || lintErr.message 
+        } catch (lintErr: unknown) {
+          const stdout = lintErr instanceof Error && 'stdout' in lintErr && typeof lintErr.stdout === 'string' ? lintErr.stdout : '';
+          const stderr = lintErr instanceof Error && 'stderr' in lintErr && typeof lintErr.stderr === 'string' ? lintErr.stderr : '';
+          const message = lintErr instanceof Error ? lintErr.message : String(lintErr);
+          return {
+            success: false,
+            message: "Lint errors detected",
+            output: stdout || stderr || message
           };
         }
       }
@@ -2307,7 +2321,8 @@ export async function executeServerTool(
 
       case 'delete_file':
       case 'fileDelete': {
-        const rawTarget = args.TargetFile || args.filePath;
+        const toolArgs = args as Record<string, unknown>;
+        const rawTarget = (typeof toolArgs.TargetFile === 'string' && toolArgs.TargetFile) || (typeof toolArgs.filePath === 'string' && toolArgs.filePath) || '';
         const { abs, relative, isProtected, isSecret } = resolveSafePath(rawTarget);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         if (isSecret) return { error: `Access denied — secret file ${relative} cannot be deleted.` };
@@ -2318,7 +2333,8 @@ export async function executeServerTool(
       }
 
       case 'delete_dir': {
-        const rawTarget = args.DirectoryPath;
+        const toolArgs = args as Record<string, unknown>;
+        const rawTarget = typeof toolArgs.DirectoryPath === 'string' ? toolArgs.DirectoryPath : '';
         const { abs, relative, isSecret } = resolveSafePath(rawTarget);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         if (isSecret) return { error: `Access denied — secret path ${relative} cannot be deleted.` };
@@ -2329,14 +2345,15 @@ export async function executeServerTool(
           return { error: `Protected directory: cannot delete ${relative}` };
         }
 
-        await fs.rm(abs, { recursive: true, force: Boolean(args.Force) });
+        await fs.rm(abs, { recursive: true, force: Boolean(toolArgs.Force) });
         return { success: true, message: `Deleted directory /${relative}` };
       }
 
       case 'move':
       case 'moveFile': {
-        const src = args.SourcePath || args.sourcePath;
-        const dest = args.DestinationPath || args.destinationPath;
+        const toolArgs = args as Record<string, unknown>;
+        const src = (typeof toolArgs.SourcePath === 'string' && toolArgs.SourcePath) || (typeof toolArgs.sourcePath === 'string' && toolArgs.sourcePath) || '';
+        const dest = (typeof toolArgs.DestinationPath === 'string' && toolArgs.DestinationPath) || (typeof toolArgs.destinationPath === 'string' && toolArgs.destinationPath) || '';
         const absSrc = path.resolve(process.cwd(), src);
         const absDest = path.resolve(process.cwd(), dest);
         if (!isPathInside(process.cwd(), absSrc) || !isPathInside(process.cwd(), absDest)) return { error: "Access denied" };
@@ -2348,61 +2365,74 @@ export async function executeServerTool(
 
       case 'search_web':
       case 'webSearch': {
-        const query = (args.query || '').trim();
+        const toolArgs = args as Record<string, unknown>;
+        const query = (typeof toolArgs.query === 'string' ? toolArgs.query : '').trim();
         if (!query) return { error: "Query is required" };
-        const results: any[] = [];
+        const results: Array<{ title: string; snippet: string; url: string }> = [];
 
         // 1. DuckDuckGo Instant Answer API
         try {
           const ddgRes = await fetch(`https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1`, {
             signal: AbortSignal.timeout(5000),
           });
-          const ddgData = await ddgRes.json();
-          if (ddgData.AbstractText) {
-            results.push({
-              title: ddgData.Heading || query,
-              snippet: ddgData.AbstractText,
-              url: ddgData.AbstractURL,
-            });
-          }
-          if (Array.isArray(ddgData.RelatedTopics)) {
-            for (const item of ddgData.RelatedTopics.slice(0, 4)) {
-              if (item.Text && item.FirstURL) {
-                results.push({
-                  title: item.Text.slice(0, 60),
-                  snippet: item.Text,
-                  url: item.FirstURL,
-                });
+          const ddgData: unknown = await ddgRes.json();
+          if (typeof ddgData === 'object' && ddgData !== null) {
+            const ddg = ddgData as Record<string, unknown>;
+            if (typeof ddg.AbstractText === 'string' && ddg.AbstractText) {
+              results.push({
+                title: typeof ddg.Heading === 'string' && ddg.Heading ? ddg.Heading : query,
+                snippet: ddg.AbstractText,
+                url: typeof ddg.AbstractURL === 'string' ? ddg.AbstractURL : '',
+              });
+            }
+            if (Array.isArray(ddg.RelatedTopics)) {
+              for (const item of ddg.RelatedTopics.slice(0, 4)) {
+                if (typeof item === 'object' && item !== null) {
+                  const topic = item as Record<string, unknown>;
+                  if (typeof topic.Text === 'string' && topic.Text && typeof topic.FirstURL === 'string' && topic.FirstURL) {
+                    results.push({
+                      title: topic.Text.slice(0, 60),
+                      snippet: topic.Text,
+                      url: topic.FirstURL,
+                    });
+                  }
+                }
               }
             }
           }
-        } catch {}
+        } catch { /* DDG failed — fall through to Wikipedia */ }
 
         // 2. Wikipedia OpenSearch
         try {
           const wikiRes = await fetch(`https://en.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(query)}&limit=4&namespace=0&format=json`, {
             signal: AbortSignal.timeout(5000),
           });
-          const wikiData = await wikiRes.json();
+          const wikiData: unknown = await wikiRes.json();
           if (Array.isArray(wikiData) && Array.isArray(wikiData[1])) {
-            const titles = wikiData[1];
-            const descriptions = wikiData[2] || [];
-            const links = wikiData[3] || [];
+            const titles: unknown[] = Array.isArray(wikiData[1]) ? wikiData[1] : [];
+            const descriptions: unknown[] = Array.isArray(wikiData[2]) ? wikiData[2] : [];
+            const links: unknown[] = Array.isArray(wikiData[3]) ? wikiData[3] : [];
             for (let i = 0; i < titles.length; i++) {
+              const titleValue: unknown = titles[i];
+              const titleText = typeof titleValue === 'string' ? titleValue : '';
+              const descValue: unknown = descriptions[i];
+              const descText = typeof descValue === 'string' && descValue ? descValue : `Reference documentation for ${titleText}`;
+              const linkValue: unknown = links[i];
+              const linkText = typeof linkValue === 'string' ? linkValue : '';
               results.push({
-                title: titles[i],
-                snippet: descriptions[i] || `Reference documentation for ${titles[i]}`,
-                url: links[i],
+                title: titleText,
+                snippet: descText,
+                url: linkText,
               });
             }
           }
-        } catch {}
+        } catch { /* Wikipedia failed — return whatever was found so far */ }
 
         return {
           query,
           count: results.length,
           results: results.slice(0, 6),
-          message: results.length > 0 ? `Found ${results.length} search results` : "No direct search results found",
+          message: results.length > 0 ? `Found ${String(results.length)} search results` : "No direct search results found",
         };
       }
 
@@ -2411,8 +2441,8 @@ export async function executeServerTool(
           const { stdout: branch } = await execPromise('git branch --show-current || echo "main"', { cwd: process.cwd() });
           const { stdout: status } = await execPromise('git status -s || echo ""', { cwd: process.cwd() });
           return { branch: branch.trim(), status: status.trim() || 'Working directory clean.' };
-        } catch (err: any) {
-          return { error: err.message };
+        } catch (err: unknown) {
+          return { error: err instanceof Error ? err.message : String(err) };
         }
       }
 
@@ -2420,15 +2450,15 @@ export async function executeServerTool(
         try {
           const { stdout } = await execPromise('git diff || echo ""', { cwd: process.cwd() });
           return { diff: stdout.trim().slice(0, 12000) || 'No uncommitted changes detected.' };
-        } catch (err: any) {
-          return { error: err.message };
+        } catch (err: unknown) {
+          return { error: err instanceof Error ? err.message : String(err) };
         }
       }
 
       case 'detect_secrets': {
         try {
           const secretPatterns = [
-            /(?:api[_-]?key|secret|token|password|auth|bearer)\s*[:=]\s*['"][a-zA-Z0-9_\-]{16,}['"]/gi
+            /(?:api[_-]?key|secret|token|password|auth|bearer)\s*[:=]\s*['"][a-zA-Z0-9_-]{16,}['"]/gi
           ];
           const getFilesRecursively = async (dir: string): Promise<string[]> => {
             const entries = await fs.readdir(dir, { withFileTypes: true });
@@ -2458,15 +2488,16 @@ export async function executeServerTool(
             });
           }
           return { safe: detected.length === 0, detectedCount: detected.length, detected };
-        } catch (err: any) {
-          return { error: err.message };
+        } catch (err: unknown) {
+          return { error: err instanceof Error ? err.message : String(err) };
         }
       }
 
       case 'generate_image':
       case 'generateImage': {
-        const prompt = args.Prompt || args.prompt || 'Modern web application interface';
-        const rawName = (args.ImageName || `img_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '_');
+        const toolArgs = args as Record<string, unknown>;
+        const prompt = (typeof toolArgs.Prompt === 'string' && toolArgs.Prompt) || (typeof toolArgs.prompt === 'string' && toolArgs.prompt) || 'Modern web application interface';
+        const rawName = (typeof toolArgs.ImageName === 'string' && toolArgs.ImageName ? toolArgs.ImageName : `img_${String(Date.now())}`).replace(/[^a-zA-Z0-9_-]/g, '_');
         // FreeLLMAPI image route first (free-only): POST /v1/images/generations
         // with model 'auto' — the router picks an enabled media provider.
         const freeLlmKey = (process.env.FREE_LLM_API_KEY || '').trim();
@@ -2494,15 +2525,17 @@ export async function executeServerTool(
               const outDir = path.resolve(process.cwd(), 'public', 'generated');
               await fs.mkdir(outDir, { recursive: true });
               if (contentType.includes('application/json')) {
-                const json: any = await imgRes.json();
-                const item = json?.data?.[0];
-                if (item?.b64_json) {
+                const json: unknown = await imgRes.json();
+                const data: unknown = typeof json === 'object' && json !== null ? (json as Record<string, unknown>).data : undefined;
+                const item: unknown = Array.isArray(data) ? data[0] : undefined;
+                const itemRec: Record<string, unknown> | null = typeof item === 'object' && item !== null ? item as Record<string, unknown> : null;
+                if (itemRec && typeof itemRec.b64_json === 'string' && itemRec.b64_json) {
                   const fileName = `${rawName}.png`;
-                  await fs.writeFile(path.join(outDir, fileName), Buffer.from(item.b64_json, 'base64'));
+                  await fs.writeFile(path.join(outDir, fileName), Buffer.from(itemRec.b64_json, 'base64'));
                   return { imageUrl: `/generated/${fileName}`, prompt, description: `Generated image asset saved to /generated/${fileName} (FreeLLMAPI)` };
                 }
-                if (item?.url) {
-                  const binRes = await fetch(item.url, { signal: AbortSignal.timeout(60000) });
+                if (itemRec && typeof itemRec.url === 'string' && itemRec.url) {
+                  const binRes = await fetch(itemRec.url, { signal: AbortSignal.timeout(60000) });
                   if (binRes.ok) {
                     const buf = Buffer.from(await binRes.arrayBuffer());
                     const fileName = `${rawName}.png`;
@@ -2520,8 +2553,8 @@ export async function executeServerTool(
             } else {
               console.warn('FreeLLMAPI image generation failed, falling through:', imgRes.status);
             }
-          } catch (imgErr: any) {
-            console.warn('FreeLLMAPI image generation fallback:', imgErr.message);
+          } catch (imgErr: unknown) {
+            console.warn('FreeLLMAPI image generation fallback:', imgErr instanceof Error ? imgErr.message : String(imgErr));
           }
         }
         if (process.env.GEMINI_API_KEY) {
@@ -2545,8 +2578,8 @@ export async function executeServerTool(
                 };
               }
             }
-          } catch (imgErr: any) {
-            console.warn('Gemini image generation fallback to stock asset:', imgErr.message);
+          } catch (imgErr: unknown) {
+            console.warn('Gemini image generation fallback to stock asset:', imgErr instanceof Error ? imgErr.message : String(imgErr));
           }
         }
         const seed = encodeURIComponent(prompt.slice(0, 50));
@@ -2558,7 +2591,11 @@ export async function executeServerTool(
       }
 
       case 'ask_question': {
-        const questions: AskQuestionItem[] = Array.isArray(args.questions) ? args.questions : [];
+        const toolArgs = args as Record<string, unknown>;
+        const rawQuestions: unknown[] = Array.isArray(toolArgs.questions) ? toolArgs.questions : [];
+        const questions: AskQuestionItem[] = rawQuestions.filter((q): q is AskQuestionItem =>
+          typeof q === 'object' && q !== null && 'question' in q && typeof q.question === 'string' &&
+          'options' in q && Array.isArray(q.options) && q.options.every((o) => typeof o === 'string'));
         if (execCtx?.onAskQuestion && questions.length > 0) {
           const response = await execCtx.onAskQuestion(questions);
           return {
@@ -2566,7 +2603,7 @@ export async function executeServerTool(
               ? "User skipped clarifying questions. Proceed immediately with sensible defaults."
               : "User submitted answers to clarifying questions.",
             skipped: Boolean(response.skipped),
-            answers: response.answers || {},
+            answers: response.answers,
             notes: response.notes || "",
             questionsCount: questions.length,
           };
@@ -2578,15 +2615,16 @@ export async function executeServerTool(
       }
 
       case 'verify_live_preview': {
+        const toolArgs = args as Record<string, unknown>;
         const port = Number(process.env.PORT) || 3000;
         const defaultPath = execCtx?.sessionId
           ? `/projects/${execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
           : '/projects/index.html';
-        const rawTarget = String(args.targetUrl || defaultPath).trim();
+        const rawTarget = ((typeof toolArgs.targetUrl === 'string' && toolArgs.targetUrl) || defaultPath).trim();
         const normalizedPath = rawTarget.startsWith('http://') || rawTarget.startsWith('https://')
           ? rawTarget
-          : `http://127.0.0.1:${port}${rawTarget.startsWith('/') ? rawTarget : `/${rawTarget}`}`;
-        const shouldCheckAssets = args.checkAssets !== false;
+          : `http://127.0.0.1:${String(port)}${rawTarget.startsWith('/') ? rawTarget : `/${rawTarget}`}`;
+        const shouldCheckAssets = toolArgs.checkAssets !== false;
 
         try {
           const pageRes = await fetch(normalizedPath, { signal: AbortSignal.timeout(5000) });
@@ -2616,14 +2654,14 @@ export async function executeServerTool(
               try {
                 const esbuild = await import('esbuild');
                 await esbuild.transform(code, { loader: 'js', format: 'esm' });
-              } catch (err: any) {
-                syntaxErrors.push({ scriptIndex: scriptsChecked, error: err?.message || String(err) });
+              } catch (err: unknown) {
+                syntaxErrors.push({ scriptIndex: scriptsChecked, error: err instanceof Error ? err.message || String(err) : String(err) });
               }
             } else {
               try {
-                new vm.Script(code, { filename: `inline-script-${scriptsChecked}.js` });
-              } catch (err: any) {
-                syntaxErrors.push({ scriptIndex: scriptsChecked, error: err?.message || String(err) });
+                new vm.Script(code, { filename: `inline-script-${String(scriptsChecked)}.js` });
+              } catch (err: unknown) {
+                syntaxErrors.push({ scriptIndex: scriptsChecked, error: err instanceof Error ? err.message || String(err) : String(err) });
               }
             }
           }
@@ -2651,8 +2689,9 @@ export async function executeServerTool(
                 if (!aRes.ok) {
                   brokenAssets.push({ url: assetRef, status: aRes.status });
                 }
-              } catch (err: any) {
-                brokenAssets.push({ url: assetRef, status: err?.message || 'fetch failed' });
+              } catch (err: unknown) {
+                const message = err instanceof Error ? err.message : '';
+                brokenAssets.push({ url: assetRef, status: message || 'fetch failed' });
               }
             }
           }
@@ -2672,17 +2711,19 @@ export async function executeServerTool(
             assetsCheckedCount: assetsChecked.length,
             brokenAssets,
           };
-        } catch (err: any) {
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : '';
           return {
             ok: false,
             url: rawTarget,
-            error: err?.message || 'Failed to verify live preview URL',
+            error: message || 'Failed to verify live preview URL',
           };
         }
       }
 
       case 'webFetch': {
-        const targetUrl = (args.url || '').trim();
+        const toolArgs = args as Record<string, unknown>;
+        const targetUrl = (typeof toolArgs.url === 'string' ? toolArgs.url : '').trim();
         if (!targetUrl) return { error: "URL is required" };
 
         try {
@@ -2700,7 +2741,7 @@ export async function executeServerTool(
               return { url: targetUrl, format: "markdown", data: markdown.slice(0, 16000), success: true };
             }
           }
-        } catch {}
+        } catch { /* Jina failed — try a direct fetch */ }
 
         try {
           const res = await fetch(targetUrl, { signal: AbortSignal.timeout(8000) });
@@ -2709,17 +2750,26 @@ export async function executeServerTool(
             .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
             .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, '');
           return { url: targetUrl, format: "html", data: cleaned.slice(0, 14000), success: true };
-        } catch (err: any) {
-          return { url: targetUrl, error: err.message || "Failed to fetch website", success: false };
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : '';
+          return { url: targetUrl, error: message || "Failed to fetch website", success: false };
         }
       }
 
       case 'code_execution_sandbox': {
-        return await runCodeInSandbox(args.Language || 'javascript', args.Code || '', args.TimeoutMs);
+        const toolArgs = args as Record<string, unknown>;
+        return await runCodeInSandbox(
+          typeof toolArgs.Language === 'string' && toolArgs.Language ? toolArgs.Language : 'javascript',
+          typeof toolArgs.Code === 'string' ? toolArgs.Code : '',
+          typeof toolArgs.TimeoutMs === 'number' ? toolArgs.TimeoutMs : undefined,
+        );
       }
 
       case 'read_multiple_files': {
-        const paths: string[] = Array.isArray(args.FilePaths) ? args.FilePaths.slice(0, 10) : [];
+        const toolArgs = args as Record<string, unknown>;
+        const paths: string[] = Array.isArray(toolArgs.FilePaths)
+          ? toolArgs.FilePaths.filter((p): p is string => typeof p === 'string').slice(0, 10)
+          : [];
         if (paths.length === 0) return { error: 'FilePaths array is required' };
         const files = await Promise.all(
           paths.map(async (p) => {
@@ -2734,8 +2784,8 @@ export async function executeServerTool(
                 totalLines: lines.length,
                 content: content.slice(0, 18000),
               };
-            } catch (err: any) {
-              return { path: `/${relative}`, error: err.message };
+            } catch (err: unknown) {
+              return { path: `/${relative}`, error: err instanceof Error ? err.message : String(err) };
             }
           })
         );
@@ -2743,22 +2793,23 @@ export async function executeServerTool(
       }
 
       case 'compute_file_diff': {
-        const rawTarget = args.TargetFile;
+        const toolArgs = args as Record<string, unknown>;
+        const rawTarget = typeof toolArgs.TargetFile === 'string' ? toolArgs.TargetFile : '';
         if (!rawTarget) return { error: 'TargetFile is required' };
         const { abs, relative } = resolveSafePath(rawTarget);
         if (!isPathInside(process.cwd(), abs)) return { error: 'Access denied' };
         if (isSecretRelativePath(relative)) return { error: 'Access denied — secret files cannot be diffed.' };
 
-        if (typeof args.ProposedContent === 'string') {
-          const tmpDir = path.join('/tmp', `nexus_diff_${Date.now()}`);
+        if (typeof toolArgs.ProposedContent === 'string') {
+          const tmpDir = path.join('/tmp', `nexus_diff_${String(Date.now())}`);
           await fs.mkdir(tmpDir, { recursive: true });
           const proposedPath = path.join(tmpDir, 'proposed');
-          await fs.writeFile(proposedPath, args.ProposedContent, 'utf-8');
+          await fs.writeFile(proposedPath, toolArgs.ProposedContent, 'utf-8');
           try {
             // argv array: the old `diff -u "${abs}" ...` shell string
             // executed $(...) in a crafted TargetFile. diff exits 1 when
             // the files differ, so its stdout is read from the rejection.
-            const { stdout } = await execFilePromise('diff', ['-u', abs, proposedPath], { cwd: process.cwd() }).catch((e: any) => ({ stdout: e.stdout || '' }));
+            const { stdout } = await execFilePromise('diff', ['-u', abs, proposedPath], { cwd: process.cwd() }).catch((e: unknown) => ({ stdout: typeof e === 'object' && e !== null && 'stdout' in e && typeof e.stdout === 'string' ? e.stdout : '' }));
             return { file: `/${relative}`, diff: stdout.trim() || 'No differences detected.' };
           } finally {
             await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
@@ -2767,18 +2818,23 @@ export async function executeServerTool(
           try {
             const { stdout } = await execFilePromise('git', ['diff', '--', relative], { cwd: process.cwd() });
             return { file: `/${relative}`, diff: stdout.trim() || 'No uncommitted git diff for this file.' };
-          } catch (err: any) {
-            return { error: err.message };
+          } catch (err: unknown) {
+            return { error: err instanceof Error ? err.message : String(err) };
           }
         }
       }
 
       case 'debug_error_analysis': {
-        return await runDebugErrorAnalysis(args.ErrorMessage, args.TargetFile);
+        const toolArgs = args as Record<string, unknown>;
+        return await runDebugErrorAnalysis(
+          typeof toolArgs.ErrorMessage === 'string' ? toolArgs.ErrorMessage : undefined,
+          typeof toolArgs.TargetFile === 'string' ? toolArgs.TargetFile : undefined,
+        );
       }
 
       case 'claw_doctor': {
-        return await runClawDoctor(Boolean(args.runNetworkCheck));
+        const toolArgs = args as Record<string, unknown>;
+        return await runClawDoctor(Boolean(toolArgs.runNetworkCheck));
       }
 
       case 'claw_status': {
@@ -2786,27 +2842,54 @@ export async function executeServerTool(
       }
 
       case 'claw_acp': {
-        return getClawAcpInfo(args.action || 'status');
+        const toolArgs = args as Record<string, unknown>;
+        return getClawAcpInfo(typeof toolArgs.action === 'string' && toolArgs.action ? toolArgs.action : 'status');
       }
 
       case 'claw_prompt': {
-        return await runClawPrompt(args.prompt, args.role, Boolean(args.dryRun));
+        const toolArgs = args as Record<string, unknown>;
+        return await runClawPrompt(
+          typeof toolArgs.prompt === 'string' ? toolArgs.prompt : '',
+          typeof toolArgs.role === 'string' ? toolArgs.role : undefined,
+          Boolean(toolArgs.dryRun),
+        );
       }
 
       case 'omo_coordinate': {
-        return await runOmoCoordinate(args.task, args.context, args.subAgents, execCtx);
+        const toolArgs = args as Record<string, unknown>;
+        return await runOmoCoordinate(
+          typeof toolArgs.task === 'string' ? toolArgs.task : '',
+          typeof toolArgs.context === 'string' ? toolArgs.context : undefined,
+          Array.isArray(toolArgs.subAgents) ? toolArgs.subAgents.filter((s): s is string => typeof s === 'string') : undefined,
+          execCtx,
+        );
       }
 
       case 'omx_protocol': {
-        return await runOmxProtocol(args.goal, args.targetStack);
+        const toolArgs = args as Record<string, unknown>;
+        return await runOmxProtocol(
+          typeof toolArgs.goal === 'string' ? toolArgs.goal : '',
+          typeof toolArgs.targetStack === 'string' ? toolArgs.targetStack : undefined,
+        );
       }
 
       case 'clawhip_router': {
-        return routeClawHipEvent(args.action, args.eventType, args.message, args.metadata);
+        const toolArgs = args as Record<string, unknown>;
+        return routeClawHipEvent(
+          typeof toolArgs.action === 'string' ? toolArgs.action : undefined,
+          typeof toolArgs.eventType === 'string' ? toolArgs.eventType : undefined,
+          typeof toolArgs.message === 'string' ? toolArgs.message : undefined,
+          toolArgs.metadata,
+        );
       }
 
       case 'lazycodex_runner': {
-        return await runLazyCodex(args.task, args.targetFiles, args.maxIterations);
+        const toolArgs = args as Record<string, unknown>;
+        return await runLazyCodex(
+          typeof toolArgs.task === 'string' ? toolArgs.task : '',
+          Array.isArray(toolArgs.targetFiles) ? toolArgs.targetFiles.filter((f): f is string => typeof f === 'string') : undefined,
+          typeof toolArgs.maxIterations === 'number' ? toolArgs.maxIterations : undefined,
+        );
       }
 
       case 'set_up_firebase': {
@@ -2815,7 +2898,9 @@ export async function executeServerTool(
         // The config comes ONLY from the encrypted connected store — never a
         // key passed in args, never a hardcoded placeholder. Files go into
         // the BUILT project (projects/<session>/), never the agent's own tree.
-        if (args.platform && String(args.platform).toLowerCase() !== 'web') {
+        const toolArgs = args as Record<string, unknown>;
+        const platformText = String(toolArgs.platform);
+        if (toolArgs.platform && platformText.toLowerCase() !== 'web') {
           return { error: "Only the 'web' platform is supported for Firebase wiring (built web apps). Android native setup is not supported by this agent." };
         }
         const result = await addFirebaseToProject(execCtx?.sessionId);
@@ -2834,11 +2919,13 @@ export async function executeServerTool(
         // Hosting deploy only when FIREBASE_TOKEN is configured. Without the
         // token it returns the exact one-time setup steps — never a fake
         // "deployed" claim.
-        if (args.rules) {
+        const toolArgs = args as Record<string, unknown>;
+        const rulesText = String(toolArgs.rules);
+        if (toolArgs.rules) {
           const dirName = execCtx?.sessionId
             ? `projects/${execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
             : 'projects';
-          await fs.writeFile(path.resolve(process.cwd(), dirName, 'firestore.rules'), String(args.rules), 'utf-8');
+          await fs.writeFile(path.resolve(process.cwd(), dirName, 'firestore.rules'), rulesText, 'utf-8');
         }
         const deploy = await deployFirebaseHosting(execCtx?.sessionId);
         if (deploy.status === 'live') {
@@ -2852,33 +2939,41 @@ export async function executeServerTool(
 
 
       case 'set_up_oauth': {
+        const toolArgs = args as Record<string, unknown>;
         const oauthPath = path.resolve(process.cwd(), '.oauth-config.json');
-        let current: any = { scopes: [] };
+        let current: Record<string, unknown> = { scopes: [] };
         try {
           const raw = await fs.readFile(oauthPath, 'utf-8');
-          current = JSON.parse(raw);
-        } catch {}
-        const scopes = Array.from(new Set([...(current.scopes || []), ...(args.scopes_to_add || [])]));
-        const updated = { ...current, title: args.title, scopes, updatedAt: Date.now() };
+          const parsed: unknown = JSON.parse(raw);
+          if (typeof parsed === 'object' && parsed !== null) current = parsed as Record<string, unknown>;
+        } catch { /* no existing config — start fresh */ }
+        const currentScopes: unknown[] = Array.isArray(current.scopes) ? current.scopes : [];
+        const scopesToAdd: unknown[] = Array.isArray(toolArgs.scopes_to_add) ? toolArgs.scopes_to_add : [];
+        const scopes = Array.from(new Set([...currentScopes, ...scopesToAdd]));
+        const updated = { ...current, title: toolArgs.title, scopes, updatedAt: Date.now() };
         await fs.writeFile(oauthPath, JSON.stringify(updated, null, 2), 'utf-8');
-        return { success: true, title: args.title, configuredScopes: scopes };
+        return { success: true, title: toolArgs.title, configuredScopes: scopes };
       }
 
       case 'remove_oauth': {
+        const toolArgs = args as Record<string, unknown>;
         const oauthPath = path.resolve(process.cwd(), '.oauth-config.json');
-        let current: any = { scopes: [] };
+        let current: Record<string, unknown> = { scopes: [] };
         try {
           const raw = await fs.readFile(oauthPath, 'utf-8');
-          current = JSON.parse(raw);
-        } catch {}
-        const toRemove = new Set(args.scopes_to_remove || []);
-        const scopes = (current.scopes || []).filter((s: string) => !toRemove.has(s));
+          const parsed: unknown = JSON.parse(raw);
+          if (typeof parsed === 'object' && parsed !== null) current = parsed as Record<string, unknown>;
+        } catch { /* no existing config — start fresh */ }
+        const toRemove = new Set(Array.isArray(toolArgs.scopes_to_remove) ? toolArgs.scopes_to_remove : []);
+        const currentScopes: unknown[] = Array.isArray(current.scopes) ? current.scopes : [];
+        const scopes = currentScopes.filter((s) => typeof s !== 'string' || !toRemove.has(s));
         await fs.writeFile(oauthPath, JSON.stringify({ ...current, scopes, updatedAt: Date.now() }, null, 2), 'utf-8');
         return { success: true, remainingScopes: scopes };
       }
 
       case 'cloudsql_execute_sql': {
-        const query = String(args.sql_statement || '').trim();
+        const toolArgs = args as Record<string, unknown>;
+        const query = (typeof toolArgs.sql_statement === 'string' ? toolArgs.sql_statement : '').trim();
         if (!query) return { error: "sql_statement is required" };
         if (/^\s*(DROP\s+DATABASE|ATTACH\s+DATABASE|DETACH\s+DATABASE)/i.test(query)) {
           return { error: "Safety guard: DROP DATABASE / ATTACH DATABASE statements are blocked." };
@@ -2905,7 +3000,7 @@ export async function executeServerTool(
           }
           if (current.trim()) statements.push(current.trim());
 
-          let lastRows: any[] = [];
+          let lastRows: Record<string, unknown>[] = [];
           let columns: string[] = [];
           let totalChanges = 0;
           let lastInsertRowid: number | bigint | undefined = undefined;
@@ -2914,14 +3009,14 @@ export async function executeServerTool(
             const isReader = /^\s*(SELECT|PRAGMA|WITH|EXPLAIN)\b/i.test(stmtSql) || /\bRETURNING\b/i.test(stmtSql);
             if (isReader) {
               const stmt = db.prepare(stmtSql);
-              const rows = stmt.all() as Record<string, any>[];
+              const rows = stmt.all();
               lastRows = rows;
-              columns = rows.length > 0 ? Object.keys(rows[0]) : stmt.columns().map((c: any) => c.name);
+              columns = rows.length > 0 ? Object.keys(rows[0]) : stmt.columns().map((c) => c.name);
             } else {
               const stmt = db.prepare(stmtSql);
               const info = stmt.run();
               totalChanges += Number(info.changes || 0);
-              if (info.lastInsertRowid !== undefined) {
+              if (typeof info.lastInsertRowid === 'number' || typeof info.lastInsertRowid === 'bigint') {
                 lastInsertRowid = Number(info.lastInsertRowid);
               }
             }
@@ -2938,10 +3033,11 @@ export async function executeServerTool(
             lastInsertRowid,
             results: lastRows,
           };
-        } catch (sqlErr: any) {
+        } catch (sqlErr: unknown) {
+          const message = sqlErr instanceof Error ? sqlErr.message : '';
           return {
             success: false,
-            error: sqlErr?.message || 'SQL execution error',
+            error: message || 'SQL execution error',
             statement: query,
           };
         } finally {
@@ -2950,7 +3046,8 @@ export async function executeServerTool(
       }
 
       case 'cloudsql_update_schema': {
-        const schemaPath = path.resolve(process.cwd(), args.schemaPath || 'src/db/schema.ts');
+        const toolArgs = args as Record<string, unknown>;
+        const schemaPath = path.resolve(process.cwd(), (typeof toolArgs.schemaPath === 'string' && toolArgs.schemaPath) || 'src/db/schema.ts');
         try {
           await fs.access(schemaPath);
           return { success: true, schemaPath, message: "Schema verified in src/db/schema.ts" };
@@ -2963,20 +3060,24 @@ export async function executeServerTool(
       }
 
       case 'figma_import': {
+        const toolArgs = args as Record<string, unknown>;
+        const componentName = typeof toolArgs.componentName === 'string' ? toolArgs.componentName : '';
         return {
           success: true,
-          componentName: args.componentName,
-          designSpecs: args.designSpecs,
-          message: `Figma specifications loaded for ${args.componentName}. Generate clean React component with Tailwind CSS styling.`,
+          componentName,
+          designSpecs: toolArgs.designSpecs,
+          message: `Figma specifications loaded for ${componentName}. Generate clean React component with Tailwind CSS styling.`,
         };
       }
 
       case 'focus_mode': {
+        const toolArgs = args as Record<string, unknown>;
+        const cssSelector = typeof toolArgs.cssSelector === 'string' ? toolArgs.cssSelector : '';
         return {
           success: true,
-          cssSelector: args.cssSelector,
-          instruction: args.editInstruction,
-          message: `Focus Mode locked onto selector '${args.cssSelector}'. Apply surgical edits to this element only.`,
+          cssSelector,
+          instruction: typeof toolArgs.editInstruction === 'string' ? toolArgs.editInstruction : '',
+          message: `Focus Mode locked onto selector '${cssSelector}'. Apply surgical edits to this element only.`,
         };
       }
 
@@ -2985,8 +3086,9 @@ export async function executeServerTool(
         // timer at all (nothing ever fired). It now stores a real reminder
         // in the Nexus store — the same mechanism the `remind` tool uses —
         // and the scheduler fires it when due (while the server is awake).
-        const duration = Math.max(1, Math.min(86400, Number(args.DurationSeconds) || 5));
-        const prompt = String(args.Prompt || 'Timer notification').slice(0, 500);
+        const toolArgs = args as Record<string, unknown>;
+        const duration = Math.max(1, Math.min(86400, Number(toolArgs.DurationSeconds) || 5));
+        const prompt = (typeof toolArgs.Prompt === 'string' && toolArgs.Prompt ? toolArgs.Prompt : 'Timer notification').slice(0, 500);
         if (!prompt.trim()) return { error: 'schedule requires a Prompt.' };
         const store = await loadStore();
         const dueAt = new Date(Date.now() + duration * 1000);
@@ -2996,16 +3098,18 @@ export async function executeServerTool(
           success: true,
           duration,
           prompt,
-          message: `Scheduled timer for ${duration}s: '${prompt}' — fires at ${dueAt.toISOString()} while the server is awake (see remind 'due' for fired timers).`,
+          message: `Scheduled timer for ${String(duration)}s: '${prompt}' — fires at ${dueAt.toISOString()} while the server is awake (see remind 'due' for fired timers).`,
         };
       }
 
       case 'plan': {
-        return { success: true, steps: args.steps || [], message: "Implementation plan registered." };
+        const toolArgs = args as Record<string, unknown>;
+        return { success: true, steps: Array.isArray(toolArgs.steps) ? toolArgs.steps : [], message: "Implementation plan registered." };
       }
 
       case 'save_memory': {
-        const fact = String(args.Fact || '').trim();
+        const toolArgs = args as Record<string, unknown>;
+        const fact = (typeof toolArgs.Fact === 'string' ? toolArgs.Fact : '').trim();
         if (!fact) return { error: "Fact is required." };
         if (/api[_-]?key|password|token|secret/i.test(fact)) {
           return { error: "Secrets must never be saved to memory. Use env vars / the Keys dashboard instead." };
@@ -3020,35 +3124,37 @@ export async function executeServerTool(
       }
 
       case 'save_lesson': {
-        const error = String(args.Error || '').trim();
-        const fix = String(args.Fix || '').trim();
+        const toolArgs = args as Record<string, unknown>;
+        const error = (typeof toolArgs.Error === 'string' ? toolArgs.Error : '').trim();
+        const fix = (typeof toolArgs.Fix === 'string' ? toolArgs.Fix : '').trim();
         if (!error || !fix) return { error: "Both Error and Fix are required." };
-        await recordLesson(error, fix, String(args.Context || ''));
+        await recordLesson(error, fix, typeof toolArgs.Context === 'string' ? toolArgs.Context : '');
         return { success: true, message: "Lesson recorded." };
       }
 
       case 'queue_job': {
-        const prompt = String(args.Prompt || '').trim();
+        const toolArgs = args as Record<string, unknown>;
+        const prompt = (typeof toolArgs.Prompt === 'string' ? toolArgs.Prompt : '').trim();
         if (!prompt) return { error: "Prompt is required." };
-        const job = await createJob(prompt, execCtx?.sessionId || `session_${Date.now()}`);
+        const job = await createJob(prompt, execCtx?.sessionId || `session_${String(Date.now())}`);
         return { success: true, jobId: job.id, message: `Background job queued (${job.id}). It runs in the background; check the Jobs panel for status and the preview link when it finishes.` };
       }
 
       default:
         return { success: true, message: `Tool ${name} executed.` };
     }
-  } catch (err: any) {
-    return { error: err.message || `Error executing tool ${name}` };
+  } catch (err: unknown) {
+    return { error: err instanceof Error && err.message ? err.message : `Error executing tool ${name}` };
   }
 }
 
 // Full Gemini Chat Stream Handler with Function Calling & Tool Loop
-export async function handleServerGeminiChat(req: { messages: any[]; mode?: string }, res: Response) {
+export async function handleServerGeminiChat(req: { messages: unknown[]; mode?: string }, res: Response) {
   res.setHeader("Content-Type", "text/event-stream");
   res.setHeader("Cache-Control", "no-cache");
   res.setHeader("Connection", "keep-alive");
 
-  const sendEvent = (data: any) => {
+  const sendEvent = (data: unknown) => {
     res.write(`data: ${JSON.stringify(data)}\n\n`);
   };
 
@@ -3071,8 +3177,8 @@ export async function handleServerGeminiChat(req: { messages: any[]; mode?: stri
     let currentResult = await chat.sendMessageStream({ message: lastMessage });
     let fullText = "";
 
-    while (true) {
-      const functionCalls: any[] = [];
+    for (;;) {
+      const functionCalls: Array<{ name?: string; args?: Record<string, unknown> }> = [];
 
       for await (const chunk of currentResult) {
         if (chunk.text) {
@@ -3089,11 +3195,12 @@ export async function handleServerGeminiChat(req: { messages: any[]; mode?: stri
       const toolResponses = await Promise.all(
         functionCalls.map(async (call) => {
           if (!call.name) return null;
-          const toolResult = await executeServerTool(call.name, call.args, (action) => {
+          const toolResult: unknown = await executeServerTool(call.name, call.args, (action) => {
             sendEvent({ type: "action", action });
           });
-          if ((call.name === "generate_image" || call.name === "generateImage") && isRecord(toolResult) && typeof toolResult.imageUrl === 'string' && toolResult.imageUrl) {
-            sendEvent({ type: "image", imageUrl: toolResult.imageUrl });
+          const imageUrl = typeof toolResult === 'object' && toolResult !== null && 'imageUrl' in toolResult && typeof toolResult.imageUrl === 'string' ? toolResult.imageUrl : undefined;
+          if ((call.name === "generate_image" || call.name === "generateImage") && imageUrl) {
+            sendEvent({ type: "image", imageUrl });
           }
           return {
             functionResponse: {
@@ -3104,8 +3211,8 @@ export async function handleServerGeminiChat(req: { messages: any[]; mode?: stri
         })
       );
 
-      const validResponses = toolResponses.filter(Boolean);
-      currentResult = await chat.sendMessageStream({ message: validResponses as any });
+      const validResponses = toolResponses.filter((r) => r !== null);
+      currentResult = await chat.sendMessageStream({ message: validResponses });
     }
 
     const deployed = await autoDeployWebsiteFromText(fullText);
@@ -3122,12 +3229,13 @@ export async function handleServerGeminiChat(req: { messages: any[]; mode?: stri
 
     sendEvent({ type: "done", fullText });
     res.end();
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error("Gemini Server Error:", error);
+    const messageText = error instanceof Error ? error.message : '';
     sendEvent({
       type: "error",
-      error: error.message || "An error occurred with Gemini on the server.",
-      is429: error.message?.includes("429") || error.toString().includes("429"),
+      error: messageText || "An error occurred with Gemini on the server.",
+      is429: messageText.includes("429") || String(error).includes("429"),
     });
     res.end();
   }
