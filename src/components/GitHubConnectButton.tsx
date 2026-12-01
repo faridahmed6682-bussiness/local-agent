@@ -7,13 +7,52 @@
 // encrypted server-side (AES-256-GCM) — never in code, logs or chat — and
 // Disconnect actually revokes (OAuth) / deletes (PAT) it.
 import React, { useState, useEffect } from 'react';
-import { Github, X, Loader2, CheckCircle, AlertCircle, LogOut } from 'lucide-react';
+import { X, Loader2, AlertCircle, LogOut } from 'lucide-react';
 
 interface Connection {
   connected: boolean;
   login?: string;
   avatarUrl?: string;
   source?: 'oauth' | 'pat' | 'env';
+}
+
+// Lucide deprecated its brand icons (`Github` included) with no drop-in
+// replacement, so this file keeps the same mark as a local inline SVG —
+// paths copied from lucide-react's `github` icon (ISC licence).
+function GithubIcon({ className }: { className?: string }) {
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4" />
+      <path d="M9 18c-4.51 2-5-2-7-2" />
+    </svg>
+  );
+}
+
+// fetch().json() returns `any`; every access below goes through these
+// guards so a malformed payload degrades instead of an unsafe value
+// flowing into state (Dashboard.tsx convention).
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function asConnection(value: unknown): Connection | null {
+  if (!isRecord(value)) return null;
+  return {
+    connected: value.connected === true,
+    login: typeof value.login === 'string' ? value.login : undefined,
+    avatarUrl: typeof value.avatarUrl === 'string' ? value.avatarUrl : undefined,
+    source: value.source === 'oauth' || value.source === 'pat' || value.source === 'env' ? value.source : undefined,
+  };
 }
 
 export const GitHubConnectButton: React.FC = () => {
@@ -25,20 +64,25 @@ export const GitHubConnectButton: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const refresh = async () => {
+  const refresh = async (): Promise<void> => {
     try {
       const r = await fetch('/api/github/connection');
-      setConn(await r.json());
-    } catch {}
+      const data: unknown = await r.json();
+      setConn(asConnection(data));
+    } catch {
+      /* best-effort probe — a failed refresh leaves the previous state */
+    }
     try {
       const r = await fetch('/api/github/oauth/config');
-      const d = await r.json();
-      setOauthConfigured(Boolean(d.configured));
-    } catch {}
+      const data: unknown = await r.json();
+      setOauthConfigured(isRecord(data) && data.configured === true);
+    } catch {
+      /* best-effort probe — the PAT form stays available */
+    }
   };
 
   useEffect(() => {
-    refresh();
+    void refresh();
     // OAuth callback lands back here as ?github=connected / ?github=error=...
     const params = new URLSearchParams(window.location.search);
     const gh = params.get('github');
@@ -48,7 +92,7 @@ export const GitHubConnectButton: React.FC = () => {
       const url = new URL(window.location.href);
       url.searchParams.delete('github');
       window.history.replaceState({}, '', url.toString());
-      refresh();
+      void refresh();
     }
   }, []);
 
@@ -69,14 +113,18 @@ export const GitHubConnectButton: React.FC = () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ token: pat.trim() }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to connect');
+      const data: unknown = await res.json();
+      if (!res.ok) {
+        const message = isRecord(data) && typeof data.error === 'string' ? data.error : 'Failed to connect';
+        throw new Error(message);
+      }
       setPat('');
       setOpen(false);
-      setNotice(`Connected as @${data.login}`);
-      refresh();
-    } catch (e: any) {
-      setError(e.message);
+      const login = isRecord(data) && typeof data.login === 'string' ? data.login : '';
+      setNotice(`Connected as @${login}`);
+      void refresh();
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Failed to connect');
     } finally {
       setLoading(false);
     }
@@ -88,19 +136,21 @@ export const GitHubConnectButton: React.FC = () => {
       await fetch('/api/github/disconnect', { method: 'POST' });
       setConn({ connected: false });
       setNotice('GitHub disconnected.');
-    } catch {}
+    } catch {
+      /* best-effort — the disconnect button stays usable */
+    }
     setLoading(false);
   };
 
   if (conn?.connected) {
     return (
       <div className="flex items-center gap-1.5">
-        <span className="flex items-center gap-1.5 px-2.5 py-1.5 bg-slate-800 rounded-xl text-xs text-slate-200 border border-slate-700" title={`Connected via ${conn.source}`}>
-          {conn.avatarUrl ? <img src={conn.avatarUrl} className="w-4 h-4 rounded-full" alt="" /> : <Github className="w-3.5 h-3.5" />}
+        <span className="flex items-center gap-1.5 px-2.5 py-1.5 bg-slate-800 rounded-xl text-xs text-slate-200 border border-slate-700" title={`Connected via ${conn.source ?? 'unknown'}`}>
+          {conn.avatarUrl ? <img src={conn.avatarUrl} className="w-4 h-4 rounded-full" alt="" /> : <GithubIcon className="w-3.5 h-3.5" />}
           <span className="hidden sm:inline">@{conn.login}</span>
           <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
         </span>
-        <button onClick={disconnect} disabled={loading} title="Disconnect GitHub" className="p-1.5 text-slate-400 hover:text-rose-400 rounded-lg transition-colors">
+        <button onClick={() => { void disconnect(); }} disabled={loading} title="Disconnect GitHub" className="p-1.5 text-slate-400 hover:text-rose-400 rounded-lg transition-colors">
           <LogOut className="w-3.5 h-3.5" />
         </button>
         {/* C-LOW-15: the notice toast renders in the connected branch too
@@ -122,7 +172,7 @@ export const GitHubConnectButton: React.FC = () => {
         className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-semibold transition-all border border-slate-700"
         title="Connect GitHub — one click, then every push is one click"
       >
-        <Github className="w-3.5 h-3.5" />
+        <GithubIcon className="w-3.5 h-3.5" />
         <span className="hidden sm:inline">Connect GitHub</span>
       </button>
       {notice && (
@@ -134,7 +184,7 @@ export const GitHubConnectButton: React.FC = () => {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={() => { setOpen(false); }}>
           <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5" onClick={(e) => { e.stopPropagation(); }}>
             <div className="flex items-center justify-between mb-3">
-              <h3 className="text-white font-bold flex items-center gap-2"><Github className="w-5 h-5" /> Connect GitHub</h3>
+              <h3 className="text-white font-bold flex items-center gap-2"><GithubIcon className="w-5 h-5" /> Connect GitHub</h3>
               <button onClick={() => { setOpen(false); }} className="text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
             </div>
             <p className="text-xs text-slate-400 mb-4 leading-relaxed">
@@ -159,7 +209,7 @@ export const GitHubConnectButton: React.FC = () => {
                   placeholder="ghp_… / github_pat_… (repo scope)"
                   className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2.5 text-sm text-white placeholder:text-slate-500 focus:outline-none mb-3"
                 />
-                <button onClick={connectPat} disabled={loading || !pat.trim()} className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-sm font-semibold flex items-center justify-center gap-2">
+                <button onClick={() => { void connectPat(); }} disabled={loading || !pat.trim()} className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-sm font-semibold flex items-center justify-center gap-2">
                   {loading && <Loader2 className="w-4 h-4 animate-spin" />} Connect with token
                 </button>
               </>
