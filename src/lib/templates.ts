@@ -883,7 +883,7 @@ function openPost(i){
 var p=posts[i];
 var a=document.getElementById('article');
 a.style.display='block';
-a.innerHTML='<div style="font-size:13px;color:#9333ea;font-weight:700">'+p.tag+'</div><h2>'+p.title+'</h2><p>'+p.body+'</p><button onclick="document.getElementById(\'article\').style.display=\'none\'">বন্ধ করুন ✕</button>';
+a.innerHTML='<div style="font-size:13px;color:#9333ea;font-weight:700">'+p.tag+'</div><h2>'+p.title+'</h2><p>'+p.body+'</p><button onclick="document.getElementById('article').style.display='none'">বন্ধ করুন ✕</button>';
 a.scrollIntoView({behavior:'smooth'});
 }
 function render(){
