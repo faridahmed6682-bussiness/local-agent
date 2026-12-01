@@ -23,7 +23,7 @@ function CopyButton({ text, label }: { text: string; label?: string }) {
   const [copied, setCopied] = useState(false);
   return (
     <button
-      onClick={() => { navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => { setCopied(false); }, 1500); }}
+      onClick={() => { void navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => { setCopied(false); }, 1500); }}
       className="px-2 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
       title={label || 'Copy'}
     >
@@ -62,7 +62,7 @@ export const DesignTools: React.FC = () => {
     ctx.roundRect(0, 0, favSize, favSize, radius);
     ctx.fill();
     ctx.fillStyle = favFg;
-    ctx.font = `bold ${Math.round(favSize * 0.62)}px system-ui, sans-serif`;
+    ctx.font = `bold ${String(Math.round(favSize * 0.62))}px system-ui, sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText((favLetter || 'N').slice(0, 2).toUpperCase(), favSize / 2, favSize / 2 + favSize * 0.03);
@@ -93,7 +93,7 @@ export const DesignTools: React.FC = () => {
   const onPickImage = useCallback((file: File) => {
     const reader = new FileReader();
     reader.onload = () => {
-      const dataUrl = String(reader.result || '');
+      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
       const img = new Image();
       img.onload = () => {
         setSrcInfo({ name: file.name, size: file.size, width: img.naturalWidth, height: img.naturalHeight });
@@ -125,7 +125,7 @@ export const DesignTools: React.FC = () => {
         // created and never revoked, leaking one per run).
         const reader = new FileReader();
         reader.onload = () => {
-          setOutInfo({ size: blob.size, width: w, height: h, dataUrl: String(reader.result || '') });
+          setOutInfo({ size: blob.size, width: w, height: h, dataUrl: typeof reader.result === 'string' ? reader.result : '' });
           setCompressing(false);
         };
         reader.readAsDataURL(blob);
@@ -170,7 +170,7 @@ export const DesignTools: React.FC = () => {
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2">
             {palette.map((c) => (
-              <button key={c} onClick={() => navigator.clipboard.writeText(c)} className="rounded-xl overflow-hidden border border-slate-800 text-left cursor-pointer group" title={`${c} — click to copy`}>
+              <button key={c} onClick={() => { void navigator.clipboard.writeText(c); }} className="rounded-xl overflow-hidden border border-slate-800 text-left cursor-pointer group" title={`${c} — click to copy`}>
                 <div className="h-16 w-full" style={{ backgroundColor: c }} />
                 <div className="bg-slate-900 px-2 py-1.5 font-mono text-[11px] text-slate-200 group-hover:text-white">{c}</div>
               </button>
@@ -199,7 +199,7 @@ export const DesignTools: React.FC = () => {
             {favDataUrl && (
               <div className="space-y-2">
                 <p className="text-slate-400">PNG rendered on a canvas in your browser — no upload.</p>
-                <a href={favDataUrl} download={`favicon-${favSize}.png`} className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-semibold cursor-pointer">
+                <a href={favDataUrl} download={`favicon-${String(favSize)}.png`} className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-semibold cursor-pointer">
                   <Download className="w-3.5 h-3.5" /> Download favicon-{favSize}.png
                 </a>
               </div>
@@ -297,7 +297,7 @@ export const DesignTools: React.FC = () => {
                 <div className="space-y-2">
                   <p className="text-slate-300">
                     Result: {outInfo.width}×{outInfo.height} · {fmtKb(outInfo.size)}
-                    {srcInfo && <> — <span className="text-emerald-400 font-bold">{Math.max(0, Math.round((1 - outInfo.size / srcInfo.size) * 100))}% smaller</span></>}
+                    {' — '}<span className="text-emerald-400 font-bold">{Math.max(0, Math.round((1 - outInfo.size / srcInfo.size) * 100))}% smaller</span>
                   </p>
                   <div className="flex items-center gap-3">
                     <img src={outInfo.dataUrl} alt="Compressed preview" className="max-h-40 rounded-xl border border-slate-800" />
