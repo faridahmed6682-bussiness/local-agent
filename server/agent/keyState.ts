@@ -36,6 +36,65 @@ const KEY_STATE_FILE = path.join(DATA_DIR, 'key-state.json');
 export const INVALID_KEY_MESSAGE = 'Invalid API key — check the key';
 export const DAILY_LIMIT_MESSAGE = 'daily limit — resets midnight Pacific';
 
+// ---------------------------------------------------------------------------
+// Phase 3: daily budgets (pre-send enforcement)
+// ---------------------------------------------------------------------------
+// Conservative per-key daily defaults, in requests/day. These are
+// PUBLISHED REFERENCE numbers, not verified facts — treat them as safe
+// defaults, not measured limits:
+//  - Gemini 500/day: Flash-Lite's published 500 requests/day per project.
+//  - Groq 1,000/day: published 1,000 requests/day per model per org.
+//  - OpenRouter 50/day: published 50 free requests/day, account-wide.
+// Per-key `rpmLimit` (user-configured, `k.rpmLimit || 15`) is a DIFFERENT
+// thing — per-minute pacing — and is untouched by this check.
+//
+// HONEST LIMITATION: Groq's 1,000/day and OpenRouter's 50/day are SHARED
+// across ALL keys of that provider (org-wide / account-wide), so a per-key
+// usesToday check can only UNDER-count shared usage — two keys can each
+// show 400 uses while the org already spent 800. True shared-budget
+// accounting needs the Phase 5 project pooling; until then this check
+// stops the worst case (one key hammered past the whole budget alone)
+// and never claims to account for the shared pool.
+export const DAILY_BUDGET_BY_PROVIDER: Record<string, number> = {
+  gemini: 500,
+  groq: 1000,
+  openrouter: 50,
+};
+
+/** Daily budget for a provider, or undefined when the provider has no
+ * configured budget (no enforcement — an unknown provider is never
+ * blocked by a guess). */
+export function dailyBudgetFor(provider: string): number | undefined {
+  return DAILY_BUDGET_BY_PROVIDER[(provider || '').toLowerCase()];
+}
+
+/** True when a key has used up its provider's daily budget in the CURRENT
+ * Pacific day. A stale dayBucket (yesterday's count) never counts — the
+ * new day starts at 0, so the budget resets when the Pacific day rolls
+ * over. Unknown providers have no budget and are never over. */
+export function isOverDailyBudget(provider: string, usesToday: number, dayBucket: string, nowMs = Date.now()): boolean {
+  const budget = dailyBudgetFor(provider);
+  if (budget === undefined) return false;
+  if (dayBucket !== pacificDayString(nowMs)) return false;
+  return usesToday >= budget;
+}
+
+/** Async form of isOverDailyBudget: reads the persisted store, so it
+ * survives restarts and sees uses from every pool (router, secrets,
+ * orchestrator) for the same key value. A key never recorded has 0 uses
+ * and is never over. A store error fails OPEN (returns false) — a budget
+ * check must never break selection. */
+export async function isKeyOverDailyBudget(provider: string, apiKey: string): Promise<boolean> {
+  try {
+    await loadEntries();
+    const entry = entries.get(mapKey(provider, keyFingerprint(apiKey)));
+    if (!entry) return false;
+    return isOverDailyBudget(provider, entry.usesToday, entry.dayBucket);
+  } catch {
+    return false;
+  }
+}
+
 /** A key's runtime status. 'limited' = daily (RPD) wall or invalid key;
  * 'cooldown' = short per-minute / transient park. Both clear on expiry. */
 export type KeyStateStatus = 'live' | 'cooldown' | 'limited' | 'disabled';

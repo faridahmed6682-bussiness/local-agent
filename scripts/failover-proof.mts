@@ -21,6 +21,14 @@
 //     a corrupt key-state file is preserved and the store starts empty;
 //     the same key value via two pool ids is ONE entry (keyState level,
 //     router level, and orchestrator rehydrate level).
+// 17-22. Pre-send daily budgets (failover Phase 3): provider defaults
+//     (gemini 500 / groq 1000 / openrouter 50 per day); a key at budget is
+//     skipped by the router (listRouterKeys + routeChatCompletion never
+//     sends on it) and by the orchestrator (selectBestKey after rehydrate);
+//     an under-budget key is still selected by both paths and one success
+//     bumps 499 to 500 so the check flips to over; the budget resets when
+//     the Pacific dayBucket rolls over; over-budget state survives a
+//     simulated restart.
 import assert from 'node:assert';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -125,11 +133,12 @@ const { recordRouterKeyFailure, listRouterKeys, routerKeyStatus } =
   await import('../server/router/keys.ts');
 const { parseJsonSafe, SERVER_WAKING_MESSAGE } =
   await import('../src/components/SecretsModal.tsx');
-const { normalizeModelName, shouldDropGeminiModel, rehydrateKeyStats, getKeyPoolStatus } = await import('../server/agent/apiOrchestrator.ts');
+const { normalizeModelName, shouldDropGeminiModel, rehydrateKeyStats, getKeyPoolStatus, selectBestKey, recordKeySuccess: orchRecordKeySuccess } = await import('../server/agent/apiOrchestrator.ts');
 const {
   getKeyState, listKeyStates, isKeyUsable,
   recordKeySuccess: ksSuccess, recordKeyFailure: ksFailure,
   resetKeyStateCacheForTests, keyFingerprint,
+  dailyBudgetFor, isOverDailyBudget, isKeyOverDailyBudget, pacificDayString,
 } = await import('../server/agent/keyState.ts');
 
 let passed = 0;
@@ -347,6 +356,155 @@ try {
       assert.ok(st.dailyResetAt && Math.abs(st.dailyResetAt - expectedMidnight2) < 2000,
         `dailyResetAt ${st.dailyResetAt} != midnight Pacific ${expectedMidnight2}`);
     }
+  });
+  // 17-21. Pre-send daily budgets (failover Phase 3) ----------------------
+  // Helper: set a fake key's usesToday/dayBucket directly in
+  // data/key-state.json — reaching the 500/day Gemini budget via 500
+  // recordKeySuccess calls would be 500 atomic file writes — then drop
+  // the in-memory cache so the next read reloads from disk. Reads the
+  // current file first so earlier fake entries survive.
+  async function setUsesToday(provider: string, apiKey: string, usesToday: number, dayBucket?: string): Promise<void> {
+    const bucket = dayBucket ?? pacificDayString();
+    let file: { version: 1; entries: Record<string, unknown> } = { version: 1, entries: {} };
+    try {
+      const parsed = JSON.parse(await fs.readFile(KEY_STATE_PATH, 'utf-8'));
+      if (parsed && typeof parsed === 'object' && parsed.entries && typeof parsed.entries === 'object') file = parsed;
+    } catch { /* start empty */ }
+    const fp = keyFingerprint(apiKey);
+    const now = Date.now();
+    file.entries[`${provider}:${fp}`] = {
+      provider, fingerprint: fp, status: 'live', cooldownUntil: 0, limitKind: null,
+      lastError: null, lastSuccessAt: now, lastUsedAt: now,
+      totalRequests: usesToday, usesToday, dayBucket: bucket,
+      consecutiveFailures: 0, disabledReason: null, firstSeenAt: now,
+    };
+    await fs.writeFile(KEY_STATE_PATH, JSON.stringify(file, null, 2), 'utf-8');
+    resetKeyStateCacheForTests();
+  }
+  const yesterdayPacific = pacificDayString(Date.now() - 24 * 3600 * 1000);
+  const KS_P3_OVER = 'AIzaFAKEKEYP3OVER';
+  const KS_P3_UNDER = 'AIzaFAKEKEYP3UNDER';
+  const KS_P3_EDGE = 'AIzaFAKEKEYP3EDGE';
+  const KS_P3_ROLL = 'AIzaFAKEKEYP3ROLL';
+  const KS_P3_RESTART = 'AIzaFAKEKEYP3RESTART';
+
+  // 17. Defaults + the pure check (no store needed).
+  ok('dailyBudget: provider defaults are gemini 500 / groq 1000 / openrouter 50 per day', () => {
+    assert.equal(dailyBudgetFor('gemini'), 500);
+    assert.equal(dailyBudgetFor('groq'), 1000);
+    assert.equal(dailyBudgetFor('openrouter'), 50);
+    assert.equal(dailyBudgetFor('unknown-provider'), undefined);
+    assert.equal(isOverDailyBudget('gemini', 500, pacificDayString()), true);
+    assert.equal(isOverDailyBudget('gemini', 499, pacificDayString()), false);
+    assert.equal(isOverDailyBudget('gemini', 500, yesterdayPacific), false);
+    assert.equal(isOverDailyBudget('unknown-provider', 99999, pacificDayString()), false);
+  });
+
+  // 18. Router: a key at budget is skipped by listRouterKeys AND never
+  // sent on by routeChatCompletion (the other key serves instead).
+  await setUsesToday('gemini', 'AIzaFAKEKEYONE', 500);
+  const geminiAtBudget = await listRouterKeys('gemini');
+  ok('dailyBudget: router listRouterKeys skips a key at its daily budget', () => {
+    assert.ok(!geminiAtBudget.some((k) => k.key === 'AIzaFAKEKEYONE'), 'AIzaFAKEKEYONE at 500/500 must be skipped');
+    assert.ok(geminiAtBudget.some((k) => k.key === 'AIzaFAKEKEYTWO'), 'AIzaFAKEKEYTWO under budget must stay');
+  });
+  calls.length = 0;
+  const budgetResult = await routeChatCompletion({
+    model: 'auto:smart',
+    messages: [{ role: 'user', content: 'budget check' }],
+    stream: false,
+  });
+  const budgetText = await budgetResult.response.text();
+  console.log('  budget-run provider calls:', calls.filter((c) => c.model).map((c) => `${c.model}@${c.key}`).join(' | '));
+  ok('dailyBudget: router never sends on an at-budget key', () => {
+    assert.ok(!calls.some((c) => (c.key || '').startsWith('AIzaFAKEKEYO')), `no call may use AIzaFAKEKEYONE, got ${JSON.stringify(calls)}`);
+    assert.ok(calls.some((c) => (c.key || '').startsWith('AIzaFAKEKEYT')), 'AIzaFAKEKEYTWO must serve instead');
+    assert.equal(budgetResult.model, 'gemini-3.8-flash');
+    assert.ok(budgetText.includes('gemini-3.8-flash'));
+  });
+
+  // 19. Orchestrator: selectBestKey skips an at-budget key after rehydrate,
+  // and returns null when the whole pool is at budget.
+  await setUsesToday('gemini', KS_P3_OVER, 500);
+  await setUsesToday('gemini', KS_P3_UNDER, 10);
+  const p3Keys = [
+    { id: 'p3-over', provider: 'gemini' as const, name: 'p3 over', apiKey: KS_P3_OVER, model: 'gemini-4-hydrogen', isActive: true, rpmLimit: 15 },
+    { id: 'p3-under', provider: 'gemini' as const, name: 'p3 under', apiKey: KS_P3_UNDER, model: 'gemini-4-hydrogen', isActive: true, rpmLimit: 15 },
+  ];
+  await rehydrateKeyStats(p3Keys);
+  ok('dailyBudget: orchestrator selectBestKey skips an at-budget key', () => {
+    const picked = selectBestKey(p3Keys);
+    assert.ok(picked.key && picked.key.id === 'p3-under', `expected p3-under, got ${picked.key?.id}`);
+  });
+  ok('dailyBudget: orchestrator returns no key when the whole pool is at budget', () => {
+    assert.equal(selectBestKey([p3Keys[0]]).key, null);
+  });
+
+  // 20. Under budget is still selected by both paths; one success bumps
+  // 499 to 500 and the check flips to over (the budget check sees
+  // recordKeySuccess bumps).
+  await setUsesToday('gemini', 'AIzaFAKEKEYONE', 499);
+  const geminiUnder = await listRouterKeys('gemini');
+  ok('dailyBudget: a key under budget is still selected (router)', () => {
+    assert.ok(geminiUnder.some((k) => k.key === 'AIzaFAKEKEYONE'), 'AIzaFAKEKEYONE at 499/500 must stay');
+  });
+  await setUsesToday('gemini', KS_P3_EDGE, 499);
+  assert.equal(await isKeyOverDailyBudget('gemini', KS_P3_EDGE), false);
+  const edgeKeys = [
+    { id: 'p3-edge', provider: 'gemini' as const, name: 'p3 edge', apiKey: KS_P3_EDGE, model: 'gemini-4-hydrogen', isActive: true, rpmLimit: 15 },
+  ];
+  await rehydrateKeyStats(edgeKeys);
+  ok('dailyBudget: a key under budget is still selected (orchestrator)', () => {
+    const picked = selectBestKey(edgeKeys);
+    assert.ok(picked.key && picked.key.id === 'p3-edge', `expected p3-edge, got ${picked.key?.id}`);
+  });
+  await ksSuccess('gemini', KS_P3_EDGE);
+  const overAfterBump = await isKeyOverDailyBudget('gemini', KS_P3_EDGE);
+  await rehydrateKeyStats(edgeKeys);
+  ok('dailyBudget: one success bumps 499 to 500 and both paths then skip it', () => {
+    assert.equal(overAfterBump, true, '499 + 1 success must read as over budget');
+    assert.equal(selectBestKey(edgeKeys).key, null, 'orchestrator must skip it after rehydrate');
+  });
+
+  // 21. Rollover: yesterday's 500 uses do not count today (both paths),
+  // and a success after the rollover counts from 1, not 501.
+  await setUsesToday('gemini', 'AIzaFAKEKEYONE', 500, yesterdayPacific);
+  const geminiRolled = await listRouterKeys('gemini');
+  ok('dailyBudget: Pacific day rollover resets the budget (router)', () => {
+    assert.ok(geminiRolled.some((k) => k.key === 'AIzaFAKEKEYONE'), 'yesterday 500/500 must not count today');
+  });
+  await setUsesToday('gemini', KS_P3_ROLL, 500, yesterdayPacific);
+  const rollKeys = [
+    { id: 'p3-roll', provider: 'gemini' as const, name: 'p3 roll', apiKey: KS_P3_ROLL, model: 'gemini-4-hydrogen', isActive: true, rpmLimit: 15 },
+  ];
+  await rehydrateKeyStats(rollKeys);
+  ok('dailyBudget: Pacific day rollover resets the budget (orchestrator)', () => {
+    const picked = selectBestKey(rollKeys);
+    assert.ok(picked.key && picked.key.id === 'p3-roll', `expected p3-roll, got ${picked.key?.id}`);
+  });
+  await orchRecordKeySuccess('p3-roll', 'gemini', KS_P3_ROLL);
+  const rolledState = await getKeyState('gemini', KS_P3_ROLL);
+  ok('dailyBudget: a success after rollover counts from 1, not 501', () => {
+    assert.ok(rolledState);
+    assert.equal(rolledState!.usesToday, 1, `expected usesToday 1, got ${rolledState!.usesToday}`);
+    assert.equal(rolledState!.dayBucket, pacificDayString());
+  });
+
+  // 22. Restart: over-budget state on disk still skips the key on both
+  // paths after the in-memory cache is dropped.
+  await setUsesToday('gemini', 'AIzaFAKEKEYONE', 500);
+  await setUsesToday('gemini', KS_P3_RESTART, 500);
+  assert.equal(await isKeyOverDailyBudget('gemini', 'AIzaFAKEKEYONE'), true);
+  assert.equal(await isKeyOverDailyBudget('gemini', KS_P3_RESTART), true);
+  resetKeyStateCacheForTests(); // simulated restart: drop the in-memory cache
+  const geminiAfterRestart = await listRouterKeys('gemini');
+  const restartKeys = [
+    { id: 'p3-restart', provider: 'gemini' as const, name: 'p3 restart', apiKey: KS_P3_RESTART, model: 'gemini-4-hydrogen', isActive: true, rpmLimit: 15 },
+  ];
+  await rehydrateKeyStats(restartKeys);
+  ok('dailyBudget: over-budget state survives a simulated restart (both paths)', () => {
+    assert.ok(!geminiAfterRestart.some((k) => k.key === 'AIzaFAKEKEYONE'), 'AIzaFAKEKEYONE must still be skipped after reload');
+    assert.equal(selectBestKey(restartKeys).key, null, 'orchestrator must still skip it after rehydrate from disk');
   });
 } finally {
   await restoreKeyStateBackup();
