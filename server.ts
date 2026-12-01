@@ -10,7 +10,7 @@ import { pathToFileURL } from 'url';
 import dotenv from 'dotenv';
 import { Octokit } from 'octokit';
 import AdmZip from 'adm-zip';
-import { initServerAuth, requireServerAuth, checkServerAuthToken, setServerAuthCookie, clearServerAuthCookie, SERVER_AUTH_REQUIRED_CODE } from './server/auth.ts';
+import { initServerAuth, requireServerAuth, checkServerAuthToken, setServerAuthCookie, clearServerAuthCookie, resolvePairingId, setPairingIdCookie, clearPairingIdCookie, SERVER_AUTH_REQUIRED_CODE } from './server/auth.ts';
 import {
   executeServerTool,
   isRecord,
@@ -374,10 +374,14 @@ async function startServer() {
       return res.status(401).json({ success: false, error: 'Wrong token.', code: SERVER_AUTH_REQUIRED_CODE });
     }
     setServerAuthCookie(res);
+    // Multi-user (Feature B): mint (or keep, on re-pair) this browser's
+    // pairing id — it selects the browser's own GitHub token slot.
+    setPairingIdCookie(req, res);
     res.json({ success: true });
   });
   app.post('/api/auth/unpair', (_req, res) => {
     clearServerAuthCookie(res);
+    clearPairingIdCookie(res);
     res.json({ success: true });
   });
 
@@ -1214,13 +1218,13 @@ async function startServer() {
   }));
 
   // GitHub Status
-  app.get('/api/github/status', toAsyncHandler(async (_req, res) => {
+  app.get('/api/github/status', toAsyncHandler(async (req, res) => {
     try {
       // D15: a stored token that failed to decrypt used to read as plain
       // "not connected" — surface the failure so the UI can say the token
       // is unreadable and must be reconnected. (The read itself is a
       // cheap local decrypt attempt; it populates the error state.)
-      const stored = await readStoredGitHubToken();
+      const stored = await readStoredGitHubToken(resolvePairingId(req));
       const readError = getGitHubTokenReadError();
       if (readError) return res.json({ configured: false, error: readError });
       const token = stored?.token || process.env.GITHUB_TOKEN;
@@ -1275,7 +1279,7 @@ async function startServer() {
       const isPrivate = Boolean(body.isPrivate);
       const bodyCommitMessage = strVal(body.commitMessage);
       const bodyMessage = strVal(body.message);
-      const stored = await readStoredGitHubToken().catch(() => null);
+      const stored = await readStoredGitHubToken(resolvePairingId(req)).catch(() => null);
       const token = clientToken || stored?.token || process.env.GITHUB_TOKEN;
       if (!token) return res.status(401).json({ error: 'GitHub Personal Access Token is required.' });
       const rawRepo = (bodyRepoName || bodyRepo).trim().replace(/^\/+|\/+$/g, '');
@@ -1542,7 +1546,10 @@ service cloud.firestore {
     try {
       const callbackUrl = getOAuthCallbackUrl(req.headers.origin || '', req.headers.host);
       const token = await exchangeCodeForToken(code, callbackUrl);
-      await storeGitHubToken(token, 'oauth');
+      // Multi-user (Feature B): the pairing cookie is Lax, so it IS sent
+      // on this cross-site top-level navigation from github.com — the
+      // token lands in THIS browser's slot, never the legacy one.
+      await storeGitHubToken(token, 'oauth', resolvePairingId(req));
       redirect('connected'); return;
     } catch (err: unknown) {
       redirect('error=' + encodeURIComponent(errMsg(err, 'exchange_failed').slice(0, 120))); return;
@@ -1552,23 +1559,24 @@ service cloud.firestore {
     try {
       const token = strVal(bodyRecord(req).token).trim();
       if (!token) return res.status(400).json({ error: 'Token is required.' });
-      const meta = await storeGitHubToken(token, 'pat');
+      const meta = await storeGitHubToken(token, 'pat', resolvePairingId(req));
       res.json({ success: true, login: meta.login });
     } catch (err: unknown) {
       res.status(400).json({ error: errMsg(err, 'Invalid token.') });
     }
   }));
-  app.get('/api/github/connection', toAsyncHandler(async (_req, res) => {
-    try { res.json(await getGitHubConnection()); } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }
+  app.get('/api/github/connection', toAsyncHandler(async (req, res) => {
+    try { res.json(await getGitHubConnection(resolvePairingId(req))); } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }
   }));
-  app.post('/api/github/disconnect', toAsyncHandler(async (_req, res) => {
+  app.post('/api/github/disconnect', toAsyncHandler(async (req, res) => {
     try {
-      const conn = await getGitHubConnection();
+      const pairingId = resolvePairingId(req);
+      const conn = await getGitHubConnection(pairingId);
       if (conn.connected && conn.source === 'oauth') {
-        const stored = await readStoredGitHubToken();
+        const stored = await readStoredGitHubToken(pairingId);
         if (stored) await revokeOAuthToken(stored.token).catch(() => {});
       }
-      await deleteStoredGitHubToken();
+      await deleteStoredGitHubToken(pairingId);
       res.json({ success: true });
     } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }
   }));
@@ -1576,7 +1584,7 @@ service cloud.firestore {
   // ---- One-click deploy ---------------------------------------------------
   app.get('/api/deploy/status', toAsyncHandler(async (req, res) => {
     const repo = queryStr(req.query.repo) || undefined;
-    res.json(await deployStatus(repo ? { repo } : undefined));
+    res.json(await deployStatus({ repo, pairingId: resolvePairingId(req) }));
   }));
   app.post('/api/deploy', toAsyncHandler(async (req, res) => {
     try {
@@ -1593,7 +1601,7 @@ service cloud.firestore {
       if (typeof sessionId === 'string' && (sessionId.includes('/') || sessionId.includes('\\') || sessionId.includes('..'))) {
         return res.status(400).json({ error: 'Invalid sessionId.' });
       }
-      const job = await startDeploy({ sessionId, repo, branch, isPrivate, commitMessage });
+      const job = await startDeploy({ sessionId, repo, branch, isPrivate, commitMessage, pairingId: resolvePairingId(req) });
       res.status(202).json({ jobId: job.id, stage: job.stage });
     } catch (err: unknown) { res.status(400).json({ error: errMsg(err) }); }
   }));

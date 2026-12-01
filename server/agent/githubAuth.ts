@@ -16,6 +16,18 @@
 // key in order, so a token encrypted under an older key stays readable.
 // The token value is NEVER logged, NEVER returned by any endpoint, and NEVER
 // embedded in a URL (unlike the legacy /api/github/sync git-remote approach).
+//
+// Multi-user (Feature B): every token function takes an optional
+// `pairingId` (null = the legacy/default user, exact current behaviour).
+// A pairing id (see server/auth.ts resolvePairingId) gets its own slot —
+// Firestore `nexus_users/{uid}/githubTokens/{pairingId}` or local file
+// `data/github-token-{pairingId}.enc.json`. The encryption key does NOT
+// depend on the pairing, so a token encrypted under the legacy path
+// decrypts under a pairing path. HARD rule: one pairing's stored token is
+// NEVER used for another pairing's deploy — the read/write paths below
+// always resolve the slot from the given pairingId and never fall back
+// to a different pairing's slot. (The GITHUB_TOKEN env var remains a
+// site-wide fallback for every pairing, as before.)
 import crypto from 'node:crypto';
 import fs from 'fs/promises';
 import path from 'path';
@@ -26,6 +38,19 @@ import { getCloudUid, getFirestoreDb } from './durableMemory.ts';
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const TOKEN_FILE = path.join(DATA_DIR, 'github-token.enc.json');
 const KEY_FILE = path.join(DATA_DIR, 'github-enc-key');
+
+/** A pairing id is a 128-bit random hex id minted at pair time (see
+ * server/auth.ts). Anything else is not a pairing — treat it as legacy. */
+const PAIRING_ID_RE = /^[0-9a-f]{32}$/;
+export function normalizePairingId(value: string | null | undefined): string | null {
+  return typeof value === 'string' && PAIRING_ID_RE.test(value) ? value : null;
+}
+
+/** Local token file for a pairing: the legacy file for null, a per-pairing
+ * file otherwise. The id is validated above, so it is safe in a filename. */
+function tokenFileFor(pairingId: string | null): string {
+  return pairingId ? path.join(DATA_DIR, `github-token-${pairingId}.enc.json`) : TOKEN_FILE;
+}
 
 export type GitHubTokenSource = 'oauth' | 'pat' | 'env';
 
@@ -174,6 +199,9 @@ function decryptToken(key: Buffer, stored: StoredTokenFile): string {
 // ---------------------------------------------------------------------------
 const FIRESTORE_COLLECTION = 'server';
 const FIRESTORE_DOC_ID = 'githubToken';
+/** Per-pairing tokens live in their own collection (same doc shape as the
+ * legacy doc, keyed by the pairing id). */
+const FIRESTORE_PAIRING_COLLECTION = 'githubTokens';
 
 interface CloudHandle {
   db: Firestore;
@@ -198,7 +226,12 @@ function getCloudHandle(): CloudHandle | null {
   return { db, uid };
 }
 
-function tokenDocRef(db: Firestore, uid: string) {
+/** Firestore doc ref for a pairing's token: the legacy doc for null, the
+ * per-pairing doc otherwise. */
+function tokenDocRef(db: Firestore, uid: string, pairingId: string | null) {
+  if (pairingId) {
+    return db.collection('nexus_users').doc(uid).collection(FIRESTORE_PAIRING_COLLECTION).doc(pairingId);
+  }
   return db.collection('nexus_users').doc(uid).collection(FIRESTORE_COLLECTION).doc(FIRESTORE_DOC_ID);
 }
 
@@ -223,11 +256,11 @@ function isStoredTokenFile(value: unknown): value is StoredTokenFile {
  * back to the local file). A doc that exists but cannot be decrypted
  * sets lastTokenReadError and returns null without falling back — a
  * decrypt failure is a real problem, not "not connected" (D15). */
-async function readTokenFromFirestore(): Promise<{ token: string; meta: GitHubConnectionMeta } | null> {
+async function readTokenFromFirestore(pairingId: string | null): Promise<{ token: string; meta: GitHubConnectionMeta } | null> {
   const handle = getCloudHandle();
   if (!handle) return null;
   try {
-    const snap = await tokenDocRef(handle.db, handle.uid).get();
+    const snap = await tokenDocRef(handle.db, handle.uid, pairingId).get();
     if (!snap.exists) return null;
     const stored: unknown = snap.data();
     if (!isStoredTokenFile(stored)) {
@@ -255,7 +288,7 @@ async function readTokenFromFirestore(): Promise<{ token: string; meta: GitHubCo
 
 /** Write the encrypted token to Firestore. Throws on failure — the
  * caller falls back to the local file so connecting still works. */
-async function writeTokenToFirestore(file: StoredTokenFile): Promise<void> {
+async function writeTokenToFirestore(file: StoredTokenFile, pairingId: string | null): Promise<void> {
   const handle = getCloudHandle();
   if (!handle) throw new Error('Cloud storage is not configured.');
   const meta: Record<string, unknown> = {
@@ -264,7 +297,7 @@ async function writeTokenToFirestore(file: StoredTokenFile): Promise<void> {
     createdAt: file.meta.createdAt,
   };
   if (file.meta.avatarUrl) meta.avatarUrl = file.meta.avatarUrl;
-  await tokenDocRef(handle.db, handle.uid).set({
+  await tokenDocRef(handle.db, handle.uid, pairingId).set({
     iv: file.iv,
     tag: file.tag,
     data: file.data,
@@ -275,11 +308,11 @@ async function writeTokenToFirestore(file: StoredTokenFile): Promise<void> {
 }
 
 /** Delete the encrypted token from Firestore. Best-effort, never throws. */
-async function deleteTokenFromFirestore(): Promise<void> {
+async function deleteTokenFromFirestore(pairingId: string | null): Promise<void> {
   const handle = getCloudHandle();
   if (!handle) return;
   try {
-    await tokenDocRef(handle.db, handle.uid).delete();
+    await tokenDocRef(handle.db, handle.uid, pairingId).delete();
   } catch (err) {
     console.error('[github-auth] Failed to delete GitHub token from Firestore:', err);
   }
@@ -292,7 +325,9 @@ async function deleteTokenFromFirestore(): Promise<void> {
 export async function storeGitHubToken(
   token: string,
   source: 'oauth' | 'pat',
+  pairingId?: string | null,
 ): Promise<GitHubConnectionMeta> {
+  const pairing = normalizePairingId(pairingId ?? null);
   const octokit = new Octokit({ auth: token });
   const { data: user } = await octokit.rest.users.getAuthenticated();
   const meta: GitHubConnectionMeta = {
@@ -310,16 +345,16 @@ export async function storeGitHubToken(
   // token just will not survive a redeploy until cloud is reachable.
   if (getCloudHandle()) {
     try {
-      await writeTokenToFirestore(file);
+      await writeTokenToFirestore(file, pairing);
       // One source of truth — drop any stale local copy.
-      await fs.unlink(TOKEN_FILE).catch(() => undefined);
+      await fs.unlink(tokenFileFor(pairing)).catch(() => undefined);
       return meta;
     } catch (err) {
       console.error('[github-auth] Failed to persist GitHub token to Firestore; falling back to local file:', err);
     }
   }
   await fs.mkdir(DATA_DIR, { recursive: true });
-  await fs.writeFile(TOKEN_FILE, JSON.stringify(file, null, 2), { mode: 0o600 });
+  await fs.writeFile(tokenFileFor(pairing), JSON.stringify(file, null, 2), { mode: 0o600 });
   return meta;
 }
 
@@ -331,15 +366,19 @@ export function getGitHubTokenReadError(): string | null {
   return lastTokenReadError;
 }
 
-export async function readStoredGitHubToken(): Promise<{ token: string; meta: GitHubConnectionMeta } | null> {
+export async function readStoredGitHubToken(pairingId?: string | null): Promise<{ token: string; meta: GitHubConnectionMeta } | null> {
+  const pairing = normalizePairingId(pairingId ?? null);
+  // Per-read state: a decrypt failure for one pairing must never block
+  // another pairing's read (the error is recomputed below for THIS read).
+  lastTokenReadError = null;
   // Firestore first when configured — it survives redeploys; the local
   // file is the fallback for installs without cloud storage.
-  const cloud = await readTokenFromFirestore();
+  const cloud = await readTokenFromFirestore(pairing);
   if (cloud) return cloud;
   if (lastTokenReadError) return null;
   let raw: string;
   try {
-    raw = await fs.readFile(TOKEN_FILE, 'utf-8');
+    raw = await fs.readFile(tokenFileFor(pairing), 'utf-8');
   } catch {
     // No stored token yet — not an error.
     lastTokenReadError = null;
@@ -364,29 +403,30 @@ export async function readStoredGitHubToken(): Promise<{ token: string; meta: Gi
   }
 }
 
-export async function deleteStoredGitHubToken(): Promise<void> {
-  await deleteTokenFromFirestore();
+export async function deleteStoredGitHubToken(pairingId?: string | null): Promise<void> {
+  const pairing = normalizePairingId(pairingId ?? null);
+  await deleteTokenFromFirestore(pairing);
   try {
-    await fs.unlink(TOKEN_FILE);
+    await fs.unlink(tokenFileFor(pairing));
   } catch {
     // already gone
   }
 }
 
 /** Preferred token: the one-click connected token first, GITHUB_TOKEN env as fallback. */
-export async function getGitHubToken(): Promise<{ token: string; source: GitHubTokenSource } | null> {
-  const stored = await readStoredGitHubToken();
+export async function getGitHubToken(pairingId?: string | null): Promise<{ token: string; source: GitHubTokenSource } | null> {
+  const stored = await readStoredGitHubToken(pairingId ?? null);
   if (stored) return { token: stored.token, source: stored.meta.source };
   const envToken = process.env.GITHUB_TOKEN;
   if (envToken) return { token: envToken, source: 'env' };
   return null;
 }
 
-export async function getGitHubConnection(): Promise<
+export async function getGitHubConnection(pairingId?: string | null): Promise<
   | { connected: true; source: GitHubTokenSource; login: string; avatarUrl?: string; createdAt?: string }
   | { connected: false; error?: string }
 > {
-  const stored = await readStoredGitHubToken();
+  const stored = await readStoredGitHubToken(pairingId ?? null);
   if (stored) {
     return {
       connected: true,

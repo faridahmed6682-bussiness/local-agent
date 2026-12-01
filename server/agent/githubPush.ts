@@ -79,9 +79,13 @@ async function apiCall<T>(fn: () => Promise<T>, attempts = 3): Promise<T> {
   throw lastErr;
 }
 
-export async function resolveGitHubToken(provided?: string): Promise<string> {
+/** Resolve the token to push with. `pairingId` selects whose stored
+ * token is used (null = legacy/default); a provided token always wins.
+ * HARD rule: one pairing's stored token is NEVER returned for another
+ * pairing — the stored lookup below is scoped to this pairing only. */
+export async function resolveGitHubToken(provided?: string, pairingId?: string | null): Promise<string> {
   if (provided) return provided;
-  const connected = await getGitHubToken();
+  const connected = await getGitHubToken(pairingId ?? null);
   if (connected) return connected.token;
   throw new Error(
     'GitHub is not connected. Connect GitHub once in the UI (OAuth or PAT) or set the GITHUB_TOKEN env var.',
@@ -131,6 +135,8 @@ export async function ensureRepo(
 /** Push files to owner/repo/branch as ONE commit (Git Data API). */
 export async function pushFilesToGitHub(opts: {
   token?: string;
+  /** Whose stored token the push uses (null = legacy/default). */
+  pairingId?: string | null;
   owner?: string;
   repo: string;
   branch?: string;
@@ -139,7 +145,7 @@ export async function pushFilesToGitHub(opts: {
   isPrivate?: boolean;
   description?: string;
 }): Promise<PushResult> {
-  const token = await resolveGitHubToken(opts.token);
+  const token = await resolveGitHubToken(opts.token, opts.pairingId ?? null);
   const octokit = new Octokit({ auth: token });
   const owner = opts.owner || (await getGitHubLogin(token));
   const branch = opts.branch || 'main';

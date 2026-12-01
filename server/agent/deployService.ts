@@ -59,8 +59,8 @@ export function getDeployJob(id: string): DeployJob | undefined {
  * Repo-aware (Feature A): deployHookConfigured is true when a per-repo
  * Render service record exists for the requested repo (any branch) OR
  * the legacy env hook is set. Without a repo it reflects the env hook
- * only. `pairingId` is part of the shared signature with the multi-user
- * slice (Feature B) — it does not change anything here yet.
+ * only. `pairingId` (Feature B) selects whose GitHub token the
+ * `githubConnected` check reads — null is the legacy/default user.
  */
 export async function deployStatus(opts?: {
   repo?: string;
@@ -71,7 +71,7 @@ export async function deployStatus(opts?: {
   renderApiConfigured: boolean;
   serviceUrlConfigured: boolean;
 }> {
-  const token = await getGitHubToken();
+  const token = await getGitHubToken(opts?.pairingId ?? null);
   let hookConfigured = Boolean(process.env.RENDER_DEPLOY_HOOK_URL);
   const repo = (opts?.repo || '').trim();
   if (!hookConfigured && repo) {
@@ -357,8 +357,10 @@ export function startDeploy(opts: {
   branch?: string;
   isPrivate?: boolean;
   commitMessage?: string;
-  /** Shared signature with the multi-user slice (Feature B) — the push
-   * still uses the legacy/default token until that slice lands. */
+  /** Whose GitHub token the push uses (Feature B, null = legacy/default).
+   * The token is resolved once, up front, and the whole deploy — push
+   * and Render trigger — runs under that pairing; no other pairing's
+   * token is ever consulted. */
   pairingId?: string | null;
 }): Promise<DeployJob> {
   const job: DeployJob = {
@@ -419,6 +421,7 @@ export function startDeploy(opts: {
       const { files, skipped } = await collectProjectDir(projectDir);
       if (!files.length) throw new Error('Project folder is empty — nothing to deploy.');
       const push = await pushFilesToGitHub({
+        pairingId: opts.pairingId ?? null,
         owner: ownerPart || undefined,
         repo: repoName,
         branch,

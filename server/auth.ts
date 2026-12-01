@@ -148,3 +148,56 @@ export function setServerAuthCookie(res: Response): void {
 export function clearServerAuthCookie(res: Response): void {
   res.clearCookie(SERVER_AUTH_COOKIE, { path: '/' });
 }
+
+// ---------------------------------------------------------------------------
+// Per-pairing id (multi-user GitHub, Feature B).
+//
+// A pairing id identifies ONE paired browser so each person who pairs with
+// the site gets their own GitHub token slot (see githubAuth.ts). It is
+// minted ONLY at pair time (POST /api/auth/pair) — never lazily — and is
+// a 128-bit random hex id stored in an HttpOnly cookie for 1 year.
+// Browsers paired BEFORE this change have no pairing cookie and keep the
+// legacy/default token path (pairingId null); Bearer-only API clients
+// (the app) likewise use the legacy token.
+//
+// SameSite=Lax, deliberately NOT Strict: the GitHub OAuth callback is a
+// cross-site top-level navigation from github.com back to this server,
+// and Strict cookies are NOT sent on such navigations — so a Strict
+// pairing cookie would be absent at exactly the moment the exchanged
+// token is stored, and the new browser's connect would land in the
+// legacy slot (overwriting the owner's token). Lax cookies ARE sent on
+// top-level GET navigations, so the callback carries the pairing id.
+// The pairing id is a slot selector, not a credential: every GitHub
+// route still requires the Strict auth cookie / Bearer token, so Lax
+// adds no exploitable surface (a cross-site request cannot authenticate
+// without the auth cookie, which stays Strict).
+// ---------------------------------------------------------------------------
+export const PAIRING_COOKIE = 'nexus_pair_id';
+const PAIRING_ID_RE = /^[0-9a-f]{32}$/;
+
+/** The request's pairing id, or null for legacy/default (no cookie or an
+ * invalid value — never throw on a bad cookie). */
+export function resolvePairingId(req: Request): string | null {
+  const raw = parseCookies(req)[PAIRING_COOKIE] || '';
+  return PAIRING_ID_RE.test(raw) ? raw : null;
+}
+
+/** Mint a pairing id and set the cookie. When the request already carries
+ * a valid pairing id (re-pairing the same browser), keep it — re-pairing
+ * must not silently move the browser to a fresh GitHub slot. Returns the
+ * pairing id in use. */
+export function setPairingIdCookie(req: Request, res: Response): string {
+  const existing = resolvePairingId(req);
+  const id = existing || crypto.randomBytes(16).toString('hex');
+  res.cookie(PAIRING_COOKIE, id, {
+    httpOnly: true,
+    sameSite: 'lax',
+    path: '/',
+    maxAge: 365 * 24 * 60 * 60 * 1000,
+  });
+  return id;
+}
+
+export function clearPairingIdCookie(res: Response): void {
+  res.clearCookie(PAIRING_COOKIE, { path: '/' });
+}
