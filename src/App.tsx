@@ -34,10 +34,12 @@ import {
   Square,
   ScrollText,
   ImagePlus,
-  LayoutDashboard
+  LayoutDashboard,
+  Volume2
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { chatWithAI, KeyMetadata } from './lib/gemini';
+import { speakReply, stopSpeaking, useSpeaking, sanitizeForSpeech } from './components/voiceTtsPlayer';
 import type { LucideIcon } from 'lucide-react';
 import { cn } from './lib/utils';
 import { PWAInstallButton } from './components/PWAInstallButton';
@@ -235,6 +237,22 @@ function thrownName(err: unknown): string | undefined {
 export default function App() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
+  // Voice calling Slice A — spoken replies.
+  // `speaking` is the shared player's live state (useSpeaking subscribes
+  // to the module store). `speakingMessageIndex` marks which bubble's
+  // speaker button is active. `lastVoiceTurnRef` is set when a mic
+  // transcript lands in the input and consumed when that turn starts:
+  // a turn that started by voice gets its reply spoken back, unless
+  // muted. `lastStreamedTextRef` holds the reply text as streamed (the
+  // finally block cannot read it from state — the last setMessages may
+  // not have rendered yet); `turnFailedRef` suppresses auto-play for
+  // error bubbles and stopped turns.
+  const speaking = useSpeaking();
+  const [speakingMessageIndex, setSpeakingMessageIndex] = useState<number | null>(null);
+  const [voiceReplyMuted, setVoiceReplyMuted] = useState(false);
+  const lastVoiceTurnRef = useRef(false);
+  const lastStreamedTextRef = useRef('');
+  const turnFailedRef = useRef(false);
   const [isLoading, setIsLoading] = useState(false);
   // Background job running under the current session (Jobs panel, or the
   // agent's queue_job tool). The chat turn's isLoading is FALSE while a job
@@ -576,6 +594,22 @@ export default function App() {
     });
   };
 
+  // Voice calling Slice A — play one agent message aloud (speaker button
+  // on the bubble). Tapping the active bubble's button stops playback.
+  // Failures stay silent: the text reply is already on screen.
+  const playMessageAloud = (index: number, text: string) => {
+    if (speaking && speakingMessageIndex === index) {
+      stopSpeaking();
+      setSpeakingMessageIndex(null);
+      return;
+    }
+    if (!sanitizeForSpeech(text)) return;
+    setSpeakingMessageIndex(index);
+    void speakReply(text)
+      .catch(() => undefined)
+      .finally(() => { setSpeakingMessageIndex((cur) => (cur === index ? null : cur)); });
+  };
+
   const handleSend = async (overrideText?: string | React.MouseEvent, options?: { bypassCache?: boolean }) => {
     const textToSend = typeof overrideText === 'string' ? overrideText : input;
     const trimmed = (textToSend || '').trim();
@@ -592,8 +626,14 @@ export default function App() {
       if (typeof overrideText !== 'string') stopCurrentTurn();
       return;
     }
-    if (!trimmed || cooldown > 0) return;
+    if (!trimmed || cooldown > 0) { lastVoiceTurnRef.current = false; return; }
     isSendingRef.current = true;
+    // Voice turn? Consumed here — the finally block closes over this
+    // local, so a transcript typed mid-turn arms the NEXT turn only.
+    const wasVoiceTurn = lastVoiceTurnRef.current;
+    lastVoiceTurnRef.current = false;
+    lastStreamedTextRef.current = '';
+    turnFailedRef.current = false;
 
     const userMessage: ChatMessage = { role: 'user', parts: [{ text: textToSend }] };
     const imageForThisTurn = attachedImage;
@@ -665,6 +705,7 @@ export default function App() {
       await chatWithAI(
         newMessages,
         (text, imageUrl) => {
+          lastStreamedTextRef.current = text;
           setMessages(prev => {
             const last = prev.at(-1);
             let updated: ChatMessage[];
@@ -788,6 +829,8 @@ export default function App() {
         }
       );
     } catch (err: unknown) {
+      // A failed or stopped turn never gets a spoken reply (see finally).
+      turnFailedRef.current = true;
       // Stopped by the user (Stop button / Browser-tab Take over): not an
       // error — no banner, no cooldown, no error bubble. If the turn was
       // stopped before any model text streamed, leave a short note so the
@@ -881,6 +924,31 @@ export default function App() {
           }).catch(() => {});
           return finalMsgs;
         });
+      }
+      // Voice calling Slice A — auto-play the reply when this turn
+      // started by voice: the user spoke, so the reply is spoken back.
+      // Only on a clean finish (not an error bubble, not a stopped
+      // turn), only when not muted, only when the reply has anything
+      // speakable (code-only replies stay silent). The conversationId +
+      // userText let the server record the voice turn in per-chat memory
+      // (POST /api/voice/speak). Failures stay silent — the text reply
+      // is already on screen. The model reply sits right after the user
+      // message in newMessages, so its bubble index is newMessages.length.
+      if (
+        wasVoiceTurn &&
+        !voiceReplyMuted &&
+        !turnFailedRef.current &&
+        sanitizeForSpeech(lastStreamedTextRef.current)
+      ) {
+        const replyIndex = newMessages.length;
+        const replyText = lastStreamedTextRef.current;
+        setSpeakingMessageIndex(replyIndex);
+        void speakReply(replyText, {
+          conversationId: sessionId,
+          userText: textToSend,
+        })
+          .catch(() => undefined)
+          .finally(() => { setSpeakingMessageIndex((cur) => (cur === replyIndex ? null : cur)); });
       }
     }
   };
@@ -1544,6 +1612,23 @@ export default function App() {
                 )}>
                   {m.parts[0]?.text || ''}
                 </div>
+                {/* Voice calling Slice A — speaker button on agent replies:
+                    tap to hear the reply spoken (tap again to stop). Error
+                    bubbles and empty replies get no button. */}
+                {m.role === 'model' && !m.isError && (m.parts[0]?.text || '').trim() && (
+                  <button
+                    onClick={() => { playMessageAloud(i, m.parts[0]?.text || ''); }}
+                    title={speaking && speakingMessageIndex === i ? 'Stop speaking' : 'Hear this reply spoken'}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 mt-0.5 rounded-lg text-[11px] font-medium text-slate-400 hover:text-slate-200 hover:bg-slate-800/80 transition-all w-fit"
+                  >
+                    {speaking && speakingMessageIndex === i ? (
+                      <Square className="w-3.5 h-3.5 text-indigo-400" />
+                    ) : (
+                      <Volume2 className="w-3.5 h-3.5 text-indigo-400" />
+                    )}
+                    <span>{speaking && speakingMessageIndex === i ? 'Stop' : 'শুনুন'}</span>
+                  </button>
+                )}
                 {m.imageUrl && (
                   <img src={m.imageUrl} className="rounded-xl w-full max-w-sm border border-slate-800 shadow-2xl" alt="Generated" />
                 )}
@@ -1855,7 +1940,14 @@ export default function App() {
               </button>
               <VoiceInput
                 disabled={isLoading || cooldown > 0}
-                onTranscript={(text) => { setInput((prev) => (prev ? prev + ' ' + text : text)); }}
+                speaking={speaking}
+                onStopSpeaking={() => { stopSpeaking(); setSpeakingMessageIndex(null); }}
+                voiceMuted={voiceReplyMuted}
+                onToggleVoiceMute={() => {
+                  if (!voiceReplyMuted) { stopSpeaking(); setSpeakingMessageIndex(null); }
+                  setVoiceReplyMuted(!voiceReplyMuted);
+                }}
+                onTranscript={(text) => { lastVoiceTurnRef.current = true; setInput((prev) => (prev ? prev + ' ' + text : text)); }}
               />
               <div className="px-3">
                 {/* Same Stop behaviour as the coding view: while ANY work
