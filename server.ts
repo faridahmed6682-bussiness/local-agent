@@ -35,6 +35,9 @@ import { deployHtmlFile } from './server/agent/websiteDeployer.ts';
 import { initModelChain, refreshCatalog, getChainForTask, catalogStatus, modelChainStatus } from './server/agent/modelChain.ts';
 import { wireNexusScheduler } from './server/agent/nexusTools.ts';
 import { readUserMemory, appendUserMemory, setUserMemory, loadChat, listChats, listProjects, cloneProject, exportBackup } from './server/agent/memory.ts';
+import { registerPersonaRoutes } from './server/agent/personaRoutes.ts';
+import { registerMemoryRoutes } from './server/agent/memoryRoutes.ts';
+import { registerHandoffRoutes } from './server/agent/handoffRoutes.ts';
 import { listVersions, restoreVersion } from './server/agent/versions.ts';
 import { readLessons } from './server/agent/lessons.ts';
 import { createJob, listJobs, getJob, cancelJob, startJobWorker, type Job } from './server/agent/jobs.ts';
@@ -1443,6 +1446,14 @@ service cloud.firestore {
     if (typeof append === 'string') { await appendUserMemory(append); return res.json({ success: true }); }
     return res.status(400).json({ error: 'Provide {append} or {content}.' });
   });
+
+  // ---- Chat agent (site phase): persona + durable memory + handoff ------
+  // Persona (same identity as the app), durable-memory status/sync, and
+  // cross-surface handoff. All under the /api requireServerAuth mount.
+  registerPersonaRoutes(app);
+  registerMemoryRoutes(app);
+  registerHandoffRoutes(app);
+
   app.get('/api/chats', async (_req, res) => { res.json({ chats: await listChats() }); });
   app.get('/api/chats/:id', async (req, res) => {
     const chat = await loadChat(req.params.id);

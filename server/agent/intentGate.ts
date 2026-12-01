@@ -13,6 +13,7 @@
 // session already has tool activity or the agent asked a question — the user
 // is continuing the build, not chatting.
 import { chatOnce, chatChain } from './llmClient.ts';
+import { buildBasePrompt, defaultSnapshot, loadPersona } from './persona.ts';
 
 export type Intent = 'casual' | 'task' | 'unclear';
 
@@ -149,6 +150,26 @@ export async function decideIntent(prompt: string, history: HistoryTurn[] = []):
   return classifyWithFastModel(prompt);
 }
 
-/** System prompt for the casual direct answer: one fast-model call, no tools. */
-export const CASUAL_SYSTEM =
-  'You are Nexus AI, a friendly assistant. Answer the user directly and briefly in the language they wrote in (Bengali if they wrote in Bengali, otherwise English). Do not call tools, do not write code, do not plan — just answer the question or reply to the greeting.';
+/** Casual-turn rule appended after the persona base prompt: plain chat,
+ * no tools, no code, no planning. The base prompt already carries the
+ * identity line, language rule, and memory — this only adds the turn's
+ * mode. Cheap model only (chatChain) — casual/chat never uses Hydrogen. */
+const CASUAL_SUFFIX =
+  'Answer the user directly and briefly in the language they wrote in (Bengali if they wrote in Bengali, otherwise English). Do not call tools, do not write code, do not plan — just answer the question or reply to the greeting.';
+
+/** System prompt for the casual direct answer: one fast-model call, no tools.
+ * Default snapshot (used when the persona cannot be loaded); prefer
+ * getCasualSystem() for the live persona. */
+export const CASUAL_SYSTEM = `${buildBasePrompt(defaultSnapshot())}\n\n${CASUAL_SUFFIX}`;
+
+/** System prompt for the casual direct answer with the live persona
+ * (data/persona.json, plus the Firestore identity doc when cloud is
+ * enabled). Never throws — falls back to CASUAL_SYSTEM. */
+export async function getCasualSystem(): Promise<string> {
+  try {
+    const snapshot = await loadPersona();
+    return `${buildBasePrompt(snapshot)}\n\n${CASUAL_SUFFIX}`;
+  } catch {
+    return CASUAL_SYSTEM;
+  }
+}

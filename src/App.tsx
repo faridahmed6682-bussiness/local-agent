@@ -73,6 +73,7 @@ import { SecretsModal } from './components/SecretsModal';
 import { LogsModal } from './components/LogsModal';
 import { AskQuestionModal, PendingQuestionPrompt } from './components/AskQuestionModal';
 import { SidebarDrawer } from './components/SidebarDrawer';
+import { AgentPanel } from './components/AgentPanel';
 import { GoogleAIStudioCoderView } from './components/GoogleAIStudioCoderView';
 import { getLocalKeys, restoreServerKeysFromLocal } from './lib/secretsManager';
 import { isStopRequest } from './lib/stopRequest';
@@ -158,6 +159,7 @@ export default function App() {
   const [showGitHubModal, setShowGitHubModal] = useState(false);
   const [showFirebaseModal, setShowFirebaseModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [showAgentPanel, setShowAgentPanel] = useState(false);
   const [showSecretsModal, setShowSecretsModal] = useState(false);
   const [showLogsModal, setShowLogsModal] = useState(false);
   const [activeKeysCount, setActiveKeysCount] = useState(0);
@@ -1188,6 +1190,7 @@ export default function App() {
           onOpenTools={() => { setShowToolsModal(true); }}
           onOpenLogs={() => { setShowLogsModal(true); }}
           onTogglePreview={() => { setShowCodePreview(!showCodePreview); }}
+          onOpenAgent={() => { setShowAgentPanel(true); }}
           activeKeysCount={activeKeysCount}
         />
 
@@ -1212,6 +1215,11 @@ export default function App() {
           onOpenSecrets={() => { setShowSecretsModal(true); }}
           onOpenGitHub={() => { setShowGitHubModal(true); }}
           onOpenFirebase={() => { setShowFirebaseModal(true); }}
+        />
+
+        <AgentPanel
+          isOpen={showAgentPanel}
+          onClose={() => { setShowAgentPanel(false); }}
         />
 
         <SecretsModal
@@ -2108,6 +2116,7 @@ export default function App() {
         onOpenTools={() => { setShowToolsModal(true); }}
         onOpenLogs={() => { setShowLogsModal(true); }}
         onTogglePreview={() => { setShowCodePreview(!showCodePreview); }}
+        onOpenAgent={() => { setShowAgentPanel(true); }}
         activeKeysCount={activeKeysCount}
       />
 
@@ -2132,6 +2141,11 @@ export default function App() {
         onOpenSecrets={() => { setShowSecretsModal(true); }}
         onOpenGitHub={() => { setShowGitHubModal(true); }}
         onOpenFirebase={() => { setShowFirebaseModal(true); }}
+      />
+
+      <AgentPanel
+        isOpen={showAgentPanel}
+        onClose={() => { setShowAgentPanel(false); }}
       />
 
       <SecretsModal

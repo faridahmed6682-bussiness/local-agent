@@ -7,7 +7,8 @@ import { matchSkillsForPrompt } from "./skillsRegistry.ts";
 import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage, type SystemInstructionOptions } from "./websiteDeployer.ts";
 import { routeTurnModel, turnReasoningEffort, classifyTask, pickPlanningEffort, planningChain, cheapChain, codingChain, chatOnce, chatChain, type PlanningEffort } from "./llmClient.ts";
 import { getRouterApiKey, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE } from "../router/keys.ts";
-import { decideIntent, CASUAL_SYSTEM } from "./intentGate.ts";
+import { decideIntent, getCasualSystem } from "./intentGate.ts";
+import { buildBasePrompt, loadPersona } from "./persona.ts";
 import { matchDirectCommand, resolveBrowserWork, getCachedToolResult, setCachedToolResult, applyDirectEdit } from "./directTools.ts";
 import { buildCacheKey, getBuildCacheEntry, setBuildCacheEntry, normalizeBuildPrompt, BUILD_CACHE_MAX_HTML_BYTES } from "./buildCache.ts";
 import { readUserMemory, saveChatTurn, loadChat, listProjects, listChats } from "./memory.ts";
@@ -3690,14 +3691,17 @@ export async function handleOrchestratedChat(
   }
   if (isConversationalPrompt) {
     try {
-      const mem = (systemOptions.memory || '').slice(0, 1500);
+      // Persona base prompt REPLACES the old first-1500-chars-of-memory.md
+      // injection: it already carries the durable facts (memory.md bullets
+      // + cloud userFacts) plus the identity line and voice rules.
+      // Cheap chain only (chatChain) — casual/chat never uses Hydrogen.
       // STEP 17 (P2/F6): answer from `lastMessage`, not the raw user text —
       // when this casual turn asked about an uploaded image, the vision
       // brief was appended to `lastMessage` above and the cheap model needs
       // it to answer (it cannot see the image). With no image the two are
       // identical, so plain casual turns are unchanged.
       const { text, model, usage } = await chatOnce({
-        system: CASUAL_SYSTEM + (mem ? `\n\nUSER MEMORY (durable facts):\n${mem}` : ''),
+        system: await getCasualSystem(),
         user: lastMessage,
         chain: chatChain(),
         maxTokens: 800,
@@ -3762,6 +3766,19 @@ export async function handleOrchestratedChat(
   }
   const allowTools = !isConversationalPrompt;
   systemOptions.conversational = isConversationalPrompt;
+
+  // Persona: loaded once per task turn (local data/persona.json, plus the
+  // Firestore identity doc when cloud is enabled). getNexusSystemInstruction
+  // prepends it to every agent-loop prompt (Gemini + OpenAI-compatible
+  // paths both read systemOptions) and skips its separate USER MEMORY
+  // section — the persona already carries those facts. Placed AFTER the
+  // casual early-return above, so casual turns pay for exactly one persona
+  // load (inside getCasualSystem) and task turns pay for one here.
+  // Never throws: on failure websiteDeployer falls back to the default
+  // persona (warm, "Nexus").
+  try {
+    systemOptions.personaPrompt = buildBasePrompt(await loadPersona());
+  } catch { /* persona unavailable — default persona applies */ }
 
   // STEP 3 (P0, continued): this turn reaches a model loop, so refresh the
   // rolling summary from the server-stored history (one cheap-model call,

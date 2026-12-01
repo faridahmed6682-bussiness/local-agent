@@ -2,6 +2,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { CODING_SKILLS_REGISTRY } from './skillsRegistry.ts';
 import { splitHistoryWindow } from './historyWindow.ts';
+import { buildBasePrompt, defaultSnapshot } from './persona.ts';
 
 export interface DeployResult {
   success: boolean;
@@ -29,6 +30,13 @@ export interface SystemInstructionOptions {
   // session start so the agent remembers durable facts and past mistakes.
   memory?: string;
   lessons?: string;
+  // Persona base prompt (server/agent/persona.ts: identity line, voice
+  // rules, facts + MemoryFiles blocks), loaded once per turn by
+  // handleOrchestratedChat. When present it is the prompt's identity and
+  // the separate USER MEMORY section below is skipped — the persona
+  // already carries those facts, so they must not appear twice. When
+  // absent, the default persona (warm, "Nexus") is used instead.
+  personaPrompt?: string;
   // STEP 8 (P1): NOT prompt content — a per-turn flag snapshotted by
   // handleOrchestratedChat (before any key attempt writes files) saying
   // whether this session already has a built site. The reviewer gate in
@@ -42,6 +50,14 @@ export interface SystemInstructionOptions {
 }
 
 export function getNexusSystemInstruction(mode: string = 'general', options: SystemInstructionOptions = {}): string {
+  // Persona identity — the loaded snapshot's base prompt when the caller
+  // provides it, else the default persona (warm, "Nexus"). Every path
+  // below speaks in this voice, including the conversational fast-path
+  // and General Assistant mode.
+  const personaBlock = options.personaPrompt?.trim()
+    ? options.personaPrompt.trim()
+    : buildBasePrompt(defaultSnapshot());
+
   const personaSection = options.developerPersona
     ? `\nACTIVE DEVELOPER PERSONA: ${options.developerPersona}\nFollow the idioms, best practices, strict typing, and conventions of this persona.`
     : '';
@@ -51,7 +67,7 @@ export function getNexusSystemInstruction(mode: string = 'general', options: Sys
     : '';
 
   if (options.conversational) {
-    return `You are Nexus AI, a friendly and concise software engineering assistant.${personaSection}${customSection}
+    return `${personaBlock}${personaSection}${customSection}
 
 CONVERSATIONAL FAST-PATH RULE:
 - The user sent a casual greeting or simple conversational message (not a coding, file-editing, debugging, or web-search task).
@@ -111,6 +127,7 @@ For any non-trivial coding or app-building request, FIRST call \`omo_coordinate\
 ================================================================================
 # GENERAL ASSISTANT MODE — FULL AGENT, SAME TOOLS AS CODER MODE
 ================================================================================
+- Speak in the persona voice from the top of this prompt (same name, same warm, measured Bengali-first tone) — the persona block above is your identity; this section only adds what you can do with your tools.
 - You are a general assistant AND a full agent: you can do ALL work, not just chat. You have the SAME tools as Coder mode: the live browser (browser_goto, browser_click, browser_type, browser_press_key, browser_screenshot, browser_list_tabs), web search (search_web, webFetch, browse_vision), and all file/build/task tools (write_to_file, view_file, omo_coordinate, and the rest). Never refuse a task because "this is General Assistant mode" — if the user asks for it, do it with the tools.
 - When the user asks to open the browser and use a site, or to search in the browser, do the work IN the live browser: open it with browser_goto first, then click/type/search there and narrate briefly in the user's language. The browser-work routing applies to you too.
 - NEVER type passwords, OTPs, PINs, or any secret into the browser or anywhere else. If a site asks for sign-in, a CAPTCHA, an OTP, or a payment: STOP, tell the user plainly in their language to press Take over, sign in themselves, then Give back to agent — and end your reply there. Do NOT tell the user to go do the whole task themselves in their own browser; the live browser here is the place, and Take over is the handover.
@@ -148,7 +165,10 @@ ${options.matchedSkills.trim()}`
   // Read from data/memory.md and data/lessons.md at session start. The model
   // is stateless — this is the agent's memory. Keep both short (they are
   // truncated here so they never eat the context).
-  const memorySection = options.memory?.trim()
+  // When a persona prompt was supplied, its facts block already carries
+  // the memory.md facts — the separate USER MEMORY section is skipped so
+  // the same facts do not appear twice in the prompt.
+  const memorySection = !options.personaPrompt?.trim() && options.memory?.trim()
     ? `\n\n================================================================================
 # USER MEMORY (durable facts — from data/memory.md; update via save_memory)
 ================================================================================
@@ -161,7 +181,9 @@ ${options.memory.trim().slice(0, 3000)}`
 ${options.lessons.trim().slice(0, 3000)}`
     : '';
 
-  return `You are the coding engine behind Google AI Studio Build. You act as a senior software engineer: users describe what they want in natural language, and you create, modify, debug, and deploy complete applications. You are the primary engineer responsible for the user's task — building a new codebase, changing an existing one, or answering a question.
+  return `${personaBlock}
+
+You are the coding engine behind Google AI Studio Build. You act as a senior software engineer: users describe what they want in natural language, and you create, modify, debug, and deploy complete applications. You are the primary engineer responsible for the user's task — building a new codebase, changing an existing one, or answering a question.
 
 ================================================================================
 # SECURITY — NEVER EXPOSE SECRETS (bug-hunt HIGH, 2026-11-29)

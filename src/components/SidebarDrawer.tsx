@@ -1,22 +1,24 @@
 import React, { useState, useEffect } from 'react';
-import { 
-  X, 
-  Plus, 
-  MessageSquare, 
+import {
+  X,
+  Plus,
+  MessageSquare,
   Trash2,
   Copy,
-  Settings, 
-  Key, 
-  Github, 
-  Flame, 
-  Wrench, 
-  ScrollText, 
-  Zap, 
-  Layout, 
+  Settings,
+  Key,
+  Github,
+  Flame,
+  Wrench,
+  ScrollText,
+  Zap,
+  Layout,
   ChevronRight,
-  Database
+  Database,
+  Bot,
+  Cloud
 } from 'lucide-react';
-import { getAllSessions, getSession, deleteSession, duplicateSession, ChatSession } from '../lib/db';
+import { getAllSessions, getSession, saveSession, deleteSession, duplicateSession, ChatSession } from '../lib/db';
 
 interface SidebarDrawerProps {
   isOpen: boolean;
@@ -31,6 +33,7 @@ interface SidebarDrawerProps {
   onOpenTools: () => void;
   onOpenLogs: () => void;
   onTogglePreview: () => void;
+  onOpenAgent?: () => void;
   activeKeysCount: number;
 }
 
@@ -47,9 +50,16 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
   onOpenTools,
   onOpenLogs,
   onTogglePreview,
+  onOpenAgent,
   activeKeysCount,
 }) => {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
+  // Cloud conversations from the app (via Firestore) — merged with the
+  // local IndexedDB list below. Empty when the handoff routes are not
+  // mounted yet or cloud is not configured; the local list still works.
+  const [cloudConvs, setCloudConvs] = useState<Array<{ id: string; title: string; updatedAtMs: number; source?: string }>>([]);
+  const [continuingId, setContinuingId] = useState<string | null>(null);
+  const [continueError, setContinueError] = useState<string | null>(null);
 
   const loadSessions = () => {
     getAllSessions()
@@ -57,11 +67,105 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
       .catch(() => {});
   };
 
+  const loadCloudConversations = () => {
+    fetch('/api/handoff/conversations')
+      .then(async (res) => {
+        // 404 = routes not mounted yet; any other non-OK is the same
+        // story for the drawer — local sessions still render.
+        if (!res.ok) return;
+        const d = await res.json().catch(() => ({}));
+        if (Array.isArray(d.conversations)) setCloudConvs(d.conversations);
+      })
+      .catch(() => {});
+  };
+
   useEffect(() => {
     if (isOpen) {
       loadSessions();
+      loadCloudConversations();
+      setContinueError(null);
     }
   }, [isOpen, currentSessionId]);
+
+  // Merged list, deduped by id: a conversation known both locally and in
+  // the cloud is one row (opens locally); a cloud-only row shows a
+  // Continue button. Newest first.
+  const localIds = new Set(sessions.map((s) => s.id));
+  const rows: Array<{
+    id: string;
+    title: string;
+    updatedAt: number;
+    source: 'local' | 'cloud' | 'both';
+    localSession: ChatSession | null;
+  }> = [
+    ...sessions.map((s) => ({
+      id: s.id,
+      title: s.title || 'Untitled Project',
+      updatedAt: s.updatedAt || s.createdAt || 0,
+      source: (cloudConvs.some((c) => c.id === s.id) ? 'both' : 'local') as 'local' | 'both',
+      localSession: s as ChatSession | null,
+    })),
+    ...cloudConvs
+      .filter((c) => !localIds.has(c.id))
+      .map((c) => ({
+        id: c.id,
+        title: c.title || 'Untitled Project',
+        updatedAt: c.updatedAtMs || 0,
+        source: 'cloud' as const,
+        localSession: null,
+      })),
+  ].sort((a, b) => b.updatedAt - a.updatedAt);
+
+  // Continue a cloud-only conversation on this site: the server copies it
+  // into a local site session (data/chats/<session>.json), then the chat
+  // is pulled down into IndexedDB so the app can open it like any local
+  // session. If the pull-down fails, an empty local copy under the same
+  // id is still saved — the server-side history stays, and the next turn
+  // continues from it.
+  const handleContinueCloud = async (e: React.MouseEvent, id: string) => {
+    e.stopPropagation();
+    setContinuingId(id);
+    setContinueError(null);
+    try {
+      const res = await fetch(`/api/handoff/${encodeURIComponent(id)}/continue`, { method: 'POST' });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok || !d.sessionId) throw new Error('continue failed');
+      const sessionId: string = d.sessionId;
+      let messages: any[] = [];
+      let chatTitle: string | undefined;
+      try {
+        const chatRes = await fetch(`/api/chats/${encodeURIComponent(sessionId)}`);
+        if (chatRes.ok) {
+          const chat = await chatRes.json().catch(() => null);
+          if (chat && Array.isArray(chat.messages)) {
+            chatTitle = typeof chat.title === 'string' ? chat.title : undefined;
+            messages = chat.messages.map((m: any) => ({
+              role: m.role === 'user' ? 'user' : 'model',
+              parts: [{ text: typeof m.text === 'string' ? m.text : '' }],
+              ...(m.role === 'model' ? { isFinished: true } : {}),
+            }));
+          }
+        }
+      } catch {
+        // Keep the empty local copy below.
+      }
+      await saveSession({
+        id: sessionId,
+        title: chatTitle || d.title || 'Untitled Project',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        messages,
+        mode: 'general',
+      });
+      loadSessions();
+      onSelectSession(sessionId);
+      onClose();
+    } catch {
+      setContinueError('চালিয়ে যাওয়া যায়নি — আবার চেষ্টা করুন।');
+    } finally {
+      setContinuingId(null);
+    }
+  };
 
   const handleDeleteSession = async (e: React.MouseEvent, id: string) => {
     e.stopPropagation();
@@ -163,57 +267,83 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
             <span>Recent Projects & Chats</span>
           </div>
 
-          {sessions.length === 0 ? (
+          {continueError && (
+            <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-[11px] leading-relaxed">
+              {continueError}
+            </div>
+          )}
+
+          {rows.length === 0 ? (
             <div className="p-4 text-center text-slate-500 text-[11px]">
               No past sessions saved. Start building!
             </div>
           ) : (
-            sessions.map((sess) => {
-              const isSelected = sess.id === currentSessionId;
+            rows.map((row) => {
+              const isSelected = row.localSession !== null && row.id === currentSessionId;
+              const isCloudOnly = row.source === 'cloud';
               return (
                 <div
-                  key={sess.id}
+                  key={row.id}
                   onClick={() => {
-                    onSelectSession(sess.id);
+                    if (isCloudOnly) return;
+                    onSelectSession(row.id);
                     onClose();
                   }}
-                  className={`group flex items-center justify-between p-2.5 rounded-xl cursor-pointer transition-all ${
-                    isSelected
-                      ? 'bg-indigo-600/20 text-indigo-300 border border-indigo-500/30'
-                      : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+                  className={`group flex items-center justify-between p-2.5 rounded-xl transition-all ${
+                    isCloudOnly
+                      ? 'text-slate-300 hover:bg-slate-800/80 hover:text-white cursor-default'
+                      : isSelected
+                        ? 'bg-indigo-600/20 text-indigo-300 border border-indigo-500/30 cursor-pointer'
+                        : 'text-slate-300 hover:bg-slate-800/80 hover:text-white cursor-pointer'
                   }`}
                 >
                   <div className="flex items-center gap-2.5 overflow-hidden">
-                    <MessageSquare className="w-3.5 h-3.5 flex-shrink-0 text-slate-400 group-hover:text-indigo-400" />
+                    {isCloudOnly ? (
+                      <Cloud className="w-3.5 h-3.5 flex-shrink-0 text-sky-400" />
+                    ) : (
+                      <MessageSquare className="w-3.5 h-3.5 flex-shrink-0 text-slate-400 group-hover:text-indigo-400" />
+                    )}
                     <span className="truncate text-xs font-medium">
-                      {sess.title || 'Untitled Project'}
+                      {row.title}
                     </span>
+                    {row.source === 'both' && (
+                      <span className="flex-shrink-0 text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30" title="অ্যাপেও আছে">
+                        অ্যাপ
+                      </span>
+                    )}
                   </div>
 
-                  {/* C-LOW-20: Clone/Delete must be reachable on a touch-only
-                      phone — hover doesn't exist there, so the buttons were
-                      invisible (opacity-0 until group-hover). Always show
-                      them on coarse pointers, and for the selected row. */}
-                  <div className={`flex items-center gap-0.5 transition-opacity ${
-                    isSelected
-                      ? 'opacity-100'
-                      : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100'
-                  }`}>
+                  {isCloudOnly ? (
                     <button
-                      onClick={(e) => handleCloneSession(e, sess.id)}
-                      className="p-1 text-slate-500 hover:text-indigo-400 rounded transition-opacity"
-                      title="Clone / remix this project"
+                      onClick={(e) => handleContinueCloud(e, row.id)}
+                      disabled={continuingId === row.id}
+                      className="flex-shrink-0 px-2 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-[11px] font-semibold transition-colors cursor-pointer"
+                      title="অ্যাপের এই কথোপকথনটি এখানে চালিয়ে যান"
                     >
-                      <Copy className="w-3.5 h-3.5" />
+                      {continuingId === row.id ? 'খোলা হচ্ছে…' : 'চালিয়ে যান'}
                     </button>
-                    <button
-                      onClick={(e) => handleDeleteSession(e, sess.id)}
-                      className="p-1 text-slate-500 hover:text-rose-400 rounded transition-opacity"
-                      title="Delete session"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
+                  ) : (
+                    <div className={`flex items-center gap-0.5 transition-opacity ${
+                      isSelected
+                        ? 'opacity-100'
+                        : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100'
+                    }`}>
+                      <button
+                        onClick={(e) => handleCloneSession(e, row.id)}
+                        className="p-1 text-slate-500 hover:text-indigo-400 rounded transition-opacity"
+                        title="Clone / remix this project"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        onClick={(e) => handleDeleteSession(e, row.id)}
+                        className="p-1 text-slate-500 hover:text-rose-400 rounded transition-opacity"
+                        title="Delete session"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
                 </div>
               );
             })
@@ -222,6 +352,16 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
 
         {/* Bottom Menu Items */}
         <div className="p-3 border-t border-slate-800 space-y-1 text-xs">
+          {onOpenAgent && (
+            <button
+              onClick={() => { onClose(); onOpenAgent(); }}
+              className="w-full flex items-center gap-2.5 p-2 rounded-xl text-slate-300 hover:bg-slate-800/80 hover:text-white transition-colors"
+            >
+              <Bot className="w-4 h-4 text-indigo-400" />
+              <span>অ্যাসিস্ট্যান্ট</span>
+            </button>
+          )}
+
           <button
             onClick={() => { onClose(); onOpenSecrets(); }}
             className="w-full flex items-center justify-between p-2 rounded-xl text-slate-300 hover:bg-slate-800/80 hover:text-white transition-colors"
