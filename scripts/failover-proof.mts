@@ -14,7 +14,49 @@
 //  6. Key-test HTML guard: parseJsonSafe returns null for an HTML body and the
 //     Bengali SERVER_WAKING_MESSAGE is shown instead of the raw SyntaxError.
 //  7. normalizeModelName accepts a live-discovered Gemini id.
+//  8. Orchestrator all-keys-429 rule (shouldDropGeminiModel).
+//  9-16. Unified persisted key-state store (failover Phase 2): success
+//     survives a simulated restart; 401 parks 24 h as 'limited'; 429 RPD
+//     parks until midnight Pacific; 429 RPM honours max(65, Retry-After);
+//     a corrupt key-state file is preserved and the store starts empty;
+//     the same key value via two pool ids is ONE entry (keyState level,
+//     router level, and orchestrator rehydrate level).
 import assert from 'node:assert';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
+// --- key-state backup -------------------------------------------------------
+// The proof's router tests now persist fake-key state to data/key-state.json
+// (failover Phase 2 wiring). Back it up up front and restore at the end so
+// the proof never leaves fake state behind — or clobbers real state.
+const KEY_STATE_PATH = path.resolve(process.cwd(), 'data/key-state.json');
+const KEY_STATE_DIR = path.dirname(KEY_STATE_PATH);
+let keyStateBackup: Buffer | null = null;
+let keyStateExisted = false;
+try {
+  keyStateBackup = await fs.readFile(KEY_STATE_PATH);
+  keyStateExisted = true;
+} catch { /* no key-state file yet */ }
+const corruptBefore = new Set(
+  (await fs.readdir(KEY_STATE_DIR).catch(() => [] as string[])).filter((f) => f.startsWith('key-state.json.corrupt-')),
+);
+async function restoreKeyStateBackup(): Promise<void> {
+  try {
+    if (keyStateExisted && keyStateBackup) {
+      await fs.mkdir(KEY_STATE_DIR, { recursive: true });
+      await fs.writeFile(KEY_STATE_PATH, keyStateBackup);
+    } else {
+      await fs.rm(KEY_STATE_PATH, { force: true });
+    }
+    // Remove any .corrupt-* files this proof run created.
+    const after = await fs.readdir(KEY_STATE_DIR).catch(() => [] as string[]);
+    for (const f of after) {
+      if (f.startsWith('key-state.json.corrupt-') && !corruptBefore.has(f)) {
+        await fs.rm(path.join(KEY_STATE_DIR, f), { force: true }).catch(() => {});
+      }
+    }
+  } catch { /* best-effort cleanup */ }
+}
 
 // --- Fake keys (obviously not real) ---------------------------------------
 process.env.GEMINI_API_KEYS = 'AIzaFAKEKEYONE,AIzaFAKEKEYTWO';
@@ -76,14 +118,19 @@ globalThis.fetch = (async (input: any, init?: any) => {
   throw new Error('Unexpected fetch: ' + url);
 }) as any;
 
-const { refreshCatalog, getChainForTask, nextAfterFailure, isModelExcluded } =
+const { refreshCatalog, getChainForTask, nextAfterFailure, isModelExcluded, nextMidnightPacificMs } =
   await import('../server/agent/modelChain.ts');
 const { routeChatCompletion } = await import('../server/router/index.ts');
 const { recordRouterKeyFailure, listRouterKeys, routerKeyStatus } =
   await import('../server/router/keys.ts');
 const { parseJsonSafe, SERVER_WAKING_MESSAGE } =
   await import('../src/components/SecretsModal.tsx');
-const { normalizeModelName, shouldDropGeminiModel } = await import('../server/agent/apiOrchestrator.ts');
+const { normalizeModelName, shouldDropGeminiModel, rehydrateKeyStats, getKeyPoolStatus } = await import('../server/agent/apiOrchestrator.ts');
+const {
+  getKeyState, listKeyStates, isKeyUsable,
+  recordKeySuccess: ksSuccess, recordKeyFailure: ksFailure,
+  resetKeyStateCacheForTests, keyFingerprint,
+} = await import('../server/agent/keyState.ts');
 
 let passed = 0;
 const ok = (name: string, fn: () => void) => { fn(); passed++; console.log(`  PASS ${name}`); };
@@ -184,6 +231,126 @@ ok('shouldDropGeminiModel: false until every key 429s, true once all have', () =
   assert.equal(shouldDropGeminiModel(new Set(['k1', 'k2', 'k3']), all), true);
   assert.equal(shouldDropGeminiModel(new Set(), new Set()), false);
 });
+
+// 9-16. Unified persisted key-state store (failover Phase 2) ------------------
+// Fake keys only. The real data/key-state.json (if any) was backed up at the
+// top of this script and is restored in the finally below, so the proof
+// never leaves fake state behind.
+const KS_ONE = 'AIzaFAKEKEYSTATEONE';
+const KS_401 = 'AIzaFAKEKEYSTATE401';
+const KS_RPD = 'gsk_FAKEKEYSTATERPD';
+const KS_RPM = 'AIzaFAKEKEYSTATERPM';
+const KS_SHARED = 'AIzaFAKEKEYSTATESHARED';
+const KS_ORCH = 'AIzaFAKEKEYSTATEORCH';
+try {
+  // 9. persist -> simulated restart -> state survives
+  await ksSuccess('gemini', KS_ONE);
+  await ksSuccess('gemini', KS_ONE);
+  let s = await getKeyState('gemini', KS_ONE);
+  assert.ok(s && s.totalRequests === 2 && s.usesToday === 2 && s.status === 'live');
+  resetKeyStateCacheForTests(); // simulated restart: drop the in-memory cache
+  s = await getKeyState('gemini', KS_ONE);
+  ok('keyState: success persists across a simulated restart', () => {
+    assert.ok(s && s.totalRequests === 2 && s.usesToday === 2 && s.status === 'live',
+      `expected 2 requests / live after reload, got ${JSON.stringify(s && { totalRequests: s.totalRequests, usesToday: s.usesToday, status: s.status })}`);
+  });
+
+  // 10. 401 -> status 'limited' with a 24 h park
+  const t401Before = Date.now();
+  await ksFailure('gemini', KS_401, { status: 401 });
+  const s401 = await getKeyState('gemini', KS_401);
+  const usable401 = await isKeyUsable('gemini', KS_401);
+  ok("keyState: 401 parks 24 h as 'limited' with the invalid-key label", () => {
+    assert.ok(s401);
+    assert.equal(s401!.status, 'limited');
+    assert.equal(s401!.lastError, 'Invalid API key — check the key');
+    assert.ok(s401!.cooldownUntil >= t401Before + 24 * 3600 * 1000 - 5000, `cooldownUntil ${s401!.cooldownUntil} too early`);
+    assert.ok(s401!.cooldownUntil <= Date.now() + 24 * 3600 * 1000 + 5000, `cooldownUntil ${s401!.cooldownUntil} too late`);
+    assert.equal(usable401, false);
+  });
+
+  // 11. 429 RPD -> cooldownUntil == next midnight Pacific
+  const expectedMidnight = nextMidnightPacificMs();
+  await ksFailure('groq', KS_RPD, { status: 429, message: 'Quota exceeded for quota metric generate_requests_per_day_per_project' });
+  const sRpd = await getKeyState('groq', KS_RPD);
+  console.log('  RPD cooldownUntil vs midnight Pacific:', sRpd?.cooldownUntil, 'vs', expectedMidnight);
+  ok('keyState: 429 RPD parks until midnight Pacific', () => {
+    assert.ok(sRpd);
+    assert.equal(sRpd!.status, 'limited');
+    assert.equal(sRpd!.limitKind, 'rpd');
+    assert.ok(Math.abs(sRpd!.cooldownUntil - expectedMidnight) < 2000,
+      `cooldownUntil ${sRpd!.cooldownUntil} != midnight Pacific ${expectedMidnight}`);
+  });
+
+  // 12. 429 RPM -> max(65, Retry-After) seconds (Retry-After 30 -> 65 s floor)
+  const tRpmBefore = Date.now();
+  await ksFailure('gemini', KS_RPM, { status: 429, retryAfter: '30', message: 'Quota exceeded for quota metric generate_requests_per_minute_per_project' });
+  const sRpm = await getKeyState('gemini', KS_RPM);
+  ok('keyState: 429 RPM honours max(65, Retry-After)', () => {
+    assert.ok(sRpm);
+    assert.equal(sRpm!.status, 'cooldown');
+    assert.equal(sRpm!.limitKind, 'rpm');
+    assert.ok(sRpm!.cooldownUntil >= tRpmBefore + 64_000 && sRpm!.cooldownUntil <= tRpmBefore + 67_000,
+      `cooldownUntil ${sRpm!.cooldownUntil} not ~65 s out`);
+  });
+
+  // 13. corrupt key-state file -> preserved + empty store + no crash
+  await fs.writeFile(KEY_STATE_PATH, '{not json!!!', 'utf-8');
+  resetKeyStateCacheForTests();
+  const afterCorrupt = await listKeyStates();
+  const corruptFiles = (await fs.readdir(KEY_STATE_DIR))
+    .filter((f) => f.startsWith('key-state.json.corrupt-') && !corruptBefore.has(f));
+  console.log('  corrupt backup file(s):', corruptFiles.join(', ') || '(none)');
+  ok('keyState: corrupt file is preserved, store starts empty, no crash', () => {
+    assert.equal(afterCorrupt.length, 0);
+    assert.ok(corruptFiles.length >= 1, 'expected a preserved .corrupt-* file');
+  });
+
+  // 14. same key value via two different ids maps to ONE state entry
+  await ksSuccess('gemini', KS_SHARED);
+  await ksSuccess('gemini', KS_SHARED);
+  const sharedFp = keyFingerprint(KS_SHARED);
+  const sharedEntries = (await listKeyStates()).filter((e) => e.fingerprint === sharedFp);
+  ok('keyState: same value via two ids is ONE entry', () => {
+    assert.equal(sharedEntries.length, 1, `expected 1 entry for ${sharedFp.slice(0, 12)}, got ${sharedEntries.length}`);
+    assert.equal(sharedEntries[0].totalRequests, 2);
+  });
+  // Router level: a failure recorded under the router-pool id for
+  // AIzaFAKEKEYONE lands in the store under the same value — still one entry.
+  const routerGemini = await listRouterKeys('gemini');
+  const rkOne = routerGemini.find((k) => k.key === 'AIzaFAKEKEYONE');
+  assert.ok(rkOne, 'expected AIzaFAKEKEYONE in the router pool');
+  await recordRouterKeyFailure(rkOne.id, 429, '120', 'rate limit');
+  const rkState = await getKeyState('gemini', 'AIzaFAKEKEYONE');
+  const rkEntries = (await listKeyStates()).filter((e) => e.fingerprint === keyFingerprint('AIzaFAKEKEYONE'));
+  ok('router failure persists to the unified store under the key value', () => {
+    assert.ok(rkState && rkState.status === 'cooldown' && rkState.cooldownUntil > Date.now());
+    assert.equal(rkEntries.length, 1);
+  });
+
+  // 15. orchestrator cold start: an RPD park recorded in the store is still
+  // a park after the in-memory stats are cold — both ids sharing the value.
+  await ksFailure('gemini', KS_ORCH, { status: 429, message: 'Quota exceeded for quota metric generate_requests_per_day_per_project' });
+  resetKeyStateCacheForTests(); // cold store: rehydrate must read from disk
+  const orchKeys = [
+    { id: 'orch-test-a', provider: 'gemini' as const, name: 'orch a', apiKey: KS_ORCH, model: 'gemini-4-hydrogen', isActive: true, rpmLimit: 15 },
+    { id: 'orch-test-b', provider: 'gemini' as const, name: 'orch b', apiKey: KS_ORCH, model: 'gemini-4-hydrogen', isActive: true, rpmLimit: 15 },
+  ];
+  await rehydrateKeyStats(orchKeys);
+  const orchStatus = getKeyPoolStatus(orchKeys);
+  const expectedMidnight2 = nextMidnightPacificMs();
+  ok('orchestrator rehydrate: RPD park survives restart, both ids parked', () => {
+    assert.equal(orchStatus.length, 2);
+    for (const st of orchStatus) {
+      assert.equal(st.status, 'cooldown');
+      assert.equal(st.limitKind, 'rpd');
+      assert.ok(st.dailyResetAt && Math.abs(st.dailyResetAt - expectedMidnight2) < 2000,
+        `dailyResetAt ${st.dailyResetAt} != midnight Pacific ${expectedMidnight2}`);
+    }
+  });
+} finally {
+  await restoreKeyStateBackup();
+}
 
 globalThis.fetch = realFetch;
 console.log(`\nFAILOVER PROOF: ${passed} checks passed, 0 failed.`);

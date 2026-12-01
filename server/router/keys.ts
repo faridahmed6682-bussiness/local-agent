@@ -26,6 +26,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
 import { classifyRateLimit, limitLabel, parseRetryAfter, type RateLimitKind } from '../agent/modelChain.ts';
+import { getKeyState, recordKeyFailure, recordKeySuccess, type KeyStateView } from '../agent/keyState.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const KEYS_FILE = path.join(DATA_DIR, 'router-keys.json');
@@ -143,6 +144,50 @@ const secretsUses = new Map<string, number>();
 // `invalidKey` flag. Cleared by a later success.
 const secretsInvalidKey = new Set<string>();
 
+// ---------------------------------------------------------------------------
+// Phase 2: persisted key state (server/agent/keyState.ts)
+// ---------------------------------------------------------------------------
+// The unified store is keyed by (provider + SHA-256 of the key value), so
+// the same value in the router pool, the secrets pool and env lists is ONE
+// entry. These overlays merge the persisted state with this process's
+// in-memory maps — the persisted value wins when it is newer (every
+// record* call below persists after updating memory), and a cold start
+// rehydrates purely from disk. A manually disabled key is parked for the
+// 30-day prune horizon here; enableKey() + a restart clears it (the
+// router pool loads once per process — see doLoadKeys).
+interface PersistedOverlay {
+  cooldownUntil: number;
+  limitKind: RateLimitKind | null;
+  lastError: string | undefined;
+  invalidKey: boolean;
+  uses: number;
+}
+
+async function persistedOverlay(
+  provider: RouterProvider,
+  apiKey: string,
+  mem: { cooldownUntil: number; uses: number; invalid: boolean },
+): Promise<PersistedOverlay> {
+  const persisted: KeyStateView | null = await getKeyState(provider, apiKey).catch(() => null);
+  if (!persisted) {
+    return { cooldownUntil: mem.cooldownUntil, limitKind: null, lastError: undefined, invalidKey: mem.invalid, uses: mem.uses };
+  }
+  const disabled = persisted.status === 'disabled';
+  return {
+    // A disabled key must never sort as ready: park it for the prune
+    // horizon (a restart re-applies it from the store until enableKey).
+    cooldownUntil: disabled
+      ? Math.max(mem.cooldownUntil, Date.now() + 30 * 24 * 3600 * 1000)
+      : Math.max(mem.cooldownUntil, persisted.cooldownUntil),
+    limitKind: persisted.limitKind,
+    lastError: disabled
+      ? (persisted.disabledReason || 'Key disabled')
+      : (persisted.lastError ?? undefined),
+    invalidKey: mem.invalid || disabled || (persisted.status === 'limited' && persisted.limitKind === null),
+    uses: Math.max(mem.uses, persisted.totalRequests),
+  };
+}
+
 /** True when at least one real provider key is configured (env, dashboard, or the synced secrets pool). */
 export async function hasAnyRouterKey(): Promise<boolean> {
   await loadKeys();
@@ -203,6 +248,17 @@ async function doLoadKeys(): Promise<void> {
       if (s?.key && s?.provider) add(s.provider, s.key, 'dashboard', s.id);
     }
   } catch { /* no dashboard keys yet */ }
+  // Phase 2: rehydrate each pool key's runtime state from the unified
+  // persisted store — a key parked until midnight Pacific (or 24 h for an
+  // invalid key) stays parked after a restart instead of coming back live.
+  for (const k of next) {
+    const overlay = await persistedOverlay(k.provider, k.key, { cooldownUntil: 0, uses: 0, invalid: false });
+    k.cooldownUntil = overlay.cooldownUntil;
+    k.limitKind = overlay.limitKind;
+    k.lastError = overlay.lastError;
+    k.invalidKey = overlay.invalidKey || undefined;
+    k.uses = overlay.uses;
+  }
   keys = next;
   keysLoaded = true;
 }
@@ -268,14 +324,25 @@ export async function listRouterKeys(provider: RouterProvider): Promise<RouterKe
   for (const s of (await readSecretsPool()).filter((x) => x.provider === provider)) {
     if (seen.has(s.apiKey)) continue;
     seen.add(s.apiKey);
+    // Phase 2: secrets keys are re-read from disk on every call, so their
+    // persisted park/use counts are overlaid here (a cold start rehydrates
+    // purely from the store — the in-memory maps start empty).
+    const overlay = await persistedOverlay(s.provider, s.apiKey, {
+      cooldownUntil: secretsCooldownUntil.get(s.id) || 0,
+      uses: secretsUses.get(s.id) || 0,
+      invalid: secretsInvalidKey.has(s.id),
+    });
     out.push({
       id: s.id,
       provider: s.provider,
       name: s.name || `${s.provider} key (secrets)`,
       key: s.apiKey,
       source: 'secrets',
-      cooldownUntil: secretsCooldownUntil.get(s.id) || 0,
-      uses: secretsUses.get(s.id) || 0,
+      cooldownUntil: overlay.cooldownUntil,
+      limitKind: overlay.limitKind,
+      lastError: overlay.lastError,
+      invalidKey: overlay.invalidKey || undefined,
+      uses: overlay.uses,
     });
   }
   out.sort((a, b) => (a.cooldownUntil > now ? 1 : 0) - (b.cooldownUntil > now ? 1 : 0) || a.uses - b.uses);
@@ -294,6 +361,11 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
     if (status === 401) {
       secretsCooldownUntil.set(keyId, Date.now() + 24 * 3600 * 1000);
       secretsInvalidKey.add(keyId);
+      // Phase 2: persist through the unified store (same value, any pool
+      // id → one entry). A failed persist must never break the chat path —
+      // the in-memory park above is already set.
+      const s = (await readSecretsPool()).find((x) => x.id === keyId);
+      if (s) await recordKeyFailure(s.provider, s.apiKey, { status, retryAfter, message }).catch((e) => { console.error('[router-keys] Failed to persist key failure state:', e); });
       return;
     }
     // 429: same rule as the router pool (RPD parks until midnight Pacific).
@@ -313,6 +385,8 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
     } else {
       secretsCooldownUntil.set(keyId, Date.now() + 60_000);
     }
+    const s = (await readSecretsPool()).find((x) => x.id === keyId);
+    if (s) await recordKeyFailure(s.provider, s.apiKey, { status, retryAfter, message }).catch((e) => { console.error('[router-keys] Failed to persist key failure state:', e); });
     return;
   }
   if (status === 429) {
@@ -339,6 +413,8 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
     k.cooldownUntil = Date.now() + 60_000;
     k.lastError = message ? message.slice(0, 120) : `HTTP ${status || 'error'}`;
   }
+  // Phase 2: persist through the unified store (see above).
+  await recordKeyFailure(k.provider, k.key, { status, retryAfter, message }).catch((e) => { console.error('[router-keys] Failed to persist key failure state:', e); });
 }
 
 export async function recordRouterKeySuccess(keyId: string): Promise<void> {
@@ -352,6 +428,10 @@ export async function recordRouterKeySuccess(keyId: string): Promise<void> {
     secretsUses.set(keyId, (secretsUses.get(keyId) || 0) + 1);
     secretsCooldownUntil.delete(keyId);
     secretsInvalidKey.delete(keyId);
+    // Phase 2: persist through the unified store (a failed persist must
+    // never break the chat path — the in-memory counters above are set).
+    const s = (await readSecretsPool()).find((x) => x.id === keyId);
+    if (s) await recordKeySuccess(s.provider, s.apiKey).catch((e) => { console.error('[router-keys] Failed to persist key success state:', e); });
     return;
   }
   k.uses++;
@@ -359,6 +439,8 @@ export async function recordRouterKeySuccess(keyId: string): Promise<void> {
   k.limitKind = null;
   k.lastError = undefined;
   k.invalidKey = undefined;
+  // Phase 2: persist through the unified store (see above).
+  await recordKeySuccess(k.provider, k.key).catch((e) => { console.error('[router-keys] Failed to persist key success state:', e); });
 }
 
 export async function routerKeyStatus(): Promise<RouterKeyStatus[]> {
@@ -384,17 +466,25 @@ export async function routerKeyStatus(): Promise<RouterKeyStatus[]> {
   // read-only here (managed in the Secrets panel, so no delete button —
   // the Dashboard only offers delete for source 'dashboard').
   for (const s of await readSecretsPool()) {
-    const cd = secretsCooldownUntil.get(s.id) || 0;
-    const invalid = secretsInvalidKey.has(s.id);
+    // Phase 2: overlay the persisted state (cold-start rehydrate + the
+    // unified use counts), same as listRouterKeys above.
+    const overlay = await persistedOverlay(s.provider, s.apiKey, {
+      cooldownUntil: secretsCooldownUntil.get(s.id) || 0,
+      uses: secretsUses.get(s.id) || 0,
+      invalid: secretsInvalidKey.has(s.id),
+    });
+    const cd = overlay.cooldownUntil;
+    const invalid = overlay.invalidKey;
     list.push({
       id: s.id,
       provider: s.provider,
       name: s.name || `${s.provider} key (secrets)`,
       source: 'secrets',
-      status: cd > now ? (invalid ? 'limited' : 'cooldown') : 'live',
-      limitLabel: invalid ? 'Invalid API key — check the key' : undefined,
+      status: cd > now ? (overlay.limitKind === 'rpd' || invalid ? 'limited' : 'cooldown') : 'live',
+      limitKind: overlay.limitKind,
+      limitLabel: overlay.lastError || (invalid ? 'Invalid API key — check the key' : undefined),
       retryInSec: cd > now ? Math.ceil((cd - now) / 1000) : undefined,
-      uses: secretsUses.get(s.id) || 0,
+      uses: overlay.uses,
     });
   }
   return list;
