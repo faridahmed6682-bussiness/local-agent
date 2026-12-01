@@ -383,6 +383,16 @@ async function readProviderKeysFromStores(provider: 'gemini' | 'groq'): Promise<
   return out;
 }
 
+/**
+ * Gemini keys from EVERY store (env lists, dashboard pool, secrets pool) —
+ * the voice Live proxy's key list. Same source as the chat chain, so a key
+ * added in any store works for live calls too. Values are used only to call
+ * Google; they are never logged, persisted, or sent to a client.
+ */
+export async function readGeminiKeysFromStores(): Promise<string[]> {
+  return readProviderKeysFromStores('gemini');
+}
+
 // Configured-provider free models.
 //
 // The live catalogs (FreeLLMAPI + OpenRouter) never list Gemini models —
