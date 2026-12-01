@@ -40,6 +40,7 @@ import { chatOnce, cheapChain } from './llmClient.ts';
 import { listRouterKeys, type RouterKey, type RouterProvider } from '../router/keys.ts';
 import { executeServerTool, type ToolExecutionContext } from './geminiService.ts';
 import { deployHtmlFile } from './websiteDeployer.ts';
+import type { SendEventFn } from './apiOrchestrator.ts';
 import { addLlmStep, costTierOfModel, estimateTokens, type TurnUsage } from './usage.ts';
 import {
   AIDER_EDIT_FORMAT_INSTRUCTIONS,
@@ -114,6 +115,11 @@ export function clearParallelBuildForSession(sessionId?: string): void {
   if (sessionId) parallelBuildRanSessions.delete(sessionId);
 }
 
+/** Narrow an untyped tool result to a string-keyed record. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
 // ---------------------------------------------------------------------------
 // Plan splitting
 // ---------------------------------------------------------------------------
@@ -174,7 +180,7 @@ export function splitPlanIntoParts(planText: string, maxParts: number = PARALLEL
     const chunked: BuildPart[] = [];
     for (let i = 0; i < found.length; i += perPart) {
       const files = found.slice(i, i + perPart);
-      chunked.push({ title: `Part ${chunked.length + 1}: ${files.join(', ')}`, files });
+      chunked.push({ title: `Part ${String(chunked.length + 1)}: ${files.join(', ')}`, files });
     }
     return chunked.slice(0, maxParts);
   }
@@ -226,8 +232,9 @@ export async function assignDistinctKeys(partCount: number): Promise<RouterKey[]
     let progressed = false;
     for (const list of perProvider) {
       if (assigned.length >= partCount) break;
+      if (round >= list.length) continue; // no key at this round — same as the old `k &&` guard
       const k = list[round];
-      if (k && !seen.has(k.id)) {
+      if (!seen.has(k.id)) {
         seen.add(k.id);
         assigned.push(k);
         progressed = true;
@@ -282,7 +289,7 @@ function coderUserPrompt(task: string, architecture: string, partIndex: number, 
     'Architecture (shared design — follow it):',
     architecture || '(no architecture spec — use sensible defaults matching the task)',
     '',
-    `YOUR PART (${partIndex + 1} of ${partCount}): ${part.title}`,
+    `YOUR PART (${String(partIndex + 1)} of ${String(partCount)}): ${part.title}`,
     'Files you must write (and nothing else):',
     ...part.files.map((f) => `- ${f}`),
     '',
@@ -321,7 +328,7 @@ export async function runParallelCoders(opts: {
   keys: RouterKey[];
   sessionId?: string;
   execCtx: ToolExecutionContext;
-  sendEvent?: (data: any) => void;
+  sendEvent?: SendEventFn;
   isCancelled?: () => boolean;
   coderFn?: CoderFn;
   /** Per-turn usage ledger — each coder's tokens are recorded on it as
@@ -347,14 +354,14 @@ export async function runParallelCoders(opts: {
   // (`parallel_coder_${i}_${Date.now()}`), so the same coder's launch /
   // progress / completion steps could never be correlated by the UI — each
   // update looked like a new step. One stable id per coder per run.
-  const stepIds = parts.map((_, i) => `parallel_coder_${i}_${startedAt}`);
+  const stepIds = parts.map((_, i) => `parallel_coder_${String(i)}_${String(startedAt)}`);
 
   // Background status only — workers never talk to the user.
   parts.forEach((part, i) => {
     onAgentStep?.({
       id: stepIds[i],
       kind: 'agent',
-      label: `Parallel coder ${i + 1}/${n} — ${part.title}`,
+      label: `Parallel coder ${String(i + 1)}/${String(n)} — ${part.title}`,
       detail: part.files.join(', '),
       status: 'running',
     });
@@ -381,17 +388,17 @@ export async function runParallelCoders(opts: {
   // old code destructured only {text, model} and dropped usage entirely).
   // Provider-reported when present; otherwise a character-count estimate
   // labelled as such. A rejected call reports nothing — never invented.
-  if (opts.usageLedger) {
+  const usageLedger = opts.usageLedger;
+  if (usageLedger) {
     settled.forEach((s, i) => {
       if (s.status !== 'fulfilled') return;
-      const v = (s as any).value;
-      if (!v) return;
+      const v = s.value;
       const u = v.usage;
-      addLlmStep(opts.usageLedger!, {
+      addLlmStep(usageLedger, {
         kind: 'llm', agent: 'parallel-coder', model: v.model, tier: costTierOfModel(v.model),
         promptTokens: u?.prompt_tokens ?? estimateTokens(v.userPrompt),
         completionTokens: u?.completion_tokens ?? estimateTokens(v.text),
-        estimated: !u, note: `parallel coder ${i + 1}/${n} — ${parts[i].title}`,
+        estimated: !u, note: `parallel coder ${String(i + 1)}/${String(n)} — ${parts[i].title}`,
       });
     });
   }
@@ -405,12 +412,15 @@ export async function runParallelCoders(opts: {
       cancelled: true,
       skippedFiles: parts.flatMap((p) => p.files),
       endedAt: Date.now(),
-      parts: parts.map((part, i) => ({
-        title: part.title, files: part.files, keyId: keys[i].id, provider: keys[i].provider,
-        model: settled[i].status === 'fulfilled' ? (settled[i] as any).value.model : 'unknown',
-        status: 'skipped' as const, durationMs: 0, startedAt, endedAt: Date.now(),
-        promptTokens: 0, completionTokens: 0, estimated: false,
-      })),
+      parts: parts.map((part, i) => {
+        const s = settled[i];
+        return {
+          title: part.title, files: part.files, keyId: keys[i].id, provider: keys[i].provider,
+          model: s.status === 'fulfilled' ? s.value.model : 'unknown',
+          status: 'skipped' as const, durationMs: 0, startedAt, endedAt: Date.now(),
+          promptTokens: 0, completionTokens: 0, estimated: false,
+        };
+      }),
     };
   }
 
@@ -441,39 +451,54 @@ export async function runParallelCoders(opts: {
     const key = keys[i];
     const s = settled[i];
     const durationMs = s.status === 'fulfilled'
-      ? (s as any).value.endedAt - (s as any).value.startedAt
+      ? s.value.endedAt - s.value.startedAt
       : 0;
     const base: ParallelCoderPartResult = {
       title: part.title, files: part.files, keyId: key.id, provider: key.provider,
-      model: s.status === 'fulfilled' ? (s as any).value.model : 'unknown',
+      model: s.status === 'fulfilled' ? s.value.model : 'unknown',
       status: 'failed', durationMs,
-      startedAt: s.status === 'fulfilled' ? (s as any).value.startedAt : startedAt,
-      endedAt: s.status === 'fulfilled' ? (s as any).value.endedAt : Date.now(),
-      promptTokens: s.status === 'fulfilled' ? ((s as any).value.usage?.prompt_tokens ?? estimateTokens((s as any).value.userPrompt)) : 0,
-      completionTokens: s.status === 'fulfilled' ? ((s as any).value.usage?.completion_tokens ?? estimateTokens((s as any).value.text || '')) : 0,
-      estimated: s.status === 'fulfilled' ? !(s as any).value.usage : false,
+      startedAt: s.status === 'fulfilled' ? s.value.startedAt : startedAt,
+      endedAt: s.status === 'fulfilled' ? s.value.endedAt : Date.now(),
+      promptTokens: s.status === 'fulfilled' ? (s.value.usage?.prompt_tokens ?? estimateTokens(s.value.userPrompt)) : 0,
+      completionTokens: s.status === 'fulfilled' ? (s.value.usage?.completion_tokens ?? estimateTokens(s.value.text || '')) : 0,
+      estimated: s.status === 'fulfilled' ? !s.value.usage : false,
     };
     if (s.status === 'rejected') {
       failedFiles.push(...part.files);
       partResults.push(base);
+      // PromiseRejectedResult.reason is `any` — narrow to unknown first.
+      // String() on a plain object would print '[object Object]', so only
+      // string/primitive/Error reasons are rendered; anything else falls
+      // back to the generic message (same fallback as before).
+      const reason: unknown = s.reason;
+      const reasonMessage = isRecord(reason) ? reason.message : undefined;
+      const reasonText = typeof reasonMessage === 'string' && reasonMessage
+        ? reasonMessage
+        : typeof reason === 'string' && reason
+          ? reason
+          : reason instanceof Error
+            ? reason.message || String(reason)
+            : (typeof reason === 'number' || typeof reason === 'boolean' || typeof reason === 'bigint') && reason
+              ? String(reason)
+              : 'coder call failed';
       onAgentStep?.({
         id: stepIds[i],
         kind: 'agent',
-        label: `Parallel coder ${i + 1}/${n} failed — ${part.title}`,
-        detail: String((s as any).reason?.message || (s as any).reason || 'coder call failed').slice(0, 120),
+        label: `Parallel coder ${String(i + 1)}/${String(n)} failed — ${part.title}`,
+        detail: reasonText.slice(0, 120),
         status: 'error',
         durationSec: Math.max(0.1, durationMs / 1000),
       });
       continue;
     }
-    const parsed = parseCoderOutput((s as any).value.text, part.files);
+    const parsed = parseCoderOutput(s.value.text, part.files);
     // Aider SEARCH/REPLACE blocks (diff-fenced): a worker may patch an
     // EXISTING file instead of rewriting it whole. Whole-file blocks win
     // when both formats cover the same file. An edit whose SEARCH text is
     // missing or ambiguous fails that file (exact-match only, per Aider —
     // no fuzzy apply), and the main agent finishes it.
     const aiderByFile = new Map<string, AiderEdit[]>();
-    for (const e of parseAiderEdits((s as any).value.text, part.files)) {
+    for (const e of parseAiderEdits(s.value.text, part.files)) {
       const list = aiderByFile.get(e.file) ?? [];
       list.push(e);
       aiderByFile.set(e.file, list);
@@ -485,7 +510,7 @@ export async function runParallelCoders(opts: {
         const edits = aiderByFile.get(f.replace(/^[/\\]+/, ''));
         if (edits?.length) {
           try {
-            const viewed: any = await executeServerTool(
+            const viewed: unknown = await executeServerTool(
               'view_file',
               { AbsolutePath: f },
               (a) => opts.sendEvent?.({ type: 'action', action: a }),
@@ -504,21 +529,24 @@ export async function runParallelCoders(opts: {
         continue;
       }
       try {
-        const res: any = await executeServerTool(
+        const res: unknown = await executeServerTool(
           'write_to_file',
           { TargetFile: f, CodeContent: content },
           (a) => opts.sendEvent?.({ type: 'action', action: a }),
           opts.execCtx,
         );
-        if (res?.error || res?.success === false) {
+        const resRecord: Record<string, unknown> = isRecord(res) ? res : {};
+        if (resRecord.error || resRecord.success === false) {
           failedFiles.push(f);
         } else {
           wroteAny = true;
-          writtenFiles.push(res.cleanPath || f);
+          const cleanPath = typeof resRecord.cleanPath === 'string' ? resRecord.cleanPath : undefined;
+          writtenFiles.push(cleanPath || f);
           if (/(^|\/)index\.html$/.test(f)) indexContent = content;
-          if (res.previewUrl && !previewUrl) {
-            previewUrl = res.previewUrl;
-            deployedHtml = res.deployedHtml;
+          const preview = typeof resRecord.previewUrl === 'string' ? resRecord.previewUrl : undefined;
+          if (preview && !previewUrl) {
+            previewUrl = preview;
+            deployedHtml = typeof resRecord.deployedHtml === 'string' ? resRecord.deployedHtml : undefined;
           }
         }
       } catch {
@@ -530,8 +558,8 @@ export async function runParallelCoders(opts: {
       id: stepIds[i],
       kind: 'agent',
       label: wroteAny
-        ? `Parallel coder ${i + 1}/${n} wrote ${part.files.filter((f) => !failedFiles.includes(f)).length}/${part.files.length} file(s)`
-        : `Parallel coder ${i + 1}/${n} wrote nothing — ${part.title}`,
+        ? `Parallel coder ${String(i + 1)}/${String(n)} wrote ${String(part.files.filter((f) => !failedFiles.includes(f)).length)}/${String(part.files.length)} file(s)`
+        : `Parallel coder ${String(i + 1)}/${String(n)} wrote nothing — ${part.title}`,
       detail: part.files.join(', '),
       status: wroteAny ? 'done' : 'error',
       durationSec: Math.max(0.1, durationMs / 1000),
@@ -582,7 +610,7 @@ export async function tryRunParallelBuild(opts: {
   architecture?: string;
   sessionId?: string;
   execCtx: ToolExecutionContext;
-  sendEvent?: (data: any) => void;
+  sendEvent?: SendEventFn;
   isCancelled?: () => boolean;
   coderFn?: CoderFn;
   usageLedger?: TurnUsage;
