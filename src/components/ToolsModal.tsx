@@ -23,6 +23,7 @@ import {
   Bot,
   Palette
 } from 'lucide-react';
+import type { LucideIcon } from 'lucide-react';
 import { DesignTools } from './DesignTools';
 
 interface ToolsModalProps {
@@ -37,8 +38,81 @@ const SANDBOX_STARTERS: Record<'python' | 'javascript' | 'typescript' | 'bash', 
   bash: 'echo "Workspace files:" && ls -la | head -n 10',
 };
 
+
+type ToolsTab = 'pipeline' | 'skills' | 'claw' | 'sandbox' | 'functions' | 'debug' | 'code' | 'build' | 'terminal' | 'git' | 'security' | 'search' | 'sql' | 'design';
+
+interface ToolsTabEntry {
+  id: ToolsTab;
+  label: string;
+  icon: LucideIcon;
+}
+
+// ---- /api/skills + /api/tools/* response shapes --------------------------
+// fetch().json() returns `any`; every access below goes through these
+// guards so a malformed payload degrades to a fallback instead of an
+// unsafe value flowing into state and the UI.
+interface SkillItem {
+  name: string;
+  category?: string;
+  description?: string;
+  instructions?: string;
+}
+
+interface RegisteredTool {
+  name: string;
+  description?: string;
+  /** JSON Schema for the tool's parameters (rendered verbatim). */
+  parameters?: unknown;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function asNumber(value: unknown): number | undefined {
+  return typeof value === 'number' ? value : undefined;
+}
+
+function asBoolean(value: unknown): boolean | undefined {
+  return typeof value === 'boolean' ? value : undefined;
+}
+
+function asStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  // The every-check proves every element is a string, so the array is a
+  // string array (Array.isArray narrowed `unknown` to `any[]` already).
+  if (!value.every((v) => typeof v === 'string')) return undefined;
+  return value;
+}
+
+function errorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'string') return err;
+  return 'Unknown error';
+}
+
+function isSkillItem(value: unknown): value is SkillItem {
+  return isRecord(value) && typeof value.name === 'string';
+}
+
+function asSkillItems(value: unknown): SkillItem[] {
+  return Array.isArray(value) ? value.filter(isSkillItem) : [];
+}
+
+function isRegisteredTool(value: unknown): value is RegisteredTool {
+  return isRecord(value) && typeof value.name === 'string';
+}
+
+function asRegisteredTools(value: unknown): RegisteredTool[] {
+  return Array.isArray(value) ? value.filter(isRegisteredTool) : [];
+}
+
 export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
-  const [activeTab, setActiveTab] = useState<'pipeline' | 'skills' | 'claw' | 'sandbox' | 'functions' | 'debug' | 'code' | 'build' | 'terminal' | 'git' | 'security' | 'search' | 'sql' | 'design'>('pipeline');
+  const [activeTab, setActiveTab] = useState<ToolsTab>('pipeline');
   const [command, setCommand] = useState('git status');
   const [clawTaskInput, setClawTaskInput] = useState('Build a real-time collaborative workspace with persistent local database');
   const [sandboxLang, setSandboxLang] = useState<'python' | 'javascript' | 'typescript' | 'bash'>('python');
@@ -52,27 +126,35 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
   const [output, setOutput] = useState<string | null>(null);
   const [isRunning, setIsRunning] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [skills, setSkills] = useState<any[]>([]);
-  const [registeredTools, setRegisteredTools] = useState<any[]>([]);
-  const [selectedSkill, setSelectedSkill] = useState<any>(null);
-  const [selectedTool, setSelectedTool] = useState<any>(null);
+  const [skills, setSkills] = useState<SkillItem[]>([]);
+  const [registeredTools, setRegisteredTools] = useState<RegisteredTool[]>([]);
+  const [selectedSkill, setSelectedSkill] = useState<SkillItem | null>(null);
+  const [selectedTool, setSelectedTool] = useState<RegisteredTool | null>(null);
 
   useEffect(() => {
-    if (isOpen) {
-      fetch('/api/skills')
-        .then(res => res.json())
-        .then(data => {
-          setSkills(data.skills || []);
-          setRegisteredTools(data.tools || []);
-          if (data.skills?.length > 0 && !selectedSkill) {
-            setSelectedSkill(data.skills[0]);
-          }
-          if (data.tools?.length > 0 && !selectedTool) {
-            setSelectedTool(data.tools[0]);
-          }
-        })
-        .catch(() => {});
-    }
+    if (!isOpen) return;
+    let cancelled = false;
+    const loadSkills = async () => {
+      try {
+        const res = await fetch('/api/skills');
+        const data: unknown = await res.json();
+        if (cancelled) return;
+        const body = isRecord(data) ? data : {};
+        const loadedSkills = asSkillItems(body.skills);
+        const loadedTools = asRegisteredTools(body.tools);
+        setSkills(loadedSkills);
+        setRegisteredTools(loadedTools);
+        // Keep the user's current selection; default to the first entry
+        // only when nothing is selected yet (functional update, so the
+        // selections are not effect dependencies).
+        setSelectedSkill((prev) => prev ?? (loadedSkills.length > 0 ? loadedSkills[0] : null));
+        setSelectedTool((prev) => prev ?? (loadedTools.length > 0 ? loadedTools[0] : null));
+      } catch {
+        // Skills list is best-effort — the modal works without it.
+      }
+    };
+    void loadSkills();
+    return () => { cancelled = true; };
   }, [isOpen]);
 
   if (!isOpen) return null;
@@ -87,10 +169,11 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ command }),
       });
-      const data = await res.json();
-      setOutput(data.stdout || data.stderr || data.output || 'Command finished with no output.');
-    } catch (err: any) {
-      setOutput(`Error: ${err.message}`);
+      const data: unknown = await res.json();
+      const body = isRecord(data) ? data : {};
+      setOutput(asString(body.stdout) || asString(body.stderr) || asString(body.output) || 'Command finished with no output.');
+    } catch (err: unknown) {
+      setOutput(`Error: ${errorMessage(err)}`);
     } finally {
       setIsRunning(false);
     }
@@ -106,10 +189,11 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pattern: grepPattern }),
       });
-      const data = await res.json();
-      setOutput((data.matches && data.matches.length > 0) ? data.matches.join('\n') : 'No matches found.');
-    } catch (err: any) {
-      setOutput(`Error: ${err.message}`);
+      const data: unknown = await res.json();
+      const matches = asStringArray(isRecord(data) ? data.matches : undefined);
+      setOutput(matches && matches.length > 0 ? matches.join('\n') : 'No matches found.');
+    } catch (err: unknown) {
+      setOutput(`Error: ${errorMessage(err)}`);
     } finally {
       setIsRunning(false);
     }
@@ -125,10 +209,11 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pattern: globPattern }),
       });
-      const data = await res.json();
-      setOutput((data.files && data.files.length > 0) ? data.files.join('\n') : 'No matching files found.');
-    } catch (err: any) {
-      setOutput(`Error: ${err.message}`);
+      const data: unknown = await res.json();
+      const files = asStringArray(isRecord(data) ? data.files : undefined);
+      setOutput(files && files.length > 0 ? files.join('\n') : 'No matching files found.');
+    } catch (err: unknown) {
+      setOutput(`Error: ${errorMessage(err)}`);
     } finally {
       setIsRunning(false);
     }
@@ -139,10 +224,11 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
     setOutput(null);
     try {
       const res = await fetch('/api/tools/verify-build', { method: 'POST' });
-      const data = await res.json();
-      setOutput(data.success ? `✓ TypeScript & Vite Build Passed!\n\n${data.buildOutput}` : `✗ Verification Failed:\n${data.error}\n${data.output}`);
-    } catch (err: any) {
-      setOutput(`Error: ${err.message}`);
+      const data: unknown = await res.json();
+      const body = isRecord(data) ? data : {};
+      setOutput(asBoolean(body.success) ? `✓ TypeScript & Vite Build Passed!\n\n${asString(body.buildOutput) ?? ''}` : `✗ Verification Failed:\n${asString(body.error) ?? ''}\n${asString(body.output) ?? ''}`);
+    } catch (err: unknown) {
+      setOutput(`Error: ${errorMessage(err)}`);
     } finally {
       setIsRunning(false);
     }
@@ -153,10 +239,11 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
     setOutput(null);
     try {
       const res = await fetch('/api/tools/git-status', { method: 'POST' });
-      const data = await res.json();
-      setOutput(`Branch: ${data.branch}\nStatus:\n${data.status}`);
-    } catch (err: any) {
-      setOutput(`Error: ${err.message}`);
+      const data: unknown = await res.json();
+      const body = isRecord(data) ? data : {};
+      setOutput(`Branch: ${asString(body.branch) ?? ''}\nStatus:\n${asString(body.status) ?? ''}`);
+    } catch (err: unknown) {
+      setOutput(`Error: ${errorMessage(err)}`);
     } finally {
       setIsRunning(false);
     }
@@ -167,10 +254,11 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
     setOutput(null);
     try {
       const res = await fetch('/api/tools/git-diff', { method: 'POST' });
-      const data = await res.json();
-      setOutput(data.diff || 'No uncommitted changes detected.');
-    } catch (err: any) {
-      setOutput(`Error: ${err.message}`);
+      const data: unknown = await res.json();
+      const body = isRecord(data) ? data : {};
+      setOutput(asString(body.diff) || 'No uncommitted changes detected.');
+    } catch (err: unknown) {
+      setOutput(`Error: ${errorMessage(err)}`);
     } finally {
       setIsRunning(false);
     }
@@ -181,10 +269,10 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
     setOutput(null);
     try {
       const res = await fetch('/api/tools/detect-secrets', { method: 'POST' });
-      const data = await res.json();
+      const data: unknown = await res.json();
       setOutput(JSON.stringify(data, null, 2));
-    } catch (err: any) {
-      setOutput(`Error: ${err.message}`);
+    } catch (err: unknown) {
+      setOutput(`Error: ${errorMessage(err)}`);
     } finally {
       setIsRunning(false);
     }
@@ -200,10 +288,10 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query: searchQuery }),
       });
-      const data = await res.json();
+      const data: unknown = await res.json();
       setOutput(JSON.stringify(data, null, 2));
-    } catch (err: any) {
-      setOutput(`Error: ${err.message}`);
+    } catch (err: unknown) {
+      setOutput(`Error: ${errorMessage(err)}`);
     } finally {
       setIsRunning(false);
     }
@@ -219,10 +307,10 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query: sqlQuery }),
       });
-      const data = await res.json();
+      const data: unknown = await res.json();
       setOutput(JSON.stringify(data, null, 2));
-    } catch (err: any) {
-      setOutput(`Error: ${err.message}`);
+    } catch (err: unknown) {
+      setOutput(`Error: ${errorMessage(err)}`);
     } finally {
       setIsRunning(false);
     }
@@ -238,16 +326,20 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ language: sandboxLang, code: sandboxCode }),
       });
-      const data = await res.json();
+      const data: unknown = await res.json();
+      const body = isRecord(data) ? data : {};
+      const stdout = asString(body.stdout);
+      const stderr = asString(body.stderr);
+      const runError = asString(body.error);
       const summary = [
-        `[${data.language?.toUpperCase() || sandboxLang.toUpperCase()} Sandbox] exitCode=${data.exitCode ?? (data.success ? 0 : 1)} (${data.durationMs ?? 0}ms)`,
-        data.stdout ? `\n--- STDOUT ---\n${data.stdout}` : '',
-        data.stderr ? `\n--- STDERR ---\n${data.stderr}` : '',
-        data.error ? `\n--- ERROR ---\n${data.error}` : '',
+        `[${asString(body.language)?.toUpperCase() ?? sandboxLang.toUpperCase()} Sandbox] exitCode=${String(asNumber(body.exitCode) ?? (asBoolean(body.success) ? 0 : 1))} (${String(asNumber(body.durationMs) ?? 0)}ms)`,
+        stdout ? `\n--- STDOUT ---\n${stdout}` : '',
+        stderr ? `\n--- STDERR ---\n${stderr}` : '',
+        runError ? `\n--- ERROR ---\n${runError}` : '',
       ].filter(Boolean).join('\n');
       setOutput(summary || 'Execution completed with empty output.');
-    } catch (err: any) {
-      setOutput(`Error: ${err.message}`);
+    } catch (err: unknown) {
+      setOutput(`Error: ${errorMessage(err)}`);
     } finally {
       setIsRunning(false);
     }
@@ -267,10 +359,10 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
           runTypeCheck: true,
         }),
       });
-      const data = await res.json();
+      const data: unknown = await res.json();
       setOutput(JSON.stringify(data, null, 2));
-    } catch (err: any) {
-      setOutput(`Error: ${err.message}`);
+    } catch (err: unknown) {
+      setOutput(`Error: ${errorMessage(err)}`);
     } finally {
       setIsRunning(false);
     }
@@ -285,10 +377,10 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ runNetworkCheck: true }),
       });
-      const data = await res.json();
+      const data: unknown = await res.json();
       setOutput(JSON.stringify(data, null, 2));
-    } catch (err: any) {
-      setOutput(`Error: ${err.message}`);
+    } catch (err: unknown) {
+      setOutput(`Error: ${errorMessage(err)}`);
     } finally {
       setIsRunning(false);
     }
@@ -299,10 +391,10 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
     setOutput(null);
     try {
       const res = await fetch('/api/tools/claw-status');
-      const data = await res.json();
+      const data: unknown = await res.json();
       setOutput(JSON.stringify(data, null, 2));
-    } catch (err: any) {
-      setOutput(`Error: ${err.message}`);
+    } catch (err: unknown) {
+      setOutput(`Error: ${errorMessage(err)}`);
     } finally {
       setIsRunning(false);
     }
@@ -317,10 +409,10 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'capabilities' }),
       });
-      const data = await res.json();
+      const data: unknown = await res.json();
       setOutput(JSON.stringify(data, null, 2));
-    } catch (err: any) {
-      setOutput(`Error: ${err.message}`);
+    } catch (err: unknown) {
+      setOutput(`Error: ${errorMessage(err)}`);
     } finally {
       setIsRunning(false);
     }
@@ -336,10 +428,10 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ task: clawTaskInput }),
       });
-      const data = await res.json();
+      const data: unknown = await res.json();
       setOutput(JSON.stringify(data, null, 2));
-    } catch (err: any) {
-      setOutput(`Error: ${err.message}`);
+    } catch (err: unknown) {
+      setOutput(`Error: ${errorMessage(err)}`);
     } finally {
       setIsRunning(false);
     }
@@ -355,10 +447,10 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ goal: clawTaskInput }),
       });
-      const data = await res.json();
+      const data: unknown = await res.json();
       setOutput(JSON.stringify(data, null, 2));
-    } catch (err: any) {
-      setOutput(`Error: ${err.message}`);
+    } catch (err: unknown) {
+      setOutput(`Error: ${errorMessage(err)}`);
     } finally {
       setIsRunning(false);
     }
@@ -369,10 +461,10 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
     setOutput(null);
     try {
       const res = await fetch('/api/tools/clawhip?action=list');
-      const data = await res.json();
+      const data: unknown = await res.json();
       setOutput(JSON.stringify(data, null, 2));
-    } catch (err: any) {
-      setOutput(`Error: ${err.message}`);
+    } catch (err: unknown) {
+      setOutput(`Error: ${errorMessage(err)}`);
     } finally {
       setIsRunning(false);
     }
@@ -388,10 +480,10 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ task: clawTaskInput }),
       });
-      const data = await res.json();
+      const data: unknown = await res.json();
       setOutput(JSON.stringify(data, null, 2));
-    } catch (err: any) {
-      setOutput(`Error: ${err.message}`);
+    } catch (err: unknown) {
+      setOutput(`Error: ${errorMessage(err)}`);
     } finally {
       setIsRunning(false);
     }
@@ -399,7 +491,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
 
   const copyOutput = () => {
     if (!output) return;
-    navigator.clipboard.writeText(output);
+    void navigator.clipboard.writeText(output);
     setCopied(true);
     setTimeout(() => { setCopied(false); }, 2000);
   };
@@ -430,12 +522,12 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
 
         {/* Tab Navigation */}
         <div className="px-5 pt-3 border-b border-slate-800 flex gap-2 overflow-x-auto text-xs">
-          {[
+          {([
             { id: 'pipeline', label: 'ওয়ার্কফ্লো পাইপলাইন (Pipeline)', icon: Network },
-            { id: 'skills', label: `Skills (${skills.length})`, icon: Sparkles },
+            { id: 'skills', label: `Skills (${String(skills.length)})`, icon: Sparkles },
             { id: 'claw', label: 'Claw & OmO', icon: Cpu },
             { id: 'sandbox', label: 'Code Sandbox', icon: Code2 },
-            { id: 'functions', label: `Functions (${registeredTools.length})`, icon: Braces },
+            { id: 'functions', label: `Functions (${String(registeredTools.length)})`, icon: Braces },
             { id: 'debug', label: 'Debug & Diff', icon: Bug },
             { id: 'code', label: 'Grep & Find', icon: FileSearch },
             { id: 'build', label: 'Build & Lint', icon: Hammer },
@@ -445,12 +537,12 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
             { id: 'search', label: 'Web Search', icon: Search },
             { id: 'sql', label: 'SQL', icon: Database },
             { id: 'design', label: 'Design Utilities', icon: Palette },
-          ].map((tab) => {
+          ] as ToolsTabEntry[]).map((tab) => {
             const Icon = tab.icon;
             return (
               <button
                 key={tab.id}
-                onClick={() => { setActiveTab(tab.id as any); setOutput(null); }}
+                onClick={() => { setActiveTab(tab.id); setOutput(null); }}
                 className={`pb-2.5 px-3 font-semibold border-b-2 transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
                   activeTab === tab.id ? 'border-indigo-500 text-indigo-400' : 'border-transparent text-slate-400 hover:text-slate-200'
                 }`}
@@ -614,7 +706,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                     <div className="pt-2 border-t border-slate-800/80">
                       <div className="text-[10px] font-bold text-slate-400 uppercase mb-1.5">Registered Server Tools ({registeredTools.length}):</div>
                       <div className="flex flex-wrap gap-1.5">
-                        {registeredTools.map((t: any) => (
+                        {registeredTools.map((t) => (
                           <span key={t.name} className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-[10px] font-mono text-sky-300">
                             {t.name}
                           </span>
@@ -649,7 +741,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
               {/* Quick Diagnostic & Status Buttons */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                 <button
-                  onClick={runClawDoctor}
+                  onClick={() => void runClawDoctor()}
                   disabled={isRunning}
                   className="p-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-left transition-all cursor-pointer group"
                 >
@@ -661,7 +753,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                 </button>
 
                 <button
-                  onClick={runClawStatus}
+                  onClick={() => void runClawStatus()}
                   disabled={isRunning}
                   className="p-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-left transition-all cursor-pointer group"
                 >
@@ -673,7 +765,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                 </button>
 
                 <button
-                  onClick={runClawAcp}
+                  onClick={() => void runClawAcp()}
                   disabled={isRunning}
                   className="p-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-left transition-all cursor-pointer group"
                 >
@@ -685,7 +777,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                 </button>
 
                 <button
-                  onClick={runClawhip}
+                  onClick={() => void runClawhip()}
                   disabled={isRunning}
                   className="p-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-left transition-all cursor-pointer group"
                 >
@@ -712,7 +804,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
 
                 <div className="flex flex-wrap gap-2 justify-end">
                   <button
-                    onClick={runOmo}
+                    onClick={() => void runOmo()}
                     disabled={isRunning || !clawTaskInput.trim()}
                     className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl font-semibold flex items-center gap-1.5 text-xs cursor-pointer"
                     title="Orchestrate Architect -> Executor -> Reviewer"
@@ -722,7 +814,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                   </button>
 
                   <button
-                    onClick={runOmx}
+                    onClick={() => void runOmx()}
                     disabled={isRunning || !clawTaskInput.trim()}
                     className="px-3.5 py-2 bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white rounded-xl font-semibold flex items-center gap-1.5 text-xs cursor-pointer"
                     title="Generate 3-phase structured execution protocol"
@@ -732,7 +824,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                   </button>
 
                   <button
-                    onClick={runLazyCodex}
+                    onClick={() => void runLazyCodex()}
                     disabled={isRunning || !clawTaskInput.trim()}
                     className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-xl font-semibold flex items-center gap-1.5 text-xs cursor-pointer"
                     title="Run Gajae-Code / LazyCodex self-healing engine"
@@ -784,7 +876,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
               />
               <div className="flex justify-end">
                 <button
-                  onClick={runSandbox}
+                  onClick={() => void runSandbox()}
                   disabled={isRunning}
                   className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl font-semibold flex items-center gap-1.5 cursor-pointer"
                 >
@@ -798,7 +890,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
           {activeTab === 'functions' && (
             <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
               <div className="md:col-span-5 space-y-1.5 max-h-[420px] overflow-y-auto pr-1">
-                {registeredTools.map((tool: any) => (
+                {registeredTools.map((tool) => (
                   <button
                     key={tool.name}
                     onClick={() => { setSelectedTool(tool); }}
@@ -854,7 +946,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                   className="flex-1 min-w-[200px] bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
                 />
                 <button
-                  onClick={runDebugAnalyze}
+                  onClick={() => void runDebugAnalyze()}
                   disabled={isRunning || !debugErrorLog.trim()}
                   className="px-4 py-2 bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white rounded-xl font-semibold flex items-center gap-1.5 cursor-pointer"
                 >
@@ -862,7 +954,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                   <span>Analyze Error & Diagnostics</span>
                 </button>
                 <button
-                  onClick={runGitDiff}
+                  onClick={() => void runGitDiff()}
                   disabled={isRunning}
                   className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 rounded-xl font-medium flex items-center gap-1.5 cursor-pointer"
                 >
@@ -882,11 +974,11 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                     type="text"
                     value={grepPattern}
                     onChange={(e) => { setGrepPattern(e.target.value); }}
-                    onKeyDown={(e) => e.key === 'Enter' && runGrep()}
+                    onKeyDown={(e) => { if (e.key === 'Enter') void runGrep(); }}
                     className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
                   />
                   <button
-                    onClick={runGrep}
+                    onClick={() => void runGrep()}
                     disabled={isRunning}
                     className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-semibold flex items-center gap-1.5 cursor-pointer"
                   >
@@ -903,11 +995,11 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                     type="text"
                     value={globPattern}
                     onChange={(e) => { setGlobPattern(e.target.value); }}
-                    onKeyDown={(e) => e.key === 'Enter' && runGlob()}
+                    onKeyDown={(e) => { if (e.key === 'Enter') void runGlob(); }}
                     className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
                   />
                   <button
-                    onClick={runGlob}
+                    onClick={() => void runGlob()}
                     disabled={isRunning}
                     className="px-4 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-white rounded-xl font-semibold flex items-center gap-1.5 cursor-pointer"
                   >
@@ -923,7 +1015,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
             <div className="space-y-3">
               <p className="text-slate-400">Run dual verification: TypeScript type check (<code className="text-indigo-300">tsc --noEmit</code>) + production Vite build (<code className="text-indigo-300">npm run build</code>).</p>
               <button
-                onClick={runVerifyBuild}
+                onClick={() => void runVerifyBuild()}
                 disabled={isRunning}
                 className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-xl font-semibold flex items-center gap-2 cursor-pointer"
               >
@@ -941,12 +1033,12 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                   type="text"
                   value={command}
                   onChange={(e) => { setCommand(e.target.value); }}
-                  onKeyDown={(e) => e.key === 'Enter' && runBash()}
+                  onKeyDown={(e) => { if (e.key === 'Enter') void runBash(); }}
                   placeholder="e.g. ls -la, git status, npm run build"
                   className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
                 />
                 <button
-                  onClick={runBash}
+                  onClick={() => void runBash()}
                   disabled={isRunning}
                   className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
                 >
@@ -960,7 +1052,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
           {activeTab === 'git' && (
             <div className="flex gap-2.5 flex-wrap">
               <button
-                onClick={runGitStatus}
+                onClick={() => void runGitStatus()}
                 disabled={isRunning}
                 className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 rounded-xl font-medium flex items-center gap-1.5 cursor-pointer"
               >
@@ -968,7 +1060,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                 <span>Git Status</span>
               </button>
               <button
-                onClick={runGitDiff}
+                onClick={() => void runGitDiff()}
                 disabled={isRunning}
                 className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 rounded-xl font-medium flex items-center gap-1.5 cursor-pointer"
               >
@@ -982,7 +1074,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
             <div className="space-y-2">
               <p className="text-slate-400">Scan project source tree for exposed secrets, API keys, or hardcoded credentials.</p>
               <button
-                onClick={runSecurityScan}
+                onClick={() => void runSecurityScan()}
                 disabled={isRunning}
                 className="px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-xl font-semibold flex items-center gap-2 cursor-pointer"
               >
@@ -1000,11 +1092,11 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                   type="text"
                   value={searchQuery}
                   onChange={(e) => { setSearchQuery(e.target.value); }}
-                  onKeyDown={(e) => e.key === 'Enter' && runWebSearch()}
+                  onKeyDown={(e) => { if (e.key === 'Enter') void runWebSearch(); }}
                   className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-white text-xs focus:outline-none focus:border-indigo-500"
                 />
                 <button
-                  onClick={runWebSearch}
+                  onClick={() => void runWebSearch()}
                   disabled={isRunning}
                   className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-semibold flex items-center gap-1.5 cursor-pointer"
                 >
@@ -1026,7 +1118,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                   className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500 resize-none"
                 />
                 <button
-                  onClick={runSql}
+                  onClick={() => void runSql()}
                   disabled={isRunning}
                   className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-semibold flex items-center gap-1.5 self-end cursor-pointer"
                 >
