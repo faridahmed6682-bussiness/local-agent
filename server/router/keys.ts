@@ -111,26 +111,54 @@ interface SecretsPoolEntry {
 async function readSecretsPool(): Promise<SecretsPoolEntry[]> {
   try {
     const raw = await fs.readFile(SECRETS_FILE, 'utf-8');
-    const parsed = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     return parsed
-      .filter((k: any) => k
-        && (k.provider === 'gemini' || k.provider === 'groq' || k.provider === 'openrouter')
-        && typeof k.apiKey === 'string' && k.apiKey.trim()
-        && k.isActive !== false
-        && k.id !== 'env-freellmapi'
-        && k.apiKey.trim() !== ROUTER_API_KEY)
-      .map((k: any) => ({
-        id: String(k.id || ''),
-        provider: k.provider as RouterProvider,
+      .filter(isUsableSecretsEntry)
+      .map((k) => ({
+        id: typeof k.id === 'string' || typeof k.id === 'number' ? String(k.id) : '',
+        provider: k.provider,
         apiKey: k.apiKey.trim(),
         name: typeof k.name === 'string' ? k.name : undefined,
         model: typeof k.model === 'string' ? k.model : undefined,
-        isActive: k.isActive,
+        isActive: typeof k.isActive === 'boolean' ? k.isActive : undefined,
       }));
   } catch {
     return [];
   }
+}
+
+// Raw shape of one entry in .secrets.json (untrusted JSON — every field
+// is unknown until narrowed by isUsableSecretsEntry below).
+interface SecretsPoolRawEntry {
+  id?: unknown;
+  provider?: unknown;
+  apiKey?: unknown;
+  name?: unknown;
+  model?: unknown;
+  isActive?: unknown;
+}
+
+/** A raw secrets-pool entry narrowed to a usable provider key. */
+type UsableSecretsPoolEntry = SecretsPoolRawEntry & {
+  provider: RouterProvider;
+  apiKey: string;
+};
+
+/** True when a raw .secrets.json entry is a usable provider key: known
+ * provider, non-empty apiKey, not disabled, not the env placeholder id,
+ * and not the router's own API key. */
+function isUsableSecretsEntry(entry: unknown): entry is UsableSecretsPoolEntry {
+  if (!entry || typeof entry !== 'object') return false;
+  const k = entry as SecretsPoolRawEntry;
+  return (
+    (k.provider === 'gemini' || k.provider === 'groq' || k.provider === 'openrouter')
+    && typeof k.apiKey === 'string'
+    && k.apiKey.trim() !== ''
+    && k.isActive !== false
+    && k.id !== 'env-freellmapi'
+    && k.apiKey.trim() !== ROUTER_API_KEY
+  );
 }
 
 // In-memory runtime state for secrets-pool keys: the router pool keeps its
@@ -167,9 +195,9 @@ async function doLoadKeys(): Promise<void> {
     if (!key || seen.has(key)) return;
     seen.add(key);
     next.push({
-      id: id || `${provider}-${source}-${next.filter((k) => k.provider === provider).length + 1}`,
+      id: id || `${provider}-${source}-${String(next.filter((k) => k.provider === provider).length + 1)}`,
       provider,
-      name: `${provider} key ${next.filter((k) => k.provider === provider).length + 1} (${source})`,
+      name: `${provider} key ${String(next.filter((k) => k.provider === provider).length + 1)} (${source})`,
       key,
       source,
       cooldownUntil: 0,
@@ -194,13 +222,13 @@ async function doLoadKeys(): Promise<void> {
       // (`catch {}` → empty pool) — the whole dashboard key list vanished
       // with no trace (same pattern as jobs.ts). Preserve the corrupt
       // file for inspection and start with env keys only.
-      const backup = `${KEYS_FILE}.corrupt-${Date.now()}`;
-      await fs.rename(KEYS_FILE, backup).catch((e) => { console.error('[router-keys] Could not preserve corrupt router-keys.json as ' + backup + ':', e); });
+      const backup = `${KEYS_FILE}.corrupt-${String(Date.now())}`;
+      await fs.rename(KEYS_FILE, backup).catch((e: unknown) => { console.error('[router-keys] Could not preserve corrupt router-keys.json as ' + backup + ':', e); });
       console.error(`[router-keys] router-keys.json is corrupt JSON — preserved as ${backup}, starting with env keys only:`, parseErr);
       stored = [];
     }
-    for (const s of stored || []) {
-      if (s?.key && s?.provider) add(s.provider, s.key, 'dashboard', s.id);
+    for (const s of stored) {
+      if (s.key) add(s.provider, s.key, 'dashboard', s.id);
     }
   } catch { /* no dashboard keys yet */ }
   keys = next;
@@ -337,7 +365,7 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
     k.lastError = 'Invalid API key — check the key';
   } else {
     k.cooldownUntil = Date.now() + 60_000;
-    k.lastError = message ? message.slice(0, 120) : `HTTP ${status || 'error'}`;
+    k.lastError = message ? message.slice(0, 120) : `HTTP ${status ? String(status) : 'error'}`;
   }
 }
 
