@@ -15,6 +15,7 @@
 //     Bengali SERVER_WAKING_MESSAGE is shown instead of the raw SyntaxError.
 //  7. normalizeModelName accepts a live-discovered Gemini id.
 import assert from 'node:assert';
+import { asNumber, asRecord, asString, fetchInputUrl, parseJsonObject } from './proof-helpers.ts';
 
 // --- Fake keys (obviously not real) ---------------------------------------
 process.env.GEMINI_API_KEYS = 'AIzaFAKEKEYONE,AIzaFAKEKEYTWO';
@@ -27,54 +28,67 @@ delete process.env.FREE_LLM_API_KEY;
 
 const calls: Array<{ url: string; model?: string; key?: string }> = [];
 
+/** Read an Authorization header out of any HeadersInit shape. */
+const authHeader = (headers: HeadersInit | undefined): string => {
+  if (!headers) return '';
+  if (headers instanceof Headers) return headers.get('Authorization') ?? headers.get('authorization') ?? '';
+  if (Array.isArray(headers)) {
+    const found = headers.find(([name]) => name.toLowerCase() === 'authorization');
+    return found ? found[1] : '';
+  }
+  const record = asRecord(headers);
+  const value = record.Authorization ?? record.authorization;
+  return typeof value === 'string' ? value : '';
+};
+
 // --- Global fetch stub -----------------------------------------------------
 const realFetch = globalThis.fetch;
-globalThis.fetch = (async (input: any, init?: any) => {
-  const url = String(input);
-  const body = init?.body ? JSON.parse(String(init.body)) : null;
-  const auth = String(init?.headers?.Authorization || init?.headers?.authorization || '');
+globalThis.fetch = (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+  const url = fetchInputUrl(input);
+  const body = parseJsonObject(typeof init?.body === 'string' ? init.body : '{}');
+  const auth = authHeader(init?.headers);
   const key = auth.replace(/^Bearer /, '');
-  calls.push({ url, model: body?.model, key: key.slice(0, 12) });
+  calls.push({ url, model: typeof body.model === 'string' ? body.model : undefined, key: key.slice(0, 12) });
 
   // Catalog discovery
   if (url.startsWith('https://generativelanguage.googleapis.com/v1beta/models?key=')) {
-    return new Response(JSON.stringify({ models: [
+    return Promise.resolve(new Response(JSON.stringify({ models: [
       { name: 'models/gemini-4-hydrogen', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-3.1-flash-lite', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-4-argon', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-1.5-flash', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-embedding-001', supportedGenerationMethods: ['embedContent'] },
-    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
   if (url === 'https://openrouter.ai/api/v1/models') {
-    return new Response(JSON.stringify({ data: [
+    return Promise.resolve(new Response(JSON.stringify({ data: [
       { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', context_length: 100000 },
       { id: 'google/gemma-4-31b-it:free', context_length: 100000 },
       { id: 'baidu/ernie-5.5-flash:free', context_length: 100000 },
-    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
 
   // Provider chat completions (router path): 429 for gemini-4-hydrogen on
   // BOTH fake keys, success on gemini-3.8-flash.
   if (url.includes('generativelanguage.googleapis.com/v1beta/openai/chat/completions')) {
-    if (body?.model === 'gemini-4-hydrogen') {
-      return new Response(JSON.stringify({ error: { message: 'Quota exceeded for quota metric generate_requests_per_minute_per_project', code: 429 } }),
-        { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '30' } });
+    if (body.model === 'gemini-4-hydrogen') {
+      return Promise.resolve(new Response(JSON.stringify({ error: { message: 'Quota exceeded for quota metric generate_requests_per_minute_per_project', code: 429 } }),
+        { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '30' } }));
     }
-    return new Response(JSON.stringify({ choices: [{ message: { content: 'ok from ' + body?.model } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } });
+    return Promise.resolve(new Response(JSON.stringify({ choices: [{ message: { content: `ok from ${asString(body.model)}` } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
   if (url.includes('api.groq.com')) {
-    return new Response(JSON.stringify({ choices: [{ message: { content: 'groq ok' } }] }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } });
+    return Promise.resolve(new Response(JSON.stringify({ choices: [{ message: { content: 'groq ok' } }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
   if (url.includes('openrouter.ai/api/v1/chat/completions')) {
-    return new Response(JSON.stringify({ choices: [{ message: { content: 'or ok' } }] }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } });
+    return Promise.resolve(new Response(JSON.stringify({ choices: [{ message: { content: 'or ok' } }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
-  throw new Error('Unexpected fetch: ' + url);
-}) as any;
+  return Promise.reject(new Error(`Unexpected fetch: ${url}`));
+};
 
 const { refreshCatalog, getChainForTask, nextAfterFailure, isModelExcluded } =
   await import('../server/agent/modelChain.ts');
@@ -112,12 +126,15 @@ ok('CONFIGURED ids are fallback-only when live fetch succeeds', () => {
 // 4. nextAfterFailure --------------------------------------------------------
 ok('nextAfterFailure returns the entry AFTER the failed model', () => {
   const chain = getChainForTask('coding', undefined, 12);
-  const first = chain[0].model;
+  const firstEntry = chain[0];
+  assert.ok(firstEntry, 'expected a non-empty chain');
+  const first = firstEntry.model;
   const next = nextAfterFailure(first, 'coding');
-  assert.ok(next && next.model !== first, `next after ${first} must differ, got ${next?.model}`);
+  assert.ok(next, 'expected an entry after the failed model');
+  assert.ok(next.model !== first, `next after ${first} must differ, got ${next.model}`);
   const idx = chain.findIndex((e) => e.model === first);
   const nextIdx = chain.findIndex((e) => e.model === next.model);
-  assert.ok(nextIdx > idx, `next (${nextIdx}) must come after failed (${idx}) in chain`);
+  assert.ok(nextIdx > idx, `next (${String(nextIdx)}) must come after failed (${String(idx)}) in chain`);
 });
 
 // 2+3. Router failover -------------------------------------------------------
@@ -129,14 +146,14 @@ const result = await routeChatCompletion({
 });
 const servedText = await result.response.text();
 console.log('  served model:', result.model, '| provider:', result.provider, '| key:', result.keyName);
-console.log('  provider calls:', calls.filter((c) => c.model).map((c) => `${c.model}@${c.key}`).join(' | '));
+console.log('  provider calls:', calls.filter((c) => c.model).map((c) => `${asString(c.model)}@${asString(c.key)}`).join(' | '));
 ok('router reaches Gemini despite keyless OpenRouter :free models in catalog', () => {
   assert.equal(result.provider, 'gemini');
   assert.ok(!result.model.endsWith(':free'));
 });
 ok('all keys tried on model 1 before dropping to model 2 (same-model rotation)', () => {
   const hydrogenCalls = calls.filter((c) => c.model === 'gemini-4-hydrogen');
-  assert.equal(hydrogenCalls.length, 2, `expected 2 keys tried on hydrogen, got ${hydrogenCalls.length}`);
+  assert.equal(hydrogenCalls.length, 2, `expected 2 keys tried on hydrogen, got ${String(hydrogenCalls.length)}`);
   assert.equal(result.model, 'gemini-3.8-flash');
   assert.ok(servedText.includes('gemini-3.8-flash'));
 });
@@ -149,11 +166,13 @@ const key = geminiKeys[0];
 assert.ok(key, 'expected a gemini key');
 const httpDate = new Date(Date.now() + 300_000).toUTCString(); // 300 s out
 await recordRouterKeyFailure(key.id, 429, httpDate, 'rate limit');
-const status = (await routerKeyStatus()).find((k) => k.id === key.id)!;
+const status = (await routerKeyStatus()).find((k) => k.id === key.id);
+assert.ok(status, 'expected a status row for the gemini key');
 console.log('  key cooldown retryInSec for HTTP-date Retry-After (300s):', status.retryInSec);
 ok('HTTP-date Retry-After honoured (~300 s, not the 65 s floor)', () => {
-  assert.ok(status.retryInSec! > 200 && status.retryInSec! <= 300,
-    `expected ~300 s, got ${status.retryInSec}`);
+  const retryInSec = asNumber(status.retryInSec);
+  assert.ok(retryInSec > 200 && retryInSec <= 300,
+    `expected ~300 s, got ${String(retryInSec)}`);
 });
 
 // 6. Key-test HTML guard -------------------------------------------------------
@@ -186,4 +205,4 @@ ok('shouldDropGeminiModel: false until every key 429s, true once all have', () =
 });
 
 globalThis.fetch = realFetch;
-console.log(`\nFAILOVER PROOF: ${passed} checks passed, 0 failed.`);
+console.log(`\nFAILOVER PROOF: ${String(passed)} checks passed, 0 failed.`);
