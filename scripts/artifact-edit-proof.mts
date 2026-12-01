@@ -17,6 +17,7 @@ import assert from 'node:assert';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { asBoolean, asRecord, asString } from './proof-helpers.ts';
 
 const ROOT = process.cwd();
 const COMPONENT = await fs.readFile(
@@ -51,69 +52,83 @@ assert.ok(
 );
 // Parent syncs the preview's in-memory HTML when index.html is edited.
 assert.ok(APP.includes("onArtifactSaved={(filePath, content) => {"), 'App wires onArtifactSaved');
-assert.ok(APP.includes("if (filePath === 'projects/index.html') setCurrentSessionHtml(content);"), 'App syncs currentSessionHtml on index.html save');
+assert.ok(APP.includes("if (filePath.endsWith('/index.html')) setCurrentSessionHtml(content);"), 'App syncs currentSessionHtml on index.html save');
 console.log('✓ component + parent source checks pass');
 
 // --- 2. Live endpoint check (throwaway server, no keys) --------------------
-const PORT = 34567;
+const PORT: number = 34567;
 const SCRATCH = 'projects/__artifact-edit-proof.txt';
 const EDITED = '<!-- edited by step-12 proof -->\n<h1>Edited artifact</h1>\n';
 
-for (const v of ['GEMINI_API_KEY', 'GEMINI_API_KEYS', 'GROQ_API_KEY', 'GROQ_API_KEYS', 'OPENROUTER_API_KEY', 'OPENROUTER_API_KEYS', 'FREE_LLM_API_KEY']) {
-  delete process.env[v];
-}
+delete process.env.GEMINI_API_KEY;
+delete process.env.GEMINI_API_KEYS;
+delete process.env.GROQ_API_KEY;
+delete process.env.GROQ_API_KEYS;
+delete process.env.OPENROUTER_API_KEY;
+delete process.env.OPENROUTER_API_KEYS;
+delete process.env.FREE_LLM_API_KEY;
 
 const server: ChildProcess = spawn(
   // Spawn node + the tsx CLI directly (not via npx): SIGTERM then reaches
   // the server process itself, so the proof exits cleanly afterwards.
   process.execPath,
   ['node_modules/tsx/dist/cli.mjs', 'server.ts', '--port', String(PORT)],
-  { cwd: ROOT, env: { ...process.env, PORT: String(PORT) }, stdio: ['ignore', 'pipe', 'pipe'] },
+  // The server lock gates every /api/* route except /api/health, so the
+  // proof server gets a known test token and the proof sends it back as a
+  // Bearer header on the file-write / file-read calls below.
+  { cwd: ROOT, env: { ...process.env, PORT: String(PORT), SERVER_AUTH_TOKEN: 'step12-proof-token' }, stdio: ['ignore', 'pipe', 'pipe'] },
 );
+const AUTH_HEADERS = { 'Content-Type': 'application/json', Authorization: 'Bearer step12-proof-token' };
 let serverOut = '';
 server.stdout?.on('data', (d) => { serverOut += String(d); });
 server.stderr?.on('data', (d) => { serverOut += String(d); });
 
 const waitForServer = async () => {
-  const deadline = Date.now() + 30_000;
+  // The server boots the whole app through tsx (compile + model-catalog
+  // refresh); under load that takes well over a minute, so the deadline
+  // is generous — the proof asserts on the endpoints, not on boot speed.
+  const deadline = Date.now() + 180_000;
   while (Date.now() < deadline) {
     try {
-      const res = await fetch(`http://127.0.0.1:${PORT}/api/health`);
+      const res = await fetch(`http://127.0.0.1:${String(PORT)}/api/health`);
       if (res.ok) return;
     } catch { /* not up yet */ }
     await new Promise((r) => setTimeout(r, 250));
   }
-  throw new Error('server did not come up in 30s; output:\n' + serverOut);
+  throw new Error('server did not come up in 180s; output:\n' + serverOut);
 };
 
 try {
   await waitForServer();
 
   // Edit -> Save: POST the new content to the existing file-write endpoint.
-  const writeRes = await fetch(`http://127.0.0.1:${PORT}/api/tools/file-write`, {
+  const writeRes = await fetch(`http://127.0.0.1:${String(PORT)}/api/tools/file-write`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: AUTH_HEADERS,
     body: JSON.stringify({ filePath: SCRATCH, content: EDITED }),
   });
-  const writeJson: any = await writeRes.json();
-  assert.strictEqual(writeRes.status, 200, 'file-write status 200, got ' + writeRes.status);
-  assert.strictEqual(writeJson.success, true, 'file-write success:true');
+  const writeJson: unknown = await writeRes.json();
+  assert.strictEqual(writeRes.status, 200, `file-write status 200, got ${String(writeRes.status)}`);
+  assert.strictEqual(asBoolean(asRecord(writeJson).success), true, 'file-write success:true');
 
   // Read back via the existing file-read endpoint — what the panel shows.
-  const readRes = await fetch(`http://127.0.0.1:${PORT}/api/tools/file-read`, {
+  const readRes = await fetch(`http://127.0.0.1:${String(PORT)}/api/tools/file-read`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: AUTH_HEADERS,
     body: JSON.stringify({ filePath: SCRATCH }),
   });
-  const readJson: any = await readRes.json();
-  assert.strictEqual(readJson.content, EDITED, 'read-back content equals edited content');
+  const readJson: unknown = await readRes.json();
+  assert.strictEqual(asString(asRecord(readJson).content), EDITED, 'read-back content equals edited content');
   console.log('✓ live file-write + file-read round-trip pass (edited content persisted)');
 } finally {
   server.kill('SIGTERM');
   // Fallback: if the server ignores SIGTERM, force-kill it so this proof
   // process can exit (an orphaned server kept the first run alive).
   await new Promise((r) => setTimeout(r, 1000));
-  try { process.kill(server.pid!, 'SIGKILL'); } catch { /* already dead */ }
+  const pid = server.pid;
+  if (pid !== undefined) {
+    try { process.kill(pid, 'SIGKILL'); } catch { /* already dead */ }
+  }
   await fs.unlink(path.join(ROOT, SCRATCH)).catch(() => {});
 }
 
