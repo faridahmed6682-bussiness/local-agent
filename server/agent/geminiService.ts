@@ -1985,6 +1985,17 @@ export interface PreviewPageCheck {
   placeholderMarkers: string[];
   seoIssues: string[];
   jsSyntaxErrors: Array<{ url: string; error: string }>;
+  /** Phase 5 (media + quality): deterministic accessibility findings for
+   * this page (empty = pass). A page with a11y issues fails verify
+   * (fail-closed) in every mode. */
+  a11yIssues: string[];
+  /** Phase 5: deterministic performance findings for this page (empty =
+   * pass). Reported in every mode; only fails the page in checkAllPages
+   * mode, like seoIssues. */
+  perfIssues: string[];
+  /** Phase 5: the numbers behind perfIssues (bytes and counts, never
+   * vague grades). */
+  perfNumbers: PerfCheckNumbers;
 }
 
 /**
@@ -2010,13 +2021,288 @@ export function checkSeoOfHtml(html: string): string[] {
   return issues;
 }
 
+export interface PerfCheckNumbers {
+  /** Total page weight in bytes: HTML bytes + known local-asset bytes. */
+  totalBytes: number;
+  htmlBytes: number;
+  assetBytes: number;
+  /** Bytes of local image assets (0 when the page has none). */
+  imageBytes: number;
+  /** Synchronous <script src> tags in <head> without async/defer
+   * (Tailwind Play CDN exempt — it is the sanctioned styling path). */
+  renderBlockingScripts: number;
+  /** <img> tags missing width and/or height attributes. */
+  imagesMissingDimensions: number;
+  /** <img> tags missing loading="lazy|eager" or decoding="async". */
+  imagesMissingLazy: number;
+}
+
+/** Phase 5: minimal CSS colour parsing for the deterministic contrast
+ * check. Supports #rgb / #rrggbb, rgb()/rgba() and the 16 basic named
+ * colours; anything else is unparseable (the check then skips).
+ * These are tiny pure helpers duplicated here on purpose: server/agent
+ * must not import client code from src/lib. */
+const NAMED_COLORS: Record<string, string> = {
+  black: '#000000', white: '#ffffff', red: '#ff0000', green: '#008000',
+  blue: '#0000ff', yellow: '#ffff00', gray: '#808080', grey: '#808080',
+  silver: '#c0c0c0', maroon: '#800000', olive: '#808000', lime: '#00ff00',
+  aqua: '#00ffff', teal: '#008080', navy: '#000080', fuchsia: '#ff00ff',
+  purple: '#800080', orange: '#ffa500', pink: '#ffc0cb', brown: '#a52a2a',
+};
+
+function parseCssColor(value: string): { r: number; g: number; b: number } | null {
+  const v = (value || '').trim().toLowerCase();
+  const hex = v.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/);
+  if (hex) {
+    const h = hex[1] || '';
+    const full = h.length === 3 ? h.split('').map((c) => c + c).join('') : h;
+    return { r: parseInt(full.slice(0, 2), 16), g: parseInt(full.slice(2, 4), 16), b: parseInt(full.slice(4, 6), 16) };
+  }
+  const rgb = v.match(/^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})/);
+  if (rgb) return { r: Number(rgb[1] || '0'), g: Number(rgb[2] || '0'), b: Number(rgb[3] || '0') };
+  const named = NAMED_COLORS[v];
+  if (named) return parseCssColor(named);
+  return null;
+}
+
+function relativeLuminanceLocal(c: { r: number; g: number; b: number }): number {
+  const linear = (ch: number): number => {
+    const s = ch / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b);
+}
+
+function contrastRatioLocal(fg: { r: number; g: number; b: number }, bg: { r: number; g: number; b: number }): number {
+  const l1 = relativeLuminanceLocal(fg);
+  const l2 = relativeLuminanceLocal(bg);
+  const [hi, lo] = l1 >= l2 ? [l1, l2] : [l2, l1];
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+/** First colour-like token in a CSS value (for background shorthands). */
+function firstColorToken(value: string): string | null {
+  const v = (value || '').trim();
+  const hex = v.match(/#[0-9a-f]{3,6}\b/i);
+  if (hex) return hex[0];
+  const rgb = v.match(/rgba?\([^)]*\)/i);
+  if (rgb) return rgb[0];
+  const word = (v.split(/[\s,]+/)[0] || '').toLowerCase();
+  if (word && NAMED_COLORS[word]) return word;
+  return null;
+}
+
+/** One colour declaration out of a CSS fragment: background-color
+ * first, then the background shorthand, then color. */
+function extractColorDecl(css: string, prop: 'color' | 'background'): string | null {
+  if (prop === 'background') {
+    const bgc = css.match(/background-color\s*:\s*([^;}{]+)/i);
+    if (bgc && bgc[1]) {
+      const token = firstColorToken(bgc[1]);
+      if (token) return token;
+    }
+    const bg = css.match(/background\s*:\s*([^;}{]+)/i);
+    if (bg && bg[1]) return firstColorToken(bg[1]);
+    return null;
+  }
+  // (^|[;{]) keeps background-color / border-color from matching.
+  const c = css.match(/(^|[;{]\s*)color\s*:\s*([^;}{]+)/i);
+  if (c && c[2]) return firstColorToken(c[2]);
+  return null;
+}
+
+/** The body's declared text colour / background colour, or null when
+ * not declared. Precedence: inline <body> style, then <style> body{}
+ * rules (last wins), then legacy text/bgcolor attributes. */
+function findDeclaredBodyColor(html: string, prop: 'color' | 'background'): string | null {
+  const bodyTag = html.match(/<body\b[^>]*>/i);
+  const tag = bodyTag ? bodyTag[0] : '';
+  const inlineStyle = tag.match(/\bstyle\s*=\s*["']([^"']*)["']/i);
+  if (inlineStyle && inlineStyle[1]) {
+    const v = extractColorDecl(inlineStyle[1], prop);
+    if (v) return v;
+  }
+  const styleBlocks = html.match(/<style\b[^>]*>([\s\S]*?)<\/style>/gi) || [];
+  let found: string | null = null;
+  for (const block of styleBlocks) {
+    const bodyRules = block.match(/body\s*\{([^}]*)\}/gi) || [];
+    for (const rule of bodyRules) {
+      const v = extractColorDecl(rule, prop);
+      if (v) found = v;
+    }
+  }
+  if (found) return found;
+  if (prop === 'color') {
+    const textAttr = tag.match(/\btext\s*=\s*["']([^"']+)["']/i);
+    return textAttr && textAttr[1] ? textAttr[1] : null;
+  }
+  const bgAttr = tag.match(/\bbgcolor\s*=\s*["']([^"']+)["']/i);
+  return bgAttr && bgAttr[1] ? bgAttr[1] : null;
+}
+
+/**
+ * Deterministic accessibility checks for one built page (Phase 5).
+ * Pure function of the HTML string, no network: <html lang>, every
+ * form control has a label, every button has an accessible name, and
+ * body text contrast (only when BOTH colours are declared in CSS —
+ * undeclared colours are skipped, never guessed: a Tailwind page sets
+ * its colours with classes, which this check cannot see). Returns the
+ * issue list (empty = pass). Exported for tests.
+ */
+export function checkA11yOfHtml(html: string): string[] {
+  const issues: string[] = [];
+  const text = html || '';
+  // 1. Language of the document.
+  const htmlTag = text.match(/<html\b[^>]*>/i);
+  if (!htmlTag || !/\blang\s*=\s*["'][a-z]{2,3}(-[A-Za-z]{2,4})?["']/i.test(htmlTag[0])) {
+    issues.push('missing lang attribute on <html>');
+  }
+  // 2. Form controls need a label: a <label for=id>, a wrapping
+  // <label>, or aria-label / aria-labelledby / title on the control.
+  const labelFors = new Set<string>();
+  const forRe = /<label\b[^>]*\bfor\s*=\s*["']([^"']+)["']/gi;
+  let forMatch: RegExpExecArray | null;
+  while ((forMatch = forRe.exec(text)) !== null) {
+    const id = forMatch[1];
+    if (id) labelFors.add(id);
+  }
+  const wrappingInners: string[] = [];
+  const wrapRe = /<label\b[^>]*>([\s\S]*?)<\/label>/gi;
+  let wrapMatch: RegExpExecArray | null;
+  while ((wrapMatch = wrapRe.exec(text)) !== null) {
+    wrappingInners.push(wrapMatch[1] || '');
+  }
+  const labelled = (tag: string): boolean => {
+    if (/\baria-label\s*=\s*["'][^"']+["']/i.test(tag)) return true;
+    if (/\baria-labelledby\s*=\s*["'][^"']+["']/i.test(tag)) return true;
+    if (/\btitle\s*=\s*["'][^"']+["']/i.test(tag)) return true;
+    const id = tag.match(/\bid\s*=\s*["']([^"']+)["']/i);
+    if (id && id[1] && labelFors.has(id[1])) return true;
+    return wrappingInners.some((inner) => inner.includes(tag));
+  };
+  const controlTags = [
+    ...(text.match(/<input\b[^>]*>/gi) || []),
+    ...(text.match(/<select\b[^>]*>/gi) || []),
+    ...(text.match(/<textarea\b[^>]*>/gi) || []),
+  ];
+  for (const tag of controlTags) {
+    const type = (tag.match(/\btype\s*=\s*["']([^"']*)["']/i)?.[1] || 'text').toLowerCase();
+    // Hidden fields carry no user input; submit/button/reset/image
+    // inputs are labelled by their own value attribute.
+    if (tag.toLowerCase().startsWith('<input') && ['hidden', 'submit', 'button', 'reset', 'image'].includes(type)) continue;
+    if (!labelled(tag)) {
+      const id = tag.match(/\bid\s*=\s*["']([^"']+)["']/i)?.[1];
+      const kind = tag.toLowerCase().startsWith('<select') ? 'select' : tag.toLowerCase().startsWith('<textarea') ? 'textarea' : 'input';
+      issues.push(`${kind}${id ? ` #${id}` : ''} has no label`);
+    }
+  }
+  // 3. Buttons need an accessible name: visible text, aria-label,
+  // aria-labelledby, title, or an <img> with non-empty alt inside.
+  const buttonRe = /<button\b([^>]*)>([\s\S]*?)<\/button>/gi;
+  let btnMatch: RegExpExecArray | null;
+  while ((btnMatch = buttonRe.exec(text)) !== null) {
+    const attrs = btnMatch[1] || '';
+    const inner = btnMatch[2] || '';
+    const textContent = inner.replace(/<[^>]*>/g, '').replace(/&nbsp;/gi, ' ').trim();
+    const named =
+      textContent.length > 0 ||
+      /\baria-label\s*=\s*["'][^"']+["']/i.test(attrs) ||
+      /\baria-labelledby\s*=\s*["'][^"']+["']/i.test(attrs) ||
+      /\btitle\s*=\s*["'][^"']+["']/i.test(attrs) ||
+      /<img\b[^>]*\balt\s*=\s*["'][^"']+["']/i.test(inner);
+    if (!named) issues.push('button without an accessible name');
+  }
+  // 4. Body text contrast, WCAG AA 4.5:1 — only when both colours are
+  // declared (see findDeclaredBodyColor).
+  const fg = findDeclaredBodyColor(text, 'color');
+  const bg = findDeclaredBodyColor(text, 'background');
+  if (fg && bg) {
+    const fgRgb = parseCssColor(fg);
+    const bgRgb = parseCssColor(bg);
+    if (fgRgb && bgRgb) {
+      const ratio = contrastRatioLocal(fgRgb, bgRgb);
+      if (ratio < 4.5) {
+        issues.push(`body text contrast ${ratio.toFixed(2)}:1 is below WCAG AA 4.5:1 (text ${fg}, background ${bg})`);
+      }
+    }
+  }
+  return issues;
+}
+
+/**
+ * Deterministic performance checks for one built page (Phase 5).
+ * Pure function of the HTML string + the local-asset byte sizes the
+ * caller measured (remote assets are not downloaded — only local
+ * assets count toward the weight budget). Reports numbers, not vague
+ * grades. Exported for tests.
+ */
+export function checkPerfOfHtml(
+  html: string,
+  assets: Array<{ url: string; bytes: number }>
+): { issues: string[]; numbers: PerfCheckNumbers } {
+  const text = html || '';
+  const htmlBytes = Buffer.byteLength(text, 'utf-8');
+  const assetBytes = assets.reduce((sum, a) => sum + (Number.isFinite(a.bytes) && a.bytes > 0 ? a.bytes : 0), 0);
+  const imageAssets = assets.filter((a) => /\.(png|jpe?g|gif|webp|avif|svg)(\?|#|$)/i.test(a.url.split('?')[0] || ''));
+  const imageBytes = imageAssets.reduce((sum, a) => sum + (a.bytes > 0 ? a.bytes : 0), 0);
+  const totalBytes = htmlBytes + assetBytes;
+  const issues: string[] = [];
+  if (totalBytes > 1024 * 1024) {
+    issues.push(`page weight ${String(totalBytes)} bytes exceeds the 1 MB budget (HTML ${String(htmlBytes)} bytes + local assets ${String(assetBytes)} bytes)`);
+  }
+  for (const img of imageAssets) {
+    if (img.bytes > 500 * 1024) {
+      issues.push(`oversized image ${img.url} is ${String(img.bytes)} bytes (over the 500 KB budget) — resize or compress it`);
+    }
+  }
+  // Synchronous scripts in <head> block first paint. The Tailwind Play
+  // CDN is exempt: it is the sanctioned styling path for built sites.
+  const head = text.match(/<head[\s\S]*?<\/head>/i)?.[0] || '';
+  const headScripts = [...head.matchAll(/<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>/gi)];
+  const blocking = headScripts.filter((m) => {
+    const tag = m[0] || '';
+    const src = m[1] || '';
+    return !/\basync\b/i.test(tag) && !/\bdefer\b/i.test(tag) && !src.includes('cdn.tailwindcss.com');
+  });
+  if (blocking.length > 0) {
+    issues.push(`${String(blocking.length)} render-blocking script(s) in <head> without async/defer: ${blocking.map((m) => m[1] || '').join(', ')} — add defer so first paint is not blocked (Tailwind Play CDN is exempt)`);
+  }
+  const imgTags = text.match(/<img\b[^>]*>/gi) || [];
+  let missingDims = 0;
+  let missingLazy = 0;
+  for (const tag of imgTags) {
+    if (!/\bwidth\s*=/i.test(tag) || !/\bheight\s*=/i.test(tag)) missingDims++;
+    if (!/\bloading\s*=\s*["'](lazy|eager)["']/i.test(tag) || !/\bdecoding\s*=\s*["']async["']/i.test(tag)) missingLazy++;
+  }
+  if (missingDims > 0) {
+    issues.push(`${String(missingDims)} <img> without width and height attributes — add both so the layout does not shift while images load`);
+  }
+  if (missingLazy > 0) {
+    issues.push(`${String(missingLazy)} <img> without lazy loading — add loading="lazy" decoding="async" (the hero image may use loading="eager")`);
+  }
+  return {
+    issues,
+    numbers: {
+      totalBytes,
+      htmlBytes,
+      assetBytes,
+      imageBytes,
+      renderBlockingScripts: blocking.length,
+      imagesMissingDimensions: missingDims,
+      imagesMissingLazy: missingLazy,
+    },
+  };
+}
+
 /**
  * Full deterministic check of one preview page: HTTP status, document
  * structure, inline-script syntax, local assets (HTTP 200), esbuild syntax
- * for local .js assets, placeholder markers, and SEO. The `ok` flag covers
- * the original single-page checks; SEO + local-JS-syntax failures are
- * reported in their own arrays and only fail the page when the caller
- * counts them (checkAllPages mode) — single-page behaviour is unchanged.
+ * for local .js assets, placeholder markers, SEO, accessibility and
+ * performance (Phase 5). The `ok` flag covers the original single-page
+ * checks plus accessibility (fail-closed); SEO + local-JS-syntax +
+ * performance failures are reported in their own arrays and only fail the
+ * page when the caller counts them (checkAllPages mode) — single-page
+ * behaviour is unchanged for those.
  */
 // Exported for the round-2 verify/planner proof (test-r2-verify-planner.ts).
 export async function checkPreviewPage(
@@ -2072,7 +2358,8 @@ export async function checkPreviewPage(
 
   // Check local asset references: HTTP 200, plus an esbuild syntax check
   // for local .js assets (a broken shop.js must fail the multi-page check).
-  const assetsChecked: Array<{ url: string; status: number }> = [];
+  // Phase 5: byte sizes are recorded for the performance budget.
+  const assetsChecked: Array<{ url: string; status: number; bytes: number }> = [];
   const brokenAssets: Array<{ url: string; status: number | string }> = [];
   const jsSyntaxErrors: Array<{ url: string; error: string }> = [];
   if (checkAssets) {
@@ -2091,20 +2378,28 @@ export async function checkPreviewPage(
       try {
         const resolved = new URL(assetRef, baseUrlObj).toString();
         const aRes = await fetch(resolved, { method: 'GET', headers: selfFetchHeaders(resolved, execCtx), signal: AbortSignal.timeout(3000) });
-        assetsChecked.push({ url: assetRef, status: aRes.status });
+        // Byte size for the Phase 5 performance budget: content-length
+        // when the server sends it (local static serving always does);
+        // .js bodies are read anyway, so measure them exactly.
+        const contentLength = aRes.headers.get('content-length');
+        let assetBytes = contentLength ? parseInt(contentLength, 10) : 0;
+        if (!Number.isFinite(assetBytes) || assetBytes < 0) assetBytes = 0;
         if (!aRes.ok) {
+          assetsChecked.push({ url: assetRef, status: aRes.status, bytes: assetBytes });
           brokenAssets.push({ url: assetRef, status: aRes.status });
           continue;
         }
         if (assetRef.split('?')[0].toLowerCase().endsWith('.js')) {
           try {
             const jsCode = await aRes.text();
+            assetBytes = Buffer.byteLength(jsCode, 'utf-8');
             const esbuild = await import('esbuild');
             await esbuild.transform(jsCode, { loader: 'js' });
           } catch (err: unknown) {
             jsSyntaxErrors.push({ url: assetRef, error: err instanceof Error ? err.message || String(err) : String(err) });
           }
         }
+        assetsChecked.push({ url: assetRef, status: aRes.status, bytes: assetBytes });
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : '';
         brokenAssets.push({ url: assetRef, status: message || 'fetch failed' });
@@ -2112,7 +2407,12 @@ export async function checkPreviewPage(
     }
   }
 
-  const ok = pageRes.ok && hasDocStructure && !isBuiltInReadyPage && syntaxErrors.length === 0 && brokenAssets.length === 0 && placeholderMarkers.length === 0;
+  // Phase 5: accessibility fails the page in every mode (fail-closed);
+  // performance is reported always and fails in checkAllPages mode
+  // (like SEO) — the executor counts perfIssues there.
+  const a11yIssues = checkA11yOfHtml(html);
+  const perf = checkPerfOfHtml(html, assetsChecked.map((a) => ({ url: a.url, bytes: a.bytes })));
+  const ok = pageRes.ok && hasDocStructure && !isBuiltInReadyPage && syntaxErrors.length === 0 && brokenAssets.length === 0 && placeholderMarkers.length === 0 && a11yIssues.length === 0;
   return {
     ok,
     isBuiltInReadyPage,
@@ -2130,6 +2430,9 @@ export async function checkPreviewPage(
     placeholderMarkers,
     seoIssues,
     jsSyntaxErrors,
+    a11yIssues,
+    perfIssues: perf.issues,
+    perfNumbers: perf.numbers,
   };
 }
 
@@ -3079,9 +3382,10 @@ export async function executeServerTool(
 
         try {
           const main = await checkPreviewPage(normalizedPath, rawTarget, shouldCheckAssets, execCtx);
-          // Single-page behaviour is unchanged: SEO + local-JS-syntax only
-          // fail the check in checkAllPages mode.
-          let ok = main.ok && (!shouldCheckAllPages || (main.seoIssues.length === 0 && main.jsSyntaxErrors.length === 0));
+          // Single-page behaviour is unchanged: SEO + local-JS-syntax +
+          // performance only fail the check in checkAllPages mode.
+          // Accessibility fails in every mode (fail-closed, Phase 5).
+          let ok = main.ok && (!shouldCheckAllPages || (main.seoIssues.length === 0 && main.jsSyntaxErrors.length === 0 && main.perfIssues.length === 0));
           const pages: PreviewPageCheck[] = [];
           if (shouldCheckAllPages) {
             // Sibling .html pages in the same session dir (cap 10). A
@@ -3108,7 +3412,7 @@ export async function executeServerTool(
                   const pageUrl = `http://127.0.0.1:${String(port)}${displayUrl}`;
                   try {
                     const p = await checkPreviewPage(pageUrl, displayUrl, shouldCheckAssets, execCtx);
-                    const pageOk = p.ok && p.seoIssues.length === 0 && p.jsSyntaxErrors.length === 0;
+                    const pageOk = p.ok && p.seoIssues.length === 0 && p.jsSyntaxErrors.length === 0 && p.perfIssues.length === 0;
                     pages.push({ ...p, ok: pageOk });
                     if (!pageOk) ok = false;
                   } catch (err: unknown) {
@@ -3118,6 +3422,8 @@ export async function executeServerTool(
                       hasDocStructure: false, hasPwaManifest: false, hasServiceWorker: false,
                       scriptsChecked: 0, syntaxErrors: [], assetsCheckedCount: 0, brokenAssets: [],
                       placeholderMarkers: [], seoIssues: [`fetch error: ${message || 'failed to verify page'}`], jsSyntaxErrors: [],
+                      a11yIssues: [], perfIssues: [],
+                      perfNumbers: { totalBytes: 0, htmlBytes: 0, assetBytes: 0, imageBytes: 0, renderBlockingScripts: 0, imagesMissingDimensions: 0, imagesMissingLazy: 0 },
                     });
                     ok = false;
                   }

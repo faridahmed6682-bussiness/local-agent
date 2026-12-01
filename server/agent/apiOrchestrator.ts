@@ -2489,6 +2489,10 @@ async function verifyBuiltSite(
     const scriptsCheckedVal = numField(result, 'scriptsChecked') ?? 0;
     const assetsCheckedVal = numField(result, 'assetsCheckedCount') ?? 0;
     const pagesVal = Array.isArray(result.pages) ? result.pages : [];
+    // Phase 5: the numbers behind the perf findings (bytes, not grades).
+    const perfNumbers = isRecord(result.perfNumbers) ? result.perfNumbers : null;
+    const perfTotal = perfNumbers ? numField(perfNumbers, 'totalBytes') : null;
+    const perfImages = perfNumbers ? numField(perfNumbers, 'imageBytes') : null;
     if (result.ok) {
       // S4: deterministic checks passed — now LOOK at the page. Visual
       // findings feed the same repair rounds as a failed check: the brief
@@ -2497,7 +2501,7 @@ async function verifyBuiltSite(
       if (visual.ran && !visual.passed) {
         return { ok: false, brief: `Preview loads OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes), but VISUAL QA found issues:\n- ${visual.brief}` };
       }
-      return { ok: true, brief: `Preview OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes, ${String(scriptsCheckedVal)} inline scripts, ${String(assetsCheckedVal)} assets${pagesVal.length > 0 ? `, ${String(pagesVal.length)} pages verified` : ''})${visual.ran ? ' — visual QA passed.' : ` — ${visual.brief}`}` };
+      return { ok: true, brief: `Preview OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes, ${String(scriptsCheckedVal)} inline scripts, ${String(assetsCheckedVal)} assets${pagesVal.length > 0 ? `, ${String(pagesVal.length)} pages verified` : ''}${perfTotal !== null ? `, page weight ${String(perfTotal)} bytes (${String(perfImages ?? 0)} image bytes)` : ''})${visual.ran ? ' — visual QA passed.' : ` — ${visual.brief}`}` };
     }
     const problems: string[] = [];
     const errStr = strField(result, 'error');
@@ -2534,6 +2538,16 @@ async function verifyBuiltSite(
         problems.push(`local JS syntax error: ${strField(j, 'url') || ''} — ${strField(j, 'error') || 'unknown'}`);
       }
     }
+    // Phase 5: accessibility (fail-closed) + performance findings, each
+    // naming the page + element so the repair round knows what to fix.
+    const a11yIssues = Array.isArray(result.a11yIssues)
+      ? result.a11yIssues.filter((m): m is string => typeof m === 'string')
+      : [];
+    for (const a of a11yIssues) problems.push(`Accessibility: ${a}`);
+    const perfIssues = Array.isArray(result.perfIssues)
+      ? result.perfIssues.filter((m): m is string => typeof m === 'string')
+      : [];
+    for (const p of perfIssues) problems.push(`Performance: ${p}`);
     // Multi-page: per-page failures, so the repair round knows exactly
     // which page is broken and how.
     for (const p of pagesVal) {
@@ -2558,6 +2572,12 @@ async function verifyBuiltSite(
       }
       for (const j of (Array.isArray(p.jsSyntaxErrors) ? p.jsSyntaxErrors : [])) {
         if (isRecord(j)) pageIssues.push(`local JS syntax error: ${strField(j, 'url') || ''} — ${strField(j, 'error') || 'unknown'}`);
+      }
+      for (const a of (Array.isArray(p.a11yIssues) ? p.a11yIssues : [])) {
+        if (typeof a === 'string') pageIssues.push(`Accessibility: ${a}`);
+      }
+      for (const pf of (Array.isArray(p.perfIssues) ? p.perfIssues : [])) {
+        if (typeof pf === 'string') pageIssues.push(`Performance: ${pf}`);
       }
       const pStatus = numField(p, 'status');
       if (pStatus && pStatus !== 200) pageIssues.push(`HTTP ${String(pStatus)}`);
