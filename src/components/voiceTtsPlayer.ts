@@ -1,11 +1,14 @@
 // Voice reply playback — client side of POST /api/voice/speak.
 //
-// One shared AudioContext for the whole chat (created/resumed on a user
-// gesture — browsers block autoplay otherwise — and reused for every
-// reply), one AudioBufferSourceNode at a time, exactly-once completion.
-// The server returns base64 PCM16 mono; keys and model names never reach
-// the client — only audio bytes.
+// The AudioContext is the ONE shared context from src/lib/voiceAudio.ts
+// (getSharedAudioContext) — the same context the live-call slice uses, so
+// the two slices never create competing contexts. Playback here keeps its
+// own single-source path (not PcmPlayer) because speakReply must resolve
+// exactly when playback ends, with a generation guard so a stale speak
+// never clears a newer speak's state. The server returns base64 PCM16
+// mono; keys and model names never reach the client — only audio bytes.
 import { useSyncExternalStore } from 'react';
+import { getSharedAudioContext } from '../lib/voiceAudio';
 
 export interface SpeakOptions {
   voice?: string;
@@ -15,7 +18,6 @@ export interface SpeakOptions {
   userText?: string;
 }
 
-let audioCtx: AudioContext | null = null;
 let currentSource: AudioBufferSourceNode | null = null;
 let currentAbort: AbortController | null = null;
 let speaking = false;
@@ -46,24 +48,13 @@ export function isSpeaking(): boolean {
   return speaking;
 }
 
-interface WindowWithWebkitAudio extends Window {
-  webkitAudioContext?: typeof AudioContext;
-  AudioContext?: typeof AudioContext;
-}
-
-/** Create (or resume) the shared context. Call from a tap gesture —
- * VoiceInput does this when the mic is tapped — so the context is
- * already running when the agent's spoken reply arrives. */
+/** Return the shared context (src/lib/voiceAudio.ts), creating/resuming
+ * it on a tap gesture — VoiceInput calls this when the mic is tapped —
+ * so the context is already running when the agent's spoken reply
+ * arrives. Returns null instead of throwing when audio is unavailable. */
 export function ensureAudioContext(): AudioContext | null {
   try {
-    if (!audioCtx) {
-      const win = window as unknown as WindowWithWebkitAudio;
-      const Ctor = win.AudioContext || win.webkitAudioContext;
-      if (!Ctor) return null;
-      audioCtx = new Ctor();
-    }
-    if (audioCtx.state === 'suspended') void audioCtx.resume().catch(() => undefined);
-    return audioCtx;
+    return getSharedAudioContext();
   } catch {
     return null;
   }
