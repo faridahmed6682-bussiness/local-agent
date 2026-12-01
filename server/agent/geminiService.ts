@@ -92,12 +92,12 @@ const execFilePromise = promisify(execFile);
 // that would shadow a helper of that name.)
 
 /** Narrow an `unknown` value to a string-keyed record. */
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
 /** The named string field of an unknown value, or `undefined` when absent / not a string. */
-function strField(value: unknown, key: string): string | undefined {
+export function strField(value: unknown, key: string): string | undefined {
   if (!isRecord(value)) return undefined;
   const field: unknown = value[key];
   return typeof field === 'string' ? field : undefined;

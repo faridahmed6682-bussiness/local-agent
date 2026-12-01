@@ -2,7 +2,7 @@ import { GoogleGenAI, Type, type FunctionDeclaration } from "@google/genai";
 import fs from "fs/promises";
 import path from "path";
 import type { Response } from "express";
-import { serverTools, executeServerTool, CORE_TOOL_NAMES, filterCoreTools, type ToolExecutionContext } from "./geminiService.ts";
+import { serverTools, executeServerTool, isRecord, strField, CORE_TOOL_NAMES, filterCoreTools, type ToolExecutionContext } from "./geminiService.ts";
 import { matchSkillsForPrompt } from "./skillsRegistry.ts";
 import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage, type SystemInstructionOptions } from "./websiteDeployer.ts";
 import { routeTurnModel, turnReasoningEffort, classifyTask, pickPlanningEffort, planningChain, cheapChain, codingChain, chatOnce, chatChain, type PlanningEffort } from "./llmClient.ts";
@@ -1447,12 +1447,15 @@ async function executeToolWithLiveEvents(
     filePath: mapped.filePath,
   });
 
-  let toolResult = await executeServerTool(
+  // executeServerTool returns unknown — narrow once to a record; every
+  // read below goes through the record (strField for string slots).
+  const rawToolResult: unknown = await executeServerTool(
     callName,
     callArgs,
     (action) => { sendEvent({ type: "action", action }); },
     execCtx
   );
+  let toolResult: Record<string, unknown> = isRecord(rawToolResult) ? rawToolResult : {};
 
   // Parallel multi-agent build (2026-11-29): ONE main agent (this loop) is
   // the only agent the user talks to. When it calls omo_coordinate and the
@@ -1467,10 +1470,10 @@ async function executeToolWithLiveEvents(
   // parallel-written files into mutatedFiles / didMutateFiles, so the
   // verify-then-fix + reviewer gates check the merged result as today; the
   // existing branches below emit file_modified / preview_ready for them.
-  if (callName === 'omo_coordinate' && toolResult && !toolResult.error) {
-    const phases = (toolResult)?.coordinationPhases;
+  if (callName === 'omo_coordinate' && !toolResult.error) {
+    const phases = toolResult.coordinationPhases;
     const planText = Array.isArray(phases)
-      ? phases.map((p: any) => String(p?.output || '')).join('\n')
+      ? phases.map((p: unknown) => String(isRecord(p) ? (p.output || '') : '')).join('\n')
       : '';
     const pb = await tryRunParallelBuild({
       planText,
@@ -1506,9 +1509,9 @@ async function executeToolWithLiveEvents(
   // the page looks like NOW and attach it FIRST to the tool result
   // (truncateToolOutput keeps the head, so it survives the cut). A failed
   // view never fails the turn — the tool result stands alone.
-  if (BROWSER_DRIVE_TOOLS.has(callName) && execCtx.browserWork && !toolResult?.error && toolResult?.success !== false) {
+  if (BROWSER_DRIVE_TOOLS.has(callName) && execCtx.browserWork && !toolResult.error && toolResult.success !== false) {
     execCtx.browserDriveSteps = (execCtx.browserDriveSteps || 0) + 1;
-    if ((execCtx.liveViewCount || 0) < LIVE_VIEW_MAX_PER_TURN && execCtx.liveSessionId && toolResult && typeof toolResult === 'object') {
+    if ((execCtx.liveViewCount || 0) < LIVE_VIEW_MAX_PER_TURN && execCtx.liveSessionId) {
       try {
         const frame = await getLiveFrame(execCtx.liveSessionId);
         const b64 = String(frame.image || '').replace(/^data:image\/\w+;base64,/, '');
@@ -1529,19 +1532,19 @@ async function executeToolWithLiveEvents(
   }
 
   const durationSec = Math.max(0.1, Number(((Date.now() - startTime) / 1000).toFixed(1)));
-  const hasError = Boolean(toolResult?.error || toolResult?.success === false);
+  const hasError = Boolean(toolResult.error || toolResult.success === false);
 
   // Update the same step to "done" or "error"
   emitActionStep(
     sendEvent,
     mapped.kind,
     hasError ? `${mapped.label} (failed)` : mapped.label,
-    hasError ? String(toolResult?.error || toolResult?.message || mapped.detail).slice(0, 140) : mapped.detail,
+    hasError ? String(toolResult.error || toolResult.message || mapped.detail).slice(0, 140) : mapped.detail,
     {
       id: stepId,
       status: hasError ? 'error' : 'done',
       toolName: callName,
-      filePath: toolResult?.cleanPath || mapped.filePath,
+      filePath: strField(toolResult, 'cleanPath') || mapped.filePath,
       durationSec,
       isError: hasError,
     }
@@ -1551,7 +1554,7 @@ async function executeToolWithLiveEvents(
   if (!hasError) {
     // Live browser: a browser_* tool opened/used a shared live session —
     // tell the frontend so the Browser tab can show its screencast.
-    if (toolResult?.liveSessionId) {
+    if (toolResult.liveSessionId) {
       sendEvent({
         type: 'live_browser',
         sessionId: toolResult.liveSessionId,
@@ -1559,7 +1562,7 @@ async function executeToolWithLiveEvents(
       });
     }
     if (['write_to_file', 'fileWrite', 'replace_file_content', 'fileEdit', 'multi_replace_file_content'].includes(callName)) {
-      const fp = (toolResult?.cleanPath || (toolResult?.path || mapped.filePath || '').replace(/^\/+/, '')).trim();
+      const fp = (strField(toolResult, 'cleanPath') || (strField(toolResult, 'path') || mapped.filePath || '').replace(/^\/+/, '')).trim();
       if (fp) {
         sendEvent({
           type: 'file_modified',
@@ -1573,19 +1576,19 @@ async function executeToolWithLiveEvents(
     } else if (callName === 'move' || callName === 'moveFile') {
       const fp = (callArgs?.DestinationPath || callArgs?.destinationPath || '').replace(/^\/+/, '').trim();
       if (fp) sendEvent({ type: 'file_modified', filePath: fp, action: 'moved' });
-    } else if (Array.isArray(toolResult?.modifiedFiles)) {
+    } else if (Array.isArray(toolResult.modifiedFiles)) {
       for (const fp of toolResult.modifiedFiles) {
-        sendEvent({ type: 'file_modified', filePath: fp, action: 'created' });
+        sendEvent({ type: 'file_modified', filePath: String(fp), action: 'created' });
       }
     } else if (callName === 'deploy_firebase') {
       sendEvent({ type: 'file_modified', filePath: 'firestore.rules', action: 'edited' });
-    } else if (callName === 'cloudsql_update_schema' && toolResult?.schemaPath) {
-      const rel = path.relative(process.cwd(), toolResult.schemaPath);
+    } else if (callName === 'cloudsql_update_schema' && strField(toolResult, 'schemaPath')) {
+      const rel = path.relative(process.cwd(), String(toolResult.schemaPath));
       sendEvent({ type: 'file_modified', filePath: rel || 'src/db/schema.ts', action: 'edited' });
     }
 
     // If an HTML website/PWA file was written/edited via tool, trigger Live Preview immediately!
-    if (toolResult?.previewUrl) {
+    if (toolResult.previewUrl) {
       sendEvent({
         type: "action",
         action: `✓ Live Preview updated (${toolResult.previewUrl})`,
@@ -1600,7 +1603,7 @@ async function executeToolWithLiveEvents(
     }
   }
 
-  if ((callName === "generateImage" || callName === "generate_image") && toolResult?.imageUrl) {
+  if ((callName === "generateImage" || callName === "generate_image") && toolResult.imageUrl) {
     sendEvent({ type: "image", imageUrl: toolResult.imageUrl });
   }
 
@@ -3571,16 +3574,16 @@ export async function handleOrchestratedChat(
         // the Browser tab (same event the agent loop emits for browser_*
         // tools). The reply is a short confirmation in the user's language.
         const browserExecCtx: ToolExecutionContext = { sessionId };
-        const browserResult = await executeServerTool('browser_goto', direct.args, (a) => { sendEvent({ type: 'action', action: a }); }, browserExecCtx);
+        const browserResult: unknown = await executeServerTool('browser_goto', direct.args, (a) => { sendEvent({ type: 'action', action: a }); }, browserExecCtx);
         const isBn = /[\u0980-\u09FF]/.test(initialLastMessage);
         const targetUrl = String((direct.args as any)?.url || '');
-        if (browserResult && typeof browserResult === 'object' && (browserResult).liveSessionId) {
-          sendEvent({ type: 'live_browser', sessionId: (browserResult).liveSessionId, url: (browserResult).liveSessionUrl || targetUrl });
+        if (isRecord(browserResult) && browserResult.liveSessionId) {
+          sendEvent({ type: 'live_browser', sessionId: browserResult.liveSessionId, url: browserResult.liveSessionUrl || targetUrl });
         }
-        if (browserResult && typeof browserResult === 'object' && (browserResult).error) {
+        if (isRecord(browserResult) && browserResult.error) {
           resultText = isBn
-            ? `⚠️ ব্রাউজারে খুলতে পারিনি: ${String((browserResult).error).slice(0, 300)}`
-            : `⚠️ Could not open in the browser: ${String((browserResult).error).slice(0, 300)}`;
+            ? `⚠️ ব্রাউজারে খুলতে পারিনি: ${String(browserResult.error).slice(0, 300)}`
+            : `⚠️ Could not open in the browser: ${String(browserResult.error).slice(0, 300)}`;
         } else {
           resultText = isBn
             ? `✅ ব্রাউজার ট্যাবে খোলা হয়েছে: ${targetUrl}`
@@ -3637,12 +3640,13 @@ export async function handleOrchestratedChat(
     const isBn = /[\u0980-\u09FF]/.test(initialLastMessage);
     try {
       const bwCtx: ToolExecutionContext = { sessionId };
-      const gotoResult: any = await executeServerTool('browser_goto', { url: browserWork.url }, (a) => { sendEvent({ type: 'action', action: a }); }, bwCtx);
-      if (!gotoResult || gotoResult.error || !gotoResult.liveSessionId) {
-        throw new Error(String(gotoResult?.error || 'live browser session could not be started'));
+      const gotoResult: unknown = await executeServerTool('browser_goto', { url: browserWork.url }, (a) => { sendEvent({ type: 'action', action: a }); }, bwCtx);
+      const liveSessionId = isRecord(gotoResult) ? strField(gotoResult, 'liveSessionId') : undefined;
+      if (!isRecord(gotoResult) || gotoResult.error || !liveSessionId) {
+        throw new Error(String((isRecord(gotoResult) ? gotoResult.error : undefined) || 'live browser session could not be started'));
       }
-      browserWorkLiveSessionId = gotoResult.liveSessionId as string;
-      sendEvent({ type: 'live_browser', sessionId: browserWorkLiveSessionId, url: gotoResult.liveSessionUrl || browserWork.url });
+      browserWorkLiveSessionId = liveSessionId;
+      sendEvent({ type: 'live_browser', sessionId: browserWorkLiveSessionId, url: strField(gotoResult, 'liveSessionUrl') || browserWork.url });
       const openedNote = browserWork.resolvedVia === 'search-page'
         ? (isBn ? `🌐 ব্রাউজার খোলা হয়েছে: ${browserWork.site}-এর সার্চ পেজ — ঠিক সাইটটা খুঁজে সেখানেই কাজ করছি।` : `🌐 Live browser opened: search page for ${browserWork.site} — finding the right site and working there.`)
         : browserWork.resolvedVia === 'guess'

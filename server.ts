@@ -14,6 +14,7 @@ import { initServerAuth, requireServerAuth, checkServerAuthToken, setServerAuthC
 import {
   handleServerGeminiChat,
   executeServerTool,
+  isRecord,
   manageBackgroundTask,
   runCodeInSandbox,
   runDebugErrorAnalysis,
@@ -1907,8 +1908,8 @@ service cloud.firestore {
     try {
       const { query } = req.body || {};
       if (!query) return res.status(400).json({ error: 'SQL query is required' });
-      const result = await executeServerTool('cloudsql_execute_sql', { sql_statement: query });
-      if (result?.error) {
+      const result: unknown = await executeServerTool('cloudsql_execute_sql', { sql_statement: query });
+      if (isRecord(result) && result.error) {
         return res.status(400).json(result);
       }
       res.json(result);
