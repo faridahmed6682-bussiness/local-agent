@@ -859,6 +859,73 @@ export async function getLiveDownload(sessionId: string, downloadId: string): Pr
   return { bytes: buf, fileName: found.fileName, mimeType: found.mimeType };
 }
 
+// ---------------------------------------------------------------------------
+// Phase 4 — sign-in & challenges: per-session cookie proxy + all-sites
+// cookie import. The worker already implements GET/POST
+// /api/live/:id/cookies (harvest/inject one live session); the site
+// proxies them so the agent and the panel share the session's cookies,
+// and browse_resume harvests the solved session's cookies instead of
+// passing []. Cookie VALUES are never logged anywhere in this file —
+// they only pass through, shaped and forwarded.
+// ---------------------------------------------------------------------------
+
+export interface LiveSessionCookie {
+  name: string;
+  value: string;
+  domain?: string;
+  path?: string;
+  expires?: number;
+}
+
+/** Shape one harvested cookie: name+value required, everything else
+ * best-effort. Returns null for entries that cannot be applied back. */
+function normalizeLiveCookie(c: unknown): LiveSessionCookie | null {
+  if (!isRecord(c)) return null;
+  const name = strField(c, 'name');
+  const value = strField(c, 'value');
+  if (!name || !value) return null;
+  const cookie: LiveSessionCookie = { name, value };
+  const domain = strField(c, 'domain');
+  if (domain) cookie.domain = domain;
+  const path = strField(c, 'path');
+  if (path) cookie.path = path;
+  const expires = numField(c, 'expires');
+  if (expires !== undefined) cookie.expires = expires;
+  return cookie;
+}
+
+/** GET /api/live/:id/cookies — harvest a live session's current cookies
+ * (Playwright shape, so they can be handed straight back to a job
+ * resume or re-injected into another session). */
+export async function getLiveSessionCookies(sessionId: string): Promise<LiveSessionCookie[]> {
+  const cfg = getWorkerConfig();
+  if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  if (!sessionId) throw new Error('getLiveSessionCookies needs a session id.');
+  const body = await workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/cookies`, {}, 15000);
+  const raw: unknown[] = isRecord(body) && Array.isArray(body.cookies) ? body.cookies : [];
+  return raw.map(normalizeLiveCookie).filter((c): c is LiveSessionCookie => c !== null);
+}
+
+/** POST /api/live/:id/cookies — inject cookies into a live session.
+ * Returns { applied, skipped } from the worker. */
+export async function setLiveSessionCookies(
+  sessionId: string,
+  cookies: Array<{ name: string; value: string; domain?: string; path?: string }>,
+): Promise<{ applied: number; skipped: number }> {
+  const cfg = getWorkerConfig();
+  if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  if (!sessionId) throw new Error('setLiveSessionCookies needs a session id.');
+  if (!Array.isArray(cookies) || cookies.length === 0) throw new Error('setLiveSessionCookies needs at least one cookie.');
+  const body = await workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/cookies`, {
+    method: 'POST',
+    body: JSON.stringify({ cookies }),
+  }, 30000);
+  return {
+    applied: isRecord(body) ? numField(body, 'applied') ?? 0 : 0,
+    skipped: isRecord(body) ? numField(body, 'skipped') ?? 0 : 0,
+  };
+}
+
 /** POST /api/search {q} — the worker's 11-leg web search (Tavily → … →
  * DuckDuckGo → Wikipedia). Returns [] when unconfigured or on any error —
  * callers fall back to opening a search page in the live browser. */
@@ -898,13 +965,21 @@ export interface GoogleCookiesStatus {
   count: number;
 }
 
-function normalizeGoogleCookiesStatus(body: unknown): GoogleCookiesStatus {
+/** All-sites import uses the same status shape (counts/domains only,
+ * never values). */
+export type SiteCookiesStatus = GoogleCookiesStatus;
+
+function normalizeStoredCookiesStatus(body: unknown): GoogleCookiesStatus {
   const domains: string[] = isRecord(body) && Array.isArray(body.domains)
     ? body.domains.map((domain: unknown) => String(domain))
     : [];
   const count = isRecord(body) && typeof body.count === 'number' ? body.count : domains.length;
   const stored: unknown = isRecord(body) ? body.stored : undefined;
   return { stored: Boolean(stored ?? count > 0), domains, count };
+}
+
+function normalizeGoogleCookiesStatus(body: unknown): GoogleCookiesStatus {
+  return normalizeStoredCookiesStatus(body);
 }
 
 /** GET /api/live/google-cookies — status only (counts/domains, never values). */
@@ -933,5 +1008,43 @@ export async function clearGoogleCookies(): Promise<boolean> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   await workerFetch(cfg, cfg.primaryUrl, '/api/live/google-cookies', { method: 'DELETE' }, 15000);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// All-sites sign-in cookies (Phase 4) — same flow as the Google import,
+// without the Google-only filter: the user signs in to ANY site in his
+// own Chrome, exports cookies.txt, and imports it here; the worker
+// stores it server-side and applies it to every new live session
+// before navigation, alongside the Google cookies. Status is
+// counts/domains only — values never leave the worker.
+// ---------------------------------------------------------------------------
+
+/** GET /api/live/site-cookies — status only (counts/domains, never values). */
+export async function getSiteCookiesStatus(): Promise<SiteCookiesStatus> {
+  const cfg = getWorkerConfig();
+  if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  const body = await workerFetch(cfg, cfg.primaryUrl, '/api/live/site-cookies', {}, 15000);
+  return normalizeStoredCookiesStatus(body);
+}
+
+/** POST /api/live/site-cookies {cookiesText} — import a Netscape cookies.txt.
+ * Every valid domain is kept (unlike the Google import). */
+export async function importSiteCookies(cookiesText: string): Promise<SiteCookiesStatus> {
+  const cfg = getWorkerConfig();
+  if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  if (!cookiesText || !cookiesText.trim()) throw new Error('Paste or choose a cookies.txt file first.');
+  const body = await workerFetch(cfg, cfg.primaryUrl, '/api/live/site-cookies', {
+    method: 'POST',
+    body: JSON.stringify({ cookiesText }),
+  }, 30000);
+  return normalizeStoredCookiesStatus(body);
+}
+
+/** DELETE /api/live/site-cookies — clear the stored all-sites cookies. */
+export async function clearSiteCookies(): Promise<boolean> {
+  const cfg = getWorkerConfig();
+  if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  await workerFetch(cfg, cfg.primaryUrl, '/api/live/site-cookies', { method: 'DELETE' }, 15000);
   return true;
 }

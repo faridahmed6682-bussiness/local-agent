@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Globe, Hand, Bot, X, RefreshCw, AlertTriangle, MousePointerClick, Keyboard, Maximize2, Minimize2, ChevronDown, Plus, CornerDownLeft, Send, StretchHorizontal, ArrowRight, ArrowLeft, RotateCw, Search, ChevronUp, Copy, Check, Upload, Download } from 'lucide-react';
 import { cn } from '../lib/utils';
-import { GoogleCookieImport } from './GoogleCookieImport';
+import { GoogleCookieImport, SiteCookieImport } from './GoogleCookieImport';
 
 export interface LiveBrowserSession {
   id: string;
@@ -1630,11 +1630,12 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         </div>
       )}
 
-      {/* Google sign-in cookie import — the reliable path when Google
-          refuses to sign in inside the worker browser. Full tab only
-          (the mini panel has no room); visible with or without a tab.
-          Hidden in view mode. */}
+      {/* Sign-in cookie import — Google first, then any site (Phase 4).
+          The reliable path when a site refuses to sign in inside the
+          worker browser. Full tab only (the mini panel has no room);
+          visible with or without a tab. Hidden in view mode. */}
       {!isViewMode && <GoogleCookieImport />}
+      {!isViewMode && <SiteCookieImport />}
 
       {/* Screencast (active tab only) */}
       <div

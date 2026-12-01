@@ -12,7 +12,7 @@ import path from 'path';
 import { Octokit } from 'octokit';
 import AdmZip from 'adm-zip';
 import { pushFilesToGitHub, resolveGitHubToken, sanitizeRepoPath } from './githubPush.ts';
-import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, isPoolFullError, liveFindText, livePageText } from './browserWorker.ts';
+import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, isPoolFullError, liveFindText, livePageText, getLiveSessionCookies } from './browserWorker.ts';
 import { searchWeb, formatSearchResults } from './webSearch.ts';
 import { chatOnce, codingChain } from './llmClient.ts';
 import { verifyLive } from './modelChain.ts';
@@ -873,9 +873,10 @@ export const nexusTools: FunctionDeclaration[] = [
   },
   {
     name: 'browse_resume',
-    description: 'Resume a paused browser job after the user solved its CAPTCHA/login challenge (optionally pass fresh cookies).',
+    description: 'Resume a paused browser job after the user solved its CAPTCHA/login challenge in the live browser tab. Harvests that tab\u2019s cookies and hands them to the job, so it resumes signed in instead of hitting the challenge again. Pass sessionId for the tab where the challenge was solved (defaults to the active live tab).',
     parameters: { type: Type.OBJECT, properties: {
       jobId: S('Paused job id from browse_job.'),
+      sessionId: S('Live browser session id of the tab where the user solved the challenge (optional — defaults to the active live tab).'),
     }, required: ['jobId'] },
   },
   {
@@ -1845,7 +1846,7 @@ async function execBrowseJob(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Too
       return { success: true, message: result.result || '(Job finished with no result text.)' };
     }
     if (['paused', 'paused-needs-user', 'needs-user', 'waiting-user', 'challenge'].includes(result.status)) {
-      return { success: true, message: `Job ${result.jobId} is paused and needs you (CAPTCHA / login). Solve the challenge in your browser, then call browse_resume with jobId ${result.jobId}.` };
+      return { success: true, message: `Job ${result.jobId} is paused and needs you (CAPTCHA / login). Solve the challenge in your browser — open the same page in a live tab and complete it there — then call browse_resume with jobId ${result.jobId} (it harvests that tab's cookies, so the job resumes signed in).` };
     }
     return { error: `Browse job ${result.status}: ${result.error || 'failed'}` };
   } catch (err: unknown) {
@@ -1886,11 +1887,35 @@ async function execBrowseVision(args: ToolArgs): Promise<ToolResult> {
   }
 }
 
-async function execBrowseResume(args: ToolArgs): Promise<ToolResult> {
+async function execBrowseResume(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const jobId = toolString(args.jobId, '');
+  // Phase 4: resume is no longer a dead end — harvest the solved live
+  // session's cookies and hand them to the job, so it resumes signed in
+  // instead of hitting the same challenge again. The session is the
+  // `sessionId` argument when given, else the turn's active live tab.
+  // With no live tab at all, resume with no cookies (the old behaviour)
+  // and say so — the job may hit the challenge again.
+  const sessionId = toolString(args.sessionId, '') || execCtx?.liveSessionId || '';
+  let cookies: Array<{ name: string; value: string; domain?: string }> = [];
+  let harvestedFrom = '';
+  if (sessionId) {
+    try {
+      cookies = await getLiveSessionCookies(sessionId);
+      harvestedFrom = sessionId;
+    } catch (err: unknown) {
+      // A dead session must not block the resume itself — the job gets
+      // no cookies, and the message says the harvest failed.
+      return { error: `Could not read the solved tab's cookies (${errMsg(err)}), so the job was NOT resumed — open the page in a live tab, solve the challenge there, then resume again.` };
+    }
+  }
   try {
-    await resumeBrowseJob(jobId, []);
-    return { success: true, message: `Resume requested for job ${jobId}. Poll its status with browse_job if needed.` };
+    await resumeBrowseJob(jobId, cookies);
+    const carried = cookies.length > 0
+      ? ` Resumed with ${String(cookies.length)} harvested cookie(s) from the solved tab, so it should continue signed in.`
+      : (harvestedFrom
+        ? ' The solved tab had no cookies to carry over, so the job resumes without them.'
+        : ' No live tab was open to harvest cookies from, so the job resumes without them and may hit the challenge again.');
+    return { success: true, message: `Resume requested for job ${jobId}.${carried} Poll its status with browse_job if needed.` };
   } catch (err: unknown) {
     return { error: errMsg(err) };
   }
@@ -2428,7 +2453,7 @@ export async function executeNexusTool(
       case 'browse_task': return await execBrowseTask(args);
       case 'browse_job': return await execBrowseJob(args, execCtx);
       case 'browse_vision': return await execBrowseVision(args);
-      case 'browse_resume': return await execBrowseResume(args);
+      case 'browse_resume': return await execBrowseResume(args, execCtx);
       case 'browser_goto': return await execBrowserGoto(args, execCtx);
       case 'browser_click': return await execBrowserClick(args, execCtx);
       case 'browser_type': return await execBrowserType(args, execCtx);

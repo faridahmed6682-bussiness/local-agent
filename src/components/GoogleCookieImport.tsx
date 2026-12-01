@@ -3,15 +3,19 @@ import { Cookie, ChevronDown, Upload, Trash2, RefreshCw, CheckCircle2, AlertTria
 import { cn } from '../lib/utils';
 
 /**
- * Google sign-in cookie import for the live browser.
+ * Sign-in cookie import for the live browser — two sections sharing
+ * one component:
  *
- * Google refuses to sign in inside the worker browser ("This browser or
- * app may not be secure"), so the reliable path is: the user signs in to
- * Google in his OWN Chrome, exports cookies.txt with the free "Get
- * cookies.txt LOCALLY" extension, and imports it here. The site proxies
- * to the worker (the worker key never reaches the client); the worker
- * stores the cookies server-side and applies them to every new live
- * session before navigation, so AI Studio opens already signed in.
+ * - Google (GoogleCookieImport): Google refuses to sign in inside the
+ *   worker browser ("This browser or app may not be secure"), so the
+ *   reliable path is: the user signs in to Google in his OWN Chrome,
+ *   exports cookies.txt with the free "Get cookies.txt LOCALLY"
+ *   extension, and imports it here. The site proxies to the worker
+ *   (the worker key never reaches the client); the worker stores the
+ *   cookies server-side and applies them to every new live session
+ *   before navigation, so AI Studio opens already signed in.
+ * - Any site (SiteCookieImport, Phase 4): the same flow for any other
+ *   site — the worker keeps every domain, not just Google's.
  *
  * Privacy: cookie VALUES are never displayed, logged, or stored in the
  * browser. A chosen file's content is kept only in a ref (never
@@ -37,11 +41,12 @@ function errorMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
-async function callGoogleCookies(
+async function callCookieStore(
+  endpoint: string,
   method: 'GET' | 'POST' | 'DELETE',
   body?: { cookiesText: string },
 ): Promise<GoogleCookiesStatus> {
-  const res = await fetch('/api/browser/live/google-cookies', {
+  const res = await fetch(endpoint, {
     method,
     headers: { 'Content-Type': 'application/json' },
     ...(body ? { body: JSON.stringify(body) } : {}),
@@ -50,7 +55,7 @@ async function callGoogleCookies(
   if (!res.ok) {
     const message = isRecord(json) && typeof json.error === 'string'
       ? json.error
-      : `Google cookie ${method.toLowerCase()} failed (${String(res.status)})`;
+      : `Cookie ${method.toLowerCase()} failed (${String(res.status)})`;
     throw new Error(message);
   }
   const domains = isRecord(json) && Array.isArray(json.domains)
@@ -60,7 +65,31 @@ async function callGoogleCookies(
   return { stored: isRecord(json) ? Boolean(json.stored ?? count > 0) : count > 0, domains, count };
 }
 
-export const GoogleCookieImport: React.FC = () => {
+/**
+ * One cookie-import section: a collapsed icon-only row (dot = state)
+ * that expands into file-picker / paste / import / clear. The same
+ * section serves the Google-only store and the all-sites store (Phase
+ * 4) — only the endpoint and the Bengali copy differ.
+ */
+interface CookieImportSectionProps {
+  endpoint: string;
+  title: string;
+  iconClassName: string;
+  steps: string;
+  successMessage: (count: number, domainCount: number) => string;
+  emptyMessage: string;
+  clearedMessage: string;
+}
+
+const CookieImportSection: React.FC<CookieImportSectionProps> = ({
+  endpoint,
+  title,
+  iconClassName,
+  steps,
+  successMessage,
+  emptyMessage,
+  clearedMessage,
+}) => {
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<GoogleCookiesStatus | null>(null);
   const [statusUnavailable, setStatusUnavailable] = useState<string | null>(null);
@@ -79,7 +108,7 @@ export const GoogleCookieImport: React.FC = () => {
   const refreshStatus = async () => {
     setRefreshing(true);
     try {
-      const s = await callGoogleCookies('GET');
+      const s = await callCookieStore(endpoint, 'GET');
       setStatus(s);
       setStatusUnavailable(null);
     } catch (err: unknown) {
@@ -122,18 +151,18 @@ export const GoogleCookieImport: React.FC = () => {
     setImporting(true);
     setMsg(null);
     try {
-      const s = await callGoogleCookies('POST', { cookiesText });
+      const s = await callCookieStore(endpoint, 'POST', { cookiesText });
       setStatus(s);
       clearInputs();
       if (s.count > 0) {
         setMsg({
           kind: 'ok',
-          text: `সফল হয়েছে — ${String(s.count)}টি Google cookie সংরক্ষিত হয়েছে (${String(s.domains.length)}টি ডোমেইন)। এখন AI Studio খুললে সাইন-ইন করা থাকবে।`,
+          text: successMessage(s.count, s.domains.length),
         });
       } else {
         setMsg({
           kind: 'err',
-          text: 'কোনো Google cookie পাওয়া যায়নি — google.com-এ গিয়ে সাইন-ইন করে সেখান থেকে export করেছেন তো? শুধু Google-এর cookie-ই রাখা হয়।',
+          text: emptyMessage,
         });
       }
     } catch (err: unknown) {
@@ -147,9 +176,9 @@ export const GoogleCookieImport: React.FC = () => {
     setClearing(true);
     setMsg(null);
     try {
-      await callGoogleCookies('DELETE');
+      await callCookieStore(endpoint, 'DELETE');
       setStatus({ stored: false, domains: [], count: 0 });
-      setMsg({ kind: 'ok', text: 'সংরক্ষিত Google cookie মুছে ফেলা হয়েছে।' });
+      setMsg({ kind: 'ok', text: clearedMessage });
     } catch (err: unknown) {
       setMsg({ kind: 'err', text: errorMessage(err, 'মুছতে পারা যায়নি — আবার চেষ্টা করুন।') });
     } finally {
@@ -167,10 +196,10 @@ export const GoogleCookieImport: React.FC = () => {
       <button
         onClick={() => { setOpen((v) => !v); }}
         className="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-slate-800/40 transition-colors cursor-pointer"
-        title="Google cookie import"
+        title={title}
       >
         <span className="relative flex-shrink-0">
-          <Cookie className="w-3.5 h-3.5 text-amber-400" />
+          <Cookie className={cn('w-3.5 h-3.5', iconClassName)} />
           <span className={cn(
             'absolute -top-1 -right-1 w-2 h-2 rounded-full border border-[#0d1117]',
             statusUnavailable ? 'bg-slate-500' : status ? (status.stored ? 'bg-emerald-400' : 'bg-amber-400') : 'bg-slate-500',
@@ -183,9 +212,7 @@ export const GoogleCookieImport: React.FC = () => {
         <div className="px-3 pb-3 pt-1 space-y-2">
           {/* The 4 steps — details on tap only, never driving chrome */}
           <p className="text-[11px] text-slate-400 leading-relaxed">
-            ① নিজের Chrome-এ Google / AI Studio-তে সাইন ইন করুন ② “Get cookies.txt LOCALLY” দিয়ে
-            google.com থেকে export করুন ③ নিচে সেই cookies.txt import করুন ④ এরপর AI Studio
-            খুললেই সাইন-ইন করা থাকবে।
+            {steps}
           </p>
 
           {/* File picker — content goes to a ref only, never rendered */}
@@ -276,3 +303,37 @@ export const GoogleCookieImport: React.FC = () => {
     </div>
   );
 };
+
+/**
+ * Google sign-in cookie import (unchanged behaviour — Google domains
+ * only, kept by the worker). Amber icon.
+ */
+export const GoogleCookieImport: React.FC = () => (
+  <CookieImportSection
+    endpoint="/api/browser/live/google-cookies"
+    title="Google cookie import"
+    iconClassName="text-amber-400"
+    steps="① নিজের Chrome-এ Google / AI Studio-তে সাইন ইন করুন ② “Get cookies.txt LOCALLY” দিয়ে google.com থেকে export করুন ③ নিচে সেই cookies.txt import করুন ④ এরপর AI Studio খুললেই সাইন-ইন করা থাকবে।"
+    successMessage={(count, domainCount) => `সফল হয়েছে — ${String(count)}টি Google cookie সংরক্ষিত হয়েছে (${String(domainCount)}টি ডোমেইন)। এখন AI Studio খুললে সাইন-ইন করা থাকবে।`}
+    emptyMessage="কোনো Google cookie পাওয়া যায়নি — google.com-এ গিয়ে সাইন-ইন করে সেখান থেকে export করেছেন তো? শুধু Google-এর cookie-ই রাখা হয়।"
+    clearedMessage="সংরক্ষিত Google cookie মুছে ফেলা হয়েছে।"
+  />
+);
+
+/**
+ * All-sites cookie import (Phase 4) — the same flow for ANY site, not
+ * just Google: sign in in his own Chrome, export cookies.txt, import
+ * it here; the worker keeps every domain and applies it to new live
+ * sessions. Sky icon, so the two collapsed rows stay distinguishable.
+ */
+export const SiteCookieImport: React.FC = () => (
+  <CookieImportSection
+    endpoint="/api/browser/live/site-cookies"
+    title="Cookie import — any site"
+    iconClassName="text-sky-400"
+    steps="① নিজের Chrome-এ সাইটে সাইন ইন করুন ② “Get cookies.txt LOCALLY” দিয়ে সেই সাইট থেকে export করুন ③ নিচে সেই cookies.txt import করুন ④ এরপর সেই সাইট খুললেই সাইন-ইন করা থাকবে। যেকোনো সাইটের জন্য।"
+    successMessage={(count, domainCount) => `সফল হয়েছে — ${String(count)}টি cookie সংরক্ষিত হয়েছে (${String(domainCount)}টি ডোমেইন)। এখন সেই সাইটগুলো খুললে সাইন-ইন করা থাকবে।`}
+    emptyMessage="কোনো cookie পাওয়া যায়নি — সাইটে সাইন-ইন করে সেখান থেকে export করেছেন তো?"
+    clearedMessage="সংরক্ষিত সাইটের cookie মুছে ফেলা হয়েছে।"
+  />
+);

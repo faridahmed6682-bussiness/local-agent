@@ -67,7 +67,7 @@ import {
   type OrchestratedChatRequest,
   type OrchestratedChatResponse,
 } from './server/agent/apiOrchestrator.ts';
-import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, canAccessLiveSession, waitForWorkerReady, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, MAX_LIVE_UPLOAD_BYTES } from './server/agent/browserWorker.ts';
+import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, canAccessLiveSession, waitForWorkerReady, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, MAX_LIVE_UPLOAD_BYTES } from './server/agent/browserWorker.ts';
 import { registerLiveTabs } from './server/agent/liveKeepAlive.ts';
 import { searchWeb } from './server/agent/webSearch.ts';
 import { attachVoiceLive, closeAllVoiceLiveSessions } from './server/agent/voiceLive.ts';
@@ -982,6 +982,60 @@ async function startServer() {
     }
   }));
 
+  // Phase 4 — per-session cookie proxy: the worker already harvests /
+  // injects one live session's cookies (GET/POST /api/live/:id/cookies);
+  // the site proxies them so the agent and the panel share the session's
+  // cookies. GET returns the session's cookie VALUES to the owning
+  // pairing only (its own signed-in session — same authenticated
+  // channel as job responses, which also carry cookies); a foreign
+  // pairing gets 403 before the worker is touched.
+  app.get('/api/browser/live/:sessionId/cookies', toAsyncHandler(async (req, res) => {
+    try {
+      const sessionId = strVal(req.params.sessionId);
+      if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
+      // S18-H8: cookies are that session's signed-in identity — a
+      // pairing may only harvest a live session it opened.
+      if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+      }
+      const cookies = await getLiveSessionCookies(sessionId);
+      res.json({ success: true, sessionId, count: cookies.length, cookies });
+    } catch (err: unknown) {
+      if (isWorkerSessionGoneError(err)) {
+        res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
+        return;
+      }
+      res.status(502).json({ success: false, error: errMsg(err, 'Failed to read live browser cookies') });
+    }
+  }));
+
+  app.post('/api/browser/live/:sessionId/cookies', toAsyncHandler(async (req, res) => {
+    try {
+      const sessionId = strVal(req.params.sessionId);
+      const cookies = bodyRecord(req).cookies;
+      if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
+      if (!Array.isArray(cookies) || cookies.length === 0) {
+        return res.status(400).json({ success: false, error: 'cookies (a non-empty array) is required' });
+      }
+      if (cookies.length > 1000) {
+        return res.status(400).json({ success: false, error: 'Too many cookies — at most 1000 at once.' });
+      }
+      // S18-H8: injecting cookies signs the session in as someone — a
+      // pairing may only inject into a live session it opened.
+      if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+      }
+      const result = await setLiveSessionCookies(sessionId, cookies as Array<{ name: string; value: string; domain?: string; path?: string }>);
+      res.json({ success: true, sessionId, ...result });
+    } catch (err: unknown) {
+      if (isWorkerSessionGoneError(err)) {
+        res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
+        return;
+      }
+      res.status(502).json({ success: false, error: errMsg(err, 'Failed to set live browser cookies') });
+    }
+  }));
+
   // SSE screencast relay: polls the worker's frame endpoint (~2 fps) and
   // pushes data-URL frames to the Browser tab. Polling keeps this working
   // even if the worker's own WS/SSE screencast is unavailable.
@@ -1097,6 +1151,53 @@ async function startServer() {
     } catch (err: unknown) {
       if (errNum(err, 'status') === 404) return res.status(502).json({ success: false, error: googleCookiesPending });
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to clear stored Google cookies') });
+    }
+  }));
+
+  // --- All-sites sign-in cookies (Phase 4): same proxy shape as the
+  // Google import above, without the Google-only filter — the user
+  // signs in to ANY site in his own Chrome, exports cookies.txt, and
+  // imports it here. The worker stores it and applies it to every new
+  // live session. Status is counts/domains only; values never leave
+  // the worker. A 404 from the worker means its deploy is still
+  // pending (the site-cookies routes landed in the worker after the
+  // Google ones). -------------------------------------------------------
+  const siteCookiesPending = 'The browser worker does not support all-sites cookie import yet — its deploy is still pending. Try again after the worker redeploys.';
+  app.get('/api/browser/live/site-cookies', toAsyncHandler(async (_req, res) => {
+    try {
+      const status = await getSiteCookiesStatus();
+      res.json({ success: true, stored: status.stored, domains: status.domains, count: status.count });
+    } catch (err: unknown) {
+      if (errNum(err, 'status') === 404) return res.status(502).json({ success: false, error: siteCookiesPending });
+      res.status(502).json({ success: false, error: errMsg(err, 'Failed to check stored site cookies') });
+    }
+  }));
+
+  app.post('/api/browser/live/site-cookies', toAsyncHandler(async (req, res) => {
+    try {
+      const cookiesText = bodyRecord(req).cookiesText;
+      if (!cookiesText || typeof cookiesText !== 'string' || !cookiesText.trim()) {
+        return res.status(400).json({ success: false, error: 'Paste or choose a cookies.txt file first.' });
+      }
+      // A cookies.txt export is a few KB — refuse absurd payloads.
+      if (cookiesText.length > 200_000) {
+        return res.status(400).json({ success: false, error: 'That file is too large to be a cookies.txt export.' });
+      }
+      const status = await importSiteCookies(cookiesText);
+      res.json({ success: true, stored: status.stored, domains: status.domains, count: status.count });
+    } catch (err: unknown) {
+      if (errNum(err, 'status') === 404) return res.status(502).json({ success: false, error: siteCookiesPending });
+      res.status(502).json({ success: false, error: errMsg(err, 'Failed to import site cookies') });
+    }
+  }));
+
+  app.delete('/api/browser/live/site-cookies', toAsyncHandler(async (_req, res) => {
+    try {
+      await clearSiteCookies();
+      res.json({ success: true, stored: false, domains: [], count: 0 });
+    } catch (err: unknown) {
+      if (errNum(err, 'status') === 404) return res.status(502).json({ success: false, error: siteCookiesPending });
+      res.status(502).json({ success: false, error: errMsg(err, 'Failed to clear stored site cookies') });
     }
   }));
 
