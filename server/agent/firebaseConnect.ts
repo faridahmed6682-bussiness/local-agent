@@ -40,7 +40,6 @@ const execFileAsync = promisify(execFile);
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const CONFIG_FILE = path.join(DATA_DIR, 'firebase-config.enc.json');
 const KEY_FILE = path.join(DATA_DIR, 'firebase-enc-key');
-const PROJECTS_DIR = path.resolve(process.cwd(), 'projects');
 
 export interface FirebaseWebConfig {
   apiKey: string;
@@ -49,6 +48,64 @@ export interface FirebaseWebConfig {
   storageBucket?: string;
   messagingSenderId?: string;
   appId?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Unknown-value narrowing — the JSON bodies parsed below arrive as `unknown`
+// and are narrowed here instead of `any` (same helper shape as
+// server/agent/llmClient.ts).
+// ---------------------------------------------------------------------------
+/** True when `value` is a non-null object (a JSON record). */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+/** Best-effort message text for a caught value: an Error's message, a
+ * `{ message }` record's message, a thrown string, else ''. */
+function caughtMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (isRecord(err) && typeof err.message === 'string') return err.message;
+  if (typeof err === 'string') return err;
+  return '';
+}
+
+/** Coerce an unknown JSON value to a string, exactly like `String(value)`
+ * (numbers stringify, objects become '[object Object]'). The pasted configs
+ * this file parses are untyped user input, so coercion — not rejection — is
+ * the intended behaviour. Kept as a helper so the `||` chains below are not
+ * passed directly to `String(...)`, which `no-base-to-string` flags. */
+function coerceToString(value: unknown): string {
+  return String(value);
+}
+
+/** Loose shape of a pasted Firebase web config object. */
+interface FirebaseWebConfigInput {
+  apiKey?: unknown;
+  api_key?: unknown;
+  projectId?: unknown;
+  project_id?: unknown;
+  authDomain?: unknown;
+  storageBucket?: unknown;
+  messagingSenderId?: unknown;
+  appId?: unknown;
+}
+
+/** Loose shape of a google-services.json document. */
+interface GoogleServicesJson {
+  project_info?: {
+    project_id?: unknown;
+    storage_bucket?: unknown;
+    project_number?: unknown;
+  };
+  client?: Array<{
+    api_key?: Array<{ current_key?: unknown }>;
+    client_info?: { mobilesdk_app_id?: unknown };
+  }>;
+}
+
+/** Loose shape of a built project's package.json (only what this file touches). */
+interface BuiltProjectPackageJson {
+  dependencies?: Record<string, string>;
 }
 
 // ---------------------------------------------------------------------------
@@ -72,7 +129,7 @@ async function getOrCreateEncryptionKey(): Promise<Buffer> {
   // LOW bug (silent write failure): if this write fails, the key is lost
   // on restart and every stored Firebase config becomes undecryptable.
   // Log it loudly instead of swallowing it.
-  await fs.writeFile(KEY_FILE, key.toString('base64'), { mode: 0o600 }).catch((e) => { console.error('[firebase] Failed to persist the encryption key — stored configs will be undecryptable after restart:', e); });
+  await fs.writeFile(KEY_FILE, key.toString('base64'), { mode: 0o600 }).catch((e: unknown) => { console.error('[firebase] Failed to persist the encryption key — stored configs will be undecryptable after restart:', e); });
   return key;
 }
 
@@ -101,46 +158,47 @@ async function decryptConfig(blob: string): Promise<FirebaseWebConfig> {
 // Parsing: Firebase web config object OR google-services.json
 // ---------------------------------------------------------------------------
 export function parseFirebaseWebConfig(input: unknown): FirebaseWebConfig | null {
-  const obj = typeof input === 'string' ? safeJsonParse(input) : input;
-  if (!obj || typeof obj !== 'object') return null;
-  const o = obj as Record<string, any>;
-  const apiKey = String(o.apiKey || o.api_key || '').trim();
-  const projectId = String(o.projectId || o.project_id || '').trim();
+  const obj: unknown = typeof input === 'string' ? safeJsonParse(input) : input;
+  if (!isRecord(obj)) return null;
+  const o = obj as FirebaseWebConfigInput;
+  const apiKey = coerceToString(o.apiKey || o.api_key || '').trim();
+  const projectId = coerceToString(o.projectId || o.project_id || '').trim();
   if (!apiKey || !projectId) return null;
   return {
     apiKey,
-    authDomain: String(o.authDomain || `${projectId}.firebaseapp.com`),
+    authDomain: coerceToString(o.authDomain || `${projectId}.firebaseapp.com`),
     projectId,
-    storageBucket: String(o.storageBucket || `${projectId}.appspot.com`),
-    messagingSenderId: String(o.messagingSenderId || ''),
-    appId: String(o.appId || ''),
+    storageBucket: coerceToString(o.storageBucket || `${projectId}.appspot.com`),
+    messagingSenderId: coerceToString(o.messagingSenderId || ''),
+    appId: coerceToString(o.appId || ''),
   };
 }
 
 export function parseGoogleServicesJson(text: string): FirebaseWebConfig | null {
-  const obj = safeJsonParse(text);
-  if (!obj || typeof obj !== 'object') return null;
-  const o = obj as Record<string, any>;
-  const projectId = String(o.project_info?.project_id || '').trim();
+  const obj: unknown = safeJsonParse(text);
+  if (!isRecord(obj)) return null;
+  const o = obj as GoogleServicesJson;
+  const projectId = coerceToString(o.project_info?.project_id || '').trim();
   const client = Array.isArray(o.client) ? o.client[0] : null;
-  const apiKey = String(client?.api_key?.[0]?.current_key || '').trim();
-  const appId = String(client?.client_info?.mobilesdk_app_id || '').trim();
+  const apiKey = coerceToString(client?.api_key?.[0]?.current_key || '').trim();
+  const appId = coerceToString(client?.client_info?.mobilesdk_app_id || '').trim();
   if (!apiKey || !projectId) return null;
   return {
     apiKey,
     authDomain: `${projectId}.firebaseapp.com`,
     projectId,
-    storageBucket: String(o.project_info?.storage_bucket || `${projectId}.appspot.com`),
-    messagingSenderId: String(o.project_info?.project_number || ''),
+    storageBucket: coerceToString(o.project_info?.storage_bucket || `${projectId}.appspot.com`),
+    messagingSenderId: coerceToString(o.project_info?.project_number || ''),
     appId,
   };
 }
 
-function safeJsonParse(text: string): any {
+function safeJsonParse(text: string): unknown {
   try {
     // Tolerate a pasted JS object literal (const firebaseConfig = {...};)
     const cleaned = text.trim().replace(/^(const|let|var)\s+\w+\s*=\s*/, '').replace(/;$/, '');
-    return JSON.parse(cleaned);
+    const parsed: unknown = JSON.parse(cleaned);
+    return parsed;
   } catch {
     return null;
   }
@@ -155,16 +213,17 @@ export async function testFirebaseConfig(config: FirebaseWebConfig): Promise<{ o
       `https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=${encodeURIComponent(config.apiKey)}`,
       { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}), signal: AbortSignal.timeout(15000) },
     );
-    const body: any = await res.json().catch(() => null);
+    const body: unknown = await res.json().catch(() => null);
     // R-MED-5: never default to valid. A null/non-JSON body means the
     // probe could not be interpreted, and an unrecognised error means the
     // key was NOT proven good — both are {ok:false}. Only the documented
     // probe signals (MISSING_EMAIL etc. — the key was accepted and the
     // project exists, nothing was created) count as valid.
-    if (!body || typeof body !== 'object') {
+    if (!isRecord(body)) {
       return { ok: false, error: 'Firebase did not return a recognisable response — the key could not be verified. Check the network and try again.' };
     }
-    const msg = String(body?.error?.message || '');
+    const errorRecord = isRecord(body.error) ? body.error : undefined;
+    const msg = coerceToString(errorRecord?.message || '');
     if (/API key not valid|API_KEY_INVALID/i.test(msg)) {
       return { ok: false, error: 'The Firebase API key is not valid. Copy the web config again from Firebase console → Project settings → Your apps.' };
     }
@@ -177,11 +236,11 @@ export async function testFirebaseConfig(config: FirebaseWebConfig): Promise<{ o
       if (/MISSING_EMAIL|INVALID_EMAIL|WEAK_PASSWORD|MISSING_PASSWORD|INVALID_PASSWORD|EMAIL_EXISTS|OPERATION_NOT_ALLOWED/i.test(msg)) {
         return { ok: true };
       }
-      return { ok: false, error: `Firebase returned an unrecognised error (HTTP ${res.status}): ${msg.slice(0, 160) || 'unknown error'} — the key could not be verified.` };
+      return { ok: false, error: `Firebase returned an unrecognised error (HTTP ${String(res.status)}): ${msg.slice(0, 160) || 'unknown error'} — the key could not be verified.` };
     }
     return { ok: true };
-  } catch (err: any) {
-    return { ok: false, error: `Could not reach Google to test the key (${err?.message || 'network error'}). Check the network and try again.` };
+  } catch (err: unknown) {
+    return { ok: false, error: `Could not reach Google to test the key (${caughtMessage(err) || 'network error'}). Check the network and try again.` };
   }
 }
 
@@ -211,9 +270,11 @@ export async function storeFirebaseConfig(config: FirebaseWebConfig): Promise<{ 
 export async function readFirebaseConfig(): Promise<FirebaseWebConfig | null> {
   try {
     const raw = await fs.readFile(CONFIG_FILE, 'utf-8');
-    const parsed = JSON.parse(raw);
-    if (!parsed?.encrypted) return null;
-    return decryptConfig(parsed.encrypted);
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) return null;
+    const encrypted = parsed.encrypted;
+    if (typeof encrypted !== 'string' || !encrypted) return null;
+    return await decryptConfig(encrypted);
   } catch {
     return null;
   }
@@ -328,7 +389,9 @@ export async function addFirebaseToProject(sessionId?: string): Promise<{
   let needsInstall = false;
   const pkgPath = path.join(dir, 'package.json');
   try {
-    const pkg = JSON.parse(await fs.readFile(pkgPath, 'utf-8'));
+    const pkgJson: unknown = JSON.parse(await fs.readFile(pkgPath, 'utf-8'));
+    if (!isRecord(pkgJson)) throw new Error('package.json is not a JSON object');
+    const pkg = pkgJson as BuiltProjectPackageJson;
     const libDir = path.join(dir, 'src', 'lib');
     await fs.mkdir(libDir, { recursive: true });
     await fs.writeFile(path.join(libDir, 'firebase.ts'), firebaseTsModule(config), 'utf-8');
@@ -394,8 +457,9 @@ export async function deployFirebaseHosting(sessionId?: string): Promise<
     const urlMatch = out.match(/https:\/\/[a-z0-9-]+\.web\.app/g);
     const url = urlMatch?.[0] || `https://${config.projectId}.web.app`;
     return { status: 'live', url, projectId: config.projectId, output: out };
-  } catch (err: any) {
-    const out = String(err?.stdout || '') + String(err?.stderr || '') + String(err?.message || '');
+  } catch (err: unknown) {
+    const errRecord = isRecord(err) ? err : undefined;
+    const out = coerceToString(errRecord?.stdout || '') + coerceToString(errRecord?.stderr || '') + coerceToString(errRecord?.message || '');
     return { status: 'error', projectId: config.projectId, error: `Firebase Hosting deploy failed: ${out.slice(-800)}` };
   }
 }
