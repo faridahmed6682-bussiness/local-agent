@@ -19,6 +19,8 @@ import assert from 'node:assert';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { GoogleGenAI, GenerateContentResponse, type CreateChatParameters, type GenerateContentConfig, type SendMessageParameters } from '@google/genai';
+import { asRecord, isRecord, parseJsonObject } from './proof-helpers.ts';
 
 // --- Fake keys (obviously not real) / no keys at all ------------------------
 delete process.env.GEMINI_API_KEY;
@@ -48,23 +50,24 @@ const { runGeminiAgentLoop, streamOpenAICompatible } = await import('../server/a
 const src = await fs.readFile(new URL('../server/agent/apiOrchestrator.ts', import.meta.url), 'utf-8');
 assert.ok(src.includes('max_tokens: AGENT_LOOP_MAX_OUTPUT_TOKENS'), 'buildPayload must set max_tokens from AGENT_LOOP_MAX_OUTPUT_TOKENS');
 const geminiCapUses = src.match(/maxOutputTokens: AGENT_LOOP_MAX_OUTPUT_TOKENS/g) || [];
-assert.strictEqual(geminiCapUses.length, 2, `Gemini loop must set maxOutputTokens in BOTH the chat config and the final-round per-request config, found ${geminiCapUses.length}`);
+assert.strictEqual(geminiCapUses.length, 2, `Gemini loop must set maxOutputTokens in BOTH the chat config and the final-round per-request config, found ${String(geminiCapUses.length)}`);
 assert.ok(/AGENT_LOOP_MAX_OUTPUT_TOKENS = Number\.isFinite\(_loopMaxOut\)/.test(src), 'cap must fall back to the default on a bad env value');
-console.log(`Source: buildPayload max_tokens + Gemini maxOutputTokens (chat + final round) all use AGENT_LOOP_MAX_OUTPUT_TOKENS; expected cap ${EXPECTED}`);
+console.log(`Source: buildPayload max_tokens + Gemini maxOutputTokens (chat + final round) all use AGENT_LOOP_MAX_OUTPUT_TOKENS; expected cap ${String(EXPECTED)}`);
 
 // --- 2. Behavioural, OpenAI-compatible path: stubbed fetch ------------------
-const capturedBodies: any[] = [];
+const capturedBodies: Array<Record<string, unknown>> = [];
 const sseBody =
   'data: {"choices":[{"delta":{"content":"Done — test build summary."}}]}\n\n' +
   'data: [DONE]\n\n';
 const realFetch = globalThis.fetch;
-globalThis.fetch = (async (_url: any, init: any) => {
-  capturedBodies.push(JSON.parse(String(init?.body || '{}')));
-  return new Response(sseBody, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
-}) as any;
+globalThis.fetch = (...args: Parameters<typeof fetch>): Promise<Response> => {
+  const init = args[1];
+  capturedBodies.push(parseJsonObject(typeof init?.body === 'string' ? init.body : '{}'));
+  return Promise.resolve(new Response(sseBody, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
+};
 
-const events: any[] = [];
-const sendEvent = (data: any) => { events.push(data); };
+const events: Array<Record<string, unknown>> = [];
+const sendEvent = (data: unknown): void => { events.push(asRecord(data)); };
 
 try {
   const fullText = await streamOpenAICompatible(
@@ -88,44 +91,63 @@ try {
 } finally {
   globalThis.fetch = realFetch;
 }
-assert.strictEqual(capturedBodies.length, 1, `expected exactly 1 provider request, got ${capturedBodies.length}`);
-assert.strictEqual(capturedBodies[0].max_tokens, EXPECTED, `OpenAI payload max_tokens should be ${EXPECTED}, got ${capturedBodies[0].max_tokens}`);
+assert.strictEqual(capturedBodies.length, 1, `expected exactly 1 provider request, got ${String(capturedBodies.length)}`);
+assert.strictEqual(capturedBodies[0].max_tokens, EXPECTED, `OpenAI payload max_tokens should be ${String(EXPECTED)}, got ${String(capturedBodies[0].max_tokens)}`);
 assert.strictEqual(capturedBodies[0].stream, true, 'OpenAI payload must still stream');
 assert.strictEqual(capturedBodies[0].model, 'fake-model-for-proof', 'OpenAI payload model must pass through');
-console.log(`OpenAI-compatible path: 1 request, max_tokens=${capturedBodies[0].max_tokens} (expected ${EXPECTED})`);
+console.log(`OpenAI-compatible path: 1 request, max_tokens=${String(capturedBodies[0].max_tokens)} (expected ${String(EXPECTED)})`);
 
 // --- 3. Behavioural, Gemini path: fake client --------------------------------
-const sentConfigs: any[] = [];
-const sentChatConfigs: any[] = [];
+const sentConfigs: Array<GenerateContentConfig | undefined> = [];
+const sentChatConfigs: Array<GenerateContentConfig | undefined> = [];
 const executedToolNames: string[] = [];
-const geminiSendEvent = (data: any) => {
-  if (data?.step?.toolName) executedToolNames.push(data.step.toolName);
+const geminiSendEvent = (data: unknown): void => {
+  const step = asRecord(data).step;
+  if (isRecord(step)) {
+    const toolName = step.toolName;
+    if (typeof toolName === 'string') executedToolNames.push(toolName);
+  }
 };
 
 let roundIdx = 0;
 const fakeChat = {
-  async sendMessageStream(params: any) {
+  sendMessageStream(params: SendMessageParameters): Promise<AsyncGenerator<GenerateContentResponse>> {
     sentConfigs.push(params.config);
     const i = roundIdx++;
-    async function* gen() {
-      if (i < 15) {
-        // Tool rounds: call a KEPT tool with harmless args (missing file -> error result, no side effects).
-        yield { functionCalls: [{ name: 'view_file', args: { AbsolutePath: '/nonexistent-proof-file-xyz.html' } }] };
-      } else {
-        yield { text: 'Done — test build summary.' };
-      }
+    // A real SDK response instance: text/functionCalls are getters the
+    // loop reads, computed from candidates[0].content.parts.
+    const chunk = new GenerateContentResponse();
+    if (i < 15) {
+      chunk.candidates = [{
+        content: {
+          role: 'model',
+          parts: [{ functionCall: { name: 'view_file', args: { AbsolutePath: '/nonexistent-proof-file-xyz.html' } } }],
+        },
+      }];
+    } else {
+      chunk.candidates = [{ content: { role: 'model', parts: [{ text: 'Done — test build summary.' }] } }];
     }
-    return gen();
+    async function* gen(): AsyncGenerator<GenerateContentResponse> {
+      // Async generator by contract (the loop pulls chunks via
+      // Symbol.asyncIterator); the stub has no I/O to await.
+      await Promise.resolve();
+      yield chunk;
+    }
+    return Promise.resolve(gen());
   },
 };
-const fakeClient: any = {
+// A real GoogleGenAI instance (fake key, never makes a request) whose chats
+// member is replaced with the stub: the loop only ever calls
+// client.chats.create() + chat.sendMessageStream(), so the stub is a real
+// stand-in for those two calls, not a cast.
+const fakeClient = Object.assign(new GoogleGenAI({ apiKey: 'fake-key-for-proof' }), {
   chats: {
-    create: (opts: any) => {
+    create: (opts: CreateChatParameters) => {
       sentChatConfigs.push(opts.config);
       return fakeChat;
     },
   },
-};
+});
 
 const geminiText = await runGeminiAgentLoop(
   fakeClient,
@@ -142,24 +164,30 @@ const geminiText = await runGeminiAgentLoop(
   undefined,
 );
 assert.ok(geminiText.includes('test build summary'), `loop should return the final summary text, got: ${geminiText.slice(0, 200)}`);
-assert.strictEqual(sentConfigs.length, 16, `loop should run all 16 rounds, got ${sentConfigs.length}`);
+assert.strictEqual(sentConfigs.length, 16, `loop should run all 16 rounds, got ${String(sentConfigs.length)}`);
 assert.strictEqual(sentChatConfigs.length, 1, 'one chat should be created');
-// Chat-level config: the cap applies to rounds 0-14 (no per-request config).
-assert.strictEqual(sentChatConfigs[0]?.maxOutputTokens, EXPECTED,
-  `chat config maxOutputTokens should be ${EXPECTED}, got ${sentChatConfigs[0]?.maxOutputTokens}`);
+// Chat-level config: the cap applies to rounds 0-14 (the per-request
+// configs repeat it — H4 passes an explicit config every round).
+const chatConfig = sentChatConfigs[0];
+assert.ok(chatConfig, 'chat should be created with a config');
+assert.strictEqual(chatConfig.maxOutputTokens, EXPECTED,
+  `chat config maxOutputTokens should be ${String(EXPECTED)}, got ${String(chatConfig.maxOutputTokens)}`);
 for (let r = 0; r < 15; r++) {
-  assert.strictEqual(sentConfigs[r], undefined, `round ${r} should use chat-level config, got per-request config`);
+  const cfg = sentConfigs[r];
+  assert.ok(cfg && typeof cfg === 'object', `round ${String(r)} must pass a per-request config`);
+  assert.strictEqual(cfg.maxOutputTokens, EXPECTED,
+    `round ${String(r)} maxOutputTokens should be ${String(EXPECTED)}, got ${String(cfg.maxOutputTokens)}`);
 }
 // Final round: explicit per-request config must repeat the cap (it
 // replaces the chat config wholesale) and preserve the system instruction.
 const finalConfig = sentConfigs[15];
 assert.ok(finalConfig && typeof finalConfig === 'object', 'final round must pass a per-request config');
 assert.strictEqual(finalConfig.maxOutputTokens, EXPECTED,
-  `final-round maxOutputTokens should be ${EXPECTED}, got ${finalConfig.maxOutputTokens}`);
+  `final-round maxOutputTokens should be ${String(EXPECTED)}, got ${String(finalConfig.maxOutputTokens)}`);
 assert.ok(typeof finalConfig.systemInstruction === 'string' && finalConfig.systemInstruction.length > 0,
   'final round must preserve the system instruction');
-assert.strictEqual(finalConfig.systemInstruction, sentChatConfigs[0].systemInstruction,
+assert.strictEqual(finalConfig.systemInstruction, chatConfig.systemInstruction,
   'final-round system instruction must equal the chat-level one');
-console.log(`Gemini path: 16 rounds; chat maxOutputTokens=${sentChatConfigs[0].maxOutputTokens}, final-round maxOutputTokens=${finalConfig.maxOutputTokens} (expected ${EXPECTED})`);
+console.log(`Gemini path: 16 rounds; chat maxOutputTokens=${String(chatConfig.maxOutputTokens)}, final-round maxOutputTokens=${String(finalConfig.maxOutputTokens)} (expected ${String(EXPECTED)})`);
 
 console.log('step10-max-tokens proof: PASS');
