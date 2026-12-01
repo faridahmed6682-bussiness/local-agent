@@ -26,7 +26,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
 import { classifyRateLimit, limitLabel, parseRetryAfter, type RateLimitKind } from '../agent/modelChain.ts';
-import { getKeyState, recordKeyFailure, recordKeySuccess, type KeyStateView } from '../agent/keyState.ts';
+import { getKeyState, isKeyOverDailyBudget, recordKeyFailure, recordKeySuccess, type KeyStateView } from '../agent/keyState.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const KEYS_FILE = path.join(DATA_DIR, 'router-keys.json');
@@ -345,8 +345,21 @@ export async function listRouterKeys(provider: RouterProvider): Promise<RouterKe
       uses: overlay.uses,
     });
   }
-  out.sort((a, b) => (a.cooldownUntil > now ? 1 : 0) - (b.cooldownUntil > now ? 1 : 0) || a.uses - b.uses);
-  return out;
+  // Phase 3: pre-send daily budget — drop keys at/over their provider's
+  // daily budget BEFORE the sort, so neither routeChatCompletion's inner
+  // key loop nor parallelBuild's key assignment can send on them. The
+  // check reads the persisted store (isKeyOverDailyBudget), not the
+  // in-memory `uses` counters, so it survives restarts and sees uses from
+  // every pool (router, secrets, orchestrator) for the same key value.
+  // A provider whose only keys are over budget reads as keyless here, so
+  // the chain drops its models instead of burning attempts on dead keys.
+  const selectable: RouterKey[] = [];
+  for (const k of out) {
+    if (await isKeyOverDailyBudget(k.provider, k.key)) continue;
+    selectable.push(k);
+  }
+  selectable.sort((a, b) => (a.cooldownUntil > now ? 1 : 0) - (b.cooldownUntil > now ? 1 : 0) || a.uses - b.uses);
+  return selectable;
 }
 
 export async function recordRouterKeyFailure(keyId: string, status?: number, retryAfter?: string | null, message?: string | null): Promise<void> {

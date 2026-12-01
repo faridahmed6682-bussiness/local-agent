@@ -27,6 +27,8 @@ import {
 } from "./modelChain.ts";
 import {
   getKeyState as getPersistedKeyState,
+  isOverDailyBudget,
+  pacificDayString,
   recordKeySuccess as persistKeySuccess,
   recordKeyCooldown as persistKeyCooldown,
   recordKeyFailure as persistKeyFailure,
@@ -62,6 +64,11 @@ interface KeyRuntimeStats {
    * until enableKey() + the next rehydrate (loadSecrets, each turn). */
   disabled?: boolean;
   disabledReason?: string | null;
+  /** Phase 3: per-day use count + its Pacific-day bucket, rehydrated from
+   * the persisted store (see rehydrateKeyStats) and bumped by
+   * recordKeySuccess — selectBestKey skips a key at its daily budget. */
+  usesToday: number;
+  dayBucket: string;
 }
 
 const keyStatsMap = new Map<string, KeyRuntimeStats>();
@@ -665,6 +672,16 @@ export async function rehydrateKeyStats(keys: KeyConfig[]): Promise<void> {
     stats.dailyResetAt = st.limitKind === 'rpd' ? st.cooldownUntil : 0;
     stats.disabled = st.status === 'disabled';
     stats.disabledReason = st.disabledReason;
+    // Phase 3: pre-send daily budget — copy the persisted per-day count so
+    // selectBestKey can skip an at-budget key without an async store read.
+    // The persisted store is authoritative (it also sees router-path uses
+    // for the same value); the in-memory count only wins when a persist
+    // failed after the in-memory bump. A stale bucket reads as 0 uses.
+    const today = pacificDayString(Date.now());
+    const persistedToday = st.dayBucket === today ? st.usesToday : 0;
+    const memToday = stats.dayBucket === today ? stats.usesToday : 0;
+    stats.usesToday = Math.max(persistedToday, memToday);
+    stats.dayBucket = today;
     // A disabled key shows its reason, not a stale error label.
     stats.lastError = st.status === 'disabled'
       ? (st.disabledReason || 'Key disabled')
@@ -718,6 +735,8 @@ function getOrCreateStats(keyId: string): KeyRuntimeStats {
       limitKind: null,
       limitAt: 0,
       dailyResetAt: 0,
+      usesToday: 0,
+      dayBucket: '',
     };
     keyStatsMap.set(keyId, stats);
   }
@@ -780,6 +799,18 @@ export function selectBestKey(
   // Active and not yet tried in this request. Phase 2: a key disabled in
   // the persisted store is never a candidate (rehydrated at loadSecrets).
   let candidates = keys.filter(k => k.isActive && !excludeKeyIds.has(k.id) && !getOrCreateStats(k.id).disabled);
+
+  // Phase 3: pre-send daily budget — a key at/over its provider's daily
+  // budget is unavailable until the Pacific day rolls over. The count is
+  // the persisted store's usesToday (rehydrated at loadSecrets, bumped by
+  // recordKeySuccess), so it survives restarts and sees uses from every
+  // pool. Per-key rpmLimit (per-minute) is a different thing and is
+  // checked separately below; the budget skip changes nothing else about
+  // selection order.
+  candidates = candidates.filter(k => {
+    const stats = getOrCreateStats(k.id);
+    return !isOverDailyBudget(k.provider, stats.usesToday, stats.dayBucket);
+  });
 
   // Filter by provider preference if specified and available
   if (preferredProvider && preferredProvider !== 'all') {
@@ -872,6 +903,17 @@ async function paceAndTrackKeyRound(
   freshStats.lastUsedAt = Date.now();
 }
 
+// Phase 3: roll the in-memory per-day counter when the Pacific day
+// changes, so a success after midnight starts the new day at 0 instead of
+// carrying yesterday's count forward.
+function rollStatsDayBucket(stats: KeyRuntimeStats, now: number): void {
+  const today = pacificDayString(now);
+  if (stats.dayBucket !== today) {
+    stats.dayBucket = today;
+    stats.usesToday = 0;
+  }
+}
+
 // Record successful request on key and remember it persistently.
 // L10: do NOT push a second RPM timestamp here — paceAndTrackKeyRound
 // already pushed one for this round, and a second push made the key look
@@ -885,6 +927,11 @@ export async function recordKeySuccess(keyId: string, provider?: ApiProviderId, 
   const stats = getOrCreateStats(keyId);
   const now = Date.now();
   stats.totalRequests++;
+  // Phase 3: the in-memory daily count moves with the persisted one, so
+  // selectBestKey sees this turn's successes without waiting for the next
+  // turn's rehydrate.
+  rollStatsDayBucket(stats, now);
+  stats.usesToday++;
   stats.lastUsedAt = now;
   stats.cooldownUntil = 0;
   stats.lastError = null;
