@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Globe, Hand, Bot, X, RefreshCw, AlertTriangle, MousePointerClick, Keyboard, Maximize2, Minimize2, ChevronDown, Plus, CornerDownLeft, Send, StretchHorizontal, ArrowRight, ArrowLeft, RotateCw } from 'lucide-react';
+import { Globe, Hand, Bot, X, RefreshCw, AlertTriangle, MousePointerClick, Keyboard, Maximize2, Minimize2, ChevronDown, Plus, CornerDownLeft, Send, StretchHorizontal, ArrowRight, ArrowLeft, RotateCw, Search, ChevronUp, Copy, Check, Upload, Download } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { GoogleCookieImport } from './GoogleCookieImport';
 
@@ -117,6 +117,42 @@ function tabTitle(tab: LiveBrowserSession, index: number): string {
   return tab.url ? tab.url.slice(0, 18) : `Tab ${String(index + 1)}`;
 }
 
+/** One file the live tab downloaded (worker GET /api/live/:id/downloads). */
+interface LiveDownloadItem {
+  id: string;
+  fileName: string;
+  size: number;
+  mimeType: string;
+  savedAt: string;
+}
+
+/** Human size for the downloads list ("12 KB", "1.4 MB"). */
+function formatBytes(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  if (n < 1024) return `${String(n)} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** Phase 3 — live-tab upload cap (bytes), mirrored from the worker:
+ * the worker's express.json limit is 1 MB, so 500 KB is the safe max. */
+const MAX_LIVE_UPLOAD_BYTES = 500 * 1024;
+
+/** Build a Playwright chord for one key event ("Control+a",
+ * "Control+Shift+ArrowLeft", "Enter"). A bare modifier alone sends
+ * nothing — pressing Control by itself must not reach the page. */
+function chordKey(e: React.KeyboardEvent | KeyboardEvent): string | null {
+  const key = e.key;
+  if (key === 'Control' || key === 'Meta' || key === 'Alt' || key === 'Shift') return null;
+  const parts: string[] = [];
+  if (e.ctrlKey) parts.push('Control');
+  if (e.metaKey) parts.push('Meta');
+  if (e.altKey) parts.push('Alt');
+  if (e.shiftKey) parts.push('Shift');
+  parts.push(key.length === 1 ? key.toLowerCase() : key);
+  return parts.join('+');
+}
+
 /**
  * Live Browser tab — a Muse-like screencast of the shared live pages, now
  * with up to 4 tabs. Only the ACTIVE tab streams frames (one EventSource
@@ -156,6 +192,26 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const [sessionGone, setSessionGone] = useState(false);
   // Phase 2: a back/forward/reload round-trip is in flight.
   const [navBusy, setNavBusy] = useState(false);
+  // Phase 3 — input parity: find bar, copy-text, upload, downloads.
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [findCount, setFindCount] = useState(0);
+  const [findIndex, setFindIndex] = useState(-1);
+  const [findBusy, setFindBusy] = useState(false);
+  const [findError, setFindError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [downloads, setDownloads] = useState<LiveDownloadItem[]>([]);
+  const [downloadsOpen, setDownloadsOpen] = useState(false);
+  // One-line transient feedback (upload result, copy failure) under the
+  // toolbar — functional, not chrome; auto-clears after 5 s.
+  const [notice, setNotice] = useState<string | null>(null);
+  const findInputRef = useRef<HTMLInputElement>(null);
+  const urlInputRef = useRef<HTMLInputElement>(null);
+  const uploadInputRef = useRef<HTMLInputElement>(null);
+  const panelRootRef = useRef<HTMLDivElement>(null);
+  // Phase 3: mouse-hover throttle (last hover sent, ms).
+  const lastHoverAtRef = useRef(0);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Bumps to re-run the stream effect (Restart session button).
   const [streamNonce, setStreamNonce] = useState(0);
   // Fit-width zoom: the frame fills the panel width (top-anchored, pan by
@@ -205,6 +261,14 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
 
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
   const takenOver = activeTabId ? takenOverById[activeTabId] : false;
+
+  // Phase 3 — one-line transient feedback (upload result, copy
+  // failure). Auto-clears after 5 s; the timer is reset per notice.
+  const showNotice = useCallback((msg: string): void => {
+    setNotice(msg);
+    if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = setTimeout(() => { setNotice(null); }, 5000);
+  }, []);
 
   // Keep the URL bar in step with the active tab (agent navigations too).
   const activeTabUrl = activeTab?.url || '';
@@ -264,9 +328,10 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   useEffect(() => {
     if (!activeTabId) return;
     void fetchHistory(activeTabId);
-    const timer = setInterval(() => { void fetchHistory(activeTabId); }, HISTORY_REFRESH_MS);
+    void fetchDownloads(activeTabId);
+    const timer = setInterval(() => { void fetchHistory(activeTabId); void fetchDownloads(activeTabId); }, HISTORY_REFRESH_MS);
     return () => { clearInterval(timer); };
-  }, [activeTabId, fetchHistory]);
+  }, [activeTabId, fetchHistory, fetchDownloads]);
 
   // Phase 2 — background-tab keep-alive: the panel reports every live
   // tab it still has open (active + background) and the server touches
@@ -291,6 +356,32 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     report();
     const timer = setInterval(report, KEEPALIVE_REPORT_MS);
     return () => { stopped = true; clearInterval(timer); };
+  }, []);
+
+  // Phase 3 — downloads for the active tab (worker hook saves page
+  // downloads into a per-session temp dir). Read-only, like history —
+  // NOT pause-gated, so it answers while the user drives too. Polled
+  // with the history refresh (30 s); a failed fetch keeps the last list.
+  const fetchDownloads = useCallback(async (tabId: string): Promise<void> => {
+    try {
+      const res = await fetch(`/api/browser/live/downloads?sessionId=${encodeURIComponent(tabId)}`);
+      const json = (await res.json().catch(() => ({}))) as LiveApiResponse | null;
+      if (!res.ok) return;
+      if (tabId !== activeTabIdRef.current) return;
+      const list: unknown[] = Array.isArray(json?.downloads) ? json.downloads : [];
+      setDownloads(list
+        .filter((d): d is Record<string, unknown> => typeof d === 'object' && d !== null)
+        .map((d) => ({
+          id: typeof d.id === 'string' ? d.id : '',
+          fileName: typeof d.fileName === 'string' ? d.fileName : 'download',
+          size: typeof d.size === 'number' ? d.size : 0,
+          mimeType: typeof d.mimeType === 'string' ? d.mimeType : 'application/octet-stream',
+          savedAt: typeof d.savedAt === 'string' ? d.savedAt : '',
+        }))
+        .filter((d) => d.id !== ''));
+    } catch {
+      /* downloads are best-effort — the list keeps its last state */
+    }
   }, []);
 
   // Phase 2 — back / forward / reload for the active tab (the agent has
@@ -622,7 +713,23 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
 
   // Touch drag → scroll the remote page. Throttled to ~1 event per 50 ms
   // so a fast swipe does not flood the worker with input calls.
+  // Phase 3 — mouse/pen hover: moving the pointer over the frame moves
+  // the remote pointer too (throttled ~1 per 150 ms), so hover menus and
+  // tooltips open. Best-effort: a paused session rejects the hover
+  // (agent actions are rejected while the user drives) — and a taken-over
+  // tab skips sending entirely instead of spamming 409s.
   const handleFramePointerMove = (e: React.PointerEvent) => {
+    if (e.pointerType !== 'touch' && e.isPrimary && activeTabId && !userInputLocked && !takenOver) {
+      const now = Date.now();
+      if (now - lastHoverAtRef.current >= 150) {
+        lastHoverAtRef.current = now;
+        const pt = pageCoordsFromEvent(e);
+        if (pt) {
+          void postLive('action', { sessionId: activeTabId, action: 'hover', x: pt.x, y: pt.y })
+            .catch(() => { /* hover is best-effort — a paused session rejects it */ });
+        }
+      }
+    }
     const drag = touchDragRef.current;
     if (!drag || e.pointerType !== 'touch' || !e.isPrimary) return;
     const dx = e.clientX - drag.lastClientX;
@@ -656,9 +763,17 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
 
   const handleFrameKeyDown = (e: React.KeyboardEvent) => {
     if (!activeTabId || userInputLocked) return;
-    // The focused frame is a remote desktop: keys go to the live page.
+    // Phase 3 — panel shortcuts (Ctrl+F find, Ctrl+L focus URL, Ctrl+R
+    // reload, Ctrl+T new tab, Ctrl+W close tab) run in the panel, never
+    // on the live page.
+    if (handlePanelShortcut(e)) return;
+    // The focused frame is a remote desktop: keys go to the live page —
+    // chords included ("Control+a" selects all on the page, "Control+r"
+    // reloads it). A bare modifier alone sends nothing.
+    const chord = chordKey(e);
+    if (!chord) return;
     e.preventDefault();
-    void sendInput({ type: 'key', key: e.key });
+    void sendInput({ type: 'key', key: chord });
   };
 
   const handleWheel = (e: React.WheelEvent) => {
@@ -785,6 +900,196 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     await sendInput({ type: 'key', key: 'Enter' });
   };
 
+  // Phase 3 — panel keyboard shortcuts. Ctrl+F opens the find bar,
+  // Ctrl+L focuses the URL bar, Ctrl+R reloads, Ctrl+T opens a new tab,
+  // Ctrl+W closes the active tab. Returns true when the chord was
+  // handled in the panel (the caller must not forward it to the page).
+  // Called from the frame, the URL/type inputs, and the window backstop
+  // below — the inputs' React handlers run first, so a handled chord
+  // never reaches the backstop (defaultPrevented gate).
+  const handlePanelShortcut = useCallback((e: React.KeyboardEvent | KeyboardEvent): boolean => {
+    if (!e.ctrlKey && !e.metaKey) return false;
+    const key = e.key.toLowerCase();
+    if (key === 'f') {
+      // The find bar lives in the full tab only — in the mini panel the
+      // chord falls through to the page instead (its own in-page find).
+      if (variant === 'mini' || !activeTab) return false;
+      e.preventDefault();
+      setFindOpen(true);
+      setFindError(null);
+      setTimeout(() => { findInputRef.current?.focus(); findInputRef.current?.select(); }, 0);
+      return true;
+    }
+    if (key === 'l') {
+      e.preventDefault();
+      urlInputRef.current?.focus();
+      urlInputRef.current?.select();
+      return true;
+    }
+    if (key === 'r') {
+      if (!activeTab) return false;
+      e.preventDefault();
+      void handleTabAction('reload');
+      return true;
+    }
+    if (key === 't') {
+      e.preventDefault();
+      void handleNewTab();
+      return true;
+    }
+    if (key === 'w') {
+      if (!activeTab) return false;
+      e.preventDefault();
+      void handleCloseTab(activeTab.id);
+      return true;
+    }
+    return false;
+  }, [activeTab, handleTabAction, handleNewTab, handleCloseTab, variant]);
+
+  // Phase 3 — window backstop for the shortcuts: when focus sits on a
+  // toolbar button or tab chip (no React key handler of its own), the
+  // chords still work. Only fires for keys pressed inside this panel,
+  // and never for a chord an input already handled.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (!panelRootRef.current?.contains(e.target as Node)) return;
+      void handlePanelShortcut(e);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => { window.removeEventListener('keydown', onKey); };
+  }, [handlePanelShortcut]);
+
+  // Phase 3 — find on the page: count matches, jump to match `index`
+  // (wraps on the server). A miss is "No match", not an error. While the
+  // session is paused (user took over), the worker rejects the evaluate
+  // behind find — the bar says so plainly instead of failing silently.
+  const handleFind = useCallback(async (direction: 'first' | 'next' | 'prev'): Promise<void> => {
+    if (!activeTab || findBusy) return;
+    const query = findQuery.trim();
+    if (!query) {
+      findInputRef.current?.focus();
+      return;
+    }
+    const index = direction === 'first' ? 0 : direction === 'next' ? findIndex + 1 : findIndex - 1;
+    setFindBusy(true);
+    setFindError(null);
+    try {
+      const json = await postLive('find', { sessionId: activeTab.id, query, index });
+      setFindCount(typeof json.count === 'number' ? json.count : 0);
+      setFindIndex(typeof json.index === 'number' ? json.index : -1);
+      if (json.found !== true) setFindError('No match');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Find failed.';
+      if (/session is gone/i.test(msg)) setSessionGone(true);
+      else setFindError(/paused/i.test(msg) ? 'Paused while you drive' : msg);
+    } finally {
+      setFindBusy(false);
+    }
+  }, [activeTab, findBusy, findQuery, findIndex]);
+
+  // Phase 3 — close the find bar and clear the highlight on the page.
+  const handleFindClose = useCallback(async (): Promise<void> => {
+    setFindOpen(false);
+    setFindQuery('');
+    setFindCount(0);
+    setFindIndex(-1);
+    setFindError(null);
+    if (!activeTab) return;
+    try {
+      await postLive('find-clear', { sessionId: activeTab.id });
+    } catch {
+      /* clearing the highlight is best-effort */
+    }
+  }, [activeTab]);
+
+  // Phase 3 — copy the page's visible text. True text selection is
+  // impossible on an image stream — this read path is the honest
+  // substitute. Clipboard API first, transient-textarea fallback second.
+  const handleCopyText = useCallback(async (): Promise<void> => {
+    if (!activeTab) return;
+    try {
+      const res = await fetch(`/api/browser/live/text?sessionId=${encodeURIComponent(activeTab.id)}`);
+      const json = (await res.json().catch(() => ({}))) as LiveApiResponse | null;
+      if (!res.ok) {
+        const msg = typeof json?.error === 'string' ? json.error : 'Could not read the page text.';
+        if (/session is gone/i.test(msg)) setSessionGone(true);
+        else showNotice(/paused/i.test(msg) ? 'Paused while you drive' : msg);
+        return;
+      }
+      const text = typeof json?.text === 'string' ? json.text : '';
+      if (!text) {
+        showNotice('No text on this page.');
+        return;
+      }
+      let done = false;
+      try {
+        await navigator.clipboard.writeText(text);
+        done = true;
+      } catch {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          done = document.execCommand('copy');
+          document.body.removeChild(ta);
+        } catch {
+          done = false;
+        }
+      }
+      if (done) {
+        setCopied(true);
+        setTimeout(() => { setCopied(false); }, 2000);
+      } else {
+        showNotice('Copy failed — the clipboard is unavailable here.');
+      }
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : 'Could not read the page text.');
+    }
+  }, [activeTab, showNotice]);
+
+  // Phase 3 — upload a file to the live page (file picker in the
+  // toolbar). The worker sets it on the page's file input (focused input
+  // wins, else the first visible one). 500 KB cap, enforced here and on
+  // the worker; the file travels as base64 in JSON.
+  const handleUploadPicked = useCallback(async (file: File): Promise<void> => {
+    if (!activeTab) return;
+    if (file.size === 0) {
+      showNotice('That file is empty.');
+      return;
+    }
+    if (file.size > MAX_LIVE_UPLOAD_BYTES) {
+      showNotice('File is too large — live-tab uploads are capped at 500 KB.');
+      return;
+    }
+    try {
+      const base64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const result = String(reader.result || '');
+          const comma = result.indexOf(',');
+          resolve(comma >= 0 ? result.slice(comma + 1) : result);
+        };
+        reader.onerror = () => { reject(new Error('Could not read the file.')); };
+        reader.readAsDataURL(file);
+      });
+      await postLive('upload', {
+        sessionId: activeTab.id,
+        fileName: file.name,
+        mimeType: file.type || 'application/octet-stream',
+        base64,
+      });
+      showNotice(`Uploaded ${file.name} — set on the page's file input.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Upload failed.';
+      if (/session is gone/i.test(msg)) setSessionGone(true);
+      else showNotice(msg);
+    }
+  }, [activeTab, showNotice]);
+
   // --- MINI variant: compact inline panel inside the chat view. Same
   // session, same SSE stream, same input handlers as the full tab — only
   // the layout is smaller. Only one variant is ever mounted at a time
@@ -793,7 +1098,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   // session. Fixed small height so the chat input is never crowded.
   if (variant === 'mini') {
     return (
-      <div className="bg-[#0b0e14] border border-slate-800 rounded-2xl overflow-hidden">
+      <div ref={panelRootRef} className="bg-[#0b0e14] border border-slate-800 rounded-2xl overflow-hidden">
         {/* Compact header: status + URL + takeover + expand/collapse/close */}
         <div className="flex items-center gap-1.5 px-2 py-1.5 border-b border-slate-800">
           <span className={cn(
@@ -976,7 +1281,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             <input
               value={typeText}
               onChange={(e) => { setTypeText(e.target.value); }}
-              onKeyDown={(e) => { if (e.key === 'Enter') void handleType(); }}
+              onKeyDown={(e) => { if (handlePanelShortcut(e)) return; if (e.key === 'Enter') void handleType(); }}
               spellCheck={false}
               disabled={userInputLocked}
               className="flex-1 min-w-0 bg-[#131722] border border-slate-700 rounded-lg px-2 py-1 text-[11px] text-slate-200 focus:outline-none focus:border-indigo-400 disabled:opacity-50"
@@ -1014,7 +1319,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   // (covers the app's bottom tab bar) regardless of any transformed
   // ancestor; Esc or the ✕/Minimize button exits.
   const fullPanel = (
-    <div className={cn("flex flex-col bg-[#0b0e14]", isFullscreen ? "fixed inset-0 z-[100]" : "flex-1 min-h-0")}>
+    <div ref={panelRootRef} className={cn("flex flex-col bg-[#0b0e14]", isFullscreen ? "fixed inset-0 z-[100]" : "flex-1 min-h-0")}>
       {/* Tab strip: one chip per live tab + new-tab button (max 4). Hidden in view mode. */}
       {!isViewMode && (
       <div className="flex items-center gap-1 px-2 pt-2 flex-shrink-0 overflow-x-auto">
@@ -1091,10 +1396,74 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             <RotateCw className="w-4 h-4" />
           </button>
         )}
+        {/* Phase 3 — input parity, icon-only like the rest of the
+            toolbar. Find opens the find bar (Ctrl+F); copy reads the
+            page's visible text to the clipboard; upload sets a file on
+            the page's file input (max 500 KB); downloads lists files
+            this tab downloaded. */}
+        {activeTab && (
+          <button
+            onClick={() => {
+              setFindOpen((v) => !v);
+              if (!findOpen) setTimeout(() => { findInputRef.current?.focus(); }, 0);
+              else void handleFindClose();
+            }}
+            disabled={userInputLocked}
+            className={cn("p-1.5 rounded-lg transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40", findOpen ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white")}
+            title="Find on page (Ctrl+F)"
+          >
+            <Search className="w-4 h-4" />
+          </button>
+        )}
+        {activeTab && (
+          <button
+            onClick={() => void handleCopyText()}
+            disabled={userInputLocked}
+            className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-lg transition-colors cursor-pointer flex-shrink-0"
+            title="Copy the page's text"
+          >
+            {copied ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
+          </button>
+        )}
+        {activeTab && (
+          <button
+            onClick={() => { uploadInputRef.current?.click(); }}
+            disabled={userInputLocked}
+            className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-lg transition-colors cursor-pointer flex-shrink-0"
+            title="Upload a file to this page (max 500 KB)"
+          >
+            <Upload className="w-4 h-4" />
+          </button>
+        )}
+        {activeTab && (
+          <button
+            onClick={() => { setDownloadsOpen((v) => !v); }}
+            className={cn("relative p-1.5 rounded-lg transition-colors cursor-pointer flex-shrink-0", downloadsOpen ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white")}
+            title="Downloads from this tab"
+          >
+            <Download className="w-4 h-4" />
+            {downloads.length > 0 && (
+              <span className="absolute -top-0.5 -right-0.5 min-w-[14px] h-3.5 px-0.5 rounded-full bg-indigo-500 text-white text-[9px] leading-[14px] text-center">{downloads.length}</span>
+            )}
+          </button>
+        )}
+        {/* Hidden picker for the upload button above — reset on change
+            so the same file can be picked twice in a row. */}
         <input
+          ref={uploadInputRef}
+          type="file"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0] ?? null;
+            e.target.value = '';
+            if (f) void handleUploadPicked(f);
+          }}
+        />
+        <input
+          ref={urlInputRef}
           value={urlInput}
           onChange={(e) => { setUrlInput(e.target.value); }}
-          onKeyDown={(e) => { if (e.key === 'Enter') void handleGo(); }}
+          onKeyDown={(e) => { if (handlePanelShortcut(e)) return; if (e.key === 'Enter') void handleGo(); }}
           spellCheck={false}
           className="flex-1 min-w-[160px] bg-[#131722] border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-400"
         />
@@ -1154,6 +1523,109 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           </button>
         )}
       </div>
+      )}
+
+      {/* Phase 3 — transient one-line feedback (upload result, copy
+          failure). Full tab only, below the toolbar. */}
+      {notice && !isViewMode && (
+        <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-slate-800/80 border-b border-slate-800 flex-shrink-0">
+          <span className="text-[11px] text-slate-300 truncate">{notice}</span>
+          <button
+            onClick={() => { setNotice(null); }}
+            className="p-0.5 text-slate-400 hover:text-white rounded transition-colors cursor-pointer flex-shrink-0"
+            title="Dismiss"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+      )}
+
+      {/* Phase 3 — find bar. Full tab only (the mini panel has no room;
+          the agent's browser_find tool works from any variant). Enter =
+          next match, Shift+Enter = previous, Esc = close + clear the
+          highlight on the page. */}
+      {activeTab && findOpen && !isViewMode && (
+        <div className="flex items-center gap-1.5 px-3 py-1.5 border-b border-slate-800 flex-shrink-0 flex-wrap">
+          <Search className="w-4 h-4 text-slate-400 flex-shrink-0" />
+          <input
+            ref={findInputRef}
+            value={findQuery}
+            onChange={(e) => {
+              setFindQuery(e.target.value);
+              setFindCount(0);
+              setFindIndex(-1);
+              setFindError(null);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') { void handleFindClose(); return; }
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                void handleFind(e.shiftKey ? 'prev' : 'next');
+              }
+            }}
+            spellCheck={false}
+            disabled={userInputLocked}
+            className="flex-1 min-w-[120px] bg-[#131722] border border-slate-700 rounded-lg px-2 py-1 text-xs text-slate-200 focus:outline-none focus:border-indigo-400 disabled:opacity-50"
+          />
+          {findCount > 0 && (
+            <span className="text-[11px] text-slate-400 flex-shrink-0">{`${String(findIndex + 1)} of ${String(findCount)}`}</span>
+          )}
+          {findError && (
+            <span className="text-[11px] text-amber-300 flex-shrink-0">{findError}</span>
+          )}
+          <button
+            onClick={() => void handleFind('prev')}
+            disabled={findBusy || findCount === 0}
+            className="p-1 text-slate-400 hover:text-white disabled:opacity-40 rounded-md transition-colors cursor-pointer flex-shrink-0"
+            title="Previous match (Shift+Enter)"
+          >
+            <ChevronUp className="w-4 h-4" />
+          </button>
+          <button
+            onClick={() => void handleFind('next')}
+            disabled={findBusy || findCount === 0}
+            className="p-1 text-slate-400 hover:text-white disabled:opacity-40 rounded-md transition-colors cursor-pointer flex-shrink-0"
+            title="Next match (Enter)"
+          >
+            <ChevronDown className="w-4 h-4" />
+          </button>
+          <button
+            onClick={() => void handleFindClose()}
+            className="p-1 text-slate-400 hover:text-white rounded-md transition-colors cursor-pointer flex-shrink-0"
+            title="Close find (Esc)"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Phase 3 — downloads from the active tab. The list refreshes
+          with the history poll (30 s); each file is a plain link to the
+          bytes route, so the phone's browser downloads it natively.
+          Full tab only. */}
+      {activeTab && downloadsOpen && !isViewMode && (
+        <div className="px-3 py-1.5 border-b border-slate-800 flex-shrink-0">
+          {downloads.length === 0 ? (
+            <p className="text-[11px] text-slate-500">No downloads from this tab yet.</p>
+          ) : (
+            <ul className="space-y-1">
+              {downloads.map((d) => (
+                <li key={d.id} className="flex items-center gap-2">
+                  <Download className="w-3.5 h-3.5 text-slate-400 flex-shrink-0" />
+                  <a
+                    href={`/api/browser/live/downloads/${encodeURIComponent(d.id)}?sessionId=${encodeURIComponent(activeTab.id)}`}
+                    download={d.fileName}
+                    className="flex-1 min-w-0 truncate text-[11px] text-indigo-300 hover:text-indigo-200"
+                    title={d.fileName}
+                  >
+                    {d.fileName}
+                  </a>
+                  <span className="text-[10px] text-slate-500 flex-shrink-0">{formatBytes(d.size)}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       )}
 
       {/* Google sign-in cookie import — the reliable path when Google
@@ -1245,7 +1717,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             <input
               value={typeText}
               onChange={(e) => { setTypeText(e.target.value); }}
-              onKeyDown={(e) => { if (e.key === 'Enter') void handleType(); }}
+              onKeyDown={(e) => { if (handlePanelShortcut(e)) return; if (e.key === 'Enter') void handleType(); }}
               spellCheck={false}
               disabled={userInputLocked}
               className="flex-1 min-w-0 bg-transparent px-1 text-xs text-slate-200 focus:outline-none disabled:opacity-50"
@@ -1364,7 +1836,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           <input
             value={typeText}
             onChange={(e) => { setTypeText(e.target.value); }}
-            onKeyDown={(e) => { if (e.key === 'Enter') void handleType(); }}
+            onKeyDown={(e) => { if (handlePanelShortcut(e)) return; if (e.key === 'Enter') void handleType(); }}
             spellCheck={false}
             disabled={!takenOver && isAgentRunning}
             className="flex-1 min-w-[140px] bg-[#131722] border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-400 disabled:opacity-50"

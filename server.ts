@@ -67,7 +67,7 @@ import {
   type OrchestratedChatRequest,
   type OrchestratedChatResponse,
 } from './server/agent/apiOrchestrator.ts';
-import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, canAccessLiveSession, waitForWorkerReady, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies } from './server/agent/browserWorker.ts';
+import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, canAccessLiveSession, waitForWorkerReady, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, MAX_LIVE_UPLOAD_BYTES } from './server/agent/browserWorker.ts';
 import { registerLiveTabs } from './server/agent/liveKeepAlive.ts';
 import { searchWeb } from './server/agent/webSearch.ts';
 import { attachVoiceLive, closeAllVoiceLiveSessions } from './server/agent/voiceLive.ts';
@@ -834,6 +834,125 @@ async function startServer() {
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to register live tab keep-alive') });
     }
   });
+
+  // Phase 3 — input parity routes. Find / copy-text run through the
+  // worker's `evaluate` action (an agent action — rejected 409 while the
+  // session is paused, i.e. while the user has taken over; the panel
+  // shows that plainly). Upload / downloads are NOT pause-gated on the
+  // worker: upload is the user's own file from the Browser tab (the
+  // agent has no upload tool) and downloads are read-only, like history.
+  app.post('/api/browser/live/find', toAsyncHandler(async (req, res) => {
+    try {
+      const body = bodyRecord(req);
+      const sessionId = strVal(body.sessionId);
+      const query = strVal(body.query);
+      const index = Number(body.index) || 0;
+      if (!sessionId || !query) return res.status(400).json({ success: false, error: 'sessionId and query are required' });
+      const found = await liveFindText(sessionId, query, index);
+      res.json({ success: true, ...found });
+    } catch (err: unknown) {
+      if (isWorkerSessionGoneError(err)) {
+        res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
+        return;
+      }
+      res.status(502).json({ success: false, error: errMsg(err, 'Live browser find failed') });
+    }
+  }));
+
+  app.post('/api/browser/live/find-clear', toAsyncHandler(async (req, res) => {
+    try {
+      const sessionId = strVal(bodyRecord(req).sessionId);
+      if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
+      await liveClearFind(sessionId);
+      res.json({ success: true });
+    } catch (err: unknown) {
+      if (isWorkerSessionGoneError(err)) {
+        res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
+        return;
+      }
+      res.status(502).json({ success: false, error: errMsg(err, 'Failed to clear the live browser find') });
+    }
+  }));
+
+  app.get('/api/browser/live/text', toAsyncHandler(async (req, res) => {
+    try {
+      const sessionId = queryStr(req.query.sessionId);
+      if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
+      const page = await livePageText(sessionId);
+      res.json({ success: true, ...page });
+    } catch (err: unknown) {
+      if (isWorkerSessionGoneError(err)) {
+        res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
+        return;
+      }
+      res.status(502).json({ success: false, error: errMsg(err, 'Failed to read live browser page text') });
+    }
+  }));
+
+  app.post('/api/browser/live/upload', toAsyncHandler(async (req, res) => {
+    try {
+      const body = bodyRecord(req);
+      const sessionId = strVal(body.sessionId);
+      const fileName = strVal(body.fileName);
+      const base64 = strVal(body.base64);
+      if (!sessionId || !fileName || !base64) return res.status(400).json({ success: false, error: 'sessionId, fileName and base64 are required' });
+      // Reject oversize files before the worker ever sees them — the
+      // worker's express.json limit is 1 MB and the cap is 500 KB.
+      if (Math.floor((base64.length * 3) / 4) > MAX_LIVE_UPLOAD_BYTES) {
+        return res.status(413).json({ success: false, error: 'File is too large — live-tab uploads are capped at 500 KB.' });
+      }
+      const result = await uploadLiveFile(sessionId, {
+        fileName,
+        mimeType: strVal(body.mimeType) || 'application/octet-stream',
+        base64,
+        selector: strVal(body.selector) || undefined,
+      });
+      res.json({ success: true, ...result });
+    } catch (err: unknown) {
+      if (isWorkerSessionGoneError(err)) {
+        res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
+        return;
+      }
+      res.status(502).json({ success: false, error: errMsg(err, 'Live browser upload failed') });
+    }
+  }));
+
+  app.get('/api/browser/live/downloads', toAsyncHandler(async (req, res) => {
+    try {
+      const sessionId = queryStr(req.query.sessionId);
+      if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
+      const downloads = await listLiveDownloads(sessionId);
+      res.json({ success: true, downloads });
+    } catch (err: unknown) {
+      if (isWorkerSessionGoneError(err)) {
+        res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
+        return;
+      }
+      res.status(502).json({ success: false, error: errMsg(err, 'Failed to list live browser downloads') });
+    }
+  }));
+
+  app.get('/api/browser/live/downloads/:downloadId', toAsyncHandler(async (req, res) => {
+    try {
+      const sessionId = queryStr(req.query.sessionId);
+      const downloadId = strVal(req.params.downloadId);
+      if (!sessionId || !downloadId) return res.status(400).json({ success: false, error: 'sessionId and downloadId are required' });
+      const file = await getLiveDownload(sessionId, downloadId);
+      // The file name comes from the worker's id-keyed lookup (never a
+      // user path) — strip quotes/newlines so it cannot break the header.
+      const safeName = (file.fileName || 'download').replace(/["\r\n]/g, '') || 'download';
+      res.setHeader('Content-Type', file.mimeType || 'application/octet-stream');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+      res.setHeader('Content-Length', String(file.bytes.length));
+      res.send(file.bytes);
+    } catch (err: unknown) {
+      if (isWorkerSessionGoneError(err)) {
+        res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
+        return;
+      }
+      res.status(502).json({ success: false, error: errMsg(err, 'Failed to fetch the live browser download') });
+    }
+  }));
 
   // SSE screencast relay: polls the worker's frame endpoint (~2 fps) and
   // pushes data-URL frames to the Browser tab. Polling keeps this working
