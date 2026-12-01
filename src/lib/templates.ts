@@ -26,6 +26,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { SHOP_FILES, SHOP_INDEX_HTML } from './shopTemplate';
+import { BLOG_FILES, BLOG_INDEX_HTML } from './blogTemplate';
 
 export interface StaticTemplate {
   id: string;
@@ -709,100 +710,11 @@ function rsvpNow(e){e.preventDefault();document.getElementById('done').style.dis
     title: 'ব্যক্তিগত ব্লগ',
     kind: 'Blog',
     badge: 'টেমপ্লেট • ফ্রি',
-    description: 'লেখা, ক্যাটাগরি ও খোঁজ — নিজের ব্লগ শুরু করুন।',
+    description: 'মাল্টি-পেজ ব্লগ: লেখা লিখুন, খুঁজুন, মন্তব্য করুন, বাংলা/ইংরেজি — লেখা ও মন্তব্য এই ডিভাইসেই থাকে।',
     icon: Newspaper,
     color: 'from-violet-500/20 to-purple-500/20 border-violet-500/30 text-violet-300',
-    html: `<!DOCTYPE html>
-<html lang="bn">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="theme-color" content="#6d28d9">
-<title>মেহেদীর ডায়েরি — গল্প, ব্যবসা ও জীবন</title>
-<style>
-*{margin:0;padding:0;box-sizing:border-box}
-body{font-family:'Hind Siliguri','Noto Sans Bengali',system-ui,sans-serif;background:#faf5ff;color:#1e1b4b;line-height:1.75}
-header{background:#fff;border-bottom:1px solid #e9d5ff;position:sticky;top:0;z-index:10}
-.nav{max-width:960px;margin:0 auto;padding:16px 20px;display:flex;justify-content:space-between;align-items:center}
-.logo{font-size:21px;font-weight:800;color:#6d28d9}
-.nav input{padding:9px 16px;border:1px solid #d8b4fe;border-radius:999px;font-size:14px;font-family:inherit;width:200px}
-.hero{text-align:center;padding:52px 20px 40px}
-.hero h1{font-size:34px;color:#4c1d95}
-.hero p{color:#6b7280;max-width:520px;margin:10px auto 0}
-.wrap{max-width:960px;margin:0 auto;padding:20px}
-.filters{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-bottom:26px}
-.filters button{border:1px solid #d8b4fe;background:#fff;color:#6d28d9;padding:8px 16px;border-radius:999px;cursor:pointer;font-weight:700;font-size:13px}
-.filters button.on{background:#7c3aed;color:#fff}
-.posts{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:18px}
-.post{background:#fff;border:1px solid #e9d5ff;border-radius:16px;overflow:hidden;cursor:pointer}
-.post .cover{height:130px;display:flex;align-items:center;justify-content:center;font-size:48px;background:linear-gradient(135deg,#ddd6fe,#f5d0fe)}
-.post .body{padding:20px}
-.post .meta{font-size:12px;color:#9333ea;font-weight:700}
-.post h3{font-size:17px;margin:6px 0}
-.post p{color:#6b7280;font-size:14px}
-.post .read{color:#7c3aed;font-weight:700;font-size:13px;margin-top:10px;display:block}
-#article{display:none;background:#fff;border:1px solid #e9d5ff;border-radius:16px;padding:30px;margin-bottom:20px}
-#article h2{color:#4c1d95;margin-bottom:10px}
-#article p{color:#475569;font-size:15px;margin-bottom:12px}
-#article button{background:#7c3aed;color:#fff;border:0;padding:9px 20px;border-radius:999px;cursor:pointer;font-weight:700}
-.about{background:#4c1d95;color:#fff;border-radius:20px;padding:30px;text-align:center;margin-top:34px}
-.about h2{color:#fff}
-footer{text-align:center;color:#a78bfa;padding:26px;font-size:13px}
-</style>
-</head>
-<body>
-<header><div class="nav"><div class="logo">✍️ মেহেদীর ডায়েরি</div><input id="search" placeholder="🔍 লেখা খুঁজুন..." oninput="render()"></div></header>
-<div class="hero"><h1>গল্প, ব্যবসা আর জীবনের কথা</h1><p>রংপুরের এক ছোট ব্যবসায়ীর দৈনন্দিন অভিজ্ঞতা — সফলতা, ব্যর্থতা আর শেখার গল্প।</p></div>
-<div class="wrap">
-<div class="filters">
-<button class="on" onclick="setCat('all',this)">সব লেখা</button>
-<button onclick="setCat('business',this)">ব্যবসা</button>
-<button onclick="setCat('life',this)">জীবন</button>
-<button onclick="setCat('tech',this)">প্রযুক্তি</button>
-</div>
-<div id="article"></div>
-<div class="posts" id="posts"></div>
-<div class="about"><h2>লেখক সম্পর্কে</h2><p>মেহেদী হাসান — রংপুরের ছোট ব্যবসায়ী ও ওয়েব ডেভেলপার। ব্যবসা, প্রযুক্তি আর জীবন নিয়ে লিখতে ভালোবাসি।</p></div>
-</div>
-<footer>© ২০২৬ মেহেদীর ডায়েরি • রংপুর</footer>
-<script>
-var posts=[
-{cat:'business',tag:'ব্যবসা • ২৫ নভেম্বর ২০২৬',emoji:'🛒',title:'ছোট দোকান থেকে অনলাইন শপ — আমার যাত্রা',body:'দোকানের পাশাপাশি অনলাইনে বিক্রি শুরু করাটা ছিল আমার জীবনের সেরা সিদ্ধান্তগুলোর একটি। প্রথমে ভয় লাগছিল — কে কিনবে? ডেলিভারি কীভাবে হবে? কিন্তু ফেসবুক পেজ আর হোয়াটসঅ্যাপে অর্ডার নেওয়া শুরু করতেই বুঝলাম, গ্রাহকরা আসলে অনলাইনেই কিনতে চায়। আজ আমার মাসিক বিক্রির ৪০% আসে অনলাইন থেকে।'},
-{cat:'tech',tag:'প্রযুক্তি • ২০ নভেম্বর ২০২৬',emoji:'💻',title:'কোডিং না জেনেও নিজের ওয়েবসাইট বানালাম',body:'আগে ভাবতাম ওয়েবসাইট বানাতে হলে প্রোগ্রামার হতে হয়। এখন AI টুল দিয়ে নিজের দোকানের ওয়েবসাইট নিজেই বানাই — পণ্যের ছবি, দাম, অর্ডার ফর্ম সব। প্রযুক্তি এখন আর শুধু বড়দের নয়, আমাদের মতো ছোট ব্যবসায়ীদেরও।'},
-{cat:'life',tag:'জীবন • ১৫ নভেম্বর ২০২৬',emoji:'🌅',title:'ভোর ৫টায় ওঠার অভ্যাস যেভাবে বদলে দিল দিন',body:'গত ছয় মাস ধরে ভোর ৫টায় উঠি। প্রথম এক সপ্তাহ কষ্ট হয়েছে, তারপর অভ্যাস হয়ে গেছে। সকালে দোকান খোলার আগে দুই ঘণ্টা নিজের কাজ — পড়াশোনা, পরিকল্পনা, হিসাব। এই দুই ঘণ্টাই আমার দিনের সবচেয়ে মূল্যবান সময়।'},
-{cat:'business',tag:'ব্যবসা • ১০ নভেম্বর ২০২৬',emoji:'💰',title:'পাইকারি কিনতে গিয়ে যা শিখলাম',body:'প্রথমবার পাইকারি বাজারে গিয়ে ঠকেছিলাম — দাম বেশি দিয়ে কিনেছিলাম। এখন তিনজন পাইকারের কাছে দাম যাচাই করে কিনি, আর সবসময় নগদে কিনে ছাড় নিই। ছোট ব্যবসায় লাভের অর্ধেকটাই আসে সঠিক দামে কেনা থেকে।'},
-{cat:'tech',tag:'প্রযুক্তি • ৫ নভেম্বর ২০২৬',emoji:'📱',title:'ফেসবুক পেজ দিয়ে বিক্রি বাড়ানোর ৫টি উপায়',body:'নিয়মিত ছবি পোস্ট, গ্রাহকের রিভিউ শেয়ার, লাইভে পণ্য দেখানো, দ্রুত মেসেজের উত্তর আর সৎ দাম — এই পাঁচটি কাজই আমার পেজের বিক্রি দ্বিগুণ করেছে। বিজ্ঞাপনে টাকা খরচের আগে এগুলো চেষ্টা করে দেখুন।'},
-{cat:'life',tag:'জীবন • ১ নভেম্বর ২০২৬',emoji:'📖',title:'বই পড়ার অভ্যাস: মাসে একটি বই',body:'বছরের শুরুতে ঠিক করেছিলাম মাসে অন্তত একটি বই পড়ব। ব্যবসা নিয়ে বই পড়ে শিখেছি হিসাব রাখা, গ্রাহক ধরে রাখা আর ধৈর্যের মূল্য। বই আমার সবচেয়ে সস্তা শিক্ষক।'}
-];
-var currentCat='all';
-function setCat(c,btn){
-currentCat=c;
-document.querySelectorAll('.filters button').forEach(function(b){b.classList.remove('on')});
-btn.classList.add('on');render();
-}
-function openPost(i){
-var p=posts[i];
-var a=document.getElementById('article');
-a.style.display='block';
-a.innerHTML='<div style="font-size:13px;color:#9333ea;font-weight:700">'+p.tag+'</div><h2>'+p.title+'</h2><p>'+p.body+'</p><button onclick="document.getElementById('article').style.display='none'">বন্ধ করুন ✕</button>';
-a.scrollIntoView({behavior:'smooth'});
-}
-function render(){
-var q=(document.getElementById('search').value||'').toLowerCase();
-var list=posts.filter(function(p){return (currentCat==='all'||p.cat===currentCat)&&(p.title.toLowerCase().indexOf(q)>=0||p.body.toLowerCase().indexOf(q)>=0);});
-var box=document.getElementById('posts');box.innerHTML='';
-if(!list.length){box.innerHTML='<p style="color:#6b7280">কোনো লেখা পাওয়া যায়নি — অন্য কিছু খুঁজে দেখুন।</p>';return;}
-list.forEach(function(p){
-var idx=posts.indexOf(p);
-var el=document.createElement('div');el.className='post';el.onclick=function(){openPost(idx);};
-el.innerHTML='<div class="cover">'+p.emoji+'</div><div class="body"><div class="meta">'+p.tag+'</div><h3>'+p.title+'</h3><p>'+p.body.slice(0,90)+'…</p><span class="read">পুরোটা পড়ুন →</span></div>';
-box.appendChild(el);
-});
-}
-render();
-</script>
-</body>
-</html>`,
+    html: BLOG_INDEX_HTML,
+    files: BLOG_FILES,
   },
   {
     id: 'link-in-bio',

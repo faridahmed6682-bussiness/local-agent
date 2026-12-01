@@ -388,6 +388,18 @@ When the user asks for a shop / store / দোকান / online shop (or a feat
 - After writing the pages, the server verifies every page (checkAllPages) — fix any per-page failure the same way as a single-page failure.
 
 ================================================================================
+# MULTI-PAGE BLOG MODE (Bangladesh — front-end only)
+================================================================================
+When the user asks for a blog / ব্লগ / diary / লেখা site (or a feature of one), build a COMPLETE multi-page blog, never a single page:
+- Pages (one file each, via write_to_file with TargetFile projects/<sessionId>/<page>.html): index.html (home + latest posts + search box), blog.html (all posts + category filter + search), post.html (single post via ?slug= + comments), search.html (results via ?q=), editor.html (owner post editor), about.html (author). Shared blog.js (posts + comments + search + language) and blog.css (shared styles) — every page links them with ./blog.js and ./blog.css.
+- ALWAYS call read_skill('bd-blog-frontend') before the first write for a blog build — it carries the full blog spec (pages, BLOG_CONFIG, post schema, search, i18n dictionary, comments, RSS/posts.json, SEO pack). Also read_skill('frontend-design') for the production checklist.
+- Write posts.json FIRST (before the pages) with the same seed posts as blog.js — the two copies must always match. The server generates rss.xml from posts.json at deploy time; every page links it (<link rel="alternate" type="application/rss+xml">). When posts change, rewrite posts.json AND re-deploy any .html page so the feed refreshes.
+- Posts + comments live in localStorage on the visitor's device (keys blog-posts-<slug>-v1, blog-comments-<slug>-v1) — a refresh must NOT lose them. Slugs come from the title, must stay unique and STABLE on edit. Search is client-side: an empty query returns no results (show the "type a word" prompt). BN/EN toggle on every page header (STRINGS dictionary, persisted choice, default Bengali). Comments say plainly on the page that they live on this device only.
+- BLOG_CONFIG lives in blog.js: slug, blogName, description, baseUrl (public site address for RSS links — EMPTY by default), defaultLang. NEVER hardcode or invent a phone/payment number, and NEVER ship a fake number.
+- SEO pack on EVERY page: title, meta description, og:title + og:description + og:type, RSS link. Exactly one <h1> per page. Every <img> has alt text. 360px mobile-first, no horizontal overflow. No placeholders, no lorem text, no fake content — every control actually works.
+- After writing the pages, the server verifies every page (checkAllPages) — fix any per-page failure the same way as a single-page failure.
+
+================================================================================
 # LANGUAGE & PRESENTATION
 ================================================================================
 - Respond in Bengali (বাংলা) if the user writes in Bengali, or English if in English.
@@ -810,6 +822,7 @@ self.addEventListener('fetch', (event) => {
     const seoBaseUrl = options?.baseUrl ?? process.env.RENDER_EXTERNAL_URL ?? process.env.SITE_URL ?? process.env.PUBLIC_URL;
     if (seoBaseUrl) {
       try { await generateSiteSeoFiles(targetDir, seoBaseUrl); } catch { /* SEO files are best-effort */ }
+      try { await generateBlogRssFeed(targetDir, seoBaseUrl); } catch { /* RSS is best-effort */ }
     }
 
     return {
@@ -866,6 +879,77 @@ export async function generateSiteSeoFiles(
   await fs.writeFile(path.join(sessionDir, 'sitemap.xml'), sitemap, 'utf-8');
   await fs.writeFile(path.join(sessionDir, 'robots.txt'), robots, 'utf-8');
   return { written: true, pages: pages.length };
+}
+
+export interface BlogRssPost {
+  slug: string;
+  title: string;
+  cat?: string;
+  date?: string;
+  excerpt?: string;
+  body?: string;
+}
+
+/** XML-escape for RSS text fields — owner-written titles/excerpts must
+ * never break the feed (or inject markup) when they contain <, > or &. */
+export function escapeXmlText(value: string): string {
+  return (value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+/**
+ * Writes rss.xml for a blog site (content phase 3, 2026-12-02). Reads
+ * posts.json from the session dir — the machine-readable copy of the
+ * seed posts (blog.js embeds the same posts for the browser). Skipped
+ * entirely when there is no public base URL or no posts.json / no valid
+ * posts — never write a feed with invalid links. Exported for tests.
+ */
+export async function generateBlogRssFeed(
+  sessionDir: string,
+  baseUrl?: string
+): Promise<{ written: boolean; items: number }> {
+  const base = (baseUrl || '').trim().replace(/\/+$/, '');
+  if (!base) return { written: false, items: 0 };
+  let posts: BlogRssPost[] = [];
+  try {
+    const raw = await fs.readFile(path.join(sessionDir, 'posts.json'), 'utf-8');
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return { written: false, items: 0 };
+    posts = (parsed as unknown[]).filter(
+      (p): p is BlogRssPost =>
+        !!p && typeof p === 'object' && typeof (p as BlogRssPost).slug === 'string' && typeof (p as BlogRssPost).title === 'string'
+    );
+  } catch {
+    return { written: false, items: 0 };
+  }
+  if (!posts.length) return { written: false, items: 0 };
+  // Site title/description from index.html when it is already written.
+  let siteTitle = 'Blog';
+  let siteDesc = '';
+  try {
+    const indexHtml = await fs.readFile(path.join(sessionDir, 'index.html'), 'utf-8');
+    const titleMatch = indexHtml.match(/<title>([\s\S]*?)<\/title>/i);
+    if (titleMatch && titleMatch[1].trim()) siteTitle = titleMatch[1].trim();
+    const descMatch = indexHtml.match(/<meta\s+[^>]*name=["']description["'][^>]*>/i);
+    const descContent = descMatch ? (descMatch[0].match(/content=["']([^"']*)["']/i)?.[1] || '') : '';
+    if (descContent.trim()) siteDesc = descContent.trim();
+  } catch { /* index not written yet — defaults stand */ }
+  const items = posts.map((p) => {
+    const link = `${base}/post.html?slug=${encodeURIComponent(p.slug)}`;
+    const pubDate =
+      p.date && /^\d{4}-\d{2}-\d{2}$/.test(p.date)
+        ? new Date(`${p.date}T00:00:00Z`).toUTCString()
+        : new Date().toUTCString();
+    const desc = p.excerpt || p.body || '';
+    return `  <item><title>${escapeXmlText(p.title)}</title><link>${escapeXmlText(link)}</link><guid>${escapeXmlText(link)}</guid><pubDate>${pubDate}</pubDate><description>${escapeXmlText(desc)}</description></item>`;
+  });
+  const rss = `<?xml version="1.0" encoding="UTF-8"?>\n<rss version="2.0">\n<channel>\n  <title>${escapeXmlText(siteTitle)}</title>\n  <link>${escapeXmlText(base + '/')}</link>\n  <description>${escapeXmlText(siteDesc)}</description>\n${items.join('\n')}\n</channel>\n</rss>\n`;
+  await fs.writeFile(path.join(sessionDir, 'rss.xml'), rss, 'utf-8');
+  return { written: true, items: posts.length };
 }
 
 /**
