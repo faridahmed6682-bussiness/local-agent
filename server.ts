@@ -1231,8 +1231,8 @@ service cloud.firestore {
       const rulesPath = path.resolve(process.cwd(), 'firestore.rules');
       await fs.writeFile(rulesPath, rules, 'utf-8');
       res.json({ success: true, message: 'firestore.rules updated and validated!' });
-    } catch (err: any) {
-      res.status(500).json({ error: err.message });
+    } catch (err: unknown) {
+      res.status(500).json({ error: errorText(err) });
     }
   });
 
@@ -1240,15 +1240,15 @@ service cloud.firestore {
   app.get('/api/github/oauth/config', (req, res) => {
     res.json({ configured: isOAuthConfigured(), callbackUrl: getOAuthCallbackUrl((req.headers.origin as string) || '', req.headers.host) });
   });
-  app.get('/api/github/oauth/start', async (req, res) => {
+  app.get('/api/github/oauth/start', asyncHandler(async (req, res) => {
     if (!isOAuthConfigured()) return res.status(400).json({ error: 'GitHub OAuth App is not configured (GITHUB_OAUTH_CLIENT_ID / GITHUB_OAUTH_CLIENT_SECRET). Use the PAT fallback instead.' });
     const state = await newOAuthState();
     // R-HIGH-1: pass the request Host so the callback URL falls back to
     // RENDER_EXTERNAL_URL, then https://<host> — never Origin alone.
     const callbackUrl = getOAuthCallbackUrl((req.headers.origin as string) || '', req.headers.host);
     res.redirect(buildAuthorizeUrl(callbackUrl, state));
-  });
-  app.get('/api/github/oauth/callback', async (req, res) => {
+  }));
+  app.get('/api/github/oauth/callback', asyncHandler(async (req, res) => {
     const { code, state } = req.query as Record<string, string>;
     const origin = getOAuthCallbackUrl((req.headers.origin as string) || '', req.headers.host).replace(/\/api\/github\/oauth\/callback$/, '');
     const redirect = (params: string) => { res.redirect(`${origin}/?github=${params}`); };
@@ -1258,24 +1258,24 @@ service cloud.firestore {
       const token = await exchangeCodeForToken(code, callbackUrl);
       await storeGitHubToken(token, 'oauth');
       redirect('connected'); return;
-    } catch (err: any) {
-      redirect('error=' + encodeURIComponent(String(err?.message || 'exchange_failed').slice(0, 120))); return;
+    } catch (err: unknown) {
+      redirect('error=' + encodeURIComponent((errorText(err) || 'exchange_failed').slice(0, 120))); return;
     }
-  });
-  app.post('/api/github/connect-pat', async (req, res) => {
+  }));
+  app.post('/api/github/connect-pat', asyncHandler(async (req, res) => {
     try {
-      const { token } = req.body || {};
+      const { token } = bodyRecord(req);
       if (!token) return res.status(400).json({ error: 'Token is required.' });
-      const meta = await storeGitHubToken(String(token).trim(), 'pat');
+      const meta = await storeGitHubToken(strValue(token).trim(), 'pat');
       res.json({ success: true, login: meta.login });
-    } catch (err: any) {
-      res.status(400).json({ error: err.message || 'Invalid token.' });
+    } catch (err: unknown) {
+      res.status(400).json({ error: errorText(err) || 'Invalid token.' });
     }
-  });
-  app.get('/api/github/connection', async (_req, res) => {
-    try { res.json(await getGitHubConnection()); } catch (err: any) { res.status(500).json({ error: err.message }); }
-  });
-  app.post('/api/github/disconnect', async (_req, res) => {
+  }));
+  app.get('/api/github/connection', asyncHandler(async (_req, res) => {
+    try { res.json(await getGitHubConnection()); } catch (err: unknown) { res.status(500).json({ error: errorText(err) }); }
+  }));
+  app.post('/api/github/disconnect', asyncHandler(async (_req, res) => {
     try {
       const conn = await getGitHubConnection();
       if (conn.connected && conn.source === 'oauth') {
@@ -1284,14 +1284,14 @@ service cloud.firestore {
       }
       await deleteStoredGitHubToken();
       res.json({ success: true });
-    } catch (err: any) { res.status(500).json({ error: err.message }); }
-  });
+    } catch (err: unknown) { res.status(500).json({ error: errorText(err) }); }
+  }));
 
   // ---- One-click deploy ---------------------------------------------------
   app.get('/api/deploy/status', (_req, res) => { res.json(deployStatus()); });
-  app.post('/api/deploy', async (req, res) => {
+  app.post('/api/deploy', asyncHandler(async (req, res) => {
     try {
-      const { sessionId, repo, branch, isPrivate, commitMessage } = req.body || {};
+      const { sessionId, repo, branch, isPrivate, commitMessage } = bodyRecord(req);
       if (!repo) return res.status(400).json({ error: 'repo is required (e.g. "my-shop").' });
       // H1 (defense in depth — the main sanitization lives in
       // deployService.ts): a sessionId with path separators or `..`
@@ -1299,10 +1299,10 @@ service cloud.firestore {
       if (typeof sessionId === 'string' && (sessionId.includes('/') || sessionId.includes('\\') || sessionId.includes('..'))) {
         return res.status(400).json({ error: 'Invalid sessionId.' });
       }
-      const job = await startDeploy({ sessionId, repo, branch, isPrivate, commitMessage });
+      const job = await startDeploy({ sessionId: optStr(sessionId), repo: typeof repo === 'string' ? repo : strValue(repo), branch: optStr(branch), isPrivate: typeof isPrivate === 'boolean' ? isPrivate : undefined, commitMessage: optStr(commitMessage) });
       res.status(202).json({ jobId: job.id, stage: job.stage });
-    } catch (err: any) { res.status(400).json({ error: err.message }); }
-  });
+    } catch (err: unknown) { res.status(400).json({ error: errorText(err) }); }
+  }));
   app.get('/api/deploy/:jobId', (req, res) => {
     const job = getDeployJob(req.params.jobId);
     if (!job) return res.status(404).json({ error: 'Deploy job not found.' });
@@ -1312,106 +1312,107 @@ service cloud.firestore {
   // ---- Model chain (live discovery + failover state) -----------------------
   app.get('/api/models/chain', (req, res) => {
     const task = (req.query.task as string) || 'coding';
-    res.json({ task, chain: getChainForTask(task as any), catalog: catalogStatus(), models: modelChainStatus() });
+    res.json({ task, chain: getChainForTask(asTaskKind(task)), catalog: catalogStatus(), models: modelChainStatus() });
   });
 
   // ---- Router dashboard: provider keys, status, usage ----------------------
   // Keys tab: list (no values ever), add, remove. Env keys are read-only here.
-  app.get('/api/router/keys', async (_req, res) => { res.json({ keys: await routerKeyStatus() }); });
-  app.post('/api/router/keys', async (req, res) => {
-    const { provider, key } = req.body || {};
-    if (!['gemini', 'groq', 'openrouter'].includes(provider)) return res.status(400).json({ error: 'provider must be gemini, groq or openrouter.' });
+  app.get('/api/router/keys', asyncHandler(async (_req, res) => { res.json({ keys: await routerKeyStatus() }); }));
+  app.post('/api/router/keys', asyncHandler(async (req, res) => {
+    const { provider, key } = bodyRecord(req);
+    const routerProvider = asRouterProvider(provider);
+    if (!routerProvider) return res.status(400).json({ error: 'provider must be gemini, groq or openrouter.' });
     if (!key) return res.status(400).json({ error: 'key is required.' });
     try {
-      const { id } = await addRouterKey(provider, String(key).trim());
+      const { id } = await addRouterKey(routerProvider, strValue(key).trim());
       res.json({ success: true, id });
-    } catch (err: any) { res.status(400).json({ error: err.message }); }
-  });
-  app.delete('/api/router/keys/:id', async (req, res) => {
+    } catch (err: unknown) { res.status(400).json({ error: errorText(err) }); }
+  }));
+  app.delete('/api/router/keys/:id', asyncHandler(async (req, res) => {
     const ok = await removeRouterKey(req.params.id);
     if (!ok) return res.status(400).json({ error: 'Key not found or it is an env key (unset the env var to remove it).' });
     res.json({ success: true });
-  });
-  app.get('/api/router/status', async (_req, res) => { res.json(await routerStatus()); });
-  app.get('/api/router/usage', async (_req, res) => { res.json(await routerUsageSummary()); });
+  }));
+  app.get('/api/router/status', asyncHandler(async (_req, res) => { res.json(await routerStatus()); }));
+  app.get('/api/router/usage', asyncHandler(async (_req, res) => { res.json(await routerUsageSummary()); }));
 
   // ---- Per-agent usage (Feature 1): tokens per agent + per-turn history --
   // Persisted per-turn ledger (data/agent-usage.json). Auth-gated like the
   // other /api/* routes (requireServerAuth is mounted on /api above).
   // Cost is always $0.00 — free tiers only (Gemini + Groq + OpenRouter).
-  app.get('/api/agent-usage', async (_req, res) => { res.json(await agentUsageSummary()); });
+  app.get('/api/agent-usage', asyncHandler(async (_req, res) => { res.json(await agentUsageSummary()); }));
 
   // ---- Memory / chats / projects / backup / lessons ------------------------
-  app.get('/api/memory', async (_req, res) => { res.json({ memory: await readUserMemory() }); });
-  app.post('/api/memory', async (req, res) => {
-    const { append, content } = req.body || {};
+  app.get('/api/memory', asyncHandler(async (_req, res) => { res.json({ memory: await readUserMemory() }); }));
+  app.post('/api/memory', asyncHandler(async (req, res) => {
+    const { append, content } = bodyRecord(req);
     if (typeof content === 'string') { await setUserMemory(content); return res.json({ success: true }); }
     if (typeof append === 'string') { await appendUserMemory(append); return res.json({ success: true }); }
     return res.status(400).json({ error: 'Provide {append} or {content}.' });
-  });
-  app.get('/api/chats', async (_req, res) => { res.json({ chats: await listChats() }); });
-  app.get('/api/chats/:id', async (req, res) => {
+  }));
+  app.get('/api/chats', asyncHandler(async (_req, res) => { res.json({ chats: await listChats() }); }));
+  app.get('/api/chats/:id', asyncHandler(async (req, res) => {
     const chat = await loadChat(req.params.id);
     if (!chat) return res.status(404).json({ error: 'Chat not found.' });
     res.json(chat);
-  });
-  app.get('/api/projects', async (_req, res) => { res.json({ projects: await listProjects() }); });
+  }));
+  app.get('/api/projects', asyncHandler(async (_req, res) => { res.json({ projects: await listProjects() }); }));
   // Clone / remix a project: copies projects/<id>/ + the stored chat to a
   // new session id (Step 14). The client then duplicates the IndexedDB
   // session copy under the returned id.
-  app.post('/api/projects/:id/clone', async (req, res) => {
+  app.post('/api/projects/:id/clone', asyncHandler(async (req, res) => {
     try {
       const cloned = await cloneProject(req.params.id);
       if (!cloned) return res.status(404).json({ error: 'Project not found.' });
       res.json({ success: true, ...cloned });
-    } catch (e: any) {
-      res.status(500).json({ error: e?.message || 'Clone failed.' });
+    } catch (e: unknown) {
+      res.status(500).json({ error: errorText(e) || 'Clone failed.' });
     }
-  });
+  }));
   // ---- S1: Version checkpoints + restore (AI Studio-style Versions) ----
   // Snapshots live in data/versions/<sessionId>/<versionId>/ (see
   // server/agent/versions.ts). List is newest-first; restore copies the
   // snapshot back over projects/<id>/ (pre-restore state auto-saved).
   // These sit under the /api requireServerAuth mount above, like the
   // other /api/projects routes.
-  app.get('/api/projects/:id/versions', async (req, res) => {
+  app.get('/api/projects/:id/versions', asyncHandler(async (req, res) => {
     try {
       res.json({ versions: await listVersions(req.params.id) });
-    } catch (e: any) {
-      res.status(500).json({ error: e?.message || 'Could not list versions.' });
+    } catch (e: unknown) {
+      res.status(500).json({ error: errorText(e) || 'Could not list versions.' });
     }
-  });
-  app.post('/api/projects/:id/versions/:v/restore', async (req, res) => {
+  }));
+  app.post('/api/projects/:id/versions/:v/restore', asyncHandler(async (req, res) => {
     try {
       const restored = await restoreVersion(req.params.id, req.params.v);
       if (!restored) return res.status(404).json({ error: 'Version not found.' });
       res.json({ success: true, version: restored, previewUrl: `/projects/${req.params.id}/index.html` });
-    } catch (e: any) {
-      res.status(400).json({ error: e?.message || 'Restore failed.' });
+    } catch (e: unknown) {
+      res.status(400).json({ error: errorText(e) || 'Restore failed.' });
     }
-  });
-  app.get('/api/backup', async (_req, res) => {
+  }));
+  app.get('/api/backup', asyncHandler(async (_req, res) => {
     const buf = await exportBackup();
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', 'attachment; filename="website-builder-backup.zip"');
     res.send(buf);
-  });
-  app.get('/api/lessons', async (_req, res) => { res.json({ lessons: await readLessons() }); });
+  }));
+  app.get('/api/lessons', asyncHandler(async (_req, res) => { res.json({ lessons: await readLessons() }); }));
 
   // ---- Background jobs ------------------------------------------------------
-  app.post('/api/jobs', async (req, res) => {
-    const { prompt, sessionId } = req.body || {};
+  app.post('/api/jobs', asyncHandler(async (req, res) => {
+    const { prompt, sessionId } = bodyRecord(req);
     if (!prompt) return res.status(400).json({ error: 'prompt is required.' });
-    const job = await createJob(String(prompt), sessionId || `session_${Date.now()}`);
+    const job = await createJob(strValue(prompt), typeof sessionId === 'string' && sessionId ? sessionId : `session_${String(Date.now())}`);
     res.status(202).json(job);
-  });
-  app.get('/api/jobs', async (_req, res) => { res.json({ jobs: await listJobs() }); });
-  app.get('/api/jobs/:id', async (req, res) => {
+  }));
+  app.get('/api/jobs', asyncHandler(async (_req, res) => { res.json({ jobs: await listJobs() }); }));
+  app.get('/api/jobs/:id', asyncHandler(async (req, res) => {
     const job = await getJob(req.params.id);
     if (!job) return res.status(404).json({ error: 'Job not found.' });
     res.json(job);
-  });
-  app.post('/api/jobs/:id/cancel', async (req, res) => {
+  }));
+  app.post('/api/jobs/:id/cancel', asyncHandler(async (req, res) => {
     const job = await getJob(req.params.id);
     if (!job) return res.status(404).json({ error: 'Job not found.' });
     const ok = await cancelJob(req.params.id);
@@ -1421,10 +1422,10 @@ service cloud.firestore {
     // on until its tool calls finish on their own.
     cancelTurn(job.sessionId);
     res.json({ success: true });
-  });
+  }));
 
   // ---- Voice input (Bengali-first, free Groq Whisper) -----------------------
-  app.post('/api/voice/transcribe', express.raw({ type: 'audio/*', limit: '10mb' }), async (req, res) => {
+  app.post('/api/voice/transcribe', express.raw({ type: 'audio/*', limit: '10mb' }), asyncHandler(async (req, res) => {
     try {
       // R-MED-3: iterate the WHOLE Groq key list — env lists plus the
       // secrets-pool Groq keys — retrying Whisper on 429/5xx. The old code
@@ -1452,30 +1453,30 @@ service cloud.firestore {
         let r: Awaited<ReturnType<typeof fetch>>;
         try {
           r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: `Bearer ${groqKey}` }, body: form, signal: AbortSignal.timeout(60000) });
-        } catch (err: any) {
+        } catch (err: unknown) {
           // Network/timeout failure — try the next key.
-          lastError = { status: 502, message: err?.message || 'Groq Whisper request failed.' };
+          lastError = { status: 502, message: errorText(err) || 'Groq Whisper request failed.' };
           continue;
         }
-        const j: any = await r.json().catch(() => null);
-        if (r.ok) return res.json({ text: j?.text || '', language: j?.language || 'bn' });
+        const j: unknown = await r.json().catch(() => null);
+        if (r.ok) return res.json({ text: strField(j, 'text') || '', language: strField(j, 'language') || 'bn' });
         // 429 / 5xx: the key (or Groq) is throttled — try the next key.
         if (r.status === 429 || r.status >= 500) {
-          lastError = { status: r.status, message: j?.error?.message || `Groq Whisper failed (HTTP ${r.status}).` };
+          lastError = { status: r.status, message: strField(recField(j, 'error'), 'message') || `Groq Whisper failed (HTTP ${String(r.status)}).` };
           continue;
         }
-        return res.status(r.status).json({ error: j?.error?.message || `Groq Whisper failed (HTTP ${r.status}).` });
+        return res.status(r.status).json({ error: strField(recField(j, 'error'), 'message') || `Groq Whisper failed (HTTP ${String(r.status)}).` });
       }
       return res.status(lastError?.status === 429 ? 429 : 502).json({ error: lastError?.message || 'Groq Whisper failed on every configured key.' });
-    } catch (err: any) { res.status(500).json({ error: err.message }); }
-  });
+    } catch (err: unknown) { res.status(500).json({ error: errorText(err) }); }
+  }));
 
   // File Delete
-  app.post('/api/tools/file-delete', async (req, res) => {
+  app.post('/api/tools/file-delete', asyncHandler(async (req, res) => {
     try {
-      const { filePath } = req.body;
+      const { filePath } = bodyRecord(req);
       if (!filePath) return res.status(400).json({ error: 'filePath is required' });
-      const absolutePath = path.resolve(process.cwd(), filePath);
+      const absolutePath = path.resolve(process.cwd(), strValue(filePath));
       if (!isPathInside(process.cwd(), absolutePath)) return res.status(403).json({ error: 'Access denied' });
       
       const stat = await fs.stat(absolutePath);
@@ -1484,17 +1485,17 @@ service cloud.firestore {
       } else {
         await fs.unlink(absolutePath);
       }
-      res.json({ success: true, message: `Deleted ${filePath}` });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.json({ success: true, message: `Deleted ${strValue(filePath)}` });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errorText(error) });
     }
-  });
+  }));
 
   // List Directory
-  app.post('/api/tools/list-dir', async (req, res) => {
+  app.post('/api/tools/list-dir', asyncHandler(async (req, res) => {
     try {
-      const { dirPath = '.' } = req.body;
-      const targetDir = path.resolve(process.cwd(), dirPath);
+      const { dirPath = '.' } = bodyRecord(req);
+      const targetDir = path.resolve(process.cwd(), typeof dirPath === 'string' ? dirPath : '.');
       if (!isPathInside(process.cwd(), targetDir)) return res.status(403).json({ error: 'Access denied' });
 
       const entries = await fs.readdir(targetDir, { withFileTypes: true });
@@ -1504,40 +1505,40 @@ service cloud.firestore {
         path: path.relative(process.cwd(), path.join(targetDir, entry.name))
       }));
       res.json({ items });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errorText(error) });
     }
-  });
+  }));
 
   // Move or Rename File
-  app.post('/api/tools/move-file', async (req, res) => {
+  app.post('/api/tools/move-file', asyncHandler(async (req, res) => {
     try {
-      const { sourcePath, destinationPath } = req.body;
+      const { sourcePath, destinationPath } = bodyRecord(req);
       if (!sourcePath || !destinationPath) {
         return res.status(400).json({ error: 'sourcePath and destinationPath are required' });
       }
-      const absSrc = path.resolve(process.cwd(), sourcePath);
-      const absDest = path.resolve(process.cwd(), destinationPath);
+      const absSrc = path.resolve(process.cwd(), strValue(sourcePath));
+      const absDest = path.resolve(process.cwd(), strValue(destinationPath));
       if (!isPathInside(process.cwd(), absSrc) || !isPathInside(process.cwd(), absDest)) {
         return res.status(403).json({ error: 'Access denied' });
       }
 
       await fs.mkdir(path.dirname(absDest), { recursive: true });
       await fs.rename(absSrc, absDest);
-      res.json({ success: true, message: `Moved ${sourcePath} to ${destinationPath}` });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.json({ success: true, message: `Moved ${strValue(sourcePath)} to ${strValue(destinationPath)}` });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errorText(error) });
     }
-  });
+  }));
 
   // Install Package — argv array via execFile. The package name is
   // validated against the npm name shape (optionally scoped, optionally
   // with @version); anything else is rejected before it reaches npm, so
   // `; rm -rf` / $(...) / flags like --ignore-scripts can never be smuggled
   // in. The old code interpolated it straight into a shell string.
-  app.post('/api/tools/install-package', async (req, res) => {
+  app.post('/api/tools/install-package', asyncHandler(async (req, res) => {
     try {
-      const { packageName, isDev = false } = req.body;
+      const { packageName, isDev = false } = bodyRecord(req);
       if (!packageName || typeof packageName !== 'string') return res.status(400).json({ error: 'packageName is required' });
       if (!/^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*(@[a-z0-9-._~]+)?$/.test(packageName)) {
         return res.status(400).json({ error: 'Invalid package name.' });
@@ -1545,97 +1546,104 @@ service cloud.firestore {
       const argv = ['install', ...(isDev ? ['-D'] : []), packageName];
       const { stdout, stderr } = await execFilePromise('npm', argv, { cwd: process.cwd() });
       res.json({ success: true, message: `Installed ${packageName}`, stdout, stderr });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message, stderr: error.stderr });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errorText(error), stderr: execOutput(error, 'stderr') });
     }
-  });
+  }));
 
   // Compile / Build Project
-  app.post('/api/tools/compile-project', async (_req, res) => {
+  app.post('/api/tools/compile-project', asyncHandler(async (_req, res) => {
     try {
       const { stdout, stderr } = await execPromise(`npx tsc --noEmit`, { cwd: process.cwd() });
       res.json({ success: true, message: 'Compilation succeeded with 0 errors.', stdout, stderr });
-    } catch (error: any) {
+    } catch (error: unknown) {
       res.status(400).json({ 
         success: false, 
         message: 'Compilation failed.', 
-        error: error.message, 
-        stdout: error.stdout, 
-        stderr: error.stderr 
+        error: errorText(error), 
+        stdout: execOutput(error, 'stdout'), 
+        stderr: execOutput(error, 'stderr') 
       });
     }
-  });
+  }));
 
   // Lint Project
-  app.post('/api/tools/lint-project', async (_req, res) => {
+  app.post('/api/tools/lint-project', asyncHandler(async (_req, res) => {
     try {
       const { stdout, stderr } = await execPromise(`npm run lint`, { cwd: process.cwd() });
       res.json({ success: true, message: 'Lint passed successfully.', stdout, stderr });
-    } catch (error: any) {
+    } catch (error: unknown) {
       res.status(400).json({ 
         success: false, 
         message: 'Lint found issues.', 
-        error: error.message, 
-        stdout: error.stdout, 
-        stderr: error.stderr 
+        error: errorText(error), 
+        stdout: execOutput(error, 'stdout'), 
+        stderr: execOutput(error, 'stderr') 
       });
     }
-  });
+  }));
 
   // Restart Dev Server
-  app.post('/api/tools/restart-server', async (_req, res) => {
+  app.post('/api/tools/restart-server', (_req, res) => {
     try {
       res.json({ success: true, message: 'Development server refreshed and ready.' });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errorText(error) });
     }
   });
 
   // Git Status
-  app.post('/api/tools/git-status', async (_req, res) => {
+  app.post('/api/tools/git-status', asyncHandler(async (_req, res) => {
     try {
       const { stdout: branch } = await execPromise('git branch --show-current || echo "main"', { cwd: process.cwd() });
       const { stdout: status } = await execPromise('git status -s || echo ""', { cwd: process.cwd() });
       res.json({ branch: branch.trim(), status: status.trim() || 'Working directory clean.' });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errorText(error) });
     }
-  });
+  }));
 
   // Git Commit — argv arrays via execFile. The old code interpolated the
   // message into `git commit -m "..."` (only quotes escaped), so $(...) /
   // backticks in a commit message executed as shell.
-  app.post('/api/tools/git-commit', async (req, res) => {
+  app.post('/api/tools/git-commit', asyncHandler(async (req, res) => {
     try {
-      const { message } = req.body;
+      const { message } = bodyRecord(req);
       if (!message) return res.status(400).json({ error: 'Commit message is required' });
       await execFilePromise('git', ['add', '.'], { cwd: process.cwd() });
-      const { stdout } = await execFilePromise('git', ['commit', '-m', String(message)], { cwd: process.cwd() }).catch((e: any) => ({ stdout: e.stdout || 'Nothing to commit' }));
+      const { stdout } = await execFilePromise('git', ['commit', '-m', strValue(message)], { cwd: process.cwd() }).catch((e: unknown) => ({ stdout: execOutput(e, 'stdout') || 'Nothing to commit' }));
       res.json({ success: true, stdout: stdout.trim() });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errorText(error) });
     }
-  });
+  }));
 
   // Git Diff
-  app.post('/api/tools/git-diff', async (_req, res) => {
+  app.post('/api/tools/git-diff', asyncHandler(async (_req, res) => {
     try {
       const { stdout } = await execPromise('git diff || echo ""', { cwd: process.cwd() });
       res.json({ diff: stdout.trim() || 'No uncommitted changes detected.' });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errorText(error) });
     }
-  });
+  }));
 
   // Send HTTP Request
-  app.post('/api/tools/send-http-request', async (req, res) => {
+  app.post('/api/tools/send-http-request', asyncHandler(async (req, res) => {
     try {
-      const { url, method = 'GET', headers = {}, body } = req.body;
+      const { url, method = 'GET', headers = {}, body } = bodyRecord(req);
       if (!url) return res.status(400).json({ error: 'url is required' });
       // R-MED-6: 15 s timeout + ~1 MB body cap (with a truncation note).
-      const response = await fetch(url, {
-        method,
-        headers,
+      const urlStr = typeof url === 'string' ? url : strValue(url);
+      const fetchHeaders: Record<string, string> = {};
+      if (isRecord(headers)) {
+        for (const [headerName, headerValue] of Object.entries(headers)) {
+          if (typeof headerValue === 'string' || typeof headerValue === 'number') fetchHeaders[headerName] = String(headerValue);
+        }
+      }
+      const response = await fetch(urlStr, {
+        method: typeof method === 'string' ? method : 'GET',
+        headers: fetchHeaders,
         body: body ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined,
         signal: AbortSignal.timeout(15000),
       });
@@ -1643,37 +1651,37 @@ service cloud.firestore {
       const rawText = await response.text();
       const truncated = rawText.length > FETCH_BODY_LIMIT;
       const capped = truncated ? rawText.slice(0, FETCH_BODY_LIMIT) : rawText;
-      let responseData: any = capped;
+      let responseData: unknown = capped;
       if (contentType.includes('application/json')) {
         try { responseData = JSON.parse(capped); } catch { /* truncated JSON — return the capped text */ }
       }
       res.json({ status: response.status, statusText: response.statusText, data: responseData, truncated });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errorText(error) });
     }
-  });
+  }));
 
   // Test API Endpoint
-  app.post('/api/tools/test-api-endpoint', async (req, res) => {
+  app.post('/api/tools/test-api-endpoint', asyncHandler(async (req, res) => {
     try {
-      const { url } = req.body;
+      const { url } = bodyRecord(req);
       if (!url) return res.status(400).json({ error: 'url is required' });
       const start = Date.now();
       // R-MED-6: 15 s timeout instead of an unbounded fetch.
-      const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      const response = await fetch(typeof url === 'string' ? url : strValue(url), { signal: AbortSignal.timeout(15000) });
       const latency = Date.now() - start;
       res.json({ status: response.status, latencyMs: latency, reachable: response.ok });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message, reachable: false });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errorText(error), reachable: false });
     }
-  });
+  }));
 
   // Set Environment Variable — the key used to be interpolated straight
   // into a RegExp (`new RegExp(`^${key}=.*$`)`), so a key like `.*` matched
   // (and overwrote) the wrong line. Validate the key shape and escape it.
-  app.post('/api/tools/set-env-variable', async (req, res) => {
+  app.post('/api/tools/set-env-variable', asyncHandler(async (req, res) => {
     try {
-      const { key, value } = req.body;
+      const { key, value } = bodyRecord(req);
       if (!key || typeof key !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) return res.status(400).json({ error: 'key must be a valid env var name (letters, digits, underscore).' });
       // R-LOW-6: a value with a newline would inject extra lines into
       // .env (a second KEY=value line) — reject it outright.
@@ -1694,26 +1702,26 @@ service cloud.firestore {
       }
       await fs.writeFile(envPath, envContent.trim() + '\n', 'utf-8');
       res.json({ success: true, message: `Set environment variable ${key}` });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errorText(error) });
     }
-  });
+  }));
 
   // Scan Security Vulnerabilities
-  app.post('/api/tools/scan-vulnerabilities', async (_req, res) => {
+  app.post('/api/tools/scan-vulnerabilities', asyncHandler(async (_req, res) => {
     try {
       const { stdout, stderr } = await execPromise('npm audit --audit-level=moderate || true', { cwd: process.cwd() });
       res.json({ report: stdout || stderr || 'No vulnerabilities found.' });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errorText(error) });
     }
-  });
+  }));
 
   // Detect Hardcoded Secrets
-  app.post('/api/tools/detect-secrets', async (_req, res) => {
+  app.post('/api/tools/detect-secrets', asyncHandler(async (_req, res) => {
     try {
       const secretPatterns = [
-        /(?:api[_-]?key|secret|token|password|auth|bearer)\s*[:=]\s*['"][a-zA-Z0-9_\-]{16,}['"]/gi
+        /(?:api[_-]?key|secret|token|password|auth|bearer)\s*[:=]\s*['"][a-zA-Z0-9_-]{16,}['"]/gi
       ];
       const getFilesRecursively = async (dir: string): Promise<string[]> => {
         const entries = await fs.readdir(dir, { withFileTypes: true });
@@ -1742,50 +1750,50 @@ service cloud.firestore {
         });
       }
       res.json({ safe: detected.length === 0, detectedCount: detected.length, detected });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errorText(error) });
     }
-  });
+  }));
 
   // Send Webhook Notification
-  app.post('/api/tools/send-webhook', async (req, res) => {
+  app.post('/api/tools/send-webhook', asyncHandler(async (req, res) => {
     try {
-      const { webhookUrl, message, payload = {} } = req.body;
+      const { webhookUrl, message, payload = {} } = bodyRecord(req);
       if (!webhookUrl) return res.status(400).json({ error: 'webhookUrl is required' });
-      const body = { content: message, text: message, ...payload };
+      const body = { content: message, text: message, ...(isRecord(payload) ? payload : {}) };
       // R-MED-6: webhooks get the 30 s timeout (they may be slow) instead
       // of an unbounded fetch.
-      const response = await fetch(webhookUrl, {
+      const response = await fetch(typeof webhookUrl === 'string' ? webhookUrl : strValue(webhookUrl), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(30000),
       });
       res.json({ success: response.ok, status: response.status });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errorText(error) });
     }
-  });
+  }));
 
   // Execute Database / SQL Query (real persistent SQLite via node:sqlite)
-  app.post('/api/tools/execute-sql-query', async (req, res) => {
+  app.post('/api/tools/execute-sql-query', asyncHandler(async (req, res) => {
     try {
-      const { query } = req.body || {};
+      const { query } = bodyRecord(req);
       if (!query) return res.status(400).json({ error: 'SQL query is required' });
-      const result = await executeServerTool('cloudsql_execute_sql', { sql_statement: query });
-      if (result?.error) {
+      const result: unknown = await executeServerTool('cloudsql_execute_sql', { sql_statement: query });
+      if (isRecord(result) && result.error) {
         return res.status(400).json(result);
       }
       res.json(result);
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errorText(error) });
     }
-  });
+  }));
 
   // List Files
-  app.get('/api/files/list', async (_req, res) => {
+  app.get('/api/files/list', asyncHandler(async (_req, res) => {
     try {
-      const getFiles = async (dir: string): Promise<any[]> => {
+      const getFiles = async (dir: string): Promise<FileTreeEntry[]> => {
         const entries = await fs.readdir(dir, { withFileTypes: true });
         const files = await Promise.all(entries.map(async (entry) => {
           const resPath = path.resolve(dir, entry.name);
@@ -1797,14 +1805,14 @@ service cloud.firestore {
             return { name: entry.name, path: relativePath, type: 'file' };
           }
         }));
-        return files.filter(f => f !== null);
+        return files.filter((f): f is FileTreeEntry => f !== null);
       };
       const fileTree = await getFiles(process.cwd());
       res.json(fileTree);
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errorText(error) });
     }
-  });
+  }));
 
   // Coding Mode Skills & Tools Registry (including Function Calling schemas)
   app.get('/api/skills', (_req, res) => {
@@ -1825,141 +1833,147 @@ service cloud.firestore {
   });
 
   // Code Execution Sandbox endpoint
-  app.post('/api/tools/sandbox', async (req, res) => {
+  app.post('/api/tools/sandbox', asyncHandler(async (req, res) => {
     try {
-      const { language = 'javascript', code = '', timeoutMs = 10000 } = req.body || {};
-      if (!code.trim()) return res.status(400).json({ error: 'code is required' });
-      const result = await runCodeInSandbox(language, code, timeoutMs);
+      const { language = 'javascript', code = '', timeoutMs = 10000 } = bodyRecord(req);
+      const codeStr = typeof code === 'string' ? code : '';
+      if (!codeStr.trim()) return res.status(400).json({ error: 'code is required' });
+      const result = await runCodeInSandbox(typeof language === 'string' ? language : 'javascript', codeStr, typeof timeoutMs === 'number' ? timeoutMs : 10000);
       res.json(result);
-    } catch (error: any) {
-      res.status(500).json({ success: false, error: error.message });
+    } catch (error: unknown) {
+      res.status(500).json({ success: false, error: errorText(error) });
     }
-  });
+  }));
 
   // Debugging & Error Analysis endpoint
-  app.post('/api/tools/debug-analyze', async (req, res) => {
+  app.post('/api/tools/debug-analyze', asyncHandler(async (req, res) => {
     try {
-      const { errorMessage, errorLog, targetFile, filePath } = req.body || {};
-      const result = await runDebugErrorAnalysis(errorMessage || errorLog, targetFile || filePath);
+      const { errorMessage, errorLog, targetFile, filePath } = bodyRecord(req);
+      const result = await runDebugErrorAnalysis(optStr(errorMessage) || optStr(errorLog), optStr(targetFile) || optStr(filePath));
       res.json(result);
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errorText(error) });
     }
-  });
+  }));
 
   // --- UltraWorkers & Claw Code Harness API Routes ---
 
   // Claw Doctor: Health check for environment, runtimes, port, memory, API keys
-  app.all('/api/tools/claw-doctor', async (req, res) => {
+  app.all('/api/tools/claw-doctor', asyncHandler(async (req, res) => {
     try {
-      const { runNetworkCheck = false } = (req.method === 'POST' ? req.body : req.query) || {};
+      const { runNetworkCheck = false } = (req.method === 'POST' ? bodyRecord(req) : req.query);
       const result = await runClawDoctor(Boolean(runNetworkCheck));
       res.json(result);
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errorText(error) });
     }
-  });
+  }));
 
   // Claw Status: Harness runtime state & metrics
-  app.all('/api/tools/claw-status', async (_req, res) => {
+  app.all('/api/tools/claw-status', asyncHandler(async (_req, res) => {
     try {
       const result = await getClawStatus();
       res.json(result);
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errorText(error) });
     }
-  });
+  }));
 
   // Claw ACP: Agent Client Protocol capabilities & handshake
   app.all('/api/tools/claw-acp', (req, res) => {
     try {
-      const { action = 'status' } = (req.method === 'POST' ? req.body : req.query) || {};
-      const result = getClawAcpInfo(action);
+      const { action = 'status' } = (req.method === 'POST' ? bodyRecord(req) : req.query);
+      const result = getClawAcpInfo(typeof action === 'string' ? action : 'status');
       res.json(result);
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errorText(error) });
     }
   });
 
   // Claw Prompt: Direct task execution harness
-  app.post('/api/tools/claw-prompt', async (req, res) => {
+  app.post('/api/tools/claw-prompt', asyncHandler(async (req, res) => {
     try {
-      const { prompt = '', role = 'developer', dryRun = false } = req.body || {};
-      if (!prompt.trim()) return res.status(400).json({ error: 'prompt is required' });
-      const result = await runClawPrompt(prompt, role, Boolean(dryRun));
+      const { prompt = '', role = 'developer', dryRun = false } = bodyRecord(req);
+      const promptStr = typeof prompt === 'string' ? prompt : '';
+      if (!promptStr.trim()) return res.status(400).json({ error: 'prompt is required' });
+      const result = await runClawPrompt(promptStr, typeof role === 'string' ? role : 'developer', Boolean(dryRun));
       res.json(result);
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errorText(error) });
     }
-  });
+  }));
 
   // OmO (oh-my-openagent): Multi-Agent Coordination (Architect -> Executor -> Reviewer)
-  app.post('/api/tools/omo-coordinate', async (req, res) => {
+  app.post('/api/tools/omo-coordinate', asyncHandler(async (req, res) => {
     try {
-      const { task = '', context, subAgents } = req.body || {};
-      if (!task.trim()) return res.status(400).json({ error: 'task is required' });
-      const result = await runOmoCoordinate(task, context, subAgents);
+      const { task = '', context, subAgents } = bodyRecord(req);
+      const taskStr = typeof task === 'string' ? task : '';
+      if (!taskStr.trim()) return res.status(400).json({ error: 'task is required' });
+      const result = await runOmoCoordinate(taskStr, optStr(context), strArray(subAgents));
       res.json(result);
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errorText(error) });
     }
-  });
+  }));
 
   // OmX (oh-my-codex): Structured Execution Protocol
-  app.post('/api/tools/omx-protocol', async (req, res) => {
+  app.post('/api/tools/omx-protocol', asyncHandler(async (req, res) => {
     try {
-      const { goal = '', targetStack } = req.body || {};
-      if (!goal.trim()) return res.status(400).json({ error: 'goal is required' });
-      const result = await runOmxProtocol(goal, targetStack);
+      const { goal = '', targetStack } = bodyRecord(req);
+      const goalStr = typeof goal === 'string' ? goal : '';
+      if (!goalStr.trim()) return res.status(400).json({ error: 'goal is required' });
+      const result = await runOmxProtocol(goalStr, optStr(targetStack));
       res.json(result);
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errorText(error) });
     }
-  });
+  }));
 
   // ClawHip: Event & Notification Router
   app.all('/api/tools/clawhip', (req, res) => {
     try {
-      const { action = 'list', eventType, message, metadata } = (req.method === 'POST' ? req.body : req.query) || {};
-      const result = routeClawHipEvent(action, eventType, message, metadata);
+      const { action = 'list', eventType, message, metadata } = (req.method === 'POST' ? bodyRecord(req) : req.query);
+      const result = routeClawHipEvent(typeof action === 'string' ? action : 'list', optStr(eventType), optStr(message), metadata);
       res.json(result);
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errorText(error) });
     }
   });
 
   // Gajae-Code / LazyCodex: Autonomous Task Runner with compiler verification
-  app.post('/api/tools/lazycodex', async (req, res) => {
+  app.post('/api/tools/lazycodex', asyncHandler(async (req, res) => {
     try {
-      const { task = '', targetFiles = [], maxIterations = 3 } = req.body || {};
-      if (!task.trim()) return res.status(400).json({ error: 'task is required' });
-      const result = await runLazyCodex(task, targetFiles, maxIterations);
+      const { task = '', targetFiles = [], maxIterations = 3 } = bodyRecord(req);
+      const taskStr = typeof task === 'string' ? task : '';
+      if (!taskStr.trim()) return res.status(400).json({ error: 'task is required' });
+      const result = await runLazyCodex(taskStr, strArray(targetFiles), typeof maxIterations === 'number' ? maxIterations : 3);
       res.json(result);
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errorText(error) });
     }
-  });
+  }));
 
   // Manage background tasks
   app.post('/api/tools/manage-task', (req, res) => {
-    const { action = 'list', taskId, input } = req.body || {};
-    res.json(manageBackgroundTask(action, taskId, input));
+    const { action = 'list', taskId, input } = bodyRecord(req);
+    const taskAction = action === 'status' || action === 'kill' || action === 'send_input' ? action : 'list';
+    res.json(manageBackgroundTask(taskAction, optStr(taskId), optStr(input)));
   });
 
   // Dual verification: compile + lint
-  app.post('/api/tools/verify-build', async (_req, res) => {
+  app.post('/api/tools/verify-build', asyncHandler(async (_req, res) => {
     try {
       const { stdout: lintOut } = await execPromise('npx tsc --noEmit', { cwd: process.cwd() });
       const { stdout: buildOut } = await execPromise('npm run build', { cwd: process.cwd() });
       res.json({ success: true, lintOutput: lintOut.trim() || 'No TypeScript errors', buildOutput: buildOut.trim() });
-    } catch (error: any) {
+    } catch (error: unknown) {
       res.status(500).json({
         success: false,
-        error: error.message,
-        output: error.stdout || error.stderr || '',
+        error: errorText(error),
+        output: execOutput(error, 'stdout') || execOutput(error, 'stderr') || '',
       });
     }
-  });
+  }));
 
   // Background-job runner: a queued job runs the same orchestrated chat
   // with a fake Response that buffers SSE events. The job's chat history is
@@ -1970,7 +1984,7 @@ service cloud.firestore {
       let previewUrl: string | undefined;
       let lastError: string | undefined;
       let finished = false;
-      const fakeRes: any = {
+      const fakeRes: FakeResponse = {
         setHeader() {},
         // Stop fix (2026-11-29): handleOrchestratedChat registers
         // res.on('finish') / res.on('close') (and res.once('close')
@@ -1980,23 +1994,23 @@ service cloud.firestore {
         // are recorded no-ops; end() fires 'finish' like a real Response
         // so the orchestrator's heartbeat is cleared and a completed job
         // is never marked cancelled by its own 'close'.
-        _handlers: {} as Record<string, Function[]>,
-        on(event: string, fn: Function) {
+        _handlers: {},
+        on(event: string, fn: () => void) {
           (this._handlers[event] ||= []).push(fn);
           return this;
         },
-        once(event: string, fn: Function) {
+        once(event: string, fn: () => void) {
           (this._handlers[event] ||= []).push(fn);
           return this;
         },
         write(chunk: string) {
-          for (const line of String(chunk).split('\n')) {
+          for (const line of chunk.split('\n')) {
             if (!line.startsWith('data: ')) continue;
             try {
-              const ev = JSON.parse(line.slice(6));
-              if (ev.type === 'text' && ev.text) chunks.push(ev.text);
-              if (ev.type === 'error' && ev.error) lastError = String(ev.error);
-              if (ev.type === 'preview_ready' && ev.url) previewUrl = ev.url;
+              const ev: unknown = JSON.parse(line.slice(6));
+              if (isRecord(ev) && ev.type === 'text' && typeof ev.text === 'string') chunks.push(ev.text);
+              if (isRecord(ev) && ev.type === 'error' && ev.error) lastError = strValue(ev.error);
+              if (isRecord(ev) && ev.type === 'preview_ready' && typeof ev.url === 'string') previewUrl = ev.url;
             } catch { /* ignore malformed SSE lines */ }
           }
         },
@@ -2035,8 +2049,8 @@ service cloud.firestore {
           resolve({ summary: chunks.join('').slice(0, 2000) || 'Job finished.', previewUrl, filesChanged, tokenUsage });
         },
       };
-      handleOrchestratedChat({ messages: [{ role: 'user', parts: [{ text: job.prompt }] }], sessionId: job.sessionId }, fakeRes).catch((e) => {
-        if (!finished) { finished = true; reject(e); }
+      handleOrchestratedChat({ messages: [{ role: 'user', parts: [{ text: job.prompt }] }], sessionId: job.sessionId }, fakeRes as unknown as Response).catch((e: unknown) => {
+        if (!finished) { finished = true; reject(e instanceof Error ? e : new Error(errorText(e) || 'Job failed')); }
       });
     });
   }
@@ -2081,11 +2095,11 @@ service cloud.firestore {
 
   // D11: final error middleware — logs the error and returns JSON for
   // /api/* (instead of Express's default HTML error page).
-  app.use((err: any, req: Request, res: Response, next: NextFunction) => {
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
     console.error('[api-error]', req.method, req.path, err);
     if (res.headersSent) { next(err); return; }
     if (req.path.startsWith('/api')) {
-      return res.status(500).json({ error: err?.message || 'Internal server error' });
+      return res.status(500).json({ error: errorText(err) || 'Internal server error' });
     }
     return res.status(500).send('Internal server error');
   });
@@ -2096,13 +2110,13 @@ service cloud.firestore {
   // ~25 s timeout so a hung refresh can never block listen() forever.
   // The refresh keeps running in the background when it times out.
   const catalogPromise = initModelChain();
-  catalogPromise.catch((e) => { console.error('[startup] Model catalog refresh failed:', e); });
+  catalogPromise.catch((e: unknown) => { console.error('[startup] Model catalog refresh failed:', e); });
   const catalogReady = await Promise.race([
     catalogPromise.then(() => true),
     new Promise<false>((resolve) => setTimeout(() => { resolve(false); }, 25000)),
   ]);
   if (catalogReady) {
-    console.log(`[startup] Model catalog ready: ${catalogStatus().total} models`);
+    console.log(`[startup] Model catalog ready: ${String(catalogStatus().total)} models`);
   } else {
     console.log('[startup] Model catalog refresh timed out after 25 s — starting with persisted/empty catalog.');
   }
@@ -2112,7 +2126,7 @@ service cloud.firestore {
   // D9: log memory at boot so an OOM on Render free (512 MB) can be
   // diagnosed from the log (NODE_OPTIONS caps old-space at 384 MB).
   const bootMem = process.memoryUsage();
-  console.log(`[startup] memory rss=${Math.round(bootMem.rss / 1048576)} MB heapUsed=${Math.round(bootMem.heapUsed / 1048576)} MB heapTotal=${Math.round(bootMem.heapTotal / 1048576)} MB (Render limit 512 MB)`);
+  console.log(`[startup] memory rss=${String(Math.round(bootMem.rss / 1048576))} MB heapUsed=${String(Math.round(bootMem.heapUsed / 1048576))} MB heapTotal=${String(Math.round(bootMem.heapTotal / 1048576))} MB (Render limit 512 MB)`);
 
   // D8: HTTP server errors must be logged, not crash silently.
   httpServer.on('error', (err) => {
@@ -2144,8 +2158,106 @@ service cloud.firestore {
   process.once('SIGINT', () => void gracefulShutdown('SIGINT'));
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server running on http://localhost:${PORT}`);
+    console.log(`Server running on http://localhost:${String(PORT)}`);
   });
+}
+
+// ---- ESLint typing helpers (server.ts lines 1233+ section) -----------------
+// Express 4 handlers must return void; an async handler's rejected promise
+// is ignored by Express 4, so `void` preserves runtime behaviour exactly.
+// The other helpers narrow `unknown` values (request bodies, fetch JSON,
+// catch values, exec errors) with real runtime checks instead of casts.
+// (Naming: `errorText` — not `errorMessage` — because several handlers
+// below destructure a body field literally named `errorMessage`.)
+function asyncHandler(
+  fn: (req: Request, res: Response, next: NextFunction) => Promise<unknown>,
+): (req: Request, res: Response, next: NextFunction) => void {
+  return (req, res, next) => {
+    void fn(req, res, next);
+  };
+}
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+/** Mirrors reading `err?.message` on an unknown catch value. */
+function errorText(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (isRecord(err)) {
+    const m = err.message;
+    if (typeof m === 'string') return m;
+    if (typeof m === 'number' || typeof m === 'boolean' || typeof m === 'bigint') return String(m);
+  }
+  return '';
+}
+/** Stringify an unknown body/JSON value the way the old `String(x)` did for
+ * primitives (every call site truthy-checks first, so objects never arrive). */
+function strValue(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+  if (value instanceof Error) return value.message;
+  return '';
+}
+
+/** Narrow an exec-style error's stdout/stderr (string when present). */
+function execOutput(err: unknown, key: 'stdout' | 'stderr'): string | undefined {
+  if (isRecord(err)) {
+    const v = err[key];
+    if (typeof v === 'string') return v;
+  }
+  return undefined;
+}
+/** Request body as a record ({} when it is not an object). */
+function bodyRecord(req: Request): Record<string, unknown> {
+  return isRecord(req.body) ? req.body : {};
+}
+/** Optional string field of a request body. */
+function optStr(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+/** String-array field of a request body (undefined when not all strings). */
+function strArray(value: unknown): string[] | undefined {
+  if (Array.isArray(value) && value.every((v) => typeof v === 'string')) return value;
+  return undefined;
+}
+/** String field of an unknown JSON value. */
+function strField(rec: unknown, key: string): string | undefined {
+  if (isRecord(rec)) {
+    const v = rec[key];
+    if (typeof v === 'string') return v;
+  }
+  return undefined;
+}
+/** Record field of an unknown JSON value. */
+function recField(rec: unknown, key: string): Record<string, unknown> | undefined {
+  if (isRecord(rec)) {
+    const v = rec[key];
+    if (isRecord(v)) return v;
+  }
+  return undefined;
+}
+/** Validate a model-chain task kind (anything else falls back to 'coding'). */
+function asTaskKind(value: string): 'coding' | 'planning' | 'chat' {
+  return value === 'planning' || value === 'chat' ? value : 'coding';
+}
+/** Validate a router provider name. */
+function asRouterProvider(value: unknown): 'gemini' | 'groq' | 'openrouter' | undefined {
+  return value === 'gemini' || value === 'groq' || value === 'openrouter' ? value : undefined;
+}
+/** One entry of the /api/files/list tree. */
+interface FileTreeEntry {
+  name: string;
+  path: string;
+  type: string;
+  children?: FileTreeEntry[];
+}
+/** Minimal stand-in Response for a background job turn (see runJobTurn). */
+interface FakeResponse {
+  setHeader: () => void;
+  _handlers: Record<string, Array<() => void> | undefined>;
+  on: (event: string, fn: () => void) => FakeResponse;
+  once: (event: string, fn: () => void) => FakeResponse;
+  write: (chunk: string) => void;
+  end: () => void;
 }
 
 // D8: never let an unhandled rejection / uncaught exception die silently
@@ -2157,7 +2269,7 @@ process.on('uncaughtException', (err) => {
   console.error('[uncaughtException]', err);
 });
 
-startServer().catch((err) => {
+startServer().catch((err: unknown) => {
   console.error('[startup] Fatal server error:', err);
   process.exit(1);
 });
