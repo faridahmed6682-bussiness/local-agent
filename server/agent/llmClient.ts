@@ -123,14 +123,16 @@ export const PLANNING_SEED = [
  * (see chatChain), so this stays only for backwards-compatible exports. */
 export const CHAT_SEED = ['auto:fast', 'auto:balanced'];
 
-/** Cheapest capable free models for the TOOL LOOP (Tier 1). Flash-Lite has
- * the biggest free daily quota (published reference: 500 RPD per project —
- * 10 projects ≈ 5,000/day; observed limits apply); Groq gpt-oss-20b is the
- * fast Groq free model (30 RPM / 1,000 RPD per org). auto:fast is the
- * router's fast profile (blends fast models across providers). Verified live
- * before use; if no cheap model is live, the chain is just ['auto:fast']. */
+/** Cheapest capable free models for the TOOL LOOP (Tier 1). The default
+ * cheap model is gemini-3.5-flash-lite (gemini-3.1-flash-lite shuts down
+ * 7 May 2027, so it is kept only as a fallback while still live).
+ * Flash-Lite's published reference is ~500 RPD per project — 10 projects
+ * ≈ 5,000/day; observed limits apply. Groq gpt-oss-20b is the fast Groq
+ * free model (30 RPM / 1,000 RPD per org). auto:fast is the router's fast
+ * profile (blends fast models across providers). Verified live before
+ * use; if no cheap model is live, the chain is just ['auto:fast']. */
 export const CHEAP_SEED = [
-  'gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'openai/gpt-oss-20b', 'auto:fast',
+  'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'openai/gpt-oss-20b', 'auto:fast',
 ];
 
 function envChain(varName: string): string[] {
@@ -240,6 +242,23 @@ export interface ChatOnceOptions {
    */
   pinKeyId?: string;
   /**
+   * Key-pin follow-up (2026-12-01): pin by the assigned key's SHA-256
+   * fingerprint (see RouterChatRequest.pinKeyFingerprint) — the stable
+   * cross-pool identity. Pool ids are positional for env keys
+   * (`gemini-env-1` router vs `env-gemini-1` orchestrator for the same
+   * value), so an id pin cannot match across pools. Forwarded to the
+   * embedded router only; the external FreeLLMAPI path ignores it,
+   * exactly like pinKeyId. Never a key value, only the hex fingerprint.
+   */
+  pinKeyFingerprint?: string;
+  /**
+   * Phase 6: the lease holder this call runs under (a parallel coder's
+   * run id). Threaded to the embedded router so the coder's own leased
+   * key stays selectable for its pinned calls. The external FreeLLMAPI
+   * path ignores it — leasing only applies to the embedded router.
+   */
+  leaseHolder?: string;
+  /**
    * FreeLLMAPI translates `reasoning_effort` into the provider's thinking
    * config (Gemini thinking_level). 'high' is the default knee; 'xhigh'
    * only for hard plans. If the router rejects the value (HTTP 400), the
@@ -287,6 +306,8 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
       reasoning_effort: opts.reasoningEffort,
       stream: false,
       pinKeyId: opts.pinKeyId,
+      pinKeyFingerprint: opts.pinKeyFingerprint,
+      leaseHolder: opts.leaseHolder,
     });
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
     const timeoutPromise = new Promise<never>((_, reject) => {

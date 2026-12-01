@@ -57,6 +57,7 @@ import { SecretsModal } from './components/SecretsModal';
 import { LogsModal } from './components/LogsModal';
 import { AskQuestionModal, PendingQuestionPrompt } from './components/AskQuestionModal';
 import { SidebarDrawer } from './components/SidebarDrawer';
+import { AgentPanel } from './components/AgentPanel';
 import { GoogleAIStudioCoderView } from './components/GoogleAIStudioCoderView';
 import { getLocalKeys, restoreServerKeysFromLocal } from './lib/secretsManager';
 import { isStopRequest } from './lib/stopRequest';
@@ -256,6 +257,7 @@ export default function App() {
   const [showGitHubModal, setShowGitHubModal] = useState(false);
   const [showFirebaseModal, setShowFirebaseModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [showAgentPanel, setShowAgentPanel] = useState(false);
   const [showSecretsModal, setShowSecretsModal] = useState(false);
   const [showLogsModal, setShowLogsModal] = useState(false);
   const [activeKeysCount, setActiveKeysCount] = useState(0);
@@ -1238,6 +1240,7 @@ export default function App() {
           onOpenTools={() => { setShowToolsModal(true); }}
           onOpenLogs={() => { setShowLogsModal(true); }}
           onTogglePreview={() => { setShowCodePreview(!showCodePreview); }}
+          onOpenAgent={() => { setShowAgentPanel(true); }}
           activeKeysCount={activeKeysCount}
         />
 
@@ -1262,6 +1265,11 @@ export default function App() {
           onOpenSecrets={() => { setShowSecretsModal(true); }}
           onOpenGitHub={() => { setShowGitHubModal(true); }}
           onOpenFirebase={() => { setShowFirebaseModal(true); }}
+        />
+
+        <AgentPanel
+          isOpen={showAgentPanel}
+          onClose={() => { setShowAgentPanel(false); }}
         />
 
         <SecretsModal
@@ -1520,7 +1528,7 @@ export default function App() {
                       🔑 {m.keyInfo?.keyName || (m.keyInfo?.isCustomKey ? 'Custom Secret Key' : 'Primary Studio Engine')}
                     </span>
                     <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-slate-800 text-slate-300 font-mono border border-slate-700/60">
-                      ⚡ {m.keyInfo?.model || 'gemini-3.1-flash-lite'}
+                      ⚡ {m.keyInfo?.model || 'gemini-3.5-flash-lite'}
                     </span>
                     {m.keyInfo?.isCustomKey && (
                       <span className="text-emerald-400 font-medium text-[10px] flex items-center gap-1">
@@ -2157,6 +2165,7 @@ export default function App() {
         onOpenTools={() => { setShowToolsModal(true); }}
         onOpenLogs={() => { setShowLogsModal(true); }}
         onTogglePreview={() => { setShowCodePreview(!showCodePreview); }}
+        onOpenAgent={() => { setShowAgentPanel(true); }}
         activeKeysCount={activeKeysCount}
       />
 
@@ -2181,6 +2190,11 @@ export default function App() {
         onOpenSecrets={() => { setShowSecretsModal(true); }}
         onOpenGitHub={() => { setShowGitHubModal(true); }}
         onOpenFirebase={() => { setShowFirebaseModal(true); }}
+      />
+
+      <AgentPanel
+        isOpen={showAgentPanel}
+        onClose={() => { setShowAgentPanel(false); }}
       />
 
       <SecretsModal

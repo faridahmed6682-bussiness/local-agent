@@ -12,8 +12,10 @@
 // Limits are OBSERVED (429s + Retry-After), never assumed.
 //
 // Usage is tracked per model (requests + tokens when the provider reports
-// them) for the dashboard Usage tab. Streaming responses report requests
-// only — token counts for streams are not visible without reading the stream.
+// them) and per serving key (requests + last use, keyed by the key's 12-char
+// fingerprint prefix — never a key value or a full fingerprint) for the
+// dashboard Usage tab. Streaming responses report requests only — token
+// counts for streams are not visible without reading the stream.
 import fs from 'fs/promises';
 import path from 'path';
 import type { Express, Request, Response as ExpressResponse } from 'express';
@@ -29,25 +31,8 @@ import {
   type TaskKind,
 } from '../agent/modelChain.ts';
 import { listRouterKeys, recordRouterKeyFailure, recordRouterKeySuccess, routerKeyStatus, getRouterApiKey, hasAnyRouterKey, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE, type RouterProvider } from './keys.ts';
+import { keyFingerprint, fingerprintPrefix } from '../agent/keyState.ts';
 import { callProvider, type RouterChatRequest } from './providers.ts';
-
-// ---------------------------------------------------------------------------
-// Unknown-value narrowing — the JSON bodies parsed below arrive as `unknown`
-// and are narrowed here instead of `any` (same helper shape as modelChain).
-// ---------------------------------------------------------------------------
-/** True when `value` is a non-null object (a JSON record). */
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
-}
-
-/** Best-effort message text for a caught value: an Error's message, a
- * `{ message }` record's message, a thrown string, else 'Router failed'. */
-function caughtMessage(err: unknown): string {
-  if (isRecord(err) && typeof err.message === 'string' && err.message) return err.message;
-  if (err instanceof Error) return err.message || String(err);
-  if (typeof err === 'string' && err) return err;
-  return 'Router failed';
-}
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const USAGE_FILE = path.join(DATA_DIR, 'router-usage.json');
@@ -70,7 +55,7 @@ function resolveAutoModel(auto: string): string {
   const chain = (task: TaskKind): string[] => getChainForTask(task, undefined, 8).map((e) => e.model);
   const cheap = (): string => {
     const chat = chain('chat');
-    return chat.find((id) => /flash-lite|gpt-oss-20b|lfm-3|ling-3\.2-flash/i.test(id)) || chat[chat.length - 1] || 'gemini-3.1-flash-lite';
+    return chat.find((id) => /flash-lite|gpt-oss-20b|lfm-3|ling-3\.2-flash/i.test(id)) || chat[chat.length - 1] || 'gemini-3.5-flash-lite';
   };
   switch (auto) {
     case 'auto:smart':
@@ -89,16 +74,47 @@ function resolveAutoModel(auto: string): string {
 // Usage tracking (dashboard Usage tab)
 // ---------------------------------------------------------------------------
 interface ModelUsage { requests: number; promptTokens: number; completionTokens: number; }
+/** Phase 7 (byKey): per-key attribution — requests served by a key plus
+ * when it last served one, keyed by the key's 12-char fingerprint prefix.
+ * Never a key value, never a full fingerprint. */
+interface KeyUsage { requests: number; lastUsedAt: number; }
 const usageByModel = new Map<string, ModelUsage>();
+const usageByKey = new Map<string, KeyUsage>();
 let usageLoaded = false;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+function isModelUsage(value: unknown): value is ModelUsage {
+  if (!isRecord(value)) return false;
+  return typeof value.requests === 'number' && typeof value.promptTokens === 'number' && typeof value.completionTokens === 'number';
+}
+function isKeyUsage(value: unknown): value is KeyUsage {
+  if (!isRecord(value)) return false;
+  return typeof value.requests === 'number' && typeof value.lastUsedAt === 'number';
+}
 
 async function loadUsage(): Promise<void> {
   if (usageLoaded) return;
   usageLoaded = true;
   try {
     const raw = await fs.readFile(USAGE_FILE, 'utf-8');
-    const parsed = JSON.parse(raw) as Record<string, ModelUsage>;
-    for (const [k, v] of Object.entries(parsed)) usageByModel.set(k, v);
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) return;
+    for (const [k, v] of Object.entries(parsed)) {
+      // Phase 7: top-level `byKey` holds per-key attribution. A legacy
+      // file has no `byKey` — it loads with an empty per-key map and gains
+      // `byKey` on the next write. Per-model entries load untouched.
+      if (k === 'byKey') {
+        if (isRecord(v)) {
+          for (const [prefix, ku] of Object.entries(v)) {
+            if (isKeyUsage(ku)) usageByKey.set(prefix, ku);
+          }
+        }
+        continue;
+      }
+      if (isModelUsage(v)) usageByModel.set(k, v);
+    }
   } catch { /* no usage yet */ }
 }
 
@@ -108,20 +124,26 @@ function saveUsageSoon(): void {
   saveTimer = setTimeout(() => {
     saveTimer = null;
     fs.mkdir(DATA_DIR, { recursive: true })
-      .then(() => fs.writeFile(USAGE_FILE, JSON.stringify(Object.fromEntries(usageByModel), null, 2), 'utf-8'))
+      .then(() => fs.writeFile(USAGE_FILE, JSON.stringify({ ...Object.fromEntries(usageByModel), byKey: Object.fromEntries(usageByKey) }, null, 2), 'utf-8'))
       // LOW bug (silent write failure): the old `.catch(() => {})` dropped
       // usage data without a trace. Log it as an error.
-      .catch((e: unknown) => { console.error('[router] Failed to persist usage:', e); });
+      .catch((e) => { console.error('[router] Failed to persist usage:', e); });
   }, 5000);
-  saveTimer.unref();
+  saveTimer.unref?.();
 }
 
-function recordUsage(model: string, promptTokens: number, completionTokens: number): void {
+function recordUsage(model: string, promptTokens: number, completionTokens: number, keyPrefix?: string): void {
   const cur = usageByModel.get(model) || { requests: 0, promptTokens: 0, completionTokens: 0 };
   cur.requests++;
   cur.promptTokens += promptTokens;
   cur.completionTokens += completionTokens;
   usageByModel.set(model, cur);
+  if (keyPrefix) {
+    const keyCur = usageByKey.get(keyPrefix) || { requests: 0, lastUsedAt: 0 };
+    keyCur.requests++;
+    keyCur.lastUsedAt = Date.now();
+    usageByKey.set(keyPrefix, keyCur);
+  }
   saveUsageSoon();
 }
 
@@ -132,14 +154,13 @@ function recordUsage(model: string, promptTokens: number, completionTokens: numb
 // (`usageMetadata: { promptTokenCount, candidatesTokenCount }`). Returns
 // null when the chunk carries no usage. The usage chunk is the LAST chunk,
 // so the last non-null value wins (never summed — it is a turn total).
-export function parseSseUsageChunk(json: unknown): { promptTokens: number; completionTokens: number } | null {
-  if (!isRecord(json)) return null;
-  const u = json.usage;
-  if (isRecord(u) && typeof u.prompt_tokens === 'number') {
+export function parseSseUsageChunk(json: any): { promptTokens: number; completionTokens: number } | null {
+  const u = json?.usage;
+  if (u && typeof u.prompt_tokens === 'number') {
     return { promptTokens: u.prompt_tokens, completionTokens: typeof u.completion_tokens === 'number' ? u.completion_tokens : 0 };
   }
-  const m = json.usageMetadata ?? json.usage_metadata;
-  if (isRecord(m) && typeof m.promptTokenCount === 'number') {
+  const m = json?.usageMetadata ?? json?.usage_metadata;
+  if (m && typeof m.promptTokenCount === 'number') {
     return { promptTokens: m.promptTokenCount, completionTokens: typeof m.candidatesTokenCount === 'number' ? m.candidatesTokenCount : 0 };
   }
   return null;
@@ -157,21 +178,21 @@ export function estimateTokensFromChars(chars: number): number {
 // a usage chunk arrived, otherwise an estimate from the streamed content
 // (completion) and the request messages + tools (prompt). The wrapper is
 // transparent to the relay in mountRouter (it just reads response.body).
-export function meterStreamUsage(model: string, req: RouterChatRequest, upstream: Response): Response {
+export function meterStreamUsage(model: string, req: RouterChatRequest, upstream: Response, keyPrefix?: string): Response {
   const upstreamBody = upstream.body;
   if (!upstreamBody) {
-    recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length + JSON.stringify(req.tools ?? []).length), 0);
+    recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages ?? []).length + JSON.stringify(req.tools ?? []).length), 0, keyPrefix);
     return upstream;
   }
-  const promptChars = JSON.stringify(req.messages).length + JSON.stringify(req.tools ?? []).length;
+  const promptChars = JSON.stringify(req.messages ?? []).length + JSON.stringify(req.tools ?? []).length;
   let usage: { promptTokens: number; completionTokens: number } | null = null;
   let completionChars = 0;
   let recorded = false;
   const recordOnce = (): void => {
     if (recorded) return;
     recorded = true;
-    if (usage) recordUsage(model, usage.promptTokens, usage.completionTokens);
-    else recordUsage(model, estimateTokensFromChars(promptChars), estimateTokensFromChars(completionChars));
+    if (usage) recordUsage(model, usage.promptTokens, usage.completionTokens, keyPrefix);
+    else recordUsage(model, estimateTokensFromChars(promptChars), estimateTokensFromChars(completionChars), keyPrefix);
   };
   const reader = upstreamBody.getReader();
   const decoder = new TextDecoder();
@@ -182,7 +203,7 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
         for (;;) {
           const { done, value } = await reader.read();
           if (done) break;
-          controller.enqueue(value);
+          if (value) controller.enqueue(value);
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split('\n');
           buffer = lines.pop() || '';
@@ -190,12 +211,10 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
             const trimmed = line.trim();
             if (!trimmed.startsWith('data:') || trimmed === 'data: [DONE]') continue;
             try {
-              const json: unknown = JSON.parse(trimmed.slice(5).trim());
+              const json = JSON.parse(trimmed.slice(5).trim());
               const u = parseSseUsageChunk(json);
               if (u) usage = u;
-              const choices = isRecord(json) ? json.choices : undefined;
-              const firstChoice: unknown = Array.isArray(choices) ? choices[0] : undefined;
-              const content = isRecord(firstChoice) && isRecord(firstChoice.delta) ? firstChoice.delta.content : undefined;
+              const content = json?.choices?.[0]?.delta?.content;
               if (typeof content === 'string') completionChars += content.length;
             } catch { /* not a JSON SSE data line — ignore */ }
           }
@@ -258,9 +277,9 @@ export interface RoutedResult {
  * the chain is quality-ordered per task, so a hardcoded 'coding' sent chat
  * turns down the coding chain and vice versa. */
 function taskOfRequest(req: RouterChatRequest): TaskKind {
-  const text = req.messages
-    .filter((m: unknown): m is Record<string, unknown> => isRecord(m) && m.role === 'user')
-    .map((m) => (typeof m.content === 'string' ? m.content : ''))
+  const text = (req.messages || [])
+    .filter((m: any) => m?.role === 'user')
+    .map((m: any) => (typeof m?.content === 'string' ? m.content : ''))
     .join('\n')
     .toLowerCase();
   if (/(build|make|create|website|web ?site|web ?app|app|page|landing|shop|store|dashboard|portfolio|game|code|coding|fix|bug|error|debug|deploy|html|css|javascript|typescript|react|component|function|api|database|firebase|button|form|layout|design|clone|repo|github|preview|edit|change|update|add|remove|style|responsive|pwa|install)/.test(text)) return 'coding';
@@ -273,8 +292,10 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // NO KEYS AT ALL: answer immediately in Bengali and point at the Keys
   // tab. Never rotate through keyless providers and never surface a
   // misleading "trying <next model>" error (live QA 2026-11-27).
-  if (!(await hasAnyRouterKey())) {
-    const err = new Error(NO_PROVIDER_KEYS_MESSAGE) as Error & { code: string };
+  // Phase 6: the gate takes the request's lease holder, so a parallel
+  // run holding every key still sees its own keys as selectable.
+  if (!(await hasAnyRouterKey(req.leaseHolder))) {
+    const err: any = new Error(NO_PROVIDER_KEYS_MESSAGE);
     err.code = NO_PROVIDER_KEYS_CODE;
     throw err;
   }
@@ -291,7 +312,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // pre-filtered OUT, so they can no longer burn attempts.
   const keyedProviders = new Set<RouterProvider>();
   for (const p of ['gemini', 'groq', 'openrouter'] as RouterProvider[]) {
-    if ((await listRouterKeys(p)).length) keyedProviders.add(p);
+    if ((await listRouterKeys(p, { leaseHolder: req.leaseHolder })).length) keyedProviders.add(p);
   }
   const ordered: string[] = [];
   const seenModels = new Set<string>();
@@ -325,17 +346,34 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   for (const chainModel of ordered) {
     model = chainModel;
     const provider = providerOfModel(model);
-    const keysForModel = await listRouterKeys(provider);
+    const keysForModel = await listRouterKeys(provider, { leaseHolder: req.leaseHolder });
     if (!keysForModel.length) continue;
     // Parallel-build key pin: a worker's sticky key is tried FIRST for
     // models of its provider, then the rest in normal order (deduped).
+    // Phase 6: a pin leased to another holder never reaches this list
+    // (listRouterKeys drops it), so the pin falls through to the other
+    // keys; a pin leased to THIS request's holder stays first.
     // Failover below is untouched — a 429 on the pinned key rotates to the
     // next key, same model.
+    // Key-pin follow-up (2026-12-01): the pin is matched by FINGERPRINT
+    // first — the pool id is positional for env keys (`gemini-env-1` in
+    // the router vs `env-gemini-1` in the orchestrator for the SAME value),
+    // so an id pin can never match across pools. The fingerprint is the
+    // stable cross-pool identity (provider + SHA-256 of the value). The
+    // id pin stays as a fallback for callers that already hold a router
+    // key id (parallel coders pass both).
     const pinKeyId = req.pinKeyId;
-    const pinnedKey = pinKeyId ? keysForModel.find((k) => k.id === pinKeyId) : undefined;
-    const orderedKeys = pinnedKey
-      ? [pinnedKey, ...keysForModel.filter((k) => k.id !== pinKeyId)]
+    const pinnedKey = req.pinKeyFingerprint
+      ? keysForModel.find((k) => keyFingerprint(k.key) === req.pinKeyFingerprint)
+      : undefined;
+    const pinnedById = !pinnedKey && pinKeyId
+      ? keysForModel.find((k) => k.id === pinKeyId)
+      : undefined;
+    const pinned = pinnedKey ?? pinnedById;
+    const orderedKeys = pinned
+      ? [pinned, ...keysForModel.filter((k) => k !== pinned)]
       : keysForModel;
+    let modelUnavailable = false;
     for (const key of orderedKeys) {
       noteModelAttempt(model, key.id);
       try {
@@ -343,45 +381,45 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         if (res.ok) {
           recordModelSuccess(model);
           await recordRouterKeySuccess(key.id);
+          // Phase 7 (byKey): attribute the turn to the serving key — its
+          // 12-char fingerprint prefix only, never the key value.
+          const keyPrefix = fingerprintPrefix(keyFingerprint(key.key));
           if (!req.stream) {
             const text = await res.text();
             try {
-              const body: unknown = JSON.parse(text);
-              const u = isRecord(body) ? body.usage : undefined;
-              if (isRecord(u) && typeof u.prompt_tokens === 'number') {
-                recordUsage(model, u.prompt_tokens, typeof u.completion_tokens === 'number' ? u.completion_tokens : 0);
+              const body = JSON.parse(text);
+              const u = body?.usage;
+              if (u && typeof u.prompt_tokens === 'number') {
+                recordUsage(model, u.prompt_tokens, u.completion_tokens || 0, keyPrefix);
               } else {
                 // No usage in the body: estimate from request + reply text
                 // rather than recording (0, 0) (STEP 15 (b)).
-                recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length + JSON.stringify(req.tools ?? []).length), estimateTokensFromChars(text.length));
+                recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages ?? []).length + JSON.stringify(req.tools ?? []).length), estimateTokensFromChars(text.length), keyPrefix);
               }
-            } catch { recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length), estimateTokensFromChars(text.length)); }
+            } catch { recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages ?? []).length), estimateTokensFromChars(text.length), keyPrefix); }
             return { response: new Response(text, { status: res.status, headers: { 'Content-Type': 'application/json' } }), model, provider, keyName: key.name };
           }
           // Streaming: meter the SSE (usage chunk when the provider sends
           // one, estimates otherwise) — never recordUsage(model, 0, 0).
-          return { response: meterStreamUsage(model, req, res), model, provider, keyName: key.name };
+          return { response: meterStreamUsage(model, req, res, keyPrefix), model, provider, keyName: key.name };
         }
         const errText = await res.text().catch(() => '');
         const retryAfter = res.headers.get('retry-after');
         recordModelFailure(model, res.status, retryAfter, errText);
         await recordRouterKeyFailure(key.id, res.status, retryAfter, errText);
-        lastErr = new Error(`Model ${model} failed (HTTP ${String(res.status)}): ${errText.slice(0, 200)}`);
+        lastErr = new Error(`Model ${model} failed (HTTP ${res.status}): ${errText.slice(0, 200)}`);
         // Model unavailable for every key — stop burning keys on it.
-        if (res.status === 404 || res.status === 400) { break; }
+        if (res.status === 404 || res.status === 400) { modelUnavailable = true; break; }
         // 429 / 5xx / other: try the next key, SAME model.
-      } catch (err: unknown) {
+      } catch (err: any) {
         // AbortSignal.timeout aborts with a TimeoutError, not an
         // AbortError — both are timeouts for cooldown purposes.
-        // (TimeoutError is a DOMException, not an Error, so name/message
-        // are read off the record shape instead of instanceof Error.)
-        const errName = isRecord(err) ? err.name : undefined;
-        const isTimeout = errName === 'AbortError' || errName === 'TimeoutError';
-        const message = isRecord(err) && typeof err.message === 'string' ? err.message : '';
-        recordModelFailure(model, isTimeout ? 408 : undefined, null, message);
-        await recordRouterKeyFailure(key.id, isTimeout ? 408 : undefined, null, message);
-        lastErr = err instanceof Error ? err : new Error(message || String(err));
+        const isTimeout = err?.name === 'AbortError' || err?.name === 'TimeoutError';
+        recordModelFailure(model, isTimeout ? 408 : undefined, null, err?.message || '');
+        await recordRouterKeyFailure(key.id, isTimeout ? 408 : undefined, null, err?.message || '');
+        lastErr = err;
       }
+      modelUnavailable;
     }
   }
   throw lastErr;
@@ -404,18 +442,6 @@ export async function routerStatus(): Promise<{
 // ---------------------------------------------------------------------------
 // HTTP mount (same Express app, same port — one service)
 // ---------------------------------------------------------------------------
-/** Shape of the JSON body POSTed to /v1/chat/completions — untyped at the
- * Express boundary (`req.body` is `any`), narrowed here instead of `any`. */
-interface ChatCompletionsBody {
-  model?: unknown;
-  messages?: RouterChatRequest['messages'];
-  tools?: RouterChatRequest['tools'];
-  tool_choice?: unknown;
-  stream?: unknown;
-  max_tokens?: RouterChatRequest['max_tokens'];
-  reasoning_effort?: RouterChatRequest['reasoning_effort'];
-}
-
 export function mountRouter(app: Express): void {
   const requireRouterKey = (req: Request, res: ExpressResponse, next: () => void): void => {
     const auth = req.headers.authorization || '';
@@ -423,57 +449,67 @@ export function mountRouter(app: Express): void {
     res.status(401).json({ error: { message: 'Invalid router API key. Set ROUTER_API_KEY env (or use the agent itself, which calls this endpoint internally).', type: 'invalid_request_error' } });
   };
 
-  app.post('/v1/chat/completions', requireRouterKey, (req, res) => {
-    void (async () => {
-      try {
-        const body = (req.body ?? {}) as ChatCompletionsBody;
-        // Captured before the guard below narrows `body.model` to `{}` —
-        // String(unknown) is the coercion the endpoint has always done.
-        const rawModel: unknown = body.model;
-        if (!body.model || !Array.isArray(body.messages)) {
-          return res.status(400).json({ error: { message: 'model and messages are required.', type: 'invalid_request_error' } });
-        }
-        const { response, model, provider, keyName } = await routeChatCompletion({
-          model: String(rawModel),
-          messages: body.messages,
-          tools: body.tools,
-          tool_choice: body.tool_choice,
-          stream: Boolean(body.stream),
-          max_tokens: body.max_tokens,
-          reasoning_effort: body.reasoning_effort,
-        });
-        res.setHeader('X-Served-Model', model);
-        res.setHeader('X-Served-Provider', provider);
-        res.setHeader('X-Served-Key', keyName);
-        if (body.stream) {
-          res.setHeader('Content-Type', 'text/event-stream');
-          res.setHeader('Cache-Control', 'no-cache');
-          const reader = response.body?.getReader();
-          if (reader) {
-            try {
-              for (;;) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                res.write(Buffer.from(value));
-              }
-            } finally {
-              reader.releaseLock();
-            }
-            return res.end();
-          }
-          res.status(502).json({ error: { message: 'Upstream stream could not be relayed.', type: 'server_error' } });
-          return;
-        }
-        const text = await response.text();
-        res.setHeader('Content-Type', 'application/json');
-        res.status(response.status).send(text);
-      } catch (err: unknown) {
-        const msg = caughtMessage(err);
-        const code = isRecord(err) ? err.code : undefined;
-        const status = code === NO_PROVIDER_KEYS_CODE || /No .* key is configured/i.test(msg) ? 400 : 502;
-        res.status(status).json({ error: { message: msg.slice(0, 500), type: 'server_error' } });
+  app.post('/v1/chat/completions', requireRouterKey, async (req, res) => {
+    try {
+      const body = req.body || {};
+      if (!body.model || !Array.isArray(body.messages)) {
+        return res.status(400).json({ error: { message: 'model and messages are required.', type: 'invalid_request_error' } });
       }
-    })();
+      // Key-pin follow-up (2026-12-01): the HTTP mount used to drop
+      // pinKeyId / leaseHolder — no HTTP caller could pin at all, so the
+      // leased/assigned key never reached the call path over HTTP (the
+      // main loop's router-mode calls and the app's /api/gemini/chat
+      // path both go through here). Forward the validated string
+      // fields; unknown/missing fields simply mean "no pin", exactly
+      // as before. pinKeyFingerprint is a SHA-256 hex, never a value.
+      const pinKeyId = typeof body.pinKeyId === 'string' && body.pinKeyId ? body.pinKeyId : undefined;
+      const pinKeyFingerprint = typeof body.pinKeyFingerprint === 'string' && body.pinKeyFingerprint ? body.pinKeyFingerprint : undefined;
+      const leaseHolder = typeof body.leaseHolder === 'string' && body.leaseHolder ? body.leaseHolder : undefined;
+      const { response, model, provider, keyName } = await routeChatCompletion({
+        model: String(body.model),
+        messages: body.messages,
+        tools: body.tools,
+        tool_choice: body.tool_choice,
+        stream: Boolean(body.stream),
+        max_tokens: body.max_tokens,
+        reasoning_effort: body.reasoning_effort,
+        pinKeyId,
+        pinKeyFingerprint,
+        leaseHolder,
+      });
+      res.setHeader('X-Served-Model', model);
+      res.setHeader('X-Served-Provider', provider);
+      res.setHeader('X-Served-Key', keyName);
+      if (body.stream) {
+        res.setHeader('Content-Type', 'text/event-stream');
+        res.setHeader('Cache-Control', 'no-cache');
+        const reader = (response.body as any)?.getReader?.();
+        if (reader) {
+          try {
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              res.write(Buffer.from(value));
+            }
+          } finally {
+            reader.releaseLock?.();
+          }
+          return res.end();
+        }
+        // Fallback: pipe the web stream.
+        const nodeStream = (Response as any).prototype;
+        nodeStream;
+        res.status(502).json({ error: { message: 'Upstream stream could not be relayed.', type: 'server_error' } });
+        return;
+      }
+      const text = await response.text();
+      res.setHeader('Content-Type', 'application/json');
+      res.status(response.status).send(text);
+    } catch (err: any) {
+      const msg = String(err?.message || err || 'Router failed');
+      const status = err?.code === NO_PROVIDER_KEYS_CODE || /No .* key is configured/i.test(msg) ? 400 : 502;
+      res.status(status).json({ error: { message: msg.slice(0, 500), type: 'server_error' } });
+    }
   });
 
   app.get('/v1/models', requireRouterKey, (_req, res) => {
@@ -484,10 +520,8 @@ export function mountRouter(app: Express): void {
     });
   });
 
-  app.get('/v1/router/status', requireRouterKey, (_req, res) => {
-    void (async () => {
-      res.json(await routerStatus());
-    })();
+  app.get('/v1/router/status', requireRouterKey, async (_req, res) => {
+    res.json(await routerStatus());
   });
 }
 

@@ -50,13 +50,32 @@ async function ensureDataDir(): Promise<void> {
 // User memory file
 // ---------------------------------------------------------------------------
 export async function readUserMemory(): Promise<string> {
+  let base: string;
   try {
-    return await fs.readFile(MEMORY_FILE, 'utf-8');
+    base = await fs.readFile(MEMORY_FILE, 'utf-8');
   } catch {
     await ensureDataDir();
     await fs.writeFile(MEMORY_FILE, DEFAULT_MEMORY, 'utf-8').catch(() => {});
-    return DEFAULT_MEMORY;
+    base = DEFAULT_MEMORY;
   }
+  // Durable-memory read-through (chat-agent SITE phase): when cloud is
+  // enabled, facts stored in Firestore are merged into the returned text
+  // (cloud lines not already present are appended). Best-effort — a cloud
+  // failure never breaks the local read.
+  try {
+    const dm = await import('./durableMemory.ts');
+    if (dm.isCloudEnabled()) {
+      const facts = await dm.listFacts();
+      const extra = facts
+        .map((f) => (f.text || '').trim())
+        .filter((t) => t && !base.includes(t));
+      if (extra.length > 0) {
+        if (!base.endsWith('\n')) base += '\n';
+        base += extra.map((t) => `- ${t}\n`).join('');
+      }
+    }
+  } catch { /* cloud unavailable — local text stands */ }
+  return base;
 }
 
 export async function appendUserMemory(line: string): Promise<void> {
@@ -65,6 +84,21 @@ export async function appendUserMemory(line: string): Promise<void> {
   const current = await readUserMemory();
   if (current.includes(clean)) return; // already recorded
   await fs.appendFile(MEMORY_FILE, `\n- ${clean}\n`, 'utf-8');
+  // Durable-memory write-through (chat-agent SITE phase): the same fact is
+  // also upserted to Firestore when cloud is enabled. Best-effort — a
+  // cloud failure never breaks the local save.
+  try {
+    const dm = await import('./durableMemory.ts');
+    if (dm.isCloudEnabled()) {
+      const now = Date.now();
+      await dm.upsertFact({
+        id: dm.factIdForText(clean),
+        text: clean,
+        createdAtMs: now,
+        updatedAtMs: now,
+      });
+    }
+  } catch { /* cloud unavailable — local save stands */ }
 }
 
 export async function setUserMemory(content: string): Promise<void> {

@@ -1,0 +1,98 @@
+// Persona routes — read / edit the assistant's identity (name,
+// personality, memory / character / identity texts).
+//
+// Mounted by the coordinator under the existing /api requireServerAuth
+// mount in server.ts (this module adds NO auth of its own — these routes
+// inherit server auth automatically). Do NOT mount here; do NOT touch
+// server.ts.
+//
+//   GET  /api/persona          current snapshot + source (local | cloud)
+//   POST /api/persona          { assistantName?, personality?,
+//                               memoryText?, characterText?, identityText? }
+//                             validates, saves locally + to Firestore when
+//                             cloud is enabled, returns the saved snapshot
+//
+// Every handler catches its own errors and answers 500 with a plain error
+// message (no secrets, no stack traces). Handlers never throw.
+import type { Express, Request, Response } from 'express';
+import {
+  MAX_NAME_CHARS,
+  MAX_TEXT_CHARS,
+  isPersonality,
+  loadPersonaWithSource,
+  savePersona,
+  type PersonaPatch,
+  type Personality,
+} from './persona.ts';
+
+function errorMessage(e: unknown): string {
+  return e instanceof Error && e.message ? e.message : 'Request failed.';
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function registerPersonaRoutes(app: Express): void {
+  app.get('/api/persona', async (_req: Request, res: Response) => {
+    try {
+      const { snapshot, source } = await loadPersonaWithSource();
+      res.json({ snapshot, source });
+    } catch (e) {
+      res.status(500).json({ error: errorMessage(e) });
+    }
+  });
+
+  app.post('/api/persona', async (req: Request, res: Response) => {
+    try {
+      const body: unknown = req.body ?? {};
+      if (!isPlainObject(body)) {
+        res.status(400).json({ error: 'Request body must be a JSON object.' });
+        return;
+      }
+      const patch: PersonaPatch = {};
+
+      if (body.assistantName !== undefined) {
+        if (typeof body.assistantName !== 'string') {
+          res.status(400).json({ error: 'assistantName must be a string.' });
+          return;
+        }
+        if (body.assistantName.trim().length > MAX_NAME_CHARS) {
+          res.status(400).json({ error: `assistantName must be at most ${MAX_NAME_CHARS} characters.` });
+          return;
+        }
+        patch.assistantName = body.assistantName;
+      }
+
+      if (body.personality !== undefined) {
+        if (!isPersonality(body.personality)) {
+          res.status(400).json({ error: 'personality must be one of: warm, playful, concise.' });
+          return;
+        }
+        patch.personality = body.personality as Personality;
+      }
+
+      for (const field of ['memoryText', 'characterText', 'identityText'] as const) {
+        if (body[field] !== undefined) {
+          if (typeof body[field] !== 'string') {
+            res.status(400).json({ error: `${field} must be a string.` });
+            return;
+          }
+          if ((body[field] as string).length > MAX_TEXT_CHARS) {
+            res.status(400).json({ error: `${field} must be at most ${MAX_TEXT_CHARS} characters.` });
+            return;
+          }
+          patch[field] = body[field] as string;
+        }
+      }
+
+      const snapshot = await savePersona(patch);
+      // Re-read to report the effective source after the save: 'cloud'
+      // when the Firestore mirror holds the newer copy, else 'local'.
+      const { source } = await loadPersonaWithSource();
+      res.json({ snapshot, source });
+    } catch (e) {
+      res.status(500).json({ error: errorMessage(e) });
+    }
+  });
+}

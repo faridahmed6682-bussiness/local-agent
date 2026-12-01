@@ -1,4 +1,4 @@
-import { GoogleGenAI, type FunctionCall, type FunctionDeclaration, type GenerateContentConfig, type GenerateContentResponse, type Schema } from "@google/genai";
+import { GoogleGenAI, Type, type FunctionDeclaration } from "@google/genai";
 import fs from "fs/promises";
 import path from "path";
 import type { Response } from "express";
@@ -7,7 +7,9 @@ import { matchSkillsForPrompt } from "./skillsRegistry.ts";
 import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage, type SystemInstructionOptions } from "./websiteDeployer.ts";
 import { routeTurnModel, turnReasoningEffort, classifyTask, pickPlanningEffort, planningChain, cheapChain, codingChain, chatOnce, chatChain, type PlanningEffort } from "./llmClient.ts";
 import { getRouterApiKey, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE } from "../router/keys.ts";
-import { decideIntent, CASUAL_SYSTEM } from "./intentGate.ts";
+import { decideIntent, getCasualSystem } from "./intentGate.ts";
+import { loadPerChatMemory, buildPerChatMemoryBlock, recordChatTurn } from "./perChatMemory.ts";
+import { buildBasePrompt, loadPersona } from "./persona.ts";
 import { matchDirectCommand, resolveBrowserWork, getCachedToolResult, setCachedToolResult, applyDirectEdit } from "./directTools.ts";
 import { buildCacheKey, getBuildCacheEntry, setBuildCacheEntry, normalizeBuildPrompt, BUILD_CACHE_MAX_HTML_BYTES } from "./buildCache.ts";
 import { readUserMemory, saveChatTurn, loadChat, listProjects, listChats } from "./memory.ts";
@@ -22,9 +24,26 @@ import { getLiveFrame, getScreenshot } from "./browserWorker.ts";
 import { CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import {
   getChainForTask, nextAfterFailure, noteModelAttempt, recordModelSuccess, recordModelFailure,
-  parseRetryAfter, degradationBetween, handoffNote, isModelLive, isModelExcluded,
+  parseRetryAfter, tierOfModel, degradationBetween, handoffNote, isModelLive, isModelExcluded,
   classifyRateLimit, limitLabel, nextMidnightPacificMs, firstOpenRouterFreeModel, type TaskKind, type RateLimitKind,
 } from "./modelChain.ts";
+import {
+  getKeyState as getPersistedKeyState,
+  isOverDailyBudget,
+  pacificDayString,
+  recordKeySuccess as persistKeySuccess,
+  recordKeyCooldown as persistKeyCooldown,
+  recordKeyFailure as persistKeyFailure,
+  disableKey as persistDisableKey,
+  reenableIfDisabled as persistReenableIfDisabled,
+  dailyBudgetFor,
+  getProjectId as getPersistedProjectId,
+  keyFingerprint,
+  listKeyStates,
+  projectUnitKey,
+  setProjectId as persistSetProjectId,
+  INVALID_KEY_MESSAGE,
+} from "./keyState.ts";
 
 export type ApiProviderId = 'gemini' | 'openrouter' | 'groq' | 'cerebras' | 'mistral' | 'grok' | 'custom' | 'freellmapi';
 
@@ -39,6 +58,11 @@ export interface KeyConfig {
   rpmLimit: number;
   status?: 'healthy' | 'cooldown' | 'error';
   lastError?: string | null;
+  /** Phase 5: user-supplied Gemini project label. Keys sharing a label
+   * share one 500/day project budget; a key with no label is its own
+   * project unit. Groq/OpenRouter quotas are org/account-wide, so the
+   * label does not group them — it is still stored and shown. */
+  projectId?: string;
 }
 
 interface KeyRuntimeStats {
@@ -52,70 +76,48 @@ interface KeyRuntimeStats {
   limitAt?: number;
   /** Midnight-Pacific reset time (ms epoch) when limitKind is rpd. */
   dailyResetAt?: number;
+  /** Phase 2: manually disabled in the persisted store — never selected
+   * until enableKey() + the next rehydrate (loadSecrets, each turn). */
+  disabled?: boolean;
+  disabledReason?: string | null;
+  /** Phase 3: per-day use count + its Pacific-day bucket, rehydrated from
+   * the persisted store (see rehydrateKeyStats) and bumped by
+   * recordKeySuccess — selectBestKey skips a key at its daily budget. */
+  usesToday: number;
+  dayBucket: string;
 }
 
 const keyStatsMap = new Map<string, KeyRuntimeStats>();
 
-// --- Unknown/JSON narrowing helpers (ESLint strict typing) -----------------
-// Tool results and provider payloads arrive untyped; these narrow them
-// without `as` casts so unsafe member access never leaks into the code.
+// Phase 5: per-project uses today, keyed by project unit
+// (`project:<id>` for a labelled key, `key:<fingerprint>` for an
+// unlabeled key — see projectUnitKey in keyState.ts). Rebuilt from the
+// persisted store at every rehydrate (loadSecrets, once per turn) and
+// bumped by recordKeySuccess, so selectBestKey sees this turn's
+// successes without an async store read. Gemini's free quota is per
+// Google Cloud project (500/day) — two keys in one project share one
+// budget; Groq/OpenRouter quotas are org/account-wide, so the map is
+// only consulted for Gemini. A stale bucket reads as 0 (fail open —
+// the next rehydrate rebuilds it).
+const projectUsesMap = new Map<string, number>();
+let projectUsesDayBucket = '';
 
-/** Narrow an `unknown` value to a string-keyed record (arrays included, like `typeof x === 'object'`). */
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
+function projectUnitOf(k: KeyConfig): string {
+  return k.projectId ? `project:${k.projectId}` : `key:${keyFingerprint(k.apiKey)}`;
 }
 
-/** The named string field of an unknown value, or `undefined` when absent / not a string. */
-function strField(value: unknown, key: string): string | undefined {
-  if (!isRecord(value)) return undefined;
-  const field: unknown = value[key];
-  return typeof field === 'string' ? field : undefined;
+function rollProjectUsesIfNeeded(now: number): void {
+  const today = pacificDayString(now);
+  if (projectUsesDayBucket !== today) {
+    projectUsesMap.clear();
+    projectUsesDayBucket = today;
+  }
 }
 
-/** String form of an unknown value for display: strings as-is, numbers/booleans stringified, `Error.message` for errors, anything else ''. */
-function toDisplayString(value: unknown): string {
-  if (!value) return '';
-  if (typeof value === 'string') return value;
-  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
-  if (value instanceof Error) return value.message;
-  return '';
+function projectUsesTodayFor(unit: string): number {
+  rollProjectUsesIfNeeded(Date.now());
+  return projectUsesMap.get(unit) ?? 0;
 }
-
-/** Best-effort message text for a caught value: `Error.message`, a `{ message }` object's message, else `''`. */
-function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  if (isRecord(error)) return toDisplayString(error.message);
-  return '';
-}
-
-const API_PROVIDER_IDS: readonly string[] = ['gemini', 'openrouter', 'groq', 'cerebras', 'mistral', 'grok', 'custom', 'freellmapi'];
-
-/** Guard for a persisted key entry read back from `.secrets.json`. */
-function isKeyConfig(value: unknown): value is KeyConfig {
-  if (!isRecord(value)) return false;
-  if (typeof value.id !== 'string') return false;
-  if (typeof value.provider !== 'string' || !API_PROVIDER_IDS.includes(value.provider)) return false;
-  if (typeof value.name !== 'string') return false;
-  if (typeof value.apiKey !== 'string') return false;
-  if (typeof value.model !== 'string') return false;
-  if (typeof value.isActive !== 'boolean') return false;
-  if (typeof value.rpmLimit !== 'number') return false;
-  if (value.baseUrl !== undefined && typeof value.baseUrl !== 'string') return false;
-  if (value.status !== undefined && value.status !== 'healthy' && value.status !== 'cooldown' && value.status !== 'error') return false;
-  if (value.lastError !== undefined && value.lastError !== null && typeof value.lastError !== 'string') return false;
-  return true;
-}
-
-/** Tool-call arguments: a JSON-ish object. Unknown fields are narrowed at each use site. */
-export type ToolCallArgs = Record<string, unknown>;
-
-/** One event pushed to the streaming client (`type` + payload). */
-export interface AgentStreamEvent {
-  type: string;
-  [key: string]: unknown;
-}
-
-export type SendEventFn = (data: AgentStreamEvent) => void;
 
 // ---------------------------------------------------------------------------
 // Per-turn cancellation (Live Browser tab "Take over" + the Stop button).
@@ -150,12 +152,12 @@ export function clearTurnCancellation(sessionId?: string): void {
 // Exported for the black-hole stall tests (scripts / ad-hoc verification).
 export function makeTurnAbortSignal(sessionId: string | undefined, timeoutMs: number): { signal: AbortSignal; dispose: () => void } {
   const controller = new AbortController();
-  const timer = setTimeout(() => { controller.abort(new Error(`Request timed out after ${String(timeoutMs)}ms`)); }, timeoutMs);
-  timer.unref();
+  const timer = setTimeout(() => { controller.abort(new Error(`Request timed out after ${timeoutMs}ms`)); }, timeoutMs);
+  timer.unref?.();
   const poll = setInterval(() => {
     if (isTurnCancelled(sessionId)) controller.abort(new Error('Turn cancelled by user'));
   }, 250);
-  poll.unref();
+  poll.unref?.();
   return {
     signal: controller.signal,
     dispose: () => { clearTimeout(timer); clearInterval(poll); },
@@ -167,17 +169,15 @@ export function makeTurnAbortSignal(sessionId: string | undefined, timeoutMs: nu
 // to hang the turn forever in the unbounded while(true) reader loop.
 // Exported for the black-hole stall tests.
 export async function readStreamChunkWithStallTimeout<T>(reader: ReadableStreamDefaultReader<T>, stallMs = 60_000): Promise<ReadableStreamReadResult<T>> {
-  // Definitely assigned: the Promise executor below runs synchronously,
-  // so `timer` is set before any await can reach the finally block.
-  let timer!: ReturnType<typeof setTimeout>;
+  let timer: ReturnType<typeof setTimeout> | undefined = undefined;
   const stall = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => { reject(new Error(`Stream stalled — no data for ${String(stallMs / 1000)}s`)); }, stallMs);
-    timer.unref();
+    timer = setTimeout(() => { reject(new Error(`Stream stalled — no data for ${stallMs / 1000}s`)); }, stallMs);
+    timer.unref?.();
   });
   try {
     return await Promise.race([reader.read(), stall]);
   } finally {
-    clearTimeout(timer);
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -198,7 +198,7 @@ const MAX_LOGS = 200;
 
 export function addSystemLog(log: Omit<SystemLogEntry, 'id' | 'timestamp'>) {
   const entry: SystemLogEntry = {
-    id: `log_${String(Date.now())}_${Math.random().toString(36).slice(2, 7)}`,
+    id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     timestamp: Date.now(),
     ...log
   };
@@ -223,8 +223,8 @@ const STICKY_KEY_FILE = path.resolve(process.cwd(), '.nexus_sticky_key.json');
 let lastSuccessfulKeyId: string | null = (() => {
   try {
     const raw = fsSync.readFileSync(STICKY_KEY_FILE, 'utf-8');
-    const parsed: unknown = JSON.parse(raw);
-    return strField(parsed, 'keyId') ?? null;
+    const parsed = JSON.parse(raw);
+    return typeof parsed?.keyId === 'string' ? parsed.keyId : null;
   } catch {
     return null;
   }
@@ -281,50 +281,16 @@ export function getOpenAICompatibleEndpoint(provider: string, baseUrl?: string):
   return `${clean}/v1/chat/completions`;
 }
 
-interface ProviderModelEntry {
-  id: string;
-  name?: string;
-  pricing?: { prompt?: string; completion?: string };
-}
-
-/** A provider `/models` list entry: only entries with a string `id` are usable. */
-function toProviderModelEntry(value: unknown): ProviderModelEntry | null {
-  if (!isRecord(value)) return null;
-  const id = strField(value, 'id');
-  if (!id) return null;
-  const entry: ProviderModelEntry = { id };
-  const name = strField(value, 'name');
-  if (name !== undefined) entry.name = name;
-  if (isRecord(value.pricing)) {
-    entry.pricing = {
-      prompt: strField(value.pricing, 'prompt'),
-      completion: strField(value.pricing, 'completion'),
-    };
-  }
-  return entry;
-}
-
-interface GeminiModelEntry {
-  name?: unknown;
-  displayName?: unknown;
-  supportedGenerationMethods: unknown[];
-}
-
-/** A Gemini `/models` entry that can generate content (methods list present). */
-function isGeminiModelEntry(value: unknown): value is GeminiModelEntry {
-  return isRecord(value) && Array.isArray(value.supportedGenerationMethods);
-}
-
 export async function fetchLiveProviderModels(
   provider: string,
   apiKey?: string,
   baseUrl?: string
 ): Promise<Array<{ id: string; label: string; badge: string }>> {
-  const curated: Partial<Record<string, Array<{ id: string; label: string; badge: string }>>> = {
+  const curated: Record<string, Array<{ id: string; label: string; badge: string }>> = {
     gemini: [
       { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', badge: 'Free · Ultra Fast' },
       { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', badge: 'Free · Coding' },
-      { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite', badge: 'Free · 1500 RPD' },
+      { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite', badge: 'Free · ≈500 RPD/project' },
       { id: 'gemini-3.1-pro', label: 'Gemini 3.1 Pro', badge: 'Pro · Architecture' },
       { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', badge: 'Deep Reasoning' },
     ],
@@ -378,12 +344,10 @@ export async function fetchLiveProviderModels(
         signal: AbortSignal.timeout(8000),
       });
       if (res.ok) {
-        const json: unknown = await res.json();
-        const rawModels: unknown[] = isRecord(json) && Array.isArray(json.data) ? json.data : [];
+        const json = await res.json();
+        const rawModels: any[] = json.data || [];
         const freeModels = rawModels
-          .map(toProviderModelEntry)
-          .filter((m): m is ProviderModelEntry => m !== null)
-          .filter(m => m.id.endsWith(':free') || m.id === 'openrouter/free' || (m.pricing?.prompt === '0' && m.pricing.completion === '0'))
+          .filter(m => String(m.id || '').endsWith(':free') || m.id === 'openrouter/free' || (m.pricing?.prompt === '0' && m.pricing?.completion === '0'))
           .slice(0, 40)
           .map(m => ({
             id: m.id,
@@ -402,16 +366,14 @@ export async function fetchLiveProviderModels(
         signal: AbortSignal.timeout(8000),
       });
       if (res.ok) {
-        const json: unknown = await res.json();
-        const models: unknown[] = isRecord(json) && Array.isArray(json.models) ? json.models : [];
-        const live = models
-          .filter(isGeminiModelEntry)
-          .filter(m => m.supportedGenerationMethods.includes('generateContent'))
-          .map(m => {
-            const id = (strField(m, 'name') || '').replace(/^models\//, '');
-            return { id, label: strField(m, 'displayName') || id, badge: 'Live · Gemini' };
+        const json = await res.json();
+        const live = (json.models || [])
+          .filter((m: any) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+          .map((m: any) => {
+            const id = String(m.name || '').replace(/^models\//, '');
+            return { id, label: m.displayName || id, badge: 'Live · Gemini' };
           })
-          .filter(m => !m.id.includes('1.0') && !m.id.includes('1.5'));
+          .filter((m: any) => !m.id.includes('1.0') && !m.id.includes('1.5'));
         // STEP 16 (a): NO cap on the live list. The old `.slice(0, 25)`
         // silently dropped any free model past position 25; the full
         // live list is returned (paid/retired ids are dropped by the
@@ -426,14 +388,9 @@ export async function fetchLiveProviderModels(
         signal: AbortSignal.timeout(8000),
       });
       if (res.ok) {
-        const json: unknown = await res.json();
-        const data: unknown[] = isRecord(json) && Array.isArray(json.data) ? json.data : [];
-        const list = data
-          .map(m => {
-            const id = strField(m, 'id');
-            return id === undefined ? null : { id, label: id, badge: `Live · ${provider}` };
-          })
-          .filter((m): m is { id: string; label: string; badge: string } => m !== null)
+        const json = await res.json();
+        const list = (json.data || [])
+          .map((m: any) => ({ id: m.id, label: m.id, badge: `Live · ${provider}` }))
           .slice(0, 35);
         if (list.length > 0) return list;
       }
@@ -442,7 +399,7 @@ export async function fetchLiveProviderModels(
     console.warn(`Live model fetch failed for ${provider}:`, err);
   }
 
-  return curated[provider] ?? curated.custom ?? [];
+  return curated[provider] || curated.custom;
 }
 
 // Normalize any model name according to active @google/genai & free provider guidelines
@@ -591,9 +548,9 @@ export function buildEnvGeminiKeys(): KeyConfig[] {
     if (!apiKey || seen.has(apiKey)) return;
     seen.add(apiKey);
     out.push({
-      id: `env-gemini-${String(n)}`,
+      id: `env-gemini-${n}`,
       provider: 'gemini',
-      name: `Gemini key ${String(n)} (env)`,
+      name: `Gemini key ${n} (env)`,
       apiKey,
       // Default model for the pool is Hydrogen (coding-first). Per-turn
       // routing overrides the model via buildGeminiModelChain; the key
@@ -628,9 +585,9 @@ export function buildEnvGroqKeys(): KeyConfig[] {
     if (!apiKey || seen.has(apiKey)) return;
     seen.add(apiKey);
     out.push({
-      id: `env-groq-${String(i + 1)}`,
+      id: `env-groq-${i + 1}`,
       provider: 'groq',
-      name: `Groq key ${String(i + 1)} (env)`,
+      name: `Groq key ${i + 1} (env)`,
       apiKey,
       model: 'openai/gpt-oss-20b',
       isActive: true,
@@ -659,9 +616,9 @@ export async function buildEnvOpenRouterKeys(): Promise<KeyConfig[]> {
     if (!apiKey || seen.has(apiKey)) return;
     seen.add(apiKey);
     out.push({
-      id: `env-openrouter-${String(i + 1)}`,
+      id: `env-openrouter-${i + 1}`,
       provider: 'openrouter',
-      name: `OpenRouter key ${String(i + 1)} (env)`,
+      name: `OpenRouter key ${i + 1} (env)`,
       apiKey,
       model: liveDefault,
       isActive: true,
@@ -678,20 +635,16 @@ export async function loadSecrets(): Promise<KeyConfig[]> {
   try {
     const raw = await fs.readFile(SECRETS_FILE, 'utf-8');
     try {
-      const p: unknown = JSON.parse(raw);
+      const p = JSON.parse(raw);
       if (!Array.isArray(p)) throw new Error('.secrets.json is not an array');
-      // An entry that is not a well-formed key is corrupt data, not a key
-      // to keep: the corrupt-file path below preserves the file and starts empty.
-      const valid = p.filter(isKeyConfig);
-      if (valid.length !== p.length) throw new Error('.secrets.json contains an invalid key entry');
-      parsed = valid;
+      parsed = p;
     } catch (parseErr) {
       // D5: a corrupt .secrets.json used to be silently discarded
       // (`catch { parsed = [] }`) — every synced key vanished with no
       // trace (same pattern as jobs.ts). Preserve the corrupt file for
       // inspection and start from an empty persisted list.
-      const backup = `${SECRETS_FILE}.corrupt-${String(Date.now())}`;
-      await fs.rename(SECRETS_FILE, backup).catch((e: unknown) => { console.error('[secrets] Could not preserve corrupt .secrets.json as ' + backup + ':', e); });
+      const backup = `${SECRETS_FILE}.corrupt-${Date.now()}`;
+      await fs.rename(SECRETS_FILE, backup).catch((e) => { console.error('[secrets] Could not preserve corrupt .secrets.json as ' + backup + ':', e); });
       console.error(`[secrets] .secrets.json is corrupt JSON — preserved as ${backup}, starting with an empty persisted key list:`, parseErr);
       parsed = [];
     }
@@ -707,7 +660,7 @@ export async function loadSecrets(): Promise<KeyConfig[]> {
       // Migration write: a failure here is not fatal (the normalized list
       // is returned in memory and the migration retries on the next load),
       // but it must not fail silently — log it as an error.
-      await writeSecretsAtomic(parsed).catch((e: unknown) => { console.error('[secrets] Failed to persist normalized key models:', e); });
+      await writeSecretsAtomic(parsed).catch((e) => { console.error('[secrets] Failed to persist normalized key models:', e); });
     }
   } catch {
     parsed = []; // no secrets file yet — start empty
@@ -735,14 +688,80 @@ export async function loadSecrets(): Promise<KeyConfig[]> {
     Boolean((process.env.FREE_LLM_API_KEY || '').trim()) ||
     withoutEnv.some((k) => (k.apiKey || '').trim() && k.apiKey !== getRouterApiKey());
   const head = [...(envKey && hasRealProviderKey ? [envKey] : []), ...envGeminiKeys, ...envGroqKeys, ...envOpenRouterKeys];
-  return head.length ? [...head, ...withoutEnv] : withoutEnv;
+  const all = head.length ? [...head, ...withoutEnv] : withoutEnv;
+  // Phase 2: rehydrate persisted key parks into keyStatsMap — a key parked
+  // until midnight Pacific stays parked after a restart. Runs on every
+  // loadSecrets (once per turn + the 401/auto-heal paths); it only applies
+  // the persisted park/counters, never the transient per-minute window.
+  // A failed rehydrate must never break key loading — memory starts empty.
+  await rehydrateKeyStats(all).catch((e) => { console.error('[key-state] Failed to rehydrate key stats:', e); });
+  return all;
+}
+
+/**
+ * Rehydrate keyStatsMap entries from the unified persisted store
+ * (server/agent/keyState.ts), keyed by key VALUE — so two KeyConfig ids
+ * sharing one value (router pool id + secrets pool id) rehydrate to the
+ * same park. Expired parks read as live (the store derives that); the
+ * per-minute timestamps window is transient and is never overwritten.
+ */
+export async function rehydrateKeyStats(keys: KeyConfig[]): Promise<void> {
+  for (const k of keys) {
+    const st = await getPersistedKeyState(k.provider, k.apiKey).catch(() => null);
+    if (!st) continue;
+    const stats = getOrCreateStats(k.id);
+    stats.cooldownUntil = st.cooldownUntil;
+    stats.totalRequests = Math.max(stats.totalRequests, st.totalRequests);
+    stats.lastUsedAt = Math.max(stats.lastUsedAt, st.lastUsedAt);
+    stats.limitKind = st.limitKind;
+    stats.limitAt = st.lastUsedAt;
+    stats.dailyResetAt = st.limitKind === 'rpd' ? st.cooldownUntil : 0;
+    stats.disabled = st.status === 'disabled';
+    stats.disabledReason = st.disabledReason;
+    // Phase 3: pre-send daily budget — copy the persisted per-day count so
+    // selectBestKey can skip an at-budget key without an async store read.
+    // The persisted store is authoritative (it also sees router-path uses
+    // for the same value); the in-memory count only wins when a persist
+    // failed after the in-memory bump. A stale bucket reads as 0 uses.
+    const today = pacificDayString(Date.now());
+    const persistedToday = st.dayBucket === today ? st.usesToday : 0;
+    const memToday = stats.dayBucket === today ? stats.usesToday : 0;
+    stats.usesToday = Math.max(persistedToday, memToday);
+    stats.dayBucket = today;
+    // A disabled key shows its reason, not a stale error label.
+    stats.lastError = st.status === 'disabled'
+      ? (st.disabledReason || 'Key disabled')
+      : st.lastError;
+  }
+  // Phase 5: push a present project label into the persisted store (only
+  // when a label exists — never delete on load), then rebuild the
+  // per-project uses map from the store. The store is authoritative: it
+  // also sees router-path uses for the same value, and keys from every
+  // pool. A failed label/map sync must never break rehydration.
+  for (const k of keys) {
+    if (k.projectId) {
+      await persistSetProjectId(k.provider, k.apiKey, k.projectId).catch(() => {});
+    }
+  }
+  try {
+    const today = pacificDayString(Date.now());
+    projectUsesMap.clear();
+    projectUsesDayBucket = today;
+    for (const st of await listKeyStates()) {
+      if (st.dayBucket !== today) continue;
+      const unit = projectUnitKey(st);
+      projectUsesMap.set(unit, (projectUsesMap.get(unit) ?? 0) + st.usesToday);
+    }
+  } catch (e) {
+    console.error('[key-state] Failed to rebuild project uses map:', e);
+  }
 }
 
 // D5: atomic secrets write — tmp file + rename (jobs.ts saveJobs
 // pattern), so a crash mid-write can never leave a half-written
 // .secrets.json behind for the next load to discard.
 async function writeSecretsAtomic(toSave: KeyConfig[]): Promise<void> {
-  const tmp = `${SECRETS_FILE}.tmp-${String(process.pid)}`;
+  const tmp = `${SECRETS_FILE}.tmp-${process.pid}`;
   await fs.writeFile(tmp, JSON.stringify(toSave, null, 2), 'utf-8');
   await fs.rename(tmp, SECRETS_FILE);
 }
@@ -784,6 +803,8 @@ function getOrCreateStats(keyId: string): KeyRuntimeStats {
       limitKind: null,
       limitAt: 0,
       dailyResetAt: 0,
+      usesToday: 0,
+      dayBucket: '',
     };
     keyStatsMap.set(keyId, stats);
   }
@@ -800,9 +821,10 @@ export function getKeyPoolStatus(keys: KeyConfig[]) {
     const inCooldown = stats.cooldownUntil > now;
     const cooldownRemainingSec = inCooldown ? Math.ceil((stats.cooldownUntil - now) / 1000) : 0;
     const requestsThisMinute = stats.timestamps.length;
-    
+
     let status: 'healthy' | 'cooldown' | 'error' = 'healthy';
-    if (inCooldown) status = 'cooldown';
+    if (stats.disabled) status = 'error';
+    else if (inCooldown) status = 'cooldown';
     else if (stats.lastError && requestsThisMinute === 0) status = 'error';
 
     // RPM vs RPD, in plain words — never a raw 429 in the UI.
@@ -827,6 +849,7 @@ export function getKeyPoolStatus(keys: KeyConfig[]) {
       limitLabel: limitKind ? limitLabel(limitKind, limitKind === 'rpd' ? undefined : Math.max(1, retryInSec)) : null,
       dailyResetAt: limitKind === 'rpd' && stats.dailyResetAt ? stats.dailyResetAt : null,
       retryInSec,
+      projectId: k.projectId ?? null,
     };
   });
 }
@@ -841,9 +864,33 @@ export function selectBestKey(
   clientStickyKeyId?: string | null
 ): { key: KeyConfig | null; reason?: string } {
   const now = Date.now();
-  
-  // Active and not yet tried in this request
-  let candidates = keys.filter(k => k.isActive && !excludeKeyIds.has(k.id));
+
+  // Active and not yet tried in this request. Phase 2: a key disabled in
+  // the persisted store is never a candidate (rehydrated at loadSecrets).
+  let candidates = keys.filter(k => k.isActive && !excludeKeyIds.has(k.id) && !getOrCreateStats(k.id).disabled);
+
+  // Phase 3: pre-send daily budget — a key at/over its provider's daily
+  // budget is unavailable until the Pacific day rolls over. The count is
+  // the persisted store's usesToday (rehydrated at loadSecrets, bumped by
+  // recordKeySuccess), so it survives restarts and sees uses from every
+  // pool. Per-key rpmLimit (per-minute) is a different thing and is
+  // checked separately below; the budget skip changes nothing else about
+  // selection order.
+  // Phase 5: Gemini's daily budget is per PROJECT, not per key — a key
+  // whose project unit is at/over 500 is unavailable even when the key
+  // alone is under it. The project map is rebuilt at every rehydrate and
+  // bumped by recordKeySuccess. Groq/OpenRouter quotas are shared across
+  // all keys, so their per-key check below is the enforcement.
+  candidates = candidates.filter(k => {
+    if (k.provider === 'gemini') {
+      const budget = dailyBudgetFor('gemini');
+      if (budget !== undefined) {
+        return projectUsesTodayFor(projectUnitOf(k)) < budget;
+      }
+    }
+    const stats = getOrCreateStats(k.id);
+    return !isOverDailyBudget(k.provider, stats.usesToday, stats.dayBucket);
+  });
 
   // Filter by provider preference if specified and available
   if (preferredProvider && preferredProvider !== 'all') {
@@ -908,7 +955,7 @@ export function selectBestKey(
 async function paceAndTrackKeyRound(
   trackedKey: KeyConfig | undefined,
   round: number,
-  sendEvent?: SendEventFn
+  sendEvent?: (data: any) => void
 ): Promise<void> {
   if (!trackedKey) return;
   const stats = getOrCreateStats(trackedKey.id);
@@ -922,7 +969,7 @@ async function paceAndTrackKeyRound(
     if (sendEvent) {
       sendEvent({
         type: 'action',
-        action: `⏱️ ${trackedKey.name}-এর ফ্রি RPM লিমিট (${String(stats.timestamps.length)}/${String(rpmLimit)}) বাঁচাতে ${(waitMs / 1000).toFixed(1)}s স্মার্ট পেসিং...`
+        action: `⏱️ ${trackedKey.name}-এর ফ্রি RPM লিমিট (${stats.timestamps.length}/${rpmLimit}) বাঁচাতে ${(waitMs / 1000).toFixed(1)}s স্মার্ট পেসিং...`
       });
     }
     await new Promise(resolve => setTimeout(resolve, waitMs));
@@ -936,25 +983,75 @@ async function paceAndTrackKeyRound(
   freshStats.lastUsedAt = Date.now();
 }
 
+// Phase 3: roll the in-memory per-day counter when the Pacific day
+// changes, so a success after midnight starts the new day at 0 instead of
+// carrying yesterday's count forward.
+function rollStatsDayBucket(stats: KeyRuntimeStats, now: number): void {
+  const today = pacificDayString(now);
+  if (stats.dayBucket !== today) {
+    stats.dayBucket = today;
+    stats.usesToday = 0;
+  }
+}
+
 // Record successful request on key and remember it persistently.
 // L10: do NOT push a second RPM timestamp here — paceAndTrackKeyRound
 // already pushed one for this round, and a second push made the key look
 // twice as loaded as it really was (RPM pacing throttled it early).
-export function recordKeySuccess(keyId: string) {
+// Phase 2: async + persisted through the unified key-state store (the
+// provider + key value identify the entry, so the same value under another
+// pool id shares the state). In-memory behaviour is unchanged — the store
+// is the one that clears limitKind on success (rehydrated next turn).
+export async function recordKeySuccess(keyId: string, provider?: ApiProviderId, apiKey?: string): Promise<void> {
   persistStickyKeyId(keyId);
   const stats = getOrCreateStats(keyId);
   const now = Date.now();
   stats.totalRequests++;
+  // Phase 3: the in-memory daily count moves with the persisted one, so
+  // selectBestKey sees this turn's successes without waiting for the next
+  // turn's rehydrate.
+  rollStatsDayBucket(stats, now);
+  stats.usesToday++;
   stats.lastUsedAt = now;
   stats.cooldownUntil = 0;
   stats.lastError = null;
+  if (provider && apiKey) {
+    await persistKeySuccess(provider, apiKey).catch((e) => { console.error('[key-state] Failed to persist key success:', e); });
+    // Phase 5: bump this key's project unit in memory, so selectBestKey
+    // sees the success without waiting for the next turn's rehydrate.
+    // The label is read from the persisted store (loadSecrets pushed it
+    // there at rehydrate); an unlabeled key is its own unit.
+    const pid = await getPersistedProjectId(provider, apiKey).catch(() => undefined);
+    const unit = pid ? `project:${pid}` : `key:${keyFingerprint(apiKey)}`;
+    rollProjectUsesIfNeeded(now);
+    projectUsesMap.set(unit, (projectUsesMap.get(unit) ?? 0) + 1);
+  }
 }
 
-// Record error / cooldown on key
-export function recordKeyCooldown(keyId: string, durationSec: number = 60, errorMsg?: string) {
+// Record error / cooldown on key. Phase 2: async + persisted through the
+// unified store. `status` is the HTTP status when the caller knows it —
+// Phase 4B: a 401 DISABLES the key in the persisted store (plain-words
+// reason, invalid key) instead of a temporary park, so selectBestKey keeps
+// skipping it across restarts; the way back is a successful testApiKey,
+// which re-enables. Anything else persists as a plain durationSec cooldown.
+export async function recordKeyCooldown(keyId: string, durationSec: number = 60, errorMsg?: string, provider?: ApiProviderId, apiKey?: string, status?: number): Promise<void> {
   const stats = getOrCreateStats(keyId);
   stats.cooldownUntil = Date.now() + durationSec * 1000;
   stats.lastError = errorMsg || 'Rate limit or failure';
+  if (provider && apiKey) {
+    if (status === 401) {
+      // Phase 4B: a 401 is a dead key, not a temporary park. Disable it in
+      // the persisted store (survives restarts; rehydrated as disabled by
+      // loadSecrets) and flag it in-memory too, so the rest of this turn
+      // already skips it. The in-memory cooldownUntil above still applies
+      // this turn; the persisted disable is what lasts.
+      stats.disabled = true;
+      stats.disabledReason = INVALID_KEY_MESSAGE;
+      await persistDisableKey(provider, apiKey, INVALID_KEY_MESSAGE).catch((e) => { console.error('[key-state] Failed to persist key disable:', e); });
+    } else {
+      await persistKeyCooldown(provider, apiKey, durationSec, errorMsg).catch((e) => { console.error('[key-state] Failed to persist key cooldown:', e); });
+    }
+  }
 }
 
 /**
@@ -963,8 +1060,10 @@ export function recordKeyCooldown(keyId: string, durationSec: number = 60, error
  * Retry-After value); the request rotates to the next key immediately.
  * RPD: daily wall — cooldown until midnight Pacific; the key is out for the
  * day. The stored lastError is a human label, never a raw 429.
+ * Phase 2: async + persisted through the unified store, with the already
+ * classified kind passed through (no re-classification from the message).
  */
-export function recordKeyRateLimit(keyId: string, kind: RateLimitKind, retryAfterSec?: number | null, errorMsg?: string) {
+export async function recordKeyRateLimit(keyId: string, kind: RateLimitKind, retryAfterSec?: number | null, errorMsg?: string, provider?: ApiProviderId, apiKey?: string): Promise<void> {
   const stats = getOrCreateStats(keyId);
   const now = Date.now();
   stats.limitKind = kind;
@@ -982,6 +1081,10 @@ export function recordKeyRateLimit(keyId: string, kind: RateLimitKind, retryAfte
   }
   if (errorMsg) {
     // Keep the provider detail in the log only via the caller; the UI shows limitLabel.
+    errorMsg;
+  }
+  if (provider && apiKey) {
+    await persistKeyFailure(provider, apiKey, { status: 429, retryAfter: retryAfterSec ?? null, message: errorMsg ?? null, kind }).catch((e) => { console.error('[key-state] Failed to persist key rate limit:', e); });
   }
 }
 
@@ -993,6 +1096,15 @@ export async function testApiKey(
   baseUrl?: string
 ): Promise<{ success: boolean; latencyMs: number; message?: string }> {
   const start = Date.now();
+  // Phase 4B: a successful test is the way back for a key disabled by a
+  // (possibly transient) 401 — re-enable it in the persisted store, but
+  // ONLY when it was disabled; live keys are untouched (reenableIfDisabled
+  // no-ops for them and creates no entry). A normal turn success
+  // (recordKeySuccess) deliberately does NOT re-enable. The key passed in
+  // is the one actually tested (cleanKey for Gemini — quotes stripped).
+  const maybeReenable = (testedKey: string) => persistReenableIfDisabled(provider, testedKey).catch((e) => {
+    console.error('[key-state] Failed to re-enable key after successful test:', e);
+  });
   try {
     if (provider === 'gemini') {
       const cleanKey = apiKey.trim().replace(/^["']|["']$/g, '');
@@ -1015,9 +1127,10 @@ export async function testApiKey(
         });
         const latencyMs = Date.now() - start;
         const text = res.text || '';
-        return { success: true, latencyMs, message: `Connected (${targetModel}) in ${String(latencyMs)}ms: ${text.trim().slice(0, 20)}` };
-      } catch (geminiErr: unknown) {
-        const rawMsg = errorMessage(geminiErr);
+        await maybeReenable(cleanKey);
+        return { success: true, latencyMs, message: `Connected (${targetModel}) in ${latencyMs}ms: ${text.trim().slice(0, 20)}` };
+      } catch (geminiErr: any) {
+        const rawMsg = geminiErr.message || '';
         // If AQ. key is a Vertex AI Express Mode key, also try vertexai: true before failing
         if (cleanKey.startsWith('AQ.') && /ACCESS_TOKEN_TYPE_UNSUPPORTED|API key not valid/i.test(rawMsg)) {
           try {
@@ -1031,7 +1144,8 @@ export async function testApiKey(
               contents: 'Hi. Reply with only one word: OK'
             });
             const latencyMs = Date.now() - start;
-            return { success: true, latencyMs, message: `Connected via Vertex Express (${targetModel}) in ${String(latencyMs)}ms: ${(vRes.text || '').trim().slice(0, 20)}` };
+            await maybeReenable(cleanKey);
+            return { success: true, latencyMs, message: `Connected via Vertex Express (${targetModel}) in ${latencyMs}ms: ${(vRes.text || '').trim().slice(0, 20)}` };
           } catch {
             // Fall through to helpful AQ. error diagnosis below
           }
@@ -1071,8 +1185,8 @@ export async function testApiKey(
       });
       const latencyMs = Date.now() - start;
       if (!res.ok) {
-        const errorData: unknown = await res.json().catch(() => ({}));
-        const rawMsg = strField(isRecord(errorData) ? errorData.error : undefined, 'message') || `${provider} returned status ${String(res.status)}`;
+        const errorData = await res.json().catch(() => ({}));
+        const rawMsg = errorData.error?.message || `${provider} returned status ${res.status}`;
         if (provider === 'openrouter' && rawMsg.includes('User not found')) {
           return {
             success: false,
@@ -1082,12 +1196,13 @@ export async function testApiKey(
         }
         return { success: false, latencyMs, message: rawMsg };
       }
-      return { success: true, latencyMs, message: `Connected to ${provider.toUpperCase()} (${targetModel}) in ${String(latencyMs)}ms.` };
+      await maybeReenable(apiKey);
+      return { success: true, latencyMs, message: `Connected to ${provider.toUpperCase()} (${targetModel}) in ${latencyMs}ms.` };
     }
 
     return { success: false, latencyMs: 0, message: `Unknown provider: ${provider}` };
-  } catch (err: unknown) {
-    return { success: false, latencyMs: Date.now() - start, message: errorMessage(err) || 'Connection failed' };
+  } catch (err: any) {
+    return { success: false, latencyMs: Date.now() - start, message: err.message || 'Connection failed' };
   }
 }
 
@@ -1097,7 +1212,7 @@ export { autoDeployWebsiteFromText, prepareGeminiHistoryAndLastMessage } from ".
 export type ActionStepKind = 'thought' | 'command' | 'read' | 'edit' | 'build' | 'qc' | 'restart' | 'respond' | 'agent';
 
 export function emitActionStep(
-  sendEvent: SendEventFn,
+  sendEvent: (data: any) => void,
   kind: ActionStepKind,
   label: string,
   detail?: string,
@@ -1110,7 +1225,7 @@ export function emitActionStep(
     isError?: boolean;
   }
 ): string {
-  const stepId = options?.id || `step_${String(Date.now())}_${Math.random().toString(36).slice(2, 6)}`;
+  const stepId = options?.id || `step_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   sendEvent({
     type: "action_step",
     step: {
@@ -1129,16 +1244,9 @@ export function emitActionStep(
   return stepId;
 }
 
-function mapToolToActionStep(toolName: string, args: unknown): { kind: ActionStepKind; label: string; detail: string; filePath?: string } {
+function mapToolToActionStep(toolName: string, args: any): { kind: ActionStepKind; label: string; detail: string; filePath?: string } {
   let kind: ActionStepKind = 'command';
   let label = 'Ran command';
-
-  // Tool args arrive untyped (model JSON); narrow once, then read fields safely.
-  const argRecord: Record<string, unknown> | null = isRecord(args) ? args : null;
-  const filePathsValue: unknown = argRecord?.FilePaths;
-  const filePaths: unknown[] = Array.isArray(filePathsValue) ? filePathsValue : [];
-  const packageNamesValue: unknown = argRecord?.PackageNames;
-  const packageNamesText = Array.isArray(packageNamesValue) ? packageNamesValue.join(', ') : strField(argRecord, 'packageName');
 
   if (toolName === 'fileRead' || toolName === 'view_file') {
     kind = 'read';
@@ -1181,7 +1289,7 @@ function mapToolToActionStep(toolName: string, args: unknown): { kind: ActionSte
     label = 'Restarted dev server';
   } else if (toolName === 'manage_task') {
     kind = 'command';
-    label = `Managed background task (${strField(argRecord, 'Action') || 'status'})`;
+    label = `Managed background task (${args?.Action || 'status'})`;
   } else if (toolName === 'git_status' || toolName === 'git_diff') {
     kind = 'read';
     label = toolName === 'git_status' ? 'Checked git status' : 'Inspected git diff';
@@ -1193,10 +1301,10 @@ function mapToolToActionStep(toolName: string, args: unknown): { kind: ActionSte
     label = 'Generated image';
   } else if (toolName === 'code_execution_sandbox') {
     kind = 'command';
-    label = `Executed ${strField(argRecord, 'Language') || 'code'} in Sandbox`;
+    label = `Executed ${args?.Language || 'code'} in Sandbox`;
   } else if (toolName === 'read_multiple_files') {
     kind = 'read';
-    label = `Read ${String(filePaths.length)} files (Multi-File Context)`;
+    label = `Read ${(args?.FilePaths || []).length} files (Multi-File Context)`;
   } else if (toolName === 'compute_file_diff') {
     kind = 'read';
     label = 'Computed file diff';
@@ -1214,7 +1322,7 @@ function mapToolToActionStep(toolName: string, args: unknown): { kind: ActionSte
     label = 'Checked Agent Client Protocol';
   } else if (toolName === 'claw_prompt') {
     kind = 'command';
-    label = `Dispatched Claw prompt (${strField(argRecord, 'role') || 'agent'})`;
+    label = `Dispatched Claw prompt (${args?.role || 'agent'})`;
   } else if (toolName === 'omo_coordinate') {
     kind = 'agent';
     label = 'Orchestrated OmO Multi-Agent coordination';
@@ -1223,7 +1331,7 @@ function mapToolToActionStep(toolName: string, args: unknown): { kind: ActionSte
     label = 'Constructed OmX Execution Protocol';
   } else if (toolName === 'clawhip_router') {
     kind = 'command';
-    label = `Routed ClawHip event (${strField(argRecord, 'action') || 'stream'})`;
+    label = `Routed ClawHip event (${args?.action || 'stream'})`;
   } else if (toolName === 'lazycodex_runner') {
     kind = 'command';
     label = 'Executed LazyCodex autonomous engine';
@@ -1253,10 +1361,10 @@ function mapToolToActionStep(toolName: string, args: unknown): { kind: ActionSte
     label = 'Imported Figma design spec';
   } else if (toolName === 'focus_mode') {
     kind = 'edit';
-    label = `Focus Mode edit (${strField(argRecord, 'cssSelector') || 'target'})`;
+    label = `Focus Mode edit (${args?.cssSelector || 'target'})`;
   } else if (toolName === 'schedule') {
     kind = 'command';
-    label = `Scheduled background timer (${toDisplayString(argRecord?.DurationSeconds) || '5'}s)`;
+    label = `Scheduled background timer (${args?.DurationSeconds || 5}s)`;
   } else if (toolName === 'browser_goto') {
     kind = 'command';
     label = 'Opened live browser';
@@ -1275,31 +1383,31 @@ function mapToolToActionStep(toolName: string, args: unknown): { kind: ActionSte
   }
 
   const filePath =
-    strField(argRecord, 'TargetFile') ||
-    strField(argRecord, 'AbsolutePath') ||
-    strField(argRecord, 'filePath') ||
-    strField(argRecord, 'DestinationPath') ||
+    args?.TargetFile ||
+    args?.AbsolutePath ||
+    args?.filePath ||
+    args?.DestinationPath ||
     undefined;
 
   const detail =
     filePath ||
-    strField(argRecord, 'SkillName') ||
-    filePaths.join(', ') ||
-    strField(argRecord, 'Language') ||
-    strField(argRecord, 'Pattern') ||
-    strField(argRecord, 'CommandLine') ||
-    strField(argRecord, 'command') ||
-    strField(argRecord, 'query') ||
-    strField(argRecord, 'task') ||
-    strField(argRecord, 'goal') ||
-    strField(argRecord, 'prompt') ||
-    strField(argRecord, 'Prompt') ||
-    strField(argRecord, 'message') ||
-    packageNamesText ||
-    strField(argRecord, 'TaskId') ||
-    strField(argRecord, 'url') ||
-    strField(argRecord, 'text') ||
-    strField(argRecord, 'key') ||
+    args?.SkillName ||
+    (Array.isArray(args?.FilePaths) ? args.FilePaths.join(', ') : '') ||
+    args?.Language ||
+    args?.Pattern ||
+    args?.CommandLine ||
+    args?.command ||
+    args?.query ||
+    args?.task ||
+    args?.goal ||
+    args?.prompt ||
+    args?.Prompt ||
+    args?.message ||
+    (Array.isArray(args?.PackageNames) ? args.PackageNames.join(', ') : args?.packageName) ||
+    args?.TaskId ||
+    args?.url ||
+    args?.text ||
+    args?.key ||
     '';
 
   return { kind, label, detail, filePath };
@@ -1318,17 +1426,17 @@ const LIVE_VIEW_MAX_FRAME_BYTES = 150 * 1024;
 
 async function executeToolWithLiveEvents(
   callName: string,
-  callArgs: unknown,
-  sendEvent: SendEventFn,
+  callArgs: any,
+  sendEvent: (data: any) => void,
   execCtx: ToolExecutionContext
-): ReturnType<typeof executeServerTool> {
+): Promise<any> {
   // Drive budget: a browser-work turn that already used its actions must
   // summarize instead of looping forever on an uncooperative page.
   if (BROWSER_DRIVE_TOOLS.has(callName) && execCtx.browserWork && (execCtx.browserDriveSteps || 0) >= BROWSER_DRIVE_STEP_CAP) {
-    return { error: `BROWSER DRIVE BUDGET USED UP: ${String(BROWSER_DRIVE_STEP_CAP)} browser actions already used this turn. Do NOT call another browser_* tool — summarize what happened in the browser so far and what is still left to do.` };
+    return { error: `BROWSER DRIVE BUDGET USED UP: ${BROWSER_DRIVE_STEP_CAP} browser actions already used this turn. Do NOT call another browser_* tool — summarize what happened in the browser so far and what is still left to do.` };
   }
   const mapped = mapToolToActionStep(callName, callArgs);
-  const stepId = `step_${String(Date.now())}_${Math.random().toString(36).slice(2, 7)}`;
+  const stepId = `step_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const startTime = Date.now();
 
   // Emit live "running" step immediately before execution
@@ -1339,9 +1447,7 @@ async function executeToolWithLiveEvents(
     filePath: mapped.filePath,
   });
 
-  // Tool results arrive untyped (objects, strings, arrays); keep them
-  // `unknown` and narrow to a record only where a field is read.
-  let toolResult: unknown = await executeServerTool(
+  let toolResult = await executeServerTool(
     callName,
     callArgs,
     (action) => { sendEvent({ type: "action", action }); },
@@ -1361,14 +1467,14 @@ async function executeToolWithLiveEvents(
   // parallel-written files into mutatedFiles / didMutateFiles, so the
   // verify-then-fix + reviewer gates check the merged result as today; the
   // existing branches below emit file_modified / preview_ready for them.
-  if (callName === 'omo_coordinate' && isRecord(toolResult) && !toolResult.error) {
-    const phases: unknown = toolResult.coordinationPhases;
+  if (callName === 'omo_coordinate' && toolResult && !toolResult.error) {
+    const phases = (toolResult)?.coordinationPhases;
     const planText = Array.isArray(phases)
-      ? phases.map((p: unknown) => toDisplayString(isRecord(p) ? p.output : undefined)).join('\n')
+      ? phases.map((p: any) => String(p?.output || '')).join('\n')
       : '';
     const pb = await tryRunParallelBuild({
       planText,
-      task: toDisplayString(isRecord(callArgs) ? callArgs.task : undefined),
+      task: String(callArgs?.task || ''),
       sessionId: execCtx.sessionId,
       execCtx,
       sendEvent,
@@ -1400,23 +1506,21 @@ async function executeToolWithLiveEvents(
   // the page looks like NOW and attach it FIRST to the tool result
   // (truncateToolOutput keeps the head, so it survives the cut). A failed
   // view never fails the turn — the tool result stands alone.
-  // Record view of the current tool result (null when it is not an object).
-  const toolRec: Record<string, unknown> | null = isRecord(toolResult) ? toolResult : null;
-  if (BROWSER_DRIVE_TOOLS.has(callName) && execCtx.browserWork && !toolRec?.error && toolRec?.success !== false) {
+  if (BROWSER_DRIVE_TOOLS.has(callName) && execCtx.browserWork && !toolResult?.error && toolResult?.success !== false) {
     execCtx.browserDriveSteps = (execCtx.browserDriveSteps || 0) + 1;
-    if ((execCtx.liveViewCount || 0) < LIVE_VIEW_MAX_PER_TURN && execCtx.liveSessionId && toolRec) {
+    if ((execCtx.liveViewCount || 0) < LIVE_VIEW_MAX_PER_TURN && execCtx.liveSessionId && toolResult && typeof toolResult === 'object') {
       try {
         const frame = await getLiveFrame(execCtx.liveSessionId);
-        const b64 = (frame.image || '').replace(/^data:image\/\w+;base64,/, '');
+        const b64 = String(frame.image || '').replace(/^data:image\/\w+;base64,/, '');
         const byteLen = Math.floor(b64.length * 0.75);
         if (b64 && byteLen <= LIVE_VIEW_MAX_FRAME_BYTES) {
           const view = await describeLiveView(b64, execCtx.browserWork.task);
           execCtx.liveViewCount = (execCtx.liveViewCount || 0) + 1;
-          if (view.text) toolResult = { liveView: view.text.slice(0, 1200), ...toolRec };
+          if (view?.text) toolResult = { liveView: view.text.slice(0, 1200), ...toolResult };
           // Per-agent usage: this live view used to drop its tokens
           // entirely (no ledger step). Provider-reported when present;
           // otherwise the image-token estimate, labelled as such.
-          if (view.text && execCtx.usageLedger) {
+          if (view?.text && execCtx.usageLedger) {
             addLlmStep(execCtx.usageLedger, { kind: 'vision', agent: 'vision', model: view.model, tier: costTierOfModel(view.model), promptTokens: view.usage?.prompt_tokens ?? 1000, completionTokens: view.usage?.completion_tokens ?? estimateTokens(view.text), estimated: !view.usage, note: 'live view after browser action' });
           }
         }
@@ -1425,21 +1529,19 @@ async function executeToolWithLiveEvents(
   }
 
   const durationSec = Math.max(0.1, Number(((Date.now() - startTime) / 1000).toFixed(1)));
-  // Fresh record view: the vision block above may have replaced the result.
-  const resultRec: Record<string, unknown> | null = isRecord(toolResult) ? toolResult : null;
-  const hasError = Boolean(resultRec?.error || resultRec?.success === false);
+  const hasError = Boolean(toolResult?.error || toolResult?.success === false);
 
   // Update the same step to "done" or "error"
   emitActionStep(
     sendEvent,
     mapped.kind,
     hasError ? `${mapped.label} (failed)` : mapped.label,
-    hasError ? toDisplayString(resultRec?.error || resultRec?.message || mapped.detail).slice(0, 140) : mapped.detail,
+    hasError ? String(toolResult?.error || toolResult?.message || mapped.detail).slice(0, 140) : mapped.detail,
     {
       id: stepId,
       status: hasError ? 'error' : 'done',
       toolName: callName,
-      filePath: strField(toolResult, 'cleanPath') || mapped.filePath,
+      filePath: toolResult?.cleanPath || mapped.filePath,
       durationSec,
       isError: hasError,
     }
@@ -1449,15 +1551,15 @@ async function executeToolWithLiveEvents(
   if (!hasError) {
     // Live browser: a browser_* tool opened/used a shared live session —
     // tell the frontend so the Browser tab can show its screencast.
-    if (resultRec?.liveSessionId) {
+    if (toolResult?.liveSessionId) {
       sendEvent({
         type: 'live_browser',
-        sessionId: resultRec.liveSessionId,
-        url: resultRec.liveSessionUrl || mapped.detail,
+        sessionId: toolResult.liveSessionId,
+        url: toolResult.liveSessionUrl || mapped.detail,
       });
     }
     if (['write_to_file', 'fileWrite', 'replace_file_content', 'fileEdit', 'multi_replace_file_content'].includes(callName)) {
-      const fp = (strField(toolResult, 'cleanPath') || (strField(toolResult, 'path') || mapped.filePath || '').replace(/^\/+/, '')).trim();
+      const fp = (toolResult?.cleanPath || (toolResult?.path || mapped.filePath || '').replace(/^\/+/, '')).trim();
       if (fp) {
         sendEvent({
           type: 'file_modified',
@@ -1469,38 +1571,37 @@ async function executeToolWithLiveEvents(
       const fp = (mapped.filePath || '').replace(/^\/+/, '').trim();
       if (fp) sendEvent({ type: 'file_modified', filePath: fp, action: 'deleted' });
     } else if (callName === 'move' || callName === 'moveFile') {
-      const fp = (strField(callArgs, 'DestinationPath') || strField(callArgs, 'destinationPath') || '').replace(/^\/+/, '').trim();
+      const fp = (callArgs?.DestinationPath || callArgs?.destinationPath || '').replace(/^\/+/, '').trim();
       if (fp) sendEvent({ type: 'file_modified', filePath: fp, action: 'moved' });
-    } else if (resultRec && Array.isArray(resultRec.modifiedFiles)) {
-      const modifiedFiles: unknown[] = resultRec.modifiedFiles;
-      for (const fp of modifiedFiles) {
+    } else if (Array.isArray(toolResult?.modifiedFiles)) {
+      for (const fp of toolResult.modifiedFiles) {
         sendEvent({ type: 'file_modified', filePath: fp, action: 'created' });
       }
     } else if (callName === 'deploy_firebase') {
       sendEvent({ type: 'file_modified', filePath: 'firestore.rules', action: 'edited' });
-    } else if (callName === 'cloudsql_update_schema' && resultRec?.schemaPath) {
-      const rel = path.relative(process.cwd(), strField(resultRec, 'schemaPath') ?? '');
+    } else if (callName === 'cloudsql_update_schema' && toolResult?.schemaPath) {
+      const rel = path.relative(process.cwd(), toolResult.schemaPath);
       sendEvent({ type: 'file_modified', filePath: rel || 'src/db/schema.ts', action: 'edited' });
     }
 
     // If an HTML website/PWA file was written/edited via tool, trigger Live Preview immediately!
-    if (resultRec?.previewUrl) {
+    if (toolResult?.previewUrl) {
       sendEvent({
         type: "action",
-        action: `✓ Live Preview updated (${toDisplayString(resultRec.previewUrl)})`,
+        action: `✓ Live Preview updated (${toolResult.previewUrl})`,
       });
       sendEvent({
         type: "preview_ready",
-        url: resultRec.previewUrl,
-        html: resultRec.deployedHtml,
+        url: toolResult.previewUrl,
+        html: toolResult.deployedHtml,
         sessionId: execCtx.sessionId,
         timestamp: Date.now(),
       });
     }
   }
 
-  if ((callName === "generateImage" || callName === "generate_image") && resultRec?.imageUrl) {
-    sendEvent({ type: "image", imageUrl: resultRec.imageUrl });
+  if ((callName === "generateImage" || callName === "generate_image") && toolResult?.imageUrl) {
+    sendEvent({ type: "image", imageUrl: toolResult.imageUrl });
   }
 
   return toolResult;
@@ -1536,27 +1637,27 @@ export function resolvePendingQuestion(
   clearTimeout(entry.timer);
   pendingQuestionResolvers.delete(questionId);
   entry.resolve({
-    answers: payload.answers || {},
-    skipped: Boolean(payload.skipped),
-    notes: payload.notes || '',
+    answers: payload?.answers || {},
+    skipped: Boolean(payload?.skipped),
+    notes: payload?.notes || '',
   });
   return true;
 }
 
 function extractAndStripTextToolCalls(rawText: string): {
-  calls: Array<{ name: string; args: ToolCallArgs }>;
+  calls: Array<{ name: string; args: any }>;
   cleanedText: string;
 } {
   if (!rawText) return { calls: [], cleanedText: '' };
 
-  const calls: Array<{ name: string; args: ToolCallArgs }> = [];
+  const calls: Array<{ name: string; args: any }> = [];
   let cleaned = rawText;
 
-  const pushParsedCall = (item: unknown) => {
-    if (!isRecord(item)) return;
-    const fnName = strField(item, 'name') || strField(item.function, 'name') || strField(item, 'tool');
+  const pushParsedCall = (item: any) => {
+    if (!item || typeof item !== 'object') return;
+    const fnName = item.name || item.function?.name || item.tool;
     if (!fnName || !KNOWN_TOOL_NAMES.has(fnName)) return;
-    let args: unknown = item.arguments ?? item.args ?? item.parameters ?? (isRecord(item.function) ? item.function.arguments : undefined) ?? {};
+    let args = item.arguments ?? item.args ?? item.parameters ?? item.function?.arguments ?? {};
     if (typeof args === 'string') {
       try {
         args = JSON.parse(args);
@@ -1564,25 +1665,25 @@ function extractAndStripTextToolCalls(rawText: string): {
         args = {};
       }
     }
-    calls.push({ name: fnName, args: isRecord(args) ? args : {} });
+    calls.push({ name: fnName, args: args && typeof args === 'object' ? args : {} });
   };
 
   const tryParseToolJsonBlock = (candidate: string): boolean => {
     const trimmed = candidate.trim();
     if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return false;
     try {
-      const parsed: unknown = JSON.parse(trimmed);
+      const parsed = JSON.parse(trimmed);
       if (Array.isArray(parsed)) {
         const before = calls.length;
         parsed.forEach(pushParsedCall);
         return calls.length > before;
       }
-      if (isRecord(parsed) && Array.isArray(parsed.tool_calls)) {
+      if (Array.isArray(parsed.tool_calls)) {
         const before = calls.length;
         parsed.tool_calls.forEach(pushParsedCall);
         return calls.length > before;
       }
-      if (isRecord(parsed) && typeof parsed.name === 'string' && KNOWN_TOOL_NAMES.has(parsed.name)) {
+      if (parsed.name && KNOWN_TOOL_NAMES.has(parsed.name)) {
         pushParsedCall(parsed);
         return true;
       }
@@ -1593,12 +1694,12 @@ function extractAndStripTextToolCalls(rawText: string): {
   };
 
   // 1. <tool_call>...</tool_call> or <function_call>...</function_call>
-  cleaned = cleaned.replace(/<(?:tool_call|function_call)>([\s\S]*?)<\/(?:tool_call|function_call)>/gi, (full: string, inner: string) => {
+  cleaned = cleaned.replace(/<(?:tool_call|function_call)>([\s\S]*?)<\/(?:tool_call|function_call)>/gi, (full, inner) => {
     return tryParseToolJsonBlock(inner) ? '' : full;
   });
 
   // 2. Fenced ```json ... ``` or ``json ... `` blocks containing tool_calls or single known tool object
-  cleaned = cleaned.replace(/`{2,3}(?:json)?\s*([\s\S]*?)`{2,3}/gi, (full: string, inner: string) => {
+  cleaned = cleaned.replace(/`{2,3}(?:json)?\s*([\s\S]*?)`{2,3}/gi, (full, inner) => {
     if (!inner.includes('"tool_calls"') && !inner.includes('"arguments"') && !inner.includes('"name"')) {
       return full;
     }
@@ -1717,94 +1818,19 @@ function looksLikeUnfinishedNarration(text: string): boolean {
   return /(শুরু করব|যুক্ত করব|তৈরি করব|করছি|করব\.?$|প্রতিক্ষয়ে|আরেকটি টুল কল|I will now|Let me |Next,? I will|Starting tool)/i.test(trimmed.slice(-220));
 }
 
-// --- Type-narrowing helpers for untyped provider / tool payloads ---
-// The OpenAI-compatible + Gemini loops work with JSON from fetch responses
-// and tool results whose shapes are only known at runtime. These guards
-// narrow `unknown` to the fields the code actually reads, without casts.
-
-/** Read one field off an unknown value; undefined when absent / not an object. */
-function recordField(value: unknown, key: string): unknown {
-  return isRecord(value) ? value[key] : undefined;
-}
-
-/** Read one string field; undefined when absent or not a string. */
-function stringField(value: unknown, key: string): string | undefined {
-  const field = recordField(value, key);
-  return typeof field === 'string' ? field : undefined;
-}
-
-/** Read one number field; undefined when absent or not a number. */
-function numberField(value: unknown, key: string): number | undefined {
-  const field = recordField(value, key);
-  return typeof field === 'number' ? field : undefined;
-}
-
-/** Read one array field; undefined when absent or not an array. */
-function arrayField(value: unknown, key: string): unknown[] | undefined {
-  const field = recordField(value, key);
-  return Array.isArray(field) ? field : undefined;
-}
-
-/** One OpenAI-compatible chat message (system / user / assistant / tool). */
-interface OpenAiMessage {
-  role: string;
-  content?: string | null;
-  tool_calls?: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>;
-  tool_call_id?: string;
-}
-
-/** JSON Schema (subset) produced from a Gemini FunctionDeclaration schema. */
-interface JsonSchemaOutput {
-  type: string;
-  description?: string;
-  enum?: string[];
-  properties?: Record<string, JsonSchemaOutput>;
-  items?: JsonSchemaOutput;
-  required?: string[];
-}
-
-/** One OpenAI-compatible function tool definition (as sent to providers). */
-interface OpenAiTool {
-  type: 'function';
-  function: {
-    name: string;
-    description: string;
-    parameters: JsonSchemaOutput;
-  };
-}
-
-/** Request payload for the OpenAI-compatible chat endpoint. */
-interface OpenAiChatPayload {
-  model: string;
-  messages: OpenAiMessage[];
-  stream: boolean;
-  max_tokens: number;
-  reasoning_effort?: PlanningEffort;
-  tools?: OpenAiTool[];
-  tool_choice?: string;
-}
-
-/** One Gemini functionResponse part — the resume payload a rotated key continues from. */
-type GeminiFunctionResponse = {
-  functionResponse: {
-    name: string;
-    response: { output: string };
-  };
-};
-
-function convertSchemaToJsonSchema(schema: Schema | undefined): JsonSchemaOutput {
+function convertSchemaToJsonSchema(schema: any): any {
   if (!schema || typeof schema !== 'object') return { type: 'object', properties: {} };
-  const mapType = (t: unknown): string => {
-    if (typeof t !== 'string') return 'string';
-    const s = t.toUpperCase();
-    if (s === 'OBJECT') return 'object';
-    if (s === 'ARRAY') return 'array';
-    if (s === 'INTEGER') return 'integer';
-    if (s === 'NUMBER') return 'number';
-    if (s === 'BOOLEAN') return 'boolean';
+  const mapType = (t: any): string => {
+    if (!t) return 'string';
+    const s = String(t).toUpperCase();
+    if (s === 'OBJECT' || t === Type.OBJECT) return 'object';
+    if (s === 'ARRAY' || t === Type.ARRAY) return 'array';
+    if (s === 'INTEGER' || t === Type.INTEGER) return 'integer';
+    if (s === 'NUMBER' || t === Type.NUMBER) return 'number';
+    if (s === 'BOOLEAN' || t === Type.BOOLEAN) return 'boolean';
     return 'string';
   };
-  const out: JsonSchemaOutput = { type: mapType(schema.type) };
+  const out: any = { type: mapType(schema.type) };
   if (schema.description) out.description = schema.description;
   if (Array.isArray(schema.enum)) out.enum = schema.enum;
   if (schema.properties && typeof schema.properties === 'object') {
@@ -1824,13 +1850,13 @@ function convertSchemaToJsonSchema(schema: Schema | undefined): JsonSchemaOutput
   return out;
 }
 
-export function toOpenAITools(declarations: FunctionDeclaration[]): OpenAiTool[] {
+export function toOpenAITools(declarations: FunctionDeclaration[]): any[] {
   return declarations
     .filter((fn) => fn.name && OPENAI_CORE_TOOL_NAMES.has(fn.name))
     .map((fn) => ({
       type: 'function',
       function: {
-        name: fn.name ?? '',
+        name: fn.name,
         description: fn.description || '',
         parameters: convertSchemaToJsonSchema(fn.parameters),
       },
@@ -1839,26 +1865,24 @@ export function toOpenAITools(declarations: FunctionDeclaration[]): OpenAiTool[]
 
 // Convert messages to standard OpenAI format for OpenRouter, Groq, Cerebras, Mistral, Grok, Custom
 export function convertToOpenAIMessages(
-  messages: unknown[],
+  messages: any[],
   mode: string,
   systemOptions: SystemInstructionOptions = {},
   enrichedLastMessage?: string
-): OpenAiMessage[] {
+): any[] {
   const systemPrompt = getNexusSystemInstruction(mode, systemOptions);
 
-  const safeMessages: unknown[] = Array.isArray(messages) ? messages : [];
-  const formatted: OpenAiMessage[] = [{ role: 'system', content: systemPrompt }];
+  const safeMessages = Array.isArray(messages) ? messages : [];
+  const formatted: any[] = [{ role: 'system', content: systemPrompt }];
   for (let i = 0; i < safeMessages.length; i++) {
     const m = safeMessages[i];
-    const role = stringField(m, 'role');
-    const isLastUser = i === safeMessages.length - 1 && role !== 'model' && role !== 'assistant';
-    const parts = arrayField(m, 'parts');
+    const isLastUser = i === safeMessages.length - 1 && m.role !== 'model' && m.role !== 'assistant';
     const text = isLastUser && enrichedLastMessage
       ? enrichedLastMessage
-      : (stringField(parts?.[0], 'text') || stringField(m, 'content') || '');
+      : (m.parts?.[0]?.text || m.content || '');
     if (text) {
       formatted.push({
-        role: role === 'model' || role === 'assistant' ? 'assistant' : 'user',
+        role: m.role === 'model' || m.role === 'assistant' ? 'assistant' : 'user',
         content: text
       });
     }
@@ -1932,8 +1956,8 @@ export interface ReviewerGateState {
 export function shouldRunReviewerPass(state: ReviewerGateState): { run: boolean; reasons: string[] } {
   const reasons: string[] = [];
   if (state.verificationFailedAndFixed) reasons.push('verification failed and was fixed this turn');
-  if (state.mutatedChars >= REVIEWER_LARGE_DIFF_CHARS) reasons.push(`large diff: ${String(state.mutatedChars)} chars written (>= ${String(REVIEWER_LARGE_DIFF_CHARS)})`);
-  if (state.mutatedFileCount >= REVIEWER_LARGE_DIFF_FILES) reasons.push(`large diff: ${String(state.mutatedFileCount)} files mutated (>= ${String(REVIEWER_LARGE_DIFF_FILES)})`);
+  if (state.mutatedChars >= REVIEWER_LARGE_DIFF_CHARS) reasons.push(`large diff: ${state.mutatedChars} chars written (>= ${REVIEWER_LARGE_DIFF_CHARS})`);
+  if (state.mutatedFileCount >= REVIEWER_LARGE_DIFF_FILES) reasons.push(`large diff: ${state.mutatedFileCount} files mutated (>= ${REVIEWER_LARGE_DIFF_FILES})`);
   if (state.isFirstBuildOfSession) reasons.push('first build of session');
   return { run: reasons.length > 0, reasons };
 }
@@ -1943,21 +1967,19 @@ export function shouldRunReviewerPass(state: ReviewerGateState): { run: boolean;
 // (write_to_file/fileWrite: CodeContent|content; replace_file_content/
 // fileEdit: ReplacementContent|newText; multi_replace_file_content:
 // ReplacementChunks[].ReplacementContent). Unknown shapes count 0.
-export function writtenCharsForToolCall(toolName: string, args: unknown): number {
+export function writtenCharsForToolCall(toolName: string, args: any): number {
   if (!args || typeof args !== 'object') return 0;
   if (toolName === 'write_to_file' || toolName === 'fileWrite') {
-    const codeField = recordField(args, 'CodeContent');
-    const code = codeField !== undefined ? codeField : recordField(args, 'content');
+    const code = args.CodeContent !== undefined ? args.CodeContent : args.content;
     return typeof code === 'string' ? code.length : 0;
   }
   if (toolName === 'replace_file_content' || toolName === 'fileEdit') {
-    const repField = recordField(args, 'ReplacementContent');
-    const rep = repField !== undefined ? repField : recordField(args, 'newText');
+    const rep = args.ReplacementContent !== undefined ? args.ReplacementContent : args.newText;
     return typeof rep === 'string' ? rep.length : 0;
   }
   if (toolName === 'multi_replace_file_content') {
-    const chunks = arrayField(args, 'ReplacementChunks') ?? [];
-    return chunks.reduce((n: number, c: unknown) => n + (isRecord(c) && typeof c.ReplacementContent === 'string' ? c.ReplacementContent.length : 0), 0);
+    const chunks = Array.isArray(args.ReplacementChunks) ? args.ReplacementChunks : [];
+    return chunks.reduce((n: number, c: any) => n + (typeof c?.ReplacementContent === 'string' ? c.ReplacementContent.length : 0), 0);
   }
   return 0;
 }
@@ -2001,7 +2023,7 @@ export interface TurnCheckpoint {
   roundsCompleted: number;
   /** OpenAI-compatible loop: the accumulated messages (system + turns +
    * tool results). Shared by reference — the loop pushes onto this array. */
-  openAiMessages: OpenAiMessage[] | null;
+  openAiMessages: any[] | null;
   /** Text the model has already produced this turn (both loops). */
   committedText: string;
   /** Files already written this turn (both loops). */
@@ -2012,7 +2034,7 @@ export interface TurnCheckpoint {
    * truncated text form of the last tool results for the resume brief.
    * geminiHasProgress is true only once a tool round actually ran — a
    * first-round failure must resume as a fresh start, not a resume brief. */
-  geminiNextPayload: string | GeminiFunctionResponse[] | null;
+  geminiNextPayload: any;
   geminiLastToolResults: string;
   geminiHasProgress: boolean;
 }
@@ -2059,7 +2081,7 @@ function truncateToolOutput(value: unknown): string {
   const text = typeof value === 'string' ? value : JSON.stringify(value ?? null);
   if (text.length <= TOOL_RESULT_MAX_CHARS) return text;
   return text.slice(0, TOOL_RESULT_MAX_CHARS) +
-    `\n…[truncated: ${String(text.length - TOOL_RESULT_MAX_CHARS)} more chars omitted — use grep_search / view_file on a narrow target instead of dumping whole files]`;
+    `\n…[truncated: ${text.length - TOOL_RESULT_MAX_CHARS} more chars omitted — use grep_search / view_file on a narrow target instead of dumping whole files]`;
 }
 
 // S4 Visual QA: screenshot the live preview via the browser worker and
@@ -2078,7 +2100,7 @@ function truncateToolOutput(value: unknown): string {
 // Exported for the visual-QA proof (scripts/visual-qa-proof.mts).
 export async function runVisualQA(
   targetUrl: string,
-  sendEvent: (data: unknown) => void,
+  sendEvent: (data: any) => void,
   execCtx: ToolExecutionContext
 ): Promise<{ ran: boolean; passed: boolean; brief: string }> {
   const skipped = (reason: string): { ran: boolean; passed: boolean; brief: string } => {
@@ -2094,10 +2116,10 @@ export async function runVisualQA(
         : '';
     if (!publicUrl) return skipped('no public URL for the preview (no request origin and no RENDER_EXTERNAL_URL/SITE_URL/PUBLIC_URL)');
     const shot = await getScreenshot(publicUrl);
-    const b64 = shot.jpegBase64 || '';
+    const b64 = String(shot.jpegBase64 || '');
     const byteLen = Math.floor(b64.length * 0.75);
     if (!b64 || byteLen > LIVE_VIEW_MAX_FRAME_BYTES) {
-      return skipped(!b64 ? 'worker returned an empty screenshot' : `screenshot too large for vision (${String(Math.round(byteLen / 1024))} KB > ${String(Math.round(LIVE_VIEW_MAX_FRAME_BYTES / 1024))} KB cap)`);
+      return skipped(!b64 ? 'worker returned an empty screenshot' : `screenshot too large for vision (${Math.round(byteLen / 1024)} KB > ${Math.round(LIVE_VIEW_MAX_FRAME_BYTES / 1024)} KB cap)`);
     }
     const qa = await visualQACheck(b64, `live preview of ${targetUrl}`);
     if (execCtx.usageLedger) {
@@ -2106,42 +2128,39 @@ export async function runVisualQA(
     if (qa.passed) return { ran: true, passed: true, brief: '' };
     sendEvent({ type: 'action', action: `👁️ Visual QA found issues in the live preview — repair round next...` });
     return { ran: true, passed: false, brief: qa.findings.slice(0, 1200) };
-  } catch (err: unknown) {
+  } catch (err: any) {
     // Worker down, no key, timeout, vision chain exhausted — degrade.
-    return skipped(stringField(err, 'message') || String(err));
+    return skipped(err?.message || String(err));
   }
 }
 
 // Deterministic build verification: live-preview check of the built site.
 async function verifyBuiltSite(
   targetUrl: string,
-  sendEvent: (data: unknown) => void,
+  sendEvent: (data: any) => void,
   execCtx: ToolExecutionContext
 ): Promise<{ ok: boolean; brief: string }> {
   try {
-    const rawResult: unknown = await executeToolWithLiveEvents('verify_live_preview', { targetUrl, checkAssets: true }, sendEvent, execCtx);
-    const result = isRecord(rawResult) ? rawResult : null;
+    const result: any = await executeToolWithLiveEvents('verify_live_preview', { targetUrl, checkAssets: true }, sendEvent, execCtx);
     if (result?.ok) {
       // S4: deterministic checks passed — now LOOK at the page. Visual
       // findings feed the same repair rounds as a failed check: the brief
       // goes back to the model with the usual "fix every issue" prompt.
       const visual = await runVisualQA(targetUrl, sendEvent, execCtx);
       if (visual.ran && !visual.passed) {
-        return { ok: false, brief: `Preview loads OK (HTTP ${String(result.status)}, ${String(result.htmlBytes)} bytes), but VISUAL QA found issues:\n- ${visual.brief}` };
+        return { ok: false, brief: `Preview loads OK (HTTP ${result.status}, ${result.htmlBytes} bytes), but VISUAL QA found issues:\n- ${visual.brief}` };
       }
-      return { ok: true, brief: `Preview OK (HTTP ${String(result.status)}, ${String(result.htmlBytes)} bytes, ${String(result.scriptsChecked)} inline scripts, ${String(result.assetsCheckedCount)} assets)${visual.ran ? ' — visual QA passed.' : ''}` };
+      return { ok: true, brief: `Preview OK (HTTP ${result.status}, ${result.htmlBytes} bytes, ${result.scriptsChecked} inline scripts, ${result.assetsCheckedCount} assets)${visual.ran ? ' — visual QA passed.' : ''}` };
     }
     const problems: string[] = [];
-    const fetchError = stringField(result, 'error');
-    if (fetchError) problems.push(`fetch error: ${fetchError}`);
+    if (result?.error) problems.push(`fetch error: ${result.error}`);
     if (result && result.hasDocStructure === false) problems.push('missing HTML document structure (no <!doctype>/<html>/<body>)');
-    for (const e of arrayField(result, 'syntaxErrors') ?? []) problems.push(`inline script #${String(recordField(e, 'scriptIndex'))} JS syntax error: ${String(recordField(e, 'error'))}`);
-    for (const b of arrayField(result, 'brokenAssets') ?? []) problems.push(`broken asset: ${String(recordField(b, 'url'))} (HTTP ${String(recordField(b, 'status'))})`);
-    const statusField = recordField(result, 'status');
-    if ((typeof statusField === 'number' || typeof statusField === 'string') && statusField !== 200) problems.push(`preview HTTP ${String(statusField)}`);
+    for (const e of result?.syntaxErrors || []) problems.push(`inline script #${e.scriptIndex} JS syntax error: ${e.error}`);
+    for (const b of result?.brokenAssets || []) problems.push(`broken asset: ${b.url} (HTTP ${b.status})`);
+    if (result?.status && result.status !== 200) problems.push(`preview HTTP ${result.status}`);
     return { ok: false, brief: problems.length > 0 ? problems.join('\n- ') : 'Live preview verification failed for an unknown reason.' };
-  } catch (err: unknown) {
-    return { ok: false, brief: `verification crashed: ${stringField(err, 'message') || String(err)}` };
+  } catch (err: any) {
+    return { ok: false, brief: `verification crashed: ${err?.message || err}` };
   }
 }
 
@@ -2160,7 +2179,7 @@ async function buildReviewBrief(sessionId: string | undefined, rawUserPrompt: st
     for (const f of entries.filter(e => e.isFile()).slice(0, 12)) {
       try {
         const st = await fs.stat(path.join(dir, f.name));
-        lines.push(`- ${f.name} (${String(st.size)} bytes)`);
+        lines.push(`- ${f.name} (${st.size} bytes)`);
       } catch { /* ignore */ }
     }
     const html = await fs.readFile(path.join(dir, 'index.html'), 'utf-8').catch(() => '');
@@ -2202,12 +2221,11 @@ async function runReviewerPass(
       signal: AbortSignal.timeout(60000),
     });
     if (!res.ok) return { approved: true, findings: '' };
-    const json: unknown = await res.json().catch(() => null);
-    const rawContent = recordField(recordField(arrayField(json, 'choices')?.[0], 'message'), 'content');
-    const text = (typeof rawContent === 'string' || typeof rawContent === 'number' ? String(rawContent) : '').trim();
+    const json: any = await res.json().catch(() => null);
+    const text = String(json?.choices?.[0]?.message?.content || '').trim();
     if (usageLedger && text) {
-      const ru = recordField(json, 'usage');
-      addLlmStep(usageLedger, { kind: 'review', agent: 'reviewer', model, tier: costTierOfModel(model), promptTokens: numberField(ru, 'prompt_tokens') ?? estimateTokens(reviewBrief), completionTokens: numberField(ru, 'completion_tokens') ?? estimateTokens(text), estimated: !ru, note: 'reviewer pass' });
+      const ru = json?.usage;
+      addLlmStep(usageLedger, { kind: 'review', agent: 'reviewer', model, tier: costTierOfModel(model), promptTokens: ru?.prompt_tokens ?? estimateTokens(reviewBrief), completionTokens: ru?.completion_tokens ?? estimateTokens(text), estimated: !ru, note: 'reviewer pass' });
     }
     if (!text) return { approved: true, findings: '' };
     if (/^approved\b/i.test(text)) return { approved: true, findings: '' };
@@ -2227,9 +2245,9 @@ export async function streamOpenAICompatible(
   apiKey: string,
   model: string,
   headers: Record<string, string>,
-  messages: unknown[],
+  messages: any[],
   mode: string,
-  sendEvent: (data: unknown) => void,
+  sendEvent: (data: any) => void,
   systemOptions: SystemInstructionOptions = {},
   execCtx: ToolExecutionContext = {},
   enrichedLastMessage?: string,
@@ -2244,7 +2262,7 @@ export async function streamOpenAICompatible(
   // ran rounds this turn — reuse the SAME messages array (shared by
   // reference, so pushes below persist into the checkpoint) instead of
   // rebuilding from `messages` and re-running every tool call.
-  const openAiMessages: OpenAiMessage[] = checkpoint?.openAiMessages?.length
+  const openAiMessages: any[] = checkpoint?.openAiMessages?.length
     ? checkpoint.openAiMessages
     : convertToOpenAIMessages(messages, mode, systemOptions, enrichedLastMessage);
   if (checkpoint && !checkpoint.openAiMessages) checkpoint.openAiMessages = openAiMessages;
@@ -2279,6 +2297,7 @@ export async function streamOpenAICompatible(
   const classified = classifyTask(rawUserPrompt);
   const turnTask: TaskKind = classified === 'reasoning' ? 'planning' : classified;
   const startModel = targetModel;
+  const startTier = tierOfModel(startModel, turnTask);
   let degradationNoted = false;
 
   // Tiered-routing guardrail state: the cheap loop model (Tier 1) is watched
@@ -2300,10 +2319,10 @@ export async function streamOpenAICompatible(
    * only the files it needs. */
   const buildHandoffBrief = (): string => {
     const topCalls = [...toolCallCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4)
-      .map(([k, n]) => `${k.split(':')[0]} ×${String(n)}`).join(', ') || 'none yet';
+      .map(([k, n]) => `${k.split(':')[0]} ×${n}`).join(', ') || 'none yet';
     const files = [...mutatedFiles].slice(0, 10).join(', ') || 'none yet';
-    const lastTool = [...openAiMessages].reverse().find((m: OpenAiMessage) => m.role === 'tool');
-    const lastResult = lastTool ? (lastTool.content || '').slice(0, 300) : '';
+    const lastTool = [...openAiMessages].reverse().find((m: any) => m.role === 'tool');
+    const lastResult = lastTool ? String(lastTool.content || '').slice(0, 300) : '';
     return `[HANDOFF BRIEF — continue from here; do NOT re-read everything. Files written so far: ${files}. Tool calls this turn: ${topCalls}. Last tool result (truncated): ${lastResult || 'none'}]`;
   };
 
@@ -2318,7 +2337,7 @@ export async function streamOpenAICompatible(
       degradationNoted = true;
       sendEvent({
         type: 'action',
-        action: `⚠️ Top-tier models hit their limits — continuing with a lighter model (${nextModel}, tier ${String(deg.toTier)}). The build continues; quality may be lower than the top tier.`,
+        action: `⚠️ Top-tier models hit their limits — continuing with a lighter model (${nextModel}, tier ${deg.toTier}). The build continues; quality may be lower than the top tier.`,
       });
     } else {
       sendEvent({ type: 'action', action: `⚡ Switching model to ${nextModel} (${reason})...` });
@@ -2328,15 +2347,15 @@ export async function streamOpenAICompatible(
   /** Watch one tool call for the escalation guardrail. Call after every tool
    * execution in this loop. Escalates to Hydrogen once when the cheap loop
    * model fails 3 tool calls in a row or repeats the same call 3 times. */
-  const noteToolCall = (toolName: string, args: unknown, toolResult: unknown): void => {
+  const noteToolCall = (toolName: string, args: any, toolResult: any): void => {
     if (usageLedger) addToolCall(usageLedger, false);
     const key = `${toolName}:${JSON.stringify(args || {})}`;
     toolCallCounts.set(key, (toolCallCounts.get(key) || 0) + 1);
-    const failed = Boolean(recordField(toolResult, 'error') || recordField(toolResult, 'success') === false);
+    const failed = Boolean(toolResult?.error || toolResult?.success === false);
     consecutiveToolFailures = failed ? consecutiveToolFailures + 1 : 0;
     if (['write_to_file', 'fileWrite', 'replace_file_content', 'fileEdit', 'multi_replace_file_content'].includes(toolName)) {
-      const fp = stringField(toolResult, 'cleanPath') || stringField(args, 'path') || stringField(args, 'filePath') || stringField(args, 'file') || '';
-      if (fp) mutatedFiles.add(fp);
+      const fp = toolResult?.cleanPath || args?.path || args?.filePath || args?.file || '';
+      if (fp) mutatedFiles.add(String(fp));
       // STEP 8 (P1): only successful writes grow the diff — a refused or
       // failed write changed nothing on disk.
       if (!failed) mutatedChars += writtenCharsForToolCall(toolName, args);
@@ -2347,9 +2366,8 @@ export async function streamOpenAICompatible(
     // today. (verificationDone / reviewed are declared just below this
     // closure — they are only read at call time, during rounds, so this is
     // safe.)
-    const modifiedFiles = arrayField(toolResult, 'modifiedFiles');
-    if (modifiedFiles && modifiedFiles.length) {
-      for (const f of modifiedFiles) mutatedFiles.add(String(f));
+    if (Array.isArray(toolResult?.modifiedFiles) && toolResult.modifiedFiles.length) {
+      for (const f of toolResult.modifiedFiles) mutatedFiles.add(String(f));
       didMutateFiles = true;
       verificationDone = false;
       reviewed = false;
@@ -2362,7 +2380,7 @@ export async function streamOpenAICompatible(
       escalatedToHydrogen = true;
       const why = repeated
         ? `the cheap loop model repeated the same tool call 3 times (${toolName})`
-        : `the cheap loop model failed ${String(consecutiveToolFailures)} tool calls in a row`;
+        : `the cheap loop model failed ${consecutiveToolFailures} tool calls in a row`;
       sendEvent({ type: 'action', action: `⬆️ Escalating to Hydrogen — ${why}. Hydrogen takes over the rest of this turn.` });
       const hydrogen = codingChain()[0] || 'gemini-4-hydrogen';
       switchModel(hydrogen, `escalated to Hydrogen: ${why}`);
@@ -2414,7 +2432,7 @@ export async function streamOpenAICompatible(
     const isFinalRound = toolsEnabled && round === maxRounds - 1;
     const sendToolsThisRound = toolsEnabled && !isFinalRound;
     const buildPayload = (useModel: string, useTools: boolean) => {
-      const payload: OpenAiChatPayload = {
+      const payload: any = {
         model: useModel,
         messages: openAiMessages,
         stream: true,
@@ -2444,8 +2462,8 @@ export async function streamOpenAICompatible(
     });
 
     if (!res.ok) {
-      const errorJson: unknown = await res.json().catch(() => null);
-      const msg = stringField(recordField(errorJson, 'error'), 'message') || `API error ${String(res.status)}: ${res.statusText}`;
+      const errorJson = await res.json().catch(() => null);
+      const msg = errorJson?.error?.message || `API error ${res.status}: ${res.statusText}`;
 
       const isToolsUnsupported =
         toolsEnabled &&
@@ -2455,7 +2473,7 @@ export async function streamOpenAICompatible(
           msg.toLowerCase().includes('support') ||
           msg.toLowerCase().includes('schema'));
 
-      const slugMatch = msg.match(/use this slug instead:\s*([a-zA-Z0-9_\-/:]+)/i);
+      const slugMatch = msg.match(/use this slug instead:\s*([a-zA-Z0-9_\-\/:]+)/i);
       const isModelUnavailable = msg.includes("unavailable for free") ||
         msg.includes("not available") ||
         msg.includes("No endpoints found") ||
@@ -2467,7 +2485,7 @@ export async function streamOpenAICompatible(
         toolsEnabled = false;
         openAiMessages[0] = {
           role: 'system',
-          content: (openAiMessages[0].content ?? '') + `\n\n[FALLBACK TOOL EXECUTION PROTOCOL]:
+          content: openAiMessages[0].content + `\n\n[FALLBACK TOOL EXECUTION PROTOCOL]:
 Native function calling is unavailable on this model. Whenever you need to call a tool (e.g. view_file, write_to_file, replace_file_content, compile_applet, lint_applet, omo_coordinate, set_up_firebase), output ONLY:
 <tool_call>{"name":"TOOL_NAME","arguments":{...}}</tool_call>
 The server will execute it immediately and send back the result so you can continue.`
@@ -2513,7 +2531,7 @@ The server will execute it immediately and send back the result so you can conti
         recordModelFailure(targetModel, res.status, res.headers.get('retry-after'), msg);
         const next = nextAfterFailure(targetModel, turnTask, 'openrouter');
         if (next) {
-          switchModel(next.model, `OpenRouter provider error (${String(res.status)})`);
+          switchModel(next.model, `OpenRouter provider error (${res.status})`);
           res = await fetch(endpoint, {
             method: 'POST',
             headers: {
@@ -2535,7 +2553,7 @@ The server will execute it immediately and send back the result so you can conti
         recordModelFailure(targetModel, res.status, res.headers.get('retry-after'), msg);
         const next = nextAfterFailure(targetModel, turnTask);
         if (next) {
-          switchModel(next.model, `FreeLLMAPI error (${String(res.status)})`);
+          switchModel(next.model, `FreeLLMAPI error (${res.status})`);
           res = await fetch(endpoint, {
             method: 'POST',
             headers: {
@@ -2565,9 +2583,10 @@ The server will execute it immediately and send back the result so you can conti
       }
 
       if (!res.ok) {
-        const secondError: unknown = await res.json().catch(() => null);
-        const finalMsg = stringField(recordField(secondError, 'error'), 'message') || msg;
-        const err = Object.assign(new Error(finalMsg), { status: res.status });
+        const secondError = await res.json().catch(() => null);
+        const finalMsg = secondError?.error?.message || msg;
+        const err = new Error(finalMsg);
+        (err as any).status = res.status;
         turnAbort.dispose();
         throw err;
       }
@@ -2585,7 +2604,7 @@ The server will execute it immediately and send back the result so you can conti
     let streamError: { message: string; status: number } | null = null;
     const toolCallsMap = new Map<number, { id: string; type: 'function'; function: { name: string; arguments: string } }>();
 
-    for (;;) {
+    while (true) {
       // H4: each read races a 60 s stall timer, and a Stop aborts the
       // in-flight read at once via turnAbort.signal (reader.cancel() then
       // ends the turn at the check after this loop — no tool call from a
@@ -2594,7 +2613,7 @@ The server will execute it immediately and send back the result so you can conti
       let readResult: ReadableStreamReadResult<Uint8Array>;
       try {
         readResult = await readStreamChunkWithStallTimeout(reader);
-      } catch (readErr: unknown) {
+      } catch (readErr: any) {
         // Break ONLY on a real user cancel — a 120 s wall-timeout abort
         // must throw (outer catch rotates to the next key), not end the
         // turn silently as if the model had finished.
@@ -2617,19 +2636,17 @@ The server will execute it immediately and send back the result so you can conti
         if (!trimmed || trimmed.startsWith(':')) continue;
         if (trimmed === 'data: [DONE]') continue;
         if (trimmed.startsWith('data: ')) {
-          let json: unknown = null;
+          let json: any = null;
           try {
             json = JSON.parse(trimmed.slice(6));
           } catch {
             continue;
           }
 
-          const errorRecord = recordField(json, 'error');
-          if (errorRecord) {
-            const metadataRecord = recordField(errorRecord, 'metadata');
+          if (json?.error) {
             streamError = {
-              message: stringField(errorRecord, 'message') || stringField(metadataRecord, 'raw') || 'Provider returned error',
-              status: Number(recordField(errorRecord, 'code') || 502),
+              message: json.error.message || json.error?.metadata?.raw || 'Provider returned error',
+              status: Number(json.error.code || 502),
             };
             break;
           }
@@ -2640,36 +2657,28 @@ The server will execute it immediately and send back the result so you can conti
           const sseUsage = parseSseUsageChunk(json);
           if (sseUsage) streamUsage = sseUsage;
 
-          const choiceDelta = recordField(arrayField(json, 'choices')?.[0], 'delta');
+          const choiceDelta = json.choices?.[0]?.delta;
           if (!choiceDelta) continue;
 
-          const deltaContent = recordField(choiceDelta, 'content');
-          if (typeof deltaContent === 'string' && deltaContent.length > 0) {
-            roundText += deltaContent;
+          if (typeof choiceDelta.content === 'string' && choiceDelta.content.length > 0) {
+            roundText += choiceDelta.content;
             const previewText = (committedText ? committedText + '\n\n' : '') + getSafeStreamableText(roundText);
             if (previewText.trim()) {
               sendEvent({ type: 'text', text: previewText });
             }
           }
 
-          const toolCallsField = recordField(choiceDelta, 'tool_calls');
-          if (Array.isArray(toolCallsField)) {
-            const toolCallsList: unknown[] = toolCallsField;
-            for (const tc of toolCallsList) {
-              if (!isRecord(tc)) continue;
+          if (Array.isArray(choiceDelta.tool_calls)) {
+            for (const tc of choiceDelta.tool_calls) {
               const idx = typeof tc.index === 'number' ? tc.index : 0;
               const existing = toolCallsMap.get(idx) || {
-                id: stringField(tc, 'id') || `call_${String(round)}_${String(idx)}_${String(Date.now())}`,
+                id: tc.id || `call_${round}_${idx}_${Date.now()}`,
                 type: 'function' as const,
                 function: { name: '', arguments: '' },
               };
-              const tcId = stringField(tc, 'id');
-              if (tcId) existing.id = tcId;
-              const fnObj = recordField(tc, 'function');
-              const fnName = stringField(fnObj, 'name');
-              if (fnName) existing.function.name += fnName;
-              const fnArgs = stringField(fnObj, 'arguments');
-              if (fnArgs) existing.function.arguments += fnArgs;
+              if (tc.id) existing.id = tc.id;
+              if (tc.function?.name) existing.function.name += tc.function.name;
+              if (tc.function?.arguments) existing.function.arguments += tc.function.arguments;
               toolCallsMap.set(idx, existing);
             }
           }
@@ -2700,7 +2709,7 @@ The server will execute it immediately and send back the result so you can conti
         recordModelFailure(targetModel, streamError.status, null, streamError.message);
         const next = nextAfterFailure(targetModel, turnTask, 'openrouter');
         if (round < 4 && next) {
-          switchModel(next.model, `OpenRouter provider error (${String(streamError.status)})`);
+          switchModel(next.model, `OpenRouter provider error (${streamError.status})`);
           continue;
         }
       }
@@ -2714,7 +2723,7 @@ The server will execute it immediately and send back the result so you can conti
         recordModelFailure(targetModel, streamError.status, null, streamError.message);
         const next = nextAfterFailure(targetModel, turnTask);
         if (round < 4 && next) {
-          switchModel(next.model, `FreeLLMAPI stream error (${String(streamError.status)})`);
+          switchModel(next.model, `FreeLLMAPI stream error (${streamError.status})`);
           continue;
         }
         const strategies = FREELLMAPI_AUTO_STRATEGIES.filter(m => m !== targetModel);
@@ -2724,7 +2733,8 @@ The server will execute it immediately and send back the result so you can conti
         }
       }
 
-      const err = Object.assign(new Error(streamError.message), { status: streamError.status });
+      const err = new Error(streamError.message);
+      (err as any).status = streamError.status;
       throw err;
     }
 
@@ -2750,7 +2760,7 @@ The server will execute it immediately and send back the result so you can conti
       });
 
       for (const tc of nativeCalls) {
-        let parsedArgs: unknown = {};
+        let parsedArgs: any = {};
         try {
           parsedArgs = tc.function.arguments ? JSON.parse(tc.function.arguments) : {};
         } catch {
@@ -2773,7 +2783,7 @@ The server will execute it immediately and send back the result so you can conti
           verificationDone = false;
           reviewed = false;
         }
-        const toolResult: unknown = await executeToolWithLiveEvents(toolName, parsedArgs, sendEvent, execCtx);
+        const toolResult = await executeToolWithLiveEvents(toolName, parsedArgs, sendEvent, execCtx);
         noteToolCall(toolName, parsedArgs, toolResult);
         openAiMessages.push({
           role: 'tool',
@@ -2791,7 +2801,7 @@ The server will execute it immediately and send back the result so you can conti
         role: 'assistant',
         content: roundText,
       });
-      const resultSummaries: Array<{ tool: string; result: unknown }> = [];
+      const resultSummaries: any[] = [];
       for (const tc of textParsedCalls) {
         if (PLAN_TOOLS.has(tc.name)) planCompleted = true;
         if (requiresImplementation && !planCompleted && FILE_WRITE_TOOL_NAMES.has(tc.name)) {
@@ -2803,7 +2813,7 @@ The server will execute it immediately and send back the result so you can conti
           verificationDone = false;
           reviewed = false;
         }
-        const toolResult: unknown = await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
+        const toolResult = await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
         noteToolCall(tc.name, tc.args, toolResult);
         resultSummaries.push({ tool: tc.name, result: truncateToolOutput(toolResult) });
       }
@@ -2828,7 +2838,7 @@ The server will execute it immediately and send back the result so you can conti
       if (streamUsage) {
         addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, provider: trackedKey?.provider, keyName: trackedKey?.name, tier: costTierOfModel(targetModel), promptTokens: streamUsage.promptTokens, completionTokens: streamUsage.completionTokens, estimated: false, note: 'provider-reported stream usage' });
       } else {
-        addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, provider: trackedKey?.provider, keyName: trackedKey?.name, tier: costTierOfModel(targetModel), promptTokens: estimateTokens(JSON.stringify(openAiMessages).slice(-20000)) + (toolsSentThisRound ? toolsSchemaTokens : 0), completionTokens: estimateTokens(roundText), estimated: true, note: toolsSentThisRound ? `estimate, incl. ~${String(toolsSchemaTokens)} tool-schema tokens` : 'estimate (no usage reported by provider)' });
+        addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, provider: trackedKey?.provider, keyName: trackedKey?.name, tier: costTierOfModel(targetModel), promptTokens: estimateTokens(JSON.stringify(openAiMessages).slice(-20000)) + (toolsSentThisRound ? toolsSchemaTokens : 0), completionTokens: estimateTokens(roundText), estimated: true, note: toolsSentThisRound ? `estimate, incl. ~${toolsSchemaTokens} tool-schema tokens` : 'estimate (no usage reported by provider)' });
       }
     }
     syncCheckpoint();
@@ -2888,8 +2898,8 @@ The server will execute it immediately and send back the result so you can conti
           verificationFailedThisTurn = true;
           repairRounds++;
           openAiMessages.push({ role: 'assistant', content: roundText || 'Verifying build.' });
-          openAiMessages.push({ role: 'user', content: `[BUILD VERIFICATION FAILED — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.` });
-          sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
+          openAiMessages.push({ role: 'user', content: `[BUILD VERIFICATION FAILED — repair round ${repairRounds}/${MAX_REPAIR_ROUNDS}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.` });
+          sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${repairRounds}...` });
           continue;
         }
         verificationDone = true;
@@ -2919,7 +2929,7 @@ The server will execute it immediately and send back the result so you can conti
           isFirstBuildOfSession: systemOptions.isFirstBuildOfSession ?? false,
         });
         if (!gate.run) {
-          sendEvent({ type: 'action', action: `⏭️ Reviewer skipped — small clean build (${String(mutatedChars)} chars in ${String(mutatedFiles.size)} file(s), verification passed first try).` });
+          sendEvent({ type: 'action', action: `⏭️ Reviewer skipped — small clean build (${mutatedChars} chars in ${mutatedFiles.size} file(s), verification passed first try).` });
         } else {
           if (teamEnabled) sendEvent({ type: 'agent_status', agent: 'reviewer', status: 'working' });
           const brief = await buildReviewBrief(systemOptions.sessionId, rawUserPrompt);
@@ -2929,8 +2939,8 @@ The server will execute it immediately and send back the result so you can conti
             lastFailureForLesson = `Reviewer: ${review.findings.slice(0, 300)}`;
             repairRounds++;
             openAiMessages.push({ role: 'assistant', content: roundText || 'Reviewing build.' });
-            openAiMessages.push({ role: 'user', content: `[REVIEWER PASS — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n${review.findings}\nFix every issue above in the workspace files with the file tools, then stop.` });
-            sendEvent({ type: 'action', action: `🔍 Reviewer found issues — repair round ${String(repairRounds)}...` });
+            openAiMessages.push({ role: 'user', content: `[REVIEWER PASS — repair round ${repairRounds}/${MAX_REPAIR_ROUNDS}]:\n${review.findings}\nFix every issue above in the workspace files with the file tools, then stop.` });
+            sendEvent({ type: 'action', action: `🔍 Reviewer found issues — repair round ${repairRounds}...` });
             continue;
           }
         }
@@ -2953,7 +2963,7 @@ The server will execute it immediately and send back the result so you can conti
     }
   }
   if (didMutateFiles && !verificationDone && lastVerificationBrief) {
-    committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(MAX_REPAIR_ROUNDS)} repair rounds — ${lastVerificationBrief}]`;
+    committedText += `\n\n[⚠️ Note: live preview verification still failing after ${MAX_REPAIR_ROUNDS} repair rounds — ${lastVerificationBrief}]`;
   }
 
   // FIX (2026-11-27): an empty model reply used to be returned as success,
@@ -2979,10 +2989,10 @@ export async function runGeminiAgentLoop(
   targetModel: string,
   mode: string,
   systemOptions: SystemInstructionOptions,
-  history: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>,
+  history: any[],
   lastMessage: string,
   rawUserPrompt: string,
-  sendEvent: (data: unknown) => void,
+  sendEvent: (data: any) => void,
   execCtx: ToolExecutionContext,
   trackedKey?: KeyConfig,
   allowTools: boolean = true,
@@ -3013,7 +3023,7 @@ export async function runGeminiAgentLoop(
   // the last tool results — the next key continues from there instead of
   // re-doing the work. Files already written stay on disk either way.
   const mutatedFiles = new Set<string>(checkpoint?.mutatedFiles ?? []);
-  let nextPayload: string | GeminiFunctionResponse[] = lastMessage;
+  let nextPayload: any = lastMessage;
   let committedText = checkpoint?.committedText ?? '';
   let didMutateFiles = checkpoint?.didMutateFiles ?? false;
   let calledAnyTool = checkpoint?.calledAnyTool ?? false;
@@ -3084,7 +3094,7 @@ export async function runGeminiAgentLoop(
     // httpOptions.timeout (120 s) and abortSignal (Stop) live there.
     // The config replaces the chat config wholesale, so tools must be
     // repeated on non-final rounds or the model would get no tools at all.
-    const roundConfig: GenerateContentConfig = {
+    const roundConfig: any = {
       systemInstruction,
       maxOutputTokens: AGENT_LOOP_MAX_OUTPUT_TOKENS,
       httpOptions: { timeout: 120_000 },
@@ -3093,7 +3103,7 @@ export async function runGeminiAgentLoop(
     };
     const currentResult = await chat.sendMessageStream({ message: nextPayload, config: roundConfig });
     let roundText = '';
-    const functionCalls: FunctionCall[] = [];
+    const functionCalls: any[] = [];
     // M5: this round's usage (last non-null usageMetadata wins within the
     // round — folded into the turn totals after the chunk loop).
     let roundPromptTokens = 0;
@@ -3104,15 +3114,15 @@ export async function runGeminiAgentLoop(
     // turnAbort.signal — a stalled provider used to hang the turn forever.
     const streamIter = currentResult[Symbol.asyncIterator]();
     for (;;) {
-      let iterResult: IteratorResult<GenerateContentResponse>;
+      let iterResult: IteratorResult<any>;
       let stallTimer: ReturnType<typeof setTimeout> | undefined = undefined;
       try {
         const stall = new Promise<never>((_, reject) => {
           stallTimer = setTimeout(() => { reject(new Error('Gemini stream stalled — no chunk for 60s')); }, 60_000);
-          stallTimer.unref();
+          stallTimer.unref?.();
         });
         iterResult = await Promise.race([streamIter.next(), stall]);
-      } catch (chunkErr: unknown) {
+      } catch (chunkErr: any) {
         // Break ONLY on a real user cancel — a 120 s wall-timeout abort
         // must throw (outer catch rotates to the next key), not end the
         // turn silently as if the model had finished.
@@ -3120,14 +3130,14 @@ export async function runGeminiAgentLoop(
         turnAbort.dispose();
         throw chunkErr;
       } finally {
-        clearTimeout(stallTimer);
+        if (stallTimer) clearTimeout(stallTimer);
       }
       if (iterResult.done) break;
       const chunk = iterResult.value;
       // STEP 15 (b) / M5: capture provider-reported usage when the SDK
       // reports it (usageMetadata on the final chunk). Last non-null wins
       // within this round.
-      const usageMeta = chunk.usageMetadata;
+      const usageMeta: any = (chunk)?.usageMetadata;
       if (usageMeta && typeof usageMeta.promptTokenCount === 'number') {
         roundPromptTokens = usageMeta.promptTokenCount;
         roundCompletionTokens = typeof usageMeta.candidatesTokenCount === 'number' ? usageMeta.candidatesTokenCount : 0;
@@ -3165,7 +3175,7 @@ export async function runGeminiAgentLoop(
       // H3: plan-first (mirror streamOpenAICompatible) — a plan step in
       // the SAME batch counts, so pre-scan before executing anything.
       for (const call of functionCalls) {
-        if (call.name && PLAN_TOOLS.has(call.name)) planCompleted = true;
+        if (PLAN_TOOLS.has(call.name)) planCompleted = true;
       }
       const toolResponses = await Promise.all(
         functionCalls.map(async (call) => {
@@ -3184,14 +3194,14 @@ export async function runGeminiAgentLoop(
             didMutateFiles = true;
             verificationDone = false;
           }
-          const toolResult: unknown = await executeToolWithLiveEvents(call.name, call.args, sendEvent, execCtx);
-          const fp = stringField(toolResult, 'cleanPath') || stringField(call.args, 'TargetFile') || stringField(call.args, 'filePath') || stringField(call.args, 'path') || '';
-          if (fp) mutatedFiles.add(fp);
+          const toolResult = await executeToolWithLiveEvents(call.name, call.args, sendEvent, execCtx);
+          const fp = (toolResult)?.cleanPath || call.args?.TargetFile || call.args?.filePath || call.args?.path || '';
+          if (fp) mutatedFiles.add(String(fp));
           // Parallel build: files the background coders wrote (attached to
           // the omo_coordinate result as modifiedFiles) count as mutations
           // for the checkpoint, so verify / reviewer see the merged result.
-          const pbFiles = arrayField(toolResult, 'modifiedFiles');
-          if (pbFiles && pbFiles.length) {
+          const pbFiles = (toolResult)?.modifiedFiles;
+          if (Array.isArray(pbFiles) && pbFiles.length) {
             didMutateFiles = true;
             verificationDone = false;
             for (const f of pbFiles) mutatedFiles.add(String(f));
@@ -3204,7 +3214,7 @@ export async function runGeminiAgentLoop(
           };
         })
       );
-      const validResponses = toolResponses.filter((r): r is GeminiFunctionResponse => r !== null);
+      const validResponses = toolResponses.filter(Boolean);
       if (validResponses.length === 0) break;
       nextPayload = validResponses;
       geminiHasProgress = true;
@@ -3215,7 +3225,7 @@ export async function runGeminiAgentLoop(
 
     if (textParsedCalls.length > 0) {
       calledAnyTool = true;
-      const results: Array<{ tool: string; result: unknown }> = [];
+      const results: any[] = [];
       for (const tc of textParsedCalls) {
         if (PLAN_TOOLS.has(tc.name)) planCompleted = true;
         // H3: plan-first (mirror streamOpenAICompatible) — refuse the
@@ -3229,12 +3239,12 @@ export async function runGeminiAgentLoop(
           didMutateFiles = true;
           verificationDone = false;
         }
-        const toolResult: unknown = await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
-        const fp = stringField(toolResult, 'cleanPath') || stringField(tc.args, 'TargetFile') || stringField(tc.args, 'filePath') || stringField(tc.args, 'path') || '';
-        if (fp) mutatedFiles.add(fp);
+        const toolResult = await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
+        const fp = (toolResult)?.cleanPath || tc.args?.TargetFile || tc.args?.filePath || tc.args?.path || '';
+        if (fp) mutatedFiles.add(String(fp));
         // Parallel build: see the functionCalls branch above.
-        const pbFiles = arrayField(toolResult, 'modifiedFiles');
-        if (pbFiles && pbFiles.length) {
+        const pbFiles = (toolResult)?.modifiedFiles;
+        if (Array.isArray(pbFiles) && pbFiles.length) {
           didMutateFiles = true;
           verificationDone = false;
           for (const f of pbFiles) mutatedFiles.add(String(f));
@@ -3277,18 +3287,17 @@ export async function runGeminiAgentLoop(
       const previewTarget = systemOptions.sessionId
         ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
         : '/projects/index.html';
-      // NOTE: no `if (!verificationDone)` guard here — verificationDone is
-      // only ever set true inside this block, right before the `break`
-      // below, so on every reachable path it is still false at this point.
-      const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
-      if (!verification.ok) {
-        lastVerificationBrief = verification.brief;
-        repairRounds++;
-        nextPayload = `[BUILD VERIFICATION FAILED — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.`;
-        sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
-        continue;
+      if (!verificationDone) {
+        const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
+        if (!verification.ok) {
+          lastVerificationBrief = verification.brief;
+          repairRounds++;
+          nextPayload = `[BUILD VERIFICATION FAILED — repair round ${repairRounds}/${MAX_REPAIR_ROUNDS}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.`;
+          sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${repairRounds}...` });
+          continue;
+        }
+        verificationDone = true;
       }
-      verificationDone = true;
     }
 
     break;
@@ -3309,7 +3318,7 @@ export async function runGeminiAgentLoop(
     }
   }
   if (didMutateFiles && !verificationDone && lastVerificationBrief) {
-    committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(MAX_REPAIR_ROUNDS)} repair rounds — ${lastVerificationBrief}]`;
+    committedText += `\n\n[⚠️ Note: live preview verification still failing after ${MAX_REPAIR_ROUNDS} repair rounds — ${lastVerificationBrief}]`;
   }
 
   // Usage ledger (aggregate for the direct-Gemini loop). STEP 15 (b):
@@ -3324,7 +3333,7 @@ export async function runGeminiAgentLoop(
     if (geminiPromptTokens > 0 || geminiCompletionTokens > 0) {
       addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, tier: costTierOfModel(targetModel), promptTokens: geminiPromptTokens, completionTokens: geminiCompletionTokens, estimated: false, note: 'direct Gemini loop (aggregate, provider-reported; prompt=max across rounds, completion=sum across rounds)' });
     } else {
-      addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, tier: costTierOfModel(targetModel), promptTokens: estimateTokens(JSON.stringify(history).slice(-20000) + lastMessage) + (allowTools ? schemaTokens : 0), completionTokens: estimateTokens(committedText), estimated: true, note: `direct Gemini loop (aggregate estimate, incl. ~${String(schemaTokens)} tool-schema tokens)` });
+      addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, tier: costTierOfModel(targetModel), promptTokens: estimateTokens(JSON.stringify(history).slice(-20000) + lastMessage) + (allowTools ? schemaTokens : 0), completionTokens: estimateTokens(committedText), estimated: true, note: `direct Gemini loop (aggregate estimate, incl. ~${schemaTokens} tool-schema tokens)` });
     }
   }
   // FIX (2026-11-27): see the same guard in streamOpenAICompatible — an
@@ -3342,68 +3351,36 @@ export async function runGeminiAgentLoop(
 
 // Orchestrated Chat Execution with Multi-Key Failover and Smart Rotation
 // --- Tier 0 direct-command handlers (zero model calls) ---------------------
-// Local type-narrowing helpers for this section of the file: tool results,
-// fetch JSON and catch values arrive as `unknown` and are narrowed here
-// with real runtime checks instead of `as` casts.
-// (isRecord / errorMessage are defined once near the top of the file and
-// reused here — duplicates removed during the wave-3 merge.)
-/** Mirrors `String(err?.message || err)` for unknown catch values, except
- * that values with no usable message become '' instead of
- * '[object Object]'. */
-function errorText(err: unknown): string {
-  if (isRecord(err)) {
-    const m = err.message;
-    if (typeof m === 'string' && m) return m;
-    if (typeof m === 'number' || typeof m === 'boolean' || typeof m === 'bigint') return String(m);
-  }
-  if (typeof err === 'string') return err;
-  if (err instanceof Error) return err.message || err.name;
-  if (typeof err === 'number' || typeof err === 'boolean' || typeof err === 'bigint') return String(err);
-  return '';
-}
-
-/** Narrow an unknown value to a live-browser tab list (max 4, id required). */
-function asLiveTabArray(value: unknown): Array<{ id: string; url?: string }> {
-  if (!Array.isArray(value)) return [];
-  const out: Array<{ id: string; url?: string }> = [];
-  for (const t of value) {
-    if (isRecord(t) && typeof t.id === 'string') {
-      out.push({ id: t.id, url: typeof t.url === 'string' ? t.url : undefined });
-    }
-  }
-  return out.slice(0, 4);
-}
-
 async function runLocalDirectCommand(tool: string, sessionId?: string): Promise<string> {
   switch (tool) {
     case 'list_projects': {
       const ps = await listProjects();
       if (!ps.length) return 'No projects yet. Build a site first — it will appear here.';
-      return 'Your projects:\n' + ps.map((p) => `- ${p.title} (${String(p.files)} files, ${String(Math.round(p.sizeBytes / 1024))} KB) — ${p.url}`).join('\n');
+      return 'Your projects:\n' + ps.map((p) => `- ${p.title} (${p.files} files, ${Math.round(p.sizeBytes / 1024)} KB) — ${p.url}`).join('\n');
     }
     case 'list_chats': {
       const cs = await listChats();
       if (!cs.length) return 'No past chats yet.';
-      return 'Past chats:\n' + cs.map((c) => `- ${c.title} (${String(c.messageCount)} messages${c.hasProject ? ', has project' : ''})`).join('\n');
+      return 'Past chats:\n' + cs.map((c) => `- ${c.title} (${c.messageCount} messages${c.hasProject ? ', has project' : ''})`).join('\n');
     }
     case 'show_memory':
       return readUserMemory();
     case 'show_usage': {
       const s = sessionUsageSummary(sessionId || 'default');
       if (!s) return 'No usage recorded yet this session.';
-      return `Usage this session (${String(s.turns)} turns): ${String(s.requests)} requests, ${String(s.totalTokens)} tokens, ${String(s.toolCalls)} tool calls (${String(s.toolCacheHits)} served from cache), ${String(s.directTurns)} direct (zero-cost) turns.`;
+      return `Usage this session (${s.turns} turns): ${s.requests} requests, ${s.totalTokens} tokens, ${s.toolCalls} tool calls (${s.toolCacheHits} served from cache), ${s.directTurns} direct (zero-cost) turns.`;
     }
     case 'list_skills':
-      return `Skills (${String(CODING_SKILLS_REGISTRY.length)}):\n` + CODING_SKILLS_REGISTRY.map((sk) => `- ${sk.name}: ${sk.description}`).join('\n');
+      return `Skills (${CODING_SKILLS_REGISTRY.length}):\n` + CODING_SKILLS_REGISTRY.map((sk) => `- ${sk.name}: ${sk.description}`).join('\n');
     default:
       return `Unknown direct command: ${tool}`;
   }
 }
 
-function formatDirectResult(tool: string, result: unknown): string {
+function formatDirectResult(tool: string, result: any): string {
   if (typeof result === 'string') return result.slice(0, 8000);
-  if (isRecord(result) && typeof result.content === 'string') return result.content.slice(0, 8000);
-  if (isRecord(result) && typeof result.message === 'string' && result.error) return result.message.slice(0, 2000);
+  if (result && typeof result.content === 'string') return result.content.slice(0, 8000);
+  if (result && typeof result.message === 'string' && result.error) return result.message.slice(0, 2000);
   const text = JSON.stringify(result, null, 2) || '';
   return text.slice(0, 8000);
 }
@@ -3421,7 +3398,7 @@ export function isNetworkErrorMessage(msg: string): boolean {
 
 export async function handleOrchestratedChat(
   req: { 
-    messages: unknown[]; 
+    messages: any[]; 
     mode?: string; 
     userKeys?: KeyConfig[]; 
     keys?: KeyConfig[];
@@ -3465,7 +3442,7 @@ export async function handleOrchestratedChat(
   const heartbeat = setInterval(() => {
     try { res.write(': ping\n\n'); } catch { /* client gone — 'close' clears below */ }
   }, 15000);
-  heartbeat.unref();
+  heartbeat.unref?.();
   // Take over / Stop: if the client disconnects mid-turn (the frontend
   // aborts its fetch when the user hits Stop / Take over), the turn is
   // cancelled so the loops stop issuing tool calls at the next round
@@ -3475,10 +3452,10 @@ export async function handleOrchestratedChat(
   res.on('finish', () => { responseFinished = true; clearInterval(heartbeat); });
   res.on('close', () => {
     clearInterval(heartbeat);
-    if (!responseFinished) cancelTurn(req.sessionId || '');
+    if (!responseFinished) cancelTurn((req as any)?.sessionId || '');
   });
 
-  const sendEvent = (data: unknown) => {
+  const sendEvent = (data: any) => {
     res.write(`data: ${JSON.stringify(data)}\n\n`);
   };
 
@@ -3565,12 +3542,10 @@ export async function handleOrchestratedChat(
   // prepended after the intent gate (only turns that reach a model loop
   // pay for a summary call — casual turns send no history at all).
   const { recent: recentMessages, dropped: droppedMessages } = splitHistoryWindow(messagesForHistory);
-  let messagesForModel: unknown[] = recentMessages;
+  let messagesForModel: any[] = recentMessages;
 
   // Extract and sanitize messages once
-  const preparedHistory = prepareGeminiHistoryAndLastMessage(messagesForModel);
-  let history = preparedHistory.history;
-  const initialLastMessage = preparedHistory.lastMessage;
+  let { history, lastMessage: initialLastMessage } = prepareGeminiHistoryAndLastMessage(messagesForModel);
   let lastMessage = initialLastMessage;
 
   // (STEP 17: vision moved below — after the intent gate — so casual and
@@ -3596,16 +3571,16 @@ export async function handleOrchestratedChat(
         // the Browser tab (same event the agent loop emits for browser_*
         // tools). The reply is a short confirmation in the user's language.
         const browserExecCtx: ToolExecutionContext = { sessionId };
-        const browserResult: unknown = await executeServerTool('browser_goto', direct.args, (a) => { sendEvent({ type: 'action', action: a }); }, browserExecCtx);
+        const browserResult = await executeServerTool('browser_goto', direct.args, (a) => { sendEvent({ type: 'action', action: a }); }, browserExecCtx);
         const isBn = /[\u0980-\u09FF]/.test(initialLastMessage);
-        const targetUrl = typeof direct.args.url === 'string' ? direct.args.url : '';
-        if (isRecord(browserResult) && browserResult.liveSessionId) {
-          sendEvent({ type: 'live_browser', sessionId: browserResult.liveSessionId, url: browserResult.liveSessionUrl || targetUrl });
+        const targetUrl = String((direct.args as any)?.url || '');
+        if (browserResult && typeof browserResult === 'object' && (browserResult).liveSessionId) {
+          sendEvent({ type: 'live_browser', sessionId: (browserResult).liveSessionId, url: (browserResult).liveSessionUrl || targetUrl });
         }
-        if (isRecord(browserResult) && browserResult.error) {
+        if (browserResult && typeof browserResult === 'object' && (browserResult).error) {
           resultText = isBn
-            ? `⚠️ ব্রাউজারে খুলতে পারিনি: ${errorText(browserResult.error).slice(0, 300)}`
-            : `⚠️ Could not open in the browser: ${errorText(browserResult.error).slice(0, 300)}`;
+            ? `⚠️ ব্রাউজারে খুলতে পারিনি: ${String((browserResult).error).slice(0, 300)}`
+            : `⚠️ Could not open in the browser: ${String((browserResult).error).slice(0, 300)}`;
         } else {
           resultText = isBn
             ? `✅ ব্রাউজার ট্যাবে খোলা হয়েছে: ${targetUrl}`
@@ -3617,7 +3592,7 @@ export async function handleOrchestratedChat(
           servedFromCache = true;
           resultText = formatDirectResult(direct.tool, cached.result);
         } else {
-          const result: unknown = await executeServerTool(direct.tool, direct.args, (a) => { sendEvent({ type: 'action', action: a }); }, { sessionId });
+          const result = await executeServerTool(direct.tool, direct.args, (a) => { sendEvent({ type: 'action', action: a }); }, { sessionId });
           await setCachedToolResult(direct.tool, direct.args, result);
           resultText = formatDirectResult(direct.tool, result);
         }
@@ -3628,8 +3603,8 @@ export async function handleOrchestratedChat(
       sendEvent({ type: 'text', text: resultText });
       finalAssistantText = resultText;
       sendEvent({ type: 'done', fullText: resultText, direct: true, apiCalls: 0, model: null });
-    } catch (err: unknown) {
-      sendEvent({ type: 'error', error: `Direct command failed: ${errorText(err).slice(0, 200)}` });
+    } catch (err: any) {
+      sendEvent({ type: 'error', error: `Direct command failed: ${String(err?.message || err).slice(0, 200)}` });
     }
     await saveChatTurn(sessionId || 'default', initialLastMessage, finalAssistantText || '(direct command)').catch(() => {});
     // S1: a direct command may edit project files (applyDirectEdit) — snapshot the result.
@@ -3662,13 +3637,12 @@ export async function handleOrchestratedChat(
     const isBn = /[\u0980-\u09FF]/.test(initialLastMessage);
     try {
       const bwCtx: ToolExecutionContext = { sessionId };
-      const gotoResult: unknown = await executeServerTool('browser_goto', { url: browserWork.url }, (a) => { sendEvent({ type: 'action', action: a }); }, bwCtx);
-      const gotoResultRecord = isRecord(gotoResult) ? gotoResult : null;
-      if (!gotoResult || gotoResultRecord?.error || typeof gotoResultRecord?.liveSessionId !== 'string') {
-        throw new Error(errorText(gotoResultRecord?.error) || 'live browser session could not be started');
+      const gotoResult: any = await executeServerTool('browser_goto', { url: browserWork.url }, (a) => { sendEvent({ type: 'action', action: a }); }, bwCtx);
+      if (!gotoResult || gotoResult.error || !gotoResult.liveSessionId) {
+        throw new Error(String(gotoResult?.error || 'live browser session could not be started'));
       }
-      browserWorkLiveSessionId = gotoResultRecord.liveSessionId;
-      sendEvent({ type: 'live_browser', sessionId: browserWorkLiveSessionId, url: gotoResultRecord.liveSessionUrl || browserWork.url });
+      browserWorkLiveSessionId = gotoResult.liveSessionId as string;
+      sendEvent({ type: 'live_browser', sessionId: browserWorkLiveSessionId, url: gotoResult.liveSessionUrl || browserWork.url });
       const openedNote = browserWork.resolvedVia === 'search-page'
         ? (isBn ? `🌐 ব্রাউজার খোলা হয়েছে: ${browserWork.site}-এর সার্চ পেজ — ঠিক সাইটটা খুঁজে সেখানেই কাজ করছি।` : `🌐 Live browser opened: search page for ${browserWork.site} — finding the right site and working there.`)
         : browserWork.resolvedVia === 'guess'
@@ -3691,17 +3665,17 @@ export async function handleOrchestratedChat(
       // missing view never blocks the turn).
       try {
         const frame = await getLiveFrame(browserWorkLiveSessionId);
-        const b64 = (frame.image || '').replace(/^data:image\/\w+;base64,/, '');
+        const b64 = String(frame.image || '').replace(/^data:image\/\w+;base64,/, '');
         if (b64 && Math.floor(b64.length * 0.75) <= LIVE_VIEW_MAX_FRAME_BYTES) {
           const view = await describeLiveView(b64, browserWork.action);
-          if (view.text) {
+          if (view?.text) {
             lastMessage += `\n\n[LIVE VIEW — what is visible in the browser right now:\n${view.text.slice(0, 1200)}]`;
             addLlmStep(usageLedger, { kind: 'vision', agent: 'vision', model: view.model, tier: costTierOfModel(view.model), promptTokens: view.usage?.prompt_tokens ?? 1000, completionTokens: view.usage?.completion_tokens ?? estimateTokens(view.text), estimated: !view.usage, note: 'live view on browser open' });
           }
         }
       } catch { /* no initial view — the model drives from tool results */ }
-    } catch (err: unknown) {
-      const why = errorText(err).slice(0, 300);
+    } catch (err: any) {
+      const why = String(err?.message || err).slice(0, 300);
       const errText = isBn
         ? `⚠️ ব্রাউজার খুলতে পারিনি: ${why}`
         : `⚠️ Could not open the browser: ${why}`;
@@ -3795,20 +3769,23 @@ export async function handleOrchestratedChat(
       const { brief, model, usage: visionUsage } = await describeImage(imageBase64, imageMime || 'image/jpeg');
       lastMessage += `\n\n[IMAGE DESIGN BRIEF — the user uploaded a design image. Build a site matching this design:\n${brief}]`;
       addLlmStep(usageLedger, { kind: 'vision', agent: 'vision', model, tier: costTierOfModel(model), promptTokens: visionUsage?.prompt_tokens ?? 1000, completionTokens: visionUsage?.completion_tokens ?? estimateTokens(brief), estimated: !visionUsage, note: visionUsage ? 'vision description (provider-reported)' : 'vision description (image tokens estimated)' });
-    } catch (err: unknown) {
-      sendEvent({ type: 'action', action: `⚠️ Could not describe the uploaded image (${errorText(err).slice(0, 120)}). Building from your text instead.` });
+    } catch (err: any) {
+      sendEvent({ type: 'action', action: `⚠️ Could not describe the uploaded image (${String(err?.message || err).slice(0, 120)}). Building from your text instead.` });
     }
   }
   if (isConversationalPrompt) {
     try {
-      const mem = (systemOptions.memory || '').slice(0, 1500);
+      // Persona base prompt REPLACES the old first-1500-chars-of-memory.md
+      // injection: it already carries the durable facts (memory.md bullets
+      // + cloud userFacts) plus the identity line and voice rules.
+      // Cheap chain only (chatChain) — casual/chat never uses Hydrogen.
       // STEP 17 (P2/F6): answer from `lastMessage`, not the raw user text —
       // when this casual turn asked about an uploaded image, the vision
       // brief was appended to `lastMessage` above and the cheap model needs
       // it to answer (it cannot see the image). With no image the two are
       // identical, so plain casual turns are unchanged.
       const { text, model, usage } = await chatOnce({
-        system: CASUAL_SYSTEM + (mem ? `\n\nUSER MEMORY (durable facts):\n${mem}` : ''),
+        system: await getCasualSystem(sessionId),
         user: lastMessage,
         chain: chatChain(),
         maxTokens: 800,
@@ -3827,17 +3804,23 @@ export async function handleOrchestratedChat(
       finalAssistantText = text;
       sendEvent({ type: 'done', fullText: text, model, direct: false, apiCalls: 1 });
       await saveChatTurn(sessionId || 'default', initialLastMessage, text).catch(() => {});
+      // Per-chat memory: casual turn with no work records nothing — only
+      // the turn counter (chat file) advances; a due summary refresh may
+      // still run inside recordChatTurn. Fire-and-forget, never blocks.
+      if (sessionId) {
+        recordChatTurn(sessionId, { userText: initialLastMessage, assistantText: text }).catch(() => {});
+      }
       const totals = usageTotals(usageLedger);
       recordTurnUsage(sessionId || 'default', totals, usageLedger.startedAt);
       sendEvent({ type: 'usage_summary', usage: totals });
       res.end();
       return;
-    } catch (err: unknown) {
+    } catch (err: any) {
       // No provider keys at all: answer in Bengali and stop — do NOT fall
       // through to the agent loop (it would fail the same way, and the user
       // would see a misleading rotation error instead of the real cause).
-      const msg = errorMessage(err);
-      if ((isRecord(err) && err.code === NO_PROVIDER_KEYS_CODE) || msg.includes('কোনো API key বসানো হয়নি')) {
+      const msg = String(err?.message || '');
+      if (err?.code === NO_PROVIDER_KEYS_CODE || msg.includes('কোনো API key বসানো হয়নি')) {
         sendEvent({ type: 'text', text: NO_PROVIDER_KEYS_MESSAGE });
         finalAssistantText = NO_PROVIDER_KEYS_MESSAGE;
         sendEvent({ type: 'done', fullText: NO_PROVIDER_KEYS_MESSAGE, direct: true, apiCalls: 0 });
@@ -3874,6 +3857,29 @@ export async function handleOrchestratedChat(
   const allowTools = !isConversationalPrompt;
   systemOptions.conversational = isConversationalPrompt;
 
+  // Persona: loaded once per task turn (local data/persona.json, plus the
+  // Firestore identity doc when cloud is enabled). getNexusSystemInstruction
+  // prepends it to every agent-loop prompt (Gemini + OpenAI-compatible
+  // paths both read systemOptions) and skips its separate USER MEMORY
+  // section — the persona already carries those facts. Placed AFTER the
+  // casual early-return above, so casual turns pay for exactly one persona
+  // load (inside getCasualSystem) and task turns pay for one here.
+  // Never throws: on failure websiteDeployer falls back to the default
+  // persona (warm, "Nexus").
+  try {
+    systemOptions.personaPrompt = buildBasePrompt(await loadPersona());
+  } catch { /* persona unavailable — default persona applies */ }
+
+  // Per-chat memory (docs/PER_CHAT_MEMORY.md): recall ONLY this
+  // conversation's record and append it after the persona base prompt.
+  // Best-effort — a recall failure never breaks the turn.
+  try {
+    if (sessionId && systemOptions.personaPrompt) {
+      const perChatBlock = buildPerChatMemoryBlock(await loadPerChatMemory(sessionId));
+      if (perChatBlock) systemOptions.personaPrompt = `${systemOptions.personaPrompt}\n\n${perChatBlock}`;
+    }
+  } catch { /* per-chat recall unavailable — continue without it */ }
+
   // STEP 3 (P0, continued): this turn reaches a model loop, so refresh the
   // rolling summary from the server-stored history (one cheap-model call,
   // ~200-300 tokens) and prepend it when older turns exist beyond the
@@ -3896,7 +3902,7 @@ export async function handleOrchestratedChat(
   // without having to call read_skill first. read_skill stays available for
   // fetching any skill by name at any time. Browser-work turns need no
   // Nexus build skills — the work happens in the browser, not the workspace.
-  if (!browserWork) {
+  if (!isConversationalPrompt && !browserWork) {
     const matchedSkills = matchSkillsForPrompt(initialLastMessage, 3);
     if (matchedSkills.length > 0) {
       systemOptions.matchedSkills = matchedSkills
@@ -3911,7 +3917,7 @@ export async function handleOrchestratedChat(
 
   // Inject active workspace & session preview context ONLY for non-casual prompts (saves tokens and prevents tools on "Hi"). Browser-work turns
   // must not see it — it tells the model to inspect/modify workspace files.
-  if (!browserWork) {
+  if (!isConversationalPrompt && !browserWork) {
     try {
       const contextNotes: string[] = [];
       for (const candidate of Array.from(new Set([sessionPreviewTarget, 'projects/index.html']))) {
@@ -3921,9 +3927,9 @@ export async function handleOrchestratedChat(
           if (stat.isFile() && stat.size > 40) {
             const previewHead = await fs.readFile(absCandidate, 'utf-8').then(c => c.slice(0, 600)).catch(() => '');
             const titleMatch = previewHead.match(/<title>([^<]+)<\/title>/i);
-            contextNotes.push(`- ${candidate} exists (${String(stat.size)} bytes${titleMatch ? `, title: "${titleMatch[1].trim()}"` : ''})`);
+            contextNotes.push(`- ${candidate} exists (${stat.size} bytes${titleMatch ? `, title: "${titleMatch[1].trim()}"` : ''})`);
           }
-        } catch { /* candidate unreadable — skip it */ }
+        } catch {}
       }
       if (contextNotes.length > 0) {
         lastMessage += `\n\n[ACTIVE SESSION WORKSPACE CONTEXT]:
@@ -3931,7 +3937,7 @@ Existing live preview file(s):
 ${contextNotes.join('\n')}
 When modifying or adding features to the current session app, FIRST inspect the existing file with view_file, then update it directly using write_to_file or replace_file_content.`;
       }
-    } catch { /* workspace context unavailable — continue without it */ }
+    } catch {}
   }
 
   // Auto-detect reference website URLs and scrape their structure, layout & copy.
@@ -4009,7 +4015,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         name: 'Primary Studio Engine',
         provider: 'gemini',
         apiKey: process.env.GEMINI_API_KEY,
-        model: 'gemini-3.1-flash-lite',
+        model: 'gemini-3.5-flash-lite',
         isActive: true,
         rpmLimit: 60,
         status: 'healthy'
@@ -4099,6 +4105,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       'gemini-4-hydrogen',
       'gemini-3.8-flash',
       'gemini-3.6-flash',
+      'gemini-3.5-flash-lite',
       'gemini-3.1-flash-lite',
     ];
     const base = live.length ? live : defaults;
@@ -4158,18 +4165,21 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         // Multi-tab: seed the turn's live tabs from the Browser tab so the
         // agent can drive tabs the user opened (not only its own). The
         // active tab is the one the user is looking at (else the first).
-        const seededTabs = asLiveTabArray(req.liveTabs);
+        const seededTabs = Array.isArray((req as any).liveTabs)
+          ? (req as any).liveTabs.filter((t: any) => t && typeof t.id === 'string').slice(0, 4)
+              .map((t: any) => ({ id: t.id, url: typeof t.url === 'string' ? t.url : undefined }))
+          : [];
         // BROWSER WORK: the browser was opened before the loop — every
         // browser_* tool call in this turn reuses that same session, so
         // the model never starts a second one (and never sees "no live
         // browser session yet"). It becomes the active tab (prepended to
         // the seeded list when not already there).
         const liveSessions = browserWorkLiveSessionId
-          ? (seededTabs.some((t) => t.id === browserWorkLiveSessionId)
+          ? (seededTabs.some((t: any) => t.id === browserWorkLiveSessionId)
               ? seededTabs
               : [{ id: browserWorkLiveSessionId, url: browserWork?.url }, ...seededTabs].slice(0, 4))
           : seededTabs;
-        const seededActive = liveSessions.find((t) => t.id === req.activeLiveTabId) || liveSessions.at(0);
+        const seededActive = liveSessions.find((t: any) => t.id === (req as any).activeLiveTabId) || liveSessions[0];
         const activeTab = browserWorkLiveSessionId
           ? { id: browserWorkLiveSessionId, url: browserWork?.url }
           : seededActive;
@@ -4177,7 +4187,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           sessionId,
           // S4 visual QA: the request origin resolves the public preview
           // URL for the remote browser worker's screenshot.
-          origin: req.origin,
+          origin: (req as any).origin,
           liveSessions,
           liveSessionId: activeTab?.id,
           liveSessionUrl: activeTab?.url,
@@ -4194,7 +4204,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // a stopped turn ends the poll instead of hanging up to 10 min.
           isCancelled: () => isTurnCancelled(sessionId),
           onAskQuestion: (questions) => {
-            const questionId = `q_${String(Date.now())}_${Math.random().toString(36).slice(2, 8)}`;
+            const questionId = `q_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
             return new Promise((resolve) => {
               const timer = setTimeout(() => {
                 if (pendingQuestionResolvers.delete(questionId)) {
@@ -4248,7 +4258,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           }
           let fullText = '';
           let usedModel = geminiChain[0];
-          let geminiChainErr: unknown = null;
+          let geminiChainErr: any = null;
           let triedVertexExpress = false;
 
           for (const candidateModel of geminiChain) {
@@ -4280,9 +4290,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               );
               geminiChainErr = null;
               break;
-            } catch (mErr: unknown) {
+            } catch (mErr: any) {
               geminiChainErr = mErr;
-              const mMsg = errorMessage(mErr);
+              const mMsg = mErr?.message || '';
               if (!triedVertexExpress && cleanGeminiKey.startsWith('AQ.') && /ACCESS_TOKEN_TYPE_UNSUPPORTED|API key not valid/i.test(mMsg)) {
                 triedVertexExpress = true;
                 try {
@@ -4316,7 +4326,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
                   );
                   geminiChainErr = null;
                   break;
-                } catch (vErr: unknown) {
+                } catch (vErr: any) {
                   geminiChainErr = vErr;
                 }
               }
@@ -4326,7 +4336,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               // KEY with the SAME model (zero quality loss). Only 404/503
               // (model unavailable for this key/project) fall through to the
               // next model on the same key.
-              const isQuota = (isRecord(mErr) && mErr.status === 429) || /429|quota|resource_exhausted|rate limit|free-models-per-day/i.test(mMsg);
+              const isQuota = mErr?.status === 429 || /429|quota|resource_exhausted|rate limit|free-models-per-day/i.test(mMsg);
               if (isQuota) {
                 // Record this (model, key) pair as 429'd this turn. Rotate
                 // keys on the SAME model first; drop to the next live model
@@ -4355,7 +4365,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               // failure, so four keys with bad keys burned all four models
               // and the next key got an empty chain (silent empty reply).
               // Only 404/503 (model unavailable) blacklists the model.
-              const isAuth = (isRecord(mErr) && mErr.status === 401) || /401|API key not valid|UNAUTHENTICATED|ACCESS_TOKEN_TYPE_UNSUPPORTED|User not found/i.test(mMsg);
+              const isAuth = mErr?.status === 401 || /401|API key not valid|UNAUTHENTICATED|ACCESS_TOKEN_TYPE_UNSUPPORTED|User not found/i.test(mMsg);
               // Network/transport errors are RETRYABLE like 503/404: the
               // model is fine, the connection broke — try the next model on
               // this key (fresh connection), then the outer loop rotates to
@@ -4363,8 +4373,8 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               // whole model chain on the first network blip.
               const isNetwork = isNetworkErrorMessage(mMsg);
               const isModelRetryable =
-                (isRecord(mErr) && mErr.status === 503) ||
-                (isRecord(mErr) && mErr.status === 404) ||
+                mErr?.status === 503 ||
+                mErr?.status === 404 ||
                 isNetwork ||
                 /503|404|high demand|UNAVAILABLE|not found|not supported/i.test(mMsg);
               if (isAuth || !isModelRetryable) throw geminiChainErr;
@@ -4385,11 +4395,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             }
           }
 
-          if (geminiChainErr) {
-            throw geminiChainErr instanceof Error ? geminiChainErr : new Error(errorText(geminiChainErr));
-          }
+          if (geminiChainErr) throw geminiChainErr;
 
-          recordKeySuccess(key.id);
+          await recordKeySuccess(key.id, key.provider, key.apiKey);
           lastUsedModel = usedModel;
           addSystemLog({
             level: 'success',
@@ -4467,24 +4475,18 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
                     stream: false,
                   }),
                 });
-                const j: unknown = await subRes.json().catch(() => null);
-                const jRecord = isRecord(j) ? j : null;
-                const firstChoice: unknown = Array.isArray(jRecord?.choices) ? jRecord.choices[0] : undefined;
-                const choiceMessage = isRecord(firstChoice) ? firstChoice.message : undefined;
-                const contentValue = isRecord(choiceMessage) ? choiceMessage.content : undefined;
-                const content = typeof contentValue === 'string' ? contentValue : '';
+                const j = await subRes.json().catch(() => null);
+                const content = j?.choices?.[0]?.message?.content || '';
                 if (subRes.ok && content) {
                   recordModelSuccess(model);
-                  const pu = jRecord?.usage;
-                  const puRecord = isRecord(pu) ? pu : null;
-                  addLlmStep(usageLedger, { kind: 'plan', agent: 'planner', model, tier: costTierOfModel(model), promptTokens: typeof puRecord?.prompt_tokens === 'number' ? puRecord.prompt_tokens : estimateTokens(sys + usr), completionTokens: typeof puRecord?.completion_tokens === 'number' ? puRecord.completion_tokens : estimateTokens(content), estimated: !pu, note: 'planner sub-call' });
+                  const pu = j?.usage;
+                  addLlmStep(usageLedger, { kind: 'plan', agent: 'planner', model, tier: costTierOfModel(model), promptTokens: pu?.prompt_tokens ?? estimateTokens(sys + usr), completionTokens: pu?.completion_tokens ?? estimateTokens(content), estimated: !pu, note: 'planner sub-call' });
                   return content;
                 }
                 recordModelFailure(model, subRes.status, subRes.headers.get('retry-after'));
-                const errorValue: unknown = jRecord?.error;
-                lastErr = errorText(errorValue) || `HTTP ${String(subRes.status)}`;
-              } catch (e: unknown) {
-                lastErr = errorText(e);
+                lastErr = j?.error?.message || `HTTP ${subRes.status}`;
+              } catch (e: any) {
+                lastErr = e?.message || String(e);
               }
             }
             console.warn(`[planner] All planning models failed: ${lastErr}`);
@@ -4510,7 +4512,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             turnCheckpoint
           );
 
-          recordKeySuccess(key.id);
+          await recordKeySuccess(key.id, key.provider, key.apiKey);
           lastUsedModel = targetModel;
           addSystemLog({
             level: 'success',
@@ -4548,27 +4550,25 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           succeeded = true;
           break;
         }
-      } catch (err: unknown) {
-        const errMsg = errorText(err) || 'Unknown error';
-        const errStatus: unknown = isRecord(err) ? err.status : undefined;
-        const errCode: unknown = isRecord(err) ? err.code : undefined;
+      } catch (err: any) {
+        const errMsg = String(err?.message || err || 'Unknown error');
         lastFailureMessage = errMsg;
         const isDailyFreeLimit = /free-models-per-day/i.test(errMsg);
-        const is429 = errStatus === 429 || errMsg.includes("429") || /quota|rate limit|free-models-per-day/i.test(errMsg);
-        const is503 = errStatus === 503 || errStatus === 502 || /503|502|high demand|provider returned error|unavailable/i.test(errMsg);
+        const is429 = err.status === 429 || errMsg.includes("429") || /quota|rate limit|free-models-per-day/i.test(errMsg);
+        const is503 = err.status === 503 || err.status === 502 || /503|502|high demand|provider returned error|unavailable/i.test(errMsg);
         // M1: a model is "not supported" ONLY on a real 404 or the explicit
         // "not supported for generateContent" message — a bare "not found"
         // in a 503/overload body is transient, not a dead model.
-        const isModelNotSupported = errStatus === 404 || /not supported for generateContent/i.test(errMsg);
+        const isModelNotSupported = err.status === 404 || /not supported for generateContent/i.test(errMsg);
         const isQuotaExceeded = is429 || /quota exceeded|resource_exhausted/i.test(errMsg);
-        const isAuthError = errStatus === 401 || errCode === 401 || /401|API key not valid|UNAUTHENTICATED|User not found|ACCESS_TOKEN_TYPE_UNSUPPORTED/i.test(errMsg);
+        const isAuthError = err.status === 401 || err.code === 401 || /401|API key not valid|UNAUTHENTICATED|User not found|ACCESS_TOKEN_TYPE_UNSUPPORTED/i.test(errMsg);
         const isNetworkError = isNetworkErrorMessage(errMsg);
 
         // Which budget did this 429 hit? RPM/TPM = per-minute (seconds-long,
         // rolling reset); RPD = daily (until midnight Pacific). Parsed from
         // the provider's error text — never assumed. Retry-After is read from
         // the message when present ("retry after 42s" / "retry in 42 seconds").
-        const limitKind: RateLimitKind | null = is429 ? classifyRateLimit(errStatus === 429 ? 429 : undefined, errMsg) : null;
+        const limitKind: RateLimitKind | null = is429 ? classifyRateLimit(err.status === 429 ? 429 : undefined, errMsg) : null;
         // A Gemini RPD 429 sets sawRateLimit but never matched
         // /free-models-per-day/, so it landed in the per-minute message.
         // classifyRateLimit knows the budget from the error text — trust it.
@@ -4603,10 +4603,10 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               existing.isActive = false;
               existing.status = 'error';
               existing.lastError = 'Invalid API key format or unauthorized';
-              saveSecrets(allSecrets).catch((e: unknown) => { console.error("[secrets] Failed to persist key state:", e); });
+              saveSecrets(allSecrets).catch((e) => { console.error("[secrets] Failed to persist key state:", e); });
             }
           }).catch(() => {});
-          recordKeyCooldown(key.id, 86400, "Invalid API key");
+          await recordKeyCooldown(key.id, 86400, "Invalid API key", key.provider, key.apiKey, 401);
           sendEvent({
             type: "action",
             action: `❌ ${key.name}: Invalid API Key (Unauthorized). Key has been disabled.`
@@ -4618,14 +4618,14 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // key keeps the SAME model (Hydrogen-first). A 503 is transient
           // overload — it only rotates/cools down the key this turn (see
           // the cooldown below), never rewrites key.model (M1).
-          if (isModelNotSupported && key.provider === 'gemini' && key.model !== 'gemini-3.1-flash-lite') {
+          if (isModelNotSupported && key.provider === 'gemini' && key.model !== 'gemini-3.5-flash-lite') {
             const oldModel = key.model;
-            key.model = 'gemini-3.1-flash-lite';
+            key.model = 'gemini-3.5-flash-lite';
             loadSecrets().then((allSecrets) => {
               const existing = allSecrets.find(k => k.id === key.id);
               if (existing) {
-                existing.model = 'gemini-3.1-flash-lite';
-                saveSecrets(allSecrets).catch((e: unknown) => { console.error("[secrets] Failed to persist key state:", e); });
+                existing.model = 'gemini-3.5-flash-lite';
+                saveSecrets(allSecrets).catch((e) => { console.error("[secrets] Failed to persist key state:", e); });
               }
             }).catch(() => {});
             addSystemLog({
@@ -4633,7 +4633,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               category: 'rotation',
               keyName: key.name,
               provider: key.provider,
-              message: `⚡ Auto-healed ${key.name} from ${oldModel} to Gemini 3.1 Flash Lite.`
+              message: `⚡ Auto-healed ${key.name} from ${oldModel} to Gemini 3.5 Flash Lite.`
             });
           }
 
@@ -4644,13 +4644,13 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           const kind = limitKind ?? (isDailyFreeLimit ? 'rpd' : null);
           let cooldownSec: number;
           if (kind) {
-            recordKeyRateLimit(key.id, kind, kind === 'rpd' ? null : lastRetryAfterSec, errMsg);
+            await recordKeyRateLimit(key.id, kind, kind === 'rpd' ? null : lastRetryAfterSec, errMsg, key.provider, key.apiKey);
             cooldownSec = kind === 'rpd'
               ? Math.ceil((nextMidnightPacificMs() - Date.now()) / 1000)
               : Math.max(65, lastRetryAfterSec);
           } else {
             cooldownSec = isQuotaExceeded ? 60 : 15;
-            recordKeyCooldown(key.id, cooldownSec, errMsg);
+            await recordKeyCooldown(key.id, cooldownSec, errMsg, key.provider, key.apiKey);
           }
           const friendly = kind
             ? limitLabel(kind, kind === 'rpd' ? undefined : cooldownSec)
@@ -4681,15 +4681,15 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       // (RPM/TPM) limit — never daily, never auth — the budgets roll over
       // every minute, so wait once (Retry-After, max 60s) and retry the pool
       // with fresh per-minute budgets instead of failing the turn.
-      if (sawRpmLimit && !sawDailyFreeLimit && !sawAuthError && !didMinuteRolloverRetry) {
+      if (!succeeded && sawRpmLimit && !sawDailyFreeLimit && !sawAuthError && !didMinuteRolloverRetry) {
         didMinuteRolloverRetry = true;
         const waitSec = Math.max(1, Math.min(60, lastRetryAfterSec || 60));
         addSystemLog({
           level: 'info',
           category: 'rate_limit',
-          message: `⏱️ All keys hit per-minute limits — waiting ${String(waitSec)}s for the minute to roll over, then retrying the pool.`
+          message: `⏱️ All keys hit per-minute limits — waiting ${waitSec}s for the minute to roll over, then retrying the pool.`
         });
-        sendEvent({ type: 'action', action: `⏱️ সব কী-তে per-minute limit — ${String(waitSec)}s অপেক্ষা করে আবার চেষ্টা করা হচ্ছে...` });
+        sendEvent({ type: 'action', action: `⏱️ সব কী-তে per-minute limit — ${waitSec}s অপেক্ষা করে আবার চেষ্টা করা হচ্ছে...` });
         sendEvent({ type: 'rate_limit_wait', kind: 'rpm', waitSec });
         await new Promise(r => setTimeout(r, waitSec * 1000));
         // The minute rolled over: clear per-minute cooldowns and retry every key once.
@@ -4706,15 +4706,15 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       // auth): the connection blipped, not the keys. Wait briefly and retry
       // the pool once with fresh connections — same pattern as the per-minute
       // rollover retry above — instead of failing the turn outright.
-      if (sawNetworkError && !sawDailyFreeLimit && !sawAuthError && !sawRateLimit && !sawProviderOverload && !didNetworkRetry) {
+      if (!succeeded && sawNetworkError && !sawDailyFreeLimit && !sawAuthError && !sawRateLimit && !sawProviderOverload && !didNetworkRetry) {
         didNetworkRetry = true;
         const waitSec = 5;
         addSystemLog({
           level: 'info',
           category: 'execution',
-          message: `🌐 সব চেষ্টা নেটওয়ার্ক সমস্যায় ব্যর্থ — ${String(waitSec)}s অপেক্ষা করে পুল আবার চেষ্টা করা হচ্ছে...`
+          message: `🌐 সব চেষ্টা নেটওয়ার্ক সমস্যায় ব্যর্থ — ${waitSec}s অপেক্ষা করে পুল আবার চেষ্টা করা হচ্ছে...`
         });
-        sendEvent({ type: 'action', action: `🌐 নেটওয়ার্ক সমস্যা — ${String(waitSec)}s অপেক্ষা করে আবার চেষ্টা করা হচ্ছে...` });
+        sendEvent({ type: 'action', action: `🌐 নেটওয়ার্ক সমস্যা — ${waitSec}s অপেক্ষা করে আবার চেষ্টা করা হচ্ছে...` });
         await new Promise(r => setTimeout(r, waitSec * 1000));
         // Clear only the cooldowns this turn's network errors set, so the
         // retry re-tries exactly the keys that failed on the network.
@@ -4816,8 +4816,8 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         emitActionStep(sendEvent, 'respond', 'Responded', undefined, { status: 'done' });
         sendEvent({ type: "done", keyId: "studio_primary", model: fallbackModel });
         break;
-      } catch (fbErr: unknown) {
-        const fbMsg = errorText(fbErr);
+      } catch (fbErr: any) {
+        const fbMsg = String(fbErr?.message || fbErr || '');
         lastFailureMessage = fbMsg;
         if (/503|high demand|UNAVAILABLE/i.test(fbMsg)) sawProviderOverload = true;
         if (/429|quota|rate limit/i.test(fbMsg)) sawRateLimit = true;
@@ -4910,6 +4910,15 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   // Save the turn to server chat history + record usage for the UI.
   if (finalAssistantText) {
     await saveChatTurn(sessionId || 'default', initialLastMessage, finalAssistantText).catch(() => {});
+  }
+  // Per-chat memory write-back (docs/PER_CHAT_MEMORY.md): record this
+  // turn's files changed. Fire-and-forget — never blocks the reply.
+  if (sessionId) {
+    recordChatTurn(sessionId, {
+      userText: initialLastMessage,
+      assistantText: finalAssistantText || '',
+      filesChanged: turnCheckpoint.mutatedFiles,
+    }).catch(() => {});
   }
   // S1 — version checkpoint: snapshot projects/<sessionId>/ after a
   // successful turn. createVersion is a no-op when there is no project

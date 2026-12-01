@@ -38,9 +38,9 @@ import fs from 'fs/promises';
 import path from 'path';
 import { chatOnce, cheapChain } from './llmClient.ts';
 import { listRouterKeys, type RouterKey, type RouterProvider } from '../router/keys.ts';
+import { keyFingerprint, leaseKey, releaseKey } from './keyState.ts';
 import { executeServerTool, type ToolExecutionContext } from './geminiService.ts';
 import { deployHtmlFile } from './websiteDeployer.ts';
-import type { SendEventFn } from './apiOrchestrator.ts';
 import { addLlmStep, costTierOfModel, estimateTokens, type TurnUsage } from './usage.ts';
 import {
   AIDER_EDIT_FORMAT_INSTRUCTIONS,
@@ -115,11 +115,6 @@ export function clearParallelBuildForSession(sessionId?: string): void {
   if (sessionId) parallelBuildRanSessions.delete(sessionId);
 }
 
-/** Narrow an untyped tool result to a string-keyed record. */
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
-}
-
 // ---------------------------------------------------------------------------
 // Plan splitting
 // ---------------------------------------------------------------------------
@@ -180,7 +175,7 @@ export function splitPlanIntoParts(planText: string, maxParts: number = PARALLEL
     const chunked: BuildPart[] = [];
     for (let i = 0; i < found.length; i += perPart) {
       const files = found.slice(i, i + perPart);
-      chunked.push({ title: `Part ${String(chunked.length + 1)}: ${files.join(', ')}`, files });
+      chunked.push({ title: `Part ${chunked.length + 1}: ${files.join(', ')}`, files });
     }
     return chunked.slice(0, maxParts);
   }
@@ -216,27 +211,46 @@ export function splitPlanIntoParts(planText: string, maxParts: number = PARALLEL
  * keys (no cooldown) before cooling-down ones, so each pick prefers a
  * healthy key. Returns fewer keys than parts when the pool is short — the
  * caller caps the parts to the keys (minimum 2, else serial).
+ *
+ * Phase 5: for Gemini, prefer DISTINCT project units — two keys in one
+ * Google Cloud project share one 500/day budget, so giving two workers
+ * keys from the same project burns the same budget twice. A Gemini key
+ * whose project unit is already assigned is skipped when another key in
+ * that provider's list still has a fresh unit; when no fresh unit is
+ * left, the same-unit key is taken as a fallback (parallel on a shared
+ * project still beats going serial). Groq (org-wide) and OpenRouter
+ * (account-wide) quotas are shared across all keys, so the rule is
+ * Gemini-only. An unlabeled key is its own unit
+ * (`key:<fingerprint>`), so unlabeled keys never block each other.
  */
-export async function assignDistinctKeys(partCount: number): Promise<RouterKey[]> {
+export async function assignDistinctKeys(partCount: number, holder: string = parallelBuildLeaseHolder()): Promise<RouterKey[]> {
   const providers: RouterProvider[] = ['gemini', 'groq', 'openrouter'];
   // SEQUENTIAL awaits, not Promise.all: listRouterKeys is cheap here and
   // sequential keeps the per-provider ordering deterministic.
   const perProvider: RouterKey[][] = [];
   for (const p of providers) {
-    perProvider.push(await listRouterKeys(p).catch(() => [] as RouterKey[]));
+    // Key-pin follow-up (2026-12-01): pass this run's holder, so keys
+    // leased to THIS holder stay visible — a crashed run's lease can be
+    // re-taken under the same stable holder (`parallel-build:<sessionId>`)
+    // instead of the assignment reading its own keys as reserved. Keys
+    // leased to any OTHER holder are still dropped (see listRouterKeys).
+    perProvider.push(await listRouterKeys(p, { leaseHolder: holder }).catch(() => [] as RouterKey[]));
   }
   const assigned: RouterKey[] = [];
   const seen = new Set<string>();
+  const usedUnits = new Set<string>();
   let round = 0;
   while (assigned.length < partCount) {
     let progressed = false;
-    for (const list of perProvider) {
+    for (let pi = 0; pi < perProvider.length; pi++) {
       if (assigned.length >= partCount) break;
-      if (round >= list.length) continue; // no key at this round — same as the old `k &&` guard
-      const k = list[round];
-      if (!seen.has(k.id)) {
-        seen.add(k.id);
-        assigned.push(k);
+      const list = perProvider[pi];
+      const provider = providers[pi];
+      const chosen = await pickLeasableKey(list.slice(round), provider, seen, usedUnits, holder);
+      if (chosen) {
+        seen.add(chosen.id);
+        if (provider === 'gemini') usedUnits.add(routerKeyUnit(chosen));
+        assigned.push(chosen);
         progressed = true;
       }
     }
@@ -244,6 +258,31 @@ export async function assignDistinctKeys(partCount: number): Promise<RouterKey[]
     round++;
   }
   return assigned;
+}
+
+/** First leasable key in a provider's list, fresh project units before
+ * same-unit keys (Phase 5 preference, preserved). A key leased to
+ * another holder is skipped, never taken — the lease is what makes the
+ * assignment exclusive across concurrent runs. */
+async function pickLeasableKey(list: RouterKey[], provider: RouterProvider, seen: Set<string>, usedUnits: Set<string>, holder: string): Promise<RouterKey | undefined> {
+  const fresh: RouterKey[] = [];
+  const sameUnit: RouterKey[] = [];
+  for (const k of list) {
+    if (seen.has(k.id)) continue;
+    if (provider !== 'gemini' || !usedUnits.has(routerKeyUnit(k))) fresh.push(k);
+    else sameUnit.push(k);
+  }
+  for (const k of [...fresh, ...sameUnit]) {
+    const leased = await leaseKey(k.provider, k.key, holder).catch(() => false);
+    if (leased) return k;
+  }
+  return undefined;
+}
+
+/** Phase 5 project unit of a router key: `project:<id>` for a labelled
+ * key, `key:<fingerprint>` for an unlabeled key (its own unit). */
+function routerKeyUnit(k: RouterKey): string {
+  return k.projectId ? `project:${k.projectId}` : `key:${keyFingerprint(k.key)}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -254,6 +293,19 @@ export type CoderFn = (opts: {
   user: string;
   chain: string[];
   pinKeyId?: string;
+  /**
+   * Key-pin follow-up (2026-12-01): the assigned key's SHA-256
+   * fingerprint — the stable cross-pool identity. The pool id is
+   * positional for env keys (`gemini-env-1` router vs `env-gemini-1`
+   * orchestrator for the same value), so the id pin alone cannot prove
+   * the leased key is the key actually used; the fingerprint pin can.
+   * The router tries the fingerprinted key first, then the rest.
+   */
+  pinKeyFingerprint?: string;
+  /** Phase 6: the lease holder this run's keys are leased under — the
+   * coder's router calls carry it so its own leased key stays
+   * selectable. Custom coderFns may ignore it. */
+  leaseHolder?: string;
   maxTokens: number;
   timeoutMs: number;
 }) => Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } }>;
@@ -264,6 +316,8 @@ const defaultCoderFn: CoderFn = (opts) =>
     user: opts.user,
     chain: opts.chain,
     pinKeyId: opts.pinKeyId,
+    pinKeyFingerprint: opts.pinKeyFingerprint,
+    leaseHolder: opts.leaseHolder,
     maxTokens: opts.maxTokens,
     timeoutMs: opts.timeoutMs,
   });
@@ -289,7 +343,7 @@ function coderUserPrompt(task: string, architecture: string, partIndex: number, 
     'Architecture (shared design — follow it):',
     architecture || '(no architecture spec — use sensible defaults matching the task)',
     '',
-    `YOUR PART (${String(partIndex + 1)} of ${String(partCount)}): ${part.title}`,
+    `YOUR PART (${partIndex + 1} of ${partCount}): ${part.title}`,
     'Files you must write (and nothing else):',
     ...part.files.map((f) => `- ${f}`),
     '',
@@ -316,6 +370,17 @@ export function parseCoderOutput(text: string, allowedFiles: string[]): Map<stri
 }
 
 /**
+ * Lease holder id for one parallel-build run — ONE holder per run (not
+ * per coder): every coder key is leased under the run's holder and
+ * released in runParallelCoders' finally with the same holder. Stable
+ * per session on purpose: a crashed run's lease can be re-taken (same
+ * holder refreshes it) instead of blocking the next run until the TTL.
+ */
+export function parallelBuildLeaseHolder(sessionId?: string): string {
+  return `parallel-build:${(sessionId || 'standalone').replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+}
+
+/**
  * Run the workers for all parts AT THE SAME TIME and merge their files
  * deterministically (part order; each file written exactly once, by its
  * owning part only). Returns the merge result; `ran` is false only when the
@@ -328,9 +393,15 @@ export async function runParallelCoders(opts: {
   keys: RouterKey[];
   sessionId?: string;
   execCtx: ToolExecutionContext;
-  sendEvent?: SendEventFn;
+  sendEvent?: (data: any) => void;
   isCancelled?: () => boolean;
   coderFn?: CoderFn;
+  /** Lease holder for this run's coder keys — the holder the leases are
+   * taken under at key-assignment time. Threaded from the assignment site
+   * (tryRunParallelBuild); defaults to parallelBuildLeaseHolder(sessionId).
+   * runParallelCoders releases every lease it holds under this holder in
+   * a finally, so a throw or a stop can never leave a key leased. */
+  leaseHolder?: string;
   /** Per-turn usage ledger — each coder's tokens are recorded on it as
    * kind 'llm', agent 'parallel-coder', with the part index/title in the
    * note. When absent (standalone use), usage is only on the part results. */
@@ -347,257 +418,268 @@ export async function runParallelCoders(opts: {
   const keys = opts.keys.slice(0, n);
   if (opts.isCancelled?.()) return { ...empty, cancelled: true, skippedFiles: parts.flatMap((p) => p.files) };
 
-  const coderFn = opts.coderFn ?? defaultCoderFn;
-  const onAgentStep = opts.execCtx.onAgentStep;
-
-  // MEDIUM bug: every onAgentStep call generated a FRESH id
-  // (`parallel_coder_${i}_${Date.now()}`), so the same coder's launch /
-  // progress / completion steps could never be correlated by the UI — each
-  // update looked like a new step. One stable id per coder per run.
-  const stepIds = parts.map((_, i) => `parallel_coder_${String(i)}_${String(startedAt)}`);
-
-  // Background status only — workers never talk to the user.
-  parts.forEach((part, i) => {
-    onAgentStep?.({
-      id: stepIds[i],
-      kind: 'agent',
-      label: `Parallel coder ${String(i + 1)}/${String(n)} — ${part.title}`,
-      detail: part.files.join(', '),
-      status: 'running',
-    });
-  });
-
-  // Launch ALL workers together — this is the parallelism (not serial rounds).
-  const settled = await Promise.allSettled(
-    parts.map(async (part, i) => {
-      const s = Date.now();
-      const userPrompt = coderUserPrompt(opts.task, opts.architecture, i, n, part);
-      const { text, model, usage } = await coderFn({
-        system: CODER_SYSTEM,
-        user: userPrompt,
-        chain: cheapChain(),
-        pinKeyId: keys[i].id,
-        maxTokens: PARALLEL_CODER_MAX_TOKENS,
-        timeoutMs: PARALLEL_CODER_TIMEOUT_MS,
-      });
-      return { text, model, usage, userPrompt, startedAt: s, endedAt: Date.now() };
-    }),
-  );
-
-  // Per-agent usage: record each coder's tokens on the turn ledger (the
-  // old code destructured only {text, model} and dropped usage entirely).
-  // Provider-reported when present; otherwise a character-count estimate
-  // labelled as such. A rejected call reports nothing — never invented.
-  const usageLedger = opts.usageLedger;
-  if (usageLedger) {
-    settled.forEach((s, i) => {
-      if (s.status !== 'fulfilled') return;
-      const v = s.value;
-      const u = v.usage;
-      addLlmStep(usageLedger, {
-        kind: 'llm', agent: 'parallel-coder', model: v.model, tier: costTierOfModel(v.model),
-        promptTokens: u?.prompt_tokens ?? estimateTokens(v.userPrompt),
-        completionTokens: u?.completion_tokens ?? estimateTokens(v.text),
-        estimated: !u, note: `parallel coder ${String(i + 1)}/${String(n)} — ${parts[i].title}`,
-      });
-    });
+  // Phase 6: lease each coder's key for this run under one holder, so no
+  // other parallel run shares a key while these coders are live.
+  // Best-effort and fail-soft — a lease held by another holder never
+  // blocks the build (the pin still sets the first key tried); only keys
+  // this run actually leased are released below. Taken AFTER the
+  // pre-launch stop check, so a cancelled-before-launch run holds nothing.
+  const leaseHolder = opts.leaseHolder ?? parallelBuildLeaseHolder(opts.sessionId);
+  const leasedKeys: RouterKey[] = [];
+  for (const key of keys) {
+    const leased = await leaseKey(key.provider, key.key, leaseHolder).catch(() => false);
+    if (leased) leasedKeys.push(key);
   }
 
-  // Stop: never write files after the user stopped the turn (same
-  // round-boundary semantics as the main loops — in-flight calls finish,
-  // but their output is discarded, never merged).
-  if (opts.isCancelled?.()) {
-    return {
-      ...empty,
-      cancelled: true,
-      skippedFiles: parts.flatMap((p) => p.files),
-      endedAt: Date.now(),
-      parts: parts.map((part, i) => {
-        const s = settled[i];
-        return {
-          title: part.title, files: part.files, keyId: keys[i].id, provider: keys[i].provider,
-          model: s.status === 'fulfilled' ? s.value.model : 'unknown',
-          status: 'skipped' as const, durationMs: 0, startedAt, endedAt: Date.now(),
-          promptTokens: 0, completionTokens: 0, estimated: false,
-        };
-      }),
-    };
-  }
-
-  // Deterministic merge, part order, each file exactly once.
-  const writtenFiles: string[] = [];
-  const failedFiles: string[] = [];
-  const partResults: ParallelCoderPartResult[] = [];
-  let previewUrl: string | undefined;
-  let deployedHtml: string | undefined;
-  // The index page's own content, as written (not re-read from disk — a
-  // later .html part overwrites the deployed index.html, see below).
-  let indexContent: string | undefined;
-  // L1: snapshot the PREVIOUS session index.html BEFORE any part writes.
-  // Every .html write calls deployHtmlFile(), which overwrites the session
-  // index.html with THAT file's content — so if no part writes index.html,
-  // the preview would be left showing a sub-page. The snapshot is
-  // re-deployed below in that case (best-effort; files on disk stay correct).
-  let previousIndexContent: string | undefined;
   try {
-    const prevPath = opts.sessionId
-      ? path.join(process.cwd(), 'projects', opts.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_'), 'index.html')
-      : path.join(process.cwd(), 'projects', 'index.html');
-    previousIndexContent = await fs.readFile(prevPath, 'utf-8');
-  } catch { /* no previous index — nothing to restore */ }
+    const coderFn = opts.coderFn ?? defaultCoderFn;
+    const onAgentStep = opts.execCtx.onAgentStep;
 
-  for (let i = 0; i < n; i++) {
-    const part = parts[i];
-    const key = keys[i];
-    const s = settled[i];
-    const durationMs = s.status === 'fulfilled'
-      ? s.value.endedAt - s.value.startedAt
-      : 0;
-    const base: ParallelCoderPartResult = {
-      title: part.title, files: part.files, keyId: key.id, provider: key.provider,
-      model: s.status === 'fulfilled' ? s.value.model : 'unknown',
-      status: 'failed', durationMs,
-      startedAt: s.status === 'fulfilled' ? s.value.startedAt : startedAt,
-      endedAt: s.status === 'fulfilled' ? s.value.endedAt : Date.now(),
-      promptTokens: s.status === 'fulfilled' ? (s.value.usage?.prompt_tokens ?? estimateTokens(s.value.userPrompt)) : 0,
-      completionTokens: s.status === 'fulfilled' ? (s.value.usage?.completion_tokens ?? estimateTokens(s.value.text || '')) : 0,
-      estimated: s.status === 'fulfilled' ? !s.value.usage : false,
-    };
-    if (s.status === 'rejected') {
-      failedFiles.push(...part.files);
-      partResults.push(base);
-      // PromiseRejectedResult.reason is `any` — narrow to unknown first.
-      // String() on a plain object would print '[object Object]', so only
-      // string/primitive/Error reasons are rendered; anything else falls
-      // back to the generic message (same fallback as before).
-      const reason: unknown = s.reason;
-      const reasonMessage = isRecord(reason) ? reason.message : undefined;
-      const reasonText = typeof reasonMessage === 'string' && reasonMessage
-        ? reasonMessage
-        : typeof reason === 'string' && reason
-          ? reason
-          : reason instanceof Error
-            ? reason.message || String(reason)
-            : (typeof reason === 'number' || typeof reason === 'boolean' || typeof reason === 'bigint') && reason
-              ? String(reason)
-              : 'coder call failed';
+    // MEDIUM bug: every onAgentStep call generated a FRESH id
+    // (`parallel_coder_${i}_${Date.now()}`), so the same coder's launch /
+    // progress / completion steps could never be correlated by the UI — each
+    // update looked like a new step. One stable id per coder per run.
+    const stepIds = parts.map((_, i) => `parallel_coder_${i}_${startedAt}`);
+
+    // Background status only — workers never talk to the user.
+    parts.forEach((part, i) => {
       onAgentStep?.({
         id: stepIds[i],
         kind: 'agent',
-        label: `Parallel coder ${String(i + 1)}/${String(n)} failed — ${part.title}`,
-        detail: reasonText.slice(0, 120),
-        status: 'error',
-        durationSec: Math.max(0.1, durationMs / 1000),
+        label: `Parallel coder ${i + 1}/${n} — ${part.title}`,
+        detail: part.files.join(', '),
+        status: 'running',
       });
-      continue;
+    });
+
+    // Launch ALL workers together — this is the parallelism (not serial rounds).
+    const settled = await Promise.allSettled(
+      parts.map(async (part, i) => {
+        const s = Date.now();
+        const userPrompt = coderUserPrompt(opts.task, opts.architecture, i, n, part);
+        const { text, model, usage } = await coderFn({
+          system: CODER_SYSTEM,
+          user: userPrompt,
+          chain: cheapChain(),
+          pinKeyId: keys[i].id,
+          // Key-pin follow-up (2026-12-01): pin by the leased key's
+          // fingerprint as well as its pool id — the id is positional
+          // for env keys, so only the fingerprint proves the leased key
+          // is the key actually used by the call. The router tries the
+          // fingerprinted key first, then rotates on 429 as before.
+          pinKeyFingerprint: keyFingerprint(keys[i].key),
+          leaseHolder,
+          maxTokens: PARALLEL_CODER_MAX_TOKENS,
+          timeoutMs: PARALLEL_CODER_TIMEOUT_MS,
+        });
+        return { text, model, usage, userPrompt, startedAt: s, endedAt: Date.now() };
+      }),
+    );
+
+    // Per-agent usage: record each coder's tokens on the turn ledger (the
+    // old code destructured only {text, model} and dropped usage entirely).
+    // Provider-reported when present; otherwise a character-count estimate
+    // labelled as such. A rejected call reports nothing — never invented.
+    if (opts.usageLedger) {
+      settled.forEach((s, i) => {
+        if (s.status !== 'fulfilled') return;
+        const v = (s as any).value;
+        if (!v) return;
+        const u = v.usage;
+        addLlmStep(opts.usageLedger!, {
+          kind: 'llm', agent: 'parallel-coder', model: v.model, tier: costTierOfModel(v.model),
+          promptTokens: u?.prompt_tokens ?? estimateTokens(v.userPrompt),
+          completionTokens: u?.completion_tokens ?? estimateTokens(v.text),
+          estimated: !u, note: `parallel coder ${i + 1}/${n} — ${parts[i].title}`,
+          // Phase 7: the pool key id pinned for this coder — the ledger
+          // shows which key each coder's tokens were spent on.
+          keyName: keys[i].id,
+        });
+      });
     }
-    const parsed = parseCoderOutput(s.value.text, part.files);
-    // Aider SEARCH/REPLACE blocks (diff-fenced): a worker may patch an
-    // EXISTING file instead of rewriting it whole. Whole-file blocks win
-    // when both formats cover the same file. An edit whose SEARCH text is
-    // missing or ambiguous fails that file (exact-match only, per Aider —
-    // no fuzzy apply), and the main agent finishes it.
-    const aiderByFile = new Map<string, AiderEdit[]>();
-    for (const e of parseAiderEdits(s.value.text, part.files)) {
-      const list = aiderByFile.get(e.file) ?? [];
-      list.push(e);
-      aiderByFile.set(e.file, list);
+
+    // Stop: never write files after the user stopped the turn (same
+    // round-boundary semantics as the main loops — in-flight calls finish,
+    // but their output is discarded, never merged).
+    if (opts.isCancelled?.()) {
+      return {
+        ...empty,
+        cancelled: true,
+        skippedFiles: parts.flatMap((p) => p.files),
+        endedAt: Date.now(),
+        parts: parts.map((part, i) => ({
+          title: part.title, files: part.files, keyId: keys[i].id, provider: keys[i].provider,
+          model: settled[i].status === 'fulfilled' ? (settled[i] as any).value.model : 'unknown',
+          status: 'skipped' as const, durationMs: 0, startedAt, endedAt: Date.now(),
+          promptTokens: 0, completionTokens: 0, estimated: false,
+        })),
+      };
     }
-    let wroteAny = false;
-    for (const f of part.files) {
-      let content = parsed.get(f);
-      if (content === undefined) {
-        const edits = aiderByFile.get(f.replace(/^[/\\]+/, ''));
-        if (edits?.length) {
-          try {
-            const viewed: unknown = await executeServerTool(
-              'view_file',
-              { AbsolutePath: f },
-              (a) => opts.sendEvent?.({ type: 'action', action: a }),
-              opts.execCtx,
-            );
-            const base = typeof viewed === 'string' ? stripViewFileLineNumbers(viewed) : null;
-            if (base === null) throw new Error(`cannot read ${f} for Aider edits`);
-            content = applyAiderEdits(base, edits);
-          } catch {
-            content = undefined;
-          }
-        }
-      }
-      if (content === undefined) {
-        failedFiles.push(f);
+
+    // Deterministic merge, part order, each file exactly once.
+    const writtenFiles: string[] = [];
+    const failedFiles: string[] = [];
+    const partResults: ParallelCoderPartResult[] = [];
+    let previewUrl: string | undefined;
+    let deployedHtml: string | undefined;
+    // The index page's own content, as written (not re-read from disk — a
+    // later .html part overwrites the deployed index.html, see below).
+    let indexContent: string | undefined;
+    // L1: snapshot the PREVIOUS session index.html BEFORE any part writes.
+    // Every .html write calls deployHtmlFile(), which overwrites the session
+    // index.html with THAT file's content — so if no part writes index.html,
+    // the preview would be left showing a sub-page. The snapshot is
+    // re-deployed below in that case (best-effort; files on disk stay correct).
+    let previousIndexContent: string | undefined;
+    try {
+      const prevPath = opts.sessionId
+        ? path.join(process.cwd(), 'projects', opts.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_'), 'index.html')
+        : path.join(process.cwd(), 'projects', 'index.html');
+      previousIndexContent = await fs.readFile(prevPath, 'utf-8');
+    } catch { /* no previous index — nothing to restore */ }
+
+    for (let i = 0; i < n; i++) {
+      const part = parts[i];
+      const key = keys[i];
+      const s = settled[i];
+      const durationMs = s.status === 'fulfilled'
+        ? (s as any).value.endedAt - (s as any).value.startedAt
+        : 0;
+      const base: ParallelCoderPartResult = {
+        title: part.title, files: part.files, keyId: key.id, provider: key.provider,
+        model: s.status === 'fulfilled' ? (s as any).value.model : 'unknown',
+        status: 'failed', durationMs,
+        startedAt: s.status === 'fulfilled' ? (s as any).value.startedAt : startedAt,
+        endedAt: s.status === 'fulfilled' ? (s as any).value.endedAt : Date.now(),
+        promptTokens: s.status === 'fulfilled' ? ((s as any).value.usage?.prompt_tokens ?? estimateTokens((s as any).value.userPrompt)) : 0,
+        completionTokens: s.status === 'fulfilled' ? ((s as any).value.usage?.completion_tokens ?? estimateTokens((s as any).value.text || '')) : 0,
+        estimated: s.status === 'fulfilled' ? !(s as any).value.usage : false,
+      };
+      if (s.status === 'rejected') {
+        failedFiles.push(...part.files);
+        partResults.push(base);
+        onAgentStep?.({
+          id: stepIds[i],
+          kind: 'agent',
+          label: `Parallel coder ${i + 1}/${n} failed — ${part.title}`,
+          detail: String((s as any).reason?.message || (s as any).reason || 'coder call failed').slice(0, 120),
+          status: 'error',
+          durationSec: Math.max(0.1, durationMs / 1000),
+        });
         continue;
       }
-      try {
-        const res: unknown = await executeServerTool(
-          'write_to_file',
-          { TargetFile: f, CodeContent: content },
-          (a) => opts.sendEvent?.({ type: 'action', action: a }),
-          opts.execCtx,
-        );
-        const resRecord: Record<string, unknown> = isRecord(res) ? res : {};
-        if (resRecord.error || resRecord.success === false) {
-          failedFiles.push(f);
-        } else {
-          wroteAny = true;
-          const cleanPath = typeof resRecord.cleanPath === 'string' ? resRecord.cleanPath : undefined;
-          writtenFiles.push(cleanPath || f);
-          if (/(^|\/)index\.html$/.test(f)) indexContent = content;
-          const preview = typeof resRecord.previewUrl === 'string' ? resRecord.previewUrl : undefined;
-          if (preview && !previewUrl) {
-            previewUrl = preview;
-            deployedHtml = typeof resRecord.deployedHtml === 'string' ? resRecord.deployedHtml : undefined;
+      const parsed = parseCoderOutput((s as any).value.text, part.files);
+      // Aider SEARCH/REPLACE blocks (diff-fenced): a worker may patch an
+      // EXISTING file instead of rewriting it whole. Whole-file blocks win
+      // when both formats cover the same file. An edit whose SEARCH text is
+      // missing or ambiguous fails that file (exact-match only, per Aider —
+      // no fuzzy apply), and the main agent finishes it.
+      const aiderByFile = new Map<string, AiderEdit[]>();
+      for (const e of parseAiderEdits((s as any).value.text, part.files)) {
+        const list = aiderByFile.get(e.file) ?? [];
+        list.push(e);
+        aiderByFile.set(e.file, list);
+      }
+      let wroteAny = false;
+      for (const f of part.files) {
+        let content = parsed.get(f);
+        if (content === undefined) {
+          const edits = aiderByFile.get(f.replace(/^[/\\]+/, ''));
+          if (edits?.length) {
+            try {
+              const viewed: any = await executeServerTool(
+                'view_file',
+                { AbsolutePath: f },
+                (a) => opts.sendEvent?.({ type: 'action', action: a }),
+                opts.execCtx,
+              );
+              const base = typeof viewed === 'string' ? stripViewFileLineNumbers(viewed) : null;
+              if (base === null) throw new Error(`cannot read ${f} for Aider edits`);
+              content = applyAiderEdits(base, edits);
+            } catch {
+              content = undefined;
+            }
           }
         }
-      } catch {
-        failedFiles.push(f);
+        if (content === undefined) {
+          failedFiles.push(f);
+          continue;
+        }
+        try {
+          const res: any = await executeServerTool(
+            'write_to_file',
+            { TargetFile: f, CodeContent: content },
+            (a) => opts.sendEvent?.({ type: 'action', action: a }),
+            opts.execCtx,
+          );
+          if (res?.error || res?.success === false) {
+            failedFiles.push(f);
+          } else {
+            wroteAny = true;
+            writtenFiles.push(res.cleanPath || f);
+            if (/(^|\/)index\.html$/.test(f)) indexContent = content;
+            if (res.previewUrl && !previewUrl) {
+              previewUrl = res.previewUrl;
+              deployedHtml = res.deployedHtml;
+            }
+          }
+        } catch {
+          failedFiles.push(f);
+        }
       }
+      partResults.push({ ...base, status: wroteAny ? 'done' : 'failed' });
+      onAgentStep?.({
+        id: stepIds[i],
+        kind: 'agent',
+        label: wroteAny
+          ? `Parallel coder ${i + 1}/${n} wrote ${part.files.filter((f) => !failedFiles.includes(f)).length}/${part.files.length} file(s)`
+          : `Parallel coder ${i + 1}/${n} wrote nothing — ${part.title}`,
+        detail: part.files.join(', '),
+        status: wroteAny ? 'done' : 'error',
+        durationSec: Math.max(0.1, durationMs / 1000),
+      });
     }
-    partResults.push({ ...base, status: wroteAny ? 'done' : 'failed' });
-    onAgentStep?.({
-      id: stepIds[i],
-      kind: 'agent',
-      label: wroteAny
-        ? `Parallel coder ${String(i + 1)}/${String(n)} wrote ${String(part.files.filter((f) => !failedFiles.includes(f)).length)}/${String(part.files.length)} file(s)`
-        : `Parallel coder ${String(i + 1)}/${String(n)} wrote nothing — ${part.title}`,
-      detail: part.files.join(', '),
-      status: wroteAny ? 'done' : 'error',
-      durationSec: Math.max(0.1, durationMs / 1000),
-    });
-  }
 
-  // Preview fix: every .html write calls deployHtmlFile(), which always
-  // overwrites the global + session index.html with THAT file's content —
-  // so the last HTML part written would hijack the live preview (e.g.
-  // shop.html's content served as index.html). After the merge, re-deploy
-  // the real index page's own content (kept from the merge, not re-read
-  // from disk — the disk copy was already overwritten) so the preview shows
-  // the site's entry point. When no part wrote index.html at all, re-deploy
-  // the PREVIOUS session index.html (L1 snapshot above) for the same reason.
-  // Best-effort: the files on disk are already correct.
-  const restoreContent = indexContent ?? previousIndexContent;
-  if (restoreContent !== undefined && !opts.isCancelled?.()) {
-    try {
-      const redeployed = await deployHtmlFile(restoreContent, opts.sessionId);
-      if (redeployed.success && redeployed.url) {
-        previewUrl = redeployed.url;
-        deployedHtml = redeployed.html;
-      }
-    } catch { /* ignore — preview only */ }
-  }
+    // Preview fix: every .html write calls deployHtmlFile(), which always
+    // overwrites the global + session index.html with THAT file's content —
+    // so the last HTML part written would hijack the live preview (e.g.
+    // shop.html's content served as index.html). After the merge, re-deploy
+    // the real index page's own content (kept from the merge, not re-read
+    // from disk — the disk copy was already overwritten) so the preview shows
+    // the site's entry point. When no part wrote index.html at all, re-deploy
+    // the PREVIOUS session index.html (L1 snapshot above) for the same reason.
+    // Best-effort: the files on disk are already correct.
+    const restoreContent = indexContent ?? previousIndexContent;
+    if (restoreContent !== undefined && !opts.isCancelled?.()) {
+      try {
+        const redeployed = await deployHtmlFile(restoreContent, opts.sessionId);
+        if (redeployed.success && redeployed.url) {
+          previewUrl = redeployed.url;
+          deployedHtml = redeployed.html;
+        }
+      } catch { /* ignore — preview only */ }
+    }
 
-  return {
-    ran: true,
-    cancelled: false,
-    parts: partResults,
-    writtenFiles,
-    failedFiles,
-    skippedFiles: [],
-    previewUrl,
-    deployedHtml,
-    startedAt,
-    endedAt: Date.now(),
-  };
+    return {
+      ran: true,
+      cancelled: false,
+      parts: partResults,
+      writtenFiles,
+      failedFiles,
+      skippedFiles: [],
+      previewUrl,
+      deployedHtml,
+      startedAt,
+      endedAt: Date.now(),
+    };
+  } finally {
+    // Phase 6: every lease this run holds is released here — even when a
+    // coder throws, the run is cancelled mid-merge, or the merge itself
+    // throws. A lease is never left to the 10-min TTL. releaseKey is a
+    // no-op for a key this holder never leased, so releasing the whole
+    // leased set is always safe.
+    await Promise.allSettled(leasedKeys.map((k) => releaseKey(k.provider, k.key, leaseHolder)));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -610,7 +692,7 @@ export async function tryRunParallelBuild(opts: {
   architecture?: string;
   sessionId?: string;
   execCtx: ToolExecutionContext;
-  sendEvent?: SendEventFn;
+  sendEvent?: (data: any) => void;
   isCancelled?: () => boolean;
   coderFn?: CoderFn;
   usageLedger?: TurnUsage;
@@ -618,8 +700,15 @@ export async function tryRunParallelBuild(opts: {
   if (!opts.planText || hasParallelBuildRun(opts.sessionId) || opts.execCtx.parallelBuildRan) return null;
   const parts = splitPlanIntoParts(opts.planText);
   if (!parts || parts.length < 2) return null;
-  const keys = await assignDistinctKeys(parts.length);
-  if (keys.length < 2) return null;
+  // Phase 6: one holder for the whole run — assignDistinctKeys leases
+  // under it, runParallelCoders releases under it in its finally.
+  const leaseHolder = parallelBuildLeaseHolder(opts.sessionId);
+  const keys = await assignDistinctKeys(parts.length, leaseHolder);
+  if (keys.length < 2) {
+    // A run that never starts must not hold leases until the TTL.
+    await Promise.allSettled(keys.map((k) => releaseKey(k.provider, k.key, leaseHolder)));
+    return null;
+  }
   // Fewer keys than parts: trim the parts, folding dropped parts' files
   // into the last kept part so every planned file stays covered.
   const useParts = parts.slice(0, keys.length);
@@ -637,6 +726,7 @@ export async function tryRunParallelBuild(opts: {
     isCancelled: opts.isCancelled,
     coderFn: opts.coderFn,
     usageLedger: opts.usageLedger ?? opts.execCtx.usageLedger,
+    leaseHolder,
   });
   if (result.ran && !result.cancelled) {
     markParallelBuildDone(opts.sessionId);

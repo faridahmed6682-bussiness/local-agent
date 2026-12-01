@@ -26,6 +26,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
 import { classifyRateLimit, limitLabel, parseRetryAfter, type RateLimitKind } from '../agent/modelChain.ts';
+import { disableKey, getKeyState, getKeyLease, isKeyOverDailyBudget, isProjectOverDailyBudget, recordKeyFailure, recordKeySuccess, setProjectId, INVALID_KEY_MESSAGE, type KeyStateView } from '../agent/keyState.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const KEYS_FILE = path.join(DATA_DIR, 'router-keys.json');
@@ -41,10 +42,20 @@ export interface RouterKey {
   cooldownUntil: number;
   limitKind?: RateLimitKind | null;
   lastError?: string;
-  /** R-MED-1: a 401 (invalid key) parks the key long-term and reports it
-   * as `limited`, not a transient `cooldown`. Cleared by a later success. */
+  /** R-MED-1 (Phase 4A): a 401 (invalid key) permanently disables the key
+   * in the unified store (until enableKey) and reports it as `limited`,
+   * not a transient park that keeps retrying a dead key. The in-memory
+   * 30-day park below is the observable horizon; the persisted
+   * 'disabled' status is what listRouterKeys drops on. Cleared by a
+   * later success only via enableKey — recordKeySuccess deliberately
+   * does not re-enable a disabled key. */
   invalidKey?: boolean;
   uses: number;
+  /** Phase 5: the Gemini project this key belongs to (user-supplied label,
+   * stored on the dashboard entry and in the unified key-state store).
+   * Keys in one project share one 500/day Gemini budget; an unlabeled key
+   * is its own project unit. Env keys have no label. */
+  projectId?: string;
 }
 
 export interface RouterKeyStatus {
@@ -111,54 +122,26 @@ interface SecretsPoolEntry {
 async function readSecretsPool(): Promise<SecretsPoolEntry[]> {
   try {
     const raw = await fs.readFile(SECRETS_FILE, 'utf-8');
-    const parsed: unknown = JSON.parse(raw);
+    const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     return parsed
-      .filter(isUsableSecretsEntry)
-      .map((k) => ({
-        id: typeof k.id === 'string' || typeof k.id === 'number' ? String(k.id) : '',
-        provider: k.provider,
+      .filter((k: any) => k
+        && (k.provider === 'gemini' || k.provider === 'groq' || k.provider === 'openrouter')
+        && typeof k.apiKey === 'string' && k.apiKey.trim()
+        && k.isActive !== false
+        && k.id !== 'env-freellmapi'
+        && k.apiKey.trim() !== ROUTER_API_KEY)
+      .map((k: any) => ({
+        id: String(k.id || ''),
+        provider: k.provider as RouterProvider,
         apiKey: k.apiKey.trim(),
         name: typeof k.name === 'string' ? k.name : undefined,
         model: typeof k.model === 'string' ? k.model : undefined,
-        isActive: typeof k.isActive === 'boolean' ? k.isActive : undefined,
+        isActive: k.isActive,
       }));
   } catch {
     return [];
   }
-}
-
-// Raw shape of one entry in .secrets.json (untrusted JSON — every field
-// is unknown until narrowed by isUsableSecretsEntry below).
-interface SecretsPoolRawEntry {
-  id?: unknown;
-  provider?: unknown;
-  apiKey?: unknown;
-  name?: unknown;
-  model?: unknown;
-  isActive?: unknown;
-}
-
-/** A raw secrets-pool entry narrowed to a usable provider key. */
-type UsableSecretsPoolEntry = SecretsPoolRawEntry & {
-  provider: RouterProvider;
-  apiKey: string;
-};
-
-/** True when a raw .secrets.json entry is a usable provider key: known
- * provider, non-empty apiKey, not disabled, not the env placeholder id,
- * and not the router's own API key. */
-function isUsableSecretsEntry(entry: unknown): entry is UsableSecretsPoolEntry {
-  if (!entry || typeof entry !== 'object') return false;
-  const k = entry as SecretsPoolRawEntry;
-  return (
-    (k.provider === 'gemini' || k.provider === 'groq' || k.provider === 'openrouter')
-    && typeof k.apiKey === 'string'
-    && k.apiKey.trim() !== ''
-    && k.isActive !== false
-    && k.id !== 'env-freellmapi'
-    && k.apiKey.trim() !== ROUTER_API_KEY
-  );
 }
 
 // In-memory runtime state for secrets-pool keys: the router pool keeps its
@@ -171,11 +154,64 @@ const secretsUses = new Map<string, number>();
 // `invalidKey` flag. Cleared by a later success.
 const secretsInvalidKey = new Set<string>();
 
-/** True when at least one real provider key is configured (env, dashboard, or the synced secrets pool). */
-export async function hasAnyRouterKey(): Promise<boolean> {
+// ---------------------------------------------------------------------------
+// Phase 2: persisted key state (server/agent/keyState.ts)
+// ---------------------------------------------------------------------------
+// The unified store is keyed by (provider + SHA-256 of the key value), so
+// the same value in the router pool, the secrets pool and env lists is ONE
+// entry. These overlays merge the persisted state with this process's
+// in-memory maps — the persisted value wins when it is newer (every
+// record* call below persists after updating memory), and a cold start
+// rehydrates purely from disk. A manually disabled key is parked for the
+// 30-day prune horizon here; enableKey() + a restart clears it (the
+// router pool loads once per process — see doLoadKeys).
+interface PersistedOverlay {
+  cooldownUntil: number;
+  limitKind: RateLimitKind | null;
+  lastError: string | undefined;
+  invalidKey: boolean;
+  uses: number;
+}
+
+async function persistedOverlay(
+  provider: RouterProvider,
+  apiKey: string,
+  mem: { cooldownUntil: number; uses: number; invalid: boolean },
+): Promise<PersistedOverlay> {
+  const persisted: KeyStateView | null = await getKeyState(provider, apiKey).catch(() => null);
+  if (!persisted) {
+    return { cooldownUntil: mem.cooldownUntil, limitKind: null, lastError: undefined, invalidKey: mem.invalid, uses: mem.uses };
+  }
+  const disabled = persisted.status === 'disabled';
+  return {
+    // A disabled key must never sort as ready: park it for the prune
+    // horizon (a restart re-applies it from the store until enableKey).
+    cooldownUntil: disabled
+      ? Math.max(mem.cooldownUntil, Date.now() + 30 * 24 * 3600 * 1000)
+      : Math.max(mem.cooldownUntil, persisted.cooldownUntil),
+    limitKind: persisted.limitKind,
+    lastError: disabled
+      ? (persisted.disabledReason || 'Key disabled')
+      : (persisted.lastError ?? undefined),
+    invalidKey: mem.invalid || disabled || (persisted.status === 'limited' && persisted.limitKind === null),
+    uses: Math.max(mem.uses, persisted.totalRequests),
+  };
+}
+
+/** True when at least one key is actually SELECTABLE right now — not
+ * merely configured. Phase 4 gate fix: an all-disabled (or all
+ * over-budget) pool used to pass this gate and then select nothing, so
+ * the chat fell through to the misleading "no live model" error instead
+ * of the honest NO_PROVIDER_KEYS message pointing at the Keys tab.
+ * listRouterKeys already drops disabled + over-budget keys, so the gate
+ * mirrors selection exactly. Cooldown-parked keys still count — they go
+ * live again when the park expires, and routeChatCompletion tries them. */
+export async function hasAnyRouterKey(leaseHolder?: string): Promise<boolean> {
   await loadKeys();
-  if (keys.length > 0) return true;
-  return (await readSecretsPool()).length > 0;
+  for (const p of ['gemini', 'groq', 'openrouter'] as RouterProvider[]) {
+    if ((await listRouterKeys(p, { leaseHolder })).length > 0) return true;
+  }
+  return false;
 }
 
 // The router's own API key (protects /v1/*): env override or boot-generated.
@@ -191,17 +227,18 @@ function parseEnvList(value: string | undefined): string[] {
 async function doLoadKeys(): Promise<void> {
   const next: RouterKey[] = [];
   const seen = new Set<string>();
-  const add = (provider: RouterProvider, key: string, source: 'env' | 'dashboard', id?: string) => {
+  const add = (provider: RouterProvider, key: string, source: 'env' | 'dashboard', id?: string, projectId?: string) => {
     if (!key || seen.has(key)) return;
     seen.add(key);
     next.push({
-      id: id || `${provider}-${source}-${String(next.filter((k) => k.provider === provider).length + 1)}`,
+      id: id || `${provider}-${source}-${next.filter((k) => k.provider === provider).length + 1}`,
       provider,
-      name: `${provider} key ${String(next.filter((k) => k.provider === provider).length + 1)} (${source})`,
+      name: `${provider} key ${next.filter((k) => k.provider === provider).length + 1} (${source})`,
       key,
       source,
       cooldownUntil: 0,
       uses: 0,
+      projectId,
     });
   };
   for (const k of parseEnvList(process.env.GEMINI_API_KEYS)) add('gemini', k, 'env');
@@ -212,9 +249,9 @@ async function doLoadKeys(): Promise<void> {
   if (process.env.OPENROUTER_API_KEY) add('openrouter', process.env.OPENROUTER_API_KEY, 'env');
   try {
     const raw = await fs.readFile(KEYS_FILE, 'utf-8');
-    let stored: Array<{ id: string; provider: RouterProvider; key: string }> | null = null;
+    let stored: Array<{ id: string; provider: RouterProvider; key: string; projectId?: string }> | null = null;
     try {
-      const parsed = JSON.parse(raw) as Array<{ id: string; provider: RouterProvider; key: string }>;
+      const parsed = JSON.parse(raw) as Array<{ id: string; provider: RouterProvider; key: string; projectId?: string }>;
       if (!Array.isArray(parsed)) throw new Error('router-keys.json is not an array');
       stored = parsed;
     } catch (parseErr) {
@@ -222,30 +259,56 @@ async function doLoadKeys(): Promise<void> {
       // (`catch {}` → empty pool) — the whole dashboard key list vanished
       // with no trace (same pattern as jobs.ts). Preserve the corrupt
       // file for inspection and start with env keys only.
-      const backup = `${KEYS_FILE}.corrupt-${String(Date.now())}`;
-      await fs.rename(KEYS_FILE, backup).catch((e: unknown) => { console.error('[router-keys] Could not preserve corrupt router-keys.json as ' + backup + ':', e); });
+      const backup = `${KEYS_FILE}.corrupt-${Date.now()}`;
+      await fs.rename(KEYS_FILE, backup).catch((e) => { console.error('[router-keys] Could not preserve corrupt router-keys.json as ' + backup + ':', e); });
       console.error(`[router-keys] router-keys.json is corrupt JSON — preserved as ${backup}, starting with env keys only:`, parseErr);
       stored = [];
     }
-    for (const s of stored) {
-      if (s.key) add(s.provider, s.key, 'dashboard', s.id);
+    for (const s of stored || []) {
+      if (s?.key && s?.provider) add(s.provider, s.key, 'dashboard', s.id, typeof s.projectId === 'string' ? s.projectId : undefined);
     }
   } catch { /* no dashboard keys yet */ }
+  // Phase 5: a dashboard key's stored project label is pushed into the
+  // unified store on load — only when a label is present. A dashboard
+  // entry WITHOUT a label never deletes a label (setProjectId is only
+  // ever called with a label here), so a label set another way survives
+  // a restart even if the dashboard entry was saved before labels existed.
+  for (const k of next) {
+    if (k.source === 'dashboard' && k.projectId) {
+      await setProjectId(k.provider, k.key, k.projectId).catch((e: unknown) => { console.error('[router-keys] Failed to persist project label:', e); });
+    }
+  }
+  // Phase 2: rehydrate each pool key's runtime state from the unified
+  // persisted store — a key parked until midnight Pacific (or 24 h for an
+  // invalid key) stays parked after a restart instead of coming back live.
+  for (const k of next) {
+    const overlay = await persistedOverlay(k.provider, k.key, { cooldownUntil: 0, uses: 0, invalid: false });
+    k.cooldownUntil = overlay.cooldownUntil;
+    k.limitKind = overlay.limitKind;
+    k.lastError = overlay.lastError;
+    k.invalidKey = overlay.invalidKey || undefined;
+    k.uses = overlay.uses;
+  }
   keys = next;
   keysLoaded = true;
 }
 
 async function saveDashboardKeys(): Promise<void> {
   await fs.mkdir(DATA_DIR, { recursive: true });
-  const stored = keys.filter((k) => k.source === 'dashboard').map((k) => ({ id: k.id, provider: k.provider, key: k.key }));
+  const stored = keys.filter((k) => k.source === 'dashboard').map((k) => ({
+    id: k.id, provider: k.provider, key: k.key, ...(k.projectId ? { projectId: k.projectId } : {}),
+  }));
   // LOW bug (silent write failure): the old code swallowed write errors
   // (`.catch(() => {})`), so addRouterKey reported success while the key
   // was never persisted. Let the error propagate to the caller.
   await fs.writeFile(KEYS_FILE, JSON.stringify(stored, null, 2), 'utf-8');
 }
 
-/** Add a provider key from the dashboard. Returns the key id (never the value). */
-export async function addRouterKey(provider: RouterProvider, key: string): Promise<{ id: string }> {
+/** Add a provider key from the dashboard. Returns the key id (never the value).
+ * Phase 5: an optional Gemini project label is stored on the dashboard
+ * entry (data/router-keys.json) and pushed into the unified store right
+ * away, so the label is live immediately — not only after a restart. */
+export async function addRouterKey(provider: RouterProvider, key: string, projectId?: string): Promise<{ id: string }> {
   await loadKeys();
   const clean = (key || '').trim();
   if (!clean) throw new Error('Key is empty.');
@@ -253,9 +316,13 @@ export async function addRouterKey(provider: RouterProvider, key: string): Promi
   // The same value in the synced secrets pool is the same key — don't add
   // a second copy of it to the router pool.
   if ((await readSecretsPool()).some((k) => k.apiKey === clean)) throw new Error('This key is already in the pool.');
+  const cleanLabel = (projectId || '').trim() || undefined;
   const id = `dashboard-${provider}-${Date.now().toString(36)}`;
-  keys.push({ id, provider, name: `${provider} key (dashboard)`, key: clean, source: 'dashboard', cooldownUntil: 0, uses: 0 });
+  keys.push({ id, provider, name: `${provider} key (dashboard)`, key: clean, source: 'dashboard', cooldownUntil: 0, uses: 0, projectId: cleanLabel });
   await saveDashboardKeys();
+  if (cleanLabel) {
+    await setProjectId(provider, clean, cleanLabel).catch((e: unknown) => { console.error('[router-keys] Failed to persist project label:', e); });
+  }
   return { id };
 }
 
@@ -283,7 +350,7 @@ export async function removeRouterKey(id: string): Promise<boolean> {
  * routeChatCompletion iterates this list so every key is tried for one
  * model before the chain drops to the next model. Values are never exposed
  * outside the server; this is a server-internal accessor. */
-export async function listRouterKeys(provider: RouterProvider): Promise<RouterKey[]> {
+export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHolder?: string }): Promise<RouterKey[]> {
   await loadKeys();
   const now = Date.now();
   const out: RouterKey[] = [];
@@ -296,18 +363,73 @@ export async function listRouterKeys(provider: RouterProvider): Promise<RouterKe
   for (const s of (await readSecretsPool()).filter((x) => x.provider === provider)) {
     if (seen.has(s.apiKey)) continue;
     seen.add(s.apiKey);
+    // Phase 2: secrets keys are re-read from disk on every call, so their
+    // persisted park/use counts are overlaid here (a cold start rehydrates
+    // purely from the store — the in-memory maps start empty).
+    const overlay = await persistedOverlay(s.provider, s.apiKey, {
+      cooldownUntil: secretsCooldownUntil.get(s.id) || 0,
+      uses: secretsUses.get(s.id) || 0,
+      invalid: secretsInvalidKey.has(s.id),
+    });
     out.push({
       id: s.id,
       provider: s.provider,
       name: s.name || `${s.provider} key (secrets)`,
       key: s.apiKey,
       source: 'secrets',
-      cooldownUntil: secretsCooldownUntil.get(s.id) || 0,
-      uses: secretsUses.get(s.id) || 0,
+      cooldownUntil: overlay.cooldownUntil,
+      limitKind: overlay.limitKind,
+      lastError: overlay.lastError,
+      invalidKey: overlay.invalidKey || undefined,
+      uses: overlay.uses,
     });
   }
-  out.sort((a, b) => (a.cooldownUntil > now ? 1 : 0) - (b.cooldownUntil > now ? 1 : 0) || a.uses - b.uses);
-  return out;
+  // Phase 3 (updated Phase 5): pre-send daily budget — drop keys at/over
+  // their provider's daily budget BEFORE the sort, so neither
+  // routeChatCompletion's inner key loop nor parallelBuild's key
+  // assignment can send on them. The check reads the persisted store,
+  // not the in-memory `uses` counters, so it survives restarts and sees
+  // uses from every pool (router, secrets, orchestrator) for the same
+  // key value. A provider whose only keys are over budget reads as
+  // keyless here, so the chain drops its models instead of burning
+  // attempts on dead keys.
+  //
+  // Phase 5: for Gemini the check is per PROJECT, not per key
+  // (isProjectOverDailyBudget) — Google's quota is per project, so two
+  // keys in one project share one 500/day budget and the PROJECT total
+  // decides. An unlabeled key is its own project unit, so the project
+  // check subsumes the per-key check for Gemini. Groq (org-wide) and
+  // OpenRouter (account-wide) quotas are shared across ALL keys, so
+  // project grouping does not apply to them and they keep the per-key
+  // check (Phase 3), which stops the worst case — one key hammered past
+  // the whole budget alone.
+  //
+  // Phase 4A: also drop keys disabled by a 401 (router-side permanent
+  // disable) — the check reads the persisted store (getKeyState), so it
+  // survives restarts. Do NOT use isKeyUsable here: it is also false
+  // for any key whose park hasn't expired, which would silently drop
+  // all cooldown-parked keys from selection. The same getKeyState call
+  // also supplies the Phase 5 project label for the returned RouterKey.
+  const selectable: RouterKey[] = [];
+  for (const k of out) {
+    const overBudget = k.provider === 'gemini'
+      ? await isProjectOverDailyBudget(k.provider, k.key)
+      : await isKeyOverDailyBudget(k.provider, k.key);
+    if (overBudget) continue;
+    const state = await getKeyState(k.provider, k.key).catch(() => null);
+    if (state?.status === 'disabled') continue;
+    if (state?.projectId) k.projectId = state.projectId;
+    // Phase 6: a live lease reserves the key for its holder — drop keys
+    // leased to another holder (or to anyone, when no holder is given).
+    // A key leased to the given holder stays: it is this caller's own
+    // reservation (a parallel coder's pinned key). Without this, a run
+    // holding every key would read as keyless and fail its own calls.
+    const lease = await getKeyLease(k.provider, k.key).catch(() => null);
+    if (lease && lease.holder !== opts?.leaseHolder) continue;
+    selectable.push(k);
+  }
+  selectable.sort((a, b) => (a.cooldownUntil > now ? 1 : 0) - (b.cooldownUntil > now ? 1 : 0) || a.uses - b.uses);
+  return selectable;
 }
 
 export async function recordRouterKeyFailure(keyId: string, status?: number, retryAfter?: string | null, message?: string | null): Promise<void> {
@@ -316,12 +438,25 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
   if (!k) {
     // Secrets-pool key (not in the router pool): record the cooldown in the
     // secrets runtime map so selection skips it until the cooldown passes.
-    // R-MED-1: HTTP 401 means the key itself is invalid — park it
-    // long-term (24 h) and report it as `limited`, not a 60 s cooldown
-    // that keeps retrying a dead key. (403 stays at 60 s.)
+    // Phase 4A: HTTP 401 means the key itself is invalid — disable it
+    // permanently in the unified store (until enableKey) and report it
+    // as `limited`, not a 24 h park that keeps retrying a dead key.
+    // (403 stays at 60 s.)
     if (status === 401) {
-      secretsCooldownUntil.set(keyId, Date.now() + 24 * 3600 * 1000);
+      secretsCooldownUntil.set(keyId, Date.now() + 30 * 24 * 3600 * 1000);
       secretsInvalidKey.add(keyId);
+      // Phase 2: persist through the unified store (same value, any pool
+      // id → one entry). A failed persist must never break the chat path —
+      // the in-memory park above is already set.
+      const s = (await readSecretsPool()).find((x) => x.id === keyId);
+      if (s) {
+        // recordKeyFailure FIRST (counters + lastUsedAt for prune
+        // accounting), then disableKey — disableKey alone doesn't update
+        // those. The 24 h park recordKeyFailure writes is replaced in
+        // observable behaviour by the 'disabled' status below.
+        await recordKeyFailure(s.provider, s.apiKey, { status, retryAfter, message }).catch((e) => { console.error('[router-keys] Failed to persist key failure state:', e); });
+        await disableKey(s.provider, s.apiKey, INVALID_KEY_MESSAGE).catch((e) => { console.error('[router-keys] Failed to persist key disable state:', e); });
+      }
       return;
     }
     // 429: same rule as the router pool (RPD parks until midnight Pacific).
@@ -341,6 +476,8 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
     } else {
       secretsCooldownUntil.set(keyId, Date.now() + 60_000);
     }
+    const s = (await readSecretsPool()).find((x) => x.id === keyId);
+    if (s) await recordKeyFailure(s.provider, s.apiKey, { status, retryAfter, message }).catch((e) => { console.error('[router-keys] Failed to persist key failure state:', e); });
     return;
   }
   if (status === 429) {
@@ -358,14 +495,24 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
     }
     k.lastError = limitLabel(kind, ra ?? undefined);
   } else if (status === 401) {
-    // R-MED-1: the key itself is invalid — park it long-term (24 h) and
-    // report it as `limited` with a plain-words error. (403 stays at 60 s.)
-    k.cooldownUntil = Date.now() + 24 * 3600 * 1000;
+    // Phase 4A: the key itself is invalid — disable it permanently in
+    // the unified store (until enableKey) and report it as `limited`
+    // with a plain-words error. The in-memory 30-day park is the
+    // observable horizon; the persisted 'disabled' status is what
+    // listRouterKeys drops on. (403 stays at 60 s.)
+    k.cooldownUntil = Date.now() + 30 * 24 * 3600 * 1000;
     k.invalidKey = true;
-    k.lastError = 'Invalid API key — check the key';
+    k.lastError = INVALID_KEY_MESSAGE;
   } else {
     k.cooldownUntil = Date.now() + 60_000;
-    k.lastError = message ? message.slice(0, 120) : `HTTP ${status ? String(status) : 'error'}`;
+    k.lastError = message ? message.slice(0, 120) : `HTTP ${status || 'error'}`;
+  }
+  // Phase 2: persist through the unified store (see above).
+  await recordKeyFailure(k.provider, k.key, { status, retryAfter, message }).catch((e) => { console.error('[router-keys] Failed to persist key failure state:', e); });
+  // Phase 4A: recordKeyFailure FIRST (counters + lastUsedAt for prune
+  // accounting), then disableKey — disableKey alone doesn't update those.
+  if (status === 401) {
+    await disableKey(k.provider, k.key, INVALID_KEY_MESSAGE).catch((e) => { console.error('[router-keys] Failed to persist key disable state:', e); });
   }
 }
 
@@ -380,6 +527,10 @@ export async function recordRouterKeySuccess(keyId: string): Promise<void> {
     secretsUses.set(keyId, (secretsUses.get(keyId) || 0) + 1);
     secretsCooldownUntil.delete(keyId);
     secretsInvalidKey.delete(keyId);
+    // Phase 2: persist through the unified store (a failed persist must
+    // never break the chat path — the in-memory counters above are set).
+    const s = (await readSecretsPool()).find((x) => x.id === keyId);
+    if (s) await recordKeySuccess(s.provider, s.apiKey).catch((e) => { console.error('[router-keys] Failed to persist key success state:', e); });
     return;
   }
   k.uses++;
@@ -387,6 +538,8 @@ export async function recordRouterKeySuccess(keyId: string): Promise<void> {
   k.limitKind = null;
   k.lastError = undefined;
   k.invalidKey = undefined;
+  // Phase 2: persist through the unified store (see above).
+  await recordKeySuccess(k.provider, k.key).catch((e) => { console.error('[router-keys] Failed to persist key success state:', e); });
 }
 
 export async function routerKeyStatus(): Promise<RouterKeyStatus[]> {
@@ -412,17 +565,25 @@ export async function routerKeyStatus(): Promise<RouterKeyStatus[]> {
   // read-only here (managed in the Secrets panel, so no delete button —
   // the Dashboard only offers delete for source 'dashboard').
   for (const s of await readSecretsPool()) {
-    const cd = secretsCooldownUntil.get(s.id) || 0;
-    const invalid = secretsInvalidKey.has(s.id);
+    // Phase 2: overlay the persisted state (cold-start rehydrate + the
+    // unified use counts), same as listRouterKeys above.
+    const overlay = await persistedOverlay(s.provider, s.apiKey, {
+      cooldownUntil: secretsCooldownUntil.get(s.id) || 0,
+      uses: secretsUses.get(s.id) || 0,
+      invalid: secretsInvalidKey.has(s.id),
+    });
+    const cd = overlay.cooldownUntil;
+    const invalid = overlay.invalidKey;
     list.push({
       id: s.id,
       provider: s.provider,
       name: s.name || `${s.provider} key (secrets)`,
       source: 'secrets',
-      status: cd > now ? (invalid ? 'limited' : 'cooldown') : 'live',
-      limitLabel: invalid ? 'Invalid API key — check the key' : undefined,
+      status: cd > now ? (overlay.limitKind === 'rpd' || invalid ? 'limited' : 'cooldown') : 'live',
+      limitKind: overlay.limitKind,
+      limitLabel: overlay.lastError || (invalid ? 'Invalid API key — check the key' : undefined),
       retryInSec: cd > now ? Math.ceil((cd - now) / 1000) : undefined,
-      uses: secretsUses.get(s.id) || 0,
+      uses: overlay.uses,
     });
   }
   return list;
