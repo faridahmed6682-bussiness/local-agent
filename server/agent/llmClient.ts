@@ -32,6 +32,71 @@
 // escalates that turn to Hydrogen (see apiOrchestrator.ts).
 import { getChainForTask, verifyLive, noteModelAttempt, recordModelSuccess, recordModelFailure, type TaskKind } from './modelChain.ts';
 
+// ---------------------------------------------------------------------------
+// Unknown-value narrowing — the JSON bodies parsed below arrive as `unknown`
+// and are narrowed here instead of `any` (same helper shape as
+// server/router/index.ts and modelChain.ts).
+// ---------------------------------------------------------------------------
+/** True when `value` is a non-null object (a JSON record). */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+/** Best-effort message text for a caught value: an Error's message, a
+ * `{ message }` record's message, a thrown string, else ''. */
+function caughtMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (isRecord(err) && typeof err.message === 'string') return err.message;
+  if (typeof err === 'string') return err;
+  return '';
+}
+
+/** Best-effort `name` of a caught value (an Error's name, or a record's). */
+function caughtName(err: unknown): string | undefined {
+  if (err instanceof Error) return err.name;
+  if (isRecord(err) && typeof err.name === 'string') return err.name;
+  return undefined;
+}
+
+/** A chat message's content: plain text, or text + image parts (vision). */
+type MessageContent =
+  | string
+  | (
+    | { type: 'text'; text: string }
+    | { type: 'image_url'; image_url: { url: string } }
+  )[];
+
+/** Message content of a chat-completion response body: a plain string, or a
+ * list of content parts (OpenAI shape) whose text parts are joined. */
+function extractContent(body: unknown): string {
+  if (!isRecord(body)) return '';
+  const choices = body.choices;
+  if (!Array.isArray(choices)) return '';
+  const first: unknown = choices[0];
+  if (!isRecord(first)) return '';
+  const message = first.message;
+  if (!isRecord(message)) return '';
+  const content = message.content;
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content.map((p: unknown) => (isRecord(p) && typeof p.text === 'string' ? p.text : '')).join('');
+  }
+  return '';
+}
+
+/** Provider-reported usage when present with numeric token counts. */
+function extractUsage(body: unknown): { prompt_tokens: number; completion_tokens: number; total_tokens: number } | undefined {
+  if (!isRecord(body)) return undefined;
+  const u = body.usage;
+  if (!isRecord(u)) return undefined;
+  if (typeof u.prompt_tokens !== 'number' || typeof u.completion_tokens !== 'number') return undefined;
+  return {
+    prompt_tokens: u.prompt_tokens,
+    completion_tokens: u.completion_tokens,
+    total_tokens: typeof u.total_tokens === 'number' ? u.total_tokens : u.prompt_tokens + u.completion_tokens,
+  };
+}
+
 // Seed candidates (verified live before use — see modelChain.verifyLive).
 export const CODING_SEED = [
   // Tier 3 (coding): Hydrogen across the 10 Gemini keys first, then 3.8 Flash,
@@ -193,7 +258,7 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
   const useEmbeddedRouter = !baseUrl || !apiKey;
   const chain = opts.chain?.length ? opts.chain : chatChain();
   const timeoutMs = Math.min(Math.max(opts.timeoutMs || 60000, 5000), 120000);
-  const userContent: any = opts.imageBase64
+  const userContent: MessageContent = opts.imageBase64
     ? [
         { type: 'text', text: opts.user },
         {
@@ -202,7 +267,7 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
         },
       ]
     : opts.user;
-  const messages = [
+  const messages: { role: string; content: MessageContent }[] = [
     ...(opts.system ? [{ role: 'system', content: opts.system }] : []),
     { role: 'user', content: userContent },
   ];
@@ -226,7 +291,7 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
     const timeoutPromise = new Promise<never>((_, reject) => {
       timeoutId = setTimeout(() => {
-        const err: any = new Error(`Embedded router timed out after ${timeoutMs}ms`);
+        const err = new Error(`Embedded router timed out after ${String(timeoutMs)}ms`);
         err.name = 'AbortError';
         reject(err);
       }, timeoutMs);
@@ -240,17 +305,11 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
     }
     const text = await response.text();
     if (!response.ok) {
-      throw new Error(`Embedded router failed (HTTP ${response.status}): ${text.slice(0, 200)}`);
+      throw new Error(`Embedded router failed (HTTP ${String(response.status)}): ${text.slice(0, 200)}`);
     }
-    const body = JSON.parse(text);
-    const content = body?.choices?.[0]?.message?.content;
-    const out = typeof content === 'string' ? content : Array.isArray(content)
-      ? content.map((p: any) => p?.text || '').join('')
-      : '';
-    const u = body?.usage;
-    const usage = u && typeof u.prompt_tokens === 'number' && typeof u.completion_tokens === 'number'
-      ? { prompt_tokens: u.prompt_tokens, completion_tokens: u.completion_tokens, total_tokens: u.total_tokens ?? (u.prompt_tokens + u.completion_tokens) }
-      : undefined;
+    const body: unknown = JSON.parse(text);
+    const out = extractContent(body);
+    const usage = extractUsage(body);
     return { text: out, model: usedModel, usage };
   }
   let lastErr = new Error('No model in the chain answered.');
@@ -288,7 +347,7 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
           }
           if (isModelError(res.status, text)) {
             recordModelFailure(model, res.status, null, text);
-            lastErr = new Error(`Model ${model} unavailable (${res.status}); trying next in chain.`);
+            lastErr = new Error(`Model ${model} unavailable (${String(res.status)}); trying next in chain.`);
             break; // next model
           }
           if (res.status === 429) {
@@ -296,50 +355,44 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
             lastErr = new Error(`Model ${model} rate-limited (429); trying next in chain.`);
             break;
           }
-          throw new Error(`LLM request failed (HTTP ${res.status}): ${text.slice(0, 200)}`);
+          throw new Error(`LLM request failed (HTTP ${String(res.status)}): ${text.slice(0, 200)}`);
         }
         // M3: a SyntaxError from JSON.parse is a MODEL failure (the model
         // returned unparseable JSON), not a fatal error — record it and
         // move to the next model instead of rethrowing and abandoning
         // the whole chain.
-        let body: any;
+        let body: unknown;
         try {
           body = JSON.parse(text);
-        } catch (parseErr: any) {
+        } catch {
           recordModelFailure(model, res.status, null, text.slice(0, 200));
           lastErr = new Error(`Model ${model} returned unparseable JSON; trying next in chain.`);
           break; // next model
         }
-        const content = body?.choices?.[0]?.message?.content;
-        const out = typeof content === 'string' ? content : Array.isArray(content)
-          ? content.map((p: any) => p?.text || '').join('')
-          : '';
+        const out = extractContent(body);
         recordModelSuccess(model);
         // Provider-reported usage when present (real numbers for the UI);
         // callers fall back to estimates when it is absent.
-        const u = body?.usage;
-        const usage = u && typeof u.prompt_tokens === 'number' && typeof u.completion_tokens === 'number'
-          ? { prompt_tokens: u.prompt_tokens, completion_tokens: u.completion_tokens, total_tokens: u.total_tokens ?? (u.prompt_tokens + u.completion_tokens) }
-          : undefined;
+        const usage = extractUsage(body);
         return { text: out, model, usage };
-      } catch (err: any) {
-        if (err?.name === 'AbortError') {
+      } catch (err) {
+        if (caughtName(err) === 'AbortError') {
           recordModelFailure(model, 408);
-          lastErr = new Error(`Model ${model} timed out after ${timeoutMs}ms; trying next in chain.`);
+          lastErr = new Error(`Model ${model} timed out after ${String(timeoutMs)}ms; trying next in chain.`);
           break; // next model (don't retry a timeout with/without effort)
         }
         // M3 (catch path): a SyntaxError from JSON.parse is a model
         // failure, not a fatal error — record it and move to the next
         // model instead of rethrowing and abandoning the chain.
-        if (err?.name === 'SyntaxError') {
-          recordModelFailure(model, 502, null, err?.message || 'unparseable JSON');
+        if (caughtName(err) === 'SyntaxError') {
+          recordModelFailure(model, 502, null, caughtMessage(err) || 'unparseable JSON');
           lastErr = new Error(`Model ${model} returned unparseable JSON; trying next in chain.`);
           break; // next model
         }
-        lastErr = err;
+        lastErr = err instanceof Error ? err : new Error(caughtMessage(err) || String(err));
         // Transport errors: try the next model once, then give up.
-        if (/fetch failed|ECONNREFUSED|ENOTFOUND|EAI_AGAIN/i.test(err?.message || '')) break;
-        throw err;
+        if (/fetch failed|ECONNREFUSED|ENOTFOUND|EAI_AGAIN/i.test(caughtMessage(err))) break;
+        throw lastErr;
       }
     }
   }
