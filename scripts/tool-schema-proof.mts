@@ -2,13 +2,13 @@
 // Run: npx tsx scripts/tool-schema-proof.mts
 // Proves (Step 4, P0):
 //  1. The Gemini path offers exactly the 87 core tools (was 104) — the same
-//     name set the OpenAI-compatible path sends. The 17 dropped tools are
+//     name set the OpenAI-compatible path sends. The 18 dropped tools are
 //     exactly the expected list, and each keeps a live executor (no
 //     capability deleted, only the per-call declaration cost removed).
 //  2. Tool-schema token size before vs after, on both paths
 //     (estimateTokens, ~1 token / 4 chars).
 //  3. Behavioural: driving runGeminiAgentLoop with a fake Gemini client,
-//     no round's declarations contain any of the 17 dropped tools, the
+//     no round's declarations contain any of the 18 dropped tools, the
 //     loop never executes a dropped tool, and the final (16th) round is
 //     sent with NO tools at all (system instruction preserved).
 //  4. No raw `functionDeclarations: serverTools` remains in server/agent.
@@ -16,6 +16,8 @@ import assert from 'node:assert';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { GoogleGenAI, GenerateContentResponse, type CreateChatParameters, type GenerateContentConfig, type SendMessageParameters } from '@google/genai';
+import { asRecord, asString, isRecord } from './proof-helpers.ts';
 
 // --- Fake keys (obviously not real) / no keys at all ------------------------
 delete process.env.GEMINI_API_KEY;
@@ -35,10 +37,11 @@ const { serverTools, CORE_TOOL_NAMES, filterCoreTools } = await import('../serve
 const { estimateTokens } = await import('../server/agent/usage.ts');
 const { toOpenAITools, runGeminiAgentLoop } = await import('../server/agent/apiOrchestrator.ts');
 
-const names = (decls: any[]): string[] => decls.map((d) => d.name).filter(Boolean);
+const names = (decls: Array<{ name?: string }>): string[] =>
+  decls.map((d) => d.name).filter((n): n is string => typeof n === 'string');
 const sorted = (xs: string[]) => [...xs].sort();
 
-// The 17 tools dropped from the Gemini path's native declarations.
+// The 18 tools dropped from the Gemini path's native declarations.
 const EXPECTED_DROPPED = sorted([
   // Legacy aliases (canonical tool kept)
   'fileRead', 'fileWrite', 'fileEdit', 'bash',
@@ -50,24 +53,29 @@ const EXPECTED_DROPPED = sorted([
   'cloudsql_update_schema',
   // Covered by remind + queue_job
   'schedule',
+  // Bolt.diy action model (added by the bolt merge, not a core tool)
+  'bolt_actions',
 ]);
 
 // --- 1. Counts, sets, executors --------------------------------------------
 const allNames = names(serverTools);
-assert.strictEqual(allNames.length, 104, `serverTools should still declare 104 tools, got ${allNames.length}`);
-assert.strictEqual(CORE_TOOL_NAMES.size, 87, `CORE_TOOL_NAMES should hold 87 tools, got ${CORE_TOOL_NAMES.size}`);
+assert.strictEqual(allNames.length, 105, `serverTools should still declare 105 tools, got ${String(allNames.length)}`);
+assert.strictEqual(CORE_TOOL_NAMES.size, 87, `CORE_TOOL_NAMES should hold 87 tools, got ${String(CORE_TOOL_NAMES.size)}`);
 
 const coreDecls = filterCoreTools(serverTools);
-assert.strictEqual(coreDecls.length, 87, `filterCoreTools should keep 87, got ${coreDecls.length}`);
+assert.strictEqual(coreDecls.length, 87, `filterCoreTools should keep 87, got ${String(coreDecls.length)}`);
 assert.deepStrictEqual(sorted(names(coreDecls)), sorted([...CORE_TOOL_NAMES]), 'filtered declarations must equal CORE_TOOL_NAMES');
 
 const dropped = sorted(allNames.filter((n) => !CORE_TOOL_NAMES.has(n)));
 assert.deepStrictEqual(dropped, EXPECTED_DROPPED, `dropped set mismatch: ${JSON.stringify(dropped)}`);
 
-// Every dropped tool keeps a live executor in geminiService.executeServerTool.
+// Every dropped tool keeps a live executor — in geminiService's
+// executeServerTool switch, or (bolt_actions) in nexusTools' executeNexusTool.
 const geminiSrcReal = await fs.readFile(new URL('../server/agent/geminiService.ts', import.meta.url), 'utf-8');
+const nexusSrcReal = await fs.readFile(new URL('../server/agent/nexusTools.ts', import.meta.url), 'utf-8');
 for (const name of EXPECTED_DROPPED) {
-  assert.ok(geminiSrcReal.includes(`case '${name}':`), `dropped tool ${name} lost its executor case`);
+  assert.ok(geminiSrcReal.includes(`case '${name}':`) || nexusSrcReal.includes(`case '${name}':`),
+    `dropped tool ${name} lost its executor case`);
 }
 
 // No raw (unfiltered) declaration list is sent anywhere in server/agent.
@@ -81,48 +89,68 @@ const geminiBefore = estimateTokens(JSON.stringify(serverTools));
 const geminiAfter = estimateTokens(JSON.stringify(coreDecls));
 const openAiTools = toOpenAITools(serverTools);
 const openAiTokens = estimateTokens(JSON.stringify(openAiTools));
-assert.strictEqual(openAiTools.length, 87, `OpenAI path should send 87 tools, got ${openAiTools.length}`);
-assert.deepStrictEqual(sorted(openAiTools.map((t: any) => t.function.name)), sorted(names(coreDecls)),
+assert.strictEqual(openAiTools.length, 87, `OpenAI path should send 87 tools, got ${String(openAiTools.length)}`);
+assert.deepStrictEqual(sorted(openAiTools.map((t) => asString(asRecord(asRecord(t).function).name))), sorted(names(coreDecls)),
   'Gemini-after and OpenAI name sets must be identical');
 assert.ok(geminiAfter < geminiBefore, 'Gemini schema tokens must drop');
-assert.ok(geminiBefore - geminiAfter > 1000, `expected >1000 tokens saved, got ${geminiBefore - geminiAfter}`);
-console.log(`Gemini path: ${allNames.length} tools, ${geminiBefore} tokens  ->  ${coreDecls.length} tools, ${geminiAfter} tokens  (saved ${geminiBefore - geminiAfter}, -${((1 - geminiAfter / geminiBefore) * 100).toFixed(1)}%)`);
-console.log(`OpenAI path: ${openAiTools.length} tools, ${openAiTokens} tokens (unchanged — already filtered; name set now identical to Gemini)`);
+assert.ok(geminiBefore - geminiAfter > 1000, `expected >1000 tokens saved, got ${String(geminiBefore - geminiAfter)}`);
+console.log(`Gemini path: ${String(allNames.length)} tools, ${String(geminiBefore)} tokens  ->  ${String(coreDecls.length)} tools, ${String(geminiAfter)} tokens  (saved ${String(geminiBefore - geminiAfter)}, -${((1 - geminiAfter / geminiBefore) * 100).toFixed(1)}%)`);
+console.log(`OpenAI path: ${String(openAiTools.length)} tools, ${String(openAiTokens)} tokens (unchanged — already filtered; name set now identical to Gemini)`);
 
 // --- 3. Behavioural: fake Gemini client drives the real loop ----------------
-const sentConfigs: any[] = [];
-const sentChatConfigs: any[] = [];
+const sentConfigs: Array<GenerateContentConfig | undefined> = [];
+const sentChatConfigs: Array<GenerateContentConfig | undefined> = [];
 const executedToolNames: string[] = [];
-const events: any[] = [];
-const sendEvent = (data: any) => {
-  events.push(data);
-  if (data?.step?.toolName) executedToolNames.push(data.step.toolName);
+const events: Array<Record<string, unknown>> = [];
+const sendEvent = (data: unknown): void => {
+  const record = asRecord(data);
+  events.push(record);
+  const step = record.step;
+  if (isRecord(step)) {
+    const toolName = step.toolName;
+    if (typeof toolName === 'string') executedToolNames.push(toolName);
+  }
 };
 
 let roundIdx = 0;
 const fakeChat = {
-  async sendMessageStream(params: any) {
+  sendMessageStream(params: SendMessageParameters): Promise<AsyncGenerator<GenerateContentResponse>> {
     sentConfigs.push(params.config);
     const i = roundIdx++;
-    async function* gen() {
-      if (i < 15) {
-        // Tool rounds: call a KEPT tool with harmless args (missing file -> error result, no side effects).
-        yield { functionCalls: [{ name: 'view_file', args: { AbsolutePath: '/nonexistent-proof-file-xyz.html' } }] };
-      } else {
-        yield { text: 'Done — test build summary.' };
-      }
+    // A real SDK response instance: text/functionCalls are getters the
+    // loop reads, computed from candidates[0].content.parts.
+    const chunk = new GenerateContentResponse();
+    if (i < 15) {
+      chunk.candidates = [{
+        content: {
+          role: 'model',
+          parts: [{ functionCall: { name: 'view_file', args: { AbsolutePath: '/nonexistent-proof-file-xyz.html' } } }],
+        },
+      }];
+    } else {
+      chunk.candidates = [{ content: { role: 'model', parts: [{ text: 'Done — test build summary.' }] } }];
     }
-    return gen();
+    async function* gen(): AsyncGenerator<GenerateContentResponse> {
+      // Async generator by contract (the loop pulls chunks via
+      // Symbol.asyncIterator); the stub has no I/O to await.
+      await Promise.resolve();
+      yield chunk;
+    }
+    return Promise.resolve(gen());
   },
 };
-const fakeClient: any = {
+// A real GoogleGenAI instance (fake key, never makes a request) whose chats
+// member is replaced with the stub: the loop only ever calls
+// client.chats.create() + chat.sendMessageStream(), so the stub is a real
+// stand-in for those two calls, not a cast.
+const fakeClient = Object.assign(new GoogleGenAI({ apiKey: 'fake-key-for-proof' }), {
   chats: {
-    create: (opts: any) => {
+    create: (opts: CreateChatParameters) => {
       sentChatConfigs.push(opts.config);
       return fakeChat;
     },
   },
-};
+});
 
 const fullText = await runGeminiAgentLoop(
   fakeClient,
@@ -139,19 +167,39 @@ const fullText = await runGeminiAgentLoop(
   undefined,
 );
 assert.ok(fullText.includes('test build summary'), `loop should return the final summary text, got: ${fullText.slice(0, 200)}`);
-assert.strictEqual(sentConfigs.length, 16, `loop should run all 16 rounds, got ${sentConfigs.length}`);
+assert.strictEqual(sentConfigs.length, 16, `loop should run all 16 rounds, got ${String(sentConfigs.length)}`);
 assert.strictEqual(sentChatConfigs.length, 1, 'one chat should be created');
 
 // Chat-level declarations: exactly the 87 core tools, none dropped.
-const chatDecls = sentChatConfigs[0]?.tools?.[0]?.functionDeclarations ?? [];
-assert.strictEqual(chatDecls.length, 87, `chat should be created with 87 tools, got ${chatDecls.length}`);
+const chatConfig = sentChatConfigs[0];
+assert.ok(chatConfig, 'chat should be created with a config');
+const firstTool = chatConfig.tools?.[0];
+const chatDecls = firstTool && 'functionDeclarations' in firstTool ? (firstTool.functionDeclarations ?? []) : [];
+assert.strictEqual(chatDecls.length, 87, `chat should be created with 87 tools, got ${String(chatDecls.length)}`);
 for (const d of chatDecls) {
-  assert.ok(CORE_TOOL_NAMES.has(d.name), `chat offered non-core tool ${d.name}`);
-  assert.ok(!EXPECTED_DROPPED.includes(d.name), `chat offered dropped tool ${d.name}`);
+  const name = d.name;
+  assert.ok(typeof name === 'string', 'chat declaration must have a name');
+  assert.ok(CORE_TOOL_NAMES.has(name), `chat offered non-core tool ${name}`);
+  assert.ok(!EXPECTED_DROPPED.includes(name), `chat offered dropped tool ${name}`);
 }
-// Rounds 0-14 use the chat-level config (no per-request override).
+// Rounds 0-14 carry a per-request config (H4: the SDK timeout + abort
+// signal live there, so the config replaces the chat config wholesale and
+// the 87 core tools are repeated on every non-final round). No dropped
+// tool may appear in any round's declarations.
 for (let r = 0; r < 15; r++) {
-  assert.strictEqual(sentConfigs[r], undefined, `round ${r} should use chat-level tools, got per-request config`);
+  const cfg = sentConfigs[r];
+  assert.ok(cfg && typeof cfg === 'object', `round ${String(r)} must pass a per-request config`);
+  const roundTools = cfg.tools;
+  assert.ok(Array.isArray(roundTools) && roundTools.length === 1, `round ${String(r)} must repeat the tool declarations`);
+  const roundTool = roundTools[0];
+  const roundDecls = 'functionDeclarations' in roundTool ? (roundTool.functionDeclarations ?? []) : [];
+  assert.strictEqual(roundDecls.length, 87, `round ${String(r)} should offer 87 tools, got ${String(roundDecls.length)}`);
+  for (const d of roundDecls) {
+    const name = d.name;
+    assert.ok(typeof name === 'string', 'round declaration must have a name');
+    assert.ok(CORE_TOOL_NAMES.has(name), `round ${String(r)} offered non-core tool ${name}`);
+    assert.ok(!EXPECTED_DROPPED.includes(name), `round ${String(r)} offered dropped tool ${name}`);
+  }
 }
 // Final round: explicit tool-free config, system instruction preserved.
 const finalConfig = sentConfigs[15];
@@ -159,7 +207,7 @@ assert.ok(finalConfig && typeof finalConfig === 'object', 'final round must pass
 assert.ok(!('tools' in finalConfig), `final round must send NO tools, got keys: ${Object.keys(finalConfig).join(', ')}`);
 assert.ok(typeof finalConfig.systemInstruction === 'string' && finalConfig.systemInstruction.length > 0,
   'final round must preserve the system instruction');
-assert.strictEqual(finalConfig.systemInstruction, sentChatConfigs[0].systemInstruction,
+assert.strictEqual(finalConfig.systemInstruction, chatConfig.systemInstruction,
   'final-round system instruction must equal the chat-level one');
 // The loop never executed a dropped tool (it was only ever offered view_file).
 assert.ok(executedToolNames.length > 0, 'expected at least one tool execution to observe');
@@ -167,6 +215,6 @@ for (const t of executedToolNames) {
   assert.ok(!EXPECTED_DROPPED.includes(t), `loop executed dropped tool ${t}`);
   assert.ok(CORE_TOOL_NAMES.has(t), `loop executed non-core tool ${t}`);
 }
-console.log(`Behavioural: ${sentConfigs.length} rounds; offered tools/round: 87 (rounds 0-14), 0 (final round 15); executed tools: ${[...new Set(executedToolNames)].join(', ')} (no dropped tool offered or executed)`);
+console.log(`Behavioural: ${String(sentConfigs.length)} rounds; offered tools/round: 87 (rounds 0-14), 0 (final round 15); executed tools: ${[...new Set(executedToolNames)].join(', ')} (no dropped tool offered or executed)`);
 
 console.log('tool-schema proof: PASS');
