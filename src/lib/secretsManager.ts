@@ -127,7 +127,14 @@ export function getLocalKeys(): KeyConfig[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return [];
-    return JSON.parse(raw);
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    // localStorage data is untrusted — keep only rows shaped like a key.
+    return parsed.filter((k): k is KeyConfig =>
+      typeof k === 'object' && k !== null &&
+      typeof (k as KeyConfig).id === 'string' &&
+      typeof (k as KeyConfig).apiKey === 'string',
+    );
   } catch (err) {
     console.error('Failed to parse local API keys:', err);
     return [];
@@ -172,14 +179,18 @@ export async function restoreServerKeysFromLocal(): Promise<boolean> {
     return false;
   }
   if (!local.length) return false;
-  const fetchPool = async (): Promise<any[] | null> => {
+  const fetchPool = async (): Promise<unknown[] | null> => {
     try {
       const res = await fetch('/api/secrets/pool-status');
       const ct = res.headers.get('content-type') || '';
       if (!ct.includes('application/json')) return null;
-      const data = await res.json().catch(() => null);
-      if (!data || !Array.isArray((data).pool)) return null;
-      return (data).pool;
+      const data: unknown = await res.json().catch(() => null);
+      if (typeof data !== 'object' || data === null) return null;
+      const pool: unknown = (data as { pool?: unknown }).pool;
+      if (!Array.isArray(pool)) return null;
+      // Array.isArray narrows unknown to any[] — re-narrow to unknown[]
+      // so the return is type-safe.
+      return pool as unknown[];
     } catch {
       return null;
     }
@@ -190,7 +201,14 @@ export async function restoreServerKeysFromLocal(): Promise<boolean> {
     pool = await fetchPool();
   }
   if (pool === null) return false;
-  const syncedCount = pool.filter((p: any) => !String(p?.id || '').startsWith('env-')).length;
+  // Env keys (id starting 'env-') are server-owned — a pool entry without
+  // a string id counts as synced, matching the old String(p?.id || '')
+  // behaviour ('' never starts with 'env-').
+  const syncedCount = pool.filter((p: unknown) => {
+    const id = typeof p === 'object' && p !== null ? (p as { id?: unknown }).id : undefined;
+    const idText = typeof id === 'string' ? id : '';
+    return !idText.startsWith('env-');
+  }).length;
   if (syncedCount > 0) return false;
   try {
     const res = await fetch('/api/secrets', {
@@ -209,7 +227,7 @@ export function addLocalKey(keyData: Partial<KeyConfig>): KeyConfig {
   const provider = keyData.provider || 'gemini';
   const preset = getProviderPreset(provider);
   const newKey: KeyConfig = {
-    id: `key_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    id: `key_${String(Date.now())}_${Math.random().toString(36).slice(2, 6)}`,
     provider,
     name: keyData.name || `${provider.toUpperCase()} Free Key`,
     apiKey: (keyData.apiKey || '').trim(),
@@ -253,7 +271,7 @@ export function getPreferOnlyCustomKeys(): boolean {
 export function setPreferOnlyCustomKeys(value: boolean): void {
   try {
     localStorage.setItem(FREE_ONLY_KEY, value ? 'true' : 'false');
-  } catch {}
+  } catch { /* localStorage unavailable — preference is best-effort */ }
 }
 
 const STICKY_KEY_STORAGE = 'nexus_last_successful_key_id';
@@ -273,5 +291,5 @@ export function setLastSuccessfulKeyId(keyId: string | null): void {
     } else {
       localStorage.removeItem(STICKY_KEY_STORAGE);
     }
-  } catch {}
+  } catch { /* localStorage unavailable — sticky key is best-effort */ }
 }
