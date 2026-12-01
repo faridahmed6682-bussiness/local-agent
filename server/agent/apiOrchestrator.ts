@@ -3342,36 +3342,68 @@ export async function runGeminiAgentLoop(
 
 // Orchestrated Chat Execution with Multi-Key Failover and Smart Rotation
 // --- Tier 0 direct-command handlers (zero model calls) ---------------------
+// Local type-narrowing helpers for this section of the file: tool results,
+// fetch JSON and catch values arrive as `unknown` and are narrowed here
+// with real runtime checks instead of `as` casts.
+// (isRecord / errorMessage are defined once near the top of the file and
+// reused here — duplicates removed during the wave-3 merge.)
+/** Mirrors `String(err?.message || err)` for unknown catch values, except
+ * that values with no usable message become '' instead of
+ * '[object Object]'. */
+function errorText(err: unknown): string {
+  if (isRecord(err)) {
+    const m = err.message;
+    if (typeof m === 'string' && m) return m;
+    if (typeof m === 'number' || typeof m === 'boolean' || typeof m === 'bigint') return String(m);
+  }
+  if (typeof err === 'string') return err;
+  if (err instanceof Error) return err.message || err.name;
+  if (typeof err === 'number' || typeof err === 'boolean' || typeof err === 'bigint') return String(err);
+  return '';
+}
+
+/** Narrow an unknown value to a live-browser tab list (max 4, id required). */
+function asLiveTabArray(value: unknown): Array<{ id: string; url?: string }> {
+  if (!Array.isArray(value)) return [];
+  const out: Array<{ id: string; url?: string }> = [];
+  for (const t of value) {
+    if (isRecord(t) && typeof t.id === 'string') {
+      out.push({ id: t.id, url: typeof t.url === 'string' ? t.url : undefined });
+    }
+  }
+  return out.slice(0, 4);
+}
+
 async function runLocalDirectCommand(tool: string, sessionId?: string): Promise<string> {
   switch (tool) {
     case 'list_projects': {
       const ps = await listProjects();
       if (!ps.length) return 'No projects yet. Build a site first — it will appear here.';
-      return 'Your projects:\n' + ps.map((p) => `- ${p.title} (${p.files} files, ${Math.round(p.sizeBytes / 1024)} KB) — ${p.url}`).join('\n');
+      return 'Your projects:\n' + ps.map((p) => `- ${p.title} (${String(p.files)} files, ${String(Math.round(p.sizeBytes / 1024))} KB) — ${p.url}`).join('\n');
     }
     case 'list_chats': {
       const cs = await listChats();
       if (!cs.length) return 'No past chats yet.';
-      return 'Past chats:\n' + cs.map((c) => `- ${c.title} (${c.messageCount} messages${c.hasProject ? ', has project' : ''})`).join('\n');
+      return 'Past chats:\n' + cs.map((c) => `- ${c.title} (${String(c.messageCount)} messages${c.hasProject ? ', has project' : ''})`).join('\n');
     }
     case 'show_memory':
       return readUserMemory();
     case 'show_usage': {
       const s = sessionUsageSummary(sessionId || 'default');
       if (!s) return 'No usage recorded yet this session.';
-      return `Usage this session (${s.turns} turns): ${s.requests} requests, ${s.totalTokens} tokens, ${s.toolCalls} tool calls (${s.toolCacheHits} served from cache), ${s.directTurns} direct (zero-cost) turns.`;
+      return `Usage this session (${String(s.turns)} turns): ${String(s.requests)} requests, ${String(s.totalTokens)} tokens, ${String(s.toolCalls)} tool calls (${String(s.toolCacheHits)} served from cache), ${String(s.directTurns)} direct (zero-cost) turns.`;
     }
     case 'list_skills':
-      return `Skills (${CODING_SKILLS_REGISTRY.length}):\n` + CODING_SKILLS_REGISTRY.map((sk) => `- ${sk.name}: ${sk.description}`).join('\n');
+      return `Skills (${String(CODING_SKILLS_REGISTRY.length)}):\n` + CODING_SKILLS_REGISTRY.map((sk) => `- ${sk.name}: ${sk.description}`).join('\n');
     default:
       return `Unknown direct command: ${tool}`;
   }
 }
 
-function formatDirectResult(tool: string, result: any): string {
+function formatDirectResult(tool: string, result: unknown): string {
   if (typeof result === 'string') return result.slice(0, 8000);
-  if (result && typeof result.content === 'string') return result.content.slice(0, 8000);
-  if (result && typeof result.message === 'string' && result.error) return result.message.slice(0, 2000);
+  if (isRecord(result) && typeof result.content === 'string') return result.content.slice(0, 8000);
+  if (isRecord(result) && typeof result.message === 'string' && result.error) return result.message.slice(0, 2000);
   const text = JSON.stringify(result, null, 2) || '';
   return text.slice(0, 8000);
 }
@@ -3389,7 +3421,7 @@ export function isNetworkErrorMessage(msg: string): boolean {
 
 export async function handleOrchestratedChat(
   req: { 
-    messages: any[]; 
+    messages: unknown[]; 
     mode?: string; 
     userKeys?: KeyConfig[]; 
     keys?: KeyConfig[];
@@ -3433,7 +3465,7 @@ export async function handleOrchestratedChat(
   const heartbeat = setInterval(() => {
     try { res.write(': ping\n\n'); } catch { /* client gone — 'close' clears below */ }
   }, 15000);
-  heartbeat.unref?.();
+  heartbeat.unref();
   // Take over / Stop: if the client disconnects mid-turn (the frontend
   // aborts its fetch when the user hits Stop / Take over), the turn is
   // cancelled so the loops stop issuing tool calls at the next round
@@ -3443,10 +3475,10 @@ export async function handleOrchestratedChat(
   res.on('finish', () => { responseFinished = true; clearInterval(heartbeat); });
   res.on('close', () => {
     clearInterval(heartbeat);
-    if (!responseFinished) cancelTurn((req as any)?.sessionId || '');
+    if (!responseFinished) cancelTurn(req.sessionId || '');
   });
 
-  const sendEvent = (data: any) => {
+  const sendEvent = (data: unknown) => {
     res.write(`data: ${JSON.stringify(data)}\n\n`);
   };
 
@@ -3533,10 +3565,12 @@ export async function handleOrchestratedChat(
   // prepended after the intent gate (only turns that reach a model loop
   // pay for a summary call — casual turns send no history at all).
   const { recent: recentMessages, dropped: droppedMessages } = splitHistoryWindow(messagesForHistory);
-  let messagesForModel: any[] = recentMessages;
+  let messagesForModel: unknown[] = recentMessages;
 
   // Extract and sanitize messages once
-  let { history, lastMessage: initialLastMessage } = prepareGeminiHistoryAndLastMessage(messagesForModel);
+  const preparedHistory = prepareGeminiHistoryAndLastMessage(messagesForModel);
+  let history = preparedHistory.history;
+  const initialLastMessage = preparedHistory.lastMessage;
   let lastMessage = initialLastMessage;
 
   // (STEP 17: vision moved below — after the intent gate — so casual and
@@ -3562,16 +3596,16 @@ export async function handleOrchestratedChat(
         // the Browser tab (same event the agent loop emits for browser_*
         // tools). The reply is a short confirmation in the user's language.
         const browserExecCtx: ToolExecutionContext = { sessionId };
-        const browserResult = await executeServerTool('browser_goto', direct.args, (a) => { sendEvent({ type: 'action', action: a }); }, browserExecCtx);
+        const browserResult: unknown = await executeServerTool('browser_goto', direct.args, (a) => { sendEvent({ type: 'action', action: a }); }, browserExecCtx);
         const isBn = /[\u0980-\u09FF]/.test(initialLastMessage);
-        const targetUrl = String((direct.args as any)?.url || '');
-        if (browserResult && typeof browserResult === 'object' && (browserResult).liveSessionId) {
-          sendEvent({ type: 'live_browser', sessionId: (browserResult).liveSessionId, url: (browserResult).liveSessionUrl || targetUrl });
+        const targetUrl = typeof direct.args.url === 'string' ? direct.args.url : '';
+        if (isRecord(browserResult) && browserResult.liveSessionId) {
+          sendEvent({ type: 'live_browser', sessionId: browserResult.liveSessionId, url: browserResult.liveSessionUrl || targetUrl });
         }
-        if (browserResult && typeof browserResult === 'object' && (browserResult).error) {
+        if (isRecord(browserResult) && browserResult.error) {
           resultText = isBn
-            ? `⚠️ ব্রাউজারে খুলতে পারিনি: ${String((browserResult).error).slice(0, 300)}`
-            : `⚠️ Could not open in the browser: ${String((browserResult).error).slice(0, 300)}`;
+            ? `⚠️ ব্রাউজারে খুলতে পারিনি: ${errorText(browserResult.error).slice(0, 300)}`
+            : `⚠️ Could not open in the browser: ${errorText(browserResult.error).slice(0, 300)}`;
         } else {
           resultText = isBn
             ? `✅ ব্রাউজার ট্যাবে খোলা হয়েছে: ${targetUrl}`
@@ -3583,7 +3617,7 @@ export async function handleOrchestratedChat(
           servedFromCache = true;
           resultText = formatDirectResult(direct.tool, cached.result);
         } else {
-          const result = await executeServerTool(direct.tool, direct.args, (a) => { sendEvent({ type: 'action', action: a }); }, { sessionId });
+          const result: unknown = await executeServerTool(direct.tool, direct.args, (a) => { sendEvent({ type: 'action', action: a }); }, { sessionId });
           await setCachedToolResult(direct.tool, direct.args, result);
           resultText = formatDirectResult(direct.tool, result);
         }
@@ -3594,8 +3628,8 @@ export async function handleOrchestratedChat(
       sendEvent({ type: 'text', text: resultText });
       finalAssistantText = resultText;
       sendEvent({ type: 'done', fullText: resultText, direct: true, apiCalls: 0, model: null });
-    } catch (err: any) {
-      sendEvent({ type: 'error', error: `Direct command failed: ${String(err?.message || err).slice(0, 200)}` });
+    } catch (err: unknown) {
+      sendEvent({ type: 'error', error: `Direct command failed: ${errorText(err).slice(0, 200)}` });
     }
     await saveChatTurn(sessionId || 'default', initialLastMessage, finalAssistantText || '(direct command)').catch(() => {});
     // S1: a direct command may edit project files (applyDirectEdit) — snapshot the result.
@@ -3628,12 +3662,13 @@ export async function handleOrchestratedChat(
     const isBn = /[\u0980-\u09FF]/.test(initialLastMessage);
     try {
       const bwCtx: ToolExecutionContext = { sessionId };
-      const gotoResult: any = await executeServerTool('browser_goto', { url: browserWork.url }, (a) => { sendEvent({ type: 'action', action: a }); }, bwCtx);
-      if (!gotoResult || gotoResult.error || !gotoResult.liveSessionId) {
-        throw new Error(String(gotoResult?.error || 'live browser session could not be started'));
+      const gotoResult: unknown = await executeServerTool('browser_goto', { url: browserWork.url }, (a) => { sendEvent({ type: 'action', action: a }); }, bwCtx);
+      const gotoResultRecord = isRecord(gotoResult) ? gotoResult : null;
+      if (!gotoResult || gotoResultRecord?.error || typeof gotoResultRecord?.liveSessionId !== 'string') {
+        throw new Error(errorText(gotoResultRecord?.error) || 'live browser session could not be started');
       }
-      browserWorkLiveSessionId = gotoResult.liveSessionId as string;
-      sendEvent({ type: 'live_browser', sessionId: browserWorkLiveSessionId, url: gotoResult.liveSessionUrl || browserWork.url });
+      browserWorkLiveSessionId = gotoResultRecord.liveSessionId;
+      sendEvent({ type: 'live_browser', sessionId: browserWorkLiveSessionId, url: gotoResultRecord.liveSessionUrl || browserWork.url });
       const openedNote = browserWork.resolvedVia === 'search-page'
         ? (isBn ? `🌐 ব্রাউজার খোলা হয়েছে: ${browserWork.site}-এর সার্চ পেজ — ঠিক সাইটটা খুঁজে সেখানেই কাজ করছি।` : `🌐 Live browser opened: search page for ${browserWork.site} — finding the right site and working there.`)
         : browserWork.resolvedVia === 'guess'
@@ -3656,17 +3691,17 @@ export async function handleOrchestratedChat(
       // missing view never blocks the turn).
       try {
         const frame = await getLiveFrame(browserWorkLiveSessionId);
-        const b64 = String(frame.image || '').replace(/^data:image\/\w+;base64,/, '');
+        const b64 = (frame.image || '').replace(/^data:image\/\w+;base64,/, '');
         if (b64 && Math.floor(b64.length * 0.75) <= LIVE_VIEW_MAX_FRAME_BYTES) {
           const view = await describeLiveView(b64, browserWork.action);
-          if (view?.text) {
+          if (view.text) {
             lastMessage += `\n\n[LIVE VIEW — what is visible in the browser right now:\n${view.text.slice(0, 1200)}]`;
             addLlmStep(usageLedger, { kind: 'vision', agent: 'vision', model: view.model, tier: costTierOfModel(view.model), promptTokens: view.usage?.prompt_tokens ?? 1000, completionTokens: view.usage?.completion_tokens ?? estimateTokens(view.text), estimated: !view.usage, note: 'live view on browser open' });
           }
         }
       } catch { /* no initial view — the model drives from tool results */ }
-    } catch (err: any) {
-      const why = String(err?.message || err).slice(0, 300);
+    } catch (err: unknown) {
+      const why = errorText(err).slice(0, 300);
       const errText = isBn
         ? `⚠️ ব্রাউজার খুলতে পারিনি: ${why}`
         : `⚠️ Could not open the browser: ${why}`;
@@ -3760,8 +3795,8 @@ export async function handleOrchestratedChat(
       const { brief, model, usage: visionUsage } = await describeImage(imageBase64, imageMime || 'image/jpeg');
       lastMessage += `\n\n[IMAGE DESIGN BRIEF — the user uploaded a design image. Build a site matching this design:\n${brief}]`;
       addLlmStep(usageLedger, { kind: 'vision', agent: 'vision', model, tier: costTierOfModel(model), promptTokens: visionUsage?.prompt_tokens ?? 1000, completionTokens: visionUsage?.completion_tokens ?? estimateTokens(brief), estimated: !visionUsage, note: visionUsage ? 'vision description (provider-reported)' : 'vision description (image tokens estimated)' });
-    } catch (err: any) {
-      sendEvent({ type: 'action', action: `⚠️ Could not describe the uploaded image (${String(err?.message || err).slice(0, 120)}). Building from your text instead.` });
+    } catch (err: unknown) {
+      sendEvent({ type: 'action', action: `⚠️ Could not describe the uploaded image (${errorText(err).slice(0, 120)}). Building from your text instead.` });
     }
   }
   if (isConversationalPrompt) {
@@ -3797,12 +3832,12 @@ export async function handleOrchestratedChat(
       sendEvent({ type: 'usage_summary', usage: totals });
       res.end();
       return;
-    } catch (err: any) {
+    } catch (err: unknown) {
       // No provider keys at all: answer in Bengali and stop — do NOT fall
       // through to the agent loop (it would fail the same way, and the user
       // would see a misleading rotation error instead of the real cause).
-      const msg = String(err?.message || '');
-      if (err?.code === NO_PROVIDER_KEYS_CODE || msg.includes('কোনো API key বসানো হয়নি')) {
+      const msg = errorMessage(err);
+      if ((isRecord(err) && err.code === NO_PROVIDER_KEYS_CODE) || msg.includes('কোনো API key বসানো হয়নি')) {
         sendEvent({ type: 'text', text: NO_PROVIDER_KEYS_MESSAGE });
         finalAssistantText = NO_PROVIDER_KEYS_MESSAGE;
         sendEvent({ type: 'done', fullText: NO_PROVIDER_KEYS_MESSAGE, direct: true, apiCalls: 0 });
@@ -3861,7 +3896,7 @@ export async function handleOrchestratedChat(
   // without having to call read_skill first. read_skill stays available for
   // fetching any skill by name at any time. Browser-work turns need no
   // Nexus build skills — the work happens in the browser, not the workspace.
-  if (!isConversationalPrompt && !browserWork) {
+  if (!browserWork) {
     const matchedSkills = matchSkillsForPrompt(initialLastMessage, 3);
     if (matchedSkills.length > 0) {
       systemOptions.matchedSkills = matchedSkills
@@ -3876,7 +3911,7 @@ export async function handleOrchestratedChat(
 
   // Inject active workspace & session preview context ONLY for non-casual prompts (saves tokens and prevents tools on "Hi"). Browser-work turns
   // must not see it — it tells the model to inspect/modify workspace files.
-  if (!isConversationalPrompt && !browserWork) {
+  if (!browserWork) {
     try {
       const contextNotes: string[] = [];
       for (const candidate of Array.from(new Set([sessionPreviewTarget, 'projects/index.html']))) {
@@ -3886,9 +3921,9 @@ export async function handleOrchestratedChat(
           if (stat.isFile() && stat.size > 40) {
             const previewHead = await fs.readFile(absCandidate, 'utf-8').then(c => c.slice(0, 600)).catch(() => '');
             const titleMatch = previewHead.match(/<title>([^<]+)<\/title>/i);
-            contextNotes.push(`- ${candidate} exists (${stat.size} bytes${titleMatch ? `, title: "${titleMatch[1].trim()}"` : ''})`);
+            contextNotes.push(`- ${candidate} exists (${String(stat.size)} bytes${titleMatch ? `, title: "${titleMatch[1].trim()}"` : ''})`);
           }
-        } catch {}
+        } catch { /* candidate unreadable — skip it */ }
       }
       if (contextNotes.length > 0) {
         lastMessage += `\n\n[ACTIVE SESSION WORKSPACE CONTEXT]:
@@ -3896,7 +3931,7 @@ Existing live preview file(s):
 ${contextNotes.join('\n')}
 When modifying or adding features to the current session app, FIRST inspect the existing file with view_file, then update it directly using write_to_file or replace_file_content.`;
       }
-    } catch {}
+    } catch { /* workspace context unavailable — continue without it */ }
   }
 
   // Auto-detect reference website URLs and scrape their structure, layout & copy.
@@ -4123,21 +4158,18 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         // Multi-tab: seed the turn's live tabs from the Browser tab so the
         // agent can drive tabs the user opened (not only its own). The
         // active tab is the one the user is looking at (else the first).
-        const seededTabs = Array.isArray((req as any).liveTabs)
-          ? (req as any).liveTabs.filter((t: any) => t && typeof t.id === 'string').slice(0, 4)
-              .map((t: any) => ({ id: t.id, url: typeof t.url === 'string' ? t.url : undefined }))
-          : [];
+        const seededTabs = asLiveTabArray(req.liveTabs);
         // BROWSER WORK: the browser was opened before the loop — every
         // browser_* tool call in this turn reuses that same session, so
         // the model never starts a second one (and never sees "no live
         // browser session yet"). It becomes the active tab (prepended to
         // the seeded list when not already there).
         const liveSessions = browserWorkLiveSessionId
-          ? (seededTabs.some((t: any) => t.id === browserWorkLiveSessionId)
+          ? (seededTabs.some((t) => t.id === browserWorkLiveSessionId)
               ? seededTabs
               : [{ id: browserWorkLiveSessionId, url: browserWork?.url }, ...seededTabs].slice(0, 4))
           : seededTabs;
-        const seededActive = liveSessions.find((t: any) => t.id === (req as any).activeLiveTabId) || liveSessions[0];
+        const seededActive = liveSessions.find((t) => t.id === req.activeLiveTabId) || liveSessions.at(0);
         const activeTab = browserWorkLiveSessionId
           ? { id: browserWorkLiveSessionId, url: browserWork?.url }
           : seededActive;
@@ -4145,7 +4177,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           sessionId,
           // S4 visual QA: the request origin resolves the public preview
           // URL for the remote browser worker's screenshot.
-          origin: (req as any).origin,
+          origin: req.origin,
           liveSessions,
           liveSessionId: activeTab?.id,
           liveSessionUrl: activeTab?.url,
@@ -4162,7 +4194,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // a stopped turn ends the poll instead of hanging up to 10 min.
           isCancelled: () => isTurnCancelled(sessionId),
           onAskQuestion: (questions) => {
-            const questionId = `q_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+            const questionId = `q_${String(Date.now())}_${Math.random().toString(36).slice(2, 8)}`;
             return new Promise((resolve) => {
               const timer = setTimeout(() => {
                 if (pendingQuestionResolvers.delete(questionId)) {
@@ -4216,7 +4248,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           }
           let fullText = '';
           let usedModel = geminiChain[0];
-          let geminiChainErr: any = null;
+          let geminiChainErr: unknown = null;
           let triedVertexExpress = false;
 
           for (const candidateModel of geminiChain) {
@@ -4248,9 +4280,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               );
               geminiChainErr = null;
               break;
-            } catch (mErr: any) {
+            } catch (mErr: unknown) {
               geminiChainErr = mErr;
-              const mMsg = mErr?.message || '';
+              const mMsg = errorMessage(mErr);
               if (!triedVertexExpress && cleanGeminiKey.startsWith('AQ.') && /ACCESS_TOKEN_TYPE_UNSUPPORTED|API key not valid/i.test(mMsg)) {
                 triedVertexExpress = true;
                 try {
@@ -4284,7 +4316,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
                   );
                   geminiChainErr = null;
                   break;
-                } catch (vErr: any) {
+                } catch (vErr: unknown) {
                   geminiChainErr = vErr;
                 }
               }
@@ -4294,7 +4326,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               // KEY with the SAME model (zero quality loss). Only 404/503
               // (model unavailable for this key/project) fall through to the
               // next model on the same key.
-              const isQuota = mErr?.status === 429 || /429|quota|resource_exhausted|rate limit|free-models-per-day/i.test(mMsg);
+              const isQuota = (isRecord(mErr) && mErr.status === 429) || /429|quota|resource_exhausted|rate limit|free-models-per-day/i.test(mMsg);
               if (isQuota) {
                 // Record this (model, key) pair as 429'd this turn. Rotate
                 // keys on the SAME model first; drop to the next live model
@@ -4323,7 +4355,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               // failure, so four keys with bad keys burned all four models
               // and the next key got an empty chain (silent empty reply).
               // Only 404/503 (model unavailable) blacklists the model.
-              const isAuth = mErr?.status === 401 || /401|API key not valid|UNAUTHENTICATED|ACCESS_TOKEN_TYPE_UNSUPPORTED|User not found/i.test(mMsg);
+              const isAuth = (isRecord(mErr) && mErr.status === 401) || /401|API key not valid|UNAUTHENTICATED|ACCESS_TOKEN_TYPE_UNSUPPORTED|User not found/i.test(mMsg);
               // Network/transport errors are RETRYABLE like 503/404: the
               // model is fine, the connection broke — try the next model on
               // this key (fresh connection), then the outer loop rotates to
@@ -4331,8 +4363,8 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               // whole model chain on the first network blip.
               const isNetwork = isNetworkErrorMessage(mMsg);
               const isModelRetryable =
-                mErr?.status === 503 ||
-                mErr?.status === 404 ||
+                (isRecord(mErr) && mErr.status === 503) ||
+                (isRecord(mErr) && mErr.status === 404) ||
                 isNetwork ||
                 /503|404|high demand|UNAVAILABLE|not found|not supported/i.test(mMsg);
               if (isAuth || !isModelRetryable) throw geminiChainErr;
@@ -4353,7 +4385,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             }
           }
 
-          if (geminiChainErr) throw geminiChainErr;
+          if (geminiChainErr) {
+            throw geminiChainErr instanceof Error ? geminiChainErr : new Error(errorText(geminiChainErr));
+          }
 
           recordKeySuccess(key.id);
           lastUsedModel = usedModel;
@@ -4433,18 +4467,24 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
                     stream: false,
                   }),
                 });
-                const j = await subRes.json().catch(() => null);
-                const content = j?.choices?.[0]?.message?.content || '';
+                const j: unknown = await subRes.json().catch(() => null);
+                const jRecord = isRecord(j) ? j : null;
+                const firstChoice: unknown = Array.isArray(jRecord?.choices) ? jRecord.choices[0] : undefined;
+                const choiceMessage = isRecord(firstChoice) ? firstChoice.message : undefined;
+                const contentValue = isRecord(choiceMessage) ? choiceMessage.content : undefined;
+                const content = typeof contentValue === 'string' ? contentValue : '';
                 if (subRes.ok && content) {
                   recordModelSuccess(model);
-                  const pu = j?.usage;
-                  addLlmStep(usageLedger, { kind: 'plan', agent: 'planner', model, tier: costTierOfModel(model), promptTokens: pu?.prompt_tokens ?? estimateTokens(sys + usr), completionTokens: pu?.completion_tokens ?? estimateTokens(content), estimated: !pu, note: 'planner sub-call' });
+                  const pu = jRecord?.usage;
+                  const puRecord = isRecord(pu) ? pu : null;
+                  addLlmStep(usageLedger, { kind: 'plan', agent: 'planner', model, tier: costTierOfModel(model), promptTokens: typeof puRecord?.prompt_tokens === 'number' ? puRecord.prompt_tokens : estimateTokens(sys + usr), completionTokens: typeof puRecord?.completion_tokens === 'number' ? puRecord.completion_tokens : estimateTokens(content), estimated: !pu, note: 'planner sub-call' });
                   return content;
                 }
                 recordModelFailure(model, subRes.status, subRes.headers.get('retry-after'));
-                lastErr = j?.error?.message || `HTTP ${subRes.status}`;
-              } catch (e: any) {
-                lastErr = e?.message || String(e);
+                const errorValue: unknown = jRecord?.error;
+                lastErr = errorText(errorValue) || `HTTP ${String(subRes.status)}`;
+              } catch (e: unknown) {
+                lastErr = errorText(e);
               }
             }
             console.warn(`[planner] All planning models failed: ${lastErr}`);
@@ -4508,25 +4548,27 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           succeeded = true;
           break;
         }
-      } catch (err: any) {
-        const errMsg = String(err?.message || err || 'Unknown error');
+      } catch (err: unknown) {
+        const errMsg = errorText(err) || 'Unknown error';
+        const errStatus: unknown = isRecord(err) ? err.status : undefined;
+        const errCode: unknown = isRecord(err) ? err.code : undefined;
         lastFailureMessage = errMsg;
         const isDailyFreeLimit = /free-models-per-day/i.test(errMsg);
-        const is429 = err.status === 429 || errMsg.includes("429") || /quota|rate limit|free-models-per-day/i.test(errMsg);
-        const is503 = err.status === 503 || err.status === 502 || /503|502|high demand|provider returned error|unavailable/i.test(errMsg);
+        const is429 = errStatus === 429 || errMsg.includes("429") || /quota|rate limit|free-models-per-day/i.test(errMsg);
+        const is503 = errStatus === 503 || errStatus === 502 || /503|502|high demand|provider returned error|unavailable/i.test(errMsg);
         // M1: a model is "not supported" ONLY on a real 404 or the explicit
         // "not supported for generateContent" message — a bare "not found"
         // in a 503/overload body is transient, not a dead model.
-        const isModelNotSupported = err.status === 404 || /not supported for generateContent/i.test(errMsg);
+        const isModelNotSupported = errStatus === 404 || /not supported for generateContent/i.test(errMsg);
         const isQuotaExceeded = is429 || /quota exceeded|resource_exhausted/i.test(errMsg);
-        const isAuthError = err.status === 401 || err.code === 401 || /401|API key not valid|UNAUTHENTICATED|User not found|ACCESS_TOKEN_TYPE_UNSUPPORTED/i.test(errMsg);
+        const isAuthError = errStatus === 401 || errCode === 401 || /401|API key not valid|UNAUTHENTICATED|User not found|ACCESS_TOKEN_TYPE_UNSUPPORTED/i.test(errMsg);
         const isNetworkError = isNetworkErrorMessage(errMsg);
 
         // Which budget did this 429 hit? RPM/TPM = per-minute (seconds-long,
         // rolling reset); RPD = daily (until midnight Pacific). Parsed from
         // the provider's error text — never assumed. Retry-After is read from
         // the message when present ("retry after 42s" / "retry in 42 seconds").
-        const limitKind: RateLimitKind | null = is429 ? classifyRateLimit(err.status === 429 ? 429 : undefined, errMsg) : null;
+        const limitKind: RateLimitKind | null = is429 ? classifyRateLimit(errStatus === 429 ? 429 : undefined, errMsg) : null;
         // A Gemini RPD 429 sets sawRateLimit but never matched
         // /free-models-per-day/, so it landed in the per-minute message.
         // classifyRateLimit knows the budget from the error text — trust it.
@@ -4561,7 +4603,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               existing.isActive = false;
               existing.status = 'error';
               existing.lastError = 'Invalid API key format or unauthorized';
-              saveSecrets(allSecrets).catch((e) => { console.error("[secrets] Failed to persist key state:", e); });
+              saveSecrets(allSecrets).catch((e: unknown) => { console.error("[secrets] Failed to persist key state:", e); });
             }
           }).catch(() => {});
           recordKeyCooldown(key.id, 86400, "Invalid API key");
@@ -4583,7 +4625,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               const existing = allSecrets.find(k => k.id === key.id);
               if (existing) {
                 existing.model = 'gemini-3.1-flash-lite';
-                saveSecrets(allSecrets).catch((e) => { console.error("[secrets] Failed to persist key state:", e); });
+                saveSecrets(allSecrets).catch((e: unknown) => { console.error("[secrets] Failed to persist key state:", e); });
               }
             }).catch(() => {});
             addSystemLog({
@@ -4639,15 +4681,15 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       // (RPM/TPM) limit — never daily, never auth — the budgets roll over
       // every minute, so wait once (Retry-After, max 60s) and retry the pool
       // with fresh per-minute budgets instead of failing the turn.
-      if (!succeeded && sawRpmLimit && !sawDailyFreeLimit && !sawAuthError && !didMinuteRolloverRetry) {
+      if (sawRpmLimit && !sawDailyFreeLimit && !sawAuthError && !didMinuteRolloverRetry) {
         didMinuteRolloverRetry = true;
         const waitSec = Math.max(1, Math.min(60, lastRetryAfterSec || 60));
         addSystemLog({
           level: 'info',
           category: 'rate_limit',
-          message: `⏱️ All keys hit per-minute limits — waiting ${waitSec}s for the minute to roll over, then retrying the pool.`
+          message: `⏱️ All keys hit per-minute limits — waiting ${String(waitSec)}s for the minute to roll over, then retrying the pool.`
         });
-        sendEvent({ type: 'action', action: `⏱️ সব কী-তে per-minute limit — ${waitSec}s অপেক্ষা করে আবার চেষ্টা করা হচ্ছে...` });
+        sendEvent({ type: 'action', action: `⏱️ সব কী-তে per-minute limit — ${String(waitSec)}s অপেক্ষা করে আবার চেষ্টা করা হচ্ছে...` });
         sendEvent({ type: 'rate_limit_wait', kind: 'rpm', waitSec });
         await new Promise(r => setTimeout(r, waitSec * 1000));
         // The minute rolled over: clear per-minute cooldowns and retry every key once.
@@ -4664,15 +4706,15 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       // auth): the connection blipped, not the keys. Wait briefly and retry
       // the pool once with fresh connections — same pattern as the per-minute
       // rollover retry above — instead of failing the turn outright.
-      if (!succeeded && sawNetworkError && !sawDailyFreeLimit && !sawAuthError && !sawRateLimit && !sawProviderOverload && !didNetworkRetry) {
+      if (sawNetworkError && !sawDailyFreeLimit && !sawAuthError && !sawRateLimit && !sawProviderOverload && !didNetworkRetry) {
         didNetworkRetry = true;
         const waitSec = 5;
         addSystemLog({
           level: 'info',
           category: 'execution',
-          message: `🌐 সব চেষ্টা নেটওয়ার্ক সমস্যায় ব্যর্থ — ${waitSec}s অপেক্ষা করে পুল আবার চেষ্টা করা হচ্ছে...`
+          message: `🌐 সব চেষ্টা নেটওয়ার্ক সমস্যায় ব্যর্থ — ${String(waitSec)}s অপেক্ষা করে পুল আবার চেষ্টা করা হচ্ছে...`
         });
-        sendEvent({ type: 'action', action: `🌐 নেটওয়ার্ক সমস্যা — ${waitSec}s অপেক্ষা করে আবার চেষ্টা করা হচ্ছে...` });
+        sendEvent({ type: 'action', action: `🌐 নেটওয়ার্ক সমস্যা — ${String(waitSec)}s অপেক্ষা করে আবার চেষ্টা করা হচ্ছে...` });
         await new Promise(r => setTimeout(r, waitSec * 1000));
         // Clear only the cooldowns this turn's network errors set, so the
         // retry re-tries exactly the keys that failed on the network.
@@ -4774,8 +4816,8 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         emitActionStep(sendEvent, 'respond', 'Responded', undefined, { status: 'done' });
         sendEvent({ type: "done", keyId: "studio_primary", model: fallbackModel });
         break;
-      } catch (fbErr: any) {
-        const fbMsg = String(fbErr?.message || fbErr || '');
+      } catch (fbErr: unknown) {
+        const fbMsg = errorText(fbErr);
         lastFailureMessage = fbMsg;
         if (/503|high demand|UNAVAILABLE/i.test(fbMsg)) sawProviderOverload = true;
         if (/429|quota|rate limit/i.test(fbMsg)) sawRateLimit = true;
