@@ -175,7 +175,10 @@ export async function pushFilesToGitHub(opts: {
     const { data: commit } = await apiCall(() => octokit.rest.git.getCommit({ owner, repo, commit_sha: sha }));
     baseTreeSha = commit.tree.sha;
   } catch (err) {
-    if (errorStatus(err) !== 404) throw err;
+    // A missing branch is a 404; a fresh empty repo is a 409
+    // ("Git Repository is empty") for getRef — both mean no base commit.
+    const status = errorStatus(err);
+    if (status !== 404 && status !== 409) throw err;
   }
 
   // Blobs.

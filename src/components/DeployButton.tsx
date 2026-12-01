@@ -194,9 +194,14 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
                 <span className={`px-2 py-0.5 rounded-md border ${status.githubConnected ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25' : 'bg-rose-500/10 text-rose-300 border-rose-500/25'}`}>
                   GitHub {status.githubConnected ? 'connected' : 'NOT connected'}
                 </span>
-                <span className={`px-2 py-0.5 rounded-md border ${status.deployHookConfigured ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25' : 'bg-amber-500/10 text-amber-300 border-amber-500/25'}`}>
-                  Render hook {status.deployHookConfigured ? 'set' : 'not set'}
-                </span>
+                {/* The deploy hook is obsolete when the Render API path is
+                    active (Feature A) — hide it so it never reads as a
+                    missing setup step. Legacy hook path still shows it. */}
+                {!status.renderApiConfigured && (
+                  <span className={`px-2 py-0.5 rounded-md border ${status.deployHookConfigured ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25' : 'bg-amber-500/10 text-amber-300 border-amber-500/25'}`}>
+                    Render hook {status.deployHookConfigured ? 'set' : 'not set'}
+                  </span>
+                )}
                 {status.renderApiConfigured && <span className="px-2 py-0.5 rounded-md border bg-sky-500/10 text-sky-300 border-sky-500/25">Live status on</span>}
               </div>
             )}
