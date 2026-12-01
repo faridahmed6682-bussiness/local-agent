@@ -623,7 +623,12 @@ const lintAppletTool: FunctionDeclaration = {
 
 const restartDevServerTool: FunctionDeclaration = {
   name: "restart_dev_server",
-  description: "Restarts or refreshes the development server process after updating dependencies, packages, or server files.",
+  // REAL behaviour (2026-12-02): re-fetches the session preview over HTTP
+  // to prove the latest edits are live. This deployment has NO dev-server
+  // process to restart (previews are served fresh from disk), so the tool
+  // must never claim a process restart — it reports the preview HTTP
+  // status + size, and fails honestly when the preview does not serve.
+  description: "Re-fetch the session's live preview over HTTP to confirm the latest edits are served (previews are served fresh from disk; this deployment has no dev-server process to restart). If server.ts or config changed, that needs a redeploy from main — this tool only proves the preview serves fresh.",
   parameters: { type: Type.OBJECT, properties: {} },
 };
 
@@ -2502,7 +2507,27 @@ export async function executeServerTool(
 
       case 'restart_dev_server':
       case 'restartServer': {
-        return { success: true, message: "Dev server restarted successfully" };
+        // REAL implementation (was a fake unconditional success before
+        // 2026-12-02): this deployment has no dev-server process to
+        // restart — the Express server serves the session preview fresh
+        // from disk on every request. The real effect of "restart" here
+        // is proving the latest edits are live: re-fetch the session
+        // preview over HTTP and report its status + size. It FAILS
+        // honestly when the preview does not serve. (If server.ts or
+        // config changed, that needs a redeploy from main — no tool call
+        // restarts this server.)
+        const port = Number(process.env.PORT) || 3000;
+        const previewPath = execCtx?.sessionId
+          ? `/projects/${execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
+          : '/projects/index.html';
+        try {
+          const res = await fetch(`http://127.0.0.1:${String(port)}${previewPath}`, { signal: AbortSignal.timeout(5000) });
+          const body = await res.text();
+          if (!res.ok) return { success: false, error: `Preview serves HTTP ${String(res.status)} after refresh — not live yet.` };
+          return { success: true, message: `Preview refreshed and serving fresh (HTTP ${String(res.status)}, ${String(body.length)} bytes). No process restart exists in this deployment; server.ts/config changes need a redeploy from main.`, httpStatus: res.status, bytes: body.length };
+        } catch (err: unknown) {
+          return { success: false, error: `Preview refresh failed: ${err instanceof Error ? err.message : String(err)}` };
+        }
       }
 
       case 'delete_file':
@@ -2540,12 +2565,18 @@ export async function executeServerTool(
         const toolArgs = args as Record<string, unknown>;
         const src = (typeof toolArgs.SourcePath === 'string' && toolArgs.SourcePath) || (typeof toolArgs.sourcePath === 'string' && toolArgs.sourcePath) || '';
         const dest = (typeof toolArgs.DestinationPath === 'string' && toolArgs.DestinationPath) || (typeof toolArgs.destinationPath === 'string' && toolArgs.destinationPath) || '';
-        const absSrc = path.resolve(process.cwd(), src);
-        const absDest = path.resolve(process.cwd(), dest);
-        if (!isPathInside(process.cwd(), absSrc) || !isPathInside(process.cwd(), absDest)) return { error: "Access denied" };
+        // Secret guard (bug-hunt HIGH, fixed 2026-12-02): move used to
+        // bypass every secret guard — a model could move .secrets.json /
+        // router-keys.json out into projects/ and read them. Both ends go
+        // through the same resolveSafePath checks as delete_file.
+        const safeSrc = resolveSafePath(src);
+        const safeDest = resolveSafePath(dest);
+        if (!isPathInside(process.cwd(), safeSrc.abs) || !isPathInside(process.cwd(), safeDest.abs)) return { error: "Access denied" };
+        if (safeSrc.isSecret || safeDest.isSecret) return { error: "Access denied — secret files cannot be moved." };
+        if (safeSrc.isProtected || safeDest.isProtected) return { error: "Protected file: cannot move server.ts / vite.config.ts / tsconfig.json." };
 
-        await fs.mkdir(path.dirname(absDest), { recursive: true });
-        await fs.rename(absSrc, absDest);
+        await fs.mkdir(path.dirname(safeDest.abs), { recursive: true });
+        await fs.rename(safeSrc.abs, safeDest.abs);
         return { success: true, from: src, to: dest };
       }
 
