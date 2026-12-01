@@ -584,7 +584,7 @@ The model itself is stateless — memory comes from the system:
   event (was: empty `done`); dead-key background job → `failed` with the error
   (was: `done` / "Job finished.").
 - Voice without a real Groq key → clean `{"error":"Invalid API Key"}`.
-- `web_search` "Dhaka" → real DuckDuckGo abstract; `read_page` example.com →
+- `web_search` → live web results with source URLs (worker multi-provider chain → SearXNG → DuckDuckGo → Wikipedia); `read_page` example.com →
   correct text; `browse_task` without a worker → clean not-configured error.
 - Deploy without a token → `setup-needed` with exact steps. GitHub connection
   → `{"connected":false}`. Backup ZIP downloads (200).

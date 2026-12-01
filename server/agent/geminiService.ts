@@ -9,6 +9,7 @@ import type { Response } from "express";
 import { autoDeployWebsiteFromText, deployHtmlFile, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage } from "./websiteDeployer.ts";
 import { getSkillByName, listAllSkillsSummary, CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import { nexusTools, executeNexusTool, NEXUS_TOOL_NAMES } from "./nexusTools.ts";
+import { searchWeb } from "./webSearch.ts";
 import { addFirebaseToProject, deployFirebaseHosting } from "./firebaseConnect.ts";
 import { readUserMemory, appendUserMemory } from "./memory.ts";
 import { recordLesson } from "./lessons.ts";
@@ -2395,70 +2396,16 @@ export async function executeServerTool(
         const toolArgs = args as Record<string, unknown>;
         const query = (typeof toolArgs.query === 'string' ? toolArgs.query : '').trim();
         if (!query) return { error: "Query is required" };
-        const results: Array<{ title: string; snippet: string; url: string }> = [];
-
-        // 1. DuckDuckGo Instant Answer API
-        try {
-          const ddgRes = await fetch(`https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1`, {
-            signal: AbortSignal.timeout(5000),
-          });
-          const ddgData: unknown = await ddgRes.json();
-          if (typeof ddgData === 'object' && ddgData !== null) {
-            const ddg = ddgData as Record<string, unknown>;
-            if (typeof ddg.AbstractText === 'string' && ddg.AbstractText) {
-              results.push({
-                title: typeof ddg.Heading === 'string' && ddg.Heading ? ddg.Heading : query,
-                snippet: ddg.AbstractText,
-                url: typeof ddg.AbstractURL === 'string' ? ddg.AbstractURL : '',
-              });
-            }
-            if (Array.isArray(ddg.RelatedTopics)) {
-              for (const item of ddg.RelatedTopics.slice(0, 4)) {
-                if (typeof item === 'object' && item !== null) {
-                  const topic = item as Record<string, unknown>;
-                  if (typeof topic.Text === 'string' && topic.Text && typeof topic.FirstURL === 'string' && topic.FirstURL) {
-                    results.push({
-                      title: topic.Text.slice(0, 60),
-                      snippet: topic.Text,
-                      url: topic.FirstURL,
-                    });
-                  }
-                }
-              }
-            }
-          }
-        } catch { /* DDG failed — fall through to Wikipedia */ }
-
-        // 2. Wikipedia OpenSearch
-        try {
-          const wikiRes = await fetch(`https://en.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(query)}&limit=4&namespace=0&format=json`, {
-            signal: AbortSignal.timeout(5000),
-          });
-          const wikiData: unknown = await wikiRes.json();
-          if (Array.isArray(wikiData) && Array.isArray(wikiData[1])) {
-            const titles: unknown[] = Array.isArray(wikiData[1]) ? wikiData[1] : [];
-            const descriptions: unknown[] = Array.isArray(wikiData[2]) ? wikiData[2] : [];
-            const links: unknown[] = Array.isArray(wikiData[3]) ? wikiData[3] : [];
-            for (let i = 0; i < titles.length; i++) {
-              const titleValue: unknown = titles[i];
-              const titleText = typeof titleValue === 'string' ? titleValue : '';
-              const descValue: unknown = descriptions[i];
-              const descText = typeof descValue === 'string' && descValue ? descValue : `Reference documentation for ${titleText}`;
-              const linkValue: unknown = links[i];
-              const linkText = typeof linkValue === 'string' ? linkValue : '';
-              results.push({
-                title: titleText,
-                snippet: descText,
-                url: linkText,
-              });
-            }
-          }
-        } catch { /* Wikipedia failed — return whatever was found so far */ }
-
+        // One shared implementation (server/agent/webSearch.ts): worker
+        // multi-provider chain first, then SearXNG, DuckDuckGo, Wikipedia.
+        // The old inline DDG-instant + Wikipedia code returned nothing for
+        // prices, news and "latest" queries, so search usually failed.
+        const outcome = await searchWeb(query);
+        const results = outcome.results.slice(0, 6);
         return {
           query,
           count: results.length,
-          results: results.slice(0, 6),
+          results,
           message: results.length > 0 ? `Found ${String(results.length)} search results` : "No direct search results found",
         };
       }
