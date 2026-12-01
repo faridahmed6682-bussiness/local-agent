@@ -3,6 +3,29 @@ import { getLocalKeys, getPreferOnlyCustomKeys, getLastSuccessfulKeyId, setLastS
 
 export type { KeyMetadata };
 
+/** A chat message sent to /api/gemini/chat — `role` is what this file reads;
+ * callers pass their own richer message shapes; extra fields pass through
+ * to the server unchanged. (Kept index-signature-free on purpose: interfaces
+ * without an index signature are not assignable to one that has it.) */
+export interface ChatMessage {
+  role?: string;
+}
+
+/** One clarifying question from the server's `ask_question` SSE event —
+ * mirrors the server's AskQuestionItem (server/agent/geminiService.ts). */
+export interface AskQuestionItem {
+  question: string;
+  options: string[];
+  is_multi_select?: boolean;
+}
+
+/** One parsed SSE event from /api/gemini/chat — untyped JSON, narrowed per case below. */
+type SseEvent = Record<string, unknown>;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
 /**
  * STEP 3 (P0): cap the history sent to the server to the last N turns.
  * Must match the server default (HISTORY_WINDOW_TURNS, default 12) — the
@@ -14,7 +37,7 @@ export type { KeyMetadata };
  */
 export const CHAT_SEND_WINDOW_TURNS = 12;
 
-export function trimMessagesToWindow(messages: any[], windowTurns: number = CHAT_SEND_WINDOW_TURNS): any[] {
+export function trimMessagesToWindow(messages: ChatMessage[], windowTurns: number = CHAT_SEND_WINDOW_TURNS): ChatMessage[] {
   const list = Array.isArray(messages) ? messages : [];
   const starts: number[] = [];
   for (let i = 0; i < list.length; i++) {
@@ -38,7 +61,7 @@ export interface ChatAIOptions {
   /** STEP 13 (P1): fired when the server served this turn from the build cache. */
   onCachedBuild?: (info: { model?: string; cacheHits?: number }) => void;
   /** Per-turn usage (requests/tokens per model/step) for the usage display. */
-  onUsage?: (usage: any) => void;
+  onUsage?: (usage: unknown) => void;
   /** Multi-agent team status (planner/coder/reviewer/tester). */
   onAgentStatus?: (status: { agent: string; status: string; detail?: string }) => void;
   /** AbortSignal for the Stop button / Browser-tab Take over — aborting
@@ -54,7 +77,7 @@ export interface ChatAIOptions {
 }
 
 export async function chatWithAI(
-  messages: any[],
+  messages: ChatMessage[],
   onUpdateText: (text: string, imageUrl?: string) => void,
   onAction: (action: string) => void,
   mode: string = 'coding',
@@ -65,7 +88,7 @@ export async function chatWithAI(
   onActionStep?: (step: ActionStep) => void,
   options?: ChatAIOptions,
   onFileModified?: (file: { filePath: string; action?: string }) => void,
-  onAskQuestion?: (payload: { questionId: string; questions: any[] }) => void
+  onAskQuestion?: (payload: { questionId: string; questions: AskQuestionItem[] }) => void
 ): Promise<void> {
   const localKeys = getLocalKeys().filter(k => k.isActive);
   const preferOnlyCustomKeys = getPreferOnlyCustomKeys();
@@ -107,11 +130,15 @@ export async function chatWithAI(
   });
 
   if (!response.ok) {
-    let errorMsg = `Server error ${response.status}: ${response.statusText}`;
+    let errorMsg = `Server error ${String(response.status)}: ${response.statusText}`;
     try {
-      const errJson = await response.json();
-      if (errJson.error) errorMsg = errJson.error;
-    } catch {}
+      const errJson: unknown = await response.json();
+      if (isRecord(errJson) && typeof errJson.error === 'string' && errJson.error) {
+        errorMsg = errJson.error;
+      }
+    } catch {
+      // Non-JSON error body — keep the default server-error message.
+    }
     throw new Error(errorMsg);
   }
 
@@ -125,7 +152,7 @@ export async function chatWithAI(
   let accumulatedText = '';
   let latestImageUrl: string | undefined = undefined;
 
-  while (true) {
+  for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
 
@@ -139,54 +166,57 @@ export async function chatWithAI(
       const jsonStr = line.replace(/^data:\s*/, '');
       if (!jsonStr) continue;
 
-      let event: any = null;
+      let event: SseEvent | null = null;
       try {
-        event = JSON.parse(jsonStr);
+        const parsed: unknown = JSON.parse(jsonStr);
+        if (isRecord(parsed)) event = parsed;
       } catch (parseErr) {
         console.warn('Failed to parse SSE event data:', jsonStr, parseErr);
         continue;
       }
+      if (!event) continue;
 
       switch (event.type) {
         case 'text':
-          accumulatedText = event.text;
+          if (typeof event.text === 'string') accumulatedText = event.text;
           onUpdateText(accumulatedText, latestImageUrl);
           break;
 
         case 'image':
-          latestImageUrl = event.imageUrl;
+          if (typeof event.imageUrl === 'string') latestImageUrl = event.imageUrl;
           onUpdateText(accumulatedText, latestImageUrl);
           break;
 
         case 'action':
-          if (event.action) {
+          if (typeof event.action === 'string' && event.action) {
             onAction(event.action);
           }
           break;
 
         case 'action_step':
           if (event.step && onActionStep) {
+            const step = event.step as ActionStep & { detail?: string };
             onActionStep({
-              ...event.step,
-              details: event.step.details || event.step.detail,
+              ...step,
+              details: step.details || step.detail,
             });
           }
           break;
 
         case 'file_modified':
-          if (event.filePath && onFileModified) {
+          if (typeof event.filePath === 'string' && event.filePath && onFileModified) {
             onFileModified({
               filePath: event.filePath,
-              action: event.action,
+              action: typeof event.action === 'string' ? event.action : undefined,
             });
           }
           break;
 
         case 'ask_question':
-          if (event.questionId && Array.isArray(event.questions) && onAskQuestion) {
+          if (typeof event.questionId === 'string' && event.questionId && Array.isArray(event.questions) && onAskQuestion) {
             onAskQuestion({
               questionId: event.questionId,
-              questions: event.questions,
+              questions: event.questions as AskQuestionItem[],
             });
           }
           break;
@@ -200,31 +230,39 @@ export async function chatWithAI(
         case 'key_active':
           if (onKeyInfo) {
             onKeyInfo({
-              keyId: event.keyId,
-              keyName: event.keyName,
-              model: event.model,
-              provider: event.provider,
-              isCustomKey: event.isCustomKey,
+              keyId: typeof event.keyId === 'string' ? event.keyId : undefined,
+              keyName: typeof event.keyName === 'string' ? event.keyName : undefined,
+              model: typeof event.model === 'string' ? event.model : undefined,
+              provider: typeof event.provider === 'string' ? event.provider : undefined,
+              isCustomKey: typeof event.isCustomKey === 'boolean' ? event.isCustomKey : undefined,
             });
           }
           break;
 
         case 'preview_ready':
-          if (event.url) {
-            onPreviewReady(event.url, event.html, event.sessionId || sessionId);
+          if (typeof event.url === 'string' && event.url) {
+            onPreviewReady(
+              event.url,
+              typeof event.html === 'string' ? event.html : undefined,
+              (typeof event.sessionId === 'string' && event.sessionId) || sessionId,
+            );
           }
           break;
 
         case 'live_browser':
-          if (event.sessionId && options?.onLiveBrowser) {
-            options.onLiveBrowser({ sessionId: event.sessionId, url: event.url });
+          if (typeof event.sessionId === 'string' && event.sessionId && options?.onLiveBrowser) {
+            options.onLiveBrowser({
+              sessionId: event.sessionId,
+              url: typeof event.url === 'string' ? event.url : undefined,
+            });
           }
           break;
 
         case 'rotate_key':
         case 'key_cooldown':
-          if (event.keyId) {
-            onRotateKey(event.keyId, event.cooldownSec || 60);
+          if (typeof event.keyId === 'string' && event.keyId) {
+            const cooldownSec = typeof event.cooldownSec === 'number' ? event.cooldownSec : undefined;
+            onRotateKey(event.keyId, cooldownSec || 60);
           }
           break;
 
@@ -236,26 +274,39 @@ export async function chatWithAI(
           break;
 
         case 'agent_status':
-          if (event.agent && options?.onAgentStatus) {
-            options.onAgentStatus({ agent: event.agent, status: event.status, detail: event.detail });
+          if (typeof event.agent === 'string' && event.agent && options?.onAgentStatus) {
+            options.onAgentStatus({
+              agent: event.agent,
+              status: typeof event.status === 'string' ? event.status : '',
+              detail: typeof event.detail === 'string' ? event.detail : undefined,
+            });
           }
           break;
 
         case 'error': {
-          const serverErr: any = new Error(event.error || 'Server processing error');
+          const message = typeof event.error === 'string' && event.error ? event.error : 'Server processing error';
+          const serverErr = new Error(message) as Error & { isAuthError?: boolean };
           serverErr.isAuthError = Boolean(event.isAuthError);
           throw serverErr;
         }
 
-        case 'done':
-          if (event.activeKeyId || event.keyId) {
-            setLastSuccessfulKeyId(event.activeKeyId || event.keyId);
+        case 'done': {
+          const doneKeyId =
+            (typeof event.activeKeyId === 'string' && event.activeKeyId) ||
+            (typeof event.keyId === 'string' && event.keyId) ||
+            undefined;
+          if (doneKeyId) {
+            setLastSuccessfulKeyId(doneKeyId);
           }
           // STEP 13 (P1): server served this build from cache — no model call.
           if (event.cached && options?.onCachedBuild) {
-            options.onCachedBuild({ model: event.model, cacheHits: event.cacheHits });
+            options.onCachedBuild({
+              model: typeof event.model === 'string' ? event.model : undefined,
+              cacheHits: typeof event.cacheHits === 'number' ? event.cacheHits : undefined,
+            });
           }
           break;
+        }
       }
     }
   }
