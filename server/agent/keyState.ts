@@ -491,6 +491,58 @@ export async function setProjectId(provider: string, apiKey: string, projectId: 
   return toView(entry);
 }
 
+// ---------------------------------------------------------------------------
+// Phase 5: pool keyed by project
+// ---------------------------------------------------------------------------
+// Google's free quota is per Google Cloud PROJECT (500 Flash-Lite
+// requests/day per project), not per key — the user's ~10 keys multiply
+// quota only because each sits in its own project. A user-supplied
+// projectId groups keys into one project unit; a key with no label is
+// its own project unit. Groq (org-wide) and OpenRouter (account-wide)
+// quotas are shared across ALL keys, so project grouping does not apply
+// to them — their Phase 3 per-key check is the enforcement.
+
+/** The project unit a key belongs to. Labelled keys share
+ * `project:<id>`; an unlabeled key is its own unit (`key:<fingerprint>`),
+ * so unlabeled keys never share a budget. Stable across pools and
+ * restarts — it derives from the stored entry, not a pool id (the router
+ * and orchestrator give the same value different pool ids). */
+export function projectUnitKey(entry: { projectId?: string; fingerprint: string }): string {
+  return entry.projectId ? `project:${entry.projectId}` : `key:${entry.fingerprint}`;
+}
+
+/** Stored project label for one key value, or undefined when unlabeled. */
+export async function getProjectId(provider: string, apiKey: string): Promise<string | undefined> {
+  await loadEntries();
+  return entries.get(mapKey(provider, keyFingerprint(apiKey)))?.projectId;
+}
+
+/** Total uses today (current Pacific day) across every key in the same
+ * project unit as this key. A key never recorded contributes 0. */
+export async function projectUsesToday(provider: string, apiKey: string): Promise<number> {
+  await loadEntries();
+  const entry = entries.get(mapKey(provider, keyFingerprint(apiKey)));
+  if (!entry) return 0;
+  const today = pacificDayString();
+  const unit = projectUnitKey(entry);
+  let total = 0;
+  for (const e of entries.values()) {
+    if (e.provider !== provider) continue;
+    if (projectUnitKey(e) !== unit) continue;
+    if (e.dayBucket === today) total += e.usesToday;
+  }
+  return total;
+}
+
+/** True when the key's PROJECT is at/over its provider's daily budget.
+ * Gemini only — see the note above. A stale dayBucket never counts. */
+export async function isProjectOverDailyBudget(provider: string, apiKey: string): Promise<boolean> {
+  if ((provider || '').toLowerCase() !== 'gemini') return false;
+  const budget = dailyBudgetFor(provider);
+  if (budget === undefined) return false;
+  return (await projectUsesToday(provider, apiKey)) >= budget;
+}
+
 /** Manually disable a key (e.g. known-dead key). Selection must skip it
  * until enableKey() is called; a later success does NOT re-enable it. */
 export async function disableKey(provider: string, apiKey: string, reason: string): Promise<KeyStateView> {
