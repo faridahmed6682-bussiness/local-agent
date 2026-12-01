@@ -40,7 +40,13 @@ interface LiveBrowserPanelProps {
   onCollapse?: () => void;
 }
 
-type StreamStatus = 'idle' | 'connecting' | 'live' | 'error' | 'stalled';
+type StreamStatus = 'idle' | 'connecting' | 'waking' | 'live' | 'error' | 'stalled';
+
+/** Backoff between stream reconnect attempts while the worker wakes up:
+ * 5 s, 15 s, 30 s — 3 attempts, ~50 s of retries on top of the server's
+ * own wake-wait, before the hard "Stream error" appears. */
+const WAKE_RETRY_DELAYS_MS = [5000, 15000, 30000];
+const MAX_WAKE_RETRIES = WAKE_RETRY_DELAYS_MS.length;
 
 /** One message from the live-browser SSE stream. */
 interface LiveStreamMessage {
@@ -49,6 +55,18 @@ interface LiveStreamMessage {
   width?: number;
   height?: number;
   error?: string;
+}
+
+/** One message from the worker screencast WebSocket (via the site proxy):
+ * `hello` on subscribe, `frame` with base64 JPEG data, `pong` to pings. */
+interface LiveWsMessage {
+  type?: string;
+  data?: string;
+  sessionId?: string;
+  width?: number;
+  height?: number;
+  paused?: boolean;
+  ts?: number;
 }
 
 /** Payload sent to the worker for one user input action on the live page. */
@@ -133,6 +151,14 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     moved: boolean; startPageX: number; startPageY: number;
   } | null>(null);
   const lastTouchScrollAtRef = useRef(0);
+  // Wake-retry bookkeeping: how many reconnect attempts the current
+  // connect has used while the worker wakes up, and the pending retry
+  // timer (cleared on tab change / unmount so a dead tab never reconnects).
+  // The budget belongs to a tab, not to an effect run — a nonce-bump
+  // retry must NOT reset it, or retries would never be exhausted.
+  const wakeAttemptRef = useRef(0);
+  const wakeBudgetTabRef = useRef<string | null>(null);
+  const wakeRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Esc exits fullscreen.
   useEffect(() => {
@@ -160,8 +186,13 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   // Restart the live stream after a dead-stream error: clear the stale
   // frame/error and reconnect (new EventSource). If the worker session
   // itself is gone, the error comes back and the tab can be closed and
-  // reopened.
+  // reopened. A manual restart resets the wake-retry budget too.
   const restartStream = useCallback(() => {
+    if (wakeRetryTimerRef.current) {
+      clearTimeout(wakeRetryTimerRef.current);
+      wakeRetryTimerRef.current = null;
+    }
+    wakeAttemptRef.current = 0;
     setFrame(null);
     setFrameSize(null);
     hadFrameRef.current = false;
@@ -172,52 +203,164 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   }, []);
 
   // (Re)connect the screencast stream for the ACTIVE tab only, whenever it
-  // changes. Inactive tabs fetch no frames.
+  // changes. Inactive tabs fetch no frames. Tries the CDP screencast
+  // WebSocket first (change-driven frames, smoother than polling); if the
+  // WS is unavailable the panel falls back to the SSE stream — the stream
+  // never breaks because the WS is down.
   useEffect(() => {
     setFrame(null);
     setFrameSize(null);
     hadFrameRef.current = false;
     lastFrameAtRef.current = 0;
     setErrorMsg(null);
+    // New tab: fresh wake-retry budget, no pending retry. A nonce-bump
+    // retry re-runs this effect for the SAME tab — it keeps its budget.
+    if (wakeBudgetTabRef.current !== activeTabId) {
+      wakeBudgetTabRef.current = activeTabId;
+      wakeAttemptRef.current = 0;
+      if (wakeRetryTimerRef.current) {
+        clearTimeout(wakeRetryTimerRef.current);
+        wakeRetryTimerRef.current = null;
+      }
+    }
     if (!activeTabId) {
       setStatus('idle');
       return;
     }
     setStatus('connecting');
-    const es = new EventSource(`/api/browser/live/stream?sessionId=${encodeURIComponent(activeTabId)}`);
-    es.onmessage = (ev) => {
-      try {
-        const data = JSON.parse(String(ev.data)) as LiveStreamMessage;
-        if (data.type === 'frame' && data.image) {
-          hadFrameRef.current = true;
-          lastFrameAtRef.current = Date.now();
-          setFrame(data.image);
-          if (data.width && data.height) setFrameSize({ w: data.width, h: data.height });
-          setStatus('live');
-          setErrorMsg(null);
-        } else if (data.type === 'error') {
-          setStatus('error');
-          setErrorMsg(data.error || 'Live stream failed.');
-        }
-      } catch {
-        /* ignore malformed frames */
+    let closed = false;
+    let es: EventSource | null = null;
+    let ws: WebSocket | null = null;
+    let wsOpenTimer: ReturnType<typeof setTimeout> | null = null;
+    let fellBack = false;
+
+    // Shared frame handling for both transports.
+    const onFrameData = (data: LiveStreamMessage): void => {
+      if (data.type === 'frame' && data.image) {
+        hadFrameRef.current = true;
+        lastFrameAtRef.current = Date.now();
+        wakeAttemptRef.current = 0;
+        setFrame(data.image);
+        if (data.width && data.height) setFrameSize({ w: data.width, h: data.height });
+        setStatus('live');
+        setErrorMsg(null);
+      } else if (data.type === 'error') {
+        setStatus('error');
+        setErrorMsg(data.error || 'Live stream failed.');
       }
     };
-    es.onerror = () => {
-      // EventSource auto-reconnects; only surface an error if no frame
-      // ever arrived, otherwise keep showing the last frame.
-      if (!hadFrameRef.current) {
+    // Stream died before any frame arrived: the Render Free worker sleeps
+    // after 15 min idle — retry with backoff (5 s / 15 s / 30 s) and show
+    // "waking up" instead of the hard error; the error appears only after
+    // all retries are exhausted. A retry already scheduled wins — the
+    // EventSource auto-reconnect must not stack timers.
+    const onNoFrameError = (): void => {
+      if (wakeRetryTimerRef.current) return;
+      if (wakeAttemptRef.current < MAX_WAKE_RETRIES) {
+        const delay = WAKE_RETRY_DELAYS_MS[wakeAttemptRef.current] ?? 30000;
+        wakeAttemptRef.current += 1;
+        setStatus('waking');
+        setErrorMsg(null);
+        wakeRetryTimerRef.current = setTimeout(() => {
+          wakeRetryTimerRef.current = null;
+          setStreamNonce((n) => n + 1);
+        }, delay);
+      } else {
         setStatus('error');
         setErrorMsg('Could not connect to the live browser stream. Is the browser worker running?');
-      } else {
-        // C-LOW-14: frames arrived before, then the stream died — the
-        // last frame is now frozen. Mark it stalled (never leave a "Live"
-        // badge on a frozen frame); the next frame heals it back to live.
-        setStatus('stalled');
-        setErrorMsg('Stream stalled — the live picture stopped updating. Restart to reconnect.');
       }
     };
-    return () => { es.close(); };
+    // Frames arrived before, then the stream died — the last frame is now
+    // frozen. Mark it stalled (never leave a "Live" badge on a frozen
+    // frame); the next frame heals it back to live.
+    const onStalled = (): void => {
+      setStatus('stalled');
+      setErrorMsg('Stream stalled — the live picture stopped updating. Restart to reconnect.');
+    };
+    const startSse = (): void => {
+      if (closed) return;
+      const source = new EventSource(`/api/browser/live/stream?sessionId=${encodeURIComponent(activeTabId)}`);
+      es = source;
+      source.onmessage = (ev) => {
+        try {
+          onFrameData(JSON.parse(String(ev.data)) as LiveStreamMessage);
+        } catch {
+          /* ignore malformed frames */
+        }
+      };
+      source.onerror = () => {
+        // EventSource auto-reconnects; only surface an error if no frame
+        // ever arrived, otherwise keep showing the last frame.
+        if (!hadFrameRef.current) onNoFrameError();
+        else onStalled();
+      };
+    };
+    const startWs = (): void => {
+      if (closed) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const socket = new WebSocket(`${proto}//${window.location.host}/api/browser/live/stream-ws?sessionId=${encodeURIComponent(activeTabId)}`);
+      ws = socket;
+      // WS never opened (worker down, proxy unreachable): fall back to
+      // SSE instead of hanging — the wake-retry budget owns the error.
+      wsOpenTimer = setTimeout(() => {
+        if (!hadFrameRef.current && !fellBack) {
+          fellBack = true;
+          try {
+            socket.close();
+          } catch {
+            /* already closed */
+          }
+          startSse();
+        }
+      }, 8000);
+      socket.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(String(ev.data)) as LiveWsMessage;
+          if (msg.type === 'hello') {
+            if (msg.width && msg.height) setFrameSize({ w: msg.width, h: msg.height });
+            return;
+          }
+          if (msg.type === 'frame' && msg.data) {
+            onFrameData({ type: 'frame', image: `data:image/jpeg;base64,${msg.data}`, width: msg.width, height: msg.height });
+          }
+          // 'pong' and anything else: ignore.
+        } catch {
+          /* ignore malformed frames */
+        }
+      };
+      socket.onerror = () => {
+        if (!hadFrameRef.current && !fellBack) {
+          fellBack = true;
+          startSse();
+        } else if (hadFrameRef.current) {
+          onStalled();
+        }
+      };
+      socket.onclose = () => {
+        if (closed) return;
+        if (!hadFrameRef.current && !fellBack) {
+          fellBack = true;
+          startSse();
+        } else if (hadFrameRef.current) {
+          onStalled();
+        }
+      };
+    };
+    startWs();
+    return () => {
+      closed = true;
+      if (wsOpenTimer) clearTimeout(wsOpenTimer);
+      if (wakeRetryTimerRef.current) {
+        clearTimeout(wakeRetryTimerRef.current);
+        wakeRetryTimerRef.current = null;
+      }
+      try {
+        ws?.close();
+      } catch {
+        /* already closed */
+      }
+      es?.close();
+    };
   }, [activeTabId, streamNonce]);
 
   // C-LOW-14: frame-age watchdog — even without an EventSource error, a
@@ -469,7 +612,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             "w-1.5 h-1.5 rounded-full flex-shrink-0",
             status === 'live' ? "bg-emerald-400 animate-pulse" :
             status === 'error' ? "bg-rose-400" :
-            status === 'stalled' ? "bg-amber-400" : "bg-slate-400 animate-pulse"
+            status === 'stalled' ? "bg-amber-400" :
+            status === 'waking' ? "bg-amber-400 animate-pulse" : "bg-slate-400 animate-pulse"
           )} />
           <span className="flex-1 min-w-0 truncate text-[11px] text-slate-300" title={activeTab?.url}>
             {activeTab?.url || 'Live browser'}
@@ -535,10 +679,10 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           {!activeTab && (
             <p className="text-slate-500 text-xs px-4 text-center">No live browser session yet.</p>
           )}
-          {activeTab && status === 'connecting' && !frame && (
+          {activeTab && (status === 'connecting' || status === 'waking') && !frame && (
             <div className="text-center">
               <RefreshCw className="w-5 h-5 text-slate-500 mx-auto mb-1 animate-spin" />
-              <p className="text-slate-400 text-[11px]">Connecting…</p>
+              <p className="text-slate-400 text-[11px]">{status === 'waking' ? 'ব্রাউজার জেগে উঠছে — একটু অপেক্ষা করুন…' : 'Connecting…'}</p>
             </div>
           )}
           {activeTab && status === 'error' && !frame && (
@@ -824,19 +968,28 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         )}
         {!activeTab && (
           <div className="text-center px-6 max-w-md">
-            <MousePointerClick className="w-10 h-10 text-slate-600 mx-auto mb-3" />
-            <p className="text-slate-300 text-sm font-semibold mb-1">No live browser tab yet</p>
-            <p className="text-slate-500 text-xs leading-relaxed">
-              Ask the agent to open pages (“open example.com and wikipedia.org in the browser”),
-              or paste a URL above and start browsing yourself. The agent and you share the same live tabs — up to 4 at once.
-              The agent works one tab at a time and switches between your open tabs as you ask it to.
-            </p>
+            {starting ? (
+              <>
+                <RefreshCw className="w-10 h-10 text-slate-500 mx-auto mb-3 animate-spin" />
+                <p className="text-slate-300 text-sm font-semibold mb-1">ব্রাউজার জেগে উঠছে — একটু অপেক্ষা করুন…</p>
+              </>
+            ) : (
+              <>
+                <MousePointerClick className="w-10 h-10 text-slate-600 mx-auto mb-3" />
+                <p className="text-slate-300 text-sm font-semibold mb-1">No live browser tab yet</p>
+                <p className="text-slate-500 text-xs leading-relaxed">
+                  Ask the agent to open pages (“open example.com and wikipedia.org in the browser”),
+                  or paste a URL above and start browsing yourself. The agent and you share the same live tabs — up to 4 at once.
+                  The agent works one tab at a time and switches between your open tabs as you ask it to.
+                </p>
+              </>
+            )}
           </div>
         )}
-        {activeTab && status === 'connecting' && !frame && (
+        {activeTab && (status === 'connecting' || status === 'waking') && !frame && (
           <div className="text-center">
             <RefreshCw className="w-6 h-6 text-slate-500 mx-auto mb-2 animate-spin" />
-            <p className="text-slate-400 text-xs">Connecting to the live browser…</p>
+            <p className="text-slate-400 text-xs">{status === 'waking' ? 'ব্রাউজার জেগে উঠছে — একটু অপেক্ষা করুন…' : 'Connecting to the live browser…'}</p>
           </div>
         )}
         {activeTab && status === 'error' && !frame && (

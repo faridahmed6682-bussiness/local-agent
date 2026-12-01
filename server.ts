@@ -65,9 +65,10 @@ import {
   type OrchestratedChatRequest,
   type OrchestratedChatResponse,
 } from './server/agent/apiOrchestrator.ts';
-import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, setLiveSessionPaused, isPoolFullError, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies } from './server/agent/browserWorker.ts';
+import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, setLiveSessionPaused, isPoolFullError, waitForWorkerReady, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies } from './server/agent/browserWorker.ts';
 import { searchWeb } from './server/agent/webSearch.ts';
 import { attachVoiceLive, closeAllVoiceLiveSessions } from './server/agent/voiceLive.ts';
+import { attachLiveScreencast } from './server/agent/liveScreencastProxy.ts';
 import { flushStoreSave } from './server/agent/nexusStore.ts';
 import { handleVoiceSpeak } from './server/agent/voiceTts.ts';
 
@@ -658,6 +659,18 @@ async function startServer() {
       res.status(400).json({ success: false, error: 'sessionId is required' });
       return;
     }
+    // Render Free worker sleeps after 15 min idle: wait for it to wake
+    // (up to 60 s) before the first frame attempt, so a cold start shows
+    // "waking up" in the Browser tab instead of an instant stream error.
+    // If it never wakes, fall through — the frame failures below surface
+    // the error, and the client retries with backoff. The close listener
+    // goes on first so a client that leaves during the wait is noticed.
+    const streamState = { closed: false };
+    res.on('close', () => { streamState.closed = true; });
+    await waitForWorkerReady(60000);
+    // Client left while the worker was waking: don't start a stream on
+    // a dead response.
+    if (res.destroyed || streamState.closed) return;
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
@@ -2566,6 +2579,13 @@ service cloud.firestore {
   // go to the browser. Mounted before listen() so upgrades are accepted
   // from the first connection.
   attachVoiceLive(httpServer);
+
+  // Browser parity Phase 1b — live screencast WS proxy: WS
+  // /api/browser/live/stream-ws on this same server. The server holds the
+  // worker WS (key server-side); the Browser tab gets change-driven
+  // frames instead of 600 ms polling, with SSE fallback when the WS is
+  // down. Mounted before listen() like the voice proxy.
+  attachLiveScreencast(httpServer);
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://localhost:${String(PORT)}`);

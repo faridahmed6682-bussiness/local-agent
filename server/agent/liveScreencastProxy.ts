@@ -1,0 +1,227 @@
+// Live screencast WebSocket proxy — the site's Browser tab talks to this
+// server, and this server talks to the browser worker's CDP screencast
+// WebSocket (GET /api/live/:id/stream). The worker key stays server-side:
+// browsers cannot set headers on a WS handshake, so the worker takes the
+// key as a ?key= query param — this proxy supplies it, the browser never
+// does. Auth on this side is the same paired `nexus_auth` cookie or
+// one-time ?token= as the voice Live proxy (checkVoiceLiveAuth).
+//
+// Frames arrive change-driven from the worker (smoother than the 600 ms
+// screenshot polling of the SSE stream). If the worker WS is down, the
+// browser socket is closed and the panel falls back to SSE polling —
+// the stream never breaks because the WS is unavailable.
+//
+// Keep-alive: the WS carries frames but never touches the worker session,
+// and a silent WS does not count as HTTP traffic for Render's 15-min
+// sleep. While a proxy is open, startLiveKeepAlive fetches one frame
+// every 5 min (touches the session + keeps the instance awake) and stops
+// the moment the socket closes. No 24/7 pinger, no separate service.
+
+import http from 'node:http';
+import type { Duplex } from 'node:stream';
+import { WebSocket, WebSocketServer } from 'ws';
+import { checkVoiceLiveAuth } from './voiceLive.ts';
+import { getWorkerConfig, startLiveKeepAlive } from './browserWorker.ts';
+
+/** WS path the Browser tab connects to (same origin as the site). */
+export const LIVE_SCREENCAST_WS_PATH = '/api/browser/live/stream-ws';
+
+export interface LiveScreencastProxyOptions {
+  /** Keep-alive touch interval while a proxy is open (default 5 min). */
+  keepAliveIntervalMs?: number;
+  /** How long to wait for the worker WS to open (default 10 s). */
+  workerOpenTimeoutMs?: number;
+  /** Keep-alive starter (default startLiveKeepAlive) — injectable for tests. */
+  startKeepAlive?: (sessionId: string, intervalMs?: number) => () => void;
+}
+
+/** Worker screencast URL for a session: http(s) -> ws(s), key as a query
+ * param (the worker's own auth — this URL never leaves the server). */
+export function buildWorkerStreamUrl(workerUrl: string, sessionId: string, apiKey: string): string {
+  const base = workerUrl.replace(/\/$/, '');
+  const wsBase = base.replace(/^http:/, 'ws:').replace(/^https:/, 'wss:');
+  return `${wsBase}/api/live/${encodeURIComponent(sessionId)}/stream?key=${encodeURIComponent(apiKey)}`;
+}
+
+const attachedServers = new WeakSet<http.Server>();
+const activeSockets = new Set<WebSocket>();
+
+/** Browser sockets currently proxied (for tests / shutdown). */
+export function activeLiveScreencastCount(): number {
+  return activeSockets.size;
+}
+
+/** Close every proxied browser socket (their close handlers tear down
+ * the worker sockets and keep-alives). */
+export function closeAllLiveScreencasts(): void {
+  for (const ws of [...activeSockets]) {
+    try {
+      ws.close();
+    } catch {
+      /* already closed */
+    }
+  }
+  activeSockets.clear();
+}
+
+function rejectUpgrade(socket: Duplex, status: number, statusText: string, message: string): void {
+  try {
+    socket.write(
+      `HTTP/1.1 ${String(status)} ${statusText}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n${JSON.stringify({ error: message })}`,
+    );
+  } catch {
+    /* socket already gone */
+  }
+  try {
+    socket.destroy();
+  } catch {
+    /* already destroyed */
+  }
+}
+
+/** Decode a `ws` message payload to text without Object's default toString. */
+function wsDataToString(d: WebSocket.RawData): string {
+  if (typeof d === 'string') return d;
+  if (Buffer.isBuffer(d)) return d.toString('utf-8');
+  if (Array.isArray(d)) return Buffer.concat(d).toString('utf-8');
+  return Buffer.from(d).toString('utf-8');
+}
+
+/**
+ * Attach WS /api/browser/live/stream-ws to the existing httpServer (same
+ * port, dev + prod). Uses `noServer: true` + a manual 'upgrade' listener
+ * that ONLY handles this path and returns otherwise — a `new
+ * WebSocketServer({ server, path })` would 400-abort every other upgrade,
+ * which breaks Vite HMR in dev (HMR shares this same server). Attaching
+ * twice to the same server is a no-op.
+ */
+export function attachLiveScreencast(
+  httpServer: http.Server,
+  options: LiveScreencastProxyOptions = {},
+): void {
+  if (attachedServers.has(httpServer)) return;
+  attachedServers.add(httpServer);
+  const wss = new WebSocketServer({ noServer: true });
+  const keepAliveIntervalMs = options.keepAliveIntervalMs ?? 5 * 60 * 1000;
+  const workerOpenTimeoutMs = options.workerOpenTimeoutMs ?? 10000;
+  const startKeepAlive = options.startKeepAlive ?? startLiveKeepAlive;
+
+  httpServer.on('upgrade', (req, socket, head) => {
+    let pathname = '';
+    let sessionId = '';
+    try {
+      const url = new URL(req.url || '', 'http://localhost');
+      pathname = url.pathname;
+      sessionId = url.searchParams.get('sessionId') || '';
+    } catch {
+      try {
+        socket.destroy();
+      } catch {
+        /* already destroyed */
+      }
+      return;
+    }
+    if (pathname !== LIVE_SCREENCAST_WS_PATH) return; // not ours — voice live / Vite HMR etc.
+    if (!sessionId) {
+      rejectUpgrade(socket, 400, 'Bad Request', 'sessionId is required');
+      return;
+    }
+    if (!checkVoiceLiveAuth(req)) {
+      rejectUpgrade(socket, 401, 'Unauthorized', 'Server lock: pair this browser first.');
+      return;
+    }
+    const cfg = getWorkerConfig();
+    if (!cfg) {
+      rejectUpgrade(socket, 503, 'Service Unavailable', 'Browser worker is not configured.');
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      activeSockets.add(ws);
+      const workerUrl = buildWorkerStreamUrl(cfg.primaryUrl, sessionId, cfg.apiKey);
+      const workerWs = new WebSocket(workerUrl);
+      let workerOpen = false;
+      let hadFrame = false;
+      let stopKeepAlive: (() => void) | null = null;
+      // Worker never answered — close the browser socket so the panel
+      // falls back to SSE polling instead of hanging on a dead WS.
+      const openTimer = setTimeout(() => {
+        if (!workerOpen) {
+          try {
+            ws.close(1011, 'Worker stream unavailable');
+          } catch {
+            /* already closed */
+          }
+          try {
+            workerWs.close();
+          } catch {
+            /* already closed */
+          }
+        }
+      }, workerOpenTimeoutMs);
+      const stopKeepAliveIfRunning = (): void => {
+        if (stopKeepAlive) {
+          stopKeepAlive();
+          stopKeepAlive = null;
+        }
+      };
+      // Worker WS gone: if no frame ever arrived, close the browser
+      // socket too so the panel falls back to SSE. After frames flowed,
+      // leave the browser socket open — the panel's stalled watchdog
+      // owns recovery from there (Restart re-runs this whole path).
+      const onWorkerGone = (): void => {
+        clearTimeout(openTimer);
+        stopKeepAliveIfRunning();
+        if (!hadFrame && ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.close(1011, 'Worker stream unavailable');
+          } catch {
+            /* already closed */
+          }
+        }
+      };
+      workerWs.on('open', () => {
+        workerOpen = true;
+        clearTimeout(openTimer);
+        stopKeepAlive = startKeepAlive(sessionId, keepAliveIntervalMs);
+      });
+      workerWs.on('message', (data) => {
+        const text = wsDataToString(data);
+        try {
+          const msg = JSON.parse(text) as { type?: string };
+          if (msg.type === 'frame') hadFrame = true;
+        } catch {
+          /* non-JSON — forward as-is */
+        }
+        if (ws.readyState === WebSocket.OPEN) ws.send(text);
+      });
+      workerWs.on('close', onWorkerGone);
+      workerWs.on('error', onWorkerGone);
+      ws.on('message', (data) => {
+        // The panel sends nothing but pings; forward them so the worker
+        // answers pong. Anything else is ignored (no input rides the WS —
+        // clicks/keys go through the /api/browser/live/* HTTP routes).
+        try {
+          const msg = JSON.parse(wsDataToString(data)) as { type?: string };
+          if (msg.type === 'ping' && workerWs.readyState === WebSocket.OPEN) {
+            workerWs.send(JSON.stringify({ type: 'ping' }));
+          }
+        } catch {
+          /* non-JSON — ignore */
+        }
+      });
+      ws.on('close', () => {
+        activeSockets.delete(ws);
+        clearTimeout(openTimer);
+        stopKeepAliveIfRunning();
+        try {
+          workerWs.close();
+        } catch {
+          /* already closed */
+        }
+      });
+      ws.on('error', () => {
+        /* 'close' handles teardown */
+      });
+    });
+  });
+}

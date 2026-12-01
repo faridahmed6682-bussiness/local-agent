@@ -322,6 +322,56 @@ export async function pingWorker(): Promise<boolean> {
   }
 }
 
+/** Wake-before-connect for the Render Free worker: it sleeps after 15 min
+ * idle, so the first call after a lull fails while the instance boots
+ * (cold start ~30-60 s). Poll /health until it answers ok, up to
+ * `timeoutMs` (default 90 s) — the caller's stream/session then proceeds
+ * instead of failing fast. Returns true when the worker answered, false
+ * on timeout (or when the worker is not configured — no pointless wait).
+ * Never throws. */
+export async function waitForWorkerReady(timeoutMs = 90000, intervalMs = 5000): Promise<boolean> {
+  if (!getWorkerConfig()) return false;
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (await pingWorker()) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => { setTimeout(resolve, intervalMs); });
+  }
+}
+
+/** Keep-alive while a live tab streams over the screencast WebSocket.
+ * The WS carries frames but never touches the worker session, and a
+ * silent WS does not count as HTTP traffic for Render's 15-min sleep —
+ * so a tab left open with no input would idle-die after 10 min and the
+ * worker instance could sleep mid-task. Every `intervalMs` (default
+ * 5 min — well under both limits) this fetches one frame: the worker's
+ * frame handler touches the session AND the request itself keeps the
+ * Render instance awake. One tiny JPEG per interval per open tab.
+ * Returns a stop function — call it the moment the tab closes or the
+ * session ends; never ping 24/7. Stops itself after 3 consecutive
+ * failures (the session is gone). */
+export function startLiveKeepAlive(sessionId: string, intervalMs = 5 * 60 * 1000): () => void {
+  let stopped = false;
+  let consecutiveFailures = 0;
+  const timer = setInterval(() => {
+    if (stopped) return;
+    void getLiveFrame(sessionId).then(() => {
+      consecutiveFailures = 0;
+    }).catch(() => {
+      consecutiveFailures += 1;
+      if (consecutiveFailures >= 3) {
+        stopped = true;
+        clearInterval(timer);
+      }
+    });
+  }, intervalMs);
+  timer.unref();
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Live browser sessions (Muse-like Browser tab) — the worker half exposes:
 //   POST /api/live/start, POST /api/live/:id/action, POST /api/live/:id/input,
@@ -347,6 +397,10 @@ export async function startLiveSession(
 ): Promise<LiveSessionInfo> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  // Render Free sleeps after 15 min idle — wake it first (up to 90 s)
+  // instead of failing this first call while the instance boots.
+  const ready = await waitForWorkerReady();
+  if (!ready) throw new Error('Browser worker did not wake up in time — please try again in a moment.');
   let body: unknown;
   try {
     body = await workerFetch(cfg, cfg.primaryUrl, '/api/live/start', {
