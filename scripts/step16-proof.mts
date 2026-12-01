@@ -16,6 +16,7 @@
 //      returns the provider's keys.
 import assert from 'node:assert';
 import fs from 'node:fs';
+import { fetchInputUrl } from './proof-helpers.ts';
 
 // --- Fake keys (obviously not real) ---------------------------------------
 process.env.GEMINI_API_KEYS = 'AIzaFAKEKEYONE';
@@ -41,20 +42,21 @@ stubModels.push(
 );
 
 const realFetch = globalThis.fetch;
-globalThis.fetch = (async (input: any) => {
-  const url = String(input);
+globalThis.fetch = (input: string | URL | Request): Promise<Response> => {
+  const url = fetchInputUrl(input);
   if (url.startsWith('https://generativelanguage.googleapis.com/v1beta/models?key=')) {
-    return new Response(JSON.stringify({ models: stubModels }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } });
+    return Promise.resolve(new Response(JSON.stringify({ models: stubModels }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
-  throw new Error('Unexpected fetch: ' + url);
-}) as any;
+  return Promise.reject(new Error(`Unexpected fetch: ${url}`));
+};
 
 const { fetchGeminiModels, refreshCatalog, getChainForTask, isModelExcluded } =
   await import('../server/agent/modelChain.ts');
 const { fetchLiveProviderModels, gateGeminiPrimary, orchestratorTurnTask } =
   await import('../server/agent/apiOrchestrator.ts');
-const keysModule: any = await import('../server/router/keys.ts');
+const keysModule = await import('../server/router/keys.ts');
+const { listRouterKeys } = keysModule;
 
 let passed = 0;
 const ok = (name: string, fn: () => void) => { fn(); passed++; console.log(`  PASS ${name}`); };
@@ -65,23 +67,23 @@ ok('(a) fetchGeminiModels returns all 31 generateContent models (no slice)', () 
   // 30 stubbed free ids + argon: the raw fetcher is uncapped and does NOT
   // exclude (exclusion happens at ingestion in refreshCatalog); the
   // retired 1.5 entry is dropped by the generation filter.
-  assert.equal(fetched.length, 31, `expected 31, got ${fetched.length}`);
+  assert.equal(fetched.length, 31, `expected 31, got ${String(fetched.length)}`);
   assert.ok(fetched.includes('gemini-test-26'), 'position 26 must survive');
   assert.ok(fetched.includes('gemini-test-30'), 'position 30 must survive');
-  assert.ok(!fetched.some((m: string) => m.includes('1.5')), 'retired 1.5 dropped by the generation filter');
+  assert.ok(!fetched.some((m) => m.includes('1.5')), 'retired 1.5 dropped by the generation filter');
 });
 
 const live = await fetchLiveProviderModels('gemini', 'AIzaFAKEKEYONE');
 ok('(a) fetchLiveProviderModels returns all 31 stubbed models (no slice)', () => {
-  assert.equal(live.length, 31, `expected 31, got ${live.length}`);
-  assert.ok(live.some((m: any) => m.id === 'gemini-test-30'), 'position 30 must survive');
+  assert.equal(live.length, 31, `expected 31, got ${String(live.length)}`);
+  assert.ok(live.some((m) => m.id === 'gemini-test-30'), 'position 30 must survive');
 });
 
 const counts = await refreshCatalog();
 ok('(a) refreshCatalog ingests all 30 live Gemini models', () => {
   // 30 stubbed free ids ingested; argon excluded at ingestion, 1.5
   // dropped by the generation filter.
-  assert.equal(counts.geminiLive, 30, `expected geminiLive=30, got ${counts.geminiLive}`);
+  assert.equal(counts.geminiLive, 30, `expected geminiLive=30, got ${String(counts.geminiLive)}`);
   assert.ok(isModelExcluded('gemini-4-argon'));
 });
 
@@ -114,23 +116,26 @@ ok('(c) buildGeminiModelChain builds from turnTask, not hardcoded coding', () =>
   assert.ok(!src.includes('getChainForTask(\'coding\', \'gemini\', 12)'), 'hardcoded coding chain must be gone');
   // The derived task actually changes the chain: a chat turn ranks the
   // chat-friendly models by their chat scores, not coding scores.
-  const chatChain = getChainForTask(orchestratorTurnTask('hello, how are you?'), 'gemini', 12).map((e: any) => e.model);
-  const codingChain = getChainForTask(orchestratorTurnTask('build a landing page'), 'gemini', 12).map((e: any) => e.model);
+  const chatChain = getChainForTask(orchestratorTurnTask('hello, how are you?'), 'gemini', 12).map((e) => e.model);
+  const codingChain = getChainForTask(orchestratorTurnTask('build a landing page'), 'gemini', 12).map((e) => e.model);
   assert.ok(chatChain.length > 0 && codingChain.length > 0, 'both chains non-empty');
 });
 
 // (d) selectRouterKey is gone; listRouterKeys is the real rotation ---------
 ok('(d) selectRouterKey no longer exists', () => {
-  assert.equal(typeof keysModule.selectRouterKey, 'undefined');
+  assert.equal('selectRouterKey' in keysModule, false, 'selectRouterKey must not be exported');
   const src = fs.readFileSync(new URL('../server/router/keys.ts', import.meta.url), 'utf-8');
   assert.ok(!/function selectRouterKey/.test(src), 'no selectRouterKey definition may remain');
   assert.ok(src.includes('STEP 16 (d)'), 'the deletion decision must be documented in keys.ts');
 });
-ok('(d) listRouterKeys still returns the provider pool (real rotation)', async () => {
-  const list = await keysModule.listRouterKeys('gemini');
+{
+  // Async check: ok() only takes a sync fn, so this check runs inline
+  // (awaited) instead of inside ok().
+  const list = await listRouterKeys('gemini');
   assert.ok(Array.isArray(list) && list.length >= 1, 'expected >= 1 gemini key from env');
-  assert.ok(list.every((k: any) => k.provider === 'gemini'));
-});
+  assert.ok(list.every((k) => k.provider === 'gemini'));
+  passed++; console.log('  PASS (d) listRouterKeys still returns the provider pool (real rotation)');
+}
 
 globalThis.fetch = realFetch;
-console.log(`\nSTEP 16 PROOF: ${passed} checks passed, 0 failed.`);
+console.log(`\nSTEP 16 PROOF: ${String(passed)} checks passed, 0 failed.`);

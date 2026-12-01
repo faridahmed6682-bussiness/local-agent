@@ -13,6 +13,8 @@
 //     done apiCalls == 1, zero key_active / no agent loop), while a build
 //     turn enters the agent loop (key_active events emitted).
 import assert from 'node:assert';
+import { asNumber, asString, fetchInputUrl, makeSseSink, parseJsonObject } from './proof-helpers.ts';
+import type { KeyConfig } from '../server/agent/apiOrchestrator.ts';
 
 // --- Fake keys (obviously not real) ---------------------------------------
 process.env.GEMINI_API_KEYS = 'AIzaFAKEKEYONE';
@@ -90,35 +92,35 @@ ok('genuine reasoning ("why ...") is still reasoning', () => {
 // 3. End-to-end through handleOrchestratedChat ------------------------------
 const providerCalls: Array<{ url: string; model?: string }> = [];
 const realFetch = globalThis.fetch;
-globalThis.fetch = (async (input: any, init?: any) => {
-  const url = String(input);
-  const body = init?.body ? JSON.parse(String(init.body)) : null;
+globalThis.fetch = (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+  const url = fetchInputUrl(input);
+  const body = parseJsonObject(typeof init?.body === 'string' ? init.body : '{}');
   if (url.startsWith('https://generativelanguage.googleapis.com/v1beta/models?key=')) {
-    return new Response(JSON.stringify({ models: [
+    return Promise.resolve(new Response(JSON.stringify({ models: [
       { name: 'models/gemini-4-hydrogen', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-3.1-flash-lite', supportedGenerationMethods: ['generateContent'] },
-    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
   if (url === 'https://openrouter.ai/api/v1/models') {
-    return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    return Promise.resolve(new Response(JSON.stringify({ data: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
   if (/generativelanguage\.googleapis\.com|api\.groq\.com|openrouter\.ai/.test(url)) {
-    providerCalls.push({ url, model: body?.model });
+    providerCalls.push({ url, model: typeof body.model === 'string' ? body.model : undefined });
     // Combined Gemini + OpenAI shape: whichever parser reads it, the
     // canned answer comes back. No tool calls, so any loop ends at once.
-    return new Response(JSON.stringify({
+    return Promise.resolve(new Response(JSON.stringify({
       candidates: [{ content: { parts: [{ text: 'Stub answer: a short direct explanation.' }] } }],
       choices: [{ message: { content: 'Stub answer: a short direct explanation.', tool_calls: null }, finish_reason: 'stop' }],
       usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
-    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
-  throw new Error('Unexpected fetch: ' + url);
-}) as any;
+  return Promise.reject(new Error(`Unexpected fetch: ${url}`));
+};
 
 const { handleOrchestratedChat } = await import('../server/agent/apiOrchestrator.ts');
 
-const fakeKey = {
+const fakeKey: KeyConfig = {
   id: 'fake-gemini-1',
   provider: 'gemini',
   name: 'Fake Gemini',
@@ -126,28 +128,19 @@ const fakeKey = {
   model: 'gemini-3.1-flash-lite',
   isActive: true,
   rpmLimit: 60,
-} as any;
+};
 
-function runTurn(sessionId: string, text: string): Promise<any[]> {
+function runTurn(sessionId: string, text: string): Promise<Array<Record<string, unknown>>> {
   return new Promise((resolve, reject) => {
-    const events: any[] = [];
     const timer = setTimeout(() => { reject(new Error(`turn "${text}" timed out after 120s`)); }, 120_000);
-    const res: any = {
-      setHeader() {},
-      on() {},
-      once() {},
-      write(chunk: string) {
-        for (const line of chunk.split('\n')) {
-          if (!line.startsWith('data: ')) continue;
-          try { events.push(JSON.parse(line.slice(6))); } catch { /* heartbeat */ }
-        }
-      },
-      end() { clearTimeout(timer); resolve(events); },
-    };
+    const { res, events } = makeSseSink(() => { clearTimeout(timer); resolve(events); });
     handleOrchestratedChat(
       { messages: [{ role: 'user', parts: [{ text }] }], userKeys: [fakeKey], sessionId },
       res,
-    ).catch((err: any) => { clearTimeout(timer); reject(err); });
+    ).catch((err: unknown) => {
+      clearTimeout(timer);
+      reject(err instanceof Error ? err : new Error(`turn "${text}" failed`));
+    });
   });
 }
 
@@ -156,34 +149,36 @@ providerCalls.length = 0;
 const explainEvents = await runTurn('step7-proof-explain', 'explain what React is');
 const explainDone = explainEvents.find((e) => e.type === 'done');
 const explainKeyActive = explainEvents.filter((e) => e.type === 'key_active');
-console.log(`  provider model calls: ${providerCalls.length}, key_active: ${explainKeyActive.length}, done: ${JSON.stringify(explainDone)}`);
+console.log(`  provider model calls: ${String(providerCalls.length)}, key_active: ${String(explainKeyActive.length)}, done: ${JSON.stringify(explainDone)}`);
 ok('explain turn makes exactly 1 provider call (one direct answer, no loop)', () => {
-  assert.equal(providerCalls.length, 1, `expected 1 provider call, got ${providerCalls.length}`);
+  assert.equal(providerCalls.length, 1, `expected 1 provider call, got ${String(providerCalls.length)}`);
 });
 ok('explain turn never starts the agent loop (zero key_active)', () => {
-  assert.equal(explainKeyActive.length, 0, `expected 0 key_active, got ${explainKeyActive.length}`);
+  assert.equal(explainKeyActive.length, 0, `expected 0 key_active, got ${String(explainKeyActive.length)}`);
 });
 ok('explain turn reports apiCalls == 1 and a non-Hydrogen model', () => {
   assert.ok(explainDone, 'expected a done event');
-  assert.equal(explainDone.apiCalls, 1, `expected apiCalls 1, got ${explainDone.apiCalls}`);
-  assert.ok(explainDone.model && !String(explainDone.model).includes('hydrogen'),
-    `expected a cheap model, got ${explainDone.model}`);
+  assert.equal(asNumber(explainDone.apiCalls), 1, `expected apiCalls 1, got ${String(asNumber(explainDone.apiCalls))}`);
+  const model = asString(explainDone.model);
+  assert.ok(model && !model.includes('hydrogen'),
+    `expected a cheap model, got ${model}`);
 });
 ok('explain turn answers with the direct text', () => {
-  assert.ok(String(explainDone.fullText || '').includes('Stub answer'), 'done fullText must carry the direct answer');
+  assert.ok(explainDone, 'expected a done event');
+  assert.ok(asString(explainDone.fullText).includes('Stub answer'), 'done fullText must carry the direct answer');
 });
 
 console.log('end-to-end build turn ("build a landing page for a bakery", stubbed provider):');
 providerCalls.length = 0;
 const buildEvents = await runTurn('step7-proof-build', 'build a landing page for a bakery');
 const buildKeyActive = buildEvents.filter((e) => e.type === 'key_active');
-console.log(`  provider model calls: ${providerCalls.length}, key_active: ${buildKeyActive.length}`);
+console.log(`  provider model calls: ${String(providerCalls.length)}, key_active: ${String(buildKeyActive.length)}`);
 ok('build turn still enters the agent loop (key_active events emitted)', () => {
-  assert.ok(buildKeyActive.length >= 1, `expected >= 1 key_active, got ${buildKeyActive.length}`);
+  assert.ok(buildKeyActive.length >= 1, `expected >= 1 key_active, got ${String(buildKeyActive.length)}`);
 });
 ok('build turn still makes provider calls from the loop', () => {
-  assert.ok(providerCalls.length >= 1, `expected loop provider calls, got ${providerCalls.length}`);
+  assert.ok(providerCalls.length >= 1, `expected loop provider calls, got ${String(providerCalls.length)}`);
 });
 
 globalThis.fetch = realFetch;
-console.log(`\nEXPLAIN-ROUTING PROOF (STEP 7): ${passed} checks passed, 0 failed.`);
+console.log(`\nEXPLAIN-ROUTING PROOF (STEP 7): ${String(passed)} checks passed, 0 failed.`);
