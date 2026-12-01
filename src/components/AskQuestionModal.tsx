@@ -29,8 +29,8 @@ export const AskQuestionModal: React.FC<AskQuestionModalProps> = ({
   onSubmit,
   onSkip,
 }) => {
-  const [selectedMap, setSelectedMap] = useState<Record<number, string[]>>({});
-  const [customMap, setCustomMap] = useState<Record<number, string>>({});
+  const [selectedMap, setSelectedMap] = useState<Record<number, string[] | undefined>>({});
+  const [customMap, setCustomMap] = useState<Record<number, string | undefined>>({});
   const [notes, setNotes] = useState('');
 
   // C-LOW-21(d): reset answers whenever a question arrives — even when
@@ -63,7 +63,7 @@ export const AskQuestionModal: React.FC<AskQuestionModalProps> = ({
     });
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = (e: React.SyntheticEvent) => {
     e.preventDefault();
     const formatted: Record<string, string[]> = {};
     pendingQuestion.questions.forEach((q, idx) => {
@@ -116,7 +116,7 @@ export const AskQuestionModal: React.FC<AskQuestionModalProps> = ({
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {(q.options || []).map((opt, oIdx) => {
+                  {q.options.map((opt, oIdx) => {
                     const isActive = selected.includes(opt);
                     return (
                       <button
