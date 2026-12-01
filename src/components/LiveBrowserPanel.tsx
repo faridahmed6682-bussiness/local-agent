@@ -322,6 +322,32 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     }
   }, [onTabsChange]);
 
+  // Phase 3 — downloads for the active tab (worker hook saves page
+  // downloads into a per-session temp dir). Read-only, like history —
+  // NOT pause-gated, so it answers while the user drives too. Polled
+  // with the history refresh (30 s); a failed fetch keeps the last list.
+  const fetchDownloads = useCallback(async (tabId: string): Promise<void> => {
+    try {
+      const res = await fetch(`/api/browser/live/downloads?sessionId=${encodeURIComponent(tabId)}`);
+      const json = (await res.json().catch(() => ({}))) as LiveApiResponse | null;
+      if (!res.ok) return;
+      if (tabId !== activeTabIdRef.current) return;
+      const list: unknown[] = Array.isArray(json?.downloads) ? json.downloads : [];
+      setDownloads(list
+        .filter((d): d is Record<string, unknown> => typeof d === 'object' && d !== null)
+        .map((d) => ({
+          id: typeof d.id === 'string' ? d.id : '',
+          fileName: typeof d.fileName === 'string' ? d.fileName : 'download',
+          size: typeof d.size === 'number' ? d.size : 0,
+          mimeType: typeof d.mimeType === 'string' ? d.mimeType : 'application/octet-stream',
+          savedAt: typeof d.savedAt === 'string' ? d.savedAt : '',
+        }))
+        .filter((d) => d.id !== ''));
+    } catch {
+      /* downloads are best-effort — the list keeps its last state */
+    }
+  }, []);
+
   // Phase 2 — keep the back/forward buttons and the URL bar honest:
   // refresh history for the active tab when it changes and every 30 s
   // (link clicks move the page without the panel noticing).
@@ -356,32 +382,6 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     report();
     const timer = setInterval(report, KEEPALIVE_REPORT_MS);
     return () => { stopped = true; clearInterval(timer); };
-  }, []);
-
-  // Phase 3 — downloads for the active tab (worker hook saves page
-  // downloads into a per-session temp dir). Read-only, like history —
-  // NOT pause-gated, so it answers while the user drives too. Polled
-  // with the history refresh (30 s); a failed fetch keeps the last list.
-  const fetchDownloads = useCallback(async (tabId: string): Promise<void> => {
-    try {
-      const res = await fetch(`/api/browser/live/downloads?sessionId=${encodeURIComponent(tabId)}`);
-      const json = (await res.json().catch(() => ({}))) as LiveApiResponse | null;
-      if (!res.ok) return;
-      if (tabId !== activeTabIdRef.current) return;
-      const list: unknown[] = Array.isArray(json?.downloads) ? json.downloads : [];
-      setDownloads(list
-        .filter((d): d is Record<string, unknown> => typeof d === 'object' && d !== null)
-        .map((d) => ({
-          id: typeof d.id === 'string' ? d.id : '',
-          fileName: typeof d.fileName === 'string' ? d.fileName : 'download',
-          size: typeof d.size === 'number' ? d.size : 0,
-          mimeType: typeof d.mimeType === 'string' ? d.mimeType : 'application/octet-stream',
-          savedAt: typeof d.savedAt === 'string' ? d.savedAt : '',
-        }))
-        .filter((d) => d.id !== ''));
-    } catch {
-      /* downloads are best-effort — the list keeps its last state */
-    }
   }, []);
 
   // Phase 2 — back / forward / reload for the active tab (the agent has
