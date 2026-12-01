@@ -42,15 +42,37 @@ interface LiveBrowserPanelProps {
 
 type StreamStatus = 'idle' | 'connecting' | 'live' | 'error' | 'stalled';
 
-async function postLive(path: string, body: any): Promise<any> {
+/** One message from the live-browser SSE stream. */
+interface LiveStreamMessage {
+  type?: string;
+  image?: string;
+  width?: number;
+  height?: number;
+  error?: string;
+}
+
+/** Payload sent to the worker for one user input action on the live page. */
+type LiveInputEvent =
+  | { type: 'click'; x: number; y: number; button: 'left' | 'right' }
+  | { type: 'key'; key: string }
+  | { type: 'scroll'; x: number; y: number; deltaX: number; deltaY: number }
+  | { type: 'type'; text: string };
+
+/** JSON body returned by the live-browser API endpoints. */
+type LiveApiResponse = Record<string, unknown>;
+
+async function postLive(path: string, body: Record<string, unknown>): Promise<LiveApiResponse> {
   const res = await fetch(`/api/browser/live/${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(json?.error || `Live browser ${path} failed (${res.status})`);
-  return json;
+  const json = (await res.json().catch(() => ({}))) as LiveApiResponse | null;
+  if (!res.ok) {
+    const errMsg = typeof json?.error === 'string' ? json.error : undefined;
+    throw new Error(errMsg || `Live browser ${path} failed (${String(res.status)})`);
+  }
+  return json ?? {};
 }
 
 /** Short tab label: the site's hostname, else "Tab N". */
@@ -59,7 +81,7 @@ function tabTitle(tab: LiveBrowserSession, index: number): string {
     const host = new URL(tab.url || '').hostname.replace(/^www\./, '');
     if (host) return host;
   } catch { /* fall through */ }
-  return tab.url ? tab.url.slice(0, 18) : `Tab ${index + 1}`;
+  return tab.url ? tab.url.slice(0, 18) : `Tab ${String(index + 1)}`;
 }
 
 /**
@@ -113,7 +135,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const lastFrameAtRef = useRef(0);
 
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
-  const takenOver = activeTabId ? Boolean(takenOverById[activeTabId]) : false;
+  const takenOver = activeTabId ? takenOverById[activeTabId] : false;
 
   // Keep the URL bar in step with the active tab (agent navigations too).
   const activeTabUrl = activeTab?.url || '';
@@ -151,7 +173,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     const es = new EventSource(`/api/browser/live/stream?sessionId=${encodeURIComponent(activeTabId)}`);
     es.onmessage = (ev) => {
       try {
-        const data = JSON.parse(ev.data);
+        const data = JSON.parse(String(ev.data)) as LiveStreamMessage;
         if (data.type === 'frame' && data.image) {
           hadFrameRef.current = true;
           lastFrameAtRef.current = Date.now();
@@ -161,7 +183,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           setErrorMsg(null);
         } else if (data.type === 'error') {
           setStatus('error');
-          setErrorMsg(String(data.error || 'Live stream failed.'));
+          setErrorMsg(data.error || 'Live stream failed.');
         }
       } catch {
         /* ignore malformed frames */
@@ -197,7 +219,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     return () => { clearInterval(t); };
   }, [status, activeTabId]);
 
-  const sendInput = useCallback(async (event: Record<string, any>) => {
+  const sendInput = useCallback(async (event: LiveInputEvent) => {
     if (!activeTabId) return;
     try {
       await postLive('input', { sessionId: activeTabId, ...event });
@@ -272,12 +294,14 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         onTabsChange((prev) => prev.map((t) => (t.id === activeTab.id ? { ...t, url } : t)));
       } else {
         const started = await postLive('start', { url });
-        const tab = { id: started.sessionId, url: started.url || url };
+        const sessionId = typeof started.sessionId === 'string' ? started.sessionId : '';
+        const startedUrl = typeof started.url === 'string' ? started.url : undefined;
+        const tab: LiveBrowserSession = { id: sessionId, url: startedUrl || url };
         onTabsChange((prev) => [...prev, tab]);
         onActiveTabChange(tab.id);
       }
-    } catch (err: any) {
-      setErrorMsg(err?.message || 'Could not open that URL in the live browser.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not open that URL in the live browser.');
     } finally {
       setStarting(false);
     }
@@ -294,12 +318,14 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     try {
       const url = urlInput.trim() || undefined;
       const started = await postLive('start', { ...(url ? { url } : {}) });
-      const tab = { id: started.sessionId, url: started.url || url };
+      const sessionId = typeof started.sessionId === 'string' ? started.sessionId : '';
+      const startedUrl = typeof started.url === 'string' ? started.url : undefined;
+      const tab: LiveBrowserSession = { id: sessionId, url: startedUrl || url };
       // C-MED-8: functional upsert (see handleGo).
       onTabsChange((prev) => [...prev, tab]);
       onActiveTabChange(tab.id);
-    } catch (err: any) {
-      setErrorMsg(err?.message || 'Could not open a new live tab.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not open a new live tab.');
     } finally {
       setStarting(false);
     }
@@ -342,18 +368,16 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       /* closing a dead session is fine */
     }
     const remaining = tabs.filter((t) => t.id !== id);
-    setTakenOverById((prev) => {
-      const next = { ...prev };
-      delete next[id];
-      return next;
-    });
+    setTakenOverById((prev) =>
+      Object.fromEntries(Object.entries(prev).filter(([key]) => key !== id)),
+    );
     // C-MED-8: functional upsert — the awaited close above means the
     // `tabs` prop may be stale (an agent-opened tab arrived meanwhile).
     onTabsChange((prev) => prev.filter((t) => t.id !== id));
     if (activeTabId === id) {
       // Activate the tab to the left, else the new first tab, else none.
       const idx = tabs.findIndex((t) => t.id === id);
-      const nextActive = remaining[Math.max(0, idx - 1)] || null;
+      const nextActive = remaining.at(Math.max(0, idx - 1)) ?? null;
       onActiveTabChange(nextActive ? nextActive.id : null);
     }
   };
@@ -434,7 +458,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           </button>
           {activeTab && (
             <button
-              onClick={() => { if (activeTab) void handleCloseTab(activeTab.id); }}
+              onClick={() => void handleCloseTab(activeTab.id)}
               className="p-1 text-slate-400 hover:text-white rounded-md transition-colors cursor-pointer flex-shrink-0"
               title="Close live session"
             >
@@ -556,7 +580,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                 "flex items-center gap-1.5 pl-2 pr-1 py-1 rounded-t-lg text-xs cursor-pointer border border-b-0 flex-shrink-0",
                 isActive ? "bg-[#131722] text-white border-slate-700" : "text-slate-400 hover:text-slate-200 border-transparent"
               )}
-              title={tab.url || `Tab ${i + 1}`}
+              title={tab.url || `Tab ${String(i + 1)}`}
             >
               <Globe className="w-3 h-3 flex-shrink-0" />
               <span className="max-w-[110px] truncate">{tabTitle(tab, i)}</span>
