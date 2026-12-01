@@ -19,6 +19,7 @@ import {
   ExternalLink, 
   RefreshCw, 
   Monitor, 
+  MousePointerClick,
   Smartphone, 
   FileCode, 
   FolderArchive,
@@ -40,7 +41,8 @@ import {
   Pencil,
   Save,
   AlertTriangle,
-  X
+  X,
+  History
 } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { motion, AnimatePresence } from 'motion/react';
@@ -282,6 +284,73 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   // C-MED-9: whether a real checkpoint exists for this session (drives the
   // Restore button — it only renders when there is something to restore).
   const [hasCheckpoint, setHasCheckpoint] = useState(false);
+  // S1: per-turn version checkpoints (server snapshots of
+  // projects/<sessionId>/, newest first) + 1-click restore.
+  interface ProjectVersion {
+    id: string;
+    createdAt: number;
+    label: string;
+    files: number;
+    sizeBytes: number;
+  }
+  const [versions, setVersions] = useState<ProjectVersion[]>([]);
+  const [versionsLoading, setVersionsLoading] = useState(false);
+  const [restoringVersionId, setRestoringVersionId] = useState<string | null>(null);
+  const [versionNotice, setVersionNotice] = useState<string | null>(null);
+  const loadVersions = async (sessionId: string) => {
+    setVersionsLoading(true);
+    try {
+      const res = await fetch(`/api/projects/${encodeURIComponent(sessionId)}/versions`);
+      const data = await res.json();
+      setVersions(Array.isArray(data.versions) ? data.versions : []);
+    } catch {
+      setVersions([]);
+    } finally {
+      setVersionsLoading(false);
+    }
+  };
+  // Refresh the list whenever the Artifacts tab opens for a session —
+  // a turn that just finished has already snapshotted on the server.
+  useEffect(() => {
+    if (activeCoderTab !== 'artifacts' || !currentSessionId) {
+      if (!currentSessionId) setVersions([]);
+      return;
+    }
+    loadVersions(currentSessionId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeCoderTab, currentSessionId]);
+  const handleRestoreVersion = async (version: ProjectVersion) => {
+    if (!currentSessionId || restoringVersionId) return;
+    setRestoringVersionId(version.id);
+    setVersionNotice(null);
+    try {
+      const res = await fetch(
+        `/api/projects/${encodeURIComponent(currentSessionId)}/versions/${encodeURIComponent(version.id)}/restore`,
+        { method: 'POST' },
+      );
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Restore failed.');
+      // Preview remount: the iframe renders currentSessionHtml via
+      // srcDoc when set, so sync it from the restored index.html, then
+      // bump previewKey so the URL-served iframe reloads too.
+      try {
+        const htmlRes = await fetch(`/projects/${encodeURIComponent(currentSessionId)}/index.html?restore=${version.id}`);
+        if (htmlRes.ok) {
+          const html = await htmlRes.text();
+          onArtifactSaved?.(sessionIndexPath, html);
+        }
+      } catch { /* preview sync is best-effort — disk restore already succeeded */ }
+      setPreviewKey((k) => k + 1);
+      setVersionNotice('✅ ভার্সন ফিরিয়ে আনা হয়েছে — প্রিভিউ আপডেট হচ্ছে');
+      setTimeout(() => setVersionNotice(null), 4000);
+      await loadVersions(currentSessionId);
+    } catch (err: any) {
+      setVersionNotice(`⚠ ফেরানো যায়নি: ${err?.message || 'অজানা ত্রুটি'}`);
+      setTimeout(() => setVersionNotice(null), 4000);
+    } finally {
+      setRestoringVersionId(null);
+    }
+  };
   // C-HIGH-1: the session-scoped index.html path — the Artifacts tree
   // entry and the edit-save target for this session's site, so an edit
   // never lands in another session's (or the shared) projects/index.html.
@@ -289,6 +358,23 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     ? `projects/${currentSessionId}/index.html`
     : 'projects/index.html';
   const [previewErrors, setPreviewErrors] = useState<Array<{ message: string; source?: string; line?: number; col?: number }>>([]);
+  // S3 annotation mode: while on, clicks in the Live Preview iframe are
+  // captured by the injected bridge script (server/agent/websiteDeployer.ts)
+  // and reported here as 'nexus-preview-annotate'; the captured element
+  // pre-fills the chat input so the user just adds what to change.
+  // One-shot: a capture turns the mode off again. Off by default, so
+  // normal preview interaction (links, buttons, scrolling) is untouched.
+  const [annotationMode, setAnnotationMode] = useState(false);
+  const previewIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const chatInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const sendAnnotationModeToPreview = (enabled: boolean) => {
+    try {
+      previewIframeRef.current?.contentWindow?.postMessage(
+        { type: 'nexus-annotation-mode', enabled },
+        '*',
+      );
+    } catch { /* preview not mounted yet — iframe onLoad re-syncs */ }
+  };
   // No project built yet: no generated HTML and no files modified in this
   // session — show a friendly Bengali empty state instead of a blank white
   // iframe (live QA 2026-11-27).
@@ -326,10 +412,35 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
           return [...prev.slice(-4), event.data.payload];
         });
       }
+      // S3 annotation capture: the bridge reports the clicked element's
+      // selector + visible text. Pre-fill the chat prompt (do NOT
+      // auto-send — the user adds what to change), switch to chat and
+      // focus the input. The prompt then routes through the existing
+      // agent loop unchanged; the model edits via replace_file_content.
+      if (event.data?.type === 'nexus-preview-annotate' && event.data?.payload?.selector) {
+        const p = event.data.payload;
+        const label = `${String(p.selector)}${p.text ? ` — "${String(p.text).slice(0, 120)}"` : ''}`;
+        const line = `এই এলিমেন্টটি বদলাও: ${label} — `;
+        setInput((prev) => (prev.trim() ? `${prev.trim()}\n${line}` : line));
+        setAnnotationMode(false);
+        setActiveCoderTab('chat');
+        setTimeout(() => chatInputRef.current?.focus(), 60);
+      }
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
   }, []);
+
+  // S3: push the annotation flag into the preview iframe whenever the
+  // mode flips or the preview (re)mounts — the iframe may already be
+  // loaded (toggle pressed while viewing it), so onLoad alone is not
+  // enough; onLoad covers the mount-while-on case.
+  useEffect(() => {
+    if (activeCoderTab === 'preview') sendAnnotationModeToPreview(annotationMode);
+    // sendAnnotationModeToPreview is a stable-shape local helper; the
+    // deps that matter are the mode, the tab and the preview remount.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [annotationMode, activeCoderTab, previewKey]);
 
   const effectiveModel = selectedModel ?? selectedModelLabel;
   const handleSelectModel = (modelId: string) => {
@@ -1188,6 +1299,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             <div className="px-4 py-3 bg-[#131314] flex-shrink-0">
               <div className="max-w-2xl mx-auto bg-[#1e2024] border border-slate-700/60 rounded-3xl p-3 shadow-2xl flex flex-col gap-2">
                 <textarea
+                  ref={chatInputRef}
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
                   onKeyDown={(e) => {
@@ -1449,6 +1561,26 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
                 <div className="w-px h-4 bg-slate-800 mx-1" />
 
+                {/* S3 annotation mode: pick an element in the preview to
+                    change it. Icon-only at 360px (label shows ≥sm). While
+                    on, preview clicks are captured, not followed. */}
+                <button
+                  onClick={() => setAnnotationMode((v) => !v)}
+                  disabled={noProjectYet}
+                  aria-pressed={annotationMode}
+                  className={cn(
+                    "flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-semibold transition-colors",
+                    annotationMode
+                      ? "bg-amber-500 text-white"
+                      : "text-slate-400 hover:text-white",
+                    noProjectYet && "opacity-40 cursor-not-allowed"
+                  )}
+                  title={noProjectYet ? "প্রথমে একটি প্রজেক্ট বানান" : annotationMode ? "অ্যানোটেট বন্ধ করুন" : "অ্যানোটেট: প্রিভিউতে ক্লিক করে এলিমেন্ট বাছুন"}
+                >
+                  <MousePointerClick className="w-4 h-4" />
+                  <span className="hidden sm:inline">অ্যানোটেট</span>
+                </button>
+
                 {/* Reload */}
                 <button
                   onClick={() => setPreviewKey(k => k + 1)}
@@ -1543,6 +1675,23 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
               </div>
             )}
 
+            {/* S3 annotation-mode hint: what a preview click does, and how
+                to cancel. Wraps at 360px; the preview itself is untouched. */}
+            {annotationMode && (
+              <div className="bg-amber-500/10 border-b border-amber-500/30 px-4 py-2 flex items-center justify-between gap-3 flex-shrink-0">
+                <p className="text-xs text-amber-200 leading-relaxed min-w-0">
+                  <span className="font-bold">অ্যানোটেট চালু</span> — প্রিভিউতে যেকোনো এলিমেন্টে ক্লিক করুন; সেটি চ্যাটে যোগ হবে, তারপর কী বদলাতে চান লিখুন।
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setAnnotationMode(false)}
+                  className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-white text-[11px] font-bold flex-shrink-0 transition-colors cursor-pointer"
+                >
+                  বন্ধ করুন
+                </button>
+              </div>
+            )}
+
             {/* Frame Body */}
             <div className={cn(
               "flex-1 overflow-auto flex items-center justify-center",
@@ -1566,6 +1715,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   {currentSessionHtml ? (
                     <iframe
                       key={`mob-${previewKey}`}
+                      ref={previewIframeRef}
+                      onLoad={() => sendAnnotationModeToPreview(annotationMode)}
                       srcDoc={currentSessionHtml}
                       className="w-full h-full border-none bg-white pt-4"
                       title="Mobile Preview"
@@ -1574,6 +1725,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   ) : (
                     <iframe
                       key={`mob-url-${previewKey}`}
+                      ref={previewIframeRef}
+                      onLoad={() => sendAnnotationModeToPreview(annotationMode)}
                       src={previewUrl || '/projects/index.html'}
                       className="w-full h-full border-none bg-white pt-4"
                       title="Mobile Preview"
@@ -1585,6 +1738,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 currentSessionHtml ? (
                   <iframe
                     key={`desk-${previewKey}`}
+                    ref={previewIframeRef}
+                    onLoad={() => sendAnnotationModeToPreview(annotationMode)}
                     srcDoc={currentSessionHtml}
                     className="w-full h-full border-none bg-white"
                     title="Live Preview"
@@ -1593,6 +1748,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 ) : (
                   <iframe
                     key={`desk-url-${previewKey}`}
+                    ref={previewIframeRef}
+                    onLoad={() => sendAnnotationModeToPreview(annotationMode)}
                     src={previewUrl || '/projects/index.html'}
                     className="w-full h-full border-none bg-white"
                     title="Live Preview"
@@ -1681,6 +1838,71 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     </span>
                   </button>
                 ))}
+
+              {/* S1: Version checkpoints — one snapshot per build turn,
+                  newest first, 1-click restore. 360px-safe: full-width
+                  column on mobile, buttons wrap, labels truncate. */}
+              <div className="border-t border-slate-800 pt-3 mt-1">
+                <div className="flex items-center justify-between px-2 mb-2">
+                  <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
+                    <History className="w-3.5 h-3.5 text-amber-400" />
+                    ভার্সন
+                  </span>
+                  <button
+                    onClick={() => currentSessionId && loadVersions(currentSessionId)}
+                    className="text-[10px] text-slate-400 hover:text-slate-200 flex items-center gap-1 cursor-pointer"
+                    title="ভার্সন তালিকা রিফ্রেশ করুন"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span>রিফ্রেশ</span>
+                  </button>
+                </div>
+                <p className="text-[10px] text-slate-500 px-2 mb-2 leading-relaxed">
+                  প্রতিটি টার্নের পর প্রজেক্টের একটি কপি সংরক্ষিত হয় (সর্বোচ্চ ২০টি)। যেকোনো ভার্সনে ফিরতে “ফেরান” চাপুন।
+                </p>
+                {versionNotice && (
+                  <p className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg px-2.5 py-1.5 mx-1 mb-2 break-words">
+                    {versionNotice}
+                  </p>
+                )}
+                {!currentSessionId ? (
+                  <p className="text-[11px] text-slate-500 px-2">এখনো কোনো প্রজেক্ট বানানো হয়নি।</p>
+                ) : versionsLoading && versions.length === 0 ? (
+                  <p className="text-[11px] text-slate-500 px-2">ভার্সন লোড হচ্ছে…</p>
+                ) : versions.length === 0 ? (
+                  <p className="text-[11px] text-slate-500 px-2">এখনো কোনো ভার্সন নেই — প্রথম বিল্ড শেষ হলে এখানে দেখা যাবে।</p>
+                ) : (
+                  <div className="space-y-1">
+                    {versions.map((v, idx) => (
+                      <div
+                        key={v.id}
+                        className="w-full px-2.5 py-2 rounded-xl bg-slate-800/40 border border-slate-800 flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-semibold text-slate-200 truncate">
+                            ভার্সন {versions.length - idx}
+                            {idx === 0 && <span className="ml-1.5 text-[9px] px-1.5 py-0.5 rounded bg-emerald-600/20 text-emerald-300 font-bold">সর্বশেষ</span>}
+                          </div>
+                          <div className="text-[10px] text-slate-400 truncate" title={v.label}>{v.label}</div>
+                          <div className="text-[10px] text-slate-500">
+                            {new Date(v.createdAt).toLocaleString('bn-BD', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}
+                            {' · '}{v.files} ফাইল
+                          </div>
+                        </div>
+                        <button
+                          onClick={() => handleRestoreVersion(v)}
+                          disabled={restoringVersionId !== null}
+                          className="flex-shrink-0 px-2.5 py-1.5 bg-amber-600 hover:bg-amber-500 disabled:bg-slate-700 disabled:text-slate-500 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer"
+                          title="এই ভার্সনে প্রজেক্ট ফিরিয়ে আনুন"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>{restoringVersionId === v.id ? 'ফেরানো হচ্ছে…' : 'ফেরান'}</span>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
               </div>
 
               {/* Code Inspection Column */}

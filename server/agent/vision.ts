@@ -82,6 +82,50 @@ export async function describeLiveView(imageBase64: string, task: string): Promi
   return { text: (text || '').trim(), model, usage };
 }
 
+// --- S4 Visual QA: the verify loop SEES the built site -------------------
+// After verify_live_preview passes its deterministic checks (HTTP, HTML
+// structure, inline-JS syntax, assets), the orchestrator screenshots the
+// live preview and asks the SAME cheap free vision chain as browse_vision
+// (flash first, Hydrogen fallback) to judge it as a QA reviewer: only
+// concrete, visible defects count — layout breaks, text overflow/clipping,
+// overlapping elements, unreadable or low-contrast text, misalignment,
+// broken/missing images, horizontal scrolling, content cut off at the
+// viewport edge. The reply MUST start with exactly `PASS` (no defects) or
+// `ISSUES:` followed by short bullets (what is wrong + where on the page).
+// Callers parse that prefix; a `PASS` never triggers a repair round.
+const VISUAL_QA_SYSTEM = `You are a visual QA reviewer for a freshly built website. Look at this screenshot of the live site and judge ONLY what is visible. Report ONLY real, concrete defects:
+
+- layout broken (sections overlapping, columns collapsed, elements out of place)
+- text overflowing, clipped, cut off, or overlapping other text/elements
+- text unreadable (too small, too low contrast against its background)
+- elements misaligned (nav, buttons, cards, images not lined up)
+- images broken, missing, or badly cropped
+- horizontal scrolling / content wider than the viewport
+
+Start your reply with exactly PASS if there are no defects. Otherwise start with exactly ISSUES: followed by one short bullet per defect (what is wrong + where on the page, e.g. "hero heading overlaps the nav button"). Keep it under ~200 words. Do NOT invent defects, do NOT comment on taste or style, and do NOT ask for features that are not visible. If the screenshot is blank, still loading, or unreadable, start with ISSUES: and say so in one line.`;
+
+/** Visual-QA verdict for a screenshot of the built site. Same free vision
+ * chain as browse_vision / describeLiveView. Throws when no model answers
+ * (incl. an empty reply) — callers treat that as "no QA this round" and
+ * the deterministic verification result stands on its own. */
+export async function visualQACheck(imageBase64: string, task: string): Promise<{ passed: boolean; findings: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } }> {
+  const chain = [...verifyLive(['gemini-3.8-flash', 'gemini-4-hydrogen']), 'auto:smart'];
+  const { text, model, usage } = await chatOnce({
+    system: VISUAL_QA_SYSTEM,
+    user: `Visual QA for this built site (${task}). Start your reply with PASS or ISSUES: as instructed.`,
+    imageBase64,
+    imageMime: 'image/jpeg',
+    chain,
+    maxTokens: 800,
+    timeoutMs: 60000,
+  });
+  const raw = (text || '').trim();
+  if (!raw) throw new Error('Vision model returned an empty visual-QA verdict.');
+  if (/^PASS\b/i.test(raw)) return { passed: true, findings: '', model, usage };
+  const findings = raw.replace(/^ISSUES:\s*/i, '').trim() || raw;
+  return { passed: false, findings, model, usage };
+}
+
 // STEP 17 (P2/F6): does this message ask about the uploaded image itself?
 // Local-only check, no model call. An image noun (image / picture / photo /
 // screenshot / design, ছবি / স্ক্রিনশট / ডিজাইন) PLUS a question mark or a

@@ -31,6 +31,11 @@ export interface AskQuestionAnswerPayload {
 
 export interface ToolExecutionContext {
   sessionId?: string;
+  /** Page origin the user is on (sent by the frontend with the chat
+   * request) — S4 visual QA resolves the live-preview screenshot URL
+   * against it, since the remote browser worker cannot load a relative
+   * path or localhost. Falls back to RENDER_EXTERNAL_URL server-side. */
+  origin?: string;
   /** Live browser session shared by the browser_* tools within one turn —
    * browser_goto starts it, the other browser_* tools reuse it, and the
    * user's Browser tab watches the same page (see browserWorker.ts).
