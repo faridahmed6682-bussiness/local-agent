@@ -23,6 +23,8 @@
 import assert from 'node:assert';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import type { KeyConfig } from '../server/agent/apiOrchestrator.ts';
+import { fetchInputUrl, makeSseSink, parseJsonObject } from './proof-helpers.ts';
 
 // --- Fake keys (obviously not real) ---------------------------------------
 process.env.GEMINI_API_KEYS = 'AIzaFAKEKEYONE';
@@ -44,10 +46,11 @@ const {
 
 let passed = 0;
 const ok = (name: string, fn: () => void) => { fn(); passed++; console.log(`  PASS ${name}`); };
+const okAsync = async (name: string, fn: () => Promise<void>): Promise<void> => { await fn(); passed++; console.log(`  PASS ${name}`); };
 
 // 1. Gate decision (pure function) ------------------------------------------
 console.log('shouldRunReviewerPass:');
-ok(`thresholds are 50000 chars / 5 files (got ${REVIEWER_LARGE_DIFF_CHARS} / ${REVIEWER_LARGE_DIFF_FILES})`, () => {
+ok(`thresholds are 50000 chars / 5 files (got ${String(REVIEWER_LARGE_DIFF_CHARS)} / ${String(REVIEWER_LARGE_DIFF_FILES)})`, () => {
   assert.equal(REVIEWER_LARGE_DIFF_CHARS, 50000);
   assert.equal(REVIEWER_LARGE_DIFF_FILES, 5);
 });
@@ -107,15 +110,15 @@ console.log('sessionHasPriorBuild:');
 const tmpSession = 'step8-proof-tmp';
 const tmpDir = path.resolve(process.cwd(), 'projects', tmpSession);
 await fs.rm(tmpDir, { recursive: true, force: true });
-ok('missing session dir -> false', async () => {
+await okAsync('missing session dir -> false', async () => {
   assert.equal(await sessionHasPriorBuild(tmpSession), false);
 });
 await fs.mkdir(tmpDir, { recursive: true });
-ok('dir without index.html -> false', async () => {
+await okAsync('dir without index.html -> false', async () => {
   assert.equal(await sessionHasPriorBuild(tmpSession), false);
 });
 await fs.writeFile(path.join(tmpDir, 'index.html'), '<html></html>', 'utf-8');
-ok('dir with index.html -> true', async () => {
+await okAsync('dir with index.html -> true', async () => {
   assert.equal(await sessionHasPriorBuild(tmpSession), true);
 });
 await fs.rm(tmpDir, { recursive: true, force: true });
@@ -132,7 +135,7 @@ const BROKEN_HTML =
 const BIG_HTML =
   '<!DOCTYPE html><html><head><title>Big</title></head><body><h1>Big page</h1><p>' +
   'x'.repeat(55000) + '</p></body></html>';
-console.log(`  SMALL_HTML=${SMALL_HTML.length} chars, BIG_HTML=${BIG_HTML.length} chars (threshold ${REVIEWER_LARGE_DIFF_CHARS})`);
+console.log(`  SMALL_HTML=${String(SMALL_HTML.length)} chars, BIG_HTML=${String(BIG_HTML.length)} chars (threshold ${String(REVIEWER_LARGE_DIFF_CHARS)})`);
 assert.ok(SMALL_HTML.length < 5000, 'small fixture must stay small');
 assert.ok(BIG_HTML.length > REVIEWER_LARGE_DIFF_CHARS, 'big fixture must clear the threshold');
 
@@ -140,7 +143,7 @@ const sseText = (content: string): string =>
   `data: ${JSON.stringify({ choices: [{ delta: { content }, finish_reason: null }] })}\n\n` +
   `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n` +
   `data: [DONE]\n\n`;
-const sseToolCall = (id: string, name: string, args: any): string =>
+const sseToolCall = (id: string, name: string, args: Record<string, unknown>): string =>
   `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id, type: 'function', function: { name, arguments: JSON.stringify(args) } }] }, finish_reason: null }] })}\n\n` +
   `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n` +
   `data: [DONE]\n\n`;
@@ -153,13 +156,13 @@ function sseResponse(body: string): Response {
 // the non-streaming (stream === false) call is the reviewer pass. Turns run
 // sequentially, so a single shared queue per turn is enough.
 function makeFetchStub(queue: string[], reviewerCalls: { n: number }) {
-  return (async (input: any, init?: any) => {
-    const url = String(input);
+  return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = fetchInputUrl(input);
     if (url === 'https://openrouter.ai/api/v1/models') {
       return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
     if (url === 'https://openrouter.ai/api/v1/chat/completions') {
-      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      const body = typeof init?.body === 'string' ? parseJsonObject(init.body) : {};
       if (body.stream === false) {
         reviewerCalls.n++;
         return new Response(JSON.stringify({
@@ -188,12 +191,12 @@ function makeFetchStub(queue: string[], reviewerCalls: { n: number }) {
       return new Response('', { status: 200 }); // /icon.svg etc: served by the dev server
     }
     throw new Error('Unexpected fetch: ' + url);
-  }) as any;
+  };
 }
 
 const { handleOrchestratedChat } = await import('../server/agent/apiOrchestrator.ts');
 
-const fakeKey = {
+const fakeKey: KeyConfig = {
   id: 'fake-openrouter-1',
   provider: 'openrouter',
   name: 'Fake OpenRouter',
@@ -201,28 +204,20 @@ const fakeKey = {
   model: 'fake/test-model-free',
   isActive: true,
   rpmLimit: 60,
-} as any;
+};
 
-function runTurn(sessionId: string, text: string): Promise<any[]> {
+function runTurn(sessionId: string, text: string): Promise<Array<Record<string, unknown>>> {
   return new Promise((resolve, reject) => {
-    const events: any[] = [];
     const timer = setTimeout(() => { reject(new Error(`turn "${text}" timed out after 120s`)); }, 120_000);
-    const res: any = {
-      setHeader() {},
-      on() {},
-      once() {},
-      write(chunk: string) {
-        for (const line of chunk.split('\n')) {
-          if (!line.startsWith('data: ')) continue;
-          try { events.push(JSON.parse(line.slice(6))); } catch { /* heartbeat */ }
-        }
-      },
-      end() { clearTimeout(timer); resolve(events); },
-    };
+    const sink = makeSseSink(() => { clearTimeout(timer); resolve(sink.events); });
     handleOrchestratedChat(
-      { messages: [{ role: 'user', parts: [{ text }] }], userKeys: [fakeKey], sessionId },
-      res,
-    ).catch((err: any) => { clearTimeout(timer); reject(err); });
+      // bypassCache: the build cache is keyed by normalised prompt, and
+      // cases A, B and D all use the prompt 'build a tiny landing page' —
+      // without this, B and D would be served A's cached build, never
+      // write the broken page, and never reach the reviewer.
+      { messages: [{ role: 'user', parts: [{ text }] }], userKeys: [fakeKey], sessionId, bypassCache: true },
+      sink.res,
+    ).catch((err: unknown) => { clearTimeout(timer); reject(err instanceof Error ? err : new Error('turn failed')); });
   });
 }
 
@@ -261,7 +256,7 @@ try {
   ], reviewerA);
   const eventsA = await runTurn(sessionA, 'build a tiny landing page');
   ok('A: small clean follow-up build -> reviewer skipped (0 reviewer calls)', () => {
-    assert.equal(reviewerA.n, 0, `expected 0 reviewer calls, got ${reviewerA.n}`);
+    assert.equal(reviewerA.n, 0, `expected 0 reviewer calls, got ${String(reviewerA.n)}`);
     assert.ok(eventsA.find((e) => e.type === 'done'), 'expected a done event');
     assert.ok(
       eventsA.some((e) => e.type === 'action' && typeof e.action === 'string' && e.action.includes('Reviewer skipped')),
@@ -287,7 +282,7 @@ try {
   ], reviewerB);
   const eventsB = await runTurn(sessionB, 'build a tiny landing page');
   ok('B: verification failed then fixed -> reviewer runs (exactly 1 reviewer call)', () => {
-    assert.equal(reviewerB.n, 1, `expected 1 reviewer call, got ${reviewerB.n}`);
+    assert.equal(reviewerB.n, 1, `expected 1 reviewer call, got ${String(reviewerB.n)}`);
     assert.ok(eventsB.find((e) => e.type === 'done'), 'expected a done event');
     assert.ok(
       eventsB.some((e) => e.type === 'action' && typeof e.action === 'string' && e.action.includes('Verification failed')),
@@ -311,7 +306,7 @@ try {
   ], reviewerC);
   const eventsC = await runTurn(sessionC, 'build a very long landing page');
   ok('C: large diff (55k chars) -> reviewer runs (exactly 1 reviewer call)', () => {
-    assert.equal(reviewerC.n, 1, `expected 1 reviewer call, got ${reviewerC.n}`);
+    assert.equal(reviewerC.n, 1, `expected 1 reviewer call, got ${String(reviewerC.n)}`);
     assert.ok(eventsC.find((e) => e.type === 'done'), 'expected a done event');
   });
 
@@ -326,7 +321,7 @@ try {
   ], reviewerD);
   const eventsD = await runTurn(sessionD, 'build a tiny landing page');
   ok('D: first build of session -> reviewer runs (exactly 1 reviewer call)', () => {
-    assert.equal(reviewerD.n, 1, `expected 1 reviewer call, got ${reviewerD.n}`);
+    assert.equal(reviewerD.n, 1, `expected 1 reviewer call, got ${String(reviewerD.n)}`);
     assert.ok(eventsD.find((e) => e.type === 'done'), 'expected a done event');
   });
 } finally {
@@ -344,4 +339,4 @@ try {
   }
 }
 
-console.log(`\nREVIEWER-GATE PROOF (STEP 8): ${passed} checks passed, 0 failed.`);
+console.log(`\nREVIEWER-GATE PROOF (STEP 8): ${String(passed)} checks passed, 0 failed.`);
