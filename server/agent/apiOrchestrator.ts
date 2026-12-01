@@ -1700,8 +1700,8 @@ async function executeToolWithLiveEvents(
   return toolResult;
 }
 
-// STEP 4 (P0): KNOWN_TOOL_NAMES deliberately still covers ALL 104
-// serverTools, not just the 87 core tools. It gates the TEXT-JSON fallback
+// STEP 4 (P0): KNOWN_TOOL_NAMES deliberately still covers ALL 107
+// serverTools, not just the 90 core tools. It gates the TEXT-JSON fallback
 // (extractAndStripTextToolCalls), where the model may name a tool the
 // declarations did not offer — the OpenAI path already behaved this way,
 // and the 17 non-core tools keep working executors. Only the native
@@ -3268,7 +3268,7 @@ export async function runGeminiAgentLoop(
       systemInstruction,
       // STEP 10 (P1): cap per-round output — see AGENT_LOOP_MAX_OUTPUT_TOKENS.
       maxOutputTokens: AGENT_LOOP_MAX_OUTPUT_TOKENS,
-      // STEP 4 (P0): offer only the 87 core tools, never all 104
+      // STEP 4 (P0): offer only the 90 core tools, never all 107
       // serverTools — same set the OpenAI-compatible loop sends.
       ...(allowTools ? { tools: [{ functionDeclarations: filterCoreTools(serverTools) }] } : {}),
     },
@@ -3585,7 +3585,7 @@ export async function runGeminiAgentLoop(
   // Usage ledger (aggregate for the direct-Gemini loop). STEP 15 (b):
   // provider-reported usage when the stream carried usageMetadata
   // (estimated: false); otherwise an estimate that COUNTS the tool-schema
-  // cost via toolsSchemaTokensEstimate (the 87 core declarations are sent
+  // cost via toolsSchemaTokensEstimate (the 90 core declarations are sent
   // as input tokens on every round that offers tools).
   if (usageLedger && committedText) {
     const schemaTokens = toolsSchemaTokensEstimate(JSON.stringify(filterCoreTools(serverTools)).length);

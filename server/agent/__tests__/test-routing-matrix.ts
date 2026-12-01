@@ -21,7 +21,7 @@
 //      original "max 3 repair cycles" wording.
 //   B. Every skill/tool name referenced inside the matrix section resolves:
 //      skills in CODING_SKILLS_REGISTRY, tools in CORE_TOOL_NAMES.
-//      CORE_TOOL_NAMES is exactly 87 (the matrix text says 87 — the two
+//      CORE_TOOL_NAMES is exactly 90 (the matrix text says 90 — the two
 //      must move together).
 //   C. restart_dev_server is real: stubbed fetch 200 -> success with
 //      httpStatus + bytes; stubbed fetch failure -> success:false (never
@@ -99,9 +99,9 @@ await check('honest caveats present', () => {
 });
 
 // --- B. Every referenced name resolves. ----------------------------------
-await check('CORE_TOOL_NAMES is exactly 87', () => {
-  assert.strictEqual(CORE_TOOL_NAMES.size, 87, `CORE_TOOL_NAMES must be 87, got ${String(CORE_TOOL_NAMES.size)}`);
-  assert.ok(matrix.includes('87 core tools'), 'matrix text must say 87 core tools');
+await check('CORE_TOOL_NAMES is exactly 90', () => {
+  assert.strictEqual(CORE_TOOL_NAMES.size, 90, `CORE_TOOL_NAMES must be 90, got ${String(CORE_TOOL_NAMES.size)}`);
+  assert.ok(matrix.includes('90 core tools'), 'matrix text must say 90 core tools');
 });
 
 await check('every skill/tool name in the matrix resolves', () => {
