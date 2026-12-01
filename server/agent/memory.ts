@@ -131,15 +131,13 @@ export async function saveChatTurn(sessionId: string, userText: string, assistan
     updatedAt: now,
     messages: [],
   };
-  const last = chat.messages[chat.messages.length - 1];
   const push = (m: ChatMessage) => {
-    const prev = chat.messages[chat.messages.length - 1];
+    const prev = chat.messages.at(-1);
     if (prev && prev.role === m.role && prev.text === m.text) return; // dedupe retries
     chat.messages.push(m);
   };
   push({ role: 'user', text: userText, at: now, ...(image ? { image } : {}) });
   push({ role: 'model', text: assistantText, at: now });
-  last;
   // Cap history at 500 messages (oldest dropped) so the file stays small.
   if (chat.messages.length > 500) chat.messages = chat.messages.slice(-500);
   chat.updatedAt = now;
@@ -279,7 +277,7 @@ export async function cloneProject(sourceId: string): Promise<{ sessionId: strin
   let hasDir = false;
   try { hasDir = (await fs.stat(srcDir)).isDirectory(); } catch { /* no project dir */ }
   if (!hasDir && !srcChat) return null;
-  const newId = `${safe}-copy-${Date.now()}`.slice(0, 80);
+  const newId = `${safe}-copy-${String(Date.now())}`.slice(0, 80);
   let files = 0;
   if (hasDir) {
     files = await copyDirRecursive(srcDir, path.join(PROJECTS_DIR, newId));
