@@ -31,6 +31,9 @@ export interface DeployJob {
   id: string;
   stage: DeployStage;
   message: string;
+  /** Pairing that started the deploy (S18-H6): the deploy job is only
+   * visible to its owner (GET /api/deploy/:jobId checks it). */
+  pairingId?: string | null;
   repo?: string;
   repoUrl?: string;
   commitUrl?: string;
@@ -75,7 +78,9 @@ export async function deployStatus(opts?: {
   let hookConfigured = Boolean(process.env.RENDER_DEPLOY_HOOK_URL);
   const repo = (opts?.repo || '').trim();
   if (!hookConfigured && repo) {
-    const record = await findDeployServiceRecordForRepo(repo);
+    // S18-H6: only this pairing's own service record counts — another
+    // pairing's record must never make the dialog claim a hook exists.
+    const record = await findDeployServiceRecordForRepo(repo, opts?.pairingId ?? null);
     hookConfigured = record !== null;
   }
   return {
@@ -177,6 +182,11 @@ export interface DeployServiceRecord {
   /** "owner/repo" as pushed to GitHub. */
   repo: string;
   branch: string;
+  /** Pairing that owns this Render service record (S18-H6): null for
+   * the legacy/default owner. Records written before this field existed
+   * have no pairing — they belong to the owner. A second pairing can
+   * never reuse (deploy over) another pairing's stored service. */
+  pairingId?: string | null;
   serviceUrl?: string;
   createdAtMs: number;
   updatedAtMs: number;
@@ -191,7 +201,26 @@ export function sanitizeDeployServiceKeyPart(value: string): string {
   return (value || '').replace(/[^a-zA-Z0-9_-]/g, '_');
 }
 
-export function deployServiceDocKey(repo: string, branch: string): string {
+/** Doc key for a (pairing, repo, branch) record (S18-H6): the pairing
+ * segment comes first, so two pairings deploying the same repo get
+ * different records — one can never trigger the other's stored Render
+ * service. Records written before pairing segments existed use the old
+ * key (no pairing segment) and belong to the legacy owner. */
+export function deployServiceDocKey(repo: string, branch: string, pairingId?: string | null): string {
+  const [ownerPart, repoPart] = repo.includes('/') ? repo.split('/', 2) : ['', repo];
+  const pairingPart = pairingId
+    ? sanitizeDeployServiceKeyPart(pairingId)
+    : 'legacy';
+  return [
+    pairingPart,
+    sanitizeDeployServiceKeyPart(ownerPart),
+    sanitizeDeployServiceKeyPart(repoPart || ownerPart),
+    sanitizeDeployServiceKeyPart(branch || 'main'),
+  ].join('__');
+}
+
+/** The pre-pairing doc key (no pairing segment) — legacy records only. */
+export function legacyDeployServiceDocKey(repo: string, branch: string): string {
   const [ownerPart, repoPart] = repo.includes('/') ? repo.split('/', 2) : ['', repo];
   return [
     sanitizeDeployServiceKeyPart(ownerPart),
@@ -261,27 +290,53 @@ async function writeDeployServicesFile(records: Record<string, DeployServiceReco
   await fs.rename(tmp, DEPLOY_SERVICES_FILE);
 }
 
-export async function getDeployServiceRecord(repo: string, branch: string): Promise<DeployServiceRecord | null> {
-  const key = deployServiceDocKey(repo, branch);
+/** The stored record for (pairing, repo, branch) — or null. A record
+ * without a pairingId belongs to the legacy owner and is only ever
+ * returned to a legacy caller. Legacy callers also fall back to the
+ * pre-pairing key, so the owner's existing service records (written
+ * before this change) keep working. */
+export async function getDeployServiceRecord(repo: string, branch: string, pairingId?: string | null): Promise<DeployServiceRecord | null> {
+  const key = deployServiceDocKey(repo, branch, pairingId);
   const handle = getDeployServicesCloudHandle();
   if (handle) {
     try {
       const snap = await deployServiceDocRef(handle.db, handle.uid, key).get();
-      if (!snap.exists) return null;
-      const data: unknown = snap.data();
-      return isDeployServiceRecord(data) ? data : null;
+      if (snap.exists) {
+        const data: unknown = snap.data();
+        if (isDeployServiceRecord(data) && recordVisibleTo(data, pairingId)) return data;
+      }
+      if ((pairingId ?? null) === null) {
+        const legacySnap = await deployServiceDocRef(handle.db, handle.uid, legacyDeployServiceDocKey(repo, branch)).get();
+        if (legacySnap.exists) {
+          const data: unknown = legacySnap.data();
+          if (isDeployServiceRecord(data)) return data;
+        }
+      }
+      return null;
     } catch (err) {
       console.error('[deploy] Failed to read deploy service record from Firestore:', err);
       return null;
     }
   }
   const records = await readDeployServicesFile();
-  if (key in records) return records[key];
+  if (key in records && recordVisibleTo(records[key], pairingId)) return records[key];
+  if ((pairingId ?? null) === null) {
+    const legacyKey = legacyDeployServiceDocKey(repo, branch);
+    if (legacyKey in records) return records[legacyKey];
+  }
   return null;
 }
 
+/** True when a stored record may be shown to this caller: the record's
+ * pairing matches, or the record predates pairing stamps (no pairingId)
+ * and the caller is the legacy owner. */
+function recordVisibleTo(record: DeployServiceRecord, pairingId?: string | null): boolean {
+  const owner = record.pairingId ?? null;
+  return owner === (pairingId ?? null);
+}
+
 export async function storeDeployServiceRecord(record: DeployServiceRecord): Promise<void> {
-  const key = deployServiceDocKey(record.repo, record.branch);
+  const key = deployServiceDocKey(record.repo, record.branch, record.pairingId ?? null);
   const handle = getDeployServicesCloudHandle();
   if (handle) {
     try {
@@ -297,8 +352,10 @@ export async function storeDeployServiceRecord(record: DeployServiceRecord): Pro
 }
 
 /** Find any stored record for a repo, regardless of branch (used by
- * deployStatus, which has no branch). Null when none exists. */
-export async function findDeployServiceRecordForRepo(repo: string): Promise<DeployServiceRecord | null> {
+ * deployStatus, which has no branch). Only records this pairing may see
+ * are returned (S18-H6) — a second pairing never learns another
+ * pairing's service exists, let alone its id. */
+export async function findDeployServiceRecordForRepo(repo: string, pairingId?: string | null): Promise<DeployServiceRecord | null> {
   const wanted = repo.trim();
   const handle = getDeployServicesCloudHandle();
   if (handle) {
@@ -310,7 +367,7 @@ export async function findDeployServiceRecordForRepo(repo: string): Promise<Depl
         .get();
       for (const doc of snap.docs) {
         const data: unknown = doc.data();
-        if (isDeployServiceRecord(data) && data.repo === wanted) return data;
+        if (isDeployServiceRecord(data) && data.repo === wanted && recordVisibleTo(data, pairingId)) return data;
       }
       return null;
     } catch (err) {
@@ -320,7 +377,7 @@ export async function findDeployServiceRecordForRepo(repo: string): Promise<Depl
   }
   const records = await readDeployServicesFile();
   for (const record of Object.values(records)) {
-    if (record.repo === wanted) return record;
+    if (record.repo === wanted && recordVisibleTo(record, pairingId)) return record;
   }
   return null;
 }
@@ -367,6 +424,7 @@ export function startDeploy(opts: {
     id: `deploy_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
     stage: 'building',
     message: 'Starting deploy…',
+    pairingId: opts.pairingId ?? null,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
@@ -390,19 +448,20 @@ export function startDeploy(opts: {
       if (!repoName || /[\s]/.test(repoName)) throw new Error(`Invalid repo name: "${repoInput}". Use owner/repo or a plain repo name.`);
       const branch = opts.branch || 'main';
 
-      let projectDir = resolveProjectDir(opts.sessionId);
+      // S18-H6: a deploy always deploys the caller's own session project.
+      // The old fallback to the shared projects/ root (when the session
+      // had no index.html) deployed someone else's site — and a missing
+      // sessionId deployed the whole shared root. Both are gone: no
+      // session with a built index.html, no deploy.
+      if (!opts.sessionId) {
+        throw new Error('No built project found yet — ask the agent to build the site first, then deploy.');
+      }
+      const projectDir = resolveProjectDir(opts.sessionId);
       let hasIndex = false;
       try {
         const stat = await fs.stat(path.join(projectDir, 'index.html'));
         hasIndex = stat.isFile();
-      } catch { /* try fallback */ }
-      if (!hasIndex) {
-        const fallback = path.resolve(process.cwd(), 'projects');
-        try {
-          const stat = await fs.stat(path.join(fallback, 'index.html'));
-          if (stat.isFile()) { projectDir = fallback; hasIndex = true; }
-        } catch { /* no build */ }
-      }
+      } catch { /* no build */ }
       if (!hasIndex) {
         throw new Error('No built project found yet — ask the agent to build the site first, then deploy.');
       }
@@ -446,7 +505,9 @@ export function startDeploy(opts: {
       const apiKey = process.env.RENDER_API_KEY || '';
       const repoFull = (push.repoUrl.split('github.com/')[1] || repoName).replace(/\/$/, '');
       if (apiKey) {
-        const record = await getDeployServiceRecord(repoFull, branch);
+        // S18-H6: the record is this pairing's own — another pairing's
+        // stored service is never reused or triggered.
+        const record = await getDeployServiceRecord(repoFull, branch, opts.pairingId ?? null);
         let serviceId: string | null = record ? record.serviceId : null;
         let deployId: string | undefined;
         let serviceUrl: string | undefined = record?.serviceUrl;
@@ -465,6 +526,7 @@ export function startDeploy(opts: {
             serviceId,
             repo: repoFull,
             branch,
+            pairingId: opts.pairingId ?? null,
             serviceUrl,
             createdAtMs: now,
             updatedAtMs: now,
@@ -500,15 +562,19 @@ export function startDeploy(opts: {
         }
         return;
       }
+      // Legacy hook path (no RENDER_API_KEY): the single global env hook
+      // belongs to the owner's service. A second pairing must never fire
+      // it — their deploy ends in 'setup-needed' (set RENDER_API_KEY and
+      // deploy through the per-pairing API path above instead).
       const hookUrl = process.env.RENDER_DEPLOY_HOOK_URL || '';
-      const serviceId = process.env.RENDER_SERVICE_ID || (hookUrl ? parseServiceIdFromHook(hookUrl) : null);
-      const dashboardUrl = serviceId ? `https://dashboard.render.com/web/${serviceId}` : 'https://dashboard.render.com/';
-      update({ dashboardUrl });
-      if (!hookUrl) {
+      const callerIsLegacy = (opts.pairingId ?? null) === null;
+      if (!hookUrl || !callerIsLegacy) {
         update({
           stage: 'setup-needed',
-          message: 'Pushed to GitHub. Render deploy is not wired up yet — one-time setup needed (see steps).',
-          setupNeeded: [
+          message: hookUrl
+            ? 'Pushed to GitHub. The Render deploy hook belongs to the owner — set RENDER_API_KEY so this deploy runs through the per-pairing API path instead.'
+            : 'Pushed to GitHub. Render deploy is not wired up yet — one-time setup needed (see steps).',
+          setupNeeded: hookUrl ? undefined : [
             '1. Open Render → New → Static Site (or Web Service) → pick the repo you just pushed to.',
             '2. Render deploys it once from the repo (render.yaml is already in the project).',
             '3. In the Render dashboard open the service → Settings → Deploy Hook → copy the hook URL.',
@@ -518,6 +584,9 @@ export function startDeploy(opts: {
         });
         return;
       }
+      const serviceId = process.env.RENDER_SERVICE_ID || (hookUrl ? parseServiceIdFromHook(hookUrl) : null);
+      const dashboardUrl = serviceId ? `https://dashboard.render.com/web/${serviceId}` : 'https://dashboard.render.com/';
+      update({ dashboardUrl });
       update({ stage: 'deploying', message: 'Triggering Render deploy…' });
       const { deployId } = await triggerRenderHook(hookUrl);
       const liveUrl = process.env.RENDER_SERVICE_URL || '';

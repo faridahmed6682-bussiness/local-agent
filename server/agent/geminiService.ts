@@ -12,6 +12,7 @@ import { nexusTools, executeNexusTool, NEXUS_TOOL_NAMES } from "./nexusTools.ts"
 import { searchWeb } from "./webSearch.ts";
 import { addFirebaseToProject, deployFirebaseHosting } from "./firebaseConnect.ts";
 import { readUserMemory, appendUserMemory } from "./memory.ts";
+import { ownerKeyForPairing } from "./sessionOwnership.ts";
 import { recordLesson } from "./lessons.ts";
 import { createJob } from "./jobs.ts";
 import { chatOnce, cheapChain } from "./llmClient.ts";
@@ -2279,13 +2280,25 @@ export async function executeServerTool(
         const dir = strField(toolArgs, 'DirectoryPath') || strField(toolArgs, 'dirPath') || '.';
         const { abs, relative } = resolveSafePath(dir);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
+        // S18 wave: the data/ directory holds every key/token store plus
+        // chats and memory — listing it would enumerate per-pairing token
+        // files and other pairings' session ids. Secret files are never
+        // even named in a listing (same deny-list as file-read).
+        if (relative === 'data' || relative.startsWith('data/')) return { error: "Access denied" };
 
         const entries = await fs.readdir(abs, { withFileTypes: true });
-        const items = entries.map(e => ({
-          name: e.name,
-          type: e.isDirectory() ? 'directory' : 'file',
-          path: path.join(relative, e.name)
-        }));
+        const items = entries
+          .filter((e) => {
+            if (isSecretRelativePath(path.join(relative, e.name))) return false;
+            if (e.name === 'google-services.json') return false;
+            if (e.name.endsWith('.key')) return false;
+            return true;
+          })
+          .map(e => ({
+            name: e.name,
+            type: e.isDirectory() ? 'directory' : 'file',
+            path: path.join(relative, e.name)
+          }));
         return { directory: `/${relative}`, items };
       }
 
@@ -3312,12 +3325,14 @@ export async function executeServerTool(
         if (/api[_-]?key|password|token|secret/i.test(fact)) {
           return { error: "Secrets must never be saved to memory. Use env vars / the Keys dashboard instead." };
         }
-        await appendUserMemory(fact);
+        // S18-H3: a fact is saved to the calling pairing's memory only.
+        await appendUserMemory(fact, ownerKeyForPairing(execCtx?.pairingId ?? null));
         return { success: true, message: `Saved to memory: ${fact}` };
       }
 
       case 'read_memory': {
-        const memory = await readUserMemory();
+        // S18-H3: the model only ever reads the calling pairing's memory.
+        const memory = await readUserMemory(ownerKeyForPairing(execCtx?.pairingId ?? null));
         return { success: true, memory };
       }
 
@@ -3334,7 +3349,10 @@ export async function executeServerTool(
         const toolArgs = args as Record<string, unknown>;
         const prompt = (typeof toolArgs.Prompt === 'string' ? toolArgs.Prompt : '').trim();
         if (!prompt) return { error: "Prompt is required." };
-        const job = await createJob(prompt, execCtx?.sessionId || `session_${String(Date.now())}`);
+        // S18-H9: the job is stamped with the calling pairing, so only
+        // that pairing can see or cancel it and its turn runs with the
+        // caller's token + memory.
+        const job = await createJob(prompt, execCtx?.sessionId || `session_${String(Date.now())}`, execCtx?.pairingId ?? null);
         return { success: true, jobId: job.id, message: `Background job queued (${job.id}). It runs in the background; check the Jobs panel for status and the preview link when it finishes.` };
       }
 

@@ -11,26 +11,38 @@
 // Every handler catches its own errors and answers 500 with a plain error
 // message (no secrets, no stack traces). Handlers never throw.
 import type { Express, Request, Response } from 'express';
+import { resolvePairingId } from '../auth.ts';
 import { getStatus, syncDown, syncUp } from './durableMemory.ts';
+import { ownerKeyForPairing } from './sessionOwnership.ts';
 
 function errorMessage(e: unknown): string {
   return e instanceof Error && e.message ? e.message : 'Request failed.';
 }
 
 export function registerMemoryRoutes(app: Express): void {
-  app.get('/api/memory/status', (_req: Request, res: Response) => {
+  app.get('/api/memory/status', (req: Request, res: Response) => {
     void (async () => {
       try {
-        res.json(await getStatus());
+        // S18-H3: status counts are the caller's own cloud facts — a
+        // second pairing never sees the owner's fact counts.
+        res.json(await getStatus(ownerKeyForPairing(resolvePairingId(req))));
       } catch (e) {
         res.status(500).json({ error: errorMessage(e) });
       }
     })();
   });
 
-  app.post('/api/memory/sync', (_req: Request, res: Response) => {
+  app.post('/api/memory/sync', (req: Request, res: Response) => {
     void (async () => {
       try {
+        // S18-H3: sync merges the local memory file (data/memory.md —
+        // the owner's file) with the cloud. A second pairing syncing
+        // would push its facts into the owner's cloud pool and pull the
+        // owner's facts down — legacy owner only.
+        if (ownerKeyForPairing(resolvePairingId(req)) !== 'legacy') {
+          res.status(403).json({ error: 'Cloud memory sync belongs to the owner.' });
+          return;
+        }
         const down = await syncDown();
         const up = await syncUp();
         const status = await getStatus();

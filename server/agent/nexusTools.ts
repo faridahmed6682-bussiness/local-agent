@@ -19,6 +19,7 @@ import { verifyLive } from './modelChain.ts';
 import { loadStore, saveStoreSoon, newId, startNexusScheduler, onReminder, onWatchHit, type VectorEntry, type WatchEntry } from './nexusStore.ts';
 import * as googleApis from './googleApis.ts';
 import { startDeploy } from './deployService.ts';
+import { ownerKeyForPairing } from './sessionOwnership.ts';
 import { parseBoltActions, BoltActionRunner, normalizeBoltAction } from './boltActions.ts';
 
 // ---------------------------------------------------------------------------
@@ -1449,16 +1450,24 @@ async function execBuildSite(args: ToolArgs): Promise<ToolResult> {
   }
 }
 
-async function execDeploySite(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
+async function execDeploySite(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const repo = toolString(args.repo, '').trim();
   if (!repo) return { error: 'deploy_site needs a repo (owner/repo or a plain name).' };
+  // S18-H6: the model deploys only the project of the session it is
+  // working in. A sessionId from another pairing's chat is refused —
+  // deploying it would push (and go live with) someone else's site.
+  const requestedSession = args.sessionId ? toolString(args.sessionId) : undefined;
+  const turnSession = execCtx?.sessionId;
+  if (requestedSession && turnSession && requestedSession !== turnSession) {
+    return { error: 'deploy_site can only deploy this chat\'s own project.' };
+  }
   const job = await startDeploy({
-    sessionId: args.sessionId ? toolString(args.sessionId) : undefined,
+    sessionId: requestedSession || turnSession,
     repo,
     branch: args.branch ? toolString(args.branch) : 'main',
     commitMessage: 'Deploy site from Nexus AI Studio',
     // C4 (2026-12-02): deploy with THIS pairing's token, never the legacy one.
-    pairingId: pairingId ?? null,
+    pairingId: execCtx?.pairingId ?? null,
   });
   // L6: return immediately with the job id — do NOT block the turn polling
   // the job for up to 6 minutes. The UI's Deploy button already polls
@@ -1935,7 +1944,10 @@ async function execBrowserGoto(args: ToolArgs, execCtx?: LiveExecCtx): Promise<T
     }
     // A new tab (first tab, or new_tab=true): the worker pool holds 4.
     if (tabs.length >= MAX_LIVE_TABS) return { error: POOL_FULL_ERROR };
-    const session = await startLiveSession(url);
+    // S18-H8: the live session is owned by the pairing whose turn
+    // opened it — the HTTP routes + WS proxy only let that pairing
+    // drive it, and the per-pairing tab cap is enforced in the worker.
+    const session = await startLiveSession(url, ownerKeyForPairing(execCtx?.pairingId ?? null));
     const tab: LiveTab = { id: session.id, url };
     tabs.push(tab);
     setActiveLiveTab(execCtx, tab);
@@ -2318,7 +2330,7 @@ export async function executeNexusTool(
       case 'build_page': return await execBuildPage(args);
       case 'bolt_actions': return await execBoltActions(args, execCtx);
       case 'build_site': return await execBuildSite(args);
-      case 'deploy_site': return await execDeploySite(args, execCtx?.pairingId);
+      case 'deploy_site': return await execDeploySite(args, execCtx);
       case 'web_search': return await execWebSearch(args);
       case 'read_page': return await execReadPage(args);
       case 'generate_image_pollinations': return await execGenerateImage(args);

@@ -56,6 +56,11 @@ export interface RouterKey {
    * Keys in one project share one 500/day Gemini budget; an unlabeled key
    * is its own project unit. Env keys have no label. */
   projectId?: string;
+  /** Pairing that added this dashboard key (S18-H7): the nexus_pair_id
+   * that added it, or null for the legacy/default owner. Keys added
+   * before this stamp existed have no value — they belong to the owner.
+   * Only the adder (or the owner) may delete the key. */
+  addedBy?: string | null;
 }
 
 export interface RouterKeyStatus {
@@ -230,7 +235,7 @@ function parseEnvList(value: string | undefined): string[] {
 async function doLoadKeys(): Promise<void> {
   const next: RouterKey[] = [];
   const seen = new Set<string>();
-  const add = (provider: RouterProvider, key: string, source: 'env' | 'dashboard', id?: string, projectId?: string) => {
+  const add = (provider: RouterProvider, key: string, source: 'env' | 'dashboard', id?: string, projectId?: string, addedBy?: string | null) => {
     if (!key || seen.has(key)) return;
     seen.add(key);
     next.push({
@@ -242,6 +247,7 @@ async function doLoadKeys(): Promise<void> {
       cooldownUntil: 0,
       uses: 0,
       projectId,
+      addedBy: addedBy ?? null,
     });
   };
   for (const k of parseEnvList(process.env.GEMINI_API_KEYS)) add('gemini', k, 'env');
@@ -278,6 +284,7 @@ async function doLoadKeys(): Promise<void> {
           'dashboard',
           typeof s.id === 'string' ? s.id : undefined,
           typeof s.projectId === 'string' ? s.projectId : undefined,
+          typeof s.addedBy === 'string' ? s.addedBy : null,
         );
       }
     }
@@ -311,6 +318,7 @@ async function saveDashboardKeys(): Promise<void> {
   await fs.mkdir(DATA_DIR, { recursive: true });
   const stored = keys.filter((k) => k.source === 'dashboard').map((k) => ({
     id: k.id, provider: k.provider, key: k.key, ...(k.projectId ? { projectId: k.projectId } : {}),
+    ...(k.addedBy ? { addedBy: k.addedBy } : {}),
   }));
   // LOW bug (silent write failure): the old code swallowed write errors
   // (`.catch(() => {})`), so addRouterKey reported success while the key
@@ -321,8 +329,10 @@ async function saveDashboardKeys(): Promise<void> {
 /** Add a provider key from the dashboard. Returns the key id (never the value).
  * Phase 5: an optional Gemini project label is stored on the dashboard
  * entry (data/router-keys.json) and pushed into the unified store right
- * away, so the label is live immediately — not only after a restart. */
-export async function addRouterKey(provider: RouterProvider, key: string, projectId?: string): Promise<{ id: string }> {
+ * away, so the label is live immediately — not only after a restart.
+ * S18-H7: the adding pairing is stamped (addedBy) — only the adder (or
+ * the legacy owner) may delete the key. */
+export async function addRouterKey(provider: RouterProvider, key: string, projectId?: string, addedBy?: string | null): Promise<{ id: string }> {
   await loadKeys();
   const clean = (key || '').trim();
   if (!clean) throw new Error('Key is empty.');
@@ -332,7 +342,7 @@ export async function addRouterKey(provider: RouterProvider, key: string, projec
   if ((await readSecretsPool()).some((k) => k.apiKey === clean)) throw new Error('This key is already in the pool.');
   const cleanLabel = (projectId || '').trim() || undefined;
   const id = `dashboard-${provider}-${Date.now().toString(36)}`;
-  keys.push({ id, provider, name: `${provider} key (dashboard)`, key: clean, source: 'dashboard', cooldownUntil: 0, uses: 0, projectId: cleanLabel });
+  keys.push({ id, provider, name: `${provider} key (dashboard)`, key: clean, source: 'dashboard', cooldownUntil: 0, uses: 0, projectId: cleanLabel, addedBy: addedBy ?? null });
   await saveDashboardKeys();
   if (cleanLabel) {
     await setProjectId(provider, clean, cleanLabel).catch((e: unknown) => { console.error('[router-keys] Failed to persist project label:', e); });
@@ -340,14 +350,24 @@ export async function addRouterKey(provider: RouterProvider, key: string, projec
   return { id };
 }
 
-/** Remove a dashboard key (env keys cannot be removed here — unset the env var). */
-export async function removeRouterKey(id: string): Promise<boolean> {
+/** Remove a dashboard key (env keys cannot be removed here — unset the env var).
+ * S18-H7: only the pairing that added the key (or the legacy owner) may
+ * delete it. Returns 'ok' on deletion, 'not-found' when there is no such
+ * dashboard key, and 'forbidden' when the key belongs to another pairing. */
+export async function removeRouterKey(id: string, callerOwnerKey?: string | null): Promise<'ok' | 'not-found' | 'forbidden'> {
   await loadKeys();
   const idx = keys.findIndex((k) => k.id === id && k.source === 'dashboard');
-  if (idx === -1) return false;
+  if (idx === -1) return 'not-found';
+  const key = keys[idx];
+  const caller = callerOwnerKey ?? 'legacy';
+  const owner = key.addedBy ?? null;
+  // Keys added before stamps existed (addedBy null) belong to the owner;
+  // any other key belongs to its adder. The legacy owner may delete any
+  // key; a second pairing may delete only keys it added itself.
+  if (caller !== 'legacy' && owner !== caller) return 'forbidden';
   keys.splice(idx, 1);
   await saveDashboardKeys();
-  return true;
+  return 'ok';
 }
 
 // STEP 16 (d): selectRouterKey was DELETED, not wired in. It was dead code

@@ -42,6 +42,7 @@ import { registerPerChatMemoryRoutes } from './server/agent/perChatMemoryRoutes.
 import { registerHandoffRoutes } from './server/agent/handoffRoutes.ts';
 import { listVersions, restoreVersion } from './server/agent/versions.ts';
 import { readLessons } from './server/agent/lessons.ts';
+import { ensureSessionAccess, ownerKeyForPairing, getSessionOwner } from './server/agent/sessionOwnership.ts';
 import { createJob, listJobs, getJob, cancelJob, startJobWorker, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion } from './server/agent/usage.ts';
@@ -53,6 +54,7 @@ import {
   getLastTurnFiles,
   loadSecrets, 
   saveSecrets, 
+  mergeSecretsSave,
   testApiKey, 
   fetchLiveProviderModels,
   getKeyPoolStatus,
@@ -65,7 +67,7 @@ import {
   type OrchestratedChatRequest,
   type OrchestratedChatResponse,
 } from './server/agent/apiOrchestrator.ts';
-import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveHistory, setLiveSessionPaused, isPoolFullError, isWorkerSessionGoneError, waitForWorkerReady, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies } from './server/agent/browserWorker.ts';
+import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, canAccessLiveSession, waitForWorkerReady, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies } from './server/agent/browserWorker.ts';
 import { registerLiveTabs } from './server/agent/liveKeepAlive.ts';
 import { searchWeb } from './server/agent/webSearch.ts';
 import { attachVoiceLive, closeAllVoiceLiveSessions } from './server/agent/voiceLive.ts';
@@ -121,6 +123,19 @@ export function isForbiddenToolFile(relativePath: string): boolean {
   if (base.endsWith('.pem') || base.endsWith('.key')) return true;
   if (rel === 'data/router-keys.json') return true;
   if (base.startsWith('github-token') || base === 'github-enc-key') return true;
+  return false;
+}
+
+/** True when a /api/tools/file-write|edit|delete|move request must be
+ * refused (S18 wave, 2026-12-02): the file-read deny-list above, plus
+ * the protected repo files (server.ts / vite.config.ts / tsconfig.json —
+ * the agent tools refuse writes to these too). A caller must never be
+ * able to overwrite, corrupt, or move away key material or the server's
+ * own code. Exported for tests. */
+export function isForbiddenToolWritePath(relativePath: string): boolean {
+  const rel = (relativePath || '').replace(/\\/g, '/');
+  if (isForbiddenToolFile(rel)) return true;
+  if (['server.ts', 'vite.config.ts', 'tsconfig.json'].includes(rel)) return true;
   return false;
 }
 
@@ -591,7 +606,17 @@ async function startServer() {
       // C4 (2026-12-02): the pairing id comes from the request cookie,
       // never from the chat body — it selects whose GitHub token the
       // agent's GitHub tools + deploy_site use this turn.
-      await handleOrchestratedChat({ ...parseOrchestratedChatRequest(bodyRecord(req)), pairingId: resolvePairingId(req) }, res);
+      const pairingId = resolvePairingId(req);
+      // S18-H1: a chat session belongs to the pairing that first used
+      // it. A sessionId from another pairing's chat is refused before
+      // any model work — the caller can only write into (and read back)
+      // its own chats and projects.
+      const parsed = parseOrchestratedChatRequest(bodyRecord(req));
+      if (parsed.sessionId && !ensureSessionAccess(parsed.sessionId, ownerKeyForPairing(pairingId))) {
+        res.status(403).json({ error: 'This chat belongs to another browser.' });
+        return;
+      }
+      await handleOrchestratedChat({ ...parsed, pairingId }, res);
     } catch (err: unknown) {
       console.error("Orchestrated chat error:", err);
       if (!res.headersSent) {
@@ -627,6 +652,11 @@ async function startServer() {
     if (!sessionId || typeof sessionId !== 'string') {
       return res.status(400).json({ success: false, error: 'sessionId is required' });
     }
+    // S18-H1: a pairing may only stop its own turn — cancelling another
+    // pairing's session would kill their in-flight work.
+    if (!ensureSessionAccess(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+      return res.status(403).json({ success: false, error: 'This chat belongs to another browser.' });
+    }
     cancelTurn(sessionId);
     res.json({ success: true });
   });
@@ -640,12 +670,21 @@ async function startServer() {
       const url = body.url;
       const width = Number(body.width);
       const height = Number(body.height);
+      // S18-H8: the new live session is owned by the calling pairing
+      // (per-pairing tab cap enforced inside startLiveSession).
       const session = await startLiveSession(
         typeof url === 'string' ? url : undefined,
+        ownerKeyForPairing(resolvePairingId(req)),
         { width: width || undefined, height: height || undefined },
       );
       res.json({ success: true, sessionId: session.id, url: session.url, width: session.width, height: session.height });
     } catch (err: unknown) {
+      // Per-pairing tab cap (S18-H8): a clean 429 with the caller's own
+      // cap in the message — not a worker 502.
+      if (isLiveTabCapError(err)) {
+        res.status(429).json({ success: false, poolFull: true, error: errMsg(err, 'Live browser tab limit reached') });
+        return;
+      }
       // Pool full (a 5th tab has no context): a clean 429 the Browser tab
       // turns into "close a tab first" instead of a bare worker error.
       if (isPoolFullError(err)) {
@@ -662,6 +701,10 @@ async function startServer() {
       const sessionId = strVal(body.sessionId);
       const action = strVal(body.action);
       if (!sessionId || !action) return res.status(400).json({ success: false, error: 'sessionId and action are required' });
+      // S18-H8: a pairing may only drive a live session it opened.
+      if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+      }
       const rest: Record<string, unknown> = { ...body };
       delete rest.sessionId;
       delete rest.action;
@@ -692,6 +735,10 @@ async function startServer() {
       const event: Record<string, unknown> = { ...body };
       delete event.sessionId;
       if (!sessionId || !event.type) return res.status(400).json({ success: false, error: 'sessionId and event type are required' });
+      // S18-H8: a pairing may only type/click in a live session it opened.
+      if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+      }
       await liveInput(sessionId, event);
       res.json({ success: true });
     } catch (err: unknown) {
@@ -707,6 +754,10 @@ async function startServer() {
     try {
       const sessionId = strVal(bodyRecord(req).sessionId);
       if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
+      // S18-H8: a pairing may only close a live session it opened.
+      if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+      }
       await closeLiveSession(sessionId);
       res.json({ success: true });
     } catch (err: unknown) {
@@ -718,6 +769,10 @@ async function startServer() {
     try {
       const sessionId = queryStr(req.query.sessionId);
       if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
+      // S18-H8: a pairing may only watch a live session it opened.
+      if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+      }
       const frame = await getLiveFrame(sessionId);
       res.json({ success: true, image: frame.image, width: frame.width, height: frame.height });
     } catch (err: unknown) {
@@ -739,6 +794,11 @@ async function startServer() {
     try {
       const sessionId = queryStr(req.query.sessionId);
       if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
+      // S18-H8: navigation history is that session's browsing — a
+      // pairing may only read a live session it opened.
+      if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+      }
       const history = await getLiveHistory(sessionId);
       res.json({ success: true, ...history });
     } catch (err: unknown) {
@@ -764,7 +824,11 @@ async function startServer() {
     try {
       const body = bodyRecord(req);
       const ids = Array.isArray(body.sessionIds) ? body.sessionIds.filter((id): id is string => typeof id === 'string') : [];
-      const count = registerLiveTabs(ids);
+      // S18-H8: a pairing may only keep alive its own live sessions —
+      // foreign ids are dropped, never registered.
+      const owner = ownerKeyForPairing(resolvePairingId(req));
+      const ownIds = ids.filter((id) => canAccessLiveSession(id, owner));
+      const count = registerLiveTabs(ownIds);
       res.json({ success: true, keptAlive: count });
     } catch (err: unknown) {
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to register live tab keep-alive') });
@@ -778,6 +842,11 @@ async function startServer() {
     const sessionId = queryStr(req.query.sessionId);
     if (!sessionId) {
       res.status(400).json({ success: false, error: 'sessionId is required' });
+      return;
+    }
+    // S18-H8: a pairing may only watch a live session it opened.
+    if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+      res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
       return;
     }
     // Render Free worker sleeps after 15 min idle: wait for it to wake
@@ -885,9 +954,17 @@ async function startServer() {
   }));
 
   // Secrets: Get stored keys with masked values and real-time status
-  app.get('/api/secrets', toAsyncHandler(async (_req, res) => {
+  app.get('/api/secrets', toAsyncHandler(async (req, res) => {
     try {
-      const keys = await loadSecrets();
+      // S18-H7: a pairing sees only its own secrets-panel keys + the
+      // server-wide env keys. Keys added before ownership stamps existed
+      // (addedBy null) belong to the legacy owner.
+      const owner = ownerKeyForPairing(resolvePairingId(req));
+      const keys = (await loadSecrets()).filter((k) => {
+        if (k.id === 'env-freellmapi' || k.id.startsWith('env-')) return true;
+        const kOwner = k.addedBy ?? null;
+        return owner === 'legacy' ? kOwner === null || kOwner === 'legacy' : kOwner === owner;
+      });
       const statusList = getKeyPoolStatus(keys);
       res.json({
         // SECURITY FIX (2026-11-27): never return raw key values. The old
@@ -934,7 +1011,17 @@ async function startServer() {
       const current = await loadSecrets();
       const knownValues = new Set(current.map((k) => (k.apiKey || '').trim()).filter(Boolean));
       const { accepted, rejected } = await verifyNewSecretsKeys(keys, knownValues);
-      await saveSecrets(accepted);
+      // S18-H7: merge, don't replace. The old code wrote exactly the
+      // posted list, so one POST with [] (or with only the caller's own
+      // keys) silently wiped every other pairing's secrets-panel keys.
+      // mergeSecretsSave keeps every key the caller does not own and
+      // stamps the caller's keys with their pairing — and returns null
+      // when a posted entry tries to modify another pairing's key.
+      const merged = mergeSecretsSave(current, accepted, ownerKeyForPairing(resolvePairingId(req)));
+      if (!merged) {
+        return res.status(403).json({ error: 'One of the keys belongs to another browser.' });
+      }
+      await saveSecrets(merged);
       res.json({ success: true, count: accepted.length, rejected });
     } catch (err: unknown) {
       res.status(500).json({ error: errMsg(err) });
@@ -974,9 +1061,16 @@ async function startServer() {
   }));
 
   // Secrets: Get real-time status of current pool
-  app.get('/api/secrets/pool-status', toAsyncHandler(async (_req, res) => {
+  app.get('/api/secrets/pool-status', toAsyncHandler(async (req, res) => {
     try {
-      const keys = await loadSecrets();
+      // S18-H7: same filter as GET /api/secrets — a pairing sees only
+      // its own keys' status + the server-wide env keys.
+      const owner = ownerKeyForPairing(resolvePairingId(req));
+      const keys = (await loadSecrets()).filter((k) => {
+        if (k.id === 'env-freellmapi' || k.id.startsWith('env-')) return true;
+        const kOwner = k.addedBy ?? null;
+        return owner === 'legacy' ? kOwner === null || kOwner === 'legacy' : kOwner === owner;
+      });
       const poolStatus = getKeyPoolStatus(keys);
       res.json({
         pool: poolStatus,
@@ -1023,9 +1117,14 @@ async function startServer() {
 
   // --- Tool Endpoints ---
 
-  // Project Download (ZIP)
-  app.get('/api/project/download', toAsyncHandler(async (_req, res) => {
+  // Project Download (ZIP) — the whole workspace source. S18-H5: it
+  // includes every pairing's projects/, so only the legacy owner may
+  // download it. (Per-project downloads are /api/projects/:id/download.)
+  app.get('/api/project/download', toAsyncHandler(async (req, res) => {
     try {
+      if (ownerKeyForPairing(resolvePairingId(req)) !== 'legacy') {
+        return res.status(403).json({ error: 'This download belongs to the owner.' });
+      }
       const zip = new AdmZip();
       const ignoreList = ['node_modules', 'dist', '.git', '.next', 'nexus-project.zip'];
       // CRITICAL bug fix: the ZIP used to include the secret stores
@@ -1086,6 +1185,10 @@ async function startServer() {
       const rawId = req.params.id || '';
       if (!rawId || rawId.includes('/') || rawId.includes('\\') || rawId.includes('..')) {
         return res.status(400).json({ error: 'Invalid project id.' });
+      }
+      // S18-H5: a pairing may only download its own projects.
+      if ((getSessionOwner(rawId) ?? 'legacy') !== ownerKeyForPairing(resolvePairingId(req))) {
+        return res.status(403).json({ error: 'This project belongs to another browser.' });
       }
       const projectsDir = path.resolve(process.cwd(), 'projects');
       const projectDir = path.resolve(projectsDir, rawId);
@@ -1180,6 +1283,15 @@ async function startServer() {
       if (!isPathInside(process.cwd(), absolutePath)) {
         return res.status(403).json({ error: 'Access denied' });
       }
+      // S18 wave: same secret/protected deny-list as file-read — a
+      // write must never overwrite key material or the server's code.
+      // The whole data/ directory is off-limits too (key/token stores,
+      // chats, memory — the server writes those itself, never through
+      // this route).
+      const relativePath = path.relative(process.cwd(), absolutePath);
+      if (relativePath === 'data' || relativePath.startsWith('data/') || isForbiddenToolWritePath(relativePath)) {
+        return res.status(403).json({ error: 'Access denied' });
+      }
 
       await fs.mkdir(path.dirname(absolutePath), { recursive: true });
       await fs.writeFile(absolutePath, content, 'utf-8');
@@ -1219,6 +1331,12 @@ async function startServer() {
       if (!filePath) return res.status(400).json({ error: 'filePath is required' });
       const absolutePath = path.resolve(process.cwd(), filePath);
       if (!isPathInside(process.cwd(), absolutePath)) return res.status(403).json({ error: 'Access denied' });
+      // S18 wave: same secret/protected deny-list as file-read, and the
+      // whole data/ directory is off-limits (see file-write).
+      const relativePath = path.relative(process.cwd(), absolutePath);
+      if (relativePath === 'data' || relativePath.startsWith('data/') || isForbiddenToolWritePath(relativePath)) {
+        return res.status(403).json({ error: 'Access denied' });
+      }
 
       const content = await fs.readFile(absolutePath, 'utf-8');
       if (!content.includes(oldText)) {
@@ -1750,6 +1868,10 @@ service cloud.firestore {
       if (typeof sessionId === 'string' && (sessionId.includes('/') || sessionId.includes('\\') || sessionId.includes('..'))) {
         return res.status(400).json({ error: 'Invalid sessionId.' });
       }
+      // S18-H6: a pairing deploys only its own session's project.
+      if (sessionId && !ensureSessionAccess(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ error: 'This project belongs to another browser.' });
+      }
       const job = await startDeploy({ sessionId, repo, branch, isPrivate, commitMessage, pairingId: resolvePairingId(req) });
       res.status(202).json({ jobId: job.id, stage: job.stage });
     } catch (err: unknown) { res.status(400).json({ error: errMsg(err) }); }
@@ -1757,6 +1879,12 @@ service cloud.firestore {
   app.get('/api/deploy/:jobId', (req, res) => {
     const job = getDeployJob(req.params.jobId);
     if (!job) return res.status(404).json({ error: 'Deploy job not found.' });
+    // S18-H6: a deploy job belongs to the pairing that started it
+    // (unstamped jobs belong to the legacy owner).
+    const owner = (job.pairingId ?? null) === null ? 'legacy' : job.pairingId;
+    if (owner !== ownerKeyForPairing(resolvePairingId(req))) {
+      return res.status(403).json({ error: 'This deploy job belongs to another browser.' });
+    }
     res.json(job);
   });
 
@@ -1796,13 +1924,17 @@ service cloud.firestore {
       if (!(await verifyRouterKey(provider, clean))) {
         return res.status(400).json({ error: UNVERIFIED_KEY_MESSAGE });
       }
-      const { id } = await addRouterKey(provider, clean);
+      const { id } = await addRouterKey(provider, clean, undefined, ownerKeyForPairing(resolvePairingId(req)));
       res.json({ success: true, id });
     } catch (err: unknown) { res.status(400).json({ error: errMsg(err) }); }
   }));
   app.delete('/api/router/keys/:id', toAsyncHandler(async (req, res) => {
-    const ok = await removeRouterKey(req.params.id);
-    if (!ok) return res.status(400).json({ error: 'Key not found or it is an env key (unset the env var to remove it).' });
+    // S18-H7: only the pairing that added the key (or the legacy owner)
+    // may delete it — tri-state so a foreign key is a 403, not a
+    // silent no-op or a misleading "not found".
+    const result = await removeRouterKey(req.params.id, ownerKeyForPairing(resolvePairingId(req)));
+    if (result === 'not-found') return res.status(400).json({ error: 'Key not found or it is an env key (unset the env var to remove it).' });
+    if (result === 'forbidden') return res.status(403).json({ error: 'This key was added by another browser.' });
     res.json({ success: true });
   }));
   app.get('/api/router/status', toAsyncHandler(async (_req, res) => { res.json(await routerStatus()); }));
@@ -1815,13 +1947,15 @@ service cloud.firestore {
   app.get('/api/agent-usage', toAsyncHandler(async (_req, res) => { res.json(await agentUsageSummary()); }));
 
   // ---- Memory / chats / projects / backup / lessons ------------------------
-  app.get('/api/memory', toAsyncHandler(async (_req, res) => { res.json({ memory: await readUserMemory() }); }));
+  // S18-H3: memory is per-pairing — read/write only the caller's file.
+  app.get('/api/memory', toAsyncHandler(async (req, res) => { res.json({ memory: await readUserMemory(ownerKeyForPairing(resolvePairingId(req))) }); }));
   app.post('/api/memory', toAsyncHandler(async (req, res) => {
     const body = bodyRecord(req);
     const append = body.append;
     const content = body.content;
-    if (typeof content === 'string') { await setUserMemory(content); return res.json({ success: true }); }
-    if (typeof append === 'string') { await appendUserMemory(append); return res.json({ success: true }); }
+    const owner = ownerKeyForPairing(resolvePairingId(req));
+    if (typeof content === 'string') { await setUserMemory(content, owner); return res.json({ success: true }); }
+    if (typeof append === 'string') { await appendUserMemory(append, owner); return res.json({ success: true }); }
     return res.status(400).json({ error: 'Provide {append} or {content}.' });
   }));
 
@@ -1833,19 +1967,28 @@ service cloud.firestore {
   registerPerChatMemoryRoutes(app);
   registerHandoffRoutes(app);
 
-  app.get('/api/chats', toAsyncHandler(async (_req, res) => { res.json({ chats: await listChats() }); }));
+  app.get('/api/chats', toAsyncHandler(async (req, res) => { res.json({ chats: await listChats(ownerKeyForPairing(resolvePairingId(req))) }); }));
   app.get('/api/chats/:id', toAsyncHandler(async (req, res) => {
+    // S18-H1: a pairing may only open its own chats.
+    if (!ensureSessionAccess(req.params.id, ownerKeyForPairing(resolvePairingId(req)))) {
+      return res.status(403).json({ error: 'This chat belongs to another browser.' });
+    }
     const chat = await loadChat(req.params.id);
     if (!chat) return res.status(404).json({ error: 'Chat not found.' });
     res.json(chat);
   }));
-  app.get('/api/projects', toAsyncHandler(async (_req, res) => { res.json({ projects: await listProjects() }); }));
+  app.get('/api/projects', toAsyncHandler(async (req, res) => { res.json({ projects: await listProjects(ownerKeyForPairing(resolvePairingId(req))) }); }));
   // Clone / remix a project: copies projects/<id>/ + the stored chat to a
   // new session id (Step 14). The client then duplicates the IndexedDB
   // session copy under the returned id.
   app.post('/api/projects/:id/clone', toAsyncHandler(async (req, res) => {
     try {
-      const cloned = await cloneProject(req.params.id);
+      // S18-H5: a pairing may only clone its own projects.
+      const owner = ownerKeyForPairing(resolvePairingId(req));
+      if ((getSessionOwner(req.params.id) ?? 'legacy') !== owner) {
+        return res.status(403).json({ error: 'This project belongs to another browser.' });
+      }
+      const cloned = await cloneProject(req.params.id, owner);
       if (!cloned) return res.status(404).json({ error: 'Project not found.' });
       res.json({ success: true, ...cloned });
     } catch (e: unknown) {
@@ -1860,6 +2003,12 @@ service cloud.firestore {
   // other /api/projects routes.
   app.get('/api/projects/:id/versions', toAsyncHandler(async (req, res) => {
     try {
+      // S18-H5: versions are that project's history — only its owner
+      // may list them.
+      const owner = ownerKeyForPairing(resolvePairingId(req));
+      if ((getSessionOwner(req.params.id) ?? 'legacy') !== owner) {
+        return res.status(403).json({ error: 'This project belongs to another browser.' });
+      }
       res.json({ versions: await listVersions(req.params.id) });
     } catch (e: unknown) {
       res.status(500).json({ error: errMsg(e, 'Could not list versions.') });
@@ -1867,6 +2016,11 @@ service cloud.firestore {
   }));
   app.post('/api/projects/:id/versions/:v/restore', toAsyncHandler(async (req, res) => {
     try {
+      // S18-H5: restoring overwrites the project — owner only.
+      const owner = ownerKeyForPairing(resolvePairingId(req));
+      if ((getSessionOwner(req.params.id) ?? 'legacy') !== owner) {
+        return res.status(403).json({ error: 'This project belongs to another browser.' });
+      }
       const restored = await restoreVersion(req.params.id, req.params.v);
       if (!restored) return res.status(404).json({ error: 'Version not found.' });
       res.json({ success: true, version: restored, previewUrl: `/projects/${req.params.id}/index.html` });
@@ -1874,8 +2028,10 @@ service cloud.firestore {
       res.status(400).json({ error: errMsg(e, 'Restore failed.') });
     }
   }));
-  app.get('/api/backup', toAsyncHandler(async (_req, res) => {
-    const buf = await exportBackup();
+  app.get('/api/backup', toAsyncHandler(async (req, res) => {
+    // S18-H5: a backup contains only the caller's own chats/projects —
+    // and no key material at all (exportBackup drops it).
+    const buf = await exportBackup(ownerKeyForPairing(resolvePairingId(req)));
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', 'attachment; filename="website-builder-backup.zip"');
     res.send(buf);
@@ -1883,23 +2039,39 @@ service cloud.firestore {
   app.get('/api/lessons', toAsyncHandler(async (_req, res) => { res.json({ lessons: await readLessons() }); }));
 
   // ---- Background jobs ------------------------------------------------------
+  // S18-H9: jobs are stamped with the creating pairing — a pairing can
+  // only create jobs in its own sessions, and can only see/cancel its
+  // own jobs. Cancelling another pairing's job would kill their work.
   app.post('/api/jobs', toAsyncHandler(async (req, res) => {
     const body = bodyRecord(req);
     const prompt = strVal(body.prompt);
     const sessionId = strVal(body.sessionId) || `session_${String(Date.now())}`;
     if (!prompt) return res.status(400).json({ error: 'prompt is required.' });
-    const job = await createJob(prompt, sessionId);
+    const owner = ownerKeyForPairing(resolvePairingId(req));
+    if (!ensureSessionAccess(sessionId, owner)) {
+      return res.status(403).json({ error: 'This chat belongs to another browser.' });
+    }
+    const job = await createJob(prompt, sessionId, resolvePairingId(req));
     res.status(202).json(job);
   }));
-  app.get('/api/jobs', toAsyncHandler(async (_req, res) => { res.json({ jobs: await listJobs() }); }));
+  app.get('/api/jobs', toAsyncHandler(async (req, res) => { res.json({ jobs: await listJobs(resolvePairingId(req)) }); }));
   app.get('/api/jobs/:id', toAsyncHandler(async (req, res) => {
     const job = await getJob(req.params.id);
     if (!job) return res.status(404).json({ error: 'Job not found.' });
+    // A job queued before pairing stamps existed belongs to the owner.
+    const owner = (job.pairingId ?? null) === null ? 'legacy' : job.pairingId;
+    if (owner !== ownerKeyForPairing(resolvePairingId(req))) {
+      return res.status(403).json({ error: 'This job belongs to another browser.' });
+    }
     res.json(job);
   }));
   app.post('/api/jobs/:id/cancel', toAsyncHandler(async (req, res) => {
     const job = await getJob(req.params.id);
     if (!job) return res.status(404).json({ error: 'Job not found.' });
+    const owner = (job.pairingId ?? null) === null ? 'legacy' : job.pairingId;
+    if (owner !== ownerKeyForPairing(resolvePairingId(req))) {
+      return res.status(403).json({ error: 'This job belongs to another browser.' });
+    }
     const ok = await cancelJob(req.params.id);
     if (!ok) return res.status(400).json({ error: 'Job cannot be cancelled (already finished).' });
     // A 'working' job's turn loop checks the session cancel flag at every
@@ -1980,6 +2152,13 @@ service cloud.firestore {
       if (!filePath) return res.status(400).json({ error: 'filePath is required' });
       const absolutePath = path.resolve(process.cwd(), filePath);
       if (!isPathInside(process.cwd(), absolutePath)) return res.status(403).json({ error: 'Access denied' });
+      // S18 wave: same secret/protected deny-list as file-read — and the
+      // data/ directory itself is never deletable (recursive delete of
+      // data/ would wipe every key/token store at once).
+      const relativePath = path.relative(process.cwd(), absolutePath);
+      if (relativePath === 'data' || relativePath.startsWith('data/') || isForbiddenToolWritePath(relativePath)) {
+        return res.status(403).json({ error: 'Access denied' });
+      }
       
       const stat = await fs.stat(absolutePath);
       if (stat.isDirectory()) {
@@ -1999,13 +2178,25 @@ service cloud.firestore {
       const dirPath = strVal(bodyRecord(req).dirPath, '.') || '.';
       const targetDir = path.resolve(process.cwd(), dirPath);
       if (!isPathInside(process.cwd(), targetDir)) return res.status(403).json({ error: 'Access denied' });
+      // S18 wave: the data/ directory holds every key/token store plus
+      // chats and memory — its listing would enumerate per-pairing token
+      // files and other pairings' session ids. Never list it (the model
+      // has list_chats / list_projects / read_memory for those).
+      const relDir = path.relative(process.cwd(), targetDir);
+      if (relDir === 'data' || relDir.startsWith('data/')) {
+        return res.status(403).json({ error: 'Access denied' });
+      }
 
       const entries = await fs.readdir(targetDir, { withFileTypes: true });
-      const items = entries.map(entry => ({
-        name: entry.name,
-        type: entry.isDirectory() ? 'directory' : 'file',
-        path: path.relative(process.cwd(), path.join(targetDir, entry.name))
-      }));
+      // Same deny-list as file-read: secret files are never even named
+      // in a listing.
+      const items = entries
+        .filter((entry) => !isForbiddenToolFile(path.join(relDir, entry.name)))
+        .map(entry => ({
+          name: entry.name,
+          type: entry.isDirectory() ? 'directory' : 'file',
+          path: path.relative(process.cwd(), path.join(targetDir, entry.name))
+        }));
       res.json({ items });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });
@@ -2024,6 +2215,20 @@ service cloud.firestore {
       const absSrc = path.resolve(process.cwd(), sourcePath);
       const absDest = path.resolve(process.cwd(), destinationPath);
       if (!isPathInside(process.cwd(), absSrc) || !isPathInside(process.cwd(), absDest)) {
+        return res.status(403).json({ error: 'Access denied' });
+      }
+      // S18 wave: the HTTP move route had NO guard at all (the agent
+      // tool's move guard lives in geminiService.ts) — a caller could
+      // move .secrets.json / router-keys.json out into projects/ and
+      // read them, or move the server's code away. Same deny-list as
+      // file-read, on BOTH ends, plus the data/ directory.
+      const relSrc = path.relative(process.cwd(), absSrc);
+      const relDest = path.relative(process.cwd(), absDest);
+      if (
+        relSrc === 'data' || relSrc.startsWith('data/') ||
+        relDest === 'data' || relDest.startsWith('data/') ||
+        isForbiddenToolWritePath(relSrc) || isForbiddenToolWritePath(relDest)
+      ) {
         return res.status(403).json({ error: 'Access denied' });
       }
 
@@ -2299,7 +2504,7 @@ service cloud.firestore {
   }));
 
   // List Files
-  app.get('/api/files/list', toAsyncHandler(async (_req, res) => {
+  app.get('/api/files/list', toAsyncHandler(async (req, res) => {
     interface FileTreeNode {
       name: string;
       path: string;
@@ -2307,12 +2512,23 @@ service cloud.firestore {
       children?: FileTreeNode[];
     }
     try {
+      // S18-H5: the file tree must never expose another pairing's work
+      // or any key material — data/ is hidden entirely, secret files
+      // are never named, and projects/ shows only the caller's own
+      // session directories (unclaimed dirs belong to the owner).
+      const owner = ownerKeyForPairing(resolvePairingId(req));
       const getFiles = async (dir: string): Promise<FileTreeNode[]> => {
         const entries = await fs.readdir(dir, { withFileTypes: true });
         const files = await Promise.all(entries.map(async (entry): Promise<FileTreeNode | null> => {
           const resPath = path.resolve(dir, entry.name);
           const relativePath = path.relative(process.cwd(), resPath);
           if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === 'dist') return null;
+          if (relativePath === 'data' || relativePath.startsWith('data/')) return null;
+          if (isForbiddenToolFile(relativePath)) return null;
+          if (relativePath === 'projects' || relativePath.startsWith('projects/')) {
+            const sessionId = relativePath.split('/')[1];
+            if (sessionId && (getSessionOwner(sessionId) ?? 'legacy') !== owner) return null;
+          }
           if (entry.isDirectory()) {
             return { name: entry.name, path: relativePath, type: 'directory', children: await getFiles(resPath) };
           } else {
@@ -2598,7 +2814,11 @@ service cloud.firestore {
           resolve({ summary: chunks.join('').slice(0, 2000) || 'Job finished.', previewUrl, filesChanged, tokenUsage });
         },
       };
-      handleOrchestratedChat({ messages: [{ role: 'user', parts: [{ text: job.prompt }] }], sessionId: job.sessionId }, fakeRes).catch((e: unknown) => {
+      // S18-H9: the job's turn runs with the pairing that queued it
+      // (its GitHub token + its memory + its session) — a job queued by
+      // one pairing must never run with another pairing's identity. Jobs
+      // queued before pairing stamps existed run as the legacy owner.
+      handleOrchestratedChat({ messages: [{ role: 'user', parts: [{ text: job.prompt }] }], sessionId: job.sessionId, pairingId: job.pairingId ?? null }, fakeRes).catch((e: unknown) => {
         if (!finished) { finished = true; reject(e instanceof Error ? e : new Error(errMsg(e))); }
       });
     });

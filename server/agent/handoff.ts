@@ -31,6 +31,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { listChats, loadChat } from './memory.ts';
+import { getSessionOwner } from './sessionOwnership.ts';
 import type { ChatMessage, StoredChat } from './memory.ts';
 
 // ---------------------------------------------------------------------------
@@ -297,14 +298,18 @@ export function cloudConversationToSiteChat(conv: CloudConversation, messages: C
  * id, newest first. Cloud fields win for a row known in both places (the
  * cloud is the shared source of truth; updatedAtMs decides). Never throws:
  * on a cloud failure the local list is returned on its own.
+ *
+ * S18-H4: the local part is filtered to the caller's own chats, and the
+ * cloud part (the owner's phone conversations) is only ever merged for
+ * the legacy owner — a second pairing sees only its own local chats.
  */
-export async function listCloudConversations(): Promise<MergedConversation[]> {
-  const local = await listChats().catch(() => []);
+export async function listCloudConversations(ownerKey?: string): Promise<MergedConversation[]> {
+  const local = await listChats(ownerKey).catch(() => []);
   const localById = new Map(local.map((c) => [c.id, c]));
 
   let cloud: CloudConversation[] = [];
   try {
-    if (await cloudAvailable()) {
+    if ((ownerKey || 'legacy') === 'legacy' && (await cloudAvailable())) {
       const client = await loadDurableMemory();
       cloud = (await client?.listCloudConversations()) ?? [];
     }
@@ -364,9 +369,16 @@ export async function listCloudConversations(): Promise<MergedConversation[]> {
 export async function continueInSite(
   cloudId: string,
   targetSessionId?: string,
+  ownerKey?: string,
 ): Promise<ContinueResult> {
   const cleanCloudId = (cloudId || '').trim();
   if (!cleanCloudId) throw new HandoffError(400, 'Conversation id is required.');
+  // S18-H4: continuing a cloud conversation imports the owner's phone
+  // conversation — only the legacy owner may do it. A second pairing
+  // gets a 403, never the owner's cloud history.
+  if ((ownerKey || 'legacy') !== 'legacy') {
+    throw new HandoffError(403, 'Cloud conversations belong to the owner.');
+  }
   if (!(await cloudAvailable())) {
     throw new HandoffError(503, 'Cloud memory is not configured.');
   }
@@ -382,6 +394,12 @@ export async function continueInSite(
 
   const existing = await loadChat(target);
   if (existing) {
+    // S18-H4: the target session may already belong to another pairing —
+    // importing the owner's cloud conversation over it would overwrite
+    // their chat (and hand the session id back to the caller).
+    if (getSessionOwner(target) !== 'legacy') {
+      throw new HandoffError(409, 'A local chat already uses that session id.');
+    }
     if (sameId && existing.updatedAt >= cloud.updatedAtMs) {
       // Local copy is newer-or-equal: keep it, do not overwrite.
       return { sessionId: existing.id, title: existing.title, messageCount: existing.messages.length };
@@ -493,9 +511,11 @@ export async function syncSiteTurnToCloud(sessionId: string): Promise<SyncResult
 // ---------------------------------------------------------------------------
 // Status for GET /api/handoff/status
 // ---------------------------------------------------------------------------
-/** Cloud enabled?, uid linked?, counts. Never throws. */
-export async function getHandoffStatus(): Promise<HandoffStatus> {
-  const local = await listChats().catch(() => []);
+/** Cloud enabled?, uid linked?, counts. Never throws. S18-H4: the local
+ * count is the caller's own chats; cloud counts are only reported to
+ * the legacy owner (a second pairing's status shows local mode). */
+export async function getHandoffStatus(ownerKey?: string): Promise<HandoffStatus> {
+  const local = await listChats(ownerKey).catch(() => []);
   const fallback: HandoffStatus = {
     mode: 'local',
     configured: false,
@@ -507,6 +527,9 @@ export async function getHandoffStatus(): Promise<HandoffStatus> {
   try {
     const client = await loadDurableMemory();
     if (!client || !client.isCloudEnabled()) return fallback;
+    // S18-H4: cloud counts belong to the owner — a second pairing gets
+    // the local-only fallback (its own chat count, no cloud numbers).
+    if ((ownerKey || 'legacy') !== 'legacy') return fallback;
     const s = await client.getStatus();
     return {
       mode: s.mode,

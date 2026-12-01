@@ -21,7 +21,9 @@ import http from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
 import { checkVoiceLiveAuth } from './voiceLive.ts';
-import { getWorkerConfig, startLiveKeepAlive } from './browserWorker.ts';
+import { resolvePairingId } from '../auth.ts';
+import { canAccessLiveSession, getWorkerConfig, startLiveKeepAlive } from './browserWorker.ts';
+import { ownerKeyForPairing } from './sessionOwnership.ts';
 
 /** WS path the Browser tab connects to (same origin as the site). */
 export const LIVE_SCREENCAST_WS_PATH = '/api/browser/live/stream-ws';
@@ -128,6 +130,14 @@ export function attachLiveScreencast(
     }
     if (!checkVoiceLiveAuth(req)) {
       rejectUpgrade(socket, 401, 'Unauthorized', 'Server lock: pair this browser first.');
+      return;
+    }
+    // S18-H8: the screencast stream shows the live page — a second
+    // pairing must never be able to watch (or keep-alive) a session it
+    // did not open. Sessions that predate ownership tracking belong to
+    // the legacy owner only.
+    if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+      rejectUpgrade(socket, 403, 'Forbidden', 'This live browser session belongs to another browser.');
       return;
     }
     const cfg = getWorkerConfig();

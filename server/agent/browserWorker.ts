@@ -152,6 +152,13 @@ export function isPoolFullError(err: unknown): boolean {
   return errorStatus(err) === 429 && /4 browsers already running|already running/i.test(msg);
 }
 
+/** S18-H8: the site-side per-pairing live-tab cap (2 per second pairing,
+ * 4 for legacy) was hit — the route turns this into a 429 with the
+ * caller's own cap in the message, not a 502 worker error. */
+export function isLiveTabCapError(err: unknown): boolean {
+  return err instanceof Error && /Live browser tab limit reached/.test(err.message);
+}
+
 /** Pool-full errors get one actionable line appended: the 4-context pool is
  * full because live browser tabs are open — close one first, then retry. */
 export function withPoolFullHint(err: unknown): Error {
@@ -432,11 +439,102 @@ export interface LiveSessionInfo {
   paused?: boolean;
 }
 
+// S18-H8 — live-session ownership (site side). The worker pool is one
+// shared pool of 4 contexts and the worker key stays server-side, so
+// every path to a live session goes through this server: ownership is
+// enforced here, in the HTTP routes and the screencast WS proxy.
+//   owner = the pairing (ownerKey) that opened the session; 'legacy'
+//   for the owner's own browser / Bearer-only app clients.
+//   cap   = 2 live tabs per non-legacy pairing, 4 for legacy (the
+//           worker pool holds 4 total — two pairings at 2 each fill it).
+// Sessions expire on the worker after 60 min max life, so records older
+// than that are pruned; when the cap would block, the oldest owned
+// session is probed (a dead one is dropped) before refusing.
+const LIVE_OWNER_TTL_MS = 60 * 60 * 1000;
+const LIVE_CAP_LEGACY = 4;
+const LIVE_CAP_OTHER = 2;
+const liveSessionOwners = new Map<string, { owner: string; createdAtMs: number }>();
+
+function pruneLiveSessionOwners(now = Date.now()): void {
+  for (const [id, rec] of liveSessionOwners) {
+    if (now - rec.createdAtMs > LIVE_OWNER_TTL_MS) liveSessionOwners.delete(id);
+  }
+}
+
+/** The owner of a live session, or undefined when the session predates
+ * ownership tracking (or is unknown to this server process). */
+export function getLiveSessionOwner(sessionId: string): string | undefined {
+  pruneLiveSessionOwners();
+  return liveSessionOwners.get(sessionId)?.owner;
+}
+
+/** True when this owner may drive the session: the owner matches, or
+ * the session has no owner record (predates tracking) and the caller is
+ * the legacy owner. A second pairing can never drive, watch, or close a
+ * session it did not open. */
+export function canAccessLiveSession(sessionId: string, ownerKey: string): boolean {
+  pruneLiveSessionOwners();
+  const rec = liveSessionOwners.get(sessionId);
+  if (!rec) return ownerKey === 'legacy';
+  return rec.owner === ownerKey;
+}
+
+/** Test hooks (S18): seed / reset the live-session owner map. */
+export function setLiveSessionOwnerForTests(sessionId: string, owner: string): void {
+  liveSessionOwners.set(sessionId, { owner, createdAtMs: Date.now() });
+}
+export function resetLiveSessionOwnersForTests(): void {
+  liveSessionOwners.clear();
+}
+
+async function probeLiveSessionAlive(sessionId: string): Promise<boolean> {
+  // No worker configured: we cannot tell whether the session is alive,
+  // so assume it is — dropping the record would silently lift the cap.
+  if (!getWorkerConfig()) return true;
+  try {
+    await getLiveFrame(sessionId);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Make room for one more live tab for this owner: drop dead (idle-
+ * timed-out) owned sessions first; return the live count afterwards. */
+async function liveSessionCountFor(owner: string): Promise<number> {
+  pruneLiveSessionOwners();
+  const owned = [...liveSessionOwners.entries()]
+    .filter(([, rec]) => rec.owner === owner)
+    .sort((a, b) => a[1].createdAtMs - b[1].createdAtMs);
+  const cap = owner === 'legacy' ? LIVE_CAP_LEGACY : LIVE_CAP_OTHER;
+  let count = owned.length;
+  let i = 0;
+  while (count >= cap && i < owned.length) {
+    const [id] = owned[i++];
+    if (await probeLiveSessionAlive(id)) break; // oldest is alive — cap is real
+    liveSessionOwners.delete(id);
+    count--;
+  }
+  return count;
+}
+
 /** POST /api/live/start {url?, width?, height?} — open a live page. */
 export async function startLiveSession(
   url?: string,
+  ownerKey?: string,
   opts?: { width?: number; height?: number },
 ): Promise<LiveSessionInfo> {
+  // S18-H8: per-pairing tab cap (2 per second pairing, 4 for legacy) —
+  // the worker pool holds 4 contexts total, so one pairing can never
+  // starve the owner (or another pairing) of every tab. Checked before
+  // the worker config so the cap is enforced (and testable) even when
+  // the worker is unreachable.
+  const owner = ownerKey || 'legacy';
+  const cap = owner === 'legacy' ? LIVE_CAP_LEGACY : LIVE_CAP_OTHER;
+  const liveCount = await liveSessionCountFor(owner);
+  if (liveCount >= cap) {
+    throw new Error(`Live browser tab limit reached (${String(cap)} open tabs for this browser) — close a tab first.`);
+  }
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   // Render Free sleeps after 15 min idle — wake it first (up to 90 s)
@@ -460,6 +558,7 @@ export async function startLiveSession(
   }
   const id = strField(body, 'sessionId') || strField(body, 'id') || '';
   if (!id) throw new Error('Browser worker did not return a live session id.');
+  liveSessionOwners.set(id, { owner, createdAtMs: Date.now() });
   return { id, url: strField(body, 'url') || url, width: numField(body, 'width'), height: numField(body, 'height'), paused: isRecord(body) ? Boolean(body.paused) : false };
 }
 
@@ -523,10 +622,17 @@ export async function closeLiveSession(sessionId: string): Promise<boolean> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('closeLiveSession needs a session id.');
-  await workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/close`, {
-    method: 'POST',
-    body: JSON.stringify({}),
-  }, 30000);
+  try {
+    await workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/close`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }, 30000);
+  } finally {
+    // S18-H8: the owner record goes away with the session either way —
+    // a failed close (session already dead on the worker) must not
+    // leave a stale record holding the pairing's tab cap hostage.
+    liveSessionOwners.delete(sessionId);
+  }
   return true;
 }
 

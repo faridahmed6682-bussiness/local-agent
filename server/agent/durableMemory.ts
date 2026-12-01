@@ -36,6 +36,7 @@ import {
 import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 import fs from 'fs/promises';
 import path from 'path';
+import { getSessionOwner } from './sessionOwnership.ts';
 
 // ---------------------------------------------------------------------------
 // Shapes (verbatim app shapes — docs/CHAT_AGENT_SITE.md)
@@ -64,6 +65,12 @@ export interface Fact {
   text: string;
   createdAtMs: number;
   updatedAtMs: number;
+  /** Pairing that owns this fact (S18-H3): 'legacy' for the owner's
+   * facts (including every fact written before pairing stamps existed),
+   * or the pairing id that saved it. A pairing only ever reads its own
+   * facts — poisoned facts from another pairing are never read into
+   * this pairing's turns. */
+  pairing?: string;
 }
 
 export interface CloudConversation {
@@ -315,6 +322,19 @@ async function readLocalMemoryFacts(): Promise<{ facts: string[]; mtimeMs: numbe
   }
 }
 
+/** Facts in the caller's own local memory file (S18-H3): the owner's
+ * data/memory.md for legacy, data/memory-<pairing>.md otherwise. The
+ * file format is the same `- fact` lines in both. */
+async function readOwnerMemoryFacts(owner: string): Promise<string[]> {
+  if (owner === 'legacy') return (await readLocalMemoryFacts()).facts;
+  try {
+    const raw = await fs.readFile(path.join(DATA_DIR, `memory-${owner}.md`), 'utf-8');
+    return parseMemoryFacts(raw);
+  } catch {
+    return [];
+  }
+}
+
 async function appendLocalMemoryFacts(texts: string[]): Promise<number> {
   if (texts.length === 0) return 0;
   try {
@@ -418,7 +438,12 @@ function conversationsRef(db: Firestore, uid: string) {
 // ---------------------------------------------------------------------------
 // Status
 // ---------------------------------------------------------------------------
-export async function getStatus(): Promise<MemoryStatus> {
+/** Status for GET /api/memory/status. S18-H3: counts are the caller's
+ * own — their local facts + chats, and their cloud facts only. The
+ * owner's cloud conversation count is never reported to a second
+ * pairing (those are the owner's phone conversations). */
+export async function getStatus(ownerKey?: string): Promise<MemoryStatus> {
+  const owner = ownerKey || 'legacy';
   const uid = uidFromEnv();
   const fallback: MemoryStatus = {
     mode: 'local',
@@ -429,24 +454,27 @@ export async function getStatus(): Promise<MemoryStatus> {
     lastSyncAtMs,
   };
   try {
-    const localFacts = await readLocalMemoryFacts();
-    const localChats = await listLocalChats();
-    fallback.counts = { facts: localFacts.facts.length, conversations: localChats.length };
+    const localFacts = await readOwnerMemoryFacts(owner);
+    const localChats = (await listLocalChats()).filter(
+      (c) => (getSessionOwner(c.id) ?? 'legacy') === owner,
+    );
+    fallback.counts = { facts: localFacts.length, conversations: localChats.length };
     if (!isCloudEnabled()) return fallback;
     const db = getDb();
     const cloudUid = getUid();
     if (!db || !cloudUid) return fallback;
     try {
-      const [factsSnap, convsSnap] = await Promise.all([
-        factsRef(db, cloudUid).get(),
-        conversationsRef(db, cloudUid).get(),
-      ]);
+      const convsSnap = await conversationsRef(db, cloudUid).get();
+      // Cloud facts are filtered to the caller's pairing (listFacts);
+      // cloud conversations belong to the owner and are only counted
+      // for legacy.
+      const visibleFacts = await listFacts(owner);
       return {
         mode: 'cloud',
         configured: true,
         uidLinked: true,
         uid: cloudUid,
-        counts: { facts: factsSnap.size, conversations: convsSnap.size },
+        counts: { facts: visibleFacts.length, conversations: owner === 'legacy' ? convsSnap.size : 0 },
         lastSyncAtMs,
       };
     } catch {
@@ -556,16 +584,23 @@ function toFact(id: string, data: Record<string, unknown>): Fact {
     text: typeof data.text === 'string' ? data.text : '',
     createdAtMs: num(data.createdAtMs),
     updatedAtMs: num(data.updatedAtMs),
+    pairing: typeof data.pairing === 'string' ? data.pairing : undefined,
   };
 }
 
-export async function listFacts(): Promise<Fact[]> {
+/** All cloud facts visible to this pairing (S18-H3). Facts written
+ * before pairing stamps existed have no pairing — they belong to the
+ * owner ('legacy'). A non-legacy pairing sees only facts stamped with
+ * its own pairing id. */
+export async function listFacts(ownerKey?: string): Promise<Fact[]> {
   try {
     const db = getDb();
     const uid = getUid();
     if (!db || !uid) return [];
     const snap = await factsRef(db, uid).get();
-    return snap.docs.map((d) => toFact(d.id, d.data()));
+    const all = snap.docs.map((d) => toFact(d.id, d.data()));
+    const owner = ownerKey || 'legacy';
+    return all.filter((f) => (f.pairing || 'legacy') === owner);
   } catch {
     return [];
   }
@@ -584,6 +619,7 @@ export async function upsertFact(fact: Fact): Promise<void> {
           text: fact.text,
           createdAtMs: fact.createdAtMs || Date.now(),
           updatedAtMs: fact.updatedAtMs || Date.now(),
+          pairing: fact.pairing || 'legacy',
         }),
         { merge: true },
       );

@@ -12,12 +12,14 @@
 // message (no secrets, no stack traces). Handlers never throw, and no
 // other chat's memory is ever included in a response.
 import type { Express, Request, Response } from 'express';
+import { resolvePairingId } from '../auth.ts';
 import {
   loadPerChatMemory,
   recordChatTurn,
   getPerChatMemoryStatus,
   type ChatTurn,
 } from './perChatMemory.ts';
+import { ensureSessionAccess, ownerKeyForPairing } from './sessionOwnership.ts';
 
 function errorMessage(e: unknown): string {
   return e instanceof Error && e.message ? e.message : 'Request failed.';
@@ -54,6 +56,14 @@ export function registerPerChatMemoryRoutes(app: Express): void {
   app.get('/api/chat-memory/:conversationId', (req: Request, res: Response) => {
     void (async () => {
       try {
+        // S18-H2: per-chat memory is that chat's memory — a pairing may
+        // only read the memory of a conversation it owns. A foreign id
+        // is a 403; an unclaimed id is first-use-claimed by the caller.
+        const owner = ownerKeyForPairing(resolvePairingId(req));
+        if (!ensureSessionAccess(req.params.conversationId || '', owner)) {
+          res.status(403).json({ error: 'This conversation belongs to another browser.' });
+          return;
+        }
         const memory = await loadPerChatMemory(req.params.conversationId || '');
         res.json({ memory });
       } catch (e) {
@@ -68,6 +78,13 @@ export function registerPerChatMemoryRoutes(app: Express): void {
         const turn = parseTurn(req.body);
         if (!turn) {
           res.status(400).json({ error: 'Provide { turn }.' });
+          return;
+        }
+        // S18-H2: same ownership rule as the read — recording into
+        // another pairing's conversation is a 403.
+        const owner = ownerKeyForPairing(resolvePairingId(req));
+        if (!ensureSessionAccess(req.params.conversationId || '', owner)) {
+          res.status(403).json({ error: 'This conversation belongs to another browser.' });
           return;
         }
         const memory = await recordChatTurn(req.params.conversationId || '', turn);

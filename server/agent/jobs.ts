@@ -33,6 +33,12 @@ export interface Job {
   id: string;
   prompt: string;
   sessionId: string;
+  /** Pairing that queued the job (S18-H9): the nexus_pair_id cookie of
+   * the browser that created it, or null for the legacy/default slot.
+   * Jobs queued before this field existed have no pairing — they belong
+   * to the owner ('legacy'). A pairing can only see/cancel its own jobs,
+   * and a job's turn runs with its owner's pairing (token + memory). */
+  pairingId?: string | null;
   status: JobStatus;
   createdAt: number;
   startedAt?: number;
@@ -143,12 +149,15 @@ async function saveJobs(): Promise<void> {
   await fs.rename(tmp, JOBS_FILE);
 }
 
-export async function createJob(prompt: string, sessionId: string): Promise<Job> {
+/** Queue a job. The creating pairing is stamped on the job (S18-H9):
+ * list/cancel filter by it, and the runner executes the turn with it. */
+export async function createJob(prompt: string, sessionId: string, pairingId?: string | null): Promise<Job> {
   await loadJobs();
   const job: Job = {
     id: `job_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
     prompt: (prompt || '').trim().slice(0, 2000),
     sessionId: sessionId || `session_${String(Date.now())}`,
+    pairingId: pairingId ?? null,
     status: 'queued',
     createdAt: Date.now(),
   };
@@ -159,9 +168,15 @@ export async function createJob(prompt: string, sessionId: string): Promise<Job>
   return job;
 }
 
-export async function listJobs(): Promise<Job[]> {
+/** List jobs visible to this pairing (S18-H9): the legacy/owner pairing
+ * sees its own jobs plus jobs queued before pairing stamps existed;
+ * any other pairing sees only the jobs it queued. */
+export async function listJobs(pairingId?: string | null): Promise<Job[]> {
   await loadJobs();
-  return [...jobs].sort((a, b) => b.createdAt - a.createdAt);
+  const sorted = [...jobs].sort((a, b) => b.createdAt - a.createdAt);
+  if (pairingId === undefined) return sorted;
+  if (pairingId === null) return sorted.filter((j) => (j.pairingId ?? null) === null);
+  return sorted.filter((j) => j.pairingId === pairingId);
 }
 
 export async function getJob(id: string): Promise<Job | null> {

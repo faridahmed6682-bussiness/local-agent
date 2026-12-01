@@ -36,14 +36,16 @@ process.env.RENDER_SERVICE_URL = '';
 process.env.RENDER_SERVICE_ID = '';
 process.env.RENDER_OWNER_ID = '';
 
-// Temp cwd with a real projects/ dir — startDeploy resolves the project
-// from process.cwd()/projects, and the deploy-services.json fallback
-// lives under process.cwd()/data. chdir BEFORE importing deployService:
-// its data path is resolved at module load (same as githubAuth.ts).
+// Temp cwd with a real session project — startDeploy resolves the
+// project from process.cwd()/projects/<sessionId> (S18-H6: the shared
+// projects/ root is no longer a deploy source), and the
+// deploy-services.json fallback lives under process.cwd()/data. chdir
+// BEFORE importing deployService: its data path is resolved at module
+// load (same as githubAuth.ts).
 const ORIGINAL_CWD = process.cwd();
 const TMP_DIR = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-render-auto-deploy-'));
-await fs.mkdir(path.join(TMP_DIR, 'projects'), { recursive: true });
-await fs.writeFile(path.join(TMP_DIR, 'projects', 'index.html'), '<!doctype html><title>test</title>\n', 'utf-8');
+await fs.mkdir(path.join(TMP_DIR, 'projects', 'session_test'), { recursive: true });
+await fs.writeFile(path.join(TMP_DIR, 'projects', 'session_test', 'index.html'), '<!doctype html><title>test</title>\n', 'utf-8');
 process.chdir(TMP_DIR);
 
 const {
@@ -299,7 +301,7 @@ try {
     setEnv('RENDER_DEPLOY_HOOK_URL', undefined);
     renderCalls.length = 0;
     creates = 0;
-    const job = await startDeploy({ repo: 'test-user/my-shop' });
+    const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/my-shop' });
     const done = await waitForTerminal(job.id);
     assert.strictEqual(done.stage, 'live', `expected live, got ${done.stage}: ${done.error || done.message}`);
     assert.strictEqual(done.liveUrl, 'https://my-shop.onrender.com');
@@ -325,7 +327,7 @@ try {
 
   await check('second deploy reuses serviceId and triggers with the pushed commit SHA', async () => {
     const before = renderCalls.length;
-    const job = await startDeploy({ repo: 'test-user/my-shop' });
+    const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/my-shop' });
     const done = await waitForTerminal(job.id);
     assert.strictEqual(done.stage, 'live', `expected live, got ${done.stage}: ${done.error || done.message}`);
     assert.strictEqual(createCalls().length, 1, 'no second create');
@@ -337,7 +339,7 @@ try {
   });
 
   await check('different repo creates a second service', async () => {
-    const job = await startDeploy({ repo: 'test-user/other-shop' });
+    const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/other-shop' });
     const done = await waitForTerminal(job.id);
     assert.strictEqual(done.stage, 'live', `expected live, got ${done.stage}: ${done.error || done.message}`);
     assert.strictEqual(createCalls().length, 2, 'second create for the new repo');
@@ -367,7 +369,7 @@ try {
   await check('missing API key + no env hook falls back to setup-needed', async () => {
     setEnv('RENDER_API_KEY', undefined);
     setEnv('RENDER_DEPLOY_HOOK_URL', undefined);
-    const job = await startDeploy({ repo: 'test-user/no-key-shop' });
+    const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/no-key-shop' });
     const done = await waitForTerminal(job.id);
     assert.strictEqual(done.stage, 'setup-needed');
     assert.ok(done.setupNeeded && done.setupNeeded.length > 0, 'setup steps present');
@@ -377,7 +379,7 @@ try {
   await check('API create failure surfaces as job error (no fake live)', async () => {
     createShouldFail = true;
     try {
-      const job = await startDeploy({ repo: 'test-user/broken-shop' });
+      const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/broken-shop' });
       const done = await waitForTerminal(job.id);
       assert.strictEqual(done.stage, 'error');
       assert.ok((done.error || '').includes('401'), `error should carry the Render status, got: ${done.error || ''}`);
@@ -431,13 +433,16 @@ try {
   await check('JSON fallback stores + reports the record when Firestore is not configured', async () => {
     setDeployServicesCloudHandleForTests(null);
     try {
-      const job = await startDeploy({ repo: 'test-user/json-shop' });
+      const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/json-shop' });
       const done = await waitForTerminal(job.id);
       assert.strictEqual(done.stage, 'live', `expected live, got ${done.stage}: ${done.error || done.message}`);
       const raw = await fs.readFile(path.join(TMP_DIR, 'data', 'deploy-services.json'), 'utf-8');
       const parsed: unknown = JSON.parse(raw);
       assert.ok(parsed && typeof parsed === 'object', 'fallback file written');
-      const key = 'test-user__json-shop__main';
+      // S18-H6: doc keys are (pairing, repo, branch) — the pairing
+      // segment comes first, so this legacy-owner record is keyed
+      // 'legacy__test-user__json-shop__main'.
+      const key = 'legacy__test-user__json-shop__main';
       const stored = (parsed as Record<string, Record<string, unknown>>)[key];
       assert.ok(stored, `record under key ${key}`);
       assert.strictEqual(typeof stored.serviceId, 'string');

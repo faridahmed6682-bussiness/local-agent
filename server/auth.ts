@@ -93,9 +93,14 @@ export function checkServerAuthToken(presented: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
-function parseCookies(req: Request): Record<string, string> {
+/** Parse the request's Cookie header. Accepts an express Request or a
+ * raw http.IncomingMessage (the WS upgrade handlers pass the latter —
+ * S18-H8 needs the pairing id at upgrade time, before any express
+ * request exists). */
+function parseCookies(req: { headers: { cookie?: string | string[] } }): Record<string, string> {
+  const rawCookie = Array.isArray(req.headers.cookie) ? req.headers.cookie.join('; ') : req.headers.cookie || '';
   const out: Record<string, string> = {};
-  for (const part of (req.headers.cookie || '').split(';')) {
+  for (const part of rawCookie.split(';')) {
     const idx = part.indexOf('=');
     if (idx === -1) continue;
     // R-LOW-3: an undecodable cookie value (bad % escape) used to throw
@@ -184,8 +189,11 @@ export const PAIRING_COOKIE = 'nexus_pair_id';
 const PAIRING_ID_RE = /^[0-9a-f]{32}$/;
 
 /** The request's pairing id, or null for legacy/default (no cookie or an
- * invalid value — never throw on a bad cookie). */
-export function resolvePairingId(req: Request): string | null {
+ * invalid value — never throw on a bad cookie). Accepts an express
+ * Request or a raw http.IncomingMessage (S18-H8: the screencast WS
+ * upgrade handler needs the pairing id before any express request
+ * exists). */
+export function resolvePairingId(req: { headers: { cookie?: string | string[] } }): string | null {
   const raw = parseCookies(req)[PAIRING_COOKIE] || '';
   return PAIRING_ID_RE.test(raw) ? raw : null;
 }

@@ -12,6 +12,7 @@ import { buildBasePrompt, loadPersona } from "./persona.ts";
 import { matchDirectCommand, resolveBrowserWork, getCachedToolResult, setCachedToolResult, applyDirectEdit } from "./directTools.ts";
 import { buildCacheKey, getBuildCacheEntry, setBuildCacheEntry, normalizeBuildPrompt, BUILD_CACHE_MAX_HTML_BYTES } from "./buildCache.ts";
 import { readUserMemory, saveChatTurn, loadChat, listProjects, listChats } from "./memory.ts";
+import { ownerKeyForPairing } from "./sessionOwnership.ts";
 import { createVersion } from "./versions.ts";
 import { splitHistoryWindow, ensureRollingSummary, summaryTurn } from "./historyWindow.ts";
 import { readLessons, recordLesson } from "./lessons.ts";
@@ -62,6 +63,10 @@ export interface KeyConfig {
    * project unit. Groq/OpenRouter quotas are org/account-wide, so the
    * label does not group them — it is still stored and shown. */
   projectId?: string;
+  /** Pairing that added this secrets-pool key (S18-H7): the nexus_pair_id
+   * that saved it, or null for the legacy/default owner. Keys saved
+   * before this stamp existed have no value — they belong to the owner. */
+  addedBy?: string | null;
 }
 
 export type SseSendEvent = (data: Record<string, unknown>) => void;
@@ -850,6 +855,60 @@ async function writeSecretsAtomic(toSave: KeyConfig[]): Promise<void> {
 // concurrent saveSecrets calls used to interleave their writes and the
 // loser silently overwrote the winner's keys.
 let saveSecretsQueue: Promise<void> = Promise.resolve();
+
+// S18-H7 — merge, don't replace, on POST /api/secrets. The old route
+// wrote exactly the posted list to .secrets.json, so one POST with []
+// (or with only the caller's own keys) silently wiped every other
+// pairing's secrets-panel keys. The merge keeps every key the caller
+// does not own, deletes-via-omission only the caller's own keys, and
+// stamps every upserted entry with the caller — so a key's owner is
+// always known afterwards. Returns null when a posted entry tries to
+// modify a key owned by another pairing (the route turns that into a
+// 403). Env-seeded ids (env-*) are server-wide and read-only: posting
+// them back is a no-op (saveSecrets drops them on write anyway).
+export function mergeSecretsSave(
+  current: KeyConfig[],
+  posted: KeyConfig[],
+  callerOwnerKey: string,
+): KeyConfig[] | null {
+  const isLegacy = callerOwnerKey === 'legacy';
+  const isEnvId = (id: string): boolean => id === 'env-freellmapi' || id.startsWith('env-gemini-') || id.startsWith('env-groq-') || id.startsWith('env-openrouter-');
+  // A key is the caller's own when it is stamped with their pairing, or
+  // (for the legacy owner) when it predates stamps (addedBy null) or is
+  // stamped 'legacy'. Anything else belongs to another pairing.
+  const isCallersOwn = (owner: string | null): boolean =>
+    isLegacy ? owner === null || owner === 'legacy' : owner === callerOwnerKey;
+  for (const p of posted) {
+    if (!p.id || isEnvId(p.id)) continue;
+    const existing = current.find((k) => k.id === p.id);
+    if (!existing) continue;
+    if (!isCallersOwn(existing.addedBy ?? null)) return null;
+  }
+  const postedIds = new Set(posted.filter((p) => p.id).map((p) => p.id));
+  const kept = current.filter((k) => {
+    // Env-seeded keys are server-wide and read-only — no save ever
+    // drops them (a legacy save used to drop them from the merged list
+    // whenever they were absent from the posted ids).
+    if (isEnvId(k.id)) return true;
+    // Keep every key the caller does not own — including, for the legacy
+    // owner, other pairings' keys (the old replace-everything behaviour
+    // let EITHER side's save wipe the other's keys).
+    if (!isCallersOwn(k.addedBy ?? null)) return true;
+    return postedIds.has(k.id);
+  });
+  const out = [...kept];
+  for (const p of posted) {
+    const entry: KeyConfig = {
+      ...p,
+      addedBy: callerOwnerKey,
+      id: p.id || `secrets-${p.provider}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+    };
+    const idx = out.findIndex((k) => k.id === entry.id);
+    if (idx >= 0) out[idx] = { ...out[idx], ...entry };
+    else out.push(entry);
+  }
+  return out;
+}
 
 // Save secrets to disk — a failed write MUST throw: the old code caught
 // the error and only console.error'd it, so POST /api/secrets returned
@@ -3612,20 +3671,23 @@ export async function runGeminiAgentLoop(
 
 // Orchestrated Chat Execution with Multi-Key Failover and Smart Rotation
 // --- Tier 0 direct-command handlers (zero model calls) ---------------------
-async function runLocalDirectCommand(tool: string, sessionId?: string): Promise<string> {
+async function runLocalDirectCommand(tool: string, sessionId?: string, pairingId?: string | null): Promise<string> {
   switch (tool) {
     case 'list_projects': {
-      const ps = await listProjects();
+      // S18-H5: the model only ever lists the caller's own projects.
+      const ps = await listProjects(ownerKeyForPairing(pairingId));
       if (!ps.length) return 'No projects yet. Build a site first — it will appear here.';
       return 'Your projects:\n' + ps.map((p) => `- ${p.title} (${String(p.files)} files, ${String(Math.round(p.sizeBytes / 1024))} KB) — ${p.url}`).join('\n');
     }
     case 'list_chats': {
-      const cs = await listChats();
+      // S18-H1: the model only ever lists the caller's own chats.
+      const cs = await listChats(ownerKeyForPairing(pairingId));
       if (!cs.length) return 'No past chats yet.';
       return 'Past chats:\n' + cs.map((c) => `- ${c.title} (${String(c.messageCount)} messages${c.hasProject ? ', has project' : ''})`).join('\n');
     }
     case 'show_memory':
-      return readUserMemory();
+      // S18-H3: the model only ever reads the caller's own memory.
+      return readUserMemory(ownerKeyForPairing(pairingId));
     case 'show_usage': {
       const s = sessionUsageSummary(sessionId || 'default');
       if (!s) return 'No usage recorded yet this session.';
@@ -3839,7 +3901,7 @@ export async function handleOrchestratedChat(
       let resultText = '';
       let servedFromCache = false;
       if (direct.kind === 'local') {
-        resultText = await runLocalDirectCommand(direct.tool, sessionId);
+        resultText = await runLocalDirectCommand(direct.tool, sessionId, req.pairingId ?? null);
       } else if (direct.kind === 'edit') {
         // Deterministic file edit (Step 14): exact string op on a known
         // file — no model call, never cached (it is a write).
@@ -4018,9 +4080,10 @@ export async function handleOrchestratedChat(
   }
 
   // Memory + lessons: read at session start (the model is stateless — this
-  // is the agent's memory). Injected into the system prompt.
+  // is the agent's memory). Injected into the system prompt. S18-H3: the
+  // turn only ever reads the calling pairing's memory.
   try {
-    systemOptions.memory = await readUserMemory();
+    systemOptions.memory = await readUserMemory(ownerKeyForPairing(req.pairingId ?? null));
     systemOptions.lessons = await readLessons();
   } catch { /* memory/lessons unavailable — continue without them */ }
 

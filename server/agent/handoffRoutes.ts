@@ -15,6 +15,8 @@
 // Every handler catches its own errors and answers 500 with a plain error
 // message (no secrets, no stack traces). Handlers never throw.
 import type { Express, Request, Response } from 'express';
+import { resolvePairingId } from '../auth.ts';
+import { ownerKeyForPairing } from './sessionOwnership.ts';
 import {
   continueInSite,
   getHandoffStatus,
@@ -27,10 +29,10 @@ function errorMessage(e: unknown): string {
 }
 
 export function registerHandoffRoutes(app: Express): void {
-  app.get('/api/handoff/conversations', (_req: Request, res: Response) => {
+  app.get('/api/handoff/conversations', (req: Request, res: Response) => {
     void (async () => {
       try {
-        res.json({ conversations: await listCloudConversations() });
+        res.json({ conversations: await listCloudConversations(ownerKeyForPairing(resolvePairingId(req))) });
       } catch (e) {
         res.status(500).json({ error: errorMessage(e) });
       }
@@ -45,7 +47,7 @@ export function registerHandoffRoutes(app: Express): void {
           typeof body.sessionId === 'string' && body.sessionId.trim()
             ? body.sessionId.trim()
             : undefined;
-        res.json(await continueInSite(req.params.id, sessionId));
+        res.json(await continueInSite(req.params.id, sessionId, ownerKeyForPairing(resolvePairingId(req))));
       } catch (e) {
         if (e instanceof HandoffError) {
           res.status(e.status).json({ error: e.message });
@@ -56,10 +58,10 @@ export function registerHandoffRoutes(app: Express): void {
     })();
   });
 
-  app.get('/api/handoff/status', (_req: Request, res: Response) => {
+  app.get('/api/handoff/status', (req: Request, res: Response) => {
     void (async () => {
       try {
-        res.json(await getHandoffStatus());
+        res.json(await getHandoffStatus(ownerKeyForPairing(resolvePairingId(req))));
       } catch (e) {
         res.status(500).json({ error: errorMessage(e) });
       }

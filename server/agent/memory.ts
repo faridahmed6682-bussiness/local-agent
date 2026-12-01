@@ -20,11 +20,28 @@
 import fs from 'fs/promises';
 import path from 'path';
 import AdmZip from 'adm-zip';
+import { claimSession, filterOwnedSessionIds, ownerKeyForPairing } from './sessionOwnership.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const MEMORY_FILE = path.join(DATA_DIR, 'memory.md');
 const CHATS_DIR = path.join(DATA_DIR, 'chats');
 const PROJECTS_DIR = path.resolve(process.cwd(), 'projects');
+
+/** Per-pairing memory file (S18-H3): the owner keeps data/memory.md;
+ * every other pairing gets its own data/memory-<pairing>.md, so one
+ * pairing can never read, overwrite, or poison another's durable
+ * memory. The owner's personal seed below is NEVER copied into a
+ * second pairing's file. */
+export function memoryFileFor(ownerKey: string): string {
+  if (!ownerKey || ownerKey === 'legacy') return MEMORY_FILE;
+  const safe = ownerKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'other';
+  return path.join(DATA_DIR, `memory-${safe}.md`);
+}
+
+const DEFAULT_MEMORY_OTHER = `# User memory — durable facts about this user (plain text, editable).
+# The agent reads this at the start of every session. Update it when the user
+# states a durable fact (via the save_memory tool or by editing this file).
+`;
 
 const DEFAULT_MEMORY = `# User memory — durable facts about the user (plain text, editable).
 # The agent reads this at the start of every session. Update it when the user
@@ -49,23 +66,27 @@ async function ensureDataDir(): Promise<void> {
 // ---------------------------------------------------------------------------
 // User memory file
 // ---------------------------------------------------------------------------
-export async function readUserMemory(): Promise<string> {
+export async function readUserMemory(ownerKey?: string): Promise<string> {
+  const owner = ownerKeyForPairing(ownerKey ?? null);
+  const file = memoryFileFor(owner);
+  const seed = owner === 'legacy' ? DEFAULT_MEMORY : DEFAULT_MEMORY_OTHER;
   let base: string;
   try {
-    base = await fs.readFile(MEMORY_FILE, 'utf-8');
+    base = await fs.readFile(file, 'utf-8');
   } catch {
     await ensureDataDir();
-    await fs.writeFile(MEMORY_FILE, DEFAULT_MEMORY, 'utf-8').catch(() => {});
-    base = DEFAULT_MEMORY;
+    await fs.writeFile(file, seed, 'utf-8').catch(() => {});
+    base = seed;
   }
   // Durable-memory read-through (chat-agent SITE phase): when cloud is
   // enabled, facts stored in Firestore are merged into the returned text
   // (cloud lines not already present are appended). Best-effort — a cloud
-  // failure never breaks the local read.
+  // failure never breaks the local read. Facts are scoped by pairing
+  // (S18-H3): a pairing only ever reads its own cloud facts.
   try {
     const dm = await import('./durableMemory.ts');
     if (dm.isCloudEnabled()) {
-      const facts = await dm.listFacts();
+      const facts = await dm.listFacts(owner);
       const extra = facts
         .map((f) => (f.text || '').trim())
         .filter((t) => t && !base.includes(t));
@@ -78,15 +99,19 @@ export async function readUserMemory(): Promise<string> {
   return base;
 }
 
-export async function appendUserMemory(line: string): Promise<void> {
+export async function appendUserMemory(line: string, ownerKey?: string): Promise<void> {
   const clean = (line || '').trim();
   if (!clean) return;
-  const current = await readUserMemory();
+  const owner = ownerKeyForPairing(ownerKey ?? null);
+  const file = memoryFileFor(owner);
+  const current = await readUserMemory(owner);
   if (current.includes(clean)) return; // already recorded
-  await fs.appendFile(MEMORY_FILE, `\n- ${clean}\n`, 'utf-8');
+  await fs.appendFile(file, `\n- ${clean}\n`, 'utf-8');
   // Durable-memory write-through (chat-agent SITE phase): the same fact is
   // also upserted to Firestore when cloud is enabled. Best-effort — a
-  // cloud failure never breaks the local save.
+  // cloud failure never breaks the local save. The fact is stamped with
+  // the caller's pairing (S18-H3) so it is never read into another
+  // pairing's turns.
   try {
     const dm = await import('./durableMemory.ts');
     if (dm.isCloudEnabled()) {
@@ -96,14 +121,16 @@ export async function appendUserMemory(line: string): Promise<void> {
         text: clean,
         createdAtMs: now,
         updatedAtMs: now,
+        pairing: owner,
       });
     }
   } catch { /* cloud unavailable — local save stands */ }
 }
 
-export async function setUserMemory(content: string): Promise<void> {
+export async function setUserMemory(content: string, ownerKey?: string): Promise<void> {
+  const owner = ownerKeyForPairing(ownerKey ?? null);
   await ensureDataDir();
-  await fs.writeFile(MEMORY_FILE, content, 'utf-8');
+  await fs.writeFile(memoryFileFor(owner), content, 'utf-8');
 }
 
 // ---------------------------------------------------------------------------
@@ -191,7 +218,11 @@ export async function updateChatSummary(sessionId: string, summary: string, upTo
   await fs.writeFile(chatPath(sessionId), JSON.stringify(chat, null, 2), 'utf-8').catch(() => {});
 }
 
-export async function listChats(): Promise<Array<{ id: string; title: string; updatedAt: number; messageCount: number; hasProject: boolean }>> {
+/** List stored chats, newest first. When ownerKey is given, only that
+ * pairing's chats are listed (S18-H1) — a pairing never learns another
+ * pairing's session ids. Without it, all chats are listed (legacy
+ * behaviour for internal callers that already own the session). */
+export async function listChats(ownerKey?: string): Promise<Array<{ id: string; title: string; updatedAt: number; messageCount: number; hasProject: boolean }>> {
   try {
     const files = await fs.readdir(CHATS_DIR);
     const out: Array<{ id: string; title: string; updatedAt: number; messageCount: number; hasProject: boolean }> = [];
@@ -208,7 +239,9 @@ export async function listChats(): Promise<Array<{ id: string; title: string; up
       } catch { /* skip corrupt files */ }
     }
     out.sort((a, b) => b.updatedAt - a.updatedAt);
-    return out;
+    if (ownerKey === undefined) return out;
+    const owned = new Set(filterOwnedSessionIds(out.map((c) => c.id), ownerKey === 'legacy' ? null : ownerKey));
+    return out.filter((c) => owned.has(c.id));
   } catch {
     return [];
   }
@@ -217,7 +250,10 @@ export async function listChats(): Promise<Array<{ id: string; title: string; up
 // ---------------------------------------------------------------------------
 // Projects
 // ---------------------------------------------------------------------------
-export async function listProjects(): Promise<Array<{ sessionId: string; title: string; updatedAt: number; files: number; sizeBytes: number; url: string }>> {
+/** List built projects, newest first. When ownerKey is given, only
+ * that pairing's projects are listed (S18-H5). Without it, all projects
+ * are listed (legacy behaviour for internal callers). */
+export async function listProjects(ownerKey?: string): Promise<Array<{ sessionId: string; title: string; updatedAt: number; files: number; sizeBytes: number; url: string }>> {
   const out: Array<{ sessionId: string; title: string; updatedAt: number; files: number; sizeBytes: number; url: string }> = [];
   let entries: string[] = [];
   try {
@@ -246,7 +282,9 @@ export async function listProjects(): Promise<Array<{ sessionId: string; title: 
     } catch { /* not a project dir (no index.html) */ }
   }
   out.sort((a, b) => b.updatedAt - a.updatedAt);
-  return out;
+  if (ownerKey === undefined) return out;
+  const owned = new Set(filterOwnedSessionIds(out.map((p) => p.sessionId), ownerKey === 'legacy' ? null : ownerKey));
+  return out.filter((p) => owned.has(p.sessionId));
 }
 
 /** L9: recursive file count + byte total for one project directory
@@ -303,8 +341,9 @@ async function copyDirRecursive(src: string, dest: string): Promise<number> {
 /** Clone / remix a project: copies projects/<sourceId>/ to a new project
  * dir and duplicates the stored chat (new id, title "Copy of …"). Works
  * for chat-only sessions too (no project dir → chat copy only). Returns
- * null when the source session does not exist at all. */
-export async function cloneProject(sourceId: string): Promise<{ sessionId: string; title: string; url: string | null; files: number } | null> {
+ * null when the source session does not exist at all. When ownerKey is
+ * given, the clone is claimed for that pairing (S18-H5). */
+export async function cloneProject(sourceId: string, ownerKey?: string): Promise<{ sessionId: string; title: string; url: string | null; files: number } | null> {
   const safe = safeSessionId(sourceId);
   const srcDir = path.join(PROJECTS_DIR, safe);
   const srcChat = await loadChat(safe);
@@ -312,6 +351,12 @@ export async function cloneProject(sourceId: string): Promise<{ sessionId: strin
   try { hasDir = (await fs.stat(srcDir)).isDirectory(); } catch { /* no project dir */ }
   if (!hasDir && !srcChat) return null;
   const newId = `${safe}-copy-${String(Date.now())}`.slice(0, 80);
+  // Claim the clone BEFORE any file exists for it: claimSession refuses
+  // sessions that already have stored data (they belong to legacy), so
+  // claiming after the copy would leave the clone legacy-owned.
+  if (ownerKey !== undefined) {
+    claimSession(newId, ownerKey);
+  }
   let files = 0;
   if (hasDir) {
     files = await copyDirRecursive(srcDir, path.join(PROJECTS_DIR, newId));
@@ -360,38 +405,35 @@ async function addProjectDirToZip(zip: AdmZip, dir: string, zipPrefix: string): 
   }
 }
 
-export async function exportBackup(): Promise<Buffer> {
+/** Backup / export (zip: the caller's memory + chats + projects).
+ * When ownerKey is given, only that pairing's chats/projects are
+ * included (S18-H5). Key material is NEVER in the zip: the old code
+ * bundled router-keys.json / .secrets.json / nexus-store.json /
+ * jobs.json, so one backup download handed over every API key — and
+ * the restore/import endpoint that justified it was never built. */
+export async function exportBackup(ownerKey?: string): Promise<Buffer> {
   const zip = new AdmZip();
-  const memory = await readUserMemory();
+  const memory = await readUserMemory(ownerKey);
   zip.addFile('memory.md', Buffer.from(memory, 'utf-8'));
   try {
     const chats = await fs.readdir(CHATS_DIR);
+    const owned = ownerKey === undefined
+      ? null
+      : new Set(filterOwnedSessionIds(
+          chats.filter((f) => f.endsWith('.json')).map((f) => f.slice(0, -'.json'.length)),
+          ownerKey === 'legacy' ? null : ownerKey,
+        ));
     for (const f of chats) {
       if (!f.endsWith('.json')) continue;
+      if (owned && !owned.has(f.slice(0, -'.json'.length))) continue;
       try {
         zip.addFile(`chats/${f}`, await fs.readFile(path.join(CHATS_DIR, f)));
       } catch { /* skip */ }
     }
   } catch { /* no chats yet */ }
-  const projects = await listProjects();
+  const projects = await listProjects(ownerKey);
   for (const p of projects) {
     await addProjectDirToZip(zip, path.join(PROJECTS_DIR, p.sessionId), `projects/${p.sessionId}`);
-  }
-  // D2 (partial): the backup now also includes the key material + job
-  // store, so a restore can bring back the whole server state.
-  // SECURITY: this zip contains API keys — it is only served by the
-  // auth-gated GET /api/backup route; never share the zip file itself.
-  // (The restore/import endpoint is NOT included — deferred to the morning.)
-  const keyMaterial: Array<[string, string]> = [
-    [path.join(DATA_DIR, 'router-keys.json'), 'keys/router-keys.json'],
-    [path.resolve(process.cwd(), '.secrets.json'), 'keys/secrets.json'],
-    [path.join(DATA_DIR, 'nexus-store.json'), 'keys/nexus-store.json'],
-    [path.join(DATA_DIR, 'jobs.json'), 'keys/jobs.json'],
-  ];
-  for (const [diskPath, zipPath] of keyMaterial) {
-    try {
-      zip.addFile(zipPath, await fs.readFile(diskPath));
-    } catch { /* not present yet — skip */ }
   }
   return zip.toBuffer();
 }
