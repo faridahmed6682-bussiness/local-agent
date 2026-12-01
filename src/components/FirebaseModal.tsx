@@ -32,6 +32,11 @@ export const FirebaseModal: React.FC<FirebaseModalProps> = ({ isOpen, onClose })
           if (isRecord(data)) {
             const projectId = asString(data.projectId);
             if (projectId) setProjectId(projectId);
+            const err = asString(data.error);
+            if (err) {
+              setIsError(true);
+              setStatusMessage(err);
+            }
           }
         })
         .catch(() => {});

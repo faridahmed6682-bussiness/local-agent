@@ -52,10 +52,10 @@ let fetchWrapped = false;
 /** Install the fetch wrapper (idempotent). Only same-origin /api/* calls
  * get the header; external fetches are untouched. */
 export function installServerAuthFetch(): void {
-  if (fetchWrapped || typeof window === 'undefined') return;
+  if (fetchWrapped || typeof window === 'undefined' || typeof window.fetch !== 'function') return;
   fetchWrapped = true;
   const origFetch = window.fetch.bind(window);
-  window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+  const wrappedFetch: typeof window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     let isApi = false;
     try {
@@ -84,4 +84,26 @@ export function installServerAuthFetch(): void {
     }
     return res;
   };
+
+  try {
+    const desc = Object.getOwnPropertyDescriptor(window, 'fetch');
+    if (desc && !desc.configurable) {
+      if (desc.writable || desc.set) {
+        window.fetch = wrappedFetch;
+      }
+      return;
+    }
+    // Use defineProperty rather than direct assignment so a getter-only
+    // fetch on Window or Window.prototype (e.g. iframe shims) is shadowed
+    // cleanly without throwing "which has only a getter".
+    Object.defineProperty(window, 'fetch', {
+      value: wrappedFetch,
+      writable: true,
+      configurable: true,
+      enumerable: desc?.enumerable ?? true,
+    });
+  } catch {
+    // Host runtime prevents overriding window.fetch; keep app booting and
+    // rely on the HttpOnly cookie set by /api/auth/pair.
+  }
 }

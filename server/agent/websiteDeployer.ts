@@ -469,7 +469,7 @@ export async function deployHtmlFile(
           }
           var cls = '';
           if (typeof node.className === 'string' && node.className) {
-            cls = node.className.split(/s+/).filter(function(c) { return c && /^[A-Za-z_-][A-Za-z0-9_-]*$/.test(c); })[0] || '';
+            cls = node.className.split(/\\s+/).filter(function(c) { return c && /^[A-Za-z_-][A-Za-z0-9_-]*$/.test(c); })[0] || '';
           }
           if (cls) seg += '.' + cls;
           var parent = node.parentElement;
@@ -489,7 +489,7 @@ export async function deployHtmlFile(
       }
       function annotationText(el) {
         var t = '';
-        try { t = (el.innerText || el.textContent || '').replace(/s+/g, ' ').trim(); } catch (e) {}
+        try { t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim(); } catch (e) {}
         return t.slice(0, 120);
       }
       function annotationClearHover() {

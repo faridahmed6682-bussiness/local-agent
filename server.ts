@@ -62,7 +62,7 @@ import {
   clearSystemLogs,
   type KeyConfig
 } from './server/agent/apiOrchestrator.ts';
-import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, setLiveSessionPaused, isPoolFullError, waitForWorkerReady, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies } from './server/agent/browserWorker.ts';
+import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, setLiveSessionPaused, isPoolFullError, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies } from './server/agent/browserWorker.ts';
 import { flushStoreSave } from './server/agent/nexusStore.ts';
 
 dotenv.config();
@@ -528,23 +528,10 @@ async function startServer() {
       res.status(400).json({ success: false, error: 'sessionId is required' });
       return;
     }
-    // Render Free worker sleeps after 15 min idle: wait for it to wake
-    // (up to 60 s) before the first frame attempt, so a cold start shows
-    // "waking up" in the Browser tab instead of an instant stream error.
-    // If it never wakes, fall through — the frame failures below surface
-    // the error, and the client retries with backoff. The close listener
-    // goes on first so a client that leaves during the wait is noticed.
-    let closed = false;
-    res.on('close', () => { closed = true; });
-    await waitForWorkerReady(60000);
-    // Client left while the worker was waking: don't start a stream on
-    // a dead response (the close listener above already set `closed`,
-    // which sendFrame honours). `res.destroyed` is the runtime signal —
-    // the `closed` flag reads as always-false to the linter here.
-    if (res.destroyed) return;
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
+    let closed = false;
     let failures = 0;
     // R-HIGH-2: the 600 ms interval could overlap getLiveFrame calls
     // (slow worker → concurrent frames, out-of-order writes, writes after
@@ -1084,10 +1071,10 @@ async function startServer() {
       // "not connected" — surface the failure so the UI can say the token
       // is unreadable and must be reconnected. (The read itself is a
       // cheap local decrypt attempt; it populates the error state.)
-      await readStoredGitHubToken();
+      const stored = await readStoredGitHubToken();
       const readError = getGitHubTokenReadError();
       if (readError) return res.json({ configured: false, error: readError });
-      const token = process.env.GITHUB_TOKEN;
+      const token = stored?.token || process.env.GITHUB_TOKEN;
       if (!token) return res.json({ configured: false });
       const octokit = new Octokit({ auth: token });
       const { data: user } = await octokit.rest.users.getAuthenticated();
@@ -1132,26 +1119,43 @@ async function startServer() {
       return res.status(403).json({ error: 'GitHub full sync is disabled by default (it force-pushes this service’s own code). Use the Deploy button / POST /api/deploy to push a built project instead. Set ALLOW_GITHUB_SYNC=true to re-enable it.' });
     }
     try {
-      const { token: clientToken, repoName, isPrivate = false, commitMessage = "Sync project from Nexus AI" } = req.body;
-      const token = clientToken || process.env.GITHUB_TOKEN;
+      const {
+        token: clientToken,
+        repoName: bodyRepoName,
+        repo: bodyRepo,
+        isPrivate = false,
+        commitMessage: bodyCommitMessage,
+        message: bodyMessage,
+      } = req.body || {};
+      const stored = await readStoredGitHubToken().catch(() => null);
+      const token = clientToken || stored?.token || process.env.GITHUB_TOKEN;
       if (!token) return res.status(401).json({ error: 'GitHub Personal Access Token is required.' });
-      if (!repoName) return res.status(400).json({ error: 'Repository name is required.' });
+      const rawRepo = String(bodyRepoName || bodyRepo || '').trim().replace(/^\/+|\/+$/g, '');
+      if (!rawRepo) return res.status(400).json({ error: 'Repository name is required.' });
+      const commitMessage = String(bodyCommitMessage || bodyMessage || '').trim() || 'Sync project from Nexus AI';
 
       const octokit = new Octokit({ auth: token });
       const { data: user } = await octokit.rest.users.getAuthenticated();
 
+      const repoParts = rawRepo.split('/').filter(Boolean);
+      if (repoParts.length > 2 || !repoParts.every((p) => /^[A-Za-z0-9_.-]+$/.test(p))) {
+        return res.status(400).json({ error: 'Invalid repository name. Use "repo" or "owner/repo".' });
+      }
+      const targetOwner = repoParts.length === 2 ? repoParts[0] : user.login;
+      const targetRepo = repoParts.length === 2 ? repoParts[1] : repoParts[0];
+
       // Check if repo already exists, if not, create it
-      let repoUrl = `https://github.com/${user.login}/${repoName}`;
+      let repoUrl = `https://github.com/${targetOwner}/${targetRepo}`;
       try {
         const { data: repo } = await octokit.rest.repos.get({
-          owner: user.login,
-          repo: repoName
+          owner: targetOwner,
+          repo: targetRepo
         });
         repoUrl = repo.html_url;
       } catch (e: any) {
-        if (e.status === 404) {
+        if (e.status === 404 && targetOwner.toLowerCase() === user.login.toLowerCase()) {
           const { data: newRepo } = await octokit.rest.repos.createForAuthenticatedUser({
-            name: repoName,
+            name: targetRepo,
             private: isPrivate,
             description: "Built and synced with Nexus AI",
             auto_init: false
@@ -1182,7 +1186,7 @@ async function startServer() {
       // Configure remote and push (the token rides in the remote URL as an
       // argv value — never through a shell — and is stored in .git/config
       // exactly as before; this endpoint stays disabled by default).
-      const remoteUrl = `https://x-access-token:${token}@github.com/${user.login}/${repoName}.git`;
+      const remoteUrl = `https://x-access-token:${token}@github.com/${targetOwner}/${targetRepo}.git`;
       await execFilePromise('git', ['remote', 'remove', 'origin'], { cwd: process.cwd() }).catch(() => {});
       await execFilePromise('git', ['remote', 'add', 'origin', remoteUrl], { cwd: process.cwd() });
       const { stdout, stderr } = await execFilePromise('git', ['push', '-u', 'origin', 'main', '--force'], { cwd: process.cwd() });
@@ -1216,7 +1220,8 @@ async function startServer() {
         config: status.connected ? { projectId: status.projectId, authDomain: status.authDomain, storageBucket: status.storageBucket } : null,
         projectId: status.projectId || null,
         hasRules,
-        hasSdk
+        hasSdk,
+        ...(status.error ? { error: status.error } : {}),
       });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -1282,6 +1287,9 @@ async function startServer() {
         const status = await getFirebaseStatus();
         if (status.connected && status.projectId === projectId) {
           return res.json({ success: true, message: `Firebase already connected (project: ${projectId}).`, projectId });
+        }
+        if (status.error) {
+          return res.status(400).json({ error: status.error });
         }
         return res.status(400).json({ error: `Firebase is not connected for project "${projectId}". Click "Connect Firebase" and paste the Firebase web config (or google-services.json) first — the API key is needed to connect.` });
       }

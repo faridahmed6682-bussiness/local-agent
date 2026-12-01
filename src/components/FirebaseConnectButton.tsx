@@ -14,6 +14,7 @@ interface FirebaseConnectionState {
   connected: boolean;
   projectId?: string;
   authDomain?: string;
+  error?: string;
 }
 
 /** Narrow an unknown JSON value to a plain object. */
@@ -39,7 +40,14 @@ export const FirebaseConnectButton: React.FC = () => {
     try {
       const r = await fetch('/api/firebase/connection');
       const data: unknown = await r.json();
-      setConn(data as FirebaseConnectionState);
+      if (isRecord(data)) {
+        setConn({
+          connected: data.connected === true,
+          projectId: typeof data.projectId === 'string' ? data.projectId : undefined,
+          authDomain: typeof data.authDomain === 'string' ? data.authDomain : undefined,
+          error: typeof data.error === 'string' ? data.error : undefined,
+        });
+      }
     } catch {
       /* best-effort probe — a failed refresh leaves the previous state */
     }
@@ -102,12 +110,14 @@ export const FirebaseConnectButton: React.FC = () => {
   return (
     <>
       <button
-        onClick={() => { setOpen(true); setError(null); }}
-        className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-semibold transition-all border border-slate-700"
-        title="Connect Firebase — one time, then every project gets Firebase in one click"
+        onClick={() => { setOpen(true); setError(conn?.error ?? null); }}
+        className={`flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-semibold transition-all border ${
+          conn?.error ? 'border-rose-500/60' : 'border-slate-700'
+        }`}
+        title={conn?.error || 'Connect Firebase — one time, then every project gets Firebase in one click'}
       >
-        <Flame className="w-3.5 h-3.5 text-amber-400" />
-        <span className="hidden sm:inline">Connect Firebase</span>
+        <Flame className={`w-3.5 h-3.5 ${conn?.error ? 'text-rose-400' : 'text-amber-400'}`} />
+        <span className="hidden sm:inline">{conn?.error ? 'Reconnect Firebase' : 'Connect Firebase'}</span>
       </button>
       {open && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={() => { setOpen(false); }}>

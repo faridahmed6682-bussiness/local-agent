@@ -134,13 +134,13 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({ isOpen, onClos
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           token: token.trim() || undefined,
-          repo: repo.trim(),
-          message: commitMessage.trim(),
+          repoName: repo.trim(),
+          commitMessage: commitMessage.trim() || undefined,
         }),
       });
       const data: unknown = await res.json();
       if (res.ok && isRecord(data) && data.success === true) {
-        setStatusMessage(`Successfully synced with ${repo}!`);
+        setStatusMessage(asString(data.message) || `Successfully synced with ${repo}!`);
       } else {
         setIsError(true);
         setStatusMessage(errorField(data, 'Failed to sync with GitHub'));

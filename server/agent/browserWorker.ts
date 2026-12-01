@@ -318,23 +318,6 @@ export async function pingWorker(): Promise<boolean> {
   }
 }
 
-/** Wake-before-connect for the Render Free worker: it sleeps after 15 min
- * idle, so the first call after a lull fails while the instance boots
- * (cold start ~30-60 s). Poll /health until it answers ok, up to
- * `timeoutMs` (default 90 s) — the caller's stream/session then proceeds
- * instead of failing fast. Returns true when the worker answered, false
- * on timeout (or when the worker is not configured — no pointless wait).
- * Never throws. */
-export async function waitForWorkerReady(timeoutMs = 90000, intervalMs = 5000): Promise<boolean> {
-  if (!getWorkerConfig()) return false;
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    if (await pingWorker()) return true;
-    if (Date.now() >= deadline) return false;
-    await new Promise((resolve) => { setTimeout(resolve, intervalMs); });
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Live browser sessions (Muse-like Browser tab) — the worker half exposes:
 //   POST /api/live/start, POST /api/live/:id/action, POST /api/live/:id/input,
@@ -360,10 +343,6 @@ export async function startLiveSession(
 ): Promise<LiveSessionInfo> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
-  // Render Free sleeps after 15 min idle — wake it first (up to 90 s)
-  // instead of failing this first call while the instance boots.
-  const ready = await waitForWorkerReady();
-  if (!ready) throw new Error('Browser worker did not wake up in time — please try again in a moment.');
   let body: unknown;
   try {
     body = await workerFetch(cfg, cfg.primaryUrl, '/api/live/start', {

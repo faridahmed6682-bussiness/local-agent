@@ -247,6 +247,11 @@ export async function testFirebaseConfig(config: FirebaseWebConfig): Promise<{ o
 // ---------------------------------------------------------------------------
 // Store / status / disconnect
 // ---------------------------------------------------------------------------
+let lastConfigReadError: string | null = null;
+export function getFirebaseConfigReadError(): string | null {
+  return lastConfigReadError;
+}
+
 export async function storeFirebaseConfig(config: FirebaseWebConfig): Promise<{ projectId: string; verified: boolean; warning?: string }> {
   if (!/^AIza[0-9A-Za-z_-]{35}$/.test(config.apiKey)) {
     throw new Error('The API key does not look like a Firebase web API key (it should start with "AIza" and be 39 characters).');
@@ -260,6 +265,7 @@ export async function storeFirebaseConfig(config: FirebaseWebConfig): Promise<{ 
   }
   await fs.mkdir(DATA_DIR, { recursive: true });
   await fs.writeFile(CONFIG_FILE, JSON.stringify({ encrypted: await encryptConfig(config) }, null, 2), 'utf-8');
+  lastConfigReadError = null;
   return {
     projectId: config.projectId,
     verified: test.ok,
@@ -268,26 +274,47 @@ export async function storeFirebaseConfig(config: FirebaseWebConfig): Promise<{ 
 }
 
 export async function readFirebaseConfig(): Promise<FirebaseWebConfig | null> {
+  let raw: string;
   try {
-    const raw = await fs.readFile(CONFIG_FILE, 'utf-8');
+    raw = await fs.readFile(CONFIG_FILE, 'utf-8');
+  } catch (err: unknown) {
+    const code = isRecord(err) && typeof err.code === 'string' ? err.code : '';
+    if (code === 'ENOENT') {
+      lastConfigReadError = null;
+      return null;
+    }
+    lastConfigReadError = 'Stored Firebase config file could not be read. Reconnect Firebase.';
+    console.error('[firebase] Stored Firebase config file could not be read:', err);
+    return null;
+  }
+  try {
     const parsed: unknown = JSON.parse(raw);
-    if (!isRecord(parsed)) return null;
-    const encrypted = parsed.encrypted;
-    if (typeof encrypted !== 'string' || !encrypted) return null;
-    return await decryptConfig(encrypted);
-  } catch {
+    if (!isRecord(parsed) || typeof parsed.encrypted !== 'string' || !parsed.encrypted) {
+      throw new Error('Malformed encrypted config file');
+    }
+    const config = await decryptConfig(parsed.encrypted);
+    lastConfigReadError = null;
+    return config;
+  } catch (err: unknown) {
+    lastConfigReadError = 'Stored Firebase config could not be decrypted (key changed or file corrupt). Reconnect Firebase.';
+    console.error('[firebase] Stored Firebase config is unreadable — decryption failed:', err);
     return null;
   }
 }
 
 /** Connected status — projectId/authDomain ONLY, never the API key. */
-export async function getFirebaseStatus(): Promise<{ connected: boolean; projectId?: string; authDomain?: string; storageBucket?: string }> {
+export async function getFirebaseStatus(): Promise<{ connected: boolean; projectId?: string; authDomain?: string; storageBucket?: string; error?: string }> {
   const config = await readFirebaseConfig();
-  if (!config) return { connected: false };
+  if (!config) {
+    return lastConfigReadError
+      ? { connected: false, error: lastConfigReadError }
+      : { connected: false };
+  }
   return { connected: true, projectId: config.projectId, authDomain: config.authDomain, storageBucket: config.storageBucket };
 }
 
 export async function deleteFirebaseConfig(): Promise<void> {
+  lastConfigReadError = null;
   await fs.rm(CONFIG_FILE, { force: true }).catch(() => {});
 }
 
@@ -364,7 +391,13 @@ export async function addFirebaseToProject(sessionId?: string): Promise<{
 }> {
   const config = await readFirebaseConfig();
   if (!config) {
-    return { success: false, projectId: '', filesWritten: [], needsInstall: false, error: 'Firebase is not connected yet. Click "Connect Firebase" once and paste the Firebase web config (or google-services.json), then try again.' };
+    return {
+      success: false,
+      projectId: '',
+      filesWritten: [],
+      needsInstall: false,
+      error: lastConfigReadError || 'Firebase is not connected yet. Click "Connect Firebase" once and paste the Firebase web config (or google-services.json), then try again.',
+    };
   }
   const dirName = sessionId ? `projects/${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}` : 'projects';
   const dir = path.resolve(process.cwd(), dirName);
@@ -427,7 +460,7 @@ export async function deployFirebaseHosting(sessionId?: string): Promise<
 > {
   const config = await readFirebaseConfig();
   if (!config) {
-    return { status: 'error', projectId: '', error: 'Firebase is not connected yet. Click "Connect Firebase" first.' };
+    return { status: 'error', projectId: '', error: lastConfigReadError || 'Firebase is not connected yet. Click "Connect Firebase" first.' };
   }
   const token = process.env.FIREBASE_TOKEN || '';
   if (!token) {

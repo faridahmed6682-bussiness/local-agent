@@ -2503,7 +2503,7 @@ export async function executeServerTool(
         const freeLlmKey = (process.env.FREE_LLM_API_KEY || '').trim();
         if (freeLlmKey) {
           try {
-            const base = (process.env.FREE_LLM_API_URL || 'http://localhost:3001/v1')
+            const base = (process.env.FREE_LLM_API_URL || `http://127.0.0.1:${process.env.PORT || '3000'}/v1`)
               .trim().replace(/\/+$/, '').replace(/\/chat\/completions$/, '');
             const imgEndpoint = `${base}/images/generations`;
             const imgRes = await fetch(imgEndpoint, {

@@ -87,7 +87,7 @@ export function checkServerAuthToken(presented: string): boolean {
 
 function parseCookies(req: Request): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const part of req.headers.cookie || ''.split(';')) {
+  for (const part of (req.headers.cookie || '').split(';')) {
     const idx = part.indexOf('=');
     if (idx === -1) continue;
     // R-LOW-3: an undecodable cookie value (bad % escape) used to throw
