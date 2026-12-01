@@ -505,16 +505,16 @@ and restores it afterwards.
 | Phase 5 project budgets: shared-project skip (300+200), unlabeled independence, `saveSecrets`/`loadSecrets` label round-trip, rehydrate-from-disk project map, success-bump without rehydrate, label validation | `scripts/failover-p5b-proof.mts` — `npx tsx scripts/failover-p5b-proof.mts` | **9** (8 `ok('…')` + 1 standalone `passed++`) |
 | Verify-on-save (§3.1) + router-side 401 disable (§3.2) | `scripts/failover-p4a-proof.mts` | 6 numbered items in its header (verify helpers, `verifyRouterKey`, bulk sync, router 401 disable incl. secrets-pool keys, 429-does-not-disable) |
 | Orchestrator-side 401 disable + re-enable on successful test + normal-success-does-not-re-enable | `scripts/failover-p4b-proof.mts` | 5 numbered items in its header |
-| Parallel build: plan splitting, distinct-key assignment, real time-overlap, per-part merge, fail-soft, router key pinning (§6) | `scripts/parallel-build-proof.mts` | **15** |
+| Parallel build: plan splitting, distinct-key assignment, real time-overlap, per-part merge, fail-soft, router key pinning (§6) | `scripts/parallel-build-proof.mts` | **16** (15 + 1 integration test: assignment leases visible to the holder, hidden without one, released after) |
 | Lease contract: acquire / second-holder blocked / refresh / release / foreign-release no-op / expiry / restart survival / TTL | `scripts/failover-p6a-proof.mts` | **12** |
 | Router lease exclusion + holder threading: exclusion, own-holder keep, expired lease kept, pin fallthrough, pin own-holder served first, gate respects holder | `scripts/failover-p6b-proof.mts` | **6** |
 | Parallel-build leases + ledger keyName + cap: leases held during the run and released after (incl. throwing coder), keyName on ledger steps, cap default 4 / env 1..8 | `scripts/failover-p6c-proof.mts` | **5** |
 | Router byKey attribution: per-prefix entries, legacy file gains byKey | `scripts/failover-p7b-proof.mts` | **5** |
 | Phase 9 forced-429 rotation: 429 parks ~65 s as cooldown/rpm (not disabled), next call goes straight to key 2, park survives | `scripts/failover-p9a-proof.mts` | **6** |
 | Phase 9 RPD park: cooldown/rpd with midnight-Pacific reset, both paths skip the parked key, park survives restart | `scripts/failover-p9b-proof.mts` | **9** |
-| Phase 9 lease exclusivity: leased key unselectable, release restores it, pinned route serves again | `scripts/failover-p9c-proof.mts` | **4/7** — 3 known failures on a base without the p6b/p6c lease-exclusion behavior; green at integration |
+| Phase 9 lease exclusivity: leased key unselectable, release restores it, pinned route serves again | `scripts/failover-p9c-proof.mts` | **7** (4/7 on its own base — the 3 lease-exclusion checks needed the p6b/p6c behaviour; green at integration) |
 | Phase 9 router budget-skip: boundary 499 serves, 300+200 both skipped, route serves via the other-project key, unlabeled 500 skipped, keyless throws NO_PROVIDER_KEYS | `scripts/failover-p9d-proof.mts` | **5** |
-| Phase 9 attribution: ledger keyName stored; byKey per serving prefix; legacy file gains byKey | `scripts/failover-p9e-proof.mts` | **1/3** — 2 known failures on a base without the Phase 7 byKey work; green at integration |
+| Phase 9 attribution: ledger keyName stored; byKey per serving prefix; legacy file gains byKey | `scripts/failover-p9e-proof.mts` | **3** (1/3 on its own base — the 2 byKey checks needed the Phase 7 work; green at integration) |
 | Phase 9 RPM/TPM cooldown: Retry-After 30 parks ~65 s (65 s floor), clamped key stays in the pool | `scripts/failover-p9f-proof.mts` | **11** |
 | Planner single cheap call (not failover, listed to avoid confusion) | `scripts/step9-omo-proof.mts` | 5 numbered items; proves the `omo_coordinate` planner call, not key behavior |
 
@@ -558,12 +558,17 @@ and restores it afterwards.
 4. **The `custom` provider preset still points at retired GitHub
    Models** (§7) — `models.inference.ai.azure.com` / `gpt-4o-mini`
    will fail for anyone who selects it.
-5. **Integration is the remaining step:** the piece branches are all
-   committed locally and verified on their own bases, but the p9c
-   (3 checks) and p9e (2 checks) known failures only go green once
-   the p6b/p6c and p7 branches are merged into `feat/failover-p5-full`
-   and every harness is re-run there. Nothing is pushed or merged to
-   main until the user's push-together signal.
+5. **Integration is DONE and verified:** all piece branches are merged
+   into `feat/failover-p5-full` (head `7c75ac0` + integration fixes) and
+   every harness is green there (failover-proof 37, p5b 9,
+   parallel-build-proof 16, p6a 12, p6b 6, p6c 5, p7b 5, p9a 6, p9b 9,
+   p9c 7, p9d 5, p9e 3, p9f 11; tsc 0; build clean; eslint delta 0).
+   Nothing is pushed or merged to main until the user's push-together
+   signal. Two integration interactions were found and fixed in the
+   proof harnesses (no production change): a direct `assignDistinctKeys`
+   caller must release its leases (or share the run holder), and the
+   p9e drill had to wait out the 5 s debounced usage save and use the
+   real top-level usage-file shape.
 
 ---
 
