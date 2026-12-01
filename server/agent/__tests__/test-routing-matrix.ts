@@ -17,8 +17,9 @@
 //   A. The instruction carries the routing matrix section, with the
 //      reconciled wordings (max 2 repair rounds, no dev-server process,
 //      local SQLite, Google Workspace "not configured", browse_resume
-//      carries no cookies, delete_dir guarded) — and NOT the user's
-//      original "max 3 repair cycles" wording.
+//      harvests the solved tab's cookies (Phase 4 — the old "carries
+//      no cookies" caveat is gone by design), delete_dir guarded) — and
+//      NOT the user's original "max 3 repair cycles" wording.
 //   B. Every skill/tool name referenced inside the matrix section resolves:
 //      skills in CODING_SKILLS_REGISTRY, tools in CORE_TOOL_NAMES.
 //      CORE_TOOL_NAMES is exactly 93 (the matrix text says 93 — the two
@@ -94,7 +95,12 @@ await check('honest caveats present', () => {
   assert.ok(matrix.includes('LOCAL SQLite'), 'cloudsql_execute_sql must be labelled LOCAL SQLite');
   assert.ok(matrix.includes('.nexus_local.db'), 'matrix must name the local SQLite file');
   assert.ok(matrix.includes('not configured'), 'Google Workspace tools must carry the "not configured" caveat');
-  assert.ok(matrix.includes('does not carry cookies over'), 'browse_resume must carry the no-cookies caveat');
+  // Phase 4: browse_resume DOES carry cookies now — it harvests the
+  // solved live tab's cookies. The old "does not carry cookies over"
+  // caveat is gone by design; the residual honest limit is that with
+  // no live tab open it resumes with nothing.
+  assert.ok(matrix.includes('harvests that tab\'s cookies so the job resumes signed in'), 'browse_resume must say it harvests the solved tab\u2019s cookies');
+  assert.ok(!matrix.includes('does not carry cookies over'), 'the matrix must NOT carry the stale no-cookies caveat');
   assert.ok(matrix.includes('guarded'), 'delete_dir must be described as guarded');
 });
 
