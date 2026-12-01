@@ -1,13 +1,24 @@
 // Voice input (Bengali-first): push-to-talk in the PWA.
 // Speech-to-text via the browser's built-in recognition where available
 // (bn-BD), otherwise MediaRecorder -> free Groq Whisper (/api/voice/transcribe).
-// The agent replies in text.
+// The agent replies in text, and — voice calling Slice A — spoken back
+// through POST /api/voice/speak (see voiceTtsPlayer.ts): the mic button
+// gains a speaking state (tap to stop playback) and a mute toggle for
+// auto-played replies. STT behaviour is otherwise unchanged.
 import React, { useState, useRef } from 'react';
-import { Mic, Loader2, Square } from 'lucide-react';
+import { Mic, Loader2, Square, Volume2, VolumeX } from 'lucide-react';
+import { ensureAudioContext } from './voiceTtsPlayer';
 
 interface VoiceInputProps {
   onTranscript: (text: string) => void;
   disabled?: boolean;
+  /** A reply is being spoken back (shared player state, owned by App). */
+  speaking?: boolean;
+  /** Tap-while-speaking stops playback instead of starting recording. */
+  onStopSpeaking?: () => void;
+  /** Auto-play of spoken replies is muted. */
+  voiceMuted?: boolean;
+  onToggleVoiceMute?: () => void;
 }
 
 /** Web Speech API (Chrome-only, webkit-prefixed) — typed structurally
@@ -73,7 +84,14 @@ function errorMessage(err: unknown): string {
   return 'Unknown error';
 }
 
-export const VoiceInput: React.FC<VoiceInputProps> = ({ onTranscript, disabled }) => {
+export const VoiceInput: React.FC<VoiceInputProps> = ({
+  onTranscript,
+  disabled,
+  speaking = false,
+  onStopSpeaking,
+  voiceMuted = false,
+  onToggleVoiceMute,
+}) => {
   const [state, setState] = useState<'idle' | 'listening' | 'transcribing' | 'error'>('idle');
   const [error, setError] = useState('');
   const recorderRef = useRef<MediaRecorder | null>(null);
@@ -108,8 +126,15 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({ onTranscript, disabled }
   };
 
   const start = async () => {
+    // Speaking state: tapping the mic stops the spoken reply (End),
+    // it never starts a second recording over playback.
+    if (speaking) { onStopSpeaking?.(); return; }
     if (state === 'listening' || state === 'transcribing') { stopAll(); setState('idle'); return; }
     setError('');
+    // Warm the shared AudioContext on this tap gesture — browsers block
+    // autoplay otherwise, and the spoken reply arrives later, outside
+    // any gesture. Harmless when playback is never used.
+    ensureAudioContext();
     const win = window as unknown as WindowWithSpeechRecognition;
     const SR = win.SpeechRecognition || win.webkitSpeechRecognition;
     if (SR) {
@@ -158,7 +183,7 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({ onTranscript, disabled }
   // C-MED-10: recognition errors render VISIBLY near the button (a bubble
   // above it), not in an sr-only span nobody can see.
   return (
-    <div className="relative shrink-0">
+    <div className="relative shrink-0 flex items-center gap-1.5">
       {error && state === 'error' && (
         <div className="absolute bottom-full right-0 mb-2 w-56 z-50 px-3 py-2 bg-rose-950/95 border border-rose-500/40 rounded-xl text-[11px] text-rose-200 leading-snug shadow-2xl">
           {error}
@@ -170,17 +195,41 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({ onTranscript, disabled }
           </button>
         </div>
       )}
+      {onToggleVoiceMute && (
+        <button
+          onClick={() => { onToggleVoiceMute(); }}
+          disabled={disabled}
+          title={voiceMuted ? 'Voice replies muted — tap to hear replies spoken' : 'Voice replies on — tap to mute spoken replies'}
+          className="p-2.5 rounded-xl transition-all flex items-center justify-center min-w-[44px] bg-slate-800 hover:bg-slate-700 disabled:opacity-50"
+        >
+          {voiceMuted ? (
+            <VolumeX className="w-5 h-5 text-slate-400" />
+          ) : (
+            <Volume2 className="w-5 h-5 text-white" />
+          )}
+        </button>
+      )}
       <button
         onClick={() => void start()}
         disabled={disabled}
-        title={state === 'listening' ? 'Tap to stop recording' : 'Voice input (Bengali) — tap and speak'}
+        title={
+          speaking
+            ? 'Speaking — tap to stop'
+            : state === 'listening'
+              ? 'Tap to stop recording'
+              : 'Voice input (Bengali) — tap and speak'
+        }
         className={`p-2.5 rounded-xl transition-all flex items-center justify-center min-w-[44px] ${
-          state === 'listening' ? 'bg-rose-600 hover:bg-rose-500' : 'bg-slate-800 hover:bg-slate-700'
+          speaking
+            ? 'bg-indigo-600 hover:bg-indigo-500 animate-pulse'
+            : state === 'listening'
+              ? 'bg-rose-600 hover:bg-rose-500'
+              : 'bg-slate-800 hover:bg-slate-700'
         } disabled:opacity-50`}
       >
         {state === 'transcribing' ? (
           <Loader2 className="w-5 h-5 text-white animate-spin" />
-        ) : state === 'listening' ? (
+        ) : state === 'listening' || speaking ? (
           <Square className="w-5 h-5 text-white" />
         ) : (
           <Mic className="w-5 h-5 text-white" />
