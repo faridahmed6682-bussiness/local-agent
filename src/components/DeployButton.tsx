@@ -28,6 +28,11 @@ interface DeployJob {
   error?: string;
 }
 
+interface DeployStartResponse {
+  jobId: string;
+  error?: string;
+}
+
 const TERMINAL = new Set(['live', 'triggered', 'setup-needed', 'error']);
 
 export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionId }) => {
@@ -53,7 +58,7 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
   const rememberLiveUrl = (url?: string | null) => {
     if (!url) return;
     setLastLiveUrl(url);
-    try { localStorage.setItem(liveUrlKey, url); } catch {}
+    try { localStorage.setItem(liveUrlKey, url); } catch { /* ignore */ }
   };
   const copyLiveUrl = (url: string) => {
     navigator.clipboard.writeText(url).then(() => {
@@ -87,35 +92,36 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
   const loadStatus = async () => {
     try {
       const r = await fetch('/api/deploy/status');
-      if (!r.ok) throw new Error(`Deploy status check failed (HTTP ${r.status})`);
-      setStatus(await r.json());
+      if (!r.ok) throw new Error(`Deploy status check failed (HTTP ${String(r.status)})`);
+      setStatus((await r.json()) as DeployStatus);
       setStatusError(null);
-    } catch (e: any) {
-      setStatusError(e?.message || "Couldn't check deploy status.");
+    } catch (e: unknown) {
+      setStatusError(e instanceof Error ? e.message : "Couldn't check deploy status.");
     }
   };
 
   useEffect(() => {
     if (open) {
-      loadStatus();
-      try { setLastLiveUrl(localStorage.getItem(liveUrlKey)); } catch {}
+      void loadStatus();
+      try { setLastLiveUrl(localStorage.getItem(liveUrlKey)); } catch { /* ignore */ }
     }
     return () => { if (timer.current) clearInterval(timer.current); };
   }, [open ]);
 
   const poll = (jobId: string) => {
     if (timer.current) clearInterval(timer.current);
-    timer.current = setInterval(async () => {
+    const tick = async () => {
       try {
         const r = await fetch(`/api/deploy/${jobId}`);
-        const j = await r.json();
+        const j = (await r.json()) as DeployJob;
         setJob(j);
         rememberLiveUrl(j.liveUrl);
         if (TERMINAL.has(j.stage)) {
           if (timer.current) clearInterval(timer.current);
         }
-      } catch {}
-    }, 2000);
+      } catch { /* ignore */ }
+    };
+    timer.current = setInterval(() => { void tick(); }, 2000);
   };
 
   const deploy = async () => {
@@ -130,15 +136,15 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionId: sessionId || undefined, repo: repo.trim(), branch }),
       });
-      const data = await res.json();
+      const data = (await res.json()) as DeployStartResponse;
       if (!res.ok) throw new Error(data.error || 'Deploy failed to start');
       const r = await fetch(`/api/deploy/${data.jobId}`);
-      const j = await r.json();
+      const j = (await r.json()) as DeployJob;
       setJob(j);
       rememberLiveUrl(j.liveUrl);
       if (!TERMINAL.has(j.stage)) poll(data.jobId);
-    } catch (e: any) {
-      setError(e.message);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Deploy failed');
     } finally {
       setLoading(false);
     }
@@ -206,7 +212,7 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
             />
 
             <button
-              onClick={deploy}
+              onClick={() => void deploy()}
               // C-LOW-13: only disable when we KNOW GitHub isn't connected.
               // When the status check itself failed (status null), the
               // button stays usable — the server reports setup-needed
