@@ -244,7 +244,6 @@ var Blog = (function () {
     if (!m) return '';
     try { return decodeURIComponent(m[1].replace(/\\+/g, ' ')); } catch (e) { return m[1]; }
   }
-`;
   // ---- Comments (on-device only) ----
   function getComments(slug) {
     var all = readStore(commentsKey());
@@ -426,7 +425,7 @@ var Blog = (function () {
     if (!comments.length) { list.innerHTML = '<p class="note">' + esc(t('noCommentsYet')) + '</p>'; return; }
     var html = '';
     comments.forEach(function (c, i) {
-      html += '<div class="comment"><b>' + esc(c.name) + '</b><p>' + esc(c.text) + '</p><button onclick="Blog.deleteComment(\\'' + slug.replace(/'/g, '') + '\\', ' + i + ');Blog.renderComments(\\'' + slug.replace(/'/g, '') + '\\');">✕</button></div>';
+      html += '<div class="comment"><b>' + esc(c.name) + '</b><p>' + esc(c.text) + '</p><button onclick="Blog.deleteComment(&#39;' + slug + '&#39;, ' + i + ');Blog.renderComments(&#39;' + slug + '&#39;);">✕</button></div>';
     });
     list.innerHTML = html;
   }
@@ -437,7 +436,7 @@ var Blog = (function () {
     if (!posts.length) { box.innerHTML = '<p class="note">' + esc(t('noResults')) + '</p>'; return; }
     var html = '';
     posts.forEach(function (p) {
-      html += '<div class="row"><span>' + esc(p.emoji || '✍️') + ' ' + esc(p.title) + ' <small>(' + esc(catLabel(p.cat)) + ' • ' + esc(p.date) + ')</small></span><span><button onclick="editPost(\\'' + p.slug.replace(/'/g, '') + '\\')">' + esc(t('editPost')) + '</button> <button onclick="deletePost(\\'' + p.slug.replace(/'/g, '') + '\\')">' + esc(t('delete')) + '</button></span></div>';
+      html += '<div class="row"><span>' + esc(p.emoji || '✍️') + ' ' + esc(p.title) + ' <small>(' + esc(catLabel(p.cat)) + ' • ' + esc(p.date) + ')</small></span><span><button onclick="editPost(&#39;' + p.slug + '&#39;)">' + esc(t('editPost')) + '</button> <button onclick="deletePost(&#39;' + p.slug + '&#39;)">' + esc(t('delete')) + '</button></span></div>';
     });
     box.innerHTML = html;
   }
