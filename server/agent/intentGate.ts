@@ -57,10 +57,10 @@ type HistoryTurn = { role?: string; parts?: Array<{ text?: string } | string>; t
 function historyText(h: HistoryTurn[]): string {
   return h
     .map((m) => {
-      if (typeof m?.text === 'string') return m.text;
-      if (typeof m?.content === 'string') return m.content;
-      if (Array.isArray(m?.parts)) {
-        return m.parts.map((p) => (typeof p === 'string' ? p : p?.text || '')).join('\n');
+      if (typeof m.text === 'string') return m.text;
+      if (typeof m.content === 'string') return m.content;
+      if (Array.isArray(m.parts)) {
+        return m.parts.map((p) => (typeof p === 'string' ? p : p.text || '')).join('\n');
       }
       return '';
     })
@@ -70,7 +70,7 @@ function historyText(h: HistoryTurn[]): string {
 function historyHasToolActivity(h: HistoryTurn[]): boolean {
   const t = historyText(h);
   // Tool calls, file writes, or the agent asking a question / proposing a plan.
-  return /tool_call|write_to_file|replace_file_content|\[TOOL EXECUTION RESULTS\]|ask_question|plan[:\-]|ধাপ|পরিকল্পনা/i.test(t);
+  return /tool_call|write_to_file|replace_file_content|\[TOOL EXECUTION RESULTS\]|ask_question|plan[:-]|ধাপ|পরিকল্পনা/i.test(t);
 }
 
 function historyEndsWithQuestion(h: HistoryTurn[]): boolean {

@@ -14,4 +14,6 @@ installServerAuthFetch();
 
 // Top-level error boundary (C-HIGH-2): a bad message render must never
 // whitescreen the whole app again.
-createRoot(document.getElementById('root')!).render(<ErrorBoundary><App /><ServerLock /></ErrorBoundary>);
+const rootEl = document.getElementById('root');
+if (!rootEl) throw new Error('Root element #root not found');
+createRoot(rootEl).render(<ErrorBoundary><App /><ServerLock /></ErrorBoundary>);

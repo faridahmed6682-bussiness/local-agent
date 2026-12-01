@@ -40,14 +40,14 @@ function check(ok: boolean, label: string) {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}`);
 }
 
-console.log(`Templates: ${STATIC_TEMPLATES.length}`);
-check(STATIC_TEMPLATES.length >= 8, `at least 8 templates (have ${STATIC_TEMPLATES.length})`);
+console.log(`Templates: ${String(STATIC_TEMPLATES.length)}`);
+check(STATIC_TEMPLATES.length >= 8, `at least 8 templates (have ${String(STATIC_TEMPLATES.length)})`);
 const ids = new Set<string>();
 for (const t of STATIC_TEMPLATES) {
   check(!ids.has(t.id), `${t.id}: id is unique`);
   ids.add(t.id);
   check(isCompleteHtml(t.html), `${t.id}: complete standalone HTML document`);
-  check(t.html.length > 2000, `${t.id}: substantial content (${t.html.length} chars)`);
+  check(t.html.length > 2000, `${t.id}: substantial content (${String(t.html.length)} chars)`);
   for (const needle of BANNED) {
     check(!t.html.includes(needle), `${t.id}: no banned content ${JSON.stringify(needle)}`);
   }
@@ -72,13 +72,13 @@ if (base) {
         sessionId,
       }),
     });
-    check(res.ok, `${t.id}: file-write HTTP ${res.status}`);
+    check(res.ok, `${t.id}: file-write HTTP ${String(res.status)}`);
     const data = await res.json().catch(() => ({}));
     check(data?.success === true, `${t.id}: file-write success:true`);
     check(typeof data?.previewUrl === 'string' && data.previewUrl.includes(sessionId), `${t.id}: PWA deploy returned session previewUrl`);
     check(typeof data?.deployedHtml === 'string' && data.deployedHtml.includes('serviceWorker.register'), `${t.id}: deployed HTML has PWA service-worker injection`);
     if (typeof data?.previewUrl === 'string') {
-      const url = data.previewUrl.startsWith('http') ? data.previewUrl : `${clean}${data.previewUrl}`;
+      const url = data.previewUrl.startsWith('http') ? data.previewUrl : `${clean}${String(data.previewUrl)}`;
       const page = await fetch(url);
       const text = await page.text();
       check(page.status === 200, `${t.id}: preview GET 200`);
@@ -94,7 +94,7 @@ if (base) {
   console.log('Live flow skipped (no --base given).');
 }
 
-console.log(`\n${checks - failures.length}/${checks} checks passed.`);
+console.log(`\n${String(checks - failures.length)}/${String(checks)} checks passed.`);
 if (failures.length) {
   console.log('Failures:');
   for (const f of failures) console.log(` - ${f}`);

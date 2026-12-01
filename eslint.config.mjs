@@ -5,11 +5,12 @@
 // `typescript` resolves to @typescript/typescript6 (6.0.x) while TS 7 ships as
 // `@typescript/native` (see package.json + https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/#running-side-by-side-with-typescript-6-0).
 // If typescript-eslint ever supports TS >= 7.1, the alias can be dropped.
+import { defineConfig } from 'eslint/config';
 import js from '@eslint/js';
 import tseslint from 'typescript-eslint';
 import globals from 'globals';
 
-export default tseslint.config(
+export default defineConfig(
   {
     ignores: ['dist/**', 'node_modules/**', 'dev-dist/**', 'public/**'],
   },
