@@ -31,6 +31,24 @@ import {
 import { listRouterKeys, recordRouterKeyFailure, recordRouterKeySuccess, routerKeyStatus, getRouterApiKey, hasAnyRouterKey, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE, type RouterProvider } from './keys.ts';
 import { callProvider, type RouterChatRequest } from './providers.ts';
 
+// ---------------------------------------------------------------------------
+// Unknown-value narrowing — the JSON bodies parsed below arrive as `unknown`
+// and are narrowed here instead of `any` (same helper shape as modelChain).
+// ---------------------------------------------------------------------------
+/** True when `value` is a non-null object (a JSON record). */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+/** Best-effort message text for a caught value: an Error's message, a
+ * `{ message }` record's message, a thrown string, else 'Router failed'. */
+function caughtMessage(err: unknown): string {
+  if (isRecord(err) && typeof err.message === 'string' && err.message) return err.message;
+  if (err instanceof Error) return err.message || String(err);
+  if (typeof err === 'string' && err) return err;
+  return 'Router failed';
+}
+
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const USAGE_FILE = path.join(DATA_DIR, 'router-usage.json');
 
@@ -80,7 +98,7 @@ async function loadUsage(): Promise<void> {
   try {
     const raw = await fs.readFile(USAGE_FILE, 'utf-8');
     const parsed = JSON.parse(raw) as Record<string, ModelUsage>;
-    for (const [k, v] of Object.entries(parsed || {})) usageByModel.set(k, v);
+    for (const [k, v] of Object.entries(parsed)) usageByModel.set(k, v);
   } catch { /* no usage yet */ }
 }
 
@@ -93,9 +111,9 @@ function saveUsageSoon(): void {
       .then(() => fs.writeFile(USAGE_FILE, JSON.stringify(Object.fromEntries(usageByModel), null, 2), 'utf-8'))
       // LOW bug (silent write failure): the old `.catch(() => {})` dropped
       // usage data without a trace. Log it as an error.
-      .catch((e) => { console.error('[router] Failed to persist usage:', e); });
+      .catch((e: unknown) => { console.error('[router] Failed to persist usage:', e); });
   }, 5000);
-  saveTimer.unref?.();
+  saveTimer.unref();
 }
 
 function recordUsage(model: string, promptTokens: number, completionTokens: number): void {
@@ -114,13 +132,14 @@ function recordUsage(model: string, promptTokens: number, completionTokens: numb
 // (`usageMetadata: { promptTokenCount, candidatesTokenCount }`). Returns
 // null when the chunk carries no usage. The usage chunk is the LAST chunk,
 // so the last non-null value wins (never summed — it is a turn total).
-export function parseSseUsageChunk(json: any): { promptTokens: number; completionTokens: number } | null {
-  const u = json?.usage;
-  if (u && typeof u.prompt_tokens === 'number') {
+export function parseSseUsageChunk(json: unknown): { promptTokens: number; completionTokens: number } | null {
+  if (!isRecord(json)) return null;
+  const u = json.usage;
+  if (isRecord(u) && typeof u.prompt_tokens === 'number') {
     return { promptTokens: u.prompt_tokens, completionTokens: typeof u.completion_tokens === 'number' ? u.completion_tokens : 0 };
   }
-  const m = json?.usageMetadata ?? json?.usage_metadata;
-  if (m && typeof m.promptTokenCount === 'number') {
+  const m = json.usageMetadata ?? json.usage_metadata;
+  if (isRecord(m) && typeof m.promptTokenCount === 'number') {
     return { promptTokens: m.promptTokenCount, completionTokens: typeof m.candidatesTokenCount === 'number' ? m.candidatesTokenCount : 0 };
   }
   return null;
@@ -141,10 +160,10 @@ export function estimateTokensFromChars(chars: number): number {
 export function meterStreamUsage(model: string, req: RouterChatRequest, upstream: Response): Response {
   const upstreamBody = upstream.body;
   if (!upstreamBody) {
-    recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages ?? []).length + JSON.stringify(req.tools ?? []).length), 0);
+    recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length + JSON.stringify(req.tools ?? []).length), 0);
     return upstream;
   }
-  const promptChars = JSON.stringify(req.messages ?? []).length + JSON.stringify(req.tools ?? []).length;
+  const promptChars = JSON.stringify(req.messages).length + JSON.stringify(req.tools ?? []).length;
   let usage: { promptTokens: number; completionTokens: number } | null = null;
   let completionChars = 0;
   let recorded = false;
@@ -163,7 +182,7 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
         for (;;) {
           const { done, value } = await reader.read();
           if (done) break;
-          if (value) controller.enqueue(value);
+          controller.enqueue(value);
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split('\n');
           buffer = lines.pop() || '';
@@ -171,10 +190,12 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
             const trimmed = line.trim();
             if (!trimmed.startsWith('data:') || trimmed === 'data: [DONE]') continue;
             try {
-              const json = JSON.parse(trimmed.slice(5).trim());
+              const json: unknown = JSON.parse(trimmed.slice(5).trim());
               const u = parseSseUsageChunk(json);
               if (u) usage = u;
-              const content = json?.choices?.[0]?.delta?.content;
+              const choices = isRecord(json) ? json.choices : undefined;
+              const firstChoice: unknown = Array.isArray(choices) ? choices[0] : undefined;
+              const content = isRecord(firstChoice) && isRecord(firstChoice.delta) ? firstChoice.delta.content : undefined;
               if (typeof content === 'string') completionChars += content.length;
             } catch { /* not a JSON SSE data line — ignore */ }
           }
@@ -237,9 +258,9 @@ export interface RoutedResult {
  * the chain is quality-ordered per task, so a hardcoded 'coding' sent chat
  * turns down the coding chain and vice versa. */
 function taskOfRequest(req: RouterChatRequest): TaskKind {
-  const text = (req.messages || [])
-    .filter((m: any) => m?.role === 'user')
-    .map((m: any) => (typeof m?.content === 'string' ? m.content : ''))
+  const text = req.messages
+    .filter((m: unknown): m is Record<string, unknown> => isRecord(m) && m.role === 'user')
+    .map((m) => (typeof m.content === 'string' ? m.content : ''))
     .join('\n')
     .toLowerCase();
   if (/(build|make|create|website|web ?site|web ?app|app|page|landing|shop|store|dashboard|portfolio|game|code|coding|fix|bug|error|debug|deploy|html|css|javascript|typescript|react|component|function|api|database|firebase|button|form|layout|design|clone|repo|github|preview|edit|change|update|add|remove|style|responsive|pwa|install)/.test(text)) return 'coding';
@@ -253,7 +274,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // tab. Never rotate through keyless providers and never surface a
   // misleading "trying <next model>" error (live QA 2026-11-27).
   if (!(await hasAnyRouterKey())) {
-    const err: any = new Error(NO_PROVIDER_KEYS_MESSAGE);
+    const err = new Error(NO_PROVIDER_KEYS_MESSAGE) as Error & { code: string };
     err.code = NO_PROVIDER_KEYS_CODE;
     throw err;
   }
@@ -311,10 +332,10 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
     // Failover below is untouched — a 429 on the pinned key rotates to the
     // next key, same model.
     const pinKeyId = req.pinKeyId;
-    const orderedKeys = pinKeyId && keysForModel.some((k) => k.id === pinKeyId)
-      ? [keysForModel.find((k) => k.id === pinKeyId)!, ...keysForModel.filter((k) => k.id !== pinKeyId)]
+    const pinnedKey = pinKeyId ? keysForModel.find((k) => k.id === pinKeyId) : undefined;
+    const orderedKeys = pinnedKey
+      ? [pinnedKey, ...keysForModel.filter((k) => k.id !== pinKeyId)]
       : keysForModel;
-    let modelUnavailable = false;
     for (const key of orderedKeys) {
       noteModelAttempt(model, key.id);
       try {
@@ -325,16 +346,16 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
           if (!req.stream) {
             const text = await res.text();
             try {
-              const body = JSON.parse(text);
-              const u = body?.usage;
-              if (u && typeof u.prompt_tokens === 'number') {
-                recordUsage(model, u.prompt_tokens, u.completion_tokens || 0);
+              const body: unknown = JSON.parse(text);
+              const u = isRecord(body) ? body.usage : undefined;
+              if (isRecord(u) && typeof u.prompt_tokens === 'number') {
+                recordUsage(model, u.prompt_tokens, typeof u.completion_tokens === 'number' ? u.completion_tokens : 0);
               } else {
                 // No usage in the body: estimate from request + reply text
                 // rather than recording (0, 0) (STEP 15 (b)).
-                recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages ?? []).length + JSON.stringify(req.tools ?? []).length), estimateTokensFromChars(text.length));
+                recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length + JSON.stringify(req.tools ?? []).length), estimateTokensFromChars(text.length));
               }
-            } catch { recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages ?? []).length), estimateTokensFromChars(text.length)); }
+            } catch { recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length), estimateTokensFromChars(text.length)); }
             return { response: new Response(text, { status: res.status, headers: { 'Content-Type': 'application/json' } }), model, provider, keyName: key.name };
           }
           // Streaming: meter the SSE (usage chunk when the provider sends
@@ -345,19 +366,22 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         const retryAfter = res.headers.get('retry-after');
         recordModelFailure(model, res.status, retryAfter, errText);
         await recordRouterKeyFailure(key.id, res.status, retryAfter, errText);
-        lastErr = new Error(`Model ${model} failed (HTTP ${res.status}): ${errText.slice(0, 200)}`);
+        lastErr = new Error(`Model ${model} failed (HTTP ${String(res.status)}): ${errText.slice(0, 200)}`);
         // Model unavailable for every key — stop burning keys on it.
-        if (res.status === 404 || res.status === 400) { modelUnavailable = true; break; }
+        if (res.status === 404 || res.status === 400) { break; }
         // 429 / 5xx / other: try the next key, SAME model.
-      } catch (err: any) {
+      } catch (err: unknown) {
         // AbortSignal.timeout aborts with a TimeoutError, not an
         // AbortError — both are timeouts for cooldown purposes.
-        const isTimeout = err?.name === 'AbortError' || err?.name === 'TimeoutError';
-        recordModelFailure(model, isTimeout ? 408 : undefined, null, err?.message || '');
-        await recordRouterKeyFailure(key.id, isTimeout ? 408 : undefined, null, err?.message || '');
-        lastErr = err;
+        // (TimeoutError is a DOMException, not an Error, so name/message
+        // are read off the record shape instead of instanceof Error.)
+        const errName = isRecord(err) ? err.name : undefined;
+        const isTimeout = errName === 'AbortError' || errName === 'TimeoutError';
+        const message = isRecord(err) && typeof err.message === 'string' ? err.message : '';
+        recordModelFailure(model, isTimeout ? 408 : undefined, null, message);
+        await recordRouterKeyFailure(key.id, isTimeout ? 408 : undefined, null, message);
+        lastErr = err instanceof Error ? err : new Error(message || String(err));
       }
-      modelUnavailable;
     }
   }
   throw lastErr;
@@ -380,6 +404,18 @@ export async function routerStatus(): Promise<{
 // ---------------------------------------------------------------------------
 // HTTP mount (same Express app, same port — one service)
 // ---------------------------------------------------------------------------
+/** Shape of the JSON body POSTed to /v1/chat/completions — untyped at the
+ * Express boundary (`req.body` is `any`), narrowed here instead of `any`. */
+interface ChatCompletionsBody {
+  model?: unknown;
+  messages?: RouterChatRequest['messages'];
+  tools?: RouterChatRequest['tools'];
+  tool_choice?: unknown;
+  stream?: unknown;
+  max_tokens?: RouterChatRequest['max_tokens'];
+  reasoning_effort?: RouterChatRequest['reasoning_effort'];
+}
+
 export function mountRouter(app: Express): void {
   const requireRouterKey = (req: Request, res: ExpressResponse, next: () => void): void => {
     const auth = req.headers.authorization || '';
@@ -387,54 +423,57 @@ export function mountRouter(app: Express): void {
     res.status(401).json({ error: { message: 'Invalid router API key. Set ROUTER_API_KEY env (or use the agent itself, which calls this endpoint internally).', type: 'invalid_request_error' } });
   };
 
-  app.post('/v1/chat/completions', requireRouterKey, async (req, res) => {
-    try {
-      const body = req.body || {};
-      if (!body.model || !Array.isArray(body.messages)) {
-        return res.status(400).json({ error: { message: 'model and messages are required.', type: 'invalid_request_error' } });
-      }
-      const { response, model, provider, keyName } = await routeChatCompletion({
-        model: String(body.model),
-        messages: body.messages,
-        tools: body.tools,
-        tool_choice: body.tool_choice,
-        stream: Boolean(body.stream),
-        max_tokens: body.max_tokens,
-        reasoning_effort: body.reasoning_effort,
-      });
-      res.setHeader('X-Served-Model', model);
-      res.setHeader('X-Served-Provider', provider);
-      res.setHeader('X-Served-Key', keyName);
-      if (body.stream) {
-        res.setHeader('Content-Type', 'text/event-stream');
-        res.setHeader('Cache-Control', 'no-cache');
-        const reader = (response.body as any)?.getReader?.();
-        if (reader) {
-          try {
-            for (;;) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              res.write(Buffer.from(value));
-            }
-          } finally {
-            reader.releaseLock?.();
-          }
-          return res.end();
+  app.post('/v1/chat/completions', requireRouterKey, (req, res) => {
+    void (async () => {
+      try {
+        const body = (req.body ?? {}) as ChatCompletionsBody;
+        // Captured before the guard below narrows `body.model` to `{}` —
+        // String(unknown) is the coercion the endpoint has always done.
+        const rawModel: unknown = body.model;
+        if (!body.model || !Array.isArray(body.messages)) {
+          return res.status(400).json({ error: { message: 'model and messages are required.', type: 'invalid_request_error' } });
         }
-        // Fallback: pipe the web stream.
-        const nodeStream = (Response as any).prototype;
-        nodeStream;
-        res.status(502).json({ error: { message: 'Upstream stream could not be relayed.', type: 'server_error' } });
-        return;
+        const { response, model, provider, keyName } = await routeChatCompletion({
+          model: String(rawModel),
+          messages: body.messages,
+          tools: body.tools,
+          tool_choice: body.tool_choice,
+          stream: Boolean(body.stream),
+          max_tokens: body.max_tokens,
+          reasoning_effort: body.reasoning_effort,
+        });
+        res.setHeader('X-Served-Model', model);
+        res.setHeader('X-Served-Provider', provider);
+        res.setHeader('X-Served-Key', keyName);
+        if (body.stream) {
+          res.setHeader('Content-Type', 'text/event-stream');
+          res.setHeader('Cache-Control', 'no-cache');
+          const reader = response.body?.getReader();
+          if (reader) {
+            try {
+              for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                res.write(Buffer.from(value));
+              }
+            } finally {
+              reader.releaseLock();
+            }
+            return res.end();
+          }
+          res.status(502).json({ error: { message: 'Upstream stream could not be relayed.', type: 'server_error' } });
+          return;
+        }
+        const text = await response.text();
+        res.setHeader('Content-Type', 'application/json');
+        res.status(response.status).send(text);
+      } catch (err: unknown) {
+        const msg = caughtMessage(err);
+        const code = isRecord(err) ? err.code : undefined;
+        const status = code === NO_PROVIDER_KEYS_CODE || /No .* key is configured/i.test(msg) ? 400 : 502;
+        res.status(status).json({ error: { message: msg.slice(0, 500), type: 'server_error' } });
       }
-      const text = await response.text();
-      res.setHeader('Content-Type', 'application/json');
-      res.status(response.status).send(text);
-    } catch (err: any) {
-      const msg = String(err?.message || err || 'Router failed');
-      const status = err?.code === NO_PROVIDER_KEYS_CODE || /No .* key is configured/i.test(msg) ? 400 : 502;
-      res.status(status).json({ error: { message: msg.slice(0, 500), type: 'server_error' } });
-    }
+    })();
   });
 
   app.get('/v1/models', requireRouterKey, (_req, res) => {
@@ -445,8 +484,10 @@ export function mountRouter(app: Express): void {
     });
   });
 
-  app.get('/v1/router/status', requireRouterKey, async (_req, res) => {
-    res.json(await routerStatus());
+  app.get('/v1/router/status', requireRouterKey, (_req, res) => {
+    void (async () => {
+      res.json(await routerStatus());
+    })();
   });
 }
 
