@@ -94,7 +94,7 @@ export const GALLERY_JS = `/* মেহেদীর ছবিঘর — গ্�
    খোলা থাকলে ফোকাস ভেতরে আটকে থাকে, বন্ধ হলে ফোকাস আগের
    থাম্বনেইলে ফিরে যায়। ছবি lazy-load হয়, width/height দেওয়া থাকে
    যাতে লেআউট না নড়ে। */
-(function(){
+var Gallery = (function(){
 'use strict';
 var PHOTOS = ${JSON.stringify(GALLERY_PHOTOS)};
 var THEME_KEY = 'gallery-theme-v1';
@@ -221,7 +221,7 @@ function init(){
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
 else init();
 
-window.Gallery = {
+return {
   photos: PHOTOS, renderGrid: renderGrid,
   openLightbox: openLightbox, closeLightbox: closeLightbox,
   showPhoto: showPhoto, toggleTheme: toggleTheme, applyTheme: applyTheme,
