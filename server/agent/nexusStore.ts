@@ -15,9 +15,12 @@ export interface WatchEntry {
   id: string; url: string; kind: 'price' | 'offer'; selector: string;
   keyword?: string; targetPrice?: number; intervalMinutes: number;
   lastValue?: string; createdAt: string;
+  /** Runtime bookkeeping: last time this watch ran (ms epoch). Set on the
+   * live object by the scheduler; persisted incidentally with the store. */
+  _lastRun?: number;
 }
 export interface VectorEntry { id: string; text: string; embedding: number[]; metadata: Record<string, string> }
-export interface DeshCacheEntry { value: any; expiresAt: number }
+export interface DeshCacheEntry { value: unknown; expiresAt: number }
 
 export interface NexusStoreShape {
   goals: GoalEntry[];
@@ -43,12 +46,18 @@ const MAX_VECTOR_ENTRIES = 200;
 function pruneDeshCache(store: NexusStoreShape): boolean {
   const now = Date.now();
   let changed = false;
+  // Rebuild instead of `delete` (no-dynamic-delete): values come from disk
+  // JSON, so validate each one as unknown before trusting its shape.
+  const kept: Record<string, DeshCacheEntry> = {};
   for (const [k, v] of Object.entries(store.deshCache)) {
-    if (!v || typeof v.expiresAt !== 'number' || v.expiresAt <= now) {
-      delete store.deshCache[k];
+    const entry: unknown = v;
+    if (typeof entry !== 'object' || entry === null || typeof (entry as DeshCacheEntry).expiresAt !== 'number' || (entry as DeshCacheEntry).expiresAt <= now) {
       changed = true;
+      continue;
     }
+    kept[k] = v;
   }
+  if (changed) store.deshCache = kept;
   return changed;
 }
 
@@ -58,15 +67,15 @@ export async function loadStore(): Promise<NexusStoreShape> {
   try {
     const raw = await fs.readFile(STORE_FILE, 'utf-8');
     try {
-      const p = JSON.parse(raw) as Partial<NexusStoreShape>;
-      if (!p || typeof p !== 'object' || Array.isArray(p)) throw new Error('nexus-store.json is not an object');
+      const p: unknown = JSON.parse(raw);
+      if (typeof p !== 'object' || p === null || Array.isArray(p)) throw new Error('nexus-store.json is not an object');
       parsed = p;
     } catch (parseErr) {
       // D6: a corrupt store used to be silently reset to EMPTY — goals,
       // reminders and watches vanished with no trace (same pattern as
       // jobs.ts). Preserve the corrupt file for inspection instead.
-      const backup = `${STORE_FILE}.corrupt-${Date.now()}`;
-      await fs.rename(STORE_FILE, backup).catch((e) => { console.error('[nexus-store] Could not preserve corrupt nexus-store.json as ' + backup + ':', e); });
+      const backup = `${STORE_FILE}.corrupt-${String(Date.now())}`;
+      await fs.rename(STORE_FILE, backup).catch((e: unknown) => { console.error('[nexus-store] Could not preserve corrupt nexus-store.json as ' + backup + ':', e); });
       console.error(`[nexus-store] nexus-store.json is corrupt JSON — preserved as ${backup}, starting from empty:`, parseErr);
       parsed = null;
     }
@@ -87,7 +96,7 @@ export async function saveStore(): Promise<void> {
   await fs.mkdir(DATA_DIR, { recursive: true });
   // D6: atomic tmp+rename (jobs.ts saveJobs pattern) — a crash mid-write
   // used to corrupt the file, and the next load then discarded it.
-  const tmp = `${STORE_FILE}.tmp-${process.pid}`;
+  const tmp = `${STORE_FILE}.tmp-${String(process.pid)}`;
   await fs.writeFile(tmp, JSON.stringify(cache, null, 2), 'utf-8');
   await fs.rename(tmp, STORE_FILE);
 }
@@ -109,7 +118,7 @@ export function saveStoreSoon(): void {
     saveTimer = null;
     // D6: a failed save must be logged, never swallowed (`.catch(()=>{})`
     // hid write failures while the caller believed the store was saved).
-    saveStore().catch((e) => { console.error('[nexus-store] Failed to save nexus store:', e); });
+    saveStore().catch((e: unknown) => { console.error('[nexus-store] Failed to save nexus store:', e); });
   }, 2000);
 }
 
@@ -136,41 +145,49 @@ export function startNexusScheduler(): void {
   if (schedulerStarted) return;
   schedulerStarted = true;
   // Every minute: fire due reminders + run due watches.
-  setInterval(async () => {
-    try {
-      const store = await loadStore();
-      const now = new Date();
-      let changed = false;
-      for (const r of store.reminders) {
-        if (!r.fired && new Date(r.dueAt) <= now) {
-          r.fired = true;
-          changed = true;
-          for (const h of reminderHandlers) { try { h(r); } catch { /* ignore */ } }
+  // The tick is async but setInterval wants a void return — run it as a
+  // fire-and-forget IIFE instead of handing it a promise.
+  setInterval(() => {
+    void (async () => {
+      try {
+        const store = await loadStore();
+        const now = new Date();
+        let changed = false;
+        for (const r of store.reminders) {
+          if (!r.fired && new Date(r.dueAt) <= now) {
+            r.fired = true;
+            changed = true;
+            for (const h of reminderHandlers) { try { h(r); } catch { /* ignore */ } }
+          }
         }
-      }
-      if (changed) saveStoreSoon();
-    } catch { /* scheduler must never crash the server */ }
+        if (changed) saveStoreSoon();
+      } catch { /* scheduler must never crash the server */ }
+    })();
   }, 60000);
   // Watches run on their own interval (min 15 min, checked every 5 min).
-  setInterval(async () => {
-    try {
-      const store = await loadStore();
-      const now = Date.now();
-      for (const w of store.watches) {
-        const lastRun = (w as any)._lastRun || 0;
-        if (now - lastRun < Math.max(15, w.intervalMinutes) * 60 * 1000) continue;
-        (w as any)._lastRun = now;
-        for (const h of watchHandlers) { try { h(w, ''); } catch { /* ignore */ } }
-      }
-      saveStoreSoon();
-    } catch { /* ignore */ }
+  setInterval(() => {
+    void (async () => {
+      try {
+        const store = await loadStore();
+        const now = Date.now();
+        for (const w of store.watches) {
+          const lastRun = w._lastRun || 0;
+          if (now - lastRun < Math.max(15, w.intervalMinutes) * 60 * 1000) continue;
+          w._lastRun = now;
+          for (const h of watchHandlers) { try { h(w, ''); } catch { /* ignore */ } }
+        }
+        saveStoreSoon();
+      } catch { /* ignore */ }
+    })();
   }, 5 * 60 * 1000);
   // D13: hourly sweep — prune expired Desh cache entries so the store
   // does not accumulate dead entries between loads.
-  setInterval(async () => {
-    try {
-      const store = await loadStore();
-      if (pruneDeshCache(store)) saveStoreSoon();
-    } catch { /* ignore */ }
+  setInterval(() => {
+    void (async () => {
+      try {
+        const store = await loadStore();
+        if (pruneDeshCache(store)) saveStoreSoon();
+      } catch { /* ignore */ }
+    })();
   }, 60 * 60 * 1000);
 }
