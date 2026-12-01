@@ -2,10 +2,11 @@
 // → show live status + the final live URL.
 //
 // Needs: GitHub connected (Connect GitHub button) or GITHUB_TOKEN env, and
-// RENDER_DEPLOY_HOOK_URL env (one-time: create the Render static site from
-// the repo once, copy its Deploy Hook URL from Settings). If the hook is not
-// configured, the button says exactly what setup is still needed instead of
-// pretending to deploy.
+// RENDER_API_KEY env (fully-auto: the server creates one Render static site
+// per repo via the API) or the legacy RENDER_DEPLOY_HOOK_URL env (one-time:
+// create the Render static site from the repo once, copy its Deploy Hook URL
+// from Settings). If Render is not configured, the button says exactly what
+// setup is still needed instead of pretending to deploy.
 import React, { useState, useEffect, useRef } from 'react';
 import { Rocket, X, Loader2, CheckCircle, AlertCircle, ExternalLink, Copy } from 'lucide-react';
 
@@ -91,7 +92,10 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
 
   const loadStatus = async () => {
     try {
-      const r = await fetch('/api/deploy/status');
+      // Repo-aware (Feature A): the status reflects the per-repo Render
+      // service record for the repo currently in the dialog, when set.
+      const qs = repo.trim() ? `?repo=${encodeURIComponent(repo.trim())}` : '';
+      const r = await fetch(`/api/deploy/status${qs}`);
       if (!r.ok) throw new Error(`Deploy status check failed (HTTP ${String(r.status)})`);
       setStatus((await r.json()) as DeployStatus);
       setStatusError(null);

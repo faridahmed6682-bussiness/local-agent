@@ -1,16 +1,22 @@
 // One-click deploy: build-check the current project → push to GitHub
-// (Git Data API, no local git) → trigger the Render deploy hook → poll the
-// Render API for live status when RENDER_API_KEY is set.
+// (Git Data API, no local git) → deploy on Render → poll the Render API
+// for live status when RENDER_API_KEY is set.
 // Used by POST /api/deploy (Deploy button) and the deploy_site agent tool.
-// Env: GITHUB_TOKEN (or the one-click connected token), RENDER_DEPLOY_HOOK_URL,
-// RENDER_API_KEY (optional, for live status + live URL), RENDER_SERVICE_URL
-// (optional fallback live URL), RENDER_SERVICE_ID (optional).
-// Nothing here pretends: when the hook is not configured the job ends in
+// Env: GITHUB_TOKEN (or the one-click connected token), RENDER_API_KEY
+// (fully-auto path: creates/reuses one Render static site per repo via
+// the Render API, then triggers + polls the deploy),
+// RENDER_DEPLOY_HOOK_URL (legacy single-repo path, used only when no API
+// key is set), RENDER_SERVICE_URL (optional fallback live URL),
+// RENDER_SERVICE_ID (optional).
+// Nothing here pretends: when Render is not wired up the job ends in
 // `setup-needed` with the exact one-time steps instead of a fake success.
 import fs from 'fs/promises';
 import path from 'path';
+import type { Firestore } from 'firebase-admin/firestore';
 import { pushFilesToGitHub, collectProjectDir } from './githubPush.ts';
 import { getGitHubToken } from './githubAuth.ts';
+import { getCloudUid, getFirestoreDb } from './durableMemory.ts';
+import { createStaticSite, triggerServiceDeploy } from './renderApi.ts';
 
 export type DeployStage =
   | 'building'
@@ -49,17 +55,33 @@ export function getDeployJob(id: string): DeployJob | undefined {
  * status used to read only process.env.GITHUB_TOKEN, so the Deploy dialog
  * said "GitHub NOT connected" right after a successful Connect GitHub
  * (OAuth) while the actual push would have worked.
+ *
+ * Repo-aware (Feature A): deployHookConfigured is true when a per-repo
+ * Render service record exists for the requested repo (any branch) OR
+ * the legacy env hook is set. Without a repo it reflects the env hook
+ * only. `pairingId` is part of the shared signature with the multi-user
+ * slice (Feature B) — it does not change anything here yet.
  */
-export async function deployStatus(): Promise<{
+export async function deployStatus(opts?: {
+  repo?: string;
+  pairingId?: string | null;
+}): Promise<{
   githubConnected: boolean;
   deployHookConfigured: boolean;
   renderApiConfigured: boolean;
   serviceUrlConfigured: boolean;
 }> {
+  void opts?.pairingId;
   const token = await getGitHubToken();
+  let hookConfigured = Boolean(process.env.RENDER_DEPLOY_HOOK_URL);
+  const repo = (opts?.repo || '').trim();
+  if (!hookConfigured && repo) {
+    const record = await findDeployServiceRecordForRepo(repo);
+    hookConfigured = record !== null;
+  }
   return {
     githubConnected: token !== null,
-    deployHookConfigured: Boolean(process.env.RENDER_DEPLOY_HOOK_URL),
+    deployHookConfigured: hookConfigured,
     renderApiConfigured: Boolean(process.env.RENDER_API_KEY),
     serviceUrlConfigured: Boolean(process.env.RENDER_SERVICE_URL),
   };
@@ -102,7 +124,7 @@ async function triggerRenderHook(hookUrl: string): Promise<{ deployId?: string }
   return { deployId: stringField(deploy, 'id') || stringField(body, 'id') || undefined };
 }
 
-async function pollRenderDeploy(serviceId: string, deployId: string, apiKey: string): Promise<'live' | 'failed' | 'timeout'> {
+export async function pollRenderDeploy(serviceId: string, deployId: string, apiKey: string): Promise<'live' | 'failed' | 'timeout'> {
   const deadline = Date.now() + 5 * 60 * 1000;
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 10000));
@@ -124,7 +146,7 @@ async function pollRenderDeploy(serviceId: string, deployId: string, apiKey: str
   return 'timeout';
 }
 
-async function fetchRenderServiceUrl(serviceId: string, apiKey: string): Promise<string | null> {
+export async function fetchRenderServiceUrl(serviceId: string, apiKey: string): Promise<string | null> {
   try {
     const res = await fetch(`https://api.render.com/v1/services/${serviceId}`, {
       headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
@@ -138,6 +160,169 @@ async function fetchRenderServiceUrl(serviceId: string, apiKey: string): Promise
   } catch {
     return null;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Per-repo Render service records (Feature A).
+//
+// One Render static site per repo+branch, keyed by
+// sanitize(owner) + "__" + sanitize(repo) + "__" + sanitize(branch).
+// The record stores the Render serviceId — never a hook URL (the Render
+// API cannot return one) and never the API key. Firestore when cloud
+// storage is configured (survives Render redeploys), else the local
+// data/deploy-services.json file (same convention as githubAuth.ts).
+// ---------------------------------------------------------------------------
+
+export interface DeployServiceRecord {
+  serviceId: string;
+  /** "owner/repo" as pushed to GitHub. */
+  repo: string;
+  branch: string;
+  serviceUrl?: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  schemaVersion: 1;
+}
+
+const DEPLOY_SERVICES_COLLECTION = 'deployServices';
+const DEPLOY_SERVICES_FILE = path.join(path.resolve(process.cwd(), 'data'), 'deploy-services.json');
+
+/** Firestore doc-key segment: anything outside [A-Za-z0-9_-] becomes '_'. */
+export function sanitizeDeployServiceKeyPart(value: string): string {
+  return (value || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
+export function deployServiceDocKey(repo: string, branch: string): string {
+  const [ownerPart, repoPart] = repo.includes('/') ? repo.split('/', 2) : ['', repo];
+  return [
+    sanitizeDeployServiceKeyPart(ownerPart),
+    sanitizeDeployServiceKeyPart(repoPart || ownerPart),
+    sanitizeDeployServiceKeyPart(branch || 'main'),
+  ].join('__');
+}
+
+interface CloudHandle {
+  db: Firestore;
+  uid: string;
+}
+
+/**
+ * Test-only cloud override (same pattern as githubAuth.ts
+ * setCloudHandleForTests). When set, the Firestore read/write below use
+ * this handle instead of the env-gated Admin SDK. Production never sets it.
+ */
+let deployServicesCloudOverride: CloudHandle | null = null;
+export function setDeployServicesCloudHandleForTests(handle: CloudHandle | null): void {
+  deployServicesCloudOverride = handle;
+}
+
+function getDeployServicesCloudHandle(): CloudHandle | null {
+  if (deployServicesCloudOverride) return deployServicesCloudOverride;
+  const db = getFirestoreDb();
+  const uid = getCloudUid();
+  if (!db || !uid) return null;
+  return { db, uid };
+}
+
+function deployServiceDocRef(db: Firestore, uid: string, key: string) {
+  return db.collection('nexus_users').doc(uid).collection(DEPLOY_SERVICES_COLLECTION).doc(key);
+}
+
+function isDeployServiceRecord(value: unknown): value is DeployServiceRecord {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.serviceId === 'string' &&
+    typeof value.repo === 'string' &&
+    typeof value.branch === 'string' &&
+    typeof value.createdAtMs === 'number' &&
+    typeof value.updatedAtMs === 'number' &&
+    value.schemaVersion === 1
+  );
+}
+
+async function readDeployServicesFile(): Promise<Record<string, DeployServiceRecord>> {
+  try {
+    const raw = await fs.readFile(DEPLOY_SERVICES_FILE, 'utf-8');
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) return {};
+    const out: Record<string, DeployServiceRecord> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (isDeployServiceRecord(v)) out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+async function writeDeployServicesFile(records: Record<string, DeployServiceRecord>): Promise<void> {
+  await fs.mkdir(path.dirname(DEPLOY_SERVICES_FILE), { recursive: true });
+  const tmp = `${DEPLOY_SERVICES_FILE}.tmp-${String(process.pid)}`;
+  await fs.writeFile(tmp, JSON.stringify(records, null, 2), 'utf-8');
+  await fs.rename(tmp, DEPLOY_SERVICES_FILE);
+}
+
+export async function getDeployServiceRecord(repo: string, branch: string): Promise<DeployServiceRecord | null> {
+  const key = deployServiceDocKey(repo, branch);
+  const handle = getDeployServicesCloudHandle();
+  if (handle) {
+    try {
+      const snap = await deployServiceDocRef(handle.db, handle.uid, key).get();
+      if (!snap.exists) return null;
+      const data: unknown = snap.data();
+      return isDeployServiceRecord(data) ? data : null;
+    } catch (err) {
+      console.error('[deploy] Failed to read deploy service record from Firestore:', err);
+      return null;
+    }
+  }
+  const records = await readDeployServicesFile();
+  return records[key] || null;
+}
+
+export async function storeDeployServiceRecord(record: DeployServiceRecord): Promise<void> {
+  const key = deployServiceDocKey(record.repo, record.branch);
+  const handle = getDeployServicesCloudHandle();
+  if (handle) {
+    try {
+      await deployServiceDocRef(handle.db, handle.uid, key).set({ ...record });
+      return;
+    } catch (err) {
+      console.error('[deploy] Failed to persist deploy service record to Firestore; falling back to local file:', err);
+    }
+  }
+  const records = await readDeployServicesFile();
+  records[key] = record;
+  await writeDeployServicesFile(records);
+}
+
+/** Find any stored record for a repo, regardless of branch (used by
+ * deployStatus, which has no branch). Null when none exists. */
+export async function findDeployServiceRecordForRepo(repo: string): Promise<DeployServiceRecord | null> {
+  const wanted = repo.trim();
+  const handle = getDeployServicesCloudHandle();
+  if (handle) {
+    try {
+      const snap = await handle.db
+        .collection('nexus_users')
+        .doc(handle.uid)
+        .collection(DEPLOY_SERVICES_COLLECTION)
+        .get();
+      for (const doc of snap.docs) {
+        const data: unknown = doc.data();
+        if (isDeployServiceRecord(data) && data.repo === wanted) return data;
+      }
+      return null;
+    } catch (err) {
+      console.error('[deploy] Failed to list deploy service records from Firestore:', err);
+      return null;
+    }
+  }
+  const records = await readDeployServicesFile();
+  for (const record of Object.values(records)) {
+    if (record.repo === wanted) return record;
+  }
+  return null;
 }
 
 /** Directory-confinement check (same semantics as geminiService.ts):
@@ -172,6 +357,9 @@ export function startDeploy(opts: {
   branch?: string;
   isPrivate?: boolean;
   commitMessage?: string;
+  /** Shared signature with the multi-user slice (Feature B) — the push
+   * still uses the legacy/default token until that slice lands. */
+  pairingId?: string | null;
 }): Promise<DeployJob> {
   const job: DeployJob = {
     id: `deploy_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
@@ -246,8 +434,70 @@ export function startDeploy(opts: {
       });
 
       // ---- 3. Render deploy ------------------------------------------------
-      const hookUrl = process.env.RENDER_DEPLOY_HOOK_URL || '';
+      // Feature A (fully-auto, RENDER_API_KEY set): one Render static
+      // site per repo+branch, stored by serviceId. First deploy for a
+      // repo creates the service via the API (which starts its first
+      // deploy automatically); later deploys trigger the stored service
+      // with the pushed commit SHA, then poll to live.
+      // No API key: the legacy hook path below (unchanged behaviour).
       const apiKey = process.env.RENDER_API_KEY || '';
+      const repoFull = (push.repoUrl.split('github.com/')[1] || repoName).replace(/\/$/, '');
+      if (apiKey) {
+        const record = await getDeployServiceRecord(repoFull, branch);
+        let serviceId: string | null = record ? record.serviceId : null;
+        let deployId: string | undefined;
+        let serviceUrl: string | undefined = record?.serviceUrl;
+        if (!serviceId) {
+          update({ stage: 'deploying', message: `Creating the Render static site for ${repoFull}…` });
+          const serviceName =
+            branch === 'main'
+              ? repoName.replace(/[^a-zA-Z0-9-]/g, '-')
+              : `${repoName.replace(/[^a-zA-Z0-9-]/g, '-')}-${branch.replace(/[^a-zA-Z0-9-]/g, '-')}`;
+          const created = await createStaticSite(apiKey, { name: serviceName, repoUrl: push.repoUrl, branch });
+          serviceId = created.service.id;
+          serviceUrl = created.service.url;
+          deployId = created.deployId;
+          const now = Date.now();
+          await storeDeployServiceRecord({
+            serviceId,
+            repo: repoFull,
+            branch,
+            serviceUrl,
+            createdAtMs: now,
+            updatedAtMs: now,
+            schemaVersion: 1,
+          });
+        } else {
+          update({ stage: 'deploying', message: 'Triggering Render deploy…' });
+          const triggered = await triggerServiceDeploy(apiKey, serviceId, push.commitSha || undefined);
+          deployId = triggered.deployId;
+        }
+        update({ dashboardUrl: `https://dashboard.render.com/web/${serviceId}` });
+        const liveUrl = process.env.RENDER_SERVICE_URL || '';
+        if (!deployId) {
+          update({
+            stage: 'triggered',
+            message: 'Render deploy started — no deploy id was returned to track; check the Render dashboard for progress.',
+            liveUrl: liveUrl || serviceUrl || undefined,
+          });
+          return;
+        }
+        const outcome = await pollRenderDeploy(serviceId, deployId, apiKey);
+        if (outcome === 'live') {
+          const url = liveUrl || serviceUrl || (await fetchRenderServiceUrl(serviceId, apiKey)) || undefined;
+          update({ stage: 'live', message: 'Deployed — the site is live.', liveUrl: url });
+        } else if (outcome === 'failed') {
+          update({ stage: 'error', message: 'Render deploy failed — see the Render dashboard logs.', error: 'Render reported build_failed / update_failed. Open the dashboard link for the build log.' });
+        } else {
+          update({
+            stage: 'triggered',
+            message: 'Deploy is still running after 5 minutes of polling — it may still go live; check the Render dashboard.',
+            liveUrl: liveUrl || serviceUrl || undefined,
+          });
+        }
+        return;
+      }
+      const hookUrl = process.env.RENDER_DEPLOY_HOOK_URL || '';
       const serviceId = process.env.RENDER_SERVICE_ID || (hookUrl ? parseServiceIdFromHook(hookUrl) : null);
       const dashboardUrl = serviceId ? `https://dashboard.render.com/web/${serviceId}` : 'https://dashboard.render.com/';
       update({ dashboardUrl });
