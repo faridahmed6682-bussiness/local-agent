@@ -307,11 +307,11 @@ try {
     assert.strictEqual(renderCallsOf('POST', '/deploys').length, 0, 'no trigger call on first deploy');
     const record = await getDeployServiceRecord('test-user/my-shop', 'main');
     assert.ok(record, 'record stored');
-    assert.strictEqual(record?.serviceId, 'srv-first');
-    assert.strictEqual(record?.repo, 'test-user/my-shop');
-    assert.strictEqual(record?.branch, 'main');
-    assert.strictEqual(record?.serviceUrl, 'https://my-shop.onrender.com');
-    assert.strictEqual(record?.schemaVersion, 1);
+    assert.strictEqual(record.serviceId, 'srv-first');
+    assert.strictEqual(record.repo, 'test-user/my-shop');
+    assert.strictEqual(record.branch, 'main');
+    assert.strictEqual(record.serviceUrl, 'https://my-shop.onrender.com');
+    assert.strictEqual(record.schemaVersion, 1);
   });
 
   await check('second deploy reuses serviceId and triggers with the pushed commit SHA', async () => {
@@ -334,9 +334,10 @@ try {
     assert.strictEqual(createCalls().length, 2, 'second create for the new repo');
     const record = await getDeployServiceRecord('test-user/other-shop', 'main');
     assert.ok(record, 'second record stored');
-    assert.strictEqual(record?.serviceId, 'srv-second');
+    assert.strictEqual(record.serviceId, 'srv-second');
     const first = await getDeployServiceRecord('test-user/my-shop', 'main');
-    assert.strictEqual(first?.serviceId, 'srv-first', 'first record untouched');
+    assert.ok(first, 'first record still stored');
+    assert.strictEqual(first.serviceId, 'srv-first', 'first record untouched');
   });
 
   await check('deployStatus is repo-aware', async () => {
@@ -370,7 +371,7 @@ try {
       const job = await startDeploy({ repo: 'test-user/broken-shop' });
       const done = await waitForTerminal(job.id);
       assert.strictEqual(done.stage, 'error');
-      assert.ok((done.error || '').includes('401'), `error should carry the Render status, got: ${done.error}`);
+      assert.ok((done.error || '').includes('401'), `error should carry the Render status, got: ${done.error || ''}`);
       assert.strictEqual(done.liveUrl, undefined);
       const record = await getDeployServiceRecord('test-user/broken-shop', 'main');
       assert.strictEqual(record, null, 'no record stored on failed create');

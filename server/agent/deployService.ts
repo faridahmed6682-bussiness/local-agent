@@ -71,7 +71,6 @@ export async function deployStatus(opts?: {
   renderApiConfigured: boolean;
   serviceUrlConfigured: boolean;
 }> {
-  void opts?.pairingId;
   const token = await getGitHubToken();
   let hookConfigured = Boolean(process.env.RENDER_DEPLOY_HOOK_URL);
   const repo = (opts?.repo || '').trim();
@@ -277,7 +276,8 @@ export async function getDeployServiceRecord(repo: string, branch: string): Prom
     }
   }
   const records = await readDeployServicesFile();
-  return records[key] || null;
+  if (key in records) return records[key];
+  return null;
 }
 
 export async function storeDeployServiceRecord(record: DeployServiceRecord): Promise<void> {

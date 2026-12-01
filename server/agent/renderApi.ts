@@ -45,6 +45,20 @@ function stringField(value: unknown, key: string): string | undefined {
   return typeof v === 'string' ? v : undefined;
 }
 
+/** Auth + accept headers, plus any plain-object headers the caller passed
+ * (Content-Type for POSTs). Headers/array forms are ignored — no caller
+ * uses them. */
+function renderHeaders(apiKey: string, extra: HeadersInit | undefined): Record<string, string> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${apiKey}`,
+    Accept: 'application/json',
+  };
+  if (extra && typeof extra === 'object' && !Array.isArray(extra) && !(extra instanceof Headers)) {
+    for (const [k, v] of Object.entries(extra)) headers[k] = v;
+  }
+  return headers;
+}
+
 async function renderRequest(
   apiKey: string,
   path: string,
@@ -53,7 +67,7 @@ async function renderRequest(
 ): Promise<unknown> {
   const res = await fetchFn(`${RENDER_API_BASE}${path}`, {
     ...init,
-    headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json', ...(init.headers || {}) },
+    headers: renderHeaders(apiKey, init.headers),
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
   const text = await res.text();
@@ -79,8 +93,9 @@ export async function getOwnerId(apiKey: string, fetchFn: RenderFetch = globalTh
   const body = await renderRequest(apiKey, '/owners', { method: 'GET' }, fetchFn);
   const owners: unknown = isRecord(body) ? body.owners : undefined;
   if (Array.isArray(owners)) {
-    const userOwner = owners.find((o) => stringField(o, 'type') === 'user');
-    const picked = userOwner ?? owners[0];
+    const ownersList: unknown[] = owners;
+    const userOwner = ownersList.find((o) => stringField(o, 'type') === 'user');
+    const picked: unknown = userOwner ?? ownersList[0];
     const id = stringField(picked, 'id');
     if (id) return id;
   }
