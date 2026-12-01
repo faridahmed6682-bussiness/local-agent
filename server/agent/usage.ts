@@ -132,7 +132,9 @@ export function usageTotals(u: TurnUsage): UsageTotals {
     if (s.estimated) estimated = true;
     byTier[s.tier].requests += s.requests;
     byTier[s.tier].tokens += s.promptTokens + s.completionTokens;
-    const a = byAgent[s.agent] || byAgent.main;
+    // Steps loaded from disk JSON may carry an agent name this version does
+    // not know — fall back to 'main' instead of crashing on undefined.
+    const a = s.agent in byAgent ? byAgent[s.agent] : byAgent.main;
     a.requests += s.requests;
     a.tokens += s.promptTokens + s.completionTokens;
   }
@@ -176,7 +178,7 @@ export function recordTurnUsage(sessionId: string, totals: UsageTotals, startedA
   lastTurnStartedAt.set(sessionId, startedAt || Date.now());
   // Persist to disk for the Dashboard Usage tab (per-agent history).
   // Fire-and-forget: a save failure is logged, never fails the turn.
-  persistTurnUsage(sessionId, totals, startedAt).catch((e) => { console.error('[agent-usage] Failed to persist turn usage:', e); });
+  persistTurnUsage(sessionId, totals, startedAt).catch((e: unknown) => { console.error('[agent-usage] Failed to persist turn usage:', e); });
 }
 
 /** The most recent finished turn for a session, with its start time —
@@ -206,7 +208,7 @@ export function byAgentPromptCompletion(totals: UsageTotals): Record<AgentName, 
     vision: { promptTokens: 0, completionTokens: 0 },
   };
   for (const s of totals.steps) {
-    const a = byAgent[s.agent] || byAgent.main;
+    const a = s.agent in byAgent ? byAgent[s.agent] : byAgent.main;
     a.promptTokens += s.promptTokens;
     a.completionTokens += s.completionTokens;
   }
@@ -302,8 +304,8 @@ async function doLoadPersistedTurns(): Promise<void> {
     try {
       parsed = JSON.parse(raw);
     } catch (parseErr) {
-      const backup = `${AGENT_USAGE_FILE}.corrupt-${Date.now()}`;
-      await fs.rename(AGENT_USAGE_FILE, backup).catch((e) => { console.error('[agent-usage] Could not preserve corrupt agent-usage.json as ' + backup + ':', e); });
+      const backup = `${AGENT_USAGE_FILE}.corrupt-${String(Date.now())}`;
+      await fs.rename(AGENT_USAGE_FILE, backup).catch((e: unknown) => { console.error('[agent-usage] Could not preserve corrupt agent-usage.json as ' + backup + ':', e); });
       console.error(`[agent-usage] agent-usage.json is corrupt JSON — preserved as ${backup}, starting empty:`, parseErr);
       persistedTurns = [];
       persistedLoaded = true;
@@ -313,7 +315,14 @@ async function doLoadPersistedTurns(): Promise<void> {
       console.error('[agent-usage] agent-usage.json is not an array — starting empty.');
       persistedTurns = [];
     } else {
-      persistedTurns = (parsed as PersistedTurnUsage[]).filter((t) => t && typeof t === 'object' && Array.isArray((t as any).steps)).slice(-AGENT_USAGE_MAX_TURNS);
+      // Disk data is untrusted: validate each row's shape instead of
+      // asserting the in-memory type over it.
+      persistedTurns = (parsed as unknown[])
+        .filter((t): t is PersistedTurnUsage =>
+          typeof t === 'object' && t !== null &&
+          Array.isArray((t as { steps?: unknown }).steps),
+        )
+        .slice(-AGENT_USAGE_MAX_TURNS);
     }
   } catch {
     // No file yet (first boot) — start empty.
@@ -324,7 +333,7 @@ async function doLoadPersistedTurns(): Promise<void> {
 
 async function savePersistedTurns(): Promise<void> {
   await fs.mkdir(DATA_DIR, { recursive: true });
-  const tmp = `${AGENT_USAGE_FILE}.tmp-${process.pid}`;
+  const tmp = `${AGENT_USAGE_FILE}.tmp-${String(process.pid)}`;
   await fs.writeFile(tmp, JSON.stringify(persistedTurns, null, 2), 'utf-8');
   await fs.rename(tmp, AGENT_USAGE_FILE);
 }
@@ -389,8 +398,8 @@ export async function agentUsageSummary(): Promise<{
     totalRequests += t.requests;
     totalTokens += t.totalTokens;
     for (const s of t.steps) {
-      const a = byAgent[s.agent] || byAgent.main;
-      a.requests += s.requests ?? 0;
+      const a = s.agent in byAgent ? byAgent[s.agent] : byAgent.main;
+      a.requests += s.requests || 0;
       a.tokens += s.promptTokens + s.completionTokens;
     }
   }
