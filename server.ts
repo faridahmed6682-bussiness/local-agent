@@ -62,7 +62,7 @@ import {
   clearSystemLogs,
   type KeyConfig
 } from './server/agent/apiOrchestrator.ts';
-import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, setLiveSessionPaused, isPoolFullError, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies } from './server/agent/browserWorker.ts';
+import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, setLiveSessionPaused, isPoolFullError, waitForWorkerReady, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies } from './server/agent/browserWorker.ts';
 import { flushStoreSave } from './server/agent/nexusStore.ts';
 
 dotenv.config();
@@ -528,10 +528,23 @@ async function startServer() {
       res.status(400).json({ success: false, error: 'sessionId is required' });
       return;
     }
+    // Render Free worker sleeps after 15 min idle: wait for it to wake
+    // (up to 60 s) before the first frame attempt, so a cold start shows
+    // "waking up" in the Browser tab instead of an instant stream error.
+    // If it never wakes, fall through — the frame failures below surface
+    // the error, and the client retries with backoff. The close listener
+    // goes on first so a client that leaves during the wait is noticed.
+    let closed = false;
+    res.on('close', () => { closed = true; });
+    await waitForWorkerReady(60000);
+    // Client left while the worker was waking: don't start a stream on
+    // a dead response (the close listener above already set `closed`,
+    // which sendFrame honours). `res.destroyed` is the runtime signal —
+    // the `closed` flag reads as always-false to the linter here.
+    if (res.destroyed) return;
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
-    let closed = false;
     let failures = 0;
     // R-HIGH-2: the 600 ms interval could overlap getLiveFrame calls
     // (slow worker → concurrent frames, out-of-order writes, writes after
