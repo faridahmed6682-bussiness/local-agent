@@ -26,6 +26,7 @@ export const CODING_SKILLS_REGISTRY: SkillDefinition[] = [
 4. Accessibility:
    - Semantic HTML (header/nav/main/section/footer, real buttons and inputs — never divs pretending to be controls).
    - Every input has a visible label, every image has alt text, keyboard navigation works (sane Tab order, visible focus ring), and text contrast stays readable.
+   - Verify-fail rules (the builder's verify step enforces these, so write code that passes): <html lang="bn"> (or "en") on every page; exactly one <h1> per page; every <button> has an accessible name (visible text, aria-label, or an <img> with alt inside); every form control has a <label> (a <label for=id>, a wrapping <label>, or aria-label); body text vs background contrast at least WCAG AA 4.5:1 whenever both colours are declared in CSS.
 5. Loading / empty / error states:
    - Every async surface (fetch, search, submit, login) shows a loading state, an empty state when there is no data, and a clear error state on failure — never a blank page.
 6. No placeholders, no fake data:
@@ -34,6 +35,7 @@ export const CODING_SKILLS_REGISTRY: SkillDefinition[] = [
    - One responsibility per file (index + styles + scripts, or components by feature); never a giant single file once the app grows.
 8. Media & Assets:
    - Use generate_image for hero visuals or bespoke illustrations, and clean inline SVGs or Lucide icons for UI controls.
+   - Images are right-sized: every <img> carries srcset + sizes (responsive widths), width + height (no layout shift), loading="lazy" + decoding="async" (the hero image may use loading="eager"), and real alt text describing the picture. No image asset over 500 KB, no page over 1 MB total — the verify step flags both. Never put a synchronous third-party <script src> in <head> (Tailwind Play CDN is the one exception); use defer or load at the end of <body>.
 9. React apps: also read the fuller \`frontend-developer\` skill before writing code.`
   },
   {
@@ -7739,6 +7741,22 @@ export const CODING_SKILLS_REGISTRY: SkillDefinition[] = [
 6. MAP EMBED (D4): keyless iframe embeds ONLY — OpenStreetMap export/embed.html or Google Maps embed (google.com/maps/embed, or google.com/maps with output=embed). Validate the URL against that allowlist and reject everything else (including plain google.com/maps links and image URLs) — never fake a map with a static image, and never require an API key. When mapEmbedUrl is empty, show the "not set yet" note with where to paste the embed link.
 7. SHARE (D5): share buttons for Facebook (sharer.php), WhatsApp (wa.me/?text=), Messenger (fb-messenger:// deep link — opens the Messenger app on phones, say so on the page), X (intent/tweet), plus copy-link. Use navigator.share when the browser offers it, clipboard next, plain links as the fallback. NEVER show a fake share count.
 8. SEO PACK ON EVERY PAGE: <title>, meta description, og:title + og:description + og:type. Exactly one <h1> per page. Every <img> has alt text. 360px mobile-first, no horizontal overflow. No placeholder text, no lorem text, no fake content — every control actually works.`
+  },
+  {
+    name: 'bd-media-frontend',
+    category: 'design',
+    description: 'Complete multi-page Bangladeshi photo gallery + reusable section library (front-end only): responsive images, keyboard lightbox, dark/light theme, video facade, accessibility + performance rules the verify step enforces.',
+    triggers: ['gallery', 'গ্যালারি', 'lightbox', 'লাইটবক্স', 'photo', 'ছবি', 'image', 'ইমেজ', 'optimize', 'অপ্টিমাইজ', 'accessibility', 'performance', 'media', 'মিডিয়া', 'video', 'ভিডিও', 'dark', 'theme', 'থিম', 'section', 'সেকশন', 'hero', 'testimonial', 'pricing', 'faq'],
+    instructions: `# BD Media Frontend Skill — gallery + section library, front-end only (no backend, no Firebase in this phase).
+1. PAGES (one file each, TargetFile projects/<sessionId>/<page>.html): index.html (home + featured photos), gallery.html (category filter + grid + lightbox), about.html (about the gallery). Shared gallery.js (grid + lightbox + filter + theme) and gallery.css (shared styles, light/dark variables) — every page links them with ./gallery.js and ./gallery.css. Navigation links every page to every other page.
+2. PHOTOS: use real photos only — the owner's own photos, or Unsplash photos with a real URL (images.unsplash.com/photo-<id>?auto=format&fit=crop&w=<w>&h=<h>&q=80). NEVER invent a photo URL and NEVER use a broken/placeholder image. Every photo has real Bengali alt text + a real caption + a category (পাহাড় / বন / সমুদ্র / প্রকৃতি — or the site's own categories).
+3. RESPONSIVE IMAGES (every <img>, no exceptions): srcset with 400w / 800w / 1200w of the same crop + sizes="(max-width: 600px) 400px, (max-width: 1000px) 800px, 1200px"; width + height matching the real crop (fit=crop makes them exact) so the layout never shifts; loading="lazy" decoding="async" on every image except the hero/first image, which may use loading="eager". No image asset over 500 KB, no page over 1 MB total — the verify step fails the page otherwise.
+4. LIGHTBOX (gallery.html): clicking a thumbnail opens a dialog (role="dialog" aria-modal="true" with a label). Keyboard: ArrowRight/ArrowLeft move to the next/previous photo, Escape closes, Tab is trapped inside the dialog while open, and closing returns focus to the thumbnail that opened it. The caption shows the photo's caption + position (n/N). A <noscript> fallback lists the same photos as plain figures so the page still works without JavaScript.
+5. DARK / LIGHT THEME: a toggle button in the header (aria-label + aria-pressed). Colours live in CSS variables on :root and [data-theme="dark"]; the choice persists in localStorage (key gallery-theme-v1) and the default follows prefers-color-scheme. A tiny inline script in <head> applies the saved theme before first paint so the page never flashes the wrong theme.
+6. SECTION LIBRARY: compose sites from the reusable sections (hero, features, testimonials, pricing, FAQ, footer, CTA, video) instead of inventing one-off markup — each already satisfies the image/a11y/perf rules below. TESTIMONIALS: use them ONLY when the owner gives real customer words — never invent a quote; with no real words, omit the section. PRICING: use the business's real prices. VIDEO: the facade pattern only — a thumbnail button that swaps in the YouTube iframe on click (title attribute on the iframe, youtube-nocookie.com); the video ID stays EMPTY until the owner gives a real one, and an empty ID shows an honest "not set yet" note, never a fake video.
+7. ACCESSIBILITY (the verify step fails the page otherwise): <html lang="bn"> on every page; exactly one <h1> per page; every <img> has alt; every <input>/<select>/<textarea> has a <label> (a <label for=id>, a wrapping <label>, or aria-label); every <button> has an accessible name; body text vs background contrast at least WCAG AA 4.5:1 whenever both colours are declared in CSS.
+8. PERFORMANCE (the verify step reports numbers, and fails the page in multi-page mode otherwise): total page weight under 1 MB (HTML + local assets); no synchronous third-party <script src> in <head> (Tailwind Play CDN is the one exception — add defer to anything else); images carry dimensions + lazy loading (rule 3).
+9. SEO PACK ON EVERY PAGE: <title>, meta description, og:title + og:description + og:type. Exactly one <h1> per page. Every <img> has alt text. 360px mobile-first, no horizontal overflow. No placeholder text, no lorem text, no fake content — every control actually works.`
   },
 ];
 
