@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { 
   Sparkles, 
   Plus, 
@@ -7,7 +7,6 @@ import {
   Mic, 
   PlusCircle, 
   ChevronDown, 
-  ChevronRight, 
   Square, 
   ArrowUp, 
   CheckCircle2, 
@@ -24,7 +23,6 @@ import {
   FileCode, 
   FolderArchive,
   Menu,
-  Zap,
   Key,
   LayoutDashboard,
   ShoppingBag,
@@ -44,6 +42,7 @@ import {
   X,
   History
 } from 'lucide-react';
+import type { LucideIcon } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { motion, AnimatePresence } from 'motion/react';
 import { ActionHistoryAccordion } from './ActionHistoryAccordion';
@@ -51,13 +50,139 @@ import { PWAInstallButton } from './PWAInstallButton';
 import { GitHubConnectButton } from './GitHubConnectButton';
 import { DeployButton } from './DeployButton';
 import { FirebaseConnectButton, AddFirebaseButton } from './FirebaseConnectButton';
-import { ActionStep } from '../types/secrets';
+import { ActionStep, type KeyMetadata } from '../types/secrets';
 import { TeamStatus, type AgentStatus } from './TeamStatus';
 import { LiveBrowserPanel, type LiveBrowserTabsUpdater } from './LiveBrowserPanel';
 import { getCheckpoint, saveCheckpoint, type Checkpoint } from '../lib/db';
 
+
+/** Chat modes shared with App.tsx (same union, defined here so this view
+    types its mode menu without importing App). */
+export type AppMode = 'general' | 'coding' | 'image' | 'search';
+
+interface ChatMessagePart {
+  text: string;
+}
+
+interface ChatMessageKeyInfo {
+  keyName?: string;
+  isCustomKey?: boolean;
+  model?: string;
+}
+
+interface ChatMessage {
+  role: 'user' | 'model';
+  parts: ChatMessagePart[];
+  /** Legacy plain-text field read by the redo/retry lookup. */
+  text?: string;
+  imageUrl?: string;
+  isFinished?: boolean;
+  isError?: boolean;
+  keyInfo?: ChatMessageKeyInfo;
+  actionSteps?: ActionStep[];
+  modifiedFiles?: string[];
+  runDuration?: number;
+}
+
+interface ModeMenuEntry {
+  id: AppMode;
+  icon: LucideIcon;
+  label: string;
+  desc: string;
+}
+
+interface ProjectVersion {
+  id: string;
+  createdAt: number;
+  label: string;
+  files: number;
+  sizeBytes: number;
+}
+
+// ---- Unknown-JSON narrowing helpers -------------------------------------
+// fetch().json() returns `any`; every access below goes through these
+// guards so a malformed payload degrades to a fallback instead of an
+// unsafe value flowing into state and the UI.
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function asBoolean(value: unknown): boolean | undefined {
+  return typeof value === 'boolean' ? value : undefined;
+}
+
+function isProjectVersion(value: unknown): value is ProjectVersion {
+  if (!isRecord(value)) return false;
+  return typeof value.id === 'string'
+    && typeof value.createdAt === 'number'
+    && typeof value.label === 'string'
+    && typeof value.files === 'number'
+    && typeof value.sizeBytes === 'number';
+}
+
+interface PreviewErrorPayload {
+  message: string;
+  source?: string;
+  line?: number;
+  col?: number;
+}
+
+function isPreviewErrorPayload(value: unknown): value is PreviewErrorPayload {
+  if (!isRecord(value)) return false;
+  return typeof value.message === 'string';
+}
+
+/** Web Speech API (Chrome-only, webkit-prefixed) — typed structurally
+    because lib.dom ships no SpeechRecognition declarations. */
+interface SpeechRecognitionAlternative {
+  transcript: string;
+}
+
+interface SpeechRecognitionResult {
+  0: SpeechRecognitionAlternative;
+  readonly length: number;
+  [index: number]: SpeechRecognitionAlternative;
+}
+
+interface SpeechRecognitionResultList {
+  0: SpeechRecognitionResult;
+  readonly length: number;
+  [index: number]: SpeechRecognitionResult;
+}
+
+interface SpeechRecognitionEvent extends Event {
+  readonly results: SpeechRecognitionResultList;
+}
+
+interface SpeechRecognitionInstance {
+  lang: string;
+  interimResults: boolean;
+  onresult: ((event: SpeechRecognitionEvent) => void) | null;
+  onerror: (() => void) | null;
+  onend: (() => void) | null;
+  start(): void;
+}
+
+interface SpeechRecognitionConstructor {
+  new (): SpeechRecognitionInstance;
+}
+
+interface WindowWithSpeechRecognition extends Window {
+  SpeechRecognition?: SpeechRecognitionConstructor;
+  webkitSpeechRecognition?: SpeechRecognitionConstructor;
+}
+
+function getSpeechRecognition(): SpeechRecognitionConstructor | undefined {
+  const win = window as unknown as WindowWithSpeechRecognition;
+  return win.SpeechRecognition ?? win.webkitSpeechRecognition;
+}
+
 interface GoogleAIStudioCoderViewProps {
-  messages: any[];
+  messages: ChatMessage[];
   input: string;
   setInput: React.Dispatch<React.SetStateAction<string>>;
   isLoading: boolean;
@@ -90,9 +215,9 @@ interface GoogleAIStudioCoderViewProps {
       was the fallback-view header (image/search modes). */
   onOpenDashboard?: () => void;
   activeKeysCount?: number;
-  currentActiveKeyInfo?: any;
-  activeMode: string;
-  setActiveMode: (mode: any) => void;
+  currentActiveKeyInfo?: KeyMetadata | null;
+  activeMode: AppMode;
+  setActiveMode: (mode: AppMode) => void;
   selectedModel?: string;
   setSelectedModel?: (model: string) => void;
   developerPersona?: string;
@@ -190,7 +315,6 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   setInput,
   isLoading,
   actionLog,
-  activityLogs,
   actionSteps = [],
   modifiedFiles,
   currentSessionId,
@@ -209,7 +333,6 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   handleCopyCode,
   copiedCode,
   onOpenDrawer,
-  onOpenSettings,
   onOpenTools,
   onOpenSecrets,
   onOpenLogs,
@@ -258,7 +381,6 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   // Last session id the auto-open effect already handled, so re-renders
   // and tab switches never re-open a mini panel the user collapsed.
   const lastAutoOpenedSessionRef = useRef<string | null>(null);
-  const [isWorkingExpanded, setIsWorkingExpanded] = useState(false);
   const [executionDuration, setExecutionDuration] = useState<number>(0);
   const [lastRunDuration, setLastRunDuration] = useState<number>(156);
   const [selectedModelLabel, setSelectedModelLabel] = useState<string>('Default');
@@ -286,29 +408,22 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   const [hasCheckpoint, setHasCheckpoint] = useState(false);
   // S1: per-turn version checkpoints (server snapshots of
   // projects/<sessionId>/, newest first) + 1-click restore.
-  interface ProjectVersion {
-    id: string;
-    createdAt: number;
-    label: string;
-    files: number;
-    sizeBytes: number;
-  }
   const [versions, setVersions] = useState<ProjectVersion[]>([]);
   const [versionsLoading, setVersionsLoading] = useState(false);
   const [restoringVersionId, setRestoringVersionId] = useState<string | null>(null);
   const [versionNotice, setVersionNotice] = useState<string | null>(null);
-  const loadVersions = async (sessionId: string) => {
+  const loadVersions = useCallback(async (sessionId: string) => {
     setVersionsLoading(true);
     try {
       const res = await fetch(`/api/projects/${encodeURIComponent(sessionId)}/versions`);
-      const data = await res.json();
-      setVersions(Array.isArray(data.versions) ? data.versions : []);
+      const data: unknown = await res.json();
+      setVersions(isRecord(data) && Array.isArray(data.versions) ? data.versions.filter(isProjectVersion) : []);
     } catch {
       setVersions([]);
     } finally {
       setVersionsLoading(false);
     }
-  };
+  }, []);
   // Refresh the list whenever the Artifacts tab opens for a session —
   // a turn that just finished has already snapshotted on the server.
   useEffect(() => {
@@ -316,9 +431,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       if (!currentSessionId) setVersions([]);
       return;
     }
-    loadVersions(currentSessionId);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeCoderTab, currentSessionId]);
+    void loadVersions(currentSessionId);
+  }, [activeCoderTab, currentSessionId, loadVersions]);
   const handleRestoreVersion = async (version: ProjectVersion) => {
     if (!currentSessionId || restoringVersionId) return;
     setRestoringVersionId(version.id);
@@ -328,8 +442,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         `/api/projects/${encodeURIComponent(currentSessionId)}/versions/${encodeURIComponent(version.id)}/restore`,
         { method: 'POST' },
       );
-      const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.error || 'Restore failed.');
+      const data: unknown = await res.json();
+      const body = isRecord(data) ? data : {};
+      if (!res.ok || !asBoolean(body.success)) throw new Error(asString(body.error) || 'Restore failed.');
       // Preview remount: the iframe renders currentSessionHtml via
       // srcDoc when set, so sync it from the restored index.html, then
       // bump previewKey so the URL-served iframe reloads too.
@@ -344,8 +459,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       setVersionNotice('✅ ভার্সন ফিরিয়ে আনা হয়েছে — প্রিভিউ আপডেট হচ্ছে');
       setTimeout(() => { setVersionNotice(null); }, 4000);
       await loadVersions(currentSessionId);
-    } catch (err: any) {
-      setVersionNotice(`⚠ ফেরানো যায়নি: ${err?.message || 'অজানা ত্রুটি'}`);
+    } catch (err: unknown) {
+      setVersionNotice(`⚠ ফেরানো যায়নি: ${err instanceof Error && err.message ? err.message : 'অজানা ত্রুটি'}`);
       setTimeout(() => { setVersionNotice(null); }, 4000);
     } finally {
       setRestoringVersionId(null);
@@ -367,14 +482,14 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   const [annotationMode, setAnnotationMode] = useState(false);
   const previewIframeRef = useRef<HTMLIFrameElement | null>(null);
   const chatInputRef = useRef<HTMLTextAreaElement | null>(null);
-  const sendAnnotationModeToPreview = (enabled: boolean) => {
+  const sendAnnotationModeToPreview = useCallback((enabled: boolean) => {
     try {
       previewIframeRef.current?.contentWindow?.postMessage(
         { type: 'nexus-annotation-mode', enabled },
         '*',
       );
     } catch { /* preview not mounted yet — iframe onLoad re-syncs */ }
-  };
+  }, []);
   // No project built yet: no generated HTML and no files modified in this
   // session — show a friendly Bengali empty state instead of a blank white
   // iframe (live QA 2026-11-27).
@@ -404,12 +519,14 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   }, [activeLiveBrowserTabId, activeCoderTab]);
 
   useEffect(() => {
-    const onMessage = (event: MessageEvent) => {
-      if (event.data?.type === 'nexus-preview-error' && event.data?.payload?.message) {
+    const onMessage = (event: MessageEvent<unknown>) => {
+      const data = event.data;
+      if (!isRecord(data) || typeof data.type !== 'string') return;
+      if (data.type === 'nexus-preview-error' && isPreviewErrorPayload(data.payload)) {
+        const payload = data.payload;
         setPreviewErrors((prev) => {
-          const msg = String(event.data.payload.message);
-          if (prev.some((e) => e.message === msg)) return prev;
-          return [...prev.slice(-4), event.data.payload];
+          if (prev.some((e) => e.message === payload.message)) return prev;
+          return [...prev.slice(-4), payload];
         });
       }
       // S3 annotation capture: the bridge reports the clicked element's
@@ -417,9 +534,11 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       // auto-send — the user adds what to change), switch to chat and
       // focus the input. The prompt then routes through the existing
       // agent loop unchanged; the model edits via replace_file_content.
-      if (event.data?.type === 'nexus-preview-annotate' && event.data?.payload?.selector) {
-        const p = event.data.payload;
-        const label = `${String(p.selector)}${p.text ? ` — "${String(p.text).slice(0, 120)}"` : ''}`;
+      const annotatePayload = isRecord(data.payload) ? data.payload : null;
+      if (data.type === 'nexus-preview-annotate' && annotatePayload && typeof annotatePayload.selector === 'string') {
+        const selector = annotatePayload.selector;
+        const text = typeof annotatePayload.text === 'string' ? annotatePayload.text : '';
+        const label = `${selector}${text ? ` — "${text.slice(0, 120)}"` : ''}`;
         const line = `এই এলিমেন্টটি বদলাও: ${label} — `;
         setInput((prev) => (prev.trim() ? `${prev.trim()}\n${line}` : line));
         setAnnotationMode(false);
@@ -437,10 +556,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   // enough; onLoad covers the mount-while-on case.
   useEffect(() => {
     if (activeCoderTab === 'preview') sendAnnotationModeToPreview(annotationMode);
-    // sendAnnotationModeToPreview is a stable-shape local helper; the
-    // deps that matter are the mode, the tab and the preview remount.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [annotationMode, activeCoderTab, previewKey]);
+  }, [annotationMode, activeCoderTab, previewKey, sendAnnotationModeToPreview]);
 
   const effectiveModel = selectedModel ?? selectedModelLabel;
   const handleSelectModel = (modelId: string) => {
@@ -464,7 +580,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     { id: 'Debugging & QA Specialist', label: 'Debugging & Error Analysis' },
   ];
   const hasActiveSystemConfig = Boolean(developerPersona || customSystemInstruction.trim() || outputFormat !== 'auto');
-  const executionTimerRef = useRef<any>(null);
+  const executionTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   // C-HIGH-1: when a session is active, the generic projects/index.html
@@ -474,9 +590,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     if (currentSessionId && selectedArtifact === 'projects/index.html') {
       setSelectedArtifact(sessionIndexPath);
     }
-    // Only the session id drives this; sessionIndexPath is derived from it.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentSessionId]);
+    // sessionIndexPath is derived from currentSessionId, and the guard
+    // reads selectedArtifact — all three belong in the deps.
+  }, [currentSessionId, sessionIndexPath, selectedArtifact]);
 
   // Whether a checkpoint exists for this session (C-MED-9 restore button).
   useEffect(() => {
@@ -506,12 +622,14 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       body: JSON.stringify({ filePath: selectedArtifact }),
     })
       .then(res => res.json())
-      .then(data => {
-        if (data.content !== undefined) {
-          setArtifactContent(data.content);
+      .then((data: unknown) => {
+        const body = isRecord(data) ? data : {};
+        const content = asString(body.content);
+        if (content !== undefined) {
+          setArtifactContent(content);
           setArtifactLoaded(true);
         } else {
-          setArtifactContent(`// ${selectedArtifact}\n// ${data.error || 'File ready in workspace'}`);
+          setArtifactContent(`// ${selectedArtifact}\n// ${asString(body.error) ?? 'File ready in workspace'}`);
           setArtifactLoaded(false);
         }
       })
@@ -567,9 +685,10 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ filePath: selectedArtifact, content: editedArtifactContent, sessionId: currentSessionId || undefined }),
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || data.success !== true) {
-        throw new Error(data.error || `Save failed (HTTP ${res.status})`);
+      const data: unknown = await res.json().catch(() => ({}));
+      const body = isRecord(data) ? data : {};
+      if (!res.ok || asBoolean(body.success) !== true) {
+        throw new Error(asString(body.error) || `Save failed (HTTP ${String(res.status)})`);
       }
       setArtifactContent(editedArtifactContent);
       // Sync the parent's in-memory copy (e.g. currentSessionHtml backing
@@ -579,9 +698,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       setPreviewKey((k) => k + 1);
       setArtifactSaveStatus('saved');
       setIsEditingArtifact(false);
-    } catch (err: any) {
+    } catch (err: unknown) {
       setArtifactSaveStatus('error');
-      setArtifactSaveError(err?.message || 'Save failed');
+      setArtifactSaveError(err instanceof Error && err.message ? err.message : 'Save failed');
     }
   };
 
@@ -605,17 +724,20 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     return () => {
       if (executionTimerRef.current) clearInterval(executionTimerRef.current);
     };
+    // NOTE: executionDuration is read in the else branch on purpose and
+    // left out of the deps — adding it would restart the interval every
+    // second (each tick re-renders), resetting startTime forever.
   }, [isLoading]);
 
   const formatDuration = (sec: number) => {
-    if (sec < 60) return `${sec}s`;
+    if (sec < 60) return `${String(sec)}s`;
     const m = Math.floor(sec / 60);
     const s = sec % 60;
-    return `${m}m ${s}s`;
+    return `${String(m)}m ${String(s)}s`;
   };
 
   const handleVoiceInput = () => {
-    const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    const SpeechRecognition = getSpeechRecognition();
     if (!SpeechRecognition) {
       alert("ভয়েস টাইপিংয়ের জন্য Chrome ব্রাউজার ব্যবহার করুন।");
       return;
@@ -625,7 +747,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       recognition.lang = 'bn-BD';
       recognition.interimResults = false;
       setIsListening(true);
-      recognition.onresult = (event: any) => {
+      recognition.onresult = (event) => {
         const transcript = event.results[0][0].transcript;
         // C-MED-11: functional update — text typed mid-dictation survives
         // instead of being overwritten by the stale `input` closure.
@@ -645,10 +767,10 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   // user message yet. Never send the model's own reply as a prompt.
   const handleRedoRetry = () => {
     for (let i = messages.length - 1; i >= 0; i--) {
-      const m: any = messages[i];
-      if (m?.role === 'user') {
-        const text = m?.parts?.map((p: any) => p?.text || '').join(' ').trim()
-          || (typeof m?.text === 'string' ? m.text : '');
+      const m = messages[i];
+      if (m.role === 'user') {
+        const text = m.parts.map((p) => p.text || '').join(' ').trim()
+          || m.text || '';
         if (text) handleSend(text);
         return;
       }
@@ -737,7 +859,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       displayText = displayText.replace(rawDocHtml, '').trim();
     }
 
-    displayText = displayText.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (full, _lang, codeBody) => {
+    displayText = displayText.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (full: string, _lang: string, codeBody: string) => {
       const lineCount = codeBody.split('\n').length;
       if (lineCount > 28 || codeBody.length > 900) {
         strippedCodeDump = true;
@@ -752,7 +874,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         if (token.startsWith('`') && token.endsWith('`') && token.length > 2) {
           return (
             <code
-              key={`${keyPrefix}-c-${idx}`}
+              key={`${keyPrefix}-c-${String(idx)}`}
               className="inline-block px-1.5 py-0.5 mx-0.5 rounded bg-[#28292c] text-emerald-300 font-mono text-xs border border-slate-700/60 shadow-sm"
             >
               {token.slice(1, -1)}
@@ -761,51 +883,51 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         }
         if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
           return (
-            <strong key={`${keyPrefix}-b-${idx}`} className="font-semibold text-white">
+            <strong key={`${keyPrefix}-b-${String(idx)}`} className="font-semibold text-white">
               {token.slice(2, -2)}
             </strong>
           );
         }
-        return <React.Fragment key={`${keyPrefix}-t-${idx}`}>{token}</React.Fragment>;
+        return <React.Fragment key={`${keyPrefix}-t-${String(idx)}`}>{token}</React.Fragment>;
       });
     };
 
     const renderTextSegment = (segment: string, segIdx: number) => {
       const lines = segment.split('\n');
       return (
-        <div key={`seg-${segIdx}`} className="space-y-1.5">
+        <div key={`seg-${String(segIdx)}`} className="space-y-1.5">
           {lines.map((line, lIdx) => {
             const trimmed = line.trim();
             if (!trimmed) {
-              return <div key={`sp-${segIdx}-${lIdx}`} className="h-1" />;
+              return <div key={`sp-${String(segIdx)}-${String(lIdx)}`} className="h-1" />;
             }
             const headingMatch = trimmed.match(/^(#{1,3})\s+(.+)$/);
             if (headingMatch) {
               const level = headingMatch[1].length;
               return (
                 <div
-                  key={`hd-${segIdx}-${lIdx}`}
+                  key={`hd-${String(segIdx)}-${String(lIdx)}`}
                   className={cn(
                     "font-semibold text-white pt-1",
                     level === 1 ? "text-base" : level === 2 ? "text-[15px]" : "text-sm text-sky-200"
                   )}
                 >
-                  {renderInlineTokens(headingMatch[2], `h-${segIdx}-${lIdx}`)}
+                  {renderInlineTokens(headingMatch[2], `h-${String(segIdx)}-${String(lIdx)}`)}
                 </div>
               );
             }
             const bulletMatch = trimmed.match(/^(?:[-*]|\d+\.)\s+(.+)$/);
             if (bulletMatch) {
               return (
-                <div key={`bl-${segIdx}-${lIdx}`} className="flex items-start gap-2 pl-1">
+                <div key={`bl-${String(segIdx)}-${String(lIdx)}`} className="flex items-start gap-2 pl-1">
                   <span className="text-sky-400 mt-1.5 w-1.5 h-1.5 rounded-full bg-sky-400 flex-shrink-0" />
-                  <div className="flex-1">{renderInlineTokens(bulletMatch[1], `b-${segIdx}-${lIdx}`)}</div>
+                  <div className="flex-1">{renderInlineTokens(bulletMatch[1], `b-${String(segIdx)}-${String(lIdx)}`)}</div>
                 </div>
               );
             }
             return (
-              <p key={`p-${segIdx}-${lIdx}`} className="leading-relaxed">
-                {renderInlineTokens(line, `p-${segIdx}-${lIdx}`)}
+              <p key={`p-${String(segIdx)}-${String(lIdx)}`} className="leading-relaxed">
+                {renderInlineTokens(line, `p-${String(segIdx)}-${String(lIdx)}`)}
               </p>
             );
           })}
@@ -833,7 +955,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       <div className="space-y-2.5 text-sm leading-relaxed text-slate-100">
         {blocks.map((block, idx) =>
           block.type === 'code' ? (
-            <div key={`code-${idx}`} className="rounded-xl bg-[#18191e] border border-slate-700/70 overflow-hidden my-2">
+            <div key={`code-${String(idx)}`} className="rounded-xl bg-[#18191e] border border-slate-700/70 overflow-hidden my-2">
               <div className="px-3 py-1.5 bg-[#202229] border-b border-slate-700/60 text-[11px] font-mono text-slate-400 uppercase tracking-wider">
                 {block.lang || 'code'}
               </div>
@@ -923,7 +1045,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
               <Key className="w-3.5 h-3.5 text-amber-400" />
               <span className="hidden sm:inline">
                 {activeKeysCount > 0 
-                  ? `${activeKeysCount}টি সচল কী` 
+                  ? `${String(activeKeysCount)}টি সচল কী` 
                   : 'কী যোগ করুন'}
               </span>
               {activeKeysCount > 0 && (
@@ -969,15 +1091,15 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 />
                 <div className="absolute right-0 top-full mt-2 w-64 z-50 bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl p-2">
                   <div className="px-3 pt-1 pb-2 text-[10px] font-bold tracking-widest text-slate-500">SELECT AGENT MODE</div>
-                  {[
+                  {([
                     { id: 'general', icon: Sparkles, label: 'General Assistant', desc: 'Chat & guidance' },
                     { id: 'coding', icon: FileCode, label: 'PWA & Web Builder', desc: 'PWAs, Stores, Dashboards & Games' },
                     { id: 'image', icon: Eye, label: 'Image Artist', desc: 'Generate visuals' },
                     { id: 'search', icon: Globe, label: 'Web Explorer', desc: 'Live search' },
-                  ].map((m) => (
+                  ] as ModeMenuEntry[]).map((m) => (
                     <button
                       key={m.id}
-                      onClick={() => { setActiveMode(m.id as any); setModeMenuOpen(false); }}
+                      onClick={() => { setActiveMode(m.id); setModeMenuOpen(false); }}
                       className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left transition-colors ${activeMode === m.id ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-200'}`}
                     >
                       <span className={`w-8 h-8 rounded-lg flex items-center justify-center ${activeMode === m.id ? 'bg-white/20' : 'bg-slate-800'}`}>
@@ -1088,10 +1210,10 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 const isLatestStreamingModel = isLoading && i === messages.length - 1 && !isUser;
                 const msgSteps: ActionStep[] = isLatestStreamingModel
                   ? actionSteps
-                  : (Array.isArray(m.actionSteps) ? m.actionSteps : []);
+                  : (m.actionSteps ?? []);
                 const msgFiles: string[] = isLatestStreamingModel
                   ? modifiedFiles
-                  : (Array.isArray(m.modifiedFiles) ? m.modifiedFiles : []);
+                  : (m.modifiedFiles ?? []);
                 const hasHtmlUpdate = msgFiles.some((f) => f.endsWith('.html'));
 
                 return (
@@ -1142,7 +1264,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                         <div className="pt-2 flex items-center justify-between text-xs text-slate-400 border-t border-slate-800/40">
                           <div className="flex items-center gap-3">
                             <button
-                              onClick={handleCheckpoint}
+                              onClick={() => void handleCheckpoint()}
                               className="inline-flex items-center gap-1.5 hover:text-white transition-colors cursor-pointer"
                               title="Save Checkpoint"
                             >
@@ -1154,7 +1276,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                                 for this session. */}
                             {isLastMessage && hasCheckpoint && onRestoreCheckpoint && (
                               <button
-                                onClick={handleRestoreCheckpoint}
+                                onClick={() => void handleRestoreCheckpoint()}
                                 className="inline-flex items-center gap-1.5 hover:text-white transition-colors cursor-pointer"
                                 title="Restore the saved checkpoint (chat, HTML, files, steps)"
                               >
@@ -1167,7 +1289,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                           <div className="flex items-center gap-3">
                             <button
                               onClick={() => {
-                                navigator.clipboard.writeText(m.parts[0]?.text || '');
+                                void navigator.clipboard.writeText(m.parts[0]?.text || '');
                                 setCheckpointToast("✓ Copied to clipboard");
                                 setTimeout(() => { setCheckpointToast(null); }, 2000);
                               }}
@@ -1273,7 +1395,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse flex-shrink-0" />
                     <Globe className="w-3.5 h-3.5 text-slate-400 flex-shrink-0" />
                     <span className="flex-1 min-w-0 truncate text-left">
-                      Live browser{activeLiveBrowserTab.url ? `: ${activeLiveBrowserTab.url}` : ''}{liveBrowserTabs.length > 1 ? ` · ${liveBrowserTabs.length} tabs` : ''}
+                      Live browser{activeLiveBrowserTab.url ? `: ${activeLiveBrowserTab.url}` : ''}{liveBrowserTabs.length > 1 ? ` · ${String(liveBrowserTabs.length)} tabs` : ''}
                     </span>
                     <span className="text-indigo-300 font-semibold flex-shrink-0">Show</span>
                   </button>
@@ -1500,7 +1622,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                               ? "bg-white text-slate-900 hover:bg-slate-200 shadow-md cursor-pointer"
                               : "bg-slate-800 text-slate-500 cursor-not-allowed"
                       )}
-                      title={cooldown > 0 ? `Wait ${cooldown}s — rate limit cooldown` : isBusy ? "Stop" : "Send"}
+                      title={cooldown > 0 ? `Wait ${String(cooldown)}s — rate limit cooldown` : isBusy ? "Stop" : "Send"}
                     >
                       {cooldown > 0 ? (
                         <span className="text-[11px] font-bold">{cooldown}s</span>
@@ -1616,11 +1738,11 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 <button
                   onClick={() => {
                     if (currentSessionHtml) {
-                      const newWin = window.open('about:blank', '_blank');
-                      if (newWin) {
-                        newWin.document.write(currentSessionHtml);
-                        newWin.document.close();
-                      }
+                      // Blob URL instead of the deprecated document.write:
+                      // same result (the built HTML in a new tab), and
+                      // scripts/styles inside it run as normal.
+                      const blob = new Blob([currentSessionHtml], { type: 'text/html;charset=utf-8' });
+                      window.open(URL.createObjectURL(blob), '_blank');
                     } else {
                       window.open(previewUrl || '/projects/index.html', '_blank');
                     }
@@ -1653,7 +1775,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     type="button"
                     onClick={() => {
                       const errSummary = previewErrors
-                        .map((e) => `${e.message}${e.line ? ` (line ${e.line}:${e.col || 0})` : ''}`)
+                        .map((e) => `${e.message}${e.line ? ` (line ${String(e.line)}:${String(e.col ?? 0)})` : ''}`)
                         .join('\n');
                       setActiveCoderTab('chat');
                       handleSend(`Live Preview-তে নিচের Runtime JavaScript Error ধরা পড়েছে। অনুগ্রহ করে HTML/JS ফাইলটি inspect ও fix করে verify_live_preview দিয়ে যাচাই করো:\n\n\`\`\`\n${errSummary}\n\`\`\``);
@@ -1714,7 +1836,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   </div>
                   {currentSessionHtml ? (
                     <iframe
-                      key={`mob-${previewKey}`}
+                      key={`mob-${String(previewKey)}`}
                       ref={previewIframeRef}
                       onLoad={() => { sendAnnotationModeToPreview(annotationMode); }}
                       srcDoc={currentSessionHtml}
@@ -1724,7 +1846,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     />
                   ) : (
                     <iframe
-                      key={`mob-url-${previewKey}`}
+                      key={`mob-url-${String(previewKey)}`}
                       ref={previewIframeRef}
                       onLoad={() => { sendAnnotationModeToPreview(annotationMode); }}
                       src={previewUrl || '/projects/index.html'}
@@ -1737,7 +1859,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
               ) : (
                 currentSessionHtml ? (
                   <iframe
-                    key={`desk-${previewKey}`}
+                    key={`desk-${String(previewKey)}`}
                     ref={previewIframeRef}
                     onLoad={() => { sendAnnotationModeToPreview(annotationMode); }}
                     srcDoc={currentSessionHtml}
@@ -1747,7 +1869,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   />
                 ) : (
                   <iframe
-                    key={`desk-url-${previewKey}`}
+                    key={`desk-url-${String(previewKey)}`}
                     ref={previewIframeRef}
                     onLoad={() => { sendAnnotationModeToPreview(annotationMode); }}
                     src={previewUrl || '/projects/index.html'}
@@ -1849,7 +1971,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     ভার্সন
                   </span>
                   <button
-                    onClick={() => currentSessionId && loadVersions(currentSessionId)}
+                    onClick={() => { if (currentSessionId) void loadVersions(currentSessionId); }}
                     className="text-[10px] text-slate-400 hover:text-slate-200 flex items-center gap-1 cursor-pointer"
                     title="ভার্সন তালিকা রিফ্রেশ করুন"
                   >
@@ -1890,7 +2012,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                           </div>
                         </div>
                         <button
-                          onClick={() => handleRestoreVersion(v)}
+                          onClick={() => void handleRestoreVersion(v)}
                           disabled={restoringVersionId !== null}
                           className="flex-shrink-0 px-2.5 py-1.5 bg-amber-600 hover:bg-amber-500 disabled:bg-slate-700 disabled:text-slate-500 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer"
                           title="এই ভার্সনে প্রজেক্ট ফিরিয়ে আনুন"
@@ -1935,7 +2057,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                           Cancel
                         </button>
                         <button
-                          onClick={handleSaveArtifact}
+                          onClick={() => void handleSaveArtifact()}
                           disabled={artifactSaveStatus === 'saving' || !artifactLoaded || editedArtifactContent === artifactContent}
                           className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 disabled:text-slate-500 text-white rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors"
                         >
@@ -1960,7 +2082,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                         <button
                           onClick={() => {
                             const contentToCopy = artifactContent || currentSessionHtml || '';
-                            if (contentToCopy) navigator.clipboard.writeText(contentToCopy);
+                            if (contentToCopy) void navigator.clipboard.writeText(contentToCopy);
                             handleCopyCode();
                           }}
                           className="px-3 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors"
@@ -2071,7 +2193,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             <Globe className="w-3.5 h-3.5" />
             <span>Browser</span>
             {liveBrowserTabs.length > 0 ? (
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" title={`${liveBrowserTabs.length} live browser tab(s) open`} />
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" title={`${String(liveBrowserTabs.length)} live browser tab(s) open`} />
             ) : null}
           </button>
         </div>

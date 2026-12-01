@@ -10,6 +10,206 @@ import { DeployButton } from './DeployButton';
 
 type Tab = 'keys' | 'usage' | 'chain' | 'projects' | 'jobs';
 
+// ---- API response shapes (narrowed from unknown JSON below) -------------
+interface ProviderKey {
+  id: string;
+  name: string;
+  provider: string;
+  source: string;
+  status: string;
+  limitLabel?: string;
+  retryInSec?: number;
+  uses: number;
+}
+
+interface UsageModelRow {
+  model: string;
+  requests: number;
+  promptTokens: number;
+  completionTokens: number;
+}
+
+interface RouterUsage {
+  totalRequests: number;
+  totalTokens: number;
+  byModel: UsageModelRow[];
+}
+
+interface AgentUsageStep {
+  agent: string;
+  promptTokens?: number;
+  completionTokens?: number;
+  model?: string;
+  estimated?: boolean;
+  requests?: number;
+}
+
+interface AgentUsageTurn {
+  sessionId?: string;
+  startedAt?: number;
+  totalTokens?: number;
+  directServed?: boolean;
+  steps?: AgentUsageStep[];
+}
+
+interface AgentUsage {
+  turns?: AgentUsageTurn[];
+  turnCount?: number;
+}
+
+interface ChainEntry {
+  model: string;
+  provider: string;
+  tier: number;
+  healthy: boolean;
+  limitLabel?: string;
+  limitKind?: string;
+}
+
+interface ChainResponse {
+  chain?: ChainEntry[];
+  catalog?: { total?: number; sources?: string[] };
+}
+
+interface ProjectRow {
+  sessionId: string;
+  files: number;
+  updatedAt?: number;
+}
+
+interface JobTokenUsage {
+  promptTokens?: number;
+  completionTokens?: number;
+  byAgent?: Record<string, { promptTokens?: number; completionTokens?: number }>;
+}
+
+interface JobRow {
+  id: string;
+  prompt: string;
+  status: string;
+  sessionId?: string;
+  createdAt?: number;
+  startedAt?: number;
+  finishedAt?: number;
+  note?: string;
+  filesChanged?: string[];
+  tokenUsage?: JobTokenUsage;
+  summary?: string;
+  previewUrl?: string;
+  error?: string;
+}
+
+// ---- Unknown-JSON narrowing helpers -------------------------------------
+// fetch().json() returns `any`; every access below goes through these
+// guards so a malformed payload degrades to an empty list / null instead
+// of an unsafe value flowing into state and the UI.
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function asNumber(value: unknown): number | undefined {
+  return typeof value === 'number' ? value : undefined;
+}
+
+function errorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'string') return err;
+  return 'Unknown error';
+}
+
+function isProviderKey(value: unknown): value is ProviderKey {
+  if (!isRecord(value)) return false;
+  return typeof value.id === 'string'
+    && typeof value.name === 'string'
+    && typeof value.provider === 'string'
+    && typeof value.source === 'string'
+    && typeof value.status === 'string'
+    && typeof value.uses === 'number';
+}
+
+function asProviderKeys(value: unknown): ProviderKey[] {
+  return Array.isArray(value) ? value.filter(isProviderKey) : [];
+}
+
+function isUsageModelRow(value: unknown): value is UsageModelRow {
+  if (!isRecord(value)) return false;
+  return typeof value.model === 'string'
+    && typeof value.requests === 'number'
+    && typeof value.promptTokens === 'number'
+    && typeof value.completionTokens === 'number';
+}
+
+function asRouterUsage(value: unknown): RouterUsage | null {
+  if (!isRecord(value)) return null;
+  if (typeof value.totalRequests !== 'number' || typeof value.totalTokens !== 'number') return null;
+  return {
+    totalRequests: value.totalRequests,
+    totalTokens: value.totalTokens,
+    byModel: Array.isArray(value.byModel) ? value.byModel.filter(isUsageModelRow) : [],
+  };
+}
+
+function isAgentUsageStep(value: unknown): value is AgentUsageStep {
+  return isRecord(value) && typeof value.agent === 'string';
+}
+
+function isAgentUsageTurn(value: unknown): value is AgentUsageTurn {
+  if (!isRecord(value)) return false;
+  if (value.steps !== undefined && (!Array.isArray(value.steps) || !value.steps.every(isAgentUsageStep))) return false;
+  return true;
+}
+
+function asAgentUsage(value: unknown): AgentUsage | null {
+  if (!isRecord(value)) return null;
+  return {
+    turns: Array.isArray(value.turns) ? value.turns.filter(isAgentUsageTurn) : [],
+    turnCount: asNumber(value.turnCount),
+  };
+}
+
+function isChainEntry(value: unknown): value is ChainEntry {
+  if (!isRecord(value)) return false;
+  return typeof value.model === 'string'
+    && typeof value.provider === 'string'
+    && typeof value.tier === 'number'
+    && typeof value.healthy === 'boolean';
+}
+
+function asChainResponse(value: unknown): ChainResponse | null {
+  if (!isRecord(value)) return null;
+  const catalog = isRecord(value.catalog)
+    ? { total: asNumber(value.catalog.total), sources: Array.isArray(value.catalog.sources) ? value.catalog.sources.filter((s): s is string => typeof s === 'string') : [] }
+    : undefined;
+  return {
+    chain: Array.isArray(value.chain) ? value.chain.filter(isChainEntry) : [],
+    catalog,
+  };
+}
+
+function isProjectRow(value: unknown): value is ProjectRow {
+  if (!isRecord(value)) return false;
+  return typeof value.sessionId === 'string' && typeof value.files === 'number';
+}
+
+function asProjectRows(value: unknown): ProjectRow[] {
+  return Array.isArray(value) ? value.filter(isProjectRow) : [];
+}
+
+function isJobRow(value: unknown): value is JobRow {
+  if (!isRecord(value)) return false;
+  return typeof value.id === 'string'
+    && typeof value.prompt === 'string'
+    && typeof value.status === 'string';
+}
+
+function asJobRows(value: unknown): JobRow[] {
+  return Array.isArray(value) ? value.filter(isJobRow) : [];
+}
+
 interface DashboardProps {
   open: boolean;
   onClose: () => void;
@@ -28,21 +228,21 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [keys, setKeys] = useState<any[]>([]);
+  const [keys, setKeys] = useState<ProviderKey[]>([]);
   const [newProvider, setNewProvider] = useState('gemini');
   const [newKey, setNewKey] = useState('');
-  const [usage, setUsage] = useState<any>(null);
-  const [agentUsage, setAgentUsage] = useState<any>(null);
+  const [usage, setUsage] = useState<RouterUsage | null>(null);
+  const [agentUsage, setAgentUsage] = useState<AgentUsage | null>(null);
   const [chainTask, setChainTask] = useState('coding');
-  const [chain, setChain] = useState<any>(null);
-  const [projects, setProjects] = useState<any[]>([]);
-  const [jobs, setJobs] = useState<any[]>([]);
+  const [chain, setChain] = useState<ChainResponse | null>(null);
+  const [projects, setProjects] = useState<ProjectRow[]>([]);
+  const [jobs, setJobs] = useState<JobRow[]>([]);
   const [jobPrompt, setJobPrompt] = useState('');
   // Feature 2 — task history: the job whose detail view is open (null =
   // the list). Derived from the polled `jobs` list, so the detail stays
   // live while a job runs — no separate fetch needed.
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
-  const selectedJob = selectedJobId ? jobs.find((j: any) => j.id === selectedJobId) || null : null;
+  const selectedJob = selectedJobId ? jobs.find((j) => j.id === selectedJobId) ?? null : null;
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -50,40 +250,42 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
     try {
       if (tab === 'keys') {
         const r = await fetch('/api/router/keys');
-        const d = await r.json();
-        setKeys(d.keys || []);
+        const d: unknown = await r.json();
+        setKeys(asProviderKeys(isRecord(d) ? d.keys : undefined));
       } else if (tab === 'usage') {
         const r = await fetch('/api/router/usage');
-        setUsage(await r.json());
+        setUsage(asRouterUsage(await r.json()));
         // Per-agent usage (main-loop turns) — a failure here must not hide
         // the router usage above, so it has its own try/catch.
         try {
           const ar = await fetch('/api/agent-usage');
-          setAgentUsage(await ar.json());
+          setAgentUsage(asAgentUsage(await ar.json()));
         } catch { setAgentUsage(null); }
       } else if (tab === 'chain') {
         const r = await fetch(`/api/models/chain?task=${chainTask}`);
-        setChain(await r.json());
+        setChain(asChainResponse(await r.json()));
       } else if (tab === 'projects') {
         const r = await fetch('/api/projects');
-        const d = await r.json();
-        setProjects(d.projects || []);
-      } else if (tab === 'jobs') {
+        const d: unknown = await r.json();
+        setProjects(asProjectRows(isRecord(d) ? d.projects : undefined));
+      } else {
+        // Tab is the 5-way union above and the four cases are handled,
+        // so this branch is always 'jobs' — no comparison needed.
         const r = await fetch('/api/jobs');
-        const d = await r.json();
-        setJobs(d.jobs || []);
+        const d: unknown = await r.json();
+        setJobs(asJobRows(isRecord(d) ? d.jobs : undefined));
       }
-    } catch (e: any) {
-      setError(e.message);
+    } catch (e: unknown) {
+      setError(errorMessage(e));
     } finally {
       setLoading(false);
     }
   }, [tab, chainTask]);
 
-  useEffect(() => { if (open) load(); }, [open, load]);
+  useEffect(() => { if (open) void load(); }, [open, load]);
   useEffect(() => {
     if (!open || tab !== 'jobs') return;
-    const t = setInterval(load, 5000);
+    const t = setInterval(() => { void load(); }, 5000);
     return () => { clearInterval(t); };
   }, [open, tab, load]);
 
@@ -96,18 +298,18 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ provider: newProvider, key: newKey.trim() }),
       });
-      const d = await res.json();
-      if (!res.ok) throw new Error(d.error || 'Failed to add key');
+      const d: unknown = await res.json();
+      if (!res.ok) throw new Error((isRecord(d) ? asString(d.error) : undefined) || 'Failed to add key');
       setNewKey('');
-      load();
-    } catch (e: any) { setError(e.message); } finally { setLoading(false); }
+      void load();
+    } catch (e: unknown) { setError(errorMessage(e)); } finally { setLoading(false); }
   };
 
   const removeKey = async (id: string) => {
     // C-LOW-17: confirm before a destructive delete.
     if (!window.confirm('Remove this provider key? This cannot be undone.')) return;
     await fetch(`/api/router/keys/${id}`, { method: 'DELETE' });
-    load();
+    void load();
   };
 
   // ---- Bulk key entry: paste many keys at once, one per line -------------
@@ -145,21 +347,21 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ provider, key: line }),
         });
-        const d = await res.json();
+        const d: unknown = await res.json();
         if (!res.ok) {
-          const msg = d.error || 'Failed to add key';
+          const msg = (isRecord(d) ? asString(d.error) : undefined) || 'Failed to add key';
           results.push({ provider, hint, status: msg.includes('already in the pool') ? 'exists' : 'failed', message: msg });
         } else {
           results.push({ provider, hint, status: 'added' });
         }
-      } catch (e: any) {
-        results.push({ provider, hint, status: 'failed', message: e.message });
+      } catch (e: unknown) {
+        results.push({ provider, hint, status: 'failed', message: errorMessage(e) });
       }
     }
     setBulkResults(results);
     setBulkText('');
     setBulkBusy(false);
-    load();
+    void load();
   };
 
   // C-LOW-21(i): in-flight guard — a double-click must not queue the
@@ -179,7 +381,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
         }),
       });
       setJobPrompt('');
-      load();
+      void load();
     } finally {
       setCreatingJob(false);
     }
@@ -187,7 +389,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
 
   const cancelJob = async (id: string) => {
     await fetch(`/api/jobs/${id}/cancel`, { method: 'POST' });
-    load();
+    void load();
   };
 
   // Clone / remix a project (Step 14): server copies projects/<id>/ + the
@@ -198,11 +400,11 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
     setError(null);
     try {
       const res = await fetch(`/api/projects/${encodeURIComponent(sessionId)}/clone`, { method: 'POST' });
-      const d = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(d.error || 'Clone failed');
+      const d: unknown = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error((isRecord(d) ? asString(d.error) : undefined) || 'Clone failed');
       await load();
-    } catch (e: any) {
-      setError(e.message);
+    } catch (e: unknown) {
+      setError(errorMessage(e));
     } finally {
       setCloningId(null);
     }
@@ -213,19 +415,19 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   const formatDuration = (ms?: number | null): string => {
     if (ms == null || ms < 0) return '—';
     const s = Math.floor(ms / 1000);
-    if (s < 60) return `${s}s`;
+    if (s < 60) return `${String(s)}s`;
     const m = Math.floor(s / 60);
-    if (m < 60) return `${m}m ${s % 60}s`;
+    if (m < 60) return `${String(m)}m ${String(s % 60)}s`;
     const h = Math.floor(m / 60);
-    return `${h}h ${m % 60}m`;
+    return `${String(h)}h ${String(m % 60)}m`;
   };
   const formatTime = (ts?: number | null): string => (ts ? new Date(ts).toLocaleString() : '—');
   // Tokens by agent for one job, most tokens first (tester is 0 by
   // design — it makes no model calls).
-  const jobAgentRows = (job: any): Array<[string, { promptTokens: number; completionTokens: number }]> => {
-    const byAgent = job?.tokenUsage?.byAgent || {};
+  const jobAgentRows = (job: JobRow): Array<[string, { promptTokens: number; completionTokens: number }]> => {
+    const byAgent = job.tokenUsage?.byAgent ?? {};
     return Object.entries(byAgent)
-      .map(([agent, t]: [string, any]) => [agent, { promptTokens: t?.promptTokens || 0, completionTokens: t?.completionTokens || 0 }] as [string, { promptTokens: number; completionTokens: number }])
+      .map(([agent, t]): [string, { promptTokens: number; completionTokens: number }] => [agent, { promptTokens: t.promptTokens ?? 0, completionTokens: t.completionTokens ?? 0 }])
       .sort((a, b) => (b[1].promptTokens + b[1].completionTokens) - (a[1].promptTokens + a[1].completionTokens));
   };
 
@@ -234,22 +436,22 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   // request count, and whether any step was estimated (provider gave no
   // usage). Used for both the totals and the per-turn rows.
   type AgentRow = { in: number; out: number; models: Set<string>; estimated: boolean; requests: number };
-  const agentRowsForTurn = (turn: any): Array<[string, AgentRow]> => {
+  const agentRowsForTurn = (turn: AgentUsageTurn): Array<[string, AgentRow]> => {
     const map = new Map<string, AgentRow>();
-    for (const s of turn.steps || []) {
+    for (const s of turn.steps ?? []) {
       const a = map.get(s.agent) || { in: 0, out: 0, models: new Set<string>(), estimated: false, requests: 0 };
-      a.in += s.promptTokens || 0;
-      a.out += s.completionTokens || 0;
+      a.in += s.promptTokens ?? 0;
+      a.out += s.completionTokens ?? 0;
       if (s.model) a.models.add(s.model);
       if (s.estimated) a.estimated = true;
-      a.requests += s.requests || 1;
+      a.requests += s.requests ?? 1;
       map.set(s.agent, a);
     }
     return [...map.entries()].sort((a, b) => (b[1].in + b[1].out) - (a[1].in + a[1].out));
   };
-  const agentTotals = (turns: any[]): Array<[string, AgentRow]> => {
+  const agentTotals = (turns: AgentUsageTurn[]): Array<[string, AgentRow]> => {
     const map = new Map<string, AgentRow>();
-    for (const t of turns || []) {
+    for (const t of turns) {
       for (const [agent, row] of agentRowsForTurn(t)) {
         const a = map.get(agent) || { in: 0, out: 0, models: new Set<string>(), estimated: false, requests: 0 };
         a.in += row.in; a.out += row.out; a.requests += row.requests;
@@ -306,11 +508,11 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                       <span className={`w-2 h-2 rounded-full ${k.status === 'live' ? 'bg-emerald-400' : k.status === 'limited' ? 'bg-rose-400' : 'bg-amber-400'}`} />
                       <span className="text-white font-medium">{k.name}</span>
                       <span className="text-slate-400">· {k.provider} · {k.source}</span>
-                      <span className="text-slate-400">{k.status === 'live' ? 'live' : k.limitLabel || k.status}{k.retryInSec ? ` (${k.retryInSec}s)` : ''}</span>
+                      <span className="text-slate-400">{k.status === 'live' ? 'live' : k.limitLabel || k.status}{k.retryInSec ? ` (${String(k.retryInSec)}s)` : ''}</span>
                       <span className="text-slate-500">· {k.uses} uses</span>
                     </div>
                     {k.source === 'dashboard' && (
-                      <button onClick={() => removeKey(k.id)} className="p-1 text-slate-400 hover:text-rose-400" title="Remove key">
+                      <button onClick={() => void removeKey(k.id)} className="p-1 text-slate-400 hover:text-rose-400" title="Remove key">
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
                     )}
@@ -330,7 +532,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   placeholder="Paste a provider API key…"
                   className="flex-1 bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none"
                 />
-                <button onClick={addKey} disabled={!newKey.trim()} className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold flex items-center gap-1">
+                <button onClick={() => void addKey()} disabled={!newKey.trim()} className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold flex items-center gap-1">
                   <Plus className="w-3.5 h-3.5" /> Add
                 </button>
               </div>
@@ -349,7 +551,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none font-mono resize-y"
                 />
                 <div className="flex items-center gap-2 mt-2">
-                  <button onClick={addBulkKeys} disabled={!bulkText.trim() || bulkBusy} className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold flex items-center gap-1">
+                  <button onClick={() => void addBulkKeys()} disabled={!bulkText.trim() || bulkBusy} className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold flex items-center gap-1">
                     {bulkBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />} সবগুলো যোগ করুন
                   </button>
                   {bulkResults.length > 0 && (
@@ -386,7 +588,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
               </div>
               {usage.byModel.length === 0 && <p className="text-xs text-slate-500">No LLM usage yet — send a message and it appears here, per model and per step.</p>}
               <div className="space-y-2">
-                {usage.byModel.map((m: any) => (
+                {usage.byModel.map((m) => (
                   <div key={m.model} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs flex justify-between">
                     <span className="text-white font-mono">{m.model}</span>
                     <span className="text-slate-400">{m.requests} req · {m.promptTokens.toLocaleString()} in / {m.completionTokens.toLocaleString()} out</span>
@@ -406,7 +608,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                     Main-loop turns the router store never sees — planner, coder, reviewer, parallel coders, vision. “~est” means the provider did not report usage, so the number is a character-count estimate. Tester makes no model calls, so it is always 0.
                   </p>
                   <div className="space-y-1.5 mb-4">
-                    {agentTotals(agentUsage.turns || []).map(([agent, a]) => (
+                    {agentTotals(agentUsage.turns ?? []).map(([agent, a]) => (
                       <div key={agent} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
                         <span className="text-white font-medium">{agent}{a.estimated ? ' ~est' : ''}</span>
                         <span className="text-slate-500 font-mono truncate max-w-[45%]">{[...a.models].join(', ') || '—'}</span>
@@ -419,14 +621,14 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                       <span className="text-slate-400 shrink-0">0 req · 0 tok</span>
                     </div>
                   </div>
-                  <p className="text-xs font-semibold text-white mb-2">Per-turn history ({agentUsage.turnCount || 0} turns)</p>
-                  {(agentUsage.turns || []).length === 0 && <p className="text-xs text-slate-500">No turns recorded yet — send a message and it appears here, per agent and per step.</p>}
+                  <p className="text-xs font-semibold text-white mb-2">Per-turn history ({agentUsage.turnCount ?? 0} turns)</p>
+                  {(agentUsage.turns ?? []).length === 0 && <p className="text-xs text-slate-500">No turns recorded yet — send a message and it appears here, per agent and per step.</p>}
                   <div className="space-y-2">
-                    {(agentUsage.turns || []).slice(0, 20).map((t: any, i: number) => (
-                      <div key={`${t.startedAt}-${i}`} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2">
+                    {(agentUsage.turns ?? []).slice(0, 20).map((t, i) => (
+                      <div key={`${String(t.startedAt ?? '')}-${String(i)}`} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2">
                         <div className="flex items-center justify-between gap-2 text-xs">
-                          <span className="text-white font-medium truncate" title={t.sessionId}>{String(t.sessionId || '').slice(0, 20)}</span>
-                          <span className="text-slate-400 shrink-0">{t.startedAt ? new Date(t.startedAt).toLocaleString() : '—'} · {Number(t.totalTokens || 0).toLocaleString()} tok</span>
+                          <span className="text-white font-medium truncate" title={t.sessionId}>{(t.sessionId ?? '').slice(0, 20)}</span>
+                          <span className="text-slate-400 shrink-0">{t.startedAt ? new Date(t.startedAt).toLocaleString() : '—'} · {(t.totalTokens ?? 0).toLocaleString()} tok</span>
                         </div>
                         {agentRowsForTurn(t).map(([agent, a]) => (
                           <div key={agent} className="flex items-center justify-between gap-2 text-[11px] mt-1">
@@ -451,10 +653,10 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                 {['coding', 'planning', 'chat'].map((t) => (
                   <button key={t} onClick={() => { setChainTask(t); }} className={`px-2.5 py-1 rounded-lg text-xs font-semibold ${chainTask === t ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300'}`}>{t}</button>
                 ))}
-                <span className="text-xs text-slate-500 ml-2">Catalog: {chain.catalog?.total || 0} live models ({(chain.catalog?.sources || []).join(', ')})</span>
+                <span className="text-xs text-slate-500 ml-2">Catalog: {chain.catalog?.total ?? 0} live models ({(chain.catalog?.sources ?? []).join(', ')})</span>
               </div>
               <div className="space-y-2">
-                {(chain.chain || []).map((e: any, i: number) => (
+                {(chain.chain ?? []).map((e, i) => (
                   <div key={e.model} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs flex justify-between items-center">
                     <span className="text-white font-mono">#{i + 1} {e.model}</span>
                     <span className="text-slate-400">{e.provider} · tier {e.tier} · {e.healthy ? 'healthy' : `limited (${e.limitLabel || e.limitKind || ''})`}</span>
@@ -469,7 +671,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
             <div>
               {projects.length === 0 && <p className="text-xs text-slate-500">No built projects yet — ask the agent to build a website and it appears here. Projects persist on the server and survive closing the chat.</p>}
               <div className="space-y-2">
-                {projects.map((p: any) => (
+                {projects.map((p) => (
                   <div key={p.sessionId} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2.5 flex items-center justify-between gap-2">
                     <div className="text-xs min-w-0">
                       <p className="text-white font-medium truncate">{p.sessionId}</p>
@@ -483,7 +685,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                         <Play className="w-3 h-3" /> Open
                       </button>
                       <button
-                        onClick={() => cloneProject(p.sessionId)}
+                        onClick={() => void cloneProject(p.sessionId)}
                         disabled={cloningId === p.sessionId}
                         className="px-2.5 py-1.5 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-white rounded-lg text-xs font-semibold flex items-center gap-1"
                         title="Clone / remix this project — copies its files and chat to a new project"
@@ -546,15 +748,15 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   </div>
 
                   {/* Files changed */}
-                  <p className="text-xs font-semibold text-white mb-1.5">Files changed ({(selectedJob.filesChanged || []).length})</p>
+                  <p className="text-xs font-semibold text-white mb-1.5">Files changed ({(selectedJob.filesChanged ?? []).length})</p>
                   <div className="mb-4">
-                    {(selectedJob.filesChanged || []).length > 0 ? (
+                    {(selectedJob.filesChanged ?? []).length > 0 ? (
                       <div className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 max-h-32 overflow-y-auto">
-                        {(selectedJob.filesChanged || []).slice(0, 50).map((f: string) => (
+                        {(selectedJob.filesChanged ?? []).slice(0, 50).map((f) => (
                           <p key={f} className="text-[11px] text-slate-300 font-mono break-all">{f}</p>
                         ))}
-                        {(selectedJob.filesChanged || []).length > 50 && (
-                          <p className="text-[11px] text-slate-500">+{(selectedJob.filesChanged || []).length - 50} more</p>
+                        {(selectedJob.filesChanged ?? []).length > 50 && (
+                          <p className="text-[11px] text-slate-500">+{String((selectedJob.filesChanged ?? []).length - 50)} more</p>
                         )}
                       </div>
                     ) : (
@@ -569,7 +771,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                       <div className="space-y-1.5">
                         <div className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-x-2">
                           <span className="text-white font-medium">Total</span>
-                          <span className="text-slate-400">{((selectedJob.tokenUsage.promptTokens || 0) + (selectedJob.tokenUsage.completionTokens || 0)).toLocaleString()} tok ({(selectedJob.tokenUsage.promptTokens || 0).toLocaleString()} in / {(selectedJob.tokenUsage.completionTokens || 0).toLocaleString()} out)</span>
+                          <span className="text-slate-400">{((selectedJob.tokenUsage.promptTokens ?? 0) + (selectedJob.tokenUsage.completionTokens ?? 0)).toLocaleString()} tok ({(selectedJob.tokenUsage.promptTokens ?? 0).toLocaleString()} in / {(selectedJob.tokenUsage.completionTokens ?? 0).toLocaleString()} out)</span>
                         </div>
                         {jobAgentRows(selectedJob).map(([agent, t]) => (
                           <div key={agent} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-x-2">
@@ -622,7 +824,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                       <FolderOpen className="w-3.5 h-3.5" /> Open project
                     </button>
                     {(selectedJob.status === 'queued' || selectedJob.status === 'working') && (
-                      <button onClick={() => cancelJob(selectedJob.id)} className="px-3 py-2 bg-slate-800 hover:bg-rose-500/20 text-rose-300 rounded-xl text-xs font-semibold">Cancel job</button>
+                      <button onClick={() => void cancelJob(selectedJob.id)} className="px-3 py-2 bg-slate-800 hover:bg-rose-500/20 text-rose-300 rounded-xl text-xs font-semibold">Cancel job</button>
                     )}
                   </div>
                 </div>
@@ -635,12 +837,12 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                       placeholder='e.g. "Build me a shop website by morning"'
                       className="flex-1 bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none"
                     />
-                    <button onClick={createJob} disabled={!jobPrompt.trim() || creatingJob} className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold">{creatingJob ? 'Queueing…' : 'Queue job'}</button>
+                    <button onClick={() => void createJob()} disabled={!jobPrompt.trim() || creatingJob} className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold">{creatingJob ? 'Queueing…' : 'Queue job'}</button>
                   </div>
                   <p className="text-[11px] text-slate-500 mb-3">Jobs run in the background; the agent works while you do other things. On Render free the service sleeps after 15 min idle, so long jobs need a keep-alive or Termux — see README. Tap a job to see its timeline, files and tokens.</p>
                   {jobs.length === 0 && <p className="text-xs text-slate-500">No background jobs yet.</p>}
                   <div className="space-y-2">
-                    {jobs.map((j: any) => (
+                    {jobs.map((j) => (
                       <div
                         key={j.id}
                         onClick={() => { setSelectedJobId(j.id); }}
@@ -657,7 +859,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                           </span>
                         </div>
                         {j.startedAt && j.finishedAt && (
-                          <p className="text-slate-500 mt-1">{formatDuration(j.finishedAt - j.startedAt)}{j.tokenUsage ? ` · ${((j.tokenUsage.promptTokens || 0) + (j.tokenUsage.completionTokens || 0)).toLocaleString()} tok` : ''}{j.filesChanged ? ` · ${j.filesChanged.length} file${j.filesChanged.length === 1 ? '' : 's'}` : ''}</p>
+                          <p className="text-slate-500 mt-1">{formatDuration(j.finishedAt - j.startedAt)}{j.tokenUsage ? ` · ${((j.tokenUsage.promptTokens ?? 0) + (j.tokenUsage.completionTokens ?? 0)).toLocaleString()} tok` : ''}{j.filesChanged ? ` · ${String(j.filesChanged.length)} file${j.filesChanged.length === 1 ? '' : 's'}` : ''}</p>
                         )}
                         {j.summary && <p className="text-slate-400 mt-1 line-clamp-2">{j.summary}</p>}
                         {j.previewUrl && (
@@ -667,7 +869,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                         )}
                         {j.error && <p className="text-rose-400 mt-1">{j.error}</p>}
                         {j.status === 'queued' && (
-                          <button onClick={(e) => { e.stopPropagation(); cancelJob(j.id); }} className="text-slate-400 hover:text-rose-400 mt-1 block">Cancel</button>
+                          <button onClick={(e) => { e.stopPropagation(); void cancelJob(j.id); }} className="text-slate-400 hover:text-rose-400 mt-1 block">Cancel</button>
                         )}
                       </div>
                     ))}

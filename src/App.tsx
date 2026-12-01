@@ -7,7 +7,6 @@ import {
   Bot, 
   User, 
   Globe, 
-  RotateCcw, 
   Layout, 
   X,
   Zap,
@@ -17,13 +16,8 @@ import {
   Image as ImageIcon,
   Search,
   Terminal,
-  Wrench,
-  Github,
-  Flame,
   Settings,
-  Key,
   Menu,
-  PanelLeft,
   RefreshCw,
   Download,
   Monitor,
@@ -37,24 +31,14 @@ import {
   Gamepad2,
   CheckSquare,
   Briefcase,
-  ArrowLeft,
-  MoreHorizontal,
-  Mic,
-  PlusCircle,
-  ChevronDown,
-  ChevronRight,
   Square,
-  ArrowUp,
-  CheckCircle2,
-  Flag,
-  Share2,
-  FolderArchive,
   ScrollText,
   ImagePlus,
   LayoutDashboard
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { chatWithAI, KeyMetadata } from './lib/gemini';
+import type { LucideIcon } from 'lucide-react';
 import { cn } from './lib/utils';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { GitHubConnectButton } from './components/GitHubConnectButton';
@@ -84,7 +68,6 @@ import {
   saveSession, 
   generateSessionTitle,
   extractHtmlFromChatMessages,
-  ChatSession,
   Checkpoint
 } from './lib/db';
 
@@ -133,8 +116,123 @@ const STARTER_PROMPTS = [
   }
 ];
 
+/** Chat modes (same union as GoogleAIStudioCoderView's AppMode). */
+type AppMode = 'general' | 'coding' | 'image' | 'search';
+
+function isAppMode(value: unknown): value is AppMode {
+  return value === 'general' || value === 'coding' || value === 'image' || value === 'search';
+}
+
+interface ChatMessagePart {
+  text: string;
+}
+
+interface ChatMessageKeyInfo {
+  keyName?: string;
+  isCustomKey?: boolean;
+  model?: string;
+}
+
+interface ChatMessage {
+  role: 'user' | 'model';
+  parts: ChatMessagePart[];
+  /** Legacy plain-text field read by the rebuild/redo lookup. */
+  text?: string;
+  imageUrl?: string;
+  isFinished?: boolean;
+  isError?: boolean;
+  keyInfo?: ChatMessageKeyInfo;
+  actionSteps?: ActionStep[];
+  modifiedFiles?: string[];
+  runDuration?: number;
+}
+
+interface ModeMenuEntry {
+  id: AppMode;
+  icon: LucideIcon;
+  label: string;
+  desc: string;
+}
+
+/** Per-turn usage reported by chatWithAI's onUsage (free tiers only). */
+interface TurnUsage {
+  requests?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+}
+
+/** A /api/jobs list entry (only the fields this file reads). */
+interface JobSummary {
+  id: string;
+  sessionId?: string;
+  status: string;
+}
+
+// ---- Unknown-data narrowing helpers -------------------------------------
+// IndexedDB (ChatSession.messages / Checkpoint.messages are typed `any[]`
+// in src/lib/db.ts) and fetch().json() return untyped data; every access
+// below goes through these guards so a malformed payload degrades to an
+// empty list / null instead of an unsafe value flowing into state.
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function asNumber(value: unknown): number | undefined {
+  return typeof value === 'number' ? value : undefined;
+}
+
+function asBoolean(value: unknown): boolean | undefined {
+  return typeof value === 'boolean' ? value : undefined;
+}
+
+function isChatMessage(value: unknown): value is ChatMessage {
+  if (!isRecord(value)) return false;
+  if (value.role !== 'user' && value.role !== 'model') return false;
+  if (!Array.isArray(value.parts)) return false;
+  return value.parts.every((part) => isRecord(part) && typeof part.text === 'string');
+}
+
+function toChatMessages(value: unknown): ChatMessage[] {
+  return Array.isArray(value) ? value.filter(isChatMessage) : [];
+}
+
+function isJobSummary(value: unknown): value is JobSummary {
+  if (!isRecord(value)) return false;
+  return typeof value.id === 'string' && typeof value.status === 'string';
+}
+
+function asJobSummaries(value: unknown): JobSummary[] {
+  return Array.isArray(value) ? value.filter(isJobSummary) : [];
+}
+
+function asTurnUsage(value: unknown): TurnUsage | null {
+  if (!isRecord(value)) return null;
+  return {
+    requests: asNumber(value.requests),
+    inputTokens: asNumber(value.inputTokens),
+    outputTokens: asNumber(value.outputTokens),
+  };
+}
+
+function thrownMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'string') return err;
+  if (isRecord(err) && typeof err.message === 'string') return err.message;
+  return '';
+}
+
+function thrownName(err: unknown): string | undefined {
+  if (err instanceof Error) return err.name;
+  if (isRecord(err) && typeof err.name === 'string') return err.name;
+  return undefined;
+}
+
 export default function App() {
-  const [messages, setMessages] = useState<any[]>([]);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   // Background job running under the current session (Jobs panel, or the
@@ -176,7 +274,7 @@ export default function App() {
   // Team panel visibility: the Multi-Agent button opens it (it stays open
   // during a run, and shows the 4 agents idle when no run is active).
   const [showTeamPanel, setShowTeamPanel] = useState(false);
-  const [lastUsage, setLastUsage] = useState<any>(null);
+  const [lastUsage, setLastUsage] = useState<TurnUsage | null>(null);
   const [dashboardOpen, setDashboardOpen] = useState(false);
   // Mini live-browser panel in the Image/Search fallback view (bug 9):
   // LiveBrowserPanel only lived in CoderView, so a live session opened
@@ -197,20 +295,12 @@ export default function App() {
   const [cachedBuild, setCachedBuild] = useState<{ model?: string; cacheHits?: number } | null>(null);
   const [activeMode, setActiveMode] = useState<'general' | 'coding' | 'image' | 'search'>('general');
   const [showModeMenu, setShowModeMenu] = useState(false);
-  const [isWorkingExpanded, setIsWorkingExpanded] = useState(false);
-  const [executionDuration, setExecutionDuration] = useState<number>(0);
-  const [lastRunDuration, setLastRunDuration] = useState<number>(156);
-  const [selectedModelLabel, setSelectedModelLabel] = useState<string>('Default');
   const [selectedModel, setSelectedModel] = useState<string>('Default');
   const [developerPersona, setDeveloperPersona] = useState<string>('');
   const [customSystemInstruction, setCustomSystemInstruction] = useState<string>('');
   const [outputFormat, setOutputFormat] = useState<'auto' | 'markdown' | 'json'>('auto');
   const [multiAgent, setMultiAgent] = useState<boolean>(true);
-  const [showModelDropdown, setShowModelDropdown] = useState(false);
-  const [isListening, setIsListening] = useState(false);
-  const [selectedArtifact, setSelectedArtifact] = useState<string>('projects/index.html');
-  const [checkpointToast, setCheckpointToast] = useState<string | null>(null);
-  const executionTimerRef = useRef<any>(null);
+  const executionTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   // In-flight send guard (ref, not state): handleSend's `isLoading` check
   // reads a render closure, so two rapid sends (Enter + Send click, or a
@@ -251,7 +341,7 @@ export default function App() {
           skipped: false,
         }),
       });
-      if (!res.ok) throw new Error(`Server returned HTTP ${res.status}`);
+      if (!res.ok) throw new Error(`Server returned HTTP ${String(res.status)}`);
       // Success only: the modal closes. On failure the modal stays open
       // (C-LOW-19) with the error below — never clear pendingQuestion in
       // finally on failure.
@@ -278,7 +368,7 @@ export default function App() {
           skipped: true,
         }),
       });
-      if (!res.ok) throw new Error(`Server returned HTTP ${res.status}`);
+      if (!res.ok) throw new Error(`Server returned HTTP ${String(res.status)}`);
       setPendingQuestion(null);
     } catch (err) {
       console.warn('Failed to skip question:', err);
@@ -298,12 +388,13 @@ export default function App() {
       if (sessions.length > 0) {
         const latest = sessions[0];
         setCurrentSessionId(latest.id);
+        const latestMessages = toChatMessages(latest.messages);
         setCurrentSessionTitle(latest.title || 'Live Canvas');
-        setMessages(latest.messages || []);
-        setActiveMode((latest.mode as any) || 'general');
+        setMessages(latestMessages);
+        setActiveMode(isAppMode(latest.mode) ? latest.mode : 'general');
 
         // Extract or load this session's specific generated website
-        const html = latest.generatedHtml || extractHtmlFromChatMessages(latest.messages || []);
+        const html = latest.generatedHtml || extractHtmlFromChatMessages(latestMessages);
         if (html) {
           setCurrentSessionHtml(html);
         }
@@ -311,7 +402,7 @@ export default function App() {
       } else {
         setPreviewUrl(`${window.location.origin}/projects/index.html`);
       }
-    }).catch(err => { console.warn("Failed to load initial session from IndexedDB:", err); });
+    }).catch((err: unknown) => { console.warn("Failed to load initial session from IndexedDB:", err); });
   }, []);
 
   // Self-heal after a server redeploy wiped .secrets.json: if this browser
@@ -336,7 +427,7 @@ export default function App() {
   }, [showSecretsModal, showSettingsModal]);
 
   useEffect(() => {
-    let timer: any;
+    let timer: ReturnType<typeof setInterval> | undefined;
     if (cooldown > 0) {
       timer = setInterval(() => {
         setCooldown(prev => prev - 1);
@@ -348,20 +439,14 @@ export default function App() {
   useEffect(() => {
     if (isLoading) {
       const startTime = Date.now();
-      setExecutionDuration(0);
       executionDurationRef.current = 0;
       executionTimerRef.current = setInterval(() => {
-        const secs = Math.floor((Date.now() - startTime) / 1000);
-        executionDurationRef.current = secs;
-        setExecutionDuration(secs);
+        executionDurationRef.current = Math.floor((Date.now() - startTime) / 1000);
       }, 1000);
     } else {
       if (executionTimerRef.current) {
         clearInterval(executionTimerRef.current);
         executionTimerRef.current = null;
-      }
-      if (executionDurationRef.current > 0) {
-        setLastRunDuration(executionDurationRef.current);
       }
     }
     return () => {
@@ -397,13 +482,13 @@ export default function App() {
     }
     try {
       const r = await fetch('/api/jobs');
-      const d = await r.json();
-      const job = (d.jobs || []).find(
-        (j: any) =>
+      const d: unknown = await r.json();
+      const job = asJobSummaries(isRecord(d) ? d.jobs : undefined).find(
+        (j) =>
           j.sessionId === currentSessionId &&
           (j.status === 'queued' || j.status === 'working')
       );
-      const next = job ? { id: job.id, sessionId: job.sessionId, status: job.status } : null;
+      const next = job && job.sessionId ? { id: job.id, sessionId: job.sessionId, status: job.status } : null;
       setRunningJob(next);
       // Sync the ref immediately (not via the effect): callers that await
       // this refresh and then stop the work need the fresh value now.
@@ -422,54 +507,14 @@ export default function App() {
       setRunningJob(null);
       return;
     }
-    refreshRunningJob();
-    const t = setInterval(refreshRunningJob, 5000);
+    void refreshRunningJob();
+    const t = setInterval(() => { void refreshRunningJob(); }, 5000);
     return () => { clearInterval(t); };
   }, [currentSessionId, refreshRunningJob]);
 
-  const formatDuration = (sec: number) => {
-    if (sec < 60) return `${sec}s`;
-    const m = Math.floor(sec / 60);
-    const s = sec % 60;
-    return `${m}m ${s}s`;
-  };
-
-  const handleVoiceInput = () => {
-    const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-    if (!SpeechRecognition) {
-      alert("ভয়েস টাইপিংয়ের জন্য Chrome ব্রাউজার ব্যবহার করুন।");
-      return;
-    }
-    try {
-      const recognition = new SpeechRecognition();
-      recognition.lang = 'bn-BD';
-      recognition.interimResults = false;
-      setIsListening(true);
-      recognition.onresult = (event: any) => {
-        const transcript = event.results[0][0].transcript;
-        setInput(prev => prev ? `${prev} ${transcript}` : transcript);
-        setIsListening(false);
-      };
-      recognition.onerror = () => { setIsListening(false); };
-      recognition.onend = () => { setIsListening(false); };
-      recognition.start();
-    } catch {
-      setIsListening(false);
-    }
-  };
-
-  const handleCheckpoint = () => {
-    setCheckpointToast("✓ Checkpoint saved at this step");
-    setTimeout(() => { setCheckpointToast(null); }, 3000);
-  };
-
-  const handleDownloadZip = () => {
-    window.location.href = '/api/project/download';
-  };
-
   const handleCopyCode = () => {
     if (!currentSessionHtml) return;
-    navigator.clipboard.writeText(currentSessionHtml);
+    void navigator.clipboard.writeText(currentSessionHtml);
     setCopiedCode(true);
     setTimeout(() => { setCopiedCode(false); }, 2500);
   };
@@ -518,10 +563,10 @@ export default function App() {
   // model-message style (same text the AbortError path uses), once only.
   const appendStoppedNote = () => {
     setMessages(prev => {
-      const last = prev[prev.length - 1];
+      const last = prev.at(-1);
       if (
         last?.role === 'model' &&
-        last.parts?.[0]?.text === '⏹ Turn stopped.'
+        last.parts[0]?.text === '⏹ Turn stopped.'
       ) {
         return prev;
       }
@@ -548,7 +593,7 @@ export default function App() {
     if (!trimmed || cooldown > 0) return;
     isSendingRef.current = true;
 
-    const userMessage: any = { role: 'user', parts: [{ text: textToSend }] };
+    const userMessage: ChatMessage = { role: 'user', parts: [{ text: textToSend }] };
     const imageForThisTurn = attachedImage;
     if (imageForThisTurn) userMessage.imageUrl = imageForThisTurn.dataUrl;
     setTeamStatuses([]);
@@ -572,7 +617,7 @@ export default function App() {
     // Determine or create session in IndexedDB
     let sessionId = currentSessionId;
     if (!sessionId) {
-      sessionId = `session_${Date.now()}`;
+      sessionId = `session_${String(Date.now())}`;
       const title = generateSessionTitle(textToSend);
       setCurrentSessionId(sessionId);
       setCurrentSessionTitle(title);
@@ -583,11 +628,11 @@ export default function App() {
         updatedAt: Date.now(),
         messages: newMessages,
         mode: activeMode,
-      }).catch(err => { console.warn("IndexedDB save error:", err); });
+      }).catch((err: unknown) => { console.warn("IndexedDB save error:", err); });
     } else {
       getSession(sessionId).then(sess => {
         if (sess) {
-          saveSession({ ...sess, messages: newMessages, updatedAt: Date.now() });
+          void saveSession({ ...sess, messages: newMessages, updatedAt: Date.now() });
         }
       }).catch(() => {});
     }
@@ -619,8 +664,8 @@ export default function App() {
         newMessages,
         (text, imageUrl) => {
           setMessages(prev => {
-            const last = prev[prev.length - 1];
-            let updated;
+            const last = prev.at(-1);
+            let updated: ChatMessage[];
             if (last?.role === 'model') {
               updated = [...prev.slice(0, -1), { 
                 ...last, 
@@ -642,7 +687,7 @@ export default function App() {
             if (sessionId) {
               getSession(sessionId).then(sess => {
                 if (sess) {
-                  saveSession({ ...sess, messages: updated, updatedAt: Date.now() });
+                  void saveSession({ ...sess, messages: updated, updatedAt: Date.now() });
                 }
               }).catch(() => {});
             }
@@ -655,21 +700,21 @@ export default function App() {
         },
         activeMode,
         (keyId, cooldownSec) => {
-          setActionLog(`Rate limit detected on key. Auto-rotated to backup key (${cooldownSec}s cooldown).`);
+          setActionLog(`Rate limit detected on key. Auto-rotated to backup key (${String(cooldownSec)}s cooldown).`);
         },
         (url, html, sessId) => {
           if (html) {
             setCurrentSessionHtml(html);
           }
           const targetUrl = url.startsWith('/') ? url : `/${url}`;
-          setPreviewUrl(`${window.location.origin}${targetUrl}?t=${Date.now()}`);
+          setPreviewUrl(`${window.location.origin}${targetUrl}?t=${String(Date.now())}`);
           recordModifiedFile(targetUrl);
           setShowCodePreview(true);
           setPreviewKey(k => k + 1);
 
           const sid = sessId || sessionId;
           if (sid) {
-            getSession(sid).then(sess => {
+            void getSession(sid).then(sess => {
               if (sess) {
                 saveSession({
                   ...sess,
@@ -678,14 +723,14 @@ export default function App() {
                   updatedAt: Date.now()
                 }).catch(() => {});
               }
-            });
+            }).catch(() => {});
           }
         },
         sessionId,
         (keyInfo) => {
           setCurrentActiveKeyInfo(keyInfo);
           setMessages(prev => {
-            const last = prev[prev.length - 1];
+            const last = prev.at(-1);
             if (last && last.role === 'model') {
               return [...prev.slice(0, -1), { ...last, keyInfo }];
             }
@@ -706,7 +751,7 @@ export default function App() {
           // STEP 13 (P1): "rebuild anyway" bypasses the build cache.
           bypassCache: options?.bypassCache,
           onCachedBuild: (info) => { setCachedBuild(info); },
-          onUsage: (u) => { setLastUsage(u); },
+          onUsage: (u: unknown) => { setLastUsage(asTurnUsage(u)); },
           onAgentStatus: (st) => {
             setTeamStatuses((prev) => {
               const idx = prev.findIndex((x) => x.role === st.agent);
@@ -740,21 +785,22 @@ export default function App() {
           setQuestionSubmitError(null);
         }
       );
-    } catch (err: any) {
+    } catch (err: unknown) {
       // Stopped by the user (Stop button / Browser-tab Take over): not an
       // error — no banner, no cooldown, no error bubble. If the turn was
       // stopped before any model text streamed, leave a short note so the
       // turn does not end in silence.
-      if (err?.name === 'AbortError' || /aborted|AbortError/i.test(err?.message || '')) {
+      const errName = thrownName(err);
+      const errMsg = thrownMessage(err);
+      if (errName === 'AbortError' || /aborted|AbortError/i.test(errMsg)) {
         setMessages(prev => {
-          const last = prev[prev.length - 1];
+          const last = prev.at(-1);
           if (last?.role === 'model') return prev;
           return [...prev, { role: 'model', parts: [{ text: '⏹ Turn stopped.' }], isFinished: true }];
         });
       } else {
-      const errMsg = err?.message || String(err) || '';
       const isRateLimit = errMsg.includes('429') || /rate limit|free-models-per-day|quota/i.test(errMsg);
-      const isAuthFailure = Boolean(err?.isAuthError) && !isRateLimit;
+      const isAuthFailure = (isRecord(err) && err.isAuthError === true) && !isRateLimit;
 
       // One reply bubble per request: a failed request gets its OWN model
       // bubble (isError), appended — never merged into the previous reply
@@ -795,7 +841,7 @@ export default function App() {
       const finalDuration = executionDurationRef.current || 1;
       // Persist real completed steps, modified files, and duration onto the model message
       setMessages(prev => {
-        const last = prev[prev.length - 1];
+        const last = prev.at(-1);
         if (last && last.role === 'model') {
           return [
             ...prev.slice(0, -1),
@@ -823,7 +869,7 @@ export default function App() {
           }
           getSession(sessionId).then(sess => {
             if (sess) {
-              saveSession({ 
+              void saveSession({ 
                 ...sess, 
                 messages: finalMsgs, 
                 generatedHtml: extractedHtml || sess.generatedHtml,
@@ -856,13 +902,13 @@ export default function App() {
 
     let sessionId = currentSessionId;
     if (!sessionId) {
-      sessionId = `session_${Date.now()}`;
+      sessionId = `session_${String(Date.now())}`;
       setCurrentSessionId(sessionId);
       setCurrentSessionTitle(template.title);
     }
     const targetPath = `projects/${sessionId}/index.html`;
 
-    const userMessage: any = { role: 'user', parts: [{ text: `টেমপ্লেট ব্যবহার করুন: ${template.title}` }] };
+    const userMessage: ChatMessage = { role: 'user', parts: [{ text: `টেমপ্লেট ব্যবহার করুন: ${template.title}` }] };
     const newMessages = [...messages, userMessage];
     setMessages(newMessages);
 
@@ -876,14 +922,17 @@ export default function App() {
         body: JSON.stringify({ filePath: targetPath, content: template.html, sessionId }),
       });
       if (res.ok) {
-        const data = await res.json().catch(() => ({} as any));
-        if (data?.success) {
+        const data: unknown = await res.json().catch(() => ({}));
+        const body = isRecord(data) ? data : {};
+        if (asBoolean(body.success)) {
           savedToDisk = true;
-          if (typeof data.deployedHtml === 'string' && data.deployedHtml) html = data.deployedHtml;
-          if (typeof data.previewUrl === 'string' && data.previewUrl) {
-            previewTarget = data.previewUrl.startsWith('http')
-              ? data.previewUrl
-              : `${window.location.origin}${data.previewUrl.startsWith('/') ? '' : '/'}${data.previewUrl}`;
+          const deployedHtml = asString(body.deployedHtml);
+          if (deployedHtml) html = deployedHtml;
+          const previewUrlValue = asString(body.previewUrl);
+          if (previewUrlValue) {
+            previewTarget = previewUrlValue.startsWith('http')
+              ? previewUrlValue
+              : `${window.location.origin}${previewUrlValue.startsWith('/') ? '' : '/'}${previewUrlValue}`;
           }
         }
       }
@@ -900,7 +949,7 @@ export default function App() {
       }
     }
 
-    const modelMessage: any = {
+    const modelMessage: ChatMessage = {
       role: 'model',
       parts: [{ text: savedToDisk
         ? `✅ "${template.title}" টেমপ্লেটটি তৈরি — কোনো AI কল ছাড়াই! ফাইলটি ${targetPath} এ সংরক্ষিত হয়েছে (PWA ম্যানিফেস্ট ও সার্ভিস ওয়ার্কারসহ) এবং নিচের প্রিভিউতে দেখা যাচ্ছে। এডিট করতে চাইলে চ্যাটে বলুন — যেমন "হেডারে দোকানের নাম বদলে দাও"।`
@@ -912,7 +961,7 @@ export default function App() {
     // Cache-bust http(s) previews only — a blob: URL must stay untouched.
     setPreviewUrl(previewTarget.startsWith('blob:')
       ? previewTarget
-      : `${previewTarget}${previewTarget.includes('?') ? '&' : '?'}t=${Date.now()}`);
+      : `${previewTarget}${previewTarget.includes('?') ? '&' : '?'}t=${String(Date.now())}`);
     setModifiedFiles(prev => prev.includes(targetPath) ? prev : [...prev, targetPath]);
     setShowCodePreview(true);
     setPreviewKey(k => k + 1);
@@ -938,13 +987,13 @@ export default function App() {
   const handleRebuildAnyway = () => {
     if (isLoading || isSendingRef.current) return;
     for (let i = messages.length - 1; i >= 0; i--) {
-      const m: any = messages[i];
-      if (m?.role === 'user') {
-        const text = m?.parts?.map((p: any) => p?.text || '').join(' ').trim()
-          || (typeof m?.text === 'string' ? m.text : '');
+      const m = messages[i];
+      if (m.role === 'user') {
+        const text = m.parts.map((p) => p.text || '').join(' ').trim()
+          || m.text || '';
         if (text) {
           setActionLog('🔄 ক্যাশ বাইপাস করে নতুন করে বানানো হচ্ছে...');
-          handleSend(text, { bypassCache: true });
+          void handleSend(text, { bypassCache: true });
         }
         return;
       }
@@ -968,7 +1017,7 @@ export default function App() {
     setCurrentSessionTitle('New Canvas');
     setCurrentSessionHtml(null);
     setCachedBuild(null);
-    setPreviewUrl(`${window.location.origin}/projects/index.html?t=${Date.now()}`);
+    setPreviewUrl(`${window.location.origin}/projects/index.html?t=${String(Date.now())}`);
     setMessages([]);
     setError(null);
     setActivityLogs([]);
@@ -1000,9 +1049,10 @@ export default function App() {
       const session = await getSession(id);
       if (session) {
         setCurrentSessionId(session.id);
+        const sessionMessages = toChatMessages(session.messages);
         setCurrentSessionTitle(session.title || 'Live Canvas');
-        setMessages(session.messages || []);
-        setActiveMode((session.mode as any) || 'general');
+        setMessages(sessionMessages);
+        setActiveMode(isAppMode(session.mode) ? session.mode : 'general');
         setError(null);
         setCachedBuild(null);
         setActivityLogs([]);
@@ -1011,15 +1061,15 @@ export default function App() {
 
         // Extract or load this session's specific generated website
         let html = session.generatedHtml;
-        if (!html && session.messages?.length) {
-          html = extractHtmlFromChatMessages(session.messages) || undefined;
+        if (!html && sessionMessages.length) {
+          html = extractHtmlFromChatMessages(sessionMessages) || undefined;
           if (html) {
             saveSession({ ...session, generatedHtml: html, updatedAt: Date.now() }).catch(() => {});
           }
         }
         setCurrentSessionHtml(html || null);
         const sessionUrl = session.previewUrl || `/projects/${session.id}/index.html`;
-        setPreviewUrl(`${window.location.origin}${sessionUrl}?t=${Date.now()}`);
+        setPreviewUrl(`${window.location.origin}${sessionUrl}?t=${String(Date.now())}`);
         setPreviewKey(k => k + 1);
         // C-MED-4: switching sessions must not carry the old session's
         // live tabs, pending question, usage, team status or attached
@@ -1041,17 +1091,18 @@ export default function App() {
   // HTML, modified files and action steps — and persist it to the
   // session so a reload keeps the restored state.
   const handleRestoreCheckpoint = (cp: Checkpoint) => {
-    setMessages(cp.messages || []);
+    const cpMessages = toChatMessages(cp.messages);
+    setMessages(cpMessages);
     setCurrentSessionHtml(cp.currentSessionHtml || null);
-    setModifiedFiles(cp.modifiedFiles || []);
-    setActionSteps(cp.actionSteps || []);
+    setModifiedFiles(cp.modifiedFiles);
+    setActionSteps(cp.actionSteps);
     setPreviewKey((k) => k + 1);
     if (cp.id) {
       getSession(cp.id).then((sess) => {
         if (sess) {
           saveSession({
             ...sess,
-            messages: cp.messages || [],
+            messages: cpMessages,
             generatedHtml: cp.currentSessionHtml || sess.generatedHtml,
             updatedAt: Date.now(),
           }).catch(() => {});
@@ -1076,7 +1127,7 @@ export default function App() {
 
   const handleAnalyzeError = (errText: string) => {
     const promptText = `নিচের এরর/বাগটি debug_error_analysis ও read_skill('debugging-error-analysis') ব্যবহার করে বিশ্লেষণ করো, রুট-কজ বের করো এবং ফিক্সড কোড দাও:\n\n\`\`\`\n${errText}\n\`\`\``;
-    handleSend(promptText);
+    void handleSend(promptText);
   };
 
   // Dashboard modal — shared by BOTH return branches below (the early
@@ -1090,10 +1141,10 @@ export default function App() {
       open={dashboardOpen}
       onClose={() => { setDashboardOpen(false); }}
       currentSessionId={currentSessionId}
-      onSelectSession={(sid) => { handleSelectSession(sid); setDashboardOpen(false); }}
+      onSelectSession={(sid) => { void handleSelectSession(sid); setDashboardOpen(false); }}
       onSelectProject={(sid) => {
         setCurrentSessionId(sid);
-        setPreviewUrl(`${window.location.origin}/projects/${sid}/index.html?t=${Date.now()}`);
+        setPreviewUrl(`${window.location.origin}/projects/${sid}/index.html?t=${String(Date.now())}`);
         setShowCodePreview(true);
       }}
     />
@@ -1126,8 +1177,8 @@ export default function App() {
           setPreviewKey={setPreviewKey}
           error={error}
           cooldown={cooldown}
-          handleSend={handleSend}
-          handleNewChat={handleNewChat}
+          handleSend={(text) => void handleSend(text)}
+          handleNewChat={() => void handleNewChat()}
           handleDownloadHtml={handleDownloadHtml}
           handleCopyCode={handleCopyCode}
           copiedCode={copiedCode}
@@ -1144,7 +1195,6 @@ export default function App() {
           selectedModel={selectedModel}
           setSelectedModel={(m: string) => {
             setSelectedModel(m);
-            setSelectedModelLabel(m);
           }}
           developerPersona={developerPersona}
           setDeveloperPersona={setDeveloperPersona}
@@ -1179,8 +1229,8 @@ export default function App() {
           isOpen={isDrawerOpen}
           onClose={() => { setIsDrawerOpen(false); }}
           currentSessionId={currentSessionId}
-          onSelectSession={handleSelectSession}
-          onNewChat={handleNewChat}
+          onSelectSession={(id: string) => void handleSelectSession(id)}
+          onNewChat={() => void handleNewChat()}
           onOpenSettings={() => { setShowSettingsModal(true); }}
           onOpenSecrets={() => { setShowSecretsModal(true); }}
           onOpenGitHub={() => { setShowGitHubModal(true); }}
@@ -1233,8 +1283,8 @@ export default function App() {
           pendingQuestion={pendingQuestion}
           isSubmitting={isSubmittingAnswer}
           submitError={questionSubmitError}
-          onSubmit={handleSubmitQuestionAnswers}
-          onSkip={handleSkipQuestion}
+          onSubmit={(answers, notes) => void handleSubmitQuestionAnswers(answers, notes)}
+          onSkip={() => void handleSkipQuestion()}
         />
 
         {dashboardModal}
@@ -1290,7 +1340,7 @@ export default function App() {
                 below sm, so there was no way to start a new chat on a
                 phone without opening the drawer). */}
             <button
-              onClick={handleNewChat}
+              onClick={() => void handleNewChat()}
               className="flex items-center gap-1.5 px-2 sm:px-3 py-1.5 text-xs font-semibold text-slate-300 hover:text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-all border border-slate-800 shrink-0"
               title="Start New Chat Session"
             >
@@ -1377,7 +1427,7 @@ export default function App() {
                 {STARTER_PROMPTS.map((item, idx) => (
                   <button
                     key={idx}
-                    onClick={() => handleSend(item.prompt)}
+                    onClick={() => void handleSend(item.prompt)}
                     className="p-4 rounded-2xl bg-slate-900/60 hover:bg-slate-900 border border-slate-800 hover:border-indigo-500/50 text-left transition-all group shadow-lg flex flex-col justify-between cursor-pointer"
                   >
                     <div>
@@ -1419,7 +1469,7 @@ export default function App() {
                   {STATIC_TEMPLATES.map((item) => (
                     <button
                       key={item.id}
-                      onClick={() => handleUseTemplate(item)}
+                      onClick={() => void handleUseTemplate(item)}
                       disabled={isLoading || isApplyingTemplate}
                       className="p-4 rounded-2xl bg-slate-900/60 hover:bg-slate-900 border border-slate-800 hover:border-emerald-500/50 text-left transition-all group shadow-lg flex flex-col justify-between cursor-pointer disabled:opacity-50 disabled:cursor-wait"
                     >
@@ -1498,9 +1548,9 @@ export default function App() {
                         setCurrentSessionHtml(extracted);
                       }
                       if (currentSessionId) {
-                        setPreviewUrl(`${window.location.origin}/projects/${currentSessionId}/index.html?t=${Date.now()}`);
+                        setPreviewUrl(`${window.location.origin}/projects/${currentSessionId}/index.html?t=${String(Date.now())}`);
                       } else {
-                        setPreviewUrl(`${window.location.origin}/projects/index.html?t=${Date.now()}`);
+                        setPreviewUrl(`${window.location.origin}/projects/index.html?t=${String(Date.now())}`);
                       }
                       setShowCodePreview(true);
                       setPreviewKey(k => k + 1);
@@ -1633,7 +1683,7 @@ export default function App() {
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse flex-shrink-0" />
                 <Globe className="w-3.5 h-3.5 text-slate-400 flex-shrink-0" />
                 <span className="flex-1 min-w-0 truncate text-left">
-                  Live browser{activeLiveBrowserTab?.url ? `: ${activeLiveBrowserTab.url}` : ''}{liveBrowserTabs.length > 1 ? ` · ${liveBrowserTabs.length} tabs` : ''}
+                  Live browser{activeLiveBrowserTab?.url ? `: ${activeLiveBrowserTab.url}` : ''}{liveBrowserTabs.length > 1 ? ` · ${String(liveBrowserTabs.length)} tabs` : ''}
                 </span>
                 <span className="text-indigo-300 font-semibold flex-shrink-0">Show</span>
               </button>
@@ -1700,28 +1750,28 @@ export default function App() {
                         <div className="px-3 py-2 mb-1 border-b border-slate-800">
                           <span className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">Select Agent Mode</span>
                         </div>
-                        {[
+                        {([
                           { id: 'general', icon: Sparkles, label: 'General Assistant', desc: 'Chat & guidance' },
                           { id: 'coding', icon: Code, label: 'PWA & Web Builder', desc: 'PWAs, Stores, Dashboards & Games' },
                           { id: 'image', icon: ImageIcon, label: 'Image Artist', desc: 'Generate visuals' },
                           { id: 'search', icon: Search, label: 'Web Explorer', desc: 'Live search' },
-                        ].map((mode) => (
+                        ] as ModeMenuEntry[]).map((mode) => (
                           <button
                             key={mode.id}
                             onClick={() => {
-                              setActiveMode(mode.id as any);
+                              setActiveMode(mode.id);
                               setShowModeMenu(false);
                             }}
                             className={cn(
                               "w-full flex items-center gap-3 px-3 py-2 rounded-xl text-sm transition-all group/item",
-                              (activeMode as string) === mode.id 
+                              activeMode === mode.id 
                                 ? "bg-indigo-600 text-white shadow-lg shadow-indigo-600/20" 
                                 : "text-slate-400 hover:bg-slate-800/50 hover:text-white"
                             )}
                           >
                             <div className={cn(
                               "p-1.5 rounded-lg",
-                              (activeMode as string) === mode.id ? "bg-white/20" : "bg-slate-800 group-hover/item:bg-slate-700"
+                              activeMode === mode.id ? "bg-white/20" : "bg-slate-800 group-hover/item:bg-slate-700"
                             )}>
                               <mode.icon className="w-4 h-4" />
                             </div>
@@ -1740,12 +1790,10 @@ export default function App() {
               <input 
                 value={input}
                 onChange={(e) => { setInput(e.target.value); }}
-                onKeyDown={(e) => e.key === 'Enter' && handleSend()}
+                onKeyDown={(e) => { if (e.key === 'Enter') void handleSend(); }}
                 placeholder={
-                  (activeMode as string) === 'coding' ? "যেকোনো ওয়েবসাইটের লিংক (URL) অথবা অ্যাপের আইডিয়া লিখুন..." :
                   activeMode === 'image' ? "ছবির বিস্তারিত ডেসক্রিপশন লিখুন..." :
-                  activeMode === 'search' ? "ওয়েব বা ডকস সার্চ করতে লিখুন..." :
-                  "ওয়েবসাইট লিংক, বার্তা বা প্রম্পট লিখুন..."
+                  "ওয়েব বা ডকস সার্চ করতে লিখুন..."
                 }
                 className="flex-1 bg-transparent px-4 py-4 focus:outline-none text-slate-200 placeholder:text-slate-500"
               />
@@ -1779,11 +1827,12 @@ export default function App() {
                       const canvas = document.createElement('canvas');
                       canvas.width = Math.round(img.width * scale);
                       canvas.height = Math.round(img.height * scale);
-                      canvas.getContext('2d')!.drawImage(img, 0, 0, canvas.width, canvas.height);
+                      const ctx = canvas.getContext('2d');
+                      if (ctx) ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
                       const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
                       setAttachedImage({ dataUrl, base64: dataUrl.split(',')[1], mime: 'image/jpeg' });
                     };
-                    img.src = String(reader.result);
+                    if (typeof reader.result === 'string') img.src = reader.result;
                   };
                   reader.readAsDataURL(file);
                   e.target.value = '';
@@ -1807,7 +1856,7 @@ export default function App() {
                     the input text. It used to be merely disabled while
                     loading, so a running job had no stop at all here. */}
                 <button
-                  onClick={() => handleSend()}
+                  onClick={() => void handleSend()}
                   disabled={(!isWorkRunning && !input.trim()) || cooldown > 0}
                   className="p-2.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:hover:bg-indigo-600 rounded-xl transition-all shadow-lg shadow-indigo-600/20 flex items-center justify-center min-w-[44px]"
                   title={isWorkRunning ? "Stop" : "Send"}
@@ -1876,7 +1925,7 @@ export default function App() {
                   <>
                     <span
                       className="hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-full text-[10px] font-semibold bg-amber-500/10 text-amber-300 border border-amber-500/30 flex-shrink-0"
-                      title={cachedBuild.model ? `Cached build (built by ${cachedBuild.model})${cachedBuild.cacheHits ? ` · served from cache ${cachedBuild.cacheHits}×` : ''}` : 'Cached build — served from cache, no model call'}
+                      title={cachedBuild.model ? `Cached build (built by ${cachedBuild.model})${cachedBuild.cacheHits ? ` · served from cache ${String(cachedBuild.cacheHits)}×` : ''}` : 'Cached build — served from cache, no model call'}
                     >
                       ⚡ Cached build
                     </span>
@@ -1991,11 +2040,11 @@ export default function App() {
                 <button
                   onClick={() => {
                     if (currentSessionHtml) {
-                      const newWin = window.open('about:blank', '_blank');
-                      if (newWin) {
-                        newWin.document.write(currentSessionHtml);
-                        newWin.document.close();
-                      }
+                      // Blob URL instead of the deprecated document.write:
+                      // same result (the built HTML in a new tab), and
+                      // scripts/styles inside it run as normal.
+                      const blob = new Blob([currentSessionHtml], { type: 'text/html;charset=utf-8' });
+                      window.open(URL.createObjectURL(blob), '_blank');
                     } else {
                       window.open(previewUrl || '/projects/index.html', '_blank');
                     }
@@ -2054,7 +2103,7 @@ export default function App() {
                   </div>
                   {currentSessionHtml ? (
                     <iframe 
-                      key={`mob-${previewKey}`}
+                      key={`mob-${String(previewKey)}`}
                       srcDoc={currentSessionHtml} 
                       className="w-full h-full border-none bg-white pt-5" 
                       title={`Mobile Preview - ${currentSessionTitle}`}
@@ -2062,7 +2111,7 @@ export default function App() {
                     />
                   ) : (
                     <iframe 
-                      key={`mob-url-${previewKey}`}
+                      key={`mob-url-${String(previewKey)}`}
                       src={previewUrl || '/projects/index.html'} 
                       className="w-full h-full border-none bg-white pt-5" 
                       title={`Mobile Preview - ${currentSessionTitle}`}
@@ -2073,7 +2122,7 @@ export default function App() {
               ) : (
                 currentSessionHtml ? (
                   <iframe 
-                    key={`desk-${previewKey}`}
+                    key={`desk-${String(previewKey)}`}
                     srcDoc={currentSessionHtml} 
                     className="w-full h-full border-none bg-white" 
                     title={`Live Preview - ${currentSessionTitle}`}
@@ -2081,7 +2130,7 @@ export default function App() {
                   />
                 ) : (
                   <iframe 
-                    key={`desk-url-${previewKey}`}
+                    key={`desk-url-${String(previewKey)}`}
                     src={previewUrl || '/projects/index.html'} 
                     className="w-full h-full border-none bg-white" 
                     title={`Live Preview - ${currentSessionTitle}`}
@@ -2099,8 +2148,8 @@ export default function App() {
         isOpen={isDrawerOpen}
         onClose={() => { setIsDrawerOpen(false); }}
         currentSessionId={currentSessionId}
-        onSelectSession={handleSelectSession}
-        onNewChat={handleNewChat}
+        onSelectSession={(id: string) => void handleSelectSession(id)}
+        onNewChat={() => void handleNewChat()}
         onOpenSettings={() => { setShowSettingsModal(true); }}
         onOpenSecrets={() => { setShowSecretsModal(true); }}
         onOpenGitHub={() => { setShowGitHubModal(true); }}
@@ -2153,8 +2202,8 @@ export default function App() {
         pendingQuestion={pendingQuestion}
         isSubmitting={isSubmittingAnswer}
         submitError={questionSubmitError}
-        onSubmit={handleSubmitQuestionAnswers}
-        onSkip={handleSkipQuestion}
+        onSubmit={(answers, notes) => void handleSubmitQuestionAnswers(answers, notes)}
+        onSkip={() => void handleSkipQuestion()}
       />
 
       {/* Dashboard (Keys / Usage / Chain / Projects / Jobs) — shared modal,
