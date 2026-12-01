@@ -543,6 +543,57 @@ export async function isProjectOverDailyBudget(provider: string, apiKey: string)
   return (await projectUsesToday(provider, apiKey)) >= budget;
 }
 
+// ---------------------------------------------------------------------------
+// Phase 6: key leasing
+// ---------------------------------------------------------------------------
+// A lease is a short reservation: a parallel coder holds one key for the
+// length of its build step so two coders never share a key. Leases live
+// in the persisted store, so a lease survives a restart — a crashed
+// coder's lease expires by TTL instead of needing cleanup. Default TTL
+// 10 min (a coder step times out at 90 s; 10 min covers retries). An
+// expired lease is no lease at all. Only the holder may release.
+export interface KeyLease { holder: string; expiresAt: number; }
+export const KEY_LEASE_TTL_MS = 10 * 60 * 1000;
+
+function liveLease(entry: KeyStateEntry, now: number): KeyLease | null {
+  const lease = entry.lease;
+  if (!lease) return null;
+  if (lease.expiresAt <= now) return null;
+  return lease;
+}
+
+/** Acquire a lease on a key (or refresh it when already held by the same
+ * holder). Returns false when a live lease is held by another holder. */
+export async function leaseKey(provider: string, apiKey: string, holder: string, ttlMs: number = KEY_LEASE_TTL_MS): Promise<boolean> {
+  await loadEntries();
+  const entry = getOrCreate(provider, apiKey);
+  const now = Date.now();
+  const live = liveLease(entry, now);
+  if (live && live.holder !== holder) return false;
+  entry.lease = { holder, expiresAt: now + Math.max(1000, ttlMs) };
+  await saveEntries();
+  return true;
+}
+
+/** Release a lease. Only the holder may release it; another holder's
+ * release is a no-op, as is releasing a key with no lease. */
+export async function releaseKey(provider: string, apiKey: string, holder: string): Promise<void> {
+  await loadEntries();
+  const entry = entries.get(mapKey(provider, keyFingerprint(apiKey)));
+  if (!entry || !entry.lease) return;
+  if (entry.lease.holder !== holder) return;
+  delete entry.lease;
+  await saveEntries();
+}
+
+/** The live lease on a key, or null when unleased / expired. */
+export async function getKeyLease(provider: string, apiKey: string): Promise<KeyLease | null> {
+  await loadEntries();
+  const entry = entries.get(mapKey(provider, keyFingerprint(apiKey)));
+  if (!entry) return null;
+  return liveLease(entry, Date.now());
+}
+
 /** Manually disable a key (e.g. known-dead key). Selection must skip it
  * until enableKey() is called; a later success does NOT re-enable it. */
 export async function disableKey(provider: string, apiKey: string, reason: string): Promise<KeyStateView> {
