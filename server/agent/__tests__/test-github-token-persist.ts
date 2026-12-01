@@ -1,0 +1,302 @@
+// GitHub token persistence — the stored OAuth/PAT token must survive a
+// Render redeploy (data/ is ephemeral disk) via Firestore.
+//
+// Run: npx tsx server/agent/__tests__/test-github-token-persist.ts
+// Exit 0 on pass, non-zero on failure.
+//
+// Regression: the encrypted token used to live only in
+// data/github-token.enc.json, so every Render redeploy wiped it and the
+// user was disconnected (Deploy dialog: "GitHub NOT connected") even
+// though the deployStatus fix (3b35ad0) made the dialog read the stored
+// token. The token now persists in Firestore
+// (nexus_users/{uid}/server/githubToken) when cloud storage is configured,
+// with the local file as fallback; the encryption key is derived from
+// SERVER_AUTH_TOKEN first, so it survives redeploys too.
+//
+// No live GitHub or Firestore needed: Octokit is tested against a stubbed
+// fetch, Firestore is an in-memory fake injected via
+// setCloudHandleForTests, and the local-file cases use the real data/
+// dir with backup/restore (same pattern as test-deploy-status.ts).
+
+import assert from 'node:assert';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
+const TEST_SERVER_TOKEN = 'test-server-token-for-persist-tests';
+const TEST_TOKEN_A = 'gho_test-token-aaa-firestore';
+const TEST_TOKEN_B = 'gho_test-token-bbb-file';
+const TEST_TOKEN_C = 'gho_test-token-ccc-local-only';
+const TEST_TOKEN_D = 'gho_test-token-ddd-legacy-file-key';
+const DATA_DIR = path.resolve(process.cwd(), 'data');
+const TOKEN_FILE = path.join(DATA_DIR, 'github-token.enc.json');
+const KEY_FILE = path.join(DATA_DIR, 'github-enc-key');
+
+// Env is read at call time by githubAuth, but set it before the import
+// anyway (same pattern as test-deploy-status.ts).
+process.env.SERVER_AUTH_TOKEN = TEST_SERVER_TOKEN;
+process.env.GITHUB_TOKEN_ENCRYPTION_KEY = '';
+process.env.GITHUB_TOKEN = '';
+
+const {
+  deriveGitHubTokenKey,
+  deleteStoredGitHubToken,
+  getGitHubTokenReadError,
+  readStoredGitHubToken,
+  setCloudHandleForTests,
+  storeGitHubToken,
+} = await import('../githubAuth.ts');
+import type { Firestore } from 'firebase-admin/firestore';
+
+const failures: string[] = [];
+let checks = 0;
+
+  async function check(name: string, fn: () => void | Promise<void>): Promise<void> {
+  checks += 1;
+  try {
+    await fn();
+  } catch (err) {
+    failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function setEnv(name: string, value: string | undefined): void {
+  // Empty string is falsy everywhere these vars are read, so it is
+  // equivalent to unset for the checks below and avoids the
+  // dynamic-delete lint rule.
+  process.env[name] = value === undefined ? '' : value;
+}
+
+// ---------------------------------------------------------------------------
+// In-memory fake Firestore (only the chain githubAuth uses:
+// collection().doc().collection().doc().get()/set()/delete()).
+// ---------------------------------------------------------------------------
+class FakeRef {
+  constructor(
+    private readonly store: Map<string, unknown>,
+    private readonly path: string,
+  ) {}
+
+  collection(name: string): FakeRef {
+    return new FakeRef(this.store, `${this.path}/${name}`);
+  }
+
+  doc(id: string): FakeRef {
+    return new FakeRef(this.store, `${this.path}/${id}`);
+  }
+
+  get(): Promise<{ exists: boolean; data: () => unknown }> {
+    const data = this.store.get(this.path);
+    return Promise.resolve({ exists: data !== undefined, data: () => data });
+  }
+
+  set(data: Record<string, unknown>): Promise<void> {
+    this.store.set(this.path, { ...data });
+    return Promise.resolve();
+  }
+
+  delete(): Promise<void> {
+    this.store.delete(this.path);
+    return Promise.resolve();
+  }
+}
+
+class FakeFirestore {
+  readonly store = new Map<string, unknown>();
+
+  collection(name: string): FakeRef {
+    return new FakeRef(this.store, name);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// fetch stub for Octokit (GET https://api.github.com/user only).
+// ---------------------------------------------------------------------------
+const realFetch = globalThis.fetch;
+globalThis.fetch = (input: unknown): Promise<Response> => {
+  const url = input instanceof Request ? input.url : String(input);
+  if (url === 'https://api.github.com/user') {
+    return Promise.resolve(
+      new Response(
+        JSON.stringify({ login: 'test-user', avatar_url: 'https://example.invalid/avatar.png' }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+  }
+  return Promise.reject(new Error(`Unexpected fetch in test: ${url}`));
+};
+
+// ---------------------------------------------------------------------------
+// Ambient-state backup / restore (same pattern as test-deploy-status.ts).
+// ---------------------------------------------------------------------------
+const savedEnv: Record<string, string | undefined> = {
+  SERVER_AUTH_TOKEN: process.env.SERVER_AUTH_TOKEN,
+  GITHUB_TOKEN_ENCRYPTION_KEY: process.env.GITHUB_TOKEN_ENCRYPTION_KEY,
+  GITHUB_TOKEN: process.env.GITHUB_TOKEN,
+};
+let backupTokenFile: string | null = null;
+let backupKeyFile: string | null = null;
+
+async function readIfExists(file: string): Promise<string | null> {
+  try {
+    return await fs.readFile(file, 'utf-8');
+  } catch {
+    return null;
+  }
+}
+
+async function removeIfExists(file: string): Promise<void> {
+  await fs.unlink(file).catch(() => undefined);
+}
+
+function tokenDocPath(): string {
+  return 'nexus_users/test-uid/server/githubToken';
+}
+
+try {
+  backupTokenFile = await readIfExists(TOKEN_FILE);
+  backupKeyFile = await readIfExists(KEY_FILE);
+  await removeIfExists(TOKEN_FILE);
+  await removeIfExists(KEY_FILE);
+
+  const fake = new FakeFirestore();
+  const fakeDb = fake as unknown as Firestore;
+  const useCloud = (): void => {
+    setCloudHandleForTests({ db: fakeDb, uid: 'test-uid' });
+  };
+  const useLocalOnly = (): void => {
+    setCloudHandleForTests(null);
+  };
+
+  await check('key derivation is stable and domain-separated', () => {
+    const k1 = deriveGitHubTokenKey(TEST_SERVER_TOKEN);
+    const k2 = deriveGitHubTokenKey(TEST_SERVER_TOKEN);
+    assert.ok(k1);
+    assert.ok(k2);
+    assert.strictEqual(k1.length, 32);
+    assert.ok(k1.equals(k2), 'same server token derives the same key');
+    const k3 = deriveGitHubTokenKey('a-different-server-token');
+    assert.ok(k3);
+    assert.ok(!k1.equals(k3), 'a different server token derives a different key');
+    assert.ok(!k1.equals(Buffer.from(TEST_SERVER_TOKEN, 'utf8')), 'derived key is not the raw server token');
+    assert.strictEqual(deriveGitHubTokenKey(''), null);
+    assert.strictEqual(deriveGitHubTokenKey('   '), null);
+  });
+
+  await check('store writes to Firestore, not the file, when cloud is configured', async () => {
+    useCloud();
+    const meta = await storeGitHubToken(TEST_TOKEN_A, 'oauth');
+    assert.strictEqual(meta.login, 'test-user');
+    assert.strictEqual(meta.source, 'oauth');
+    const doc = fake.store.get(tokenDocPath()) as Record<string, unknown> | undefined;
+    assert.ok(doc, 'Firestore doc must exist after store');
+    assert.strictEqual(typeof doc.iv, 'string');
+    assert.strictEqual(typeof doc.tag, 'string');
+    assert.strictEqual(typeof doc.data, 'string');
+    const docMeta = doc.meta as Record<string, unknown>;
+    assert.strictEqual(docMeta.source, 'oauth');
+    assert.strictEqual(docMeta.login, 'test-user');
+    assert.strictEqual(await readIfExists(TOKEN_FILE), null, 'no local token file must be written when cloud is configured');
+  });
+
+  await check('token survives a simulated redeploy (data/ wiped, Firestore intact)', async () => {
+    useCloud();
+    // Simulate the Render redeploy: everything under data/ is gone.
+    await removeIfExists(TOKEN_FILE);
+    await removeIfExists(KEY_FILE);
+    const read = await readStoredGitHubToken();
+    assert.ok(read, 'token must still be readable after data/ is wiped');
+    assert.strictEqual(read.token, TEST_TOKEN_A);
+    assert.strictEqual(read.meta.login, 'test-user');
+    assert.strictEqual(getGitHubTokenReadError(), null);
+  });
+
+  await check('Firestore wins over a stale local file', async () => {
+    // Store a DIFFERENT token via the local file path (cloud off).
+    useLocalOnly();
+    await storeGitHubToken(TEST_TOKEN_B, 'pat');
+    assert.ok(await readIfExists(TOKEN_FILE), 'local file must exist after local-only store');
+    // Cloud back on: the Firestore copy (token A) must win.
+    useCloud();
+    const read = await readStoredGitHubToken();
+    assert.ok(read);
+    assert.strictEqual(read.token, TEST_TOKEN_A);
+    assert.strictEqual(read.meta.source, 'oauth');
+  });
+
+  await check('disconnect deletes the Firestore copy and the file', async () => {
+    useCloud();
+    await deleteStoredGitHubToken();
+    assert.strictEqual(fake.store.get(tokenDocPath()), undefined, 'Firestore doc must be deleted');
+    assert.strictEqual(await readIfExists(TOKEN_FILE), null, 'local file must be deleted');
+    const read = await readStoredGitHubToken();
+    assert.strictEqual(read, null);
+  });
+
+  await check('file fallback still works when cloud is not configured', async () => {
+    useLocalOnly();
+    const meta = await storeGitHubToken(TEST_TOKEN_C, 'oauth');
+    assert.strictEqual(meta.login, 'test-user');
+    assert.strictEqual(fake.store.size, 0, 'nothing must be written to Firestore when cloud is off');
+    assert.ok(await readIfExists(TOKEN_FILE), 'local file must exist after local-only store');
+    const read = await readStoredGitHubToken();
+    assert.ok(read);
+    assert.strictEqual(read.token, TEST_TOKEN_C);
+  });
+
+  await check('legacy file-key token stays readable after the key-order change', async () => {
+    useLocalOnly();
+    await removeIfExists(TOKEN_FILE);
+    await removeIfExists(KEY_FILE);
+    // Store with NO server token and NO env key: the machine-local file
+    // key is used (the pre-change behaviour).
+    setEnv('SERVER_AUTH_TOKEN', undefined);
+    setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', undefined);
+    await storeGitHubToken(TEST_TOKEN_D, 'pat');
+    assert.ok(await readIfExists(KEY_FILE), 'file key must have been generated');
+    assert.ok(await readIfExists(TOKEN_FILE), 'local file must exist');
+    // Now the server token is configured (the post-change world): the
+    // derived key cannot decrypt the old payload, but the file-key
+    // fallback must still read it.
+    setEnv('SERVER_AUTH_TOKEN', TEST_SERVER_TOKEN);
+    const read = await readStoredGitHubToken();
+    assert.ok(read, 'token encrypted under the legacy file key must stay readable');
+    assert.strictEqual(read.token, TEST_TOKEN_D);
+    assert.strictEqual(getGitHubTokenReadError(), null);
+  });
+
+  await check('env encryption key still round-trips through the file', async () => {
+    useLocalOnly();
+    await removeIfExists(TOKEN_FILE);
+    await removeIfExists(KEY_FILE);
+    setEnv('SERVER_AUTH_TOKEN', undefined);
+    setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '22'.repeat(32));
+    const meta = await storeGitHubToken(TEST_TOKEN_C, 'pat');
+    assert.strictEqual(meta.source, 'pat');
+    assert.strictEqual(await readIfExists(KEY_FILE), null, 'no file key must be generated when an env key is set');
+    const read = await readStoredGitHubToken();
+    assert.ok(read);
+    assert.strictEqual(read.token, TEST_TOKEN_C);
+  });
+} finally {
+  // Restore ambient state.
+  globalThis.fetch = realFetch;
+  setCloudHandleForTests(null);
+  for (const [k, v] of Object.entries(savedEnv)) setEnv(k, v);
+  await removeIfExists(TOKEN_FILE);
+  await removeIfExists(KEY_FILE);
+  if (backupTokenFile !== null) {
+    await fs.mkdir(DATA_DIR, { recursive: true });
+    await fs.writeFile(TOKEN_FILE, backupTokenFile, { mode: 0o600 });
+  }
+  if (backupKeyFile !== null) {
+    await fs.mkdir(DATA_DIR, { recursive: true });
+    await fs.writeFile(KEY_FILE, backupKeyFile, { mode: 0o600 });
+  }
+}
+
+if (failures.length > 0) {
+  console.error(`github-token-persist: ${String(failures.length)}/${String(checks)} checks failed:`);
+  for (const f of failures) console.error(`  - ${f}`);
+  process.exit(1);
+}
+console.log(`github-token-persist: all ${String(checks)} checks passed`);

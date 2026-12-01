@@ -391,7 +391,10 @@ setup. For this agent, **one** 2-minute step is needed first — either:
    + Client Secret into env `GITHUB_OAUTH_CLIENT_ID` /
    `GITHUB_OAUTH_CLIENT_SECRET` and restart. Then the "Connect GitHub" button
    starts the authorize flow; the token is stored **encrypted server-side**
-   (AES-256-GCM), never in code/logs/chat/UI.
+   (AES-256-GCM), never in code/logs/chat/UI. When cloud storage is
+   configured (Firebase, §8) the token persists in Firestore across
+   redeploys; without it the token lives on local disk and a redeploy wipes
+   it — reconnect once after enabling cloud and it persists from then on.
 2. **PAT fallback:** if no OAuth App is configured, the same button offers a
    one-time Personal Access Token paste (fine-grained, **repo** scope), stored
    encrypted the same way.

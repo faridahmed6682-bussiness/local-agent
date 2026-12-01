@@ -1,17 +1,27 @@
 // GitHub one-click connect — OAuth App flow + PAT fallback.
 //
-// Token storage: AES-256-GCM encrypted at rest in data/github-token.enc.json.
-// The encryption key comes from env GITHUB_TOKEN_ENCRYPTION_KEY (64 hex chars
-// or base64 32 bytes) or, if unset, a machine-local key generated once and kept
-// in data/github-enc-key (never committed — data/ is gitignored). On Render
-// free the disk is ephemeral, so a redeploy may require reconnecting once;
-// that is by design and is documented in the README.
+// Token storage: AES-256-GCM encrypted at rest. The token survives Render
+// redeploys: when cloud storage is configured (Firebase Admin SDK —
+// FIREBASE_SERVICE_ACCOUNT_JSON + AGENT_FIRESTORE_UID, see
+// server/agent/durableMemory.ts), the encrypted token lives in Firestore at
+// nexus_users/{uid}/server/githubToken and is read from there first. When
+// cloud is not configured it falls back to the local file
+// data/github-token.enc.json (which a Render redeploy wipes — reconnect
+// once after enabling cloud, and it persists from then on).
+// The encryption key, in order: (1) derived with SHA-256, domain-separated,
+// from SERVER_AUTH_TOKEN (already in Render env vars, survives redeploys);
+// (2) env GITHUB_TOKEN_ENCRYPTION_KEY (64 hex chars or base64 32 bytes);
+// (3) a machine-local key generated once and kept in data/github-enc-key
+// (never committed — data/ is gitignored). Decryption tries each candidate
+// key in order, so a token encrypted under an older key stays readable.
 // The token value is NEVER logged, NEVER returned by any endpoint, and NEVER
 // embedded in a URL (unlike the legacy /api/github/sync git-remote approach).
 import crypto from 'node:crypto';
 import fs from 'fs/promises';
 import path from 'path';
+import type { Firestore } from 'firebase-admin/firestore';
 import { Octokit } from 'octokit';
+import { getCloudUid, getFirestoreDb } from './durableMemory.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const TOKEN_FILE = path.join(DATA_DIR, 'github-token.enc.json');
@@ -49,33 +59,96 @@ function parseKey(value: string): Buffer | null {
   return null;
 }
 
-async function getEncryptionKey(): Promise<Buffer> {
+/**
+ * Derive the token-encryption key from the server auth token: SHA-256,
+ * domain-separated, so the derived key is usable only for this purpose
+ * and cannot be confused with the server token itself. SERVER_AUTH_TOKEN
+ * already lives in Render env vars and survives redeploys, so a token
+ * encrypted with this key stays decryptable after a redeploy. Returns
+ * null when no server token is configured.
+ */
+export function deriveGitHubTokenKey(serverToken: string): Buffer | null {
+  const t = (serverToken || '').trim();
+  if (!t) return null;
+  return crypto.createHash('sha256').update(`nexus-github-token-enc-v1:${t}`).digest();
+}
+
+/** Read the machine-local key file if it exists. Never generates one. */
+async function readExistingFileKey(): Promise<Buffer | null> {
+  try {
+    const existing = await fs.readFile(KEY_FILE, 'utf-8');
+    return parseKey(existing);
+  } catch {
+    return null;
+  }
+}
+
+/** Machine-local key: read the existing file key, or generate + persist one. */
+async function getOrCreateFileKey(): Promise<Buffer> {
+  const existing = await readExistingFileKey();
+  if (existing) return existing;
+  await fs.mkdir(DATA_DIR, { recursive: true });
+  // A key file that exists but is unparseable is handled by the caller
+  // path below (readExistingFileKey returns null, but the file is still
+  // there) — preserve it before overwriting, as before (D15).
+  try {
+    await fs.access(KEY_FILE);
+    const backup = `${KEY_FILE}.corrupt-${String(Date.now())}`;
+    await fs.rename(KEY_FILE, backup).catch((e: unknown) => { console.error('[github-auth] Could not preserve corrupt encryption key as ' + backup + ':', e); });
+    console.error(`[github-auth] GitHub encryption key file is corrupt (unparseable) — preserved as ${backup}; generating a new key. Any stored GitHub token encrypted with the old key can no longer be decrypted and must be reconnected.`);
+  } catch {
+    // No key file at all — generate one below.
+  }
+  const generated = crypto.randomBytes(32);
+  await fs.writeFile(KEY_FILE, generated.toString('hex'), { mode: 0o600 });
+  return generated;
+}
+
+/**
+ * Primary key for ENCRYPTING (first write wins the key choice):
+ * derived-from-SERVER_AUTH_TOKEN > GITHUB_TOKEN_ENCRYPTION_KEY env >
+ * machine-local file.
+ */
+async function getPrimaryEncryptionKey(): Promise<Buffer> {
+  const derived = deriveGitHubTokenKey(process.env.SERVER_AUTH_TOKEN || '');
+  if (derived) return derived;
   const envKey = process.env.GITHUB_TOKEN_ENCRYPTION_KEY;
   if (envKey) {
     const parsed = parseKey(envKey);
     if (parsed) return parsed;
     console.warn('[github-auth] GITHUB_TOKEN_ENCRYPTION_KEY is set but not a 32-byte hex/base64 value; ignoring it.');
   }
-  await fs.mkdir(DATA_DIR, { recursive: true });
-  let existing: string | null = null;
-  try {
-    existing = await fs.readFile(KEY_FILE, 'utf-8');
-  } catch {
-    // no key file yet — generate one below
+  return getOrCreateFileKey();
+}
+
+/**
+ * All candidate keys for DECRYPTING, in priority order, deduplicated.
+ * A token encrypted under an older key (e.g. the file key, before the
+ * server-token derivation existed) stays readable. Never generates a
+ * file key — only reads one that already exists.
+ */
+async function getDecryptionKeys(): Promise<Buffer[]> {
+  const out: Buffer[] = [];
+  const push = (b: Buffer | null): void => {
+    if (b && !out.some((x) => x.equals(b))) out.push(b);
+  };
+  push(deriveGitHubTokenKey(process.env.SERVER_AUTH_TOKEN || ''));
+  const envKey = process.env.GITHUB_TOKEN_ENCRYPTION_KEY;
+  if (envKey) push(parseKey(envKey));
+  push(await readExistingFileKey());
+  return out;
+}
+
+/** Try each candidate key in order; null when none decrypts the payload. */
+function tryDecrypt(stored: StoredTokenFile, keys: Buffer[]): string | null {
+  for (const key of keys) {
+    try {
+      return decryptToken(key, stored);
+    } catch {
+      // Wrong key for this payload — try the next candidate.
+    }
   }
-  if (existing !== null) {
-    const parsed = parseKey(existing);
-    if (parsed) return parsed;
-    // D15: a key file that exists but is unparseable used to be silently
-    // overwritten by the generated key below — and every token encrypted
-    // with the old key became undecryptable with no trace. Preserve it.
-    const backup = `${KEY_FILE}.corrupt-${String(Date.now())}`;
-    await fs.rename(KEY_FILE, backup).catch((e: unknown) => { console.error('[github-auth] Could not preserve corrupt encryption key as ' + backup + ':', e); });
-    console.error(`[github-auth] GitHub encryption key file is corrupt (unparseable) — preserved as ${backup}; generating a new key. Any stored GitHub token encrypted with the old key can no longer be decrypted and must be reconnected.`);
-  }
-  const generated = crypto.randomBytes(32);
-  await fs.writeFile(KEY_FILE, generated.toString('hex'), { mode: 0o600 });
-  return generated;
+  return null;
 }
 
 function encryptToken(key: Buffer, token: string): { iv: string; tag: string; data: string } {
@@ -95,6 +168,124 @@ function decryptToken(key: Buffer, stored: StoredTokenFile): string {
 }
 
 // ---------------------------------------------------------------------------
+// Firestore persistence (survives Render redeploys — the local data/ disk
+// does not). Same doc convention as durableMemory.ts: under
+// nexus_users/{uid}/..., never writing the {uid} doc itself.
+// ---------------------------------------------------------------------------
+const FIRESTORE_COLLECTION = 'server';
+const FIRESTORE_DOC_ID = 'githubToken';
+
+interface CloudHandle {
+  db: Firestore;
+  uid: string;
+}
+
+/**
+ * Test-only cloud override (see server/agent/__tests__/test-github-token-persist.ts).
+ * When set, the Firestore read/write/delete below use this handle instead
+ * of the env-gated Admin SDK. Production never sets it.
+ */
+let cloudOverride: CloudHandle | null = null;
+export function setCloudHandleForTests(handle: CloudHandle | null): void {
+  cloudOverride = handle;
+}
+
+function getCloudHandle(): CloudHandle | null {
+  if (cloudOverride) return cloudOverride;
+  const db = getFirestoreDb();
+  const uid = getCloudUid();
+  if (!db || !uid) return null;
+  return { db, uid };
+}
+
+function tokenDocRef(db: Firestore, uid: string) {
+  return db.collection('nexus_users').doc(uid).collection(FIRESTORE_COLLECTION).doc(FIRESTORE_DOC_ID);
+}
+
+function isStoredTokenFile(value: unknown): value is StoredTokenFile {
+  if (!value || typeof value !== 'object') return false;
+  const v = value as Record<string, unknown>;
+  const meta = v.meta as Record<string, unknown> | undefined;
+  return (
+    typeof v.iv === 'string' &&
+    typeof v.tag === 'string' &&
+    typeof v.data === 'string' &&
+    !!meta &&
+    typeof meta === 'object' &&
+    (meta.source === 'oauth' || meta.source === 'pat') &&
+    typeof meta.login === 'string' &&
+    typeof meta.createdAt === 'string'
+  );
+}
+
+/** Read the encrypted token from Firestore. Null when cloud is not
+ * configured, no doc exists, or the read failed (the caller then falls
+ * back to the local file). A doc that exists but cannot be decrypted
+ * sets lastTokenReadError and returns null without falling back — a
+ * decrypt failure is a real problem, not "not connected" (D15). */
+async function readTokenFromFirestore(): Promise<{ token: string; meta: GitHubConnectionMeta } | null> {
+  const handle = getCloudHandle();
+  if (!handle) return null;
+  try {
+    const snap = await tokenDocRef(handle.db, handle.uid).get();
+    if (!snap.exists) return null;
+    const stored: unknown = snap.data();
+    if (!isStoredTokenFile(stored)) {
+      lastTokenReadError = 'Stored GitHub token in Firestore is malformed. Reconnect GitHub.';
+      console.error('[github-auth] Firestore GitHub token doc is malformed.');
+      return null;
+    }
+    const keys = await getDecryptionKeys();
+    const token = tryDecrypt(stored, keys);
+    if (token === null) {
+      // D15: a stored token that cannot be decrypted used to return null
+      // silently — record the failure loudly and surface it via
+      // getGitHubTokenReadError() / /api/github/status instead.
+      lastTokenReadError = 'Stored GitHub token could not be decrypted (key changed or doc corrupt). Reconnect GitHub.';
+      console.error('[github-auth] Firestore GitHub token is unreadable — decryption failed.');
+      return null;
+    }
+    lastTokenReadError = null;
+    return { token, meta: stored.meta };
+  } catch (err) {
+    console.error('[github-auth] Failed to read GitHub token from Firestore:', err);
+    return null;
+  }
+}
+
+/** Write the encrypted token to Firestore. Throws on failure — the
+ * caller falls back to the local file so connecting still works. */
+async function writeTokenToFirestore(file: StoredTokenFile): Promise<void> {
+  const handle = getCloudHandle();
+  if (!handle) throw new Error('Cloud storage is not configured.');
+  const meta: Record<string, unknown> = {
+    source: file.meta.source,
+    login: file.meta.login,
+    createdAt: file.meta.createdAt,
+  };
+  if (file.meta.avatarUrl) meta.avatarUrl = file.meta.avatarUrl;
+  await tokenDocRef(handle.db, handle.uid).set({
+    iv: file.iv,
+    tag: file.tag,
+    data: file.data,
+    meta,
+    schemaVersion: 1,
+    updatedAtMs: Date.now(),
+  });
+}
+
+/** Delete the encrypted token from Firestore. Best-effort, never throws. */
+async function deleteTokenFromFirestore(): Promise<void> {
+  const handle = getCloudHandle();
+  if (!handle) return;
+  try {
+    await tokenDocRef(handle.db, handle.uid).delete();
+  } catch (err) {
+    console.error('[github-auth] Failed to delete GitHub token from Firestore:', err);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Store / read / delete
 // ---------------------------------------------------------------------------
 
@@ -110,10 +301,24 @@ export async function storeGitHubToken(
     avatarUrl: user.avatar_url,
     createdAt: new Date().toISOString(),
   };
-  const key = await getEncryptionKey();
+  const key = await getPrimaryEncryptionKey();
   const enc = encryptToken(key, token);
-  await fs.mkdir(DATA_DIR, { recursive: true });
   const file: StoredTokenFile = { ...enc, meta };
+  // One clear path per environment: Firestore when cloud is configured
+  // (survives redeploys), the local file otherwise. If the Firestore
+  // write fails, fall back to the file so connecting still works — the
+  // token just will not survive a redeploy until cloud is reachable.
+  if (getCloudHandle()) {
+    try {
+      await writeTokenToFirestore(file);
+      // One source of truth — drop any stale local copy.
+      await fs.unlink(TOKEN_FILE).catch(() => undefined);
+      return meta;
+    } catch (err) {
+      console.error('[github-auth] Failed to persist GitHub token to Firestore; falling back to local file:', err);
+    }
+  }
+  await fs.mkdir(DATA_DIR, { recursive: true });
   await fs.writeFile(TOKEN_FILE, JSON.stringify(file, null, 2), { mode: 0o600 });
   return meta;
 }
@@ -127,6 +332,11 @@ export function getGitHubTokenReadError(): string | null {
 }
 
 export async function readStoredGitHubToken(): Promise<{ token: string; meta: GitHubConnectionMeta } | null> {
+  // Firestore first when configured — it survives redeploys; the local
+  // file is the fallback for installs without cloud storage.
+  const cloud = await readTokenFromFirestore();
+  if (cloud) return cloud;
+  if (lastTokenReadError) return null;
   let raw: string;
   try {
     raw = await fs.readFile(TOKEN_FILE, 'utf-8');
@@ -136,9 +346,11 @@ export async function readStoredGitHubToken(): Promise<{ token: string; meta: Gi
     return null;
   }
   try {
-    const stored = JSON.parse(raw) as StoredTokenFile;
-    const key = await getEncryptionKey();
-    const token = decryptToken(key, stored);
+    const stored: unknown = JSON.parse(raw);
+    if (!isStoredTokenFile(stored)) throw new Error('Malformed stored token file.');
+    const keys = await getDecryptionKeys();
+    const token = tryDecrypt(stored, keys);
+    if (token === null) throw new Error('Decryption failed with every candidate key.');
     lastTokenReadError = null;
     return { token, meta: stored.meta };
   } catch (err) {
@@ -153,6 +365,7 @@ export async function readStoredGitHubToken(): Promise<{ token: string; meta: Gi
 }
 
 export async function deleteStoredGitHubToken(): Promise<void> {
+  await deleteTokenFromFirestore();
   try {
     await fs.unlink(TOKEN_FILE);
   } catch {
