@@ -21,6 +21,7 @@
 // /^[a-zA-Z0-9_-]{1,80}$/ (no `..`, no `/`) and every resolved path is
 // confined under its root dir before any read/write/delete.
 import fs from 'fs/promises';
+import { createReadStream } from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 
@@ -42,6 +43,21 @@ export interface ProjectVersion {
 
 interface VersionMeta extends ProjectVersion {
   fingerprint: string;
+}
+
+/** S14-H3 (round-2): snapshots copied everything under the project dir
+ * — node_modules, dist, .git and secret files included — so a snapshot
+ * was huge and slow, and restoring one could resurrect a secret the user
+ * had deleted (S14-M5). Generated dirs and server-secret basenames are
+ * never snapshotted now. */
+const SNAPSHOT_IGNORE_DIRS = new Set(['node_modules', 'dist', '.git', '.versions', '.next', 'coverage']);
+const SNAPSHOT_SECRET_BASENAMES = new Set(['.secrets.json', 'router-keys.json', '.server-auth-token']);
+function isSnapshotSkipped(name: string): boolean {
+  if (SNAPSHOT_IGNORE_DIRS.has(name)) return true;
+  if (SNAPSHOT_SECRET_BASENAMES.has(name)) return true;
+  if (name.endsWith('.pem')) return true;
+  if (name.startsWith('github-token-') && name.endsWith('.enc.json')) return true;
+  return false;
 }
 
 const ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
@@ -93,6 +109,7 @@ async function walkDir(dir: string, base: string): Promise<WalkedFile[]> {
     return out;
   }
   for (const e of entries) {
+    if (isSnapshotSkipped(e.name)) continue;
     const abs = path.join(dir, e.name);
     if (e.isDirectory()) {
       out.push(...(await walkDir(abs, base)));
@@ -113,6 +130,7 @@ async function copyDirRecursive(src: string, dest: string): Promise<{ files: num
   let sizeBytes = 0;
   const entries = await fs.readdir(src, { withFileTypes: true });
   for (const e of entries) {
+    if (isSnapshotSkipped(e.name)) continue;
     const s = path.join(src, e.name);
     const d = path.join(dest, e.name);
     if (e.isDirectory()) {
@@ -137,7 +155,14 @@ async function fingerprintOf(files: WalkedFile[]): Promise<string> {
     hash.update(f.rel);
     hash.update(String(f.size));
     try {
-      hash.update(await fs.readFile(f.abs));
+      // Stream the file through the hash instead of reading it whole
+      // into memory (a 10 MB file per snapshot added up fast).
+      await new Promise<void>((resolve, reject) => {
+        const stream = createReadStream(f.abs);
+        stream.on('data', (chunk: string | Buffer) => hash.update(chunk));
+        stream.on('error', reject);
+        stream.on('end', () => resolve());
+      });
     } catch { /* unreadable file — size + path still identify it */ }
   }
   return hash.digest('hex');

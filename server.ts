@@ -40,7 +40,7 @@ import { registerPersonaRoutes } from './server/agent/personaRoutes.ts';
 import { registerMemoryRoutes } from './server/agent/memoryRoutes.ts';
 import { registerPerChatMemoryRoutes } from './server/agent/perChatMemoryRoutes.ts';
 import { registerHandoffRoutes } from './server/agent/handoffRoutes.ts';
-import { listVersions, restoreVersion } from './server/agent/versions.ts';
+import { createVersion, listVersions, restoreVersion } from './server/agent/versions.ts';
 import { readLessons } from './server/agent/lessons.ts';
 import { ensureSessionAccess, ownerKeyForPairing, getSessionOwner } from './server/agent/sessionOwnership.ts';
 import { createJob, listJobs, getJob, cancelJob, startJobWorker, type Job } from './server/agent/jobs.ts';
@@ -1520,6 +1520,18 @@ async function startServer() {
   }));
 
   // File Write
+  /** S14-H2 (round-2): hand edits through the file-write/file-edit routes
+   * never snapshotted, so a bad edit could not be undone. Snapshot the
+   * session project after the write (best effort — a snapshot failure
+   * never fails the write). The session comes from the request body when
+   * given, else from a projects/<session>/... path. */
+  async function snapshotEditedSession(sessionIdArg: unknown, relativePath: string): Promise<void> {
+    const fromPath = relativePath.startsWith('projects/') ? relativePath.split('/')[1] : undefined;
+    const sessionId = typeof sessionIdArg === 'string' && sessionIdArg ? sessionIdArg : fromPath;
+    if (!sessionId) return;
+    try { await createVersion(sessionId, 'hand edit'); } catch { /* best effort */ }
+  }
+
   app.post('/api/tools/file-write', toAsyncHandler(async (req, res) => {
     try {
       const body = bodyRecord(req);
@@ -1544,6 +1556,7 @@ async function startServer() {
 
       await fs.mkdir(path.dirname(absolutePath), { recursive: true });
       await fs.writeFile(absolutePath, content, 'utf-8');
+      await snapshotEditedSession(sessionId, relativePath);
 
       // Step 11: writing a projects/*.html file runs the same deployHtmlFile
       // PWA path the agent's write_to_file tool already uses (manifest +
@@ -1594,6 +1607,7 @@ async function startServer() {
 
       const newContent = content.replace(oldText, newText);
       await fs.writeFile(absolutePath, newContent, 'utf-8');
+      await snapshotEditedSession(undefined, relativePath);
       res.json({ success: true });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });

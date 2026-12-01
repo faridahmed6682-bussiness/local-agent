@@ -3,6 +3,7 @@ import { exec, execFile, spawn, type ChildProcess } from "child_process";
 import { promisify } from "util";
 import fs from "fs/promises";
 import path from "path";
+import { fileURLToPath } from "url";
 import vm from "node:vm";
 import { DatabaseSync } from "node:sqlite";
 import type { Response } from "express";
@@ -463,7 +464,7 @@ const detectSecretsTool: FunctionDeclaration = {
 
 const codeExecutionSandboxTool: FunctionDeclaration = {
   name: "code_execution_sandbox",
-  description: "Code Execution Sandbox: safely execute Python, JavaScript, TypeScript, or Bash code snippets inside an isolated temporary sandbox directory to test algorithms, verify syntax, or reproduce bugs.",
+  description: "Run Python, JavaScript, TypeScript, or Bash code snippets in a temporary directory with API keys removed from the environment, to test algorithms, verify syntax, or reproduce bugs. This is an isolated temp dir, NOT a security sandbox (no network/filesystem isolation) — do not run untrusted code.",
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -624,13 +625,13 @@ const lazycodexRunnerTool: FunctionDeclaration = {
 
 const compileAppletTool: FunctionDeclaration = {
   name: "compile_applet",
-  description: "Checks if the applet / website builds successfully. Runs build verification and returns compiler errors or success.",
+  description: "Checks whether the current session project builds successfully (TypeScript check on the session project dir). Returns compiler errors or success; reports honestly when the project has no TypeScript to compile.",
   parameters: { type: Type.OBJECT, properties: {} },
 };
 
 const lintAppletTool: FunctionDeclaration = {
   name: "lint_applet",
-  description: "Validates codebase for syntax errors, missing imports, and fatal issues using tsc --noEmit or npm run lint.",
+  description: "Validates the current session project for syntax errors, missing imports, and fatal issues (the project lint script when it has one). Reports honestly when the project has no lint script.",
   parameters: { type: Type.OBJECT, properties: {} },
 };
 
@@ -1208,6 +1209,97 @@ export function filterCoreTools(declarations: FunctionDeclaration[]): FunctionDe
   return declarations.filter((fn) => fn.name && CORE_TOOL_NAMES.has(fn.name));
 }
 
+
+/** H45/H46 (round-2): child-process env with every secret-shaped variable
+ * removed. The model never needs the server's keys; a command that prints
+ * its env must find nothing to leak. PATH/HOME/etc. pass through so
+ * npm/git/node keep working. */
+export function scrubbedChildEnv(): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (/KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|PRIVATE|BEARER|SESSION|COOKIE|APIKEY/i.test(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+/** H45 (round-2): run_command was an unrestricted shell (`bash -c` with
+ * the server's env, cwd anywhere in the workspace). An allowlist would
+ * break legitimate npm/git flows, so the guard is a blocklist +
+ * confinement: the destructive / exfiltration shapes below are refused,
+ * cwd is confined to the turn's session project dir, and the child env is
+ * scrubbed (see scrubbedChildEnv). */
+const RUN_COMMAND_BLOCKED: Array<{ re: RegExp; why: string }> = [
+  { re: /\brm\b[^|;&]*(\s-[a-z]*r|--recursive)/i, why: 'recursive delete (rm -r / rm -rf) is not allowed — delete files with the delete_file tool' },
+  { re: /\bsudo\b/i, why: 'sudo is not allowed' },
+  { re: /\|\s*(sh|bash|zsh|dash)\b/i, why: 'piping output into a shell is not allowed' },
+  { re: /\b(curl|wget)\b[^|;&]*\|\s*(sh|bash)\b/i, why: 'piping a download into a shell is not allowed' },
+  { re: /\beval\b/i, why: 'eval is not allowed' },
+  { re: /\bprintenv\b/i, why: 'printing the environment would leak server secrets' },
+  { re: /(^|[;&|]\s*)env(\s|$|;)/i, why: 'the env command would leak server secrets' },
+  { re: /\.secrets\.json|router-keys\.json|\.server-auth-token|github-token.*\.enc\.json/i, why: 'reading server key/token stores is not allowed' },
+  { re: /(^|[\s"'])\.env\b/i, why: 'reading .env files is not allowed' },
+  { re: /\.pem\b/i, why: 'reading private keys is not allowed' },
+  { re: /\.ssh\//i, why: 'reading SSH keys is not allowed' },
+];
+
+function blockedCommandReason(cmd: string, baseDir: string): string | null {
+  for (const b of RUN_COMMAND_BLOCKED) {
+    if (b.re.test(cmd)) return b.why;
+  }
+  // Redirects (>, >>) must stay inside the confined dir — a redirect to
+  // an absolute path outside it could overwrite server files.
+  const redir = cmd.match(/(?:^|[|;&\s])(?:\d*)>>?\s*("([^"]+)"|'([^']+)'|(\S+))/);
+  if (redir) {
+    const target = redir[2] ?? redir[3] ?? redir[4] ?? '';
+    if (target) {
+      const resolved = path.resolve(baseDir, target);
+      if (!isPathInside(baseDir, resolved)) return `redirect target ${target} is outside the working directory`;
+    }
+  }
+  return null;
+}
+
+/** H41 (round-2): the session's project dir (projects/<sessionId>/), or
+ * null when the turn has no session or no project dir yet. */
+async function sessionProjectDir(sessionId: string | undefined): Promise<string | null> {
+  if (!sessionId) return null;
+  const dir = path.join(process.cwd(), 'projects', sessionId);
+  try {
+    const st = await fs.stat(dir);
+    return st.isDirectory() ? dir : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Files with one of the extensions under a directory (node_modules/
+ * .git/dist skipped; capped at `cap` entries). */
+async function listFilesWithExtension(dir: string, exts: string[], cap = 200): Promise<string[]> {
+  const out: string[] = [];
+  const walk = async (d: string): Promise<void> => {
+    if (out.length >= cap) return;
+    let entries: import('fs').Dirent[];
+    try {
+      entries = await fs.readdir(d, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (out.length >= cap) return;
+      const abs = path.join(d, e.name);
+      if (e.isDirectory()) {
+        if (e.name === 'node_modules' || e.name === '.git' || e.name === 'dist') continue;
+        await walk(abs);
+      } else if (e.isFile() && exts.some((x) => e.name.endsWith(x))) {
+        out.push(abs);
+      }
+    }
+  };
+  await walk(dir);
+  return out;
+}
+
 export async function runCodeInSandbox(
   language: string,
   code: string,
@@ -1240,7 +1332,7 @@ export async function runCodeInSandbox(
     await fs.writeFile(path.join(sandboxDir, entryFile), code || '', 'utf-8');
 
     try {
-      const { stdout, stderr } = await execPromise(cmd, { cwd: sandboxDir, timeout: safeTimeout });
+      const { stdout, stderr } = await execPromise(cmd, { cwd: sandboxDir, timeout: safeTimeout, env: scrubbedChildEnv() });
       return {
         success: true,
         language: lang,
@@ -2161,6 +2253,19 @@ export async function executeServerTool(
           return { error: `Protected file: writing to system root file ${relative} is prohibited. Write inside 'projects/' or 'src/'.` };
         }
 
+        // H43 (round-2): the Overwrite flag was declared in the schema but
+        // ignored — every write silently replaced the file. Refuse when the
+        // file exists and neither Overwrite nor Append was asked for, and
+        // tell the model how to proceed instead of guessing.
+        if (!toolArgs.Append && toolArgs.Overwrite !== true) {
+          try {
+            await fs.stat(abs);
+            return { error: `File /${relative} already exists. Set Overwrite: true to replace it, or Append: true to add to the end.` };
+          } catch {
+            // does not exist — a fresh write is fine
+          }
+        }
+
         await fs.mkdir(path.dirname(abs), { recursive: true });
 
         if (toolArgs.Append) {
@@ -2205,14 +2310,33 @@ export async function executeServerTool(
         if (isSecret) return { error: `Access denied — secret file ${relative} cannot be edited.` };
 
         let content = await fs.readFile(abs, 'utf-8');
-        if (!content.includes(targetText)) {
-          return { error: `Target content not found in file /${relative}. Verify exact whitespace and lines.` };
-        }
-
-        if (toolArgs.AllowMultiple) {
-          content = content.split(targetText).join(replacementText);
+        // H44 (round-2): StartLine/EndLine were declared in the schema but
+        // ignored — a replace could hit an identical block anywhere in the
+        // file. When given, the target must occur inside that 1-indexed
+        // line range, and the replacement applies only inside the range.
+        const startLine = numField(toolArgs, 'StartLine');
+        const endLine = numField(toolArgs, 'EndLine');
+        if (startLine !== undefined || endLine !== undefined) {
+          const lines = content.split('\n');
+          const from = Math.max(1, startLine ?? 1);
+          const to = Math.min(lines.length, endLine ?? lines.length);
+          if (from > to) return { error: `StartLine ${String(from)} is after EndLine ${String(to)} in /${relative}.` };
+          const slice = lines.slice(from - 1, to).join('\n');
+          if (!slice.includes(targetText)) {
+            return { error: `Target content not found in lines ${String(from)}–${String(to)} of /${relative}. The same text may exist elsewhere in the file — narrow the range or fix the line numbers.` };
+          }
+          const replaced = toolArgs.AllowMultiple ? slice.split(targetText).join(replacementText) : slice.replace(targetText, replacementText);
+          lines.splice(from - 1, to - from + 1, ...replaced.split('\n'));
+          content = lines.join('\n');
         } else {
-          content = content.replace(targetText, replacementText);
+          if (!content.includes(targetText)) {
+            return { error: `Target content not found in file /${relative}. Verify exact whitespace and lines.` };
+          }
+          if (toolArgs.AllowMultiple) {
+            content = content.split(targetText).join(replacementText);
+          } else {
+            content = content.replace(targetText, replacementText);
+          }
         }
 
         await fs.writeFile(abs, content, 'utf-8');
@@ -2256,10 +2380,28 @@ export async function executeServerTool(
           if (chunkTarget === undefined || chunkReplacement === undefined) {
             return { error: `Chunk ${String(i + 1)} TargetContent not found in /${relative}` };
           }
-          if (!content.includes(chunkTarget)) {
-            return { error: `Chunk ${String(i + 1)} TargetContent not found in /${relative}` };
+          // H44: a chunk's StartLine/EndLine is honoured the same way —
+          // the chunk must match inside its range.
+          const cStart = numField(chunk, 'StartLine');
+          const cEnd = numField(chunk, 'EndLine');
+          if (cStart !== undefined || cEnd !== undefined) {
+            const lines = content.split('\n');
+            const from = Math.max(1, cStart ?? 1);
+            const to = Math.min(lines.length, cEnd ?? lines.length);
+            if (from > to) return { error: `Chunk ${String(i + 1)} StartLine ${String(from)} is after EndLine ${String(to)} in /${relative}.` };
+            const slice = lines.slice(from - 1, to).join('\n');
+            if (!slice.includes(chunkTarget)) {
+              return { error: `Chunk ${String(i + 1)} TargetContent not found in lines ${String(from)}–${String(to)} of /${relative}` };
+            }
+            const replaced = slice.replace(chunkTarget, chunkReplacement);
+            lines.splice(from - 1, to - from + 1, ...replaced.split('\n'));
+            content = lines.join('\n');
+          } else {
+            if (!content.includes(chunkTarget)) {
+              return { error: `Chunk ${String(i + 1)} TargetContent not found in /${relative}` };
+            }
+            content = content.replace(chunkTarget, chunkReplacement);
           }
-          content = content.replace(chunkTarget, chunkReplacement);
         }
 
         await fs.writeFile(abs, content, 'utf-8');
@@ -2416,17 +2558,25 @@ export async function executeServerTool(
       case 'bash': {
         const cmd = strField(toolArgs, 'CommandLine') || strField(toolArgs, 'command');
         if (!cmd) return { error: "CommandLine is required" };
-        // HIGH bug: Cwd used to be resolved with no confinement — a model
-        // could run commands anywhere on the host (e.g. Cwd: '/etc').
-        // Confine it to the workspace.
+        // H45 (round-2): the shell was unrestricted — `bash -c` with the
+        // server's env. Confine cwd to the turn's session project dir when
+        // the turn has one (else the workspace root), refuse the
+        // destructive / exfiltration shapes, and scrub the child env.
         const cwdArg = strField(toolArgs, 'Cwd');
-        const cwd = cwdArg ? path.resolve(process.cwd(), cwdArg) : process.cwd();
-        if (!isPathInside(process.cwd(), cwd)) return { error: "Access denied — run_command Cwd must stay inside the workspace." };
+        let baseDir = process.cwd();
+        if (execCtx?.sessionId) {
+          const candidate = await sessionProjectDir(execCtx.sessionId);
+          if (candidate) baseDir = candidate;
+        }
+        const cwd = cwdArg ? path.resolve(baseDir, cwdArg) : baseDir;
+        if (!isPathInside(baseDir, cwd)) return { error: "Access denied — run_command Cwd must stay inside the session project." };
+        const blocked = blockedCommandReason(cmd, baseDir);
+        if (blocked) return { error: `Command refused: ${blocked}.` };
         const waitMs = Math.min(Math.max(numField(toolArgs, 'WaitMsBeforeAsync') || 8000, 500), 15000);
 
         if (toolArgs.IsDaemon) {
           const taskId = `task_${String(Date.now())}_${Math.random().toString(36).slice(2, 6)}`;
-          const child = spawn('bash', ['-c', cmd], { cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+          const child = spawn('bash', ['-c', cmd], { cwd, stdio: ['pipe', 'pipe', 'pipe'], env: scrubbedChildEnv() });
           const task: BackgroundTask = {
             id: taskId,
             command: cmd,
@@ -2457,6 +2607,7 @@ export async function executeServerTool(
           const { stdout, stderr } = await execPromise(cmd, {
             cwd,
             timeout: waitMs,
+            env: scrubbedChildEnv(),
           });
           return { stdout: stdout.trim(), stderr: stderr.trim(), exitCode: 0 };
         } catch (execErr: unknown) {
@@ -2537,8 +2688,22 @@ export async function executeServerTool(
 
       case 'compile_applet':
       case 'compileProject': {
+        // H41 (round-2): this used to run `npx tsc --noEmit` at the
+        // server's own repo root — it checked the site's code, never the
+        // user's project, and reported the site's result as the applet's.
+        // It now checks the current session's project dir (with the
+        // site's tsc binary, so no download), and says so honestly when
+        // there is no TypeScript there to compile.
+        const projectDir = await sessionProjectDir(execCtx?.sessionId);
+        if (!projectDir) return { success: false, message: 'No session project to compile — this turn has no session id or no project dir yet.' };
+        let tsFiles: string[] = [];
+        try { tsFiles = await listFilesWithExtension(projectDir, ['.ts', '.tsx']); } catch { /* fall through */ }
+        if (tsFiles.length === 0) return { success: true, message: 'No TypeScript files in this session project — nothing to compile.', stdout: '' };
+        const tscBin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'node_modules', '.bin', 'tsc');
         try {
-          const { stdout } = await execPromise('npx tsc --noEmit', { cwd: process.cwd() });
+          // argv array (no shell): the files are passed explicitly so tsc
+          // checks them even when the project has no tsconfig.json.
+          const { stdout } = await execFilePromise(tscBin, ['--noEmit', ...tsFiles], { cwd: projectDir, timeout: 30000, env: scrubbedChildEnv() });
           return { success: true, message: "Build succeeded - the applet is compiled", stdout: stdout.trim() };
         } catch (compErr: unknown) {
           const stdout = compErr instanceof Error && 'stdout' in compErr && typeof compErr.stdout === 'string' ? compErr.stdout : '';
@@ -2554,8 +2719,20 @@ export async function executeServerTool(
 
       case 'lint_applet':
       case 'lintProject': {
+        // H41 (round-2): this used to run `npm run lint` at the server's
+        // own repo root — it linted the site, never the user's project.
+        // It now runs the session project's own lint script, and reports
+        // honestly when the project has none.
+        const lintDir = await sessionProjectDir(execCtx?.sessionId);
+        if (!lintDir) return { success: false, message: 'No session project to lint — this turn has no session id or no project dir yet.' };
+        let pkg: unknown = null;
+        try { pkg = JSON.parse(await fs.readFile(path.join(lintDir, 'package.json'), 'utf-8')) as unknown; } catch { /* no package.json */ }
+        const scripts = isRecord(pkg) && isRecord(pkg.scripts) ? pkg.scripts : null;
+        if (!scripts || typeof scripts.lint !== 'string') {
+          return { success: true, message: 'This session project has no lint script (package.json has no "lint") — nothing to lint.', output: '' };
+        }
         try {
-          const { stdout } = await execPromise('npm run lint', { cwd: process.cwd() });
+          const { stdout } = await execPromise('npm run lint', { cwd: lintDir, timeout: 30000, env: scrubbedChildEnv() });
           return { success: true, message: "Linting completed successfully", output: stdout.trim() };
         } catch (lintErr: unknown) {
           const stdout = lintErr instanceof Error && 'stdout' in lintErr && typeof lintErr.stdout === 'string' ? lintErr.stdout : '';
