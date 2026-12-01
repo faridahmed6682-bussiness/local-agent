@@ -27,6 +27,16 @@ interface GoogleCookiesStatus {
 
 type Msg = { kind: 'ok' | 'err'; text: string } | null;
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function errorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error) return err.message || fallback;
+  if (isRecord(err) && typeof err.message === 'string') return err.message || fallback;
+  return fallback;
+}
+
 async function callGoogleCookies(
   method: 'GET' | 'POST' | 'DELETE',
   body?: { cookiesText: string },
@@ -36,11 +46,18 @@ async function callGoogleCookies(
     headers: { 'Content-Type': 'application/json' },
     ...(body ? { body: JSON.stringify(body) } : {}),
   });
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(json?.error || `Google cookie ${method.toLowerCase()} failed (${res.status})`);
-  const domains = Array.isArray(json?.domains) ? json.domains.map(String) : [];
-  const count = typeof json?.count === 'number' ? json.count : domains.length;
-  return { stored: Boolean(json?.stored ?? count > 0), domains, count };
+  const json: unknown = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const message = isRecord(json) && typeof json.error === 'string'
+      ? json.error
+      : `Google cookie ${method.toLowerCase()} failed (${String(res.status)})`;
+    throw new Error(message);
+  }
+  const domains = isRecord(json) && Array.isArray(json.domains)
+    ? json.domains.map((d) => String(d))
+    : [];
+  const count = isRecord(json) && typeof json.count === 'number' ? json.count : domains.length;
+  return { stored: isRecord(json) ? Boolean(json.stored ?? count > 0) : count > 0, domains, count };
 }
 
 export const GoogleCookieImport: React.FC = () => {
@@ -65,9 +82,9 @@ export const GoogleCookieImport: React.FC = () => {
       const s = await callGoogleCookies('GET');
       setStatus(s);
       setStatusUnavailable(null);
-    } catch (err: any) {
+    } catch (err: unknown) {
       setStatus(null);
-      setStatusUnavailable(err?.message || 'Could not check stored cookies.');
+      setStatusUnavailable(errorMessage(err, 'Could not check stored cookies.'));
     } finally {
       setRefreshing(false);
     }
@@ -111,7 +128,7 @@ export const GoogleCookieImport: React.FC = () => {
       if (s.count > 0) {
         setMsg({
           kind: 'ok',
-          text: `সফল হয়েছে — ${s.count}টি Google cookie সংরক্ষিত হয়েছে (${s.domains.length}টি ডোমেইন)। এখন AI Studio খুললে সাইন-ইন করা থাকবে।`,
+          text: `সফল হয়েছে — ${String(s.count)}টি Google cookie সংরক্ষিত হয়েছে (${String(s.domains.length)}টি ডোমেইন)। এখন AI Studio খুললে সাইন-ইন করা থাকবে।`,
         });
       } else {
         setMsg({
@@ -119,8 +136,8 @@ export const GoogleCookieImport: React.FC = () => {
           text: 'কোনো Google cookie পাওয়া যায়নি — google.com-এ গিয়ে সাইন-ইন করে সেখান থেকে export করেছেন তো? শুধু Google-এর cookie-ই রাখা হয়।',
         });
       }
-    } catch (err: any) {
-      setMsg({ kind: 'err', text: err?.message || 'Import করা যায়নি — আবার চেষ্টা করুন।' });
+    } catch (err: unknown) {
+      setMsg({ kind: 'err', text: errorMessage(err, 'Import করা যায়নি — আবার চেষ্টা করুন।') });
     } finally {
       setImporting(false);
     }
@@ -133,8 +150,8 @@ export const GoogleCookieImport: React.FC = () => {
       await callGoogleCookies('DELETE');
       setStatus({ stored: false, domains: [], count: 0 });
       setMsg({ kind: 'ok', text: 'সংরক্ষিত Google cookie মুছে ফেলা হয়েছে।' });
-    } catch (err: any) {
-      setMsg({ kind: 'err', text: err?.message || 'মুছতে পারা যায়নি — আবার চেষ্টা করুন।' });
+    } catch (err: unknown) {
+      setMsg({ kind: 'err', text: errorMessage(err, 'মুছতে পারা যায়নি — আবার চেষ্টা করুন।') });
     } finally {
       setClearing(false);
     }
@@ -157,7 +174,7 @@ export const GoogleCookieImport: React.FC = () => {
             ? 'অবস্থা দেখা যাচ্ছে না'
             : status
               ? status.stored
-                ? `সংরক্ষিত: ${status.count}টি cookie · ${status.domains.length}টি ডোমেইন`
+                ? `সংরক্ষিত: ${String(status.count)}টি cookie · ${String(status.domains.length)}টি ডোমেইন`
                 : 'কোনো cookie সংরক্ষিত নেই — import করলে AI Studio সাইন-ইন করা থাকবে'
               : 'যাচাই করা হচ্ছে…'}
         </span>
