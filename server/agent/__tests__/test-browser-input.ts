@@ -101,12 +101,12 @@ globalThis.fetch = (input: unknown, init?: { body?: unknown; method?: string }):
     parsed = {};
   }
   if (actionMatch && method === 'POST') {
-    const action = String(parsed.action || '');
+    const action = typeof parsed.action === 'string' ? parsed.action : '';
     if (action === 'hover') {
       return Promise.resolve(jsonResponse({ ok: true, sessionId: decodeURIComponent(actionMatch[1]), url: 'https://a.example/page' }));
     }
     if (action === 'evaluate') {
-      const expression = String(parsed.expression || '');
+      const expression = typeof parsed.expression === 'string' ? parsed.expression : '';
       if (expression.includes('scrollIntoView')) {
         // Find: a miss for the 'zzz-no-match' query, 3 matches otherwise.
         if (expression.includes('"zzz-no-match"')) {
@@ -129,7 +129,7 @@ globalThis.fetch = (input: unknown, init?: { body?: unknown; method?: string }):
   if (uploadMatch && method === 'POST') {
     return Promise.resolve(jsonResponse({
       ok: true,
-      fileName: String(parsed.fileName || 'file'),
+      fileName: typeof parsed.fileName === 'string' ? parsed.fileName : 'file',
       size: 6,
       selector: 'input[type=file]',
     }));
@@ -278,7 +278,7 @@ await check('getLiveDownload: unknown id throws 404', async () => {
   }
   assert.ok(caught, 'an unknown download id must throw');
   assert.strictEqual((caught as { status?: number }).status, 404, 'the error must carry status 404');
-  assert.ok(caught instanceof Error && /Download not found/.test(caught.message), `the error must name the missing download, got: ${String(caught)}`);
+  assert.ok(caught instanceof Error && /Download not found/.test(caught.message), `the error must name the missing download, got: ${caught instanceof Error ? caught.message : 'unknown error'}`);
 });
 
 // ---------------------------------------------------------------------------
@@ -382,18 +382,38 @@ await check('BROWSER_DRIVE_TOOLS includes the three input tools (drive cap appli
 
 await check('server.ts: Phase 3 routes exist (find, find-clear, text, upload, downloads)', () => {
   const src = readFileSync(path.join(repoRoot, 'server.ts'), 'utf8');
-  for (const route of [
+  const routes = [
     "app.post('/api/browser/live/find'",
     "app.post('/api/browser/live/find-clear'",
     "app.get('/api/browser/live/text'",
     "app.post('/api/browser/live/upload'",
     "app.get('/api/browser/live/downloads'",
     "app.get('/api/browser/live/downloads/:downloadId'",
-  ]) {
+  ];
+  for (const route of routes) {
     assert.ok(src.includes(route), `missing route: ${route}`);
   }
   for (const helper of ['liveFindText', 'liveClearFind', 'livePageText', 'uploadLiveFile', 'listLiveDownloads', 'getLiveDownload']) {
     assert.ok(src.includes(helper), `server.ts must use ${helper}`);
+  }
+  // S18-H8: every Phase 3 route must refuse a foreign pairing's session
+  // before touching the worker — slice each handler out of server.ts
+  // and assert the owner check sits inside it.
+  const guards: [string, string][] = [
+    ["app.post('/api/browser/live/find'", "app.post('/api/browser/live/find-clear'"],
+    ["app.post('/api/browser/live/find-clear'", "app.get('/api/browser/live/text'"],
+    ["app.get('/api/browser/live/text'", "app.post('/api/browser/live/upload'"],
+    ["app.post('/api/browser/live/upload'", "app.get('/api/browser/live/downloads'"],
+    ["app.get('/api/browser/live/downloads'", "app.get('/api/browser/live/downloads/:downloadId'"],
+    ["app.get('/api/browser/live/downloads/:downloadId'", '// SSE screencast relay'],
+  ];
+  for (const [start, end] of guards) {
+    const from = src.indexOf(start);
+    const to = src.indexOf(end, from + start.length);
+    assert.ok(from >= 0 && to > from, `cannot slice the ${start} handler`);
+    const handler = src.slice(from, to);
+    assert.ok(handler.includes('canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))'), `${start} must check the session owner (S18-H8)`);
+    assert.ok(handler.includes('belongs to another browser'), `${start} must refuse a foreign session with 403`);
   }
 });
 
@@ -418,6 +438,24 @@ await check('LiveBrowserPanel: find bar, shortcuts, copy, upload, downloads', ()
     assert.ok(src.includes(marker), `LiveBrowserPanel.tsx must contain ${marker}`);
   }
   assert.ok(src.includes('Ctrl+F') || src.includes('Ctrl+L'), 'the panel must name its shortcuts in titles');
+});
+
+await check('LiveBrowserPanel: Phase 3 toolbar fits 360px (code + test proof)', () => {
+  const src = readFileSync(path.join(repoRoot, 'src', 'components', 'LiveBrowserPanel.tsx'), 'utf8');
+  // The toolbar row wraps (flex-wrap) and the URL bar shrinks (min-w)
+  // — the four new icon buttons ride the same row, so they wrap instead
+  // of overflowing at 360px. The find bar wraps too, and every new
+  // button is flex-shrink-0 so none of them is squeezed.
+  assert.ok(src.includes('flex-shrink-0 flex-wrap'), 'the toolbar row must wrap at 360px');
+  assert.ok(src.includes('min-w-[160px]'), 'the URL bar must keep its 360px minimum width');
+  const findBar = src.slice(src.indexOf('Phase 3 — find bar.'));
+  assert.ok(findBar.includes('flex-wrap'), 'the find bar row must wrap at 360px');
+  for (const title of ['Find on page (Ctrl+F)', "Copy the page's text", 'Upload a file to this page (max 500 KB)', 'Downloads from this tab']) {
+    const at = src.indexOf(`title="${title}"`);
+    assert.ok(at >= 0, `missing toolbar button: ${title}`);
+    const button = src.slice(Math.max(0, at - 400), at);
+    assert.ok(button.includes('flex-shrink-0'), `the ${title} button must be flex-shrink-0`);
+  }
 });
 
 await check('matrix: names the three input tools and says 93 core tools', () => {

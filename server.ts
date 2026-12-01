@@ -848,6 +848,11 @@ async function startServer() {
       const query = strVal(body.query);
       const index = Number(body.index) || 0;
       if (!sessionId || !query) return res.status(400).json({ success: false, error: 'sessionId and query are required' });
+      // S18-H8: find reads that session's page — a pairing may only
+      // search a live session it opened.
+      if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+      }
       const found = await liveFindText(sessionId, query, index);
       res.json({ success: true, ...found });
     } catch (err: unknown) {
@@ -863,6 +868,10 @@ async function startServer() {
     try {
       const sessionId = strVal(bodyRecord(req).sessionId);
       if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
+      // S18-H8: same owner check as /find.
+      if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+      }
       await liveClearFind(sessionId);
       res.json({ success: true });
     } catch (err: unknown) {
@@ -878,6 +887,11 @@ async function startServer() {
     try {
       const sessionId = queryStr(req.query.sessionId);
       if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
+      // S18-H8: page text is that session's browsing — a pairing may
+      // only read a live session it opened.
+      if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+      }
       const page = await livePageText(sessionId);
       res.json({ success: true, ...page });
     } catch (err: unknown) {
@@ -896,6 +910,11 @@ async function startServer() {
       const fileName = strVal(body.fileName);
       const base64 = strVal(body.base64);
       if (!sessionId || !fileName || !base64) return res.status(400).json({ success: false, error: 'sessionId, fileName and base64 are required' });
+      // S18-H8: an upload lands a file on that session's page — a
+      // pairing may only upload to a live session it opened.
+      if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+      }
       // Reject oversize files before the worker ever sees them — the
       // worker's express.json limit is 1 MB and the cap is 500 KB.
       if (Math.floor((base64.length * 3) / 4) > MAX_LIVE_UPLOAD_BYTES) {
@@ -921,6 +940,11 @@ async function startServer() {
     try {
       const sessionId = queryStr(req.query.sessionId);
       if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
+      // S18-H8: downloads are that session's files — a pairing may only
+      // list a live session it opened.
+      if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+      }
       const downloads = await listLiveDownloads(sessionId);
       res.json({ success: true, downloads });
     } catch (err: unknown) {
@@ -937,6 +961,10 @@ async function startServer() {
       const sessionId = queryStr(req.query.sessionId);
       const downloadId = strVal(req.params.downloadId);
       if (!sessionId || !downloadId) return res.status(400).json({ success: false, error: 'sessionId and downloadId are required' });
+      // S18-H8: same owner check as the downloads list.
+      if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+      }
       const file = await getLiveDownload(sessionId, downloadId);
       // The file name comes from the worker's id-keyed lookup (never a
       // user path) — strip quotes/newlines so it cannot break the header.
