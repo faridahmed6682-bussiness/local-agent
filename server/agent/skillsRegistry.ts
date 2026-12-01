@@ -20,8 +20,21 @@ export const CODING_SKILLS_REGISTRY: SkillDefinition[] = [
 2. 100% Interactive Completeness:
    - Every tab, filter, search bar, modal, drawer, form, and button MUST actually work with real state transitions.
    - Never leave dead links, placeholder "// TODO" actions, or unstyled elements.
-3. Media & Assets:
-   - Use generate_image for hero visuals or bespoke illustrations, and clean inline SVGs or Lucide icons for UI controls.`
+3. Mobile-first at 360px — no overflow:
+   - Design mobile-first: the page MUST fit 360px wide with NO horizontal scrolling and NO content cut off at the viewport edge.
+   - Use fluid layouts (flex/grid, minmax, clamp); never a fixed px width wider than the smallest screen; check the 360px render before calling the build done.
+4. Accessibility:
+   - Semantic HTML (header/nav/main/section/footer, real buttons and inputs — never divs pretending to be controls).
+   - Every input has a visible label, every image has alt text, keyboard navigation works (sane Tab order, visible focus ring), and text contrast stays readable.
+5. Loading / empty / error states:
+   - Every async surface (fetch, search, submit, login) shows a loading state, an empty state when there is no data, and a clear error state on failure — never a blank page.
+6. No placeholders, no fake data:
+   - Complete working code only — no "// TODO", "lorem ipsum", placeholder text, dummy numbers, or fake content. Every control does something real.
+7. Clear file structure:
+   - One responsibility per file (index + styles + scripts, or components by feature); never a giant single file once the app grows.
+8. Media & Assets:
+   - Use generate_image for hero visuals or bespoke illustrations, and clean inline SVGs or Lucide icons for UI controls.
+9. React apps: also read the fuller \`frontend-developer\` skill before writing code.`
   },
   {
     name: 'github-import-migration',

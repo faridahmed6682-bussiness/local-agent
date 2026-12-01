@@ -1484,7 +1484,7 @@ export async function runOmoCoordinate(
   const plannerUser = `Task: ${task}\n${context ? `Context: ${context}\n` : ''}${workspaceSnapshot}\n\nRespond in exactly three sections:\nARCHITECTURE: Provide a concise, concrete architectural specification (target files, components/routes, data flow, and verification criteria). Keep it under 180 words.\nFILE OPERATIONS: List the exact files to create/edit via write_to_file or replace_file_content, and exact packages/commands if needed. Keep under 160 words.\nPARTS: Split the work into 2-4 independent parts that can be built in parallel. Each part is a disjoint set of files — no file in two parts, and no part depends on another part's output. If the build is a single file or the parts cannot be independent, write "PARTS: none". Format exactly:\nPARTS:\n1. <short title> — files: <path1>, <path2>\n2. <short title> — files: <path3>`;
   try {
     const { text, model, usage } = await chatOnce({
-      system: 'You are the Planner Sub-Agent in a multi-agent engineering pipeline. Output a concrete plan only: an architectural specification, then the exact workspace file operations, then the parallel-work split.',
+      system: 'You are the Planner Sub-Agent in a multi-agent engineering pipeline. Output a concrete plan only: an architectural specification, then the exact workspace file operations, then the parallel-work split. Assign the right tool per job: UI builds go through read_skill(\'frontend-design\') (+ \'frontend-developer\' for React) then view_file/list_dir, write_to_file/replace_file_content, then compile_applet + lint_applet + verify_live_preview; bug fixes through view_file + debug_error_analysis + replace_file_content + re-verify; backend work is front-end only unless the user asked for it (Firebase is the default backend when asked); verification is verify_live_preview + reviewer. Never assign a tool that does not fit the task type.',
       user: plannerUser,
       chain: cheapChain(),
       maxTokens: OMO_PLAN_MAX_TOKENS,
@@ -1780,6 +1780,33 @@ function isPathInside(dir: string, target: string): boolean {
 }
 
 // Server-side tool executor
+/**
+ * Placeholder / fake-content scan for verify_live_preview. Deterministic:
+ * scans the fetched page HTML (including inline scripts) for markers that
+ * mean the build shipped unfinished content. Returns the matched marker
+ * labels, deduplicated, in a fixed order. Deliberately narrow — "coming
+ * soon" is NOT flagged (a coming-soon page can be a real product), and the
+ * HTML `placeholder="..."` attribute is NOT flagged (real form UX).
+ * Exported for the front-end-setup test (test-frontend-setup.ts).
+ */
+export function scanForPlaceholderMarkers(html: string): string[] {
+  const text = html || '';
+  const markers: Array<{ label: string; re: RegExp }> = [
+    { label: 'TODO', re: /\bTODO\b/ },
+    { label: 'FIXME', re: /\bFIXME\b/ },
+    { label: 'XXX', re: /\bXXX\b/ },
+    { label: 'lorem ipsum', re: /lorem ipsum/i },
+    { label: 'dummy text', re: /dummy text/i },
+    { label: 'dummy data', re: /dummy data/i },
+    { label: 'placeholder text', re: /placeholder text/i },
+  ];
+  const found: string[] = [];
+  for (const m of markers) {
+    if (m.re.test(text) && !found.includes(m.label)) found.push(m.label);
+  }
+  return found;
+}
+
 export async function executeServerTool(
   name: string,
   args: unknown,
@@ -2629,6 +2656,7 @@ export async function executeServerTool(
         try {
           const pageRes = await fetch(normalizedPath, { signal: AbortSignal.timeout(5000) });
           const html = await pageRes.text();
+          const placeholderMarkers = scanForPlaceholderMarkers(html);
           const titleMatch = html.match(/<title>([\s\S]*?)<\/title>/i);
           const title = titleMatch ? titleMatch[1].trim() : '';
           const hasDocStructure = /<!doctype\s+html|<html|<body/i.test(html);
@@ -2696,7 +2724,7 @@ export async function executeServerTool(
             }
           }
 
-          const ok = pageRes.ok && hasDocStructure && syntaxErrors.length === 0 && brokenAssets.length === 0;
+          const ok = pageRes.ok && hasDocStructure && syntaxErrors.length === 0 && brokenAssets.length === 0 && placeholderMarkers.length === 0;
           return {
             ok,
             status: pageRes.status,
@@ -2710,6 +2738,7 @@ export async function executeServerTool(
             syntaxErrors,
             assetsCheckedCount: assetsChecked.length,
             brokenAssets,
+            placeholderMarkers,
           };
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : '';

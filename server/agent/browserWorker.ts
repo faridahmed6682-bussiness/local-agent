@@ -271,15 +271,19 @@ export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSeconda
   return { jobId, workerUrl: base, status: 'timeout', error: 'Job did not finish within 10 minutes.' };
 }
 
-/** POST /api/screenshot {url, selector?, clip?} → {jpegBase64, width, height}. */
-export async function getScreenshot(url: string, selector?: string): Promise<{ jpegBase64: string; width?: number; height?: number }> {
+/** POST /api/screenshot {url, selector?, clip?, viewport?} → {jpegBase64, width, height}.
+ * viewport is forwarded to the worker as-is; the worker applies it with
+ * page.setViewportSize when it supports it. Callers MUST check the returned
+ * width — an older worker ignores viewport and returns its default desktop
+ * shot instead (see runVisualQA's mobile check). */
+export async function getScreenshot(url: string, selector?: string, viewport?: { width: number; height: number }): Promise<{ jpegBase64: string; width?: number; height?: number }> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   let body: unknown;
   try {
     body = await workerFetch(cfg, cfg.primaryUrl, '/api/screenshot', {
       method: 'POST',
-      body: JSON.stringify({ url, ...(selector ? { selector } : {}) }),
+      body: JSON.stringify({ url, ...(selector ? { selector } : {}), ...(viewport ? { viewport } : {}) }),
     }, 60000);
   } catch (err: unknown) {
     // Pool full (4 live tabs open): the screenshot needs a free context —

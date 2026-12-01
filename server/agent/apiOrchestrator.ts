@@ -2230,8 +2230,8 @@ function truncateToolOutput(value: unknown): string {
 // The screenshot URL must be public — the worker is a separate server and
 // cannot load localhost or a relative path — so the base resolves like
 // resolveBrowserOpenUrl: request origin, then RENDER_EXTERNAL_URL /
-// SITE_URL / PUBLIC_URL. One QA call per verification at most; repair
-// rounds (max 2) bound it per turn.
+// SITE_URL / PUBLIC_URL. At most two QA calls per verification (desktop +
+// mobile 360px); repair rounds (max 2) bound it per turn.
 // Exported for the visual-QA proof (scripts/visual-qa-proof.mts).
 export async function runVisualQA(
   targetUrl: string,
@@ -2250,19 +2250,52 @@ export async function runVisualQA(
         ? `${base}${targetUrl.startsWith('/') ? targetUrl : `/${targetUrl}`}`
         : '';
     if (!publicUrl) return skipped('no public URL for the preview (no request origin and no RENDER_EXTERNAL_URL/SITE_URL/PUBLIC_URL)');
-    const shot = await getScreenshot(publicUrl);
-    const b64 = shot.jpegBase64 || '';
-    const byteLen = Math.floor(b64.length * 0.75);
-    if (!b64 || byteLen > LIVE_VIEW_MAX_FRAME_BYTES) {
-      return skipped(!b64 ? 'worker returned an empty screenshot' : `screenshot too large for vision (${String(Math.round(byteLen / 1024))} KB > ${String(Math.round(LIVE_VIEW_MAX_FRAME_BYTES / 1024))} KB cap)`);
+    // One QA pass: screenshot + vision verdict for one viewport. Returns
+    // null when the pass could not run (empty/oversize shot) — the caller
+    // treats that as "not run", never as a pass or a fail.
+    const onePass = async (
+      label: string,
+      viewport?: { width: number; height: number },
+    ): Promise<{ passed: boolean; findings: string } | null> => {
+      const shot = await getScreenshot(publicUrl, undefined, viewport);
+      const b64 = shot.jpegBase64 || '';
+      const byteLen = Math.floor(b64.length * 0.75);
+      if (!b64 || byteLen > LIVE_VIEW_MAX_FRAME_BYTES) {
+        console.warn(`[visual-qa] ${label} skipped: ${!b64 ? 'worker returned an empty screenshot' : `screenshot too large for vision (${String(Math.round(byteLen / 1024))} KB > ${String(Math.round(LIVE_VIEW_MAX_FRAME_BYTES / 1024))} KB cap)`}`);
+        return null;
+      }
+      if (viewport && (shot.width ?? 0) > 400) {
+        // Worker ignored the viewport request (older worker returns its
+        // default desktop shot) — a cropped desktop render is NOT a mobile
+        // check, so the mobile pass does not run at all.
+        console.warn(`[visual-qa] mobile 360px skipped: worker returned a ${String(shot.width)}px-wide shot, viewport not supported yet`);
+        return null;
+      }
+      const qa = await visualQACheck(b64, `${label} live preview of ${targetUrl}`);
+      if (execCtx.usageLedger) {
+        addLlmStep(execCtx.usageLedger, { kind: 'vision', agent: 'vision', model: qa.model, tier: costTierOfModel(qa.model), promptTokens: qa.usage?.prompt_tokens ?? 1000, completionTokens: qa.usage?.completion_tokens ?? estimateTokens(qa.findings), estimated: !qa.usage, note: `visual QA (${label}) after verify_live_preview` });
+      }
+      return { passed: qa.passed, findings: qa.findings };
+    };
+    const desktop = await onePass('desktop');
+    if (!desktop) return skipped('desktop screenshot unavailable');
+    // Mobile 360px pass: same vision check on a phone-width render, so
+    // overflow / cut-off content on small screens is caught before
+    // delivery. Bounded: at most one extra vision call per verification.
+    // Degrades to "not run" when the worker cannot do a mobile viewport —
+    // the desktop result stands on its own.
+    let mobile: { passed: boolean; findings: string } | null = null;
+    try {
+      mobile = await onePass('mobile 360px', { width: 360, height: 800 });
+    } catch (err: unknown) {
+      console.warn(`[visual-qa] mobile 360px skipped: ${errMsgText(err, 'unknown error')}`);
     }
-    const qa = await visualQACheck(b64, `live preview of ${targetUrl}`);
-    if (execCtx.usageLedger) {
-      addLlmStep(execCtx.usageLedger, { kind: 'vision', agent: 'vision', model: qa.model, tier: costTierOfModel(qa.model), promptTokens: qa.usage?.prompt_tokens ?? 1000, completionTokens: qa.usage?.completion_tokens ?? estimateTokens(qa.findings), estimated: !qa.usage, note: 'visual QA after verify_live_preview' });
-    }
-    if (qa.passed) return { ran: true, passed: true, brief: '' };
+    const findings: string[] = [];
+    if (!desktop.passed) findings.push(desktop.findings);
+    if (mobile && !mobile.passed) findings.push(`Mobile 360px: ${mobile.findings}`);
+    if (findings.length === 0) return { ran: true, passed: true, brief: '' };
     sendEvent({ type: 'action', action: `👁️ Visual QA found issues in the live preview — repair round next...` });
-    return { ran: true, passed: false, brief: qa.findings.slice(0, 1200) };
+    return { ran: true, passed: false, brief: findings.join('\n').slice(0, 1200) };
   } catch (err: unknown) {
     // Worker down, no key, timeout, vision chain exhausted — degrade.
     return skipped(errMsgText(err, 'unknown error'));
@@ -2306,6 +2339,12 @@ async function verifyBuiltSite(
       if (isRecord(b)) {
         problems.push(`broken asset: ${strField(b, 'url') || ''} (HTTP ${String(numField(b, 'status') ?? '?')})`);
       }
+    }
+    const placeholderMarkers = Array.isArray(result.placeholderMarkers)
+      ? result.placeholderMarkers.filter((m): m is string => typeof m === 'string')
+      : [];
+    if (placeholderMarkers.length > 0) {
+      problems.push(`placeholder / fake content found in the built page: ${placeholderMarkers.join(', ')} — replace it with real, working content`);
     }
     if (statusVal && statusVal !== 200) problems.push(`preview HTTP ${String(statusVal)}`);
     return { ok: false, brief: problems.length > 0 ? problems.join('\n- ') : 'Live preview verification failed for an unknown reason.' };
@@ -2943,7 +2982,7 @@ The server will execute it immediately and send back the result so you can conti
           openAiMessages.push({
             role: 'tool',
             tool_call_id: tc.id,
-            content: JSON.stringify({ error: 'PLAN-FIRST: no plan step has run yet. Before writing any code, call omo_coordinate with the task (Architect → Executor → Reviewer) and read_skill for each relevant skill. Only call ask_question if the request is genuinely ambiguous — otherwise plan with sensible defaults and proceed.' }),
+            content: JSON.stringify({ error: 'PLAN-FIRST: no plan step has run yet. Before writing any code, call omo_coordinate with the task (Architect → Executor → Reviewer) and read_skill for each relevant skill. For front-end builds (website, landing page, dashboard, store, portfolio, game, or any UI), read_skill(\'frontend-design\') is required — plus read_skill(\'frontend-developer\') for React apps. Only call ask_question if the request is genuinely ambiguous — otherwise plan with sensible defaults and proceed.' }),
           });
           sendEvent({ type: 'action', action: '⛔ Plan-first: write blocked until omo_coordinate / read_skill runs.' });
           continue;
