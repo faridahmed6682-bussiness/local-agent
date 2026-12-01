@@ -13,8 +13,11 @@
 //  (d) The reference scrape is capped at REFERENCE_SCRAPE_MAX_CHARS (6,000).
 import assert from 'node:assert';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { GoogleGenAI, GenerateContentResponse, type SendMessageParameters } from '@google/genai';
+import { asRecordArray, parseJsonObject } from './proof-helpers.ts';
 
 // --- Fake keys (obviously not real) / no keys at all ------------------------
 delete process.env.GEMINI_API_KEY;
@@ -36,15 +39,15 @@ const { parseSseUsageChunk, meterStreamUsage, routerUsageSummary, estimateTokens
 const { runGeminiAgentLoop, streamOpenAICompatible, newTurnCheckpoint, REFERENCE_SCRAPE_MAX_CHARS } = await import('../server/agent/apiOrchestrator.ts');
 const { serverTools, filterCoreTools } = await import('../server/agent/geminiService.ts');
 
-const events: any[] = [];
-const sendEvent = (data: any) => { events.push(data); };
+const events: unknown[] = [];
+const sendEvent = (data: unknown): void => { events.push(data); };
 
 // --- (d) Scrape cap ---------------------------------------------------------
-assert.strictEqual(REFERENCE_SCRAPE_MAX_CHARS, 6000, `scrape cap should be 6000 chars, got ${REFERENCE_SCRAPE_MAX_CHARS}`);
+assert.strictEqual(REFERENCE_SCRAPE_MAX_CHARS, 6000, `scrape cap should be 6000 chars, got ${String(REFERENCE_SCRAPE_MAX_CHARS)}`);
 const orchSrc = await fs.readFile(new URL('../server/agent/apiOrchestrator.ts', import.meta.url), 'utf-8');
 assert.ok(orchSrc.includes('pageMarkdown.slice(0, REFERENCE_SCRAPE_MAX_CHARS)'), 'scrape must slice with REFERENCE_SCRAPE_MAX_CHARS');
 assert.ok(!orchSrc.includes('slice(0, 14000)'), 'old 14,000-char slice must be gone');
-console.log(`(d) reference scrape capped at ${REFERENCE_SCRAPE_MAX_CHARS} chars (~1,200 tokens, was 14,000 / ~2,750)`);
+console.log(`(d) reference scrape capped at ${String(REFERENCE_SCRAPE_MAX_CHARS)} chars (~1,200 tokens, was 14,000 / ~2,750)`);
 
 // --- (b) Router: SSE usage parsing ------------------------------------------
 assert.deepStrictEqual(
@@ -71,11 +74,11 @@ const relayed = await metered.text();
 assert.ok(relayed.includes('Hello '), 'metered stream must pass content through unchanged');
 assert.ok(relayed.includes('"prompt_tokens":123'), 'metered stream must pass the usage chunk through unchanged');
 let summary = await routerUsageSummary();
-let row = summary.byModel.find((m: any) => m.model === 'probe-model-step15');
+let row = summary.byModel.find((m) => m.model === 'probe-model-step15');
 assert.ok(row, 'metered model must appear in router usage');
 assert.strictEqual(row.requests, 1, 'one streamed request recorded');
-assert.strictEqual(row.promptTokens, 123, `real prompt tokens recorded, got ${row.promptTokens}`);
-assert.strictEqual(row.completionTokens, 45, `real completion tokens recorded, got ${row.completionTokens}`);
+assert.strictEqual(row.promptTokens, 123, `real prompt tokens recorded, got ${String(row.promptTokens)}`);
+assert.strictEqual(row.completionTokens, 45, `real completion tokens recorded, got ${String(row.completionTokens)}`);
 console.log(`(b) metered stream with usage chunk: recorded 123 prompt / 45 completion (was 0, 0)`);
 
 // Fallback when the provider sends NO usage chunk: estimates, still not (0, 0).
@@ -88,59 +91,95 @@ const metered2 = meterStreamUsage('probe-model-step15-est', { model: 'probe-mode
   new Response(sseNoUsage, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
 await metered2.text();
 summary = await routerUsageSummary();
-row = summary.byModel.find((m: any) => m.model === 'probe-model-step15-est');
+row = summary.byModel.find((m) => m.model === 'probe-model-step15-est');
 assert.ok(row && row.promptTokens > 0 && row.completionTokens > 0,
   `no-usage fallback must record estimates > 0, got ${JSON.stringify(row)}`);
 assert.strictEqual(row.completionTokens, estimateTokensFromChars('hello world'.length), 'completion estimate = streamed chars / 4');
-console.log(`(b) metered stream without usage chunk: estimated ${row.promptTokens} prompt / ${row.completionTokens} completion (never 0, 0)`);
+console.log(`(b) metered stream without usage chunk: estimated ${String(row.promptTokens)} prompt / ${String(row.completionTokens)} completion (never 0, 0)`);
 
 // --- (b) toolsSchemaTokensEstimate is wired, not dead ------------------------
+const coreToolCount = filterCoreTools(serverTools).length;
 const schemaTokens = toolsSchemaTokensEstimate(JSON.stringify(filterCoreTools(serverTools)).length);
 assert.ok(schemaTokens > 0, 'schema estimate must be > 0');
 assert.strictEqual(schemaTokens, estimateTokens(' '.repeat(JSON.stringify(filterCoreTools(serverTools)).length)),
   'schema estimate must match the chars/4 rule');
 assert.ok(orchSrc.includes('toolsSchemaTokensEstimate('), 'orchestrator must call toolsSchemaTokensEstimate');
 const schemaUses = (orchSrc.match(/toolsSchemaTokensEstimate\(/g) || []).length;
-assert.ok(schemaUses >= 2, `schema estimate must be wired on both loops, found ${schemaUses} call sites`);
+assert.ok(schemaUses >= 2, `schema estimate must be wired on both loops, found ${String(schemaUses)} call sites`);
 const routerSrc = await fs.readFile(new URL('../server/router/index.ts', import.meta.url), 'utf-8');
 assert.ok(!/^\s*recordUsage\(model, 0, 0\);/m.test(routerSrc), 'router must no longer record (model, 0, 0)');
-console.log(`(b) toolsSchemaTokensEstimate wired on both loops: 86 core tools = ~${schemaTokens} tokens/round`);
+console.log(`(b) toolsSchemaTokensEstimate wired on both loops: ${String(coreToolCount)} core tools = ~${String(schemaTokens)} tokens/round`);
 
 // --- (a) Checkpoint: Gemini turn writes a file, 429s, resumes --------------
 const checkpoint = newTurnCheckpoint();
-const writtenRel = 'projects/proof-checkpoint.html';
+// The stub writes the session's index page: the resumed turn's H3
+// verify-then-fix fetches /projects/<sessionId>/index.html as its preview
+// target, so the proof's file must be that page (a full HTML document).
+const writtenRel = 'projects/proof-session/index.html';
+const writtenHtml = '<!doctype html><html><head><title>proof</title></head><body><h1>proof</h1></body></html>';
 
 let attempt1Rounds = 0;
 const fakeChat1 = {
-  async sendMessageStream(params: any) {
+  sendMessageStream(): Promise<AsyncGenerator<GenerateContentResponse>> {
     const i = attempt1Rounds++;
+    if (i >= 2) return Promise.reject(new Error('429 quota exceeded for this key'));
+    // A real SDK response instance: text/functionCalls are getters the
+    // loop reads, computed from candidates[0].content.parts.
+    const chunk = new GenerateContentResponse();
     if (i === 0) {
-      async function* gen() {
-        yield {
-          text: 'Wrote the hero section.',
-          functionCalls: [{ name: 'write_to_file', args: { TargetFile: writtenRel, CodeContent: '<h1>proof</h1>' } }],
-        };
-      }
-      return gen();
+      // Plan-first (H3 guard): the loop refuses a file write until a plan
+      // step runs, so the stub plans first like a real model would —
+      // read_skill('list') is pure (no network, no model call).
+      chunk.candidates = [{
+        content: {
+          role: 'model',
+          parts: [
+            { text: 'Planning the landing page.' },
+            { functionCall: { name: 'read_skill', args: { SkillName: 'list' } } },
+          ],
+        },
+      }];
+    } else {
+      chunk.candidates = [{
+        content: {
+          role: 'model',
+          parts: [
+            { text: 'Wrote the hero section.' },
+            { functionCall: { name: 'write_to_file', args: { TargetFile: writtenRel, CodeContent: writtenHtml } } },
+          ],
+        },
+      }];
     }
-    throw new Error('429 quota exceeded for this key');
+    async function* gen(): AsyncGenerator<GenerateContentResponse> {
+      // Async generator by contract (the loop pulls chunks via
+      // Symbol.asyncIterator); the stub has no I/O to await.
+      await Promise.resolve();
+      yield chunk;
+    }
+    return Promise.resolve(gen());
   },
 };
-const fakeClient1: any = { chats: { create: () => fakeChat1 } };
+// A real GoogleGenAI instance (fake key, never makes a request) whose chats
+// member is replaced with the stub: the loop only ever calls
+// client.chats.create() + chat.sendMessageStream(), so the stub is a real
+// stand-in for those two calls, not a cast.
+const fakeClient1 = Object.assign(new GoogleGenAI({ apiKey: 'fake-key-for-proof' }), {
+  chats: { create: () => fakeChat1 },
+});
 
 let threw429 = false;
 try {
   await runGeminiAgentLoop(fakeClient1, 'fake-model-for-proof', 'general',
     { sessionId: 'proof-session' }, [], 'build a test landing page', 'build a test landing page',
     sendEvent, {}, undefined, true, undefined, checkpoint);
-} catch (err: any) {
-  threw429 = /429/.test(String(err?.message || ''));
+} catch (err) {
+  threw429 = err instanceof Error && /429/.test(err.message);
 }
 assert.ok(threw429, 'attempt 1 must throw the stubbed 429');
-assert.strictEqual(checkpoint.roundsCompleted, 2, `checkpoint must count both rounds, got ${checkpoint.roundsCompleted}`);
+assert.strictEqual(checkpoint.roundsCompleted, 3, `checkpoint must count all three rounds, got ${String(checkpoint.roundsCompleted)}`);
 assert.ok(checkpoint.committedText.includes('Wrote the hero section.'), 'checkpoint must keep text produced before the 429');
 assert.ok(checkpoint.didMutateFiles, 'checkpoint must record the file write');
-assert.ok(checkpoint.mutatedFiles.includes(writtenRel), `checkpoint file list must include ${writtenRel}, got ${checkpoint.mutatedFiles}`);
+assert.ok(checkpoint.mutatedFiles.includes(writtenRel), `checkpoint file list must include ${writtenRel}, got ${checkpoint.mutatedFiles.join(', ')}`);
 assert.ok(checkpoint.geminiHasProgress, 'checkpoint must flag real progress');
 const written = await fs.readFile(path.join(tmpDir, writtenRel), 'utf-8');
 assert.ok(written.includes('<h1>proof</h1>'), 'attempt 1 must actually have written the file');
@@ -148,55 +187,88 @@ assert.ok(written.includes('<h1>proof</h1>'), 'attempt 1 must actually have writ
 // overwritten back to the original content and the sentinel would vanish.
 await fs.appendFile(path.join(tmpDir, writtenRel), '\n<!-- SENTINEL-NOT-REWRITTEN -->');
 
-const resumeMessages: any[] = [];
+const resumeMessages: string[] = [];
 let attempt2Rounds = 0;
 const fakeChat2 = {
-  async sendMessageStream(params: any) {
-    resumeMessages.push(params.message);
+  sendMessageStream(params: SendMessageParameters): Promise<AsyncGenerator<GenerateContentResponse>> {
+    resumeMessages.push(typeof params.message === 'string' ? params.message : JSON.stringify(params.message));
     attempt2Rounds++;
-    async function* gen() { yield { text: 'Resumed and done.' }; }
-    return gen();
+    // A real SDK response instance: text is a getter the loop reads,
+    // computed from candidates[0].content.parts.
+    const chunk = new GenerateContentResponse();
+    chunk.candidates = [{ content: { role: 'model', parts: [{ text: 'Resumed and done.' }] } }];
+    async function* gen(): AsyncGenerator<GenerateContentResponse> {
+      // Async generator by contract (the loop pulls chunks via
+      // Symbol.asyncIterator); the stub has no I/O to await.
+      await Promise.resolve();
+      yield chunk;
+    }
+    return Promise.resolve(gen());
   },
 };
-const fakeClient2: any = { chats: { create: () => fakeChat2 } };
+const fakeClient2 = Object.assign(new GoogleGenAI({ apiKey: 'fake-key-for-proof' }), {
+  chats: { create: () => fakeChat2 },
+});
+// H3 verify-then-fix: a resumed turn that wrote files re-verifies the live
+// preview, and verify_live_preview fetches http://127.0.0.1:$PORT/<target>.
+// The proof serves its temp dir on a local port so the verification can
+// pass; without it the loop burns its 2 repair rounds and the resumed
+// attempt takes 3 rounds instead of 1.
+const previewServer = http.createServer((req, res) => {
+  const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
+  const filePath = path.join(tmpDir, urlPath.replace(/^\/+/, ''));
+  fs.readFile(filePath).then((body) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(body);
+  }).catch(() => {
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    res.end('not found');
+  });
+});
+await new Promise<void>((resolve) => { previewServer.listen(0, '127.0.0.1', () => { resolve(); }); });
+previewServer.unref();
+const previewAddr = previewServer.address();
+process.env.PORT = String(typeof previewAddr === 'object' && previewAddr !== null ? previewAddr.port : 3000);
 const resumedText = await runGeminiAgentLoop(fakeClient2, 'fake-model-for-proof', 'general',
   { sessionId: 'proof-session' }, [], 'build a test landing page', 'build a test landing page',
   sendEvent, {}, undefined, true, undefined, checkpoint);
 assert.strictEqual(attempt2Rounds, 1, 'resumed attempt should finish in one round');
-const brief = String(resumeMessages[0] ?? '');
+const brief = resumeMessages[0];
 assert.ok(brief.includes('RESUMED AFTER KEY ROTATION'), 'resumed attempt must start with the resume brief');
 assert.ok(brief.includes(writtenRel), 'resume brief must name the file already written');
 assert.ok(brief.includes('Wrote the hero section.'), 'resume brief must carry the text produced so far');
 assert.ok(brief.includes('do NOT redo'), 'resume brief must tell the model not to redo completed work');
 assert.ok(resumedText.includes('Wrote the hero section.') && resumedText.includes('Resumed and done.'),
   `resumed turn must keep prior text + new text, got: ${resumedText.slice(0, 200)}`);
-assert.strictEqual(checkpoint.roundsCompleted, 3, 'round budget is shared across rotations (2 + 1), not reset to 16');
+assert.strictEqual(checkpoint.roundsCompleted, 4, 'round budget is shared across rotations (3 + 1), not reset to 16');
 const afterResume = await fs.readFile(path.join(tmpDir, writtenRel), 'utf-8');
 assert.ok(afterResume.includes('SENTINEL-NOT-REWRITTEN'), 'resumed attempt must NOT have re-executed the file write');
-console.log(`(a) checkpoint resume: 429 after round 1 (file written, text kept) -> resumed on next key in 1 round, write not repeated, rounds 2 + 1 = 3`);
+console.log(`(a) checkpoint resume: 429 after round 2 (plan, file written, text kept) -> resumed on next key in 1 round, write not repeated, rounds 3 + 1 = 4`);
 
 // --- (b)+(c) OpenAI loop: final round sends NO tools, ledger is REAL ------
-const fetchBodies: any[] = [];
+const fetchBodies: Array<Record<string, unknown>> = [];
 const origFetch = globalThis.fetch;
 let fetchCalls = 0;
-const sseToolRound = (usagePrompt: number) => [
+const sseToolRound = (usagePrompt: number): string => [
   'data: {"choices":[{"delta":{"content":"Working on it."}}]}',
   `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_x","type":"function","function":{"name":"view_file","arguments":"{\\"AbsolutePath\\":\\"/nonexistent-proof-file-xyz.html\\"}"}}]}}]}`,
-  `data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":${usagePrompt},"completion_tokens":10}}`,
+  `data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":${String(usagePrompt)},"completion_tokens":10}}`,
   'data: [DONE]',
   '',
 ].join('\n');
-const sseTextRound = (usagePrompt: number) => [
+const sseTextRound = (usagePrompt: number): string => [
   'data: {"choices":[{"delta":{"content":"Final summary text."}}]}',
-  `data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":${usagePrompt},"completion_tokens":10}}`,
+  `data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":${String(usagePrompt)},"completion_tokens":10}}`,
   'data: [DONE]',
   '',
 ].join('\n');
-(globalThis as any).fetch = async (_url: any, init: any) => {
+globalThis.fetch = (...args: Parameters<typeof fetch>): Promise<Response> => {
+  // Stub ignores the endpoint URL (args[0]): the response is canned per round.
+  const init = args[1];
   const i = fetchCalls++;
-  fetchBodies.push(JSON.parse(String(init?.body || '{}')));
+  fetchBodies.push(parseJsonObject(typeof init?.body === 'string' ? init.body : '{}'));
   const body = i < 15 ? sseToolRound(100 + i) : sseTextRound(200);
-  return new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+  return Promise.resolve(new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
 };
 const oaLedger = newTurnUsage('proof-session');
 const oaCheckpoint = newTurnCheckpoint();
@@ -221,36 +293,40 @@ try {
     oaCheckpoint,
   );
 } finally {
-  (globalThis as any).fetch = origFetch;
+  globalThis.fetch = origFetch;
 }
 assert.ok(oaText.includes('Final summary text.'), `OA loop must return the final text, got: ${oaText.slice(0, 200)}`);
-assert.strictEqual(fetchCalls, 16, `OA loop must run 16 rounds, got ${fetchCalls}`);
+assert.strictEqual(fetchCalls, 16, `OA loop must run 16 rounds, got ${String(fetchCalls)}`);
 for (let r = 0; r < 15; r++) {
-  assert.ok(Array.isArray(fetchBodies[r].tools) && fetchBodies[r].tools.length === 86,
-    `round ${r} must send the 86 tools, got ${fetchBodies[r].tools?.length}`);
+  const body = fetchBodies[r];
+  const tools = Array.isArray(body.tools) ? body.tools : [];
+  assert.ok(tools.length === coreToolCount,
+    `round ${String(r)} must send the ${String(coreToolCount)} tools, got ${String(tools.length)}`);
 }
 assert.ok(!('tools' in fetchBodies[15]), `final round must send NO tools, got keys: ${Object.keys(fetchBodies[15]).join(', ')}`);
 assert.ok(!('tool_choice' in fetchBodies[15]), 'final round must not set tool_choice either');
 assert.strictEqual(oaCheckpoint.roundsCompleted, 16, 'OA checkpoint must count all 16 rounds');
 assert.ok(oaCheckpoint.openAiMessages && oaCheckpoint.openAiMessages.length > 10,
-  `OA checkpoint must keep the accumulated messages, got ${oaCheckpoint.openAiMessages?.length}`);
+  `OA checkpoint must keep the accumulated messages, got ${String(oaCheckpoint.openAiMessages?.length)}`);
 assert.ok(oaCheckpoint.calledAnyTool, 'OA checkpoint must record tool calls');
 // Ledger: only the final text round records a step (tool rounds continue
 // before the ledger) — and it must be REAL provider usage, not an estimate.
-assert.strictEqual(oaLedger.steps.length, 1, `OA ledger should hold the final-round step, got ${oaLedger.steps.length}`);
+assert.strictEqual(oaLedger.steps.length, 1, `OA ledger should hold the final-round step, got ${String(oaLedger.steps.length)}`);
 const step = oaLedger.steps[0];
 assert.strictEqual(step.estimated, false, 'final-round ledger step must be provider-reported, not estimated');
-assert.strictEqual(step.promptTokens, 200, `final-round prompt tokens must be the real 200, got ${step.promptTokens}`);
-assert.strictEqual(step.completionTokens, 10, `final-round completion tokens must be the real 10, got ${step.completionTokens}`);
-console.log(`(c) OA loop: rounds 0-14 sent 86 tools, final round 15 sent NO tools; (b) ledger step is real usage 200/10, estimated=false`);
+assert.strictEqual(step.promptTokens, 200, `final-round prompt tokens must be the real 200, got ${String(step.promptTokens)}`);
+assert.strictEqual(step.completionTokens, 10, `final-round completion tokens must be the real 10, got ${String(step.completionTokens)}`);
+console.log(`(c) OA loop: rounds 0-14 sent ${String(coreToolCount)} tools, final round 15 sent NO tools; (b) ledger step is real usage 200/10, estimated=false`);
 
 // --- (a) OA checkpoint resume: a second drive reuses the messages --------
-const resumeBodies: any[] = [];
+const resumeBodies: Array<Record<string, unknown>> = [];
 let resumeFetchCalls = 0;
-(globalThis as any).fetch = async (_url: any, init: any) => {
+globalThis.fetch = (...args: Parameters<typeof fetch>): Promise<Response> => {
+  // Stub ignores the endpoint URL (args[0]): the response is always the canned text round.
+  const init = args[1];
   resumeFetchCalls++;
-  resumeBodies.push(JSON.parse(String(init?.body || '{}')));
-  return new Response(sseTextRound(300), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+  resumeBodies.push(parseJsonObject(typeof init?.body === 'string' ? init.body : '{}'));
+  return Promise.resolve(new Response(sseTextRound(300), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
 };
 try {
   await streamOpenAICompatible(
@@ -272,12 +348,15 @@ try {
     oaCheckpoint,
   );
 } finally {
-  (globalThis as any).fetch = origFetch;
+  globalThis.fetch = origFetch;
 }
-assert.strictEqual(resumeFetchCalls, 1, `resumed OA turn gets a 1-round budget (16 already used), got ${resumeFetchCalls} fetches`);
-assert.ok(resumeBodies[0].messages.length > 10,
-  `resumed OA turn must reuse the accumulated messages, got ${resumeBodies[0].messages.length} (a restart would send 2)`);
+assert.strictEqual(resumeFetchCalls, 1, `resumed OA turn gets a 1-round budget (16 already used), got ${String(resumeFetchCalls)} fetches`);
+const resumeMsgs = asRecordArray(resumeBodies[0].messages);
+assert.ok(resumeMsgs.length > 10,
+  `resumed OA turn must reuse the accumulated messages, got ${String(resumeMsgs.length)} (a restart would send 2)`);
 assert.strictEqual(oaCheckpoint.roundsCompleted, 17, 'resumed OA turn shares the round budget (16 + 1)');
-console.log(`(a) OA checkpoint resume: second drive reused ${resumeBodies[0].messages.length} accumulated messages in 1 round (budget 16 + 1 = 17)`);
+console.log(`(a) OA checkpoint resume: second drive reused ${String(resumeMsgs.length)} accumulated messages in 1 round (budget 16 + 1 = 17)`);
+
+previewServer.close();
 
 console.log('step15 proof: PASS');
