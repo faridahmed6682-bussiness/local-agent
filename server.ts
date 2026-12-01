@@ -68,7 +68,7 @@ import {
   type OrchestratedChatRequest,
   type OrchestratedChatResponse,
 } from './server/agent/apiOrchestrator.ts';
-import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, canAccessLiveSession, waitForWorkerReady, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, MAX_LIVE_UPLOAD_BYTES } from './server/agent/browserWorker.ts';
+import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, canAccessLiveSession, waitForWorkerReady, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, MAX_LIVE_UPLOAD_BYTES } from './server/agent/browserWorker.ts';
 import { registerLiveTabs } from './server/agent/liveKeepAlive.ts';
 import { searchWeb } from './server/agent/webSearch.ts';
 import { attachVoiceLive, closeAllVoiceLiveSessions } from './server/agent/voiceLive.ts';
@@ -1038,6 +1038,109 @@ async function startServer() {
         return;
       }
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to set live browser cookies') });
+    }
+  }));
+
+  // Phase 5 — popups + permission prompts. Popups: the worker adopts a
+  // window.open / target=_blank page as its own live session (same
+  // context — no pool context spent); the panel lists them and adopts
+  // one as a tab (ownership registered under the opener's owner, tab
+  // cap applies — a full cap answers 429 and the popup stays listed).
+  // Permissions: the worker holds the page's geolocation / camera /
+  // mic / notification calls until the user answers; the panel lists
+  // the waiting requests and sends the Allow/Deny decision. The list
+  // routes are read-only (answer even while paused, like history);
+  // deciding is the user's own action (like /input and /upload — NOT
+  // pause-gated), and the agent never decides.
+  app.get('/api/browser/live/popups', toAsyncHandler(async (req, res) => {
+    try {
+      const sessionId = queryStr(req.query.sessionId);
+      if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
+      // S18-H8: popups are that session's browsing — a pairing may only
+      // list a live session it opened.
+      if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+      }
+      const popups = await listLivePopups(sessionId);
+      res.json({ success: true, sessionId, popups });
+    } catch (err: unknown) {
+      if (isWorkerSessionGoneError(err)) {
+        res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
+        return;
+      }
+      res.status(502).json({ success: false, error: errMsg(err, 'Failed to list live browser popups') });
+    }
+  }));
+
+  app.post('/api/browser/live/popups', toAsyncHandler(async (req, res) => {
+    try {
+      const body = bodyRecord(req);
+      const sessionId = strVal(body.sessionId);
+      const popupSessionId = strVal(body.popupSessionId);
+      if (!sessionId || !popupSessionId) return res.status(400).json({ success: false, error: 'sessionId and popupSessionId are required' });
+      // S18-H8: only the opener's owner may adopt its popup.
+      const owner = ownerKeyForPairing(resolvePairingId(req));
+      if (!canAccessLiveSession(sessionId, owner)) {
+        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+      }
+      const adopted = await adoptLiveSession(popupSessionId, sessionId, owner);
+      res.json({ success: true, sessionId: adopted.id, url: adopted.url });
+    } catch (err: unknown) {
+      // Per-pairing tab cap (S18-H8): a clean 429 with the caller's own
+      // cap in the message — the popup stays listed for a later retry.
+      if (isLiveTabCapError(err)) {
+        res.status(429).json({ success: false, poolFull: true, error: errMsg(err, 'Live browser tab limit reached') });
+        return;
+      }
+      if (isWorkerSessionGoneError(err)) {
+        res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
+        return;
+      }
+      res.status(502).json({ success: false, error: errMsg(err, 'Failed to adopt the live browser popup') });
+    }
+  }));
+
+  app.get('/api/browser/live/permissions', toAsyncHandler(async (req, res) => {
+    try {
+      const sessionId = queryStr(req.query.sessionId);
+      if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
+      // S18-H8: permission requests are that session's browsing — a
+      // pairing may only read a live session it opened.
+      if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+      }
+      const permissions = await listLivePermissions(sessionId);
+      res.json({ success: true, sessionId, permissions });
+    } catch (err: unknown) {
+      if (isWorkerSessionGoneError(err)) {
+        res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
+        return;
+      }
+      res.status(502).json({ success: false, error: errMsg(err, 'Failed to list live browser permissions') });
+    }
+  }));
+
+  app.post('/api/browser/live/permissions', toAsyncHandler(async (req, res) => {
+    try {
+      const body = bodyRecord(req);
+      const sessionId = strVal(body.sessionId);
+      const requestId = strVal(body.requestId);
+      const allow = body.allow;
+      if (!sessionId || !requestId) return res.status(400).json({ success: false, error: 'sessionId and requestId are required' });
+      if (typeof allow !== 'boolean') return res.status(400).json({ success: false, error: 'allow (boolean) is required' });
+      // S18-H8: answering a permission grants it to that session's page
+      // — a pairing may only decide for a live session it opened.
+      if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+      }
+      const result = await decideLivePermission(sessionId, requestId, allow);
+      res.json({ success: true, sessionId, ...result });
+    } catch (err: unknown) {
+      if (isWorkerSessionGoneError(err)) {
+        res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
+        return;
+      }
+      res.status(502).json({ success: false, error: errMsg(err, 'Failed to answer the live browser permission') });
     }
   }));
 

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Globe, Hand, Bot, X, RefreshCw, AlertTriangle, MousePointerClick, Keyboard, Maximize2, Minimize2, ChevronDown, Plus, CornerDownLeft, Send, StretchHorizontal, ArrowRight, ArrowLeft, RotateCw, Search, ChevronUp, Copy, Check, Upload, Download } from 'lucide-react';
+import { Globe, Hand, Bot, X, RefreshCw, AlertTriangle, MousePointerClick, Keyboard, Maximize2, Minimize2, ChevronDown, Plus, CornerDownLeft, Send, StretchHorizontal, ArrowRight, ArrowLeft, RotateCw, Search, ChevronUp, Copy, Check, Upload, Download, ExternalLink, MapPin, Camera, Mic, Bell } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { GoogleCookieImport, SiteCookieImport } from './GoogleCookieImport';
 
@@ -73,7 +73,8 @@ interface LiveStreamMessage {
 }
 
 /** One message from the worker screencast WebSocket (via the site proxy):
- * `hello` on subscribe, `frame` with base64 JPEG data, `pong` to pings. */
+ * `hello` on subscribe, `frame` with base64 JPEG data, `pong` to pings,
+ * `popup` when the page opened a new window (Phase 5). */
 interface LiveWsMessage {
   type?: string;
   data?: string;
@@ -82,6 +83,10 @@ interface LiveWsMessage {
   height?: number;
   paused?: boolean;
   ts?: number;
+  /** Phase 5: popup notice — the adopted popup's session id + URL. */
+  url?: string;
+  title?: string;
+  openerSessionId?: string;
 }
 
 /** Payload sent to the worker for one user input action on the live page. */
@@ -115,6 +120,46 @@ function tabTitle(tab: LiveBrowserSession, index: number): string {
     if (host) return host;
   } catch { /* fall through */ }
   return tab.url ? tab.url.slice(0, 18) : `Tab ${String(index + 1)}`;
+}
+
+/** One popup the worker adopted for a tab (Phase 5): a window.open /
+ * target=_blank page, routed into its own live session instead of
+ * being lost. The panel offers it as a tab; the user opens or
+ * dismisses it. */
+interface LivePopupItem {
+  sessionId: string;
+  url: string;
+  title: string;
+  openerSessionId: string;
+}
+
+/** One permission request waiting on a tab (Phase 5): the page asked
+ * and the worker is holding the call until the user answers. */
+interface LivePermissionItem {
+  id: string;
+  type: string;
+  origin: string;
+}
+
+/** Short label for a permission type (server-side livePermissionLabel
+ * is the same wording — the panel keeps its own copy; it cannot
+ * import server code). */
+function permissionLabel(type: string): string {
+  if (type === 'geolocation') return 'Location';
+  if (type === 'camera') return 'Camera';
+  if (type === 'microphone') return 'Microphone';
+  if (type === 'camera+microphone') return 'Camera + microphone';
+  if (type === 'notifications') return 'Notifications';
+  return 'Permission';
+}
+
+/** Hostname of a URL for the banner, or the raw URL when unparseable. */
+function bannerHost(url: string): string {
+  try {
+    const host = new URL(url).hostname.replace(/^www\./, '');
+    if (host) return host;
+  } catch { /* fall through */ }
+  return url ? url.slice(0, 30) : '';
 }
 
 /** One file the live tab downloaded (worker GET /api/live/:id/downloads). */
@@ -202,6 +247,15 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const [copied, setCopied] = useState(false);
   const [downloads, setDownloads] = useState<LiveDownloadItem[]>([]);
   const [downloadsOpen, setDownloadsOpen] = useState(false);
+  // Phase 5 — popups + permission prompts for the active tab. Popups
+  // are keyed by opener (a banner per popup); permissions belong to
+  // the active tab only. Dismissed popups are remembered (popup id ->
+  // opener id) so the 30 s poll does not re-offer them.
+  const [pendingPopups, setPendingPopups] = useState<LivePopupItem[]>([]);
+  const [pendingPermissions, setPendingPermissions] = useState<LivePermissionItem[]>([]);
+  const [popupBusy, setPopupBusy] = useState(false);
+  const [permBusyId, setPermBusyId] = useState<string | null>(null);
+  const dismissedPopupsRef = useRef<Record<string, string>>({});
   // One-line transient feedback (upload result, copy failure) under the
   // toolbar — functional, not chrome; auto-clears after 5 s.
   const [notice, setNotice] = useState<string | null>(null);
@@ -348,16 +402,85 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     }
   }, []);
 
+  // Phase 5 — popups the active tab adopted (worker GET
+  // /api/live/:id/popups). Read-only, like history/downloads — the
+  // panel polls it with the history refresh (30 s) as the SSE fallback
+  // for the WS popup notice, and to catch popups that opened while the
+  // user watched another tab. Dismissed popups are never re-offered;
+  // ones already open as tabs are never offered either.
+  const fetchPopups = useCallback(async (tabId: string): Promise<void> => {
+    try {
+      const res = await fetch(`/api/browser/live/popups?sessionId=${encodeURIComponent(tabId)}`);
+      const json = (await res.json().catch(() => ({}))) as LiveApiResponse | null;
+      if (!res.ok) return;
+      if (tabId !== activeTabIdRef.current) return;
+      const list: unknown[] = Array.isArray(json?.popups) ? json.popups : [];
+      const fresh = list
+        .filter((p): p is Record<string, unknown> => typeof p === 'object' && p !== null)
+        .map((p) => ({
+          sessionId: typeof p.sessionId === 'string' ? p.sessionId : '',
+          url: typeof p.url === 'string' ? p.url : '',
+          title: typeof p.title === 'string' ? p.title : '',
+        }))
+        .filter((p) => p.sessionId !== '');
+      // Prune dismissed entries whose opener tab is gone.
+      const openIds = new Set(tabsRef.current.map((t) => t.id));
+      dismissedPopupsRef.current = Object.fromEntries(
+        Object.entries(dismissedPopupsRef.current).filter(([, openerId]) => openIds.has(openerId)),
+      );
+      setPendingPopups((prev) => {
+        const openTabIds = new Set(tabsRef.current.map((t) => t.id));
+        const kept = prev.filter((p) => p.openerSessionId !== tabId
+          || fresh.some((f) => f.sessionId === p.sessionId));
+        const added = fresh
+          .filter((f) => !openTabIds.has(f.sessionId)
+            && !dismissedPopupsRef.current[f.sessionId]
+            && !prev.some((p) => p.sessionId === f.sessionId))
+          .map((f) => ({ ...f, openerSessionId: tabId }));
+        return [...kept, ...added];
+      });
+    } catch {
+      /* popups are best-effort — the list keeps its last state */
+    }
+  }, []);
+
+  // Phase 5 — permission requests waiting on the active tab (worker
+  // GET /api/live/:id/permissions). Polled with the history refresh;
+  // answering one (Allow/Deny) removes it server-side, so the next
+  // poll drops it from the banner.
+  const fetchPermissions = useCallback(async (tabId: string): Promise<void> => {
+    try {
+      const res = await fetch(`/api/browser/live/permissions?sessionId=${encodeURIComponent(tabId)}`);
+      const json = (await res.json().catch(() => ({}))) as LiveApiResponse | null;
+      if (!res.ok) return;
+      if (tabId !== activeTabIdRef.current) return;
+      const list: unknown[] = Array.isArray(json?.permissions) ? json.permissions : [];
+      setPendingPermissions(list
+        .filter((p): p is Record<string, unknown> => typeof p === 'object' && p !== null)
+        .map((p) => ({
+          id: typeof p.id === 'string' ? p.id : '',
+          type: typeof p.type === 'string' ? p.type : '',
+          origin: typeof p.origin === 'string' ? p.origin : '',
+        }))
+        .filter((p) => p.id !== ''));
+    } catch {
+      /* permissions are best-effort — the list keeps its last state */
+    }
+  }, []);
+
   // Phase 2 — keep the back/forward buttons and the URL bar honest:
   // refresh history for the active tab when it changes and every 30 s
   // (link clicks move the page without the panel noticing).
   useEffect(() => {
     if (!activeTabId) return;
+    setPendingPermissions([]);
     void fetchHistory(activeTabId);
     void fetchDownloads(activeTabId);
-    const timer = setInterval(() => { void fetchHistory(activeTabId); void fetchDownloads(activeTabId); }, HISTORY_REFRESH_MS);
+    void fetchPopups(activeTabId);
+    void fetchPermissions(activeTabId);
+    const timer = setInterval(() => { void fetchHistory(activeTabId); void fetchDownloads(activeTabId); void fetchPopups(activeTabId); void fetchPermissions(activeTabId); }, HISTORY_REFRESH_MS);
     return () => { clearInterval(timer); };
-  }, [activeTabId, fetchHistory, fetchDownloads]);
+  }, [activeTabId, fetchHistory, fetchDownloads, fetchPopups, fetchPermissions]);
 
   // Phase 2 — background-tab keep-alive: the panel reports every live
   // tab it still has open (active + background) and the server touches
@@ -409,6 +532,52 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       setNavBusy(false);
     }
   }, [activeTab, navBusy, fetchHistory, onTabsChange]);
+
+  // Phase 5 — open an adopted popup as a tab: registers it under the
+  // opener's owner (tab cap applies — a full cap answers 429 and the
+  // popup stays listed for a later retry) and switches to it. The
+  // agent's drive tools do the same adoption automatically when a
+  // click opens a popup.
+  const handleOpenPopup = useCallback(async (popup: LivePopupItem): Promise<void> => {
+    if (popupBusy) return;
+    setPopupBusy(true);
+    try {
+      const json = await postLive('popups', { sessionId: popup.openerSessionId, popupSessionId: popup.sessionId });
+      const newId = typeof json.sessionId === 'string' ? json.sessionId : popup.sessionId;
+      const url = typeof json.url === 'string' && json.url ? json.url : popup.url;
+      onTabsChange((prev) => (prev.some((t) => t.id === newId) ? prev : [...prev, { id: newId, url }]));
+      onActiveTabChange(newId);
+      setPendingPopups((prev) => prev.filter((p) => p.sessionId !== popup.sessionId));
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : 'Could not open the popup.');
+    } finally {
+      setPopupBusy(false);
+    }
+  }, [popupBusy, onTabsChange, onActiveTabChange, showNotice]);
+
+  // Phase 5 — dismiss a popup banner. The popup session stays on the
+  // worker (idle-swept after 10 min) — dismiss only hides the offer.
+  const handleDismissPopup = useCallback((popup: LivePopupItem): void => {
+    dismissedPopupsRef.current[popup.sessionId] = popup.openerSessionId;
+    setPendingPopups((prev) => prev.filter((p) => p.sessionId !== popup.sessionId));
+  }, []);
+
+  // Phase 5 — answer a permission request (Allow/Deny). The worker
+  // grants the context permission and lets the stashed call through
+  // on Allow, or rejects it with the matching denial error on Deny —
+  // either way the page stops waiting.
+  const handleDecidePermission = useCallback(async (req: LivePermissionItem, allow: boolean): Promise<void> => {
+    if (!activeTabId || permBusyId) return;
+    setPermBusyId(req.id);
+    try {
+      await postLive('permissions', { sessionId: activeTabId, requestId: req.id, allow });
+      setPendingPermissions((prev) => prev.filter((p) => p.id !== req.id));
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : 'Could not answer the permission.');
+    } finally {
+      setPermBusyId(null);
+    }
+  }, [activeTabId, permBusyId, showNotice]);
 
   // Phase 2 — session restore: the worker session died (idle timeout,
   // 60-min max life, worker restart). Reopen the same URL in a fresh
@@ -594,6 +763,23 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           }
           if (msg.type === 'frame' && msg.data) {
             onFrameData({ type: 'frame', image: `data:image/jpeg;base64,${msg.data}`, width: msg.width, height: msg.height });
+          }
+          // Phase 5: the worker adopted a popup for this tab — offer it
+          // as a tab the moment it opens (the 30 s popups poll is the
+          // fallback when the WS is down). Already-open and dismissed
+          // popups are never re-offered.
+          if (msg.type === 'popup' && msg.sessionId) {
+            const opener = msg.openerSessionId || activeTabIdRef.current || '';
+            const popupId = msg.sessionId;
+            const popupUrl = msg.url || '';
+            const popupTitle = msg.title || '';
+            setPendingPopups((prev) => {
+              if (prev.some((p) => p.sessionId === popupId)) return prev;
+              if (tabsRef.current.some((t) => t.id === popupId)) return prev;
+              if (dismissedPopupsRef.current[popupId]) return prev;
+              return [...prev, { sessionId: popupId, url: popupUrl, title: popupTitle, openerSessionId: opener }];
+            });
+            return;
           }
           // 'pong' and anything else: ignore.
         } catch {
@@ -1092,6 +1278,67 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     }
   }, [activeTab, showNotice]);
 
+  const isViewMode = isFullscreen && takenOver;
+
+  // Phase 5 — popup + permission banners, shared by the full and mini
+  // panels (functional prompts, not chrome — one short line each).
+  // Popups show for the ACTIVE tab only (a popup belongs to its
+  // opener); permissions belong to the active tab too. Hidden in view
+  // mode (the user is driving — the banner would cover the page).
+  const activePopups = pendingPopups.filter((p) => p.openerSessionId === activeTabId);
+  const phase5Banners = !isViewMode && (activePopups.length > 0 || pendingPermissions.length > 0) ? (
+    <div className="flex flex-col flex-shrink-0">
+      {activePopups.map((popup) => (
+        <div key={popup.sessionId} className="flex items-center gap-2 px-3 py-1.5 bg-amber-950/60 border-b border-amber-900/60">
+          <ExternalLink className="w-3.5 h-3.5 text-amber-300 flex-shrink-0" />
+          <span className="flex-1 min-w-0 truncate text-[11px] text-amber-200">Popup: {bannerHost(popup.url) || popup.title || 'new window'}</span>
+          <button
+            onClick={() => void handleOpenPopup(popup)}
+            disabled={popupBusy}
+            className="px-2 py-0.5 rounded text-[11px] bg-amber-600 text-white hover:bg-amber-500 transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40"
+          >
+            Open
+          </button>
+          <button
+            onClick={() => { handleDismissPopup(popup); }}
+            className="p-0.5 text-amber-300/70 hover:text-white rounded transition-colors cursor-pointer flex-shrink-0"
+            title="Dismiss"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+      ))}
+      {pendingPermissions.map((req) => (
+        <div key={req.id} className="flex items-center gap-2 px-3 py-1.5 bg-sky-950/60 border-b border-sky-900/60">
+          {req.type === 'geolocation' ? (
+            <MapPin className="w-3.5 h-3.5 text-sky-300 flex-shrink-0" />
+          ) : req.type === 'camera' || req.type === 'camera+microphone' ? (
+            <Camera className="w-3.5 h-3.5 text-sky-300 flex-shrink-0" />
+          ) : req.type === 'microphone' ? (
+            <Mic className="w-3.5 h-3.5 text-sky-300 flex-shrink-0" />
+          ) : (
+            <Bell className="w-3.5 h-3.5 text-sky-300 flex-shrink-0" />
+          )}
+          <span className="flex-1 min-w-0 truncate text-[11px] text-sky-200">{bannerHost(req.origin)} wants your {permissionLabel(req.type).toLowerCase()}?</span>
+          <button
+            onClick={() => void handleDecidePermission(req, true)}
+            disabled={permBusyId === req.id}
+            className="px-2 py-0.5 rounded text-[11px] bg-sky-600 text-white hover:bg-sky-500 transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40"
+          >
+            Allow
+          </button>
+          <button
+            onClick={() => void handleDecidePermission(req, false)}
+            disabled={permBusyId === req.id}
+            className="px-2 py-0.5 rounded text-[11px] bg-slate-700 text-slate-200 hover:bg-slate-600 transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40"
+          >
+            Deny
+          </button>
+        </div>
+      ))}
+    </div>
+  ) : null;
+
   // --- MINI variant: compact inline panel inside the chat view. Same
   // session, same SSE stream, same input handlers as the full tab — only
   // the layout is smaller. Only one variant is ever mounted at a time
@@ -1189,6 +1436,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             </button>
           )}
         </div>
+
+        {/* Phase 5 — popup + permission banners (same as the full tab). */}
+        {phase5Banners}
 
         {/* Compact screencast — fixed small height, same click/key/wheel input */}
         <div
@@ -1315,8 +1565,6 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   // a floating icon cluster (driving indicator, type, fit-width,
   // give-back, exit) replaces it. Giving back or exiting fullscreen
   // restores the chrome.
-  const isViewMode = isFullscreen && takenOver;
-
   // Fullscreen: portaled to document.body so it truly fills the viewport
   // (covers the app's bottom tab bar) regardless of any transformed
   // ancestor; Esc or the ✕/Minimize button exits.
@@ -1541,6 +1789,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           </button>
         </div>
       )}
+
+      {/* Phase 5 — popup + permission banners (same as the mini panel). */}
+      {phase5Banners}
 
       {/* Phase 3 — find bar. Full tab only (the mini panel has no room;
           the agent's browser_find tool works from any variant). Enter =
