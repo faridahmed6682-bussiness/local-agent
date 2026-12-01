@@ -33,6 +33,21 @@ export interface RouterChatRequest {
    */
   pinKeyId?: string;
   /**
+   * Key-pin follow-up (failover, 2026-12-01): pin by the assigned key's
+   * SHA-256 fingerprint (`keyFingerprint` in server/agent/keyState.ts)
+   * instead of — or in addition to — its pool id. Pool ids are NOT a
+   * shared identity: the router calls an env key `gemini-env-1` while
+   * the orchestrator calls the SAME value `env-gemini-1`, so a pin by
+   * id can never match across the two pools, and env ids are positional
+   * (they shift when the env list changes). The fingerprint is the
+   * store's own key identity (provider + SHA-256 of the value) — stable
+   * across pools, restarts and list order. Never a key value, only the
+   * hex fingerprint. The router tries the fingerprinted key first for
+   * models of its provider, then the rest in normal order (deduped) —
+   * a 429 on the pinned key still rotates, exactly like pinKeyId.
+   */
+  pinKeyFingerprint?: string;
+  /**
    * Phase 6: the lease holder this request runs under (a parallel
    * coder's run id, e.g. `parallel-build:<sessionId>`). Keys leased to
    * this holder stay selectable for this request — they are the caller's

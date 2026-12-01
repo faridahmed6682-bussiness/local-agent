@@ -229,7 +229,12 @@ export async function assignDistinctKeys(partCount: number, holder: string = par
   // sequential keeps the per-provider ordering deterministic.
   const perProvider: RouterKey[][] = [];
   for (const p of providers) {
-    perProvider.push(await listRouterKeys(p).catch(() => [] as RouterKey[]));
+    // Key-pin follow-up (2026-12-01): pass this run's holder, so keys
+    // leased to THIS holder stay visible — a crashed run's lease can be
+    // re-taken under the same stable holder (`parallel-build:<sessionId>`)
+    // instead of the assignment reading its own keys as reserved. Keys
+    // leased to any OTHER holder are still dropped (see listRouterKeys).
+    perProvider.push(await listRouterKeys(p, { leaseHolder: holder }).catch(() => [] as RouterKey[]));
   }
   const assigned: RouterKey[] = [];
   const seen = new Set<string>();
@@ -288,6 +293,15 @@ export type CoderFn = (opts: {
   user: string;
   chain: string[];
   pinKeyId?: string;
+  /**
+   * Key-pin follow-up (2026-12-01): the assigned key's SHA-256
+   * fingerprint — the stable cross-pool identity. The pool id is
+   * positional for env keys (`gemini-env-1` router vs `env-gemini-1`
+   * orchestrator for the same value), so the id pin alone cannot prove
+   * the leased key is the key actually used; the fingerprint pin can.
+   * The router tries the fingerprinted key first, then the rest.
+   */
+  pinKeyFingerprint?: string;
   /** Phase 6: the lease holder this run's keys are leased under — the
    * coder's router calls carry it so its own leased key stays
    * selectable. Custom coderFns may ignore it. */
@@ -302,6 +316,7 @@ const defaultCoderFn: CoderFn = (opts) =>
     user: opts.user,
     chain: opts.chain,
     pinKeyId: opts.pinKeyId,
+    pinKeyFingerprint: opts.pinKeyFingerprint,
     leaseHolder: opts.leaseHolder,
     maxTokens: opts.maxTokens,
     timeoutMs: opts.timeoutMs,
@@ -447,6 +462,12 @@ export async function runParallelCoders(opts: {
           user: userPrompt,
           chain: cheapChain(),
           pinKeyId: keys[i].id,
+          // Key-pin follow-up (2026-12-01): pin by the leased key's
+          // fingerprint as well as its pool id — the id is positional
+          // for env keys, so only the fingerprint proves the leased key
+          // is the key actually used by the call. The router tries the
+          // fingerprinted key first, then rotates on 429 as before.
+          pinKeyFingerprint: keyFingerprint(keys[i].key),
           leaseHolder,
           maxTokens: PARALLEL_CODER_MAX_TOKENS,
           timeoutMs: PARALLEL_CODER_TIMEOUT_MS,

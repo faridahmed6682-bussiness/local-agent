@@ -177,6 +177,16 @@ export interface ChatOnceOptions {
    */
   pinKeyId?: string;
   /**
+   * Key-pin follow-up (2026-12-01): pin by the assigned key's SHA-256
+   * fingerprint (see RouterChatRequest.pinKeyFingerprint) — the stable
+   * cross-pool identity. Pool ids are positional for env keys
+   * (`gemini-env-1` router vs `env-gemini-1` orchestrator for the same
+   * value), so an id pin cannot match across pools. Forwarded to the
+   * embedded router only; the external FreeLLMAPI path ignores it,
+   * exactly like pinKeyId. Never a key value, only the hex fingerprint.
+   */
+  pinKeyFingerprint?: string;
+  /**
    * Phase 6: the lease holder this call runs under (a parallel coder's
    * run id). Threaded to the embedded router so the coder's own leased
    * key stays selectable for its pinned calls. The external FreeLLMAPI
@@ -231,6 +241,7 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
       reasoning_effort: opts.reasoningEffort,
       stream: false,
       pinKeyId: opts.pinKeyId,
+      pinKeyFingerprint: opts.pinKeyFingerprint,
       leaseHolder: opts.leaseHolder,
     });
     let timeoutId: ReturnType<typeof setTimeout> | undefined;

@@ -355,9 +355,23 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
     // keys; a pin leased to THIS request's holder stays first.
     // Failover below is untouched — a 429 on the pinned key rotates to the
     // next key, same model.
+    // Key-pin follow-up (2026-12-01): the pin is matched by FINGERPRINT
+    // first — the pool id is positional for env keys (`gemini-env-1` in
+    // the router vs `env-gemini-1` in the orchestrator for the SAME value),
+    // so an id pin can never match across pools. The fingerprint is the
+    // stable cross-pool identity (provider + SHA-256 of the value). The
+    // id pin stays as a fallback for callers that already hold a router
+    // key id (parallel coders pass both).
     const pinKeyId = req.pinKeyId;
-    const orderedKeys = pinKeyId && keysForModel.some((k) => k.id === pinKeyId)
-      ? [keysForModel.find((k) => k.id === pinKeyId)!, ...keysForModel.filter((k) => k.id !== pinKeyId)]
+    const pinnedKey = req.pinKeyFingerprint
+      ? keysForModel.find((k) => keyFingerprint(k.key) === req.pinKeyFingerprint)
+      : undefined;
+    const pinnedById = !pinnedKey && pinKeyId
+      ? keysForModel.find((k) => k.id === pinKeyId)
+      : undefined;
+    const pinned = pinnedKey ?? pinnedById;
+    const orderedKeys = pinned
+      ? [pinned, ...keysForModel.filter((k) => k !== pinned)]
       : keysForModel;
     let modelUnavailable = false;
     for (const key of orderedKeys) {
@@ -441,6 +455,16 @@ export function mountRouter(app: Express): void {
       if (!body.model || !Array.isArray(body.messages)) {
         return res.status(400).json({ error: { message: 'model and messages are required.', type: 'invalid_request_error' } });
       }
+      // Key-pin follow-up (2026-12-01): the HTTP mount used to drop
+      // pinKeyId / leaseHolder — no HTTP caller could pin at all, so the
+      // leased/assigned key never reached the call path over HTTP (the
+      // main loop's router-mode calls and the app's /api/gemini/chat
+      // path both go through here). Forward the validated string
+      // fields; unknown/missing fields simply mean "no pin", exactly
+      // as before. pinKeyFingerprint is a SHA-256 hex, never a value.
+      const pinKeyId = typeof body.pinKeyId === 'string' && body.pinKeyId ? body.pinKeyId : undefined;
+      const pinKeyFingerprint = typeof body.pinKeyFingerprint === 'string' && body.pinKeyFingerprint ? body.pinKeyFingerprint : undefined;
+      const leaseHolder = typeof body.leaseHolder === 'string' && body.leaseHolder ? body.leaseHolder : undefined;
       const { response, model, provider, keyName } = await routeChatCompletion({
         model: String(body.model),
         messages: body.messages,
@@ -449,6 +473,9 @@ export function mountRouter(app: Express): void {
         stream: Boolean(body.stream),
         max_tokens: body.max_tokens,
         reasoning_effort: body.reasoning_effort,
+        pinKeyId,
+        pinKeyFingerprint,
+        leaseHolder,
       });
       res.setHeader('X-Served-Model', model);
       res.setHeader('X-Served-Provider', provider);

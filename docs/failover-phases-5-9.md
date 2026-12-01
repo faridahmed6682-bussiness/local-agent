@@ -460,6 +460,22 @@ export const PARALLEL_CODERS_MAX: number = (() => {
   (deduped). A 429 on the pinned key still rotates to the next key,
   same model — the pin only sets the first key tried, it does not lock
   the worker to one key.
+- **Key pin — fingerprint identity (follow-up, 2026-12-01):** the id
+  pin alone could not prove the leased key is the key used: pool ids
+  are positional for env keys (`gemini-env-1` in the router vs
+  `env-gemini-1` in the orchestrator for the SAME value), so an id pin
+  can never match across pools. The pin is now also carried as the
+  key's SHA-256 fingerprint (`pinKeyFingerprint`, the store's own key
+  identity) — `chatOnce` → router, and the parallel coders pass both
+  the id and the fingerprint of their leased key. The router matches
+  the fingerprint first, the id second. The HTTP mount
+  (`POST /v1/chat/completions`) also forwards `pinKeyId` /
+  `pinKeyFingerprint` / `leaseHolder` from the body now — before this,
+  no HTTP caller could pin at all. Proof:
+  `scripts/failover-keypin-proof.mts` (6: fingerprint served first,
+  orchestrator id falls through, own-holder pin served / foreign
+  never served, HTTP mount forwards the pin, end-to-end leased keys
+  are the keys the coders' calls use).
 - **Leasing (Phase 6, `674201c` / `a4c0a5c`):** `assignDistinctKeys`
   leases what it assigns under one holder per run
   (`parallel-build:<sessionId>`, via `parallelBuildLeaseHolder`);
@@ -506,6 +522,7 @@ and restores it afterwards.
 | Verify-on-save (§3.1) + router-side 401 disable (§3.2) | `scripts/failover-p4a-proof.mts` | 6 numbered items in its header (verify helpers, `verifyRouterKey`, bulk sync, router 401 disable incl. secrets-pool keys, 429-does-not-disable) |
 | Orchestrator-side 401 disable + re-enable on successful test + normal-success-does-not-re-enable | `scripts/failover-p4b-proof.mts` | 5 numbered items in its header |
 | Parallel build: plan splitting, distinct-key assignment, real time-overlap, per-part merge, fail-soft, router key pinning (§6) | `scripts/parallel-build-proof.mts` | **16** (15 + 1 integration test: assignment leases visible to the holder, hidden without one, released after) |
+| Key pin by fingerprint + HTTP forwarding: fingerprint served first, orchestrator id falls through, own-holder pin served / foreign never served, HTTP mount forwards the pin, end-to-end leased keys are the keys the coders' calls use | `scripts/failover-keypin-proof.mts` | **6** |
 | Lease contract: acquire / second-holder blocked / refresh / release / foreign-release no-op / expiry / restart survival / TTL | `scripts/failover-p6a-proof.mts` | **12** |
 | Router lease exclusion + holder threading: exclusion, own-holder keep, expired lease kept, pin fallthrough, pin own-holder served first, gate respects holder | `scripts/failover-p6b-proof.mts` | **6** |
 | Parallel-build leases + ledger keyName + cap: leases held during the run and released after (incl. throwing coder), keyName on ledger steps, cap default 4 / env 1..8 | `scripts/failover-p6c-proof.mts` | **5** |
