@@ -71,7 +71,7 @@ export const LOCAL_HANDLERS = new Set([
   'list_skills',
 ]);
 
-const FILE_PATH_RE = /([A-Za-z0-9_.\-\/]+\.(?:html?|css|js|jsx|ts|tsx|json|md|txt|py|yml|yaml|xml|svg|png|jpg|jpeg|webp))/i;
+const FILE_PATH_RE = /([A-Za-z0-9_.\-/]+\.(?:html?|css|js|jsx|ts|tsx|json|md|txt|py|yml|yaml|xml|svg|png|jpg|jpeg|webp))/i;
 
 function cleanPrompt(prompt: string): string {
   return (prompt || '').trim();
@@ -406,7 +406,6 @@ export async function resolveBrowserWork(prompt: string): Promise<BrowserWorkReq
 export function matchDirectCommand(prompt: string, sessionId?: string, origin?: string): DirectCommand | null {
   const p = cleanPrompt(prompt);
   if (!p) return null;
-  const lower = p.toLowerCase();
   const projectDir = sessionId ? `projects/${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}` : 'projects';
 
   // --- Lists ---------------------------------------------------------------
@@ -501,7 +500,7 @@ export function matchDirectCommand(prompt: string, sessionId?: string, origin?: 
   if (findM) {
     return { kind: 'tool', tool: 'find_by_name', args: { Pattern: findM[2] }, label: `⚡ Find file "${findM[2]}" (direct — no model call)`, cacheable: true };
   }
-  const grepM = /^(search|grep|find|খুঁজে|খোঁজো)\b\s+(?:for\s+)?["']?(.+?)["']?\s*(?:in\s+([A-Za-z0-9_.\-\/]+))?\s*$/i.exec(p);
+  const grepM = /^(search|grep|find|খুঁজে|খোঁজো)\b\s+(?:for\s+)?["']?(.+?)["']?\s*(?:in\s+([A-Za-z0-9_.\-/]+))?\s*$/i.exec(p);
   if (grepM && grepM[2] && grepM[2].length >= 2 && !/^(file|files?)$/i.test(grepM[2])) {
     return {
       kind: 'tool',
@@ -513,7 +512,7 @@ export function matchDirectCommand(prompt: string, sessionId?: string, origin?: 
   }
 
   // --- Read a skill by name -------------------------------------------------
-  const skillM = /^(show|read|load)\b.*\bskill\b\s+["']?([a-z0-9][a-z0-9\-]+)["']?\s*$/i.exec(p);
+  const skillM = /^(show|read|load)\b.*\bskill\b\s+["']?([a-z0-9][a-z0-9-]+)["']?\s*$/i.exec(p);
   if (skillM) {
     return { kind: 'tool', tool: 'read_skill', args: { SkillName: skillM[2] }, label: `⚡ Skill "${skillM[2]}" (direct — no model call)`, cacheable: true };
   }
@@ -522,7 +521,7 @@ export function matchDirectCommand(prompt: string, sessionId?: string, origin?: 
   // "change the title to X" / "set the title to X" [in <file>] — exact
   // <title> replacement in the session's index.html (or the named file).
   // No model call: the old title is read from the file, not guessed.
-  const titleM = /^(change|set|update)\b.*\btitle\b.*\bto\b\s+["']?(.+?)["']?\s*(?:in\s+([A-Za-z0-9_.\-\/]+))?\s*$/i.exec(p);
+  const titleM = /^(change|set|update)\b.*\btitle\b.*\bto\b\s+["']?(.+?)["']?\s*(?:in\s+([A-Za-z0-9_.\-/]+))?\s*$/i.exec(p);
   if (titleM && titleM[2] && titleM[2].length >= 1 && !/^(file|files?)$/i.test(titleM[2])) {
     const file = resolveEditFile(titleM[3], projectDir);
     if (!file) return null;
@@ -536,7 +535,7 @@ export function matchDirectCommand(prompt: string, sessionId?: string, origin?: 
   // "replace text A with B" / "replace "A" with "B"" [in <file>] — literal
   // first-occurrence replacement. Quotes around A and B are required so the
   // match is exact, never a guess at word boundaries.
-  const replaceM = /^replace\b(?:\s+text)?\s+["'](.+?)["']\s+with\s+["'](.*?)["']\s*(?:in\s+([A-Za-z0-9_.\-\/]+))?\s*$/i.exec(p);
+  const replaceM = /^replace\b(?:\s+text)?\s+["'](.+?)["']\s+with\s+["'](.*?)["']\s*(?:in\s+([A-Za-z0-9_.\-/]+))?\s*$/i.exec(p);
   if (replaceM && replaceM[1]) {
     const file = resolveEditFile(replaceM[3], projectDir);
     if (!file) return null;
@@ -647,14 +646,19 @@ async function loadPersistedCache(): Promise<void> {
     cacheLoadPromise = (async () => {
       try {
         const raw = await fs.readFile(CACHE_FILE, 'utf-8');
-        const parsed = JSON.parse(raw) as PersistedCacheEntry[];
+        // Disk data is untrusted: a null row or a row missing fields must
+        // be skipped, not asserted over — type the parse as unknown and
+        // narrow each entry before trusting it.
+        const parsed: unknown = JSON.parse(raw);
         if (!Array.isArray(parsed)) return;
         const now = Date.now();
         for (const e of parsed) {
-          if (!e || typeof e.key !== 'string' || !e.result || typeof e.at !== 'number' || typeof e.ttlMs !== 'number') continue;
-          if (now - e.at > e.ttlMs) continue; // expired while the server was down
+          if (typeof e !== 'object' || e === null) continue;
+          const entry = e as Partial<PersistedCacheEntry>;
+          if (typeof entry.key !== 'string' || !entry.result || typeof entry.at !== 'number' || typeof entry.ttlMs !== 'number') continue;
+          if (now - entry.at > entry.ttlMs) continue; // expired while the server was down
           if (CACHE.size >= CACHE_MAX) break;
-          CACHE.set(e.key, { result: e.result, at: e.at, ttlMs: e.ttlMs, ...(e.mtimeMs !== undefined ? { mtimeMs: e.mtimeMs } : {}), ...(e.size !== undefined ? { size: e.size } : {}) });
+          CACHE.set(entry.key, { result: entry.result, at: entry.at, ttlMs: entry.ttlMs, ...(entry.mtimeMs !== undefined ? { mtimeMs: entry.mtimeMs } : {}), ...(entry.size !== undefined ? { size: entry.size } : {}) });
         }
       } catch { /* no cache file yet, or corrupt — start empty */ }
       cacheLoaded = true;
@@ -669,7 +673,7 @@ function schedulePersistCache(): void {
     cacheSaveTimer = null;
     // LOW bug (silent write failure): the old `.catch(() => {})` dropped
     // the persisted tool-result cache without a trace.
-    cacheSaveChain = cacheSaveChain.then(persistCacheNow).catch((e) => { console.error('[direct-cache] Failed to persist tool-result cache:', e); });
+    cacheSaveChain = cacheSaveChain.then(persistCacheNow).catch((e: unknown) => { console.error('[direct-cache] Failed to persist tool-result cache:', e); });
   }, 300);
 }
 
@@ -692,7 +696,7 @@ async function persistCacheNow(): Promise<void> {
     await fs.mkdir(path.dirname(CACHE_FILE), { recursive: true });
     // L4: atomic save — tmp file + rename, so a crash mid-write can never
     // leave a half-written cache file behind.
-    const tmp = `${CACHE_FILE}.tmp-${process.pid}`;
+    const tmp = `${CACHE_FILE}.tmp-${String(process.pid)}`;
     await fs.writeFile(tmp, json, 'utf-8');
     await fs.rename(tmp, CACHE_FILE);
   } catch { /* persistence is best-effort — the in-memory cache still works */ }
@@ -701,7 +705,7 @@ async function persistCacheNow(): Promise<void> {
 /** Test/ops helper: flush any pending persisted-cache write now. */
 export async function flushDirectCache(): Promise<void> {
   if (cacheSaveTimer) { clearTimeout(cacheSaveTimer); cacheSaveTimer = null; }
-  cacheSaveChain = cacheSaveChain.then(persistCacheNow).catch((e) => { console.error('[direct-cache] Failed to persist tool-result cache:', e); });
+  cacheSaveChain = cacheSaveChain.then(persistCacheNow).catch((e: unknown) => { console.error('[direct-cache] Failed to persist tool-result cache:', e); });
   await cacheSaveChain;
 }
 
@@ -716,7 +720,7 @@ const CACHEABLE_TOOLS = new Set([
 // them cacheable: false too (belt and braces).
 
 function cacheKey(tool: string, args: Record<string, unknown>): string {
-  return `${tool}:${JSON.stringify(args || {})}`;
+  return `${tool}:${JSON.stringify(args)}`;
 }
 
 async function fileFingerprint(args: Record<string, unknown>): Promise<{ mtimeMs: number; size: number } | null> {
