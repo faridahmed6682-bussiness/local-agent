@@ -1,0 +1,359 @@
+/**
+ * Business phase 4 tests (front-end only, multi-page business site):
+ *  (a) template wiring — business entry has 7 files, no fake phone, no
+ *      placeholder markers, services.json matches the seeds embedded in
+ *      business.js, skill bd-business-frontend resolves.
+ *  (b) deploy + sitemap lists the business pages (index as root).
+ *  (c) verify_live_preview checkAllPages catches a broken business.js
+ *      and a page missing SEO, and passes the good business pages.
+ *  (d) business.js in node:vm with a real window.localStorage stub —
+ *      enquiries (validation, WhatsApp/mailto empty-config, CSV),
+ *      bookings (slots, past date, closed Friday, double-booking,
+ *      cancel frees the slot, reschedule incl. own slot, reload
+ *      round-trip), admin passcode (setup, check, short rejected),
+ *      map-URL allowlist, share links + no-navigator fallback.
+ *
+ * Repo style: standalone `npx tsx server/agent/__tests__/test-business-phase.ts`,
+ * node:assert, temp cwd, stubbed global fetch. Run from the repo root.
+ */
+import assert from 'node:assert';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import vm from 'node:vm';
+
+// Env is read at call time by some imported modules — set inert test values
+// before the imports (same pattern as test-fresh-session-isolation.ts).
+process.env.SERVER_AUTH_TOKEN = 'test-token';
+process.env.GITHUB_TOKEN = 'test-token';
+process.env.RENDER_API_KEY = 'test-token';
+process.env.NODE_ENV = 'test';
+// Sitemap must be skipped when no base URL is known.
+delete process.env.RENDER_EXTERNAL_URL;
+delete process.env.SITE_URL;
+delete process.env.PUBLIC_URL;
+
+// Temp cwd with a real projects/ dir. chdir BEFORE importing: deployHtmlFile
+// resolves paths from process.cwd() at call time.
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'business-phase-'));
+fs.mkdirSync(path.join(tmpDir, 'projects'), { recursive: true });
+process.chdir(tmpDir);
+
+const { deployHtmlFile } = await import('../websiteDeployer.js');
+const { executeServerTool, scanForPlaceholderMarkers } = await import('../geminiService.js');
+const { STATIC_TEMPLATES } = await import('../../../src/lib/templates.ts');
+const { BUSINESS_JS, BUSINESS_FILES, BIZ_SERVICES, BIZ_SERVICES_JSON } = await import('../../../src/lib/businessTemplate.ts');
+const { getSkillByName, matchSkillsForPrompt } = await import('../skillsRegistry.js');
+
+// ---------------------------------------------------------------- (a)
+const business = STATIC_TEMPLATES.find((t: { id: string }) => t.id === 'business');
+assert.ok(business, 'business template exists');
+assert.ok(Array.isArray(business.files) && business.files.length === 7, `business has 7 files, got ${String(business.files?.length)}`);
+for (const f of business.files as Array<{ path: string; html: string }>) {
+  assert.ok(!f.html.includes('8801700000000'), `${f.path} has no hardcoded WhatsApp number`);
+  assert.ok(!f.html.includes('০১৭০০-০০০০০০'), `${f.path} has no fake phone`);
+  assert.deepEqual(scanForPlaceholderMarkers(f.html), [], `${f.path} has no placeholder markers`);
+}
+const servicesJson = JSON.parse(BIZ_SERVICES_JSON) as Array<{ id: string }>;
+assert.equal(servicesJson.length, 6, 'services.json carries the 6 seed services');
+assert.deepEqual(
+  servicesJson.map((s) => s.id),
+  (BIZ_SERVICES as Array<{ id: string }>).map((s) => s.id),
+  'services.json ids match the TS seed list',
+);
+const skill = getSkillByName('bd-business-frontend');
+assert.ok(skill && skill.name === 'bd-business-frontend', 'bd-business-frontend skill resolves');
+const matched = matchSkillsForPrompt('সেলুনের বুকিং সাইট বানাও');
+assert.ok(matched.some((s: { name: string }) => s.name === 'bd-business-frontend'), 'booking prompt matches the business skill');
+console.log('(a) business template wiring + skill: OK');
+
+// ---------------------------------------------------------------- (b)
+const sessionId = 'sess-biz-test';
+const sessionDir = path.join(tmpDir, 'projects', sessionId);
+fs.mkdirSync(sessionDir, { recursive: true });
+const bizFiles = BUSINESS_FILES as Array<{ path: string; html: string }>;
+const baseUrl = 'https://example.com';
+for (const f of bizFiles.filter((x) => x.path.endsWith('.html'))) {
+  const res = await deployHtmlFile(f.html, sessionId, f.path, { baseUrl });
+  assert.ok(res.success, `deploy ${f.path}`);
+}
+const sitemap = fs.readFileSync(path.join(sessionDir, 'sitemap.xml'), 'utf-8');
+// index.html is listed as the bare root URL by generateSiteSeoFiles.
+assert.ok(sitemap.includes('<loc>https://example.com/</loc>'), 'sitemap lists index as root');
+for (const page of ['booking.html', 'booking-success.html', 'contact.html', 'admin.html']) {
+  assert.ok(sitemap.includes(`<loc>https://example.com/${page}</loc>`), `sitemap lists ${page}`);
+}
+assert.ok(fs.existsSync(path.join(sessionDir, 'robots.txt')), 'robots.txt written');
+// Negative: no baseUrl -> no sitemap.
+const noUrlSession = 'sess-biz-nourl';
+const noUrlDir = path.join(tmpDir, 'projects', noUrlSession);
+fs.mkdirSync(noUrlDir, { recursive: true });
+const indexFile = bizFiles.find((f) => f.path === 'index.html');
+assert.ok(indexFile, 'index.html in BUSINESS_FILES');
+const noUrlRes = await deployHtmlFile(indexFile.html, noUrlSession, 'index.html');
+assert.ok(noUrlRes.success, 'no-baseUrl index deploys');
+assert.ok(!fs.existsSync(path.join(noUrlDir, 'sitemap.xml')), 'no sitemap without a base URL');
+console.log('(b) deploy + sitemap: OK');
+
+// ---------------------------------------------------------------- (c)
+// checkPreviewPage uses the GLOBAL fetch, so stub it: serve the temp
+// session dir for any /projects/sess-biz-test/* URL, 404 otherwise.
+const originalFetch = globalThis.fetch;
+const fetchStub = (url: string | URL): Promise<Response> => {
+  const u = new URL(String(url));
+  const rel = u.pathname.replace(/^\/projects\/sess-biz-test\//, '');
+  const file = path.join(sessionDir, rel);
+  if (rel !== u.pathname && fs.existsSync(file) && fs.statSync(file).isFile()) {
+    return Promise.resolve(new Response(fs.readFileSync(file), { status: 200, headers: { 'content-type': rel.endsWith('.html') ? 'text/html' : 'text/plain' } }));
+  }
+  return Promise.resolve(new Response('Not found', { status: 404 }));
+};
+(globalThis as { fetch: typeof fetch }).fetch = fetchStub as typeof fetch;
+try {
+  const badJs = 'var x = ;\n';
+  fs.writeFileSync(path.join(sessionDir, 'business.js'), badJs);
+  const noSeoHtml = '<!DOCTYPE html><html><head></head><body><h1>One</h1><h1>Two</h1></body></html>';
+  fs.writeFileSync(path.join(sessionDir, 'admin.html'), noSeoHtml);
+  const verifyBase = 'http://localhost:8787';
+  const allRes = await executeServerTool(
+    'verify_live_preview',
+    { targetUrl: `${verifyBase}/projects/${sessionId}/index.html`, checkAllPages: true },
+  ) as { ok: boolean; url: string; seoIssues: string[]; jsSyntaxErrors: Array<{ url: string; error: string }>; pages: Array<{ url: string; ok: boolean; seoIssues: string[]; jsSyntaxErrors: Array<{ url: string; error: string }> }> };
+  assert.equal(allRes.ok, false, 'checkAllPages must fail on the broken business.js');
+  assert.ok(Array.isArray(allRes.pages) && allRes.pages.length >= 4, `per-page results returned, got ${String(allRes.pages.length)}`);
+  const byUrl = new Map<string, { ok: boolean; seoIssues: string[]; jsSyntaxErrors: Array<{ url: string; error: string }> }>(allRes.pages.map((p) => [p.url, p]));
+  const bookingPage = byUrl.get(`/projects/${sessionId}/booking.html`);
+  assert.ok(bookingPage && !bookingPage.ok, 'booking.html fails (bad business.js)');
+  assert.ok(bookingPage.jsSyntaxErrors.some((e) => e.url.includes('business.js')), 'failure names the bad local JS asset');
+  const adminPage = byUrl.get(`/projects/${sessionId}/admin.html`);
+  assert.ok(adminPage && !adminPage.ok, 'admin.html fails SEO');
+  assert.ok(adminPage.seoIssues.some((i) => i.includes('description') || i.includes('og:title') || i.includes('<h1>')), `SEO issues listed: ${adminPage.seoIssues.join('; ')}`);
+  assert.deepEqual(allRes.seoIssues, [], 'index.html has no SEO issues');
+  // index.html references the SAME business.js that section (c) deliberately
+  // broke, so its own jsSyntaxErrors must name business.js too.
+  assert.ok(allRes.jsSyntaxErrors.some((e) => e.url.includes('business.js')), 'index.html fails only on the deliberately-broken business.js');
+  console.log('(c) verify_live_preview checkAllPages on business pages: OK');
+} finally {
+  globalThis.fetch = originalFetch;
+}
+
+// ---------------------------------------------------------------- (d)
+const store = new Map<string, string>();
+const localStorageStub = {
+  getItem: (k: string) => { const v = store.get(k); return v === undefined ? null : v; },
+  setItem: (k: string, v: string) => { store.set(k, v); },
+  removeItem: (k: string) => { store.delete(k); },
+};
+const elements = new Map<string, { innerHTML: string; textContent: string; style: Record<string, string>; value: string; disabled: boolean }>();
+// Narrowing helper: assert.ok narrows Map.get's undefined away, so no
+// non-null assertions are needed below (ESLint forbids them).
+function mustEl(id: string): { innerHTML: string; textContent: string; style: Record<string, string>; value: string; disabled: boolean } {
+  const el = elements.get(id);
+  assert.ok(el, `element ${id} exists`);
+  return el;
+}
+const documentStub = {
+  querySelectorAll: () => [],
+  querySelector: () => null,
+  getElementById: (id: string) => {
+    let el = elements.get(id);
+    if (!el) {
+      el = { innerHTML: '', textContent: '', style: {}, value: '', disabled: false };
+      elements.set(id, el);
+    }
+    return el;
+  },
+  addEventListener: () => { /* DOMContentLoaded not fired here */ },
+  documentElement: { lang: 'bn' },
+  readyState: 'complete',
+};
+const sandbox: Record<string, unknown> = {
+  localStorage: localStorageStub,
+  document: documentStub,
+  window: { localStorage: localStorageStub },
+  location: { search: '', href: 'https://example.com/index.html' },
+  URL,
+  console,
+};
+vm.createContext(sandbox);
+vm.runInContext(BUSINESS_JS, sandbox);
+type BizApi = {
+  getServices: (cat?: string) => Array<{ id: string; name: string; price: number }>;
+  serviceById: (id: string) => { id: string; name: string } | null;
+  validatePhone: (p: string) => boolean;
+  validateEnquiry: (f: Record<string, unknown>) => string[];
+  getEnquiries: () => Array<{ id: string; name: string; status: string }>;
+  saveEnquiry: (f: Record<string, unknown>) => { ok: boolean; errors?: string[]; enquiry?: { id: string; name: string; subject: string; message: string; phone: string } };
+  markEnquiryDone: (id: string) => Array<{ id: string; status: string }>;
+  deleteEnquiry: (id: string) => Array<{ id: string }>;
+  enquiryWhatsAppUrl: (e: { subject: string; name: string; phone: string; message: string }) => string;
+  enquiryMailto: (e: { subject: string; name: string; phone: string; message: string }) => string;
+  enquiriesToCsv: () => string;
+  slotsFor: (date: string) => string[];
+  isSlotTaken: (date: string, slot: string, exceptId?: string) => boolean;
+  validateBooking: (f: Record<string, unknown>) => string[];
+  getBookings: () => Array<{ id: string; date: string; slot: string; status: string }>;
+  getBooking: (id: string) => { id: string; date: string; slot: string; status: string } | null;
+  addBooking: (f: Record<string, unknown>) => { ok: boolean; errors?: string[]; booking?: { id: string; date: string; slot: string } };
+  cancelBooking: (id: string) => Array<{ id: string; status: string }>;
+  markBookingDone: (id: string) => Array<{ id: string; status: string }>;
+  rescheduleBooking: (id: string, date: string, slot: string) => { ok: boolean; errors?: string[]; booking?: { id: string; date: string; slot: string } };
+  getLastBooking: () => { id: string } | null;
+  bookingsToCsv: () => string;
+  isAdminSetup: () => boolean;
+  setAdminPasscode: (c: string) => { ok: boolean; errors?: string[] };
+  checkAdminPasscode: (c: string) => boolean;
+  isAllowedMapUrl: (u: string) => boolean;
+  normalizeMapUrl: (u: string) => string;
+  shareLinks: (url: string, title: string) => { facebook: string; whatsapp: string; messenger: string; x: string; copy: string };
+  sharePage: (title: string, text: string, url: string) => { method: string };
+  renderEnquiryList: (boxId: string) => void;
+  renderBookingList: (boxId: string) => void;
+  renderBookingDetail: (boxId: string) => void;
+  services: Array<{ id: string }>;
+};
+let Biz = (sandbox as { Biz?: BizApi }).Biz;
+assert.ok(Biz, 'Biz global exposed');
+// Services load (6) and the embedded list matches services.json.
+assert.equal(Biz.getServices('all').length, 6, '6 seed services load');
+assert.deepEqual(Biz.services.map((s) => s.id), servicesJson.map((s) => s.id), 'embedded services match services.json');
+assert.ok(Biz.serviceById('facial'), 'service lookup by id');
+assert.equal(Biz.serviceById('no-such-service'), null, 'unknown service is null');
+// Phone validation: BD 11-digit 01XXXXXXXXX only.
+assert.equal(Biz.validatePhone('01712345678'), true, 'valid BD phone');
+assert.equal(Biz.validatePhone('0170000000'), false, '10-digit number rejected');
+assert.equal(Biz.validatePhone('02712345678'), false, 'number not starting with 01 rejected');
+assert.equal(Biz.validatePhone(''), false, 'empty phone rejected');
+// Dates: tomorrow is bookable, 2020 is past, next Friday is closed.
+function isoOf(d: Date): string {
+  return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+}
+const tomorrow = new Date();
+tomorrow.setDate(tomorrow.getDate() + 1);
+const tomorrowIso = isoOf(tomorrow);
+const friday = new Date();
+while (friday.getDay() !== 5) friday.setDate(friday.getDate() + 1);
+const fridayIso = isoOf(friday);
+const dayAfter = new Date();
+dayAfter.setDate(dayAfter.getDate() + 2);
+const dayAfterIso = isoOf(dayAfter);
+
+// ---- Enquiries (D1) ----
+assert.deepEqual(Biz.validateEnquiry({ name: '', message: 'hi' }), ['আপনার নাম দিন'], 'enquiry without a name rejected');
+assert.deepEqual(Biz.validateEnquiry({ name: 'ফরিদ', message: '' }), ['আপনার বার্তা লিখুন'], 'enquiry without a message rejected');
+assert.ok(Biz.validateEnquiry({ name: 'ফরিদ', phone: '12345', message: 'hi' }).length > 0, 'enquiry with a bad phone rejected');
+assert.deepEqual(Biz.validateEnquiry({ name: 'ফরিদ', message: 'দাম জানতে চাই' }), [], 'valid enquiry passes (phone optional)');
+const badEnq = Biz.saveEnquiry({ name: '', message: 'hi' });
+assert.equal(badEnq.ok, false, 'save with empty name rejected');
+const enq1 = Biz.saveEnquiry({ name: 'ফরিদ', phone: '01712345678', subject: 'সেবার দাম', message: 'ফেসিয়ালের দাম কত?' });
+assert.equal(enq1.ok, true, 'valid enquiry saved');
+assert.ok(enq1.enquiry && /^ENQ-\d{8}-\d{4}$/.test(enq1.enquiry.id), 'enquiry id is ENQ-YYYYMMDD-XXXX');
+assert.equal(Biz.getEnquiries().length, 1, 'one enquiry stored');
+// WhatsApp/mailto are empty-config here (no owner number/email set).
+assert.equal(Biz.enquiryWhatsAppUrl(enq1.enquiry as { subject: string; name: string; phone: string; message: string }), '', 'no WhatsApp link without an owner number');
+assert.equal(Biz.enquiryMailto(enq1.enquiry as { subject: string; name: string; phone: string; message: string }), '', 'no mailto without an owner email');
+Biz.markEnquiryDone(enq1.enquiry?.id as string);
+assert.equal(Biz.getEnquiries()[0].status, 'done', 'enquiry marked done');
+Biz.deleteEnquiry(enq1.enquiry?.id as string);
+assert.equal(Biz.getEnquiries().length, 0, 'enquiry deleted');
+// CSV: header + quoted field with a comma.
+Biz.saveEnquiry({ name: 'আয়েশা, বেগম', message: 'হ্যালো' });
+const csv = Biz.enquiriesToCsv();
+assert.ok(csv.startsWith('আইডি,তারিখ,নাম,ফোন,বিষয়,বার্তা,অবস্থা'), 'CSV header row');
+assert.ok(csv.includes('"আয়েশা, বেগম"'), 'CSV quotes a field containing a comma');
+// TRUE reload: re-run the script — the new closure must re-read localStorage.
+vm.runInContext(BUSINESS_JS, sandbox);
+const reloadedBiz = (sandbox as { Biz?: BizApi }).Biz;
+assert.ok(reloadedBiz, 'Biz API exposed after reload');
+Biz = reloadedBiz;
+assert.equal(Biz.getEnquiries().length, 1, 'enquiry survives a script reload (localStorage round-trip)');
+
+// ---- Bookings (D2) ----
+assert.equal(Biz.slotsFor(fridayIso).length, 0, 'Friday (closed day) has no slots');
+assert.equal(Biz.slotsFor('2020-01-01').length, 10, 'a past weekday still lists slots (validation, not slotsFor, blocks past dates)');
+const slots = Biz.slotsFor(tomorrowIso);
+assert.equal(slots.length, 10, 'open day has 10 hourly slots');
+assert.equal(slots[0], '10:00', 'first slot is 10:00');
+assert.equal(slots[9], '19:00', 'last slot is 19:00');
+assert.ok(Biz.validateBooking({ serviceId: 'nope', date: tomorrowIso, slot: '10:00', name: 'x', phone: '01712345678' }).length > 0, 'unknown service rejected');
+assert.ok(Biz.validateBooking({ serviceId: 'facial', date: '2020-01-01', slot: '10:00', name: 'x', phone: '01712345678' }).length > 0, 'past date rejected');
+assert.ok(Biz.validateBooking({ serviceId: 'facial', date: fridayIso, slot: '10:00', name: 'x', phone: '01712345678' }).length > 0, 'closed Friday rejected');
+assert.ok(Biz.validateBooking({ serviceId: 'facial', date: tomorrowIso, slot: '10:00', name: 'x', phone: '123' }).length > 0, 'bad phone rejected');
+const bk1 = Biz.addBooking({ serviceId: 'facial', date: tomorrowIso, slot: '10:00', name: 'ফরিদ', phone: '01712345678' });
+assert.equal(bk1.ok, true, 'valid booking saved');
+assert.ok(bk1.booking && /^BK-\d{8}-\d{4}$/.test(bk1.booking.id), 'booking id is BK-YYYYMMDD-XXXX');
+assert.equal(Biz.slotsFor(tomorrowIso).length, 9, 'taken slot is no longer offered');
+assert.equal(Biz.isSlotTaken(tomorrowIso, '10:00'), true, 'slot is taken');
+const bkDup = Biz.addBooking({ serviceId: 'haircut', date: tomorrowIso, slot: '10:00', name: 'অন্য কেউ', phone: '01812345678' });
+assert.equal(bkDup.ok, false, 'double-booking the same slot rejected');
+assert.equal(Biz.getBookings().length, 1, 'only one booking stored');
+const bk2 = Biz.addBooking({ serviceId: 'haircut', date: tomorrowIso, slot: '11:00', name: 'অন্য কেউ', phone: '01812345678' });
+assert.equal(bk2.ok, true, 'a different slot books fine');
+// Reschedule: same slot is fine (own slot does not count as taken),
+// a taken slot fails, a free slot works.
+const reSame = Biz.rescheduleBooking(bk1.booking?.id as string, tomorrowIso, '10:00');
+assert.equal(reSame.ok, true, 'reschedule to the same slot works');
+const reTaken = Biz.rescheduleBooking(bk1.booking?.id as string, tomorrowIso, '11:00');
+assert.equal(reTaken.ok, false, 'reschedule onto another booking fails');
+const reFree = Biz.rescheduleBooking(bk1.booking?.id as string, dayAfterIso, '12:00');
+assert.equal(reFree.ok, true, 'reschedule to a free slot works');
+assert.equal(reFree.booking?.date, dayAfterIso, 'rescheduled date stored');
+assert.equal(Biz.isSlotTaken(tomorrowIso, '10:00'), false, 'old slot freed after reschedule');
+// Cancel frees the slot; a cancelled booking cannot be rescheduled.
+Biz.cancelBooking(bk2.booking?.id as string);
+assert.equal(Biz.getBooking(bk2.booking?.id as string)?.status, 'cancelled', 'booking cancelled');
+assert.equal(Biz.isSlotTaken(tomorrowIso, '11:00'), false, 'cancelled slot is free again');
+assert.equal(Biz.rescheduleBooking(bk2.booking?.id as string, tomorrowIso, '12:00').ok, false, 'cancelled booking cannot be rescheduled');
+Biz.markBookingDone(bk1.booking?.id as string);
+assert.equal(Biz.getBooking(bk1.booking?.id as string)?.status, 'done', 'booking marked done');
+assert.ok(Biz.getLastBooking(), 'last booking stored for the confirmation page');
+assert.ok(Biz.bookingsToCsv().includes('BK-'), 'bookings CSV contains the booking id');
+// Reload round-trip for bookings too.
+vm.runInContext(BUSINESS_JS, sandbox);
+const reloadedBiz2 = (sandbox as { Biz?: BizApi }).Biz;
+assert.ok(reloadedBiz2, 'Biz API exposed after reload');
+Biz = reloadedBiz2;
+assert.equal(Biz.getBookings().length, 2, 'bookings survive a script reload');
+assert.equal(Biz.getEnquiries().length, 1, 'enquiries survive the second reload');
+
+// ---- Admin (D3) ----
+assert.equal(Biz.isAdminSetup(), false, 'admin not set up at first');
+assert.equal(Biz.checkAdminPasscode('1234'), false, 'passcode check fails before setup');
+assert.equal(Biz.setAdminPasscode('123').ok, false, 'passcode shorter than 4 chars rejected');
+assert.equal(Biz.setAdminPasscode('1234').ok, true, '4-char passcode accepted');
+assert.equal(Biz.isAdminSetup(), true, 'admin is set up after choosing a passcode');
+assert.equal(Biz.checkAdminPasscode('1234'), true, 'correct passcode accepted');
+assert.equal(Biz.checkAdminPasscode('9999'), false, 'wrong passcode rejected');
+
+// ---- Map (D4) ----
+assert.equal(Biz.isAllowedMapUrl('https://www.openstreetmap.org/export/embed.html?bbox=1,2,3,4&layer=mapnik'), true, 'OSM embed allowed');
+assert.equal(Biz.isAllowedMapUrl('https://www.google.com/maps/embed?pb=!1m18'), true, 'Google embed allowed');
+assert.equal(Biz.isAllowedMapUrl('https://www.google.com/maps?q=rangpur&output=embed'), true, 'Google maps output=embed allowed');
+assert.equal(Biz.isAllowedMapUrl('https://www.google.com/maps/place/Rangpur'), false, 'plain Google Maps link rejected');
+assert.equal(Biz.isAllowedMapUrl('https://example.com/map.png'), false, 'static image rejected as a map');
+assert.equal(Biz.isAllowedMapUrl('http://www.openstreetmap.org/export/embed.html?bbox=1,2,3,4'), false, 'non-https rejected');
+assert.equal(Biz.isAllowedMapUrl('not a url'), false, 'garbage rejected');
+assert.equal(Biz.normalizeMapUrl('https://www.google.com/maps/place/Rangpur'), '', 'normalize returns empty for a rejected URL');
+
+// ---- Share (D5) ----
+const links = Biz.shareLinks('https://example.com/index.html', 'রূপসী বিউটি পার্লার');
+assert.ok(links.facebook.startsWith('https://www.facebook.com/sharer/sharer.php?u='), 'Facebook share link');
+assert.ok(links.facebook.includes('https%3A%2F%2Fexample.com'), 'Facebook link carries the encoded URL');
+assert.ok(links.whatsapp.startsWith('https://wa.me/?text='), 'WhatsApp share link');
+assert.ok(links.messenger.startsWith('fb-messenger://share/?link='), 'Messenger deep link');
+assert.ok(links.x.startsWith('https://twitter.com/intent/tweet?url='), 'X share link');
+assert.equal(links.copy, 'https://example.com/index.html', 'copy link is the plain URL');
+// No navigator in this sandbox -> plain-links fallback (never a fake count).
+assert.equal(Biz.sharePage('t', 'x', 'https://example.com/').method, 'links', 'share falls back to links without navigator.share');
+// Rendered lists escape owner content.
+Biz.renderEnquiryList('adminEnquiries');
+const enqHtml = mustEl('adminEnquiries').innerHTML;
+assert.ok(enqHtml.includes('আয়েশা, বেগম'), 'enquiry list renders the stored enquiry');
+Biz.renderBookingList('adminBookings');
+const bkHtml = mustEl('adminBookings').innerHTML;
+assert.ok(bkHtml.includes('ফেসিয়াল'), 'booking list renders the stored booking');
+Biz.renderBookingDetail('bookingDetail');
+assert.ok(mustEl('bookingDetail').innerHTML.includes('BK-'), 'booking detail shows the booking id');
+console.log('(d) business.js enquiries + bookings + admin + map + share: OK');
+
+console.log('test-business-phase: ALL PASS');

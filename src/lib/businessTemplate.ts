@@ -178,7 +178,6 @@ var Biz = (function () {
     });
     return rows.map(function (r) { return r.map(csvCell).join(','); }).join('\\n');
   }
-`;
   // ---- Bookings / appointments (D2) ----
   function isClosedDay(dateStr) {
     var d = new Date(dateStr + 'T00:00:00');
