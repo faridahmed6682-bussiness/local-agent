@@ -161,35 +161,31 @@ export const GoogleCookieImport: React.FC = () => {
 
   return (
     <div className="border-b border-slate-800 bg-[#0d1117] flex-shrink-0">
-      {/* Collapsed header: always visible, one line */}
+      {/* Collapsed header: icon only — the dot shows the state (amber =
+          no cookies stored, green = stored, grey = checking). Details
+          only on tap; no status sentence, so nothing can truncate. */}
       <button
         onClick={() => { setOpen((v) => !v); }}
         className="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-slate-800/40 transition-colors cursor-pointer"
-        title="Google সাইন-ইন cookie import — নিজের Chrome-এর সাইন-ইন করা সেশন live ব্রাউজারে আনুন"
+        title="Google cookie import"
       >
-        <Cookie className="w-3.5 h-3.5 text-amber-400 flex-shrink-0" />
-        <span className="text-xs font-semibold text-slate-200">Google সাইন-ইন</span>
-        <span className="text-[11px] text-slate-500 truncate flex-1">
-          {statusUnavailable
-            ? 'অবস্থা দেখা যাচ্ছে না'
-            : status
-              ? status.stored
-                ? `সংরক্ষিত: ${String(status.count)}টি cookie · ${String(status.domains.length)}টি ডোমেইন`
-                : 'কোনো cookie সংরক্ষিত নেই — import করলে AI Studio সাইন-ইন করা থাকবে'
-              : 'যাচাই করা হচ্ছে…'}
+        <span className="relative flex-shrink-0">
+          <Cookie className="w-3.5 h-3.5 text-amber-400" />
+          <span className={cn(
+            'absolute -top-1 -right-1 w-2 h-2 rounded-full border border-[#0d1117]',
+            statusUnavailable ? 'bg-slate-500' : status ? (status.stored ? 'bg-emerald-400' : 'bg-amber-400') : 'bg-slate-500',
+          )} />
         </span>
         <ChevronDown className={cn('w-3.5 h-3.5 text-slate-400 transition-transform flex-shrink-0', open && 'rotate-180')} />
       </button>
 
       {open && (
         <div className="px-3 pb-3 pt-1 space-y-2">
-          {/* Bengali help — the 4 steps from the worker's GOOGLE_SIGNIN.md */}
+          {/* The 4 steps — details on tap only, never driving chrome */}
           <p className="text-[11px] text-slate-400 leading-relaxed">
-            Google live ব্রাউজারে সরাসরি সাইন-ইন করতে দেয় না — তাই নিজের Chrome-এর সাইন-ইন করা সেশন
-            এখানে আনতে হয়: ① নিজের Chrome-এ Google / AI Studio-তে সাইন ইন করুন ② ফ্রি এক্সটেনশন
-            “Get cookies.txt LOCALLY” দিয়ে google.com-এ থেকে export করুন ③ নিচে সেই cookies.txt
-            import করুন ④ এরপর AI Studio খুললেই সাইন-ইন করা থাকবে। Cookie-র মেয়াদ শেষ হলে আবার
-            import করতে হবে — পাসওয়ার্ড কখনো চাওয়া হয় না।
+            ① নিজের Chrome-এ Google / AI Studio-তে সাইন ইন করুন ② “Get cookies.txt LOCALLY” দিয়ে
+            google.com থেকে export করুন ③ নিচে সেই cookies.txt import করুন ④ এরপর AI Studio
+            খুললেই সাইন-ইন করা থাকবে।
           </p>
 
           {/* File picker — content goes to a ref only, never rendered */}
@@ -275,11 +271,6 @@ export const GoogleCookieImport: React.FC = () => {
               <span>{msg.text}</span>
             </p>
           )}
-          <p className="text-[11px] text-slate-500 leading-relaxed">
-            Google তাও আটকালে এজেন্ট সেটা সরাসরি জানাবে আর Take over দিয়ে ব্রাউজার আপনার হাতে দেবে —
-            সাইন-ইন কখনো জাল করা হয় না। Worker redeploy হলে সংরক্ষিত cookie মুছে যেতে পারে, তখন
-            আবার import করতে হবে।
-          </p>
         </div>
       )}
     </div>

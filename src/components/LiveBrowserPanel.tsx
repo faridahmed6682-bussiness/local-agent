@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Globe, Hand, Bot, X, RefreshCw, AlertTriangle, MousePointerClick, Keyboard, Maximize2, Minimize2, ChevronDown, Plus, CornerDownLeft } from 'lucide-react';
+import { Globe, Hand, Bot, X, RefreshCw, AlertTriangle, MousePointerClick, Keyboard, Maximize2, Minimize2, ChevronDown, Plus, CornerDownLeft, Send, StretchHorizontal, ArrowRight } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { GoogleCookieImport } from './GoogleCookieImport';
 
@@ -90,8 +90,8 @@ function tabTitle(tab: LiveBrowserSession, index: number): string {
  * at a time, same load as the old single tab); switching tabs reconnects
  * the stream and the first frame arrives immediately. Each tab keeps its
  * own session, URL and Take over state; closing a tab closes its worker
- * session. "Take over" pauses the active tab's worker session AND stops
- * the agent turn (via onTakeOver); "Give back to agent" resumes it so the
+ * session. Taking over pauses the active tab's worker session AND stops
+ * the agent turn (via onTakeOver); giving back resumes it so the
  * next agent message can drive it. The agent drives ONE tab at a time —
  * it acts on a tab, then the next (round-robin), never two at once.
  */
@@ -119,6 +119,20 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const [isFullscreen, setIsFullscreen] = useState(false);
   // Bumps to re-run the stream effect (Restart session button).
   const [streamNonce, setStreamNonce] = useState(0);
+  // Fit-width zoom: the frame fills the panel width (top-anchored, pan by
+  // drag/wheel) instead of letterboxed object-contain.
+  const [fitWidth, setFitWidth] = useState(false);
+  // View mode only: floating type row (the bottom bar is hidden there).
+  const [showViewType, setShowViewType] = useState(false);
+  // Touch-drag state: a finger drag scrolls the page (native-browser feel);
+  // a tap (no real movement) clicks. The click is deferred until pointerup
+  // for touch pointers only — mouse/pen keep the immediate click.
+  const touchDragRef = useRef<{
+    startClientX: number; startClientY: number;
+    lastClientX: number; lastClientY: number;
+    moved: boolean; startPageX: number; startPageY: number;
+  } | null>(null);
+  const lastTouchScrollAtRef = useRef(0);
 
   // Esc exits fullscreen.
   useEffect(() => {
@@ -258,13 +272,58 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   // Pointer events cover mouse + touch with one handler. preventDefault
   // stops the tap becoming a scroll/zoom gesture or a second synthetic
   // mouse event; the frame is focused manually so keys reach the page.
+  // Touch is special: the click is deferred until pointerup — a finger
+  // drag scrolls the page (native-browser feel), a tap clicks.
   const handleFramePointerDown = (e: React.PointerEvent) => {
     if (!activeTabId || userInputLocked || !e.isPrimary) return;
     e.preventDefault();
     frameWrapRef.current?.focus({ preventScroll: true });
     const pt = pageCoordsFromEvent(e);
     if (!pt) return;
+    if (e.pointerType === 'touch') {
+      touchDragRef.current = {
+        startClientX: e.clientX, startClientY: e.clientY,
+        lastClientX: e.clientX, lastClientY: e.clientY,
+        moved: false, startPageX: pt.x, startPageY: pt.y,
+      };
+      try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* no capture, taps still work */ }
+      return;
+    }
     void sendInput({ type: 'click', x: pt.x, y: pt.y, button: e.button === 2 ? 'right' : 'left' });
+  };
+
+  // Touch drag → scroll the remote page. Throttled to ~1 event per 50 ms
+  // so a fast swipe does not flood the worker with input calls.
+  const handleFramePointerMove = (e: React.PointerEvent) => {
+    const drag = touchDragRef.current;
+    if (!drag || e.pointerType !== 'touch' || !e.isPrimary) return;
+    const dx = e.clientX - drag.lastClientX;
+    const dy = e.clientY - drag.lastClientY;
+    drag.lastClientX = e.clientX;
+    drag.lastClientY = e.clientY;
+    if (Math.abs(e.clientX - drag.startClientX) + Math.abs(e.clientY - drag.startClientY) > 8) {
+      drag.moved = true;
+    }
+    if (!drag.moved) return;
+    const now = Date.now();
+    if (now - lastTouchScrollAtRef.current < 50) return;
+    lastTouchScrollAtRef.current = now;
+    // Finger up = page scrolls down, so the delta is inverted.
+    const pt = pageCoordsFromEvent(e) || { x: 683, y: 384 };
+    void sendInput({ type: 'scroll', x: pt.x, y: pt.y, deltaX: Math.round(-dx), deltaY: Math.round(-dy) });
+  };
+
+  // Touch pointerup: a tap (no drag) clicks at the touchdown point.
+  const handleFramePointerUp = (e: React.PointerEvent) => {
+    const drag = touchDragRef.current;
+    touchDragRef.current = null;
+    if (!drag || e.pointerType !== 'touch' || !e.isPrimary) return;
+    if (drag.moved || !activeTabId || userInputLocked) return;
+    void sendInput({ type: 'click', x: drag.startPageX, y: drag.startPageY, button: 'left' });
+  };
+
+  const handleFramePointerCancel = () => {
+    touchDragRef.current = null;
   };
 
   const handleFrameKeyDown = (e: React.KeyboardEvent) => {
@@ -415,31 +474,24 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           <span className="flex-1 min-w-0 truncate text-[11px] text-slate-300" title={activeTab?.url}>
             {activeTab?.url || 'Live browser'}
           </span>
-          <span className="text-[10px] text-slate-500 flex-shrink-0">
-            {status === 'live' ? (takenOver ? 'You are driving' : 'Live')
-              : status === 'error' ? 'Stream error'
-              : status === 'stalled' ? 'Stalled — Restart' : 'Connecting…'}
-          </span>
           {activeTab && !takenOver && (
             <button
               onClick={() => void handleTakeOver()}
               disabled={busy}
-              className="px-2 py-1 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-black rounded-md text-[11px] font-semibold flex items-center gap-1 transition-colors cursor-pointer flex-shrink-0"
-              title="Pause the agent and drive the browser yourself"
+              className="p-1.5 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-black rounded-md transition-colors cursor-pointer flex-shrink-0"
+              title="Take over — pause the agent and drive the browser yourself"
             >
-              <Hand className="w-3 h-3" />
-              <span className="hidden sm:inline">Take over</span>
+              <Hand className="w-3.5 h-3.5" />
             </button>
           )}
           {activeTab && takenOver && (
             <button
               onClick={() => void handleGiveBack()}
               disabled={busy}
-              className="px-2 py-1 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-md text-[11px] font-semibold flex items-center gap-1 transition-colors cursor-pointer flex-shrink-0"
-              title="Resume the session so the agent can drive it again"
+              className="p-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-md transition-colors cursor-pointer flex-shrink-0"
+              title="Give back — resume the session so the agent can drive it again"
             >
-              <Bot className="w-3 h-3" />
-              <span className="hidden sm:inline">Give back</span>
+              <Bot className="w-3.5 h-3.5" />
             </button>
           )}
           <button
@@ -472,11 +524,13 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           ref={frameWrapRef}
           tabIndex={0}
           onPointerDown={handleFramePointerDown}
+          onPointerMove={handleFramePointerMove}
+          onPointerUp={handleFramePointerUp}
+          onPointerCancel={handleFramePointerCancel}
           onKeyDown={handleFrameKeyDown}
           onWheel={handleWheel}
           onContextMenu={(e) => { e.preventDefault(); }}
-          className="h-44 sm:h-56 relative flex items-center justify-center overflow-hidden outline-none focus:ring-1 focus:ring-indigo-500/50 touch-none"
-          title={activeTab ? (takenOver ? 'You are driving — click / type to control the page' : 'Agent is driving — click Take over to drive it yourself') : 'No live browser session'}
+          className={cn("h-44 sm:h-56 relative flex justify-center overflow-hidden outline-none focus:ring-1 focus:ring-indigo-500/50 touch-none", fitWidth ? "items-start" : "items-center")}
         >
           {!activeTab && (
             <p className="text-slate-500 text-xs px-4 text-center">No live browser session yet.</p>
@@ -493,10 +547,10 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               <p className="text-slate-500 text-[11px]">{errorMsg || 'Live stream unavailable.'}</p>
               <button
                 onClick={() => { restartStream(); }}
-                className="mt-2 px-2.5 py-1 bg-slate-700 hover:bg-slate-600 text-white rounded-md text-[11px] font-semibold transition-colors cursor-pointer inline-flex items-center gap-1"
+                className="mt-2 p-1.5 bg-slate-700 hover:bg-slate-600 text-white rounded-md transition-colors cursor-pointer"
+                title="Restart session"
               >
-                <RefreshCw className="w-3 h-3" />
-                Restart session
+                <RefreshCw className="w-3.5 h-3.5" />
               </button>
             </div>
           )}
@@ -506,7 +560,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               src={frame}
               alt="Live browser"
               draggable={false}
-              className="max-w-full max-h-full object-contain select-none"
+              className={fitWidth ? "w-full h-auto object-contain select-none" : "max-w-full max-h-full object-contain select-none"}
             />
           )}
           {/* C-LOW-14: stalled overlay — the frame below is frozen; say so
@@ -516,10 +570,10 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               <span className="text-[11px] text-amber-200">Stream stalled — showing the last frame.</span>
               <button
                 onClick={() => { restartStream(); }}
-                className="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 text-black rounded-md text-[11px] font-semibold transition-colors cursor-pointer inline-flex items-center gap-1 flex-shrink-0"
+                className="p-1.5 bg-amber-500 hover:bg-amber-400 text-black rounded-md transition-colors cursor-pointer flex-shrink-0"
+                title="Restart"
               >
-                <RefreshCw className="w-3 h-3" />
-                Restart
+                <RefreshCw className="w-3.5 h-3.5" />
               </button>
             </div>
           )}
@@ -536,26 +590,25 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               value={typeText}
               onChange={(e) => { setTypeText(e.target.value); }}
               onKeyDown={(e) => { if (e.key === 'Enter') void handleType(); }}
-              placeholder="Type into the page…"
               spellCheck={false}
               disabled={userInputLocked}
-              className="flex-1 min-w-0 bg-[#131722] border border-slate-700 rounded-lg px-2 py-1 text-[11px] text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-indigo-400 disabled:opacity-50"
+              className="flex-1 min-w-0 bg-[#131722] border border-slate-700 rounded-lg px-2 py-1 text-[11px] text-slate-200 focus:outline-none focus:border-indigo-400 disabled:opacity-50"
             />
             <button
               onClick={() => void handleType()}
               disabled={!typeText || userInputLocked}
-              className="px-2 py-1 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-white rounded-md text-[11px] font-semibold transition-colors cursor-pointer flex-shrink-0"
+              className="p-1.5 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-white rounded-md transition-colors cursor-pointer flex-shrink-0"
+              title="Type into the page"
             >
-              Type
+              <Send className="w-3.5 h-3.5" />
             </button>
             <button
               onClick={() => void handlePressEnter()}
               disabled={userInputLocked}
-              className="px-2 py-1 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-white rounded-md text-[11px] font-semibold transition-colors cursor-pointer flex items-center gap-1 flex-shrink-0"
+              className="p-1.5 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-white rounded-md transition-colors cursor-pointer flex-shrink-0"
               title="Press Enter on the page"
             >
-              <CornerDownLeft className="w-3 h-3" />
-              Enter
+              <CornerDownLeft className="w-3.5 h-3.5" />
             </button>
           </div>
         )}
@@ -563,12 +616,20 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     );
   }
 
+  // View mode: fullscreen + driving — the page gets the whole screen.
+  // Chrome (tab strip, toolbar, cookie banner, bottom bar) is hidden and
+  // a floating icon cluster (driving indicator, type, fit-width,
+  // give-back, exit) replaces it. Giving back or exiting fullscreen
+  // restores the chrome.
+  const isViewMode = isFullscreen && takenOver;
+
   // Fullscreen: portaled to document.body so it truly fills the viewport
   // (covers the app's bottom tab bar) regardless of any transformed
   // ancestor; Esc or the ✕/Minimize button exits.
   const fullPanel = (
     <div className={cn("flex flex-col bg-[#0b0e14]", isFullscreen ? "fixed inset-0 z-[100]" : "flex-1 min-h-0")}>
-      {/* Tab strip: one chip per live tab + new-tab button (max 4). */}
+      {/* Tab strip: one chip per live tab + new-tab button (max 4). Hidden in view mode. */}
+      {!isViewMode && (
       <div className="flex items-center gap-1 px-2 pt-2 flex-shrink-0 overflow-x-auto">
         {tabs.map((tab, i) => {
           const isActive = tab.id === activeTabId;
@@ -603,49 +664,46 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         >
           <Plus className="w-3.5 h-3.5" />
         </button>
-        {tabs.length >= MAX_LIVE_TABS && (
-          <span className="text-[11px] text-slate-500 ml-1 flex-shrink-0">4 tabs max — close one to open another</span>
-        )}
       </div>
+      )}
 
-      {/* Toolbar: URL bar + takeover controls (for the active tab) */}
+      {/* Toolbar: URL bar + takeover controls (for the active tab). Hidden in view mode. */}
+      {!isViewMode && (
       <div className="flex items-center gap-2 px-3 py-2 border-b border-slate-800 flex-shrink-0 flex-wrap">
         <Globe className="w-4 h-4 text-slate-400 flex-shrink-0" />
         <input
           value={urlInput}
           onChange={(e) => { setUrlInput(e.target.value); }}
           onKeyDown={(e) => { if (e.key === 'Enter') void handleGo(); }}
-          placeholder="https://example.com — open in the live browser"
           spellCheck={false}
-          className="flex-1 min-w-[160px] bg-[#131722] border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-indigo-400"
+          className="flex-1 min-w-[160px] bg-[#131722] border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-400"
         />
         <button
           onClick={() => void handleGo()}
           disabled={starting || !urlInput.trim()}
-          className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg text-xs font-semibold transition-colors cursor-pointer"
+          className="p-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg transition-colors cursor-pointer"
+          title={activeTab ? 'Go' : 'Start browsing'}
         >
-          {starting ? 'Opening…' : activeTab ? 'Go' : 'Start browsing'}
+          <ArrowRight className="w-4 h-4" />
         </button>
         {activeTab && !takenOver && (
           <button
             onClick={() => void handleTakeOver()}
             disabled={busy}
-            className="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-black rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
-            title="Pause the agent and drive the browser yourself"
+            className="p-1.5 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-black rounded-lg transition-colors cursor-pointer"
+            title="Take over — pause the agent and drive the browser yourself"
           >
-            <Hand className="w-3.5 h-3.5" />
-            Take over
+            <Hand className="w-4 h-4" />
           </button>
         )}
         {activeTab && takenOver && (
           <button
             onClick={() => void handleGiveBack()}
             disabled={busy}
-            className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
-            title="Resume the session so the agent can drive it again on your next message"
+            className="p-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-lg transition-colors cursor-pointer"
+            title="Give back — resume the session so the agent can drive it again on your next message"
           >
-            <Bot className="w-3.5 h-3.5" />
-            Give back to agent
+            <Bot className="w-4 h-4" />
           </button>
         )}
         {activeTab && (
@@ -659,6 +717,15 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         )}
         {activeTab && (
           <button
+            onClick={() => { setFitWidth((v) => !v); }}
+            className={cn("p-1.5 rounded-lg transition-colors cursor-pointer", fitWidth ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white")}
+            title={fitWidth ? 'Fit screen — show the whole page' : 'Fit width — fill the screen width'}
+          >
+            <StretchHorizontal className="w-4 h-4" />
+          </button>
+        )}
+        {activeTab && (
+          <button
             onClick={() => { setIsFullscreen((v) => !v); }}
             className="p-1.5 text-slate-400 hover:text-white rounded-lg transition-colors cursor-pointer"
             title={isFullscreen ? 'Exit fullscreen (Esc)' : 'Fullscreen — fill the whole screen (Esc to exit)'}
@@ -666,36 +733,95 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
           </button>
         )}
-        {activeTab && (
-          <span className={cn(
-            "inline-flex items-center gap-1.5 px-2 py-1 rounded-full text-[11px] font-semibold",
-            status === 'live' ? "bg-emerald-500/10 text-emerald-400" :
-            status === 'error' ? "bg-rose-500/10 text-rose-400" :
-            status === 'stalled' ? "bg-amber-500/10 text-amber-400" :
-            "bg-slate-500/10 text-slate-400"
-          )}>
-            <span className={cn("w-1.5 h-1.5 rounded-full", status === 'live' ? "bg-emerald-400 animate-pulse" : status === 'error' ? "bg-rose-400" : status === 'stalled' ? "bg-amber-400" : "bg-slate-400 animate-pulse")} />
-            {status === 'live' ? (takenOver ? 'You are driving' : 'Live') : status === 'error' ? 'Stream error' : status === 'stalled' ? 'Stalled' : status === 'connecting' ? 'Connecting…' : 'Idle'}
-          </span>
-        )}
       </div>
+      )}
 
       {/* Google sign-in cookie import — the reliable path when Google
           refuses to sign in inside the worker browser. Full tab only
-          (the mini panel has no room); visible with or without a tab. */}
-      <GoogleCookieImport />
+          (the mini panel has no room); visible with or without a tab.
+          Hidden in view mode. */}
+      {!isViewMode && <GoogleCookieImport />}
 
       {/* Screencast (active tab only) */}
       <div
         ref={frameWrapRef}
         tabIndex={0}
         onPointerDown={handleFramePointerDown}
+        onPointerMove={handleFramePointerMove}
+        onPointerUp={handleFramePointerUp}
+        onPointerCancel={handleFramePointerCancel}
         onKeyDown={handleFrameKeyDown}
         onWheel={handleWheel}
         onContextMenu={(e) => { e.preventDefault(); }}
-        className="flex-1 min-h-0 relative flex items-center justify-center overflow-hidden outline-none focus:ring-1 focus:ring-indigo-500/50 touch-none"
-        title={activeTab ? (takenOver ? 'You are driving — click / type to control the page' : 'Agent is driving — click Take over to drive it yourself') : 'Start a live browser session above'}
+        className={cn("flex-1 min-h-0 relative flex justify-center overflow-hidden outline-none focus:ring-1 focus:ring-indigo-500/50 touch-none", fitWidth ? "items-start" : "items-center")}
       >
+        {/* View mode: floating icon cluster — driving indicator, type,
+            fit-width, give-back, exit. The only chrome on the page. */}
+        {isViewMode && (
+          <div className="absolute top-2 right-2 z-10 flex items-center gap-1 bg-black/50 backdrop-blur-sm rounded-full px-1.5 py-1">
+            <span className="p-1 text-amber-400" title="You are driving">
+              <Hand className="w-4 h-4" />
+            </span>
+            <button
+              onClick={() => { setShowViewType((v) => !v); }}
+              className={cn("p-1 rounded-full transition-colors cursor-pointer", showViewType ? "bg-indigo-600 text-white" : "text-slate-300 hover:text-white")}
+              title="Type into the page"
+            >
+              <Keyboard className="w-4 h-4" />
+            </button>
+            <button
+              onClick={() => { setFitWidth((v) => !v); }}
+              className={cn("p-1 rounded-full transition-colors cursor-pointer", fitWidth ? "bg-indigo-600 text-white" : "text-slate-300 hover:text-white")}
+              title={fitWidth ? 'Fit screen — show the whole page' : 'Fit width — fill the screen width'}
+            >
+              <StretchHorizontal className="w-4 h-4" />
+            </button>
+            <button
+              onClick={() => void handleGiveBack()}
+              disabled={busy}
+              className="p-1 text-slate-300 hover:text-white rounded-full transition-colors cursor-pointer disabled:opacity-50"
+              title="Give back — resume the session so the agent can drive it again"
+            >
+              <Bot className="w-4 h-4" />
+            </button>
+            <button
+              onClick={() => { setIsFullscreen(false); }}
+              className="p-1 text-slate-300 hover:text-white rounded-full transition-colors cursor-pointer"
+              title="Exit fullscreen (Esc)"
+            >
+              <Minimize2 className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+        {/* View mode: floating type row (the bottom bar is hidden). */}
+        {isViewMode && showViewType && activeTab && (
+          <div className="absolute inset-x-2 bottom-2 z-10 flex items-center gap-1.5 bg-black/60 backdrop-blur-sm rounded-full px-2 py-1.5">
+            <input
+              value={typeText}
+              onChange={(e) => { setTypeText(e.target.value); }}
+              onKeyDown={(e) => { if (e.key === 'Enter') void handleType(); }}
+              spellCheck={false}
+              disabled={userInputLocked}
+              className="flex-1 min-w-0 bg-transparent px-1 text-xs text-slate-200 focus:outline-none disabled:opacity-50"
+            />
+            <button
+              onClick={() => void handleType()}
+              disabled={!typeText || userInputLocked}
+              className="p-1 text-slate-200 hover:text-white rounded-full transition-colors cursor-pointer disabled:opacity-50"
+              title="Type into the page"
+            >
+              <Send className="w-4 h-4" />
+            </button>
+            <button
+              onClick={() => void handlePressEnter()}
+              disabled={userInputLocked}
+              className="p-1 text-slate-200 hover:text-white rounded-full transition-colors cursor-pointer disabled:opacity-50"
+              title="Press Enter on the page"
+            >
+              <CornerDownLeft className="w-4 h-4" />
+            </button>
+          </div>
+        )}
         {!activeTab && (
           <div className="text-center px-6 max-w-md">
             <MousePointerClick className="w-10 h-10 text-slate-600 mx-auto mb-3" />
@@ -716,14 +842,13 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         {activeTab && status === 'error' && !frame && (
           <div className="text-center px-6 max-w-md">
             <AlertTriangle className="w-8 h-8 text-rose-400 mx-auto mb-2" />
-            <p className="text-slate-300 text-sm font-semibold mb-1">Live stream unavailable</p>
             <p className="text-slate-500 text-xs leading-relaxed">{errorMsg || 'The browser worker did not return frames.'}</p>
             <button
               onClick={() => { restartStream(); }}
-              className="mt-3 px-3 py-1.5 bg-slate-700 hover:bg-slate-600 text-white rounded-lg text-xs font-semibold transition-colors cursor-pointer inline-flex items-center gap-1.5"
+              className="mt-3 p-2 bg-slate-700 hover:bg-slate-600 text-white rounded-lg transition-colors cursor-pointer"
+              title="Restart session"
             >
-              <RefreshCw className="w-3.5 h-3.5" />
-              Restart session
+              <RefreshCw className="w-4 h-4" />
             </button>
           </div>
         )}
@@ -733,61 +858,53 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             src={frame}
             alt="Live browser"
             draggable={false}
-            className="max-w-full max-h-full object-contain select-none"
+            className={fitWidth ? "w-full h-auto object-contain select-none" : "max-w-full max-h-full object-contain select-none"}
           />
         )}
         {/* C-LOW-14: stalled overlay — the frame below is frozen; say so
             and offer Restart instead of leaving a "Live" badge on it. */}
         {status === 'stalled' && frame && (
           <div className="absolute inset-x-0 bottom-0 bg-amber-950/90 border-t border-amber-500/40 px-4 py-2.5 flex items-center justify-between gap-3">
-            <span className="text-xs text-amber-200">Stream stalled — showing the last frame. {errorMsg || ''}</span>
+            <span className="text-xs text-amber-200">Stream stalled — showing the last frame.</span>
             <button
               onClick={() => { restartStream(); }}
-              className="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-black rounded-lg text-xs font-semibold transition-colors cursor-pointer inline-flex items-center gap-1.5 flex-shrink-0"
+              className="p-1.5 bg-amber-500 hover:bg-amber-400 text-black rounded-lg transition-colors cursor-pointer flex-shrink-0"
+              title="Restart"
             >
-              <RefreshCw className="w-3.5 h-3.5" />
-              Restart
+              <RefreshCw className="w-4 h-4" />
             </button>
           </div>
         )}
       </div>
 
-      {/* Bottom bar: type box + hints */}
-      {activeTab && (
+      {/* Bottom bar: type box. Hidden in view mode (floating type row there). */}
+      {activeTab && !isViewMode && (
         <div className="flex items-center gap-2 px-3 py-2 border-t border-slate-800 flex-shrink-0 flex-wrap">
           <Keyboard className="w-4 h-4 text-slate-400 flex-shrink-0" />
           <input
             value={typeText}
             onChange={(e) => { setTypeText(e.target.value); }}
             onKeyDown={(e) => { if (e.key === 'Enter') void handleType(); }}
-            placeholder="Type into the page…"
             spellCheck={false}
             disabled={!takenOver && isAgentRunning}
-            className="flex-1 min-w-[140px] bg-[#131722] border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-indigo-400 disabled:opacity-50"
+            className="flex-1 min-w-[140px] bg-[#131722] border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-400 disabled:opacity-50"
           />
           <button
             onClick={() => void handleType()}
             disabled={!typeText || userInputLocked}
-            className="px-3 py-1.5 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-white rounded-lg text-xs font-semibold transition-colors cursor-pointer"
+            className="p-1.5 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-white rounded-lg transition-colors cursor-pointer"
+            title="Type into the page"
           >
-            Type
+            <Send className="w-4 h-4" />
           </button>
           <button
             onClick={() => void handlePressEnter()}
             disabled={userInputLocked}
-            className="px-3 py-1.5 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-white rounded-lg text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1"
+            className="p-1.5 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-white rounded-lg transition-colors cursor-pointer"
             title="Press Enter on the page (e.g. advance after typing an email)"
           >
-            <CornerDownLeft className="w-3.5 h-3.5" />
-            Enter
+            <CornerDownLeft className="w-4 h-4" />
           </button>
-          <span className="text-[11px] text-slate-500">
-            {takenOver
-              ? 'You are driving — click the page, scroll, or use your keyboard (focus the frame first).'
-              : isAgentRunning
-                ? 'Agent is driving — Take over to click/type yourself.'
-                : 'Click the frame to focus it, then type — or Take over to drive.'}
-          </span>
         </div>
       )}
     </div>
