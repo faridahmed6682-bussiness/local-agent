@@ -21,6 +21,7 @@ import { parseSseUsageChunk } from "../router/index.ts";
 import { tryRunParallelBuild, clearParallelBuildForSession } from "./parallelBuild.ts";
 import { describeImage, describeLiveView, visualQACheck, asksAboutImage } from "./vision.ts";
 import { getLiveFrame, getScreenshot } from "./browserWorker.ts";
+import { checkBrowserTaskBudget, formatBrowserTaskBudgetSpent, browserTaskProgressText, newBrowserTaskBudget, BROWSER_TASK_MAX_ROUNDS, BROWSER_TASK_LIVE_VIEW_MAX, type BrowserTaskBudget } from "./browserTaskBudget.ts";
 import { CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import {
   getChainForTask, nextAfterFailure, noteModelAttempt, recordModelSuccess, recordModelFailure,
@@ -1585,11 +1586,12 @@ function mapToolToActionStep(toolName: string, args: unknown): { kind: ActionSte
 // After a driving action in a browser-work turn the model is shown what the
 // page looks like NOW (a short live-view description attached to the tool
 // result), so it decides its next action from the visible page — Muse-like
-// driving instead of acting blind. Bounds: at most 12 driving actions and
-// 6 live views per turn, frames over ~150 KB are skipped (tokens).
+// driving instead of acting blind. Bounds: the per-task budget in
+// browserTaskBudget.ts (40 browser actions / 10 minutes per browser-work
+// task — the old flat 12-action turn cap is gone, Phase 5) and 12 live
+// views per turn; frames over ~150 KB are skipped (tokens).
 const BROWSER_DRIVE_TOOLS = new Set(['browser_goto', 'browser_click', 'browser_type', 'browser_press_key', 'browser_back', 'browser_forward', 'browser_reload', 'browser_hover', 'browser_find', 'browser_copy_text']);
-const BROWSER_DRIVE_STEP_CAP = 12;
-const LIVE_VIEW_MAX_PER_TURN = 6;
+const LIVE_VIEW_MAX_PER_TURN = BROWSER_TASK_LIVE_VIEW_MAX;
 const LIVE_VIEW_MAX_FRAME_BYTES = 150 * 1024;
 
 async function executeToolWithLiveEvents(
@@ -1599,10 +1601,16 @@ async function executeToolWithLiveEvents(
   execCtx: ToolExecutionContext
 ): Promise<Record<string, unknown>> {
   const argsObj = isRecord(callArgs) ? callArgs : {};
-  // Drive budget: a browser-work turn that already used its actions must
-  // summarize instead of looping forever on an uncooperative page.
-  if (BROWSER_DRIVE_TOOLS.has(callName) && execCtx.browserWork && (execCtx.browserDriveSteps || 0) >= BROWSER_DRIVE_STEP_CAP) {
-    return { error: `BROWSER DRIVE BUDGET USED UP: ${String(BROWSER_DRIVE_STEP_CAP)} browser actions already used this turn. Do NOT call another browser_* tool — summarize what happened in the browser so far and what is still left to do.` };
+  // Phase 5 — per-task drive budget (browserTaskBudget.ts): a
+  // browser-work task that spent its actions or its time stops cleanly
+  // and reports what it did and what is left, instead of looping
+  // forever on an uncooperative page. The user re-prompts to continue
+  // it with a fresh budget; Stop / Take over still ends it at once.
+  if (BROWSER_DRIVE_TOOLS.has(callName) && execCtx.browserWork) {
+    const budgetState = checkBrowserTaskBudget(execCtx.browserDriveSteps || 0, execCtx.browserTaskBudget);
+    if (!budgetState.allowed) {
+      return { error: formatBrowserTaskBudgetSpent(budgetState, execCtx.browserTaskBudget) };
+    }
   }
   const mapped = mapToolToActionStep(callName, argsObj);
   const stepId = `step_${String(Date.now())}_${Math.random().toString(36).slice(2, 7)}`;
@@ -1703,13 +1711,19 @@ async function executeToolWithLiveEvents(
   const durationSec = Math.max(0.1, Number(((Date.now() - startTime) / 1000).toFixed(1)));
   const hasError = Boolean(toolResult.error || toolResult.success === false);
   const errorSummary = strField(toolResult, 'error') || strField(toolResult, 'message') || mapped.detail;
+  // Phase 5 — live progress for a long browser task: a successful
+  // drive step shows where the task stands against its budget
+  // ("14/40 browser actions") in the chat step detail.
+  const doneDetail = BROWSER_DRIVE_TOOLS.has(callName) && execCtx.browserWork && !hasError
+    ? `${mapped.detail} · ${browserTaskProgressText(execCtx.browserDriveSteps || 0, execCtx.browserTaskBudget)}`
+    : mapped.detail;
 
   // Update the same step to "done" or "error"
   emitActionStep(
     sendEvent,
     mapped.kind,
     hasError ? `${mapped.label} (failed)` : mapped.label,
-    hasError ? errorSummary.slice(0, 140) : mapped.detail,
+    hasError ? errorSummary.slice(0, 140) : doneDetail,
     {
       id: stepId,
       status: hasError ? 'error' : 'done',
@@ -2812,7 +2826,10 @@ export async function streamOpenAICompatible(
 
   // STEP 15 (a): total rounds across key rotations are capped at 16 — a
   // resumed turn continues its round budget, it does not get a fresh 16.
-  const maxRounds = allowTools ? Math.max(1, 16 - (checkpoint?.roundsCompleted ?? 0)) : 1;
+  // Phase 5: a browser-work turn runs a long task (up to 40 drive
+  // actions), so it gets the task's round budget instead — 16 rounds
+  // could never spend a 40-action budget.
+  const maxRounds = allowTools ? Math.max(1, (browserWorkMode ? BROWSER_TASK_MAX_ROUNDS : 16) - (checkpoint?.roundsCompleted ?? 0)) : 1;
   for (let round = 0; round < maxRounds; round++) {
     if (checkpoint) checkpoint.roundsCompleted++;
     // Take over / Stop: never issue another tool call after the user stopped the turn.
@@ -3490,7 +3507,10 @@ export async function runGeminiAgentLoop(
   // so a stray file write is refused even here.)
   const browserWorkMode = Boolean(systemOptions.browserWork);
   // STEP 15 (a): total rounds across key rotations are capped at 16.
-  const maxRounds = allowTools ? Math.max(1, 16 - (checkpoint?.roundsCompleted ?? 0)) : 1;
+  // Phase 5: a browser-work turn runs a long task (up to 40 drive
+  // actions), so it gets the task's round budget instead — 16 rounds
+  // could never spend a 40-action budget.
+  const maxRounds = allowTools ? Math.max(1, (browserWorkMode ? BROWSER_TASK_MAX_ROUNDS : 16) - (checkpoint?.roundsCompleted ?? 0)) : 1;
 
   for (let round = 0; round < maxRounds; round++) {
     if (checkpoint) checkpoint.roundsCompleted++;
@@ -4664,6 +4684,10 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // vision-in-the-loop hook + drive-step budget in
           // executeToolWithLiveEvents apply to its browser_* calls.
           browserWork: browserWork ? { site: browserWork.site, url: browserWork.url, task: browserWork.action } : undefined,
+          // Phase 5 — the task's drive budget starts when the browser
+          // opened for it (40 actions / 10 minutes); the gate spends
+          // it, and the step detail shows the progress.
+          browserTaskBudget: browserWork ? newBrowserTaskBudget() : undefined,
           // Per-agent usage: sub-agent calls made through tools (OmO
           // planner, parallel coders, vision-in-the-loop) record their
           // tokens on this turn's ledger instead of dropping them.

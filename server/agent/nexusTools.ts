@@ -12,7 +12,7 @@ import path from 'path';
 import { Octokit } from 'octokit';
 import AdmZip from 'adm-zip';
 import { pushFilesToGitHub, resolveGitHubToken, sanitizeRepoPath } from './githubPush.ts';
-import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, isPoolFullError, liveFindText, livePageText, getLiveSessionCookies } from './browserWorker.ts';
+import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, isPoolFullError, liveFindText, livePageText, getLiveSessionCookies, adoptLiveSession, livePermissionLabel } from './browserWorker.ts';
 import { searchWeb, formatSearchResults } from './webSearch.ts';
 import { chatOnce, codingChain } from './llmClient.ts';
 import { verifyLive } from './modelChain.ts';
@@ -2024,11 +2024,15 @@ async function execBrowserGoto(args: ToolArgs, execCtx?: LiveExecCtx): Promise<T
     const active = tabs.find((t) => t.id === execCtx?.liveSessionId);
     if (active && !newTab) {
       // Existing behaviour: navigate the active tab in place.
-      await liveAction(active.id, 'goto', { url });
+      const result = await liveAction(active.id, 'goto', { url });
       active.url = url;
       if (execCtx) execCtx.liveSessionUrl = url;
       const n = tabs.indexOf(active) + 1;
-      return { success: true, message: `Navigated live browser tab ${String(n)} to ${url}.`, liveSessionId: active.id, liveSessionUrl: url, liveTab: n, liveTabCount: tabs.length };
+      // Phase 5: a navigation can open a popup or leave a permission
+      // request waiting — surface both instead of losing them.
+      const notes = await surfaceLiveResult(result, execCtx, active.id);
+      const suffix = notes.length > 0 ? ` ${notes.join(' ')}` : '';
+      return { success: true, message: `Navigated live browser tab ${String(n)} to ${url}.${suffix}`, liveSessionId: active.id, liveSessionUrl: url, liveTab: n, liveTabCount: tabs.length };
     }
     // A new tab (first tab, or new_tab=true): the worker pool holds 4.
     if (tabs.length >= MAX_LIVE_TABS) return { error: POOL_FULL_ERROR };
@@ -2055,14 +2059,18 @@ async function execBrowserClick(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
       // Selector clicks must go through the worker's /action endpoint
       // (page.click(selector)); liveInput drops the selector and would
       // click (0,0) instead.
-      await liveAction(id, 'click', { selector: toolString(args.selector), button: toolString(args.button, 'left') });
-      return { success: true, message: `Clicked ${toolString(args.selector)} in live browser tab ${String(liveTabNumber(execCtx, tab))}.`, liveSessionId: id };
+      const result = await liveAction(id, 'click', { selector: toolString(args.selector), button: toolString(args.button, 'left') });
+      const notes = await surfaceLiveResult(result, execCtx, id);
+      const suffix = notes.length > 0 ? ` ${notes.join(' ')}` : '';
+      return { success: true, message: `Clicked ${toolString(args.selector)} in live browser tab ${String(liveTabNumber(execCtx, tab))}.${suffix}`, liveSessionId: id };
     }
     const x = Number(args.x);
     const y = Number(args.y);
     if (!Number.isFinite(x) || !Number.isFinite(y)) return { error: 'browser_click needs x + y viewport coordinates (or a selector).' };
-    await liveInput(id, { type: 'click', x, y, button: toolString(args.button, 'left') });
-    return { success: true, message: `Clicked (${String(x)}, ${String(y)}) in live browser tab ${String(liveTabNumber(execCtx, tab))}.`, liveSessionId: id };
+    const result = await liveInput(id, { type: 'click', x, y, button: toolString(args.button, 'left') });
+    const notes = await surfaceLiveResult(result, execCtx, id);
+    const suffix = notes.length > 0 ? ` ${notes.join(' ')}` : '';
+    return { success: true, message: `Clicked (${String(x)}, ${String(y)}) in live browser tab ${String(liveTabNumber(execCtx, tab))}.${suffix}`, liveSessionId: id };
   } catch (err: unknown) {
     return { error: errMsg(err) };
   }
@@ -2079,11 +2087,15 @@ async function execBrowserType(args: ToolArgs, execCtx?: LiveExecCtx): Promise<T
       // Selector typing must go through /action (page.fill(selector));
       // liveInput drops the selector and would type into whatever is
       // focused (or nothing).
-      await liveAction(id, 'type', { selector: toolString(args.selector), text });
-    } else {
-      await liveInput(id, { type: 'type', text });
+      const result = await liveAction(id, 'type', { selector: toolString(args.selector), text });
+      const notes = await surfaceLiveResult(result, execCtx, id);
+      const suffix = notes.length > 0 ? ` ${notes.join(' ')}` : '';
+      return { success: true, message: `Typed ${String(text.length)} chars in live browser tab ${String(liveTabNumber(execCtx, tab))}.${suffix}`, liveSessionId: id };
     }
-    return { success: true, message: `Typed ${String(text.length)} chars in live browser tab ${String(liveTabNumber(execCtx, tab))}.`, liveSessionId: id };
+    const result = await liveInput(id, { type: 'type', text });
+    const notes = await surfaceLiveResult(result, execCtx, id);
+    const suffix = notes.length > 0 ? ` ${notes.join(' ')}` : '';
+    return { success: true, message: `Typed ${String(text.length)} chars in live browser tab ${String(liveTabNumber(execCtx, tab))}.${suffix}`, liveSessionId: id };
   } catch (err: unknown) {
     return { error: errMsg(err) };
   }
@@ -2096,8 +2108,10 @@ async function execBrowserPressKey(args: ToolArgs, execCtx?: LiveExecCtx): Promi
   const key = toolString(args.key, '').trim();
   if (!key) return { error: 'browser_press_key needs a key (e.g. "Enter").' };
   try {
-    await liveInput(id, { type: 'key', key });
-    return { success: true, message: `Pressed ${key} in live browser tab ${String(liveTabNumber(execCtx, tab))}.`, liveSessionId: id };
+    const result = await liveInput(id, { type: 'key', key });
+    const notes = await surfaceLiveResult(result, execCtx, id);
+    const suffix = notes.length > 0 ? ` ${notes.join(' ')}` : '';
+    return { success: true, message: `Pressed ${key} in live browser tab ${String(liveTabNumber(execCtx, tab))}.${suffix}`, liveSessionId: id };
   } catch (err: unknown) {
     return { error: errMsg(err) };
   }
@@ -2131,6 +2145,62 @@ function liveResultField(result: unknown, name: string): unknown {
   return undefined;
 }
 
+/** Phase 5 — surface what a live action/input caused, as note lines to
+ * append to the tool message:
+ * - Popups the call opened: adopted as new tabs (the agent drives them
+ *   with `tab: N`, like any tab it opened itself). A popup the tab cap
+ *   refuses stays listed on its opener — the note says to close a tab
+ *   first instead of silently losing it.
+ * - Permission requests still waiting on the page: the note names what
+ *   the page wants and tells the model the USER answers it in the
+ *   Browser tab — the agent never decides Allow/Deny itself.
+ * The opener tab id is the tab the call ran on (its popups belong to
+ * it for the S18-H8 owner check inside adoptLiveSession). */
+async function surfaceLiveResult(
+  result: unknown,
+  execCtx: LiveExecCtx | undefined,
+  openerId: string,
+): Promise<string[]> {
+  const notes: string[] = [];
+  const opened = liveResultField(result, 'popupsOpened');
+  if (Array.isArray(opened)) {
+    for (const p of opened) {
+      if (!isRecord(p)) continue;
+      const popupId = typeof p.sessionId === 'string' ? p.sessionId : '';
+      const popupUrl = typeof p.url === 'string' ? p.url : '';
+      if (!popupId) continue;
+      const tabs = liveTabList(execCtx);
+      if (tabs.length >= MAX_LIVE_TABS) {
+        notes.push(`A popup opened (${popupUrl || popupId}) but all ${String(MAX_LIVE_TABS)} live tabs are open — close a tab in the Browser tab first, then switch to it.`);
+        continue;
+      }
+      try {
+        const adopted = await adoptLiveSession(popupId, openerId, ownerKeyForPairing(execCtx?.pairingId ?? null));
+        tabs.push({ id: adopted.id, url: adopted.url });
+        const n = tabs.length;
+        notes.push(`A popup opened as live browser tab ${String(n)} (${adopted.url || popupUrl || popupId}) — pass tab: ${String(n)} to any browser_* tool to switch to it.`);
+      } catch (err: unknown) {
+        notes.push(`A popup opened (${popupUrl || popupId}) but it could not be adopted as a tab (${errMsg(err)}).`);
+      }
+    }
+  }
+  const waiting = liveResultField(result, 'pendingPermissions');
+  if (Array.isArray(waiting) && waiting.length > 0) {
+    const kinds = waiting
+      .filter((w): w is Record<string, unknown> => isRecord(w))
+      .map((w) => {
+        const type = typeof w.type === 'string' ? w.type : '';
+        const origin = typeof w.origin === 'string' && w.origin ? ` on ${w.origin}` : '';
+        return `${livePermissionLabel(type)} permission${origin}`;
+      })
+      .filter((k) => k.length > 0);
+    if (kinds.length > 0) {
+      notes.push(`The page is asking for ${kinds.join(', ')} — it is waiting for the user to Allow or Deny it in the Browser tab. Do NOT decide it yourself; tell the user plainly and keep working on anything that does not need it.`);
+    }
+  }
+  return notes;
+}
+
 /** Shared back/forward/reload executor: run the worker action, sync the
  * tab's URL from the result, and say plainly where the tab landed.
  * A no-op (already at the first/latest page) is a success with a clear
@@ -2155,16 +2225,20 @@ async function execBrowserNavigate(
     const where = typeof url === 'string' && url ? url : 'the current page';
     const out: ToolResult = { success: true, message: '', liveSessionId: id };
     if (typeof url === 'string' && url) out.liveSessionUrl = url;
+    // Phase 5: a reload can open a popup or leave a permission request
+    // waiting — surface both instead of losing them.
+    const notes = await surfaceLiveResult(result, execCtx, id);
+    const suffix = notes.length > 0 ? ` ${notes.join(' ')}` : '';
     if (action === 'back') {
       out.message = navigated
-        ? `Went back in live browser tab ${String(n)} to ${where}.`
-        : `Live browser tab ${String(n)} is already at the first page — nothing to go back to.`;
+        ? `Went back in live browser tab ${String(n)} to ${where}.${suffix}`
+        : `Live browser tab ${String(n)} is already at the first page — nothing to go back to.${suffix}`;
     } else if (action === 'forward') {
       out.message = navigated
-        ? `Went forward in live browser tab ${String(n)} to ${where}.`
-        : `Live browser tab ${String(n)} is already at the latest page — nothing to go forward to.`;
+        ? `Went forward in live browser tab ${String(n)} to ${where}.${suffix}`
+        : `Live browser tab ${String(n)} is already at the latest page — nothing to go forward to.${suffix}`;
     } else {
-      out.message = `Reloaded live browser tab ${String(n)} (${where}).`;
+      out.message = `Reloaded live browser tab ${String(n)} (${where}).${suffix}`;
     }
     return out;
   } catch (err: unknown) {
@@ -2192,14 +2266,18 @@ async function execBrowserHover(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
   const id = tab.id;
   try {
     if (args.selector) {
-      await liveAction(id, 'hover', { selector: toolString(args.selector) });
-      return { success: true, message: `Hovered ${toolString(args.selector)} in live browser tab ${String(liveTabNumber(execCtx, tab))}.`, liveSessionId: id };
+      const result = await liveAction(id, 'hover', { selector: toolString(args.selector) });
+      const notes = await surfaceLiveResult(result, execCtx, id);
+      const suffix = notes.length > 0 ? ` ${notes.join(' ')}` : '';
+      return { success: true, message: `Hovered ${toolString(args.selector)} in live browser tab ${String(liveTabNumber(execCtx, tab))}.${suffix}`, liveSessionId: id };
     }
     const x = Number(args.x);
     const y = Number(args.y);
     if (!Number.isFinite(x) || !Number.isFinite(y)) return { error: 'browser_hover needs x + y viewport coordinates (or a selector).' };
-    await liveAction(id, 'hover', { x, y });
-    return { success: true, message: `Hovered (${String(x)}, ${String(y)}) in live browser tab ${String(liveTabNumber(execCtx, tab))}.`, liveSessionId: id };
+    const result = await liveAction(id, 'hover', { x, y });
+    const notes = await surfaceLiveResult(result, execCtx, id);
+    const suffix = notes.length > 0 ? ` ${notes.join(' ')}` : '';
+    return { success: true, message: `Hovered (${String(x)}, ${String(y)}) in live browser tab ${String(liveTabNumber(execCtx, tab))}.${suffix}`, liveSessionId: id };
   } catch (err: unknown) {
     return { error: errMsg(err) };
   }

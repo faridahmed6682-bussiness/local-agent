@@ -77,6 +77,11 @@ export interface ToolExecutionContext {
    * executeToolWithLiveEvents — a turn without this marker never pays
    * for a live view. */
   browserWork?: { site: string; url: string; task: string };
+  /** Phase 5 — per-task drive budget (browserTaskBudget.ts): set by the
+   * orchestrator when a browser-work turn opens the browser. The drive
+   * gate in executeToolWithLiveEvents spends it (40 actions / 10 min
+   * per task); a turn without it uses the same defaults. */
+  browserTaskBudget?: { maxActions: number; maxMs: number; startedAtMs: number };
   /** Auto-vision ("live view") calls used this browser-work turn. */
   liveViewCount?: number;
   /** Browser driving actions (goto/click/type/press_key) used this turn. */

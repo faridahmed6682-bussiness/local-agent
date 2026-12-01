@@ -926,6 +926,137 @@ export async function setLiveSessionCookies(
   };
 }
 
+// ---------------------------------------------------------------------------
+// Phase 5 — long tasks: popups + permission prompts. The worker adopts a
+// popup as its own live session (same context — no pool context spent)
+// and holds a page's permission calls until the user answers; the site
+// proxies both, and registers an adopted popup under the opener's owner
+// (S18-H8) so the panel and the agent can drive it like any other tab.
+// ---------------------------------------------------------------------------
+
+export interface LivePopup {
+  sessionId: string;
+  url: string;
+  title: string;
+}
+
+export interface LivePermissionRequest {
+  id: string;
+  type: string;
+  origin: string;
+}
+
+/** Short label for a permission type (agent message + panel banner
+ * share the wording — the panel keeps its own copy; this is the
+ * server-side one). */
+export function livePermissionLabel(type: string): string {
+  if (type === 'geolocation') return 'location';
+  if (type === 'camera') return 'camera';
+  if (type === 'microphone') return 'microphone';
+  if (type === 'camera+microphone') return 'camera and microphone';
+  if (type === 'notifications') return 'notifications';
+  return type || 'permission';
+}
+
+/** GET /api/live/:id/popups — popups this tab adopted (each a live
+ * session of its own). Read-only, like history. */
+export async function listLivePopups(sessionId: string): Promise<LivePopup[]> {
+  const cfg = getWorkerConfig();
+  if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  if (!sessionId) throw new Error('listLivePopups needs a session id.');
+  const body = await workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/popups`, {}, 15000);
+  const list: unknown[] = isRecord(body) && Array.isArray(body.popups) ? body.popups : [];
+  return list
+    .filter((p: unknown): p is Record<string, unknown> => isRecord(p))
+    .map((p) => ({
+      sessionId: strField(p, 'sessionId') || '',
+      url: strField(p, 'url') || '',
+      title: strField(p, 'title') || '',
+    }))
+    .filter((p) => p.sessionId !== '');
+}
+
+/** GET /api/live/:id/permissions — permission requests still waiting
+ * on the page. Read-only, like history. */
+export async function listLivePermissions(sessionId: string): Promise<LivePermissionRequest[]> {
+  const cfg = getWorkerConfig();
+  if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  if (!sessionId) throw new Error('listLivePermissions needs a session id.');
+  const body = await workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/permissions`, {}, 15000);
+  const list: unknown[] = isRecord(body) && Array.isArray(body.permissions) ? body.permissions : [];
+  return list
+    .filter((p: unknown): p is Record<string, unknown> => isRecord(p))
+    .map((p) => ({
+      id: strField(p, 'id') || '',
+      type: strField(p, 'type') || '',
+      origin: strField(p, 'origin') || '',
+    }))
+    .filter((p) => p.id !== '');
+}
+
+/** POST /api/live/:id/permissions {requestId, allow} — the user's
+ * Allow/Deny answer (never the agent's). */
+export async function decideLivePermission(
+  sessionId: string,
+  requestId: string,
+  allow: boolean,
+): Promise<{ requestId: string; allowed: boolean; resolved: boolean }> {
+  const cfg = getWorkerConfig();
+  if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  if (!sessionId) throw new Error('decideLivePermission needs a session id.');
+  if (!requestId) throw new Error('decideLivePermission needs a request id.');
+  const body = await workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/permissions`, {
+    method: 'POST',
+    body: JSON.stringify({ requestId, allow }),
+  }, 30000);
+  return {
+    requestId: strField(body, 'requestId') || requestId,
+    allowed: isRecord(body) ? Boolean(body.allowed) : allow,
+    resolved: isRecord(body) ? Boolean(body.resolved) : false,
+  };
+}
+
+/** GET /api/live/:id — one session's worker status (id + url). Used to
+ * verify an adopted popup really exists before registering it. Throws
+ * a 404 (isWorkerSessionGoneError) when the session is gone. */
+export async function getLiveSessionStatus(sessionId: string): Promise<{ id: string; url?: string }> {
+  const cfg = getWorkerConfig();
+  if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  if (!sessionId) throw new Error('getLiveSessionStatus needs a session id.');
+  const body = await workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}`, {}, 15000);
+  return { id: strField(body, 'sessionId') || sessionId, url: strField(body, 'url') };
+}
+
+/** Register an adopted popup session under the opener's owner so the
+ * panel and the agent can drive it like any other tab. The opener must
+ * belong to this owner (the HTTP route checks it first; the agent path
+ * checks it here), the per-pairing tab cap applies (a popup at a full
+ * cap is refused with the tab-limit error — the popup stays listed on
+ * the opener and can be adopted after closing a tab), and the session
+ * must exist on the worker (a gone popup is a 404, never a phantom
+ * tab). */
+export async function adoptLiveSession(
+  sessionId: string,
+  openerSessionId: string,
+  ownerKey?: string,
+): Promise<{ id: string; url?: string }> {
+  const owner = ownerKey || 'legacy';
+  if (!sessionId) throw new Error('adoptLiveSession needs a popup session id.');
+  if (!openerSessionId) throw new Error('adoptLiveSession needs the opener session id.');
+  // S18-H8: only the opener's owner may adopt its popup.
+  if (!canAccessLiveSession(openerSessionId, owner)) {
+    throw new Error('This live browser session belongs to another browser.');
+  }
+  const cap = owner === 'legacy' ? LIVE_CAP_LEGACY : LIVE_CAP_OTHER;
+  const liveCount = await liveSessionCountFor(owner);
+  if (liveCount >= cap) {
+    throw new Error(`Live browser tab limit reached (${String(cap)} open tabs for this browser) — close a tab first.`);
+  }
+  const status = await getLiveSessionStatus(sessionId);
+  liveSessionOwners.set(sessionId, { owner, createdAtMs: Date.now() });
+  return { id: status.id, url: status.url };
+}
+
 /** POST /api/search {q} — the worker's 11-leg web search (Tavily → … →
  * DuckDuckGo → Wikipedia). Returns [] when unconfigured or on any error —
  * callers fall back to opening a search page in the live browser. */
