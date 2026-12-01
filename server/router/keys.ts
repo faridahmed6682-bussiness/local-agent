@@ -26,7 +26,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
 import { classifyRateLimit, limitLabel, parseRetryAfter, type RateLimitKind } from '../agent/modelChain.ts';
-import { disableKey, getKeyState, isKeyOverDailyBudget, isProjectOverDailyBudget, recordKeyFailure, recordKeySuccess, setProjectId, INVALID_KEY_MESSAGE, type KeyStateView } from '../agent/keyState.ts';
+import { disableKey, getKeyState, getKeyLease, isKeyOverDailyBudget, isProjectOverDailyBudget, recordKeyFailure, recordKeySuccess, setProjectId, INVALID_KEY_MESSAGE, type KeyStateView } from '../agent/keyState.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const KEYS_FILE = path.join(DATA_DIR, 'router-keys.json');
@@ -206,10 +206,10 @@ async function persistedOverlay(
  * listRouterKeys already drops disabled + over-budget keys, so the gate
  * mirrors selection exactly. Cooldown-parked keys still count — they go
  * live again when the park expires, and routeChatCompletion tries them. */
-export async function hasAnyRouterKey(): Promise<boolean> {
+export async function hasAnyRouterKey(leaseHolder?: string): Promise<boolean> {
   await loadKeys();
   for (const p of ['gemini', 'groq', 'openrouter'] as RouterProvider[]) {
-    if ((await listRouterKeys(p)).length > 0) return true;
+    if ((await listRouterKeys(p, { leaseHolder })).length > 0) return true;
   }
   return false;
 }
@@ -350,7 +350,7 @@ export async function removeRouterKey(id: string): Promise<boolean> {
  * routeChatCompletion iterates this list so every key is tried for one
  * model before the chain drops to the next model. Values are never exposed
  * outside the server; this is a server-internal accessor. */
-export async function listRouterKeys(provider: RouterProvider): Promise<RouterKey[]> {
+export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHolder?: string }): Promise<RouterKey[]> {
   await loadKeys();
   const now = Date.now();
   const out: RouterKey[] = [];
@@ -419,6 +419,13 @@ export async function listRouterKeys(provider: RouterProvider): Promise<RouterKe
     const state = await getKeyState(k.provider, k.key).catch(() => null);
     if (state?.status === 'disabled') continue;
     if (state?.projectId) k.projectId = state.projectId;
+    // Phase 6: a live lease reserves the key for its holder — drop keys
+    // leased to another holder (or to anyone, when no holder is given).
+    // A key leased to the given holder stays: it is this caller's own
+    // reservation (a parallel coder's pinned key). Without this, a run
+    // holding every key would read as keyless and fail its own calls.
+    const lease = await getKeyLease(k.provider, k.key).catch(() => null);
+    if (lease && lease.holder !== opts?.leaseHolder) continue;
     selectable.push(k);
   }
   selectable.sort((a, b) => (a.cooldownUntil > now ? 1 : 0) - (b.cooldownUntil > now ? 1 : 0) || a.uses - b.uses);

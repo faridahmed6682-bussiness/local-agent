@@ -32,6 +32,15 @@ export interface RouterChatRequest {
    * key id.
    */
   pinKeyId?: string;
+  /**
+   * Phase 6: the lease holder this request runs under (a parallel
+   * coder's run id, e.g. `parallel-build:<sessionId>`). Keys leased to
+   * this holder stay selectable for this request — they are the caller's
+   * own reservation; keys leased to anyone else are dropped by
+   * listRouterKeys. Absent for ordinary (non-parallel) requests, for
+   * which any leased key reads as reserved.
+   */
+  leaseHolder?: string;
 }
 
 const PROVIDER_ENDPOINTS: Record<RouterProvider, string> = {

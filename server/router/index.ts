@@ -252,7 +252,9 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // NO KEYS AT ALL: answer immediately in Bengali and point at the Keys
   // tab. Never rotate through keyless providers and never surface a
   // misleading "trying <next model>" error (live QA 2026-11-27).
-  if (!(await hasAnyRouterKey())) {
+  // Phase 6: the gate takes the request's lease holder, so a parallel
+  // run holding every key still sees its own keys as selectable.
+  if (!(await hasAnyRouterKey(req.leaseHolder))) {
     const err: any = new Error(NO_PROVIDER_KEYS_MESSAGE);
     err.code = NO_PROVIDER_KEYS_CODE;
     throw err;
@@ -270,7 +272,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // pre-filtered OUT, so they can no longer burn attempts.
   const keyedProviders = new Set<RouterProvider>();
   for (const p of ['gemini', 'groq', 'openrouter'] as RouterProvider[]) {
-    if ((await listRouterKeys(p)).length) keyedProviders.add(p);
+    if ((await listRouterKeys(p, { leaseHolder: req.leaseHolder })).length) keyedProviders.add(p);
   }
   const ordered: string[] = [];
   const seenModels = new Set<string>();
@@ -304,10 +306,13 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   for (const chainModel of ordered) {
     model = chainModel;
     const provider = providerOfModel(model);
-    const keysForModel = await listRouterKeys(provider);
+    const keysForModel = await listRouterKeys(provider, { leaseHolder: req.leaseHolder });
     if (!keysForModel.length) continue;
     // Parallel-build key pin: a worker's sticky key is tried FIRST for
     // models of its provider, then the rest in normal order (deduped).
+    // Phase 6: a pin leased to another holder never reaches this list
+    // (listRouterKeys drops it), so the pin falls through to the other
+    // keys; a pin leased to THIS request's holder stays first.
     // Failover below is untouched — a 429 on the pinned key rotates to the
     // next key, same model.
     const pinKeyId = req.pinKeyId;
