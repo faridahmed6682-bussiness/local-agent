@@ -2102,6 +2102,38 @@ export async function sessionHasPriorBuild(sessionId: string | undefined): Promi
   }
 }
 
+// Fresh-session isolation (2026-12-02): the workspace context note for a
+// turn describes ONLY the current session's preview file — never the shared
+// projects/index.html. Every build used to be mirrored to that shared file
+// (deployHtmlFile), so the old code's [sessionPreviewTarget,
+// 'projects/index.html'] candidates leaked the PREVIOUS session's site into
+// every new chat: the injected "FIRST inspect the existing file with
+// view_file" note made the model read the old site (wasted tokens) before
+// building anything new. A fresh session has no prior build, so it gets no
+// note at all; a session WITH a prior build still gets its own file noted,
+// so same-chat modify keeps working. The no-session path is unchanged:
+// the target IS 'projects/index.html' there. baseDir is injectable so
+// tests can point it at a temp workspace.
+export async function collectSessionWorkspaceNotes(
+  sessionId: string | undefined,
+  baseDir: string = process.cwd(),
+): Promise<string[]> {
+  const target = sessionId
+    ? `projects/${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
+    : 'projects/index.html';
+  const notes: string[] = [];
+  const abs = path.resolve(baseDir, target);
+  try {
+    const stat = await fs.stat(abs);
+    if (stat.isFile() && stat.size > 40) {
+      const head = await fs.readFile(abs, 'utf-8').then((c) => c.slice(0, 600)).catch(() => '');
+      const titleMatch = head.match(/<title>([^<]+)<\/title>/i);
+      notes.push(`- ${target} exists (${String(stat.size)} bytes${titleMatch ? `, title: "${titleMatch[1].trim()}"` : ''})`);
+    }
+  } catch { /* file missing — fresh session, no note */ }
+  return notes;
+}
+
 // STEP 15 (d): reference-website scrape cap — 6,000 chars of Jina Reader
 // markdown (~1,200 tokens at ~5 chars/token for markdown, ~1,500 at the
 // 1-token-per-4-chars estimate; was 14,000 chars / ~2,750 tokens). Jina
@@ -4072,18 +4104,12 @@ export async function handleOrchestratedChat(
   // must not see it — it tells the model to inspect/modify workspace files.
   if (!browserWork) {
     try {
-      const contextNotes: string[] = [];
-      for (const candidate of Array.from(new Set([sessionPreviewTarget, 'projects/index.html']))) {
-        const absCandidate = path.resolve(process.cwd(), candidate);
-        try {
-          const stat = await fs.stat(absCandidate);
-          if (stat.isFile() && stat.size > 40) {
-            const previewHead = await fs.readFile(absCandidate, 'utf-8').then(c => c.slice(0, 600)).catch(() => '');
-            const titleMatch = previewHead.match(/<title>([^<]+)<\/title>/i);
-            contextNotes.push(`- ${candidate} exists (${String(stat.size)} bytes${titleMatch ? `, title: "${titleMatch[1].trim()}"` : ''})`);
-          }
-        } catch { /* file missing */ }
-      }
+      // Fresh-session isolation: the note covers ONLY this session's preview
+      // file (collectSessionWorkspaceNotes) — the shared projects/index.html
+      // is never consulted, so a new chat starts with no prior-build context
+      // and the model builds fresh instead of reading the previous session's
+      // site first.
+      const contextNotes = await collectSessionWorkspaceNotes(sessionId);
       if (contextNotes.length > 0) {
         lastMessage += `\n\n[ACTIVE SESSION WORKSPACE CONTEXT]:
 Existing live preview file(s):

@@ -652,9 +652,9 @@ export async function runParallelCoders(opts: {
       });
     }
 
-    // Preview fix: every .html write calls deployHtmlFile(), which always
-    // overwrites the global + session index.html with THAT file's content —
-    // so the last HTML part written would hijack the live preview (e.g.
+    // Preview fix: every .html write calls deployHtmlFile(), which
+    // overwrites the session index.html with THAT file's content — so the
+    // last HTML part written would hijack the live preview (e.g.
     // shop.html's content served as index.html). After the merge, re-deploy
     // the real index page's own content (kept from the merge, not re-read
     // from disk — the disk copy was already overwritten) so the preview shows

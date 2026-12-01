@@ -497,14 +497,11 @@ async function startServer() {
       return res.status(404).send('Project file not found');
     }
 
-    // If file doesn't exist or is empty, try global projects/index.html
-    try {
-      const fallbackPath = path.join(process.cwd(), 'projects', 'index.html');
-      const fbStat = await fs.stat(fallbackPath);
-      if (fbStat.size > 20) {
-        res.sendFile(fallbackPath); return;
-      }
-    } catch { /* fallback missing — render built-in ready page */ }
+    // Fresh-session isolation (2026-12-02): NO fallback to the shared
+    // projects/index.html here. A missing projects/<session>/index.html
+    // used to serve the previous session's site, so a new chat's preview
+    // showed old code. A missing build now renders the built-in ready
+    // page below instead.
     res.send(`<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="UTF-8"><script src="https://cdn.tailwindcss.com"></script></head>

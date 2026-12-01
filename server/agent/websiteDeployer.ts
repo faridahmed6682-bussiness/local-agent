@@ -657,11 +657,11 @@ self.addEventListener('fetch', (event) => {
     const projectsDir = path.resolve(process.cwd(), 'projects');
     await fs.mkdir(projectsDir, { recursive: true });
 
-    // Always deploy to global projects/
-    await fs.writeFile(path.join(projectsDir, 'index.html'), enrichedHtml, 'utf-8');
-    await fs.writeFile(path.join(projectsDir, 'manifest.webmanifest'), manifestContent, 'utf-8');
-    await fs.writeFile(path.join(projectsDir, 'sw.js'), swContent, 'utf-8');
-
+    // Fresh-session isolation (2026-12-02): session builds write ONLY to
+    // the session dir. The old code ALWAYS mirrored every build to the
+    // shared projects/index.html, so the previous session's site leaked
+    // into every new chat (preview + agent context). The global copies
+    // are written only for the legacy no-session path.
     let targetUrl = '/projects/index.html';
     let targetPath = 'projects/index.html';
 
@@ -677,6 +677,10 @@ self.addEventListener('fetch', (event) => {
 
       targetUrl = `/projects/${safeSessionId}/index.html`;
       targetPath = `projects/${safeSessionId}/index.html`;
+    } else {
+      await fs.writeFile(path.join(projectsDir, 'index.html'), enrichedHtml, 'utf-8');
+      await fs.writeFile(path.join(projectsDir, 'manifest.webmanifest'), manifestContent, 'utf-8');
+      await fs.writeFile(path.join(projectsDir, 'sw.js'), swContent, 'utf-8');
     }
 
     return { 

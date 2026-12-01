@@ -1776,7 +1776,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                       const blob = new Blob([currentSessionHtml], { type: 'text/html;charset=utf-8' });
                       window.open(URL.createObjectURL(blob), '_blank');
                     } else {
-                      window.open(previewUrl || '/projects/index.html', '_blank');
+                      window.open(previewUrl || (currentSessionId ? `/${sessionIndexPath}` : '/projects/index.html'), '_blank');
                     }
                   }}
                   className="p-1.5 text-slate-400 hover:text-white rounded-lg transition-colors"
@@ -1881,7 +1881,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                       key={`mob-url-${String(previewKey)}`}
                       ref={previewIframeRef}
                       onLoad={() => { sendAnnotationModeToPreview(annotationMode); }}
-                      src={previewUrl || '/projects/index.html'}
+                      src={previewUrl || (currentSessionId ? `/${sessionIndexPath}` : '/projects/index.html')}
                       className="w-full h-full border-none bg-white pt-4"
                       title="Mobile Preview"
                       sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
@@ -1904,7 +1904,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     key={`desk-url-${String(previewKey)}`}
                     ref={previewIframeRef}
                     onLoad={() => { sendAnnotationModeToPreview(annotationMode); }}
-                    src={previewUrl || '/projects/index.html'}
+                    src={previewUrl || (currentSessionId ? `/${sessionIndexPath}` : '/projects/index.html')}
                     className="w-full h-full border-none bg-white"
                     title="Live Preview"
                     sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"

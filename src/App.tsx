@@ -1143,7 +1143,12 @@ export default function App() {
     setCurrentSessionTitle('New Canvas');
     setCurrentSessionHtml(null);
     setCachedBuild(null);
-    setPreviewUrl(`${window.location.origin}/projects/index.html?t=${String(Date.now())}`);
+    // Fresh-session isolation (2026-12-02): a new chat starts with NO
+    // preview URL — the old code pointed it at the shared
+    // /projects/index.html, so the new chat's preview showed the previous
+    // session's site. The empty state shows until the first build sets a
+    // session-scoped preview URL.
+    setPreviewUrl('');
     setMessages([]);
     setError(null);
     setActivityLogs([]);
@@ -2223,7 +2228,7 @@ export default function App() {
                       const blob = new Blob([currentSessionHtml], { type: 'text/html;charset=utf-8' });
                       window.open(URL.createObjectURL(blob), '_blank');
                     } else {
-                      window.open(previewUrl || '/projects/index.html', '_blank');
+                      window.open(previewUrl || (currentSessionId ? `/projects/${currentSessionId}/index.html` : '/projects/index.html'), '_blank');
                     }
                   }}
                   className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-all"
@@ -2289,7 +2294,7 @@ export default function App() {
                   ) : (
                     <iframe 
                       key={`mob-url-${String(previewKey)}`}
-                      src={previewUrl || '/projects/index.html'} 
+                      src={previewUrl || (currentSessionId ? `/projects/${currentSessionId}/index.html` : '/projects/index.html')} 
                       className="w-full h-full border-none bg-white pt-5" 
                       title={`Mobile Preview - ${currentSessionTitle}`}
                       sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
@@ -2308,7 +2313,7 @@ export default function App() {
                 ) : (
                   <iframe 
                     key={`desk-url-${String(previewKey)}`}
-                    src={previewUrl || '/projects/index.html'} 
+                    src={previewUrl || (currentSessionId ? `/projects/${currentSessionId}/index.html` : '/projects/index.html')} 
                     className="w-full h-full border-none bg-white" 
                     title={`Live Preview - ${currentSessionTitle}`}
                     sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
