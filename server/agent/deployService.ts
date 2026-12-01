@@ -70,13 +70,26 @@ function parseServiceIdFromHook(hookUrl: string): string | null {
   return m ? m[0] : null;
 }
 
+/** Narrow an `unknown` JSON value to a string-keyed record. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+/** Read a string field off an `unknown` JSON value; `undefined` otherwise. */
+function stringField(value: unknown, key: string): string | undefined {
+  if (!isRecord(value)) return undefined;
+  const v = value[key];
+  return typeof v === 'string' ? v : undefined;
+}
+
 async function triggerRenderHook(hookUrl: string): Promise<{ deployId?: string }> {
   const res = await fetch(hookUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(30_000) });
   const text = await res.text();
-  if (!res.ok) throw new Error(`Render deploy hook failed (HTTP ${res.status}): ${text.slice(0, 200)}`);
-  let body: any = {};
+  if (!res.ok) throw new Error(`Render deploy hook failed (HTTP ${String(res.status)}): ${text.slice(0, 200)}`);
+  let body: unknown = {};
   try { body = JSON.parse(text); } catch { /* ignore */ }
-  return { deployId: body?.deploy?.id || body?.id || undefined };
+  const deploy = isRecord(body) ? body.deploy : undefined;
+  return { deployId: stringField(deploy, 'id') || stringField(body, 'id') || undefined };
 }
 
 async function pollRenderDeploy(serviceId: string, deployId: string, apiKey: string): Promise<'live' | 'failed' | 'timeout'> {
@@ -89,8 +102,9 @@ async function pollRenderDeploy(serviceId: string, deployId: string, apiKey: str
         signal: AbortSignal.timeout(30_000),
       });
       if (!res.ok) continue;
-      const body: any = await res.json();
-      const status = body?.deploy?.status || body?.status || '';
+      const body: unknown = await res.json();
+      const deploy = isRecord(body) ? body.deploy : undefined;
+      const status = stringField(deploy, 'status') || stringField(body, 'status') || '';
       if (status === 'live') return 'live';
       if (['build_failed', 'update_failed', 'deactivated'].includes(status)) return 'failed';
     } catch {
@@ -107,8 +121,10 @@ async function fetchRenderServiceUrl(serviceId: string, apiKey: string): Promise
       signal: AbortSignal.timeout(30_000),
     });
     if (!res.ok) return null;
-    const body: any = await res.json();
-    return body?.service?.serviceDetails?.url || null;
+    const body: unknown = await res.json();
+    const service = isRecord(body) ? body.service : undefined;
+    const details = isRecord(service) ? service.serviceDetails : undefined;
+    return stringField(details, 'url') || null;
   } catch {
     return null;
   }
@@ -130,7 +146,7 @@ export function resolveProjectDir(sessionId?: string): string {
     // through) — sanitize like memory.ts safeSessionId so '..' / '/' can
     // never escape projects/, then assert containment before any
     // stat/write/collect on the result.
-    const safe = String(sessionId).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const safe = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
     const resolved = path.join(projectsDir, safe);
     if (!isPathInside(projectsDir, resolved)) {
       throw new Error('Invalid session id — resolved project dir escapes projects/.');
@@ -140,7 +156,7 @@ export function resolveProjectDir(sessionId?: string): string {
   return projectsDir;
 }
 
-export async function startDeploy(opts: {
+export function startDeploy(opts: {
   sessionId?: string;
   repo: string;
   branch?: string;
@@ -164,7 +180,7 @@ export async function startDeploy(opts: {
     Object.assign(job, patch, { updatedAt: new Date().toISOString() });
   };
 
-  (async () => {
+  void (async () => {
     try {
       // ---- 1. Build check -------------------------------------------------
       const repoInput = (opts.repo || '').trim();
@@ -216,7 +232,7 @@ export async function startDeploy(opts: {
         repo: push.repoUrl.split('github.com/')[1] || repoName,
         repoUrl: push.repoUrl,
         commitUrl: push.commitUrl,
-        message: `Pushed ${push.filesPushed} file(s) to GitHub.${skipped.length ? ` Skipped ${skipped.length} large file(s).` : ''}`,
+        message: `Pushed ${String(push.filesPushed)} file(s) to GitHub.${skipped.length ? ` Skipped ${String(skipped.length)} large file(s).` : ''}`,
       });
 
       // ---- 3. Render deploy ------------------------------------------------
@@ -263,8 +279,8 @@ export async function startDeploy(opts: {
           liveUrl: liveUrl || undefined,
         });
       }
-    } catch (err: any) {
-      const msg = err?.message || String(err);
+    } catch (err) {
+      const msg = stringField(err, 'message') || String(err);
       if (/GitHub is not connected/.test(msg)) {
         update({
           stage: 'setup-needed',
@@ -281,5 +297,5 @@ export async function startDeploy(opts: {
     }
   })();
 
-  return job;
+  return Promise.resolve(job);
 }
