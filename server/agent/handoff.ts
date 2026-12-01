@@ -1,0 +1,528 @@
+// Handoff between the app (Nexus-ai6) and this site, via Firestore.
+//
+// The app and the site share the SAME conversation shapes (see
+// docs/CHAT_AGENT_SITE.md — verbatim app shapes):
+//   conversation { id, title, createdAtMs, updatedAtMs, isScheduled }
+//   message      { id, text, role, toolLabel?, createdAtMs }
+//   role is USER | ASSISTANT | TOOL
+// Merge rules: upsert by id; updatedAtMs wins for conversations; messages
+// are immutable.
+//
+// This module consumes W2's durableMemory.ts through the exact signatures
+// in the design doc. The durable-memory module may not exist yet (W2 works
+// in parallel), so it is loaded with a dynamic import behind a variable
+// specifier: when the module is absent (or a function is missing) the
+// matching operation falls back to local-only behaviour and never throws.
+// Once W2's module lands, the same import resolves it with no change here.
+//
+// Local side: the site's existing chat JSON format (server/agent/memory.ts):
+// data/chats/<session>.json, read through listChats()/loadChat(). memory.ts
+// exports no writer for an arbitrary message list (saveChatTurn only
+// appends one user+assistant pair), so continueInSite writes the file
+// directly in the exact StoredChat shape — same directory, same filename
+// rule, same JSON — and the result opens through the existing
+// GET /api/chats/:id route. Nothing about the local format is invented.
+//
+// Role mapping (local ChatMessage only has 'user' | 'model'):
+//   cloud USER -> local 'user'; cloud ASSISTANT -> local 'model';
+//   cloud TOOL -> local 'model' with "[<toolLabel>] " prefixed to the text
+//   (the label is dropped when absent). Local 'user' -> cloud USER and
+//   local 'model' -> cloud ASSISTANT on the way back up.
+import fs from 'fs/promises';
+import path from 'path';
+import { listChats, loadChat } from './memory.ts';
+import type { ChatMessage, StoredChat } from './memory.ts';
+
+// ---------------------------------------------------------------------------
+// Cloud shapes (verbatim app shapes)
+// ---------------------------------------------------------------------------
+export type CloudRole = 'USER' | 'ASSISTANT' | 'TOOL';
+
+export interface CloudConversation {
+  id: string;
+  title: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  isScheduled: boolean;
+}
+
+export interface CloudMessage {
+  id: string;
+  text: string;
+  role: string;
+  toolLabel?: string;
+  createdAtMs: number;
+}
+
+export type ConversationSource = 'cloud' | 'local' | 'both';
+
+export interface MergedConversation extends CloudConversation {
+  /** Where this row is known: cloud only, local only, or both. */
+  source: ConversationSource;
+  /**
+   * Local message count when the conversation exists locally, else 0 —
+   * the cloud conversation list carries no per-conversation count, so a
+   * cloud-only row reports 0 until it is continued into a local session.
+   */
+  messageCount: number;
+}
+
+export interface ContinueResult {
+  sessionId: string;
+  title: string;
+  messageCount: number;
+}
+
+export interface SyncResult {
+  synced: boolean;
+  conversationUpserted: boolean;
+  messagesUpserted: number;
+  messagesSkipped: number;
+  error?: string;
+}
+
+export interface HandoffStatus {
+  mode: 'local' | 'cloud';
+  configured: boolean;
+  uidLinked: boolean;
+  uid: string | null;
+  counts: {
+    facts: number;
+    conversations: number;
+    localConversations: number;
+    cloudConversations: number;
+  };
+  lastSyncAtMs: number | null;
+}
+
+/** Error with an HTTP status for the routes layer (never a secret). */
+export class HandoffError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'HandoffError';
+    this.status = status;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// W2 durableMemory access — dynamic import + per-function fallback
+// ---------------------------------------------------------------------------
+interface DurableStatus {
+  mode: 'local' | 'cloud';
+  configured: boolean;
+  uidLinked: boolean;
+  uid: string | null;
+  counts: { facts: number; conversations: number };
+  lastSyncAtMs: number | null;
+}
+
+interface DurableMemoryClient {
+  isCloudEnabled: () => boolean;
+  getStatus: () => Promise<DurableStatus>;
+  listCloudConversations: () => Promise<CloudConversation[]>;
+  getCloudMessages: (conversationId: string) => Promise<CloudMessage[]>;
+  upsertCloudConversation: (conv: CloudConversation) => Promise<void>;
+  upsertCloudMessage: (conversationId: string, msg: CloudMessage) => Promise<void>;
+}
+
+/** Variable specifier on purpose: tsc must not fail while W2's module does
+ * not exist yet, and the import must resolve it once it lands. */
+const DURABLE_MEMORY_SPEC = './durableMemory.ts';
+
+let cachedClient: DurableMemoryClient | null = null;
+
+function isFn(v: unknown): v is (...args: never[]) => unknown {
+  return typeof v === 'function';
+}
+
+/**
+ * Load W2's durableMemory module when present. Every function is checked
+ * individually, so a partially-landed module still works: missing pieces
+ * fall back to local-only behaviour (empty lists, no-op writes, cloud
+ * reported as disabled). Never throws.
+ */
+async function loadDurableMemory(): Promise<DurableMemoryClient | null> {
+  if (cachedClient) return cachedClient;
+  let mod: Record<string, unknown>;
+  try {
+    mod = (await import(DURABLE_MEMORY_SPEC)) as Record<string, unknown>;
+  } catch {
+    return null; // module not there yet — local-only mode
+  }
+  if (!mod || typeof mod !== 'object') return null;
+  const client: DurableMemoryClient = {
+    isCloudEnabled: () =>
+      isFn(mod.isCloudEnabled) ? Boolean((mod.isCloudEnabled as () => unknown)()) : false,
+    getStatus: async () => {
+      if (!isFn(mod.getStatus)) {
+        return {
+          mode: 'local' as const,
+          configured: false,
+          uidLinked: false,
+          uid: null,
+          counts: { facts: 0, conversations: 0 },
+          lastSyncAtMs: null,
+        };
+      }
+      return (mod.getStatus as () => Promise<DurableStatus>)();
+    },
+    listCloudConversations: async () =>
+      isFn(mod.listCloudConversations)
+        ? ((await (mod.listCloudConversations as () => Promise<unknown>)()) as CloudConversation[])
+        : [],
+    getCloudMessages: async (conversationId: string) =>
+      isFn(mod.getCloudMessages)
+        ? ((await (mod.getCloudMessages as (id: string) => Promise<unknown>)(conversationId)) as CloudMessage[])
+        : [],
+    upsertCloudConversation: async (conv: CloudConversation) => {
+      if (isFn(mod.upsertCloudConversation)) {
+        await (mod.upsertCloudConversation as (c: CloudConversation) => Promise<void>)(conv);
+      }
+    },
+    upsertCloudMessage: async (conversationId: string, msg: CloudMessage) => {
+      if (isFn(mod.upsertCloudMessage)) {
+        await (mod.upsertCloudMessage as (id: string, m: CloudMessage) => Promise<void>)(conversationId, msg);
+      }
+    },
+  };
+  cachedClient = client;
+  return client;
+}
+
+/** True when the durable-memory module is present AND reports cloud on. */
+async function cloudAvailable(): Promise<boolean> {
+  try {
+    const client = await loadDurableMemory();
+    return client ? client.isCloudEnabled() : false;
+  } catch {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Local chat file helpers (mirror of server/agent/memory.ts — it exports
+// no writer for an arbitrary message list, so the same filename rule and
+// directory are reproduced here; the StoredChat JSON shape is unchanged).
+// ---------------------------------------------------------------------------
+const CHATS_DIR = path.resolve(process.cwd(), 'data', 'chats');
+
+function safeSessionId(sessionId: string): string {
+  return (sessionId || 'default').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80) || 'default';
+}
+
+function chatPath(sessionId: string): string {
+  return path.join(CHATS_DIR, `${safeSessionId(sessionId)}.json`);
+}
+
+async function writeLocalChat(chat: StoredChat): Promise<void> {
+  await fs.mkdir(CHATS_DIR, { recursive: true });
+  await fs.writeFile(chatPath(chat.id), JSON.stringify(chat, null, 2), 'utf-8');
+}
+
+// ---------------------------------------------------------------------------
+// Shape mapping
+// ---------------------------------------------------------------------------
+function cloudToLocalMessage(m: CloudMessage): ChatMessage {
+  if (m.role === 'USER') return { role: 'user', text: m.text || '', at: m.createdAtMs };
+  if (m.role === 'TOOL') {
+    const label = (m.toolLabel || '').trim();
+    return { role: 'model', text: label ? `[${label}] ${m.text || ''}` : m.text || '', at: m.createdAtMs };
+  }
+  return { role: 'model', text: m.text || '', at: m.createdAtMs };
+}
+
+/** FNV-1a 32-bit hash, hex — stable id for a local message (local
+ * messages carry no id). Deterministic per (role, text, timestamp), so a
+ * re-sync upserts the same cloud document id instead of duplicating. */
+function hashText(s: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+function localToCloudMessage(m: ChatMessage): CloudMessage {
+  return {
+    id: `site-${m.at}-${hashText(`${m.role}\n${m.text}`)}`,
+    text: m.text,
+    role: m.role === 'user' ? 'USER' : 'ASSISTANT',
+    createdAtMs: m.at,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Exported pure mappers (unit-testable without cloud)
+// ---------------------------------------------------------------------------
+/** Site StoredChat → cloud conversation document (exact field names). */
+export function siteChatToCloudConversation(chat: StoredChat): CloudConversation {
+  return {
+    id: chat.id,
+    title: chat.title,
+    createdAtMs: chat.createdAt,
+    updatedAtMs: chat.updatedAt,
+    isScheduled: false,
+  };
+}
+
+/** Site ChatMessage → cloud message document with an explicit id. No
+ * toolLabel key is present (site messages carry none). */
+export function siteMessageToCloudMessage(m: ChatMessage, id: string): CloudMessage {
+  return {
+    id,
+    text: m.text,
+    role: m.role === 'user' ? 'USER' : 'ASSISTANT',
+    createdAtMs: m.at,
+  };
+}
+
+/** Cloud conversation + messages → site StoredChat (round-trips
+ * siteChatToCloudConversation / siteMessageToCloudMessage). */
+export function cloudConversationToSiteChat(conv: CloudConversation, messages: CloudMessage[]): StoredChat {
+  return {
+    id: conv.id,
+    title: conv.title,
+    createdAt: conv.createdAtMs,
+    updatedAt: conv.updatedAtMs,
+    messages: messages.map(cloudToLocalMessage),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 1. Merged conversation list
+// ---------------------------------------------------------------------------
+/**
+ * Cloud conversations merged with the local listChats() rows, deduped by
+ * id, newest first. Cloud fields win for a row known in both places (the
+ * cloud is the shared source of truth; updatedAtMs decides). Never throws:
+ * on a cloud failure the local list is returned on its own.
+ */
+export async function listCloudConversations(): Promise<MergedConversation[]> {
+  const local = await listChats().catch(() => []);
+  const localById = new Map(local.map((c) => [c.id, c]));
+
+  let cloud: CloudConversation[] = [];
+  try {
+    if (await cloudAvailable()) {
+      const client = await loadDurableMemory();
+      cloud = (await client?.listCloudConversations()) ?? [];
+    }
+  } catch {
+    cloud = [];
+  }
+
+  const out: MergedConversation[] = [];
+  const seen = new Set<string>();
+  for (const c of cloud) {
+    seen.add(c.id);
+    const l = localById.get(c.id);
+    out.push({
+      id: c.id,
+      title: c.title || 'Untitled chat',
+      createdAtMs: c.createdAtMs,
+      updatedAtMs: c.updatedAtMs,
+      isScheduled: c.isScheduled === true,
+      source: l ? 'both' : 'cloud',
+      messageCount: l ? l.messageCount : 0,
+    });
+  }
+  for (const l of local) {
+    if (seen.has(l.id)) continue;
+    out.push({
+      id: l.id,
+      title: l.title || 'Untitled chat',
+      createdAtMs: l.updatedAt,
+      updatedAtMs: l.updatedAt,
+      isScheduled: false,
+      source: 'local',
+      messageCount: l.messageCount,
+    });
+  }
+  out.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Continue a cloud conversation in a local site session
+// ---------------------------------------------------------------------------
+/**
+ * Fetch a cloud conversation + its messages and write them into a local
+ * site session (data/chats/<session>.json, StoredChat shape) so the site's
+ * chat pipeline continues it. Returns the session to open.
+ *
+ * - targetSessionId (from the POST body) names the local session; when
+ *   omitted the cloud conversation id is used.
+ * - When the conversation already exists locally and local is
+ *   newer-or-equal by updatedAtMs, the existing session is returned
+ *   without overwriting it.
+ * - When a different local chat already uses a requested target session
+ *   id, this fails (409) rather than overwriting someone else's chat.
+ * - Throws HandoffError (404 cloud conversation not found, 503 cloud not
+ *   configured, 409 target session taken). Callers (routes) map it to HTTP.
+ */
+export async function continueInSite(
+  cloudId: string,
+  targetSessionId?: string,
+): Promise<ContinueResult> {
+  const cleanCloudId = (cloudId || '').trim();
+  if (!cleanCloudId) throw new HandoffError(400, 'Conversation id is required.');
+  if (!(await cloudAvailable())) {
+    throw new HandoffError(503, 'Cloud memory is not configured.');
+  }
+  const client = await loadDurableMemory();
+  if (!client) throw new HandoffError(503, 'Cloud memory is not configured.');
+
+  const cloudList = await client.listCloudConversations();
+  const cloud = cloudList.find((c) => c.id === cleanCloudId);
+  if (!cloud) throw new HandoffError(404, 'Cloud conversation not found.');
+
+  const target = safeSessionId(targetSessionId && targetSessionId.trim() ? targetSessionId : cleanCloudId);
+  const sameId = target === safeSessionId(cleanCloudId);
+
+  const existing = await loadChat(target);
+  if (existing) {
+    if (sameId && existing.updatedAt >= cloud.updatedAtMs) {
+      // Local copy is newer-or-equal: keep it, do not overwrite.
+      return { sessionId: existing.id, title: existing.title, messageCount: existing.messages.length };
+    }
+    if (!sameId) {
+      throw new HandoffError(409, 'A local chat already uses that session id.');
+    }
+    // Same id and cloud is newer: fall through and overwrite with cloud.
+  }
+
+  const cloudMessages = await client.getCloudMessages(cleanCloudId);
+  const sorted = [...cloudMessages].sort((a, b) => a.createdAtMs - b.createdAtMs);
+  // Local history is capped at 500 messages (same invariant as
+  // saveChatTurn in memory.ts): keep the newest 500 on import.
+  const kept = sorted.slice(-500);
+  const chat: StoredChat = {
+    id: target,
+    title: cloud.title || 'Untitled chat',
+    createdAt: cloud.createdAtMs,
+    updatedAt: cloud.updatedAtMs,
+    messages: kept.map(cloudToLocalMessage),
+  };
+  await writeLocalChat(chat);
+  return { sessionId: chat.id, title: chat.title, messageCount: chat.messages.length };
+}
+
+// ---------------------------------------------------------------------------
+// 3. Sync one local site session up to the cloud
+// ---------------------------------------------------------------------------
+/**
+ * Write a local session's conversation + any messages not yet in the cloud,
+ * in the app's exact shapes, via W2's upsert functions. Best-effort: never
+ * throws — cloud disabled, session missing, or any failure resolves to a
+ * result with synced: false and a plain error message (no secrets).
+ *
+ * Merge rules applied: a conversation upsert is skipped when the cloud row
+ * is newer than the local one; a message is upserted only when its derived
+ * id is absent from the cloud (messages are immutable, upsert by id).
+ */
+export async function syncSiteTurnToCloud(sessionId: string): Promise<SyncResult> {
+  const empty: SyncResult = {
+    synced: false,
+    conversationUpserted: false,
+    messagesUpserted: 0,
+    messagesSkipped: 0,
+  };
+  try {
+    const safeId = safeSessionId(sessionId || '');
+    const chat = await loadChat(safeId);
+    if (!chat) return { ...empty, error: 'Local chat not found.' };
+    if (!(await cloudAvailable())) {
+      return { ...empty, error: 'Cloud memory is not configured.' };
+    }
+    const client = await loadDurableMemory();
+    if (!client) return { ...empty, error: 'Cloud memory is not configured.' };
+
+    // Conversation: skip when the cloud row is newer (updatedAtMs wins).
+    let isScheduled = false;
+    let conversationUpserted = false;
+    const cloudList = await client.listCloudConversations();
+    const cloudExisting = cloudList.find((c) => c.id === chat.id);
+    if (cloudExisting) {
+      isScheduled = cloudExisting.isScheduled === true;
+      if (cloudExisting.updatedAtMs > chat.updatedAt) {
+        // Cloud is newer — do not clobber it, but messages below may
+        // still be new on the cloud side, so continue to the message pass.
+      } else {
+        await client.upsertCloudConversation({
+          id: chat.id,
+          title: chat.title || 'Untitled chat',
+          createdAtMs: chat.createdAt,
+          updatedAtMs: chat.updatedAt,
+          isScheduled,
+        });
+        conversationUpserted = true;
+      }
+    } else {
+      await client.upsertCloudConversation({
+        id: chat.id,
+        title: chat.title || 'Untitled chat',
+        createdAtMs: chat.createdAt,
+        updatedAtMs: chat.updatedAt,
+        isScheduled: false,
+      });
+      conversationUpserted = true;
+    }
+
+    // Messages: upsert only ids the cloud does not have yet.
+    const cloudMessages = await client.getCloudMessages(chat.id);
+    const cloudIds = new Set(cloudMessages.map((m) => m.id));
+    let messagesUpserted = 0;
+    let messagesSkipped = 0;
+    for (let i = 0; i < chat.messages.length; i++) {
+      const msg = localToCloudMessage(chat.messages[i]);
+      if (cloudIds.has(msg.id)) {
+        messagesSkipped++;
+        continue;
+      }
+      await client.upsertCloudMessage(chat.id, msg);
+      messagesUpserted++;
+    }
+    return { synced: true, conversationUpserted, messagesUpserted, messagesSkipped };
+  } catch (e) {
+    const message = e instanceof Error ? e.message : 'Sync failed.';
+    return { ...empty, error: message };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Status for GET /api/handoff/status
+// ---------------------------------------------------------------------------
+/** Cloud enabled?, uid linked?, counts. Never throws. */
+export async function getHandoffStatus(): Promise<HandoffStatus> {
+  const local = await listChats().catch(() => []);
+  const fallback: HandoffStatus = {
+    mode: 'local',
+    configured: false,
+    uidLinked: false,
+    uid: null,
+    counts: { facts: 0, conversations: 0, localConversations: local.length, cloudConversations: 0 },
+    lastSyncAtMs: null,
+  };
+  try {
+    const client = await loadDurableMemory();
+    if (!client || !client.isCloudEnabled()) return fallback;
+    const s = await client.getStatus();
+    return {
+      mode: s.mode,
+      configured: s.configured,
+      uidLinked: s.uidLinked,
+      uid: s.uid,
+      counts: {
+        facts: s.counts.facts,
+        conversations: s.counts.conversations,
+        localConversations: local.length,
+        cloudConversations: s.counts.conversations,
+      },
+      lastSyncAtMs: s.lastSyncAtMs,
+    };
+  } catch {
+    return fallback;
+  }
+}
