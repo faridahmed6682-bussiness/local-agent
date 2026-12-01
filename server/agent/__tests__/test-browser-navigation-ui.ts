@@ -74,7 +74,13 @@ check('nav buttons carry no label text (icon-only)', () => {
 });
 
 check('nav buttons use the ArrowLeft / ArrowRight / RotateCw icons', () => {
-  assertPresent(PANEL, "ArrowLeft, RotateCw } from 'lucide-react'", 'lucide-react import');
+  // The import line grows as later phases add icons — assert the three
+  // nav icons are imported, not the exact tail of the line.
+  const importMatch = PANEL.match(/import \{([^}]+)\} from 'lucide-react'/);
+  assert.ok(importMatch, 'lucide-react import not found in LiveBrowserPanel.tsx');
+  for (const icon of ['ArrowLeft', 'ArrowRight', 'RotateCw']) {
+    assert.ok(importMatch[1].includes(icon), `lucide-react import must include ${icon}`);
+  }
   assertPresent(PANEL, '<ArrowLeft className="w-4 h-4" />', 'full toolbar back icon');
   assertPresent(PANEL, '<ArrowRight className="w-4 h-4" />', 'full toolbar forward icon');
   assertPresent(PANEL, '<RotateCw className="w-4 h-4" />', 'full toolbar reload icon');
