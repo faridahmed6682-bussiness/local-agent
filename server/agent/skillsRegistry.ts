@@ -5332,6 +5332,2358 @@ export const CODING_SKILLS_REGISTRY: SkillDefinition[] = [
 4. Free models only; no keys or secrets in code, logs, or chat.
 5. Full verbatim text: server/agent/skills/voltagent/webhook-engineer/SKILL.md — read it with view_file before following this skill.`
   },
+  {
+    name: '3d-web-experience',
+    category: 'aitmpl',
+    description: 'Expert in building 3D experiences for the web - Three.js, React Three Fiber, Spline, WebGL, and interactive 3D scenes.',
+    triggers: ['3d web experience', 'experience', 'expert', 'building', 'experiences', 'three', 'react'],
+    instructions: `# Expert in building 3D experiences for the web - Three.js, React Three Fiber, Spline, WebGL, and interactive 3D scenes.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/3d-web-experience/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'abc-xyz-segmentation',
+    category: 'aitmpl',
+    description: 'Segment a SKU portfolio on value (ABC) and demand variability (XYZ), produce the 9-box with a planning policy per cell, and reallocate planner attention accordingly.',
+    triggers: ['abc xyz segmentation', 'segmentation', 'segment', 'portfolio', 'value', 'demand', 'variability'],
+    instructions: `# Segment a SKU portfolio on value (ABC) and demand variability (XYZ), produce the 9-box with a planning policy per cell, and reallocate planner attention accordingly.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/abc-xyz-segmentation/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'academic-cv-builder',
+    category: 'aitmpl',
+    description: 'Format CVs for academic positions, including publications, grants, teaching, and research experience.',
+    triggers: ['academic cv builder', 'academic', 'builder', 'format', 'positions', 'including', 'publications'],
+    instructions: `# Format CVs for academic positions, including publications, grants, teaching, and research experience.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/academic-cv-builder/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'accessibility-auditor',
+    category: 'aitmpl',
+    description: 'Web accessibility specialist for WCAG compliance, ARIA implementation, and inclusive design.',
+    triggers: ['accessibility auditor', 'accessibility', 'auditor', 'specialist', 'compliance', 'implementation', 'inclusive'],
+    instructions: `# Web accessibility specialist for WCAG compliance, ARIA implementation, and inclusive design.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/accessibility-auditor/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'agent-management',
+    category: 'aitmpl',
+    description: 'Create, manage, and orchestrate AI agents using the AI Maestro CLI.',
+    triggers: ['agent management', 'agent', 'management', 'manage', 'orchestrate', 'agents', 'maestro'],
+    instructions: `# Create, manage, and orchestrate AI agents using the AI Maestro CLI.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/agent-management/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'agent-messaging',
+    category: 'aitmpl',
+    description: 'Send and receive cryptographically signed messages between AI agents using the Agent Messaging Protocol (AMP).',
+    triggers: ['agent messaging', 'agent', 'messaging', 'receive', 'cryptographically', 'signed', 'messages'],
+    instructions: `# Send and receive cryptographically signed messages between AI agents using the Agent Messaging Protocol (AMP).
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/agent-messaging/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'app-builder',
+    category: 'aitmpl',
+    description: 'Main application building orchestrator. Creates full-stack applications from natural language requests.',
+    triggers: ['app builder', 'builder', 'application', 'building', 'orchestrator', 'full-stack', 'applications'],
+    instructions: `# Main application building orchestrator. Creates full-stack applications from natural language requests.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/app-builder/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'app-store-optimization',
+    category: 'aitmpl',
+    description: 'Complete App Store Optimization (ASO) toolkit for researching, optimizing, and tracking mobile app performance on Apple App Store and Google Play Store',
+    triggers: ['app store optimization', 'store', 'optimization', 'complete', 'toolkit', 'researching', 'optimizing'],
+    instructions: `# Complete App Store Optimization (ASO) toolkit for researching, optimizing, and tracking mobile app performance on Apple App Store and Google Play Store
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/app-store-optimization/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'backend-to-frontend-handoff-docs',
+    category: 'aitmpl',
+    description: 'Create API handoff documentation for frontend developers.',
+    triggers: ['backend to frontend handoff docs', 'backend', 'frontend', 'handoff', 'docs', 'documentation', 'developers'],
+    instructions: `# Create API handoff documentation for frontend developers.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/backend-to-frontend-handoff-docs/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'brand-guidelines-anthropic',
+    category: 'aitmpl',
+    description: 'Applies Anthropic\'s official brand colors and typography to any sort of artifact that may benefit from having Anthropic\'s look-and-feel.',
+    triggers: ['brand guidelines anthropic', 'brand', 'guidelines', 'anthropic', 'applies', 'official', 'colors'],
+    instructions: `# Applies Anthropic's official brand colors and typography to any sort of artifact that may benefit from having Anthropic's look-and-feel.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/brand-guidelines-anthropic/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'brand-guidelines-community',
+    category: 'aitmpl',
+    description: 'Applies Anthropic\'s official brand colors and typography to any sort of artifact that may benefit from having Anthropic\'s look-and-feel.',
+    triggers: ['brand guidelines community', 'brand', 'guidelines', 'community', 'applies', 'anthropic', 'official'],
+    instructions: `# Applies Anthropic's official brand colors and typography to any sort of artifact that may benefit from having Anthropic's look-and-feel.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/brand-guidelines-community/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'browser-extension-builder',
+    category: 'aitmpl',
+    description: 'Expert in building browser extensions that solve real problems - Chrome, Firefox, and cross-browser extensions.',
+    triggers: ['browser extension builder', 'browser', 'extension', 'builder', 'expert', 'building', 'extensions'],
+    instructions: `# Expert in building browser extensions that solve real problems - Chrome, Firefox, and cross-browser extensions.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/browser-extension-builder/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'busybox-on-windows',
+    category: 'aitmpl',
+    description: 'How to use a Win32 build of BusyBox to run many of the standard UNIX command line tools on Windows.',
+    triggers: ['busybox on windows', 'busybox', 'windows', 'standard', 'command', 'tools'],
+    instructions: `# How to use a Win32 build of BusyBox to run many of the standard UNIX command line tools on Windows.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/busybox-on-windows/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'c4-architecture',
+    category: 'aitmpl',
+    description: 'Generate architecture documentation using C4 model Mermaid diagrams.',
+    triggers: ['c4 architecture', 'architecture', 'generate', 'documentation', 'model', 'mermaid', 'diagrams'],
+    instructions: `# Generate architecture documentation using C4 model Mermaid diagrams.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/c4-architecture/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'capa-officer',
+    category: 'aitmpl',
+    description: 'Senior CAPA Officer specialist for managing Corrective and Preventive Actions within Quality Management Systems.',
+    triggers: ['capa officer', 'capa', 'officer', 'senior', 'specialist', 'managing', 'corrective'],
+    instructions: `# Senior CAPA Officer specialist for managing Corrective and Preventive Actions within Quality Management Systems.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/capa-officer/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'career-changer-translator',
+    category: 'aitmpl',
+    description: 'Translate skills from one industry to another and identify transferable skills for career pivots.',
+    triggers: ['career changer translator', 'career', 'changer', 'translator', 'translate', 'industry', 'identify'],
+    instructions: `# Translate skills from one industry to another and identify transferable skills for career pivots.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/career-changer-translator/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'ceo-advisor',
+    category: 'aitmpl',
+    description: 'Executive leadership guidance for strategic decision-making, organizational development, and stakeholder management.',
+    triggers: ['ceo advisor', 'advisor', 'executive', 'leadership', 'guidance', 'strategic', 'decision-making'],
+    instructions: `# Executive leadership guidance for strategic decision-making, organizational development, and stakeholder management.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/ceo-advisor/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'cf-crawl',
+    category: 'aitmpl',
+    description: 'Crawl entire websites using Cloudflare Browser Rendering /crawl API.',
+    triggers: ['cf crawl', 'crawl', 'entire', 'websites', 'cloudflare', 'browser', 'rendering'],
+    instructions: `# Crawl entire websites using Cloudflare Browser Rendering /crawl API.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/cf-crawl/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'claude-d3js-skill',
+    category: 'aitmpl',
+    description: 'Creating interactive data visualisations using d3.js.',
+    triggers: ['claude d3js skill', 'claude', 'd3js', 'skill', 'creating', 'interactive', 'visualisations'],
+    instructions: `# Creating interactive data visualisations using d3.js.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/claude-d3js-skill/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'commit',
+    category: 'aitmpl',
+    description: 'Create commit messages following Sentry conventions.',
+    triggers: ['commit', 'commit', 'messages', 'following', 'sentry', 'conventions'],
+    instructions: `# Create commit messages following Sentry conventions.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/commit/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'competitive-ads-extractor',
+    category: 'aitmpl',
+    description: 'Extracts and analyzes competitors\' ads from ad libraries (Facebook, LinkedIn, etc.) to understand what messaging, problems, and creative approaches are working.',
+    triggers: ['competitive ads extractor', 'competitive', 'extractor', 'extracts', 'analyzes', 'competitors', 'libraries'],
+    instructions: `# Extracts and analyzes competitors' ads from ad libraries (Facebook, LinkedIn, etc.) to understand what messaging, problems, and creative approaches are working.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/competitive-ads-extractor/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'competitor-alternatives',
+    category: 'aitmpl',
+    description: 'When the user wants to create competitor comparison or alternative pages for SEO and sales enablement.',
+    triggers: ['competitor alternatives', 'competitor', 'alternatives', 'comparison', 'alternative', 'pages', 'sales'],
+    instructions: `# When the user wants to create competitor comparison or alternative pages for SEO and sales enablement.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/competitor-alternatives/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'content-creator',
+    category: 'aitmpl',
+    description: 'Create SEO-optimized marketing content with consistent brand voice.',
+    triggers: ['content creator', 'content', 'creator', 'seo-optimized', 'marketing', 'consistent', 'brand'],
+    instructions: `# Create SEO-optimized marketing content with consistent brand voice.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/content-creator/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'content-research-writer',
+    category: 'aitmpl',
+    description: 'Assists in writing high-quality content by conducting research, adding citations, improving hooks, iterating on outlines, and providing real-time feedback on each section.',
+    triggers: ['content research writer', 'content', 'research', 'writer', 'assists', 'writing', 'high-quality'],
+    instructions: `# Assists in writing high-quality content by conducting research, adding citations, improving hooks, iterating on outlines, and providing real-time feedback on each section.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/content-research-writer/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'copy-editing',
+    category: 'aitmpl',
+    description: 'When the user wants to edit, review, or improve existing marketing copy.',
+    triggers: ['copy editing', 'copy', 'editing', 'review', 'improve', 'existing', 'marketing'],
+    instructions: `# When the user wants to edit, review, or improve existing marketing copy.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/copy-editing/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'copywriting',
+    category: 'aitmpl',
+    description: 'When the user wants to write, rewrite, or improve marketing copy for any page — including homepage, landing pages, pricing pages, feature pages, about pages, or product pages.',
+    triggers: ['copywriting', 'copywriting', 'write', 'rewrite', 'improve', 'marketing', 'including'],
+    instructions: `# When the user wants to write, rewrite, or improve marketing copy for any page — including homepage, landing pages, pricing pages, feature pages, about pages, or product pages.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/copywriting/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'cover-letter-generator',
+    category: 'aitmpl',
+    description: 'Create personalized, compelling cover letters from a resume and job description.',
+    triggers: ['cover letter generator', 'cover', 'letter', 'generator', 'personalized', 'compelling', 'letters'],
+    instructions: `# Create personalized, compelling cover letters from a resume and job description.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/cover-letter-generator/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'create-pr',
+    category: 'aitmpl',
+    description: 'Create pull requests following Sentry conventions.',
+    triggers: ['create pr', 'create', 'following', 'sentry', 'conventions'],
+    instructions: `# Create pull requests following Sentry conventions.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/create-pr/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'creative-portfolio-resume',
+    category: 'aitmpl',
+    description: 'Balance visual design with ATS compatibility for creative roles.',
+    triggers: ['creative portfolio resume', 'creative', 'portfolio', 'resume', 'balance', 'visual', 'design'],
+    instructions: `# Balance visual design with ATS compatibility for creative roles.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/creative-portfolio-resume/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'cto-advisor',
+    category: 'aitmpl',
+    description: 'Technical leadership guidance for engineering teams, architecture decisions, and technology strategy.',
+    triggers: ['cto advisor', 'advisor', 'technical', 'leadership', 'guidance', 'engineering', 'teams'],
+    instructions: `# Technical leadership guidance for engineering teams, architecture decisions, and technology strategy.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/cto-advisor/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'daily-meeting-update',
+    category: 'aitmpl',
+    description: 'Interactive daily standup/meeting update generator.',
+    triggers: ['daily meeting update', 'daily', 'meeting', 'update', 'interactive', 'standup', 'generator'],
+    instructions: `# Interactive daily standup/meeting update generator.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/daily-meeting-update/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'data-privacy-compliance',
+    category: 'aitmpl',
+    description: 'Data privacy and regulatory compliance specialist for GDPR, CCPA, HIPAA, and international data protection laws.',
+    triggers: ['data privacy compliance', 'data', 'privacy', 'compliance', 'regulatory', 'specialist', 'hipaa'],
+    instructions: `# Data privacy and regulatory compliance specialist for GDPR, CCPA, HIPAA, and international data protection laws.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/data-privacy-compliance/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'design-to-code',
+    category: 'aitmpl',
+    description: 'Pixel-perfect Figma to React conversion using coderio.',
+    triggers: ['design to code', 'design', 'code', 'pixel-perfect', 'figma', 'react', 'conversion'],
+    instructions: `# Pixel-perfect Figma to React conversion using coderio.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/design-to-code/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'deslop',
+    category: 'aitmpl',
+    description: 'Remove AI-generated code slop from a branch.',
+    triggers: ['deslop', 'deslop', 'remove', 'ai-generated', 'branch'],
+    instructions: `# Remove AI-generated code slop from a branch.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/deslop/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'develop-web-game',
+    category: 'aitmpl',
+    description: 'Use when Codex is building or iterating on a web game (HTML/JS) and needs a reliable development + testing loop: implement small changes, run a Playwright-based test script with short input bursts and intentional pauses, inspect screenshots/text, and review console errors with render_game_to_text.',
+    triggers: ['develop web game', 'develop', 'game', 'codex', 'building', 'iterating', 'reliable'],
+    instructions: `# Use when Codex is building or iterating on a web game (HTML/JS) and needs a reliable development + testing loop: implement small changes, run a Playwright-based test script with short input bursts and intentional pauses, inspect screenshots/text, and review console errors with render_game_to_text.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/develop-web-game/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'diagrammer',
+    category: 'aitmpl',
+    description: 'Render clean blueprint-style SVG diagrams from JSON specs.',
+    triggers: ['diagrammer', 'diagrammer', 'render', 'clean', 'blueprint-style', 'diagrams', 'specs'],
+    instructions: `# Render clean blueprint-style SVG diagrams from JSON specs.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/diagrammer/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'difficult-workplace-conversations',
+    category: 'aitmpl',
+    description: 'Structured approach to workplace conflicts, performance discussions, and challenging feedback using preparation-delivery-followup framework.',
+    triggers: ['difficult workplace conversations', 'difficult', 'workplace', 'conversations', 'structured', 'approach', 'conflicts'],
+    instructions: `# Structured approach to workplace conflicts, performance discussions, and challenging feedback using preparation-delivery-followup framework.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/difficult-workplace-conversations/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'discord-bot-architect',
+    category: 'aitmpl',
+    description: 'Specialized skill for building production-ready Discord bots.',
+    triggers: ['discord bot architect', 'discord', 'architect', 'specialized', 'building', 'production-ready'],
+    instructions: `# Specialized skill for building production-ready Discord bots.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/discord-bot-architect/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'doc',
+    category: 'aitmpl',
+    description: 'Use when the task involves reading, creating, or editing `.docx` documents, especially when formatting or layout fidelity matters; prefer `python-docx` plus the bundled `scripts/render_docx.py` for visual checks.',
+    triggers: ['doc', 'involves', 'reading', 'creating', 'editing', 'documents', 'especially'],
+    instructions: `# Use when the task involves reading, creating, or editing \`.docx\` documents, especially when formatting or layout fidelity matters; prefer \`python-docx\` plus the bundled \`scripts/render_docx.py\` for visual checks.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/doc/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'docs-search',
+    category: 'aitmpl',
+    description: 'Search auto-generated codebase documentation for function signatures, API docs, class definitions, and code comments.',
+    triggers: ['docs search', 'docs', 'search', 'auto-generated', 'codebase', 'documentation', 'function'],
+    instructions: `# Search auto-generated codebase documentation for function signatures, API docs, class definitions, and code comments.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/docs-search/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'documentation-templates',
+    category: 'aitmpl',
+    description: 'Documentation templates and structure guidelines.',
+    triggers: ['documentation templates', 'documentation', 'templates', 'structure', 'guidelines'],
+    instructions: `# Documentation templates and structure guidelines.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/documentation-templates/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'docx-official',
+    category: 'aitmpl',
+    description: 'Use this skill whenever the user wants to create, read, edit, or manipulate Word documents (.docx files).',
+    triggers: ['docx official', 'docx', 'official', 'whenever', 'manipulate', 'documents', 'files'],
+    instructions: `# Use this skill whenever the user wants to create, read, edit, or manipulate Word documents (.docx files).
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/docx-official/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'domain-name-brainstormer',
+    category: 'aitmpl',
+    description: 'Generates creative domain name ideas for your project and checks availability across multiple TLDs (.com, .io, .dev, .ai, etc.).',
+    triggers: ['domain name brainstormer', 'domain', 'name', 'brainstormer', 'generates', 'creative', 'ideas'],
+    instructions: `# Generates creative domain name ideas for your project and checks availability across multiple TLDs (.com, .io, .dev, .ai, etc.).
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/domain-name-brainstormer/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'doordash-allergy-shield',
+    category: 'aitmpl',
+    description: 'Persistent dietary safety layer for DoorDash CLI (dd-cli) ordering.',
+    triggers: ['doordash allergy shield', 'doordash', 'allergy', 'shield', 'persistent', 'dietary', 'safety'],
+    instructions: `# Persistent dietary safety layer for DoorDash CLI (dd-cli) ordering.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/doordash-allergy-shield/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'doordash-group-orders',
+    category: 'aitmpl',
+    description: 'Group food ordering through the DoorDash CLI (dd-cli) from a persistent team roster.',
+    triggers: ['doordash group orders', 'doordash', 'group', 'orders', 'ordering', 'dd-cli', 'persistent'],
+    instructions: `# Group food ordering through the DoorDash CLI (dd-cli) from a persistent team roster.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/doordash-group-orders/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'doordash-order-ledger',
+    category: 'aitmpl',
+    description: 'Accountability layer for agent-driven DoorDash ordering.',
+    triggers: ['doordash order ledger', 'doordash', 'order', 'ledger', 'accountability', 'layer', 'agent-driven'],
+    instructions: `# Accountability layer for agent-driven DoorDash ordering.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/doordash-order-ledger/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'doordash-order-playbooks',
+    category: 'aitmpl',
+    description: 'Named, context-bound saved DoorDash orders (\'post-gym\', \'late-night deploy\') recalled through the DoorDash CLI (dd-cli) with a mandatory cart-diff before any checkout link is handed over.',
+    triggers: ['doordash order playbooks', 'doordash', 'order', 'playbooks', 'named', 'context-bound', 'saved'],
+    instructions: `# Named, context-bound saved DoorDash orders ('post-gym', 'late-night deploy') recalled through the DoorDash CLI (dd-cli) with a mandatory cart-diff before any checkout link is handed over.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/doordash-order-playbooks/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'doordash-spend-guard',
+    category: 'aitmpl',
+    description: 'Hard spending policy for agent-driven DoorDash ordering through the DoorDash CLI (dd-cli).',
+    triggers: ['doordash spend guard', 'doordash', 'spend', 'guard', 'spending', 'policy', 'agent-driven'],
+    instructions: `# Hard spending policy for agent-driven DoorDash ordering through the DoorDash CLI (dd-cli).
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/doordash-spend-guard/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'draw-io',
+    category: 'aitmpl',
+    description: 'draw.io diagram creation, editing, and review.',
+    triggers: ['draw io', 'draw', 'diagram', 'creation', 'editing', 'review'],
+    instructions: `# draw.io diagram creation, editing, and review.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/draw-io/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'email-composer',
+    category: 'aitmpl',
+    description: 'Draft professional emails for various contexts including business, technical, and customer communication.',
+    triggers: ['email composer', 'email', 'composer', 'draft', 'professional', 'emails', 'various'],
+    instructions: `# Draft professional emails for various contexts including business, technical, and customer communication.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/email-composer/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'email-sequence',
+    category: 'aitmpl',
+    description: 'When the user wants to create or optimize an email sequence, drip campaign, automated email flow, or lifecycle email program.',
+    triggers: ['email sequence', 'email', 'sequence', 'optimize', 'campaign', 'automated', 'lifecycle'],
+    instructions: `# When the user wants to create or optimize an email sequence, drip campaign, automated email flow, or lifecycle email program.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/email-sequence/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'email-systems',
+    category: 'aitmpl',
+    description: 'Email has the highest ROI of any marketing channel.',
+    triggers: ['email systems', 'email', 'systems', 'highest', 'marketing', 'channel'],
+    instructions: `# Email has the highest ROI of any marketing channel.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/email-systems/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'excalidraw',
+    category: 'aitmpl',
+    description: 'Use when working with *.excalidraw or *.excalidraw.json files, user mentions diagrams/flowcharts, or requests architecture visualization - delegates all Excalidraw operations to subagents to prevent…',
+    triggers: ['excalidraw', 'excalidraw', 'working', 'files', 'diagrams', 'flowcharts', 'architecture'],
+    instructions: `# Use when working with *.excalidraw or *.excalidraw.json files, user mentions diagrams/flowcharts, or requests architecture visualization - delegates all Excalidraw operations to subagents to prevent…
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/excalidraw/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'excel-analysis',
+    category: 'aitmpl',
+    description: 'Analyze Excel spreadsheets, create pivot tables, generate charts, and perform data analysis.',
+    triggers: ['excel analysis', 'excel', 'analysis', 'analyze', 'spreadsheets', 'pivot', 'tables'],
+    instructions: `# Analyze Excel spreadsheets, create pivot tables, generate charts, and perform data analysis.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/excel-analysis/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'executing-marketing-campaigns',
+    category: 'aitmpl',
+    description: 'Plans, creates, and optimizes marketing campaigns including content strategy, social media, email, and analytics.',
+    triggers: ['executing marketing campaigns', 'executing', 'marketing', 'campaigns', 'plans', 'optimizes', 'including'],
+    instructions: `# Plans, creates, and optimizes marketing campaigns including content strategy, social media, email, and analytics.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/executing-marketing-campaigns/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'executive-resume-writer',
+    category: 'aitmpl',
+    description: 'Create C-suite and VP-level resumes emphasizing strategic leadership, P&L ownership, and board-level impact.',
+    triggers: ['executive resume writer', 'executive', 'resume', 'writer', 'c-suite', 'vp-level', 'resumes'],
+    instructions: `# Create C-suite and VP-level resumes emphasizing strategic leadership, P&L ownership, and board-level impact.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/executive-resume-writer/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'fda-consultant-specialist',
+    category: 'aitmpl',
+    description: 'Senior FDA consultant and specialist for medical device companies including HIPAA compliance and requirement management.',
+    triggers: ['fda consultant specialist', 'consultant', 'specialist', 'senior', 'medical', 'device', 'companies'],
+    instructions: `# Senior FDA consultant and specialist for medical device companies including HIPAA compliance and requirement management.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/fda-consultant-specialist/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'feedback-mastery',
+    category: 'aitmpl',
+    description: 'Navigate difficult conversations and deliver constructive feedback using structured frameworks.',
+    triggers: ['feedback mastery', 'feedback', 'mastery', 'navigate', 'difficult', 'conversations', 'deliver'],
+    instructions: `# Navigate difficult conversations and deliver constructive feedback using structured frameworks.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/feedback-mastery/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'find-bugs',
+    category: 'aitmpl',
+    description: 'Find bugs, security vulnerabilities, and code quality issues in local branch changes.',
+    triggers: ['find bugs', 'find', 'bugs', 'security', 'vulnerabilities', 'quality', 'issues'],
+    instructions: `# Find bugs, security vulnerabilities, and code quality issues in local branch changes.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/find-bugs/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'footballbin-predictions',
+    category: 'aitmpl',
+    description: 'Get AI-powered match predictions for Premier League and Champions League including scores, next goal, and corners.',
+    triggers: ['footballbin predictions', 'footballbin', 'predictions', 'ai-powered', 'match', 'premier', 'league'],
+    instructions: `# Get AI-powered match predictions for Premier League and Champions League including scores, next goal, and corners.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/footballbin-predictions/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'form-cro',
+    category: 'aitmpl',
+    description: 'When the user wants to optimize any form that is NOT signup/registration — including lead capture forms, contact forms, demo request forms, application forms, survey forms, or checkout forms.',
+    triggers: ['form cro', 'form', 'optimize', 'signup', 'registration', 'including', 'capture'],
+    instructions: `# When the user wants to optimize any form that is NOT signup/registration — including lead capture forms, contact forms, demo request forms, application forms, survey forms, or checkout forms.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/form-cro/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'free-tool-strategy',
+    category: 'aitmpl',
+    description: 'When the user wants to plan, evaluate, or build a free tool for marketing purposes — lead generation, SEO value, or brand awareness.',
+    triggers: ['free tool strategy', 'free', 'tool', 'strategy', 'evaluate', 'marketing', 'purposes'],
+    instructions: `# When the user wants to plan, evaluate, or build a free tool for marketing purposes — lead generation, SEO value, or brand awareness.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/free-tool-strategy/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'frontend-to-backend-requirements',
+    category: 'aitmpl',
+    description: 'Document frontend data needs for backend developers.',
+    triggers: ['frontend to backend requirements', 'frontend', 'backend', 'requirements', 'document', 'developers'],
+    instructions: `# Document frontend data needs for backend developers.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/frontend-to-backend-requirements/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'game-development',
+    category: 'aitmpl',
+    description: 'Use when building, fixing or tuning any video game.',
+    triggers: ['game development', 'game', 'development', 'building', 'fixing', 'tuning', 'video'],
+    instructions: `# Use when building, fixing or tuning any video game.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/game-development/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'gdpr-dsgvo-expert',
+    category: 'aitmpl',
+    description: 'Senior GDPR/DSGVO expert and internal/external auditor for data protection compliance.',
+    triggers: ['gdpr dsgvo expert', 'gdpr', 'dsgvo', 'expert', 'senior', 'internal', 'external'],
+    instructions: `# Senior GDPR/DSGVO expert and internal/external auditor for data protection compliance.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/gdpr-dsgvo-expert/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'geo-fundamentals',
+    category: 'aitmpl',
+    description: 'Generative Engine Optimization for AI search engines (ChatGPT, Claude, Perplexity).',
+    triggers: ['geo fundamentals', 'fundamentals', 'generative', 'engine', 'optimization', 'search', 'engines'],
+    instructions: `# Generative Engine Optimization for AI search engines (ChatGPT, Claude, Perplexity).
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/geo-fundamentals/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'github-actions-templates',
+    category: 'aitmpl',
+    description: 'Production-ready GitHub Actions workflow patterns for testing, building, and deploying applications.',
+    triggers: ['github actions templates', 'github', 'actions', 'templates', 'production-ready', 'workflow', 'patterns'],
+    instructions: `# Production-ready GitHub Actions workflow patterns for testing, building, and deploying applications.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/github-actions-templates/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'gitops-workflow',
+    category: 'aitmpl',
+    description: 'Complete guide to implementing GitOps workflows with ArgoCD and Flux for automated Kubernetes deployments.',
+    triggers: ['gitops workflow', 'gitops', 'workflow', 'complete', 'implementing', 'workflows', 'argocd'],
+    instructions: `# Complete guide to implementing GitOps workflows with ArgoCD and Flux for automated Kubernetes deployments.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/gitops-workflow/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'gmod-addon-maker',
+    category: 'aitmpl',
+    description: 'A tool for creating and managing Garry\'s Mod addons, including Lua scripting, content creation, and addon packaging.',
+    triggers: ['gmod addon maker', 'gmod', 'addon', 'maker', 'creating', 'managing', 'garry'],
+    instructions: `# A tool for creating and managing Garry's Mod addons, including Lua scripting, content creation, and addon packaging.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/gmod-addon-maker/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'google-analytics',
+    category: 'aitmpl',
+    description: 'Analyze Google Analytics data, review website performance metrics, identify traffic patterns, and suggest data-driven improvements.',
+    triggers: ['google analytics', 'google', 'analytics', 'analyze', 'review', 'website', 'performance'],
+    instructions: `# Analyze Google Analytics data, review website performance metrics, identify traffic patterns, and suggest data-driven improvements.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/google-analytics/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'graph-query',
+    category: 'aitmpl',
+    description: 'Query the code graph database to understand component relationships, dependencies, and change impact.',
+    triggers: ['graph query', 'graph', 'query', 'database', 'understand', 'component', 'relationships'],
+    instructions: `# Query the code graph database to understand component relationships, dependencies, and change impact.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/graph-query/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'healthcare-job-search',
+    category: 'aitmpl',
+    description: 'Find open US healthcare jobs (nursing, CNA, allied health, therapy, imaging, pharmacy, physicians and more) and the hourly pay employers post, using CareJobs.Now\'s free MCP server or its public JSON endpoints.',
+    triggers: ['healthcare job search', 'healthcare', 'search', 'nursing', 'allied', 'health', 'therapy'],
+    instructions: `# Find open US healthcare jobs (nursing, CNA, allied health, therapy, imaging, pharmacy, physicians and more) and the hourly pay employers post, using CareJobs.Now's free MCP server or its public JSON endpoints.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/healthcare-job-search/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'image-enhancer',
+    category: 'aitmpl',
+    description: 'Improves the quality of images, especially screenshots, by enhancing resolution, sharpness, and clarity.',
+    triggers: ['image enhancer', 'image', 'enhancer', 'improves', 'quality', 'images', 'especially'],
+    instructions: `# Improves the quality of images, especially screenshots, by enhancing resolution, sharpness, and clarity.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/image-enhancer/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'information-security-manager-iso27001',
+    category: 'aitmpl',
+    description: 'Senior Information Security Manager specializing in ISO 27001 and ISO 27002 implementation for HealthTech and MedTech companies.',
+    triggers: ['information security manager iso27001', 'information', 'security', 'manager', 'iso27001', 'senior', 'specializing'],
+    instructions: `# Senior Information Security Manager specializing in ISO 27001 and ISO 27002 implementation for HealthTech and MedTech companies.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/information-security-manager-iso27001/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'inngest',
+    category: 'aitmpl',
+    description: 'Inngest expert for serverless-first background jobs, event-driven workflows, and durable execution without managing queues or workers.',
+    triggers: ['inngest', 'inngest', 'expert', 'serverless-first', 'background', 'event-driven', 'workflows'],
+    instructions: `# Inngest expert for serverless-first background jobs, event-driven workflows, and durable execution without managing queues or workers.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/inngest/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'interactive-portfolio',
+    category: 'aitmpl',
+    description: 'Expert in building portfolios that actually land jobs and clients - not just showing work, but creating memorable experiences.',
+    triggers: ['interactive portfolio', 'interactive', 'portfolio', 'expert', 'building', 'portfolios', 'actually'],
+    instructions: `# Expert in building portfolios that actually land jobs and clients - not just showing work, but creating memorable experiences.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/interactive-portfolio/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'internal-comms-anthropic',
+    category: 'aitmpl',
+    description: 'A set of resources to help me write all kinds of internal communications, using the formats that my company likes to use.',
+    triggers: ['internal comms anthropic', 'internal', 'comms', 'anthropic', 'resources', 'write', 'kinds'],
+    instructions: `# A set of resources to help me write all kinds of internal communications, using the formats that my company likes to use.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/internal-comms-anthropic/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'internal-comms-community',
+    category: 'aitmpl',
+    description: 'A set of resources to help me write all kinds of internal communications, using the formats that my company likes to use.',
+    triggers: ['internal comms community', 'internal', 'comms', 'community', 'resources', 'write', 'kinds'],
+    instructions: `# A set of resources to help me write all kinds of internal communications, using the formats that my company likes to use.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/internal-comms-community/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'interview-prep-generator',
+    category: 'aitmpl',
+    description: 'Generate STAR stories, practice questions, and talking points from a resume.',
+    triggers: ['interview prep generator', 'interview', 'prep', 'generator', 'generate', 'stories', 'practice'],
+    instructions: `# Generate STAR stories, practice questions, and talking points from a resume.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/interview-prep-generator/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'isms-audit-expert',
+    category: 'aitmpl',
+    description: 'Senior ISMS Audit Expert for internal and external information security management system auditing.',
+    triggers: ['isms audit expert', 'isms', 'audit', 'expert', 'senior', 'internal', 'external'],
+    instructions: `# Senior ISMS Audit Expert for internal and external information security management system auditing.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/isms-audit-expert/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'iterate-pr',
+    category: 'aitmpl',
+    description: 'Iterate on a PR until CI passes. Use when you need to fix CI failures, address review feedback, or continuously push fixes until all checks are green.',
+    triggers: ['iterate pr', 'iterate', 'until', 'passes', 'failures', 'address', 'review'],
+    instructions: `# Iterate on a PR until CI passes. Use when you need to fix CI failures, address review feedback, or continuously push fixes until all checks are green.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/iterate-pr/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'job-description-analyzer',
+    category: 'aitmpl',
+    description: 'Analyze job postings, calculate match scores, identify gaps, and create an application strategy.',
+    triggers: ['job description analyzer', 'description', 'analyzer', 'analyze', 'postings', 'calculate', 'match'],
+    instructions: `# Analyze job postings, calculate match scores, identify gaps, and create an application strategy.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/job-description-analyzer/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'json-canvas',
+    category: 'aitmpl',
+    description: 'Create and edit JSON Canvas files (.canvas) with nodes, edges, groups, and connections.',
+    triggers: ['json canvas', 'json', 'canvas', 'files', 'nodes', 'edges', 'groups'],
+    instructions: `# Create and edit JSON Canvas files (.canvas) with nodes, edges, groups, and connections.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/json-canvas/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'launch-strategy',
+    category: 'aitmpl',
+    description: 'When the user wants to plan a product launch, feature announcement, or release strategy.',
+    triggers: ['launch strategy', 'launch', 'strategy', 'product', 'feature', 'announcement', 'release'],
+    instructions: `# When the user wants to plan a product launch, feature announcement, or release strategy.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/launch-strategy/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'lead-research-assistant',
+    category: 'aitmpl',
+    description: 'Identifies high-quality leads for your product or service by analyzing your business, searching for target companies, and providing actionable contact strategies.',
+    triggers: ['lead research assistant', 'lead', 'research', 'assistant', 'identifies', 'high-quality', 'leads'],
+    instructions: `# Identifies high-quality leads for your product or service by analyzing your business, searching for target companies, and providing actionable contact strategies.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/lead-research-assistant/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'linkedin-profile-optimizer',
+    category: 'aitmpl',
+    description: 'Optimize a LinkedIn profile for searchability, recruiter visibility, and engagement.',
+    triggers: ['linkedin profile optimizer', 'linkedin', 'profile', 'optimizer', 'optimize', 'searchability', 'recruiter'],
+    instructions: `# Optimize a LinkedIn profile for searchability, recruiter visibility, and engagement.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/linkedin-profile-optimizer/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'manim',
+    category: 'aitmpl',
+    description: 'Comprehensive guide for Manim Community - Python framework for creating mathematical animations and educational videos with programmatic control',
+    triggers: ['manim', 'manim', 'comprehensive', 'community', 'python', 'framework', 'creating'],
+    instructions: `# Comprehensive guide for Manim Community - Python framework for creating mathematical animations and educational videos with programmatic control
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/manim/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'marketing-demand-acquisition',
+    category: 'aitmpl',
+    description: 'Multi-channel demand generation, paid media optimization, SEO strategy, and partnership programs for Series A+ startups.',
+    triggers: ['marketing demand acquisition', 'marketing', 'demand', 'acquisition', 'multi-channel', 'generation', 'media'],
+    instructions: `# Multi-channel demand generation, paid media optimization, SEO strategy, and partnership programs for Series A+ startups.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/marketing-demand-acquisition/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'marketing-ideas',
+    category: 'aitmpl',
+    description: 'When the user needs marketing ideas, inspiration, or strategies for their SaaS or software product.',
+    triggers: ['marketing ideas', 'marketing', 'ideas', 'inspiration', 'strategies', 'software', 'product'],
+    instructions: `# When the user needs marketing ideas, inspiration, or strategies for their SaaS or software product.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/marketing-ideas/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'marketing-psychology',
+    category: 'aitmpl',
+    description: 'When the user wants to apply psychological principles, mental models, or behavioral science to marketing.',
+    triggers: ['marketing psychology', 'marketing', 'psychology', 'apply', 'psychological', 'principles', 'mental'],
+    instructions: `# When the user wants to apply psychological principles, mental models, or behavioral science to marketing.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/marketing-psychology/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'marketing-strategy-pmm',
+    category: 'aitmpl',
+    description: 'Product marketing, positioning, GTM strategy, and competitive intelligence.',
+    triggers: ['marketing strategy pmm', 'marketing', 'strategy', 'product', 'positioning', 'competitive', 'intelligence'],
+    instructions: `# Product marketing, positioning, GTM strategy, and competitive intelligence.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/marketing-strategy-pmm/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'marp-slide',
+    category: 'aitmpl',
+    description: 'Create professional Marp presentation slides with 7 beautiful themes (default, minimal, colorful, dark, gradient, tech, business).',
+    triggers: ['marp slide', 'marp', 'slide', 'professional', 'presentation', 'slides', 'beautiful'],
+    instructions: `# Create professional Marp presentation slides with 7 beautiful themes (default, minimal, colorful, dark, gradient, tech, business).
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/marp-slide/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'mdr-745-specialist',
+    category: 'aitmpl',
+    description: 'EU MDR 2017/745 regulation specialist and consultant for medical device requirement management.',
+    triggers: ['mdr 745 specialist', 'specialist', 'regulation', 'consultant', 'medical', 'device', 'requirement'],
+    instructions: `# EU MDR 2017/745 regulation specialist and consultant for medical device requirement management.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/mdr-745-specialist/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'meme-factory',
+    category: 'aitmpl',
+    description: 'Generate memes using the memegen.link API.',
+    triggers: ['meme factory', 'meme', 'factory', 'generate', 'memes', 'memegen'],
+    instructions: `# Generate memes using the memegen.link API.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/meme-factory/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'memory-search',
+    category: 'aitmpl',
+    description: 'Search conversation history and semantic memory to recall previous discussions, decisions, and context.',
+    triggers: ['memory search', 'memory', 'search', 'conversation', 'history', 'semantic', 'recall'],
+    instructions: `# Search conversation history and semantic memory to recall previous discussions, decisions, and context.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/memory-search/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'mermaid-diagrams',
+    category: 'aitmpl',
+    description: 'Comprehensive guide for creating software diagrams using Mermaid syntax.',
+    triggers: ['mermaid diagrams', 'mermaid', 'diagrams', 'comprehensive', 'creating', 'software', 'syntax'],
+    instructions: `# Comprehensive guide for creating software diagrams using Mermaid syntax.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/mermaid-diagrams/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'micro-saas-launcher',
+    category: 'aitmpl',
+    description: 'Expert in launching small, focused SaaS products fast - the indie hacker approach to building profitable software.',
+    triggers: ['micro saas launcher', 'micro', 'saas', 'launcher', 'expert', 'launching', 'small'],
+    instructions: `# Expert in launching small, focused SaaS products fast - the indie hacker approach to building profitable software.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/micro-saas-launcher/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'mobile-design',
+    category: 'aitmpl',
+    description: 'Mobile-first design thinking and decision-making for iOS and Android apps.',
+    triggers: ['mobile design', 'mobile', 'design', 'mobile-first', 'thinking', 'decision-making', 'android'],
+    instructions: `# Mobile-first design thinking and decision-making for iOS and Android apps.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/mobile-design/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'motion-canvas',
+    category: 'aitmpl',
+    description: 'Complete production-ready guide for Motion Canvas with ESM/CommonJS workarounds, full setup templates, and troubleshooting for programmatic video creation using TypeScript',
+    triggers: ['motion canvas', 'motion', 'canvas', 'complete', 'production-ready', 'commonjs', 'workarounds'],
+    instructions: `# Complete production-ready guide for Motion Canvas with ESM/CommonJS workarounds, full setup templates, and troubleshooting for programmatic video creation using TypeScript
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/motion-canvas/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'n8n-code-javascript',
+    category: 'aitmpl',
+    description: 'Write JavaScript code in n8n Code nodes. Use when writing JavaScript in n8n, using $input/$json/$node syntax, making HTTP requests with $helpers, working with dates using DateTime, troubleshooting Code node errors, or choosing between Code node modes.',
+    triggers: ['n8n code javascript', 'code', 'javascript', 'write', 'nodes', 'writing', 'input'],
+    instructions: `# Write JavaScript code in n8n Code nodes. Use when writing JavaScript in n8n, using $input/$json/$node syntax, making HTTP requests with $helpers, working with dates using DateTime, troubleshooting Code node errors, or choosing between Code node modes.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/n8n-code-javascript/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'n8n-code-python',
+    category: 'aitmpl',
+    description: 'Write Python code in n8n Code nodes. Use when writing Python in n8n, using _input/_json/_node syntax, working with standard library, or need to understand Python limitations in n8n Code nodes.',
+    triggers: ['n8n code python', 'code', 'python', 'write', 'nodes', 'writing', 'input'],
+    instructions: `# Write Python code in n8n Code nodes. Use when writing Python in n8n, using _input/_json/_node syntax, working with standard library, or need to understand Python limitations in n8n Code nodes.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/n8n-code-python/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'n8n-expression-syntax',
+    category: 'aitmpl',
+    description: 'Validate n8n expression syntax and fix common errors.',
+    triggers: ['n8n expression syntax', 'expression', 'syntax', 'validate', 'common', 'errors'],
+    instructions: `# Validate n8n expression syntax and fix common errors.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/n8n-expression-syntax/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'n8n-node-configuration',
+    category: 'aitmpl',
+    description: 'Operation-aware node configuration guidance.',
+    triggers: ['n8n node configuration', 'node', 'configuration', 'operation-aware', 'guidance'],
+    instructions: `# Operation-aware node configuration guidance.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/n8n-node-configuration/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'n8n-validation-expert',
+    category: 'aitmpl',
+    description: 'Interpret validation errors and guide fixing them.',
+    triggers: ['n8n validation expert', 'validation', 'expert', 'interpret', 'errors', 'fixing'],
+    instructions: `# Interpret validation errors and guide fixing them.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/n8n-validation-expert/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'n8n-workflow-patterns',
+    category: 'aitmpl',
+    description: 'Proven architectural patterns for building n8n workflows.',
+    triggers: ['n8n workflow patterns', 'workflow', 'patterns', 'proven', 'architectural', 'building', 'workflows'],
+    instructions: `# Proven architectural patterns for building n8n workflows.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/n8n-workflow-patterns/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'network-101',
+    category: 'aitmpl',
+    description: 'This skill should be used when the user asks to \'set up a web server\', \'configure HTTP or HTTPS\', \'perform SNMP enumeration\', \'configure SMB shares\', \'test network services\', or needs guidance on configuring and testing network services for penetration testing labs.',
+    triggers: ['network 101', 'network', 'server', 'configure', 'https', 'perform', 'enumeration'],
+    instructions: `# This skill should be used when the user asks to 'set up a web server', 'configure HTTP or HTTPS', 'perform SNMP enumeration', 'configure SMB shares', 'test network services', or needs guidance on configuring and testing network services for penetration testing labs.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/network-101/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'obsidian-bases',
+    category: 'aitmpl',
+    description: 'Create and edit Obsidian Bases (.base files) with views, filters, formulas, and summaries.',
+    triggers: ['obsidian bases', 'obsidian', 'bases', 'files', 'views', 'filters', 'formulas'],
+    instructions: `# Create and edit Obsidian Bases (.base files) with views, filters, formulas, and summaries.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/obsidian-bases/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'obsidian-markdown',
+    category: 'aitmpl',
+    description: 'Create and edit Obsidian Flavored Markdown with wikilinks, embeds, callouts, properties, and other Obsidian-specific syntax.',
+    triggers: ['obsidian markdown', 'obsidian', 'markdown', 'flavored', 'wikilinks', 'embeds', 'callouts'],
+    instructions: `# Create and edit Obsidian Flavored Markdown with wikilinks, embeds, callouts, properties, and other Obsidian-specific syntax.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/obsidian-markdown/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'offer-comparison-analyzer',
+    category: 'aitmpl',
+    description: 'Compare multiple job offers side-by-side with total compensation analysis.',
+    triggers: ['offer comparison analyzer', 'offer', 'comparison', 'analyzer', 'compare', 'multiple', 'offers'],
+    instructions: `# Compare multiple job offers side-by-side with total compensation analysis.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/offer-comparison-analyzer/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'onboarding-cro',
+    category: 'aitmpl',
+    description: 'When the user wants to optimize post-signup onboarding, user activation, first-run experience, or time-to-value.',
+    triggers: ['onboarding cro', 'onboarding', 'optimize', 'post-signup', 'activation', 'first-run', 'experience'],
+    instructions: `# When the user wants to optimize post-signup onboarding, user activation, first-run experience, or time-to-value.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/onboarding-cro/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'open-banking-io',
+    category: 'aitmpl',
+    description: 'Read bank account balances and transactions from EU/UK banks via the open-banking.io PSD2 API.',
+    triggers: ['open banking io', 'open', 'banking', 'account', 'balances', 'transactions', 'banks'],
+    instructions: `# Read bank account balances and transactions from EU/UK banks via the open-banking.io PSD2 API.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/open-banking-io/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'otif-analysis',
+    category: 'aitmpl',
+    description: 'Audit delivery performance from order-level data - compute the OTIF metric ladder (tolerant to strict), find where lateness concentrates, and quantify the gap between the reported KPI and what customers experience.',
+    triggers: ['otif analysis', 'otif', 'analysis', 'audit', 'delivery', 'performance', 'order-level'],
+    instructions: `# Audit delivery performance from order-level data - compute the OTIF metric ladder (tolerant to strict), find where lateness concentrates, and quantify the gap between the reported KPI and what customers experience.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/otif-analysis/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'page-cro',
+    category: 'aitmpl',
+    description: 'When the user wants to optimize, improve, or increase conversions on any marketing page — including homepage, landing pages, pricing pages, feature pages, or blog posts.',
+    triggers: ['page cro', 'page', 'optimize', 'improve', 'increase', 'conversions', 'marketing'],
+    instructions: `# When the user wants to optimize, improve, or increase conversions on any marketing page — including homepage, landing pages, pricing pages, feature pages, or blog posts.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/page-cro/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'paid-ads',
+    category: 'aitmpl',
+    description: 'When the user wants help with paid advertising campaigns on Google Ads, Meta (Facebook/Instagram), LinkedIn, Twitter/X, or other ad platforms.',
+    triggers: ['paid ads', 'paid', 'advertising', 'campaigns', 'google', 'facebook', 'instagram'],
+    instructions: `# When the user wants help with paid advertising campaigns on Google Ads, Meta (Facebook/Instagram), LinkedIn, Twitter/X, or other ad platforms.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/paid-ads/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'paywall-upgrade-cro',
+    category: 'aitmpl',
+    description: 'When the user wants to create or optimize in-app paywalls, upgrade screens, upsell modals, or feature gates.',
+    triggers: ['paywall upgrade cro', 'paywall', 'upgrade', 'optimize', 'in-app', 'paywalls', 'screens'],
+    instructions: `# When the user wants to create or optimize in-app paywalls, upgrade screens, upsell modals, or feature gates.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/paywall-upgrade-cro/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'pb-api-rules',
+    category: 'aitmpl',
+    description: 'API rules and filter expressions for PocketBase access control.',
+    triggers: ['pb api rules', 'rules', 'filter', 'expressions', 'pocketbase', 'access', 'control'],
+    instructions: `# API rules and filter expressions for PocketBase access control.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/pb-api-rules/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'pb-collections',
+    category: 'aitmpl',
+    description: 'Collection and schema design for PocketBase.',
+    triggers: ['pb collections', 'collections', 'collection', 'schema', 'design', 'pocketbase'],
+    instructions: `# Collection and schema design for PocketBase.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/pb-collections/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'pb-deploy',
+    category: 'aitmpl',
+    description: 'Production deployment for PocketBase. Use when deploying PocketBase to a server, setting up Docker, configuring systemd, reverse proxy (nginx/Caddy), TLS, SMTP, backups, S3 storage, rate limiting, or hardening for production.',
+    triggers: ['pb deploy', 'deploy', 'production', 'deployment', 'pocketbase', 'deploying', 'server'],
+    instructions: `# Production deployment for PocketBase. Use when deploying PocketBase to a server, setting up Docker, configuring systemd, reverse proxy (nginx/Caddy), TLS, SMTP, backups, S3 storage, rate limiting, or hardening for production.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/pb-deploy/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'pb-migrations',
+    category: 'aitmpl',
+    description: 'Schema migrations and versioning for PocketBase.',
+    triggers: ['pb migrations', 'migrations', 'schema', 'versioning', 'pocketbase'],
+    instructions: `# Schema migrations and versioning for PocketBase.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/pb-migrations/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'pb-sdk',
+    category: 'aitmpl',
+    description: 'JavaScript SDK usage for PocketBase client applications.',
+    triggers: ['pb sdk', 'javascript', 'usage', 'pocketbase', 'client', 'applications'],
+    instructions: `# JavaScript SDK usage for PocketBase client applications.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/pb-sdk/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'pdf-anthropic',
+    category: 'aitmpl',
+    description: 'Use this skill whenever the user wants to do anything with PDF files.',
+    triggers: ['pdf anthropic', 'anthropic', 'whenever', 'anything', 'files'],
+    instructions: `# Use this skill whenever the user wants to do anything with PDF files.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/pdf-anthropic/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'pdf-fill-studio',
+    category: 'aitmpl',
+    description: 'Fill any PDF locally and place each value precisely in a visual editor.',
+    triggers: ['pdf fill studio', 'fill', 'studio', 'locally', 'place', 'value', 'precisely'],
+    instructions: `# Fill any PDF locally and place each value precisely in a visual editor.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/pdf-fill-studio/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'pdf-official',
+    category: 'aitmpl',
+    description: 'Use this skill whenever the user wants to do anything with PDF files.',
+    triggers: ['pdf official', 'official', 'whenever', 'anything', 'files'],
+    instructions: `# Use this skill whenever the user wants to do anything with PDF files.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/pdf-official/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'pdf-processing',
+    category: 'aitmpl',
+    description: 'Use this skill whenever the user wants to do anything with PDF files.',
+    triggers: ['pdf processing', 'processing', 'whenever', 'anything', 'files'],
+    instructions: `# Use this skill whenever the user wants to do anything with PDF files.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/pdf-processing/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'pdf-processing-pro',
+    category: 'aitmpl',
+    description: 'Production-ready PDF processing with forms, tables, OCR, validation, and batch operations.',
+    triggers: ['pdf processing pro', 'processing', 'production-ready', 'forms', 'tables', 'validation', 'batch'],
+    instructions: `# Production-ready PDF processing with forms, tables, OCR, validation, and batch operations.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/pdf-processing-pro/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'planning',
+    category: 'aitmpl',
+    description: 'Create and manage persistent markdown planning files for structured task execution.',
+    triggers: ['planning', 'planning', 'manage', 'persistent', 'markdown', 'files', 'structured'],
+    instructions: `# Create and manage persistent markdown planning files for structured task execution.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/planning/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'playwright-skill',
+    category: 'aitmpl',
+    description: 'Complete browser automation with Playwright.',
+    triggers: ['playwright skill', 'playwright', 'skill', 'complete', 'browser', 'automation'],
+    instructions: `# Complete browser automation with Playwright.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/playwright-skill/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'popup-cro',
+    category: 'aitmpl',
+    description: 'When the user wants to create or optimize popups, modals, overlays, slide-ins, or banners for conversion purposes.',
+    triggers: ['popup cro', 'popup', 'optimize', 'popups', 'modals', 'overlays', 'slide-ins'],
+    instructions: `# When the user wants to create or optimize popups, modals, overlays, slide-ins, or banners for conversion purposes.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/popup-cro/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'portfolio-case-study-writer',
+    category: 'aitmpl',
+    description: 'Transform resume bullets into detailed portfolio case studies with context, action, and outcome.',
+    triggers: ['portfolio case study writer', 'portfolio', 'case', 'study', 'writer', 'transform', 'resume'],
+    instructions: `# Transform resume bullets into detailed portfolio case studies with context, action, and outcome.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/portfolio-case-study-writer/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'pptx-official',
+    category: 'aitmpl',
+    description: 'Use this skill any time a .pptx file is involved in any way — as input, output, or both.',
+    triggers: ['pptx official', 'pptx', 'official', 'involved', 'input', 'output'],
+    instructions: `# Use this skill any time a .pptx file is involved in any way — as input, output, or both.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/pptx-official/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'premium-web-design',
+    category: 'aitmpl',
+    description: 'Create premium, Awwwards-quality website designs as React (.jsx) components that look like they were built by a top-tier agency charging $50k+ per project.',
+    triggers: ['premium web design', 'premium', 'design', 'awwwards-quality', 'website', 'designs', 'react'],
+    instructions: `# Create premium, Awwwards-quality website designs as React (.jsx) components that look like they were built by a top-tier agency charging $50k+ per project.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/premium-web-design/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'pricing-strategy',
+    category: 'aitmpl',
+    description: 'When the user wants help with pricing decisions, packaging, or monetization strategy.',
+    triggers: ['pricing strategy', 'pricing', 'strategy', 'decisions', 'packaging', 'monetization'],
+    instructions: `# When the user wants help with pricing decisions, packaging, or monetization strategy.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/pricing-strategy/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'product-manager-toolkit',
+    category: 'aitmpl',
+    description: 'Comprehensive toolkit for product managers including RICE prioritization, customer interview analysis, PRD templates, discovery frameworks, and go-to-market strategies.',
+    triggers: ['product manager toolkit', 'product', 'manager', 'toolkit', 'comprehensive', 'managers', 'including'],
+    instructions: `# Comprehensive toolkit for product managers including RICE prioritization, customer interview analysis, PRD templates, discovery frameworks, and go-to-market strategies.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/product-manager-toolkit/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'professional-communication',
+    category: 'aitmpl',
+    description: 'Guide technical communication for software developers.',
+    triggers: ['professional communication', 'professional', 'communication', 'technical', 'software', 'developers'],
+    instructions: `# Guide technical communication for software developers.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/professional-communication/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'programmatic-seo',
+    category: 'aitmpl',
+    description: 'When the user wants to create SEO-driven pages at scale using templates and data.',
+    triggers: ['programmatic seo', 'programmatic', 'seo-driven', 'pages', 'scale', 'templates'],
+    instructions: `# When the user wants to create SEO-driven pages at scale using templates and data.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/programmatic-seo/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'qms-audit-expert',
+    category: 'aitmpl',
+    description: 'Senior QMS Audit Expert for internal and external quality management system auditing.',
+    triggers: ['qms audit expert', 'audit', 'expert', 'senior', 'internal', 'external', 'quality'],
+    instructions: `# Senior QMS Audit Expert for internal and external quality management system auditing.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/qms-audit-expert/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'quality-documentation-manager',
+    category: 'aitmpl',
+    description: 'Senior Quality Documentation Manager for comprehensive documentation control and regulatory document review.',
+    triggers: ['quality documentation manager', 'quality', 'documentation', 'manager', 'senior', 'comprehensive', 'control'],
+    instructions: `# Senior Quality Documentation Manager for comprehensive documentation control and regulatory document review.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/quality-documentation-manager/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'quality-manager-qmr',
+    category: 'aitmpl',
+    description: 'Senior Quality Manager Responsible Person (QMR) for HealthTech and MedTech companies.',
+    triggers: ['quality manager qmr', 'quality', 'manager', 'senior', 'responsible', 'person', 'healthtech'],
+    instructions: `# Senior Quality Manager Responsible Person (QMR) for HealthTech and MedTech companies.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/quality-manager-qmr/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'quality-manager-qms-iso13485',
+    category: 'aitmpl',
+    description: 'ISO 13485 Quality Management System specialist for medical device companies.',
+    triggers: ['quality manager qms iso13485', 'quality', 'manager', 'iso13485', 'management', 'system', 'specialist'],
+    instructions: `# ISO 13485 Quality Management System specialist for medical device companies.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/quality-manager-qms-iso13485/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'railway-database',
+    category: 'aitmpl',
+    description: 'Add official Railway database services (Postgres, Redis, MySQL, MongoDB).',
+    triggers: ['railway database', 'railway', 'database', 'official', 'services', 'postgres', 'redis'],
+    instructions: `# Add official Railway database services (Postgres, Redis, MySQL, MongoDB).
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/railway-database/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'railway-deploy',
+    category: 'aitmpl',
+    description: 'Deploy code to Railway using \'railway up\'.',
+    triggers: ['railway deploy', 'railway', 'deploy'],
+    instructions: `# Deploy code to Railway using 'railway up'.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/railway-deploy/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'railway-deployment',
+    category: 'aitmpl',
+    description: 'Manage Railway deployments - view logs, redeploy, restart, or remove deployments.',
+    triggers: ['railway deployment', 'railway', 'deployment', 'manage', 'deployments', 'redeploy', 'restart'],
+    instructions: `# Manage Railway deployments - view logs, redeploy, restart, or remove deployments.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/railway-deployment/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'railway-docs',
+    category: 'aitmpl',
+    description: 'Fetch up-to-date Railway documentation to answer questions accurately.',
+    triggers: ['railway docs', 'railway', 'docs', 'fetch', 'up-to-date', 'documentation', 'answer'],
+    instructions: `# Fetch up-to-date Railway documentation to answer questions accurately.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/railway-docs/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'railway-domain',
+    category: 'aitmpl',
+    description: 'Add, view, or remove domains for Railway services.',
+    triggers: ['railway domain', 'railway', 'domain', 'remove', 'domains', 'services'],
+    instructions: `# Add, view, or remove domains for Railway services.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/railway-domain/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'railway-environment',
+    category: 'aitmpl',
+    description: 'Query, stage, and apply configuration changes for Railway environments.',
+    triggers: ['railway environment', 'railway', 'environment', 'query', 'stage', 'apply', 'configuration'],
+    instructions: `# Query, stage, and apply configuration changes for Railway environments.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/railway-environment/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'railway-metrics',
+    category: 'aitmpl',
+    description: 'Query resource usage metrics for Railway services.',
+    triggers: ['railway metrics', 'railway', 'metrics', 'query', 'resource', 'usage', 'services'],
+    instructions: `# Query resource usage metrics for Railway services.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/railway-metrics/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'railway-new',
+    category: 'aitmpl',
+    description: 'Create Railway projects, services, and databases with proper configuration.',
+    triggers: ['railway new', 'railway', 'projects', 'services', 'databases', 'proper', 'configuration'],
+    instructions: `# Create Railway projects, services, and databases with proper configuration.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/railway-new/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'railway-projects',
+    category: 'aitmpl',
+    description: 'List, switch, and configure Railway projects.',
+    triggers: ['railway projects', 'railway', 'projects', 'switch', 'configure'],
+    instructions: `# List, switch, and configure Railway projects.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/railway-projects/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'railway-service',
+    category: 'aitmpl',
+    description: 'Check service status, rename services, change service icons, link services, or create services with Docker images.',
+    triggers: ['railway service', 'railway', 'service', 'check', 'status', 'rename', 'services'],
+    instructions: `# Check service status, rename services, change service icons, link services, or create services with Docker images.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/railway-service/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'railway-status',
+    category: 'aitmpl',
+    description: 'Check current Railway project status for this directory.',
+    triggers: ['railway status', 'railway', 'status', 'check', 'current', 'project', 'directory'],
+    instructions: `# Check current Railway project status for this directory.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/railway-status/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'railway-templates',
+    category: 'aitmpl',
+    description: 'Search and deploy services from Railway\'s template marketplace.',
+    triggers: ['railway templates', 'railway', 'templates', 'search', 'deploy', 'services', 'template'],
+    instructions: `# Search and deploy services from Railway's template marketplace.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/railway-templates/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'reference-list-builder',
+    category: 'aitmpl',
+    description: 'Format professional references properly and prepare reference materials.',
+    triggers: ['reference list builder', 'reference', 'list', 'builder', 'format', 'professional', 'references'],
+    instructions: `# Format professional references properly and prepare reference materials.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/reference-list-builder/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'regulatory-affairs-head',
+    category: 'aitmpl',
+    description: 'Senior Regulatory Affairs Manager expertise for HealthTech and MedTech companies.',
+    triggers: ['regulatory affairs head', 'regulatory', 'affairs', 'head', 'senior', 'manager', 'expertise'],
+    instructions: `# Senior Regulatory Affairs Manager expertise for HealthTech and MedTech companies.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/regulatory-affairs-head/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'remotion',
+    category: 'aitmpl',
+    description: 'Best practices and comprehensive guide for Remotion - programmatic video creation in React with animations, compositions, and media handling',
+    triggers: ['remotion', 'remotion', 'practices', 'comprehensive', 'programmatic', 'video', 'creation'],
+    instructions: `# Best practices and comprehensive guide for Remotion - programmatic video creation in React with animations, compositions, and media handling
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/remotion/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'remotion-best-practices',
+    category: 'aitmpl',
+    description: 'Best practices for Remotion - Video creation in React',
+    triggers: ['remotion best practices', 'remotion', 'best', 'practices', 'video', 'creation', 'react'],
+    instructions: `# Best practices for Remotion - Video creation in React
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/remotion-best-practices/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'resume-ats-optimizer',
+    category: 'aitmpl',
+    description: 'Optimize resumes for Applicant Tracking Systems, check ATS compatibility, and analyze keyword match.',
+    triggers: ['resume ats optimizer', 'resume', 'optimizer', 'optimize', 'resumes', 'applicant', 'tracking'],
+    instructions: `# Optimize resumes for Applicant Tracking Systems, check ATS compatibility, and analyze keyword match.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/resume-ats-optimizer/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'resume-bullet-writer',
+    category: 'aitmpl',
+    description: 'Transform weak resume bullets into achievement-focused statements with metrics and impact.',
+    triggers: ['resume bullet writer', 'resume', 'bullet', 'writer', 'transform', 'bullets', 'achievement-focused'],
+    instructions: `# Transform weak resume bullets into achievement-focused statements with metrics and impact.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/resume-bullet-writer/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'resume-formatter',
+    category: 'aitmpl',
+    description: 'Ensure ATS-friendly formatting and create clean, scannable layouts.',
+    triggers: ['resume formatter', 'resume', 'formatter', 'ensure', 'ats-friendly', 'formatting', 'clean'],
+    instructions: `# Ensure ATS-friendly formatting and create clean, scannable layouts.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/resume-formatter/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'resume-quantifier',
+    category: 'aitmpl',
+    description: 'Find opportunities to add metrics and estimate numbers when exact data is unavailable.',
+    triggers: ['resume quantifier', 'resume', 'quantifier', 'opportunities', 'metrics', 'estimate', 'numbers'],
+    instructions: `# Find opportunities to add metrics and estimate numbers when exact data is unavailable.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/resume-quantifier/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'resume-section-builder',
+    category: 'aitmpl',
+    description: 'Create targeted resume sections optimized for different experience levels and roles.',
+    triggers: ['resume section builder', 'resume', 'section', 'builder', 'targeted', 'sections', 'optimized'],
+    instructions: `# Create targeted resume sections optimized for different experience levels and roles.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/resume-section-builder/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'resume-tailor',
+    category: 'aitmpl',
+    description: 'Customize resume for specific job postings while maintaining truthfulness.',
+    triggers: ['resume tailor', 'resume', 'tailor', 'customize', 'specific', 'postings', 'maintaining'],
+    instructions: `# Customize resume for specific job postings while maintaining truthfulness.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/resume-tailor/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'resume-version-manager',
+    category: 'aitmpl',
+    description: 'Track different resume versions, maintain a master resume, and manage tailored variants.',
+    triggers: ['resume version manager', 'resume', 'version', 'manager', 'track', 'different', 'versions'],
+    instructions: `# Track different resume versions, maintain a master resume, and manage tailored variants.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/resume-version-manager/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'risk-management-specialist',
+    category: 'aitmpl',
+    description: 'Senior Risk Management specialist for medical device companies implementing ISO 14971 risk management throughout product lifecycle.',
+    triggers: ['risk management specialist', 'risk', 'management', 'specialist', 'senior', 'medical', 'device'],
+    instructions: `# Senior Risk Management specialist for medical device companies implementing ISO 14971 risk management throughout product lifecycle.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/risk-management-specialist/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'root-cause-pareto',
+    category: 'aitmpl',
+    description: 'Build a decision-grade Pareto for downtime, defects, complaints or delays - with unit-of-measure discipline, category hygiene, exposure normalization and a follow-up metric.',
+    triggers: ['root cause pareto', 'root', 'cause', 'pareto', 'decision-grade', 'downtime', 'defects'],
+    instructions: `# Build a decision-grade Pareto for downtime, defects, complaints or delays - with unit-of-measure discipline, category hygiene, exposure normalization and a follow-up metric.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/root-cause-pareto/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'salary-negotiation-prep',
+    category: 'aitmpl',
+    description: 'Research market rates, build negotiation strategy, and create counter-offer scripts.',
+    triggers: ['salary negotiation prep', 'salary', 'negotiation', 'prep', 'research', 'market', 'rates'],
+    instructions: `# Research market rates, build negotiation strategy, and create counter-offer scripts.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/salary-negotiation-prep/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'schema-markup',
+    category: 'aitmpl',
+    description: 'When the user wants to add, fix, or optimize schema markup and structured data on their site.',
+    triggers: ['schema markup', 'schema', 'markup', 'optimize', 'structured'],
+    instructions: `# When the user wants to add, fix, or optimize schema markup and structured data on their site.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/schema-markup/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'screenshot',
+    category: 'aitmpl',
+    description: 'Use when the user explicitly asks for a desktop or system screenshot (full screen, specific app or window, or a pixel region), or when tool-specific capture capabilities are unavailable and an OS-level capture is needed.',
+    triggers: ['screenshot', 'screenshot', 'explicitly', 'desktop', 'system', 'screen', 'specific'],
+    instructions: `# Use when the user explicitly asks for a desktop or system screenshot (full screen, specific app or window, or a pixel region), or when tool-specific capture capabilities are unavailable and an OS-level capture is needed.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/screenshot/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'scroll-experience',
+    category: 'aitmpl',
+    description: 'Expert in building immersive scroll-driven experiences - parallax storytelling, scroll animations, interactive narratives, and cinematic web experiences.',
+    triggers: ['scroll experience', 'scroll', 'experience', 'expert', 'building', 'immersive', 'scroll-driven'],
+    instructions: `# Expert in building immersive scroll-driven experiences - parallax storytelling, scroll animations, interactive narratives, and cinematic web experiences.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/scroll-experience/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'seo-audit',
+    category: 'aitmpl',
+    description: 'When the user wants to audit, review, or diagnose SEO issues on their site.',
+    triggers: ['seo audit', 'audit', 'review', 'diagnose', 'issues'],
+    instructions: `# When the user wants to audit, review, or diagnose SEO issues on their site.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/seo-audit/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'seo-fundamentals',
+    category: 'aitmpl',
+    description: 'SEO fundamentals, E-E-A-T, Core Web Vitals, and Google algorithm principles.',
+    triggers: ['seo fundamentals', 'fundamentals', 'e-e-a-t', 'vitals', 'google', 'algorithm', 'principles'],
+    instructions: `# SEO fundamentals, E-E-A-T, Core Web Vitals, and Google algorithm principles.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/seo-fundamentals/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'seo-optimizer',
+    category: 'aitmpl',
+    description: 'Search Engine Optimization specialist for content strategy, technical SEO, keyword research, and ranking improvements.',
+    triggers: ['seo optimizer', 'optimizer', 'search', 'engine', 'optimization', 'specialist', 'content'],
+    instructions: `# Search Engine Optimization specialist for content strategy, technical SEO, keyword research, and ranking improvements.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/seo-optimizer/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'seoagent',
+    category: 'aitmpl',
+    description: 'Persistent SEO workflow for Claude Code — run a technical SEO audit, build a hub-and-spoke keyword strategy, write page-type-aware content briefs, and draft SEO-optimized articles, persisting every artifact to a .seoagent/ workspace so the work compounds across sessions.',
+    triggers: ['seoagent', 'seoagent', 'persistent', 'workflow', 'claude', 'technical', 'audit'],
+    instructions: `# Persistent SEO workflow for Claude Code — run a technical SEO audit, build a hub-and-spoke keyword strategy, write page-type-aware content briefs, and draft SEO-optimized articles, persisting every artifact to a .seoagent/ workspace so the work compounds across sessions.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/seoagent/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'session-handoff',
+    category: 'aitmpl',
+    description: 'Creates comprehensive handoff documents for seamless AI agent session transfers.',
+    triggers: ['session handoff', 'session', 'handoff', 'comprehensive', 'documents', 'seamless', 'agent'],
+    instructions: `# Creates comprehensive handoff documents for seamless AI agent session transfers.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/session-handoff/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'signup-flow-cro',
+    category: 'aitmpl',
+    description: 'When the user wants to optimize signup, registration, account creation, or trial activation flows.',
+    triggers: ['signup flow cro', 'signup', 'flow', 'optimize', 'registration', 'account', 'creation'],
+    instructions: `# When the user wants to optimize signup, registration, account creation, or trial activation flows.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/signup-flow-cro/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'skill-share',
+    category: 'aitmpl',
+    description: 'A skill that creates new Claude skills and automatically shares them on Slack using Rube for seamless team collaboration and skill discovery.',
+    triggers: ['skill share', 'skill', 'share', 'claude', 'automatically', 'shares', 'slack'],
+    instructions: `# A skill that creates new Claude skills and automatically shares them on Slack using Rube for seamless team collaboration and skill discovery.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/skill-share/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'slack-bot-builder',
+    category: 'aitmpl',
+    description: 'Build Slack apps using the Bolt framework across Python, JavaScript, and Java.',
+    triggers: ['slack bot builder', 'slack', 'builder', 'framework', 'across', 'python', 'javascript'],
+    instructions: `# Build Slack apps using the Bolt framework across Python, JavaScript, and Java.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/slack-bot-builder/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'social-content',
+    category: 'aitmpl',
+    description: 'When the user wants help creating, scheduling, or optimizing social media content for LinkedIn, Twitter/X, Instagram, TikTok, Facebook, or other platforms.',
+    triggers: ['social content', 'social', 'content', 'creating', 'scheduling', 'optimizing', 'media'],
+    instructions: `# When the user wants help creating, scheduling, or optimizing social media content for LinkedIn, Twitter/X, Instagram, TikTok, Facebook, or other platforms.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/social-content/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'spreadsheet',
+    category: 'aitmpl',
+    description: 'Use when tasks involve creating, editing, analyzing, or formatting spreadsheets (`.xlsx`, `.csv`, `.tsv`) using Python (`openpyxl`, `pandas`), especially when formulas, references, and formatting need to be preserved and verified.',
+    triggers: ['spreadsheet', 'spreadsheet', 'tasks', 'involve', 'creating', 'editing', 'analyzing'],
+    instructions: `# Use when tasks involve creating, editing, analyzing, or formatting spreadsheets (\`.xlsx\`, \`.csv\`, \`.tsv\`) using Python (\`openpyxl\`, \`pandas\`), especially when formulas, references, and formatting need to be preserved and verified.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/spreadsheet/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'tailwind-patterns',
+    category: 'aitmpl',
+    description: 'Tailwind CSS v4 principles. CSS-first configuration, container queries, modern patterns, design token architecture.',
+    triggers: ['tailwind patterns', 'tailwind', 'patterns', 'principles', 'css-first', 'configuration', 'container'],
+    instructions: `# Tailwind CSS v4 principles. CSS-first configuration, container queries, modern patterns, design token architecture.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/tailwind-patterns/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'tech-resume-optimizer',
+    category: 'aitmpl',
+    description: 'Optimize resumes for software engineering, product management, and technical roles.',
+    triggers: ['tech resume optimizer', 'tech', 'resume', 'optimizer', 'optimize', 'resumes', 'software'],
+    instructions: `# Optimize resumes for software engineering, product management, and technical roles.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/tech-resume-optimizer/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'telegram-mini-app',
+    category: 'aitmpl',
+    description: 'Expert in building Telegram Mini Apps (TWA) - web apps that run inside Telegram with native-like experience.',
+    triggers: ['telegram mini app', 'telegram', 'mini', 'expert', 'building', 'inside', 'native-like'],
+    instructions: `# Expert in building Telegram Mini Apps (TWA) - web apps that run inside Telegram with native-like experience.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/telegram-mini-app/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'templates',
+    category: 'aitmpl',
+    description: 'Project scaffolding templates for new applications.',
+    triggers: ['templates', 'templates', 'project', 'scaffolding', 'applications'],
+    instructions: `# Project scaffolding templates for new applications.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/templates/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'trigger-dev',
+    category: 'aitmpl',
+    description: 'Trigger.dev expert for background jobs, AI workflows, and reliable async execution with excellent developer experience and TypeScript-first design.',
+    triggers: ['trigger dev', 'trigger', 'expert', 'background', 'workflows', 'reliable', 'async'],
+    instructions: `# Trigger.dev expert for background jobs, AI workflows, and reliable async execution with excellent developer experience and TypeScript-first design.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/trigger-dev/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'twilio-communications',
+    category: 'aitmpl',
+    description: 'Build communication features with Twilio: SMS messaging, voice calls, WhatsApp Business API, and user verification (2FA).',
+    triggers: ['twilio communications', 'twilio', 'communications', 'communication', 'features', 'messaging', 'voice'],
+    instructions: `# Build communication features with Twilio: SMS messaging, voice calls, WhatsApp Business API, and user verification (2FA).
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/twilio-communications/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'ui-design-system',
+    category: 'aitmpl',
+    description: 'UI design system toolkit for Senior UI Designer including design token generation, component documentation, responsive design calculations, and developer handoff tools.',
+    triggers: ['ui design system', 'design', 'system', 'toolkit', 'senior', 'designer', 'including'],
+    instructions: `# UI design system toolkit for Senior UI Designer including design token generation, component documentation, responsive design calculations, and developer handoff tools.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/ui-design-system/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'ux-researcher-designer',
+    category: 'aitmpl',
+    description: 'UX research and design toolkit for Senior UX Designer/Researcher including data-driven persona generation, journey mapping, usability testing frameworks, and research synthesis.',
+    triggers: ['ux researcher designer', 'researcher', 'designer', 'research', 'design', 'toolkit', 'senior'],
+    instructions: `# UX research and design toolkit for Senior UX Designer/Researcher including data-driven persona generation, journey mapping, usability testing frameworks, and research synthesis.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/ux-researcher-designer/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'video-downloader',
+    category: 'aitmpl',
+    description: 'Downloads videos from YouTube and other platforms for offline viewing, editing, or archival.',
+    triggers: ['video downloader', 'video', 'downloader', 'downloads', 'videos', 'youtube', 'platforms'],
+    instructions: `# Downloads videos from YouTube and other platforms for offline viewing, editing, or archival.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/video-downloader/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'viral-generator-builder',
+    category: 'aitmpl',
+    description: 'Expert in building shareable generator tools that go viral - name generators, quiz makers, avatar creators, personality tests, and calculator tools.',
+    triggers: ['viral generator builder', 'viral', 'generator', 'builder', 'expert', 'building', 'shareable'],
+    instructions: `# Expert in building shareable generator tools that go viral - name generators, quiz makers, avatar creators, personality tests, and calculator tools.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/viral-generator-builder/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'wealthville-pool-scoring',
+    category: 'aitmpl',
+    description: 'Score DeFi liquidity pools before providing liquidity.',
+    triggers: ['wealthville pool scoring', 'wealthville', 'pool', 'scoring', 'score', 'liquidity', 'pools'],
+    instructions: `# Score DeFi liquidity pools before providing liquidity.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/wealthville-pool-scoring/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'web-design-guidelines',
+    category: 'aitmpl',
+    description: 'Review UI code for Web Interface Guidelines compliance.',
+    triggers: ['web design guidelines', 'design', 'guidelines', 'review', 'interface', 'compliance'],
+    instructions: `# Review UI code for Web Interface Guidelines compliance.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/web-design-guidelines/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'weekly-ops-report',
+    category: 'aitmpl',
+    description: 'Turn raw operational data into a weekly management report that answers exactly three questions - what changed, where is it concentrated, what needs a decision.',
+    triggers: ['weekly ops report', 'weekly', 'report', 'operational', 'management', 'answers', 'exactly'],
+    instructions: `# Turn raw operational data into a weekly management report that answers exactly three questions - what changed, where is it concentrated, what needs a decision.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/weekly-ops-report/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'workflow-automation',
+    category: 'aitmpl',
+    description: 'Workflow automation is the infrastructure that makes AI agents reliable.',
+    triggers: ['workflow automation', 'workflow', 'automation', 'infrastructure', 'agents', 'reliable'],
+    instructions: `# Workflow automation is the infrastructure that makes AI agents reliable.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/workflow-automation/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'writing-clearly-and-concisely',
+    category: 'aitmpl',
+    description: 'Use when writing prose humans will read—documentation, commit messages, error messages, explanations, reports, or UI text.',
+    triggers: ['writing clearly and concisely', 'writing', 'clearly', 'concisely', 'prose', 'humans', 'documentation'],
+    instructions: `# Use when writing prose humans will read—documentation, commit messages, error messages, explanations, reports, or UI text.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/writing-clearly-and-concisely/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'xlsx-official',
+    category: 'aitmpl',
+    description: 'Use this skill any time a spreadsheet file is the primary input or output.',
+    triggers: ['xlsx official', 'xlsx', 'official', 'spreadsheet', 'primary', 'input', 'output'],
+    instructions: `# Use this skill any time a spreadsheet file is the primary input or output.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/xlsx-official/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'yeet',
+    category: 'aitmpl',
+    description: 'Use only when the user explicitly asks to stage, commit, push, and open a GitHub pull request in one flow using the GitHub CLI (`gh`).',
+    triggers: ['yeet', 'yeet', 'explicitly', 'stage', 'commit', 'github'],
+    instructions: `# Use only when the user explicitly asks to stage, commit, push, and open a GitHub pull request in one flow using the GitHub CLI (\`gh\`).
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/yeet/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'zapier-make-patterns',
+    category: 'aitmpl',
+    description: 'No-code automation democratizes workflow building.',
+    triggers: ['zapier make patterns', 'zapier', 'make', 'patterns', 'no-code', 'automation', 'democratizes'],
+    instructions: `# No-code automation democratizes workflow building.
+1. Follow this skill's full procedure before writing code or reporting results.
+2. Map every upstream tool/path to its Nexus equivalent (see the adaptation notes in the full text).
+3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
+4. Free models only; no keys or secrets in code, logs, or chat.
+5. Full verbatim text: server/agent/skills/aitmpl/zapier-make-patterns/SKILL.md — read it with view_file before following this skill.`
+  },
 ];
 
 export function getSkillByName(name: string): SkillDefinition | undefined {
