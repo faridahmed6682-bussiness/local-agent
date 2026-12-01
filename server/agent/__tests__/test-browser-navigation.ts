@@ -16,7 +16,7 @@
 //     start is navigated:false (a no-op, not an error); reload re-fetches.
 //   Tool definitions — browser_back / browser_forward / browser_reload
 //     exist in serverTools, each with a `tab` parameter.
-//   CORE_TOOL_NAMES — contains all three; size is 90 (was 87).
+//   CORE_TOOL_NAMES — contains all three; size is 93 (was 90).
 //   executeNexusTool browser_back/forward/reload — drives the active
 //     tab via the stub, syncs the tab URL, says plainly where it landed;
 //     no tabs -> clear error; unknown tab number -> clear error.
@@ -211,11 +211,11 @@ await check('nexusTools: browser_back/forward/reload exist, each with a tab para
   }
 });
 
-await check('CORE_TOOL_NAMES: contains the three nav tools; size is 90', () => {
+await check('CORE_TOOL_NAMES: contains the three nav tools; size is 93', () => {
   for (const name of ['browser_back', 'browser_forward', 'browser_reload']) {
     assert.ok(CORE_TOOL_NAMES.has(name), `CORE_TOOL_NAMES must include ${name}`);
   }
-  assert.strictEqual(CORE_TOOL_NAMES.size, 90, `CORE_TOOL_NAMES must be 90 (was 87), got ${String(CORE_TOOL_NAMES.size)}`);
+  assert.strictEqual(CORE_TOOL_NAMES.size, 93, `CORE_TOOL_NAMES must be 93 (was 90), got ${String(CORE_TOOL_NAMES.size)}`);
 });
 
 // ---------------------------------------------------------------------------
