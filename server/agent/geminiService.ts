@@ -1179,6 +1179,10 @@ export const CORE_TOOL_NAMES: Set<string> = new Set([
   'browser_back',
   'browser_forward',
   'browser_reload',
+  // Phase 3 input parity: hover / find / copy-text on the live tab.
+  'browser_hover',
+  'browser_find',
+  'browser_copy_text',
   'gmail_list',
   'gmail_search',
   'gmail_send',
@@ -1194,7 +1198,7 @@ export const CORE_TOOL_NAMES: Set<string> = new Set([
 ]);
 
 /** STEP 4 (P0): the declarations a loop may offer the model natively —
- * the 90 core tools. Pass the result, never raw serverTools, to any chat. */
+ * the 93 core tools. Pass the result, never raw serverTools, to any chat. */
 export function filterCoreTools(declarations: FunctionDeclaration[]): FunctionDeclaration[] {
   return declarations.filter((fn) => fn.name && CORE_TOOL_NAMES.has(fn.name));
 }

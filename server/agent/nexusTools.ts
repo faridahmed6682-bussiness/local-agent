@@ -12,7 +12,7 @@ import path from 'path';
 import { Octokit } from 'octokit';
 import AdmZip from 'adm-zip';
 import { pushFilesToGitHub, resolveGitHubToken, sanitizeRepoPath } from './githubPush.ts';
-import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, isPoolFullError } from './browserWorker.ts';
+import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, isPoolFullError, liveFindText, livePageText } from './browserWorker.ts';
 import { searchWeb, formatSearchResults } from './webSearch.ts';
 import { chatOnce, codingChain } from './llmClient.ts';
 import { verifyLive } from './modelChain.ts';
@@ -908,7 +908,7 @@ export const nexusTools: FunctionDeclaration[] = [
   },
   {
     name: 'browser_press_key',
-    description: 'Press a key in a live browser tab (browser_goto first): Enter, Tab, Escape, ArrowDown, ArrowUp, PageDown, Backspace, etc. Needs BROWSER_WORKER_URL + BROWSER_WORKER_KEY.',
+    description: 'Press a key in a live browser tab (browser_goto first): Enter, Tab, Escape, ArrowDown, ArrowUp, PageDown, Backspace, etc. Control+r reloads the page. Needs BROWSER_WORKER_URL + BROWSER_WORKER_KEY.',
     parameters: { type: Type.OBJECT, properties: {
       key: S('Key name, e.g. "Enter", "Tab", "Escape", "ArrowDown".'),
       tab: S('Which live tab: its number (1-4, e.g. "2") or its session id. Omit for the active tab.'),
@@ -943,6 +943,32 @@ export const nexusTools: FunctionDeclaration[] = [
   {
     name: 'browser_reload',
     description: 'Reload the current page in a live browser tab (browser_goto first) — re-fetches the page, like a browser reload button. Use it when a page looks stale or a load failed halfway. Needs BROWSER_WORKER_URL + BROWSER_WORKER_KEY.',
+    parameters: { type: Type.OBJECT, properties: {
+      tab: S('Which live tab: its number (1-4, e.g. "2") or its session id. Omit for the active tab.'),
+    }, required: [] },
+  },
+  {
+    name: 'browser_hover',
+    description: 'Move the pointer over a spot in a live browser tab without clicking (browser_goto first) — opens hover menus and tooltips. Pass x + y viewport coordinates, or a selector. Needs BROWSER_WORKER_URL + BROWSER_WORKER_KEY.',
+    parameters: { type: Type.OBJECT, properties: {
+      x: I('Viewport x coordinate in CSS pixels.'),
+      y: I('Viewport y coordinate in CSS pixels.'),
+      selector: S('Optional CSS selector to hover instead of coordinates.'),
+      tab: S('Which live tab: its number (1-4, e.g. "2") or its session id. Omit for the active tab.'),
+    }, required: [] },
+  },
+  {
+    name: 'browser_find',
+    description: 'Find text on the live browser page (browser_goto first) — Ctrl+F for the live tab. Returns how many matches exist and which one is now highlighted + scrolled into view. Pass index to jump to a later match (0 = first, wraps around). Needs BROWSER_WORKER_URL + BROWSER_WORKER_KEY.',
+    parameters: { type: Type.OBJECT, properties: {
+      query: S('Text to find on the page (required, max 200 chars).'),
+      index: I('Which match to jump to (default 0 = first; wraps around).'),
+      tab: S('Which live tab: its number (1-4, e.g. "2") or its session id. Omit for the active tab.'),
+    }, required: ['query'] },
+  },
+  {
+    name: 'browser_copy_text',
+    description: 'Read the live browser page\'s visible text (browser_goto first) — the copy path for a page shown as an image stream, where true text selection is impossible. Returns the page text (capped at 8000 chars) so you can quote or copy from it. Needs BROWSER_WORKER_URL + BROWSER_WORKER_KEY.',
     parameters: { type: Type.OBJECT, properties: {
       tab: S('Which live tab: its number (1-4, e.g. "2") or its session id. Omit for the active tab.'),
     }, required: [] },
@@ -2096,6 +2122,65 @@ async function execBrowserReload(args: ToolArgs, execCtx?: LiveExecCtx): Promise
   return execBrowserNavigate(args, execCtx, 'reload');
 }
 
+/** Hover without clicking: x/y or a selector, like browser_click but
+ * with no click — opens hover menus and tooltips. */
+async function execBrowserHover(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
+  const { tab, error } = resolveLiveTab(execCtx, args.tab);
+  if (!tab) return { error };
+  const id = tab.id;
+  try {
+    if (args.selector) {
+      await liveAction(id, 'hover', { selector: toolString(args.selector) });
+      return { success: true, message: `Hovered ${toolString(args.selector)} in live browser tab ${String(liveTabNumber(execCtx, tab))}.`, liveSessionId: id };
+    }
+    const x = Number(args.x);
+    const y = Number(args.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return { error: 'browser_hover needs x + y viewport coordinates (or a selector).' };
+    await liveAction(id, 'hover', { x, y });
+    return { success: true, message: `Hovered (${String(x)}, ${String(y)}) in live browser tab ${String(liveTabNumber(execCtx, tab))}.`, liveSessionId: id };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
+  }
+}
+
+/** Find text on the page: count matches, highlight + scroll to match
+ * `index` (wraps). A miss is a plain success with count 0, not an error. */
+async function execBrowserFind(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
+  const { tab, error } = resolveLiveTab(execCtx, args.tab);
+  if (!tab) return { error };
+  const id = tab.id;
+  const query = toolString(args.query, '').trim();
+  if (!query) return { error: 'browser_find needs a query.' };
+  const index = Number.isFinite(Number(args.index)) ? Math.trunc(Number(args.index)) : 0;
+  try {
+    const found = await liveFindText(id, query, index);
+    const n = liveTabNumber(execCtx, tab);
+    if (!found.found) {
+      return { success: true, message: `No match for "${query}" on live browser tab ${String(n)}.`, liveSessionId: id };
+    }
+    return { success: true, message: `"${query}" — match ${String(found.index + 1)} of ${String(found.count)} on live browser tab ${String(n)}, highlighted + scrolled into view.`, liveSessionId: id };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
+  }
+}
+
+/** Copy path for the image stream: return the page's visible text
+ * (capped) in the result so the model can quote or copy from it. */
+async function execBrowserCopyText(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
+  const { tab, error } = resolveLiveTab(execCtx, args.tab);
+  if (!tab) return { error };
+  const id = tab.id;
+  try {
+    const page = await livePageText(id);
+    const n = liveTabNumber(execCtx, tab);
+    const shown = page.text.slice(0, 4000);
+    const note = page.truncated ? ` (page text continues past ${String(page.length)} chars — this is the first ${String(shown.length)})` : '';
+    return { success: true, message: `Visible text of live browser tab ${String(n)}${note}:\n${shown}`, liveSessionId: id };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
+  }
+}
+
 async function execGoogle(args: ToolArgs, kind: string): Promise<ToolResult> {
   try {
     switch (kind) {
@@ -2353,6 +2438,9 @@ export async function executeNexusTool(
       case 'browser_back': return await execBrowserBack(args, execCtx);
       case 'browser_forward': return await execBrowserForward(args, execCtx);
       case 'browser_reload': return await execBrowserReload(args, execCtx);
+      case 'browser_hover': return await execBrowserHover(args, execCtx);
+      case 'browser_find': return await execBrowserFind(args, execCtx);
+      case 'browser_copy_text': return await execBrowserCopyText(args, execCtx);
       case 'gmail_list': case 'gmail_search': case 'gmail_send': case 'gmail_draft':
       case 'calendar_list': case 'calendar_create':
       case 'drive_list': case 'docs_create': case 'docs_read':

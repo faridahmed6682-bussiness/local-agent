@@ -689,6 +689,176 @@ export async function getLiveHistory(sessionId: string): Promise<LiveHistory> {
 
 export interface WorkerSearchResult { title: string; url: string; snippet: string; }
 
+// ---------------------------------------------------------------------------
+// Phase 3 — input parity helpers (find / copy text / upload / downloads).
+// Find and copy-text run through the worker's existing `evaluate` action
+// (no new worker verb needed); upload and downloads use the new worker
+// routes added in Phase 3 (POST /api/live/:id/upload,
+// GET /api/live/:id/downloads[/:downloadId]).
+// ---------------------------------------------------------------------------
+
+/** Cap for a live-tab file upload (bytes). The worker's express.json
+ * limit is 1 MB, so 500 KB of file (~684 KB of base64 + JSON overhead)
+ * is the largest safe size — enforced here AND on the worker. */
+export const MAX_LIVE_UPLOAD_BYTES = 500 * 1024;
+
+/** Cap for page text returned by livePageText (chars). */
+export const MAX_LIVE_PAGE_TEXT_CHARS = 8000;
+
+/** Build the in-page find expression for `evaluate`: counts
+ * case-insensitive matches of `query` in visible text (script/style/
+ * noscript skipped), selects match `index` (wrapped into range) and
+ * scrolls it into view so it shows in the stream. Pure function —
+ * exported for tests. The query is JSON-escaped into the expression,
+ * never interpolated raw. At most 500 matches are collected, so a
+ * huge page cannot flood the result. */
+export function buildFindExpression(query: string, index: number): string {
+  return `(() => {
+  const q = ${JSON.stringify(query)};
+  const target = ${Math.trunc(index) || 0};
+  if (!q || !document.body) return { count: 0, index: -1, found: false };
+  const needle = q.toLowerCase();
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, { acceptNode: (n) => {
+    const p = n.parentElement;
+    if (!p) return NodeFilter.FILTER_REJECT;
+    const tag = p.tagName;
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return NodeFilter.FILTER_REJECT;
+    return NodeFilter.FILTER_ACCEPT;
+  } });
+  const ranges = [];
+  let node;
+  while ((node = walker.nextNode()) && ranges.length < 500) {
+    const text = node.nodeValue || '';
+    const lower = text.toLowerCase();
+    let from = 0;
+    for (;;) {
+      const at = lower.indexOf(needle, from);
+      if (at < 0) break;
+      const range = document.createRange();
+      range.setStart(node, at);
+      range.setEnd(node, at + q.length);
+      ranges.push(range);
+      from = at + q.length;
+    }
+  }
+  const sel = window.getSelection();
+  if (sel) sel.removeAllRanges();
+  const count = ranges.length;
+  if (count === 0) return { count: 0, index: -1, found: false };
+  const i = ((target % count) + count) % count;
+  const range = ranges[i];
+  const el = range.startContainer.parentElement;
+  if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center' });
+  if (sel) sel.addRange(range);
+  return { count, index: i, found: true };
+})()`;
+}
+
+export interface LiveFindResult { count: number; index: number; found: boolean; }
+
+/** Find `query` on the live page: returns the match count and which
+ * match is now selected (index wraps). The selected match is
+ * highlighted + scrolled into view in the stream. */
+export async function liveFindText(sessionId: string, query: string, index = 0): Promise<LiveFindResult> {
+  const cfg = getWorkerConfig();
+  if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  if (!sessionId) throw new Error('liveFindText needs a session id.');
+  const q = (query || '').trim();
+  if (!q) throw new Error('find needs a query.');
+  if (q.length > 200) throw new Error('find query is too long (max 200 chars).');
+  const result = await liveAction(sessionId, 'evaluate', { expression: buildFindExpression(q, index) });
+  const inner: unknown = isRecord(result) ? result.result : undefined;
+  return {
+    count: isRecord(inner) && typeof inner.count === 'number' ? inner.count : 0,
+    index: isRecord(inner) && typeof inner.index === 'number' ? inner.index : -1,
+    found: isRecord(inner) ? Boolean(inner.found) : false,
+  };
+}
+
+/** Clear the find selection on the live page (Escape in the panel). */
+export async function liveClearFind(sessionId: string): Promise<boolean> {
+  const cfg = getWorkerConfig();
+  if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  if (!sessionId) throw new Error('liveClearFind needs a session id.');
+  await liveAction(sessionId, 'evaluate', { expression: '(() => { const s = window.getSelection(); if (s) s.removeAllRanges(); return true; })()' });
+  return true;
+}
+
+export interface LivePageText { text: string; length: number; truncated: boolean; }
+
+/** The live page's visible text (innerText, capped). True text
+ * selection is impossible on an image stream — this read path is the
+ * honest substitute: the panel copies from here, the agent reads it. */
+export async function livePageText(sessionId: string): Promise<LivePageText> {
+  const cfg = getWorkerConfig();
+  if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  if (!sessionId) throw new Error('livePageText needs a session id.');
+  const expression = `(() => { const t = document.body ? (document.body.innerText || '') : ''; return t.slice(0, ${String(MAX_LIVE_PAGE_TEXT_CHARS + 1)}); })()`;
+  const result = await liveAction(sessionId, 'evaluate', { expression });
+  const text = isRecord(result) && typeof result.result === 'string' ? result.result : '';
+  const truncated = text.length > MAX_LIVE_PAGE_TEXT_CHARS;
+  const out = truncated ? text.slice(0, MAX_LIVE_PAGE_TEXT_CHARS) : text;
+  return { text: out, length: out.length, truncated };
+}
+
+export interface LiveUploadInput { fileName: string; mimeType?: string; base64: string; selector?: string; }
+
+/** POST /api/live/:id/upload — set a file on the page's file input.
+ * The file travels as base64 in JSON; the 500 KB cap keeps the body
+ * under the worker's 1 MB express.json limit. */
+export async function uploadLiveFile(sessionId: string, file: LiveUploadInput): Promise<{ fileName: string; size: number; selector: string }> {
+  const cfg = getWorkerConfig();
+  if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  if (!sessionId) throw new Error('uploadLiveFile needs a session id.');
+  if (!file.base64) throw new Error('upload needs base64 file data.');
+  const approxBytes = Math.floor((file.base64.length * 3) / 4);
+  if (approxBytes > MAX_LIVE_UPLOAD_BYTES) throw new Error('File is too large — live-tab uploads are capped at 500 KB.');
+  const body = await workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/upload`, {
+    method: 'POST',
+    body: JSON.stringify({ fileName: file.fileName, mimeType: file.mimeType || 'application/octet-stream', base64: file.base64, ...(file.selector ? { selector: file.selector } : {}) }),
+  }, 60000);
+  return {
+    fileName: strField(body, 'fileName') || file.fileName,
+    size: numField(body, 'size') ?? 0,
+    selector: strField(body, 'selector') || 'auto',
+  };
+}
+
+export interface LiveDownload { id: string; fileName: string; size: number; mimeType: string; savedAt: string; }
+
+/** GET /api/live/:id/downloads — files the tab downloaded (metadata). */
+export async function listLiveDownloads(sessionId: string): Promise<LiveDownload[]> {
+  const cfg = getWorkerConfig();
+  if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  if (!sessionId) throw new Error('listLiveDownloads needs a session id.');
+  const body = await workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/downloads`, {}, 15000);
+  const list: unknown[] = isRecord(body) && Array.isArray(body.downloads) ? body.downloads : [];
+  return list
+    .filter((d: unknown): d is Record<string, unknown> => isRecord(d))
+    .map((d) => ({
+      id: strField(d, 'id') || '',
+      fileName: strField(d, 'fileName') || 'download',
+      size: numField(d, 'size') ?? 0,
+      mimeType: strField(d, 'mimeType') || 'application/octet-stream',
+      savedAt: strField(d, 'savedAt') || '',
+    }))
+    .filter((d) => d.id !== '');
+}
+
+/** GET /api/live/:id/downloads/:id — one file's bytes (binary). The
+ * list is the source of the file name/mime (the bytes route returns
+ * only a body) — it is fetched first so the download keeps its name. */
+export async function getLiveDownload(sessionId: string, downloadId: string): Promise<{ bytes: Buffer; fileName: string; mimeType: string }> {
+  const cfg = getWorkerConfig();
+  if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  if (!sessionId || !downloadId) throw new Error('getLiveDownload needs a session id and a download id.');
+  const downloads = await listLiveDownloads(sessionId);
+  const found = downloads.find((d) => d.id === downloadId);
+  if (!found) throw httpError('Download not found', 404);
+  const buf = await workerFetchBinary(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/downloads/${encodeURIComponent(downloadId)}`, 60000);
+  return { bytes: buf, fileName: found.fileName, mimeType: found.mimeType };
+}
+
 /** POST /api/search {q} — the worker's 11-leg web search (Tavily → … →
  * DuckDuckGo → Wikipedia). Returns [] when unconfigured or on any error —
  * callers fall back to opening a search page in the live browser. */
