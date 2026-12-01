@@ -7,16 +7,56 @@ import {
   Copy,
   Settings, 
   Key, 
-  Github, 
   Flame, 
   Wrench, 
   ScrollText, 
   Zap, 
-  Layout, 
-  ChevronRight,
   Database
 } from 'lucide-react';
 import { getAllSessions, getSession, deleteSession, duplicateSession, ChatSession } from '../lib/db';
+
+// Lucide deprecated its brand icons (`Github` included) with no drop-in
+// replacement, so this file keeps the same mark as a local inline SVG —
+// paths copied from lucide-react's `github` icon (ISC licence).
+// (Same local component as in GitHubConnectButton.tsx.)
+function GithubIcon({ className }: { className?: string }) {
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4" />
+      <path d="M9 18c-4.51 2-5-2-7-2" />
+    </svg>
+  );
+}
+
+// fetch().json() returns `any`; every access below goes through these
+// guards so a malformed payload degrades instead of an unsafe value
+// flowing into state (Dashboard.tsx / GitHubConnectButton.tsx convention).
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+interface CloneResponse {
+  sessionId?: string;
+  title?: string;
+}
+
+function asCloneResponse(value: unknown): CloneResponse {
+  if (!isRecord(value)) return {};
+  return {
+    sessionId: typeof value.sessionId === 'string' ? value.sessionId : undefined,
+    title: typeof value.title === 'string' ? value.title : undefined,
+  };
+}
 
 interface SidebarDrawerProps {
   isOpen: boolean;
@@ -46,7 +86,6 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
   onOpenFirebase,
   onOpenTools,
   onOpenLogs,
-  onTogglePreview,
   activeKeysCount,
 }) => {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
@@ -84,7 +123,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
     e.stopPropagation();
     try {
       const res = await fetch(`/api/projects/${encodeURIComponent(id)}/clone`, { method: 'POST' });
-      const d = await res.json().catch(() => ({}));
+      const d = asCloneResponse(await res.json().catch(() => ({})));
       if (res.ok && d.sessionId) {
         const src = await getSession(id);
         if (src) await duplicateSession(src, d.sessionId, d.title);
@@ -95,7 +134,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
       }
       const src = await getSession(id);
       if (src) {
-        const copy = await duplicateSession(src, `session_${Date.now()}`);
+        const copy = await duplicateSession(src, `session_${Date.now().toString()}`);
         loadSessions();
         onSelectSession(copy.id);
         onClose();
@@ -103,7 +142,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
     } catch {
       const src = await getSession(id);
       if (src) {
-        const copy = await duplicateSession(src, `session_${Date.now()}`);
+        const copy = await duplicateSession(src, `session_${Date.now().toString()}`);
         loadSessions();
         onSelectSession(copy.id);
         onClose();
@@ -200,14 +239,14 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
                       : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100'
                   }`}>
                     <button
-                      onClick={(e) => handleCloneSession(e, sess.id)}
+                      onClick={(e) => { void handleCloneSession(e, sess.id); }}
                       className="p-1 text-slate-500 hover:text-indigo-400 rounded transition-opacity"
                       title="Clone / remix this project"
                     >
                       <Copy className="w-3.5 h-3.5" />
                     </button>
                     <button
-                      onClick={(e) => handleDeleteSession(e, sess.id)}
+                      onClick={(e) => { void handleDeleteSession(e, sess.id); }}
                       className="p-1 text-slate-500 hover:text-rose-400 rounded transition-opacity"
                       title="Delete session"
                     >
@@ -241,7 +280,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
             onClick={() => { onClose(); onOpenGitHub(); }}
             className="w-full flex items-center gap-2.5 p-2 rounded-xl text-slate-300 hover:bg-slate-800/80 hover:text-white transition-colors"
           >
-            <Github className="w-4 h-4 text-slate-400" />
+            <GithubIcon className="w-4 h-4 text-slate-400" />
             <span>GitHub Sync</span>
           </button>
 
