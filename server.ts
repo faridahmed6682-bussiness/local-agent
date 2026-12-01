@@ -66,6 +66,7 @@ import {
   type OrchestratedChatResponse,
 } from './server/agent/apiOrchestrator.ts';
 import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, setLiveSessionPaused, isPoolFullError, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies } from './server/agent/browserWorker.ts';
+import { searchWeb } from './server/agent/webSearch.ts';
 import { attachVoiceLive, closeAllVoiceLiveSessions } from './server/agent/voiceLive.ts';
 import { flushStoreSave } from './server/agent/nexusStore.ts';
 import { handleVoiceSpeak } from './server/agent/voiceTts.ts';
@@ -1151,42 +1152,40 @@ async function startServer() {
     }
   }));
 
-  // Web Search
+  // Web Search — one shared implementation (server/agent/webSearch.ts):
+  // worker multi-provider chain first, then SearXNG, DuckDuckGo,
+  // Wikipedia. The old route called the DuckDuckGo instant-answer API
+  // only, with NO timeout, and returned nothing for prices, news and
+  // "latest" queries. Shape is unchanged for the ToolsModal client.
   app.post('/api/tools/web-search', toAsyncHandler(async (req, res) => {
     const query = strVal(bodyRecord(req).query);
     try {
       if (!query) return res.status(400).json({ error: 'query is required' });
-      
-      // Try DuckDuckGo API first (it's free and no-key)
-      const response = await fetch(`https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1`);
-      const dataRaw: unknown = await response.json();
-      const topicsRaw = isRecord(dataRaw) && Array.isArray(dataRaw.RelatedTopics) ? dataRaw.RelatedTopics : [];
-      const results = topicsRaw.slice(0, 8).map((t: unknown) => {
-        if (isRecord(t) && typeof t.Text === 'string' && t.Text && typeof t.FirstURL === 'string' && t.FirstURL) {
-          return { text: t.Text, url: t.FirstURL };
-        }
-        // Handle nested topics
-        if (isRecord(t) && Array.isArray(t.Topics)) {
-          return t.Topics.slice(0, 2)
-            .filter((st): st is Record<string, unknown> => isRecord(st) && typeof st.Text === 'string' && typeof st.FirstURL === 'string')
-            .map((st) => ({ text: String(st.Text), url: String(st.FirstURL) }));
-        }
-        return null;
-      }).flat().filter((item): item is { text: string; url: string } => item !== null);
-
-      res.json({ 
+      const outcome = await searchWeb(query);
+      const results = outcome.results.map((r) => ({ text: r.snippet || r.title, url: r.url }));
+      res.json({
         results,
-        abstract: (isRecord(dataRaw) && typeof dataRaw.AbstractText === 'string' ? dataRaw.AbstractText : '') || "No direct abstract found. Try visiting the results.",
-        source: (isRecord(dataRaw) && typeof dataRaw.AbstractSource === 'string' ? dataRaw.AbstractSource : '') || "DuckDuckGo",
+        abstract: outcome.results[0] ? outcome.results[0].snippet : '',
+        source: outcome.provider === 'none' ? 'No results' : outcome.provider,
         searchUrl: `https://www.google.com/search?q=${encodeURIComponent(query)}`
       });
     } catch (error: unknown) {
       console.error('Search error:', error);
-      res.status(500).json({ 
+      res.status(500).json({
         error: "Search failed. You can use the direct link below.",
         searchUrl: `https://www.google.com/search?q=${encodeURIComponent(query)}`
       });
     }
+  }));
+
+  // Live web search (GET) — same shared implementation, for the client
+  // and skills that need real results with source URLs. Sits under the
+  // /api requireServerAuth mount like every other /api route.
+  app.get('/api/search', toAsyncHandler(async (req, res) => {
+    const query = typeof req.query.q === 'string' ? req.query.q : (typeof req.query.query === 'string' ? req.query.query : '');
+    if (!query.trim()) return res.status(400).json({ error: 'query is required (?q=...)' });
+    const outcome = await searchWeb(query.trim());
+    res.json({ query: query.trim(), provider: outcome.provider, results: outcome.results });
   }));
 
   // Project Analysis

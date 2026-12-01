@@ -82,12 +82,29 @@ function historyEndsWithQuestion(h: HistoryTurn[]): boolean {
   return /\?\s*$|কি\?\s*$|কী\?\s*$|চান\?\s*$|করব\?\s*$/.test(last.trim()) || /ask_question/i.test(last);
 }
 
+// Time-sensitive questions — prices, news, weather, "latest", "today"
+// (English + Bengali). A direct cheap-model answer would be stale
+// knowledge with no sources, so these must reach the agent loop where
+// the model can call web_search. Checked BEFORE the explain-questions
+// rule (so "what is the gold price today?" is a task, not casual);
+// greetings are excluded so "আজ কেমন আছো?" stays casual.
+const CURRENT_RE =
+  /(\btoday\b|\bnow\b|\blatest\b|\bcurrent\b|\bbreaking\b|\bnews\b|\bweather\b|\btonight\b|\bthis week\b|\bthis month\b|\bprice\b|\bprices\b|আজ|এখন|সর্বশেষ|বর্তমান|দাম|খবর|আবহাওয়া|আজকের|এখনকার)/i;
+
 /** Local-only classification. No model call, no network. */
 export function classifyIntentLocal(prompt: string, history: HistoryTurn[] = []): Intent {
   const trimmed = (prompt || '').trim();
   if (!trimmed) return 'unclear';
   // Never casual: URLs, code fences, file paths, or a task verb anywhere.
   if (URL_OR_CODE_RE.test(trimmed)) return 'task';
+  // Time-sensitive questions go to the agent loop so web_search can run —
+  // a casual direct answer would be stale knowledge with no sources.
+  // Greetings that merely contain a time word ("আজ কেমন আছো?") are
+  // excluded — GREETING_RE is whole-string anchored, so it cannot see
+  // the greeting phrase inside a longer string.
+  const cleanEarly = trimmed.toLowerCase().replace(/[!?.।,~`'"]+/g, '').trim();
+  const isGreetingPhrase = GREETING_RE.test(cleanEarly) || /(কেমন\s*আছো|কেমন\s*আছেন|কি\s*খবর|কী\s*খবর)/.test(cleanEarly);
+  if (CURRENT_RE.test(trimmed) && !isGreetingPhrase) return 'task';
   // STEP 7 (P1/F4): pure explanation questions get one direct cheap-model
   // answer (casual path) — no tools, no agent loop. Checked BEFORE the
   // task-verb test, but only when no build/change verb and no request about

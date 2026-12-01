@@ -13,6 +13,7 @@ import { Octokit } from 'octokit';
 import AdmZip from 'adm-zip';
 import { pushFilesToGitHub, resolveGitHubToken, sanitizeRepoPath } from './githubPush.ts';
 import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, isPoolFullError } from './browserWorker.ts';
+import { searchWeb, formatSearchResults } from './webSearch.ts';
 import { chatOnce, codingChain } from './llmClient.ts';
 import { verifyLive } from './modelChain.ts';
 import { loadStore, saveStoreSoon, newId, startNexusScheduler, onReminder, onWatchHit, type VectorEntry, type WatchEntry } from './nexusStore.ts';
@@ -787,7 +788,7 @@ export const nexusTools: FunctionDeclaration[] = [
   },
   {
     name: 'web_search',
-    description: 'Free web search with no key (DuckDuckGo instant answers). Thin by design — for deep research use browse_task instead.',
+    description: 'Live web search — searches the web (worker multi-provider chain, then SearXNG, DuckDuckGo, Wikipedia) and returns results with source URLs. Answer FROM these results, never from memory when results exist, and list the source URLs under a Sources: line. If it returns no results, say so honestly instead of inventing an answer.',
     parameters: { type: Type.OBJECT, properties: { query: S('Search query.') }, required: ['query'] },
   },
   {
@@ -1442,39 +1443,16 @@ async function execDeploySite(args: ToolArgs): Promise<ToolResult> {
   return { success: true, message: `Deploy started (job ${job.id}). The Deploy button in the UI polls live status — the site goes live once the job reaches 'live'.` };
 }
 
-interface DuckDuckGoResult {
-  AbstractText?: string;
-  AbstractSource?: string;
-  RelatedTopics?: Array<{ Text?: string; FirstURL?: { URL?: string } }>;
-}
-
 async function execWebSearch(args: ToolArgs): Promise<ToolResult> {
   const q = toolString(args.query, '').trim();
   if (!q) return { error: 'web_search needs a query.' };
   try {
-    const res = await fetch(`https://api.duckduckgo.com/?q=${encodeURIComponent(q)}&format=json&no_html=1&skip_disambig=1`, {
-      headers: { 'User-Agent': 'NexusAI/1.1' },
-      signal: AbortSignal.timeout(15000),
-    });
-    const raw: unknown = await res.json();
-    const data: DuckDuckGoResult = isRecord(raw) ? {
-      AbstractText: recordString(raw, 'AbstractText'),
-      AbstractSource: recordString(raw, 'AbstractSource'),
-      RelatedTopics: Array.isArray(raw.RelatedTopics)
-        ? raw.RelatedTopics.filter(isRecord).map((t) => ({
-            Text: recordString(t, 'Text'),
-            FirstURL: isRecord(t.FirstURL) ? { URL: recordString(t.FirstURL, 'URL') } : undefined,
-          }))
-        : [],
-    } : {};
-    const lines: string[] = [`Search: ${q}`];
-    if (data.AbstractText) lines.push(`${data.AbstractText}${data.AbstractSource ? ` (${data.AbstractSource})` : ''}`);
-    const topics = data.RelatedTopics || [];
-    for (const t of topics.slice(0, 5)) {
-      if (t.Text) lines.push(`• ${t.Text}${t.FirstURL?.URL ? ` (${t.FirstURL.URL})` : ''}`);
-    }
-    if (lines.length === 1) return { success: true, message: `No instant answer found for "${q}". Try opening the page in the Browser tab.` };
-    return { success: true, message: lines.join('\n') };
+    // One shared implementation (server/agent/webSearch.ts): worker
+    // multi-provider chain first, then SearXNG, DuckDuckGo, Wikipedia.
+    // The old DDG-instant-answers-only version returned nothing for
+    // prices, news and "latest" queries, so search usually failed.
+    const outcome = await searchWeb(q);
+    return { success: true, message: formatSearchResults(outcome, q) };
   } catch (err: unknown) {
     return { error: `Web search failed: ${errMsg(err)}` };
   }
