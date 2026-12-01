@@ -452,7 +452,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     { id: 'Default', label: 'Default (Key Model)', desc: 'Uses each API key’s chosen model' },
     { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', desc: 'Free tier · ultra-fast & light' },
     { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', desc: 'Fast coding & UI builds' },
-    { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite', desc: 'Free tier · 1,500 RPD quota' },
+    { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite', desc: 'Free tier · ≈500 RPD/project' },
     { id: 'gemini-3.1-pro', label: 'Gemini 3.1 Pro', desc: 'Complex multi-file architecture' },
     { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', desc: 'Flagship deep reasoning' },
   ];

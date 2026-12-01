@@ -439,7 +439,7 @@ async function seedConfiguredProviderModels(skipGemini = false): Promise<number>
   return added;
 }
 
-export async function refreshCatalog(): Promise<{ freellmapi: number; openrouter: number; geminiLive: number; total: number }> {
+export async function refreshCatalog(): Promise<{ freellmapi: number; openrouter: number; geminiLive: number; total: number; live: boolean }> {
   const counts = { freellmapi: 0, openrouter: 0, geminiLive: 0, total: 0 };
   const sources: string[] = [];
   // Live Gemini discovery FIRST: the live list is authoritative for which
@@ -522,18 +522,32 @@ export async function refreshCatalog(): Promise<{ freellmapi: number; openrouter
   const seeded = await seedConfiguredProviderModels(liveGeminiIds.length > 0);
   if (seeded) sources.push('configured');
   counts.total = catalog.size;
-  catalogFetchedAt = Date.now();
-  catalogSources = sources;
-  try {
-    await fs.mkdir(DATA_DIR, { recursive: true });
-    await fs.writeFile(
-      CATALOG_FILE,
-      JSON.stringify({ fetchedAt: catalogFetchedAt, sources, models: [...catalog.values()] }, null, 2),
-      'utf-8',
-    );
-  } catch { /* persistence is best-effort */ }
+  // Live refresh = at least one LIVE catalog source answered (gemini-live /
+  // freellmapi / openrouter). 'configured' seeding alone is a fallback, not
+  // a live refresh — it must not mask a failed live fetch.
+  const live = sources.some((s) => s === 'gemini-live' || s === 'freellmapi' || s === 'openrouter');
+  if (sources.length) {
+    // Something refreshed — persist it. fetchedAt records the last LIVE
+    // fetch only, so a configured-only refresh never re-stamps a stale
+    // live catalog as fresh. When NOTHING succeeded, the write is skipped
+    // on purpose: the persisted catalog keeps its true fetchedAt (a later
+    // boot can still tell it is stale) and a failed refresh can never
+    // wipe or re-stamp it.
+    if (live) catalogFetchedAt = Date.now();
+    catalogSources = sources;
+    try {
+      await fs.mkdir(DATA_DIR, { recursive: true });
+      await fs.writeFile(
+        CATALOG_FILE,
+        JSON.stringify({ fetchedAt: catalogFetchedAt, sources, models: [...catalog.values()] }, null, 2),
+        'utf-8',
+      );
+    } catch { /* persistence is best-effort */ }
+  } else {
+    console.warn('[model-chain] WARNING: all live catalog sources failed and no provider models were seeded — serving the existing in-memory/persisted catalog unchanged (NOT wiped).');
+  }
   console.log(`[model-chain] Catalog refreshed: ${counts.freellmapi} FreeLLMAPI + ${counts.openrouter} OpenRouter-free = ${counts.total} models (${sources.join(', ') || 'no live source — using persisted list'})`);
-  return counts;
+  return { ...counts, live };
 }
 
 async function loadPersistedCatalog(): Promise<void> {
@@ -553,7 +567,21 @@ async function loadPersistedCatalog(): Promise<void> {
 let refreshTimer: NodeJS.Timeout | null = null;
 export async function initModelChain(): Promise<void> {
   await loadPersistedCatalog();
-  await refreshCatalog();
+  // Age of the persisted catalog BEFORE this boot's live refresh — the
+  // refresh never re-stamps fetchedAt on failure (see refreshCatalog), so
+  // this is the honest staleness signal for the warning below.
+  const persistedAt = catalogFetchedAt;
+  const counts = await refreshCatalog();
+  if (!counts.live) {
+    // Live refresh failed: never crash, never wipe the catalog — serve
+    // the persisted/configured list, but say so loudly when it is stale.
+    const ageMs = persistedAt === null ? null : Date.now() - persistedAt;
+    if (ageMs === null) {
+      console.warn('[model-chain] WARNING: live catalog refresh failed at boot and there is NO persisted catalog — chains run on configured-provider models only until a refresh succeeds. Retry with POST /api/models/refresh. The catalog was NOT wiped.');
+    } else if (ageMs > 24 * 3600 * 1000) {
+      console.warn(`[model-chain] WARNING: live catalog refresh failed at boot and the persisted catalog is STALE (${String(Math.round(ageMs / 3600000))}h old, ${String(counts.total)} models) — serving it unchanged, NOT wiped. Next automatic retry in 24h, or POST /api/models/refresh to retry now.`);
+    }
+  }
   if (!refreshTimer) {
     refreshTimer = setInterval(() => { refreshCatalog().catch(() => {}); }, 24 * 3600 * 1000);
     refreshTimer.unref?.();
