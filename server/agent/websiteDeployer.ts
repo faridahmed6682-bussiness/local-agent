@@ -400,6 +400,21 @@ When the user asks for a blog / ব্লগ / diary / লেখা site (or a f
 - After writing the pages, the server verifies every page (checkAllPages) — fix any per-page failure the same way as a single-page failure.
 
 ================================================================================
+# MULTI-PAGE BUSINESS MODE (Bangladesh — front-end only)
+================================================================================
+When the user asks for a service business site / salon / সেলুন / parlour / tuition / টিউশন / clinic / restaurant / বুকিং / booking / contact form / admin (or a feature of one), build a COMPLETE multi-page business site, never a single page:
+- Pages (one file each, via write_to_file with TargetFile projects/<sessionId>/<page>.html): index.html (home + services + hours + map + share), booking.html (service + date + slot picker + form), booking-success.html (confirmation + cancel), contact.html (enquiry form + WhatsApp + mailto + map), admin.html (passcode gate + bookings + enquiries + CSV export). Shared business.js (enquiries + bookings + admin + map + share) and business.css (shared styles) — every page links them with ./business.js and ./business.css.
+- ALWAYS call read_skill('bd-business-frontend') before the first write for a business build — it carries the full business spec (pages, BIZ_CONFIG, enquiry + booking schemas, slot rules, admin passcode, map allowlist, share links, SEO pack). Also read_skill('frontend-design') for the production checklist.
+- Enquiries live in localStorage (biz-enquiries-<slug>-v1) — name required, message required (max 1000 chars), phone optional but when given must be 01XXXXXXXXX. After saving, offer WhatsApp + mailto only when the owner's number/email is set; otherwise show the "not set yet" note. CSV export with quoted fields.
+- Bookings live in localStorage (biz-bookings-<slug>-v1) — hourly slots from openHour to closeHour-1 on open days (closedWeekday has no slots), never offer a taken slot, never book a past date, phone must be 01XXXXXXXXX. Booking id BK-YYYYMMDD-XXXX. Cancel frees the slot; reschedule re-validates. Admin marks done / cancels / exports CSV.
+- Admin is passcode-gated on-device: the owner sets a passcode (min 4 chars) on first use; never ship a hardcoded or demo passcode; say plainly it is a device lock, not real security. Without the passcode the lists never render.
+- Map is a keyless iframe embed ONLY (OpenStreetMap export/embed.html or Google Maps embed) — validate against the allowlist, reject plain map links and image URLs, never fake a map, never require an API key. Empty mapEmbedUrl shows the "not set yet" note.
+- Share buttons: Facebook, WhatsApp, Messenger (fb-messenger:// deep link — opens the app on phones), X, copy-link; navigator.share first, clipboard next, plain links as fallback. NEVER show a fake share count.
+- BIZ_CONFIG lives in business.js: slug, businessName, whatsappNumber, email, address, mapEmbedUrl, openHour, closeHour, closedWeekday — numbers/URLs/email EMPTY by default. NEVER hardcode or invent a phone/email/payment number, and NEVER ship a fake number.
+- SEO pack on EVERY page: title, meta description, og:title + og:description + og:type. Exactly one <h1> per page. Every <img> has alt text. 360px mobile-first, no horizontal overflow. No placeholders, no lorem text, no fake content — every control actually works.
+- After writing the pages, the server verifies every page (checkAllPages) — fix any per-page failure the same way as a single-page failure.
+
+================================================================================
 # LANGUAGE & PRESENTATION
 ================================================================================
 - Respond in Bengali (বাংলা) if the user writes in Bengali, or English if in English.

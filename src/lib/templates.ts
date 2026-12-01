@@ -23,10 +23,12 @@ import {
   Newspaper,
   Link2,
   Timer,
+  Calendar,
   type LucideIcon,
 } from 'lucide-react';
 import { SHOP_FILES, SHOP_INDEX_HTML } from './shopTemplate';
 import { BLOG_FILES, BLOG_INDEX_HTML } from './blogTemplate';
+import { BUSINESS_FILES, BIZ_INDEX_HTML } from './businessTemplate';
 
 export interface StaticTemplate {
   id: string;
@@ -715,6 +717,17 @@ function rsvpNow(e){e.preventDefault();document.getElementById('done').style.dis
     color: 'from-violet-500/20 to-purple-500/20 border-violet-500/30 text-violet-300',
     html: BLOG_INDEX_HTML,
     files: BLOG_FILES,
+  },
+  {
+    id: 'business',
+    title: 'সার্ভিস ব্যবসা (সেলুন/টিউশন)',
+    kind: 'Business',
+    badge: 'টেমপ্লেট • ফ্রি',
+    description: 'মাল্টি-পেজ ব্যবসা: বুকিং, যোগাযোগ ফর্ম, অ্যাডমিন, মানচিত্র ও শেয়ার — সব এই ডিভাইসেই চলে।',
+    icon: Calendar,
+    color: 'from-teal-500/20 to-emerald-500/20 border-teal-500/30 text-teal-300',
+    html: BIZ_INDEX_HTML,
+    files: BUSINESS_FILES,
   },
   {
     id: 'link-in-bio',

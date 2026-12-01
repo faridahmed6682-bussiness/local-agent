@@ -1,0 +1,874 @@
+// Multi-page BD business template content (business phase 4, 2026-12-02).
+// Shared business.js + business.css and the five business pages. The
+// business entry in templates.ts references these; tests import
+// BUSINESS_FILES / BUSINESS_JS to run the logic in node:vm with a
+// localStorage stub, and to verify the sitemap lists the pages.
+//
+// Rules baked into this template (see skill bd-business-frontend):
+// - Front-end only: enquiries + bookings live in localStorage, sending
+//   goes out via WhatsApp / mailto. No backend, no Firebase in this
+//   phase. No online payment gateway.
+// - BIZ_CONFIG numbers/URLs are EMPTY by default where the owner must
+//   fill them in. Never a hardcoded or invented phone/payment number.
+// - No placeholder text, no lorem text, no fake content: the six
+//   services below are the starter salon's own service list. Owner
+//   content is always HTML-escaped on render.
+
+export interface BizService {
+  id: string;
+  name: string;
+  price: number;
+  durationMin: number;
+  cat: string;
+  emoji: string;
+}
+
+export const BIZ_SERVICES: BizService[] = [
+  { id: 'haircut', name: 'চুল কাটা', price: 300, durationMin: 45, cat: 'hair', emoji: '✂️' },
+  { id: 'hair-color', name: 'চুলের রং', price: 1200, durationMin: 90, cat: 'hair', emoji: '🎨' },
+  { id: 'facial', name: 'ফেসিয়াল', price: 800, durationMin: 60, cat: 'skin', emoji: '✨' },
+  { id: 'mehndi', name: 'মেহেদি (দুই হাত)', price: 500, durationMin: 60, cat: 'bridal', emoji: '🌿' },
+  { id: 'bridal', name: 'ব্রাইডাল প্যাকেজ', price: 5000, durationMin: 180, cat: 'bridal', emoji: '👰' },
+  { id: 'threading', name: 'থ্রেডিং', price: 150, durationMin: 20, cat: 'skin', emoji: '🪡' },
+];
+
+export const BIZ_SERVICES_JSON = JSON.stringify(BIZ_SERVICES, null, 2) + '\n';
+
+export const BUSINESS_JS = `/* রূপসী বিউটি পার্লার — শেয়ার্ড বিজনেস স্ক্রিপ্ট (business.js)
+   ব্যবসা সেটআপ: নিচের BIZ_CONFIG-এ আপনার নিজের তথ্য বসান।
+   - whatsappNumber: জিজ্ঞাসা যাবে এই WhatsApp নম্বরে (দেশের কোডসহ, যেমন 8801XXXXXXXXX)
+   - email: জিজ্ঞাসা যাবে এই ইমেইলে (mailto)
+   - mapEmbedUrl: মানচিত্রের embed লিংক — OpenStreetMap-এর "Share > Embed" লিংক
+     অথবা Google Maps-এর "Share > Embed a map" লিংক বসান। খালি রাখলে
+     মানচিত্রের জায়গায় "এখনো বসানো হয়নি" দেখাবে — কোনো ভুয়া মানচিত্র নয়।
+   - openHour/closeHour/closedWeekday: কাজের সময় (শুক্রবার = 5 বন্ধ)।
+   বুকিং ও জিজ্ঞাসা এই ডিভাইসের ব্রাউজারে সংরক্ষিত থাকে (localStorage) —
+   কোনো অ্যাকাউন্ট বা সার্ভার লাগে না। */
+var BIZ_CONFIG = {
+  slug: 'ruposhi-salon',
+  businessName: 'রূপসী বিউটি পার্লার',
+  whatsappNumber: '',
+  email: '',
+  address: 'রংপুর, বাংলাদেশ',
+  mapEmbedUrl: '',
+  openHour: 10,
+  closeHour: 20,
+  closedWeekday: 5
+};
+
+var SERVICES = ${JSON.stringify(BIZ_SERVICES)};
+
+var Biz = (function () {
+  var memStore = {};
+  function ls() {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) return window.localStorage;
+    } catch (e) {}
+    return null;
+  }
+  function enquiriesKey() { return 'biz-enquiries-' + BIZ_CONFIG.slug + '-v1'; }
+  function bookingsKey() { return 'biz-bookings-' + BIZ_CONFIG.slug + '-v1'; }
+  function lastBookingKey() { return 'biz-last-booking-' + BIZ_CONFIG.slug + '-v1'; }
+  function adminPassKey() { return 'biz-admin-pass-' + BIZ_CONFIG.slug + '-v1'; }
+  function readStore(key) {
+    var s = ls();
+    if (s) { try { var v = s.getItem(key); return v ? JSON.parse(v) : null; } catch (e) { return null; } }
+    return memStore[key] !== undefined ? memStore[key] : null;
+  }
+  function writeStore(key, value) {
+    var s = ls();
+    if (s) { try { s.setItem(key, JSON.stringify(value)); } catch (e) {} return; }
+    memStore[key] = value;
+  }
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+  function todayIso() {
+    var d = new Date();
+    return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+  }
+  function makeId(prefix, now) {
+    var d = now || new Date();
+    var ymd = String(d.getFullYear()) + ('0' + (d.getMonth() + 1)).slice(-2) + ('0' + d.getDate()).slice(-2);
+    var rnd = String(Math.floor(1000 + Math.random() * 9000));
+    return prefix + '-' + ymd + '-' + rnd;
+  }
+  function validatePhone(phone) {
+    return /^01[3-9]\\d{8}$/.test(String(phone || '').trim());
+  }
+  function serviceById(id) {
+    var found = SERVICES.filter(function (x) { return x.id === id; });
+    return found.length ? found[0] : null;
+  }
+  function getServices(cat) {
+    if (!cat || cat === 'all') return SERVICES.slice();
+    return SERVICES.filter(function (s) { return s.cat === cat; });
+  }
+  // ---- Enquiries / contact forms (D1) ----
+  function validateEnquiry(f) {
+    var errors = [];
+    if (!f.name || !String(f.name).trim()) errors.push('আপনার নাম দিন');
+    if (f.phone && String(f.phone).trim() && !validatePhone(f.phone)) errors.push('সঠিক মোবাইল নম্বর দিন (01 দিয়ে শুরু, মোট ১১ সংখ্যা)');
+    if (!f.message || !String(f.message).trim()) errors.push('আপনার বার্তা লিখুন');
+    if (f.message && String(f.message).length > 1000) errors.push('বার্তা ১০০০ অক্ষরের মধ্যে রাখুন');
+    return errors;
+  }
+  function getEnquiries() {
+    var l = readStore(enquiriesKey());
+    return Array.isArray(l) ? l : [];
+  }
+  function saveEnquiry(f, now) {
+    var errors = validateEnquiry(f || {});
+    if (errors.length) return { ok: false, errors: errors };
+    var enq = {
+      id: makeId('ENQ', now),
+      name: String(f.name).trim(),
+      phone: f.phone ? String(f.phone).trim() : '',
+      subject: f.subject ? String(f.subject).trim() : 'সাধারণ জিজ্ঞাসা',
+      message: String(f.message).trim(),
+      status: 'new',
+      createdAt: (now || new Date()).toISOString()
+    };
+    var list = getEnquiries();
+    list.push(enq);
+    writeStore(enquiriesKey(), list);
+    return { ok: true, enquiry: enq };
+  }
+  function markEnquiryDone(id) {
+    var list = getEnquiries();
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === id) list[i].status = 'done';
+    }
+    writeStore(enquiriesKey(), list);
+    return list;
+  }
+  function deleteEnquiry(id) {
+    var list = getEnquiries().filter(function (e) { return e.id !== id; });
+    writeStore(enquiriesKey(), list);
+    return list;
+  }
+  function buildEnquiryWhatsAppMessage(enq) {
+    var lines = [];
+    lines.push('আসসালামু আলাইকুম, আমার একটি জিজ্ঞাসা আছে।');
+    lines.push('বিষয়: ' + enq.subject);
+    lines.push('নাম: ' + enq.name);
+    if (enq.phone) lines.push('ফোন: ' + enq.phone);
+    lines.push('বার্তা: ' + enq.message);
+    return lines.join('\\n');
+  }
+  function enquiryWhatsAppUrl(enq) {
+    if (!BIZ_CONFIG.whatsappNumber) return '';
+    return 'https://wa.me/' + BIZ_CONFIG.whatsappNumber + '?text=' + encodeURIComponent(buildEnquiryWhatsAppMessage(enq));
+  }
+  function enquiryMailto(enq) {
+    if (!BIZ_CONFIG.email) return '';
+    var subject = 'জিজ্ঞাসা: ' + enq.subject + ' — ' + BIZ_CONFIG.businessName;
+    var body = 'নাম: ' + enq.name + '\\n' + (enq.phone ? 'ফোন: ' + enq.phone + '\\n' : '') + 'বার্তা: ' + enq.message;
+    return 'mailto:' + BIZ_CONFIG.email + '?subject=' + encodeURIComponent(subject) + '&body=' + encodeURIComponent(body);
+  }
+  function csvCell(v) {
+    var s = String(v == null ? '' : v);
+    if (/[",\\n]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
+    return s;
+  }
+  function enquiriesToCsv() {
+    var rows = [['আইডি', 'তারিখ', 'নাম', 'ফোন', 'বিষয়', 'বার্তা', 'অবস্থা']];
+    getEnquiries().forEach(function (e) {
+      rows.push([e.id, e.createdAt ? String(e.createdAt).slice(0, 10) : '', e.name, e.phone, e.subject, e.message, e.status]);
+    });
+    return rows.map(function (r) { return r.map(csvCell).join(','); }).join('\\n');
+  }
+`;
+  // ---- Bookings / appointments (D2) ----
+  function isClosedDay(dateStr) {
+    var d = new Date(dateStr + 'T00:00:00');
+    if (isNaN(d.getTime())) return true;
+    return d.getDay() === BIZ_CONFIG.closedWeekday;
+  }
+  function slotsFor(dateStr) {
+    if (!dateStr || !/^\\d{4}-\\d{2}-\\d{2}$/.test(String(dateStr))) return [];
+    if (isClosedDay(dateStr)) return [];
+    var taken = {};
+    getBookings().forEach(function (b) {
+      if (b.date === dateStr && b.status !== 'cancelled') taken[b.slot] = true;
+    });
+    var slots = [];
+    for (var h = BIZ_CONFIG.openHour; h < BIZ_CONFIG.closeHour; h++) {
+      var slot = ('0' + h).slice(-2) + ':00';
+      if (!taken[slot]) slots.push(slot);
+    }
+    return slots;
+  }
+  function isSlotTaken(dateStr, slot, exceptId) {
+    return getBookings().some(function (b) {
+      return b.date === dateStr && b.slot === slot && b.status !== 'cancelled' && b.id !== exceptId;
+    });
+  }
+  function validateBooking(f) {
+    var errors = [];
+    if (!serviceById(f.serviceId)) errors.push('সেবা বাছুন');
+    if (!f.date || !/^\\d{4}-\\d{2}-\\d{2}$/.test(String(f.date))) errors.push('সঠিক তারিখ দিন');
+    else if (String(f.date) < todayIso()) errors.push('আগের তারিখে বুকিং করা যায় না');
+    else if (isClosedDay(f.date)) errors.push('ওই দিন বন্ধ থাকে — অন্য দিন বাছুন');
+    else if (!f.slot || slotsFor(f.date).indexOf(f.slot) === -1) errors.push('ওই সময়ে স্লট খালি নেই — অন্য সময় বাছুন');
+    if (!f.name || !String(f.name).trim()) errors.push('আপনার নাম দিন');
+    if (!validatePhone(f.phone)) errors.push('সঠিক মোবাইল নম্বর দিন (01 দিয়ে শুরু, মোট ১১ সংখ্যা)');
+    return errors;
+  }
+  function getBookings() {
+    var l = readStore(bookingsKey());
+    return Array.isArray(l) ? l : [];
+  }
+  function getBooking(id) {
+    var found = getBookings().filter(function (b) { return b.id === id; });
+    return found.length ? found[0] : null;
+  }
+  function addBooking(f, now) {
+    var errors = validateBooking(f || {});
+    if (errors.length) return { ok: false, errors: errors };
+    var svc = serviceById(f.serviceId);
+    var booking = {
+      id: makeId('BK', now),
+      serviceId: svc.id,
+      serviceName: svc.name,
+      price: svc.price,
+      date: String(f.date),
+      slot: String(f.slot),
+      name: String(f.name).trim(),
+      phone: String(f.phone).trim(),
+      note: f.note ? String(f.note).trim() : '',
+      status: 'new',
+      createdAt: (now || new Date()).toISOString()
+    };
+    var list = getBookings();
+    list.push(booking);
+    writeStore(bookingsKey(), list);
+    writeStore(lastBookingKey(), booking);
+    return { ok: true, booking: booking };
+  }
+  function cancelBooking(id) {
+    var list = getBookings();
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === id) list[i].status = 'cancelled';
+    }
+    writeStore(bookingsKey(), list);
+    return list;
+  }
+  function markBookingDone(id) {
+    var list = getBookings();
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === id) list[i].status = 'done';
+    }
+    writeStore(bookingsKey(), list);
+    return list;
+  }
+  function rescheduleBooking(id, date, slot) {
+    var booking = getBooking(id);
+    if (!booking) return { ok: false, errors: ['বুকিংটি পাওয়া যায়নি'] };
+    if (booking.status === 'cancelled') return { ok: false, errors: ['বাতিল করা বুকিং বদলানো যায় না'] };
+    // Validate the new date/slot directly (validateBooking would reject
+    // the booking's OWN slot, because slotsFor excludes taken slots).
+    var errors = [];
+    if (!date || !/^\\d{4}-\\d{2}-\\d{2}$/.test(String(date))) errors.push('সঠিক তারিখ দিন');
+    else if (String(date) < todayIso()) errors.push('আগের তারিখে বুকিং করা যায় না');
+    else if (isClosedDay(date)) errors.push('ওই দিন বন্ধ থাকে — অন্য দিন বাছুন');
+    else if (!slot) errors.push('সময় বাছুন');
+    else if (!(String(date) === booking.date && String(slot) === booking.slot) && isSlotTaken(date, slot, id)) errors.push('ওই সময়ে স্লট খালি নেই — অন্য সময় বাছুন');
+    if (errors.length) return { ok: false, errors: errors };
+    var list = getBookings();
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === id) { list[i].date = String(date); list[i].slot = String(slot); }
+    }
+    writeStore(bookingsKey(), list);
+    return { ok: true, booking: getBooking(id) };
+  }
+  function getLastBooking() { return readStore(lastBookingKey()); }
+  function bookingsToCsv() {
+    var rows = [['বুকিং আইডি', 'তারিখ', 'সময়', 'সেবা', 'টাকা', 'নাম', 'ফোন', 'অবস্থা']];
+    getBookings().forEach(function (b) {
+      rows.push([b.id, b.date, b.slot, b.serviceName, b.price, b.name, b.phone, b.status]);
+    });
+    return rows.map(function (r) { return r.map(csvCell).join(','); }).join('\\n');
+  }
+  // ---- Admin starter (D3) — on-device passcode, set by the owner ----
+  function isAdminSetup() {
+    var v = readStore(adminPassKey());
+    return typeof v === 'string' && v.length >= 4;
+  }
+  function setAdminPasscode(code) {
+    var c = String(code || '');
+    if (c.length < 4) return { ok: false, errors: ['পাসকোড কমপক্ষে ৪ অক্ষরের হতে হবে'] };
+    writeStore(adminPassKey(), c);
+    return { ok: true };
+  }
+  function checkAdminPasscode(code) {
+    if (!isAdminSetup()) return false;
+    return readStore(adminPassKey()) === String(code || '');
+  }
+  // ---- Map embed (D4) — keyless embeds only, never a fake map ----
+  function isAllowedMapUrl(url) {
+    var u;
+    try { u = new URL(String(url || '')); } catch (e) { return false; }
+    if (u.protocol !== 'https:') return false;
+    if (u.hostname === 'www.openstreetmap.org' && u.pathname.indexOf('/export/embed.html') === 0) return true;
+    if (u.hostname === 'www.google.com' && u.pathname.indexOf('/maps/embed') === 0) return true;
+    if (u.hostname === 'www.google.com' && u.pathname === '/maps' && u.search.indexOf('output=embed') !== -1) return true;
+    if (u.hostname === 'maps.google.com' && u.pathname === '/maps') return true;
+    return false;
+  }
+  function normalizeMapUrl(url) {
+    return isAllowedMapUrl(url) ? String(url).trim() : '';
+  }
+  // ---- Share buttons (D5) — no fake share counts ----
+  function shareLinks(pageUrl, title) {
+    var url = String(pageUrl || '');
+    var t = String(title || BIZ_CONFIG.businessName);
+    return {
+      facebook: 'https://www.facebook.com/sharer/sharer.php?u=' + encodeURIComponent(url),
+      whatsapp: 'https://wa.me/?text=' + encodeURIComponent(t + ' — ' + url),
+      messenger: 'fb-messenger://share/?link=' + encodeURIComponent(url),
+      x: 'https://twitter.com/intent/tweet?url=' + encodeURIComponent(url) + '&text=' + encodeURIComponent(t),
+      copy: url
+    };
+  }
+  function sharePage(title, text, url) {
+    var links = shareLinks(url, title);
+    if (typeof navigator !== 'undefined' && navigator && navigator.share) {
+      try {
+        navigator.share({ title: title, text: text, url: url });
+        return { method: 'webshare', links: links };
+      } catch (e) { /* fall through to clipboard */ }
+    }
+    if (typeof navigator !== 'undefined' && navigator && navigator.clipboard && navigator.clipboard.writeText) {
+      try {
+        navigator.clipboard.writeText(String(url || ''));
+        return { method: 'clipboard', links: links };
+      } catch (e) { /* fall through to plain links */ }
+    }
+    return { method: 'links', links: links };
+  }
+  // ---- Rendering (DOM-guarded; every render escapes owner content) ----
+  function el(id) {
+    if (typeof document === 'undefined') return null;
+    return document.getElementById(id);
+  }
+  function renderServices(gridId, cat) {
+    var g = el(gridId);
+    if (!g) return;
+    var list = getServices(cat);
+    if (!list.length) { g.innerHTML = '<p class="note">এই ক্যাটাগরিতে কোনো সেবা নেই।</p>'; return; }
+    var html = '';
+    list.forEach(function (s) {
+      html += '<div class="card"><div class="pic">' + esc(s.emoji) + '</div><h3>' + esc(s.name) + '</h3><div class="pr">৳' + s.price + '<span class="old">' + s.durationMin + ' মিনিট</span></div><a class="btn" href="./booking.html?service=' + encodeURIComponent(s.id) + '">বুক করুন</a></div>';
+    });
+    g.innerHTML = html;
+  }
+  function renderSlots(boxId, dateStr) {
+    var box = el(boxId);
+    if (!box) return;
+    var slots = slotsFor(dateStr);
+    if (!slots.length) {
+      box.innerHTML = '<p class="note">' + esc(!dateStr ? 'প্রথমে তারিখ বাছুন।' : (isClosedDay(dateStr) ? 'ওই দিন বন্ধ থাকে — অন্য দিন বাছুন।' : 'ওই দিনের সব স্লট বুক হয়ে গেছে — অন্য দিন বাছুন।')) + '</p>';
+      return;
+    }
+    var html = '';
+    slots.forEach(function (s) {
+      html += '<button type="button" class="slot" data-slot="' + esc(s) + '" onclick="pickSlot(&#39;' + s + '&#39;, this)">' + esc(s) + '</button>';
+    });
+    box.innerHTML = html;
+  }
+  function renderEnquiryList(boxId) {
+    var box = el(boxId);
+    if (!box) return;
+    var list = getEnquiries();
+    if (!list.length) { box.innerHTML = '<p class="note">এখনো কোনো জিজ্ঞাসা আসেনি।</p>'; return; }
+    var html = '';
+    list.forEach(function (e) {
+      html += '<div class="row"><span><b>' + esc(e.subject) + '</b> — ' + esc(e.name) + (e.phone ? ' (' + esc(e.phone) + ')' : '') + '<br><small>' + esc(e.message) + '</small><br><small>' + esc(e.id) + ' • ' + esc(e.status === 'done' ? 'সম্পন্ন' : 'নতুন') + '</small></span><span><button onclick="Biz.markEnquiryDone(&#39;' + e.id + '&#39;);Biz.renderEnquiryList(&#39;' + boxId + '&#39;);">সম্পন্ন</button> <button onclick="Biz.deleteEnquiry(&#39;' + e.id + '&#39;);Biz.renderEnquiryList(&#39;' + boxId + '&#39;);">মুছুন</button></span></div>';
+    });
+    box.innerHTML = html;
+  }
+  function renderBookingList(boxId) {
+    var box = el(boxId);
+    if (!box) return;
+    var list = getBookings().slice().sort(function (a, b) { return String(a.date).localeCompare(String(b.date)) || String(a.slot).localeCompare(String(b.slot)); });
+    if (!list.length) { box.innerHTML = '<p class="note">এখনো কোনো বুকিং নেই।</p>'; return; }
+    var html = '';
+    list.forEach(function (b) {
+      var status = b.status === 'cancelled' ? 'বাতিল' : (b.status === 'done' ? 'সম্পন্ন' : 'নতুন');
+      html += '<div class="row"><span><b>' + esc(b.serviceName) + '</b> — ' + esc(b.date) + ' ' + esc(b.slot) + '<br><small>' + esc(b.name) + (b.phone ? ' (' + esc(b.phone) + ')' : '') + ' • ৳' + b.price + ' • ' + esc(b.id) + ' • ' + esc(status) + '</small></span><span><button onclick="Biz.markBookingDone(&#39;' + b.id + '&#39;);Biz.renderBookingList(&#39;' + boxId + '&#39;);">সম্পন্ন</button> <button onclick="Biz.cancelBooking(&#39;' + b.id + '&#39;);Biz.renderBookingList(&#39;' + boxId + '&#39;);">বাতিল</button></span></div>';
+    });
+    box.innerHTML = html;
+  }
+  function renderBookingDetail(boxId) {
+    var box = el(boxId);
+    if (!box) return;
+    var b = getLastBooking();
+    if (!b) { box.innerHTML = '<p>কোনো বুকিং পাওয়া যায়নি।</p>'; return; }
+    var status = b.status === 'cancelled' ? 'বাতিল করা হয়েছে' : (b.status === 'done' ? 'সম্পন্ন' : 'নিশ্চিত');
+    var html = '<div class="row"><span>বুকিং আইডি</span><b>' + esc(b.id) + '</b></div>';
+    html += '<div class="row"><span>সেবা</span><span>' + esc(b.serviceName) + '</span></div>';
+    html += '<div class="row"><span>তারিখ ও সময়</span><span>' + esc(b.date) + ' • ' + esc(b.slot) + '</span></div>';
+    html += '<div class="row"><span>টাকা</span><span>৳' + b.price + '</span></div>';
+    html += '<div class="row"><span>নাম</span><span>' + esc(b.name) + '</span></div>';
+    html += '<div class="row"><span>ফোন</span><span>' + esc(b.phone) + '</span></div>';
+    html += '<div class="row"><span>অবস্থা</span><span>' + esc(status) + '</span></div>';
+    if (b.note) html += '<div class="row"><span>নোট</span><span>' + esc(b.note) + '</span></div>';
+    html += '<p class="note">দোকান থেকে ফোনে নিশ্চিত করা হবে। বুকিং বাতিল করতে চাইলে নিচের বোতাম চাপুন।</p>';
+    box.innerHTML = html;
+  }
+  function renderContact() {
+    if (typeof document === 'undefined') return;
+    var wa = el('contactWhatsApp');
+    if (wa) {
+      if (BIZ_CONFIG.whatsappNumber) {
+        wa.innerHTML = '<a class="btn" href="https://wa.me/' + BIZ_CONFIG.whatsappNumber + '" target="_blank" rel="noopener">হোয়াটসঅ্যাপে মেসেজ করুন</a>';
+      } else {
+        wa.innerHTML = '<p class="setup">ব্যবসার মালিকের জন্য: BIZ_CONFIG-এ আপনার WhatsApp নম্বর বসান।</p>';
+      }
+    }
+    var foot = el('footerContact');
+    if (foot) {
+      var parts = ['© ২০২৬ ' + BIZ_CONFIG.businessName + ' • রংপুর'];
+      if (BIZ_CONFIG.whatsappNumber) parts.push('হোয়াটসঅ্যাপ: ' + BIZ_CONFIG.whatsappNumber);
+      if (BIZ_CONFIG.email) parts.push('ইমেইল: ' + BIZ_CONFIG.email);
+      foot.textContent = parts.join(' • ');
+    }
+  }
+  function renderMap(boxId) {
+    var box = el(boxId);
+    if (!box) return;
+    var url = normalizeMapUrl(BIZ_CONFIG.mapEmbedUrl);
+    if (!url) {
+      box.innerHTML = '<p class="setup">মানচিত্র এখনো বসানো হয়নি — ব্যবসার মালিক BIZ_CONFIG-এ OpenStreetMap বা Google Maps-এর embed লিংক বসালে এখানে মানচিত্র দেখাবে।</p>';
+      return;
+    }
+    box.innerHTML = '<iframe src="' + esc(url) + '" width="100%" height="300" style="border:0;border-radius:12px" loading="lazy" title="মানচিত্র"></iframe>';
+  }
+  function renderShareButtons(boxId, pageUrl, title) {
+    var box = el(boxId);
+    if (!box) return;
+    var links = shareLinks(pageUrl || (typeof location !== 'undefined' ? location.href : ''), title);
+    var html = '<div class="share-row">';
+    html += '<a class="share-btn" href="' + esc(links.facebook) + '" target="_blank" rel="noopener">ফেসবুক</a>';
+    html += '<a class="share-btn" href="' + esc(links.whatsapp) + '" target="_blank" rel="noopener">হোয়াটসঅ্যাপ</a>';
+    html += '<a class="share-btn" href="' + esc(links.messenger) + '">মেসেঞ্জার</a>';
+    html += '<a class="share-btn" href="' + esc(links.x) + '" target="_blank" rel="noopener">এক্স (X)</a>';
+    html += '<button class="share-btn" type="button" onclick="copyPageLink()">লিংক কপি করুন</button>';
+    html += '</div><p class="note">মেসেঞ্জার বোতাম ফোনে মেসেঞ্জার অ্যাপে খুলবে।</p>';
+    box.innerHTML = html;
+  }
+  function initPage() {
+    renderContact();
+  }
+  return {
+    config: BIZ_CONFIG,
+    services: SERVICES,
+    getServices: getServices,
+    serviceById: serviceById,
+    validatePhone: validatePhone,
+    validateEnquiry: validateEnquiry,
+    getEnquiries: getEnquiries,
+    saveEnquiry: saveEnquiry,
+    markEnquiryDone: markEnquiryDone,
+    deleteEnquiry: deleteEnquiry,
+    buildEnquiryWhatsAppMessage: buildEnquiryWhatsAppMessage,
+    enquiryWhatsAppUrl: enquiryWhatsAppUrl,
+    enquiryMailto: enquiryMailto,
+    enquiriesToCsv: enquiriesToCsv,
+    slotsFor: slotsFor,
+    isSlotTaken: isSlotTaken,
+    validateBooking: validateBooking,
+    getBookings: getBookings,
+    getBooking: getBooking,
+    addBooking: addBooking,
+    cancelBooking: cancelBooking,
+    markBookingDone: markBookingDone,
+    rescheduleBooking: rescheduleBooking,
+    getLastBooking: getLastBooking,
+    bookingsToCsv: bookingsToCsv,
+    isAdminSetup: isAdminSetup,
+    setAdminPasscode: setAdminPasscode,
+    checkAdminPasscode: checkAdminPasscode,
+    isAllowedMapUrl: isAllowedMapUrl,
+    normalizeMapUrl: normalizeMapUrl,
+    shareLinks: shareLinks,
+    sharePage: sharePage,
+    renderServices: renderServices,
+    renderSlots: renderSlots,
+    renderEnquiryList: renderEnquiryList,
+    renderBookingList: renderBookingList,
+    renderBookingDetail: renderBookingDetail,
+    renderContact: renderContact,
+    renderMap: renderMap,
+    renderShareButtons: renderShareButtons,
+    initPage: initPage
+  };
+})();
+
+if (typeof document !== 'undefined') {
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', function () { Biz.initPage(); });
+  } else {
+    Biz.initPage();
+  }
+}
+`;
+
+export const BUSINESS_CSS = `*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:'Hind Siliguri','Noto Sans Bengali',system-ui,sans-serif;background:#f0fdfa;color:#0f172a;line-height:1.7}
+a{text-decoration:none;color:inherit}
+header{background:#fff;border-bottom:1px solid #ccfbf1;position:sticky;top:0;z-index:10}
+.nav{max-width:1020px;margin:0 auto;padding:12px 20px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.logo{font-size:20px;font-weight:800;color:#0f766e}
+.nav-links{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.nav-links a{color:#0f766e;padding:8px 12px;border-radius:999px;font-size:14px;font-weight:700}
+.nav-links a.on{background:#0d9488;color:#fff}
+.hero{background:linear-gradient(135deg,#14b8a6,#0f766e);color:#fff;text-align:center;padding:48px 20px}
+.hero h1{font-size:32px;margin-bottom:8px}
+.hero p{opacity:.92}
+.wrap{max-width:1020px;margin:0 auto;padding:28px 20px}
+.wrap h1{font-size:26px;color:#115e59;margin-bottom:6px}
+.wrap h2{font-size:20px;color:#115e59;margin:26px 0 12px}
+.sub{color:#475569;margin-bottom:20px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:16px}
+.card{background:#fff;border:1px solid #ccfbf1;border-radius:16px;padding:18px;text-align:center}
+.card .pic{font-size:52px;margin-bottom:8px}
+.card h3{font-size:16px}
+.card .pr{color:#0d9488;font-weight:800;font-size:19px;margin:6px 0}
+.card .old{color:#94a3b8;font-size:13px;margin-left:6px;font-weight:400}
+.card .btn{margin-top:10px}
+.box{background:#fff;border:1px solid #ccfbf1;border-radius:16px;padding:20px;margin-top:8px}
+.box h2{font-size:19px;color:#115e59;margin-bottom:10px}
+.row{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px dashed #ccfbf1;align-items:center;flex-wrap:wrap}
+.row:last-child{border-bottom:0}
+.row button{border:1px solid #99f6e4;background:#fff;color:#0f766e;padding:6px 14px;border-radius:999px;font-weight:700;cursor:pointer;font-size:13px;font-family:inherit}
+.total{font-weight:800;font-size:18px;margin-top:12px;text-align:right}
+.btn{display:block;background:#0d9488;color:#fff;border:0;padding:12px 26px;border-radius:999px;font-weight:800;cursor:pointer;width:100%;font-size:16px;font-family:inherit;margin-top:12px;text-align:center}
+.btn.secondary{background:#fff;color:#0f766e;border:2px solid #0d9488}
+label{display:block;font-weight:700;margin:14px 0 4px;font-size:14px;color:#115e59}
+input[type=text],input[type=tel],input[type=date],input[type=email],input[type=password],select,textarea{width:100%;padding:11px 14px;border:1px solid #99f6e4;border-radius:12px;font-size:15px;font-family:inherit;background:#fff}
+.slots{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+.slot{border:1px solid #99f6e4;background:#fff;color:#0f766e;padding:9px 16px;border-radius:999px;font-weight:700;cursor:pointer;font-size:14px;font-family:inherit}
+.slot.on{background:#0d9488;color:#fff}
+.share-row{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+.share-btn{border:1px solid #99f6e4;background:#fff;color:#0f766e;padding:9px 16px;border-radius:999px;font-weight:700;cursor:pointer;font-size:14px;font-family:inherit;text-decoration:none}
+.note{text-align:center;color:#64748b;font-size:13px;margin-top:22px}
+.setup{background:#fef9c3;border:1px solid #facc15;border-radius:12px;padding:12px 16px;font-size:14px;color:#713f12;margin:16px 0}
+.err{color:#b91c1c;font-size:13px;margin-top:4px}
+.hours{width:100%;border-collapse:collapse;margin-top:8px}
+.hours td{padding:8px 4px;border-bottom:1px dashed #ccfbf1;font-size:14px}
+.hours td:last-child{text-align:right;font-weight:700}
+footer{background:#134e4a;color:#99f6e4;text-align:center;padding:22px;font-size:13px}
+@media (max-width:640px){.hero h1{font-size:26px}.grid{grid-template-columns:repeat(auto-fill,minmax(160px,1fr))}.nav{padding:10px 14px}}
+`;
+
+const BIZ_HEAD = (title: string, desc: string): string => `<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#0f766e">
+<title>${title}</title>
+<meta name="description" content="${desc}">
+<meta property="og:title" content="${title}">
+<meta property="og:description" content="${desc}">
+<meta property="og:type" content="website">
+<link rel="stylesheet" href="./business.css">
+<script src="./business.js"></script>
+</head>
+`;
+
+const BIZ_HEADER = (on: string): string => `<body>
+<header><div class="nav"><div class="logo">💇 রূপসী বিউটি পার্লার</div><nav class="nav-links"><a href="./index.html"${on === 'home' ? ' class="on"' : ''}>হোম</a><a href="./booking.html"${on === 'booking' ? ' class="on"' : ''}>বুকিং</a><a href="./contact.html"${on === 'contact' ? ' class="on"' : ''}>যোগাযোগ</a><a href="./admin.html"${on === 'admin' ? ' class="on"' : ''}>অ্যাডমিন</a></nav></div></header>
+`;
+
+const BIZ_FOOTER = `<footer><div id="footerContact">© ২০২৬ রূপসী বিউটি পার্লার • রংপুর</div></footer>
+</body>
+</html>`;
+
+const BIZ_SHARE_BLOCK = `<div class="box"><h2>শেয়ার করুন</h2><div id="shareBox"></div></div>
+<script>Biz.renderShareButtons('shareBox');</script>`;
+
+export const BIZ_INDEX_HTML = BIZ_HEAD('রূপসী বিউটি পার্লার — রংপুর', 'রূপসী বিউটি পার্লার: চুল কাটা, ফেসিয়াল, মেহেদি, ব্রাইডাল প্যাকেজ — অনলাইনে বুকিং করুন, রংপুরে।') + BIZ_HEADER('home') + `<div class="hero"><h1>রূপসী বিউটি পার্লার</h1><p>চুল, ত্বক আর ব্রাইডাল — যত্নে সাজান নিজেকে। অনলাইনে বুকিং করুন।</p></div>
+<div class="wrap">
+<h2>আমাদের সেবা</h2>
+<div class="grid" id="servicesGrid"></div>
+<div class="box"><h2>কাজের সময়</h2>
+<table class="hours">
+<tr><td>শনিবার — বৃহস্পতিবার</td><td>সকাল ১০টা — রাত ৮টা</td></tr>
+<tr><td>শুক্রবার</td><td>বন্ধ</td></tr>
+</table>
+<p class="note">বুকিং করতে <a href="./booking.html" style="color:#0d9488;font-weight:700">বুকিং পাতায়</a> যান।</p>
+</div>
+<div class="box"><h2>আমাদের খুঁজুন</h2><div id="mapBox"></div></div>
+${BIZ_SHARE_BLOCK}
+</div>
+<script>
+Biz.renderServices('servicesGrid', 'all');
+Biz.renderMap('mapBox');
+</script>
+` + BIZ_FOOTER;
+
+export const BIZ_BOOKING_HTML = BIZ_HEAD('বুকিং করুন — রূপসী বিউটি পার্লার', 'রূপসী বিউটি পার্লারে সেবা বুক করুন: সেবা, তারিখ ও সময় বাছুন — বুকিং এই ডিভাইসেই সংরক্ষিত হয়।') + BIZ_HEADER('booking') + `<div class="wrap">
+<h1>বুকিং করুন</h1>
+<p class="sub">সেবা, তারিখ ও সময় বাছুন — বুকিং এই ডিভাইসেই সংরক্ষিত হয়, দোকান থেকে ফোনে নিশ্চিত করা হবে।</p>
+<form id="bookingForm" onsubmit="return submitBooking(event)">
+<label for="serviceSel">সেবা</label>
+<select id="serviceSel" onchange="onServiceChange()"></select>
+<label for="bookDate">তারিখ</label>
+<input type="date" id="bookDate" onchange="onDateChange()">
+<label>সময় (স্লট)</label>
+<div class="slots" id="slotBox"><p class="note">প্রথমে তারিখ বাছুন।</p></div>
+<input type="hidden" id="bookSlot" value="">
+<label for="bookName">আপনার নাম</label>
+<input type="text" id="bookName">
+<label for="bookPhone">মোবাইল নম্বর</label>
+<input type="tel" id="bookPhone">
+<small style="color:#64748b">01 দিয়ে শুরু, মোট ১১ সংখ্যা।</small>
+<label for="bookNote">নোট (ঐচ্ছিক)</label>
+<textarea id="bookNote" rows="2"></textarea>
+<p class="err" id="bookError"></p>
+<button class="btn" type="submit">বুকিং নিশ্চিত করুন</button>
+</form>
+${BIZ_SHARE_BLOCK}
+</div>
+<script>
+var selectedSlot = '';
+function fillServices() {
+  var sel = document.getElementById('serviceSel');
+  var html = '';
+  Biz.getServices('all').forEach(function (s) {
+    html += '<option value="' + s.id + '">' + s.name + ' — ৳' + s.price + ' (' + s.durationMin + ' মিনিট)</option>';
+  });
+  sel.innerHTML = html;
+  var pre = new URLSearchParams(window.location.search).get('service');
+  if (pre && Biz.serviceById(pre)) sel.value = pre;
+}
+function onServiceChange() { onDateChange(); }
+function onDateChange() {
+  selectedSlot = '';
+  document.getElementById('bookSlot').value = '';
+  var date = document.getElementById('bookDate').value;
+  Biz.renderSlots('slotBox', date);
+}
+function pickSlot(slot, btn) {
+  selectedSlot = slot;
+  document.getElementById('bookSlot').value = slot;
+  var buttons = document.querySelectorAll('#slotBox .slot');
+  for (var i = 0; i < buttons.length; i++) buttons[i].classList.remove('on');
+  btn.classList.add('on');
+}
+function copyPageLink() {
+  var url = window.location.href;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(url);
+    alert('লিংক কপি হয়েছে।');
+  } else {
+    window.prompt('লিংকটি কপি করুন:', url);
+  }
+}
+fillServices();
+function submitBooking(ev) {
+  ev.preventDefault();
+  var form = {
+    serviceId: document.getElementById('serviceSel').value,
+    date: document.getElementById('bookDate').value,
+    slot: document.getElementById('bookSlot').value,
+    name: document.getElementById('bookName').value,
+    phone: document.getElementById('bookPhone').value,
+    note: document.getElementById('bookNote').value
+  };
+  var res = Biz.addBooking(form);
+  var errBox = document.getElementById('bookError');
+  if (!res.ok) { errBox.textContent = res.errors.join(' • '); return false; }
+  errBox.textContent = '';
+  window.location.href = './booking-success.html';
+  return false;
+}
+</script>
+` + BIZ_FOOTER;
+
+export const BIZ_BOOKING_SUCCESS_HTML = BIZ_HEAD('বুকিং সম্পন্ন হয়েছে — রূপসী বিউটি পার্লার', 'আপনার বুকিংটি সম্পন্ন হয়েছে। বুকিং আইডি ও বিবরণ এখানে দেখুন।') + BIZ_HEADER('booking') + `<div class="wrap">
+<h1>বুকিং সম্পন্ন হয়েছে</h1>
+<p class="sub">ধন্যবাদ! আপনার বুকিংটি সংরক্ষিত হয়েছে।</p>
+<div class="box"><h2>বুকিংয়ের বিবরণ</h2><div id="bookingDetail"></div></div>
+<p style="text-align:center;margin-top:16px"><button class="btn secondary" type="button" onclick="cancelMyBooking()" id="cancelBtn">বুকিং বাতিল করুন</button></p>
+<p style="text-align:center;margin-top:12px"><a href="./booking.html">আরেকটি বুকিং করুন</a></p>
+${BIZ_SHARE_BLOCK}
+</div>
+<script>
+Biz.renderBookingDetail('bookingDetail');
+function copyPageLink() {
+  var url = window.location.href;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(url);
+    alert('লিংক কপি হয়েছে।');
+  } else {
+    window.prompt('লিংকটি কপি করুন:', url);
+  }
+}
+function cancelMyBooking() {
+  var b = Biz.getLastBooking();
+  if (!b) return;
+  if (!confirm('এই বুকিংটি বাতিল করতে চান?')) return;
+  Biz.cancelBooking(b.id);
+  Biz.renderBookingDetail('bookingDetail');
+  document.getElementById('cancelBtn').style.display = 'none';
+}
+</script>
+` + BIZ_FOOTER;
+
+export const BIZ_CONTACT_HTML = BIZ_HEAD('যোগাযোগ — রূপসী বিউটি পার্লার', 'রূপসী বিউটি পার্লারের সাথে যোগাযোগ করুন: জিজ্ঞাসা পাঠান, হোয়াটসঅ্যাপে মেসেজ করুন বা মানচিত্র দেখুন।') + BIZ_HEADER('contact') + `<div class="wrap">
+<h1>যোগাযোগ</h1>
+<p class="sub">যেকোনো জিজ্ঞাসা পাঠান — উত্তর দেওয়া হবে ফোনে বা হোয়াটসঅ্যাপে।</p>
+<div class="box"><h2>জিজ্ঞাসা পাঠান</h2>
+<form id="enquiryForm" onsubmit="return submitEnquiry(event)">
+<label for="enqName">আপনার নাম</label>
+<input type="text" id="enqName">
+<label for="enqPhone">মোবাইল নম্বর (ঐচ্ছিক)</label>
+<input type="tel" id="enqPhone">
+<label for="enqSubject">বিষয়</label>
+<select id="enqSubject">
+<option value="সাধারণ জিজ্ঞাসা">সাধারণ জিজ্ঞাসা</option>
+<option value="সেবার দাম">সেবার দাম</option>
+<option value="বুকিং সংক্রান্ত">বুকিং সংক্রান্ত</option>
+<option value="অভিযোগ">অভিযোগ</option>
+</select>
+<label for="enqMessage">আপনার বার্তা</label>
+<textarea id="enqMessage" rows="4"></textarea>
+<p class="err" id="enqError"></p>
+<button class="btn" type="submit">জিজ্ঞাসা পাঠান</button>
+</form>
+<p class="note" id="enqNote" style="display:none">জিজ্ঞাসাটি এই ডিভাইসে সংরক্ষিত হয়েছে — অ্যাডমিন পাতায় দেখা যাবে।</p>
+<div id="sendLinks" style="display:none;margin-top:14px"></div>
+</div>
+<div class="box"><h2>সরাসরি যোগাযোগ</h2>
+<p>ঠিকানা: রংপুর, বাংলাদেশ</p>
+<p>সময়: শনি–বৃহ সকাল ১০টা — রাত ৮টা (শুক্রবার বন্ধ)</p>
+<div id="contactWhatsApp" style="margin-top:16px"></div>
+</div>
+<div class="box"><h2>আমাদের খুঁজুন</h2><div id="mapBox"></div></div>
+${BIZ_SHARE_BLOCK}
+</div>
+<script>
+Biz.renderMap('mapBox');
+function copyPageLink() {
+  var url = window.location.href;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(url);
+    alert('লিংক কপি হয়েছে।');
+  } else {
+    window.prompt('লিংকটি কপি করুন:', url);
+  }
+}
+function submitEnquiry(ev) {
+  ev.preventDefault();
+  var form = {
+    name: document.getElementById('enqName').value,
+    phone: document.getElementById('enqPhone').value,
+    subject: document.getElementById('enqSubject').value,
+    message: document.getElementById('enqMessage').value
+  };
+  var res = Biz.saveEnquiry(form);
+  var errBox = document.getElementById('enqError');
+  if (!res.ok) { errBox.textContent = res.errors.join(' • '); return false; }
+  errBox.textContent = '';
+  document.getElementById('enqNote').style.display = '';
+  var links = document.getElementById('sendLinks');
+  var html = '';
+  var wa = Biz.enquiryWhatsAppUrl(res.enquiry);
+  if (wa) html += '<a class="btn" href="' + wa + '" target="_blank" rel="noopener">হোয়াটসঅ্যাপে পাঠান</a>';
+  var mail = Biz.enquiryMailto(res.enquiry);
+  if (mail) html += '<a class="btn secondary" href="' + mail + '">ইমেইলে পাঠান</a>';
+  if (!wa && !mail) html += '<p class="setup">হোয়াটসঅ্যাপ নম্বর বা ইমেইল এখনো বসানো হয়নি — জিজ্ঞাসাটি এই ডিভাইসে সংরক্ষিত হয়েছে।</p>';
+  links.innerHTML = html;
+  links.style.display = '';
+  document.getElementById('enquiryForm').reset();
+  return false;
+}
+</script>
+` + BIZ_FOOTER;
+
+export const BIZ_ADMIN_HTML = BIZ_HEAD('অ্যাডমিন — রূপসী বিউটি পার্লার', 'রূপসী বিউটি পার্লারের অ্যাডমিন পাতা: বুকিং ও জিজ্ঞাসা দেখুন, সম্পন্ন করুন, CSV ডাউনলোড করুন।') + BIZ_HEADER('admin') + `<div class="wrap">
+<h1>অ্যাডমিন</h1>
+<p class="sub">বুকিং ও জিজ্ঞাসা এই ডিভাইসেই সংরক্ষিত থাকে — এই পাতা শুধু এই ডিভাইসে খোলা যায়।</p>
+<div class="box" id="passSetupBox" style="display:none"><h2>পাসকোড সেট করুন</h2>
+<p>প্রথমবার ব্যবহারের জন্য একটি পাসকোড সেট করুন — এই পাসকোড শুধু এই ডিভাইসে থাকবে, কোথাও পাঠানো হয় না।</p>
+<label for="newPass">নতুন পাসকোড (কমপক্ষে ৪ অক্ষর)</label>
+<input type="password" id="newPass">
+<p class="err" id="passSetupError"></p>
+<button class="btn" type="button" onclick="setupPass()">পাসকোড সেট করুন</button>
+</div>
+<div class="box" id="passLoginBox" style="display:none"><h2>পাসকোড দিন</h2>
+<label for="adminPass">পাসকোড</label>
+<input type="password" id="adminPass">
+<p class="err" id="passLoginError"></p>
+<button class="btn" type="button" onclick="unlockAdmin()">অ্যাডমিন খুলুন</button>
+</div>
+<div id="adminContent" style="display:none">
+<div class="box"><h2>বুকিংগুলো</h2><div id="adminBookings"></div>
+<p style="text-align:center;margin-top:12px"><button class="btn secondary" type="button" onclick="downloadCsv('bookings')">বুকিং CSV ডাউনলোড</button></p>
+</div>
+<div class="box"><h2>জিজ্ঞাসাগুলো</h2><div id="adminEnquiries"></div>
+<p style="text-align:center;margin-top:12px"><button class="btn secondary" type="button" onclick="downloadCsv('enquiries')">জিজ্ঞাসা CSV ডাউনলোড</button></p>
+</div>
+</div>
+</div>
+<script>
+function showAdmin() {
+  document.getElementById('passSetupBox').style.display = 'none';
+  document.getElementById('passLoginBox').style.display = 'none';
+  document.getElementById('adminContent').style.display = '';
+  Biz.renderBookingList('adminBookings');
+  Biz.renderEnquiryList('adminEnquiries');
+}
+if (Biz.isAdminSetup()) {
+  document.getElementById('passLoginBox').style.display = '';
+} else {
+  document.getElementById('passSetupBox').style.display = '';
+}
+function setupPass() {
+  var res = Biz.setAdminPasscode(document.getElementById('newPass').value);
+  var errBox = document.getElementById('passSetupError');
+  if (!res.ok) { errBox.textContent = res.errors.join(' • '); return; }
+  errBox.textContent = '';
+  showAdmin();
+}
+function unlockAdmin() {
+  var ok = Biz.checkAdminPasscode(document.getElementById('adminPass').value);
+  var errBox = document.getElementById('passLoginError');
+  if (!ok) { errBox.textContent = 'পাসকোড সঠিক নয়'; return; }
+  errBox.textContent = '';
+  showAdmin();
+}
+function downloadCsv(kind) {
+  var csv = kind === 'bookings' ? Biz.bookingsToCsv() : Biz.enquiriesToCsv();
+  var blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8' });
+  var a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = kind === 'bookings' ? 'bookings.csv' : 'enquiries.csv';
+  a.click();
+  setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+}
+function copyPageLink() {
+  var url = window.location.href;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(url);
+    alert('লিংক কপি হয়েছে।');
+  } else {
+    window.prompt('লিংকটি কপি করুন:', url);
+  }
+}
+</script>
+` + BIZ_FOOTER;
+
+export const BUSINESS_FILES: Array<{ path: string; html: string }> = [
+  { path: 'business.js', html: BUSINESS_JS },
+  { path: 'business.css', html: BUSINESS_CSS },
+  { path: 'booking.html', html: BIZ_BOOKING_HTML },
+  { path: 'booking-success.html', html: BIZ_BOOKING_SUCCESS_HTML },
+  { path: 'contact.html', html: BIZ_CONTACT_HTML },
+  { path: 'admin.html', html: BIZ_ADMIN_HTML },
+  { path: 'index.html', html: BIZ_INDEX_HTML },
+];
