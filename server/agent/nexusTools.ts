@@ -199,8 +199,8 @@ function parseOwnerRepo(input: string): { owner: string; repo: string } {
   return { owner: m[1], repo: m[2] };
 }
 
-async function githubClient(): Promise<Octokit> {
-  const token = await resolveGitHubToken().catch(() => '');
+async function githubClient(pairingId?: string | null): Promise<Octokit> {
+  const token = await resolveGitHubToken(undefined, pairingId ?? null).catch(() => '');
   return new Octokit(token ? { auth: token } : {});
 }
 
@@ -1016,7 +1016,7 @@ function stripCodeFences(text: string): string {
   return t.trim();
 }
 
-async function execGithubPush(args: ToolArgs): Promise<ToolResult> {
+async function execGithubPush(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   const filesInput: unknown = args.files;
   if (!Array.isArray(filesInput) || !filesInput.length) {
     return { error: 'github_push needs files: [{repoPath, content}].' };
@@ -1037,6 +1037,8 @@ async function execGithubPush(args: ToolArgs): Promise<ToolResult> {
       message: toolString(args.message, 'Update from Nexus AI Studio'),
       files,
       isPrivate: Boolean(args.isPrivate),
+      // C4 (2026-12-02): push with THIS pairing's token, never the legacy one.
+      pairingId: pairingId ?? null,
     });
     return { success: true, message: `Pushed ${String(result.filesPushed)} file(s): ${result.commitUrl}` };
   } catch (err: unknown) {
@@ -1044,11 +1046,11 @@ async function execGithubPush(args: ToolArgs): Promise<ToolResult> {
   }
 }
 
-async function execGithubCreateRepo(args: ToolArgs): Promise<ToolResult> {
+async function execGithubCreateRepo(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   const name = toolString(args.name, '').trim();
   if (!name || /[/\s]/.test(name)) return { error: 'Repository name must not contain "/" or spaces.' };
   try {
-    const token = await resolveGitHubToken();
+    const token = await resolveGitHubToken(undefined, pairingId ?? null);
     const octokit = new Octokit({ auth: token });
     const { data } = await octokit.rest.repos.createForAuthenticatedUser({
       name,
@@ -1065,15 +1067,15 @@ async function execGithubCreateRepo(args: ToolArgs): Promise<ToolResult> {
   }
 }
 
-async function execGithubRepos(args: ToolArgs): Promise<ToolResult> {
+async function execGithubRepos(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   try {
-    const octokit = await githubClient();
+    const octokit = await githubClient(pairingId);
     if (args.username) {
       const { data } = await octokit.rest.repos.listForUser({ username: toolString(args.username), per_page: 30, sort: 'updated' });
       if (!data.length) return { success: true, message: `No public repos for ${toolString(args.username)}.` };
       return { success: true, message: data.map((r) => `• ${r.full_name} — ${r.description || ''}`).join('\n') };
     }
-    const token = await resolveGitHubToken().catch(() => '');
+    const token = await resolveGitHubToken(undefined, pairingId ?? null).catch(() => '');
     if (!token) return { error: 'GitHub is not connected. Connect GitHub once in the UI or set GITHUB_TOKEN.' };
     const { data } = await octokit.rest.repos.listForAuthenticatedUser({ per_page: 30, sort: 'updated' });
     if (!data.length) return { success: true, message: 'No repos yet.' };
@@ -1083,9 +1085,9 @@ async function execGithubRepos(args: ToolArgs): Promise<ToolResult> {
   }
 }
 
-async function execGithubFile(args: ToolArgs): Promise<ToolResult> {
+async function execGithubFile(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   try {
-    const octokit = await githubClient();
+    const octokit = await githubClient(pairingId);
     const { data } = await octokit.rest.repos.getContent({
       owner: toolString(args.owner), repo: toolString(args.repo), path: toolString(args.path),
     });
@@ -1097,9 +1099,9 @@ async function execGithubFile(args: ToolArgs): Promise<ToolResult> {
   }
 }
 
-async function execGithubIssues(args: ToolArgs, kind: 'issues' | 'prs'): Promise<ToolResult> {
+async function execGithubIssues(args: ToolArgs, kind: 'issues' | 'prs', pairingId?: string | null): Promise<ToolResult> {
   try {
-    const octokit = await githubClient();
+    const octokit = await githubClient(pairingId);
     const path = kind === 'issues' ? octokit.rest.issues.listForRepo : octokit.rest.pulls.list;
     const { data } = await path({ owner: toolString(args.owner), repo: toolString(args.repo), state: 'open', per_page: 10 });
     if (!data.length) return { success: true, message: `No open ${kind}.` };
@@ -1109,9 +1111,9 @@ async function execGithubIssues(args: ToolArgs, kind: 'issues' | 'prs'): Promise
   }
 }
 
-async function execGithubCreateIssue(args: ToolArgs): Promise<ToolResult> {
+async function execGithubCreateIssue(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   try {
-    const token = await resolveGitHubToken();
+    const token = await resolveGitHubToken(undefined, pairingId ?? null);
     const octokit = new Octokit({ auth: token });
     const { data } = await octokit.rest.issues.create({
       owner: toolString(args.owner), repo: toolString(args.repo),
@@ -1123,9 +1125,9 @@ async function execGithubCreateIssue(args: ToolArgs): Promise<ToolResult> {
   }
 }
 
-async function execGithubCreatePr(args: ToolArgs): Promise<ToolResult> {
+async function execGithubCreatePr(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   try {
-    const token = await resolveGitHubToken();
+    const token = await resolveGitHubToken(undefined, pairingId ?? null);
     const octokit = new Octokit({ auth: token });
     const { data } = await octokit.rest.pulls.create({
       owner: toolString(args.owner), repo: toolString(args.repo),
@@ -1138,10 +1140,10 @@ async function execGithubCreatePr(args: ToolArgs): Promise<ToolResult> {
   }
 }
 
-async function execGithubPullRequest(args: ToolArgs): Promise<ToolResult> {
+async function execGithubPullRequest(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   try {
     const action = toolString(args.action, 'list');
-    const octokit = action === 'list' ? await githubClient() : new Octokit({ auth: await resolveGitHubToken() });
+    const octokit = action === 'list' ? await githubClient(pairingId) : new Octokit({ auth: await resolveGitHubToken(undefined, pairingId ?? null) });
     const owner = toolString(args.owner);
     const repo = toolString(args.repo);
     if (action === 'create') {
@@ -1160,12 +1162,12 @@ async function execGithubPullRequest(args: ToolArgs): Promise<ToolResult> {
   }
 }
 
-async function execGithubIssuesUnified(args: ToolArgs): Promise<ToolResult> {
+async function execGithubIssuesUnified(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   const action = toolString(args.action, 'list');
   try {
-    if (action === 'create') return await execGithubCreateIssue(args);
+    if (action === 'create') return await execGithubCreateIssue(args, pairingId);
     if (action === 'comment') {
-      const token = await resolveGitHubToken();
+      const token = await resolveGitHubToken(undefined, pairingId ?? null);
       const octokit = new Octokit({ auth: token });
       if (!args.number) return { error: 'number is required to comment on an issue.' };
       if (!args.body) return { error: 'body is required for a comment.' };
@@ -1175,13 +1177,13 @@ async function execGithubIssuesUnified(args: ToolArgs): Promise<ToolResult> {
       });
       return { success: true, message: `Comment added: ${data.html_url}` };
     }
-    return await execGithubIssues(args, 'issues');
+    return await execGithubIssues(args, 'issues', pairingId);
   } catch (err: unknown) {
     return { error: errMsg(err) };
   }
 }
 
-async function execGithubActions(args: ToolArgs): Promise<ToolResult> {
+async function execGithubActions(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   try {
     const action = toolString(args.action, 'list_runs');
     const owner = toolString(args.owner);
@@ -1190,12 +1192,12 @@ async function execGithubActions(args: ToolArgs): Promise<ToolResult> {
       const workflow = toolString(args.workflow, '');
       if (!workflow) return { error: 'workflow is required to trigger a run (e.g. "ci.yml").' };
       const ref = typeof args.ref === 'string' && args.ref ? args.ref : 'main';
-      const token = await resolveGitHubToken();
+      const token = await resolveGitHubToken(undefined, pairingId ?? null);
       const octokit = new Octokit({ auth: token });
       await octokit.rest.actions.createWorkflowDispatch({ owner, repo, workflow_id: workflow, ref });
       return { success: true, message: `Triggered workflow ${workflow} on ${ref}. Check github_actions list_runs in a minute for the result.` };
     }
-    const octokit = await githubClient();
+    const octokit = await githubClient(pairingId);
     const { data } = await octokit.rest.actions.listWorkflowRunsForRepo({
       owner, repo, per_page: 5,
       ...(args.branch ? { branch: toolString(args.branch) } : {}),
@@ -1207,9 +1209,9 @@ async function execGithubActions(args: ToolArgs): Promise<ToolResult> {
   }
 }
 
-async function execGithubRelease(args: ToolArgs): Promise<ToolResult> {
+async function execGithubRelease(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   try {
-    const token = await resolveGitHubToken();
+    const token = await resolveGitHubToken(undefined, pairingId ?? null);
     const octokit = new Octokit({ auth: token });
     const owner = toolString(args.owner);
     const repo = toolString(args.repo);
@@ -1244,9 +1246,9 @@ async function execGithubRelease(args: ToolArgs): Promise<ToolResult> {
   }
 }
 
-async function execGithubCodeSearch(args: ToolArgs): Promise<ToolResult> {
+async function execGithubCodeSearch(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   try {
-    const octokit = await githubClient();
+    const octokit = await githubClient(pairingId);
     let q = toolString(args.query, '').trim();
     if (!q) return { error: 'query is required.' };
     if (args.repo) q += ` repo:${toolString(args.repo)}`;
@@ -1258,12 +1260,12 @@ async function execGithubCodeSearch(args: ToolArgs): Promise<ToolResult> {
   }
 }
 
-async function execGithubImport(args: ToolArgs): Promise<ToolResult> {
+async function execGithubImport(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   const repoUrl = toolString(args.repoUrl, '');
   let owner: string, repo: string;
   try { ({ owner, repo } = parseOwnerRepo(repoUrl)); } catch (err: unknown) { return { error: errMsg(err) }; }
   try {
-    const octokit = await githubClient();
+    const octokit = await githubClient(pairingId);
     const { data: repoInfo } = await octokit.rest.repos.get({ owner, repo });
     const branch = repoInfo.default_branch || 'main';
     const { data: tree } = await octokit.rest.git.getTree({ owner, repo, tree_sha: branch, recursive: 'true' });
@@ -1426,7 +1428,7 @@ async function execBuildSite(args: ToolArgs): Promise<ToolResult> {
   }
 }
 
-async function execDeploySite(args: ToolArgs): Promise<ToolResult> {
+async function execDeploySite(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   const repo = toolString(args.repo, '').trim();
   if (!repo) return { error: 'deploy_site needs a repo (owner/repo or a plain name).' };
   const job = await startDeploy({
@@ -1434,6 +1436,8 @@ async function execDeploySite(args: ToolArgs): Promise<ToolResult> {
     repo,
     branch: args.branch ? toolString(args.branch) : 'main',
     commitMessage: 'Deploy site from Nexus AI Studio',
+    // C4 (2026-12-02): deploy with THIS pairing's token, never the legacy one.
+    pairingId: pairingId ?? null,
   });
   // L6: return immediately with the job id — do NOT block the turn polling
   // the job for up to 6 minutes. The UI's Deploy button already polls
@@ -1848,7 +1852,7 @@ async function execBrowseResume(args: ToolArgs): Promise<ToolResult> {
 export const MAX_LIVE_TABS = 4;
 
 type LiveTab = { id: string; url?: string };
-type LiveExecCtx = { sessionId?: string; liveSessionId?: string; liveSessionUrl?: string; liveSessions?: LiveTab[]; isCancelled?: () => boolean };
+type LiveExecCtx = { sessionId?: string; pairingId?: string | null; liveSessionId?: string; liveSessionUrl?: string; liveSessions?: LiveTab[]; isCancelled?: () => boolean };
 
 /** The turn's tab list, kept in sync with the legacy single-session fields
  * (liveSessionId/liveSessionUrl = the ACTIVE tab, for back-compat). */
@@ -2212,23 +2216,27 @@ export async function executeNexusTool(
 ): Promise<ToolResult> {
   try {
     switch (name) {
-      case 'github_push': return await execGithubPush(args);
-      case 'github_create_repo': return await execGithubCreateRepo(args);
-      case 'github_repos': return await execGithubRepos(args);
-      case 'github_file': return await execGithubFile(args);
-      case 'github_issues': return await execGithubIssuesUnified(args);
-      case 'github_prs': return await execGithubIssues(args, 'prs');
-      case 'github_create_issue': return await execGithubCreateIssue(args);
-      case 'github_create_pr': return await execGithubCreatePr(args);
-      case 'github_pull_request': return await execGithubPullRequest(args);
-      case 'github_actions': return await execGithubActions(args);
-      case 'github_release': return await execGithubRelease(args);
-      case 'github_code_search': return await execGithubCodeSearch(args);
-      case 'github_import': return await execGithubImport(args);
+      // C4 (2026-12-02): every agent GitHub tool + deploy_site resolves
+      // its token with the turn's pairing id (execCtx.pairingId) — before
+      // this they all ran as the owner's legacy token and a second user's
+      // connected token was ignored.
+      case 'github_push': return await execGithubPush(args, execCtx?.pairingId);
+      case 'github_create_repo': return await execGithubCreateRepo(args, execCtx?.pairingId);
+      case 'github_repos': return await execGithubRepos(args, execCtx?.pairingId);
+      case 'github_file': return await execGithubFile(args, execCtx?.pairingId);
+      case 'github_issues': return await execGithubIssuesUnified(args, execCtx?.pairingId);
+      case 'github_prs': return await execGithubIssues(args, 'prs', execCtx?.pairingId);
+      case 'github_create_issue': return await execGithubCreateIssue(args, execCtx?.pairingId);
+      case 'github_create_pr': return await execGithubCreatePr(args, execCtx?.pairingId);
+      case 'github_pull_request': return await execGithubPullRequest(args, execCtx?.pairingId);
+      case 'github_actions': return await execGithubActions(args, execCtx?.pairingId);
+      case 'github_release': return await execGithubRelease(args, execCtx?.pairingId);
+      case 'github_code_search': return await execGithubCodeSearch(args, execCtx?.pairingId);
+      case 'github_import': return await execGithubImport(args, execCtx?.pairingId);
       case 'build_page': return await execBuildPage(args);
       case 'bolt_actions': return await execBoltActions(args, execCtx);
       case 'build_site': return await execBuildSite(args);
-      case 'deploy_site': return await execDeploySite(args);
+      case 'deploy_site': return await execDeploySite(args, execCtx?.pairingId);
       case 'web_search': return await execWebSearch(args);
       case 'read_page': return await execReadPage(args);
       case 'generate_image_pollinations': return await execGenerateImage(args);

@@ -1,0 +1,72 @@
+// /api/tools/file-read secret guard (R2-C1, 2026-12-02): the route used
+// to check only path confinement, so any paired caller could read full
+// API-key values (.secrets.json, data/router-keys.json) and the server
+// token itself (data/.server-auth-token). isForbiddenToolFile is the
+// deny check the route now applies.
+//
+// Run: npx tsx server/agent/__tests__/test-file-read-guard.ts
+// Exit 0 on pass, non-zero on failure.
+
+import assert from 'node:assert';
+
+process.env.SERVER_AUTH_TOKEN = 'test-server-token';
+
+const { isForbiddenToolFile } = await import('../../../server.ts');
+
+const failures: string[] = [];
+let checks = 0;
+
+function check(name: string, fn: () => void): void {
+  checks += 1;
+  try {
+    fn();
+  } catch (err) {
+    failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+const FORBIDDEN = [
+  '.secrets.json',
+  'data/router-keys.json',
+  'data/.server-auth-token',
+  '.env',
+  '.env.local',
+  'data/github-token.enc.json',
+  // Per-pairing token file (Feature B slot) — same material, same denial.
+  `data/github-token-${'aa'.repeat(16)}.enc.json`,
+  'data/github-enc-key',
+  'google-services.json',
+  'foo.pem',
+  'projects/session_123/.env',
+  'cert.key',
+];
+
+for (const p of FORBIDDEN) {
+  check(`refused: ${p}`, () => {
+    assert.strictEqual(isForbiddenToolFile(p), true, `${p} must never be read through file-read`);
+  });
+}
+
+const ALLOWED = [
+  'server.ts',
+  'projects/session_123/index.html',
+  'src/App.tsx',
+  'package.json',
+  'server/agent/geminiService.ts',
+  // data/ files that hold no key material stay readable (the S18
+  // pairing-ownership question is a separate wave, not this guard).
+  'data/memory.md',
+];
+
+for (const p of ALLOWED) {
+  check(`allowed: ${p}`, () => {
+    assert.strictEqual(isForbiddenToolFile(p), false, `${p} must stay readable`);
+  });
+}
+
+if (failures.length > 0) {
+  console.error(`file-read-guard: ${String(failures.length)}/${String(checks)} checks failed:`);
+  for (const f of failures) console.error(`  - ${f}`);
+  process.exit(1);
+}
+console.log(`file-read-guard: all ${String(checks)} checks passed`);

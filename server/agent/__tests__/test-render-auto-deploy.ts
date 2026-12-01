@@ -53,6 +53,7 @@ const {
   setDeployServicesCloudHandleForTests,
   startDeploy,
 } = await import('../deployService.ts');
+const { getOwnerId } = await import('../renderApi.ts');
 import type { Firestore } from 'firebase-admin/firestore';
 
 const failures: string[] = [];
@@ -172,7 +173,15 @@ globalThis.fetch = (input: unknown, init?: RequestInit): Promise<Response> => {
   if (url.startsWith('https://api.render.com/v1/')) {
     renderCalls.push({ method, url, body });
     if (url === 'https://api.render.com/v1/owners' && method === 'GET') {
-      return Promise.resolve(jsonResponse(200, { owners: [{ id: 'own-1', type: 'user', name: 'test' }] }));
+      // C2 (2026-12-02): the REAL shape is a top-level ARRAY of
+      // { owner: { id, type, ... }, cursor } — the old stub returned
+      // { owners: [...] }, a shape the API never returns, so the suite
+      // passed while production always threw. Team workspace listed
+      // first on purpose: getOwnerId must prefer the user owner.
+      return Promise.resolve(jsonResponse(200, [
+        { owner: { id: 'tea-9', type: 'team', name: 'team-ws' }, cursor: 'c1' },
+        { owner: { id: 'own-1', type: 'user', name: 'test' }, cursor: 'c2' },
+      ]));
     }
     if (url === 'https://api.render.com/v1/services' && method === 'POST') {
       creates += 1;
@@ -378,6 +387,45 @@ try {
     } finally {
       createShouldFail = false;
     }
+  });
+
+  await check('getOwnerId: real array shape, user owner preferred over a team listed first', async () => {
+    setEnv('RENDER_OWNER_ID', undefined);
+    const id = await getOwnerId(TEST_API_KEY, globalThis.fetch);
+    assert.strictEqual(id, 'own-1', 'must pick the user owner, not the first-listed team');
+  });
+
+  await check('getOwnerId: team-only list fails loudly instead of deploying into a team workspace', async () => {
+    setEnv('RENDER_OWNER_ID', undefined);
+    const teamOnlyFetch = (): Promise<Response> => Promise.resolve(jsonResponse(200, [
+      { owner: { id: 'tea-9', type: 'team', name: 'team-ws' }, cursor: 'c1' },
+    ]));
+    await assert.rejects(
+      () => getOwnerId(TEST_API_KEY, teamOnlyFetch),
+      /no user workspace/,
+    );
+  });
+
+  await check('getOwnerId: empty list throws (never silently proceeds)', async () => {
+    setEnv('RENDER_OWNER_ID', undefined);
+    const emptyFetch = (): Promise<Response> => Promise.resolve(jsonResponse(200, []));
+    await assert.rejects(
+      () => getOwnerId(TEST_API_KEY, emptyFetch),
+      /no user workspace/,
+    );
+  });
+
+  await check('getOwnerId: RENDER_OWNER_ID env still wins without calling /owners', async () => {
+    setEnv('RENDER_OWNER_ID', 'own-env-1');
+    let called = false;
+    const spyFetch = (): Promise<Response> => {
+      called = true;
+      return Promise.resolve(jsonResponse(200, []));
+    };
+    const id = await getOwnerId(TEST_API_KEY, spyFetch);
+    assert.strictEqual(id, 'own-env-1');
+    assert.strictEqual(called, false, '/owners must not be called when the env var is set');
+    setEnv('RENDER_OWNER_ID', undefined);
   });
 
   await check('JSON fallback stores + reports the record when Firestore is not configured', async () => {

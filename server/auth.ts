@@ -76,6 +76,14 @@ export async function initServerAuth(): Promise<string> {
   return generated;
 }
 
+/** The in-memory server token once initServerAuth() has run (null before
+ * boot). Server-side self-fetches (verify_live_preview, worker
+ * screenshots of same-origin previews) authenticate with it — never
+ * send it to any other host. */
+export function getServerAuthToken(): string | null {
+  return serverAuthToken;
+}
+
 /** True when the presented token matches (constant-time). */
 export function checkServerAuthToken(presented: string): boolean {
   if (!serverAuthToken || !presented) return false;

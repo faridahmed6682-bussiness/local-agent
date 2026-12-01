@@ -17,6 +17,7 @@ import { createJob } from "./jobs.ts";
 import { chatOnce, cheapChain } from "./llmClient.ts";
 import { loadStore, saveStoreSoon, newId } from "./nexusStore.ts";
 import { addLlmStep, costTierOfModel, estimateTokens, type TurnUsage } from "./usage.ts";
+import { getServerAuthToken } from "../auth.ts";
 
 export interface AskQuestionItem {
   question: string;
@@ -32,6 +33,12 @@ export interface AskQuestionAnswerPayload {
 
 export interface ToolExecutionContext {
   sessionId?: string;
+  /** Per-pairing id (Feature B, multi-user GitHub): the nexus_pair_id
+   * cookie of the browser that started this turn, or null for the
+   * legacy/default slot. Agent GitHub tools + deploy_site resolve their
+   * token with it — without it every agent GitHub action runs as the
+   * owner's legacy token. Set by the orchestrator from the chat request. */
+  pairingId?: string | null;
   /** Page origin the user is on (sent by the frontend with the chat
    * request) — S4 visual QA resolves the live-preview screenshot URL
    * against it, since the remote browser worker cannot load a relative
@@ -1787,6 +1794,36 @@ function isPathInside(dir: string, target: string): boolean {
 }
 
 // Server-side tool executor
+/** Same-origin auth headers for server-side self-fetches (C1, 2026-12-02):
+ * /projects is auth-gated, so verify_live_preview's own fetch of the
+ * preview URL must present the server token — otherwise every build
+ * fails verification with a 401. The header is attached ONLY for this
+ * server's own URLs (127.0.0.1/localhost, or the public origin from
+ * execCtx.origin / env) — never for an arbitrary model-supplied URL. */
+function selfFetchHeaders(url: string, execCtx?: ToolExecutionContext): Record<string, string> {
+  const token = getServerAuthToken();
+  if (!token) return {};
+  let host = '';
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return {};
+  }
+  if (host === '127.0.0.1' || host === 'localhost' || host === '::1') {
+    return { Authorization: `Bearer ${token}` };
+  }
+  const origins = [execCtx?.origin, process.env.RENDER_EXTERNAL_URL, process.env.SITE_URL, process.env.PUBLIC_URL];
+  for (const origin of origins) {
+    if (!origin) continue;
+    try {
+      if (new URL(origin).hostname.toLowerCase() === host) return { Authorization: `Bearer ${token}` };
+    } catch {
+      /* bad origin env — ignore */
+    }
+  }
+  return {};
+}
+
 /**
  * Placeholder / fake-content scan for verify_live_preview. Deterministic:
  * scans the fetched page HTML (including inline scripts) for markers that
@@ -1866,9 +1903,10 @@ export function checkSeoOfHtml(html: string): string[] {
 async function checkPreviewPage(
   pageUrl: string,
   displayUrl: string,
-  checkAssets: boolean
+  checkAssets: boolean,
+  execCtx?: ToolExecutionContext
 ): Promise<PreviewPageCheck> {
-  const pageRes = await fetch(pageUrl, { signal: AbortSignal.timeout(5000) });
+  const pageRes = await fetch(pageUrl, { headers: selfFetchHeaders(pageUrl, execCtx), signal: AbortSignal.timeout(5000) });
   const html = await pageRes.text();
   const placeholderMarkers = scanForPlaceholderMarkers(html);
   const titleMatch = html.match(/<title>([\s\S]*?)<\/title>/i);
@@ -1929,7 +1967,7 @@ async function checkPreviewPage(
     for (const assetRef of Array.from(assetMatches).slice(0, 15)) {
       try {
         const resolved = new URL(assetRef, baseUrlObj).toString();
-        const aRes = await fetch(resolved, { method: 'GET', signal: AbortSignal.timeout(3000) });
+        const aRes = await fetch(resolved, { method: 'GET', headers: selfFetchHeaders(resolved, execCtx), signal: AbortSignal.timeout(3000) });
         assetsChecked.push({ url: assetRef, status: aRes.status });
         if (!aRes.ok) {
           brokenAssets.push({ url: assetRef, status: aRes.status });
@@ -2549,15 +2587,40 @@ export async function executeServerTool(
         const { abs, relative, isSecret } = resolveSafePath(rawTarget);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         if (isSecret) return { error: `Access denied — secret path ${relative} cannot be deleted.` };
-        // MEDIUM bug: the protected set missed data/ (the key pool, jobs,
-        // usage, cache) and .git — a model could wipe the whole key store
-        // with one delete_dir. data/ and .git are never deletable.
-        if (['src', 'server', 'node_modules', '.', 'data', '.git'].includes(relative)) {
-          return { error: `Protected directory: cannot delete ${relative}` };
+        // C3 (2026-12-02): the old guard listed '.' but path.relative(cwd,
+        // cwd) is '' — the repo-root guard could never match, and
+        // recursive:true was hardcoded regardless of Force, so
+        // delete_dir('.') wiped the whole repo (server, data/, .git, every
+        // project). Recursive delete is allowed ONLY inside projects/ (one
+        // session's project dir or a subdirectory of it) — never the repo
+        // root, never projects/ itself, never anything outside projects/.
+        const relSlash = relative.replace(/\\/g, '/');
+        if (relSlash === '' || relSlash === '.') {
+          return { error: 'Protected directory: cannot delete the workspace root' };
+        }
+        if (relSlash === 'projects' || !relSlash.startsWith('projects/')) {
+          return { error: `Protected directory: delete_dir only removes directories inside projects/ (got /${relSlash})` };
+        }
+        if (['src', 'server', 'node_modules', 'data', '.git'].includes(relSlash)) {
+          return { error: `Protected directory: cannot delete ${relSlash}` };
+        }
+        // The tool promises Force gates recursion: without it, a non-empty
+        // directory is refused instead of silently wiped.
+        const force = Boolean(toolArgs.Force);
+        if (!force) {
+          let entries: string[] = [];
+          try {
+            entries = await fs.readdir(abs);
+          } catch {
+            /* missing dir — fs.rm(force) below handles it */
+          }
+          if (entries.length > 0) {
+            return { error: `Directory /${relSlash} is not empty — pass Force: true to delete it recursively.` };
+          }
         }
 
-        await fs.rm(abs, { recursive: true, force: Boolean(toolArgs.Force) });
-        return { success: true, message: `Deleted directory /${relative}` };
+        await fs.rm(abs, { recursive: true, force });
+        return { success: true, message: `Deleted directory /${relSlash}` };
       }
 
       case 'move':
@@ -2794,7 +2857,7 @@ export async function executeServerTool(
         const shouldCheckAllPages = toolArgs.checkAllPages === true;
 
         try {
-          const main = await checkPreviewPage(normalizedPath, rawTarget, shouldCheckAssets);
+          const main = await checkPreviewPage(normalizedPath, rawTarget, shouldCheckAssets, execCtx);
           // Single-page behaviour is unchanged: SEO + local-JS-syntax only
           // fail the check in checkAllPages mode.
           let ok = main.ok && (!shouldCheckAllPages || (main.seoIssues.length === 0 && main.jsSyntaxErrors.length === 0));
@@ -2823,7 +2886,7 @@ export async function executeServerTool(
                   const displayUrl = `/${sessionDir}/${file}`;
                   const pageUrl = `http://127.0.0.1:${String(port)}${displayUrl}`;
                   try {
-                    const p = await checkPreviewPage(pageUrl, displayUrl, shouldCheckAssets);
+                    const p = await checkPreviewPage(pageUrl, displayUrl, shouldCheckAssets, execCtx);
                     const pageOk = p.ok && p.seoIssues.length === 0 && p.jsSyntaxErrors.length === 0;
                     pages.push({ ...p, ok: pageOk });
                     if (!pageOk) ok = false;
@@ -2875,7 +2938,7 @@ export async function executeServerTool(
         } catch { /* Jina failed — try a direct fetch */ }
 
         try {
-          const res = await fetch(targetUrl, { signal: AbortSignal.timeout(8000) });
+          const res = await fetch(targetUrl, { headers: selfFetchHeaders(targetUrl, execCtx), signal: AbortSignal.timeout(8000) });
           const rawHtml = await res.text();
           const cleaned = rawHtml
             .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')

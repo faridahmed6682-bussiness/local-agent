@@ -87,6 +87,42 @@ function isPathInside(dir: string, target: string): boolean {
   return t === d || t.startsWith(d + path.sep);
 }
 
+/** Secret basenames the download endpoints deny (GET /api/project/download
+ * and /api/projects/:id/download) — a file with one of these names must
+ * never be served from /projects either. Exported for tests. */
+export const PROJECT_SECRET_FILE_NAMES = new Set(['.secrets.json', '.env', '.env.local', '.env.production', '.nexus_sticky_key.json', '.server-auth-token', 'google-services.json']);
+
+/** True when a /projects request must never be served: any dotfile path
+ * segment (`.env`, `.secrets.json`, `.git/…`), a secret basename
+ * (`google-services.json`), or a key extension (`*.pem`, `*.key`).
+ * C1 (2026-12-02): the fallback handler used to serve these to anyone.
+ * Exported for tests. */
+export function isForbiddenProjectFile(requestedFile: string): boolean {
+  const rel = (requestedFile || '').replace(/\\/g, '/');
+  const segments = rel.split('/').filter((s) => s.length > 0);
+  if (segments.some((s) => s.startsWith('.'))) return true;
+  const base = segments[segments.length - 1] || '';
+  if (PROJECT_SECRET_FILE_NAMES.has(base)) return true;
+  if (base.endsWith('.pem') || base.endsWith('.key')) return true;
+  return false;
+}
+
+/** True when a /api/tools/file-read request must be refused: the path
+ * holds key/token material. R2-C1 (2026-12-02): file-read checked only
+ * path confinement, so any paired caller could read full API-key values
+ * (.secrets.json, data/router-keys.json) and the server token itself
+ * (data/.server-auth-token). Same deny-list approach as the /projects
+ * fix, plus the per-pairing token files. Exported for tests. */
+export function isForbiddenToolFile(relativePath: string): boolean {
+  const rel = (relativePath || '').replace(/\\/g, '/');
+  const base = rel.split('/').pop() || '';
+  if (PROJECT_SECRET_FILE_NAMES.has(base)) return true;
+  if (base.endsWith('.pem') || base.endsWith('.key')) return true;
+  if (rel === 'data/router-keys.json') return true;
+  if (base.startsWith('github-token') || base === 'github-enc-key') return true;
+  return false;
+}
+
 function bodyRecord(req: Request): Record<string, unknown> {
   return isRecord(req.body) ? req.body : {};
 }
@@ -438,6 +474,24 @@ async function startServer() {
   // Serve generated images statically
   app.use('/generated', express.static(path.join(process.cwd(), 'public', 'generated')));
 
+  // C1 (2026-12-02): /projects was served with NO auth — anyone with the
+  // public URL could fetch a project's .env / google-services.json /
+  // *.pem with a guessable session id. The preview iframe is same-origin,
+  // so the nexus_auth cookie authenticates it; server-side self-fetches
+  // send the Bearer token (verify_live_preview / getScreenshot).
+  app.use('/projects', requireServerAuth);
+  // C1: the static mount serves any non-dotfile BEFORE the fallback
+  // handler runs — the fallback's deny check alone is not enough
+  // (google-services.json / *.pem / *.key came back 200). Reject
+  // forbidden files here so neither layer can serve them.
+  app.use('/projects', (req, res, next) => {
+    if (isForbiddenProjectFile(req.path || '')) {
+      res.status(403).send('Access denied');
+      return;
+    }
+    next();
+  });
+
   // Serve generated projects statically with PWA headers and fallback
   app.use('/projects', express.static(path.join(process.cwd(), 'projects'), {
     setHeaders: (res, filePath) => {
@@ -462,6 +516,13 @@ async function startServer() {
     const projectsRoot = path.resolve(process.cwd(), 'projects');
     const resolved = path.resolve(projectsRoot, requestedFile);
     if (!isPathInside(projectsRoot, resolved)) {
+      return res.status(403).send('Access denied');
+    }
+    // C1 (2026-12-02): the fallback used to serve dotfiles that
+    // express.static skips — .env / google-services.json / *.pem to
+    // anyone. Never serve a dotfile segment, a secret basename, or a
+    // key file from /projects, even to an authenticated caller.
+    if (isForbiddenProjectFile(requestedFile)) {
       return res.status(403).send('Access denied');
     }
     let filePath = resolved;
@@ -526,7 +587,10 @@ async function startServer() {
   // Server-side Multi-Provider Orchestrated Streaming Chat endpoint
   app.post('/api/gemini/chat', toAsyncHandler(async (req, res) => {
     try {
-      await handleOrchestratedChat(parseOrchestratedChatRequest(bodyRecord(req)), res);
+      // C4 (2026-12-02): the pairing id comes from the request cookie,
+      // never from the chat body — it selects whose GitHub token the
+      // agent's GitHub tools + deploy_site use this turn.
+      await handleOrchestratedChat({ ...parseOrchestratedChatRequest(bodyRecord(req)), pairingId: resolvePairingId(req) }, res);
     } catch (err: unknown) {
       console.error("Orchestrated chat error:", err);
       if (!res.headersSent) {
@@ -1019,6 +1083,14 @@ async function startServer() {
       
       const absolutePath = path.resolve(process.cwd(), filePath);
       if (!isPathInside(process.cwd(), absolutePath)) {
+        return res.status(403).json({ error: 'Access denied' });
+      }
+      // R2-C1 (2026-12-02): confinement alone let any paired caller read
+      // full API-key values (.secrets.json, data/router-keys.json) and
+      // the server token itself (data/.server-auth-token). Never serve
+      // secret/key files through this tool.
+      const relativePath = path.relative(process.cwd(), absolutePath);
+      if (isForbiddenToolFile(relativePath)) {
         return res.status(403).json({ error: 'Access denied' });
       }
 

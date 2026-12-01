@@ -3665,6 +3665,13 @@ export interface OrchestratedChatRequest {
   preferredProvider?: string;
   safePacing?: boolean;
   sessionId?: string;
+  /** Per-pairing id (Feature B, multi-user GitHub): the nexus_pair_id
+   * cookie of the browser that started this turn, or null for the
+   * legacy/default slot. Threaded into the turn's execCtx so agent
+   * GitHub tools + deploy_site use this pairing's token, not the
+   * owner's legacy token. Set server-side from the request cookie —
+   * never accepted from the chat body. */
+  pairingId?: string | null;
   /** Page origin the user is on (sent by the frontend) — used to resolve
    * a bare "open the site" request to the current project's preview URL.
    * Falls back to RENDER_EXTERNAL_URL server-side. */
@@ -4456,6 +4463,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           : seededActive;
         return {
           sessionId,
+          // C4 (2026-12-02): whose GitHub token this turn's agent tools
+          // use — from the chat request's pairing cookie (null = legacy).
+          pairingId: req.pairingId ?? null,
           // S4 visual QA: the request origin resolves the public preview
           // URL for the remote browser worker's screenshot.
           origin: req.origin,

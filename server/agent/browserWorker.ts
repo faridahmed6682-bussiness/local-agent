@@ -4,6 +4,7 @@
 // Auth: `x-api-key: <BROWSER_WORKER_KEY>` on every call.
 // Env: BROWSER_WORKER_URL (primary), BROWSER_WORKER_URL2 (secondary, optional),
 // BROWSER_WORKER_KEY. All functions return clean errors when unconfigured.
+import { getServerAuthToken, SERVER_AUTH_COOKIE } from "../auth.ts";
 export interface WorkerConfig {
   primaryUrl: string;
   secondaryUrl: string;
@@ -275,15 +276,21 @@ export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSeconda
  * viewport is forwarded to the worker as-is; the worker applies it with
  * page.setViewportSize when it supports it. Callers MUST check the returned
  * width — an older worker ignores viewport and returns its default desktop
- * shot instead (see runVisualQA's mobile check). */
+ * shot instead (see runVisualQA's mobile check).
+ *
+ * C1 (2026-12-02): /projects is auth-gated, so a same-origin preview
+ * screenshot must carry the nexus_auth cookie or the worker photographs
+ * a 401 page. The cookie goes ONLY to the site's own host (from the
+ * public-origin env vars) — never to any other URL. */
 export async function getScreenshot(url: string, selector?: string, viewport?: { width: number; height: number }): Promise<{ jpegBase64: string; width?: number; height?: number }> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   let body: unknown;
   try {
+    const cookies = screenshotAuthCookies(url);
     body = await workerFetch(cfg, cfg.primaryUrl, '/api/screenshot', {
       method: 'POST',
-      body: JSON.stringify({ url, ...(selector ? { selector } : {}), ...(viewport ? { viewport } : {}) }),
+      body: JSON.stringify({ url, ...(selector ? { selector } : {}), ...(viewport ? { viewport } : {}), ...(cookies ? { cookies } : {}) }),
     }, 60000);
   } catch (err: unknown) {
     // Pool full (4 live tabs open): the screenshot needs a free context —
@@ -293,6 +300,32 @@ export async function getScreenshot(url: string, selector?: string, viewport?: {
   const jpegBase64 = strField(body, 'jpegBase64') || strField(body, 'jpeg') || strField(body, 'image') || '';
   if (!jpegBase64) throw new Error('Browser worker returned no screenshot (the worker may not expose /api/screenshot).');
   return { jpegBase64, width: numField(body, 'width'), height: numField(body, 'height') };
+}
+
+/** The nexus_auth cookie for a same-origin screenshot, or undefined for
+ * any other URL. The worker applies it before loading the page
+ * (POST /api/screenshot accepts Playwright-shape cookies). */
+function screenshotAuthCookies(url: string): Array<{ name: string; value: string; domain: string; path: string }> | undefined {
+  const token = getServerAuthToken();
+  if (!token) return undefined;
+  let host = '';
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return undefined;
+  }
+  const selfHosts = [process.env.RENDER_EXTERNAL_URL, process.env.SITE_URL, process.env.PUBLIC_URL]
+    .map((o) => {
+      if (!o) return '';
+      try {
+        return new URL(o).hostname.toLowerCase();
+      } catch {
+        return '';
+      }
+    })
+    .filter((h) => h.length > 0);
+  if (!selfHosts.includes(host)) return undefined;
+  return [{ name: SERVER_AUTH_COOKIE, value: token, domain: host, path: '/' }];
 }
 
 /** POST /api/job/:id/resume {cookies} — resume a paused job after the user solved a challenge.

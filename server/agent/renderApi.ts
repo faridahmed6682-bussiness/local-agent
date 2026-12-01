@@ -91,15 +91,26 @@ export async function getOwnerId(apiKey: string, fetchFn: RenderFetch = globalTh
   const envOwner = (process.env.RENDER_OWNER_ID || '').trim();
   if (envOwner) return envOwner;
   const body = await renderRequest(apiKey, '/owners', { method: 'GET' }, fetchFn);
-  const owners: unknown = isRecord(body) ? body.owners : undefined;
-  if (Array.isArray(owners)) {
-    const ownersList: unknown[] = owners;
-    const userOwner = ownersList.find((o) => stringField(o, 'type') === 'user');
-    const picked: unknown = userOwner ?? ownersList[0];
-    const id = stringField(picked, 'id');
-    if (id) return id;
-  }
-  throw new Error('Render API /owners returned no usable owner id — set RENDER_OWNER_ID to the workspace id.');
+  // Real shape (Render OpenAPI / Pulumi SDK): GET /v1/owners returns a
+  // TOP-LEVEL ARRAY of { owner: { id, type, ... }, cursor } — there is no
+  // `owners` property and no flat item. The old code parsed body.owners,
+  // so it always threw and no first deploy could ever be created without
+  // RENDER_OWNER_ID set. (A record with an `items` array is accepted too,
+  // defensively — some SDKs surface the list that way.)
+  const items: unknown[] = Array.isArray(body)
+    ? body
+    : isRecord(body) && Array.isArray(body.items)
+      ? (body.items as unknown[])
+      : [];
+  const owners = items
+    .map((item) => (isRecord(item) ? item.owner : undefined))
+    .filter((o): o is Record<string, unknown> => isRecord(o));
+  const userOwner = owners.find((o) => stringField(o, 'type') === 'user');
+  const id = userOwner ? stringField(userOwner, 'id') : undefined;
+  if (id) return id;
+  // No user workspace found: fail loudly instead of silently deploying
+  // into whichever team workspace happens to be listed first.
+  throw new Error('Render API /owners returned no user workspace — set RENDER_OWNER_ID to the workspace id.');
 }
 
 /**
