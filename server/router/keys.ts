@@ -193,11 +193,20 @@ async function persistedOverlay(
   };
 }
 
-/** True when at least one real provider key is configured (env, dashboard, or the synced secrets pool). */
+/** True when at least one key is actually SELECTABLE right now — not
+ * merely configured. Phase 4 gate fix: an all-disabled (or all
+ * over-budget) pool used to pass this gate and then select nothing, so
+ * the chat fell through to the misleading "no live model" error instead
+ * of the honest NO_PROVIDER_KEYS message pointing at the Keys tab.
+ * listRouterKeys already drops disabled + over-budget keys, so the gate
+ * mirrors selection exactly. Cooldown-parked keys still count — they go
+ * live again when the park expires, and routeChatCompletion tries them. */
 export async function hasAnyRouterKey(): Promise<boolean> {
   await loadKeys();
-  if (keys.length > 0) return true;
-  return (await readSecretsPool()).length > 0;
+  for (const p of ['gemini', 'groq', 'openrouter'] as RouterProvider[]) {
+    if ((await listRouterKeys(p)).length > 0) return true;
+  }
+  return false;
 }
 
 // The router's own API key (protects /v1/*): env override or boot-generated.

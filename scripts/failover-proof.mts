@@ -16,7 +16,9 @@
 //  7. normalizeModelName accepts a live-discovered Gemini id.
 //  8. Orchestrator all-keys-429 rule (shouldDropGeminiModel).
 //  9-16. Unified persisted key-state store (failover Phase 2): success
-//     survives a simulated restart; 401 parks 24 h as 'limited'; 429 RPD
+//     survives a simulated restart; 401 parks 24 h as 'limited' at the
+//     keyState level (recordKeyFailure) — the router disables the key
+//     permanently until enableKey (Phase 4A); 429 RPD
 //     parks until midnight Pacific; 429 RPM honours max(65, Retry-After);
 //     a corrupt key-state file is preserved and the store starts empty;
 //     the same key value via two pool ids is ONE entry (keyState level,
@@ -129,7 +131,7 @@ globalThis.fetch = (async (input: any, init?: any) => {
 const { refreshCatalog, getChainForTask, nextAfterFailure, isModelExcluded, nextMidnightPacificMs } =
   await import('../server/agent/modelChain.ts');
 const { routeChatCompletion } = await import('../server/router/index.ts');
-const { recordRouterKeyFailure, listRouterKeys, routerKeyStatus } =
+const { recordRouterKeyFailure, listRouterKeys, routerKeyStatus, hasAnyRouterKey, NO_PROVIDER_KEYS_CODE } =
   await import('../server/router/keys.ts');
 const { parseJsonSafe, SERVER_WAKING_MESSAGE } =
   await import('../src/components/SecretsModal.tsx');
@@ -137,6 +139,7 @@ const { normalizeModelName, shouldDropGeminiModel, rehydrateKeyStats, getKeyPool
 const {
   getKeyState, listKeyStates, isKeyUsable,
   recordKeySuccess: ksSuccess, recordKeyFailure: ksFailure,
+  disableKey, enableKey,
   resetKeyStateCacheForTests, keyFingerprint,
   dailyBudgetFor, isOverDailyBudget, isKeyOverDailyBudget, pacificDayString,
 } = await import('../server/agent/keyState.ts');
@@ -505,6 +508,34 @@ try {
   ok('dailyBudget: over-budget state survives a simulated restart (both paths)', () => {
     assert.ok(!geminiAfterRestart.some((k) => k.key === 'AIzaFAKEKEYONE'), 'AIzaFAKEKEYONE must still be skipped after reload');
     assert.equal(selectBestKey(restartKeys).key, null, 'orchestrator must still skip it after rehydrate from disk');
+  });
+  // 23. Phase 4 gate fix: an all-disabled pool fails the no-key gate and
+  // routeChatCompletion throws the honest NO_PROVIDER_KEYS error (not the
+  // misleading "no live model" fallthrough); re-enabling one key passes
+  // the gate again. (AIzaFAKEKEYONE is over budget from test 22, so the
+  // re-enable control uses AIzaFAKEKEYTWO, which is under budget.)
+  await disableKey('gemini', 'AIzaFAKEKEYONE', 'gate test disable');
+  await disableKey('gemini', 'AIzaFAKEKEYTWO', 'gate test disable');
+  await disableKey('groq', 'gsk_FAKEGROQKEY', 'gate test disable');
+  const gateAllDisabled = await hasAnyRouterKey();
+  ok('gate: all-disabled pool fails hasAnyRouterKey', () => {
+    assert.equal(gateAllDisabled, false, 'disabled pool must fail the gate');
+  });
+  let gateErr: unknown = null;
+  try {
+    await routeChatCompletion({ model: 'auto:smart', messages: [{ role: 'user', content: 'gate check' }], stream: false });
+  } catch (e) { gateErr = e; }
+  const hasCode = (e: unknown): e is { code: unknown } =>
+    typeof e === 'object' && e !== null && 'code' in e;
+  ok('gate: all-disabled pool throws NO_PROVIDER_KEYS from routeChatCompletion', () => {
+    assert.ok(gateErr, 'expected routeChatCompletion to throw');
+    assert.ok(hasCode(gateErr), 'expected the thrown error to carry a code');
+    assert.equal(gateErr.code, NO_PROVIDER_KEYS_CODE, `expected code ${NO_PROVIDER_KEYS_CODE}, got ${String(gateErr.code)}`);
+  });
+  await enableKey('gemini', 'AIzaFAKEKEYTWO');
+  const gateOneLive = await hasAnyRouterKey();
+  ok('gate: re-enabling one key passes hasAnyRouterKey again', () => {
+    assert.equal(gateOneLive, true, 'one live key must pass the gate');
   });
 } finally {
   await restoreKeyStateBackup();
