@@ -1,13 +1,14 @@
 // Skill-list proof — mocks/stubs ONLY, no real API keys, no network.
 // Run: npx tsx scripts/skill-list-proof.mts
 // Proves (Step 5, P0):
-//  1. The system prompt lists skill NAMES only (no descriptions): all 34
-//     names present, zero of the 34 descriptions present; section token
+//  1. The system prompt lists skill NAMES only (no descriptions): all 446
+//     names present, zero of the 446 descriptions present; section token
 //     size before vs after, and full-prompt size before vs after. The
 //     "before" prompt is reconstructed from the registry with the exact
-//     old formula + old intro text + the four stale tool names, and
-//     cross-checked against the pre-edit baseline (16384 chars) measured
-//     before the change was made.
+//     old formula + old intro text + the four stale tool names. (The
+//     16384-char baseline measured at 34 skills was retired 2026-12-01
+//     when the registry grew to 89 — the reconstruction grows with it;
+//     batch 2 (2026-12-01) grew it further to 446.)
 //  2. Matched-skill preload intact: a prompt built with matchedSkills
 //     still carries that skill's full instructions verbatim, while a
 //     non-matched skill's instructions are NOT in the default prompt
@@ -33,7 +34,7 @@ const { estimateTokens } = await import('../server/agent/usage.ts');
 const { serverTools } = await import('../server/agent/geminiService.ts');
 
 const skills = CODING_SKILLS_REGISTRY;
-assert.strictEqual(skills.length, 34, `registry should hold 34 skills, got ${skills.length}`);
+assert.strictEqual(skills.length, 446, `registry should hold 446 skills, got ${skills.length}`);
 
 // --- Old (pre-step-5) section, exact formula from HEAD ----------------------
 const oldSection = skills
@@ -70,8 +71,14 @@ const oldPrompt = newPrompt
   .replace(`(${skills.length} CODING SKILLS — NAMES ONLY)`, `(${skills.length} CODING SKILLS)`)
   .replace('`deploy_firebase`, `cloudsql_execute_sql`).',
     '`deploy_firebase`, `set_up_oauth`, `cloudsql_execute_sql`, `figma_import`, `focus_mode`, `schedule`).');
-assert.strictEqual(oldPrompt.length, 16384,
-  `reconstructed old prompt should match the pre-edit baseline (16384 chars), got ${oldPrompt.length}`);
+assert.ok(oldPrompt.length > newPrompt.length,
+  `reconstructed old prompt (${oldPrompt.length} chars) should exceed the new names-only prompt (${newPrompt.length} chars)`);
+// NOTE (2026-12-01, skills import 49 -> 89): the old fixed baseline
+// (16384 chars, measured when the registry held 34 skills) is retired —
+// the reconstruction is built from the CURRENT registry, so it grows with
+// every skill added and can never equal the 34-skill baseline again.
+// The live invariant is the one above plus the token-saving assertions
+// below, not the dead number.
 
 const size = (label: string, text: string) => ({ label, chars: text.length, tokens: estimateTokens(text) });
 const before = { section: size('old section', oldSection), prompt: size('old prompt', oldPrompt) };
@@ -99,7 +106,7 @@ assert.ok(resolved && resolved.instructions.includes('Anti-AI Slop'),
   'getSkillByName should resolve frontend-design with full instructions');
 assert.strictEqual(getSkillByName('no-such-skill'), undefined, 'unknown skill should resolve to undefined');
 const summaries = listAllSkillsSummary();
-assert.strictEqual(summaries.length, 34, `read_skill 'list' should summarise 34 skills, got ${summaries.length}`);
+assert.strictEqual(summaries.length, 446, `read_skill 'list' should summarise 446 skills, got ${summaries.length}`);
 assert.ok(summaries.every((s) => s.description && s.triggers.length > 0),
   'every list summary should carry a description + triggers');
 assert.ok(serverTools.some((t: any) => t.name === 'read_skill'), 'read_skill declaration missing from serverTools');
@@ -121,5 +128,5 @@ console.log('STEP 5 PROOF — all assertions passed');
 console.log(`  skill section: ${before.section.chars} chars / ${before.section.tokens} tokens -> ${after.section.chars} chars / ${after.section.tokens} tokens (saved ${savedSection} tokens, -${((savedSection / before.section.tokens) * 100).toFixed(1)}%)`);
 console.log(`  full prompt:   ${before.prompt.chars} chars / ${before.prompt.tokens} tokens -> ${after.prompt.chars} chars / ${after.prompt.tokens} tokens (saved ${savedPrompt} tokens, -${((savedPrompt / before.prompt.tokens) * 100).toFixed(1)}%)`);
 console.log(`  matched preload: frontend-design instructions (${frontend.instructions.length} chars) present verbatim; non-matched 'testing' instructions absent from default prompt`);
-console.log(`  read_skill: resolves 'frontend-design' by name; 'list' summarises 34 skills; declaration present in serverTools`);
+console.log(`  read_skill: resolves 'frontend-design' by name; 'list' summarises 446 skills; declaration present in serverTools`);
 console.log(`  stale tools: 0 of the 17 dropped tools named in the prompt`);

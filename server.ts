@@ -35,6 +35,9 @@ import { deployHtmlFile } from './server/agent/websiteDeployer.ts';
 import { initModelChain, refreshCatalog, getChainForTask, catalogStatus, modelChainStatus } from './server/agent/modelChain.ts';
 import { wireNexusScheduler } from './server/agent/nexusTools.ts';
 import { readUserMemory, appendUserMemory, setUserMemory, loadChat, listChats, listProjects, cloneProject, exportBackup } from './server/agent/memory.ts';
+import { registerPersonaRoutes } from './server/agent/personaRoutes.ts';
+import { registerMemoryRoutes } from './server/agent/memoryRoutes.ts';
+import { registerHandoffRoutes } from './server/agent/handoffRoutes.ts';
 import { listVersions, restoreVersion } from './server/agent/versions.ts';
 import { readLessons } from './server/agent/lessons.ts';
 import { createJob, listJobs, getJob, cancelJob, startJobWorker, type Job } from './server/agent/jobs.ts';
@@ -119,6 +122,24 @@ export interface RejectedSecretKey {
   reason: string;
 }
 
+/** Phase 5: validate + normalize a user-supplied Gemini project label.
+ * Rules: text only, trimmed, at most 64 chars, charset [A-Za-z0-9_-].
+ * A blank / absent label means "no label" (the key is its own project
+ * unit). The failure reason is plain words — it is shown to the user, so
+ * it must never contain provider detail. */
+export type NormalizeProjectIdResult =
+  | { ok: true; projectId: string | undefined }
+  | { ok: false; reason: string };
+export function normalizeProjectId(value: unknown): NormalizeProjectIdResult {
+  if (value === undefined) return { ok: true, projectId: undefined };
+  if (typeof value !== 'string') return { ok: false, reason: 'Project label must be text.' };
+  const trimmed = value.trim();
+  if (!trimmed) return { ok: true, projectId: undefined };
+  if (trimmed.length > 64) return { ok: false, reason: 'Project label is too long — use at most 64 characters.' };
+  if (!/^[A-Za-z0-9_-]+$/.test(trimmed)) return { ok: false, reason: 'Project label may only use letters, numbers, "-" and "_".' };
+  return { ok: true, projectId: trimmed };
+}
+
 /** Split an incoming secrets sync into keys to save and keys to reject.
  * Only values NOT already in the pool (`knownValues`, built from
  * loadSecrets() — which returns env-seeded keys too, so those are known
@@ -133,6 +154,15 @@ export async function verifyNewSecretsKeys(
   const accepted: KeyConfig[] = [];
   const rejected: RejectedSecretKey[] = [];
   for (const k of incoming) {
+    // Phase 5: normalize the project label before anything else — an
+    // invalid label is rejected even for a key already in the pool, and a
+    // valid label is stored trimmed (blank means no label).
+    const label = normalizeProjectId(k.projectId);
+    if (!label.ok) {
+      rejected.push({ provider: k.provider, name: k.name || '', reason: label.reason });
+      continue;
+    }
+    k.projectId = label.projectId;
     const value = (k.apiKey || '').trim();
     if (!value || knownValues.has(value)) { accepted.push(k); continue; }
     let ok = false;
@@ -598,6 +628,7 @@ async function startServer() {
           baseUrl: k.baseUrl,
           isActive: k.isActive,
           rpmLimit: k.rpmLimit,
+          projectId: k.projectId ?? null,
           apiKeyMasked: k.apiKey ? (k.apiKey.length > 8 ? `${k.apiKey.slice(0, 4)}...${k.apiKey.slice(-4)}` : '****') : '',
           status: statusList[index]?.status || 'healthy',
           cooldownRemainingSec: statusList[index]?.cooldownRemainingSec || 0,
@@ -1443,6 +1474,14 @@ service cloud.firestore {
     if (typeof append === 'string') { await appendUserMemory(append); return res.json({ success: true }); }
     return res.status(400).json({ error: 'Provide {append} or {content}.' });
   });
+
+  // ---- Chat agent (site phase): persona + durable memory + handoff ------
+  // Persona (same identity as the app), durable-memory status/sync, and
+  // cross-surface handoff. All under the /api requireServerAuth mount.
+  registerPersonaRoutes(app);
+  registerMemoryRoutes(app);
+  registerHandoffRoutes(app);
+
   app.get('/api/chats', async (_req, res) => { res.json({ chats: await listChats() }); });
   app.get('/api/chats/:id', async (req, res) => {
     const chat = await loadChat(req.params.id);

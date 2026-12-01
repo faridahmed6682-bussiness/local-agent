@@ -491,6 +491,109 @@ export async function setProjectId(provider: string, apiKey: string, projectId: 
   return toView(entry);
 }
 
+// ---------------------------------------------------------------------------
+// Phase 5: pool keyed by project
+// ---------------------------------------------------------------------------
+// Google's free quota is per Google Cloud PROJECT (500 Flash-Lite
+// requests/day per project), not per key — the user's ~10 keys multiply
+// quota only because each sits in its own project. A user-supplied
+// projectId groups keys into one project unit; a key with no label is
+// its own project unit. Groq (org-wide) and OpenRouter (account-wide)
+// quotas are shared across ALL keys, so project grouping does not apply
+// to them — their Phase 3 per-key check is the enforcement.
+
+/** The project unit a key belongs to. Labelled keys share
+ * `project:<id>`; an unlabeled key is its own unit (`key:<fingerprint>`),
+ * so unlabeled keys never share a budget. Stable across pools and
+ * restarts — it derives from the stored entry, not a pool id (the router
+ * and orchestrator give the same value different pool ids). */
+export function projectUnitKey(entry: { projectId?: string; fingerprint: string }): string {
+  return entry.projectId ? `project:${entry.projectId}` : `key:${entry.fingerprint}`;
+}
+
+/** Stored project label for one key value, or undefined when unlabeled. */
+export async function getProjectId(provider: string, apiKey: string): Promise<string | undefined> {
+  await loadEntries();
+  return entries.get(mapKey(provider, keyFingerprint(apiKey)))?.projectId;
+}
+
+/** Total uses today (current Pacific day) across every key in the same
+ * project unit as this key. A key never recorded contributes 0. */
+export async function projectUsesToday(provider: string, apiKey: string): Promise<number> {
+  await loadEntries();
+  const entry = entries.get(mapKey(provider, keyFingerprint(apiKey)));
+  if (!entry) return 0;
+  const today = pacificDayString();
+  const unit = projectUnitKey(entry);
+  let total = 0;
+  for (const e of entries.values()) {
+    if (e.provider !== provider) continue;
+    if (projectUnitKey(e) !== unit) continue;
+    if (e.dayBucket === today) total += e.usesToday;
+  }
+  return total;
+}
+
+/** True when the key's PROJECT is at/over its provider's daily budget.
+ * Gemini only — see the note above. A stale dayBucket never counts. */
+export async function isProjectOverDailyBudget(provider: string, apiKey: string): Promise<boolean> {
+  if ((provider || '').toLowerCase() !== 'gemini') return false;
+  const budget = dailyBudgetFor(provider);
+  if (budget === undefined) return false;
+  return (await projectUsesToday(provider, apiKey)) >= budget;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 6: key leasing
+// ---------------------------------------------------------------------------
+// A lease is a short reservation: a parallel coder holds one key for the
+// length of its build step so two coders never share a key. Leases live
+// in the persisted store, so a lease survives a restart — a crashed
+// coder's lease expires by TTL instead of needing cleanup. Default TTL
+// 10 min (a coder step times out at 90 s; 10 min covers retries). An
+// expired lease is no lease at all. Only the holder may release.
+export interface KeyLease { holder: string; expiresAt: number; }
+export const KEY_LEASE_TTL_MS = 10 * 60 * 1000;
+
+function liveLease(entry: KeyStateEntry, now: number): KeyLease | null {
+  const lease = entry.lease;
+  if (!lease) return null;
+  if (lease.expiresAt <= now) return null;
+  return lease;
+}
+
+/** Acquire a lease on a key (or refresh it when already held by the same
+ * holder). Returns false when a live lease is held by another holder. */
+export async function leaseKey(provider: string, apiKey: string, holder: string, ttlMs: number = KEY_LEASE_TTL_MS): Promise<boolean> {
+  await loadEntries();
+  const entry = getOrCreate(provider, apiKey);
+  const now = Date.now();
+  const live = liveLease(entry, now);
+  if (live && live.holder !== holder) return false;
+  entry.lease = { holder, expiresAt: now + Math.max(1000, ttlMs) };
+  await saveEntries();
+  return true;
+}
+
+/** Release a lease. Only the holder may release it; another holder's
+ * release is a no-op, as is releasing a key with no lease. */
+export async function releaseKey(provider: string, apiKey: string, holder: string): Promise<void> {
+  await loadEntries();
+  const entry = entries.get(mapKey(provider, keyFingerprint(apiKey)));
+  if (!entry || !entry.lease) return;
+  if (entry.lease.holder !== holder) return;
+  delete entry.lease;
+  await saveEntries();
+}
+
+/** The live lease on a key, or null when unleased / expired. */
+export async function getKeyLease(provider: string, apiKey: string): Promise<KeyLease | null> {
+  await loadEntries();
+  const entry = entries.get(mapKey(provider, keyFingerprint(apiKey)));
+  if (!entry) return null;
+  return liveLease(entry, Date.now());
+}
+
 /** Manually disable a key (e.g. known-dead key). Selection must skip it
  * until enableKey() is called; a later success does NOT re-enable it. */
 export async function disableKey(provider: string, apiKey: string, reason: string): Promise<KeyStateView> {

@@ -7,7 +7,8 @@ import { matchSkillsForPrompt } from "./skillsRegistry.ts";
 import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage, type SystemInstructionOptions } from "./websiteDeployer.ts";
 import { routeTurnModel, turnReasoningEffort, classifyTask, pickPlanningEffort, planningChain, cheapChain, codingChain, chatOnce, chatChain, type PlanningEffort } from "./llmClient.ts";
 import { getRouterApiKey, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE } from "../router/keys.ts";
-import { decideIntent, CASUAL_SYSTEM } from "./intentGate.ts";
+import { decideIntent, getCasualSystem } from "./intentGate.ts";
+import { buildBasePrompt, loadPersona } from "./persona.ts";
 import { matchDirectCommand, resolveBrowserWork, getCachedToolResult, setCachedToolResult, applyDirectEdit } from "./directTools.ts";
 import { buildCacheKey, getBuildCacheEntry, setBuildCacheEntry, normalizeBuildPrompt, BUILD_CACHE_MAX_HTML_BYTES } from "./buildCache.ts";
 import { readUserMemory, saveChatTurn, loadChat, listProjects, listChats } from "./memory.ts";
@@ -34,6 +35,12 @@ import {
   recordKeyFailure as persistKeyFailure,
   disableKey as persistDisableKey,
   reenableIfDisabled as persistReenableIfDisabled,
+  dailyBudgetFor,
+  getProjectId as getPersistedProjectId,
+  keyFingerprint,
+  listKeyStates,
+  projectUnitKey,
+  setProjectId as persistSetProjectId,
   INVALID_KEY_MESSAGE,
 } from "./keyState.ts";
 
@@ -50,6 +57,11 @@ export interface KeyConfig {
   rpmLimit: number;
   status?: 'healthy' | 'cooldown' | 'error';
   lastError?: string | null;
+  /** Phase 5: user-supplied Gemini project label. Keys sharing a label
+   * share one 500/day project budget; a key with no label is its own
+   * project unit. Groq/OpenRouter quotas are org/account-wide, so the
+   * label does not group them — it is still stored and shown. */
+  projectId?: string;
 }
 
 interface KeyRuntimeStats {
@@ -75,6 +87,36 @@ interface KeyRuntimeStats {
 }
 
 const keyStatsMap = new Map<string, KeyRuntimeStats>();
+
+// Phase 5: per-project uses today, keyed by project unit
+// (`project:<id>` for a labelled key, `key:<fingerprint>` for an
+// unlabeled key — see projectUnitKey in keyState.ts). Rebuilt from the
+// persisted store at every rehydrate (loadSecrets, once per turn) and
+// bumped by recordKeySuccess, so selectBestKey sees this turn's
+// successes without an async store read. Gemini's free quota is per
+// Google Cloud project (500/day) — two keys in one project share one
+// budget; Groq/OpenRouter quotas are org/account-wide, so the map is
+// only consulted for Gemini. A stale bucket reads as 0 (fail open —
+// the next rehydrate rebuilds it).
+const projectUsesMap = new Map<string, number>();
+let projectUsesDayBucket = '';
+
+function projectUnitOf(k: KeyConfig): string {
+  return k.projectId ? `project:${k.projectId}` : `key:${keyFingerprint(k.apiKey)}`;
+}
+
+function rollProjectUsesIfNeeded(now: number): void {
+  const today = pacificDayString(now);
+  if (projectUsesDayBucket !== today) {
+    projectUsesMap.clear();
+    projectUsesDayBucket = today;
+  }
+}
+
+function projectUsesTodayFor(unit: string): number {
+  rollProjectUsesIfNeeded(Date.now());
+  return projectUsesMap.get(unit) ?? 0;
+}
 
 // ---------------------------------------------------------------------------
 // Per-turn cancellation (Live Browser tab "Take over" + the Stop button).
@@ -690,6 +732,28 @@ export async function rehydrateKeyStats(keys: KeyConfig[]): Promise<void> {
       ? (st.disabledReason || 'Key disabled')
       : st.lastError;
   }
+  // Phase 5: push a present project label into the persisted store (only
+  // when a label exists — never delete on load), then rebuild the
+  // per-project uses map from the store. The store is authoritative: it
+  // also sees router-path uses for the same value, and keys from every
+  // pool. A failed label/map sync must never break rehydration.
+  for (const k of keys) {
+    if (k.projectId) {
+      await persistSetProjectId(k.provider, k.apiKey, k.projectId).catch(() => {});
+    }
+  }
+  try {
+    const today = pacificDayString(Date.now());
+    projectUsesMap.clear();
+    projectUsesDayBucket = today;
+    for (const st of await listKeyStates()) {
+      if (st.dayBucket !== today) continue;
+      const unit = projectUnitKey(st);
+      projectUsesMap.set(unit, (projectUsesMap.get(unit) ?? 0) + st.usesToday);
+    }
+  } catch (e) {
+    console.error('[key-state] Failed to rebuild project uses map:', e);
+  }
 }
 
 // D5: atomic secrets write — tmp file + rename (jobs.ts saveJobs
@@ -784,6 +848,7 @@ export function getKeyPoolStatus(keys: KeyConfig[]) {
       limitLabel: limitKind ? limitLabel(limitKind, limitKind === 'rpd' ? undefined : Math.max(1, retryInSec)) : null,
       dailyResetAt: limitKind === 'rpd' && stats.dailyResetAt ? stats.dailyResetAt : null,
       retryInSec,
+      projectId: k.projectId ?? null,
     };
   });
 }
@@ -810,7 +875,18 @@ export function selectBestKey(
   // pool. Per-key rpmLimit (per-minute) is a different thing and is
   // checked separately below; the budget skip changes nothing else about
   // selection order.
+  // Phase 5: Gemini's daily budget is per PROJECT, not per key — a key
+  // whose project unit is at/over 500 is unavailable even when the key
+  // alone is under it. The project map is rebuilt at every rehydrate and
+  // bumped by recordKeySuccess. Groq/OpenRouter quotas are shared across
+  // all keys, so their per-key check below is the enforcement.
   candidates = candidates.filter(k => {
+    if (k.provider === 'gemini') {
+      const budget = dailyBudgetFor('gemini');
+      if (budget !== undefined) {
+        return projectUsesTodayFor(projectUnitOf(k)) < budget;
+      }
+    }
     const stats = getOrCreateStats(k.id);
     return !isOverDailyBudget(k.provider, stats.usesToday, stats.dayBucket);
   });
@@ -940,6 +1016,14 @@ export async function recordKeySuccess(keyId: string, provider?: ApiProviderId, 
   stats.lastError = null;
   if (provider && apiKey) {
     await persistKeySuccess(provider, apiKey).catch((e) => { console.error('[key-state] Failed to persist key success:', e); });
+    // Phase 5: bump this key's project unit in memory, so selectBestKey
+    // sees the success without waiting for the next turn's rehydrate.
+    // The label is read from the persisted store (loadSecrets pushed it
+    // there at rehydrate); an unlabeled key is its own unit.
+    const pid = await getPersistedProjectId(provider, apiKey).catch(() => undefined);
+    const unit = pid ? `project:${pid}` : `key:${keyFingerprint(apiKey)}`;
+    rollProjectUsesIfNeeded(now);
+    projectUsesMap.set(unit, (projectUsesMap.get(unit) ?? 0) + 1);
   }
 }
 
@@ -3690,14 +3774,17 @@ export async function handleOrchestratedChat(
   }
   if (isConversationalPrompt) {
     try {
-      const mem = (systemOptions.memory || '').slice(0, 1500);
+      // Persona base prompt REPLACES the old first-1500-chars-of-memory.md
+      // injection: it already carries the durable facts (memory.md bullets
+      // + cloud userFacts) plus the identity line and voice rules.
+      // Cheap chain only (chatChain) — casual/chat never uses Hydrogen.
       // STEP 17 (P2/F6): answer from `lastMessage`, not the raw user text —
       // when this casual turn asked about an uploaded image, the vision
       // brief was appended to `lastMessage` above and the cheap model needs
       // it to answer (it cannot see the image). With no image the two are
       // identical, so plain casual turns are unchanged.
       const { text, model, usage } = await chatOnce({
-        system: CASUAL_SYSTEM + (mem ? `\n\nUSER MEMORY (durable facts):\n${mem}` : ''),
+        system: await getCasualSystem(),
         user: lastMessage,
         chain: chatChain(),
         maxTokens: 800,
@@ -3762,6 +3849,19 @@ export async function handleOrchestratedChat(
   }
   const allowTools = !isConversationalPrompt;
   systemOptions.conversational = isConversationalPrompt;
+
+  // Persona: loaded once per task turn (local data/persona.json, plus the
+  // Firestore identity doc when cloud is enabled). getNexusSystemInstruction
+  // prepends it to every agent-loop prompt (Gemini + OpenAI-compatible
+  // paths both read systemOptions) and skips its separate USER MEMORY
+  // section — the persona already carries those facts. Placed AFTER the
+  // casual early-return above, so casual turns pay for exactly one persona
+  // load (inside getCasualSystem) and task turns pay for one here.
+  // Never throws: on failure websiteDeployer falls back to the default
+  // persona (warm, "Nexus").
+  try {
+    systemOptions.personaPrompt = buildBasePrompt(await loadPersona());
+  } catch { /* persona unavailable — default persona applies */ }
 
   // STEP 3 (P0, continued): this turn reaches a model loop, so refresh the
   // rolling summary from the server-stored history (one cheap-model call,

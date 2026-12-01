@@ -1,0 +1,337 @@
+import React, { useState, useEffect } from 'react';
+import { X, Bot, Save, Cloud, HardDrive, RefreshCw } from 'lucide-react';
+
+// Assistant panel — name, personality and durable memory, shared with the
+// app (see docs/CHAT_AGENT_SITE.md). Talks to the persona + memory-status
+// endpoints; when those routes are not mounted yet (server work in
+// progress) every fetch fails soft: a plain note, never a crash, and the
+// form stays disabled until the server answers.
+
+type Personality = 'warm' | 'playful' | 'concise';
+
+interface PersonaSnapshot {
+  assistantName: string;
+  personality: Personality;
+  memoryText: string;
+  characterText: string;
+  identityText: string;
+  updatedAtMs: number | null;
+  source: 'local' | 'cloud';
+}
+
+interface MemoryStatus {
+  mode: 'local' | 'cloud';
+  configured: boolean;
+  uidLinked: boolean;
+  uid: string | null;
+  counts: { facts: number; conversations: number };
+  lastSyncAtMs: number | null;
+}
+
+interface AgentPanelProps {
+  isOpen: boolean;
+  onClose: () => void;
+}
+
+const PERSONALITY_LABELS: Array<{ value: Personality; label: string }> = [
+  { value: 'warm', label: 'উষ্ণ ও মার্জিত (Warm)' },
+  { value: 'playful', label: 'প্রাণবন্ত ও বন্ধুসুলভ (Playful)' },
+  { value: 'concise', label: 'সংক্ষিপ্ত ও সরাসরি (Concise)' },
+];
+
+const EMPTY_PERSONA: PersonaSnapshot = {
+  assistantName: '',
+  personality: 'warm',
+  memoryText: '',
+  characterText: '',
+  identityText: '',
+  updatedAtMs: null,
+  source: 'local',
+};
+
+function isPersonality(v: unknown): v is Personality {
+  return v === 'warm' || v === 'playful' || v === 'concise';
+}
+
+export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose }) => {
+  const [persona, setPersona] = useState<PersonaSnapshot>(EMPTY_PERSONA);
+  const [personaAvailable, setPersonaAvailable] = useState(false);
+  const [personaLoading, setPersonaLoading] = useState(false);
+  const [personaError, setPersonaError] = useState<string | null>(null);
+  const [memoryStatus, setMemoryStatus] = useState<MemoryStatus | null>(null);
+  const [memoryError, setMemoryError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saveMessage, setSaveMessage] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    setPersonaLoading(true);
+    setPersonaError(null);
+    setMemoryError(null);
+    setSaveMessage(null);
+    setSaveError(null);
+
+    // Persona snapshot — 404 means the route is not mounted yet; any other
+    // failure means the server could not be reached. Both are plain notes.
+    fetch('/api/persona')
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const d = await res.json().catch(() => ({}));
+        if (cancelled) return;
+        setPersona({
+          assistantName: typeof d.assistantName === 'string' ? d.assistantName : '',
+          personality: isPersonality(d.personality) ? d.personality : 'warm',
+          memoryText: typeof d.memoryText === 'string' ? d.memoryText : '',
+          characterText: typeof d.characterText === 'string' ? d.characterText : '',
+          identityText: typeof d.identityText === 'string' ? d.identityText : '',
+          updatedAtMs: typeof d.updatedAtMs === 'number' ? d.updatedAtMs : null,
+          source: d.source === 'cloud' ? 'cloud' : 'local',
+        });
+        setPersonaAvailable(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setPersonaAvailable(false);
+        setPersonaError('সহকারীর তথ্য এখনো লোড করা যায়নি — সার্ভার আপডেটের অপেক্ষায় আছে।');
+      })
+      .finally(() => {
+        if (!cancelled) setPersonaLoading(false);
+      });
+
+    // Memory status — independent of the persona fetch, so one failing
+    // endpoint never hides the other.
+    fetch('/api/memory/status')
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const d = await res.json().catch(() => ({}));
+        if (cancelled) return;
+        setMemoryStatus({
+          mode: d.mode === 'cloud' ? 'cloud' : 'local',
+          configured: d.configured === true,
+          uidLinked: d.uidLinked === true,
+          uid: typeof d.uid === 'string' ? d.uid : null,
+          counts: {
+            facts: typeof d.counts?.facts === 'number' ? d.counts.facts : 0,
+            conversations: typeof d.counts?.conversations === 'number' ? d.counts.conversations : 0,
+          },
+          lastSyncAtMs: typeof d.lastSyncAtMs === 'number' ? d.lastSyncAtMs : null,
+        });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setMemoryError('মেমোরির অবস্থা জানা যায়নি।');
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen]);
+
+  const handleSave = async () => {
+    setSaving(true);
+    setSaveMessage(null);
+    setSaveError(null);
+    try {
+      const res = await fetch('/api/persona', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          assistantName: persona.assistantName,
+          personality: persona.personality,
+          memoryText: persona.memoryText,
+          characterText: persona.characterText,
+          identityText: persona.identityText,
+        }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const d = await res.json().catch(() => ({}));
+      if (typeof d.assistantName === 'string') {
+        setPersona((prev) => ({
+          ...prev,
+          assistantName: d.assistantName,
+          personality: isPersonality(d.personality) ? d.personality : prev.personality,
+          memoryText: typeof d.memoryText === 'string' ? d.memoryText : prev.memoryText,
+          characterText: typeof d.characterText === 'string' ? d.characterText : prev.characterText,
+          identityText: typeof d.identityText === 'string' ? d.identityText : prev.identityText,
+          updatedAtMs: typeof d.updatedAtMs === 'number' ? d.updatedAtMs : prev.updatedAtMs,
+          source: d.source === 'cloud' ? 'cloud' : prev.source,
+        }));
+      }
+      setSaveMessage('সংরক্ষিত হয়েছে ✓ — অ্যাপ ও সাইটে একই থাকবে।');
+    } catch {
+      setSaveError('সংরক্ষণ করা যায়নি — আবার চেষ্টা করুন।');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (!isOpen) return null;
+
+  const memoryLine = (() => {
+    if (memoryError) return memoryError;
+    if (!memoryStatus) return 'মেমোরির অবস্থা লোড হচ্ছে…';
+    if (memoryStatus.mode === 'cloud') {
+      const sync = memoryStatus.lastSyncAtMs
+        ? ` · শেষ সিঙ্ক: ${new Date(memoryStatus.lastSyncAtMs).toLocaleString()}`
+        : ' · এখনো সিঙ্ক হয়নি';
+      return `ক্লাউড সংযুক্ত — ${memoryStatus.counts.facts}টি তথ্য, ${memoryStatus.counts.conversations}টি কথোপকথন${sync}`;
+    }
+    return 'শুধু এই সাইটে সংরক্ষিত (Local only) — ক্লাউড সংযুক্ত হয়নি।';
+  })();
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in">
+      <div className="w-full max-w-lg bg-[#0b1329] border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+        {/* Header */}
+        <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between flex-shrink-0">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-indigo-600/20 text-indigo-400 border border-indigo-500/30 flex items-center justify-center">
+              <Bot className="w-4 h-4" />
+            </div>
+            <div>
+              <h3 className="text-sm font-bold text-white">অ্যাসিস্ট্যান্ট</h3>
+              <p className="text-[11px] text-slate-400">নাম, ধরন ও মনে রাখার বিষয় — অ্যাপ ও সাইটে একই থাকবে</p>
+            </div>
+          </div>
+          <button
+            onClick={onClose}
+            className="w-8 h-8 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 flex items-center justify-center transition-colors"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="p-5 space-y-4 text-xs overflow-y-auto">
+          {/* Memory status */}
+          <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 flex items-start gap-2.5">
+            {memoryStatus?.mode === 'cloud' ? (
+              <Cloud className="w-4 h-4 text-emerald-400 flex-shrink-0 mt-0.5" />
+            ) : (
+              <HardDrive className="w-4 h-4 text-slate-400 flex-shrink-0 mt-0.5" />
+            )}
+            <div>
+              <div className="font-bold text-slate-200 mb-0.5">মেমোরি</div>
+              <div className="text-slate-400 leading-relaxed">{memoryLine}</div>
+            </div>
+          </div>
+
+          {personaLoading ? (
+            <div className="p-4 text-center text-slate-400 flex items-center justify-center gap-2">
+              <RefreshCw className="w-4 h-4 animate-spin" />
+              <span>লোড হচ্ছে…</span>
+            </div>
+          ) : (
+            <>
+              {personaError && (
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 leading-relaxed">
+                  {personaError}
+                </div>
+              )}
+
+              {/* Name */}
+              <div>
+                <label className="block font-bold text-slate-200 mb-1.5">সহকারীর নাম</label>
+                <input
+                  value={persona.assistantName}
+                  disabled={!personaAvailable}
+                  onChange={(e) => setPersona((p) => ({ ...p, assistantName: e.target.value.slice(0, 30) }))}
+                  placeholder="Nexus"
+                  className="w-full px-3 py-2.5 rounded-xl bg-slate-900 border border-slate-800 text-white text-sm placeholder:text-slate-500 focus:outline-none focus:border-indigo-500 disabled:opacity-50"
+                />
+              </div>
+
+              {/* Personality */}
+              <div>
+                <label className="block font-bold text-slate-200 mb-1.5">কথা বলার ধরন</label>
+                <select
+                  value={persona.personality}
+                  disabled={!personaAvailable}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    if (isPersonality(v)) setPersona((p) => ({ ...p, personality: v }));
+                  }}
+                  className="w-full px-3 py-2.5 rounded-xl bg-slate-900 border border-slate-800 text-white text-sm focus:outline-none focus:border-indigo-500 disabled:opacity-50"
+                >
+                  {PERSONALITY_LABELS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Memory */}
+              <div>
+                <label className="block font-bold text-slate-200 mb-1.5">আমার সম্পর্কে (মেমোরি)</label>
+                <textarea
+                  value={persona.memoryText}
+                  disabled={!personaAvailable}
+                  onChange={(e) => setPersona((p) => ({ ...p, memoryText: e.target.value }))}
+                  placeholder="যেমন: আমার দোকানের নাম, পছন্দ, গুরুত্বপূর্ণ তথ্য…"
+                  rows={3}
+                  className="w-full px-3 py-2.5 rounded-xl bg-slate-900 border border-slate-800 text-white text-sm placeholder:text-slate-500 focus:outline-none focus:border-indigo-500 disabled:opacity-50 resize-y"
+                />
+              </div>
+
+              {/* Character */}
+              <div>
+                <label className="block font-bold text-slate-200 mb-1.5">চরিত্র</label>
+                <textarea
+                  value={persona.characterText}
+                  disabled={!personaAvailable}
+                  onChange={(e) => setPersona((p) => ({ ...p, characterText: e.target.value }))}
+                  placeholder="সহকারী কেমনভাবে কথা বলবে…"
+                  rows={3}
+                  className="w-full px-3 py-2.5 rounded-xl bg-slate-900 border border-slate-800 text-white text-sm placeholder:text-slate-500 focus:outline-none focus:border-indigo-500 disabled:opacity-50 resize-y"
+                />
+              </div>
+
+              {/* Identity */}
+              <div>
+                <label className="block font-bold text-slate-200 mb-1.5">পরিচয়</label>
+                <textarea
+                  value={persona.identityText}
+                  disabled={!personaAvailable}
+                  onChange={(e) => setPersona((p) => ({ ...p, identityText: e.target.value }))}
+                  placeholder="সহকারীর পরিচয়…"
+                  rows={3}
+                  className="w-full px-3 py-2.5 rounded-xl bg-slate-900 border border-slate-800 text-white text-sm placeholder:text-slate-500 focus:outline-none focus:border-indigo-500 disabled:opacity-50 resize-y"
+                />
+              </div>
+
+              {saveMessage && (
+                <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300">
+                  {saveMessage}
+                </div>
+              )}
+              {saveError && (
+                <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300">
+                  {saveError}
+                </div>
+              )}
+
+              <button
+                onClick={handleSave}
+                disabled={!personaAvailable || saving}
+                className="w-full py-2.5 px-3.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl font-semibold text-xs flex items-center justify-center gap-2 transition-all shadow-lg shadow-indigo-600/20 cursor-pointer"
+              >
+                <Save className="w-4 h-4" />
+                <span>{saving ? 'সংরক্ষণ হচ্ছে…' : 'সংরক্ষণ করুন'}</span>
+              </button>
+
+              {persona.updatedAtMs !== null && (
+                <p className="text-center text-[11px] text-slate-500">
+                  শেষ আপডেট: {new Date(persona.updatedAtMs).toLocaleString()}
+                  {persona.source === 'cloud' ? ' · ক্লাউড থেকে' : ' · এই সাইট থেকে'}
+                </p>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -177,6 +177,13 @@ export interface ChatOnceOptions {
    */
   pinKeyId?: string;
   /**
+   * Phase 6: the lease holder this call runs under (a parallel coder's
+   * run id). Threaded to the embedded router so the coder's own leased
+   * key stays selectable for its pinned calls. The external FreeLLMAPI
+   * path ignores it — leasing only applies to the embedded router.
+   */
+  leaseHolder?: string;
+  /**
    * FreeLLMAPI translates `reasoning_effort` into the provider's thinking
    * config (Gemini thinking_level). 'high' is the default knee; 'xhigh'
    * only for hard plans. If the router rejects the value (HTTP 400), the
@@ -224,6 +231,7 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
       reasoning_effort: opts.reasoningEffort,
       stream: false,
       pinKeyId: opts.pinKeyId,
+      leaseHolder: opts.leaseHolder,
     });
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
     const timeoutPromise = new Promise<never>((_, reject) => {
