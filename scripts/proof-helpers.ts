@@ -67,7 +67,7 @@ export interface SseSink {
   events: Array<Record<string, unknown>>;
 }
 
-export function makeSseSink(onEnd: () => void): SseSink {
+export function makeSseSink(onEnd: () => void, onEvent?: (event: Record<string, unknown>) => void): SseSink {
   const events: Array<Record<string, unknown>> = [];
   const res = Object.assign(Object.create(express.response) as Response, {
     setHeader(): void {},
@@ -77,7 +77,9 @@ export function makeSseSink(onEnd: () => void): SseSink {
       for (const line of chunk.split('\n')) {
         if (!line.startsWith('data: ')) continue;
         try {
-          events.push(parseJsonObject(line.slice(6)));
+          const event = parseJsonObject(line.slice(6));
+          events.push(event);
+          onEvent?.(event);
         } catch {
           // Heartbeat / non-JSON line: ignore.
         }
