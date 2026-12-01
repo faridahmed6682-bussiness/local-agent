@@ -1,5 +1,5 @@
 import express from 'express';
-import type { NextFunction, Request, RequestHandler, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import http from 'http';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
@@ -181,18 +181,6 @@ function asLiveTabArray(value: unknown): Array<{ id: string; url?: string }> | u
     }
   }
   return out.slice(0, 4);
-}
-
-// Express route handlers return void, so an async handler (which returns a
-// promise) trips @typescript-eslint/no-misused-promises. Wrap async handlers
-// so the promise is explicitly voided — the promise still floats exactly as
-// Express 4 treats it, so behaviour is unchanged.
-function asyncHandler(
-  fn: (req: Request, res: Response) => Promise<unknown>,
-): RequestHandler {
-  return (req, res) => {
-    void fn(req, res);
-  };
 }
 
 async function startServer() {
@@ -2354,9 +2342,6 @@ function asyncHandler(
     void fn(req, res, next);
   };
 }
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
-}
 /** Mirrors reading `err?.message` on an unknown catch value. */
 function errorText(err: unknown): string {
   if (err instanceof Error) return err.message;
@@ -2383,10 +2368,6 @@ function execOutput(err: unknown, key: 'stdout' | 'stderr'): string | undefined 
     if (typeof v === 'string') return v;
   }
   return undefined;
-}
-/** Request body as a record ({} when it is not an object). */
-function bodyRecord(req: Request): Record<string, unknown> {
-  return isRecord(req.body) ? req.body : {};
 }
 /** Optional string field of a request body. */
 function optStr(value: unknown): string | undefined {
