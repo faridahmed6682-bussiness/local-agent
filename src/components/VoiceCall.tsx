@@ -1,0 +1,267 @@
+// Live voice-call UI (Slice 3) — the mic button in the main chat input
+// when Live mode is on. The push-to-talk VoiceInput stays untouched beside
+// it; this component owns only the live call: tap mic to start/end, a live
+// waveform, mute, End, and the connecting / waking / speaking states.
+//
+// States: idle -> connecting -> listening <-> speaking, with `waking` while
+// the Render Free worker is woken (retry 5s/15s/30s, same pattern as the
+// browser worker fix). Any failure lands in `error` with the same visible
+// bubble VoiceInput uses (C-MED-10) and a "use push-to-talk" switch.
+//
+// Voice turns land in the chat like normal turns: final user + assistant
+// transcripts are handed to App via onUserTurn/onAssistantTurn, which
+// appends them as ChatMessages and persists them with the session — the
+// same per-chat-memory path a typed turn takes. Interim transcripts are
+// shown in the call bar only, never appended.
+import React, { useEffect, useRef, useState } from 'react';
+import { Mic, MicOff, PhoneOff, Loader2 } from 'lucide-react';
+import { LiveCallClient, type LiveCallState } from '../lib/liveCall';
+
+export interface VoiceCallControl {
+  end: () => void;
+}
+
+interface VoiceCallProps {
+  disabled?: boolean;
+  onUserTurn: (text: string) => void;
+  onAssistantTurn: (text: string) => void;
+  onActiveChange?: (active: boolean) => void;
+  /** Offered when live cannot start (mic denied / unreachable): App
+   * switches back to the push-to-talk VoiceInput. */
+  onRequestPushToTalk?: () => void;
+  /** App holds this to end the call from the Send-as-Stop button. */
+  controlRef?: { current: VoiceCallControl | null };
+}
+
+const WAVE_BARS = [0.6, 1, 0.8, 0.9, 0.7];
+
+function stateLabel(state: LiveCallState, detail?: string): string {
+  if (state === 'waking') return detail ?? 'Waking up…';
+  if (state === 'connecting') return 'Connecting…';
+  if (state === 'listening') return 'Listening… speak now';
+  if (state === 'speaking') return 'Speaking…';
+  if (state === 'error') return 'Call failed';
+  return 'Live call';
+}
+
+export const VoiceCall: React.FC<VoiceCallProps> = ({
+  disabled,
+  onUserTurn,
+  onAssistantTurn,
+  onActiveChange,
+  onRequestPushToTalk,
+  controlRef,
+}) => {
+  const [callState, setCallState] = useState<LiveCallState>('idle');
+  const [stateDetail, setStateDetail] = useState<string | undefined>(undefined);
+  const [level, setLevel] = useState(0);
+  const [muted, setMuted] = useState(false);
+  const [error, setError] = useState('');
+  const [errorFallback, setErrorFallback] = useState(false);
+  const [interimUser, setInterimUser] = useState('');
+  const [interimAssistant, setInterimAssistant] = useState('');
+  const clientRef = useRef<LiveCallClient | null>(null);
+
+  // Callbacks arrive over minutes; keep the latest in refs so the client
+  // (created on tap) never calls a stale closure.
+  const onUserTurnRef = useRef(onUserTurn);
+  onUserTurnRef.current = onUserTurn;
+  const onAssistantTurnRef = useRef(onAssistantTurn);
+  onAssistantTurnRef.current = onAssistantTurn;
+  const onActiveChangeRef = useRef(onActiveChange);
+  onActiveChangeRef.current = onActiveChange;
+
+  const isActive =
+    callState === 'connecting' || callState === 'waking' ||
+    callState === 'listening' || callState === 'speaking';
+
+  const resetCallUi = (): void => {
+    setLevel(0);
+    setMuted(false);
+    setInterimUser('');
+    setInterimAssistant('');
+  };
+
+  const endCall = (): void => {
+    clientRef.current?.end();
+    clientRef.current = null;
+    resetCallUi();
+    setCallState('idle');
+  };
+
+  useEffect(() => {
+    if (controlRef) controlRef.current = { end: endCall };
+    return () => {
+      if (controlRef) controlRef.current = null;
+    };
+    // endCall is stable by construction (refs + setState only).
+  }, [controlRef]);
+
+  // Unmount (e.g. leaving the chat) ends the call and stops the mic.
+  useEffect(() => {
+    return () => {
+      clientRef.current?.end();
+      clientRef.current = null;
+    };
+  }, []);
+
+  const startCall = (): void => {
+    setError('');
+    setErrorFallback(false);
+    const client = new LiveCallClient({
+      onState: (state, detail) => {
+        setCallState(state);
+        setStateDetail(detail);
+        onActiveChangeRef.current?.(
+          state === 'connecting' || state === 'waking' ||
+          state === 'listening' || state === 'speaking',
+        );
+        if (state === 'idle') resetCallUi();
+      },
+      onUserTranscript: (text, final) => {
+        if (final) {
+          setInterimUser('');
+          if (text.trim()) onUserTurnRef.current(text);
+        } else {
+          setInterimUser(text);
+        }
+      },
+      onAssistantTranscript: (text, final) => {
+        if (final) {
+          setInterimAssistant('');
+          if (text.trim()) onAssistantTurnRef.current(text);
+        } else {
+          setInterimAssistant(text);
+        }
+      },
+      onLevel: (lv) => { setLevel(lv); },
+      onError: (message, fallback) => {
+        setError(message);
+        setErrorFallback(fallback);
+        clientRef.current = null;
+        resetCallUi();
+      },
+    });
+    clientRef.current = client;
+    void client.start();
+  };
+
+  const toggle = (): void => {
+    if (isActive) endCall();
+    else startCall();
+  };
+
+  const toggleMute = (): void => {
+    const next = !muted;
+    setMuted(next);
+    clientRef.current?.setMuted(next);
+  };
+
+  const interim = interimUser || interimAssistant;
+
+  return (
+    <div className="relative shrink-0">
+      {/* Call bar: status + waveform + interim transcript + mute/End.
+          Anchored above the button like VoiceInput's error bubble so the
+          input row layout never shifts. */}
+      {isActive && (
+        <div className="absolute bottom-full right-0 mb-2 w-72 z-50 px-3 py-2.5 bg-slate-900/95 border border-slate-700 rounded-xl shadow-2xl">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold text-slate-200 truncate">
+              {stateLabel(callState, stateDetail)}
+            </span>
+            <span className={`w-2 h-2 rounded-full shrink-0 ${
+              callState === 'speaking' ? 'bg-emerald-400 animate-pulse' :
+              callState === 'listening' ? 'bg-rose-500 animate-pulse' :
+              'bg-amber-400 animate-pulse'
+            }`} />
+          </div>
+          {/* Waveform: mic level while listening, animated while speaking. */}
+          <div className="flex items-end gap-[3px] h-6 mt-2" aria-hidden="true">
+            {WAVE_BARS.map((factor, i) => {
+              const height = callState === 'speaking'
+                ? 35 + factor * 55
+                : 15 + level * 85 * factor;
+              return (
+                <span
+                  key={i}
+                  className={`flex-1 rounded-sm transition-all duration-100 ${
+                    callState === 'speaking' ? 'bg-emerald-400 animate-pulse' : 'bg-rose-400'
+                  }`}
+                  style={{ height: `${String(Math.round(height))}%` }}
+                />
+              );
+            })}
+          </div>
+          {interim && (
+            <p className="mt-2 text-[11px] text-slate-400 leading-snug truncate" title={interim}>
+              {interimUser ? `You: ${interim}` : interim}
+            </p>
+          )}
+          <div className="flex items-center gap-2 mt-2.5">
+            <button
+              onClick={toggleMute}
+              disabled={callState !== 'listening' && callState !== 'speaking'}
+              className="flex-1 px-2 py-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 rounded-lg text-[11px] font-semibold text-white flex items-center justify-center gap-1.5"
+              title={muted ? 'Unmute microphone' : 'Mute microphone'}
+            >
+              {muted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+              {muted ? 'Unmute' : 'Mute'}
+            </button>
+            <button
+              onClick={endCall}
+              className="flex-1 px-2 py-1.5 bg-rose-600 hover:bg-rose-500 rounded-lg text-[11px] font-semibold text-white flex items-center justify-center gap-1.5"
+              title="End live call"
+            >
+              <PhoneOff className="w-3.5 h-3.5" />
+              End
+            </button>
+          </div>
+        </div>
+      )}
+      {/* Error bubble — same C-MED-10 pattern as VoiceInput: visible above
+          the button, never sr-only. */}
+      {error && callState === 'error' && (
+        <div className="absolute bottom-full right-0 mb-2 w-56 z-50 px-3 py-2 bg-rose-950/95 border border-rose-500/40 rounded-xl text-[11px] text-rose-200 leading-snug shadow-2xl">
+          {error}
+          {errorFallback && onRequestPushToTalk && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                setError('');
+                setCallState('idle');
+                onRequestPushToTalk();
+              }}
+              className="block mt-1.5 text-rose-300 underline text-[11px] font-semibold"
+            >
+              Use push-to-talk instead
+            </button>
+          )}
+          <button
+            onClick={(e) => { e.stopPropagation(); setError(''); setCallState('idle'); }}
+            className="block mt-1 text-rose-300 underline text-[10px]"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+      <button
+        onClick={toggle}
+        disabled={disabled}
+        title={isActive ? 'Tap to end the live call' : 'Live voice call — tap to start'}
+        className={`p-2.5 rounded-xl transition-all flex items-center justify-center min-w-[44px] ${
+          callState === 'listening' ? 'bg-rose-600 hover:bg-rose-500' :
+          callState === 'speaking' ? 'bg-emerald-600 hover:bg-emerald-500' :
+          callState === 'connecting' || callState === 'waking' ? 'bg-amber-600 hover:bg-amber-500' :
+          'bg-slate-800 hover:bg-slate-700'
+        } disabled:opacity-50`}
+      >
+        {callState === 'connecting' || callState === 'waking' ? (
+          <Loader2 className="w-5 h-5 text-white animate-spin" />
+        ) : (
+          <Mic className="w-5 h-5 text-white" />
+        )}
+      </button>
+    </div>
+  );
+};

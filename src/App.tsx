@@ -35,7 +35,8 @@ import {
   ScrollText,
   ImagePlus,
   LayoutDashboard,
-  Volume2
+  Volume2,
+  Phone
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { chatWithAI, KeyMetadata } from './lib/gemini';
@@ -49,6 +50,7 @@ import { FirebaseConnectButton, AddFirebaseButton } from './components/FirebaseC
 import { Dashboard } from './components/Dashboard';
 import { LiveBrowserPanel } from './components/LiveBrowserPanel';
 import { VoiceInput } from './components/VoiceInput';
+import { VoiceCall } from './components/VoiceCall';
 import { TeamStatus, type AgentStatus } from './components/TeamStatus';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { ToolsModal } from './components/ToolsModal';
@@ -295,6 +297,13 @@ export default function App() {
   // during a run, and shows the 4 agents idle when no run is active).
   const [showTeamPanel, setShowTeamPanel] = useState(false);
   const [lastUsage, setLastUsage] = useState<TurnUsage | null>(null);
+  // Live voice call (Slice 3): `liveCallMode` swaps the push-to-talk
+  // VoiceInput for the live VoiceCall in the input row; `liveCallActive`
+  // is true while a call is connected, so the Send button shows Stop and
+  // ends the call instead of sending text.
+  const [liveCallMode, setLiveCallMode] = useState(false);
+  const [liveCallActive, setLiveCallActive] = useState(false);
+  const liveCallControlRef = useRef<{ end: () => void } | null>(null);
   const [dashboardOpen, setDashboardOpen] = useState(false);
   // Mini live-browser panel in the Image/Search fallback view (bug 9):
   // LiveBrowserPanel only lived in CoderView, so a live session opened
@@ -610,9 +619,56 @@ export default function App() {
       .finally(() => { setSpeakingMessageIndex((cur) => (cur === index ? null : cur)); });
   };
 
+  // Live-call voice turn (Slice 3): a final user/assistant transcript
+  // lands in the conversation exactly like a typed turn — same ChatMessage
+  // shape (including the legacy `text` field the rebuild lookup reads) and
+  // the same IndexedDB persist as handleSend — so the transcript is
+  // recorded via the existing per-chat-memory path. The server also calls
+  // recordChatTurn once at session end (Slice 2); this is the client half.
+  const appendVoiceTurn = (role: 'user' | 'model', text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    const message: ChatMessage = { role, parts: [{ text: trimmed }], text: trimmed, isFinished: true };
+    let sessionId = currentSessionId;
+    if (!sessionId) {
+      sessionId = `session_${String(Date.now())}`;
+      const title = generateSessionTitle(trimmed);
+      setCurrentSessionId(sessionId);
+      currentSessionIdRef.current = sessionId;
+      setCurrentSessionTitle(title);
+      const newMessages = [...messages, message];
+      setMessages(newMessages);
+      void saveSession({
+        id: sessionId,
+        title,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        messages: newMessages,
+        mode: activeMode,
+      }).catch((err: unknown) => { console.warn('IndexedDB save error:', err); });
+      return;
+    }
+    const sid: string = sessionId;
+    setMessages(prev => {
+      const updated = [...prev, message];
+      void getSession(sid).then(sess => {
+        if (sess) {
+          void saveSession({ ...sess, messages: updated, updatedAt: Date.now() });
+        }
+      }).catch(() => {});
+      return updated;
+    });
+  };
+
   const handleSend = async (overrideText?: string | React.MouseEvent, options?: { bypassCache?: boolean }) => {
     const textToSend = typeof overrideText === 'string' ? overrideText : input;
     const trimmed = (textToSend || '').trim();
+    // While a live call runs, Send is Stop: it ends the call instead of
+    // starting a parallel chat turn.
+    if (liveCallActive) {
+      liveCallControlRef.current?.end();
+      return;
+    }
     // While work is running, a stop message is accepted and cancels the
     // work instead of starting a new turn. A bare Send click also stops
     // the work. Anything else is ignored — no parallel turn ever starts.
@@ -1938,17 +1994,38 @@ export default function App() {
               >
                 <ImagePlus className="w-5 h-5 text-white" />
               </button>
-              <VoiceInput
-                disabled={isLoading || cooldown > 0}
-                speaking={speaking}
-                onStopSpeaking={() => { stopSpeaking(); setSpeakingMessageIndex(null); }}
-                voiceMuted={voiceReplyMuted}
-                onToggleVoiceMute={() => {
-                  if (!voiceReplyMuted) { stopSpeaking(); setSpeakingMessageIndex(null); }
-                  setVoiceReplyMuted(!voiceReplyMuted);
-                }}
-                onTranscript={(text) => { lastVoiceTurnRef.current = true; setInput((prev) => (prev ? prev + ' ' + text : text)); }}
-              />
+              {liveCallMode ? (
+                <VoiceCall
+                  disabled={cooldown > 0}
+                  onUserTurn={(text) => { appendVoiceTurn('user', text); }}
+                  onAssistantTurn={(text) => { appendVoiceTurn('model', text); }}
+                  onActiveChange={(active) => { setLiveCallActive(active); }}
+                  onRequestPushToTalk={() => { setLiveCallMode(false); }}
+                  controlRef={liveCallControlRef}
+                />
+              ) : (
+                <VoiceInput
+                  disabled={isLoading || cooldown > 0}
+                  speaking={speaking}
+                  onStopSpeaking={() => { stopSpeaking(); setSpeakingMessageIndex(null); }}
+                  voiceMuted={voiceReplyMuted}
+                  onToggleVoiceMute={() => {
+                    if (!voiceReplyMuted) { stopSpeaking(); setSpeakingMessageIndex(null); }
+                    setVoiceReplyMuted(!voiceReplyMuted);
+                  }}
+                  onTranscript={(text) => { lastVoiceTurnRef.current = true; setInput((prev) => (prev ? prev + ' ' + text : text)); }}
+                />
+              )}
+              <button
+                onClick={() => { setLiveCallMode((v) => !v); }}
+                disabled={liveCallActive || cooldown > 0}
+                className={`p-2.5 rounded-xl transition-all flex items-center justify-center min-w-[44px] ${
+                  liveCallMode ? 'bg-emerald-600 hover:bg-emerald-500' : 'bg-slate-800 hover:bg-slate-700'
+                } disabled:opacity-50`}
+                title={liveCallMode ? 'Live call mode — tap to switch back to push-to-talk' : 'Live voice call — tap to switch to live mode'}
+              >
+                <Phone className="w-5 h-5 text-white" />
+              </button>
               <div className="px-3">
                 {/* Same Stop behaviour as the coding view: while ANY work
                     runs (chat turn or background job) this is a Stop
@@ -1957,13 +2034,13 @@ export default function App() {
                     loading, so a running job had no stop at all here. */}
                 <button
                   onClick={() => void handleSend()}
-                  disabled={(!isWorkRunning && !input.trim()) || cooldown > 0}
+                  disabled={(!isWorkRunning && !liveCallActive && !input.trim()) || cooldown > 0}
                   className="p-2.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:hover:bg-indigo-600 rounded-xl transition-all shadow-lg shadow-indigo-600/20 flex items-center justify-center min-w-[44px]"
-                  title={isWorkRunning ? "Stop" : "Send"}
+                  title={liveCallActive ? "End live call" : isWorkRunning ? "Stop" : "Send"}
                 >
                   {cooldown > 0 ? (
                     <span className="text-xs font-bold text-white">{cooldown}s</span>
-                  ) : isWorkRunning ? (
+                  ) : isWorkRunning || liveCallActive ? (
                     <Square className="w-5 h-5 text-white fill-current" />
                   ) : (
                     <Send className="w-5 h-5 text-white" />

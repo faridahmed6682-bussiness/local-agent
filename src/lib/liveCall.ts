@@ -1,0 +1,497 @@
+// Live voice-call client for the website-builder site (Slice 3).
+//
+// Talks to the Slice-2 proxy at WS /api/voice/live (same origin, same port
+// as the site — Render Free included). The server owns the Gemini keys, the
+// model and the Live session; the client NEVER receives, stores or logs any
+// API key. Auth is the paired cookie the server sets on pairing; if this
+// browser has no cookie, the stored server-lock token is appended ONCE as
+// ?token= at connect (WS cannot set an Authorization header). The token is
+// never logged.
+//
+// Message contract (mirrors server/agent/voiceLive.ts):
+//   client -> server: { type: 'audio', data: '<base64 PCM16 16kHz mono>' }
+//                     { type: 'mute', muted: boolean }
+//                     { type: 'end' }
+//   server -> client: { type: 'ready' }
+//                     { type: 'user_transcript', text, final }
+//                     { type: 'assistant_transcript', text, final }
+//                     { type: 'audio', data: '<base64 PCM16>', sampleRate? }
+//                       (sampleRate defaults to 24000, Gemini Live native;
+//                       the proxy may send 16000 if it resamples)
+//                     { type: 'speaking', speaking: boolean }
+//                     { type: 'error', message, fallback?: 'push-to-talk' }
+//
+// Wake-retry reuses the browser-worker pattern: the Render Free worker may
+// be asleep, so a failed connect retries 3x with 5s / 15s / 30s gaps while
+// the UI shows the bilingual "waking up" message. A 20 s setup watchdog
+// (app fix V1) closes a session that never becomes ready and falls back to
+// push-to-talk. Every close path stops the mic tracks, stops playback and
+// closes the socket (app fixes: cancellation handlers, mic-leak).
+
+import { getServerToken } from './serverAuth';
+import {
+  BrowserLiveCallAudio,
+  decodePcm16Base64,
+  encodePcm16Base64,
+  type LiveCallAudio,
+} from './voiceAudio';
+
+export type { LiveCallAudio } from './voiceAudio';
+
+export const LIVE_WS_PATH = '/api/voice/live';
+/** 20 s setup watchdog (app fix V1): Live session not open in time -> close
+ * it and fall back to push-to-talk with a visible message. */
+export const LIVE_SETUP_TIMEOUT_MS = 20_000;
+/** Wake-retry gaps, same pattern as the browser worker fix (5s/15s/30s). */
+export const LIVE_WAKE_RETRY_DELAYS_MS: readonly number[] = [5000, 15000, 30000];
+export const LIVE_MAX_ATTEMPTS = 3;
+/** Mic PCM is 16 kHz mono; one WS audio frame = 100 ms of audio. */
+export const LIVE_FRAME_SAMPLES = 1600;
+/** Mic RMS level above this while the model speaks counts as barge-in. */
+export const LIVE_BARGE_IN_LEVEL = 0.2;
+
+export const LIVE_WAKING_MESSAGE =
+  'ব্রাউজার জেগে উঠছে — একটু অপেক্ষা করুন… / Waking up the voice service — please wait…';
+export const LIVE_CONNECT_FAILED_MESSAGE =
+  'Could not connect to the live voice service. Check your connection, or use push-to-talk.';
+export const LIVE_MIC_UNAVAILABLE_MESSAGE =
+  'Microphone is not available in this browser. Use push-to-talk instead.';
+export const LIVE_MIC_DENIED_MESSAGE =
+  'Microphone permission was denied. Allow mic access, or use push-to-talk instead.';
+export const LIVE_ENDED_MESSAGE = 'The live call ended. Use push-to-talk to continue.';
+
+export type LiveCallState =
+  | 'idle'
+  | 'waking'
+  | 'connecting'
+  | 'listening'
+  | 'speaking'
+  | 'error';
+
+export type LiveClientMessage =
+  | { type: 'audio'; data: string }
+  | { type: 'mute'; muted: boolean }
+  | { type: 'end' };
+
+export type LiveServerMessage =
+  | { type: 'ready' }
+  | { type: 'user_transcript'; text: string; final: boolean }
+  | { type: 'assistant_transcript'; text: string; final: boolean }
+  | { type: 'audio'; data: string; sampleRate?: number }
+  | { type: 'speaking'; speaking: boolean }
+  | { type: 'error'; message: string; fallback?: string };
+
+export interface LiveCallCallbacks {
+  onState(state: LiveCallState, detail?: string): void;
+  onUserTranscript(text: string, final: boolean): void;
+  onAssistantTranscript(text: string, final: boolean): void;
+  /** Mic level 0..1, throttled (~10 Hz) — drives the waveform. */
+  onLevel(level: number): void;
+  /** fallbackToPushToTalk is true for every setup/connect failure: the
+   * push-to-talk path (VoiceInput) still works when live cannot start. */
+  onError(message: string, fallbackToPushToTalk: boolean): void;
+}
+
+export interface LiveCallOptions {
+  audio?: LiveCallAudio;
+  socketFactory?: (url: string) => WebSocket;
+  /** Test override for window.location.origin (defaults to the page origin). */
+  origin?: string;
+  maxAttempts?: number;
+  setupTimeoutMs?: number;
+  wakeDelaysMs?: readonly number[];
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/** Minimal socket surface the client uses — a real WebSocket satisfies it
+ * structurally, and tests inject a fake without implementing all of
+ * WebSocket. */
+export interface LiveSocket {
+  readonly readyState: number;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  onopen: ((ev: Event) => void) | null;
+  onmessage: ((ev: MessageEvent) => void) | null;
+  onerror: ((ev: Event) => void) | null;
+  onclose: ((ev: CloseEvent) => void) | null;
+}
+
+// ---- Unknown-value narrowing (same pattern as VoiceInput.tsx) -----------
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function asBoolean(value: unknown): boolean | undefined {
+  return typeof value === 'boolean' ? value : undefined;
+}
+
+function asNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+/** Parse one server WS message. Returns null for anything malformed — a bad
+ * frame never crashes the call, it is dropped. */
+export function parseLiveServerMessage(data: unknown): LiveServerMessage | null {
+  if (typeof data === 'string') {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(data) as unknown;
+    } catch {
+      return null;
+    }
+    data = parsed;
+  }
+  if (!isRecord(data)) return null;
+  const type = asString(data.type);
+  if (type === 'ready') return { type: 'ready' };
+  if (type === 'user_transcript' || type === 'assistant_transcript') {
+    const text = asString(data.text);
+    const final = asBoolean(data.final);
+    if (text === undefined || final === undefined) return null;
+    return { type, text, final };
+  }
+  if (type === 'audio') {
+    const audio = asString(data.data);
+    if (audio === undefined) return null;
+    const sampleRate = asNumber(data.sampleRate);
+    return sampleRate === undefined
+      ? { type: 'audio', data: audio }
+      : { type: 'audio', data: audio, sampleRate };
+  }
+  if (type === 'speaking') {
+    const speaking = asBoolean(data.speaking);
+    if (speaking === undefined) return null;
+    return { type: 'speaking', speaking };
+  }
+  if (type === 'error') {
+    const message = asString(data.message);
+    if (message === undefined) return null;
+    const fallback = asString(data.fallback);
+    return fallback === undefined
+      ? { type: 'error', message }
+      : { type: 'error', message, fallback };
+  }
+  return null;
+}
+
+/** WS URL for the live proxy: same origin, ws(s) scheme. The server-lock
+ * token is appended ONCE at connect when one is stored (paired cookie is
+ * the primary auth). Callers must never log the returned URL. */
+export function buildLiveWsUrl(origin: string, token: string): string {
+  const wsOrigin = origin.replace(/^http/, 'ws');
+  const url = new URL(LIVE_WS_PATH, wsOrigin);
+  if (token) url.searchParams.set('token', token);
+  return url.toString();
+}
+
+// ---- Client ---------------------------------------------------------------
+
+export class LiveCallClient {
+  private readonly callbacks: LiveCallCallbacks;
+  private readonly audio: LiveCallAudio | null;
+  private readonly socketFactory: (url: string) => WebSocket;
+  private readonly origin: string;
+  private readonly maxAttempts: number;
+  private readonly setupTimeoutMs: number;
+  private readonly wakeDelaysMs: readonly number[];
+  private readonly sleepFn: (ms: number) => Promise<void>;
+
+  private state: LiveCallState = 'idle';
+  private socket: LiveSocket | null = null;
+  private audioImpl: LiveCallAudio | null = null;
+  private muted = false;
+  private ended = false;
+  private watchdog: ReturnType<typeof setTimeout> | null = null;
+  private frameQueue: Int16Array[] = [];
+  private frameQueued = 0;
+
+  constructor(callbacks: LiveCallCallbacks, options: LiveCallOptions = {}) {
+    this.callbacks = callbacks;
+    this.audio = options.audio ?? null;
+    this.socketFactory = options.socketFactory ?? ((url: string) => new WebSocket(url));
+    this.origin = options.origin ??
+      (typeof window !== 'undefined' ? window.location.origin : 'http://localhost');
+    this.maxAttempts = options.maxAttempts ?? LIVE_MAX_ATTEMPTS;
+    this.setupTimeoutMs = options.setupTimeoutMs ?? LIVE_SETUP_TIMEOUT_MS;
+    this.wakeDelaysMs = options.wakeDelaysMs ?? LIVE_WAKE_RETRY_DELAYS_MS;
+    this.sleepFn = options.sleep ?? ((ms: number) => new Promise<void>((r) => { setTimeout(r, ms); }));
+  }
+
+  get currentState(): LiveCallState {
+    return this.state;
+  }
+
+  get isMuted(): boolean {
+    return this.muted;
+  }
+
+  /** Read through a method: end() can run from another tap while start()
+   * awaits, so the field must not be control-flow-narrowed at the checks. */
+  private isEnded(): boolean {
+    return this.ended;
+  }
+
+  /** Start a call. Resolves true once the Live session is open and the mic
+   * is streaming, false if setup failed (error already reported via
+   * onError, with fallback to push-to-talk). */
+  async start(): Promise<boolean> {
+    if (this.state !== 'idle' && this.state !== 'error') return false;
+    this.ended = false;
+    this.muted = false;
+    this.setState('connecting');
+
+    // Mic first: a denied/unavailable mic fails fast, before burning a
+    // WS attempt (and the permission prompt follows the user's tap).
+    const audio = this.audio ?? new BrowserLiveCallAudio();
+    this.audioImpl = audio;
+    try {
+      await audio.startMic(
+        (pcm) => { this.onMicFrame(pcm); },
+        (level) => { this.onMicLevel(level); },
+      );
+    } catch (err) {
+      const message = err instanceof Error && err.message === 'MIC_DENIED'
+        ? LIVE_MIC_DENIED_MESSAGE
+        : LIVE_MIC_UNAVAILABLE_MESSAGE;
+      this.cleanupAudio();
+      this.fail(message);
+      return false;
+    }
+
+    for (let attempt = 1; attempt <= this.maxAttempts; attempt += 1) {
+      if (this.isEnded()) {
+        this.cleanupAudio();
+        this.setState('idle');
+        return false;
+      }
+      const ready = await this.connectOnce();
+      if (ready) {
+        this.setState('listening');
+        return true;
+      }
+      if (this.isEnded()) {
+        this.cleanupAudio();
+        this.setState('idle');
+        return false;
+      }
+      if (attempt < this.maxAttempts) {
+        // Worker may be asleep on Render Free — wait, then retry.
+        this.setState('waking', LIVE_WAKING_MESSAGE);
+        const delay = this.wakeDelaysMs[attempt - 1] ?? 5000;
+        await this.sleepFn(delay);
+        if (this.isEnded()) {
+          this.cleanupAudio();
+          this.setState('idle');
+          return false;
+        }
+        this.setState('connecting');
+      }
+    }
+    this.cleanupAudio();
+    this.fail(LIVE_CONNECT_FAILED_MESSAGE);
+    return false;
+  }
+
+  /** End the call from any state. Idempotent: safe to call twice, from
+   * unmount cleanup, and from the End button. */
+  end(): void {
+    if (this.state === 'idle' && !this.socket) return;
+    this.ended = true;
+    this.sendMessage({ type: 'end' });
+    this.closeSocket();
+    this.cleanupAudio();
+    this.frameQueue = [];
+    this.frameQueued = 0;
+    this.setState('idle');
+  }
+
+  setMuted(muted: boolean): void {
+    this.muted = muted;
+    if (muted) this.callbacks.onLevel(0);
+    this.sendMessage({ type: 'mute', muted });
+  }
+
+  // ---- internals ----------------------------------------------------------
+
+  private setState(state: LiveCallState, detail?: string): void {
+    this.state = state;
+    this.callbacks.onState(state, detail);
+  }
+
+  private fail(message: string): void {
+    this.setState('error');
+    this.callbacks.onError(message, true);
+  }
+
+  /** One connect attempt: resolves true on the server's `ready`, false on
+   * any close/error/timeout before it. The 20 s watchdog bounds the wait. */
+  private connectOnce(): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      const url = buildLiveWsUrl(this.origin, getServerToken());
+      let socket: LiveSocket;
+      try {
+        socket = this.socketFactory(url);
+      } catch {
+        resolve(false);
+        return;
+      }
+      this.socket = socket;
+      let settled = false;
+      const settle = (ok: boolean): void => {
+        if (settled) return;
+        settled = true;
+        this.clearWatchdog();
+        if (!ok) this.detachSocket(socket);
+        resolve(ok);
+      };
+      this.watchdog = setTimeout(() => { settle(false); }, this.setupTimeoutMs);
+      socket.onopen = () => { /* wait for the server's `ready` */ };
+      socket.onmessage = (ev: MessageEvent) => {
+        const raw: unknown = ev.data;
+        const msg = parseLiveServerMessage(raw);
+        if (!msg) return;
+        if (msg.type === 'ready') {
+          socket.onmessage = (liveEv: MessageEvent) => { this.onLiveMessage(liveEv); };
+          socket.onclose = () => { this.onLiveClose(); };
+          socket.onerror = () => { /* close follows; handled there */ };
+          settle(true);
+          return;
+        }
+        if (msg.type === 'error') {
+          // Server rejected the session before it opened (e.g. pool full).
+          this.closeSocket();
+          settle(false);
+          return;
+        }
+        // Audio/transcripts before `ready` are dropped.
+      };
+      socket.onerror = () => { settle(false); };
+      socket.onclose = () => { settle(false); };
+    });
+  }
+
+  private onLiveMessage(ev: MessageEvent): void {
+    const raw: unknown = ev.data;
+    const msg = parseLiveServerMessage(raw);
+    if (!msg) return;
+    if (msg.type === 'user_transcript') {
+      this.callbacks.onUserTranscript(msg.text, msg.final);
+      return;
+    }
+    if (msg.type === 'assistant_transcript') {
+      this.callbacks.onAssistantTranscript(msg.text, msg.final);
+      return;
+    }
+    if (msg.type === 'audio') {
+      const pcm = decodePcm16Base64(msg.data);
+      if (!pcm) return;
+      // Gemini Live audio is 24 kHz unless the proxy says otherwise.
+      this.audioImpl?.playAudio(pcm, msg.sampleRate ?? 24000);
+      return;
+    }
+    if (msg.type === 'speaking') {
+      if (this.state === 'listening' || this.state === 'speaking') {
+        this.setState(msg.speaking ? 'speaking' : 'listening');
+      }
+      return;
+    }
+    if (msg.type === 'error') {
+      const message = msg.message || LIVE_ENDED_MESSAGE;
+      this.end();
+      this.fail(message);
+    }
+  }
+
+  private onLiveClose(): void {
+    if (this.ended) return;
+    // Server closed mid-call: end locally and fall back to push-to-talk.
+    this.closeSocket();
+    this.cleanupAudio();
+    this.fail(LIVE_ENDED_MESSAGE);
+  }
+
+  private onMicFrame(pcm: Int16Array): void {
+    if (this.ended || this.muted) return;
+    if (this.state !== 'listening' && this.state !== 'speaking') return;
+    this.frameQueue.push(pcm);
+    this.frameQueued += pcm.length;
+    while (this.frameQueued >= LIVE_FRAME_SAMPLES) {
+      const merged = mergeFrames(this.frameQueue, this.frameQueued);
+      const frame = merged.subarray(0, LIVE_FRAME_SAMPLES);
+      const rest = merged.subarray(LIVE_FRAME_SAMPLES);
+      this.frameQueue = rest.length > 0 ? [rest.slice()] : [];
+      this.frameQueued = rest.length;
+      this.sendMessage({ type: 'audio', data: encodePcm16Base64(frame) });
+    }
+  }
+
+  private onMicLevel(level: number): void {
+    if (this.muted) {
+      this.callbacks.onLevel(0);
+      return;
+    }
+    // Barge-in: user speech while the model speaks mutes model playback
+    // locally (the server also barges in on its side).
+    if (this.state === 'speaking' && level >= LIVE_BARGE_IN_LEVEL) {
+      this.audioImpl?.stopPlayback();
+      this.setState('listening');
+    }
+    this.callbacks.onLevel(level);
+  }
+
+  private sendMessage(msg: LiveClientMessage): void {
+    const socket = this.socket;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    try {
+      socket.send(JSON.stringify(msg));
+    } catch { /* socket closing — the close path handles it */ }
+  }
+
+  private closeSocket(): void {
+    const socket = this.socket;
+    this.socket = null;
+    this.clearWatchdog();
+    if (!socket) return;
+    socket.onopen = null;
+    socket.onmessage = null;
+    socket.onerror = null;
+    socket.onclose = null;
+    try { socket.close(); } catch { /* already closed */ }
+  }
+
+  private detachSocket(socket: LiveSocket): void {
+    if (this.socket === socket) this.socket = null;
+    socket.onopen = null;
+    socket.onmessage = null;
+    socket.onerror = null;
+    socket.onclose = null;
+    try { socket.close(); } catch { /* already closed */ }
+  }
+
+  private clearWatchdog(): void {
+    if (this.watchdog !== null) {
+      clearTimeout(this.watchdog);
+      this.watchdog = null;
+    }
+  }
+
+  private cleanupAudio(): void {
+    this.audioImpl?.stopMic();
+    this.audioImpl?.stopPlayback();
+  }
+}
+
+function mergeFrames(frames: Int16Array[], total: number): Int16Array {
+  const out = new Int16Array(total);
+  let at = 0;
+  for (const f of frames) {
+    out.set(f, at);
+    at += f.length;
+  }
+  return out;
+}
