@@ -150,10 +150,9 @@ async function loadDurableMemory(): Promise<DurableMemoryClient | null> {
   } catch {
     return null; // module not there yet — local-only mode
   }
-  if (!mod || typeof mod !== 'object') return null;
   const client: DurableMemoryClient = {
     isCloudEnabled: () =>
-      isFn(mod.isCloudEnabled) ? Boolean((mod.isCloudEnabled as () => unknown)()) : false,
+      isFn(mod.isCloudEnabled) ? Boolean(mod.isCloudEnabled()) : false,
     getStatus: async () => {
       if (!isFn(mod.getStatus)) {
         return {
@@ -246,7 +245,7 @@ function hashText(s: string): string {
 
 function localToCloudMessage(m: ChatMessage): CloudMessage {
   return {
-    id: `site-${m.at}-${hashText(`${m.role}\n${m.text}`)}`,
+    id: `site-${String(m.at)}-${hashText(`${m.role}\n${m.text}`)}`,
     text: m.text,
     role: m.role === 'user' ? 'USER' : 'ASSISTANT',
     createdAtMs: m.at,
@@ -323,7 +322,7 @@ export async function listCloudConversations(): Promise<MergedConversation[]> {
       title: c.title || 'Untitled chat',
       createdAtMs: c.createdAtMs,
       updatedAtMs: c.updatedAtMs,
-      isScheduled: c.isScheduled === true,
+      isScheduled: c.isScheduled,
       source: l ? 'both' : 'cloud',
       messageCount: l ? l.messageCount : 0,
     });
@@ -445,7 +444,7 @@ export async function syncSiteTurnToCloud(sessionId: string): Promise<SyncResult
     const cloudList = await client.listCloudConversations();
     const cloudExisting = cloudList.find((c) => c.id === chat.id);
     if (cloudExisting) {
-      isScheduled = cloudExisting.isScheduled === true;
+      isScheduled = cloudExisting.isScheduled;
       if (cloudExisting.updatedAtMs > chat.updatedAt) {
         // Cloud is newer — do not clobber it, but messages below may
         // still be new on the cloud side, so continue to the message pass.

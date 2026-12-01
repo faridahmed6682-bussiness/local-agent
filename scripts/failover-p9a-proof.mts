@@ -97,8 +97,8 @@ function bodyModel(body: string): string | undefined {
 }
 
 const realFetch = globalThis.fetch;
-const stubFetch: typeof fetch = async (input, init) => {
-  const url = String(input);
+const stubFetch: typeof fetch = (input, init) => {
+  const url = input instanceof Request ? input.url : String(input);
   const headers = new Headers(init?.headers);
   const auth = headers.get('authorization') ?? '';
   const key = auth.replace(/^Bearer /, '');
@@ -107,21 +107,21 @@ const stubFetch: typeof fetch = async (input, init) => {
 
   // Catalog discovery (same live list as scripts/failover-proof.mts).
   if (url.startsWith('https://generativelanguage.googleapis.com/v1beta/models?key=')) {
-    return new Response(JSON.stringify({ models: [
+    return Promise.resolve(new Response(JSON.stringify({ models: [
       { name: 'models/gemini-4-hydrogen', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-3.1-flash-lite', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-4-argon', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-1.5-flash', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-embedding-001', supportedGenerationMethods: ['embedContent'] },
-    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
   if (url === 'https://openrouter.ai/api/v1/models') {
-    return new Response(JSON.stringify({ data: [
+    return Promise.resolve(new Response(JSON.stringify({ data: [
       { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', context_length: 100000 },
       { id: 'google/gemma-4-31b-it:free', context_length: 100000 },
       { id: 'baidu/ernie-5.5-flash:free', context_length: 100000 },
-    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
 
   // The drill: Gemini chat completions 429 (RPM, Retry-After 65) on the
@@ -129,16 +129,16 @@ const stubFetch: typeof fetch = async (input, init) => {
   if (url.includes('generativelanguage.googleapis.com/v1beta/openai/chat/completions')) {
     calls.push({ model: model ?? '', key: keyLabel });
     if (key === KEY_ONE) {
-      return new Response(JSON.stringify({ error: { message: 'Quota exceeded for quota metric generate_requests_per_minute_per_project', code: 429 } }),
-        { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '65' } });
+      return Promise.resolve(new Response(JSON.stringify({ error: { message: 'Quota exceeded for quota metric generate_requests_per_minute_per_project', code: 429 } }),
+        { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '65' } }));
     }
     if (key === KEY_TWO) {
-      return new Response(JSON.stringify({ choices: [{ message: { content: 'ok from ' + model } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } });
+      return Promise.resolve(new Response(JSON.stringify({ choices: [{ message: { content: 'ok from ' + (model ?? '') } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }));
     }
-    throw new Error('Unexpected Gemini key in the 429 drill');
+    return Promise.reject(new Error('Unexpected Gemini key in the 429 drill'));
   }
-  throw new Error('Unexpected fetch: ' + url);
+  return Promise.reject(new Error('Unexpected fetch: ' + url));
 };
 globalThis.fetch = stubFetch;
 
@@ -172,7 +172,7 @@ try {
   console.log('  call 1 provider calls:', calls.map((c) => `${c.model}@${c.key}`).join(' | '));
   console.log('  call 1 served model:', result.model, '| provider:', result.provider, '| key:', result.keyName);
   ok('429 on key 1 rotates to key 2 on the SAME model (no model drop)', () => {
-    assert.equal(calls.length, 2, `expected exactly 2 provider calls, got ${calls.length}`);
+    assert.equal(calls.length, 2, `expected exactly 2 provider calls, got ${String(calls.length)}`);
     assert.equal(calls[0].model, 'gemini-4-hydrogen');
     assert.equal(calls[0].key, 'key1', 'first attempt must be key 1');
     assert.equal(calls[1].model, 'gemini-4-hydrogen', 'second attempt must stay on the same model');
@@ -191,7 +191,7 @@ try {
     assert.equal(s1.limitKind, 'rpm', `expected limitKind 'rpm', got '${String(s1.limitKind)}'`);
     assert.equal(s1.disabledReason, null, 'a parked key must have no disabled reason');
     assert.ok(s1.cooldownUntil >= t429Before + 64_000 && s1.cooldownUntil <= Date.now() + 66_000,
-      `cooldownUntil ${s1.cooldownUntil} is not ~65 s after the 429 (t429Before ${t429Before})`);
+      `cooldownUntil ${String(s1.cooldownUntil)} is not ~65 s after the 429 (t429Before ${String(t429Before)})`);
   });
   const status1 = (await routerKeyStatus()).find((k) => k.name === 'gemini key 1 (env)');
   const poolAfter429 = await listRouterKeys('gemini');
@@ -216,7 +216,7 @@ try {
   console.log('  call 2 provider calls:', calls.map((c) => `${c.model}@${c.key}`).join(' | '));
   console.log('  call 2 served model:', result2.model, '| provider:', result2.provider, '| key:', result2.keyName);
   ok('next call goes straight to key 2 and never retries the parked key', () => {
-    assert.equal(calls.length, 1, `expected exactly 1 provider call, got ${calls.length}`);
+    assert.equal(calls.length, 1, `expected exactly 1 provider call, got ${String(calls.length)}`);
     assert.equal(calls[0].key, 'key2', 'the first (only) attempt must be key 2');
     assert.equal(calls[0].model, 'gemini-4-hydrogen');
     assert.equal(result2.provider, 'gemini');
@@ -229,7 +229,7 @@ try {
     assert.ok(s1After, 'expected a key-state entry for key 1');
     assert.equal(s1After.status, 'cooldown');
     assert.ok(s1After.cooldownUntil > Date.now(),
-      `cooldownUntil ${s1After.cooldownUntil} must still be in the future`);
+      `cooldownUntil ${String(s1After.cooldownUntil)} must still be in the future`);
   });
 
   // Let the router's 5 s debounced usage write land BEFORE the finally
@@ -242,4 +242,4 @@ try {
 }
 
 globalThis.fetch = realFetch;
-console.log(`\nFAILOVER P9a PROOF: ${passed} checks passed, 0 failed.`);
+console.log(`\nFAILOVER P9a PROOF: ${String(passed)} checks passed, 0 failed.`);

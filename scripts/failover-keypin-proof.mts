@@ -49,7 +49,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 globalThis.fetch = (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
   const url = input instanceof Request ? input.url : String(input);
   if (url.startsWith('http://127.0.0.1') || url.startsWith('http://localhost')) {
-    return realFetch(input as any, init);
+    return realFetch(input, init);
   }
   const bodyText = typeof init?.body === 'string' ? init.body : null;
   const body: unknown = bodyText ? JSON.parse(bodyText) : null;
@@ -96,14 +96,13 @@ const express = (await import('express')).default;
 await refreshCatalog();
 
 let passed = 0;
-const ok = (name: string, fn: () => void | Promise<void>) => {
+const ok = (name: string, fn: () => void | Promise<void>): Promise<void> | void => {
   const r = fn();
-  if (r && typeof r.then === 'function') return r.then(() => { passed++; console.log(`  PASS ${name}`); });
+  if (r instanceof Promise) return r.then(() => { passed++; console.log(`  PASS ${name}`); });
   passed++;
   console.log(`  PASS ${name}`);
 };
 
-const fpA = keyFingerprint(KEY_A);
 const fpB = keyFingerprint(KEY_B);
 const allGemini = await listRouterKeys('gemini');
 const keyA = allGemini.find((k) => k.key === KEY_A);
@@ -182,12 +181,14 @@ try {
   app.use(express.json());
   mountRouter(app);
   const server = await new Promise<http.Server>((resolve) => {
-    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    const s = app.listen(0, '127.0.0.1', () => { resolve(s); });
   });
   try {
-    const port = (server.address() as { port: number }).port;
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object', 'expected bound address');
+    const port = addr.port;
     calls.length = 0;
-    const httpRes = await realFetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+    const httpRes = await realFetch(`http://127.0.0.1:${String(port)}/v1/chat/completions`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${getRouterApiKey()}`,
@@ -200,7 +201,7 @@ try {
         pinKeyFingerprint: fpB,
       }),
     });
-    assert.equal(httpRes.status, 200, `HTTP mount must answer 200, got ${httpRes.status}`);
+    assert.equal(httpRes.status, 200, `HTTP mount must answer 200, got ${String(httpRes.status)}`);
     await httpRes.text();
     await ok('HTTP mount forwards pinKeyFingerprint to the router', () => {
       const chatCalls = calls.filter((c) => c.url.includes('/chat/completions'));
@@ -209,7 +210,7 @@ try {
       assert.equal(httpRes.headers.get('x-served-key'), 'gemini key 2 (env)');
     });
   } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await new Promise<void>((resolve) => server.close(() => { resolve(); }));
   }
 
   // (e) End to end: assigned leased keys are the keys the coders' calls use.
@@ -238,7 +239,7 @@ try {
     assert.equal(result.ran, true, 'parallel run must have run');
     assert.deepEqual(result.writtenFiles.sort(), ['projects/app.js', 'projects/index.html', 'projects/shop.html', 'projects/styles.css']);
     const chatCalls = calls.filter((c) => c.url.includes('/chat/completions'));
-    assert.equal(chatCalls.length, 2, `expected exactly 2 coder provider calls, got ${chatCalls.length}`);
+    assert.equal(chatCalls.length, 2, `expected exactly 2 coder provider calls, got ${String(chatCalls.length)}`);
     const usedFps = new Set(chatCalls.map((c) => keyFingerprint(c.key || '')));
     assert.deepEqual([...usedFps].sort(), [...assignedFps].sort(), 'the keys that served must be exactly the assigned leased keys');
   });

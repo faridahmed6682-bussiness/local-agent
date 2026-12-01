@@ -41,31 +41,40 @@ function parseTurn(body: unknown): ChatTurn | null {
 }
 
 export function registerPerChatMemoryRoutes(app: Express): void {
-  app.get('/api/chat-memory/status', async (_req: Request, res: Response) => {
-    try {
-      res.json(await getPerChatMemoryStatus());
-    } catch (e) {
-      res.status(500).json({ error: errorMessage(e) });
-    }
+  app.get('/api/chat-memory/status', (_req: Request, res: Response) => {
+    void (async () => {
+      try {
+        res.json(await getPerChatMemoryStatus());
+      } catch (e) {
+        res.status(500).json({ error: errorMessage(e) });
+      }
+    })();
   });
 
-  app.get('/api/chat-memory/:conversationId', async (req: Request, res: Response) => {
-    try {
-      const memory = await loadPerChatMemory(String(req.params.conversationId || ''));
-      res.json({ memory });
-    } catch (e) {
-      res.status(500).json({ error: errorMessage(e) });
-    }
+  app.get('/api/chat-memory/:conversationId', (req: Request, res: Response) => {
+    void (async () => {
+      try {
+        const memory = await loadPerChatMemory(req.params.conversationId || '');
+        res.json({ memory });
+      } catch (e) {
+        res.status(500).json({ error: errorMessage(e) });
+      }
+    })();
   });
 
-  app.post('/api/chat-memory/:conversationId/record', async (req: Request, res: Response) => {
-    try {
-      const turn = parseTurn(req.body);
-      if (!turn) return res.status(400).json({ error: 'Provide { turn }.' });
-      const memory = await recordChatTurn(String(req.params.conversationId || ''), turn);
-      res.json({ ok: true, updatedAtMs: memory ? memory.updatedAtMs : null });
-    } catch (e) {
-      res.status(500).json({ error: errorMessage(e) });
-    }
+  app.post('/api/chat-memory/:conversationId/record', (req: Request, res: Response) => {
+    void (async () => {
+      try {
+        const turn = parseTurn(req.body);
+        if (!turn) {
+          res.status(400).json({ error: 'Provide { turn }.' });
+          return;
+        }
+        const memory = await recordChatTurn(req.params.conversationId || '', turn);
+        res.json({ ok: true, updatedAtMs: memory ? memory.updatedAtMs : null });
+      } catch (e) {
+        res.status(500).json({ error: errorMessage(e) });
+      }
+    })();
   });
 }

@@ -51,6 +51,8 @@ async function checkAsync(name: string, fn: () => Promise<void>): Promise<void> 
   }
 }
 
+type DurableMemoryModule = typeof import('../durableMemory');
+
 async function main(): Promise<void> {
   // Guarantee the local-only branch: the sandbox must not leak cloud creds
   // into this test. The test deletes the vars BEFORE importing the module
@@ -58,7 +60,7 @@ async function main(): Promise<void> {
   delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
   delete process.env.AGENT_FIRESTORE_UID;
 
-  let dm: any;
+  let dm: DurableMemoryModule;
   try {
     dm = await import('../durableMemory');
   } catch (err) {
@@ -69,6 +71,7 @@ async function main(): Promise<void> {
     process.exitCode = 1;
     return;
   }
+  const dmRecord: Record<string, unknown> = dm;
   const required = [
     'isCloudEnabled',
     'getStatus',
@@ -84,7 +87,7 @@ async function main(): Promise<void> {
     'syncUp',
   ];
   for (const fn of required) {
-    if (typeof dm[fn] !== 'function') {
+    if (typeof dmRecord[fn] !== 'function') {
       console.log(`FAIL: server/agent/durableMemory.ts does not export ${fn}() — W2 has not landed it yet.`);
       process.exitCode = 1;
       return;
@@ -143,8 +146,8 @@ async function main(): Promise<void> {
   });
 
   console.log('durableMemory: merge rules');
-  if (typeof dm.mergeByUpdatedAtMs !== 'function' || typeof dm.upsertMessagesById !== 'function') {
-    const missing = ['mergeByUpdatedAtMs', 'upsertMessagesById'].filter((f) => typeof dm[f] !== 'function');
+  if (typeof dmRecord['mergeByUpdatedAtMs'] !== 'function' || typeof dmRecord['upsertMessagesById'] !== 'function') {
+    const missing = ['mergeByUpdatedAtMs', 'upsertMessagesById'].filter((f) => typeof dmRecord[f] !== 'function');
     console.log(
       `FAIL: server/agent/durableMemory.ts does not export pure merge helper(s): ${missing.join(', ')} — ` +
         `W2 needs to export them so the merge rules are unit-testable without cloud.`,
@@ -153,7 +156,7 @@ async function main(): Promise<void> {
     return;
   }
   const { mergeByUpdatedAtMs, upsertMessagesById } = dm;
-  const byId = (rows: Array<{ id: string }>): Record<string, any> =>
+  const byId = <T extends { id: string }>(rows: T[]): Record<string, T> =>
     Object.fromEntries(rows.map((r) => [r.id, r]));
 
   check('merge: newer cloud row wins', () => {
@@ -208,7 +211,7 @@ async function main(): Promise<void> {
       [{ id: 'm3', text: 'three', createdAtMs: 3 }],
     );
     assert.deepEqual(
-      out.map((m: any) => m.id),
+      out.map((m) => m.id),
       ['m1', 'm2', 'm3'],
     );
   });
@@ -221,13 +224,13 @@ async function main(): Promise<void> {
       [{ id: 'm1', text: 'one-edited', createdAtMs: 1 }],
     );
     assert.deepEqual(
-      out.map((m: any) => m.id),
+      out.map((m) => m.id),
       ['m1', 'm2'],
     );
     assert.equal(out[0].text, 'one-edited');
   });
 
-  console.log(`\ndurableMemory: ${checks - failures.length}/${checks} checks passed`);
+  console.log(`\ndurableMemory: ${String(checks - failures.length)}/${String(checks)} checks passed`);
   if (failures.length > 0) {
     console.log('failures:');
     for (const f of failures) console.log(`  - ${f}`);
@@ -235,7 +238,7 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
+main().catch((err: unknown) => {
   console.log(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
   process.exitCode = 1;
 });

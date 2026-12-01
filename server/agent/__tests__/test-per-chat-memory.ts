@@ -121,18 +121,18 @@ async function main(): Promise<void> {
       filesChanged: ['projects/alpha/index.html'],
       decisions: ['Blue theme for the shop'],
     });
-    assert.ok(recorded);
-    assert.equal(recorded!.conversationId, CHAT_A);
-    assert.equal(recorded!.decisions[0].text, 'Blue theme for the shop');
-    assert.ok(recorded!.workDone[0].text.includes('projects/alpha/index.html'));
+    assert.ok(recorded, 'expected recordChatTurn to return memory');
+    assert.equal(recorded.conversationId, CHAT_A);
+    assert.equal(recorded.decisions[0].text, 'Blue theme for the shop');
+    assert.ok(recorded.workDone[0].text.includes('projects/alpha/index.html'));
     const file = await fs.readFile(
       path.resolve(process.cwd(), 'data', 'chats', `${CHAT_A}.memory.json`),
       'utf-8',
     );
     assert.ok(file.includes('Blue theme for the shop'));
     const loaded = await loadPerChatMemory(CHAT_A);
-    assert.ok(loaded);
-    assert.equal(loaded!.decisions[0].text, 'Blue theme for the shop');
+    assert.ok(loaded, 'expected loadPerChatMemory to return memory');
+    assert.equal(loaded.decisions[0].text, 'Blue theme for the shop');
   });
 
   await checkAsync('recall isolation: two chats never leak into each other', async () => {
@@ -159,9 +159,9 @@ async function main(): Promise<void> {
   });
 
   await checkAsync('summary update via stub summarizer when lag is due', async () => {
-    const stub = async (prompt: string): Promise<string> => {
+    const stub = (prompt: string): Promise<string> => {
       assert.ok(prompt.includes('Add a cart page'), 'summary prompt must carry the new turn');
-      return 'STUB SUMMARY: blue shop built, blue theme decided.';
+      return Promise.resolve('STUB SUMMARY: blue shop built, blue theme decided.');
     };
     const updated = await recordChatTurn(
       CHAT_A,
@@ -172,9 +172,9 @@ async function main(): Promise<void> {
       },
       { totalTurns: 6, summarizer: stub },
     );
-    assert.ok(updated);
-    assert.equal(updated!.summary, 'STUB SUMMARY: blue shop built, blue theme decided.');
-    assert.equal(updated!.summarizedTurnCount, 6);
+    assert.ok(updated, 'expected recordChatTurn to return updated memory');
+    assert.equal(updated.summary, 'STUB SUMMARY: blue shop built, blue theme decided.');
+    assert.equal(updated.summarizedTurnCount, 6);
     // The stub summary must not leak into the other chat's recall.
     const b = await loadPerChatMemory(CHAT_B);
     assert.ok(!buildPerChatMemoryBlock(b).includes('STUB SUMMARY'));
@@ -194,15 +194,15 @@ async function main(): Promise<void> {
   });
 
   await checkAsync('decisions cap at 50, newest first', async () => {
-    const many = Array.from({ length: 55 }, (_, i) => `Decision ${i}`);
+    const many = Array.from({ length: 55 }, (_, i) => `Decision ${String(i)}`);
     const recorded = await recordChatTurn(CHAT_D, {
       userText: 'decide many things',
       assistantText: 'decided.',
       decisions: many,
     });
-    assert.ok(recorded);
-    assert.equal(recorded!.decisions.length, 50);
-    assert.equal(recorded!.decisions[0].text, 'Decision 0');
+    assert.ok(recorded, 'expected recordChatTurn to return memory');
+    assert.equal(recorded.decisions.length, 50);
+    assert.equal(recorded.decisions[0].text, 'Decision 0');
   });
 
   await checkAsync('last-writer-wins: stale save does not overwrite newer local record', async () => {
@@ -215,19 +215,19 @@ async function main(): Promise<void> {
     stale.updatedAtMs = 1000;
     await savePerChatMemory(stale);
     const loaded = await loadPerChatMemory(CHAT_E);
-    assert.ok(loaded);
-    assert.equal(loaded!.summary, 'Newer summary.');
-    assert.equal(loaded!.updatedAtMs, 2000);
+    assert.ok(loaded, 'expected loadPerChatMemory to return memory');
+    assert.equal(loaded.summary, 'Newer summary.');
+    assert.equal(loaded.updatedAtMs, 2000);
   });
 
   await checkAsync('status counts local chats with memory', async () => {
     const status = await getPerChatMemoryStatus();
     assert.equal(status.mode, 'local');
-    assert.ok(status.counts.chatsWithMemory >= 3, `expected >= 3, got ${status.counts.chatsWithMemory}`);
+    assert.ok(status.counts.chatsWithMemory >= 3, `expected >= 3, got ${String(status.counts.chatsWithMemory)}`);
   });
 
   await cleanup();
-  console.log(`\nper-chat memory: ${checks - failures.length}/${checks} checks passed`);
+  console.log(`\nper-chat memory: ${String(checks - failures.length)}/${String(checks)} checks passed`);
   if (failures.length > 0) {
     console.log('failures:');
     for (const f of failures) console.log(`  - ${f}`);

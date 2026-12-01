@@ -99,8 +99,8 @@ function bodyModel(body: BodyInit | null | undefined): string | undefined {
 // failure in the whole drill is the 429 RPD on KEY_ONE for
 // gemini-4-hydrogen; every other call succeeds.
 const realFetch = globalThis.fetch;
-const stubFetch: typeof fetch = async (input, init) => {
-  const url = String(input);
+const stubFetch: typeof fetch = (input, init) => {
+  const url = input instanceof Request ? input.url : String(input);
   const model = bodyModel(init?.body);
   const auth = new Headers(init?.headers).get('authorization') ?? '';
   const key = auth.startsWith('Bearer ') ? auth.slice('Bearer '.length) : auth;
@@ -108,41 +108,41 @@ const stubFetch: typeof fetch = async (input, init) => {
 
   // Catalog discovery (same stub list as scripts/failover-proof.mts).
   if (url.startsWith('https://generativelanguage.googleapis.com/v1beta/models?key=')) {
-    return new Response(JSON.stringify({ models: [
+    return Promise.resolve(new Response(JSON.stringify({ models: [
       { name: 'models/gemini-4-hydrogen', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-3.1-flash-lite', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-4-argon', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-1.5-flash', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-embedding-001', supportedGenerationMethods: ['embedContent'] },
-    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
   if (url === 'https://openrouter.ai/api/v1/models') {
-    return new Response(JSON.stringify({ data: [
+    return Promise.resolve(new Response(JSON.stringify({ data: [
       { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', context_length: 100000 },
       { id: 'google/gemma-4-31b-it:free', context_length: 100000 },
       { id: 'baidu/ernie-5.5-flash:free', context_length: 100000 },
-    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
 
   // Gemini chat completions: 429 RPD for KEY_ONE on hydrogen, success else.
   if (url.includes('generativelanguage.googleapis.com/v1beta/openai/chat/completions')) {
     if (model === 'gemini-4-hydrogen' && key === KEY_ONE) {
-      return new Response(JSON.stringify({ error: { message: RPD_MESSAGE, code: 429 } }),
-        { status: 429, headers: { 'Content-Type': 'application/json' } });
+      return Promise.resolve(new Response(JSON.stringify({ error: { message: RPD_MESSAGE, code: 429 } }),
+        { status: 429, headers: { 'Content-Type': 'application/json' } }));
     }
-    return new Response(JSON.stringify({ choices: [{ message: { content: 'ok from ' + model } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } });
+    return Promise.resolve(new Response(JSON.stringify({ choices: [{ message: { content: 'ok from ' + (model ?? '') } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
   if (url.includes('api.groq.com')) {
-    return new Response(JSON.stringify({ choices: [{ message: { content: 'groq ok' } }] }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } });
+    return Promise.resolve(new Response(JSON.stringify({ choices: [{ message: { content: 'groq ok' } }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
   if (url.includes('openrouter.ai/api/v1/chat/completions')) {
-    return new Response(JSON.stringify({ choices: [{ message: { content: 'or ok' } }] }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } });
+    return Promise.resolve(new Response(JSON.stringify({ choices: [{ message: { content: 'or ok' } }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
-  throw new Error('Unexpected fetch: ' + url);
+  return Promise.reject(new Error('Unexpected fetch: ' + url));
 };
 globalThis.fetch = stubFetch;
 
@@ -181,13 +181,13 @@ try {
   });
   const servedText = await result.response.text();
   console.log('  served model:', result.model, '| provider:', result.provider, '| key:', result.keyName);
-  console.log('  provider calls:', calls.filter((c) => c.model).map((c) => `${c.model}@${c.key}`).join(' | '));
+  console.log('  provider calls:', calls.filter((c) => c.model).map((c) => `${String(c.model)}@${String(c.key)}`).join(' | '));
   ok('drill: 429 RPD on key one rotates to key two on the SAME model and serves', () => {
     assert.equal(result.provider, 'gemini');
     assert.equal(result.model, 'gemini-4-hydrogen');
     assert.ok(servedText.includes('gemini-4-hydrogen'));
     const hydrogenCalls = calls.filter((c) => c.model === 'gemini-4-hydrogen');
-    assert.equal(hydrogenCalls.length, 2, `expected 2 hydrogen attempts, got ${hydrogenCalls.length}`);
+    assert.equal(hydrogenCalls.length, 2, `expected 2 hydrogen attempts, got ${String(hydrogenCalls.length)}`);
     assert.equal(hydrogenCalls[0].key, KEY_ONE.slice(0, 16), 'first attempt must be the RPD key');
     assert.equal(hydrogenCalls[1].key, KEY_TWO.slice(0, 16), 'second attempt must be the healthy key');
   });
@@ -202,7 +202,7 @@ try {
     assert.equal(sOne.status, 'limited');
     assert.equal(sOne.limitKind, 'rpd');
     assert.ok(Math.abs(sOne.cooldownUntil - expectedMidnight) < 2000,
-      `cooldownUntil ${sOne.cooldownUntil} != midnight Pacific ${expectedMidnight}`);
+      `cooldownUntil ${String(sOne.cooldownUntil)} != midnight Pacific ${String(expectedMidnight)}`);
     assert.ok(sTwo);
     assert.equal(sTwo.status, 'live');
   });
@@ -228,7 +228,7 @@ try {
     assert.ok(idxTwo < idxOne, 'healthy key must sort before the parked key');
     assert.equal(routerOne.limitKind, 'rpd');
     assert.ok(Math.abs(routerOne.cooldownUntil - nextMidnightPacificMs()) < 5000,
-      `router cooldownUntil ${routerOne.cooldownUntil} != midnight Pacific ${nextMidnightPacificMs()}`);
+      `router cooldownUntil ${String(routerOne.cooldownUntil)} != midnight Pacific ${String(nextMidnightPacificMs())}`);
   });
   ok("router: routerKeyStatus reports the parked key 'limited', the healthy key 'live'", () => {
     assert.ok(statusOne);
@@ -255,7 +255,7 @@ try {
     assert.equal(stOne.limitKind, 'rpd');
     const resetAt = stOne.dailyResetAt;
     assert.ok(resetAt !== null && Math.abs(resetAt - expectedMidnight2) < 2000,
-      `dailyResetAt ${String(resetAt)} != midnight Pacific ${expectedMidnight2}`);
+      `dailyResetAt ${String(resetAt)} != midnight Pacific ${String(expectedMidnight2)}`);
   });
 
   // 6. Simulated restart: drop the key-state cache (disk is the source of
@@ -271,7 +271,7 @@ try {
     assert.equal(sOneAfterRestart.status, 'limited');
     assert.equal(sOneAfterRestart.limitKind, 'rpd');
     assert.ok(Math.abs(sOneAfterRestart.cooldownUntil - nextMidnightPacificMs()) < 2000,
-      `cooldownUntil ${sOneAfterRestart.cooldownUntil} != midnight Pacific after restart`);
+      `cooldownUntil ${String(sOneAfterRestart.cooldownUntil)} != midnight Pacific after restart`);
     assert.ok(idxTwoAfter !== -1 && idxOneAfter !== -1 && idxTwoAfter < idxOneAfter,
       'healthy key must still sort before the parked key after restart');
     assert.ok(Math.abs(routerKeysAfterRestart[idxOneAfter].cooldownUntil - nextMidnightPacificMs()) < 5000,
@@ -285,4 +285,4 @@ try {
 }
 
 globalThis.fetch = realFetch;
-console.log(`\nFAILOVER P9B PROOF: ${passed} checks passed, 0 failed.`);
+console.log(`\nFAILOVER P9B PROOF: ${String(passed)} checks passed, 0 failed.`);

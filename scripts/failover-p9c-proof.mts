@@ -76,8 +76,8 @@ const calls: Array<{ url: string; model: string; keyLabel: KeyLabel }> = [];
 
 // --- Global fetch stub -----------------------------------------------------
 const realFetch = globalThis.fetch;
-globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-  const url = String(input);
+globalThis.fetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+  const url = input instanceof Request ? input.url : String(input);
   const auth = new Headers(init?.headers).get('Authorization') ?? '';
   const bearer = auth.startsWith('Bearer ') ? auth.slice(7) : '';
   let model = '';
@@ -92,26 +92,26 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise
 
   // Catalog discovery
   if (url.startsWith('https://generativelanguage.googleapis.com/v1beta/models?key=')) {
-    return new Response(JSON.stringify({ models: [
+    return Promise.resolve(new Response(JSON.stringify({ models: [
       { name: 'models/gemini-4-hydrogen', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-3.1-flash-lite', supportedGenerationMethods: ['generateContent'] },
-    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
   if (url === 'https://openrouter.ai/api/v1/models') {
-    return new Response(JSON.stringify({ data: [
+    return Promise.resolve(new Response(JSON.stringify({ data: [
       { id: 'google/gemma-4-31b-it:free', context_length: 100000 },
-    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
 
   // Provider chat completions: every Gemini call succeeds, so whichever
   // key the router tries first is the key that serves — the drill detects
   // lease violations by which key label served, not by an error.
   if (url.includes('generativelanguage.googleapis.com/v1beta/openai/chat/completions')) {
-    return new Response(JSON.stringify({ choices: [{ message: { content: 'ok from ' + model } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } });
+    return Promise.resolve(new Response(JSON.stringify({ choices: [{ message: { content: 'ok from ' + model } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
-  throw new Error('Unexpected fetch: ' + url);
+  return Promise.reject(new Error('Unexpected fetch: ' + url));
 };
 
 const { refreshCatalog } = await import('../server/agent/modelChain.ts');
@@ -148,7 +148,7 @@ try {
   assert.ok(spareEntry, 'expected the spare fake key in the router pool before leasing');
   const leasedId = leasedEntry.id;
   const spareId = spareEntry.id;
-  console.log(`  router pool before lease: ${beforeLease.length} gemini keys (leased + spare present)`);
+  console.log(`  router pool before lease: ${String(beforeLease.length)} gemini keys (leased + spare present)`);
 
   // 1. Lease acquisition is exclusive at the store level.
   await check('leaseKey: holder-A acquires, holder-B is refused, getKeyLease reports A', async () => {
@@ -242,7 +242,7 @@ try {
 }
 
 globalThis.fetch = realFetch;
-console.log(`\nFAILOVER P9c PROOF: ${passed} checks passed, ${failures.length} failed.`);
+console.log(`\nFAILOVER P9c PROOF: ${String(passed)} checks passed, ${String(failures.length)} failed.`);
 if (failures.length) {
   console.log('Failures (on the integrated branch these must all pass):');
   for (const f of failures) console.log(`  - ${f}`);

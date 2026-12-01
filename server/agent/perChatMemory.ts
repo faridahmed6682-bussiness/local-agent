@@ -106,12 +106,12 @@ function toPerChatMemory(conversationId: string, data: unknown): PerChatMemory |
     summary: str(d.summary),
     decisions: Array.isArray(d.decisions)
       ? (d.decisions as Array<Record<string, unknown>>)
-          .filter((x) => x && typeof x.text === 'string')
+          .filter((x) => typeof x.text === 'string')
           .map((x) => ({ text: String(x.text), createdAtMs: num(x.createdAtMs) }))
       : [],
     workDone: Array.isArray(d.workDone)
       ? (d.workDone as Array<Record<string, unknown>>)
-          .filter((x) => x && typeof x.text === 'string')
+          .filter((x) => typeof x.text === 'string')
           .map((x) => ({
             text: String(x.text),
             filesChanged: Array.isArray(x.filesChanged)
@@ -131,11 +131,7 @@ function toPerChatMemory(conversationId: string, data: unknown): PerChatMemory |
 
 /** Drop undefined values — Firestore rejects undefined field values. */
 function clean<T extends Record<string, unknown>>(obj: T): T {
-  const out = { ...obj };
-  for (const k of Object.keys(out)) {
-    if (out[k] === undefined) delete out[k];
-  }
-  return out;
+  return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as T;
 }
 
 async function readLocalMemory(conversationId: string): Promise<PerChatMemory | null> {
@@ -185,7 +181,7 @@ async function readCloudMemory(conversationId: string): Promise<PerChatMemory | 
     if (!db || !uid || !conversationId) return null;
     const snap = await memoryRef(db, uid, conversationId).get();
     if (!snap.exists) return null;
-    return toPerChatMemory(conversationId, (snap.data() || {}) as Record<string, unknown>);
+    return toPerChatMemory(conversationId, snap.data() ?? {});
   } catch {
     return null;
   }
@@ -318,6 +314,14 @@ interface LocalChatMessage {
   at: number;
 }
 
+function parseLocalChatMessages(raw: string): LocalChatMessage[] | null {
+  const parsed: unknown = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object') return null;
+  const msgs = (parsed as { messages?: unknown }).messages;
+  if (!Array.isArray(msgs)) return null;
+  return msgs.filter((m): m is LocalChatMessage => Boolean(m) && typeof m === 'object');
+}
+
 /** Turns in the local chat file (data/chats/<id>.json), counted as
  * user+assistant message pairs. 0 when the file is absent. */
 export async function countLocalChatTurns(conversationId: string): Promise<number> {
@@ -326,9 +330,9 @@ export async function countLocalChatTurns(conversationId: string): Promise<numbe
       path.join(CHATS_DIR, `${safeConversationId(conversationId)}.json`),
       'utf-8',
     );
-    const chat = JSON.parse(raw) as { messages?: LocalChatMessage[] };
-    if (!chat || !Array.isArray(chat.messages)) return 0;
-    return Math.ceil(chat.messages.length / 2);
+    const msgs = parseLocalChatMessages(raw);
+    if (!msgs) return 0;
+    return Math.ceil(msgs.length / 2);
   } catch {
     return 0;
   }
@@ -341,9 +345,9 @@ async function newTurnsText(conversationId: string, summarizedUpToMs: number): P
       path.join(CHATS_DIR, `${safeConversationId(conversationId)}.json`),
       'utf-8',
     );
-    const chat = JSON.parse(raw) as { messages?: LocalChatMessage[] };
-    if (!chat || !Array.isArray(chat.messages)) return '';
-    const fresh = chat.messages.filter((m) => (m?.at || 0) > summarizedUpToMs).slice(-20);
+    const msgs = parseLocalChatMessages(raw);
+    if (!msgs) return '';
+    const fresh = msgs.filter((m) => (m.at || 0) > summarizedUpToMs).slice(-20);
     return fresh
       .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${(m.text || '').slice(0, 2000)}`)
       .join('\n');
@@ -411,12 +415,12 @@ export async function recordChatTurn(
   opts?: { totalTurns?: number; summarizer?: Summarizer },
 ): Promise<PerChatMemory | null> {
   try {
-    if (!conversationId || !turn) return null;
+    if (!conversationId) return null;
     const now = Date.now();
     const current = (await loadPerChatMemory(conversationId)) ?? emptyMemory(conversationId);
-    const tools = (turn.toolsUsed || []).map((t) => String(t).trim()).filter(Boolean);
-    const files = (turn.filesChanged || []).map((f) => String(f).trim()).filter(Boolean);
-    const decisions = (turn.decisions || []).map((d) => String(d).trim()).filter(Boolean);
+    const tools = (turn.toolsUsed || []).map((t) => t.trim()).filter(Boolean);
+    const files = (turn.filesChanged || []).map((f) => f.trim()).filter(Boolean);
+    const decisions = (turn.decisions || []).map((d) => d.trim()).filter(Boolean);
     const hasWork = tools.length > 0 || files.length > 0 || decisions.length > 0;
 
     // Total turns: explicit override (tests) > local chat file > prior count + 1.
@@ -447,7 +451,7 @@ export async function recordChatTurn(
         ].slice(0, MAX_DECISIONS),
         openItems:
           turn.openItems !== undefined
-            ? [...turn.openItems.map((t) => String(t).trim()).filter(Boolean)].slice(0, MAX_OPEN_ITEMS)
+            ? [...turn.openItems.map((t) => t.trim()).filter(Boolean)].slice(0, MAX_OPEN_ITEMS)
             : current.openItems,
         updatedAtMs: Math.max(now, current.updatedAtMs + 1),
       };
