@@ -1,1 +1,8 @@
 @import "tailwindcss";
+
+/* Header "More" menu on phones: show the icon buttons' labels inside
+   the vertical menu (they hide their labels below `sm`). */
+@media (max-width: 639px) {
+  .header-more-menu .hidden { display: inline; }
+  .header-more-menu .sm\:hidden { display: none; }
+}

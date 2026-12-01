@@ -373,6 +373,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   // the old coding<->general toggle becomes a full 4-mode menu — otherwise
   // Image Artist / Web Explorer would be unreachable from here.
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   // Inline mini-browser (in-chat): a compact panel above the input showing
   // the SAME live session as the full Browser tab — the user watches the
   // agent work without leaving the chat. Only one view renders at a time,
@@ -1018,7 +1019,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
           </button>
           <div className="flex items-center gap-1.5 sm:gap-2 truncate">
             <Sparkles className="w-4 h-4 text-sky-400 fill-sky-400 flex-shrink-0" />
-            <span className="font-semibold text-slate-100 text-sm tracking-tight truncate">Nexus AI</span>
+            <span className="hidden sm:inline font-semibold text-slate-100 text-sm tracking-tight truncate">Nexus AI</span>
           </div>
         </div>
 
@@ -1027,7 +1028,27 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             never scroll off-screen (they used to sit inside this same
             scrolling row, with no affordance). */}
         <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1 justify-end">
-          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          {/* Backdrop to close the More menu on outside tap (phones only),
+              same pattern as the mode menu. */}
+          {moreMenuOpen && (
+            <button
+              className="fixed inset-0 z-40 cursor-default sm:hidden"
+              aria-label="Close more menu"
+              onClick={() => { setMoreMenuOpen(false); }}
+            />
+          )}
+          {/* Icon row: horizontal scroll row at sm+ (with snap so it never
+              rests half-clipped); on phones it hides and reopens as the
+              More dropdown panel. Same element, never duplicated — the
+              buttons own modals/listeners. */}
+          <div
+            className={`header-more-menu flex items-center gap-1.5 sm:gap-2 min-w-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden snap-x snap-proximity [&>*]:shrink-0 [&>*]:snap-start ${
+              moreMenuOpen
+                ? 'max-sm:absolute max-sm:right-3 max-sm:top-full max-sm:mt-2 max-sm:z-50 max-sm:w-60 max-sm:flex-col max-sm:items-stretch max-sm:overflow-visible max-sm:rounded-2xl max-sm:border max-sm:border-slate-700 max-sm:bg-[#1e2024] max-sm:p-2 max-sm:shadow-2xl'
+                : 'max-sm:hidden'
+            }`}
+            onClick={() => { setMoreMenuOpen(false); }}
+          >
           {/* Mobile & Desktop PWA Install App Button */}
           <PWAInstallButton />
           <GitHubConnectButton />
@@ -1070,6 +1091,17 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
           {/* Pinned right slot — mode badge + New Chat (+) never scroll. */}
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {/* More (overflow) button — phones only. Opens the icon row as a
+              dropdown panel below sm, so no button clips at 360px. */}
+          <button
+            onClick={() => { setMoreMenuOpen((v) => !v); }}
+            className="sm:hidden p-1.5 text-slate-400 hover:text-white hover:bg-slate-800/80 rounded-lg transition-colors cursor-pointer shrink-0"
+            title="More actions"
+            aria-label="More actions"
+            aria-expanded={moreMenuOpen}
+          >
+            <MoreHorizontal className="w-5 h-5" />
+          </button>
           {/* Mode Badge — opens the 4-mode menu (General / Coder / Image / Search) */}
           <div className="relative">
             <button
