@@ -1590,7 +1590,7 @@ function mapToolToActionStep(toolName: string, args: unknown): { kind: ActionSte
 // browserTaskBudget.ts (40 browser actions / 10 minutes per browser-work
 // task — the old flat 12-action turn cap is gone, Phase 5) and 12 live
 // views per turn; frames over ~150 KB are skipped (tokens).
-const BROWSER_DRIVE_TOOLS = new Set(['browser_goto', 'browser_click', 'browser_type', 'browser_press_key', 'browser_back', 'browser_forward', 'browser_reload', 'browser_hover', 'browser_find', 'browser_copy_text']);
+const BROWSER_DRIVE_TOOLS = new Set(['browser_goto', 'browser_click', 'browser_type', 'browser_press_key', 'browser_back', 'browser_forward', 'browser_reload', 'browser_hover', 'browser_find', 'browser_copy_text', 'browser_reader', 'browser_translate', 'browser_viewport']);
 const LIVE_VIEW_MAX_PER_TURN = BROWSER_TASK_LIVE_VIEW_MAX;
 const LIVE_VIEW_MAX_FRAME_BYTES = 150 * 1024;
 
@@ -1800,8 +1800,8 @@ async function executeToolWithLiveEvents(
   return toolResult;
 }
 
-// STEP 4 (P0): KNOWN_TOOL_NAMES deliberately still covers ALL 111
-// serverTools, not just the 93 core tools. It gates the TEXT-JSON fallback
+// STEP 4 (P0): KNOWN_TOOL_NAMES deliberately still covers ALL 114
+// serverTools, not just the 96 core tools. It gates the TEXT-JSON fallback
 // (extractAndStripTextToolCalls), where the model may name a tool the
 // declarations did not offer — the OpenAI path already behaved this way,
 // and the 17 non-core tools keep working executors. Only the native
@@ -3449,7 +3449,7 @@ export async function runGeminiAgentLoop(
       systemInstruction,
       // STEP 10 (P1): cap per-round output — see AGENT_LOOP_MAX_OUTPUT_TOKENS.
       maxOutputTokens: AGENT_LOOP_MAX_OUTPUT_TOKENS,
-      // STEP 4 (P0): offer only the 93 core tools, never all 111
+      // STEP 4 (P0): offer only the 96 core tools, never all 114
       // serverTools — same set the OpenAI-compatible loop sends.
       ...(allowTools ? { tools: [{ functionDeclarations: filterCoreTools(serverTools) }] } : {}),
     },
@@ -3772,7 +3772,7 @@ export async function runGeminiAgentLoop(
   // Usage ledger (aggregate for the direct-Gemini loop). STEP 15 (b):
   // provider-reported usage when the stream carried usageMetadata
   // (estimated: false); otherwise an estimate that COUNTS the tool-schema
-  // cost via toolsSchemaTokensEstimate (the 93 core declarations are sent
+  // cost via toolsSchemaTokensEstimate (the 96 core declarations are sent
   // as input tokens on every round that offers tools).
   if (usageLedger && committedText) {
     const schemaTokens = toolsSchemaTokensEstimate(JSON.stringify(filterCoreTools(serverTools)).length);

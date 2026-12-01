@@ -1,8 +1,34 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Globe, Hand, Bot, X, RefreshCw, AlertTriangle, MousePointerClick, Keyboard, Maximize2, Minimize2, ChevronDown, Plus, CornerDownLeft, Send, StretchHorizontal, ArrowRight, ArrowLeft, RotateCw, Search, ChevronUp, Copy, Check, Upload, Download, ExternalLink, MapPin, Camera, Mic, Bell } from 'lucide-react';
+import { Globe, Hand, Bot, X, RefreshCw, AlertTriangle, MousePointerClick, Keyboard, Maximize2, Minimize2, ChevronDown, Plus, CornerDownLeft, Send, StretchHorizontal, ArrowRight, ArrowLeft, RotateCw, Search, ChevronUp, Copy, Check, Upload, Download, ExternalLink, MapPin, Camera, Mic, Bell, BookOpen, Languages, Printer, FileDown, Shield, Smartphone, Monitor, History } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { GoogleCookieImport, SiteCookieImport } from './GoogleCookieImport';
+import { loadAddressHistory, recordAddress, type AddressHistoryStore } from '../lib/browserHistory';
+
+/** Translate targets offered in the reader overlay (code + name) —
+ * mirrors TRANSLATE_TARGET_LANGS in server/agent/liveTranslate.ts
+ * (the panel cannot import server code, so it keeps its own copy). */
+const TRANSLATE_LANG_OPTIONS: Array<[string, string]> = [
+  ['bn', 'Bengali'],
+  ['en', 'English'],
+  ['hi', 'Hindi'],
+  ['ur', 'Urdu'],
+  ['ar', 'Arabic'],
+  ['es', 'Spanish'],
+  ['fr', 'French'],
+  ['de', 'German'],
+];
+
+/** localStorage, guarded — history is best-effort (a blocked store
+ * just means no history, never a crash). */
+function safeLocalStorage(): AddressHistoryStore | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    return localStorage;
+  } catch {
+    return null;
+  }
+}
 
 export interface LiveBrowserSession {
   id: string;
@@ -256,6 +282,22 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const [popupBusy, setPopupBusy] = useState(false);
   const [permBusyId, setPermBusyId] = useState<string | null>(null);
   const dismissedPopupsRef = useRef<Record<string, string>>({});
+  // Phase 6 — polish: reader view, translate, print/PDF, ad-block,
+  // mobile viewport, address history. Ad-block + viewport are
+  // per-tab (like Take over); reader/translate share one overlay.
+  const [readerOpen, setReaderOpen] = useState(false);
+  const [readerTitle, setReaderTitle] = useState('');
+  const [readerText, setReaderText] = useState('');
+  const [readerBusy, setReaderBusy] = useState(false);
+  const [readerError, setReaderError] = useState<string | null>(null);
+  const [translatedText, setTranslatedText] = useState<string | null>(null);
+  const [translateLang, setTranslateLang] = useState('bn');
+  const [translateBusy, setTranslateBusy] = useState(false);
+  const [pdfBusy, setPdfBusy] = useState(false);
+  const [adblockById, setAdblockById] = useState<Record<string, boolean>>({});
+  const [viewportMobileById, setViewportMobileById] = useState<Record<string, boolean>>({});
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [addressHistory, setAddressHistory] = useState<string[]>(() => loadAddressHistory(safeLocalStorage()));
   // One-line transient feedback (upload result, copy failure) under the
   // toolbar — functional, not chrome; auto-clears after 5 s.
   const [notice, setNotice] = useState<string | null>(null);
@@ -325,9 +367,12 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   }, []);
 
   // Keep the URL bar in step with the active tab (agent navigations too).
+  // Phase 6: every navigation the panel sees is also recorded in the
+  // address history, so the URL bar can offer it instead of retyping.
   const activeTabUrl = activeTab?.url || '';
   useEffect(() => {
     setUrlInput(activeTabUrl);
+    if (activeTabUrl) setAddressHistory(recordAddress(safeLocalStorage(), activeTabUrl));
   }, [activeTabId, activeTabUrl]);
 
   // Restart the live stream after a dead-stream error: clear the stale
@@ -969,8 +1014,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     void sendInput({ type: 'scroll', x: pt.x, y: pt.y, deltaX: Math.round(e.deltaX), deltaY: Math.round(e.deltaY) });
   };
 
-  const handleGo = async () => {
-    const url = urlInput.trim();
+  const handleGo = async (urlOverride?: string) => {
+    const url = (urlOverride ?? urlInput).trim();
     if (!url) return;
     setStarting(true);
     setErrorMsg(null);
@@ -1277,6 +1322,161 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       else showNotice(msg);
     }
   }, [activeTab, showNotice]);
+
+  // Phase 6 — reader view: the page as a clean article (navigation /
+  // ads / forms stripped), in the overlay below the toolbar. The
+  // worker's evaluate behind it is pause-gated like find/copy-text —
+  // while the user has taken over it answers 409 and the overlay says
+  // "Paused while you drive" instead of failing silently.
+  const handleReader = useCallback(async (): Promise<void> => {
+    if (!activeTab) return;
+    setReaderOpen(true);
+    setTranslatedText(null);
+    setReaderError(null);
+    setReaderBusy(true);
+    try {
+      const res = await fetch(`/api/browser/live/reader?sessionId=${encodeURIComponent(activeTab.id)}`);
+      const json = (await res.json().catch(() => ({}))) as LiveApiResponse | null;
+      if (!res.ok) {
+        const msg = typeof json?.error === 'string' ? json.error : 'Could not read the page as an article.';
+        if (/session is gone/i.test(msg)) setSessionGone(true);
+        else setReaderError(/paused/i.test(msg) ? 'Paused while you drive' : msg);
+        return;
+      }
+      setReaderTitle(typeof json?.title === 'string' ? json.title : '');
+      const text = typeof json?.text === 'string' ? json.text : '';
+      setReaderText(text);
+      if (!text) setReaderError('No article text on this page.');
+    } catch (err) {
+      setReaderError(err instanceof Error ? err.message : 'Could not read the page as an article.');
+    } finally {
+      setReaderBusy(false);
+    }
+  }, [activeTab]);
+
+  // Phase 6 — translate the page (free model, default Bengali) into
+  // the same reader overlay. Changing the language re-translates.
+  const handleTranslate = useCallback(async (langOverride?: string): Promise<void> => {
+    if (!activeTab) return;
+    const lang = langOverride ?? translateLang;
+    setReaderOpen(true);
+    setTranslateBusy(true);
+    setReaderError(null);
+    try {
+      const json = await postLive('translate', { sessionId: activeTab.id, target_lang: lang });
+      const text = typeof json.translatedText === 'string' ? json.translatedText : '';
+      if (!text) {
+        setReaderError('Translation came back empty.');
+        return;
+      }
+      setTranslatedText(text);
+      if (typeof json.targetLang === 'string' && json.targetLang) setTranslateLang(json.targetLang);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Translation failed.';
+      if (/session is gone/i.test(msg)) setSessionGone(true);
+      else setReaderError(/paused/i.test(msg) ? 'Paused while you drive' : msg);
+    } finally {
+      setTranslateBusy(false);
+    }
+  }, [activeTab, translateLang]);
+
+  // Phase 6 — fetch the live page as a PDF (worker page.pdf). Shared
+  // by the download + print buttons; null means "already reported".
+  const fetchLivePdf = useCallback(async (): Promise<Blob | null> => {
+    if (!activeTab) return null;
+    setPdfBusy(true);
+    try {
+      const res = await fetch(`/api/browser/live/pdf?sessionId=${encodeURIComponent(activeTab.id)}`);
+      if (!res.ok) {
+        const json = (await res.json().catch(() => ({}))) as LiveApiResponse | null;
+        const msg = typeof json?.error === 'string' ? json.error : 'Could not make a PDF of this page.';
+        if (/session is gone/i.test(msg)) setSessionGone(true);
+        else showNotice(/paused/i.test(msg) ? 'Paused while you drive' : msg);
+        return null;
+      }
+      return await res.blob();
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : 'Could not make a PDF of this page.');
+      return null;
+    } finally {
+      setPdfBusy(false);
+    }
+  }, [activeTab, showNotice]);
+
+  const handlePdfDownload = useCallback(async (): Promise<void> => {
+    if (!activeTab) return;
+    const blob = await fetchLivePdf();
+    if (!blob) return;
+    const host = bannerHost(activeTab.url || '') || 'page';
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${host}.pdf`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => { URL.revokeObjectURL(url); }, 5000);
+  }, [activeTab, fetchLivePdf]);
+
+  // Phase 6 — print: the PDF opens in a new tab (the phone's viewer
+  // prints from there); a blocked popup falls back to a download.
+  const handlePrint = useCallback(async (): Promise<void> => {
+    if (!activeTab) return;
+    const blob = await fetchLivePdf();
+    if (!blob) return;
+    const url = URL.createObjectURL(blob);
+    const win = window.open(url, '_blank');
+    if (!win) {
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${bannerHost(activeTab.url || '') || 'page'}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      showNotice('The print tab was blocked — the PDF was downloaded instead.');
+    }
+    setTimeout(() => { URL.revokeObjectURL(url); }, 60000);
+  }, [activeTab, fetchLivePdf, showNotice]);
+
+  // Phase 6 — ad-block toggle (per tab, default off). The worker
+  // blocks known ad/tracker hosts and reloads the page so it takes
+  // effect at once; turning it off reloads again. Pause-gated like
+  // the other action verbs — 409 while the user drives.
+  const handleAdblockToggle = useCallback(async (): Promise<void> => {
+    if (!activeTab) return;
+    const next = !(adblockById[activeTab.id] ?? false);
+    try {
+      const json = await postLive('adblock', { sessionId: activeTab.id, enabled: next });
+      const applied = typeof json.enabled === 'boolean' ? json.enabled : next;
+      setAdblockById((prev) => ({ ...prev, [activeTab.id]: applied }));
+      showNotice(applied ? 'Ads blocked — the page reloaded.' : 'Ad-blocking off — the page reloaded.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not toggle ad-blocking.';
+      if (/session is gone/i.test(msg)) setSessionGone(true);
+      else showNotice(/paused/i.test(msg) ? 'Paused while you drive' : msg);
+    }
+  }, [activeTab, adblockById, showNotice]);
+
+  // Phase 6 — one-tap viewport switch (per tab): desktop 1366px ↔
+  // mobile 360px. Layout width only — the worker stays a desktop
+  // Chromium (no touch / mobile user agent). Pause-gated, like the
+  // other action verbs.
+  const handleViewportToggle = useCallback(async (): Promise<void> => {
+    if (!activeTab) return;
+    const nextMobile = !(viewportMobileById[activeTab.id] ?? false);
+    try {
+      const json = await postLive('viewport', { sessionId: activeTab.id, preset: nextMobile ? 'mobile' : 'desktop' });
+      const width = typeof json.width === 'number' ? json.width : 0;
+      const isMobile = width > 0 ? width < 1000 : nextMobile;
+      setViewportMobileById((prev) => ({ ...prev, [activeTab.id]: isMobile }));
+      showNotice(isMobile ? 'Mobile width (360px) — layout check only.' : 'Desktop width (1366px).');
+      await fetchHistory(activeTab.id);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not change the viewport.';
+      if (/session is gone/i.test(msg)) setSessionGone(true);
+      else showNotice(/paused/i.test(msg) ? 'Paused while you drive' : msg);
+    }
+  }, [activeTab, viewportMobileById, showNotice, fetchHistory]);
 
   const isViewMode = isFullscreen && takenOver;
 
@@ -1697,6 +1897,72 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             )}
           </button>
         )}
+        {/* Phase 6 — polish, icon-only like the rest of the toolbar.
+            Reader shows the page as a clean article; translate renders
+            it in Bengali (or the chosen language) in the same overlay;
+            PDF saves the page, print opens it for printing; the shield
+            blocks ads/trackers (off by default, reloads the page); the
+            phone/monitor switch is the mobile-width check (360px). */}
+        {activeTab && (
+          <button
+            onClick={() => void handleReader()}
+            disabled={userInputLocked}
+            className={cn("p-1.5 rounded-lg transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40", readerOpen && translatedText === null ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white")}
+            title="Reader — clean article text"
+          >
+            <BookOpen className="w-4 h-4" />
+          </button>
+        )}
+        {activeTab && (
+          <button
+            onClick={() => void handleTranslate()}
+            disabled={userInputLocked}
+            className={cn("p-1.5 rounded-lg transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40", translatedText !== null ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white")}
+            title="Translate this page (Bengali)"
+          >
+            <Languages className="w-4 h-4" />
+          </button>
+        )}
+        {activeTab && (
+          <button
+            onClick={() => void handlePdfDownload()}
+            disabled={userInputLocked || pdfBusy}
+            className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-lg transition-colors cursor-pointer flex-shrink-0"
+            title="Save this page as PDF"
+          >
+            <FileDown className="w-4 h-4" />
+          </button>
+        )}
+        {activeTab && (
+          <button
+            onClick={() => void handlePrint()}
+            disabled={userInputLocked || pdfBusy}
+            className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-lg transition-colors cursor-pointer flex-shrink-0"
+            title="Print this page"
+          >
+            <Printer className="w-4 h-4" />
+          </button>
+        )}
+        {activeTab && (
+          <button
+            onClick={() => void handleAdblockToggle()}
+            disabled={userInputLocked}
+            className={cn("p-1.5 rounded-lg transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40", adblockById[activeTab.id] ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white")}
+            title={adblockById[activeTab.id] ? 'Ads blocked — tap to allow ads again' : 'Block ads and trackers'}
+          >
+            <Shield className="w-4 h-4" />
+          </button>
+        )}
+        {activeTab && (
+          <button
+            onClick={() => void handleViewportToggle()}
+            disabled={userInputLocked}
+            className={cn("p-1.5 rounded-lg transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40", viewportMobileById[activeTab.id] ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white")}
+            title={viewportMobileById[activeTab.id] ? 'Mobile width (360px) — tap for desktop width' : 'Desktop width (1366px) — tap for mobile width (360px)'}
+          >
+            {viewportMobileById[activeTab.id] ? <Smartphone className="w-4 h-4" /> : <Monitor className="w-4 h-4" />}
+          </button>
+        )}
         {/* Hidden picker for the upload button above — reset on change
             so the same file can be picked twice in a row. */}
         <input
@@ -1709,6 +1975,17 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             if (f) void handleUploadPicked(f);
           }}
         />
+        {/* Phase 6 — recent addresses (only when there is history to
+            offer — the button never sits there dead). */}
+        {addressHistory.length > 0 && (
+          <button
+            onClick={() => { setHistoryOpen((v) => !v); }}
+            className={cn("p-1.5 rounded-lg transition-colors cursor-pointer flex-shrink-0", historyOpen ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white")}
+            title="Recent addresses"
+          >
+            <History className="w-4 h-4" />
+          </button>
+        )}
         <input
           ref={urlInputRef}
           value={urlInput}
@@ -1878,6 +2155,64 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               ))}
             </ul>
           )}
+        </div>
+      )}
+
+      {/* Phase 6 — reader / translate overlay. The page as a clean
+          article, or its translation (language picker re-translates).
+          Full tab only. */}
+      {activeTab && readerOpen && !isViewMode && (
+        <div className="px-3 py-2 border-b border-slate-800 flex-shrink-0 max-h-80 overflow-y-auto">
+          <div className="flex items-center gap-2 mb-1.5 flex-wrap">
+            <BookOpen className="w-4 h-4 text-slate-400 flex-shrink-0" />
+            <span className="flex-1 min-w-0 truncate text-xs text-slate-200">{readerTitle || bannerHost(activeTab.url || '') || 'Reader'}</span>
+            {translatedText !== null && (
+              <select
+                value={translateLang}
+                onChange={(e) => { const lang = e.target.value; setTranslateLang(lang); void handleTranslate(lang); }}
+                className="bg-[#131722] border border-slate-700 rounded px-1 py-0.5 text-[11px] text-slate-200 flex-shrink-0"
+                title="Translate into"
+              >
+                {TRANSLATE_LANG_OPTIONS.map(([code, name]) => (
+                  <option key={code} value={code}>{name}</option>
+                ))}
+              </select>
+            )}
+            <button
+              onClick={() => { setReaderOpen(false); setTranslatedText(null); setReaderError(null); }}
+              className="p-1 text-slate-400 hover:text-white rounded-md transition-colors cursor-pointer flex-shrink-0"
+              title="Close reader"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          {(readerBusy || translateBusy) ? (
+            <p className="text-[11px] text-slate-500">{translateBusy ? 'Translating…' : 'Reading…'}</p>
+          ) : readerError ? (
+            <p className="text-[11px] text-amber-300">{readerError}</p>
+          ) : (
+            <p className="text-xs text-slate-300 whitespace-pre-wrap leading-relaxed">{translatedText ?? readerText}</p>
+          )}
+        </div>
+      )}
+
+      {/* Phase 6 — recent addresses. Tap one to open it (no retyping).
+          Full tab only. */}
+      {historyOpen && addressHistory.length > 0 && !isViewMode && (
+        <div className="px-3 py-1.5 border-b border-slate-800 flex-shrink-0">
+          <ul className="space-y-1">
+            {addressHistory.map((u) => (
+              <li key={u}>
+                <button
+                  onClick={() => { setHistoryOpen(false); void handleGo(u); }}
+                  className="block w-full text-left truncate text-[11px] text-indigo-300 hover:text-indigo-200"
+                  title={u}
+                >
+                  {u}
+                </button>
+              </li>
+            ))}
+          </ul>
         </div>
       )}
 

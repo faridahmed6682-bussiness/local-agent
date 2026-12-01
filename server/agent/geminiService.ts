@@ -1075,7 +1075,7 @@ export const serverTools: FunctionDeclaration[] = [
 // STEP 4 (P0): the single shared tool allowlist for BOTH agent loops.
 // The Gemini path used to send all 98 serverTools declarations on every
 // call (~10,400 tokens of schema); the OpenAI-compatible path only ever
-// sent the 93 tools below (toOpenAITools, apiOrchestrator.ts). Both loops
+// sent the 96 tools below (toOpenAITools, apiOrchestrator.ts). Both loops
 // now filter through CORE_TOOL_NAMES, so the Gemini path matches the
 // OpenAI path exactly. The 17 tools NOT in this set are excluded from
 // both loops' native declarations:
@@ -1194,6 +1194,10 @@ export const CORE_TOOL_NAMES: Set<string> = new Set([
   'browser_hover',
   'browser_find',
   'browser_copy_text',
+  // Phase 6 polish: reader / translate / viewport on the live tab.
+  'browser_reader',
+  'browser_translate',
+  'browser_viewport',
   'gmail_list',
   'gmail_search',
   'gmail_send',
@@ -1209,7 +1213,7 @@ export const CORE_TOOL_NAMES: Set<string> = new Set([
 ]);
 
 /** STEP 4 (P0): the declarations a loop may offer the model natively —
- * the 93 core tools. Pass the result, never raw serverTools, to any chat. */
+ * the 96 core tools. Pass the result, never raw serverTools, to any chat. */
 export function filterCoreTools(declarations: FunctionDeclaration[]): FunctionDeclaration[] {
   return declarations.filter((fn) => fn.name && CORE_TOOL_NAMES.has(fn.name));
 }
@@ -3583,7 +3587,7 @@ export async function handleServerGeminiChat(req: { messages: unknown[]; mode?: 
       model: modelName,
       config: {
         systemInstruction: getNexusSystemInstruction(mode),
-        // STEP 4 (P0): offer only the 93 core tools, never all 111
+        // STEP 4 (P0): offer only the 96 core tools, never all 114
         // serverTools — same set the OpenAI-compatible loop sends.
         tools: [{ functionDeclarations: filterCoreTools(serverTools) }],
       },

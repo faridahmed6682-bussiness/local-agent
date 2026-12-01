@@ -12,7 +12,8 @@ import path from 'path';
 import { Octokit } from 'octokit';
 import AdmZip from 'adm-zip';
 import { pushFilesToGitHub, resolveGitHubToken, sanitizeRepoPath } from './githubPush.ts';
-import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, isPoolFullError, liveFindText, livePageText, getLiveSessionCookies, adoptLiveSession, livePermissionLabel } from './browserWorker.ts';
+import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, isPoolFullError, liveFindText, livePageText, getLiveSessionCookies, adoptLiveSession, livePermissionLabel, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT } from './browserWorker.ts';
+import { translateLivePage, normalizeTranslateLang, TRANSLATE_TARGET_LANGS } from './liveTranslate.ts';
 import { searchWeb, formatSearchResults } from './webSearch.ts';
 import { chatOnce, codingChain } from './llmClient.ts';
 import { verifyLive } from './modelChain.ts';
@@ -971,6 +972,31 @@ export const nexusTools: FunctionDeclaration[] = [
     name: 'browser_copy_text',
     description: 'Read the live browser page\'s visible text (browser_goto first) — the copy path for a page shown as an image stream, where true text selection is impossible. Returns the page text (capped at 8000 chars) so you can quote or copy from it. Needs BROWSER_WORKER_URL + BROWSER_WORKER_KEY.',
     parameters: { type: Type.OBJECT, properties: {
+      tab: S('Which live tab: its number (1-4, e.g. "2") or its session id. Omit for the active tab.'),
+    }, required: [] },
+  },
+  {
+    name: 'browser_reader',
+    description: 'Read the live browser page as a clean article (browser_goto first) — strips navigation, ads, headers/footers and forms and returns the title + article text (capped at 8000 chars). Use it when the user asks what an article or page says, instead of browser_copy_text\'s raw visible text. Needs BROWSER_WORKER_URL + BROWSER_WORKER_KEY.',
+    parameters: { type: Type.OBJECT, properties: {
+      tab: S('Which live tab: its number (1-4, e.g. "2") or its session id. Omit for the active tab.'),
+    }, required: [] },
+  },
+  {
+    name: 'browser_translate',
+    description: 'Translate the live browser page\'s text (browser_goto first) into another language — free, via the site\'s own free model (no paid API, no key). Default target is Bengali (bn), the user\'s language. Returns the translated text (capped at 8000 chars of source). Needs BROWSER_WORKER_URL + BROWSER_WORKER_KEY.',
+    parameters: { type: Type.OBJECT, properties: {
+      target_lang: S('Target language code, e.g. "bn" (Bengali, default), "en", "hi", "ur", "ar".'),
+      tab: S('Which live tab: its number (1-4, e.g. "2") or its session id. Omit for the active tab.'),
+    }, required: [] },
+  },
+  {
+    name: 'browser_viewport',
+    description: 'Switch the live browser tab between desktop width (1366px) and mobile width (360px) (browser_goto first) — check how the page looks on a phone. Only the layout width changes: the worker is still a desktop Chromium (no touch, no mobile user agent), so this is a width check, not full mobile emulation. Needs BROWSER_WORKER_URL + BROWSER_WORKER_KEY.',
+    parameters: { type: Type.OBJECT, properties: {
+      preset: S('Viewport preset: "mobile" (360px wide) or "desktop" (1366px wide).'),
+      width: I('Custom width in px (200–2000) — overrides preset when given.'),
+      height: I('Custom height in px (200–2000) — with width.'),
       tab: S('Which live tab: its number (1-4, e.g. "2") or its session id. Omit for the active tab.'),
     }, required: [] },
   },
@@ -2321,6 +2347,84 @@ async function execBrowserCopyText(args: ToolArgs, execCtx?: LiveExecCtx): Promi
   }
 }
 
+/** Reader view for the agent: the page as a clean article (title +
+ * body, navigation/ads/forms stripped). A page with no article text
+ * is a plain success saying so, not an error. */
+async function execBrowserReader(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
+  const { tab, error } = resolveLiveTab(execCtx, args.tab);
+  if (!tab) return { error };
+  const id = tab.id;
+  try {
+    const reader = await liveReaderText(id);
+    const n = liveTabNumber(execCtx, tab);
+    if (!reader.text) {
+      return { success: true, message: `Live browser tab ${String(n)} has no article text to read (title: ${reader.title || 'untitled'}).`, liveSessionId: id };
+    }
+    const shown = reader.text.slice(0, 4000);
+    const note = reader.truncated ? ` (article continues past ${String(reader.length)} chars — this is the first ${String(shown.length)})` : '';
+    const title = reader.title ? `${reader.title}\n` : '';
+    return { success: true, message: `Article on live browser tab ${String(n)}${note}:\n${title}${shown}`, liveSessionId: id };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
+  }
+}
+
+/** Translate the live tab's text with the free model (default
+ * Bengali). The tool returns the translation so the model can quote
+ * it — the page itself is unchanged. */
+async function execBrowserTranslate(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
+  const { tab, error } = resolveLiveTab(execCtx, args.tab);
+  if (!tab) return { error };
+  const id = tab.id;
+  const targetLang = normalizeTranslateLang(args.target_lang);
+  const targetName = TRANSLATE_TARGET_LANGS[targetLang] || 'Bengali';
+  try {
+    const translated = await translateLivePage(id, targetLang);
+    const n = liveTabNumber(execCtx, tab);
+    const shown = translated.translatedText.slice(0, 4000);
+    const note = translated.translatedText.length > shown.length
+      ? ` (translation continues — this is the first ${String(shown.length)} chars)`
+      : '';
+    return { success: true, message: `Live browser tab ${String(n)} translated into ${targetName}${note}:\n${shown}`, liveSessionId: id };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
+  }
+}
+
+/** Switch the live tab's viewport: preset mobile (360x800) /
+ * desktop (1366x768), or a custom width/height. Honest limit in
+ * the message: layout width only — still desktop Chromium, no
+ * touch / mobile user agent. */
+async function execBrowserViewport(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
+  const { tab, error } = resolveLiveTab(execCtx, args.tab);
+  if (!tab) return { error };
+  const id = tab.id;
+  const preset = toolString(args.preset, '').trim().toLowerCase();
+  const customWidth = Number(args.width);
+  const customHeight = Number(args.height);
+  let width = DESKTOP_VIEWPORT.width;
+  let height = DESKTOP_VIEWPORT.height;
+  if (Number.isFinite(customWidth) && Number.isFinite(customHeight)) {
+    width = Math.trunc(customWidth);
+    height = Math.trunc(customHeight);
+  } else if (preset === 'mobile') {
+    width = MOBILE_VIEWPORT.width;
+    height = MOBILE_VIEWPORT.height;
+  } else if (preset === 'desktop' || preset === '') {
+    width = DESKTOP_VIEWPORT.width;
+    height = DESKTOP_VIEWPORT.height;
+  } else {
+    return { error: `browser_viewport preset must be "mobile" or "desktop", got "${preset}".` };
+  }
+  try {
+    const applied = await liveSetViewport(id, width, height);
+    const n = liveTabNumber(execCtx, tab);
+    return { success: true, message: `Live browser tab ${String(n)} is now ${String(applied.width)}x${String(applied.height)} (layout width only — the worker is still a desktop Chromium, no touch / mobile user agent).`, liveSessionId: id };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
+  }
+}
+
 async function execGoogle(args: ToolArgs, kind: string): Promise<ToolResult> {
   try {
     switch (kind) {
@@ -2581,6 +2685,9 @@ export async function executeNexusTool(
       case 'browser_hover': return await execBrowserHover(args, execCtx);
       case 'browser_find': return await execBrowserFind(args, execCtx);
       case 'browser_copy_text': return await execBrowserCopyText(args, execCtx);
+      case 'browser_reader': return await execBrowserReader(args, execCtx);
+      case 'browser_translate': return await execBrowserTranslate(args, execCtx);
+      case 'browser_viewport': return await execBrowserViewport(args, execCtx);
       case 'gmail_list': case 'gmail_search': case 'gmail_send': case 'gmail_draft':
       case 'calendar_list': case 'calendar_create':
       case 'drive_list': case 'docs_create': case 'docs_read':

@@ -68,7 +68,8 @@ import {
   type OrchestratedChatRequest,
   type OrchestratedChatResponse,
 } from './server/agent/apiOrchestrator.ts';
-import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, canAccessLiveSession, waitForWorkerReady, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, MAX_LIVE_UPLOAD_BYTES } from './server/agent/browserWorker.ts';
+import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, canAccessLiveSession, waitForWorkerReady, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES } from './server/agent/browserWorker.ts';
+import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTranslate.ts';
 import { registerLiveTabs } from './server/agent/liveKeepAlive.ts';
 import { searchWeb } from './server/agent/webSearch.ts';
 import { attachVoiceLive, closeAllVoiceLiveSessions } from './server/agent/voiceLive.ts';
@@ -1141,6 +1142,147 @@ async function startServer() {
         return;
       }
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to answer the live browser permission') });
+    }
+  }));
+
+  // Phase 6 — polish routes. Reader / translate / PDF / viewport /
+  // ad-block. All five go through the worker's action verbs (reader
+  // via evaluate), so they share Phase 3's pause-gating: while the
+  // user has taken over, the worker rejects them 409 and the panel
+  // says "Paused while you drive" instead of failing silently. The
+  // pause contract is NOT weakened — no user-bypass flag anywhere.
+  app.get('/api/browser/live/reader', toAsyncHandler(async (req, res) => {
+    try {
+      const sessionId = queryStr(req.query.sessionId);
+      if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
+      // S18-H8: the article is that session's browsing — a pairing
+      // may only read a live session it opened.
+      if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+      }
+      const reader = await liveReaderText(sessionId);
+      res.json({ success: true, ...reader });
+    } catch (err: unknown) {
+      if (isWorkerSessionGoneError(err)) {
+        res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
+        return;
+      }
+      res.status(502).json({ success: false, error: errMsg(err, 'Failed to read the live browser page as an article') });
+    }
+  }));
+
+  app.post('/api/browser/live/translate', toAsyncHandler(async (req, res) => {
+    try {
+      const body = bodyRecord(req);
+      const sessionId = strVal(body.sessionId);
+      const targetLang = normalizeTranslateLang(body.target_lang ?? body.targetLang);
+      if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
+      // S18-H8: the page text is that session's browsing — a pairing
+      // may only translate a live session it opened.
+      if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+      }
+      const translated = await translateLivePage(sessionId, targetLang);
+      res.json({ success: true, ...translated });
+    } catch (err: unknown) {
+      if (isWorkerSessionGoneError(err)) {
+        res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
+        return;
+      }
+      res.status(502).json({ success: false, error: errMsg(err, 'Failed to translate the live browser page') });
+    }
+  }));
+
+  app.get('/api/browser/live/pdf', toAsyncHandler(async (req, res) => {
+    try {
+      const sessionId = queryStr(req.query.sessionId);
+      if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
+      // S18-H8: the PDF is that session's page — a pairing may only
+      // print a live session it opened.
+      if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+      }
+      const pdf = await livePagePdf(sessionId);
+      // The file name comes from the page's own host (never a user
+      // path) — strip anything that is not a hostname character so it
+      // cannot break the header.
+      let host = 'page';
+      try {
+        const parsed = new URL(pdf.url || '');
+        if (parsed.hostname) host = parsed.hostname.replace(/^www\./, '');
+      } catch { /* fall through with 'page' */ }
+      const safeName = `${host.replace(/[^A-Za-z0-9.-]/g, '-') || 'page'}.pdf`;
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+      res.setHeader('Content-Length', String(pdf.bytes.length));
+      res.send(pdf.bytes);
+    } catch (err: unknown) {
+      if (isWorkerSessionGoneError(err)) {
+        res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
+        return;
+      }
+      res.status(502).json({ success: false, error: errMsg(err, 'Failed to print the live browser page as PDF') });
+    }
+  }));
+
+  app.post('/api/browser/live/viewport', toAsyncHandler(async (req, res) => {
+    try {
+      const body = bodyRecord(req);
+      const sessionId = strVal(body.sessionId);
+      const preset = strVal(body.preset).toLowerCase();
+      const width = Number(body.width);
+      const height = Number(body.height);
+      if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
+      // S18-H8: the viewport is that session's page — a pairing may
+      // only resize a live session it opened.
+      if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+      }
+      let w = DESKTOP_VIEWPORT.width;
+      let h = DESKTOP_VIEWPORT.height;
+      if (Number.isFinite(width) && Number.isFinite(height)) {
+        w = Math.trunc(width);
+        h = Math.trunc(height);
+      } else if (preset === 'mobile') {
+        w = MOBILE_VIEWPORT.width;
+        h = MOBILE_VIEWPORT.height;
+      } else if (preset === 'desktop' || preset === '') {
+        w = DESKTOP_VIEWPORT.width;
+        h = DESKTOP_VIEWPORT.height;
+      } else {
+        return res.status(400).json({ success: false, error: 'preset must be "mobile" or "desktop" (or pass width + height).' });
+      }
+      const applied = await liveSetViewport(sessionId, w, h);
+      res.json({ success: true, ...applied });
+    } catch (err: unknown) {
+      if (isWorkerSessionGoneError(err)) {
+        res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
+        return;
+      }
+      res.status(502).json({ success: false, error: errMsg(err, 'Failed to change the live browser viewport') });
+    }
+  }));
+
+  app.post('/api/browser/live/adblock', toAsyncHandler(async (req, res) => {
+    try {
+      const body = bodyRecord(req);
+      const sessionId = strVal(body.sessionId);
+      const enabled = body.enabled;
+      if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
+      if (typeof enabled !== 'boolean') return res.status(400).json({ success: false, error: 'enabled (boolean) is required' });
+      // S18-H8: ad-blocking changes what that session's page loads —
+      // a pairing may only toggle it for a live session it opened.
+      if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+      }
+      const result = await liveSetAdBlock(sessionId, enabled);
+      res.json({ success: true, sessionId, ...result });
+    } catch (err: unknown) {
+      if (isWorkerSessionGoneError(err)) {
+        res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
+        return;
+      }
+      res.status(502).json({ success: false, error: errMsg(err, 'Failed to toggle live browser ad-blocking') });
     }
   }));
 

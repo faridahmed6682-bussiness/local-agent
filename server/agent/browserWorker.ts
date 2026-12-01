@@ -1179,3 +1179,135 @@ export async function clearSiteCookies(): Promise<boolean> {
   await workerFetch(cfg, cfg.primaryUrl, '/api/live/site-cookies', { method: 'DELETE' }, 15000);
   return true;
 }
+
+// ---------------------------------------------------------------------------
+// Phase 6 — polish: reader view, print/PDF, ad-block toggle, mobile
+// viewport. Reader runs through the worker's existing `evaluate` action
+// (no new worker verb — same pause-gating as find/copy-text: rejected
+// 409 while the user has taken over, and the panel says so plainly).
+// Viewport / PDF / ad-block are NEW worker action verbs (Phase 6
+// worker change): the site posts them through liveAction like every
+// other verb, so they share the same pause-gating.
+// ---------------------------------------------------------------------------
+
+/** Desktop viewport (the worker default) and the one-tap mobile width. */
+export const DESKTOP_VIEWPORT = { width: 1366, height: 768 };
+export const MOBILE_VIEWPORT = { width: 360, height: 800 };
+
+/** Viewport bounds the worker accepts (ints, 200–2000 each side). */
+export const MIN_LIVE_VIEWPORT = 200;
+export const MAX_LIVE_VIEWPORT = 2000;
+
+/** Cap for reader text returned by liveReaderText (chars). */
+export const MAX_LIVE_READER_CHARS = 8000;
+
+/** Build the article-extraction expression for `evaluate`: picks
+ * <article> / <main> / [role=main] when present, else the <div> /
+ * <section> with the most paragraph text; strips nav / header /
+ * footer / aside / forms / scripts and returns { title, text }.
+ * Pure function — exported for tests. The expression stays well under
+ * the worker's 4000-char evaluate cap. */
+export function buildReaderExpression(): string {
+  return `(() => {
+  const title = document.title || '';
+  const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'NAV', 'HEADER', 'FOOTER', 'ASIDE', 'FORM', 'BUTTON', 'IFRAME', 'SVG', 'SELECT', 'TEXTAREA']);
+  let root = document.querySelector('article') || document.querySelector('main') || document.querySelector('[role="main"]');
+  if (!root) {
+    let best = null, bestScore = 0;
+    for (const el of document.querySelectorAll('div,section')) {
+      const ps = el.querySelectorAll('p').length;
+      const len = (el.innerText || '').length;
+      const score = ps * 100 + Math.min(len, 5000);
+      if (ps >= 2 && score > bestScore) { best = el; bestScore = score; }
+    }
+    root = best || document.body;
+  }
+  const parts = [];
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, { acceptNode: (n) => {
+    const p = n.parentElement;
+    if (!p) return NodeFilter.FILTER_REJECT;
+    let a = p;
+    while (a && a !== root) { if (skip.has(a.tagName)) return NodeFilter.FILTER_REJECT; a = a.parentElement; }
+    return NodeFilter.FILTER_ACCEPT;
+  } });
+  let node;
+  while ((node = walker.nextNode())) { const t = (node.nodeValue || '').trim(); if (t) parts.push(t); }
+  const text = parts.join('\\n').replace(/\\n{3,}/g, '\\n\\n').slice(0, ${String(MAX_LIVE_READER_CHARS + 1)});
+  return { title, text };
+})()`;
+}
+
+export interface LiveReaderText { title: string; text: string; length: number; truncated: boolean; }
+
+/** The live page as a clean article (title + body text, capped).
+ * Unlike livePageText's raw innerText this drops navigation, ads,
+ * headers/footers and forms — the reader view in the Browser tab and
+ * the agent's browser_reader tool share it. */
+export async function liveReaderText(sessionId: string): Promise<LiveReaderText> {
+  const cfg = getWorkerConfig();
+  if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  if (!sessionId) throw new Error('liveReaderText needs a session id.');
+  const result = await liveAction(sessionId, 'evaluate', { expression: buildReaderExpression() });
+  const inner: unknown = isRecord(result) ? result.result : undefined;
+  const title = isRecord(inner) && typeof inner.title === 'string' ? inner.title : '';
+  const raw = isRecord(inner) && typeof inner.text === 'string' ? inner.text : '';
+  const truncated = raw.length > MAX_LIVE_READER_CHARS;
+  const text = truncated ? raw.slice(0, MAX_LIVE_READER_CHARS) : raw;
+  return { title, text, length: text.length, truncated };
+}
+
+/** Change a live session's viewport (worker 'viewport' action):
+ * desktop 1366x768 or mobile 360x800, or any size in 200–2000.
+ * Only the layout width changes — the worker is still a desktop
+ * Chromium (no touch / mobile UA), so this is a width check, not
+ * full mobile emulation. Returns the size the worker applied. */
+export async function liveSetViewport(
+  sessionId: string,
+  width: number,
+  height: number,
+): Promise<{ width: number; height: number }> {
+  const cfg = getWorkerConfig();
+  if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  if (!sessionId) throw new Error('liveSetViewport needs a session id.');
+  if (!Number.isInteger(width) || !Number.isInteger(height)
+    || width < MIN_LIVE_VIEWPORT || width > MAX_LIVE_VIEWPORT
+    || height < MIN_LIVE_VIEWPORT || height > MAX_LIVE_VIEWPORT) {
+    throw new Error(`Viewport must be ${String(MIN_LIVE_VIEWPORT)}–${String(MAX_LIVE_VIEWPORT)} px on each side.`);
+  }
+  const result = await liveAction(sessionId, 'viewport', { width, height });
+  return {
+    width: isRecord(result) && typeof result.width === 'number' ? result.width : width,
+    height: isRecord(result) && typeof result.height === 'number' ? result.height : height,
+  };
+}
+
+export interface LivePagePdf { bytes: Buffer; size: number; url?: string; }
+
+/** Print the live page to PDF (worker 'pdf' action — Chromium
+ * page.pdf, A4, backgrounds on). Returns the raw PDF bytes; the
+ * route turns them into a download, the panel into a print view. */
+export async function livePagePdf(sessionId: string): Promise<LivePagePdf> {
+  const cfg = getWorkerConfig();
+  if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  if (!sessionId) throw new Error('livePagePdf needs a session id.');
+  const result = await liveAction(sessionId, 'pdf', {});
+  const base64 = isRecord(result) && typeof result.pdfBase64 === 'string' ? result.pdfBase64 : '';
+  if (!base64) throw new Error('Browser worker returned no PDF for the live page.');
+  const bytes = Buffer.from(base64, 'base64');
+  if (!bytes.length) throw new Error('Browser worker returned an empty PDF for the live page.');
+  return { bytes, size: bytes.length, url: isRecord(result) ? strField(result, 'url') : undefined };
+}
+
+/** Ad-block toggle for one live session (worker 'adblock' action):
+ * on = the worker blocks requests to known ad/tracker hosts and
+ * reloads the page so it takes effect at once; off = the block is
+ * lifted and the page reloads again. Default off, per session —
+ * nothing is blocked until the user (or the agent, on request)
+ * turns it on. Returns the state the worker applied. */
+export async function liveSetAdBlock(sessionId: string, enabled: boolean): Promise<{ enabled: boolean }> {
+  const cfg = getWorkerConfig();
+  if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  if (!sessionId) throw new Error('liveSetAdBlock needs a session id.');
+  const result = await liveAction(sessionId, 'adblock', { enabled });
+  return { enabled: isRecord(result) ? Boolean(result.adblockEnabled ?? enabled) : enabled };
+}
