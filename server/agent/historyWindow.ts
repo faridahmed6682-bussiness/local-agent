@@ -41,17 +41,40 @@ export function historyWindowTurns(): number {
 
 export type HistoryRole = 'user' | 'model';
 
-export function historyRoleOf(m: any): HistoryRole {
-  return m?.role === 'model' || m?.role === 'assistant' ? 'model' : 'user';
+/** A history message in any of the shapes this module accepts
+ * ({parts:[{text}]}, {content}, or {text}); fields are `unknown` and
+ * narrowed at each use (same pattern as GeminiHistoryMessageInput). */
+export interface HistoryMessageInput {
+  role?: unknown;
+  parts?: unknown;
+  content?: unknown;
+  text?: unknown;
+}
+
+/** A history item is usable when it is a non-null object. */
+function isHistoryMessage(value: unknown): value is HistoryMessageInput {
+  return typeof value === 'object' && value !== null;
+}
+
+export function historyRoleOf(m: unknown): HistoryRole {
+  const msg: HistoryMessageInput = isHistoryMessage(m) ? m : {};
+  return msg.role === 'model' || msg.role === 'assistant' ? 'model' : 'user';
 }
 
 /** Extract the text of one history message, whatever shape it is in
  * ({parts:[{text}]}, {content}, or {text}). */
-export function historyTextOf(m: any): string {
-  if (!m) return '';
+export function historyTextOf(m: unknown): string {
+  if (!isHistoryMessage(m)) return '';
   if (Array.isArray(m.parts)) {
-    return m.parts
-      .map((p: any) => (typeof p === 'string' ? p : p?.text || ''))
+    // Array.isArray narrows `unknown` to `any[]`; re-bind as `unknown[]`
+    // so every element below is `unknown` and must be narrowed before use.
+    const parts: unknown[] = m.parts;
+    return parts
+      .map((p: unknown): string => {
+        if (typeof p === 'string') return p;
+        if (isHistoryMessage(p) && typeof p.text === 'string') return p.text;
+        return '';
+      })
       .filter(Boolean)
       .join('\n')
       .trim();
@@ -69,7 +92,7 @@ export function historyTextOf(m: any): string {
  */
 export function splitHistoryWindow<T>(
   messages: T[],
-  roleOf: (m: T) => HistoryRole = historyRoleOf as (m: T) => HistoryRole
+  roleOf: (m: T) => HistoryRole = historyRoleOf
 ): { recent: T[]; dropped: T[] } {
   const list = Array.isArray(messages) ? messages : [];
   const windowTurns = historyWindowTurns();
@@ -139,7 +162,7 @@ async function defaultSummarizer(opts: {
  */
 export async function buildRollingSummary(
   previousSummary: string,
-  droppedTurns: any[],
+  droppedTurns: HistoryMessageInput[],
   summarizer: Summarizer = defaultSummarizer
 ): Promise<string> {
   const droppedText = droppedTurns
@@ -159,10 +182,10 @@ export async function buildRollingSummary(
   try {
     const out = (await summarizer({ system: SUMMARY_SYSTEM, user, maxTokens: 400 })).trim();
     return out.slice(0, 2000); // hard cap ~500 tokens
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.warn(
       '[history] Rolling summary failed (cheap model unavailable) — continuing with the window only:',
-      err?.message || err
+      err instanceof Error ? err.message || err : err
     );
     return '';
   }
@@ -220,7 +243,7 @@ export async function ensureRollingSummary(
       summary = next;
       summaryUpTo = dropped.length;
       refreshed = true;
-      await updateChatSummary(sessionId, summary, summaryUpTo).catch((e) => { console.error('[history] Failed to persist rolling summary:', e); });
+      await updateChatSummary(sessionId, summary, summaryUpTo).catch((e: unknown) => { console.error('[history] Failed to persist rolling summary:', e); });
     }
   }
   return { summary, summaryUpTo, coversBeyondWindow: dropped.length > 0, refreshed };
