@@ -19,6 +19,9 @@ import assert from 'node:assert';
 import { mkdtemp, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { asString, parseJsonObject } from './proof-helpers.ts';
+import type { ToolExecutionContext } from '../server/agent/geminiService.ts';
+import type { CoderFn } from '../server/agent/parallelBuild.ts';
 
 // --- Fake keys (obviously not real) ---------------------------------------
 process.env.GEMINI_API_KEYS = 'AIzaFAKEGEMINIONE,AIzaFAKEGEMINITWO,AIzaFAKEGEMINITHREE';
@@ -33,15 +36,29 @@ delete process.env.PARALLEL_CODERS_MAX; // default cap (4) for these tests
 const tmp = await mkdtemp(path.join(tmpdir(), 'parallel-proof-'));
 process.chdir(tmp);
 
+/** Read a header from a fetch init (Headers instance | string[][] | record). */
+function headerValue(headers: HeadersInit | undefined, name = 'Authorization'): string {
+  if (!headers) return '';
+  if (headers instanceof Headers) return headers.get(name) ?? '';
+  if (Array.isArray(headers)) {
+    const found = headers.find(([k]) => k.toLowerCase() === name.toLowerCase());
+    return found ? found[1] : '';
+  }
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === name.toLowerCase()) return v;
+  }
+  return '';
+}
+
 // --- Global fetch stub (catalog discovery + provider calls) -----------------
 const calls: Array<{ url: string; model?: string; key?: string }> = [];
 const realFetch = globalThis.fetch;
-globalThis.fetch = (async (input: any, init?: any) => {
-  const url = String(input);
-  const body = init?.body ? JSON.parse(String(init.body)) : null;
-  const auth = String(init?.headers?.Authorization || init?.headers?.authorization || '');
+globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+  const url = typeof input === 'string' ? input : input instanceof Request ? input.url : input.href;
+  const body: Record<string, unknown> | null = typeof init?.body === 'string' ? parseJsonObject(init.body) : null;
+  const auth = headerValue(init?.headers);
   const key = auth.startsWith('Bearer ') ? auth.slice(7) : auth;
-  calls.push({ url, model: body?.model, key });
+  calls.push({ url, model: body ? asString(body.model) || undefined : undefined, key });
   if (url.startsWith('https://generativelanguage.googleapis.com/v1beta/models?key=')) {
     return new Response(JSON.stringify({ models: [
       { name: 'models/gemini-4-hydrogen', supportedGenerationMethods: ['generateContent'] },
@@ -68,8 +85,8 @@ globalThis.fetch = (async (input: any, init?: any) => {
     return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }),
       { status: 200, headers: { 'Content-Type': 'application/json' } });
   }
-  throw new Error('Unexpected fetch: ' + url);
-}) as any;
+  return Promise.reject(new Error('Unexpected fetch: ' + url));
+});
 
 const { splitPlanIntoParts, assignDistinctKeys, runParallelCoders, parseCoderOutput, tryRunParallelBuild, clearParallelBuildForSession } =
   await import('../server/agent/parallelBuild.ts');
@@ -80,9 +97,12 @@ const { refreshCatalog } = await import('../server/agent/modelChain.ts');
 await refreshCatalog();
 
 let passed = 0;
-const ok = (name: string, fn: () => void | Promise<void>) => {
-  const r = (fn as () => any)();
-  if (r && typeof r.then === 'function') return r.then(() => { passed++; console.log(`  PASS ${name}`); });
+const ok = (name: string, fn: () => void | Promise<void>): void => {
+  const r = fn();
+  if (r instanceof Promise) {
+    void r.then(() => { passed++; console.log(`  PASS ${name}`); });
+    return;
+  }
   passed++;
   console.log(`  PASS ${name}`);
 };
@@ -99,8 +119,8 @@ const PLAN_3_PARTS = [
 // 1-3. Plan splitting --------------------------------------------------------
 ok('structured PARTS: parses into 3 disjoint parts', () => {
   const parts = splitPlanIntoParts(PLAN_3_PARTS);
-  assert.ok(parts && parts.length === 3, `expected 3 parts, got ${parts?.length}`);
-  const allFiles = parts.flatMap((p: any) => p.files);
+  assert.ok(parts && parts.length === 3, `expected 3 parts, got ${String(parts?.length)}`);
+  const allFiles = parts.flatMap((p) => p.files);
   assert.equal(allFiles.length, new Set(allFiles).size, 'files must be disjoint across parts');
   assert.deepEqual(parts[0].files, ['projects/index.html', 'projects/shop.html']);
   assert.deepEqual(parts[1].files, ['projects/styles.css']);
@@ -114,8 +134,8 @@ ok('"PARTS: none" -> null (planner says it cannot be split)', () => {
 });
 ok('no PARTS: section -> file-list fallback groups files', () => {
   const parts = splitPlanIntoParts('ARCHITECTURE: shop.\nFILE OPERATIONS: create projects/index.html, projects/styles.css, projects/app.js.');
-  assert.ok(parts && parts.length >= 2, `expected >=2 parts, got ${parts?.length}`);
-  const allFiles = parts.flatMap((p: any) => p.files);
+  assert.ok(parts && parts.length >= 2, `expected >=2 parts, got ${String(parts?.length)}`);
+  const allFiles = parts.flatMap((p) => p.files);
   assert.equal(allFiles.length, 3);
   assert.equal(new Set(allFiles).size, 3);
 });
@@ -123,24 +143,25 @@ ok('no PARTS: section -> file-list fallback groups files', () => {
 // 4. Distinct-key assignment --------------------------------------------------
 const assigned = await assignDistinctKeys(4);
 ok('assignDistinctKeys(4) -> 4 distinct keys, round-robin across providers', () => {
-  assert.equal(assigned.length, 4, `expected 4 keys, got ${assigned.length}`);
-  assert.equal(new Set(assigned.map((k: any) => k.id)).size, 4, 'key ids must be distinct');
-  assert.deepEqual(assigned.map((k: any) => k.provider), ['gemini', 'groq', 'openrouter', 'gemini']);
-  console.log('  assigned keys:', assigned.map((k: any) => `${k.provider}:${k.id}`).join(' | '));
+  assert.equal(assigned.length, 4, `expected 4 keys, got ${String(assigned.length)}`);
+  assert.equal(new Set(assigned.map((k) => k.id)).size, 4, 'key ids must be distinct');
+  assert.deepEqual(assigned.map((k) => k.provider), ['gemini', 'groq', 'openrouter', 'gemini']);
+  console.log('  assigned keys:', assigned.map((k) => `${k.provider}:${k.id}`).join(' | '));
 });
 
 // 5-6. Parallel run with stub coders ------------------------------------------
-const execCtx: any = { sessionId: 'parallel-proof', onAgentStep: () => {} };
-const parts = splitPlanIntoParts(PLAN_3_PARTS)!;
+const execCtx: ToolExecutionContext = { sessionId: 'parallel-proof', onAgentStep: () => {} };
+const parts = splitPlanIntoParts(PLAN_3_PARTS);
+assert.ok(parts, 'expected parts for the parallel run');
 const keys = await assignDistinctKeys(parts.length);
 
 const coderCalls: Array<{ pinKeyId?: string; startedAt: number; endedAt: number }> = [];
-const stubCoder = async (o: any) => {
+const stubCoder: CoderFn = async (o) => {
   const startedAt = Date.now();
   await new Promise((r) => setTimeout(r, 300 + Math.random() * 200));
   const endedAt = Date.now();
   coderCalls.push({ pinKeyId: o.pinKeyId, startedAt, endedAt });
-  const files = [...o.user.matchAll(/^- (projects\/\S+)$/gm)].map((m: any) => m[1]);
+  const files = [...o.user.matchAll(/^- (projects\/\S+)$/gm)].map((m) => m[1]);
   const text = files.map((f: string) =>
     f.endsWith('.html')
       ? `--- FILE: ${f} ---\n<!DOCTYPE html><html><head><title>T</title></head><body>MARKER-${f}</body></html>\n--- END FILE ---`
@@ -160,8 +181,8 @@ const result = await runParallelCoders({
 ok('all 3 workers overlap in time (not serial)', () => {
   const maxStart = Math.max(...coderCalls.map((c) => c.startedAt));
   const minEnd = Math.min(...coderCalls.map((c) => c.endedAt));
-  console.log(`  coder windows: ${coderCalls.map((c) => `${c.endedAt - c.startedAt}ms`).join(', ')} | wall ${result.endedAt - result.startedAt}ms`);
-  assert.ok(maxStart < minEnd, `expected overlap: latest start ${maxStart} must be before earliest end ${minEnd}`);
+  console.log(`  coder windows: ${coderCalls.map((c) => `${String(c.endedAt - c.startedAt)}ms`).join(', ')} | wall ${String(result.endedAt - result.startedAt)}ms`);
+  assert.ok(maxStart < minEnd, `expected overlap: latest start ${String(maxStart)} must be before earliest end ${String(minEnd)}`);
   const sumDurations = coderCalls.reduce((a, c) => a + (c.endedAt - c.startedAt), 0);
   assert.ok((result.endedAt - result.startedAt) < sumDurations, 'wall time must be less than the sum of worker times');
 });
@@ -169,7 +190,7 @@ ok('no two workers share a key', () => {
   const usedKeys = coderCalls.map((c) => c.pinKeyId);
   assert.equal(new Set(usedKeys).size, usedKeys.length, `keys must be distinct, got ${usedKeys.join(', ')}`);
   // coderCalls record COMPLETION order (random sleeps) — compare as sets.
-  assert.deepEqual([...result.parts.map((p: any) => p.keyId)].sort(), [...usedKeys].sort());
+  assert.deepEqual([...result.parts.map((p) => p.keyId)].sort(), [...usedKeys].sort());
 });
 ok('merge writes every part file with the right content + preview URL', async () => {
   assert.deepEqual([...result.writtenFiles].sort(), ['projects/app.js', 'projects/index.html', 'projects/shop.html', 'projects/styles.css']);
@@ -184,7 +205,7 @@ ok('merge writes every part file with the right content + preview URL', async ()
 
 // 6. A failing worker only fails its own files --------------------------------
 coderCalls.length = 0;
-const failingCoder = async (o: any) => {
+const failingCoder: CoderFn = async (o) => {
   if (o.user.includes('projects/styles.css')) throw new Error('stub coder boom');
   return stubCoder(o);
 };
@@ -201,12 +222,12 @@ ok('failing worker -> only its files fail, other parts still merge', () => {
   assert.deepEqual(result2.failedFiles, ['projects/styles.css']);
   assert.ok(result2.writtenFiles.includes('projects/index.html'));
   assert.ok(result2.writtenFiles.includes('projects/app.js'));
-  assert.equal(result2.parts.find((p: any) => p.title.startsWith('Styling'))?.status, 'failed');
+  assert.equal(result2.parts.find((p) => p.title.startsWith('Styling'))?.status, 'failed');
 });
 
 // 7. Router key pinning ---------------------------------------------------------
 const geminiKeys = await listRouterKeys('gemini');
-const pinned = geminiKeys.find((k: any) => k.key === 'AIzaFAKEGEMINITWO');
+const pinned = geminiKeys.find((k) => k.key === 'AIzaFAKEGEMINITWO');
 assert.ok(pinned, 'expected the second fake Gemini key in the pool');
 calls.length = 0;
 const routed = await routeChatCompletion({
@@ -218,9 +239,9 @@ const routed = await routeChatCompletion({
 const routedText = await routed.response.text();
 ok('routeChatCompletion tries the pinned key FIRST', () => {
   assert.ok(calls.length > 0, 'expected provider calls');
-  assert.equal(calls[0].key, 'AIzaFAKEGEMINITWO', `first call must use the pinned key, got ${calls[0].key}`);
+  assert.equal(calls[0].key, 'AIzaFAKEGEMINITWO', `first call must use the pinned key, got ${String(calls[0].key)}`);
   assert.ok(routedText.includes('pinned key'), 'pinned key must answer the call');
-  console.log('  provider calls:', calls.map((c) => `${c.model}@${(c.key || '').slice(0, 14)}`).join(' | '));
+  console.log('  provider calls:', calls.map((c) => `${c.model ?? ''}@${(c.key ?? '').slice(0, 14)}`).join(' | '));
 });
 
 // 8. Coder-output parsing --------------------------------------------------------
@@ -234,7 +255,7 @@ ok('parseCoderOutput accepts only assigned files, ignores truncated blocks', () 
 });
 
 // 9. Cancel before launch ---------------------------------------------------------
-const cancelCalls: any[] = [];
+const cancelCalls: Array<Parameters<CoderFn>[0]> = [];
 const cancelResult = await runParallelCoders({
   task: 'Build a three-page shop',
   architecture: 'x',
@@ -243,7 +264,7 @@ const cancelResult = await runParallelCoders({
   sessionId: 'parallel-proof-cancel',
   execCtx: { sessionId: 'parallel-proof-cancel', onAgentStep: () => {} },
   isCancelled: () => true,
-  coderFn: async (o: any) => { cancelCalls.push(o); return { text: '', model: 'stub' }; },
+  coderFn: (o) => { cancelCalls.push(o); return Promise.resolve({ text: '', model: 'stub' }); },
 });
 ok('cancelled run writes nothing and reports cancelled', () => {
   assert.equal(cancelResult.cancelled, true);
@@ -260,9 +281,9 @@ const hookResult = await tryRunParallelBuild({
   execCtx: { sessionId: 'parallel-proof-hook', onAgentStep: () => {} },
   coderFn: stubCoder,
 });
-ok('tryRunParallelBuild merges via the hook path', async () => {
+ok('tryRunParallelBuild merges via the hook path', () => {
   assert.ok(hookResult && hookResult.ran, 'expected the hook to run the parallel build');
-  assert.deepEqual([...(hookResult?.writtenFiles || [])].sort(), ['projects/app.js', 'projects/index.html', 'projects/shop.html', 'projects/styles.css']);
+  assert.deepEqual([...hookResult.writtenFiles].sort(), ['projects/app.js', 'projects/index.html', 'projects/shop.html', 'projects/styles.css']);
 });
 const hookAgain = await tryRunParallelBuild({
   planText: PLAN_3_PARTS,
@@ -277,4 +298,4 @@ ok('second call in the same turn is a no-op (once-per-turn guard)', () => {
 clearParallelBuildForSession('parallel-proof-hook');
 
 globalThis.fetch = realFetch;
-console.log(`\nparallel-build-proof: ${passed} passed`);
+console.log(`\nparallel-build-proof: ${String(passed)} passed`);
