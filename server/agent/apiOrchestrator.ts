@@ -56,6 +56,67 @@ interface KeyRuntimeStats {
 
 const keyStatsMap = new Map<string, KeyRuntimeStats>();
 
+// --- Unknown/JSON narrowing helpers (ESLint strict typing) -----------------
+// Tool results and provider payloads arrive untyped; these narrow them
+// without `as` casts so unsafe member access never leaks into the code.
+
+/** Narrow an `unknown` value to a string-keyed record (arrays included, like `typeof x === 'object'`). */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+/** The named string field of an unknown value, or `undefined` when absent / not a string. */
+function strField(value: unknown, key: string): string | undefined {
+  if (!isRecord(value)) return undefined;
+  const field: unknown = value[key];
+  return typeof field === 'string' ? field : undefined;
+}
+
+/** String form of an unknown value for display: strings as-is, numbers/booleans stringified, `Error.message` for errors, anything else ''. */
+function toDisplayString(value: unknown): string {
+  if (!value) return '';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+  if (value instanceof Error) return value.message;
+  return '';
+}
+
+/** Best-effort message text for a caught value: `Error.message`, a `{ message }` object's message, else `''`. */
+function errorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (isRecord(error)) return toDisplayString(error.message);
+  return '';
+}
+
+const API_PROVIDER_IDS: readonly string[] = ['gemini', 'openrouter', 'groq', 'cerebras', 'mistral', 'grok', 'custom', 'freellmapi'];
+
+/** Guard for a persisted key entry read back from `.secrets.json`. */
+function isKeyConfig(value: unknown): value is KeyConfig {
+  if (!isRecord(value)) return false;
+  if (typeof value.id !== 'string') return false;
+  if (typeof value.provider !== 'string' || !API_PROVIDER_IDS.includes(value.provider)) return false;
+  if (typeof value.name !== 'string') return false;
+  if (typeof value.apiKey !== 'string') return false;
+  if (typeof value.model !== 'string') return false;
+  if (typeof value.isActive !== 'boolean') return false;
+  if (typeof value.rpmLimit !== 'number') return false;
+  if (value.baseUrl !== undefined && typeof value.baseUrl !== 'string') return false;
+  if (value.status !== undefined && value.status !== 'healthy' && value.status !== 'cooldown' && value.status !== 'error') return false;
+  if (value.lastError !== undefined && value.lastError !== null && typeof value.lastError !== 'string') return false;
+  return true;
+}
+
+/** Tool-call arguments: a JSON-ish object. Unknown fields are narrowed at each use site. */
+export type ToolCallArgs = Record<string, unknown>;
+
+/** One event pushed to the streaming client (`type` + payload). */
+export interface AgentStreamEvent {
+  type: string;
+  [key: string]: unknown;
+}
+
+export type SendEventFn = (data: AgentStreamEvent) => void;
+
 // ---------------------------------------------------------------------------
 // Per-turn cancellation (Live Browser tab "Take over" + the Stop button).
 // The frontend aborts its fetch AND POSTs /api/gemini/cancel; both land
@@ -89,12 +150,12 @@ export function clearTurnCancellation(sessionId?: string): void {
 // Exported for the black-hole stall tests (scripts / ad-hoc verification).
 export function makeTurnAbortSignal(sessionId: string | undefined, timeoutMs: number): { signal: AbortSignal; dispose: () => void } {
   const controller = new AbortController();
-  const timer = setTimeout(() => { controller.abort(new Error(`Request timed out after ${timeoutMs}ms`)); }, timeoutMs);
-  timer.unref?.();
+  const timer = setTimeout(() => { controller.abort(new Error(`Request timed out after ${String(timeoutMs)}ms`)); }, timeoutMs);
+  timer.unref();
   const poll = setInterval(() => {
     if (isTurnCancelled(sessionId)) controller.abort(new Error('Turn cancelled by user'));
   }, 250);
-  poll.unref?.();
+  poll.unref();
   return {
     signal: controller.signal,
     dispose: () => { clearTimeout(timer); clearInterval(poll); },
@@ -106,15 +167,17 @@ export function makeTurnAbortSignal(sessionId: string | undefined, timeoutMs: nu
 // to hang the turn forever in the unbounded while(true) reader loop.
 // Exported for the black-hole stall tests.
 export async function readStreamChunkWithStallTimeout<T>(reader: ReadableStreamDefaultReader<T>, stallMs = 60_000): Promise<ReadableStreamReadResult<T>> {
-  let timer: ReturnType<typeof setTimeout> | undefined = undefined;
+  // Definitely assigned: the Promise executor below runs synchronously,
+  // so `timer` is set before any await can reach the finally block.
+  let timer!: ReturnType<typeof setTimeout>;
   const stall = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => { reject(new Error(`Stream stalled — no data for ${stallMs / 1000}s`)); }, stallMs);
-    timer.unref?.();
+    timer = setTimeout(() => { reject(new Error(`Stream stalled — no data for ${String(stallMs / 1000)}s`)); }, stallMs);
+    timer.unref();
   });
   try {
     return await Promise.race([reader.read(), stall]);
   } finally {
-    if (timer) clearTimeout(timer);
+    clearTimeout(timer);
   }
 }
 
@@ -135,7 +198,7 @@ const MAX_LOGS = 200;
 
 export function addSystemLog(log: Omit<SystemLogEntry, 'id' | 'timestamp'>) {
   const entry: SystemLogEntry = {
-    id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    id: `log_${String(Date.now())}_${Math.random().toString(36).slice(2, 7)}`,
     timestamp: Date.now(),
     ...log
   };
@@ -160,8 +223,8 @@ const STICKY_KEY_FILE = path.resolve(process.cwd(), '.nexus_sticky_key.json');
 let lastSuccessfulKeyId: string | null = (() => {
   try {
     const raw = fsSync.readFileSync(STICKY_KEY_FILE, 'utf-8');
-    const parsed = JSON.parse(raw);
-    return typeof parsed?.keyId === 'string' ? parsed.keyId : null;
+    const parsed: unknown = JSON.parse(raw);
+    return strField(parsed, 'keyId') ?? null;
   } catch {
     return null;
   }
@@ -218,12 +281,46 @@ export function getOpenAICompatibleEndpoint(provider: string, baseUrl?: string):
   return `${clean}/v1/chat/completions`;
 }
 
+interface ProviderModelEntry {
+  id: string;
+  name?: string;
+  pricing?: { prompt?: string; completion?: string };
+}
+
+/** A provider `/models` list entry: only entries with a string `id` are usable. */
+function toProviderModelEntry(value: unknown): ProviderModelEntry | null {
+  if (!isRecord(value)) return null;
+  const id = strField(value, 'id');
+  if (!id) return null;
+  const entry: ProviderModelEntry = { id };
+  const name = strField(value, 'name');
+  if (name !== undefined) entry.name = name;
+  if (isRecord(value.pricing)) {
+    entry.pricing = {
+      prompt: strField(value.pricing, 'prompt'),
+      completion: strField(value.pricing, 'completion'),
+    };
+  }
+  return entry;
+}
+
+interface GeminiModelEntry {
+  name?: unknown;
+  displayName?: unknown;
+  supportedGenerationMethods: unknown[];
+}
+
+/** A Gemini `/models` entry that can generate content (methods list present). */
+function isGeminiModelEntry(value: unknown): value is GeminiModelEntry {
+  return isRecord(value) && Array.isArray(value.supportedGenerationMethods);
+}
+
 export async function fetchLiveProviderModels(
   provider: string,
   apiKey?: string,
   baseUrl?: string
 ): Promise<Array<{ id: string; label: string; badge: string }>> {
-  const curated: Record<string, Array<{ id: string; label: string; badge: string }>> = {
+  const curated: Partial<Record<string, Array<{ id: string; label: string; badge: string }>>> = {
     gemini: [
       { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', badge: 'Free · Ultra Fast' },
       { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', badge: 'Free · Coding' },
@@ -281,10 +378,12 @@ export async function fetchLiveProviderModels(
         signal: AbortSignal.timeout(8000),
       });
       if (res.ok) {
-        const json = await res.json();
-        const rawModels: any[] = json.data || [];
+        const json: unknown = await res.json();
+        const rawModels: unknown[] = isRecord(json) && Array.isArray(json.data) ? json.data : [];
         const freeModels = rawModels
-          .filter(m => String(m.id || '').endsWith(':free') || m.id === 'openrouter/free' || (m.pricing?.prompt === '0' && m.pricing?.completion === '0'))
+          .map(toProviderModelEntry)
+          .filter((m): m is ProviderModelEntry => m !== null)
+          .filter(m => m.id.endsWith(':free') || m.id === 'openrouter/free' || (m.pricing?.prompt === '0' && m.pricing.completion === '0'))
           .slice(0, 40)
           .map(m => ({
             id: m.id,
@@ -303,14 +402,16 @@ export async function fetchLiveProviderModels(
         signal: AbortSignal.timeout(8000),
       });
       if (res.ok) {
-        const json = await res.json();
-        const live = (json.models || [])
-          .filter((m: any) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
-          .map((m: any) => {
-            const id = String(m.name || '').replace(/^models\//, '');
-            return { id, label: m.displayName || id, badge: 'Live · Gemini' };
+        const json: unknown = await res.json();
+        const models: unknown[] = isRecord(json) && Array.isArray(json.models) ? json.models : [];
+        const live = models
+          .filter(isGeminiModelEntry)
+          .filter(m => m.supportedGenerationMethods.includes('generateContent'))
+          .map(m => {
+            const id = (strField(m, 'name') || '').replace(/^models\//, '');
+            return { id, label: strField(m, 'displayName') || id, badge: 'Live · Gemini' };
           })
-          .filter((m: any) => !m.id.includes('1.0') && !m.id.includes('1.5'));
+          .filter(m => !m.id.includes('1.0') && !m.id.includes('1.5'));
         // STEP 16 (a): NO cap on the live list. The old `.slice(0, 25)`
         // silently dropped any free model past position 25; the full
         // live list is returned (paid/retired ids are dropped by the
@@ -325,9 +426,14 @@ export async function fetchLiveProviderModels(
         signal: AbortSignal.timeout(8000),
       });
       if (res.ok) {
-        const json = await res.json();
-        const list = (json.data || [])
-          .map((m: any) => ({ id: m.id, label: m.id, badge: `Live · ${provider}` }))
+        const json: unknown = await res.json();
+        const data: unknown[] = isRecord(json) && Array.isArray(json.data) ? json.data : [];
+        const list = data
+          .map(m => {
+            const id = strField(m, 'id');
+            return id === undefined ? null : { id, label: id, badge: `Live · ${provider}` };
+          })
+          .filter((m): m is { id: string; label: string; badge: string } => m !== null)
           .slice(0, 35);
         if (list.length > 0) return list;
       }
@@ -336,7 +442,7 @@ export async function fetchLiveProviderModels(
     console.warn(`Live model fetch failed for ${provider}:`, err);
   }
 
-  return curated[provider] || curated.custom;
+  return curated[provider] ?? curated.custom ?? [];
 }
 
 // Normalize any model name according to active @google/genai & free provider guidelines
@@ -485,9 +591,9 @@ export function buildEnvGeminiKeys(): KeyConfig[] {
     if (!apiKey || seen.has(apiKey)) return;
     seen.add(apiKey);
     out.push({
-      id: `env-gemini-${n}`,
+      id: `env-gemini-${String(n)}`,
       provider: 'gemini',
-      name: `Gemini key ${n} (env)`,
+      name: `Gemini key ${String(n)} (env)`,
       apiKey,
       // Default model for the pool is Hydrogen (coding-first). Per-turn
       // routing overrides the model via buildGeminiModelChain; the key
@@ -522,9 +628,9 @@ export function buildEnvGroqKeys(): KeyConfig[] {
     if (!apiKey || seen.has(apiKey)) return;
     seen.add(apiKey);
     out.push({
-      id: `env-groq-${i + 1}`,
+      id: `env-groq-${String(i + 1)}`,
       provider: 'groq',
-      name: `Groq key ${i + 1} (env)`,
+      name: `Groq key ${String(i + 1)} (env)`,
       apiKey,
       model: 'openai/gpt-oss-20b',
       isActive: true,
@@ -553,9 +659,9 @@ export async function buildEnvOpenRouterKeys(): Promise<KeyConfig[]> {
     if (!apiKey || seen.has(apiKey)) return;
     seen.add(apiKey);
     out.push({
-      id: `env-openrouter-${i + 1}`,
+      id: `env-openrouter-${String(i + 1)}`,
       provider: 'openrouter',
-      name: `OpenRouter key ${i + 1} (env)`,
+      name: `OpenRouter key ${String(i + 1)} (env)`,
       apiKey,
       model: liveDefault,
       isActive: true,
@@ -572,16 +678,20 @@ export async function loadSecrets(): Promise<KeyConfig[]> {
   try {
     const raw = await fs.readFile(SECRETS_FILE, 'utf-8');
     try {
-      const p = JSON.parse(raw);
+      const p: unknown = JSON.parse(raw);
       if (!Array.isArray(p)) throw new Error('.secrets.json is not an array');
-      parsed = p;
+      // An entry that is not a well-formed key is corrupt data, not a key
+      // to keep: the corrupt-file path below preserves the file and starts empty.
+      const valid = p.filter(isKeyConfig);
+      if (valid.length !== p.length) throw new Error('.secrets.json contains an invalid key entry');
+      parsed = valid;
     } catch (parseErr) {
       // D5: a corrupt .secrets.json used to be silently discarded
       // (`catch { parsed = [] }`) — every synced key vanished with no
       // trace (same pattern as jobs.ts). Preserve the corrupt file for
       // inspection and start from an empty persisted list.
-      const backup = `${SECRETS_FILE}.corrupt-${Date.now()}`;
-      await fs.rename(SECRETS_FILE, backup).catch((e) => { console.error('[secrets] Could not preserve corrupt .secrets.json as ' + backup + ':', e); });
+      const backup = `${SECRETS_FILE}.corrupt-${String(Date.now())}`;
+      await fs.rename(SECRETS_FILE, backup).catch((e: unknown) => { console.error('[secrets] Could not preserve corrupt .secrets.json as ' + backup + ':', e); });
       console.error(`[secrets] .secrets.json is corrupt JSON — preserved as ${backup}, starting with an empty persisted key list:`, parseErr);
       parsed = [];
     }
@@ -597,7 +707,7 @@ export async function loadSecrets(): Promise<KeyConfig[]> {
       // Migration write: a failure here is not fatal (the normalized list
       // is returned in memory and the migration retries on the next load),
       // but it must not fail silently — log it as an error.
-      await writeSecretsAtomic(parsed).catch((e) => { console.error('[secrets] Failed to persist normalized key models:', e); });
+      await writeSecretsAtomic(parsed).catch((e: unknown) => { console.error('[secrets] Failed to persist normalized key models:', e); });
     }
   } catch {
     parsed = []; // no secrets file yet — start empty
@@ -632,7 +742,7 @@ export async function loadSecrets(): Promise<KeyConfig[]> {
 // pattern), so a crash mid-write can never leave a half-written
 // .secrets.json behind for the next load to discard.
 async function writeSecretsAtomic(toSave: KeyConfig[]): Promise<void> {
-  const tmp = `${SECRETS_FILE}.tmp-${process.pid}`;
+  const tmp = `${SECRETS_FILE}.tmp-${String(process.pid)}`;
   await fs.writeFile(tmp, JSON.stringify(toSave, null, 2), 'utf-8');
   await fs.rename(tmp, SECRETS_FILE);
 }
@@ -798,7 +908,7 @@ export function selectBestKey(
 async function paceAndTrackKeyRound(
   trackedKey: KeyConfig | undefined,
   round: number,
-  sendEvent?: (data: any) => void
+  sendEvent?: SendEventFn
 ): Promise<void> {
   if (!trackedKey) return;
   const stats = getOrCreateStats(trackedKey.id);
@@ -812,7 +922,7 @@ async function paceAndTrackKeyRound(
     if (sendEvent) {
       sendEvent({
         type: 'action',
-        action: `⏱️ ${trackedKey.name}-এর ফ্রি RPM লিমিট (${stats.timestamps.length}/${rpmLimit}) বাঁচাতে ${(waitMs / 1000).toFixed(1)}s স্মার্ট পেসিং...`
+        action: `⏱️ ${trackedKey.name}-এর ফ্রি RPM লিমিট (${String(stats.timestamps.length)}/${String(rpmLimit)}) বাঁচাতে ${(waitMs / 1000).toFixed(1)}s স্মার্ট পেসিং...`
       });
     }
     await new Promise(resolve => setTimeout(resolve, waitMs));
@@ -872,7 +982,6 @@ export function recordKeyRateLimit(keyId: string, kind: RateLimitKind, retryAfte
   }
   if (errorMsg) {
     // Keep the provider detail in the log only via the caller; the UI shows limitLabel.
-    errorMsg;
   }
 }
 
@@ -906,9 +1015,9 @@ export async function testApiKey(
         });
         const latencyMs = Date.now() - start;
         const text = res.text || '';
-        return { success: true, latencyMs, message: `Connected (${targetModel}) in ${latencyMs}ms: ${text.trim().slice(0, 20)}` };
-      } catch (geminiErr: any) {
-        const rawMsg = geminiErr.message || '';
+        return { success: true, latencyMs, message: `Connected (${targetModel}) in ${String(latencyMs)}ms: ${text.trim().slice(0, 20)}` };
+      } catch (geminiErr: unknown) {
+        const rawMsg = errorMessage(geminiErr);
         // If AQ. key is a Vertex AI Express Mode key, also try vertexai: true before failing
         if (cleanKey.startsWith('AQ.') && /ACCESS_TOKEN_TYPE_UNSUPPORTED|API key not valid/i.test(rawMsg)) {
           try {
@@ -922,7 +1031,7 @@ export async function testApiKey(
               contents: 'Hi. Reply with only one word: OK'
             });
             const latencyMs = Date.now() - start;
-            return { success: true, latencyMs, message: `Connected via Vertex Express (${targetModel}) in ${latencyMs}ms: ${(vRes.text || '').trim().slice(0, 20)}` };
+            return { success: true, latencyMs, message: `Connected via Vertex Express (${targetModel}) in ${String(latencyMs)}ms: ${(vRes.text || '').trim().slice(0, 20)}` };
           } catch {
             // Fall through to helpful AQ. error diagnosis below
           }
@@ -962,8 +1071,8 @@ export async function testApiKey(
       });
       const latencyMs = Date.now() - start;
       if (!res.ok) {
-        const errorData = await res.json().catch(() => ({}));
-        const rawMsg = errorData.error?.message || `${provider} returned status ${res.status}`;
+        const errorData: unknown = await res.json().catch(() => ({}));
+        const rawMsg = strField(isRecord(errorData) ? errorData.error : undefined, 'message') || `${provider} returned status ${String(res.status)}`;
         if (provider === 'openrouter' && rawMsg.includes('User not found')) {
           return {
             success: false,
@@ -973,12 +1082,12 @@ export async function testApiKey(
         }
         return { success: false, latencyMs, message: rawMsg };
       }
-      return { success: true, latencyMs, message: `Connected to ${provider.toUpperCase()} (${targetModel}) in ${latencyMs}ms.` };
+      return { success: true, latencyMs, message: `Connected to ${provider.toUpperCase()} (${targetModel}) in ${String(latencyMs)}ms.` };
     }
 
     return { success: false, latencyMs: 0, message: `Unknown provider: ${provider}` };
-  } catch (err: any) {
-    return { success: false, latencyMs: Date.now() - start, message: err.message || 'Connection failed' };
+  } catch (err: unknown) {
+    return { success: false, latencyMs: Date.now() - start, message: errorMessage(err) || 'Connection failed' };
   }
 }
 
@@ -988,7 +1097,7 @@ export { autoDeployWebsiteFromText, prepareGeminiHistoryAndLastMessage } from ".
 export type ActionStepKind = 'thought' | 'command' | 'read' | 'edit' | 'build' | 'qc' | 'restart' | 'respond' | 'agent';
 
 export function emitActionStep(
-  sendEvent: (data: any) => void,
+  sendEvent: SendEventFn,
   kind: ActionStepKind,
   label: string,
   detail?: string,
@@ -1001,7 +1110,7 @@ export function emitActionStep(
     isError?: boolean;
   }
 ): string {
-  const stepId = options?.id || `step_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const stepId = options?.id || `step_${String(Date.now())}_${Math.random().toString(36).slice(2, 6)}`;
   sendEvent({
     type: "action_step",
     step: {
@@ -1020,9 +1129,16 @@ export function emitActionStep(
   return stepId;
 }
 
-function mapToolToActionStep(toolName: string, args: any): { kind: ActionStepKind; label: string; detail: string; filePath?: string } {
+function mapToolToActionStep(toolName: string, args: unknown): { kind: ActionStepKind; label: string; detail: string; filePath?: string } {
   let kind: ActionStepKind = 'command';
   let label = 'Ran command';
+
+  // Tool args arrive untyped (model JSON); narrow once, then read fields safely.
+  const argRecord: Record<string, unknown> | null = isRecord(args) ? args : null;
+  const filePathsValue: unknown = argRecord?.FilePaths;
+  const filePaths: unknown[] = Array.isArray(filePathsValue) ? filePathsValue : [];
+  const packageNamesValue: unknown = argRecord?.PackageNames;
+  const packageNamesText = Array.isArray(packageNamesValue) ? packageNamesValue.join(', ') : strField(argRecord, 'packageName');
 
   if (toolName === 'fileRead' || toolName === 'view_file') {
     kind = 'read';
@@ -1065,7 +1181,7 @@ function mapToolToActionStep(toolName: string, args: any): { kind: ActionStepKin
     label = 'Restarted dev server';
   } else if (toolName === 'manage_task') {
     kind = 'command';
-    label = `Managed background task (${args?.Action || 'status'})`;
+    label = `Managed background task (${strField(argRecord, 'Action') || 'status'})`;
   } else if (toolName === 'git_status' || toolName === 'git_diff') {
     kind = 'read';
     label = toolName === 'git_status' ? 'Checked git status' : 'Inspected git diff';
@@ -1077,10 +1193,10 @@ function mapToolToActionStep(toolName: string, args: any): { kind: ActionStepKin
     label = 'Generated image';
   } else if (toolName === 'code_execution_sandbox') {
     kind = 'command';
-    label = `Executed ${args?.Language || 'code'} in Sandbox`;
+    label = `Executed ${strField(argRecord, 'Language') || 'code'} in Sandbox`;
   } else if (toolName === 'read_multiple_files') {
     kind = 'read';
-    label = `Read ${(args?.FilePaths || []).length} files (Multi-File Context)`;
+    label = `Read ${String(filePaths.length)} files (Multi-File Context)`;
   } else if (toolName === 'compute_file_diff') {
     kind = 'read';
     label = 'Computed file diff';
@@ -1098,7 +1214,7 @@ function mapToolToActionStep(toolName: string, args: any): { kind: ActionStepKin
     label = 'Checked Agent Client Protocol';
   } else if (toolName === 'claw_prompt') {
     kind = 'command';
-    label = `Dispatched Claw prompt (${args?.role || 'agent'})`;
+    label = `Dispatched Claw prompt (${strField(argRecord, 'role') || 'agent'})`;
   } else if (toolName === 'omo_coordinate') {
     kind = 'agent';
     label = 'Orchestrated OmO Multi-Agent coordination';
@@ -1107,7 +1223,7 @@ function mapToolToActionStep(toolName: string, args: any): { kind: ActionStepKin
     label = 'Constructed OmX Execution Protocol';
   } else if (toolName === 'clawhip_router') {
     kind = 'command';
-    label = `Routed ClawHip event (${args?.action || 'stream'})`;
+    label = `Routed ClawHip event (${strField(argRecord, 'action') || 'stream'})`;
   } else if (toolName === 'lazycodex_runner') {
     kind = 'command';
     label = 'Executed LazyCodex autonomous engine';
@@ -1137,10 +1253,10 @@ function mapToolToActionStep(toolName: string, args: any): { kind: ActionStepKin
     label = 'Imported Figma design spec';
   } else if (toolName === 'focus_mode') {
     kind = 'edit';
-    label = `Focus Mode edit (${args?.cssSelector || 'target'})`;
+    label = `Focus Mode edit (${strField(argRecord, 'cssSelector') || 'target'})`;
   } else if (toolName === 'schedule') {
     kind = 'command';
-    label = `Scheduled background timer (${args?.DurationSeconds || 5}s)`;
+    label = `Scheduled background timer (${toDisplayString(argRecord?.DurationSeconds) || '5'}s)`;
   } else if (toolName === 'browser_goto') {
     kind = 'command';
     label = 'Opened live browser';
@@ -1159,31 +1275,31 @@ function mapToolToActionStep(toolName: string, args: any): { kind: ActionStepKin
   }
 
   const filePath =
-    args?.TargetFile ||
-    args?.AbsolutePath ||
-    args?.filePath ||
-    args?.DestinationPath ||
+    strField(argRecord, 'TargetFile') ||
+    strField(argRecord, 'AbsolutePath') ||
+    strField(argRecord, 'filePath') ||
+    strField(argRecord, 'DestinationPath') ||
     undefined;
 
   const detail =
     filePath ||
-    args?.SkillName ||
-    (Array.isArray(args?.FilePaths) ? args.FilePaths.join(', ') : '') ||
-    args?.Language ||
-    args?.Pattern ||
-    args?.CommandLine ||
-    args?.command ||
-    args?.query ||
-    args?.task ||
-    args?.goal ||
-    args?.prompt ||
-    args?.Prompt ||
-    args?.message ||
-    (Array.isArray(args?.PackageNames) ? args.PackageNames.join(', ') : args?.packageName) ||
-    args?.TaskId ||
-    args?.url ||
-    args?.text ||
-    args?.key ||
+    strField(argRecord, 'SkillName') ||
+    filePaths.join(', ') ||
+    strField(argRecord, 'Language') ||
+    strField(argRecord, 'Pattern') ||
+    strField(argRecord, 'CommandLine') ||
+    strField(argRecord, 'command') ||
+    strField(argRecord, 'query') ||
+    strField(argRecord, 'task') ||
+    strField(argRecord, 'goal') ||
+    strField(argRecord, 'prompt') ||
+    strField(argRecord, 'Prompt') ||
+    strField(argRecord, 'message') ||
+    packageNamesText ||
+    strField(argRecord, 'TaskId') ||
+    strField(argRecord, 'url') ||
+    strField(argRecord, 'text') ||
+    strField(argRecord, 'key') ||
     '';
 
   return { kind, label, detail, filePath };
@@ -1202,17 +1318,17 @@ const LIVE_VIEW_MAX_FRAME_BYTES = 150 * 1024;
 
 async function executeToolWithLiveEvents(
   callName: string,
-  callArgs: any,
-  sendEvent: (data: any) => void,
+  callArgs: unknown,
+  sendEvent: SendEventFn,
   execCtx: ToolExecutionContext
-): Promise<any> {
+): ReturnType<typeof executeServerTool> {
   // Drive budget: a browser-work turn that already used its actions must
   // summarize instead of looping forever on an uncooperative page.
   if (BROWSER_DRIVE_TOOLS.has(callName) && execCtx.browserWork && (execCtx.browserDriveSteps || 0) >= BROWSER_DRIVE_STEP_CAP) {
-    return { error: `BROWSER DRIVE BUDGET USED UP: ${BROWSER_DRIVE_STEP_CAP} browser actions already used this turn. Do NOT call another browser_* tool — summarize what happened in the browser so far and what is still left to do.` };
+    return { error: `BROWSER DRIVE BUDGET USED UP: ${String(BROWSER_DRIVE_STEP_CAP)} browser actions already used this turn. Do NOT call another browser_* tool — summarize what happened in the browser so far and what is still left to do.` };
   }
   const mapped = mapToolToActionStep(callName, callArgs);
-  const stepId = `step_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const stepId = `step_${String(Date.now())}_${Math.random().toString(36).slice(2, 7)}`;
   const startTime = Date.now();
 
   // Emit live "running" step immediately before execution
@@ -1223,7 +1339,9 @@ async function executeToolWithLiveEvents(
     filePath: mapped.filePath,
   });
 
-  let toolResult = await executeServerTool(
+  // Tool results arrive untyped (objects, strings, arrays); keep them
+  // `unknown` and narrow to a record only where a field is read.
+  let toolResult: unknown = await executeServerTool(
     callName,
     callArgs,
     (action) => { sendEvent({ type: "action", action }); },
@@ -1243,14 +1361,14 @@ async function executeToolWithLiveEvents(
   // parallel-written files into mutatedFiles / didMutateFiles, so the
   // verify-then-fix + reviewer gates check the merged result as today; the
   // existing branches below emit file_modified / preview_ready for them.
-  if (callName === 'omo_coordinate' && toolResult && !toolResult.error) {
-    const phases = (toolResult)?.coordinationPhases;
+  if (callName === 'omo_coordinate' && isRecord(toolResult) && !toolResult.error) {
+    const phases: unknown = toolResult.coordinationPhases;
     const planText = Array.isArray(phases)
-      ? phases.map((p: any) => String(p?.output || '')).join('\n')
+      ? phases.map((p: unknown) => toDisplayString(isRecord(p) ? p.output : undefined)).join('\n')
       : '';
     const pb = await tryRunParallelBuild({
       planText,
-      task: String(callArgs?.task || ''),
+      task: toDisplayString(isRecord(callArgs) ? callArgs.task : undefined),
       sessionId: execCtx.sessionId,
       execCtx,
       sendEvent,
@@ -1282,21 +1400,23 @@ async function executeToolWithLiveEvents(
   // the page looks like NOW and attach it FIRST to the tool result
   // (truncateToolOutput keeps the head, so it survives the cut). A failed
   // view never fails the turn — the tool result stands alone.
-  if (BROWSER_DRIVE_TOOLS.has(callName) && execCtx.browserWork && !toolResult?.error && toolResult?.success !== false) {
+  // Record view of the current tool result (null when it is not an object).
+  const toolRec: Record<string, unknown> | null = isRecord(toolResult) ? toolResult : null;
+  if (BROWSER_DRIVE_TOOLS.has(callName) && execCtx.browserWork && !toolRec?.error && toolRec?.success !== false) {
     execCtx.browserDriveSteps = (execCtx.browserDriveSteps || 0) + 1;
-    if ((execCtx.liveViewCount || 0) < LIVE_VIEW_MAX_PER_TURN && execCtx.liveSessionId && toolResult && typeof toolResult === 'object') {
+    if ((execCtx.liveViewCount || 0) < LIVE_VIEW_MAX_PER_TURN && execCtx.liveSessionId && toolRec) {
       try {
         const frame = await getLiveFrame(execCtx.liveSessionId);
-        const b64 = String(frame.image || '').replace(/^data:image\/\w+;base64,/, '');
+        const b64 = (frame.image || '').replace(/^data:image\/\w+;base64,/, '');
         const byteLen = Math.floor(b64.length * 0.75);
         if (b64 && byteLen <= LIVE_VIEW_MAX_FRAME_BYTES) {
           const view = await describeLiveView(b64, execCtx.browserWork.task);
           execCtx.liveViewCount = (execCtx.liveViewCount || 0) + 1;
-          if (view?.text) toolResult = { liveView: view.text.slice(0, 1200), ...toolResult };
+          if (view.text) toolResult = { liveView: view.text.slice(0, 1200), ...toolRec };
           // Per-agent usage: this live view used to drop its tokens
           // entirely (no ledger step). Provider-reported when present;
           // otherwise the image-token estimate, labelled as such.
-          if (view?.text && execCtx.usageLedger) {
+          if (view.text && execCtx.usageLedger) {
             addLlmStep(execCtx.usageLedger, { kind: 'vision', agent: 'vision', model: view.model, tier: costTierOfModel(view.model), promptTokens: view.usage?.prompt_tokens ?? 1000, completionTokens: view.usage?.completion_tokens ?? estimateTokens(view.text), estimated: !view.usage, note: 'live view after browser action' });
           }
         }
@@ -1305,19 +1425,21 @@ async function executeToolWithLiveEvents(
   }
 
   const durationSec = Math.max(0.1, Number(((Date.now() - startTime) / 1000).toFixed(1)));
-  const hasError = Boolean(toolResult?.error || toolResult?.success === false);
+  // Fresh record view: the vision block above may have replaced the result.
+  const resultRec: Record<string, unknown> | null = isRecord(toolResult) ? toolResult : null;
+  const hasError = Boolean(resultRec?.error || resultRec?.success === false);
 
   // Update the same step to "done" or "error"
   emitActionStep(
     sendEvent,
     mapped.kind,
     hasError ? `${mapped.label} (failed)` : mapped.label,
-    hasError ? String(toolResult?.error || toolResult?.message || mapped.detail).slice(0, 140) : mapped.detail,
+    hasError ? toDisplayString(resultRec?.error || resultRec?.message || mapped.detail).slice(0, 140) : mapped.detail,
     {
       id: stepId,
       status: hasError ? 'error' : 'done',
       toolName: callName,
-      filePath: toolResult?.cleanPath || mapped.filePath,
+      filePath: strField(toolResult, 'cleanPath') || mapped.filePath,
       durationSec,
       isError: hasError,
     }
@@ -1327,15 +1449,15 @@ async function executeToolWithLiveEvents(
   if (!hasError) {
     // Live browser: a browser_* tool opened/used a shared live session —
     // tell the frontend so the Browser tab can show its screencast.
-    if (toolResult?.liveSessionId) {
+    if (resultRec?.liveSessionId) {
       sendEvent({
         type: 'live_browser',
-        sessionId: toolResult.liveSessionId,
-        url: toolResult.liveSessionUrl || mapped.detail,
+        sessionId: resultRec.liveSessionId,
+        url: resultRec.liveSessionUrl || mapped.detail,
       });
     }
     if (['write_to_file', 'fileWrite', 'replace_file_content', 'fileEdit', 'multi_replace_file_content'].includes(callName)) {
-      const fp = (toolResult?.cleanPath || (toolResult?.path || mapped.filePath || '').replace(/^\/+/, '')).trim();
+      const fp = (strField(toolResult, 'cleanPath') || (strField(toolResult, 'path') || mapped.filePath || '').replace(/^\/+/, '')).trim();
       if (fp) {
         sendEvent({
           type: 'file_modified',
@@ -1347,37 +1469,38 @@ async function executeToolWithLiveEvents(
       const fp = (mapped.filePath || '').replace(/^\/+/, '').trim();
       if (fp) sendEvent({ type: 'file_modified', filePath: fp, action: 'deleted' });
     } else if (callName === 'move' || callName === 'moveFile') {
-      const fp = (callArgs?.DestinationPath || callArgs?.destinationPath || '').replace(/^\/+/, '').trim();
+      const fp = (strField(callArgs, 'DestinationPath') || strField(callArgs, 'destinationPath') || '').replace(/^\/+/, '').trim();
       if (fp) sendEvent({ type: 'file_modified', filePath: fp, action: 'moved' });
-    } else if (Array.isArray(toolResult?.modifiedFiles)) {
-      for (const fp of toolResult.modifiedFiles) {
+    } else if (resultRec && Array.isArray(resultRec.modifiedFiles)) {
+      const modifiedFiles: unknown[] = resultRec.modifiedFiles;
+      for (const fp of modifiedFiles) {
         sendEvent({ type: 'file_modified', filePath: fp, action: 'created' });
       }
     } else if (callName === 'deploy_firebase') {
       sendEvent({ type: 'file_modified', filePath: 'firestore.rules', action: 'edited' });
-    } else if (callName === 'cloudsql_update_schema' && toolResult?.schemaPath) {
-      const rel = path.relative(process.cwd(), toolResult.schemaPath);
+    } else if (callName === 'cloudsql_update_schema' && resultRec?.schemaPath) {
+      const rel = path.relative(process.cwd(), strField(resultRec, 'schemaPath') ?? '');
       sendEvent({ type: 'file_modified', filePath: rel || 'src/db/schema.ts', action: 'edited' });
     }
 
     // If an HTML website/PWA file was written/edited via tool, trigger Live Preview immediately!
-    if (toolResult?.previewUrl) {
+    if (resultRec?.previewUrl) {
       sendEvent({
         type: "action",
-        action: `✓ Live Preview updated (${toolResult.previewUrl})`,
+        action: `✓ Live Preview updated (${toDisplayString(resultRec.previewUrl)})`,
       });
       sendEvent({
         type: "preview_ready",
-        url: toolResult.previewUrl,
-        html: toolResult.deployedHtml,
+        url: resultRec.previewUrl,
+        html: resultRec.deployedHtml,
         sessionId: execCtx.sessionId,
         timestamp: Date.now(),
       });
     }
   }
 
-  if ((callName === "generateImage" || callName === "generate_image") && toolResult?.imageUrl) {
-    sendEvent({ type: "image", imageUrl: toolResult.imageUrl });
+  if ((callName === "generateImage" || callName === "generate_image") && resultRec?.imageUrl) {
+    sendEvent({ type: "image", imageUrl: resultRec.imageUrl });
   }
 
   return toolResult;
@@ -1413,27 +1536,27 @@ export function resolvePendingQuestion(
   clearTimeout(entry.timer);
   pendingQuestionResolvers.delete(questionId);
   entry.resolve({
-    answers: payload?.answers || {},
-    skipped: Boolean(payload?.skipped),
-    notes: payload?.notes || '',
+    answers: payload.answers || {},
+    skipped: Boolean(payload.skipped),
+    notes: payload.notes || '',
   });
   return true;
 }
 
 function extractAndStripTextToolCalls(rawText: string): {
-  calls: Array<{ name: string; args: any }>;
+  calls: Array<{ name: string; args: ToolCallArgs }>;
   cleanedText: string;
 } {
   if (!rawText) return { calls: [], cleanedText: '' };
 
-  const calls: Array<{ name: string; args: any }> = [];
+  const calls: Array<{ name: string; args: ToolCallArgs }> = [];
   let cleaned = rawText;
 
-  const pushParsedCall = (item: any) => {
-    if (!item || typeof item !== 'object') return;
-    const fnName = item.name || item.function?.name || item.tool;
+  const pushParsedCall = (item: unknown) => {
+    if (!isRecord(item)) return;
+    const fnName = strField(item, 'name') || strField(item.function, 'name') || strField(item, 'tool');
     if (!fnName || !KNOWN_TOOL_NAMES.has(fnName)) return;
-    let args = item.arguments ?? item.args ?? item.parameters ?? item.function?.arguments ?? {};
+    let args: unknown = item.arguments ?? item.args ?? item.parameters ?? (isRecord(item.function) ? item.function.arguments : undefined) ?? {};
     if (typeof args === 'string') {
       try {
         args = JSON.parse(args);
@@ -1441,25 +1564,25 @@ function extractAndStripTextToolCalls(rawText: string): {
         args = {};
       }
     }
-    calls.push({ name: fnName, args: args && typeof args === 'object' ? args : {} });
+    calls.push({ name: fnName, args: isRecord(args) ? args : {} });
   };
 
   const tryParseToolJsonBlock = (candidate: string): boolean => {
     const trimmed = candidate.trim();
     if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return false;
     try {
-      const parsed = JSON.parse(trimmed);
+      const parsed: unknown = JSON.parse(trimmed);
       if (Array.isArray(parsed)) {
         const before = calls.length;
         parsed.forEach(pushParsedCall);
         return calls.length > before;
       }
-      if (Array.isArray(parsed.tool_calls)) {
+      if (isRecord(parsed) && Array.isArray(parsed.tool_calls)) {
         const before = calls.length;
         parsed.tool_calls.forEach(pushParsedCall);
         return calls.length > before;
       }
-      if (parsed.name && KNOWN_TOOL_NAMES.has(parsed.name)) {
+      if (isRecord(parsed) && typeof parsed.name === 'string' && KNOWN_TOOL_NAMES.has(parsed.name)) {
         pushParsedCall(parsed);
         return true;
       }
@@ -1470,12 +1593,12 @@ function extractAndStripTextToolCalls(rawText: string): {
   };
 
   // 1. <tool_call>...</tool_call> or <function_call>...</function_call>
-  cleaned = cleaned.replace(/<(?:tool_call|function_call)>([\s\S]*?)<\/(?:tool_call|function_call)>/gi, (full, inner) => {
+  cleaned = cleaned.replace(/<(?:tool_call|function_call)>([\s\S]*?)<\/(?:tool_call|function_call)>/gi, (full: string, inner: string) => {
     return tryParseToolJsonBlock(inner) ? '' : full;
   });
 
   // 2. Fenced ```json ... ``` or ``json ... `` blocks containing tool_calls or single known tool object
-  cleaned = cleaned.replace(/`{2,3}(?:json)?\s*([\s\S]*?)`{2,3}/gi, (full, inner) => {
+  cleaned = cleaned.replace(/`{2,3}(?:json)?\s*([\s\S]*?)`{2,3}/gi, (full: string, inner: string) => {
     if (!inner.includes('"tool_calls"') && !inner.includes('"arguments"') && !inner.includes('"name"')) {
       return full;
     }
