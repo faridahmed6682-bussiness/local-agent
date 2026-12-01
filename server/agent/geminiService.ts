@@ -11,7 +11,7 @@ import { getSkillByName, listAllSkillsSummary, CODING_SKILLS_REGISTRY } from "./
 import { nexusTools, executeNexusTool, NEXUS_TOOL_NAMES } from "./nexusTools.ts";
 import { addFirebaseToProject, deployFirebaseHosting } from "./firebaseConnect.ts";
 import { readUserMemory, appendUserMemory } from "./memory.ts";
-import { readLessons, recordLesson } from "./lessons.ts";
+import { recordLesson } from "./lessons.ts";
 import { createJob } from "./jobs.ts";
 import { chatOnce, cheapChain } from "./llmClient.ts";
 import { loadStore, saveStoreSoon, newId } from "./nexusStore.ts";
@@ -83,6 +83,74 @@ export interface ToolExecutionContext {
 const execPromise = promisify(exec);
 const execFilePromise = promisify(execFile);
 
+// --- Unknown/JSON narrowing helpers (ESLint strict typing) -----------------
+// Tool args, exec errors and parsed JSON arrive untyped; these narrow them
+// with real runtime checks instead of `as` casts, so unsafe member access
+// never leaks into the code. (Mirrors the helpers in apiOrchestrator.ts;
+// `errorText` is used here instead of `errorMessage` because this file
+// already has a `runDebugErrorAnalysis(errorMessage?: string)` parameter
+// that would shadow a helper of that name.)
+
+/** Narrow an `unknown` value to a string-keyed record. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+/** The named string field of an unknown value, or `undefined` when absent / not a string. */
+function strField(value: unknown, key: string): string | undefined {
+  if (!isRecord(value)) return undefined;
+  const field: unknown = value[key];
+  return typeof field === 'string' ? field : undefined;
+}
+
+/** The named number field of an unknown value, or `undefined` when absent / not a number. */
+function numField(value: unknown, key: string): number | undefined {
+  if (!isRecord(value)) return undefined;
+  const field: unknown = value[key];
+  return typeof field === 'number' ? field : undefined;
+}
+
+/** The named string-array field of an unknown value, or `undefined` when absent / not an all-string array. */
+function strArrayField(value: unknown, key: string): string[] | undefined {
+  if (!isRecord(value)) return undefined;
+  const field: unknown = value[key];
+  if (!Array.isArray(field)) return undefined;
+  const out: string[] = [];
+  for (const v of field) {
+    if (typeof v !== 'string') return undefined;
+    out.push(v);
+  }
+  return out;
+}
+
+/** String form of an unknown value for display: `Error.message`, a
+ * `{ message }` object's message, strings as-is, numbers/booleans
+ * stringified, anything else ''. */
+function errorText(err: unknown): string {
+  if (isRecord(err)) {
+    const m = err.message;
+    if (typeof m === 'string' && m) return m;
+    if (typeof m === 'number' || typeof m === 'boolean' || typeof m === 'bigint') return String(m);
+  }
+  if (typeof err === 'string') return err;
+  if (err instanceof Error) return err.message || err.name;
+  if (typeof err === 'number' || typeof err === 'boolean' || typeof err === 'bigint') return String(err);
+  return '';
+}
+
+/** Trimmed string field of an exec error (stdout/stderr), or '' when absent / not a string. */
+function execText(err: unknown, key: string): string {
+  const text = strField(err, key);
+  return text === undefined ? '' : text.trim();
+}
+
+/** Exit code of an exec error (a number, or a string signal name), or 1 when absent / falsy. */
+function execExitCode(err: unknown): number | string {
+  if (!isRecord(err)) return 1;
+  const code: unknown = err.code;
+  return (typeof code === 'number' || typeof code === 'string') && code ? code : 1;
+}
+
 interface BackgroundTask {
   id: string;
   command: string;
@@ -98,9 +166,16 @@ interface BackgroundTask {
 const backgroundTasks = new Map<string, BackgroundTask>();
 
 export function listBackgroundTasks() {
-  return Array.from(backgroundTasks.values()).map(({ process: _p, ...rest }) => ({
-    ...rest,
-    outputTail: rest.output.slice(-2000),
+  return Array.from(backgroundTasks.values()).map((task) => ({
+    id: task.id,
+    command: task.command,
+    cwd: task.cwd,
+    status: task.status,
+    startedAt: task.startedAt,
+    finishedAt: task.finishedAt,
+    exitCode: task.exitCode,
+    output: task.output,
+    outputTail: task.output.slice(-2000),
   }));
 }
 
@@ -131,14 +206,12 @@ export function manageBackgroundTask(action: 'list' | 'status' | 'kill' | 'send_
     }
     return { success: true, id: task.id, status: task.status };
   }
-  if (action === 'send_input') {
-    if (!task.process || !task.process.stdin || task.status !== 'running') {
-      return { error: `Task ${taskId} is not running or does not accept stdin` };
-    }
-    task.process.stdin.write((input || '') + '\n');
-    return { success: true, id: task.id, message: 'Input sent to running task' };
+  // 'send_input' is the only remaining action.
+  if (!task.process || !task.process.stdin || task.status !== 'running') {
+    return { error: `Task ${taskId} is not running or does not accept stdin` };
   }
-  return { error: `Unsupported action: ${action}` };
+  task.process.stdin.write((input || '') + '\n');
+  return { success: true, id: task.id, message: 'Input sent to running task' };
 }
 
 // Lazy Server-Side Gemini client
@@ -335,7 +408,7 @@ const readSkillTool: FunctionDeclaration = {
   // FIX (2026-11-27): the skill list was hardcoded (32 names) and went stale
   // whenever a skill was added. It is now generated from the registry, so
   // the model always sees the real, current list.
-  description: `Read specialized coding skill documentation before building or migrating. There are ${CODING_SKILLS_REGISTRY.length} skills in the registry (${CODING_SKILLS_REGISTRY.map((s) => s.name).join(', ')}). Call with a skill name to load its full instructions, or 'list' to list all skills.`,
+  description: `Read specialized coding skill documentation before building or migrating. There are ${String(CODING_SKILLS_REGISTRY.length)} skills in the registry (${CODING_SKILLS_REGISTRY.map((s) => s.name).join(', ')}). Call with a skill name to load its full instructions, or 'list' to list all skills.`,
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -1114,7 +1187,7 @@ export async function runCodeInSandbox(
 ): Promise<{ success: boolean; language: string; stdout: string; stderr: string; exitCode: number; durationMs: number }> {
   const lang = (language || 'javascript').toLowerCase();
   const safeTimeout = Math.min(Math.max(timeoutMs || 10000, 1000), 15000);
-  const sandboxDir = path.join('/tmp', `nexus_sandbox_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
+  const sandboxDir = path.join('/tmp', `nexus_sandbox_${String(Date.now())}_${Math.random().toString(36).slice(2, 7)}`);
   const startedAt = Date.now();
 
   try {
@@ -1148,13 +1221,13 @@ export async function runCodeInSandbox(
         exitCode: 0,
         durationMs: Date.now() - startedAt,
       };
-    } catch (execErr: any) {
+    } catch (execErr: unknown) {
       return {
         success: false,
         language: lang,
-        stdout: execErr.stdout ? execErr.stdout.trim() : '',
-        stderr: execErr.stderr ? execErr.stderr.trim() : (execErr.message || 'Sandbox execution failed'),
-        exitCode: typeof execErr.code === 'number' ? execErr.code : 1,
+        stdout: execText(execErr, 'stdout'),
+        stderr: execText(execErr, 'stderr') || errorText(execErr) || 'Sandbox execution failed',
+        exitCode: isRecord(execErr) && typeof execErr.code === 'number' ? execErr.code : 1,
         durationMs: Date.now() - startedAt,
       };
     }
@@ -1169,9 +1242,9 @@ export async function runDebugErrorAnalysis(errorMessage?: string, targetFile?: 
   try {
     const { stdout } = await execPromise('npx tsc --noEmit', { cwd: process.cwd(), timeout: 15000 });
     tscOutput = stdout.trim() || 'No TypeScript compiler errors.';
-  } catch (err: any) {
+  } catch (err: unknown) {
     tscStatus = 'errors_found';
-    tscOutput = (err.stdout || err.stderr || err.message || '').trim().slice(0, 6000);
+    tscOutput = (strField(err, 'stdout') || strField(err, 'stderr') || strField(err, 'message') || '').trim().slice(0, 6000);
   }
 
   let filePreview: string | null = null;
@@ -1180,11 +1253,11 @@ export async function runDebugErrorAnalysis(errorMessage?: string, targetFile?: 
       const { abs, relative } = resolveSafePath(targetFile);
       if (isPathInside(process.cwd(), abs) && !isSecretRelativePath(relative)) {
         const content = await fs.readFile(abs, 'utf-8');
-        const lines = content.split('\n').slice(0, 120).map((l, i) => `${i + 1}: ${l}`).join('\n');
+        const lines = content.split('\n').slice(0, 120).map((l, i) => `${String(i + 1)}: ${l}`).join('\n');
         filePreview = `File /${relative} (first 120 lines):\n${lines}`;
       }
-    } catch (e: any) {
-      filePreview = `Could not inspect ${targetFile}: ${e.message}`;
+    } catch (e: unknown) {
+      filePreview = `Could not inspect ${targetFile}: ${errorText(e)}`;
     }
   }
 
@@ -1204,21 +1277,21 @@ export async function runDebugErrorAnalysis(errorMessage?: string, targetFile?: 
 // ============================================================================
 
 export async function runClawDoctor(runNetworkCheck: boolean = false) {
-  const checks: Array<{ name: string; status: 'ok' | 'warn' | 'error'; message: string; details?: any }> = [];
+  const checks: Array<{ name: string; status: 'ok' | 'warn' | 'error'; message: string; details?: unknown }> = [];
 
   // 1. Node.js runtime
   try {
     const { stdout } = await execPromise('node -v');
     checks.push({ name: 'Node.js Runtime', status: 'ok', message: stdout.trim() });
-  } catch (e: any) {
-    checks.push({ name: 'Node.js Runtime', status: 'error', message: e.message });
+  } catch (e: unknown) {
+    checks.push({ name: 'Node.js Runtime', status: 'error', message: errorText(e) });
   }
 
   // 2. Python3 runtime
   try {
     const { stdout } = await execPromise('python3 --version');
     checks.push({ name: 'Python3 Sandbox', status: 'ok', message: stdout.trim() });
-  } catch (e: any) {
+  } catch {
     checks.push({ name: 'Python3 Sandbox', status: 'warn', message: 'python3 binary not found in PATH' });
   }
 
@@ -1227,15 +1300,15 @@ export async function runClawDoctor(runNetworkCheck: boolean = false) {
     const { stdout: gitVer } = await execPromise('git --version');
     const { stdout: branch } = await execPromise('git rev-parse --abbrev-ref HEAD').catch(() => ({ stdout: 'main' }));
     checks.push({ name: 'Git Version Control', status: 'ok', message: `${gitVer.trim()} (branch: ${branch.trim()})` });
-  } catch (e: any) {
-    checks.push({ name: 'Git Version Control', status: 'warn', message: e.message });
+  } catch (e: unknown) {
+    checks.push({ name: 'Git Version Control', status: 'warn', message: errorText(e) });
   }
 
   // 4. TSX binary
   try {
     const { stdout } = await execPromise('npx tsx -v');
     checks.push({ name: 'TSX TypeScript Runner', status: 'ok', message: stdout.trim() });
-  } catch (e: any) {
+  } catch {
     checks.push({ name: 'TSX TypeScript Runner', status: 'warn', message: 'npx tsx not found' });
   }
 
@@ -1246,36 +1319,36 @@ export async function runClawDoctor(runNetworkCheck: boolean = false) {
   checks.push({
     name: 'Process Memory & Uptime',
     status: rssMb > 400 ? 'warn' : 'ok',
-    message: `Heap: ${heapMb}MB, RSS: ${rssMb}MB, Uptime: ${Math.round(process.uptime())}s`,
+    message: `Heap: ${String(heapMb)}MB, RSS: ${String(rssMb)}MB, Uptime: ${String(Math.round(process.uptime()))}s`,
   });
 
   // 6. Port & Server Status
   checks.push({
     name: 'Dev Server Port Binding',
     status: 'ok',
-    message: `Server active on 0.0.0.0:${process.env.PORT || 3000} (PID: ${process.pid})`,
+    message: `Server active on 0.0.0.0:${String(process.env.PORT || 3000)} (PID: ${String(process.pid)})`,
   });
 
   // 7. API Keys Pool
   let storedKeysCount = 0;
   try {
-    const secrets = await fs.readFile(path.resolve(process.cwd(), '.secrets.json'), 'utf-8').then(JSON.parse).catch(() => []);
+    const secrets: unknown = await fs.readFile(path.resolve(process.cwd(), '.secrets.json'), 'utf-8').then((text: string): unknown => JSON.parse(text) as unknown).catch(() => []);
     storedKeysCount = Array.isArray(secrets) ? secrets.length : 0;
-  } catch {}
+  } catch { /* .secrets.json unreadable — key pool stays empty */ }
   const hasEnvKey = Boolean(process.env.GEMINI_API_KEY);
   checks.push({
     name: 'API Key Pool & Providers',
     status: (storedKeysCount > 0 || hasEnvKey) ? 'ok' : 'warn',
-    message: `Stored Keys: ${storedKeysCount}, Primary Studio Env: ${hasEnvKey ? 'Present' : 'Not Set'}`,
+    message: `Stored Keys: ${String(storedKeysCount)}, Primary Studio Env: ${hasEnvKey ? 'Present' : 'Not Set'}`,
   });
 
   // 8. Outbound connectivity if requested
   if (runNetworkCheck) {
     try {
       const pingRes = await fetch('https://www.google.com', { signal: AbortSignal.timeout(3000) });
-      checks.push({ name: 'Outbound Network Connectivity', status: pingRes.ok ? 'ok' : 'warn', message: `Status: ${pingRes.status}` });
-    } catch (e: any) {
-      checks.push({ name: 'Outbound Network Connectivity', status: 'warn', message: e.message });
+      checks.push({ name: 'Outbound Network Connectivity', status: pingRes.ok ? 'ok' : 'warn', message: `Status: ${String(pingRes.status)}` });
+    } catch (e: unknown) {
+      checks.push({ name: 'Outbound Network Connectivity', status: 'warn', message: errorText(e) });
     }
   }
 
@@ -1294,6 +1367,10 @@ export async function runClawDoctor(runNetworkCheck: boolean = false) {
 }
 
 export async function getClawStatus() {
+  // Kept async: the claw_* cases in executeServerTool await this, so the
+  // Promise return type is part of the contract. This resolved await only
+  // satisfies require-await; the result itself is fully synchronous.
+  await Promise.resolve();
   const mem = process.memoryUsage();
   return {
     harness: 'Nexus / UltraWorkers Claw Code Harness',
@@ -1337,12 +1414,15 @@ export function getClawAcpInfo(action: string = 'status') {
       multiAgentCoordination: { omo: true, omx: true, clawhip: true },
     },
     transport: 'sse + json-rpc',
-    activeSession: `acp_${Date.now()}`,
+    activeSession: `acp_${String(Date.now())}`,
     registeredToolsCount: serverTools.length,
   };
 }
 
 export async function runClawPrompt(prompt: string, role: string = 'developer', dryRun: boolean = false) {
+  // Kept async: the claw_* cases in executeServerTool await this — see
+  // getClawStatus for why the resolved await below exists.
+  await Promise.resolve();
   return {
     harness: 'claw prompt',
     timestamp: Date.now(),
@@ -1381,7 +1461,8 @@ export async function runOmoCoordinate(
   let workspaceSnapshot = '';
   try {
     const pkgRaw = await fs.readFile(path.resolve(process.cwd(), 'package.json'), 'utf-8').catch(() => '');
-    const pkgName = pkgRaw ? JSON.parse(pkgRaw).name : 'workspace';
+    const pkg: unknown = pkgRaw ? (JSON.parse(pkgRaw) as unknown) : null;
+    const pkgName = isRecord(pkg) && typeof pkg.name === 'string' ? pkg.name : 'workspace';
     const topEntries = await fs.readdir(process.cwd(), { withFileTypes: true });
     const topList = topEntries
       .filter(e => !['node_modules', '.git', 'dist'].includes(e.name))
@@ -1389,7 +1470,7 @@ export async function runOmoCoordinate(
       .slice(0, 30)
       .join(', ');
     workspaceSnapshot = `Project: ${pkgName}\nTop-level entries: ${topList}`;
-  } catch {}
+  } catch { /* workspace snapshot is best-effort — the static plan still works */ }
 
   // ONE planner sub-call on the cheap chain (cheapChain() — live-verified
   // cheap seeds + auto:fast floor, never Hydrogen, never a hardcoded model
@@ -1409,8 +1490,8 @@ export async function runOmoCoordinate(
       maxTokens: OMO_PLAN_MAX_TOKENS,
       timeoutMs: OMO_PLAN_TIMEOUT_MS,
     });
-    planText = text?.trim() || null;
-    if (planText) console.log(`[OmO] planner call used cheap model ${model} (max_tokens=${OMO_PLAN_MAX_TOKENS})`);
+    planText = text.trim() || null;
+    if (planText) console.log(`[OmO] planner call used cheap model ${model} (max_tokens=${String(OMO_PLAN_MAX_TOKENS)})`);
     // Per-agent usage: the planner call used to drop its usage entirely
     // (only {text, model} were kept). Record it on the turn ledger when
     // the orchestrator threaded one through execCtx — kind 'plan', agent
@@ -1443,7 +1524,7 @@ export async function runOmoCoordinate(
   const phases: Array<{ agent: string; role: string; status: string; output: string }> = [];
 
   // Phase 1: Architect Agent
-  const archStepId = `omo_arch_${Date.now()}`;
+  const archStepId = `omo_arch_${String(Date.now())}`;
   const archStart = Date.now();
   execCtx?.onAgentStep?.({
     id: archStepId,
@@ -1471,7 +1552,7 @@ export async function runOmoCoordinate(
   });
 
   // Phase 2: Executor Agent
-  const execStepId = `omo_exec_${Date.now()}`;
+  const execStepId = `omo_exec_${String(Date.now())}`;
   const execStart = Date.now();
   execCtx?.onAgentStep?.({
     id: execStepId,
@@ -1504,7 +1585,7 @@ export async function runOmoCoordinate(
   });
 
   // Phase 3: Reviewer Agent (runs real baseline tsc check)
-  const revStepId = `omo_rev_${Date.now()}`;
+  const revStepId = `omo_rev_${String(Date.now())}`;
   const revStart = Date.now();
   execCtx?.onAgentStep?.({
     id: revStepId,
@@ -1518,9 +1599,9 @@ export async function runOmoCoordinate(
   let tscSummary = 'TypeScript check clean (0 errors).';
   try {
     await execPromise('npx tsc --noEmit', { cwd: process.cwd(), timeout: 15000 });
-  } catch (err: any) {
+  } catch (err: unknown) {
     tscClean = false;
-    tscSummary = (err.stdout || err.stderr || err.message || 'TS errors detected').trim().slice(0, 400);
+    tscSummary = (strField(err, 'stdout') || strField(err, 'stderr') || strField(err, 'message') || 'TS errors detected').trim().slice(0, 400);
   }
 
   const reviewerOutput = `Baseline tsc --noEmit: ${tscClean ? 'CLEAN' : 'ISSUES FOUND'} (${tscSummary}). Post-edit verification will re-run compile_applet + lint_applet before final report.`;
@@ -1551,6 +1632,9 @@ export async function runOmoCoordinate(
 }
 
 export async function runOmxProtocol(goal: string, targetStack: string = 'React 19 + TypeScript + Vite + Tailwind v4 + Express') {
+  // Kept async: the claw_* cases in executeServerTool await this — see
+  // getClawStatus for why the resolved await below exists.
+  await Promise.resolve();
   return {
     protocol: 'OmX (oh-my-codex) Structured Execution Protocol',
     goal,
@@ -1595,22 +1679,22 @@ interface ClawHipEvent {
   timestamp: number;
   eventType: string;
   message: string;
-  metadata?: any;
+  metadata?: unknown;
 }
 const clawHipEventBuffer: ClawHipEvent[] = [];
 
-export function routeClawHipEvent(action: string = 'list', eventType?: string, message?: string, metadata?: any) {
+export function routeClawHipEvent(action: string = 'list', eventType?: string, message?: string, metadata?: unknown) {
   if (action === 'clear') {
     clawHipEventBuffer.length = 0;
     return { success: true, count: 0 };
   }
   if (action === 'emit' && message) {
     const event: ClawHipEvent = {
-      id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      id: `ev_${String(Date.now())}_${Math.random().toString(36).slice(2, 6)}`,
       timestamp: Date.now(),
       eventType: eventType || 'agent_milestone',
       message,
-      metadata: typeof metadata === 'string' ? JSON.parse(metadata) : metadata,
+      metadata: typeof metadata === 'string' ? (JSON.parse(metadata) as unknown) : metadata,
     };
     clawHipEventBuffer.unshift(event);
     if (clawHipEventBuffer.length > 100) clawHipEventBuffer.pop();
@@ -1625,14 +1709,14 @@ export function routeClawHipEvent(action: string = 'list', eventType?: string, m
 
 export async function runLazyCodex(task: string, targetFiles: string[] = [], maxIterations: number = 3) {
   let status = 'in_progress';
-  let tscResult: any = null;
+  let tscResult: { clean: boolean; output: string } = { clean: false, output: '' };
 
   try {
     const { stdout } = await execPromise('npx tsc --noEmit', { cwd: process.cwd(), timeout: 15000 });
     tscResult = { clean: true, output: stdout.trim() || 'No compiler errors' };
     status = 'clean';
-  } catch (err: any) {
-    tscResult = { clean: false, output: (err.stdout || err.stderr || err.message || '').trim().slice(0, 3000) };
+  } catch (err: unknown) {
+    tscResult = { clean: false, output: (strField(err, 'stdout') || strField(err, 'stderr') || strField(err, 'message') || '').trim().slice(0, 3000) };
     status = 'diagnostics_ready';
   }
 
@@ -1698,29 +1782,33 @@ function isPathInside(dir: string, target: string): boolean {
 // Server-side tool executor
 export async function executeServerTool(
   name: string,
-  args: any,
+  args: unknown,
   onAction?: (action: string) => void,
   execCtx?: ToolExecutionContext
-): Promise<any> {
+): Promise<unknown> {
+  // Tool args arrive from the model as untyped JSON — narrow once here;
+  // every use below reads a typed field off `toolArgs`.
+  const toolArgs: Record<string, unknown> = isRecord(args) ? args : {};
   if (onAction) {
+    const packageNames = strArrayField(toolArgs, 'PackageNames') ?? [strField(toolArgs, 'packageName')].filter((s): s is string => typeof s === 'string');
     const actionMap: Record<string, string> = {
-      'read_skill': `Loading skill: ${args.SkillName || 'list'}...`,
+      'read_skill': `Loading skill: ${strField(toolArgs, 'SkillName') || 'list'}...`,
       'analyze_project': `Analyzing workspace structure & dependencies...`,
-      'grep_search': `Searching code for "${args.Pattern}"...`,
-      'find_by_name': `Finding files matching "${args.Pattern}"...`,
-      'view_file': `Reading ${args.AbsolutePath || args.filePath || 'file'}...`,
-      'fileRead': `Reading ${args.filePath || args.AbsolutePath || 'file'}...`,
-      'write_to_file': `Writing ${args.TargetFile || args.filePath || 'file'}...`,
-      'fileWrite': `Writing ${args.filePath || args.TargetFile || 'file'}...`,
-      'replace_file_content': `Editing ${args.TargetFile || args.filePath || 'file'}...`,
-      'fileEdit': `Editing ${args.filePath || args.TargetFile || 'file'}...`,
-      'multi_replace_file_content': `Batch editing ${args.TargetFile || 'file'}...`,
-      'list_dir': `Listing directory ${args.DirectoryPath || args.dirPath || '.'}...`,
-      'listDir': `Listing directory ${args.dirPath || args.DirectoryPath || '.'}...`,
-      'run_command': `Running: ${args.CommandLine || args.command}...`,
-      'manage_task': `Managing background task (${args.Action})...`,
-      'bash': `Running: ${args.command || args.CommandLine}...`,
-      'install_applet_package': `Installing npm packages: ${(args.PackageNames || [args.packageName]).join(', ')}...`,
+      'grep_search': `Searching code for "${strField(toolArgs, 'Pattern') || ''}"...`,
+      'find_by_name': `Finding files matching "${strField(toolArgs, 'Pattern') || ''}"...`,
+      'view_file': `Reading ${strField(toolArgs, 'AbsolutePath') || strField(toolArgs, 'filePath') || 'file'}...`,
+      'fileRead': `Reading ${strField(toolArgs, 'filePath') || strField(toolArgs, 'AbsolutePath') || 'file'}...`,
+      'write_to_file': `Writing ${strField(toolArgs, 'TargetFile') || strField(toolArgs, 'filePath') || 'file'}...`,
+      'fileWrite': `Writing ${strField(toolArgs, 'filePath') || strField(toolArgs, 'TargetFile') || 'file'}...`,
+      'replace_file_content': `Editing ${strField(toolArgs, 'TargetFile') || strField(toolArgs, 'filePath') || 'file'}...`,
+      'fileEdit': `Editing ${strField(toolArgs, 'filePath') || strField(toolArgs, 'TargetFile') || 'file'}...`,
+      'multi_replace_file_content': `Batch editing ${strField(toolArgs, 'TargetFile') || 'file'}...`,
+      'list_dir': `Listing directory ${strField(toolArgs, 'DirectoryPath') || strField(toolArgs, 'dirPath') || '.'}...`,
+      'listDir': `Listing directory ${strField(toolArgs, 'dirPath') || strField(toolArgs, 'DirectoryPath') || '.'}...`,
+      'run_command': `Running: ${strField(toolArgs, 'CommandLine') || strField(toolArgs, 'command') || ''}...`,
+      'manage_task': `Managing background task (${strField(toolArgs, 'Action') || ''})...`,
+      'bash': `Running: ${strField(toolArgs, 'command') || strField(toolArgs, 'CommandLine') || ''}...`,
+      'install_applet_package': `Installing npm packages: ${packageNames.join(', ')}...`,
       'install_applet_dependencies': `Installing all package.json dependencies...`,
       'compile_applet': `Compiling applet & verifying build...`,
       'compileProject': `Compiling applet & verifying build...`,
@@ -1728,33 +1816,33 @@ export async function executeServerTool(
       'lintProject': `Linting codebase for errors...`,
       'restart_dev_server': `Refreshing dev server...`,
       'restartServer': `Refreshing dev server...`,
-      'delete_file': `Deleting ${args.TargetFile || args.filePath}...`,
-      'delete_dir': `Deleting directory ${args.DirectoryPath}...`,
-      'move': `Moving ${args.SourcePath} to ${args.DestinationPath}...`,
+      'delete_file': `Deleting ${strField(toolArgs, 'TargetFile') || strField(toolArgs, 'filePath') || ''}...`,
+      'delete_dir': `Deleting directory ${strField(toolArgs, 'DirectoryPath') || ''}...`,
+      'move': `Moving ${strField(toolArgs, 'SourcePath') || ''} to ${strField(toolArgs, 'DestinationPath') || ''}...`,
       'git_status': `Checking git status...`,
       'git_diff': `Inspecting git diff...`,
       'detect_secrets': `Scanning codebase for hardcoded secrets...`,
-      'code_execution_sandbox': `Running ${args.Language || 'code'} in isolated sandbox...`,
-      'read_multiple_files': `Reading ${(args.FilePaths || []).length} files for multi-file context...`,
-      'compute_file_diff': `Computing diff for ${args.TargetFile || 'file'}...`,
+      'code_execution_sandbox': `Running ${strField(toolArgs, 'Language') || 'code'} in isolated sandbox...`,
+      'read_multiple_files': `Reading ${String((strArrayField(toolArgs, 'FilePaths') ?? []).length)} files for multi-file context...`,
+      'compute_file_diff': `Computing diff for ${strField(toolArgs, 'TargetFile') || 'file'}...`,
       'debug_error_analysis': `Analyzing errors & diagnostics...`,
       'claw_doctor': `Claw Doctor: running environment, port, memory & API health check...`,
       'claw_status': `Claw Status: inspecting harness session & active tasks...`,
       'claw_acp': `Claw ACP: checking Agent Client Protocol capabilities...`,
-      'claw_prompt': `Claw Prompt: dispatching directive (${args.role || 'developer'})...`,
+      'claw_prompt': `Claw Prompt: dispatching directive (${strField(toolArgs, 'role') || 'developer'})...`,
       'omo_coordinate': `OmO: orchestrating multi-agent coordination (Architect -> Executor -> Reviewer)...`,
       'omx_protocol': `OmX: constructing structured 3-phase execution protocol...`,
-      'clawhip_router': `ClawHip: routing event (${args.action} - ${args.eventType || 'stream'})...`,
+      'clawhip_router': `ClawHip: routing event (${strField(toolArgs, 'action') || ''} - ${strField(toolArgs, 'eventType') || 'stream'})...`,
       'lazycodex_runner': `LazyCodex: running autonomous iterative code engine...`,
-      'search_web': `Searching: ${args.query}...`,
-      'webSearch': `Searching: ${args.query}...`,
-      'generate_image': `Generating image: ${args.Prompt || args.prompt}...`,
-      'generateImage': `Generating image: ${args.prompt || args.Prompt}...`,
+      'search_web': `Searching: ${strField(toolArgs, 'query') || ''}...`,
+      'webSearch': `Searching: ${strField(toolArgs, 'query') || ''}...`,
+      'generate_image': `Generating image: ${strField(toolArgs, 'Prompt') || strField(toolArgs, 'prompt') || ''}...`,
+      'generateImage': `Generating image: ${strField(toolArgs, 'prompt') || strField(toolArgs, 'Prompt') || ''}...`,
       'ask_question': `Asking clarifying questions...`,
-      'verify_live_preview': `Verifying live preview (${args.targetUrl || '/projects/index.html'})...`,
-      'webFetch': `Fetching ${args.url}...`,
+      'verify_live_preview': `Verifying live preview (${strField(toolArgs, 'targetUrl') || '/projects/index.html'})...`,
+      'webFetch': `Fetching ${strField(toolArgs, 'url') || ''}...`,
       'plan': `Creating execution plan...`,
-      'save_memory': `Saving memory: ${args.Fact || ''}...`,
+      'save_memory': `Saving memory: ${strField(toolArgs, 'Fact') || ''}...`,
       'read_memory': `Reading user memory...`,
       'save_lesson': `Recording lesson...`,
       'queue_job': `Queuing background job...`,
@@ -1769,13 +1857,13 @@ export async function executeServerTool(
       'browse_vision': `Checking page visually...`,
       'local_rag': `Searching project knowledge...`,
       'vector_store': `Searching vector store...`,
-      'web_search': `Searching the web: ${args.query || args.q || ''}...`,
-      'read_page': `Reading page ${args.url || ''}...`,
+      'web_search': `Searching the web: ${strField(toolArgs, 'query') || strField(toolArgs, 'q') || ''}...`,
+      'read_page': `Reading page ${strField(toolArgs, 'url') || ''}...`,
       'generate_image_pollinations': `Generating image (Pollinations, free)...`,
-      'desh_api': `Bangladesh helper: ${args.command || args.subcommand || ''}...`,
+      'desh_api': `Bangladesh helper: ${strField(toolArgs, 'command') || strField(toolArgs, 'subcommand') || ''}...`,
       'public_api_discovery': `Looking up public APIs...`,
       'free_tier_directory': `Looking up free tiers...`,
-      'file_grep': `Grepping files for \"${args.pattern || args.query || ''}\"...`,
+      'file_grep': `Grepping files for "${strField(toolArgs, 'pattern') || strField(toolArgs, 'query') || ''}"...`,
     };
     onAction(actionMap[name] || `Executing ${name}...`);
   }
@@ -1786,13 +1874,13 @@ export async function executeServerTool(
     // the switch below: the switch's `default:` case would otherwise return
     // a fake "Tool executed" for a name it does not know.
     if (NEXUS_TOOL_NAMES.has(name)) {
-      return executeNexusTool(name, args, execCtx);
+      return await executeNexusTool(name, toolArgs, execCtx);
     }
 
     switch (name) {
       case 'view_file':
       case 'fileRead': {
-        const targetPath = args.AbsolutePath || args.filePath;
+        const targetPath = strField(toolArgs, 'AbsolutePath') || strField(toolArgs, 'filePath');
         if (!targetPath) return { error: "Path is required" };
         const { abs, relative, isSecret } = resolveSafePath(targetPath);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
@@ -1804,20 +1892,22 @@ export async function executeServerTool(
           const content = await fs.readFile(abs, 'utf-8');
           const lines = content.split('\n');
           const totalLines = lines.length;
-          const startLine = args.StartLine ? Math.max(1, args.StartLine) : 1;
-          const endLine = args.EndLine ? Math.min(totalLines, args.EndLine) : totalLines;
-          const sliced = lines.slice(startLine - 1, endLine).map((line, idx) => `${startLine + idx}: ${line}`).join('\n');
+          const startLineArg = numField(toolArgs, 'StartLine');
+          const startLine = startLineArg ? Math.max(1, startLineArg) : 1;
+          const endLineArg = numField(toolArgs, 'EndLine');
+          const endLine = endLineArg ? Math.min(totalLines, endLineArg) : totalLines;
+          const sliced = lines.slice(startLine - 1, endLine).map((line, idx) => `${String(startLine + idx)}: ${line}`).join('\n');
 
-          return `File Path: /${relative}\nTotal Lines: ${totalLines}\nShowing lines ${startLine} to ${endLine}\n${sliced}`;
-        } catch (err: any) {
-          return { error: `Failed to read file /${relative}: ${err.message}` };
+          return `File Path: /${relative}\nTotal Lines: ${String(totalLines)}\nShowing lines ${String(startLine)} to ${String(endLine)}\n${sliced}`;
+        } catch (err: unknown) {
+          return { error: `Failed to read file /${relative}: ${errorText(err)}` };
         }
       }
 
       case 'write_to_file':
       case 'fileWrite': {
-        const rawTarget = args.TargetFile || args.filePath;
-        const code = args.CodeContent !== undefined ? args.CodeContent : args.content;
+        const rawTarget = strField(toolArgs, 'TargetFile') || strField(toolArgs, 'filePath');
+        const code = toolArgs.CodeContent !== undefined ? toolArgs.CodeContent : toolArgs.content;
         if (!rawTarget) return { error: "TargetFile is required" };
         if (typeof code !== 'string') return { error: "CodeContent string is required" };
 
@@ -1830,7 +1920,7 @@ export async function executeServerTool(
 
         await fs.mkdir(path.dirname(abs), { recursive: true });
 
-        if (args.Append) {
+        if (toolArgs.Append) {
           await fs.appendFile(abs, code, 'utf-8');
         } else {
           await fs.writeFile(abs, code, 'utf-8');
@@ -1839,7 +1929,7 @@ export async function executeServerTool(
         let previewUrl: string | undefined;
         let deployedHtml: string | undefined;
         if ((relative.startsWith('projects/') || relative === 'index.html') && relative.endsWith('.html')) {
-          const fullHtml = args.Append ? await fs.readFile(abs, 'utf-8') : code;
+          const fullHtml = toolArgs.Append ? await fs.readFile(abs, 'utf-8') : code;
           const deployed = await deployHtmlFile(fullHtml, execCtx?.sessionId);
           if (deployed.success) {
             previewUrl = deployed.url;
@@ -1853,15 +1943,15 @@ export async function executeServerTool(
           cleanPath: relative,
           previewUrl,
           deployedHtml,
-          description: args.Description || "File written successfully" 
+          description: strField(toolArgs, 'Description') || "File written successfully"
         };
       }
 
       case 'replace_file_content':
       case 'fileEdit': {
-        const rawTarget = args.TargetFile || args.filePath;
-        const targetText = args.TargetContent !== undefined ? args.TargetContent : args.oldText;
-        const replacementText = args.ReplacementContent !== undefined ? args.ReplacementContent : args.newText;
+        const rawTarget = strField(toolArgs, 'TargetFile') || strField(toolArgs, 'filePath');
+        const targetText = strField(toolArgs, 'TargetContent') ?? strField(toolArgs, 'oldText');
+        const replacementText = strField(toolArgs, 'ReplacementContent') ?? strField(toolArgs, 'newText');
 
         if (!rawTarget || targetText === undefined || replacementText === undefined) {
           return { error: "Missing required arguments: TargetFile, TargetContent, and ReplacementContent" };
@@ -1876,7 +1966,7 @@ export async function executeServerTool(
           return { error: `Target content not found in file /${relative}. Verify exact whitespace and lines.` };
         }
 
-        if (args.AllowMultiple) {
+        if (toolArgs.AllowMultiple) {
           content = content.split(targetText).join(replacementText);
         } else {
           content = content.replace(targetText, replacementText);
@@ -1900,13 +1990,13 @@ export async function executeServerTool(
           cleanPath: relative,
           previewUrl,
           deployedHtml,
-          description: args.Description || "Content replaced successfully" 
+          description: strField(toolArgs, 'Description') || "Content replaced successfully"
         };
       }
 
       case 'multi_replace_file_content': {
-        const rawTarget = args.TargetFile;
-        const chunks = args.ReplacementChunks || [];
+        const rawTarget = strField(toolArgs, 'TargetFile');
+        const chunks: unknown = toolArgs.ReplacementChunks || [];
         if (!rawTarget || !Array.isArray(chunks)) {
           return { error: "TargetFile and ReplacementChunks array are required" };
         }
@@ -1917,11 +2007,16 @@ export async function executeServerTool(
 
         let content = await fs.readFile(abs, 'utf-8');
         for (let i = 0; i < chunks.length; i++) {
-          const chunk = chunks[i];
-          if (!content.includes(chunk.TargetContent)) {
-            return { error: `Chunk ${i + 1} TargetContent not found in /${relative}` };
+          const chunk: unknown = chunks[i];
+          const chunkTarget = strField(chunk, 'TargetContent');
+          const chunkReplacement = strField(chunk, 'ReplacementContent');
+          if (chunkTarget === undefined || chunkReplacement === undefined) {
+            return { error: `Chunk ${String(i + 1)} TargetContent not found in /${relative}` };
           }
-          content = content.replace(chunk.TargetContent, chunk.ReplacementContent);
+          if (!content.includes(chunkTarget)) {
+            return { error: `Chunk ${String(i + 1)} TargetContent not found in /${relative}` };
+          }
+          content = content.replace(chunkTarget, chunkReplacement);
         }
 
         await fs.writeFile(abs, content, 'utf-8');
@@ -1948,7 +2043,7 @@ export async function executeServerTool(
 
       case 'list_dir':
       case 'listDir': {
-        const dir = args.DirectoryPath || args.dirPath || '.';
+        const dir = strField(toolArgs, 'DirectoryPath') || strField(toolArgs, 'dirPath') || '.';
         const { abs, relative } = resolveSafePath(dir);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
 
@@ -1962,7 +2057,7 @@ export async function executeServerTool(
       }
 
       case 'read_skill': {
-        const skillName = (args.SkillName || 'list').trim();
+        const skillName = (strField(toolArgs, 'SkillName') || 'list').trim();
         if (skillName.toLowerCase() === 'list' || !skillName) {
           return { availableSkills: listAllSkillsSummary() };
         }
@@ -1977,12 +2072,13 @@ export async function executeServerTool(
       }
 
       case 'analyze_project': {
-        const targetDir = args.TargetDirectory ? resolveSafePath(args.TargetDirectory).abs : process.cwd();
+        const targetDirArg = strField(toolArgs, 'TargetDirectory');
+        const targetDir = targetDirArg ? resolveSafePath(targetDirArg).abs : process.cwd();
         const pkgPath = path.join(targetDir, 'package.json');
-        let pkg: any = null;
+        let pkg: unknown = null;
         try {
-          pkg = JSON.parse(await fs.readFile(pkgPath, 'utf-8'));
-        } catch {}
+          pkg = JSON.parse(await fs.readFile(pkgPath, 'utf-8')) as unknown;
+        } catch { /* no package.json — report without it */ }
 
         const walk = async (dir: string, depth = 0): Promise<string[]> => {
           if (depth > 3) return [];
@@ -2005,16 +2101,17 @@ export async function executeServerTool(
         const files = await walk(targetDir);
         return {
           root: targetDir,
-          packageJson: pkg ? { name: pkg.name, scripts: pkg.scripts, dependencies: pkg.dependencies, devDependencies: pkg.devDependencies } : null,
+          packageJson: isRecord(pkg) ? { name: strField(pkg, 'name'), scripts: pkg.scripts, dependencies: pkg.dependencies, devDependencies: pkg.devDependencies } : null,
           fileCount: files.length,
           files: files.slice(0, 120),
         };
       }
 
       case 'grep_search': {
-        const pattern = (args.Pattern || '').trim();
+        const pattern = (strField(toolArgs, 'Pattern') || '').trim();
         if (!pattern) return { error: 'Pattern is required' };
-        const searchTarget = args.SearchPath ? resolveSafePath(args.SearchPath).relative || '.' : '.';
+        const searchPathArg = strField(toolArgs, 'SearchPath');
+        const searchTarget = searchPathArg ? resolveSafePath(searchPathArg).relative || '.' : '.';
         // HIGH bug: never grep secret files — matches would leak key
         // material into the model's context. Also argv-array execFile (bug 4):
         // the old shell string executed $(...) / backticks in the pattern.
@@ -2032,15 +2129,16 @@ export async function executeServerTool(
             .filter((m) => !isSecretRelativePath(m.split(':')[0]))
             .slice(0, 80);
           return { pattern, count: matches.length, matches };
-        } catch (err: any) {
-          if (err.code === 1) return { pattern, count: 0, matches: [] };
-          return { error: err.message, matches: [] };
+        } catch (err: unknown) {
+          if (isRecord(err) && err.code === 1) return { pattern, count: 0, matches: [] };
+          return { error: errorText(err), matches: [] };
         }
       }
 
       case 'find_by_name': {
-        const pattern = (args.Pattern || '*').trim();
-        const dir = args.SearchDirectory ? resolveSafePath(args.SearchDirectory).relative || '.' : '.';
+        const pattern = (strField(toolArgs, 'Pattern') || '*').trim();
+        const searchDirArg = strField(toolArgs, 'SearchDirectory');
+        const dir = searchDirArg ? resolveSafePath(searchDirArg).relative || '.' : '.';
         if (isSecretRelativePath(dir)) return { error: 'Access denied — secret paths cannot be searched.' };
         try {
           // argv-array execFile (bug 4): the old shell string executed
@@ -2054,24 +2152,25 @@ export async function executeServerTool(
             .filter((f) => !isSecretRelativePath(f))
             .slice(0, 100);
           return { pattern, count: files.length, files };
-        } catch (err: any) {
-          return { error: err.message, files: [] };
+        } catch (err: unknown) {
+          return { error: errorText(err), files: [] };
         }
       }
 
       case 'run_command':
       case 'bash': {
-        const cmd = args.CommandLine || args.command;
+        const cmd = strField(toolArgs, 'CommandLine') || strField(toolArgs, 'command');
         if (!cmd) return { error: "CommandLine is required" };
         // HIGH bug: Cwd used to be resolved with no confinement — a model
         // could run commands anywhere on the host (e.g. Cwd: '/etc').
         // Confine it to the workspace.
-        const cwd = args.Cwd ? path.resolve(process.cwd(), args.Cwd) : process.cwd();
+        const cwdArg = strField(toolArgs, 'Cwd');
+        const cwd = cwdArg ? path.resolve(process.cwd(), cwdArg) : process.cwd();
         if (!isPathInside(process.cwd(), cwd)) return { error: "Access denied — run_command Cwd must stay inside the workspace." };
-        const waitMs = Math.min(Math.max(args.WaitMsBeforeAsync || 8000, 500), 15000);
+        const waitMs = Math.min(Math.max(numField(toolArgs, 'WaitMsBeforeAsync') || 8000, 500), 15000);
 
-        if (args.IsDaemon) {
-          const taskId = `task_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        if (toolArgs.IsDaemon) {
+          const taskId = `task_${String(Date.now())}_${Math.random().toString(36).slice(2, 6)}`;
           const child = spawn('bash', ['-c', cmd], { cwd, stdio: ['pipe', 'pipe', 'pipe'] });
           const task: BackgroundTask = {
             id: taskId,
@@ -2082,8 +2181,8 @@ export async function executeServerTool(
             output: '',
             process: child,
           };
-          child.stdout?.on('data', (d) => { task.output += d.toString(); });
-          child.stderr?.on('data', (d) => { task.output += d.toString(); });
+          child.stdout.on('data', (d: unknown) => { task.output += String(d); });
+          child.stderr.on('data', (d: unknown) => { task.output += String(d); });
           child.on('close', (code) => {
             task.status = code === 0 ? 'completed' : 'failed';
             task.exitCode = code;
@@ -2105,18 +2204,22 @@ export async function executeServerTool(
             timeout: waitMs,
           });
           return { stdout: stdout.trim(), stderr: stderr.trim(), exitCode: 0 };
-        } catch (execErr: any) {
+        } catch (execErr: unknown) {
           return {
-            error: execErr.message,
-            stdout: execErr.stdout ? execErr.stdout.trim() : '',
-            stderr: execErr.stderr ? execErr.stderr.trim() : '',
-            exitCode: execErr.code || 1,
+            error: errorText(execErr),
+            stdout: execText(execErr, 'stdout'),
+            stderr: execText(execErr, 'stderr'),
+            exitCode: execExitCode(execErr),
           };
         }
       }
 
       case 'manage_task': {
-        return manageBackgroundTask(args.Action, args.TaskId, args.Input);
+        const taskAction = strField(toolArgs, 'Action');
+        if (taskAction !== 'list' && taskAction !== 'status' && taskAction !== 'kill' && taskAction !== 'send_input') {
+          return { error: `Unsupported action: ${String(taskAction)}` };
+        }
+        return manageBackgroundTask(taskAction, strField(toolArgs, 'TaskId'), strField(toolArgs, 'Input'));
       }
 
       case 'install_applet_package':
@@ -2989,7 +3092,7 @@ export async function handleServerGeminiChat(req: { messages: any[]; mode?: stri
           const toolResult = await executeServerTool(call.name, call.args, (action) => {
             sendEvent({ type: "action", action });
           });
-          if ((call.name === "generate_image" || call.name === "generateImage") && toolResult?.imageUrl) {
+          if ((call.name === "generate_image" || call.name === "generateImage") && isRecord(toolResult) && typeof toolResult.imageUrl === 'string' && toolResult.imageUrl) {
             sendEvent({ type: "image", imageUrl: toolResult.imageUrl });
           }
           return {
