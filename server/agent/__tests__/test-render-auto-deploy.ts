@@ -1,0 +1,415 @@
+// Fully-auto Render deploy per repo (Feature A).
+//
+// Run: npx tsx server/agent/__tests__/test-render-auto-deploy.ts
+// Exit 0 on pass, non-zero on failure.
+//
+// No live GitHub or Render needed: global fetch is stubbed for both the
+// GitHub API (Octokit push) and the Render API, Firestore is an
+// in-memory fake injected via setDeployServicesCloudHandleForTests, and
+// the JSON-fallback cases run in a temp cwd with a real projects/ dir.
+//
+// Cases (DESIGN.md): create path (service created, record stored, first
+// deployId polled to live); second deploy for the same repo reuses the
+// stored serviceId and triggers with the pushed commit SHA (no second
+// create); a different repo creates a second service; missing API key +
+// no env hook falls back to `setup-needed`; API create failure surfaces
+// as job `error` (no fake live); deployStatus is repo-aware; the
+// data/deploy-services.json fallback stores + reports records.
+
+import assert from 'node:assert';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
+const TEST_API_KEY = 'rnd_test-fake-render-api-key';
+const TEST_GITHUB_TOKEN = 'ghp_test-fake-github-token';
+const PUSHED_COMMIT_SHA = 'commit-sha-abc123';
+const TERMINAL = new Set(['live', 'triggered', 'setup-needed', 'error']);
+
+// Env is read at call time by deployService/renderApi, but set it before
+// the import anyway (same pattern as test-deploy-status.ts).
+process.env.GITHUB_TOKEN = TEST_GITHUB_TOKEN;
+process.env.SERVER_AUTH_TOKEN = '';
+process.env.RENDER_API_KEY = TEST_API_KEY;
+process.env.RENDER_DEPLOY_HOOK_URL = '';
+process.env.RENDER_SERVICE_URL = '';
+process.env.RENDER_SERVICE_ID = '';
+process.env.RENDER_OWNER_ID = '';
+
+// Temp cwd with a real projects/ dir — startDeploy resolves the project
+// from process.cwd()/projects, and the deploy-services.json fallback
+// lives under process.cwd()/data. chdir BEFORE importing deployService:
+// its data path is resolved at module load (same as githubAuth.ts).
+const ORIGINAL_CWD = process.cwd();
+const TMP_DIR = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-render-auto-deploy-'));
+await fs.mkdir(path.join(TMP_DIR, 'projects'), { recursive: true });
+await fs.writeFile(path.join(TMP_DIR, 'projects', 'index.html'), '<!doctype html><title>test</title>\n', 'utf-8');
+process.chdir(TMP_DIR);
+
+const {
+  deployStatus,
+  getDeployJob,
+  getDeployServiceRecord,
+  setDeployServicesCloudHandleForTests,
+  startDeploy,
+} = await import('../deployService.ts');
+import type { Firestore } from 'firebase-admin/firestore';
+
+const failures: string[] = [];
+let checks = 0;
+
+async function check(name: string, fn: () => Promise<void>): Promise<void> {
+  checks += 1;
+  try {
+    await fn();
+  } catch (err) {
+    failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function setEnv(name: string, value: string | undefined): void {
+  // Empty string is falsy everywhere these vars are read (Boolean(...) /
+  // `if (envToken)`), so it is equivalent to unset for the checks below
+  // and avoids the dynamic-delete lint rule.
+  process.env[name] = value === undefined ? '' : value;
+}
+
+// ---------------------------------------------------------------------------
+// In-memory fake Firestore (doc get/set + collection get for the
+// deployServices scan deployStatus uses).
+// ---------------------------------------------------------------------------
+class FakeRef {
+  constructor(
+    private readonly store: Map<string, unknown>,
+    private readonly path: string,
+  ) {}
+
+  collection(name: string): FakeRef {
+    return new FakeRef(this.store, `${this.path}/${name}`);
+  }
+
+  doc(id: string): FakeRef {
+    return new FakeRef(this.store, `${this.path}/${id}`);
+  }
+
+  get(): Promise<{
+    exists: boolean;
+    data: () => unknown;
+    docs: Array<{ data: () => unknown }>;
+  }> {
+    const data = this.store.get(this.path);
+    const prefix = `${this.path}/`;
+    const docs: Array<{ data: () => unknown }> = [];
+    for (const [k, v] of this.store) {
+      if (k.startsWith(prefix) && !k.slice(prefix.length).includes('/')) {
+        docs.push({ data: () => v });
+      }
+    }
+    return Promise.resolve({ exists: data !== undefined, data: () => data, docs });
+  }
+
+  set(data: Record<string, unknown>): Promise<void> {
+    this.store.set(this.path, { ...data });
+    return Promise.resolve();
+  }
+
+  delete(): Promise<void> {
+    this.store.delete(this.path);
+    return Promise.resolve();
+  }
+}
+
+class FakeFirestore {
+  readonly store = new Map<string, unknown>();
+
+  collection(name: string): FakeRef {
+    return new FakeRef(this.store, name);
+  }
+}
+
+const fakeDb = new FakeFirestore();
+setDeployServicesCloudHandleForTests({
+  db: fakeDb as unknown as Firestore,
+  uid: 'test-uid',
+});
+
+// ---------------------------------------------------------------------------
+// fetch stub: GitHub API (Octokit push) + Render API. Every call is
+// recorded so the tests can assert exactly which Render calls happened.
+// ---------------------------------------------------------------------------
+interface RecordedCall {
+  method: string;
+  url: string;
+  body: unknown;
+}
+const renderCalls: RecordedCall[] = [];
+let creates = 0;
+let createShouldFail = false;
+
+function jsonResponse(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function parseBody(init: RequestInit | undefined): unknown {
+  if (!init || typeof init.body !== 'string') return undefined;
+  try {
+    return JSON.parse(init.body) as unknown;
+  } catch {
+    return init.body;
+  }
+}
+
+const realFetch = globalThis.fetch;
+globalThis.fetch = (input: unknown, init?: RequestInit): Promise<Response> => {
+  const url = input instanceof Request ? input.url : String(input);
+  const method = (init?.method || 'GET').toUpperCase();
+  const body = parseBody(init);
+
+  // ---- Render API ----
+  if (url.startsWith('https://api.render.com/v1/')) {
+    renderCalls.push({ method, url, body });
+    if (url === 'https://api.render.com/v1/owners' && method === 'GET') {
+      return Promise.resolve(jsonResponse(200, { owners: [{ id: 'own-1', type: 'user', name: 'test' }] }));
+    }
+    if (url === 'https://api.render.com/v1/services' && method === 'POST') {
+      creates += 1;
+      if (createShouldFail) {
+        return Promise.resolve(jsonResponse(401, { message: 'Bad API key' }));
+      }
+      const id = creates === 1 ? 'srv-first' : 'srv-second';
+      const repoBody = (body as Record<string, unknown> | undefined) || {};
+      const repoUrl = typeof repoBody.repo === 'string' ? repoBody.repo : '';
+      const slug = repoUrl.split('/').pop() || 'site';
+      return Promise.resolve(
+        jsonResponse(201, {
+          service: { id, serviceDetails: { url: `https://${slug}.onrender.com` } },
+          deployId: 'dep-first',
+        }),
+      );
+    }
+    const triggerMatch = url.match(/^https:\/\/api\.render\.com\/v1\/services\/([^/]+)\/deploys$/);
+    if (triggerMatch && method === 'POST') {
+      return Promise.resolve(jsonResponse(201, { deploy: { id: 'dep-triggered' } }));
+    }
+    const pollMatch = url.match(/^https:\/\/api\.render\.com\/v1\/services\/([^/]+)\/deploys\/([^/]+)$/);
+    if (pollMatch && method === 'GET') {
+      return Promise.resolve(jsonResponse(200, { deploy: { status: 'live' } }));
+    }
+    const serviceMatch = url.match(/^https:\/\/api\.render\.com\/v1\/services\/([^/]+)$/);
+    if (serviceMatch && method === 'GET') {
+      return Promise.resolve(
+        jsonResponse(200, { service: { id: serviceMatch[1], serviceDetails: { url: 'https://fallback.onrender.com' } } }),
+      );
+    }
+    return Promise.resolve(jsonResponse(404, { message: 'not found (test stub)' }));
+  }
+
+  // ---- GitHub API (Octokit) ----
+  if (url.startsWith('https://api.github.com/')) {
+    if (url === 'https://api.github.com/user' && method === 'GET') {
+      return Promise.resolve(jsonResponse(200, { login: 'test-user', avatar_url: 'https://example.invalid/a.png' }));
+    }
+    const repoGet = url.match(/^https:\/\/api\.github\.com\/repos\/([^/]+)\/([^/]+)$/);
+    if (repoGet && method === 'GET') {
+      return Promise.resolve(jsonResponse(404, { message: 'Not Found' }));
+    }
+    if (url === 'https://api.github.com/user/repos' && method === 'POST') {
+      const name = ((body as Record<string, unknown> | undefined)?.name as string) || 'repo';
+      return Promise.resolve(jsonResponse(201, { html_url: `https://github.com/test-user/${name}` }));
+    }
+    const refGet = url.match(/^https:\/\/api\.github\.com\/repos\/[^/]+\/[^/]+\/git\/ref\/heads\/main$/);
+    if (refGet && method === 'GET') {
+      return Promise.resolve(jsonResponse(404, { message: 'Not Found' }));
+    }
+    if (/\/git\/blobs$/.test(url) && method === 'POST') {
+      return Promise.resolve(jsonResponse(201, { sha: 'blob-x' }));
+    }
+    if (/\/git\/trees$/.test(url) && method === 'POST') {
+      return Promise.resolve(jsonResponse(201, { sha: 'tree-x' }));
+    }
+    if (/\/git\/commits$/.test(url) && method === 'POST') {
+      return Promise.resolve(
+        jsonResponse(201, {
+          sha: PUSHED_COMMIT_SHA,
+          html_url: `https://github.com/test-user/my-shop/commit/${PUSHED_COMMIT_SHA}`,
+        }),
+      );
+    }
+    if (/\/git\/refs$/.test(url) && method === 'POST') {
+      return Promise.resolve(jsonResponse(201, {}));
+    }
+    return Promise.resolve(jsonResponse(404, { message: 'not found (test stub)' }));
+  }
+
+  return Promise.resolve(jsonResponse(404, { message: 'unexpected URL in test stub' }));
+};
+
+async function waitForTerminal(jobId: string): Promise<{
+  id: string;
+  stage: string;
+  message: string;
+  liveUrl?: string;
+  error?: string;
+  setupNeeded?: string[];
+}> {
+  const deadline = Date.now() + 90_000;
+  for (;;) {
+    const job = getDeployJob(jobId);
+    if (job && TERMINAL.has(job.stage)) return job;
+    if (Date.now() > deadline) {
+      throw new Error(`job ${jobId} did not reach a terminal stage (last: ${job?.stage ?? 'missing'})`);
+    }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+}
+
+function renderCallsOf(method: string, urlPart: string): RecordedCall[] {
+  return renderCalls.filter((c) => c.method === method && c.url.includes(urlPart));
+}
+
+/** Service-create calls only (the trigger URL also contains /v1/services). */
+function createCalls(): RecordedCall[] {
+  return renderCalls.filter((c) => c.method === 'POST' && c.url === 'https://api.render.com/v1/services');
+}
+
+const savedEnv: Record<string, string | undefined> = {
+  GITHUB_TOKEN: process.env.GITHUB_TOKEN,
+  RENDER_API_KEY: process.env.RENDER_API_KEY,
+  RENDER_DEPLOY_HOOK_URL: process.env.RENDER_DEPLOY_HOOK_URL,
+  RENDER_SERVICE_URL: process.env.RENDER_SERVICE_URL,
+  RENDER_SERVICE_ID: process.env.RENDER_SERVICE_ID,
+  RENDER_OWNER_ID: process.env.RENDER_OWNER_ID,
+};
+
+try {
+  await check('create path: service created, record stored, first deploy polled to live', async () => {
+    setEnv('RENDER_API_KEY', TEST_API_KEY);
+    setEnv('RENDER_DEPLOY_HOOK_URL', undefined);
+    renderCalls.length = 0;
+    creates = 0;
+    const job = await startDeploy({ repo: 'test-user/my-shop' });
+    const done = await waitForTerminal(job.id);
+    assert.strictEqual(done.stage, 'live', `expected live, got ${done.stage}: ${done.error || done.message}`);
+    assert.strictEqual(done.liveUrl, 'https://my-shop.onrender.com');
+    const created = createCalls();
+    assert.strictEqual(created.length, 1, 'exactly one service create');
+    const createBody = created[0]?.body as Record<string, unknown>;
+    assert.strictEqual(createBody.type, 'static_site');
+    assert.strictEqual(createBody.repo, 'https://github.com/test-user/my-shop');
+    assert.strictEqual(createBody.branch, 'main');
+    assert.strictEqual(createBody.autoDeployTrigger, 'off');
+    assert.strictEqual(createBody.ownerId, 'own-1');
+    const details = createBody.serviceDetails as Record<string, unknown>;
+    assert.strictEqual(details.publishPath, '.');
+    assert.strictEqual(renderCallsOf('POST', '/deploys').length, 0, 'no trigger call on first deploy');
+    const record = await getDeployServiceRecord('test-user/my-shop', 'main');
+    assert.ok(record, 'record stored');
+    assert.strictEqual(record.serviceId, 'srv-first');
+    assert.strictEqual(record.repo, 'test-user/my-shop');
+    assert.strictEqual(record.branch, 'main');
+    assert.strictEqual(record.serviceUrl, 'https://my-shop.onrender.com');
+    assert.strictEqual(record.schemaVersion, 1);
+  });
+
+  await check('second deploy reuses serviceId and triggers with the pushed commit SHA', async () => {
+    const before = renderCalls.length;
+    const job = await startDeploy({ repo: 'test-user/my-shop' });
+    const done = await waitForTerminal(job.id);
+    assert.strictEqual(done.stage, 'live', `expected live, got ${done.stage}: ${done.error || done.message}`);
+    assert.strictEqual(createCalls().length, 1, 'no second create');
+    const triggers = renderCalls.slice(before).filter((c) => c.method === 'POST' && c.url.includes('/deploys'));
+    assert.strictEqual(triggers.length, 1, 'exactly one trigger call');
+    assert.strictEqual(triggers[0]?.url, 'https://api.render.com/v1/services/srv-first/deploys');
+    const triggerBody = triggers[0]?.body as Record<string, unknown>;
+    assert.strictEqual(triggerBody.commitId, PUSHED_COMMIT_SHA);
+  });
+
+  await check('different repo creates a second service', async () => {
+    const job = await startDeploy({ repo: 'test-user/other-shop' });
+    const done = await waitForTerminal(job.id);
+    assert.strictEqual(done.stage, 'live', `expected live, got ${done.stage}: ${done.error || done.message}`);
+    assert.strictEqual(createCalls().length, 2, 'second create for the new repo');
+    const record = await getDeployServiceRecord('test-user/other-shop', 'main');
+    assert.ok(record, 'second record stored');
+    assert.strictEqual(record.serviceId, 'srv-second');
+    const first = await getDeployServiceRecord('test-user/my-shop', 'main');
+    assert.ok(first, 'first record still stored');
+    assert.strictEqual(first.serviceId, 'srv-first', 'first record untouched');
+  });
+
+  await check('deployStatus is repo-aware', async () => {
+    setEnv('RENDER_DEPLOY_HOOK_URL', undefined);
+    const mine = await deployStatus({ repo: 'test-user/my-shop' });
+    assert.strictEqual(mine.deployHookConfigured, true);
+    assert.strictEqual(mine.renderApiConfigured, true);
+    const other = await deployStatus({ repo: 'test-user/no-such-repo' });
+    assert.strictEqual(other.deployHookConfigured, false);
+    const noRepo = await deployStatus();
+    assert.strictEqual(noRepo.deployHookConfigured, false);
+    setEnv('RENDER_DEPLOY_HOOK_URL', 'https://api.render.com/deploy/srv-x?key=test');
+    const hook = await deployStatus({ repo: 'test-user/no-such-repo' });
+    assert.strictEqual(hook.deployHookConfigured, true, 'env hook still counts');
+    setEnv('RENDER_DEPLOY_HOOK_URL', undefined);
+  });
+
+  await check('missing API key + no env hook falls back to setup-needed', async () => {
+    setEnv('RENDER_API_KEY', undefined);
+    setEnv('RENDER_DEPLOY_HOOK_URL', undefined);
+    const job = await startDeploy({ repo: 'test-user/no-key-shop' });
+    const done = await waitForTerminal(job.id);
+    assert.strictEqual(done.stage, 'setup-needed');
+    assert.ok(done.setupNeeded && done.setupNeeded.length > 0, 'setup steps present');
+    setEnv('RENDER_API_KEY', TEST_API_KEY);
+  });
+
+  await check('API create failure surfaces as job error (no fake live)', async () => {
+    createShouldFail = true;
+    try {
+      const job = await startDeploy({ repo: 'test-user/broken-shop' });
+      const done = await waitForTerminal(job.id);
+      assert.strictEqual(done.stage, 'error');
+      assert.ok((done.error || '').includes('401'), `error should carry the Render status, got: ${done.error || ''}`);
+      assert.strictEqual(done.liveUrl, undefined);
+      const record = await getDeployServiceRecord('test-user/broken-shop', 'main');
+      assert.strictEqual(record, null, 'no record stored on failed create');
+    } finally {
+      createShouldFail = false;
+    }
+  });
+
+  await check('JSON fallback stores + reports the record when Firestore is not configured', async () => {
+    setDeployServicesCloudHandleForTests(null);
+    try {
+      const job = await startDeploy({ repo: 'test-user/json-shop' });
+      const done = await waitForTerminal(job.id);
+      assert.strictEqual(done.stage, 'live', `expected live, got ${done.stage}: ${done.error || done.message}`);
+      const raw = await fs.readFile(path.join(TMP_DIR, 'data', 'deploy-services.json'), 'utf-8');
+      const parsed: unknown = JSON.parse(raw);
+      assert.ok(parsed && typeof parsed === 'object', 'fallback file written');
+      const key = 'test-user__json-shop__main';
+      const stored = (parsed as Record<string, Record<string, unknown>>)[key];
+      assert.ok(stored, `record under key ${key}`);
+      assert.strictEqual(typeof stored.serviceId, 'string');
+      const status = await deployStatus({ repo: 'test-user/json-shop' });
+      assert.strictEqual(status.deployHookConfigured, true, 'status reads the JSON fallback record');
+    } finally {
+      setDeployServicesCloudHandleForTests({ db: fakeDb as unknown as Firestore, uid: 'test-uid' });
+    }
+  });
+} finally {
+  globalThis.fetch = realFetch;
+  setDeployServicesCloudHandleForTests(null);
+  for (const [k, v] of Object.entries(savedEnv)) setEnv(k, v);
+  process.chdir(ORIGINAL_CWD);
+  await fs.rm(TMP_DIR, { recursive: true, force: true });
+}
+
+if (failures.length > 0) {
+  console.error(`render-auto-deploy: ${String(failures.length)}/${String(checks)} checks failed:`);
+  for (const f of failures) console.error(`  - ${f}`);
+  process.exit(1);
+}
+console.log(`render-auto-deploy: all ${String(checks)} checks passed`);
