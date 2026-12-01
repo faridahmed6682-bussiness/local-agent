@@ -10,6 +10,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { pushFilesToGitHub, collectProjectDir } from './githubPush.ts';
+import { getGitHubToken } from './githubAuth.ts';
 
 export type DeployStage =
   | 'building'
@@ -41,14 +42,23 @@ export function getDeployJob(id: string): DeployJob | undefined {
   return jobs.get(id);
 }
 
-export function deployStatus(): {
+/**
+ * Deploy readiness. githubConnected reflects the SAME token source the
+ * deploy itself pushes with (getGitHubToken: the one-click stored OAuth/PAT
+ * token first, GITHUB_TOKEN env as fallback) — not the env var alone. The
+ * status used to read only process.env.GITHUB_TOKEN, so the Deploy dialog
+ * said "GitHub NOT connected" right after a successful Connect GitHub
+ * (OAuth) while the actual push would have worked.
+ */
+export async function deployStatus(): Promise<{
   githubConnected: boolean;
   deployHookConfigured: boolean;
   renderApiConfigured: boolean;
   serviceUrlConfigured: boolean;
-} {
+}> {
+  const token = await getGitHubToken();
   return {
-    githubConnected: Boolean(process.env.GITHUB_TOKEN),
+    githubConnected: token !== null,
     deployHookConfigured: Boolean(process.env.RENDER_DEPLOY_HOOK_URL),
     renderApiConfigured: Boolean(process.env.RENDER_API_KEY),
     serviceUrlConfigured: Boolean(process.env.RENDER_SERVICE_URL),

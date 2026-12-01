@@ -1574,7 +1574,7 @@ service cloud.firestore {
   }));
 
   // ---- One-click deploy ---------------------------------------------------
-  app.get('/api/deploy/status', (_req, res) => { res.json(deployStatus()); });
+  app.get('/api/deploy/status', toAsyncHandler(async (_req, res) => { res.json(await deployStatus()); }));
   app.post('/api/deploy', toAsyncHandler(async (req, res) => {
     try {
       const body = bodyRecord(req);
