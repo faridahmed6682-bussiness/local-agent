@@ -36,16 +36,120 @@ interface SecretsModalProps {
   onKeysUpdated?: () => void;
 }
 
+// ---- Unknown-JSON narrowing helpers --------------------------------------
+// fetch().json() returns `any`; every access below goes through these
+// guards so a malformed payload degrades to an empty list / null instead
+// of an unsafe value flowing into state and the UI.
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function asNumber(value: unknown): number | undefined {
+  return typeof value === 'number' ? value : undefined;
+}
+
+function asBoolean(value: unknown): boolean | undefined {
+  return typeof value === 'boolean' ? value : undefined;
+}
+
+function errorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'string') return err;
+  return 'Unknown error';
+}
+
+// One server pool entry (GET /api/secrets/pool-status): a key's name + live
+// status only — key VALUES are never sent to the client. Shared by the
+// pool list and the per-key runtime map.
+interface PoolEntry {
+  id: string;
+  provider: string;
+  name: string;
+  model: string;
+  status: string;
+  cooldownRemainingSec: number;
+  requestsThisMinute?: number;
+  rpmLimit?: number;
+  isPinned?: boolean;
+  limitKind?: string | null;
+  limitLabel?: string | null;
+  dailyResetAt?: number | null;
+  retryInSec?: number;
+}
+
+function asPoolEntry(value: unknown): PoolEntry | null {
+  if (!isRecord(value)) return null;
+  const id = asString(value.id);
+  const provider = asString(value.provider);
+  const name = asString(value.name);
+  const model = asString(value.model);
+  const status = asString(value.status);
+  const cooldownRemainingSec = asNumber(value.cooldownRemainingSec);
+  if (!id || !provider || !name || !model || !status || cooldownRemainingSec === undefined) return null;
+  return {
+    id,
+    provider,
+    name,
+    model,
+    status,
+    cooldownRemainingSec,
+    requestsThisMinute: asNumber(value.requestsThisMinute),
+    rpmLimit: asNumber(value.rpmLimit),
+    isPinned: asBoolean(value.isPinned),
+    limitKind: asString(value.limitKind),
+    limitLabel: asString(value.limitLabel),
+    dailyResetAt: asNumber(value.dailyResetAt),
+    retryInSec: asNumber(value.retryInSec),
+  };
+}
+
+// POST /api/secrets/test-key answer: only success/valid/message/error are
+// read; anything else in the payload is ignored.
+interface TestKeyResponse {
+  success?: boolean;
+  valid?: boolean;
+  message?: string;
+  error?: string;
+}
+
+function asTestKeyResponse(value: unknown): TestKeyResponse | null {
+  if (!isRecord(value)) return null;
+  return {
+    success: asBoolean(value.success),
+    valid: asBoolean(value.valid),
+    message: asString(value.message),
+    error: asString(value.error),
+  };
+}
+
+function isModelPreset(value: unknown): value is ModelPreset {
+  return isRecord(value)
+    && typeof value.id === 'string'
+    && typeof value.label === 'string'
+    && typeof value.badge === 'string';
+}
+
+function asModelPresets(value: unknown): ModelPreset[] {
+  return Array.isArray(value) ? value.filter(isModelPreset) : [];
+}
+
 // Safe JSON parse for panel fetches. The server always answers JSON, but
 // Render's free-plan proxy answers with an HTML wake-up/error page while
 // the service is asleep — res.json() on that throws a raw SyntaxError
 // ("Unexpected token '<', '<!DOCTYPE '... is not valid JSON") which used to
 // surface verbatim as the key-test result. A non-JSON response returns null
 // instead, so callers can show a friendly Bengali message.
-export async function parseJsonSafe(res: Response): Promise<any | null> {
+export async function parseJsonSafe(res: Response): Promise<unknown> {
   const ct = res.headers.get('content-type') || '';
   if (!ct.includes('application/json')) return null; // HTML error page, e.g. Render waking up
-  try { return await res.json(); } catch { return null; }
+  try {
+    const data: unknown = await res.json();
+    return data;
+  } catch { return null; }
 }
 
 // The key was NOT checked when the server never answered JSON — say so, so
@@ -57,7 +161,7 @@ export const SERVER_WAKING_MESSAGE =
 // first answer usually means Render free is waking up, which is one-shot —
 // retry once after ~5 s before giving up. Returns { res, data } where data
 // is null when the server never answered JSON on either attempt.
-async function postTestKey(payload: Record<string, unknown>): Promise<{ res: Response; data: any | null }> {
+async function postTestKey(payload: Record<string, unknown>): Promise<{ res: Response; data: unknown }> {
   const doPost = async () => {
     const res = await fetch('/api/secrets/test-key', {
       method: 'POST',
@@ -81,16 +185,16 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   const [useCustomModelInput, setUseCustomModelInput] = useState(false);
   const [customModelId, setCustomModelId] = useState('');
   const [newBaseUrl, setNewBaseUrl] = useState('https://models.inference.ai.azure.com');
-  const [liveModelsByProvider, setLiveModelsByProvider] = useState<Record<string, ModelPreset[]>>({});
+  const [liveModelsByProvider, setLiveModelsByProvider] = useState<Record<string, ModelPreset[] | undefined>>({});
   const [isFetchingModels, setIsFetchingModels] = useState(false);
   const [isTesting, setIsTesting] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<{ id: string; success: boolean; message: string } | null>(null);
   const [preferOnlyFreeKeys, setPreferOnlyFreeKeys] = useState(false);
   const [stickyKeyId, setStickyKeyId] = useState<string | null>(null);
-  const [poolRuntimeMap, setPoolRuntimeMap] = useState<Record<string, { status: string; cooldownRemainingSec: number; requestsThisMinute: number; rpmLimit: number; isPinned?: boolean; limitKind?: string | null; limitLabel?: string | null; dailyResetAt?: number | null; retryInSec?: number }>>({});
+  const [poolRuntimeMap, setPoolRuntimeMap] = useState<Record<string, PoolEntry | undefined>>({});
   // Server-side env key pool (FreeLLMAPI + GEMINI_API_KEYS): names + live
   // status only — key VALUES are never sent to the client or shown here.
-  const [poolList, setPoolList] = useState<Array<{ id: string; provider: string; name: string; model: string; status: string; limitKind?: string | null; limitLabel?: string | null; cooldownRemainingSec: number }>>([]);
+  const [poolList, setPoolList] = useState<PoolEntry[]>([]);
 
   // ---- Bulk key entry: paste many keys at once, one per line -------------
   // Provider is auto-detected from the key prefix; unrecognized lines are
@@ -138,7 +242,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
       try {
         const model = getProviderPreset(provider).models[0]?.id || 'gemini-3.8-flash';
         addLocalKey({
-          name: `${provider.toUpperCase()} (${model.split('/').pop()})`,
+          name: `${provider.toUpperCase()} (${model.split('/').pop() ?? model})`,
           apiKey: line,
           provider,
           model,
@@ -147,8 +251,9 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
         });
         seen.add(line);
         results.push({ provider, hint, status: 'added' });
-      } catch (e: any) {
-        results.push({ provider, hint, status: 'failed', message: e?.message || 'যোগ করা যায়নি' });
+      } catch (e: unknown) {
+        const message = e instanceof Error ? e.message : '';
+        results.push({ provider, hint, status: 'failed', message: message || 'যোগ করা যায়নি' });
       }
     }
     setBulkResults(results);
@@ -167,17 +272,24 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
       .then(r => parseJsonSafe(r))
       .then(data => {
         if (!data) return; // HTML wake-up page — keep previous pool state
-        if (data?.lastSuccessfulKeyId) {
-          setStickyKeyId(data.lastSuccessfulKeyId);
-          setLastSuccessfulKeyId(data.lastSuccessfulKeyId);
+        if (!isRecord(data)) return;
+        const lastId = asString(data.lastSuccessfulKeyId);
+        if (lastId) {
+          setStickyKeyId(lastId);
+          setLastSuccessfulKeyId(lastId);
         }
-        if (Array.isArray(data?.pool)) {
-          const map: Record<string, any> = {};
+        if (Array.isArray(data.pool)) {
+          const entries: PoolEntry[] = [];
           for (const item of data.pool) {
-            map[item.id] = item;
+            const entry = asPoolEntry(item);
+            if (entry) entries.push(entry);
+          }
+          const map: Record<string, PoolEntry> = {};
+          for (const entry of entries) {
+            map[entry.id] = entry;
           }
           setPoolRuntimeMap(map);
-          setPoolList(data.pool);
+          setPoolList(entries);
         }
       })
       .catch(() => {});
@@ -220,10 +332,13 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
         }),
       });
       const data = await parseJsonSafe(res);
-      if (res.ok && Array.isArray(data?.models) && data.models.length > 0) {
-        setLiveModelsByProvider(prev => ({ ...prev, [prov]: data.models }));
-        if (!useCustomModelInput && prov === newProvider) {
-          setNewModel(data.models[0].id);
+      if (res.ok && isRecord(data)) {
+        const models = asModelPresets(data.models);
+        if (models.length > 0) {
+          setLiveModelsByProvider(prev => ({ ...prev, [prov]: models }));
+          if (!useCustomModelInput && prov === newProvider) {
+            setNewModel(models[0].id);
+          }
         }
       }
     } catch {
@@ -239,7 +354,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
     if (!chosenModel) return;
 
     addLocalKey({
-      name: newKeyName.trim() || `${newProvider.toUpperCase()} (${chosenModel.split('/').pop()})`,
+      name: newKeyName.trim() || `${newProvider.toUpperCase()} (${chosenModel.split('/').pop() ?? chosenModel})`,
       apiKey: newApiKey.trim(),
       provider: newProvider,
       model: chosenModel,
@@ -298,16 +413,18 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
         setTestResult({ id: '__draft__', success: false, message: SERVER_WAKING_MESSAGE });
         return;
       }
-      const ok = Boolean(res.ok && (data.success || data.valid));
+      const body = asTestKeyResponse(data);
+      const ok = Boolean(res.ok && (body?.success || body?.valid));
       setTestResult({
         id: '__draft__',
         success: ok,
         message: ok
-          ? (data.message || `Valid (${chosenModel})!`)
-          : (data.message || data.error || 'Failed to authenticate key'),
+          ? (body?.message || `Valid (${chosenModel})!`)
+          : (body?.message || body?.error || 'Failed to authenticate key'),
       });
-    } catch (err: any) {
-      setTestResult({ id: '__draft__', success: false, message: /Unexpected token|is not valid JSON/i.test(err?.message || '') ? SERVER_WAKING_MESSAGE : err.message });
+    } catch (err: unknown) {
+      const message = errorMessage(err);
+      setTestResult({ id: '__draft__', success: false, message: /Unexpected token|is not valid JSON/i.test(message) ? SERVER_WAKING_MESSAGE : message });
     } finally {
       setIsTesting(null);
     }
@@ -327,16 +444,18 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
         setTestResult({ id: k.id, success: false, message: SERVER_WAKING_MESSAGE });
         return;
       }
-      const ok = Boolean(res.ok && (data.success || data.valid));
+      const body = asTestKeyResponse(data);
+      const ok = Boolean(res.ok && (body?.success || body?.valid));
       setTestResult({
         id: k.id,
         success: ok,
         message: ok
-          ? (data.message || `Valid (${k.model})!`)
-          : (data.message || data.error || 'Failed to authenticate key'),
+          ? (body?.message || `Valid (${k.model})!`)
+          : (body?.message || body?.error || 'Failed to authenticate key'),
       });
-    } catch (err: any) {
-      setTestResult({ id: k.id, success: false, message: /Unexpected token|is not valid JSON/i.test(err?.message || '') ? SERVER_WAKING_MESSAGE : err.message });
+    } catch (err: unknown) {
+      const message = errorMessage(err);
+      setTestResult({ id: k.id, success: false, message: /Unexpected token|is not valid JSON/i.test(message) ? SERVER_WAKING_MESSAGE : message });
     } finally {
       setIsTesting(null);
     }
@@ -422,7 +541,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => handleFetchLiveModels(newProvider)}
+                    onClick={() => void handleFetchLiveModels(newProvider)}
                     disabled={isFetchingModels}
                     className="text-[10px] text-sky-400 hover:text-sky-300 flex items-center gap-1 cursor-pointer"
                     title="Fetch live models from provider API"
@@ -505,7 +624,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
             <div className="flex items-center justify-end gap-2 pt-1">
               <button
                 type="button"
-                onClick={handleTestDraftKey}
+                onClick={() => void handleTestDraftKey()}
                 disabled={!newApiKey.trim() || isTesting === '__draft__'}
                 className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-slate-700 rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer"
               >
@@ -640,7 +759,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                 const runtime = poolRuntimeMap[k.id];
                 const isPinned = k.id === stickyKeyId || Boolean(runtime?.isPinned);
                 const rpmUsed = runtime?.requestsThisMinute ?? 0;
-                const rpmCap = runtime?.rpmLimit ?? k.rpmLimit ?? 15;
+                const rpmCap = runtime?.rpmLimit ?? k.rpmLimit;
                 const cooldownLeft = runtime?.cooldownRemainingSec ?? 0;
                 return (
                   <div
@@ -696,7 +815,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
 
                       <div className="flex items-center gap-2">
                         <button
-                          onClick={() => handleTestKey(k)}
+                          onClick={() => void handleTestKey(k)}
                           disabled={isTesting === k.id}
                           className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-[10px] font-semibold cursor-pointer"
                         >
