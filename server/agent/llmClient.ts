@@ -58,14 +58,16 @@ export const PLANNING_SEED = [
  * (see chatChain), so this stays only for backwards-compatible exports. */
 export const CHAT_SEED = ['auto:fast', 'auto:balanced'];
 
-/** Cheapest capable free models for the TOOL LOOP (Tier 1). Flash-Lite has
- * the biggest free daily quota (published reference: 500 RPD per project —
- * 10 projects ≈ 5,000/day; observed limits apply); Groq gpt-oss-20b is the
- * fast Groq free model (30 RPM / 1,000 RPD per org). auto:fast is the
- * router's fast profile (blends fast models across providers). Verified live
- * before use; if no cheap model is live, the chain is just ['auto:fast']. */
+/** Cheapest capable free models for the TOOL LOOP (Tier 1). The default
+ * cheap model is gemini-3.5-flash-lite (gemini-3.1-flash-lite shuts down
+ * 7 May 2027, so it is kept only as a fallback while still live).
+ * Flash-Lite's published reference is ~500 RPD per project — 10 projects
+ * ≈ 5,000/day; observed limits apply. Groq gpt-oss-20b is the fast Groq
+ * free model (30 RPM / 1,000 RPD per org). auto:fast is the router's fast
+ * profile (blends fast models across providers). Verified live before
+ * use; if no cheap model is live, the chain is just ['auto:fast']. */
 export const CHEAP_SEED = [
-  'gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'openai/gpt-oss-20b', 'auto:fast',
+  'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'openai/gpt-oss-20b', 'auto:fast',
 ];
 
 function envChain(varName: string): string[] {

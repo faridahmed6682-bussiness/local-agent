@@ -227,7 +227,7 @@ export async function fetchLiveProviderModels(
     gemini: [
       { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', badge: 'Free · Ultra Fast' },
       { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', badge: 'Free · Coding' },
-      { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite', badge: 'Free · 1500 RPD' },
+      { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite', badge: 'Free · ≈500 RPD/project' },
       { id: 'gemini-3.1-pro', label: 'Gemini 3.1 Pro', badge: 'Pro · Architecture' },
       { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', badge: 'Deep Reasoning' },
     ],
@@ -3759,7 +3759,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         name: 'Primary Studio Engine',
         provider: 'gemini',
         apiKey: process.env.GEMINI_API_KEY,
-        model: 'gemini-3.1-flash-lite',
+        model: 'gemini-3.5-flash-lite',
         isActive: true,
         rpmLimit: 60,
         status: 'healthy'
@@ -3849,6 +3849,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       'gemini-4-hydrogen',
       'gemini-3.8-flash',
       'gemini-3.6-flash',
+      'gemini-3.5-flash-lite',
       'gemini-3.1-flash-lite',
     ];
     const base = live.length ? live : defaults;
@@ -4361,13 +4362,13 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // key keeps the SAME model (Hydrogen-first). A 503 is transient
           // overload — it only rotates/cools down the key this turn (see
           // the cooldown below), never rewrites key.model (M1).
-          if (isModelNotSupported && key.provider === 'gemini' && key.model !== 'gemini-3.1-flash-lite') {
+          if (isModelNotSupported && key.provider === 'gemini' && key.model !== 'gemini-3.5-flash-lite') {
             const oldModel = key.model;
-            key.model = 'gemini-3.1-flash-lite';
+            key.model = 'gemini-3.5-flash-lite';
             loadSecrets().then((allSecrets) => {
               const existing = allSecrets.find(k => k.id === key.id);
               if (existing) {
-                existing.model = 'gemini-3.1-flash-lite';
+                existing.model = 'gemini-3.5-flash-lite';
                 saveSecrets(allSecrets).catch((e) => { console.error("[secrets] Failed to persist key state:", e); });
               }
             }).catch(() => {});
@@ -4376,7 +4377,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               category: 'rotation',
               keyName: key.name,
               provider: key.provider,
-              message: `⚡ Auto-healed ${key.name} from ${oldModel} to Gemini 3.1 Flash Lite.`
+              message: `⚡ Auto-healed ${key.name} from ${oldModel} to Gemini 3.5 Flash Lite.`
             });
           }
 

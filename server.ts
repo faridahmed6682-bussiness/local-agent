@@ -31,7 +31,7 @@ import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFire
 import { getGitHubConnection, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthState, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, readStoredGitHubToken, getGitHubTokenReadError, deleteStoredGitHubToken, revokeOAuthToken } from './server/agent/githubAuth.ts';
 import { startDeploy, getDeployJob, deployStatus } from './server/agent/deployService.ts';
 import { deployHtmlFile } from './server/agent/websiteDeployer.ts';
-import { initModelChain, getChainForTask, catalogStatus, modelChainStatus } from './server/agent/modelChain.ts';
+import { initModelChain, refreshCatalog, getChainForTask, catalogStatus, modelChainStatus } from './server/agent/modelChain.ts';
 import { wireNexusScheduler } from './server/agent/nexusTools.ts';
 import { readUserMemory, appendUserMemory, setUserMemory, loadChat, listChats, listProjects, cloneProject, exportBackup } from './server/agent/memory.ts';
 import { listVersions, restoreVersion } from './server/agent/versions.ts';
@@ -1313,6 +1313,17 @@ service cloud.firestore {
   app.get('/api/models/chain', (req, res) => {
     const task = (req.query.task as string) || 'coding';
     res.json({ task, chain: getChainForTask(task as any), catalog: catalogStatus(), models: modelChainStatus() });
+  });
+  // On-demand catalog refresh (failover P1). Auth-gated like the other
+  // /api/* routes (requireServerAuth is mounted on /api above). Triggers
+  // the same refreshCatalog() as boot + the 24h timer and returns its
+  // counts; a failed live fetch never wipes the catalog (see modelChain).
+  app.post('/api/models/refresh', (_req, res) => {
+    refreshCatalog().then((counts) => {
+      res.json({ success: true, ...counts, catalog: catalogStatus() });
+    }).catch((err: unknown) => {
+      res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Catalog refresh failed.' });
+    });
   });
 
   // ---- Router dashboard: provider keys, status, usage ----------------------

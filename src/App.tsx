@@ -1470,7 +1470,7 @@ export default function App() {
                       🔑 {m.keyInfo?.keyName || (m.keyInfo?.isCustomKey ? 'Custom Secret Key' : 'Primary Studio Engine')}
                     </span>
                     <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-slate-800 text-slate-300 font-mono border border-slate-700/60">
-                      ⚡ {m.keyInfo?.model || 'gemini-3.1-flash-lite'}
+                      ⚡ {m.keyInfo?.model || 'gemini-3.5-flash-lite'}
                     </span>
                     {m.keyInfo?.isCustomKey && (
                       <span className="text-emerald-400 font-medium text-[10px] flex items-center gap-1">
