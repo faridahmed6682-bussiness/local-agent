@@ -73,6 +73,8 @@ const sessionId = 'sess-blog-test';
 const sessionDir = path.join(tmpDir, 'projects', sessionId);
 fs.mkdirSync(sessionDir, { recursive: true });
 const blogFiles = BLOG_FILES as Array<{ path: string; html: string }>;
+const indexFile = blogFiles.find((f) => f.path === 'index.html');
+assert.ok(indexFile, 'index.html in BLOG_FILES');
 const postsJsonFile = blogFiles.find((f) => f.path === 'posts.json');
 assert.ok(postsJsonFile, 'posts.json is in BLOG_FILES');
 // posts.json first (skill rule), then the pages.
@@ -112,7 +114,7 @@ assert.equal(escapeXmlText(`a & b < c > d "e" 'f'`), 'a &amp; b &lt; c &gt; d &q
 const emptySession = 'sess-blog-empty';
 const emptyDir = path.join(tmpDir, 'projects', emptySession);
 fs.mkdirSync(emptyDir, { recursive: true });
-const emptyRes = await deployHtmlFile(blogFiles.find((f) => f.path === 'index.html')!.html, emptySession, 'index.html', { baseUrl });
+const emptyRes = await deployHtmlFile(indexFile.html, emptySession, 'index.html', { baseUrl });
 assert.ok(emptyRes.success, 'empty-session index deploys');
 assert.ok(!fs.existsSync(path.join(emptyDir, 'rss.xml')), 'no rss.xml without posts.json');
 assert.ok(fs.existsSync(path.join(emptyDir, 'sitemap.xml')), 'sitemap still written without posts.json');
@@ -121,7 +123,7 @@ const noUrlSession = 'sess-blog-nourl';
 const noUrlDir = path.join(tmpDir, 'projects', noUrlSession);
 fs.mkdirSync(noUrlDir, { recursive: true });
 fs.writeFileSync(path.join(noUrlDir, 'posts.json'), BLOG_POSTS_JSON, 'utf-8');
-const noUrlRes = await deployHtmlFile(blogFiles.find((f) => f.path === 'index.html')!.html, noUrlSession, 'index.html');
+const noUrlRes = await deployHtmlFile(indexFile.html, noUrlSession, 'index.html');
 assert.ok(noUrlRes.success, 'no-baseUrl index deploys');
 assert.ok(!fs.existsSync(path.join(noUrlDir, 'rss.xml')), 'no rss.xml without a base URL');
 assert.ok(!fs.existsSync(path.join(noUrlDir, 'sitemap.xml')), 'no sitemap without a base URL');
@@ -180,6 +182,13 @@ const localStorageStub = {
   removeItem: (k: string) => { store.delete(k); },
 };
 const elements = new Map<string, { innerHTML: string; textContent: string; style: Record<string, string>; value: string; disabled: boolean }>();
+// Narrowing helper: assert.ok narrows Map.get's undefined away, so no
+// non-null assertions are needed below (ESLint forbids them).
+function mustEl(id: string): { innerHTML: string; textContent: string; style: Record<string, string>; value: string; disabled: boolean } {
+  const el = elements.get(id);
+  assert.ok(el, `element ${id} exists`);
+  return el;
+}
 const documentStub = {
   querySelectorAll: () => [],
   querySelector: () => null,
@@ -252,7 +261,9 @@ assert.equal(add2.post?.slug, 'নতুন-লেখা-2', 'duplicate title ge
 assert.equal(Blog.getPosts().length, 8, '8 posts after two adds');
 // TRUE reload: re-run the script — the new closure must re-read localStorage.
 vm.runInContext(BLOG_JS, sandbox);
-Blog = (sandbox as { Blog?: BlogApi }).Blog!;
+const reloadedBlog = (sandbox as { Blog?: BlogApi }).Blog;
+assert.ok(reloadedBlog, 'Blog API exposed after reload');
+Blog = reloadedBlog;
 assert.equal(Blog.getPosts().length, 8, 'posts survive a script reload (localStorage round-trip)');
 assert.ok(Blog.getPost('নতুন-লেখা-2'), 'added post survives reload');
 // Update keeps the slug stable; delete removes; reset restores seeds.
@@ -273,7 +284,7 @@ assert.equal(Blog.addComment(slug, 'ফরিদ', 'খুব ভালো ল�
 assert.equal(Blog.getComments(slug).length, 1, 'one comment stored');
 assert.equal(Blog.addComment(slug, '<script>alert(1)</script>', '<b>bold</b>').ok, true, 'markup-looking comment is accepted as text');
 Blog.renderComments(slug);
-const commentsHtml = elements.get('commentsList')!.innerHTML;
+const commentsHtml = mustEl('commentsList').innerHTML;
 assert.ok(commentsHtml.includes('&lt;script&gt;alert(1)&lt;/script&gt;'), 'comment author is HTML-escaped on render');
 assert.ok(!commentsHtml.includes('<script>alert(1)</script>'), 'no raw script tag in rendered comments');
 assert.ok(commentsHtml.includes('&lt;b&gt;bold&lt;/b&gt;'), 'comment text is HTML-escaped on render');
@@ -285,16 +296,18 @@ assert.equal(Blog.t('search'), 'খুঁজুন', 'Bengali string');
 assert.equal(Blog.setLang('en'), 'en', 'switch to English');
 assert.equal(Blog.t('search'), 'Search', 'English string after switch');
 vm.runInContext(BLOG_JS, sandbox);
-Blog = (sandbox as { Blog?: BlogApi }).Blog!;
+const reloadedBlog2 = (sandbox as { Blog?: BlogApi }).Blog;
+assert.ok(reloadedBlog2, 'Blog API exposed after reload');
+Blog = reloadedBlog2;
 assert.equal(Blog.getLang(), 'en', 'language choice survives reload');
 assert.equal(Blog.setLang('xx'), 'bn', 'invalid language falls back to Bengali');
 assert.equal(Blog.getLang(), 'bn', 'fallback persisted as Bengali');
 // Post detail render fills the page (and hides comments on a missing post).
 Blog.renderPostDetail('choto-dokan-online-shop');
-assert.equal(elements.get('postTitle')!.textContent, 'ছোট দোকান থেকে অনলাইন শপ — আমার যাত্রা', 'post detail fills the title');
-assert.ok(elements.get('postBody')!.innerHTML.includes('অনলাইনে বিক্রি'), 'post detail fills the body');
+assert.equal(mustEl('postTitle').textContent, 'ছোট দোকান থেকে অনলাইন শপ — আমার যাত্রা', 'post detail fills the title');
+assert.ok(mustEl('postBody').innerHTML.includes('অনলাইনে বিক্রি'), 'post detail fills the body');
 Blog.renderPostDetail('no-such-post');
-assert.equal(elements.get('postTitle')!.textContent, 'এই লেখাটি পাওয়া যায়নি।', 'missing post shows the not-found message');
+assert.equal(mustEl('postTitle').textContent, 'এই লেখাটি পাওয়া যায়নি।', 'missing post shows the not-found message');
 console.log('(d) blog.js posts + search + comments + i18n: OK');
 
 console.log('test-content-phase: ALL PASS');
