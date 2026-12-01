@@ -86,7 +86,12 @@ const knownHolders = new Set([HOLDER]);
 // fail the coder and mask the real failure) — collect them and assert
 // after the run.
 const leaseCheckErrors: string[] = [];
-const stubCoder = async (o: { user: string; pinKeyId?: string }) => {
+const stubCoder = async (o: { user: string; pinKeyId?: string; leaseHolder?: string }) => {
+  // The coder must receive this run's lease holder (threaded through to
+  // its router calls so its own leased key stays selectable).
+  if (o.leaseHolder === undefined || !knownHolders.has(o.leaseHolder)) {
+    leaseCheckErrors.push(`coder must receive a known lease holder, got ${String(o.leaseHolder)}`);
+  }
   // (a) While a coder runs, its key must be leased under this run's holder.
   const key = keyById.get(o.pinKeyId ?? '');
   if (!key) { leaseCheckErrors.push(`stub coder got unknown pinKeyId ${String(o.pinKeyId)}`); }

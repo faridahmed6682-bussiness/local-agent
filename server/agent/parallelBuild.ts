@@ -288,6 +288,10 @@ export type CoderFn = (opts: {
   user: string;
   chain: string[];
   pinKeyId?: string;
+  /** Phase 6: the lease holder this run's keys are leased under — the
+   * coder's router calls carry it so its own leased key stays
+   * selectable. Custom coderFns may ignore it. */
+  leaseHolder?: string;
   maxTokens: number;
   timeoutMs: number;
 }) => Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } }>;
@@ -298,6 +302,7 @@ const defaultCoderFn: CoderFn = (opts) =>
     user: opts.user,
     chain: opts.chain,
     pinKeyId: opts.pinKeyId,
+    leaseHolder: opts.leaseHolder,
     maxTokens: opts.maxTokens,
     timeoutMs: opts.timeoutMs,
   });
@@ -442,6 +447,7 @@ export async function runParallelCoders(opts: {
           user: userPrompt,
           chain: cheapChain(),
           pinKeyId: keys[i].id,
+          leaseHolder,
           maxTokens: PARALLEL_CODER_MAX_TOKENS,
           timeoutMs: PARALLEL_CODER_TIMEOUT_MS,
         });
