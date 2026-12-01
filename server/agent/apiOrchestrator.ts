@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type, type FunctionDeclaration } from "@google/genai";
+import { GoogleGenAI, type FunctionCall, type FunctionDeclaration, type GenerateContentConfig, type GenerateContentResponse, type Schema } from "@google/genai";
 import fs from "fs/promises";
 import path from "path";
 import type { Response } from "express";
@@ -22,7 +22,7 @@ import { getLiveFrame, getScreenshot } from "./browserWorker.ts";
 import { CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import {
   getChainForTask, nextAfterFailure, noteModelAttempt, recordModelSuccess, recordModelFailure,
-  parseRetryAfter, tierOfModel, degradationBetween, handoffNote, isModelLive, isModelExcluded,
+  parseRetryAfter, degradationBetween, handoffNote, isModelLive, isModelExcluded,
   classifyRateLimit, limitLabel, nextMidnightPacificMs, firstOpenRouterFreeModel, type TaskKind, type RateLimitKind,
 } from "./modelChain.ts";
 
@@ -1717,19 +1717,94 @@ function looksLikeUnfinishedNarration(text: string): boolean {
   return /(শুরু করব|যুক্ত করব|তৈরি করব|করছি|করব\.?$|প্রতিক্ষয়ে|আরেকটি টুল কল|I will now|Let me |Next,? I will|Starting tool)/i.test(trimmed.slice(-220));
 }
 
-function convertSchemaToJsonSchema(schema: any): any {
+// --- Type-narrowing helpers for untyped provider / tool payloads ---
+// The OpenAI-compatible + Gemini loops work with JSON from fetch responses
+// and tool results whose shapes are only known at runtime. These guards
+// narrow `unknown` to the fields the code actually reads, without casts.
+
+/** Read one field off an unknown value; undefined when absent / not an object. */
+function recordField(value: unknown, key: string): unknown {
+  return isRecord(value) ? value[key] : undefined;
+}
+
+/** Read one string field; undefined when absent or not a string. */
+function stringField(value: unknown, key: string): string | undefined {
+  const field = recordField(value, key);
+  return typeof field === 'string' ? field : undefined;
+}
+
+/** Read one number field; undefined when absent or not a number. */
+function numberField(value: unknown, key: string): number | undefined {
+  const field = recordField(value, key);
+  return typeof field === 'number' ? field : undefined;
+}
+
+/** Read one array field; undefined when absent or not an array. */
+function arrayField(value: unknown, key: string): unknown[] | undefined {
+  const field = recordField(value, key);
+  return Array.isArray(field) ? field : undefined;
+}
+
+/** One OpenAI-compatible chat message (system / user / assistant / tool). */
+interface OpenAiMessage {
+  role: string;
+  content?: string | null;
+  tool_calls?: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>;
+  tool_call_id?: string;
+}
+
+/** JSON Schema (subset) produced from a Gemini FunctionDeclaration schema. */
+interface JsonSchemaOutput {
+  type: string;
+  description?: string;
+  enum?: string[];
+  properties?: Record<string, JsonSchemaOutput>;
+  items?: JsonSchemaOutput;
+  required?: string[];
+}
+
+/** One OpenAI-compatible function tool definition (as sent to providers). */
+interface OpenAiTool {
+  type: 'function';
+  function: {
+    name: string;
+    description: string;
+    parameters: JsonSchemaOutput;
+  };
+}
+
+/** Request payload for the OpenAI-compatible chat endpoint. */
+interface OpenAiChatPayload {
+  model: string;
+  messages: OpenAiMessage[];
+  stream: boolean;
+  max_tokens: number;
+  reasoning_effort?: PlanningEffort;
+  tools?: OpenAiTool[];
+  tool_choice?: string;
+}
+
+/** One Gemini functionResponse part — the resume payload a rotated key continues from. */
+type GeminiFunctionResponse = {
+  functionResponse: {
+    name: string;
+    response: { output: string };
+  };
+};
+
+function convertSchemaToJsonSchema(schema: Schema | undefined): JsonSchemaOutput {
   if (!schema || typeof schema !== 'object') return { type: 'object', properties: {} };
-  const mapType = (t: any): string => {
-    if (!t) return 'string';
-    const s = String(t).toUpperCase();
-    if (s === 'OBJECT' || t === Type.OBJECT) return 'object';
-    if (s === 'ARRAY' || t === Type.ARRAY) return 'array';
-    if (s === 'INTEGER' || t === Type.INTEGER) return 'integer';
-    if (s === 'NUMBER' || t === Type.NUMBER) return 'number';
-    if (s === 'BOOLEAN' || t === Type.BOOLEAN) return 'boolean';
+  const mapType = (t: unknown): string => {
+    if (typeof t !== 'string') return 'string';
+    const s = t.toUpperCase();
+    if (s === 'OBJECT') return 'object';
+    if (s === 'ARRAY') return 'array';
+    if (s === 'INTEGER') return 'integer';
+    if (s === 'NUMBER') return 'number';
+    if (s === 'BOOLEAN') return 'boolean';
     return 'string';
   };
-  const out: any = { type: mapType(schema.type) };
+  const out: JsonSchemaOutput = { type: mapType(schema.type) };
   if (schema.description) out.description = schema.description;
   if (Array.isArray(schema.enum)) out.enum = schema.enum;
   if (schema.properties && typeof schema.properties === 'object') {
@@ -1749,13 +1824,13 @@ function convertSchemaToJsonSchema(schema: any): any {
   return out;
 }
 
-export function toOpenAITools(declarations: FunctionDeclaration[]): any[] {
+export function toOpenAITools(declarations: FunctionDeclaration[]): OpenAiTool[] {
   return declarations
     .filter((fn) => fn.name && OPENAI_CORE_TOOL_NAMES.has(fn.name))
     .map((fn) => ({
       type: 'function',
       function: {
-        name: fn.name,
+        name: fn.name ?? '',
         description: fn.description || '',
         parameters: convertSchemaToJsonSchema(fn.parameters),
       },
@@ -1764,24 +1839,26 @@ export function toOpenAITools(declarations: FunctionDeclaration[]): any[] {
 
 // Convert messages to standard OpenAI format for OpenRouter, Groq, Cerebras, Mistral, Grok, Custom
 export function convertToOpenAIMessages(
-  messages: any[],
+  messages: unknown[],
   mode: string,
   systemOptions: SystemInstructionOptions = {},
   enrichedLastMessage?: string
-): any[] {
+): OpenAiMessage[] {
   const systemPrompt = getNexusSystemInstruction(mode, systemOptions);
 
-  const safeMessages = Array.isArray(messages) ? messages : [];
-  const formatted: any[] = [{ role: 'system', content: systemPrompt }];
+  const safeMessages: unknown[] = Array.isArray(messages) ? messages : [];
+  const formatted: OpenAiMessage[] = [{ role: 'system', content: systemPrompt }];
   for (let i = 0; i < safeMessages.length; i++) {
     const m = safeMessages[i];
-    const isLastUser = i === safeMessages.length - 1 && m.role !== 'model' && m.role !== 'assistant';
+    const role = stringField(m, 'role');
+    const isLastUser = i === safeMessages.length - 1 && role !== 'model' && role !== 'assistant';
+    const parts = arrayField(m, 'parts');
     const text = isLastUser && enrichedLastMessage
       ? enrichedLastMessage
-      : (m.parts?.[0]?.text || m.content || '');
+      : (stringField(parts?.[0], 'text') || stringField(m, 'content') || '');
     if (text) {
       formatted.push({
-        role: m.role === 'model' || m.role === 'assistant' ? 'assistant' : 'user',
+        role: role === 'model' || role === 'assistant' ? 'assistant' : 'user',
         content: text
       });
     }
@@ -1855,8 +1932,8 @@ export interface ReviewerGateState {
 export function shouldRunReviewerPass(state: ReviewerGateState): { run: boolean; reasons: string[] } {
   const reasons: string[] = [];
   if (state.verificationFailedAndFixed) reasons.push('verification failed and was fixed this turn');
-  if (state.mutatedChars >= REVIEWER_LARGE_DIFF_CHARS) reasons.push(`large diff: ${state.mutatedChars} chars written (>= ${REVIEWER_LARGE_DIFF_CHARS})`);
-  if (state.mutatedFileCount >= REVIEWER_LARGE_DIFF_FILES) reasons.push(`large diff: ${state.mutatedFileCount} files mutated (>= ${REVIEWER_LARGE_DIFF_FILES})`);
+  if (state.mutatedChars >= REVIEWER_LARGE_DIFF_CHARS) reasons.push(`large diff: ${String(state.mutatedChars)} chars written (>= ${String(REVIEWER_LARGE_DIFF_CHARS)})`);
+  if (state.mutatedFileCount >= REVIEWER_LARGE_DIFF_FILES) reasons.push(`large diff: ${String(state.mutatedFileCount)} files mutated (>= ${String(REVIEWER_LARGE_DIFF_FILES)})`);
   if (state.isFirstBuildOfSession) reasons.push('first build of session');
   return { run: reasons.length > 0, reasons };
 }
@@ -1866,19 +1943,21 @@ export function shouldRunReviewerPass(state: ReviewerGateState): { run: boolean;
 // (write_to_file/fileWrite: CodeContent|content; replace_file_content/
 // fileEdit: ReplacementContent|newText; multi_replace_file_content:
 // ReplacementChunks[].ReplacementContent). Unknown shapes count 0.
-export function writtenCharsForToolCall(toolName: string, args: any): number {
+export function writtenCharsForToolCall(toolName: string, args: unknown): number {
   if (!args || typeof args !== 'object') return 0;
   if (toolName === 'write_to_file' || toolName === 'fileWrite') {
-    const code = args.CodeContent !== undefined ? args.CodeContent : args.content;
+    const codeField = recordField(args, 'CodeContent');
+    const code = codeField !== undefined ? codeField : recordField(args, 'content');
     return typeof code === 'string' ? code.length : 0;
   }
   if (toolName === 'replace_file_content' || toolName === 'fileEdit') {
-    const rep = args.ReplacementContent !== undefined ? args.ReplacementContent : args.newText;
+    const repField = recordField(args, 'ReplacementContent');
+    const rep = repField !== undefined ? repField : recordField(args, 'newText');
     return typeof rep === 'string' ? rep.length : 0;
   }
   if (toolName === 'multi_replace_file_content') {
-    const chunks = Array.isArray(args.ReplacementChunks) ? args.ReplacementChunks : [];
-    return chunks.reduce((n: number, c: any) => n + (typeof c?.ReplacementContent === 'string' ? c.ReplacementContent.length : 0), 0);
+    const chunks = arrayField(args, 'ReplacementChunks') ?? [];
+    return chunks.reduce((n: number, c: unknown) => n + (isRecord(c) && typeof c.ReplacementContent === 'string' ? c.ReplacementContent.length : 0), 0);
   }
   return 0;
 }
@@ -1922,7 +2001,7 @@ export interface TurnCheckpoint {
   roundsCompleted: number;
   /** OpenAI-compatible loop: the accumulated messages (system + turns +
    * tool results). Shared by reference — the loop pushes onto this array. */
-  openAiMessages: any[] | null;
+  openAiMessages: OpenAiMessage[] | null;
   /** Text the model has already produced this turn (both loops). */
   committedText: string;
   /** Files already written this turn (both loops). */
@@ -1933,7 +2012,7 @@ export interface TurnCheckpoint {
    * truncated text form of the last tool results for the resume brief.
    * geminiHasProgress is true only once a tool round actually ran — a
    * first-round failure must resume as a fresh start, not a resume brief. */
-  geminiNextPayload: any;
+  geminiNextPayload: string | GeminiFunctionResponse[] | null;
   geminiLastToolResults: string;
   geminiHasProgress: boolean;
 }
@@ -1980,7 +2059,7 @@ function truncateToolOutput(value: unknown): string {
   const text = typeof value === 'string' ? value : JSON.stringify(value ?? null);
   if (text.length <= TOOL_RESULT_MAX_CHARS) return text;
   return text.slice(0, TOOL_RESULT_MAX_CHARS) +
-    `\n…[truncated: ${text.length - TOOL_RESULT_MAX_CHARS} more chars omitted — use grep_search / view_file on a narrow target instead of dumping whole files]`;
+    `\n…[truncated: ${String(text.length - TOOL_RESULT_MAX_CHARS)} more chars omitted — use grep_search / view_file on a narrow target instead of dumping whole files]`;
 }
 
 // S4 Visual QA: screenshot the live preview via the browser worker and
@@ -1999,7 +2078,7 @@ function truncateToolOutput(value: unknown): string {
 // Exported for the visual-QA proof (scripts/visual-qa-proof.mts).
 export async function runVisualQA(
   targetUrl: string,
-  sendEvent: (data: any) => void,
+  sendEvent: (data: unknown) => void,
   execCtx: ToolExecutionContext
 ): Promise<{ ran: boolean; passed: boolean; brief: string }> {
   const skipped = (reason: string): { ran: boolean; passed: boolean; brief: string } => {
@@ -2015,10 +2094,10 @@ export async function runVisualQA(
         : '';
     if (!publicUrl) return skipped('no public URL for the preview (no request origin and no RENDER_EXTERNAL_URL/SITE_URL/PUBLIC_URL)');
     const shot = await getScreenshot(publicUrl);
-    const b64 = String(shot.jpegBase64 || '');
+    const b64 = shot.jpegBase64 || '';
     const byteLen = Math.floor(b64.length * 0.75);
     if (!b64 || byteLen > LIVE_VIEW_MAX_FRAME_BYTES) {
-      return skipped(!b64 ? 'worker returned an empty screenshot' : `screenshot too large for vision (${Math.round(byteLen / 1024)} KB > ${Math.round(LIVE_VIEW_MAX_FRAME_BYTES / 1024)} KB cap)`);
+      return skipped(!b64 ? 'worker returned an empty screenshot' : `screenshot too large for vision (${String(Math.round(byteLen / 1024))} KB > ${String(Math.round(LIVE_VIEW_MAX_FRAME_BYTES / 1024))} KB cap)`);
     }
     const qa = await visualQACheck(b64, `live preview of ${targetUrl}`);
     if (execCtx.usageLedger) {
@@ -2027,39 +2106,42 @@ export async function runVisualQA(
     if (qa.passed) return { ran: true, passed: true, brief: '' };
     sendEvent({ type: 'action', action: `👁️ Visual QA found issues in the live preview — repair round next...` });
     return { ran: true, passed: false, brief: qa.findings.slice(0, 1200) };
-  } catch (err: any) {
+  } catch (err: unknown) {
     // Worker down, no key, timeout, vision chain exhausted — degrade.
-    return skipped(err?.message || String(err));
+    return skipped(stringField(err, 'message') || String(err));
   }
 }
 
 // Deterministic build verification: live-preview check of the built site.
 async function verifyBuiltSite(
   targetUrl: string,
-  sendEvent: (data: any) => void,
+  sendEvent: (data: unknown) => void,
   execCtx: ToolExecutionContext
 ): Promise<{ ok: boolean; brief: string }> {
   try {
-    const result: any = await executeToolWithLiveEvents('verify_live_preview', { targetUrl, checkAssets: true }, sendEvent, execCtx);
+    const rawResult: unknown = await executeToolWithLiveEvents('verify_live_preview', { targetUrl, checkAssets: true }, sendEvent, execCtx);
+    const result = isRecord(rawResult) ? rawResult : null;
     if (result?.ok) {
       // S4: deterministic checks passed — now LOOK at the page. Visual
       // findings feed the same repair rounds as a failed check: the brief
       // goes back to the model with the usual "fix every issue" prompt.
       const visual = await runVisualQA(targetUrl, sendEvent, execCtx);
       if (visual.ran && !visual.passed) {
-        return { ok: false, brief: `Preview loads OK (HTTP ${result.status}, ${result.htmlBytes} bytes), but VISUAL QA found issues:\n- ${visual.brief}` };
+        return { ok: false, brief: `Preview loads OK (HTTP ${String(result.status)}, ${String(result.htmlBytes)} bytes), but VISUAL QA found issues:\n- ${visual.brief}` };
       }
-      return { ok: true, brief: `Preview OK (HTTP ${result.status}, ${result.htmlBytes} bytes, ${result.scriptsChecked} inline scripts, ${result.assetsCheckedCount} assets)${visual.ran ? ' — visual QA passed.' : ''}` };
+      return { ok: true, brief: `Preview OK (HTTP ${String(result.status)}, ${String(result.htmlBytes)} bytes, ${String(result.scriptsChecked)} inline scripts, ${String(result.assetsCheckedCount)} assets)${visual.ran ? ' — visual QA passed.' : ''}` };
     }
     const problems: string[] = [];
-    if (result?.error) problems.push(`fetch error: ${result.error}`);
+    const fetchError = stringField(result, 'error');
+    if (fetchError) problems.push(`fetch error: ${fetchError}`);
     if (result && result.hasDocStructure === false) problems.push('missing HTML document structure (no <!doctype>/<html>/<body>)');
-    for (const e of result?.syntaxErrors || []) problems.push(`inline script #${e.scriptIndex} JS syntax error: ${e.error}`);
-    for (const b of result?.brokenAssets || []) problems.push(`broken asset: ${b.url} (HTTP ${b.status})`);
-    if (result?.status && result.status !== 200) problems.push(`preview HTTP ${result.status}`);
+    for (const e of arrayField(result, 'syntaxErrors') ?? []) problems.push(`inline script #${String(recordField(e, 'scriptIndex'))} JS syntax error: ${String(recordField(e, 'error'))}`);
+    for (const b of arrayField(result, 'brokenAssets') ?? []) problems.push(`broken asset: ${String(recordField(b, 'url'))} (HTTP ${String(recordField(b, 'status'))})`);
+    const statusField = recordField(result, 'status');
+    if ((typeof statusField === 'number' || typeof statusField === 'string') && statusField !== 200) problems.push(`preview HTTP ${String(statusField)}`);
     return { ok: false, brief: problems.length > 0 ? problems.join('\n- ') : 'Live preview verification failed for an unknown reason.' };
-  } catch (err: any) {
-    return { ok: false, brief: `verification crashed: ${err?.message || err}` };
+  } catch (err: unknown) {
+    return { ok: false, brief: `verification crashed: ${stringField(err, 'message') || String(err)}` };
   }
 }
 
@@ -2078,7 +2160,7 @@ async function buildReviewBrief(sessionId: string | undefined, rawUserPrompt: st
     for (const f of entries.filter(e => e.isFile()).slice(0, 12)) {
       try {
         const st = await fs.stat(path.join(dir, f.name));
-        lines.push(`- ${f.name} (${st.size} bytes)`);
+        lines.push(`- ${f.name} (${String(st.size)} bytes)`);
       } catch { /* ignore */ }
     }
     const html = await fs.readFile(path.join(dir, 'index.html'), 'utf-8').catch(() => '');
@@ -2120,11 +2202,12 @@ async function runReviewerPass(
       signal: AbortSignal.timeout(60000),
     });
     if (!res.ok) return { approved: true, findings: '' };
-    const json: any = await res.json().catch(() => null);
-    const text = String(json?.choices?.[0]?.message?.content || '').trim();
+    const json: unknown = await res.json().catch(() => null);
+    const rawContent = recordField(recordField(arrayField(json, 'choices')?.[0], 'message'), 'content');
+    const text = (typeof rawContent === 'string' || typeof rawContent === 'number' ? String(rawContent) : '').trim();
     if (usageLedger && text) {
-      const ru = json?.usage;
-      addLlmStep(usageLedger, { kind: 'review', agent: 'reviewer', model, tier: costTierOfModel(model), promptTokens: ru?.prompt_tokens ?? estimateTokens(reviewBrief), completionTokens: ru?.completion_tokens ?? estimateTokens(text), estimated: !ru, note: 'reviewer pass' });
+      const ru = recordField(json, 'usage');
+      addLlmStep(usageLedger, { kind: 'review', agent: 'reviewer', model, tier: costTierOfModel(model), promptTokens: numberField(ru, 'prompt_tokens') ?? estimateTokens(reviewBrief), completionTokens: numberField(ru, 'completion_tokens') ?? estimateTokens(text), estimated: !ru, note: 'reviewer pass' });
     }
     if (!text) return { approved: true, findings: '' };
     if (/^approved\b/i.test(text)) return { approved: true, findings: '' };
@@ -2144,9 +2227,9 @@ export async function streamOpenAICompatible(
   apiKey: string,
   model: string,
   headers: Record<string, string>,
-  messages: any[],
+  messages: unknown[],
   mode: string,
-  sendEvent: (data: any) => void,
+  sendEvent: (data: unknown) => void,
   systemOptions: SystemInstructionOptions = {},
   execCtx: ToolExecutionContext = {},
   enrichedLastMessage?: string,
@@ -2161,7 +2244,7 @@ export async function streamOpenAICompatible(
   // ran rounds this turn — reuse the SAME messages array (shared by
   // reference, so pushes below persist into the checkpoint) instead of
   // rebuilding from `messages` and re-running every tool call.
-  const openAiMessages: any[] = checkpoint?.openAiMessages?.length
+  const openAiMessages: OpenAiMessage[] = checkpoint?.openAiMessages?.length
     ? checkpoint.openAiMessages
     : convertToOpenAIMessages(messages, mode, systemOptions, enrichedLastMessage);
   if (checkpoint && !checkpoint.openAiMessages) checkpoint.openAiMessages = openAiMessages;
@@ -2196,7 +2279,6 @@ export async function streamOpenAICompatible(
   const classified = classifyTask(rawUserPrompt);
   const turnTask: TaskKind = classified === 'reasoning' ? 'planning' : classified;
   const startModel = targetModel;
-  const startTier = tierOfModel(startModel, turnTask);
   let degradationNoted = false;
 
   // Tiered-routing guardrail state: the cheap loop model (Tier 1) is watched
@@ -2218,10 +2300,10 @@ export async function streamOpenAICompatible(
    * only the files it needs. */
   const buildHandoffBrief = (): string => {
     const topCalls = [...toolCallCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4)
-      .map(([k, n]) => `${k.split(':')[0]} ×${n}`).join(', ') || 'none yet';
+      .map(([k, n]) => `${k.split(':')[0]} ×${String(n)}`).join(', ') || 'none yet';
     const files = [...mutatedFiles].slice(0, 10).join(', ') || 'none yet';
-    const lastTool = [...openAiMessages].reverse().find((m: any) => m.role === 'tool');
-    const lastResult = lastTool ? String(lastTool.content || '').slice(0, 300) : '';
+    const lastTool = [...openAiMessages].reverse().find((m: OpenAiMessage) => m.role === 'tool');
+    const lastResult = lastTool ? (lastTool.content || '').slice(0, 300) : '';
     return `[HANDOFF BRIEF — continue from here; do NOT re-read everything. Files written so far: ${files}. Tool calls this turn: ${topCalls}. Last tool result (truncated): ${lastResult || 'none'}]`;
   };
 
@@ -2236,7 +2318,7 @@ export async function streamOpenAICompatible(
       degradationNoted = true;
       sendEvent({
         type: 'action',
-        action: `⚠️ Top-tier models hit their limits — continuing with a lighter model (${nextModel}, tier ${deg.toTier}). The build continues; quality may be lower than the top tier.`,
+        action: `⚠️ Top-tier models hit their limits — continuing with a lighter model (${nextModel}, tier ${String(deg.toTier)}). The build continues; quality may be lower than the top tier.`,
       });
     } else {
       sendEvent({ type: 'action', action: `⚡ Switching model to ${nextModel} (${reason})...` });
@@ -2246,15 +2328,15 @@ export async function streamOpenAICompatible(
   /** Watch one tool call for the escalation guardrail. Call after every tool
    * execution in this loop. Escalates to Hydrogen once when the cheap loop
    * model fails 3 tool calls in a row or repeats the same call 3 times. */
-  const noteToolCall = (toolName: string, args: any, toolResult: any): void => {
+  const noteToolCall = (toolName: string, args: unknown, toolResult: unknown): void => {
     if (usageLedger) addToolCall(usageLedger, false);
     const key = `${toolName}:${JSON.stringify(args || {})}`;
     toolCallCounts.set(key, (toolCallCounts.get(key) || 0) + 1);
-    const failed = Boolean(toolResult?.error || toolResult?.success === false);
+    const failed = Boolean(recordField(toolResult, 'error') || recordField(toolResult, 'success') === false);
     consecutiveToolFailures = failed ? consecutiveToolFailures + 1 : 0;
     if (['write_to_file', 'fileWrite', 'replace_file_content', 'fileEdit', 'multi_replace_file_content'].includes(toolName)) {
-      const fp = toolResult?.cleanPath || args?.path || args?.filePath || args?.file || '';
-      if (fp) mutatedFiles.add(String(fp));
+      const fp = stringField(toolResult, 'cleanPath') || stringField(args, 'path') || stringField(args, 'filePath') || stringField(args, 'file') || '';
+      if (fp) mutatedFiles.add(fp);
       // STEP 8 (P1): only successful writes grow the diff — a refused or
       // failed write changed nothing on disk.
       if (!failed) mutatedChars += writtenCharsForToolCall(toolName, args);
@@ -2265,8 +2347,9 @@ export async function streamOpenAICompatible(
     // today. (verificationDone / reviewed are declared just below this
     // closure — they are only read at call time, during rounds, so this is
     // safe.)
-    if (Array.isArray(toolResult?.modifiedFiles) && toolResult.modifiedFiles.length) {
-      for (const f of toolResult.modifiedFiles) mutatedFiles.add(String(f));
+    const modifiedFiles = arrayField(toolResult, 'modifiedFiles');
+    if (modifiedFiles && modifiedFiles.length) {
+      for (const f of modifiedFiles) mutatedFiles.add(String(f));
       didMutateFiles = true;
       verificationDone = false;
       reviewed = false;
@@ -2279,7 +2362,7 @@ export async function streamOpenAICompatible(
       escalatedToHydrogen = true;
       const why = repeated
         ? `the cheap loop model repeated the same tool call 3 times (${toolName})`
-        : `the cheap loop model failed ${consecutiveToolFailures} tool calls in a row`;
+        : `the cheap loop model failed ${String(consecutiveToolFailures)} tool calls in a row`;
       sendEvent({ type: 'action', action: `⬆️ Escalating to Hydrogen — ${why}. Hydrogen takes over the rest of this turn.` });
       const hydrogen = codingChain()[0] || 'gemini-4-hydrogen';
       switchModel(hydrogen, `escalated to Hydrogen: ${why}`);
@@ -2331,7 +2414,7 @@ export async function streamOpenAICompatible(
     const isFinalRound = toolsEnabled && round === maxRounds - 1;
     const sendToolsThisRound = toolsEnabled && !isFinalRound;
     const buildPayload = (useModel: string, useTools: boolean) => {
-      const payload: any = {
+      const payload: OpenAiChatPayload = {
         model: useModel,
         messages: openAiMessages,
         stream: true,
@@ -2361,8 +2444,8 @@ export async function streamOpenAICompatible(
     });
 
     if (!res.ok) {
-      const errorJson = await res.json().catch(() => null);
-      const msg = errorJson?.error?.message || `API error ${res.status}: ${res.statusText}`;
+      const errorJson: unknown = await res.json().catch(() => null);
+      const msg = stringField(recordField(errorJson, 'error'), 'message') || `API error ${String(res.status)}: ${res.statusText}`;
 
       const isToolsUnsupported =
         toolsEnabled &&
@@ -2372,7 +2455,7 @@ export async function streamOpenAICompatible(
           msg.toLowerCase().includes('support') ||
           msg.toLowerCase().includes('schema'));
 
-      const slugMatch = msg.match(/use this slug instead:\s*([a-zA-Z0-9_\-\/:]+)/i);
+      const slugMatch = msg.match(/use this slug instead:\s*([a-zA-Z0-9_\-/:]+)/i);
       const isModelUnavailable = msg.includes("unavailable for free") ||
         msg.includes("not available") ||
         msg.includes("No endpoints found") ||
@@ -2384,7 +2467,7 @@ export async function streamOpenAICompatible(
         toolsEnabled = false;
         openAiMessages[0] = {
           role: 'system',
-          content: openAiMessages[0].content + `\n\n[FALLBACK TOOL EXECUTION PROTOCOL]:
+          content: (openAiMessages[0].content ?? '') + `\n\n[FALLBACK TOOL EXECUTION PROTOCOL]:
 Native function calling is unavailable on this model. Whenever you need to call a tool (e.g. view_file, write_to_file, replace_file_content, compile_applet, lint_applet, omo_coordinate, set_up_firebase), output ONLY:
 <tool_call>{"name":"TOOL_NAME","arguments":{...}}</tool_call>
 The server will execute it immediately and send back the result so you can continue.`
@@ -2430,7 +2513,7 @@ The server will execute it immediately and send back the result so you can conti
         recordModelFailure(targetModel, res.status, res.headers.get('retry-after'), msg);
         const next = nextAfterFailure(targetModel, turnTask, 'openrouter');
         if (next) {
-          switchModel(next.model, `OpenRouter provider error (${res.status})`);
+          switchModel(next.model, `OpenRouter provider error (${String(res.status)})`);
           res = await fetch(endpoint, {
             method: 'POST',
             headers: {
@@ -2452,7 +2535,7 @@ The server will execute it immediately and send back the result so you can conti
         recordModelFailure(targetModel, res.status, res.headers.get('retry-after'), msg);
         const next = nextAfterFailure(targetModel, turnTask);
         if (next) {
-          switchModel(next.model, `FreeLLMAPI error (${res.status})`);
+          switchModel(next.model, `FreeLLMAPI error (${String(res.status)})`);
           res = await fetch(endpoint, {
             method: 'POST',
             headers: {
@@ -2482,10 +2565,9 @@ The server will execute it immediately and send back the result so you can conti
       }
 
       if (!res.ok) {
-        const secondError = await res.json().catch(() => null);
-        const finalMsg = secondError?.error?.message || msg;
-        const err = new Error(finalMsg);
-        (err as any).status = res.status;
+        const secondError: unknown = await res.json().catch(() => null);
+        const finalMsg = stringField(recordField(secondError, 'error'), 'message') || msg;
+        const err = Object.assign(new Error(finalMsg), { status: res.status });
         turnAbort.dispose();
         throw err;
       }
@@ -2503,7 +2585,7 @@ The server will execute it immediately and send back the result so you can conti
     let streamError: { message: string; status: number } | null = null;
     const toolCallsMap = new Map<number, { id: string; type: 'function'; function: { name: string; arguments: string } }>();
 
-    while (true) {
+    for (;;) {
       // H4: each read races a 60 s stall timer, and a Stop aborts the
       // in-flight read at once via turnAbort.signal (reader.cancel() then
       // ends the turn at the check after this loop — no tool call from a
@@ -2512,7 +2594,7 @@ The server will execute it immediately and send back the result so you can conti
       let readResult: ReadableStreamReadResult<Uint8Array>;
       try {
         readResult = await readStreamChunkWithStallTimeout(reader);
-      } catch (readErr: any) {
+      } catch (readErr: unknown) {
         // Break ONLY on a real user cancel — a 120 s wall-timeout abort
         // must throw (outer catch rotates to the next key), not end the
         // turn silently as if the model had finished.
@@ -2535,17 +2617,19 @@ The server will execute it immediately and send back the result so you can conti
         if (!trimmed || trimmed.startsWith(':')) continue;
         if (trimmed === 'data: [DONE]') continue;
         if (trimmed.startsWith('data: ')) {
-          let json: any = null;
+          let json: unknown = null;
           try {
             json = JSON.parse(trimmed.slice(6));
           } catch {
             continue;
           }
 
-          if (json?.error) {
+          const errorRecord = recordField(json, 'error');
+          if (errorRecord) {
+            const metadataRecord = recordField(errorRecord, 'metadata');
             streamError = {
-              message: json.error.message || json.error?.metadata?.raw || 'Provider returned error',
-              status: Number(json.error.code || 502),
+              message: stringField(errorRecord, 'message') || stringField(metadataRecord, 'raw') || 'Provider returned error',
+              status: Number(recordField(errorRecord, 'code') || 502),
             };
             break;
           }
@@ -2556,28 +2640,36 @@ The server will execute it immediately and send back the result so you can conti
           const sseUsage = parseSseUsageChunk(json);
           if (sseUsage) streamUsage = sseUsage;
 
-          const choiceDelta = json.choices?.[0]?.delta;
+          const choiceDelta = recordField(arrayField(json, 'choices')?.[0], 'delta');
           if (!choiceDelta) continue;
 
-          if (typeof choiceDelta.content === 'string' && choiceDelta.content.length > 0) {
-            roundText += choiceDelta.content;
+          const deltaContent = recordField(choiceDelta, 'content');
+          if (typeof deltaContent === 'string' && deltaContent.length > 0) {
+            roundText += deltaContent;
             const previewText = (committedText ? committedText + '\n\n' : '') + getSafeStreamableText(roundText);
             if (previewText.trim()) {
               sendEvent({ type: 'text', text: previewText });
             }
           }
 
-          if (Array.isArray(choiceDelta.tool_calls)) {
-            for (const tc of choiceDelta.tool_calls) {
+          const toolCallsField = recordField(choiceDelta, 'tool_calls');
+          if (Array.isArray(toolCallsField)) {
+            const toolCallsList: unknown[] = toolCallsField;
+            for (const tc of toolCallsList) {
+              if (!isRecord(tc)) continue;
               const idx = typeof tc.index === 'number' ? tc.index : 0;
               const existing = toolCallsMap.get(idx) || {
-                id: tc.id || `call_${round}_${idx}_${Date.now()}`,
+                id: stringField(tc, 'id') || `call_${String(round)}_${String(idx)}_${String(Date.now())}`,
                 type: 'function' as const,
                 function: { name: '', arguments: '' },
               };
-              if (tc.id) existing.id = tc.id;
-              if (tc.function?.name) existing.function.name += tc.function.name;
-              if (tc.function?.arguments) existing.function.arguments += tc.function.arguments;
+              const tcId = stringField(tc, 'id');
+              if (tcId) existing.id = tcId;
+              const fnObj = recordField(tc, 'function');
+              const fnName = stringField(fnObj, 'name');
+              if (fnName) existing.function.name += fnName;
+              const fnArgs = stringField(fnObj, 'arguments');
+              if (fnArgs) existing.function.arguments += fnArgs;
               toolCallsMap.set(idx, existing);
             }
           }
@@ -2608,7 +2700,7 @@ The server will execute it immediately and send back the result so you can conti
         recordModelFailure(targetModel, streamError.status, null, streamError.message);
         const next = nextAfterFailure(targetModel, turnTask, 'openrouter');
         if (round < 4 && next) {
-          switchModel(next.model, `OpenRouter provider error (${streamError.status})`);
+          switchModel(next.model, `OpenRouter provider error (${String(streamError.status)})`);
           continue;
         }
       }
@@ -2622,7 +2714,7 @@ The server will execute it immediately and send back the result so you can conti
         recordModelFailure(targetModel, streamError.status, null, streamError.message);
         const next = nextAfterFailure(targetModel, turnTask);
         if (round < 4 && next) {
-          switchModel(next.model, `FreeLLMAPI stream error (${streamError.status})`);
+          switchModel(next.model, `FreeLLMAPI stream error (${String(streamError.status)})`);
           continue;
         }
         const strategies = FREELLMAPI_AUTO_STRATEGIES.filter(m => m !== targetModel);
@@ -2632,8 +2724,7 @@ The server will execute it immediately and send back the result so you can conti
         }
       }
 
-      const err = new Error(streamError.message);
-      (err as any).status = streamError.status;
+      const err = Object.assign(new Error(streamError.message), { status: streamError.status });
       throw err;
     }
 
@@ -2659,7 +2750,7 @@ The server will execute it immediately and send back the result so you can conti
       });
 
       for (const tc of nativeCalls) {
-        let parsedArgs: any = {};
+        let parsedArgs: unknown = {};
         try {
           parsedArgs = tc.function.arguments ? JSON.parse(tc.function.arguments) : {};
         } catch {
@@ -2682,7 +2773,7 @@ The server will execute it immediately and send back the result so you can conti
           verificationDone = false;
           reviewed = false;
         }
-        const toolResult = await executeToolWithLiveEvents(toolName, parsedArgs, sendEvent, execCtx);
+        const toolResult: unknown = await executeToolWithLiveEvents(toolName, parsedArgs, sendEvent, execCtx);
         noteToolCall(toolName, parsedArgs, toolResult);
         openAiMessages.push({
           role: 'tool',
@@ -2700,7 +2791,7 @@ The server will execute it immediately and send back the result so you can conti
         role: 'assistant',
         content: roundText,
       });
-      const resultSummaries: any[] = [];
+      const resultSummaries: Array<{ tool: string; result: unknown }> = [];
       for (const tc of textParsedCalls) {
         if (PLAN_TOOLS.has(tc.name)) planCompleted = true;
         if (requiresImplementation && !planCompleted && FILE_WRITE_TOOL_NAMES.has(tc.name)) {
@@ -2712,7 +2803,7 @@ The server will execute it immediately and send back the result so you can conti
           verificationDone = false;
           reviewed = false;
         }
-        const toolResult = await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
+        const toolResult: unknown = await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
         noteToolCall(tc.name, tc.args, toolResult);
         resultSummaries.push({ tool: tc.name, result: truncateToolOutput(toolResult) });
       }
@@ -2737,7 +2828,7 @@ The server will execute it immediately and send back the result so you can conti
       if (streamUsage) {
         addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, provider: trackedKey?.provider, keyName: trackedKey?.name, tier: costTierOfModel(targetModel), promptTokens: streamUsage.promptTokens, completionTokens: streamUsage.completionTokens, estimated: false, note: 'provider-reported stream usage' });
       } else {
-        addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, provider: trackedKey?.provider, keyName: trackedKey?.name, tier: costTierOfModel(targetModel), promptTokens: estimateTokens(JSON.stringify(openAiMessages).slice(-20000)) + (toolsSentThisRound ? toolsSchemaTokens : 0), completionTokens: estimateTokens(roundText), estimated: true, note: toolsSentThisRound ? `estimate, incl. ~${toolsSchemaTokens} tool-schema tokens` : 'estimate (no usage reported by provider)' });
+        addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, provider: trackedKey?.provider, keyName: trackedKey?.name, tier: costTierOfModel(targetModel), promptTokens: estimateTokens(JSON.stringify(openAiMessages).slice(-20000)) + (toolsSentThisRound ? toolsSchemaTokens : 0), completionTokens: estimateTokens(roundText), estimated: true, note: toolsSentThisRound ? `estimate, incl. ~${String(toolsSchemaTokens)} tool-schema tokens` : 'estimate (no usage reported by provider)' });
       }
     }
     syncCheckpoint();
@@ -2797,8 +2888,8 @@ The server will execute it immediately and send back the result so you can conti
           verificationFailedThisTurn = true;
           repairRounds++;
           openAiMessages.push({ role: 'assistant', content: roundText || 'Verifying build.' });
-          openAiMessages.push({ role: 'user', content: `[BUILD VERIFICATION FAILED — repair round ${repairRounds}/${MAX_REPAIR_ROUNDS}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.` });
-          sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${repairRounds}...` });
+          openAiMessages.push({ role: 'user', content: `[BUILD VERIFICATION FAILED — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.` });
+          sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
           continue;
         }
         verificationDone = true;
@@ -2828,7 +2919,7 @@ The server will execute it immediately and send back the result so you can conti
           isFirstBuildOfSession: systemOptions.isFirstBuildOfSession ?? false,
         });
         if (!gate.run) {
-          sendEvent({ type: 'action', action: `⏭️ Reviewer skipped — small clean build (${mutatedChars} chars in ${mutatedFiles.size} file(s), verification passed first try).` });
+          sendEvent({ type: 'action', action: `⏭️ Reviewer skipped — small clean build (${String(mutatedChars)} chars in ${String(mutatedFiles.size)} file(s), verification passed first try).` });
         } else {
           if (teamEnabled) sendEvent({ type: 'agent_status', agent: 'reviewer', status: 'working' });
           const brief = await buildReviewBrief(systemOptions.sessionId, rawUserPrompt);
@@ -2838,8 +2929,8 @@ The server will execute it immediately and send back the result so you can conti
             lastFailureForLesson = `Reviewer: ${review.findings.slice(0, 300)}`;
             repairRounds++;
             openAiMessages.push({ role: 'assistant', content: roundText || 'Reviewing build.' });
-            openAiMessages.push({ role: 'user', content: `[REVIEWER PASS — repair round ${repairRounds}/${MAX_REPAIR_ROUNDS}]:\n${review.findings}\nFix every issue above in the workspace files with the file tools, then stop.` });
-            sendEvent({ type: 'action', action: `🔍 Reviewer found issues — repair round ${repairRounds}...` });
+            openAiMessages.push({ role: 'user', content: `[REVIEWER PASS — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n${review.findings}\nFix every issue above in the workspace files with the file tools, then stop.` });
+            sendEvent({ type: 'action', action: `🔍 Reviewer found issues — repair round ${String(repairRounds)}...` });
             continue;
           }
         }
@@ -2862,7 +2953,7 @@ The server will execute it immediately and send back the result so you can conti
     }
   }
   if (didMutateFiles && !verificationDone && lastVerificationBrief) {
-    committedText += `\n\n[⚠️ Note: live preview verification still failing after ${MAX_REPAIR_ROUNDS} repair rounds — ${lastVerificationBrief}]`;
+    committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(MAX_REPAIR_ROUNDS)} repair rounds — ${lastVerificationBrief}]`;
   }
 
   // FIX (2026-11-27): an empty model reply used to be returned as success,
@@ -2888,10 +2979,10 @@ export async function runGeminiAgentLoop(
   targetModel: string,
   mode: string,
   systemOptions: SystemInstructionOptions,
-  history: any[],
+  history: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>,
   lastMessage: string,
   rawUserPrompt: string,
-  sendEvent: (data: any) => void,
+  sendEvent: (data: unknown) => void,
   execCtx: ToolExecutionContext,
   trackedKey?: KeyConfig,
   allowTools: boolean = true,
@@ -2922,7 +3013,7 @@ export async function runGeminiAgentLoop(
   // the last tool results — the next key continues from there instead of
   // re-doing the work. Files already written stay on disk either way.
   const mutatedFiles = new Set<string>(checkpoint?.mutatedFiles ?? []);
-  let nextPayload: any = lastMessage;
+  let nextPayload: string | GeminiFunctionResponse[] = lastMessage;
   let committedText = checkpoint?.committedText ?? '';
   let didMutateFiles = checkpoint?.didMutateFiles ?? false;
   let calledAnyTool = checkpoint?.calledAnyTool ?? false;
@@ -2993,7 +3084,7 @@ export async function runGeminiAgentLoop(
     // httpOptions.timeout (120 s) and abortSignal (Stop) live there.
     // The config replaces the chat config wholesale, so tools must be
     // repeated on non-final rounds or the model would get no tools at all.
-    const roundConfig: any = {
+    const roundConfig: GenerateContentConfig = {
       systemInstruction,
       maxOutputTokens: AGENT_LOOP_MAX_OUTPUT_TOKENS,
       httpOptions: { timeout: 120_000 },
@@ -3002,7 +3093,7 @@ export async function runGeminiAgentLoop(
     };
     const currentResult = await chat.sendMessageStream({ message: nextPayload, config: roundConfig });
     let roundText = '';
-    const functionCalls: any[] = [];
+    const functionCalls: FunctionCall[] = [];
     // M5: this round's usage (last non-null usageMetadata wins within the
     // round — folded into the turn totals after the chunk loop).
     let roundPromptTokens = 0;
@@ -3013,15 +3104,15 @@ export async function runGeminiAgentLoop(
     // turnAbort.signal — a stalled provider used to hang the turn forever.
     const streamIter = currentResult[Symbol.asyncIterator]();
     for (;;) {
-      let iterResult: IteratorResult<any>;
+      let iterResult: IteratorResult<GenerateContentResponse>;
       let stallTimer: ReturnType<typeof setTimeout> | undefined = undefined;
       try {
         const stall = new Promise<never>((_, reject) => {
           stallTimer = setTimeout(() => { reject(new Error('Gemini stream stalled — no chunk for 60s')); }, 60_000);
-          stallTimer.unref?.();
+          stallTimer.unref();
         });
         iterResult = await Promise.race([streamIter.next(), stall]);
-      } catch (chunkErr: any) {
+      } catch (chunkErr: unknown) {
         // Break ONLY on a real user cancel — a 120 s wall-timeout abort
         // must throw (outer catch rotates to the next key), not end the
         // turn silently as if the model had finished.
@@ -3029,14 +3120,14 @@ export async function runGeminiAgentLoop(
         turnAbort.dispose();
         throw chunkErr;
       } finally {
-        if (stallTimer) clearTimeout(stallTimer);
+        clearTimeout(stallTimer);
       }
       if (iterResult.done) break;
       const chunk = iterResult.value;
       // STEP 15 (b) / M5: capture provider-reported usage when the SDK
       // reports it (usageMetadata on the final chunk). Last non-null wins
       // within this round.
-      const usageMeta: any = (chunk)?.usageMetadata;
+      const usageMeta = chunk.usageMetadata;
       if (usageMeta && typeof usageMeta.promptTokenCount === 'number') {
         roundPromptTokens = usageMeta.promptTokenCount;
         roundCompletionTokens = typeof usageMeta.candidatesTokenCount === 'number' ? usageMeta.candidatesTokenCount : 0;
@@ -3074,7 +3165,7 @@ export async function runGeminiAgentLoop(
       // H3: plan-first (mirror streamOpenAICompatible) — a plan step in
       // the SAME batch counts, so pre-scan before executing anything.
       for (const call of functionCalls) {
-        if (PLAN_TOOLS.has(call.name)) planCompleted = true;
+        if (call.name && PLAN_TOOLS.has(call.name)) planCompleted = true;
       }
       const toolResponses = await Promise.all(
         functionCalls.map(async (call) => {
@@ -3093,14 +3184,14 @@ export async function runGeminiAgentLoop(
             didMutateFiles = true;
             verificationDone = false;
           }
-          const toolResult = await executeToolWithLiveEvents(call.name, call.args, sendEvent, execCtx);
-          const fp = (toolResult)?.cleanPath || call.args?.TargetFile || call.args?.filePath || call.args?.path || '';
-          if (fp) mutatedFiles.add(String(fp));
+          const toolResult: unknown = await executeToolWithLiveEvents(call.name, call.args, sendEvent, execCtx);
+          const fp = stringField(toolResult, 'cleanPath') || stringField(call.args, 'TargetFile') || stringField(call.args, 'filePath') || stringField(call.args, 'path') || '';
+          if (fp) mutatedFiles.add(fp);
           // Parallel build: files the background coders wrote (attached to
           // the omo_coordinate result as modifiedFiles) count as mutations
           // for the checkpoint, so verify / reviewer see the merged result.
-          const pbFiles = (toolResult)?.modifiedFiles;
-          if (Array.isArray(pbFiles) && pbFiles.length) {
+          const pbFiles = arrayField(toolResult, 'modifiedFiles');
+          if (pbFiles && pbFiles.length) {
             didMutateFiles = true;
             verificationDone = false;
             for (const f of pbFiles) mutatedFiles.add(String(f));
@@ -3113,7 +3204,7 @@ export async function runGeminiAgentLoop(
           };
         })
       );
-      const validResponses = toolResponses.filter(Boolean);
+      const validResponses = toolResponses.filter((r): r is GeminiFunctionResponse => r !== null);
       if (validResponses.length === 0) break;
       nextPayload = validResponses;
       geminiHasProgress = true;
@@ -3124,7 +3215,7 @@ export async function runGeminiAgentLoop(
 
     if (textParsedCalls.length > 0) {
       calledAnyTool = true;
-      const results: any[] = [];
+      const results: Array<{ tool: string; result: unknown }> = [];
       for (const tc of textParsedCalls) {
         if (PLAN_TOOLS.has(tc.name)) planCompleted = true;
         // H3: plan-first (mirror streamOpenAICompatible) — refuse the
@@ -3138,12 +3229,12 @@ export async function runGeminiAgentLoop(
           didMutateFiles = true;
           verificationDone = false;
         }
-        const toolResult = await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
-        const fp = (toolResult)?.cleanPath || tc.args?.TargetFile || tc.args?.filePath || tc.args?.path || '';
-        if (fp) mutatedFiles.add(String(fp));
+        const toolResult: unknown = await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
+        const fp = stringField(toolResult, 'cleanPath') || stringField(tc.args, 'TargetFile') || stringField(tc.args, 'filePath') || stringField(tc.args, 'path') || '';
+        if (fp) mutatedFiles.add(fp);
         // Parallel build: see the functionCalls branch above.
-        const pbFiles = (toolResult)?.modifiedFiles;
-        if (Array.isArray(pbFiles) && pbFiles.length) {
+        const pbFiles = arrayField(toolResult, 'modifiedFiles');
+        if (pbFiles && pbFiles.length) {
           didMutateFiles = true;
           verificationDone = false;
           for (const f of pbFiles) mutatedFiles.add(String(f));
@@ -3186,17 +3277,18 @@ export async function runGeminiAgentLoop(
       const previewTarget = systemOptions.sessionId
         ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
         : '/projects/index.html';
-      if (!verificationDone) {
-        const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
-        if (!verification.ok) {
-          lastVerificationBrief = verification.brief;
-          repairRounds++;
-          nextPayload = `[BUILD VERIFICATION FAILED — repair round ${repairRounds}/${MAX_REPAIR_ROUNDS}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.`;
-          sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${repairRounds}...` });
-          continue;
-        }
-        verificationDone = true;
+      // NOTE: no `if (!verificationDone)` guard here — verificationDone is
+      // only ever set true inside this block, right before the `break`
+      // below, so on every reachable path it is still false at this point.
+      const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
+      if (!verification.ok) {
+        lastVerificationBrief = verification.brief;
+        repairRounds++;
+        nextPayload = `[BUILD VERIFICATION FAILED — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.`;
+        sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
+        continue;
       }
+      verificationDone = true;
     }
 
     break;
@@ -3217,7 +3309,7 @@ export async function runGeminiAgentLoop(
     }
   }
   if (didMutateFiles && !verificationDone && lastVerificationBrief) {
-    committedText += `\n\n[⚠️ Note: live preview verification still failing after ${MAX_REPAIR_ROUNDS} repair rounds — ${lastVerificationBrief}]`;
+    committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(MAX_REPAIR_ROUNDS)} repair rounds — ${lastVerificationBrief}]`;
   }
 
   // Usage ledger (aggregate for the direct-Gemini loop). STEP 15 (b):
@@ -3232,7 +3324,7 @@ export async function runGeminiAgentLoop(
     if (geminiPromptTokens > 0 || geminiCompletionTokens > 0) {
       addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, tier: costTierOfModel(targetModel), promptTokens: geminiPromptTokens, completionTokens: geminiCompletionTokens, estimated: false, note: 'direct Gemini loop (aggregate, provider-reported; prompt=max across rounds, completion=sum across rounds)' });
     } else {
-      addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, tier: costTierOfModel(targetModel), promptTokens: estimateTokens(JSON.stringify(history).slice(-20000) + lastMessage) + (allowTools ? schemaTokens : 0), completionTokens: estimateTokens(committedText), estimated: true, note: `direct Gemini loop (aggregate estimate, incl. ~${schemaTokens} tool-schema tokens)` });
+      addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, tier: costTierOfModel(targetModel), promptTokens: estimateTokens(JSON.stringify(history).slice(-20000) + lastMessage) + (allowTools ? schemaTokens : 0), completionTokens: estimateTokens(committedText), estimated: true, note: `direct Gemini loop (aggregate estimate, incl. ~${String(schemaTokens)} tool-schema tokens)` });
     }
   }
   // FIX (2026-11-27): see the same guard in streamOpenAICompatible — an
