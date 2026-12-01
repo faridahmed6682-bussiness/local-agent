@@ -1432,7 +1432,29 @@ async function execBoltActions(args: ToolArgs, execCtx?: { sessionId?: string })
   };
 }
 
-async function execBuildSite(args: ToolArgs): Promise<ToolResult> {
+/** R2-S14-H1: the directory a build_site ZIP imports into. The requesting
+ * session's project dir when the turn has one — never a model-named dir,
+ * so the build appears in the chat's own preview and two chats cannot
+ * overwrite each other's "nexus-site". Without a session, the old
+ * projectName dir (back-compat). Exported for the R2 tests. */
+export function resolveBuildSiteDestDir(sessionId: string | undefined, projectName: string): string {
+  const sessionDir = sessionId ? sessionId.replace(/[^A-Za-z0-9_-]/g, '_') : '';
+  return sessionDir
+    ? path.resolve(process.cwd(), 'projects', sessionDir)
+    : path.resolve(process.cwd(), 'projects', projectName);
+}
+
+/** R2-H52 (bonus): the first ZIP entry name that would escape the project
+ * dir on extract (AdmZip does not sanitize — zip-slip). Returns it, or
+ * undefined when every entry is safe. Exported for the R2 tests. */
+export function findUnsafeZipEntry(entryNames: string[]): string | undefined {
+  return entryNames.find((raw) => {
+    const name = (raw || '').replace(/\\/g, '/');
+    return !name || name.startsWith('/') || name.split('/').some((s) => s === '..');
+  });
+}
+
+async function execBuildSite(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   if (!isWorkerConfigured()) {
     return { error: 'build_site needs the browser worker (BROWSER_WORKER_URL + BROWSER_WORKER_KEY).' };
   }
@@ -1467,11 +1489,26 @@ async function execBuildSite(args: ToolArgs): Promise<ToolResult> {
     const b64 = recordString(payload, 'base64');
     if (!b64) return { success: true, message: `Build done (${filesMatch?.[1] || '?'} files) but the ZIP download failed: ${job.error || 'no file returned'}. Download URL was: ${dlMatch[1]}` };
     const zip = new AdmZip(Buffer.from(b64, 'base64'));
-    const destDir = path.resolve(process.cwd(), 'projects', projectName);
+    // S14-H1 (2026-12-02): the ZIP used to land in projects/<projectName>/
+    // — a directory named by the model, never the requesting session — so
+    // the build never appeared in the chat's own preview and two chats
+    // building "nexus-site" overwrote each other. It now imports into the
+    // requesting session's project dir; without a session it keeps the old
+    // projectName dir.
+    const destDir = resolveBuildSiteDestDir(execCtx?.sessionId, projectName);
+    // H52 (bonus): AdmZip does not sanitize entry names — a ZIP entry
+    // like ../../.env would escape the project dir on extract (zip-slip).
+    // Validate every entry name first; a single bad entry refuses the
+    // whole import instead of extracting the rest.
+    const badEntry = findUnsafeZipEntry(zip.getEntries().map((e) => e.entryName));
+    if (badEntry) {
+      return { error: `build_site refused the downloaded ZIP: entry "${badEntry}" escapes the project directory (zip-slip).` };
+    }
     await fs.mkdir(destDir, { recursive: true });
     zip.extractAllTo(destDir, true);
     const entries = zip.getEntries().map((e) => e.entryName).slice(0, 20);
-    return { success: true, message: `Site built: ${path.relative(process.cwd(), destDir)}/ (${String(filesMatch?.[1] || entries.length)} file(s)). Files: ${entries.join(', ')}. Preview it at /projects/${projectName}/index.html.` };
+    const previewDir = execCtx?.sessionId ? execCtx.sessionId.replace(/[^A-Za-z0-9_-]/g, '_') : projectName;
+    return { success: true, message: `Site built: ${path.relative(process.cwd(), destDir)}/ (${String(filesMatch?.[1] || entries.length)} file(s)). Files: ${entries.join(', ')}. Preview it at /projects/${previewDir}/index.html.` };
   } catch (err: unknown) {
     return { error: errMsg(err) };
   }
@@ -2439,7 +2476,7 @@ export async function executeNexusTool(
       case 'github_import': return await execGithubImport(args, execCtx?.pairingId);
       case 'build_page': return await execBuildPage(args);
       case 'bolt_actions': return await execBoltActions(args, execCtx);
-      case 'build_site': return await execBuildSite(args);
+      case 'build_site': return await execBuildSite(args, execCtx);
       case 'deploy_site': return await execDeploySite(args, execCtx);
       case 'web_search': return await execWebSearch(args);
       case 'read_page': return await execReadPage(args);

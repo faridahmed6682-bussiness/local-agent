@@ -205,6 +205,33 @@ export function clearTurnCancellation(sessionId?: string): void {
   if (sessionId) cancelledTurns.delete(sessionId);
 }
 
+// S13-H3 (2026-12-02): job-scoped cancellation. Cancelling a background
+// job used to call cancelTurn(job.sessionId) — the SESSION flag — so it
+// also stopped any live chat turn in the same session, and a new chat
+// turn in that session cleared the flag (clearTurnCancellation at turn
+// start) and let the "cancelled" job keep running. A job cancel now sets
+// its own flag, keyed by job id; the loops check it only when the turn
+// carries a jobId (chat Stop stays session-scoped).
+const cancelledJobTurns = new Set<string>();
+
+export function cancelJobTurn(jobId: string): void {
+  if (jobId) cancelledJobTurns.add(jobId);
+}
+
+export function isJobTurnCancelled(jobId?: string): boolean {
+  return !!jobId && cancelledJobTurns.has(jobId);
+}
+
+export function clearJobTurnCancellation(jobId?: string): void {
+  if (jobId) cancelledJobTurns.delete(jobId);
+}
+
+/** A turn is cancelled when its session was stopped, or — for a
+ * background-job turn — when that job was cancelled. */
+export function isTurnCancelledFor(execCtx: { sessionId?: string; jobId?: string }): boolean {
+  return isTurnCancelled(execCtx.sessionId) || isJobTurnCancelled(execCtx.jobId);
+}
+
 // H4: per-round abort wiring — one AbortSignal that fires on (a) a
 // wall-clock timeout (default 120 s) or (b) the user stopping the turn
 // (Stop / Take over / client disconnect). Loops pass this signal into the
@@ -214,12 +241,12 @@ export function clearTurnCancellation(sessionId?: string): void {
 // finally-equivalent spot after the reader loop); the timers are unref'd,
 // so even a missed dispose only costs a bounded ≤120 s of 250 ms polls.
 // Exported for the black-hole stall tests (scripts / ad-hoc verification).
-export function makeTurnAbortSignal(sessionId: string | undefined, timeoutMs: number): { signal: AbortSignal; dispose: () => void } {
+export function makeTurnAbortSignal(sessionId: string | undefined, timeoutMs: number, jobId?: string): { signal: AbortSignal; dispose: () => void } {
   const controller = new AbortController();
   const timer = setTimeout(() => { controller.abort(new Error(`Request timed out after ${String(timeoutMs)}ms`)); }, timeoutMs);
   timer.unref();
   const poll = setInterval(() => {
-    if (isTurnCancelled(sessionId)) controller.abort(new Error('Turn cancelled by user'));
+    if (isTurnCancelled(sessionId) || isJobTurnCancelled(jobId)) controller.abort(new Error('Turn cancelled by user'));
   }, 250);
   poll.unref();
   return {
@@ -1623,7 +1650,7 @@ async function executeToolWithLiveEvents(
       sessionId: execCtx.sessionId,
       execCtx,
       sendEvent,
-      isCancelled: () => isTurnCancelled(execCtx.sessionId),
+      isCancelled: () => isTurnCancelledFor(execCtx),
       usageLedger: execCtx.usageLedger,
     });
     if (pb && pb.ran && !pb.cancelled) {
@@ -2718,7 +2745,7 @@ export async function streamOpenAICompatible(
   for (let round = 0; round < maxRounds; round++) {
     if (checkpoint) checkpoint.roundsCompleted++;
     // Take over / Stop: never issue another tool call after the user stopped the turn.
-    if (isTurnCancelled(execCtx.sessionId)) {
+    if (isTurnCancelledFor(execCtx)) {
       sendEvent({ type: 'action', action: '⏹ Turn stopped — you took over the browser.' });
       break;
     }
@@ -2727,7 +2754,7 @@ export async function streamOpenAICompatible(
     // H4: the round fetch + stream share one abort signal — 120 s wall
     // timeout, and Stop aborts the in-flight stream immediately.
     // Disposed after the reader loop below (and before the !res.ok throw).
-    const turnAbort = makeTurnAbortSignal(execCtx.sessionId, 120_000);
+    const turnAbort = makeTurnAbortSignal(execCtx.sessionId, 120_000, execCtx.jobId);
     // STEP 15 (c): the final round is the summary round — like the Gemini
     // loop since step 4, it sends NO tools (the full schema is ~8,700–
     // 10,400 tokens). Any tool call made here would be executed blind:
@@ -2924,7 +2951,7 @@ The server will execute it immediately and send back the result so you can conti
         // Break ONLY on a real user cancel — a 120 s wall-timeout abort
         // must throw (outer catch rotates to the next key), not end the
         // turn silently as if the model had finished.
-        if (isTurnCancelled(execCtx.sessionId)) {
+        if (isTurnCancelledFor(execCtx)) {
           try { await reader.cancel(); } catch { /* already closed */ }
           break;
         }
@@ -3008,7 +3035,7 @@ The server will execute it immediately and send back the result so you can conti
     // pressed mid-stream ends the turn here, before any tool call from
     // the half-read round is executed.
     turnAbort.dispose();
-    if (isTurnCancelled(execCtx.sessionId)) break;
+    if (isTurnCancelledFor(execCtx)) break;
 
     if (streamError) {
       const isAccountDailyCap = /free-models-per-day/i.test(streamError.message);
@@ -3292,7 +3319,7 @@ The server will execute it immediately and send back the result so you can conti
   if (!committedText.trim()) {
     // A stop is not a failure: the user took over, so return a short note
     // instead of throwing (which would rotate keys and retry the turn).
-    if (isTurnCancelled(execCtx.sessionId)) return '⏹ Turn stopped — you took over the browser.';
+    if (isTurnCancelledFor(execCtx)) return '⏹ Turn stopped — you took over the browser.';
     throw new Error('The model returned an empty response (no text produced).');
   }
   recordModelSuccess(targetModel);
@@ -3390,7 +3417,7 @@ export async function runGeminiAgentLoop(
   for (let round = 0; round < maxRounds; round++) {
     if (checkpoint) checkpoint.roundsCompleted++;
     // Take over / Stop: never issue another tool call after the user stopped the turn.
-    if (isTurnCancelled(execCtx.sessionId)) {
+    if (isTurnCancelledFor(execCtx)) {
       sendEvent({ type: 'action', action: '⏹ Turn stopped — you took over the browser.' });
       break;
     }
@@ -3398,7 +3425,7 @@ export async function runGeminiAgentLoop(
     // H4: the round stream shares one abort signal — 120 s wall timeout,
     // and Stop aborts the in-flight stream immediately. Disposed after the
     // chunk loop below.
-    const turnAbort = makeTurnAbortSignal(execCtx.sessionId, 120_000);
+    const turnAbort = makeTurnAbortSignal(execCtx.sessionId, 120_000, execCtx.jobId);
     // STEP 4 (P0): the final round is the summary round — the model only
     // writes its closing text, and any tool call it made here would be
     // executed blind (its result is discarded when the loop exits), so no
@@ -3447,7 +3474,7 @@ export async function runGeminiAgentLoop(
         // Break ONLY on a real user cancel — a 120 s wall-timeout abort
         // must throw (outer catch rotates to the next key), not end the
         // turn silently as if the model had finished.
-        if (isTurnCancelled(execCtx.sessionId)) break;
+        if (isTurnCancelledFor(execCtx)) break;
         turnAbort.dispose();
         throw chunkErr;
       } finally {
@@ -3482,7 +3509,7 @@ export async function runGeminiAgentLoop(
     // pressed mid-stream ends the turn here, before any tool call from
     // the half-read round is executed.
     turnAbort.dispose();
-    if (isTurnCancelled(execCtx.sessionId)) break;
+    if (isTurnCancelledFor(execCtx)) break;
 
     const { calls: textParsedCalls, cleanedText: cleanRoundText } = extractAndStripTextToolCalls(roundText);
     if (cleanRoundText) {
@@ -3662,7 +3689,7 @@ export async function runGeminiAgentLoop(
   if (!committedText.trim()) {
     // A stop is not a failure: the user took over, so return a short note
     // instead of throwing (which would rotate keys and retry the turn).
-    if (isTurnCancelled(execCtx.sessionId)) return '⏹ Turn stopped — you took over the browser.';
+    if (isTurnCancelledFor(execCtx)) return '⏹ Turn stopped — you took over the browser.';
     throw new Error('The model returned an empty response (no text produced).');
   }
   recordModelSuccess(targetModel);
@@ -3734,6 +3761,11 @@ export interface OrchestratedChatRequest {
    * owner's legacy token. Set server-side from the request cookie —
    * never accepted from the chat body. */
   pairingId?: string | null;
+  /** Background job id (S13-H3, 2026-12-02): set server-side by
+   * runJobTurn for background-job turns only — never accepted from the
+   * chat body. Threaded into the turn's execCtx so the agent loops stop
+   * when that job is cancelled. */
+  jobId?: string;
   /** Page origin the user is on (sent by the frontend) — used to resolve
    * a bare "open the site" request to the current project's preview URL.
    * Falls back to RENDER_EXTERNAL_URL server-side. */
@@ -3820,6 +3852,7 @@ export async function handleOrchestratedChat(
   // A fresh turn starts un-cancelled — a previous turn's stop must never
   // leak into this one.
   clearTurnCancellation(sessionId);
+  clearJobTurnCancellation(req.jobId);
   // Same for the parallel build: a fresh turn may run its parallel coders
   // once, even if a previous turn already did.
   clearParallelBuildForSession(sessionId);
@@ -4526,6 +4559,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           : seededActive;
         return {
           sessionId,
+          // S13-H3: the background job this turn belongs to (undefined for
+          // chat turns) — the loops stop when that job is cancelled.
+          jobId: req.jobId,
           // C4 (2026-12-02): whose GitHub token this turn's agent tools
           // use — from the chat request's pairing cookie (null = legacy).
           pairingId: req.pairingId ?? null,
@@ -4546,7 +4582,8 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           llmInvoker: invoker,
           // Browse-job cancel: long worker polls check this every round so
           // a stopped turn ends the poll instead of hanging up to 10 min.
-          isCancelled: () => isTurnCancelled(sessionId),
+          // S13-H3: job turns also stop when their job is cancelled.
+          isCancelled: () => isTurnCancelledFor({ sessionId, jobId: req.jobId }),
           onAskQuestion: (questions) => {
             const questionId = `q_${String(Date.now())}_${Math.random().toString(36).slice(2, 8)}`;
             return new Promise((resolve) => {
@@ -5123,6 +5160,8 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
 
         const fbExecCtx: ToolExecutionContext = {
           sessionId,
+          // S13-H3: the fallback loop stops when this job is cancelled.
+          jobId: req.jobId,
           llmInvoker: async (sys, usr) => {
             const subRes = await client.models.generateContent({
               model: fallbackModel,

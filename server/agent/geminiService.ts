@@ -34,6 +34,11 @@ export interface AskQuestionAnswerPayload {
 
 export interface ToolExecutionContext {
   sessionId?: string;
+  /** Background job this turn belongs to (S13-H3, 2026-12-02) — set by
+   * the orchestrator for job turns, undefined for chat turns. The agent
+   * loops stop when this job is cancelled (cancelJobTurn), without
+   * touching the session-scoped chat Stop flag. */
+  jobId?: string;
   /** Per-pairing id (Feature B, multi-user GitHub): the nexus_pair_id
    * cookie of the browser that started this turn, or null for the
    * legacy/default slot. Agent GitHub tools + deploy_site resolve their

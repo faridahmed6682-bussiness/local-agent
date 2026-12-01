@@ -144,7 +144,7 @@ async function doLoadJobs(): Promise<void> {
  * not kill a running job). */
 async function saveJobs(): Promise<void> {
   await fs.mkdir(DATA_DIR, { recursive: true });
-  const tmp = `${JOBS_FILE}.tmp-${String(process.pid)}`;
+  const tmp = `${JOBS_FILE}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
   await fs.writeFile(tmp, JSON.stringify(jobs, null, 2), 'utf-8');
   await fs.rename(tmp, JOBS_FILE);
 }
@@ -161,8 +161,13 @@ export async function createJob(prompt: string, sessionId: string, pairingId?: s
     status: 'queued',
     createdAt: Date.now(),
   };
-  jobs.unshift(job);
-  if (jobs.length > 50) jobs = jobs.slice(0, 50);
+  // S13-H2 (2026-12-02): the queue is FIFO — the old `unshift` put every
+  // new job at the FRONT, so pump() (which takes the first queued job)
+  // always ran the NEWEST job first and an older queued job starved
+  // behind every later arrival. `push` + slice(-50) keeps arrival order
+  // and the same 50-job cap (oldest dropped).
+  jobs.push(job);
+  if (jobs.length > 50) jobs = jobs.slice(-50);
   await saveJobs();
   void pump();
   return job;

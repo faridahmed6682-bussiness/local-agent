@@ -16,7 +16,7 @@ import type { Firestore } from 'firebase-admin/firestore';
 import { pushFilesToGitHub, collectProjectDir } from './githubPush.ts';
 import { getGitHubToken } from './githubAuth.ts';
 import { getCloudUid, getFirestoreDb } from './durableMemory.ts';
-import { createStaticSite, triggerServiceDeploy } from './renderApi.ts';
+import { createStaticSite, triggerServiceDeploy, checkRenderService, findRenderServiceByName } from './renderApi.ts';
 
 export type DeployStage =
   | 'building'
@@ -285,7 +285,7 @@ async function readDeployServicesFile(): Promise<Record<string, DeployServiceRec
 
 async function writeDeployServicesFile(records: Record<string, DeployServiceRecord>): Promise<void> {
   await fs.mkdir(path.dirname(DEPLOY_SERVICES_FILE), { recursive: true });
-  const tmp = `${DEPLOY_SERVICES_FILE}.tmp-${String(process.pid)}`;
+  const tmp = `${DEPLOY_SERVICES_FILE}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
   await fs.writeFile(tmp, JSON.stringify(records, null, 2), 'utf-8');
   await fs.rename(tmp, DEPLOY_SERVICES_FILE);
 }
@@ -351,6 +351,31 @@ export async function storeDeployServiceRecord(record: DeployServiceRecord): Pro
   await writeDeployServicesFile(records);
 }
 
+/** R2-H10: drop a stored record whose Render service is gone (GET 404)
+ * so the next deploy re-creates (or re-attaches by name) instead of
+ * re-triggering a dead service forever. When the caller is the legacy
+ * owner, the pre-pairing key is dropped too — the record may have been
+ * read through that fallback. */
+export async function deleteDeployServiceRecord(repo: string, branch: string, pairingId?: string | null): Promise<void> {
+  const key = deployServiceDocKey(repo, branch, pairingId);
+  const legacyKey = (pairingId ?? null) === null ? legacyDeployServiceDocKey(repo, branch) : null;
+  const handle = getDeployServicesCloudHandle();
+  if (handle) {
+    try {
+      await deployServiceDocRef(handle.db, handle.uid, key).delete();
+      if (legacyKey) await deployServiceDocRef(handle.db, handle.uid, legacyKey).delete();
+      return;
+    } catch (err) {
+      console.error('[deploy] Failed to delete deploy service record from Firestore; falling back to local file:', err);
+    }
+  }
+  const records = await readDeployServicesFile();
+  let changed = false;
+  if (key in records) { delete records[key]; changed = true; }
+  if (legacyKey && legacyKey in records) { delete records[legacyKey]; changed = true; }
+  if (changed) await writeDeployServicesFile(records);
+}
+
 /** Find any stored record for a repo, regardless of branch (used by
  * deployStatus, which has no branch). Only records this pairing may see
  * are returned (S18-H6) — a second pairing never learns another
@@ -408,6 +433,18 @@ export function resolveProjectDir(sessionId?: string): string {
   return projectsDir;
 }
 
+/** R2-H9: terminal deploy stages — a job in any other stage is still
+ * running, so a second Deploy click for the same repo must return it
+ * instead of starting a parallel deploy. */
+const TERMINAL_DEPLOY_STAGES = new Set<DeployStage>(['live', 'triggered', 'setup-needed', 'error']);
+
+/** In-flight deploys by (pairing, repo, branch) — R2-H9 concurrency guard. */
+const inFlightDeploys = new Map<string, string>();
+
+function deployGuardKey(pairingId: string | null, repo: string, branch: string): string {
+  return `${pairingId ?? 'legacy'}__${repo.trim().toLowerCase()}__${(branch || 'main').trim().toLowerCase()}`;
+}
+
 export function startDeploy(opts: {
   sessionId?: string;
   repo: string;
@@ -420,6 +457,22 @@ export function startDeploy(opts: {
    * token is ever consulted. */
   pairingId?: string | null;
 }): Promise<DeployJob> {
+  // R2-H9: a deploy for the same (pairing, repo, branch) that is still
+  // running is returned instead of started again — the Deploy button
+  // used to re-enable the moment the POST returned, so a double click
+  // (or two tabs) ran two pushes + two Render triggers for one repo.
+  // An empty/invalid repo skips the guard; the async body below reports
+  // it as an error job exactly as before.
+  const repoKeyInput = (opts.repo || '').trim();
+  const guardKey = repoKeyInput && !/[\s]/.test(repoKeyInput)
+    ? deployGuardKey(opts.pairingId ?? null, repoKeyInput, opts.branch || 'main')
+    : null;
+  if (guardKey) {
+    const existingId = inFlightDeploys.get(guardKey);
+    const existing = existingId ? jobs.get(existingId) : undefined;
+    if (existing && !TERMINAL_DEPLOY_STAGES.has(existing.stage)) return Promise.resolve(existing);
+    if (existingId && !existing) inFlightDeploys.delete(guardKey);
+  }
   const job: DeployJob = {
     id: `deploy_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
     stage: 'building',
@@ -429,9 +482,16 @@ export function startDeploy(opts: {
     updatedAt: new Date().toISOString(),
   };
   jobs.set(job.id, job);
+  if (guardKey) inFlightDeploys.set(guardKey, job.id);
+  // The 50-job cap evicts only TERMINAL jobs — the old code deleted the
+  // oldest entry whatever its stage, so a long deploy's job record could
+  // vanish mid-poll and the UI lost track of it. When every job is
+  // in-flight, nothing is evicted (the map grows by one per deploy).
   if (jobs.size > 50) {
-    const first = jobs.keys().next().value;
-    if (first) jobs.delete(first);
+    for (const [id, j] of jobs) {
+      if (jobs.size <= 50) break;
+      if (TERMINAL_DEPLOY_STAGES.has(j.stage)) jobs.delete(id);
+    }
   }
 
   const update = (patch: Partial<DeployJob>) => {
@@ -511,45 +571,86 @@ export function startDeploy(opts: {
         let serviceId: string | null = record ? record.serviceId : null;
         let deployId: string | undefined;
         let serviceUrl: string | undefined = record?.serviceUrl;
+        const serviceName =
+          branch === 'main'
+            ? repoName.replace(/[^a-zA-Z0-9-]/g, '-')
+            : `${repoName.replace(/[^a-zA-Z0-9-]/g, '-')}-${branch.replace(/[^a-zA-Z0-9-]/g, '-')}`;
+        if (serviceId) {
+          // R2-H10: verify the stored service still exists before
+          // reusing it — a service deleted on the dashboard used to be
+          // re-triggered forever with no recovery.
+          const check = await checkRenderService(apiKey, serviceId);
+          if (check.state === 'missing') {
+            await deleteDeployServiceRecord(repoFull, branch, opts.pairingId ?? null);
+            serviceId = null;
+            serviceUrl = undefined;
+          } else if (check.state === 'exists') {
+            serviceUrl = check.service?.url || serviceUrl;
+          }
+          // 'unknown' (API error / timeout): reuse as-is — the trigger
+          // call below fails loudly if the service is really gone.
+        }
         if (!serviceId) {
-          update({ stage: 'deploying', message: `Creating the Render static site for ${repoFull}…` });
-          const serviceName =
-            branch === 'main'
-              ? repoName.replace(/[^a-zA-Z0-9-]/g, '-')
-              : `${repoName.replace(/[^a-zA-Z0-9-]/g, '-')}-${branch.replace(/[^a-zA-Z0-9-]/g, '-')}`;
-          const created = await createStaticSite(apiKey, { name: serviceName, repoUrl: push.repoUrl, branch });
-          serviceId = created.service.id;
-          serviceUrl = created.service.url;
-          deployId = created.deployId;
-          const now = Date.now();
-          await storeDeployServiceRecord({
-            serviceId,
-            repo: repoFull,
-            branch,
-            pairingId: opts.pairingId ?? null,
-            serviceUrl,
-            createdAtMs: now,
-            updatedAtMs: now,
-            schemaVersion: 1,
-          });
-        } else {
+          // R2-H11: re-attach by name before creating — an earlier deploy
+          // may have created the service and then lost its record (the
+          // create ran before the record was stored, or data/ was wiped
+          // by a redeploy). Creating again would leave a duplicate.
+          const reattached = await findRenderServiceByName(apiKey, serviceName);
+          if (reattached) {
+            serviceId = reattached.id;
+            serviceUrl = reattached.url || serviceUrl;
+            const now = Date.now();
+            await storeDeployServiceRecord({
+              serviceId,
+              repo: repoFull,
+              branch,
+              pairingId: opts.pairingId ?? null,
+              serviceUrl,
+              createdAtMs: now,
+              updatedAtMs: now,
+              schemaVersion: 1,
+            });
+          } else {
+            update({ stage: 'deploying', message: `Creating the Render static site for ${repoFull}…` });
+            const created = await createStaticSite(apiKey, { name: serviceName, repoUrl: push.repoUrl, branch });
+            serviceId = created.service.id;
+            serviceUrl = created.service.url;
+            deployId = created.deployId;
+            const now = Date.now();
+            await storeDeployServiceRecord({
+              serviceId,
+              repo: repoFull,
+              branch,
+              pairingId: opts.pairingId ?? null,
+              serviceUrl,
+              createdAtMs: now,
+              updatedAtMs: now,
+              schemaVersion: 1,
+            });
+          }
+        }
+        if (!deployId) {
           update({ stage: 'deploying', message: 'Triggering Render deploy…' });
           const triggered = await triggerServiceDeploy(apiKey, serviceId, push.commitSha || undefined);
           deployId = triggered.deployId;
         }
         update({ dashboardUrl: `https://dashboard.render.com/web/${serviceId}` });
-        const liveUrl = process.env.RENDER_SERVICE_URL || '';
+        // R2-H8: the per-service URL (stored or just fetched) comes
+        // FIRST — RENDER_SERVICE_URL is a global env fallback for the
+        // owner's single service and must never outrank this repo's own
+        // service URL. It stays last as the fallback.
+        const envLiveUrl = process.env.RENDER_SERVICE_URL || '';
         if (!deployId) {
           update({
             stage: 'triggered',
             message: 'Render deploy started — no deploy id was returned to track; check the Render dashboard for progress.',
-            liveUrl: liveUrl || serviceUrl || undefined,
+            liveUrl: serviceUrl || envLiveUrl || undefined,
           });
           return;
         }
         const outcome = await pollRenderDeploy(serviceId, deployId, apiKey);
         if (outcome === 'live') {
-          const url = liveUrl || serviceUrl || (await fetchRenderServiceUrl(serviceId, apiKey)) || undefined;
+          const url = serviceUrl || (await fetchRenderServiceUrl(serviceId, apiKey)) || envLiveUrl || undefined;
           update({ stage: 'live', message: 'Deployed — the site is live.', liveUrl: url });
         } else if (outcome === 'failed') {
           update({ stage: 'error', message: 'Render deploy failed — see the Render dashboard logs.', error: 'Render reported build_failed / update_failed. Open the dashboard link for the build log.' });
@@ -557,7 +658,7 @@ export function startDeploy(opts: {
           update({
             stage: 'triggered',
             message: 'Deploy is still running after 5 minutes of polling — it may still go live; check the Render dashboard.',
-            liveUrl: liveUrl || serviceUrl || undefined,
+            liveUrl: serviceUrl || envLiveUrl || undefined,
           });
         }
         return;
@@ -589,18 +690,20 @@ export function startDeploy(opts: {
       update({ dashboardUrl });
       update({ stage: 'deploying', message: 'Triggering Render deploy…' });
       const { deployId } = await triggerRenderHook(hookUrl);
-      const liveUrl = process.env.RENDER_SERVICE_URL || '';
+      // R2-H8 (same rule as the API path): a fetched service URL outranks
+      // the global env fallback — the env var stays last.
+      const envLiveUrl = process.env.RENDER_SERVICE_URL || '';
       if (!apiKey || !serviceId || !deployId) {
         update({
           stage: 'triggered',
           message: 'Render deploy triggered. Live status tracking needs RENDER_API_KEY — check the Render dashboard for progress.',
-          liveUrl: liveUrl || undefined,
+          liveUrl: envLiveUrl || undefined,
         });
         return;
       }
       const outcome = await pollRenderDeploy(serviceId, deployId, apiKey);
       if (outcome === 'live') {
-        const url = liveUrl || (await fetchRenderServiceUrl(serviceId, apiKey)) || undefined;
+        const url = (await fetchRenderServiceUrl(serviceId, apiKey)) || envLiveUrl || undefined;
         update({ stage: 'live', message: 'Deployed — the site is live.', liveUrl: url });
       } else if (outcome === 'failed') {
         update({ stage: 'error', message: 'Render deploy failed — see the Render dashboard logs.', error: 'Render reported build_failed / update_failed. Open the dashboard link for the build log.' });
@@ -608,7 +711,7 @@ export function startDeploy(opts: {
         update({
           stage: 'triggered',
           message: 'Deploy is still running after 5 minutes of polling — it may still go live; check the Render dashboard.',
-          liveUrl: liveUrl || undefined,
+          liveUrl: envLiveUrl || undefined,
         });
       }
     } catch (err) {
@@ -626,6 +729,10 @@ export function startDeploy(opts: {
       } else {
         update({ stage: 'error', message: 'Deploy failed.', error: msg.slice(0, 500) });
       }
+    } finally {
+      // R2-H9: release the concurrency guard — a later deploy for the
+      // same repo may start once this job is terminal.
+      if (guardKey && inFlightDeploys.get(guardKey) === job.id) inFlightDeploys.delete(guardKey);
     }
   })();
 

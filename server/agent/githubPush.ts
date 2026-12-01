@@ -98,6 +98,19 @@ export async function getGitHubLogin(token: string): Promise<string> {
   return user.login;
 }
 
+/** Login of the account behind an already-built Octokit (R2-H4: the
+ * create path in ensureRepo has the client, not the token). Returns null
+ * when the lookup itself fails — the create call then stays the
+ * authority and fails loudly on its own. */
+async function getAuthenticatedLogin(octokit: Octokit): Promise<string | null> {
+  try {
+    const { data: user } = await apiCall(() => octokit.rest.users.getAuthenticated());
+    return user.login;
+  } catch {
+    return null;
+  }
+}
+
 export async function ensureRepo(
   octokit: Octokit,
   owner: string,
@@ -107,9 +120,28 @@ export async function ensureRepo(
 ): Promise<string> {
   try {
     const { data } = await apiCall(() => octokit.rest.repos.get({ owner, repo }));
+    // R2-H5: the old code returned the existing repo without checking its
+    // visibility — a deploy that asked for a private repo silently pushed
+    // to a public one (and vice versa). Refuse on mismatch.
+    if (typeof data.private === 'boolean' && data.private !== isPrivate) {
+      throw new Error(
+        `Repo ${owner}/${repo} already exists as ${data.private ? 'private' : 'public'} but this deploy asked for ${isPrivate ? 'private' : 'public'} — pick a different repo name or match the existing visibility.`,
+      );
+    }
     return data.html_url;
   } catch (err) {
     if (errorStatus(err) !== 404) throw err;
+    // R2-H4: createForAuthenticatedUser creates under the TOKEN owner's
+    // account, but every later git call uses the requested owner — asking
+    // for an org (or someone else's) account used to create a stray repo
+    // under the user's own name and then push at the wrong owner. Refuse
+    // before creating anything.
+    const login = await getAuthenticatedLogin(octokit);
+    if (login && login !== owner) {
+      throw new Error(
+        `Cannot create repo ${owner}/${repo}: the connected GitHub account is "${login}", and repos can only be created under that account — use "${login}/${repo}" (or push to an existing ${owner}/${repo} instead).`,
+      );
+    }
     try {
       const { data } = await apiCall(() =>
         octokit.rest.repos.createForAuthenticatedUser({
@@ -168,17 +200,60 @@ export async function pushFilesToGitHub(opts: {
   // Base commit/tree (if the branch exists yet).
   let headSha: string | null = null;
   let baseTreeSha: string | null = null;
+  // R2-H3: whether the REQUESTED branch itself exists. headSha may be set
+  // from the default branch (fork) while this branch does not exist yet —
+  // the ref update below must create it, not update it.
+  let branchExists = false;
   try {
     const { data: ref } = await apiCall(() => octokit.rest.git.getRef({ owner, repo, ref: `heads/${branch}` }));
-    const sha = ref.object.sha;
-    headSha = sha;
-    const { data: commit } = await apiCall(() => octokit.rest.git.getCommit({ owner, repo, commit_sha: sha }));
-    baseTreeSha = commit.tree.sha;
+    headSha = ref.object.sha;
+    branchExists = true;
   } catch (err) {
     // A missing branch is a 404; a fresh empty repo is a 409
-    // ("Git Repository is empty") for getRef — both mean no base commit.
+    // ("Git Repository is empty") for getRef — both mean no base commit
+    // on THIS branch.
     const status = errorStatus(err);
     if (status !== 404 && status !== 409) throw err;
+    if (status === 404) {
+      // R2-H3: a new branch used to be created with NO base commit — an
+      // orphan branch that lost the repo's whole history when it became
+      // the deploy target. Fork from the repo's default branch instead:
+      // the new branch starts from the default branch's head commit.
+      // The lookup is best-effort: a repo with no commits yet (fresh
+      // empty repo) has no default branch to fork from, so a failed
+      // lookup means "no base commit" and the push proceeds as before —
+      // the later blob/tree calls fail loudly if the repo is really gone.
+      try {
+        const { data: repoData } = await apiCall(() => octokit.rest.repos.get({ owner, repo }));
+        const defaultBranch = repoData.default_branch;
+        if (defaultBranch && defaultBranch !== branch) {
+          try {
+            const { data: ref } = await apiCall(() => octokit.rest.git.getRef({ owner, repo, ref: `heads/${defaultBranch}` }));
+            headSha = ref.object.sha;
+          } catch (defErr) {
+            // The default branch has no commits yet (empty repo) — no base
+            // commit. Anything else is a real failure.
+            const defStatus = errorStatus(defErr);
+            if (defStatus !== 404 && defStatus !== 409) throw defErr;
+            headSha = null;
+          }
+        }
+      } catch (repoErr) {
+        const repoStatus = errorStatus(repoErr);
+        if (repoStatus !== 404 && repoStatus !== 409) throw repoErr;
+        headSha = null;
+      }
+    }
+    // 409 (empty repo) or no usable default branch: no base commit.
+  }
+  // R2-H6: getCommit has NO swallow. The old shared catch treated a
+  // failed getCommit like a missing ref — headSha stayed set while
+  // baseTreeSha was null, so the next createTree ran with no base_tree
+  // and the commit silently DELETED every file not in this push. A ref
+  // that exists but whose commit cannot be read is a hard failure now.
+  if (headSha) {
+    const { data: commit } = await apiCall(() => octokit.rest.git.getCommit({ owner, repo, commit_sha: headSha }));
+    baseTreeSha = commit.tree.sha;
   }
 
   // Blobs.
@@ -214,7 +289,7 @@ export async function pushFilesToGitHub(opts: {
   );
   const commitUrl = newCommit.html_url || `https://github.com/${owner}/${repo}/commit/${newCommit.sha}`;
   try {
-    if (headSha) {
+    if (branchExists) {
       await apiCall(() =>
         octokit.rest.git.updateRef({ owner, repo, ref: `heads/${branch}`, sha: newCommit.sha, force: false }),
       );

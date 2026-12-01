@@ -184,3 +184,96 @@ export async function triggerServiceDeploy(
   const deploy = isRecord(body) ? body.deploy : undefined;
   return { deployId: stringField(deploy, 'id') || stringField(body, 'id') || undefined };
 }
+
+/**
+ * R2-H10: verify a stored Render service still exists before reusing it.
+ * A service deleted on the Render dashboard (or on another account) used
+ * to be re-triggered forever — every deploy failed at the trigger call
+ * with no recovery. Three states, because a transient API failure must
+ * NOT be treated as "service gone" (that would delete a good record and
+ * create a duplicate service):
+ *   'exists'  — GET 200 (service + url when the API returns one),
+ *   'missing' — GET 404 (service is gone; drop the record, re-create),
+ *   'unknown' — any other failure (caller reuses the stored service and
+ *               lets the trigger call fail loudly if it is really gone).
+ */
+export async function checkRenderService(
+  apiKey: string,
+  serviceId: string,
+  fetchFn: RenderFetch = globalThis.fetch,
+): Promise<{ state: 'exists' | 'missing' | 'unknown'; service?: RenderService; name?: string }> {
+  let res: Response;
+  try {
+    res = await fetchFn(`${RENDER_API_BASE}/services/${encodeURIComponent(serviceId)}`, {
+      headers: renderHeaders(apiKey, undefined),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+  } catch {
+    return { state: 'unknown' };
+  }
+  if (res.status === 404) return { state: 'missing' };
+  if (!res.ok) return { state: 'unknown' };
+  let body: unknown = {};
+  try { body = await res.json(); } catch { /* ignore */ }
+  const service = isRecord(body) ? body.service : undefined;
+  const details = isRecord(service) ? service.serviceDetails : undefined;
+  return {
+    state: 'exists',
+    service: { id: stringField(service, 'id') || serviceId, url: stringField(details, 'url') },
+    name: stringField(service, 'name'),
+  };
+}
+
+/**
+ * R2-H11: list Render services (GET /v1/services) so a deploy can
+ * re-attach to a service created by an earlier deploy whose record was
+ * lost (create-before-store orphan, data/ wiped on a redeploy). The list
+ * response is an array of { service: {...} } records (some SDKs surface
+ * the service object directly — both shapes are accepted). Only the
+ * fields the caller needs are kept.
+ */
+export async function listRenderServices(
+  apiKey: string,
+  fetchFn: RenderFetch = globalThis.fetch,
+): Promise<Array<{ id: string; name?: string; type?: string; url?: string }>> {
+  const body = await renderRequest(apiKey, '/services?limit=100', { method: 'GET' }, fetchFn);
+  const items: unknown[] = Array.isArray(body)
+    ? body
+    : isRecord(body) && Array.isArray(body.items)
+      ? (body.items as unknown[])
+      : [];
+  const out: Array<{ id: string; name?: string; type?: string; url?: string }> = [];
+  for (const item of items) {
+    const service = isRecord(item) && isRecord(item.service) ? item.service : isRecord(item) ? item : undefined;
+    if (!service) continue;
+    const id = stringField(service, 'id');
+    if (!id) continue;
+    const details = isRecord(service.serviceDetails) ? service.serviceDetails : undefined;
+    out.push({
+      id,
+      name: stringField(service, 'name'),
+      type: stringField(service, 'type'),
+      url: stringField(details, 'url'),
+    });
+  }
+  return out;
+}
+
+/** R2-H11: the stored-service record is gone — find the service the
+ * earlier deploy created by its name instead of creating a duplicate.
+ * Matches a static_site with the exact name; anything else (list failure,
+ * no match) returns null and the caller creates a fresh service. */
+export async function findRenderServiceByName(
+  apiKey: string,
+  name: string,
+  fetchFn: RenderFetch = globalThis.fetch,
+): Promise<{ id: string; url?: string } | null> {
+  let services: Array<{ id: string; name?: string; type?: string; url?: string }>;
+  try {
+    services = await listRenderServices(apiKey, fetchFn);
+  } catch {
+    return null;
+  }
+  const match = services.find((s) => s.name === name && (s.type === undefined || s.type === 'static_site'));
+  return match ? { id: match.id, url: match.url } : null;
+}

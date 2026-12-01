@@ -51,6 +51,7 @@ import {
   handleOrchestratedChat, 
   resolvePendingQuestion,
   cancelTurn,
+  cancelJobTurn,
   getLastTurnFiles,
   loadSecrets, 
   saveSecrets, 
@@ -2322,10 +2323,12 @@ service cloud.firestore {
     }
     const ok = await cancelJob(req.params.id);
     if (!ok) return res.status(400).json({ error: 'Job cannot be cancelled (already finished).' });
-    // A 'working' job's turn loop checks the session cancel flag at every
-    // round boundary — set it so the run stops promptly instead of running
-    // on until its tool calls finish on their own.
-    cancelTurn(job.sessionId);
+    // S13-H3: a 'working' job's turn loop checks the JOB cancel flag at
+    // every round boundary — set it so the run stops promptly. The old
+    // code set the SESSION flag (cancelTurn), which also stopped any live
+    // chat turn in the same session — and a new chat turn cleared it, so
+    // the "cancelled" job kept running.
+    cancelJobTurn(job.id);
     res.json({ success: true });
   }));
 
@@ -3066,7 +3069,7 @@ service cloud.firestore {
       // (its GitHub token + its memory + its session) — a job queued by
       // one pairing must never run with another pairing's identity. Jobs
       // queued before pairing stamps existed run as the legacy owner.
-      handleOrchestratedChat({ messages: [{ role: 'user', parts: [{ text: job.prompt }] }], sessionId: job.sessionId, pairingId: job.pairingId ?? null }, fakeRes).catch((e: unknown) => {
+      handleOrchestratedChat({ messages: [{ role: 'user', parts: [{ text: job.prompt }] }], sessionId: job.sessionId, pairingId: job.pairingId ?? null, jobId: job.id }, fakeRes).catch((e: unknown) => {
         if (!finished) { finished = true; reject(e instanceof Error ? e : new Error(errMsg(e))); }
       });
     });

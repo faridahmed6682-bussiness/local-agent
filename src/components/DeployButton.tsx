@@ -226,7 +226,13 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
               // When the status check itself failed (status null), the
               // button stays usable — the server reports setup-needed
               // instead of a permanently dead button.
-              disabled={loading || (status !== null && !status.githubConnected)}
+              // H63 (2026-12-02): the button used to re-enable the moment
+              // the POST returned (loading false) while the job was still
+              // building/pushing/deploying — a double click started a
+              // second deploy for the same repo. It stays disabled until
+              // the job reaches a terminal stage (the server also dedupes
+              // in-flight deploys per repo — see deployService.ts).
+              disabled={loading || (job !== null && !TERMINAL.has(job.stage)) || (status !== null && !status.githubConnected)}
               className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-xl text-sm font-semibold flex items-center justify-center gap-2"
             >
               {loading && <Loader2 className="w-4 h-4 animate-spin" />} Deploy now
