@@ -252,7 +252,7 @@ try {
   const goodRes = await executeServerTool(
     'verify_live_preview',
     { targetUrl: `${verifyBase}/projects/${sessionId}/index.html`, checkAllPages: true },
-  ) as unknown as VerifyResult;
+  ) as VerifyResult;
   assert.equal(goodRes.ok, true, `good gallery passes checkAllPages (a11y: ${goodRes.a11yIssues.join('; ')}, perf: ${goodRes.perfIssues.join('; ')})`);
   assert.deepEqual(goodRes.a11yIssues, [], 'good index has no a11y issues');
   assert.deepEqual(goodRes.perfIssues, [], 'good index has no perf issues');
@@ -286,7 +286,7 @@ try {
     const res = await executeServerTool(
       'verify_live_preview',
       { targetUrl: `${verifyBase}/projects/${sessionId}/${b.file}`, checkAllPages: true },
-    ) as unknown as VerifyResult;
+    ) as VerifyResult;
     assert.equal(res.ok, false, `${b.label} (ok must be false)`);
     const issues = b.where === 'seo' ? res.seoIssues : b.where === 'a11y' ? res.a11yIssues : res.perfIssues;
     assert.ok(issues.some((i) => i.includes(b.needle)), `${b.label} — finding names ${b.needle}: ${issues.join('; ')}`);
@@ -295,14 +295,14 @@ try {
   const singleRes = await executeServerTool(
     'verify_live_preview',
     { targetUrl: `${verifyBase}/projects/${sessionId}/bad-label.html`, checkAllPages: false },
-  ) as unknown as VerifyResult;
+  ) as VerifyResult;
   assert.equal(singleRes.ok, false, 'unlabeled input fails verify in single-page mode too (a11y is fail-closed)');
   assert.ok(singleRes.a11yIssues.some((i) => i.includes('no label')), 'single-page result names the a11y finding');
   // But performance alone does NOT fail single-page mode (like SEO).
   const singlePerf = await executeServerTool(
     'verify_live_preview',
     { targetUrl: `${verifyBase}/projects/${sessionId}/bad-dims.html`, checkAllPages: false },
-  ) as unknown as VerifyResult;
+  ) as VerifyResult;
   assert.equal(singlePerf.ok, true, 'missing dimensions does not fail single-page mode (perf fails only in checkAllPages mode)');
   assert.ok(singlePerf.perfIssues.length > 0, 'single-page mode still REPORTS the perf finding');
   console.log('(d2) verify_live_preview broken pages fail with the right finding: OK');
@@ -331,6 +331,7 @@ interface StubEl {
   src: string;
   srcset: string;
   alt: string;
+  title: string;
   width: number;
   height: number;
   attributes: Map<string, string>;
@@ -372,7 +373,7 @@ function makeDom() {
   function makeEl(tag: string, id = ''): StubEl {
     const el: StubEl = {
       id, tag, innerHTML: '', textContent: '', style: {},
-      src: '', srcset: '', alt: '', width: 0, height: 0,
+      src: '', srcset: '', alt: '', title: '', width: 0, height: 0,
       attributes: new Map(), listeners: new Map(), classSet: new Set(), children: [], focused: false,
       classList: {
         add: (c: string) => { el.classSet.add(c); },
@@ -393,7 +394,7 @@ function makeDom() {
           if (one) return one;
         }
         const all = querySelectorAllOn(el, sel);
-        return all.length > 0 ? (all[0] as StubEl) : null;
+        return all.length > 0 ? all[0] : null;
       },
       appendChild: (c: StubEl) => { el.children.push(c); },
       focus: () => { activeEl = el; el.focused = true; },

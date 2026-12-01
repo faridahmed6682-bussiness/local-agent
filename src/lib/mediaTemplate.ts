@@ -27,7 +27,7 @@ export interface GalleryPhoto {
 }
 
 const U = (id: string, w: number, h: number): string =>
-  `https://images.unsplash.com/${id}?auto=format&fit=crop&w=${w}&h=${h}&q=80`;
+  `https://images.unsplash.com/${id}?auto=format&fit=crop&w=${String(w)}&h=${String(h)}&q=80`;
 
 export const GALLERY_PHOTOS: GalleryPhoto[] = [
   {
@@ -313,15 +313,15 @@ const GALLERY_FOOTER = `<footer class="footer"><div class="wrap">মেহেদ
 /** Static <figure> for one photo (used on the home page + the
  * no-JS fallback in gallery.html — the grid itself is JS-rendered). */
 function staticFigure(p: GalleryPhoto, eager: boolean): string {
-  return `<figure><img src="${p.src}" srcset="${p.srcset}" sizes="(max-width: 600px) 400px, (max-width: 1000px) 800px, 1200px" width="${p.width}" height="${p.height}" loading="${eager ? 'eager' : 'lazy'}" decoding="async" alt="${p.alt}"><figcaption>${p.caption}</figcaption></figure>`;
+  return `<figure><img src="${p.src}" srcset="${p.srcset}" sizes="(max-width: 600px) 400px, (max-width: 1000px) 800px, 1200px" width="${String(p.width)}" height="${String(p.height)}" loading="${eager ? 'eager' : 'lazy'}" decoding="async" alt="${p.alt}"><figcaption>${p.caption}</figcaption></figure>`;
 }
 
 export const GALLERY_INDEX_HTML = GALLERY_HEAD('মেহেদীর ছবিঘর — প্রকৃতি, পাহাড় আর সমুদ্রের ছবি', 'মেহেদীর ছবিঘর: প্রকৃতি, পাহাড় আর সমুদ্রের ছবি — বড় করে দেখুন, কীবোর্ড দিয়েও ঘুরে দেখতে পারবেন।') + GALLERY_HEADER('home') + `<div class="wrap">
 <div class="hero"><h1>প্রকৃতি, পাহাড় আর সমুদ্রের ছবি</h1><p>রংপুরের এক ছোট ব্যবসায়ীর পছন্দের ছবি — পাহাড়ের ভোর, বনের পথ, সমুদ্রের ঢেউ। ছবিতে চাপ দিলে বড় করে দেখা যায়, কীবোর্ডের তীর চিহ্নে আগের-পরের ছবি, Esc চাপলে বন্ধ হয়।</p><a class="btn" href="./gallery.html">সব ছবি দেখুন</a></div>
 <div class="featured">
-${staticFigure(GALLERY_PHOTOS[0] as GalleryPhoto, true)}
-${staticFigure(GALLERY_PHOTOS[3] as GalleryPhoto, false)}
-${staticFigure(GALLERY_PHOTOS[1] as GalleryPhoto, false)}
+${staticFigure(GALLERY_PHOTOS[0], true)}
+${staticFigure(GALLERY_PHOTOS[3], false)}
+${staticFigure(GALLERY_PHOTOS[1], false)}
 </div>
 </div>
 ` + GALLERY_FOOTER;
@@ -335,7 +335,7 @@ export const GALLERY_PAGE_HTML = GALLERY_HEAD('গ্যালারি — ম�
 <button type="button" data-filter="সমুদ্র" aria-pressed="false">সমুদ্র</button>
 <button type="button" data-filter="প্রকৃতি" aria-pressed="false">প্রকৃতি</button>
 </div>
-<p class="count" id="photo-count" aria-live="polite">${GALLERY_PHOTOS.length}টি ছবি</p>
+<p class="count" id="photo-count" aria-live="polite">${String(GALLERY_PHOTOS.length)}টি ছবি</p>
 <div class="grid" id="gallery-grid"></div>
 <noscript><div class="grid">
 ${GALLERY_PHOTOS.map((p) => staticFigure(p, false)).join('\n')}
