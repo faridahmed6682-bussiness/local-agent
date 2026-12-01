@@ -25,6 +25,12 @@ import {
   parseRetryAfter, tierOfModel, degradationBetween, handoffNote, isModelLive, isModelExcluded,
   classifyRateLimit, limitLabel, nextMidnightPacificMs, firstOpenRouterFreeModel, type TaskKind, type RateLimitKind,
 } from "./modelChain.ts";
+import {
+  getKeyState as getPersistedKeyState,
+  recordKeySuccess as persistKeySuccess,
+  recordKeyCooldown as persistKeyCooldown,
+  recordKeyFailure as persistKeyFailure,
+} from "./keyState.ts";
 
 export type ApiProviderId = 'gemini' | 'openrouter' | 'groq' | 'cerebras' | 'mistral' | 'grok' | 'custom' | 'freellmapi';
 
@@ -52,6 +58,10 @@ interface KeyRuntimeStats {
   limitAt?: number;
   /** Midnight-Pacific reset time (ms epoch) when limitKind is rpd. */
   dailyResetAt?: number;
+  /** Phase 2: manually disabled in the persisted store — never selected
+   * until enableKey() + the next rehydrate (loadSecrets, each turn). */
+  disabled?: boolean;
+  disabledReason?: string | null;
 }
 
 const keyStatsMap = new Map<string, KeyRuntimeStats>();
@@ -625,7 +635,41 @@ export async function loadSecrets(): Promise<KeyConfig[]> {
     Boolean((process.env.FREE_LLM_API_KEY || '').trim()) ||
     withoutEnv.some((k) => (k.apiKey || '').trim() && k.apiKey !== getRouterApiKey());
   const head = [...(envKey && hasRealProviderKey ? [envKey] : []), ...envGeminiKeys, ...envGroqKeys, ...envOpenRouterKeys];
-  return head.length ? [...head, ...withoutEnv] : withoutEnv;
+  const all = head.length ? [...head, ...withoutEnv] : withoutEnv;
+  // Phase 2: rehydrate persisted key parks into keyStatsMap — a key parked
+  // until midnight Pacific stays parked after a restart. Runs on every
+  // loadSecrets (once per turn + the 401/auto-heal paths); it only applies
+  // the persisted park/counters, never the transient per-minute window.
+  // A failed rehydrate must never break key loading — memory starts empty.
+  await rehydrateKeyStats(all).catch((e) => { console.error('[key-state] Failed to rehydrate key stats:', e); });
+  return all;
+}
+
+/**
+ * Rehydrate keyStatsMap entries from the unified persisted store
+ * (server/agent/keyState.ts), keyed by key VALUE — so two KeyConfig ids
+ * sharing one value (router pool id + secrets pool id) rehydrate to the
+ * same park. Expired parks read as live (the store derives that); the
+ * per-minute timestamps window is transient and is never overwritten.
+ */
+export async function rehydrateKeyStats(keys: KeyConfig[]): Promise<void> {
+  for (const k of keys) {
+    const st = await getPersistedKeyState(k.provider, k.apiKey).catch(() => null);
+    if (!st) continue;
+    const stats = getOrCreateStats(k.id);
+    stats.cooldownUntil = st.cooldownUntil;
+    stats.totalRequests = Math.max(stats.totalRequests, st.totalRequests);
+    stats.lastUsedAt = Math.max(stats.lastUsedAt, st.lastUsedAt);
+    stats.limitKind = st.limitKind;
+    stats.limitAt = st.lastUsedAt;
+    stats.dailyResetAt = st.limitKind === 'rpd' ? st.cooldownUntil : 0;
+    stats.disabled = st.status === 'disabled';
+    stats.disabledReason = st.disabledReason;
+    // A disabled key shows its reason, not a stale error label.
+    stats.lastError = st.status === 'disabled'
+      ? (st.disabledReason || 'Key disabled')
+      : st.lastError;
+  }
 }
 
 // D5: atomic secrets write — tmp file + rename (jobs.ts saveJobs
@@ -690,9 +734,10 @@ export function getKeyPoolStatus(keys: KeyConfig[]) {
     const inCooldown = stats.cooldownUntil > now;
     const cooldownRemainingSec = inCooldown ? Math.ceil((stats.cooldownUntil - now) / 1000) : 0;
     const requestsThisMinute = stats.timestamps.length;
-    
+
     let status: 'healthy' | 'cooldown' | 'error' = 'healthy';
-    if (inCooldown) status = 'cooldown';
+    if (stats.disabled) status = 'error';
+    else if (inCooldown) status = 'cooldown';
     else if (stats.lastError && requestsThisMinute === 0) status = 'error';
 
     // RPM vs RPD, in plain words — never a raw 429 in the UI.
@@ -731,9 +776,10 @@ export function selectBestKey(
   clientStickyKeyId?: string | null
 ): { key: KeyConfig | null; reason?: string } {
   const now = Date.now();
-  
-  // Active and not yet tried in this request
-  let candidates = keys.filter(k => k.isActive && !excludeKeyIds.has(k.id));
+
+  // Active and not yet tried in this request. Phase 2: a key disabled in
+  // the persisted store is never a candidate (rehydrated at loadSecrets).
+  let candidates = keys.filter(k => k.isActive && !excludeKeyIds.has(k.id) && !getOrCreateStats(k.id).disabled);
 
   // Filter by provider preference if specified and available
   if (preferredProvider && preferredProvider !== 'all') {
@@ -830,7 +876,11 @@ async function paceAndTrackKeyRound(
 // L10: do NOT push a second RPM timestamp here — paceAndTrackKeyRound
 // already pushed one for this round, and a second push made the key look
 // twice as loaded as it really was (RPM pacing throttled it early).
-export function recordKeySuccess(keyId: string) {
+// Phase 2: async + persisted through the unified key-state store (the
+// provider + key value identify the entry, so the same value under another
+// pool id shares the state). In-memory behaviour is unchanged — the store
+// is the one that clears limitKind on success (rehydrated next turn).
+export async function recordKeySuccess(keyId: string, provider?: ApiProviderId, apiKey?: string): Promise<void> {
   persistStickyKeyId(keyId);
   const stats = getOrCreateStats(keyId);
   const now = Date.now();
@@ -838,13 +888,26 @@ export function recordKeySuccess(keyId: string) {
   stats.lastUsedAt = now;
   stats.cooldownUntil = 0;
   stats.lastError = null;
+  if (provider && apiKey) {
+    await persistKeySuccess(provider, apiKey).catch((e) => { console.error('[key-state] Failed to persist key success:', e); });
+  }
 }
 
-// Record error / cooldown on key
-export function recordKeyCooldown(keyId: string, durationSec: number = 60, errorMsg?: string) {
+// Record error / cooldown on key. Phase 2: async + persisted through the
+// unified store. `status` is the HTTP status when the caller knows it —
+// 401 persists as the 24 h invalid-key park (status 'limited'), anything
+// else as a plain durationSec cooldown.
+export async function recordKeyCooldown(keyId: string, durationSec: number = 60, errorMsg?: string, provider?: ApiProviderId, apiKey?: string, status?: number): Promise<void> {
   const stats = getOrCreateStats(keyId);
   stats.cooldownUntil = Date.now() + durationSec * 1000;
   stats.lastError = errorMsg || 'Rate limit or failure';
+  if (provider && apiKey) {
+    if (status === 401) {
+      await persistKeyFailure(provider, apiKey, { status: 401 }).catch((e) => { console.error('[key-state] Failed to persist key failure:', e); });
+    } else {
+      await persistKeyCooldown(provider, apiKey, durationSec, errorMsg).catch((e) => { console.error('[key-state] Failed to persist key cooldown:', e); });
+    }
+  }
 }
 
 /**
@@ -853,8 +916,10 @@ export function recordKeyCooldown(keyId: string, durationSec: number = 60, error
  * Retry-After value); the request rotates to the next key immediately.
  * RPD: daily wall — cooldown until midnight Pacific; the key is out for the
  * day. The stored lastError is a human label, never a raw 429.
+ * Phase 2: async + persisted through the unified store, with the already
+ * classified kind passed through (no re-classification from the message).
  */
-export function recordKeyRateLimit(keyId: string, kind: RateLimitKind, retryAfterSec?: number | null, errorMsg?: string) {
+export async function recordKeyRateLimit(keyId: string, kind: RateLimitKind, retryAfterSec?: number | null, errorMsg?: string, provider?: ApiProviderId, apiKey?: string): Promise<void> {
   const stats = getOrCreateStats(keyId);
   const now = Date.now();
   stats.limitKind = kind;
@@ -873,6 +938,9 @@ export function recordKeyRateLimit(keyId: string, kind: RateLimitKind, retryAfte
   if (errorMsg) {
     // Keep the provider detail in the log only via the caller; the UI shows limitLabel.
     errorMsg;
+  }
+  if (provider && apiKey) {
+    await persistKeyFailure(provider, apiKey, { status: 429, retryAfter: retryAfterSec ?? null, message: errorMsg ?? null, kind }).catch((e) => { console.error('[key-state] Failed to persist key rate limit:', e); });
   }
 }
 
@@ -4141,7 +4209,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
 
           if (geminiChainErr) throw geminiChainErr;
 
-          recordKeySuccess(key.id);
+          await recordKeySuccess(key.id, key.provider, key.apiKey);
           lastUsedModel = usedModel;
           addSystemLog({
             level: 'success',
@@ -4256,7 +4324,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             turnCheckpoint
           );
 
-          recordKeySuccess(key.id);
+          await recordKeySuccess(key.id, key.provider, key.apiKey);
           lastUsedModel = targetModel;
           addSystemLog({
             level: 'success',
@@ -4350,7 +4418,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               saveSecrets(allSecrets).catch((e) => { console.error("[secrets] Failed to persist key state:", e); });
             }
           }).catch(() => {});
-          recordKeyCooldown(key.id, 86400, "Invalid API key");
+          await recordKeyCooldown(key.id, 86400, "Invalid API key", key.provider, key.apiKey, 401);
           sendEvent({
             type: "action",
             action: `❌ ${key.name}: Invalid API Key (Unauthorized). Key has been disabled.`
@@ -4388,13 +4456,13 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           const kind = limitKind ?? (isDailyFreeLimit ? 'rpd' : null);
           let cooldownSec: number;
           if (kind) {
-            recordKeyRateLimit(key.id, kind, kind === 'rpd' ? null : lastRetryAfterSec, errMsg);
+            await recordKeyRateLimit(key.id, kind, kind === 'rpd' ? null : lastRetryAfterSec, errMsg, key.provider, key.apiKey);
             cooldownSec = kind === 'rpd'
               ? Math.ceil((nextMidnightPacificMs() - Date.now()) / 1000)
               : Math.max(65, lastRetryAfterSec);
           } else {
             cooldownSec = isQuotaExceeded ? 60 : 15;
-            recordKeyCooldown(key.id, cooldownSec, errMsg);
+            await recordKeyCooldown(key.id, cooldownSec, errMsg, key.provider, key.apiKey);
           }
           const friendly = kind
             ? limitLabel(kind, kind === 'rpd' ? undefined : cooldownSec)
