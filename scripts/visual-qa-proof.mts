@@ -19,6 +19,8 @@
 import assert from 'node:assert';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import type { KeyConfig } from '../server/agent/apiOrchestrator.ts';
+import { asRecord, fetchInputUrl, makeSseSink, parseJsonObject } from './proof-helpers.ts';
 
 // --- Fake keys (obviously not real) ---------------------------------------
 process.env.GEMINI_API_KEYS = 'AIzaFAKEKEYONE';
@@ -52,39 +54,43 @@ const ok = async (name: string, fn: () => Promise<void> | void) => {
 
 const realFetch = globalThis.fetch;
 
-function collectEvents() {
-  const events: any[] = [];
-  return { events, sendEvent: (e: any) => { events.push(e); } };
+function collectEvents(): { events: Array<Record<string, unknown>>; sendEvent: (data: unknown) => void } {
+  const events: Array<Record<string, unknown>> = [];
+  return { events, sendEvent: (e: unknown): void => { events.push(asRecord(e)); } };
 }
 
 // Stub fetch: the worker screenshot endpoint + the Gemini OpenAI-compatible
 // endpoint the embedded router calls for the vision chain. Anything else is
 // an error — the proof must not touch the real network.
-function makeFetchStub(opts: { screenshot?: 'ok' | 'fail'; visionText: string; visionCalls: { n: number } }) {
-  return (async (input: any, init?: any) => {
-    const url = String(input);
+function makeFetchStub(opts: { screenshot?: 'ok' | 'fail'; visionText: string; visionCalls: { n: number } }): (input: string | URL | Request) => Promise<Response> {
+  return (input: string | URL | Request): Promise<Response> => {
+    const url = fetchInputUrl(input);
     if (url.startsWith('https://worker.test/api/screenshot')) {
       if (opts.screenshot === 'fail') {
-        return new Response('worker exploded', { status: 500 });
+        return Promise.resolve(new Response('worker exploded', { status: 500 }));
       }
-      return new Response(JSON.stringify({ jpegBase64: FAKE_JPEG_B64, width: 1280, height: 800 }), {
+      return Promise.resolve(new Response(JSON.stringify({ jpegBase64: FAKE_JPEG_B64, width: 1280, height: 800 }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
-      });
+      }));
     }
     if (url.startsWith('https://generativelanguage.googleapis.com/v1beta/openai/')) {
       if (url.includes('/models')) {
-        return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        return Promise.resolve(new Response(JSON.stringify({ data: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
       }
       opts.visionCalls.n++;
-      return new Response(JSON.stringify({
+      return Promise.resolve(new Response(JSON.stringify({
         choices: [{ message: { content: opts.visionText }, finish_reason: 'stop' }],
         usage: { prompt_tokens: 1100, completion_tokens: 25, total_tokens: 1125 },
-      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
     }
-    throw new Error('Unexpected fetch: ' + url);
-  }) as any;
+    return Promise.reject(new Error('Unexpected fetch: ' + url));
+  };
 }
+
+// Cleanup for the end-to-end section's tracked files (module-level so the
+// finally block below can run it even if a section throws).
+let visualQaProofCleanup: (() => Promise<void>) | null = null;
 
 try {
   // --- 1. No public URL -> skipped -----------------------------------------
@@ -128,7 +134,7 @@ try {
     assert.equal(r.passed, false);
     assert.ok(r.brief.includes('hero heading overlaps the nav button'), `brief missing finding: ${r.brief}`);
     assert.ok(r.brief.includes('footer text is clipped'), `brief missing finding: ${r.brief}`);
-    assert.equal(calls.n, 1, `expected exactly 1 vision call, got ${calls.n}`);
+    assert.equal(calls.n, 1, `expected exactly 1 vision call, got ${String(calls.n)}`);
     assert.ok(
       events.some((e) => e.type === 'action' && typeof e.action === 'string' && e.action.includes('Visual QA found issues')),
       'expected a "Visual QA found issues" action event',
@@ -194,7 +200,7 @@ try {
     `data: ${JSON.stringify({ choices: [{ delta: { content }, finish_reason: null }] })}\n\n` +
     `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n` +
     `data: [DONE]\n\n`;
-  const sseToolCall = (id: string, name: string, args: any): string =>
+  const sseToolCall = (id: string, name: string, args: Record<string, unknown>): string =>
     `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id, type: 'function', function: { name, arguments: JSON.stringify(args) } }] }, finish_reason: null }] })}\n\n` +
     `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n` +
     `data: [DONE]\n\n`;
@@ -204,7 +210,7 @@ try {
 
   const sessionE2E = 'visual-qa-proof-turn';
   const writeCall = (html: string) =>
-    sseToolCall(`call-write-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, 'write_to_file', {
+    sseToolCall(`call-write-${String(Date.now())}-${Math.random().toString(36).slice(2, 6)}`, 'write_to_file', {
       TargetFile: `projects/${sessionE2E}/index.html`,
       CodeContent: html,
       Description: 'Proof page write',
@@ -219,7 +225,7 @@ try {
   }
   const lessonsBefore = await fs.readFile(path.resolve(process.cwd(), 'data/lessons.md'), 'utf-8').catch(() => null);
   // Stash for the finally cleanup below.
-  (globalThis as any).__visualQaProofCleanup = async () => {
+  visualQaProofCleanup = async () => {
     for (const [f, content] of snapshots) {
       if (content !== null) await fs.writeFile(path.resolve(process.cwd(), f), content, 'utf-8').catch(() => {});
     }
@@ -232,7 +238,7 @@ try {
   };
 
   const { handleOrchestratedChat } = await import('../server/agent/apiOrchestrator.ts');
-  const fakeKey = {
+  const fakeKey: KeyConfig = {
     id: 'fake-openrouter-1',
     provider: 'openrouter',
     name: 'Fake OpenRouter',
@@ -240,28 +246,16 @@ try {
     model: 'fake/test-model-free',
     isActive: true,
     rpmLimit: 60,
-  } as any;
+  };
 
-  function runTurn(sessionId: string, text: string): Promise<any[]> {
+  function runTurn(sessionId: string, text: string): Promise<Array<Record<string, unknown>>> {
     return new Promise((resolve, reject) => {
-      const events: any[] = [];
       const timer = setTimeout(() => { reject(new Error(`turn "${text}" timed out after 120s`)); }, 120_000);
-      const res: any = {
-        setHeader() {},
-        on() {},
-        once() {},
-        write(chunk: string) {
-          for (const line of String(chunk).split('\n')) {
-            if (!line.startsWith('data: ')) continue;
-            try { events.push(JSON.parse(line.slice(6))); } catch { /* heartbeat */ }
-          }
-        },
-        end() { clearTimeout(timer); resolve(events); },
-      };
+      const { res, events } = makeSseSink(() => { clearTimeout(timer); resolve(events); });
       handleOrchestratedChat(
         { messages: [{ role: 'user', parts: [{ text }] }], userKeys: [fakeKey], sessionId, origin: 'https://site.test' },
         res,
-      ).catch((err: any) => { clearTimeout(timer); reject(err); });
+      ).catch((err: unknown) => { clearTimeout(timer); reject(err instanceof Error ? err : new Error('turn failed')); });
     });
   }
 
@@ -282,13 +276,13 @@ try {
     writeCall(FIXED_HTML),
     sseText('Fixed the visual issues.'),
   ];
-  globalThis.fetch = (async (input: any, init?: any) => {
-    const url = String(input);
+  globalThis.fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = fetchInputUrl(input);
     if (url === 'https://openrouter.ai/api/v1/models') {
       return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
     if (url === 'https://openrouter.ai/api/v1/chat/completions') {
-      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      const body = parseJsonObject(typeof init?.body === 'string' ? init.body : '{}');
       if (body.stream === false) {
         reviewerE2E.n++;
         return new Response(JSON.stringify({
@@ -336,12 +330,12 @@ try {
       return new Response('', { status: 200 });
     }
     throw new Error('Unexpected fetch: ' + url);
-  }) as any;
+  };
 
   const eventsE2E = await runTurn(sessionE2E, 'build a tiny landing page');
   await ok('visual ISSUES fail verification -> repair round runs, fix written, re-check PASS -> done', async () => {
-    assert.equal(visionE2E.n, 2, `expected 2 vision calls (fail + re-check), got ${visionE2E.n}`);
-    assert.equal(reviewerE2E.n, 1, `expected 1 reviewer call (failed-and-fixed), got ${reviewerE2E.n}`);
+    assert.equal(visionE2E.n, 2, `expected 2 vision calls (fail + re-check), got ${String(visionE2E.n)}`);
+    assert.equal(reviewerE2E.n, 1, `expected 1 reviewer call (failed-and-fixed), got ${String(reviewerE2E.n)}`);
     assert.ok(
       eventsE2E.some((e) => e.type === 'action' && typeof e.action === 'string' && e.action.includes('Visual QA found issues')),
       'expected a "Visual QA found issues" action event',
@@ -358,10 +352,10 @@ try {
   globalThis.fetch = realFetch;
   delete process.env.BROWSER_WORKER_URL;
   delete process.env.BROWSER_WORKER_KEY;
-  if ((globalThis as any).__visualQaProofCleanup) {
-    await (globalThis as any).__visualQaProofCleanup();
-    delete (globalThis as any).__visualQaProofCleanup;
+  if (visualQaProofCleanup) {
+    await visualQaProofCleanup();
+    visualQaProofCleanup = null;
   }
 }
 
-console.log(`\nVISUAL-QA PROOF (S4): ${passed} checks passed, 0 failed.`);
+console.log(`\nVISUAL-QA PROOF (S4): ${String(passed)} checks passed, 0 failed.`);
