@@ -3387,7 +3387,7 @@ export async function handleServerGeminiChat(req: { messages: unknown[]; mode?: 
       model: modelName,
       config: {
         systemInstruction: getNexusSystemInstruction(mode),
-        // STEP 4 (P0): offer only the 93 core tools, never all 110
+        // STEP 4 (P0): offer only the 93 core tools, never all 111
         // serverTools — same set the OpenAI-compatible loop sends.
         tools: [{ functionDeclarations: filterCoreTools(serverTools) }],
       },
