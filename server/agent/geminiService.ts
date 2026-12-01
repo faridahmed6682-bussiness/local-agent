@@ -1959,6 +1959,9 @@ export function scanForPlaceholderMarkers(html: string): string[] {
 
 export interface PreviewPageCheck {
   ok: boolean;
+  /** H47 (round-2): true when the served page is the server's built-in
+   * "Live Canvas Ready" placeholder, not a real build. */
+  isBuiltInReadyPage?: boolean;
   status: number;
   url: string;
   title: string;
@@ -2006,7 +2009,8 @@ export function checkSeoOfHtml(html: string): string[] {
  * reported in their own arrays and only fail the page when the caller
  * counts them (checkAllPages mode) — single-page behaviour is unchanged.
  */
-async function checkPreviewPage(
+// Exported for the round-2 verify/planner proof (test-r2-verify-planner.ts).
+export async function checkPreviewPage(
   pageUrl: string,
   displayUrl: string,
   checkAssets: boolean,
@@ -2017,6 +2021,10 @@ async function checkPreviewPage(
   const placeholderMarkers = scanForPlaceholderMarkers(html);
   const titleMatch = html.match(/<title>([\s\S]*?)<\/title>/i);
   const title = titleMatch ? titleMatch[1].trim() : '';
+  // H47 (round-2): the server's built-in "Live Canvas Ready" page is a
+  // valid HTTP-200 HTML document — without this check it verified as a
+  // working site. A page carrying the marker is never a real build.
+  const isBuiltInReadyPage = html.includes('nexus-built-in-ready-page');
   const hasDocStructure = /<!doctype\s+html|<html|<body/i.test(html);
   const hasPwaManifest = /manifest\.webmanifest|manifest\.json/i.test(html);
   const hasServiceWorker = /serviceWorker\.register/i.test(html);
@@ -2095,9 +2103,10 @@ async function checkPreviewPage(
     }
   }
 
-  const ok = pageRes.ok && hasDocStructure && syntaxErrors.length === 0 && brokenAssets.length === 0 && placeholderMarkers.length === 0;
+  const ok = pageRes.ok && hasDocStructure && !isBuiltInReadyPage && syntaxErrors.length === 0 && brokenAssets.length === 0 && placeholderMarkers.length === 0;
   return {
     ok,
+    isBuiltInReadyPage,
     status: pageRes.status,
     url: displayUrl,
     title,

@@ -6,7 +6,7 @@ import { matchSkillsForPrompt } from "./skillsRegistry.ts";
 import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage, type SystemInstructionOptions } from "./websiteDeployer.ts";
 import { routeTurnModel, turnReasoningEffort, classifyTask, pickPlanningEffort, planningChain, cheapChain, codingChain, chatOnce, chatChain, type PlanningEffort } from "./llmClient.ts";
 import { getRouterApiKey, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE } from "../router/keys.ts";
-import { decideIntent, getCasualSystem } from "./intentGate.ts";
+import { decideIntent, getCasualSystem, TASK_VERBS, isMidTaskConfirmation } from "./intentGate.ts";
 import { loadPerChatMemory, buildPerChatMemoryBlock, recordChatTurn } from "./perChatMemory.ts";
 import { buildBasePrompt, loadPersona } from "./persona.ts";
 import { matchDirectCommand, resolveBrowserWork, getCachedToolResult, setCachedToolResult, applyDirectEdit } from "./directTools.ts";
@@ -1967,9 +1967,19 @@ function getSafeStreamableText(rawText: string): string {
     .trimEnd();
 }
 
-function isActionOrBuildPrompt(promptText: string): boolean {
-  const lower = (promptText || '').toLowerCase();
-  return /(বানাও|তৈরি|ফিচার|যুক্ত|এ্যাড|অ্যাড|এডিট|ঠিক কর|ফিক্স|আপডেট|কোড|অ্যাপ|ওয়েবসাইট|ড্যাশবোর্ড|গেম|দেখো|চেক কর|সার্চ|build|create|add|feature|fix|update|implement|modify|edit|design|refactor|upgrade|debug|write|read|inspect|search|run|compile|deploy|clone|import)/i.test(lower);
+// H31 (round-2): the action/build test shares the intent gate's verb list
+// (TASK_VERBS) so the gate and the plan-first guard cannot drift apart —
+// the guard used to miss make/change/remove/delete/move/rename/copy/
+// generate/publish/test and Bengali পরিবর্তন/মুছে/সরাও/লিখো, so those
+// prompts skipped planning. The small EXTRA set below keeps verbs this
+// guard needs that the gate does not list (implement/modify/inspect/
+// compile and their Bengali forms).
+const ACTION_EXTRA_VERBS = /(ফিচার|যুক্ত|এ্যাড|অ্যাড|দেখো|চেক\s*কর|সার্চ|ফিক্স|\bimplement\b|\bmodify\b|\binspect\b|\bcompile\b|\bfeature\b)/i;
+
+// Exported for the round-2 verify/planner proof (test-r2-verify-planner.ts).
+export function isActionOrBuildPrompt(promptText: string): boolean {
+  const text = promptText || '';
+  return TASK_VERBS.test(text) || ACTION_EXTRA_VERBS.test(text);
 }
 
 function isCasualOrConversationalOnly(promptText: string): boolean {
@@ -2085,17 +2095,54 @@ export function convertToOpenAIMessages(
   return formatted;
 }
 
+// S13-M4 (round-2): run_command / delete / move also write or destroy
+// files, so they need a plan first (like write_to_file) and must mark the
+// turn as mutated so verify-then-fix and the reviewer run.
 const FILE_WRITE_TOOL_NAMES = new Set([
   'write_to_file',
   'fileWrite',
   'replace_file_content',
   'fileEdit',
   'multi_replace_file_content',
+  'run_command',
+  'bash',
+  'delete_file',
+  'delete_dir',
+  'move',
 ]);
 
 // --- Performance loops: plan-first / verify-then-fix / reviewer / briefs ---
 // Plan steps that satisfy the plan-first gate (any one before the first write).
 const PLAN_TOOLS = new Set(['omo_coordinate', 'ask_question', 'plan', 'read_skill']);
+
+// H35 (round-2): plan-first was satisfied by the tool NAME alone — calling
+// omo_coordinate/read_skill/plan/ask_question counted even when it errored,
+// listed skills, or returned nothing. A plan step counts only on a
+// successful, non-empty result:
+//   omo_coordinate — coordinationPhases with at least one phase (the static
+//     fallback still counts: it is a plan, just a cheap one);
+//   read_skill — a real skill (instructions text), not 'list', not an error;
+//   plan — success with at least one step;
+//   ask_question — answers actually arrived (not skipped, not unwired).
+// Exported for the round-2 verify/planner proof (test-r2-verify-planner.ts).
+export function isRealPlanResult(toolName: string, toolResult: Record<string, unknown>): boolean {
+  if (typeof toolResult.error === 'string') return false;
+  if (toolName === 'omo_coordinate') {
+    const phases = toolResult.coordinationPhases;
+    return Array.isArray(phases) && phases.length > 0;
+  }
+  if (toolName === 'read_skill') {
+    const instructions = toolResult.instructions;
+    return typeof instructions === 'string' && instructions.trim().length > 0;
+  }
+  if (toolName === 'plan') {
+    return toolResult.success === true && Array.isArray(toolResult.steps) && toolResult.steps.length > 0;
+  }
+  if (toolName === 'ask_question') {
+    return Array.isArray(toolResult.answers) && toolResult.answers.length > 0 && toolResult.skipped !== true;
+  }
+  return false;
+}
 // Short-brief discipline: tool results are truncated to this many chars
 // before entering model context (override with TOOL_RESULT_MAX_CHARS).
 // L8: Number.isFinite guard with fallback (mirror
@@ -2318,15 +2365,29 @@ function truncateToolOutput(value: unknown): string {
 // resolveBrowserOpenUrl: request origin, then RENDER_EXTERNAL_URL /
 // SITE_URL / PUBLIC_URL. At most two QA calls per verification (desktop +
 // mobile 360px); repair rounds (max 2) bound it per turn.
+// S20-M1 (round-2): a mobile pass needs a shot that IS mobile-wide.
+// Exported for the round-2 verify/planner proof. A desktop pass (no
+// viewport) has no width requirement; a mobile pass requires a present
+// width of 400 or less — an undefined width used to pass as 0.
+export function isUsableMobileShot(shot: { width?: number | null }, viewport?: { width: number; height: number }): boolean {
+  if (!viewport) return true;
+  return shot.width !== undefined && shot.width !== null && shot.width <= 400;
+}
+
 // Exported for the visual-QA proof (scripts/visual-qa-proof.mts).
 export async function runVisualQA(
   targetUrl: string,
   sendEvent: SseSendEvent,
   execCtx: ToolExecutionContext
 ): Promise<{ ran: boolean; passed: boolean; brief: string }> {
+  // H48 (round-2): a skipped visual QA used to return passed:true with an
+  // empty brief — the verify pipeline degraded to "passed" whenever the
+  // screenshot or the vision call failed. A skip is now an honest
+  // non-pass with the reason in the brief, so nothing downstream can
+  // read it as a clean bill of health.
   const skipped = (reason: string): { ran: boolean; passed: boolean; brief: string } => {
     console.warn(`[visual-qa] skipped: ${reason}`);
-    return { ran: false, passed: true, brief: '' };
+    return { ran: false, passed: false, brief: `visual QA skipped: ${reason}` };
   };
   try {
     const base = (execCtx.origin || process.env.RENDER_EXTERNAL_URL || process.env.SITE_URL || process.env.PUBLIC_URL || '').trim().replace(/\/+$/, '');
@@ -2350,11 +2411,13 @@ export async function runVisualQA(
         console.warn(`[visual-qa] ${label} skipped: ${!b64 ? 'worker returned an empty screenshot' : `screenshot too large for vision (${String(Math.round(byteLen / 1024))} KB > ${String(Math.round(LIVE_VIEW_MAX_FRAME_BYTES / 1024))} KB cap)`}`);
         return null;
       }
-      if (viewport && (shot.width ?? 0) > 400) {
-        // Worker ignored the viewport request (older worker returns its
-        // default desktop shot) — a cropped desktop render is NOT a mobile
-        // check, so the mobile pass does not run at all.
-        console.warn(`[visual-qa] mobile 360px skipped: worker returned a ${String(shot.width)}px-wide shot, viewport not supported yet`);
+      if (viewport && !isUsableMobileShot(shot, viewport)) {
+        // S20-M1 (round-2): a mobile pass needs a shot that IS mobile-wide.
+        // The old check `(shot.width ?? 0) > 400` let an undefined width
+        // through as 0 — a shot of unknown width was vision-checked and
+        // reported as the mobile pass. Missing width skips the pass now,
+        // as does a desktop-wide shot (older worker ignoring the viewport).
+        console.warn(`[visual-qa] mobile 360px skipped: worker returned a screenshot with no usable width (${String(shot.width)}), so it cannot be trusted as a mobile render`);
         return null;
       }
       const qa = await visualQACheck(b64, `${label} live preview of ${targetUrl}`);
@@ -2420,11 +2483,14 @@ async function verifyBuiltSite(
       if (visual.ran && !visual.passed) {
         return { ok: false, brief: `Preview loads OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes), but VISUAL QA found issues:\n- ${visual.brief}` };
       }
-      return { ok: true, brief: `Preview OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes, ${String(scriptsCheckedVal)} inline scripts, ${String(assetsCheckedVal)} assets${pagesVal.length > 0 ? `, ${String(pagesVal.length)} pages verified` : ''})${visual.ran ? ' — visual QA passed.' : ''}` };
+      return { ok: true, brief: `Preview OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes, ${String(scriptsCheckedVal)} inline scripts, ${String(assetsCheckedVal)} assets${pagesVal.length > 0 ? `, ${String(pagesVal.length)} pages verified` : ''})${visual.ran ? ' — visual QA passed.' : ` — ${visual.brief}`}` };
     }
     const problems: string[] = [];
     const errStr = strField(result, 'error');
     if (errStr) problems.push(`fetch error: ${errStr}`);
+    // H47: without this the brief would say "failed for an unknown reason"
+    // — the marker is the only thing that failed.
+    if (result.isBuiltInReadyPage === true) problems.push('the preview served the built-in "Live Canvas Ready" placeholder — no real build exists at this URL yet; write the site files first');
     if (result.hasDocStructure === false) problems.push('missing HTML document structure (no <!doctype>/<html>/<body>)');
     const syntaxErrors = Array.isArray(result.syntaxErrors) ? result.syntaxErrors : [];
     for (const e of syntaxErrors) {
@@ -2462,6 +2528,7 @@ async function verifyBuiltSite(
       const pageIssues: string[] = [];
       const pErr = strField(p, 'error');
       if (pErr) pageIssues.push(`fetch error: ${pErr}`);
+      if (p.isBuiltInReadyPage === true) pageIssues.push('served the built-in placeholder page — no real build at this URL');
       if (p.hasDocStructure === false) pageIssues.push('missing HTML document structure');
       for (const e of (Array.isArray(p.syntaxErrors) ? p.syntaxErrors : [])) {
         if (isRecord(e)) pageIssues.push(`inline script #${String(numField(e, 'scriptIndex') ?? '?')} JS syntax error: ${strField(e, 'error') || 'unknown'}`);
@@ -2518,14 +2585,15 @@ async function buildReviewBrief(sessionId: string | undefined, rawUserPrompt: st
 // Reviewer pass (OmO Reviewer): one short, tool-free call over the same
 // endpoint. Returns approved=true when the build is fine (or when the
 // reviewer itself is unreachable — never block delivery on reviewer errors).
-async function runReviewerPass(
+// Exported for the round-2 verify/planner proof (test-r2-verify-planner.ts).
+export async function runReviewerPass(
   endpoint: string,
   apiKey: string,
   model: string,
   headers: Record<string, string>,
   reviewBrief: string,
   usageLedger?: TurnUsage
-): Promise<{ approved: boolean; findings: string }> {
+): Promise<{ approved: boolean; findings: string; skipped?: boolean }> {
   try {
     const res = await fetch(endpoint, {
       method: 'POST',
@@ -2545,7 +2613,7 @@ async function runReviewerPass(
       }),
       signal: AbortSignal.timeout(60000),
     });
-    if (!res.ok) return { approved: true, findings: '' };
+    if (!res.ok) return { approved: false, skipped: true, findings: `reviewer request failed (HTTP ${String(res.status)})` };
     const json: unknown = await res.json().catch(() => null);
     const choices = isRecord(json) && Array.isArray(json.choices) ? json.choices : [];
     const firstChoice = isRecord(choices[0]) ? choices[0] : undefined;
@@ -2557,11 +2625,14 @@ async function runReviewerPass(
       const cTok = ru ? numField(ru, 'completion_tokens') : undefined;
       addLlmStep(usageLedger, { kind: 'review', agent: 'reviewer', model, tier: costTierOfModel(model), promptTokens: pTok ?? estimateTokens(reviewBrief), completionTokens: cTok ?? estimateTokens(text), estimated: !ru, note: 'reviewer pass' });
     }
-    if (!text) return { approved: true, findings: '' };
-    if (/^approved\b/i.test(text)) return { approved: true, findings: '' };
+    if (!text) return { approved: false, skipped: true, findings: 'reviewer returned no text' };
+    // H50 (round-2): a clean pass is exactly "APPROVED" and nothing else.
+    // The old /^approved\b/i prefix match approved "Approved, but …" —
+    // a qualified approval with real findings was reported as a pass.
+    if (/^approved$/i.test(text)) return { approved: true, findings: '' };
     return { approved: false, findings: text.slice(0, 2000) };
   } catch {
-    return { approved: true, findings: '' };
+    return { approved: false, skipped: true, findings: 'reviewer request failed (network/model error)' };
   }
 }
 
@@ -3112,7 +3183,6 @@ The server will execute it immediately and send back the result so you can conti
           parsedArgs = {};
         }
         const toolName = tc.function.name;
-        if (PLAN_TOOLS.has(toolName)) planCompleted = true;
         // PLAN-FIRST guard: refuse the first code write until a plan step ran.
         if (requiresImplementation && !planCompleted && FILE_WRITE_TOOL_NAMES.has(toolName)) {
           openAiMessages.push({
@@ -3123,12 +3193,14 @@ The server will execute it immediately and send back the result so you can conti
           sendEvent({ type: 'action', action: '⛔ Plan-first: write blocked until omo_coordinate / read_skill runs.' });
           continue;
         }
+        const toolResult = await executeToolWithLiveEvents(toolName, parsedArgs, sendEvent, execCtx);
+        // H35: a plan step counts only on a successful, non-empty result.
+        if (PLAN_TOOLS.has(toolName) && isRealPlanResult(toolName, toolResult)) planCompleted = true;
         if (FILE_WRITE_TOOL_NAMES.has(toolName)) {
           didMutateFiles = true;
           verificationDone = false;
           reviewed = false;
         }
-        const toolResult = await executeToolWithLiveEvents(toolName, parsedArgs, sendEvent, execCtx);
         noteToolCall(toolName, parsedArgs, toolResult);
         openAiMessages.push({
           role: 'tool',
@@ -3148,17 +3220,18 @@ The server will execute it immediately and send back the result so you can conti
       });
       const resultSummaries: Array<{ tool: string; result: unknown }> = [];
       for (const tc of textParsedCalls) {
-        if (PLAN_TOOLS.has(tc.name)) planCompleted = true;
         if (requiresImplementation && !planCompleted && FILE_WRITE_TOOL_NAMES.has(tc.name)) {
           resultSummaries.push({ tool: tc.name, result: { error: 'PLAN-FIRST: call omo_coordinate (and read_skill for relevant skills) before writing any code.' } });
           continue;
         }
+        const toolResult = await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
+        // H35: a plan step counts only on a successful, non-empty result.
+        if (PLAN_TOOLS.has(tc.name) && isRealPlanResult(tc.name, toolResult)) planCompleted = true;
         if (FILE_WRITE_TOOL_NAMES.has(tc.name)) {
           didMutateFiles = true;
           verificationDone = false;
           reviewed = false;
         }
-        const toolResult = await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
         noteToolCall(tc.name, tc.args, toolResult);
         resultSummaries.push({ tool: tc.name, result: truncateToolOutput(toolResult) });
       }
@@ -3280,7 +3353,12 @@ The server will execute it immediately and send back the result so you can conti
           const brief = await buildReviewBrief(systemOptions.sessionId, rawUserPrompt);
           const review = await runReviewerPass(endpoint, apiKey, targetModel, headers, brief, usageLedger);
           if (teamEnabled) sendEvent({ type: 'agent_status', agent: 'reviewer', status: review.approved ? 'done' : 'failed' });
-          if (!review.approved) {
+          // H50: the reviewer itself being unreachable is not a finding —
+          // starting a repair round with an empty findings list would send
+          // the model to "fix" nothing. Log the skip and deliver.
+          if (review.skipped) {
+            sendEvent({ type: 'action', action: `⏭️ Reviewer unavailable (${review.findings}) — delivering without a reviewer pass.` });
+          } else if (!review.approved) {
             lastFailureForLesson = `Reviewer: ${review.findings.slice(0, 300)}`;
             repairRounds++;
             openAiMessages.push({ role: 'assistant', content: roundText || 'Reviewing build.' });
@@ -3520,48 +3598,50 @@ export async function runGeminiAgentLoop(
 
     if (functionCalls.length > 0) {
       calledAnyTool = true;
-      // H3: plan-first (mirror streamOpenAICompatible) — a plan step in
-      // the SAME batch counts, so pre-scan before executing anything.
+      // H35 (round-2): the old pre-scan marked planCompleted for the whole
+      // batch when ANY call was a plan tool, and Promise.all ran the batch
+      // concurrently — a write listed BEFORE the plan tool in the same
+      // batch slipped through unplanned. The batch now runs sequentially
+      // in order, and a plan step counts only on a successful, non-empty
+      // result (isRealPlanResult).
+      const validResponses: Part[] = [];
       for (const call of functionCalls) {
-        if (call.name && PLAN_TOOLS.has(call.name)) planCompleted = true;
+        if (!call.name) continue;
+        // PLAN-FIRST guard: refuse the first code write until a plan step ran.
+        if (requiresImplementation && !planCompleted && FILE_WRITE_TOOL_NAMES.has(call.name)) {
+          sendEvent({ type: 'action', action: '⛔ Plan-first: write blocked until omo_coordinate / read_skill runs.' });
+          const blockedFr = new FunctionResponse();
+          blockedFr.name = call.name;
+          blockedFr.response = { output: JSON.stringify({ error: 'PLAN-FIRST: no plan step has run yet. Before writing any code, call omo_coordinate with the task (Architect → Executor → Reviewer) and read_skill for each relevant skill. Only call ask_question if the request is genuinely ambiguous — otherwise plan with sensible defaults and proceed.' }) };
+          validResponses.push({ functionResponse: blockedFr });
+          continue;
+        }
+        const callArgs = isRecord(call.args) ? call.args : {};
+        const toolResult = await executeToolWithLiveEvents(call.name, callArgs, sendEvent, execCtx);
+        // H35: a plan step counts only on a successful, non-empty result.
+        if (PLAN_TOOLS.has(call.name) && isRealPlanResult(call.name, toolResult)) planCompleted = true;
+        if (FILE_WRITE_TOOL_NAMES.has(call.name)) {
+          didMutateFiles = true;
+          verificationDone = false;
+        }
+        const fp = toolResult.cleanPath ?? callArgs.TargetFile ?? callArgs.filePath ?? callArgs.path;
+        if (typeof fp === 'string' && fp) mutatedFiles.add(fp);
+        // Parallel build: files the background coders wrote (attached to
+        // the omo_coordinate result as modifiedFiles) count as mutations
+        // for the checkpoint, so verify / reviewer see the merged result.
+        const pbFiles = toolResult.modifiedFiles;
+        if (Array.isArray(pbFiles) && pbFiles.length) {
+          didMutateFiles = true;
+          verificationDone = false;
+          for (const f of pbFiles) {
+            if (typeof f === 'string') mutatedFiles.add(f);
+          }
+        }
+        const okFr = new FunctionResponse();
+        okFr.name = call.name;
+        okFr.response = { output: truncateToolOutput(toolResult) };
+        validResponses.push({ functionResponse: okFr });
       }
-      const toolResponses = await Promise.all(
-        functionCalls.map(async (call): Promise<Part | null> => {
-          if (!call.name) return null;
-          // PLAN-FIRST guard: refuse the first code write until a plan step ran.
-          if (requiresImplementation && !planCompleted && FILE_WRITE_TOOL_NAMES.has(call.name)) {
-            sendEvent({ type: 'action', action: '⛔ Plan-first: write blocked until omo_coordinate / read_skill runs.' });
-            const blockedFr = new FunctionResponse();
-            blockedFr.name = call.name;
-            blockedFr.response = { output: JSON.stringify({ error: 'PLAN-FIRST: no plan step has run yet. Before writing any code, call omo_coordinate with the task (Architect → Executor → Reviewer) and read_skill for each relevant skill. Only call ask_question if the request is genuinely ambiguous — otherwise plan with sensible defaults and proceed.' }) };
-            return { functionResponse: blockedFr };
-          }
-          if (FILE_WRITE_TOOL_NAMES.has(call.name)) {
-            didMutateFiles = true;
-            verificationDone = false;
-          }
-          const callArgs = isRecord(call.args) ? call.args : {};
-          const toolResult = await executeToolWithLiveEvents(call.name, callArgs, sendEvent, execCtx);
-          const fp = toolResult.cleanPath ?? callArgs.TargetFile ?? callArgs.filePath ?? callArgs.path;
-          if (typeof fp === 'string' && fp) mutatedFiles.add(fp);
-          // Parallel build: files the background coders wrote (attached to
-          // the omo_coordinate result as modifiedFiles) count as mutations
-          // for the checkpoint, so verify / reviewer see the merged result.
-          const pbFiles = toolResult.modifiedFiles;
-          if (Array.isArray(pbFiles) && pbFiles.length) {
-            didMutateFiles = true;
-            verificationDone = false;
-            for (const f of pbFiles) {
-              if (typeof f === 'string') mutatedFiles.add(f);
-            }
-          }
-          const okFr = new FunctionResponse();
-          okFr.name = call.name;
-          okFr.response = { output: truncateToolOutput(toolResult) };
-          return { functionResponse: okFr };
-        })
-      );
-      const validResponses: Part[] = toolResponses.filter((r): r is Part => r !== null);
       if (validResponses.length === 0) break;
       nextPayload = validResponses;
       geminiHasProgress = true;
@@ -3574,7 +3654,6 @@ export async function runGeminiAgentLoop(
       calledAnyTool = true;
       const results: Array<{ tool: string; result: unknown }> = [];
       for (const tc of textParsedCalls) {
-        if (PLAN_TOOLS.has(tc.name)) planCompleted = true;
         // H3: plan-first (mirror streamOpenAICompatible) — refuse the
         // write and report the refusal instead of executing it.
         if (requiresImplementation && !planCompleted && FILE_WRITE_TOOL_NAMES.has(tc.name)) {
@@ -3582,11 +3661,13 @@ export async function runGeminiAgentLoop(
           sendEvent({ type: 'action', action: '⛔ Plan-first: write blocked until omo_coordinate / read_skill runs.' });
           continue;
         }
+        const toolResult = await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
+        // H35: a plan step counts only on a successful, non-empty result.
+        if (PLAN_TOOLS.has(tc.name) && isRealPlanResult(tc.name, toolResult)) planCompleted = true;
         if (FILE_WRITE_TOOL_NAMES.has(tc.name)) {
           didMutateFiles = true;
           verificationDone = false;
         }
-        const toolResult = await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
         const fp = toolResult.cleanPath ?? tc.args.TargetFile ?? tc.args.filePath ?? tc.args.path;
         if (typeof fp === 'string' && fp) mutatedFiles.add(fp);
         // Parallel build: see the functionCalls branch above.
@@ -4125,6 +4206,14 @@ export async function handleOrchestratedChat(
   // fast-model answer — no tools, no code, no agent loop.
   // Browser-work turns are tasks by construction — no classification call.
   let isConversationalPrompt = browserWork ? false : isCasualOrConversationalOnly(initialLastMessage);
+  // H33 (round-2): a mid-build "ok" / "ঠিক আছে" was answered as casual —
+  // the pre-check above has no history, so it never saw the session was
+  // mid-task. A confirmation in a mid-task session skips the pre-check
+  // and reaches decideIntent, which classifies it as a task on the same
+  // evidence.
+  if (isConversationalPrompt && !browserWork && isMidTaskConfirmation(initialLastMessage, history)) {
+    isConversationalPrompt = false;
+  }
   if (!isConversationalPrompt && !browserWork) {
     const intent = await decideIntent(initialLastMessage, history);
     isConversationalPrompt = intent === 'casual';
@@ -4793,19 +4882,31 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             model: usedModel,
             message: `✓ Success: ${key.name} responded successfully (${usedModel}). Saved as sticky key for next turn.`
           });
-          const deployed = await autoDeployWebsiteFromText(fullText, sessionId);
-          if (deployed.success) {
-            const previewUrl = deployed.url || "/projects/index.html";
-            sendEvent({ type: "action", action: `✓ Website deployed to ${previewUrl}! Live Preview ready.` });
-            sendEvent({ type: "file_modified", filePath: deployed.path || 'projects/index.html', action: 'created' });
-            emitActionStep(sendEvent, 'build', 'Deployed PWA preview', previewUrl, { status: 'done' });
-            sendEvent({ 
-              type: "preview_ready", 
-              url: previewUrl, 
-              sessionId,
-              html: deployed.html,
-              timestamp: Date.now() 
-            });
+          // H32 (round-2): chat-dumped HTML used to auto-deploy with no
+          // plan/verify gate. When the turn already wrote (and verified)
+          // files, the files ARE the build — chat HTML must not overwrite
+          // them. Deploy the chat text only when no file was written, and
+          // announce success only if it verifies.
+          if (!turnCheckpoint.didMutateFiles) {
+            const deployed = await autoDeployWebsiteFromText(fullText, sessionId);
+            if (deployed.success) {
+              const previewUrl = deployed.url || "/projects/index.html";
+              const verification = await verifyBuiltSite(previewUrl, sendEvent, { sessionId, jobId: req.jobId, origin: req.origin, usageLedger });
+              sendEvent({ type: "file_modified", filePath: deployed.path || 'projects/index.html', action: 'created' });
+              if (verification.ok) {
+                sendEvent({ type: "action", action: `✓ Website deployed to ${previewUrl}! Live Preview ready.` });
+                emitActionStep(sendEvent, 'build', 'Deployed PWA preview', previewUrl, { status: 'done' });
+                sendEvent({
+                  type: "preview_ready",
+                  url: previewUrl,
+                  sessionId,
+                  html: deployed.html,
+                  timestamp: Date.now()
+                });
+              } else {
+                sendEvent({ type: "action", action: `⚠️ Chat HTML deployed to ${previewUrl}, but verification FAILED — ${verification.brief}` });
+              }
+            }
           }
           emitActionStep(sendEvent, 'respond', 'Responded', undefined, { status: 'done' });
           finalAssistantText = fullText;
@@ -4914,19 +5015,31 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             model: targetModel,
             message: `✓ Success: ${key.name} (${key.provider.toUpperCase()} · ${targetModel}) responded successfully. Saved as sticky key for next turn.`
           });
-          const deployed = await autoDeployWebsiteFromText(fullText, sessionId);
-          if (deployed.success) {
-            const previewUrl = deployed.url || "/projects/index.html";
-            sendEvent({ type: "action", action: `✓ Website deployed to ${previewUrl}! Live Preview ready.` });
-            sendEvent({ type: "file_modified", filePath: deployed.path || 'projects/index.html', action: 'created' });
-            emitActionStep(sendEvent, 'build', 'Deployed PWA preview', previewUrl, { status: 'done' });
-            sendEvent({ 
-              type: "preview_ready", 
-              url: previewUrl, 
-              sessionId,
-              html: deployed.html,
-              timestamp: Date.now() 
-            });
+          // H32 (round-2): chat-dumped HTML used to auto-deploy with no
+          // plan/verify gate. When the turn already wrote (and verified)
+          // files, the files ARE the build — chat HTML must not overwrite
+          // them. Deploy the chat text only when no file was written, and
+          // announce success only if it verifies.
+          if (!turnCheckpoint.didMutateFiles) {
+            const deployed = await autoDeployWebsiteFromText(fullText, sessionId);
+            if (deployed.success) {
+              const previewUrl = deployed.url || "/projects/index.html";
+              const verification = await verifyBuiltSite(previewUrl, sendEvent, { sessionId, jobId: req.jobId, origin: req.origin, usageLedger });
+              sendEvent({ type: "file_modified", filePath: deployed.path || 'projects/index.html', action: 'created' });
+              if (verification.ok) {
+                sendEvent({ type: "action", action: `✓ Website deployed to ${previewUrl}! Live Preview ready.` });
+                emitActionStep(sendEvent, 'build', 'Deployed PWA preview', previewUrl, { status: 'done' });
+                sendEvent({
+                  type: "preview_ready",
+                  url: previewUrl,
+                  sessionId,
+                  html: deployed.html,
+                  timestamp: Date.now()
+                });
+              } else {
+                sendEvent({ type: "action", action: `⚠️ Chat HTML deployed to ${previewUrl}, but verification FAILED — ${verification.brief}` });
+              }
+            }
           }
           emitActionStep(sendEvent, 'respond', 'Responded', undefined, { status: 'done' });
           finalAssistantText = fullText;
@@ -5200,13 +5313,23 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         lastUsedModel = fallbackModel;
         persistStickyKeyId("studio_primary");
 
-        const deployed = await autoDeployWebsiteFromText(fullText, sessionId);
-        if (deployed.success) {
-          const previewUrl = deployed.url || "/projects/index.html";
-          sendEvent({ type: "action", action: `✓ Website deployed to ${previewUrl}! Live Preview ready.` });
-          sendEvent({ type: "file_modified", filePath: deployed.path || 'projects/index.html', action: 'created' });
-          emitActionStep(sendEvent, 'build', 'Deployed PWA preview', previewUrl, { status: 'done' });
-          sendEvent({ type: "preview_ready", url: previewUrl, html: deployed.html, sessionId: sessionId || undefined });
+        // H32 (round-2): see the main-loop sites above — chat HTML deploys
+        // only when the turn wrote no files, and success is announced only
+        // when the deployed page verifies.
+        if (!turnCheckpoint.didMutateFiles) {
+          const deployed = await autoDeployWebsiteFromText(fullText, sessionId);
+          if (deployed.success) {
+            const previewUrl = deployed.url || "/projects/index.html";
+            const verification = await verifyBuiltSite(previewUrl, sendEvent, fbExecCtx);
+            sendEvent({ type: "file_modified", filePath: deployed.path || 'projects/index.html', action: 'created' });
+            if (verification.ok) {
+              sendEvent({ type: "action", action: `✓ Website deployed to ${previewUrl}! Live Preview ready.` });
+              emitActionStep(sendEvent, 'build', 'Deployed PWA preview', previewUrl, { status: 'done' });
+              sendEvent({ type: "preview_ready", url: previewUrl, html: deployed.html, sessionId: sessionId || undefined });
+            } else {
+              sendEvent({ type: "action", action: `⚠️ Chat HTML deployed to ${previewUrl}, but verification FAILED — ${verification.brief}` });
+            }
+          }
         }
 
         emitActionStep(sendEvent, 'respond', 'Responded', undefined, { status: 'done' });

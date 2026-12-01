@@ -582,7 +582,11 @@ async function startServer() {
     // used to serve the previous session's site, so a new chat's preview
     // showed old code. A missing build now renders the built-in ready
     // page below instead.
+    // H47 (round-2): the marker below lets verify_live_preview tell this
+    // built-in placeholder apart from a real build — without it, the ready
+    // page (HTTP 200, valid HTML) verified as a working site.
     res.send(`<!DOCTYPE html>
+<!-- nexus-built-in-ready-page -->
 <html lang="en">
 <head><meta charset="UTF-8"><script src="https://cdn.tailwindcss.com"></script></head>
 <body class="bg-slate-950 text-slate-100 min-h-screen flex items-center justify-center p-6 font-sans">

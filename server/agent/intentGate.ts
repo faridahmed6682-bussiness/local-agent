@@ -18,8 +18,15 @@ import { loadPerChatMemory, buildPerChatMemoryBlock } from './perChatMemory.ts';
 
 export type Intent = 'casual' | 'task' | 'unclear';
 
-const TASK_VERBS =
-  /(build|make|create|fix|repair|debug|deploy|publish|search|find|look\s*up|write|edit|change|update|add|remove|delete|open|show|list|read|run|test|check|convert|clone|import|export|push|install|upload|download|generate|design|improve|refactor|move|rename|copy|count|compare|analyse|analyze|plan|review|website|web\s*site|web\s*app|\bapp\b|\bpage\b|landing|shop|store|dashboard|portfolio|game|code|coding|html|css|javascript|typescript|react|component|function|api|database|firebase|button|form|layout|clone|repo|github|preview|responsive|pwa|বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর|ঠিক\s*করো|ঠিক\s*কর|খুঁজে|খোঁজো|দেখাও|দেখান|তালিকা|খোলো|খুলো|চালাও|চালু|ডিপ্লয়|আপলোড|ডাউনলোড|যোগ\s*করো|মুছে|সরাও|পরিবর্তন|লিখো|এডিট|সাইট|অ্যাপ|কোড|ওয়েবসাইট|দোকান|গেম|ড্যাশবোর্ড)/i;
+// H31 (round-2): the plan-first guard (apiOrchestrator isActionOrBuildPrompt)
+// shares this list now, so the gate and the guard cannot drift apart.
+// H34 (round-2): English verbs/nouns are word-bounded — before this,
+// "already" matched via "read", "mistake" via "make", "listen" via
+// "list", and plain explanations were routed to the full agent loop.
+// Bengali stays substring: JS \b is ASCII-only and never matches around
+// Bengali letters.
+export const TASK_VERBS =
+  /(\b(build|make|create|fix|repair|debug|deploy|publish|search|find|look\s*up|write|edit|change|update|add|remove|delete|open|show|list|read|run|test|check|convert|clone|import|export|push|install|upload|download|generate|design|improve|refactor|move|rename|copy|count|compare|analyse|analyze|plan|review|website|web\s*site|web\s*app|app|page|landing|shop|store|dashboard|portfolio|game|code|coding|html|css|javascript|typescript|react|component|function|api|database|firebase|button|form|layout|repo|github|preview|responsive|pwa)\b|বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর|ঠিক\s*করো|ঠিক\s*কর|খুঁজে|খোঁজো|দেখাও|দেখান|তালিকা|খোলো|খুলো|চালাও|চালু|ডিপ্লয়|আপলোড|ডাউনলোড|যোগ\s*করো|মুছে|সরাও|পরিবর্তন|লিখো|এডিট|সাইট|অ্যাপ|কোড|ওয়েবসাইট|দোকান|গেম|ড্যাশবোর্ড)/i;
 
 // STEP 7 (P1/F4): pure explanation questions — "explain X", "what is X",
 // "how does X work" — used to hit TASK_VERBS ("explain") and go to the full
@@ -54,7 +61,7 @@ const CONFIRM_RE = /^(yes|yeah|yep|sure|go ahead|continue|do it|ok|okay|হ্�
 
 const URL_OR_CODE_RE = /https?:\/\/|```|[a-z0-9_-]+\.(tsx?|jsx?|html|css|json|py|md)\b|[/\\][\w.-]+/i;
 
-type HistoryTurn = { role?: string; parts?: Array<{ text?: string } | string>; text?: string; content?: string };
+export type HistoryTurn = { role?: string; parts?: Array<{ text?: string } | string>; text?: string; content?: string };
 
 function historyText(h: HistoryTurn[]): string {
   return h
@@ -73,6 +80,15 @@ function historyHasToolActivity(h: HistoryTurn[]): boolean {
   const t = historyText(h);
   // Tool calls, file writes, or the agent asking a question / proposing a plan.
   return /tool_call|write_to_file|replace_file_content|\[TOOL EXECUTION RESULTS\]|ask_question|plan[:-]|ধাপ|পরিকল্পনা/i.test(t);
+}
+
+/** H33 (round-2): a short confirmation ("ok" / "ঠিক আছে" / "yes") in a
+ * session that is mid-task — tool activity in the history, or the agent's
+ * last turn ending in a question — continues the build instead of being
+ * answered as casual chat. Shared by classifyIntentLocal and the
+ * orchestrator's casual pre-check (which has no history of its own). */
+export function isMidTaskConfirmation(prompt: string, history: HistoryTurn[]): boolean {
+  return CONFIRM_RE.test((prompt || '').trim()) && (historyHasToolActivity(history) || historyEndsWithQuestion(history));
 }
 
 function historyEndsWithQuestion(h: HistoryTurn[]): boolean {
@@ -112,6 +128,12 @@ export function classifyIntentLocal(prompt: string, history: HistoryTurn[] = [])
   // website" / "explain and fix this code" still stay tasks.
   if ((EXPLAIN_RE.test(trimmed) || EXPLAIN_BN_RE.test(trimmed)) && !BUILD_CHANGE_RE.test(trimmed) && !OWN_CODE_RE.test(trimmed)) return 'casual';
   if (TASK_VERBS.test(trimmed)) return 'task';
+
+  // H33 (round-2): "ok" / "ঠিক আছে" / "ওকে" mid-build was answered as
+  // casual — GREETING_RE contains those words and was checked first, so
+  // the confirmation never reached the CONFIRM_RE branch below. A
+  // confirmation in a mid-task session continues the build.
+  if (isMidTaskConfirmation(trimmed, history)) return 'task';
 
   const clean = trimmed.toLowerCase().replace(/[!?.।,~`'"]+/g, '').trim();
   if (GREETING_RE.test(clean)) return 'casual';
