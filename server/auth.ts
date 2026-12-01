@@ -6,7 +6,7 @@
 // Only /v1 (the embedded router) was authenticated.
 //
 // The fix: every /api/* call (except /api/health and the GitHub OAuth
-// browser redirects, which cannot carry a header) must present the
+// callback, which cannot carry a header) must present the
 // per-install token — as an `Authorization: Bearer <token>` header or as
 // the `nexus_auth` cookie set by the one-time pairing step below.
 //
@@ -101,13 +101,18 @@ function parseCookies(req: Request): Record<string, string> {
 }
 
 /** Paths under /api that must stay open: health, the pair endpoint itself,
- * and the GitHub OAuth browser redirects (a redirect from github.com cannot
- * carry an Authorization header; the OAuth `state` parameter protects that
- * flow, and the token exchange itself stays server-side). */
+ * and the GitHub OAuth callback. The callback stays open because a redirect
+ * from github.com cannot carry an Authorization header — the one-time
+ * `state` parameter protects that flow, and the token exchange itself
+ * stays server-side. `/github/oauth/start` is deliberately NOT exempt:
+ * it is a same-origin navigation from the paired UI, so the `nexus_auth`
+ * cookie (SameSite=Strict, sent on same-site navigations) authenticates
+ * it. Leaving it open let anyone with the public URL start the flow and
+ * complete it with THEIR GitHub account, overwriting the stored token
+ * with theirs and hijacking the site's GitHub connection. */
 const AUTH_EXEMPT_PATHS = new Set([
   '/health',
   '/auth/pair',
-  '/github/oauth/start',
   '/github/oauth/callback',
 ]);
 

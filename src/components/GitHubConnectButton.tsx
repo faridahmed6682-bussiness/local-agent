@@ -8,6 +8,7 @@
 // Disconnect actually revokes (OAuth) / deletes (PAT) it.
 import React, { useState, useEffect } from 'react';
 import { X, Loader2, AlertCircle, LogOut } from 'lucide-react';
+import { getServerToken, pairServerToken } from '../lib/serverAuth';
 
 interface Connection {
   connected: boolean;
@@ -103,6 +104,20 @@ export const GitHubConnectButton: React.FC = () => {
     return () => { clearTimeout(t); };
   }, [notice]);
 
+  // Start the OAuth authorize flow. /api/github/oauth/start is a top-level
+  // navigation, so it authenticates via the `nexus_auth` cookie, not the
+  // Authorization header — re-issue the cookie first (best-effort) so the
+  // navigation still works if the cookie was cleared while the localStorage
+  // token survived. Without the cookie the server answers 401 JSON instead
+  // of redirecting to github.com.
+  const startOAuth = async (): Promise<void> => {
+    const token = getServerToken();
+    if (token) {
+      try { await pairServerToken(token); } catch { /* cookie may already exist — navigate anyway */ }
+    }
+    window.location.href = '/api/github/oauth/start';
+  };
+
   const connectPat = async () => {
     if (!pat.trim()) return;
     setLoading(true);
@@ -192,7 +207,7 @@ export const GitHubConnectButton: React.FC = () => {
             </p>
             {oauthConfigured ? (
               <button
-                onClick={() => { window.location.href = '/api/github/oauth/start'; }}
+                onClick={() => { void startOAuth(); }}
                 className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-sm font-semibold mb-3"
               >
                 Authorize with GitHub

@@ -348,9 +348,10 @@ async function startServer() {
 
   // SERVER LOCK (CRITICAL bug fix): every /api/* call needs the per-install
   // token (Bearer header or the paired cookie), except /api/health and the
-  // OAuth redirects (see server/auth.ts). The token is boot-generated and
-  // printed once in the startup log; set SERVER_AUTH_TOKEN for a token that
-  // survives redeploys.
+  // GitHub OAuth callback (see server/auth.ts — the start redirect is
+  // authenticated by the paired cookie, only the callback stays open).
+  // The token is boot-generated and printed once in the startup log; set
+  // SERVER_AUTH_TOKEN for a token that survives redeploys.
   const serverAuthToken = await initServerAuth();
   if (!process.env.SERVER_AUTH_TOKEN) {
     console.log('[auth] Server lock ON — /api/* needs the per-install token. Paste this token once in the app lock screen (Render dashboard -> Logs shows it at every boot):');
