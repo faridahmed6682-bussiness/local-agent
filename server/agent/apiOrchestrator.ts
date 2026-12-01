@@ -32,6 +32,9 @@ import {
   recordKeySuccess as persistKeySuccess,
   recordKeyCooldown as persistKeyCooldown,
   recordKeyFailure as persistKeyFailure,
+  disableKey as persistDisableKey,
+  reenableIfDisabled as persistReenableIfDisabled,
+  INVALID_KEY_MESSAGE,
 } from "./keyState.ts";
 
 export type ApiProviderId = 'gemini' | 'openrouter' | 'groq' | 'cerebras' | 'mistral' | 'grok' | 'custom' | 'freellmapi';
@@ -942,15 +945,24 @@ export async function recordKeySuccess(keyId: string, provider?: ApiProviderId, 
 
 // Record error / cooldown on key. Phase 2: async + persisted through the
 // unified store. `status` is the HTTP status when the caller knows it —
-// 401 persists as the 24 h invalid-key park (status 'limited'), anything
-// else as a plain durationSec cooldown.
+// Phase 4B: a 401 DISABLES the key in the persisted store (plain-words
+// reason, invalid key) instead of a temporary park, so selectBestKey keeps
+// skipping it across restarts; the way back is a successful testApiKey,
+// which re-enables. Anything else persists as a plain durationSec cooldown.
 export async function recordKeyCooldown(keyId: string, durationSec: number = 60, errorMsg?: string, provider?: ApiProviderId, apiKey?: string, status?: number): Promise<void> {
   const stats = getOrCreateStats(keyId);
   stats.cooldownUntil = Date.now() + durationSec * 1000;
   stats.lastError = errorMsg || 'Rate limit or failure';
   if (provider && apiKey) {
     if (status === 401) {
-      await persistKeyFailure(provider, apiKey, { status: 401 }).catch((e) => { console.error('[key-state] Failed to persist key failure:', e); });
+      // Phase 4B: a 401 is a dead key, not a temporary park. Disable it in
+      // the persisted store (survives restarts; rehydrated as disabled by
+      // loadSecrets) and flag it in-memory too, so the rest of this turn
+      // already skips it. The in-memory cooldownUntil above still applies
+      // this turn; the persisted disable is what lasts.
+      stats.disabled = true;
+      stats.disabledReason = INVALID_KEY_MESSAGE;
+      await persistDisableKey(provider, apiKey, INVALID_KEY_MESSAGE).catch((e) => { console.error('[key-state] Failed to persist key disable:', e); });
     } else {
       await persistKeyCooldown(provider, apiKey, durationSec, errorMsg).catch((e) => { console.error('[key-state] Failed to persist key cooldown:', e); });
     }
@@ -999,6 +1011,15 @@ export async function testApiKey(
   baseUrl?: string
 ): Promise<{ success: boolean; latencyMs: number; message?: string }> {
   const start = Date.now();
+  // Phase 4B: a successful test is the way back for a key disabled by a
+  // (possibly transient) 401 — re-enable it in the persisted store, but
+  // ONLY when it was disabled; live keys are untouched (reenableIfDisabled
+  // no-ops for them and creates no entry). A normal turn success
+  // (recordKeySuccess) deliberately does NOT re-enable. The key passed in
+  // is the one actually tested (cleanKey for Gemini — quotes stripped).
+  const maybeReenable = (testedKey: string) => persistReenableIfDisabled(provider, testedKey).catch((e) => {
+    console.error('[key-state] Failed to re-enable key after successful test:', e);
+  });
   try {
     if (provider === 'gemini') {
       const cleanKey = apiKey.trim().replace(/^["']|["']$/g, '');
@@ -1021,6 +1042,7 @@ export async function testApiKey(
         });
         const latencyMs = Date.now() - start;
         const text = res.text || '';
+        await maybeReenable(cleanKey);
         return { success: true, latencyMs, message: `Connected (${targetModel}) in ${latencyMs}ms: ${text.trim().slice(0, 20)}` };
       } catch (geminiErr: any) {
         const rawMsg = geminiErr.message || '';
@@ -1037,6 +1059,7 @@ export async function testApiKey(
               contents: 'Hi. Reply with only one word: OK'
             });
             const latencyMs = Date.now() - start;
+            await maybeReenable(cleanKey);
             return { success: true, latencyMs, message: `Connected via Vertex Express (${targetModel}) in ${latencyMs}ms: ${(vRes.text || '').trim().slice(0, 20)}` };
           } catch {
             // Fall through to helpful AQ. error diagnosis below
@@ -1088,6 +1111,7 @@ export async function testApiKey(
         }
         return { success: false, latencyMs, message: rawMsg };
       }
+      await maybeReenable(apiKey);
       return { success: true, latencyMs, message: `Connected to ${provider.toUpperCase()} (${targetModel}) in ${latencyMs}ms.` };
     }
 

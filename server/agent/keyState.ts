@@ -514,6 +514,27 @@ export async function enableKey(provider: string, apiKey: string): Promise<KeySt
   return toView(entry);
 }
 
+/** Phase 4B: re-enable a key ONLY when it is currently disabled — the way
+ * back for a key disabled by a (possibly transient) 401, e.g. after the
+ * user fixes the key and a successful testApiKey proves it works again.
+ * A live key, a parked (cooldown/limited) key, or a never-recorded key is
+ * untouched: no entry is created and nothing is written. Returns true
+ * only when a disabled key was actually re-enabled. A normal turn success
+ * (recordKeySuccess) deliberately does NOT call this — it must never
+ * resurrect a key the user/system disabled. */
+export async function reenableIfDisabled(provider: string, apiKey: string): Promise<boolean> {
+  await loadEntries();
+  const entry = entries.get(mapKey(provider, keyFingerprint(apiKey)));
+  if (!entry || entry.status !== 'disabled') return false;
+  entry.status = 'live';
+  entry.disabledReason = null;
+  entry.cooldownUntil = 0;
+  entry.limitKind = null;
+  entry.lastError = null;
+  await saveEntries();
+  return true;
+}
+
 /** Drop entries with no use in 30 days (last attempt, success or first
  * sighting — whichever is newest). Returns how many were dropped. */
 export async function pruneKeyStates(nowMs = Date.now()): Promise<number> {
