@@ -843,7 +843,7 @@ function unlockAdmin() {
 }
 function downloadCsv(kind) {
   var csv = kind === 'bookings' ? Biz.bookingsToCsv() : Biz.enquiriesToCsv();
-  var blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8' });
+  var blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' });
   var a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = kind === 'bookings' ? 'bookings.csv' : 'enquiries.csv';

@@ -226,7 +226,7 @@ assert.equal(Biz.validatePhone('02712345678'), false, 'number not starting with 
 assert.equal(Biz.validatePhone(''), false, 'empty phone rejected');
 // Dates: tomorrow is bookable, 2020 is past, next Friday is closed.
 function isoOf(d: Date): string {
-  return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+  return String(d.getFullYear()) + '-' + ('0' + String(d.getMonth() + 1)).slice(-2) + '-' + ('0' + String(d.getDate())).slice(-2);
 }
 const tomorrow = new Date();
 tomorrow.setDate(tomorrow.getDate() + 1);
@@ -250,11 +250,11 @@ assert.equal(enq1.ok, true, 'valid enquiry saved');
 assert.ok(enq1.enquiry && /^ENQ-\d{8}-\d{4}$/.test(enq1.enquiry.id), 'enquiry id is ENQ-YYYYMMDD-XXXX');
 assert.equal(Biz.getEnquiries().length, 1, 'one enquiry stored');
 // WhatsApp/mailto are empty-config here (no owner number/email set).
-assert.equal(Biz.enquiryWhatsAppUrl(enq1.enquiry as { subject: string; name: string; phone: string; message: string }), '', 'no WhatsApp link without an owner number');
-assert.equal(Biz.enquiryMailto(enq1.enquiry as { subject: string; name: string; phone: string; message: string }), '', 'no mailto without an owner email');
-Biz.markEnquiryDone(enq1.enquiry?.id as string);
+assert.equal(Biz.enquiryWhatsAppUrl(enq1.enquiry), '', 'no WhatsApp link without an owner number');
+assert.equal(Biz.enquiryMailto(enq1.enquiry), '', 'no mailto without an owner email');
+Biz.markEnquiryDone(enq1.enquiry.id);
 assert.equal(Biz.getEnquiries()[0].status, 'done', 'enquiry marked done');
-Biz.deleteEnquiry(enq1.enquiry?.id as string);
+Biz.deleteEnquiry(enq1.enquiry.id);
 assert.equal(Biz.getEnquiries().length, 0, 'enquiry deleted');
 // CSV: header + quoted field with a comma.
 Biz.saveEnquiry({ name: 'আয়েশা, বেগম', message: 'হ্যালো' });
@@ -291,11 +291,11 @@ const bk2 = Biz.addBooking({ serviceId: 'haircut', date: tomorrowIso, slot: '11:
 assert.equal(bk2.ok, true, 'a different slot books fine');
 // Reschedule: same slot is fine (own slot does not count as taken),
 // a taken slot fails, a free slot works.
-const reSame = Biz.rescheduleBooking(bk1.booking?.id as string, tomorrowIso, '10:00');
+const reSame = Biz.rescheduleBooking(bk1.booking.id, tomorrowIso, '10:00');
 assert.equal(reSame.ok, true, 'reschedule to the same slot works');
-const reTaken = Biz.rescheduleBooking(bk1.booking?.id as string, tomorrowIso, '11:00');
+const reTaken = Biz.rescheduleBooking(bk1.booking.id, tomorrowIso, '11:00');
 assert.equal(reTaken.ok, false, 'reschedule onto another booking fails');
-const reFree = Biz.rescheduleBooking(bk1.booking?.id as string, dayAfterIso, '12:00');
+const reFree = Biz.rescheduleBooking(bk1.booking.id, dayAfterIso, '12:00');
 assert.equal(reFree.ok, true, 'reschedule to a free slot works');
 assert.equal(reFree.booking?.date, dayAfterIso, 'rescheduled date stored');
 assert.equal(Biz.isSlotTaken(tomorrowIso, '10:00'), false, 'old slot freed after reschedule');
@@ -304,8 +304,8 @@ Biz.cancelBooking(bk2.booking?.id as string);
 assert.equal(Biz.getBooking(bk2.booking?.id as string)?.status, 'cancelled', 'booking cancelled');
 assert.equal(Biz.isSlotTaken(tomorrowIso, '11:00'), false, 'cancelled slot is free again');
 assert.equal(Biz.rescheduleBooking(bk2.booking?.id as string, tomorrowIso, '12:00').ok, false, 'cancelled booking cannot be rescheduled');
-Biz.markBookingDone(bk1.booking?.id as string);
-assert.equal(Biz.getBooking(bk1.booking?.id as string)?.status, 'done', 'booking marked done');
+Biz.markBookingDone(bk1.booking.id);
+assert.equal(Biz.getBooking(bk1.booking.id)?.status, 'done', 'booking marked done');
 assert.ok(Biz.getLastBooking(), 'last booking stored for the confirmation page');
 assert.ok(Biz.bookingsToCsv().includes('BK-'), 'bookings CSV contains the booking id');
 // Reload round-trip for bookings too.
