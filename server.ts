@@ -6,6 +6,7 @@ import path from 'path';
 import fs from 'fs/promises';
 import { exec, execFile } from 'child_process';
 import { promisify } from 'util';
+import { pathToFileURL } from 'url';
 import dotenv from 'dotenv';
 import { Octokit } from 'octokit';
 import AdmZip from 'adm-zip';
@@ -53,7 +54,8 @@ import {
   getLastSuccessfulKeyId,
   getFreeLLMAPIUrl,
   getSystemLogs,
-  clearSystemLogs
+  clearSystemLogs,
+  type KeyConfig
 } from './server/agent/apiOrchestrator.ts';
 import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, setLiveSessionPaused, isPoolFullError, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies } from './server/agent/browserWorker.ts';
 import { flushStoreSave } from './server/agent/nexusStore.ts';
@@ -91,6 +93,74 @@ function resolvePort(): number {
 // (~1 MB) — an unbounded response.text() could OOM the 512 MB Render
 // instance. Callers report `truncated: true` when the cap bites.
 const FETCH_BODY_LIMIT = 1024 * 1024;
+
+// ---- Phase 4A: verify-on-save -------------------------------------------
+// A key whose value has never been seen is verified against its provider
+// before it is persisted; a bad key is rejected with a plain-words reason
+// and never reaches the pool. Provider error text is NEVER forwarded —
+// testApiKey returns raw provider messages on failure, and those can
+// contain key material, account ids or internal detail. A verify throw
+// (network down, provider unreachable) is a rejection too, not a crash:
+// one bad key never fails the whole sync. The `verify` parameter exists
+// so the proof harness can stub verification (no network, fake keys);
+// the routes always call these helpers with the default (testApiKey).
+export type VerifyKeyFn = (
+  provider: string,
+  apiKey: string,
+  model?: string,
+  baseUrl?: string,
+) => Promise<{ success: boolean; latencyMs: number; message?: string }>;
+
+export const UNVERIFIED_KEY_MESSAGE = 'Could not verify this key — check the key and try again.';
+
+export interface RejectedSecretKey {
+  provider: string;
+  name: string;
+  reason: string;
+}
+
+/** Split an incoming secrets sync into keys to save and keys to reject.
+ * Only values NOT already in the pool (`knownValues`, built from
+ * loadSecrets() — which returns env-seeded keys too, so those are known
+ * and never re-verified) are verified. Empty values pass through
+ * unverified, exactly as before — verification is about new keys, not
+ * about re-validating what is already stored. */
+export async function verifyNewSecretsKeys(
+  incoming: KeyConfig[],
+  knownValues: Set<string>,
+  verify: VerifyKeyFn = testApiKey,
+): Promise<{ accepted: KeyConfig[]; rejected: RejectedSecretKey[] }> {
+  const accepted: KeyConfig[] = [];
+  const rejected: RejectedSecretKey[] = [];
+  for (const k of incoming) {
+    const value = (k.apiKey || '').trim();
+    if (!value || knownValues.has(value)) { accepted.push(k); continue; }
+    let ok = false;
+    try {
+      const result = await verify(k.provider, value, k.model, k.baseUrl);
+      ok = result.success;
+    } catch {
+      ok = false;
+    }
+    if (ok) accepted.push(k);
+    else rejected.push({ provider: k.provider, name: k.name || '', reason: UNVERIFIED_KEY_MESSAGE });
+  }
+  return { accepted, rejected };
+}
+
+/** Verify a single router key before it is added to the dashboard pool. */
+export async function verifyRouterKey(
+  provider: string,
+  apiKey: string,
+  verify: VerifyKeyFn = testApiKey,
+): Promise<boolean> {
+  try {
+    const result = await verify(provider, apiKey);
+    return result.success;
+  } catch {
+    return false;
+  }
+}
 
 async function startServer() {
   const app = express();
@@ -548,8 +618,15 @@ async function startServer() {
       if (!Array.isArray(keys)) {
         return res.status(400).json({ error: "Expected an array of keys" });
       }
-      await saveSecrets(keys);
-      res.json({ success: true, count: keys.length });
+      // Phase 4A: verify-on-save — only values not already in the pool
+      // are verified (loadSecrets returns env-seeded keys too, so those
+      // are known and never re-verified). Failed new keys are excluded
+      // from the save and reported; one bad key never fails the sync.
+      const current = await loadSecrets();
+      const knownValues = new Set(current.map((k) => (k.apiKey || '').trim()).filter(Boolean));
+      const { accepted, rejected } = await verifyNewSecretsKeys(keys, knownValues);
+      await saveSecrets(accepted);
+      res.json({ success: true, count: accepted.length, rejected });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -1334,7 +1411,13 @@ service cloud.firestore {
     if (!['gemini', 'groq', 'openrouter'].includes(provider)) return res.status(400).json({ error: 'provider must be gemini, groq or openrouter.' });
     if (!key) return res.status(400).json({ error: 'key is required.' });
     try {
-      const { id } = await addRouterKey(provider, String(key).trim());
+      // Phase 4A: verify-on-save — a key that fails verification is
+      // rejected with a plain-words error and never enters the pool.
+      const clean = String(key).trim();
+      if (!(await verifyRouterKey(provider, clean))) {
+        return res.status(400).json({ error: UNVERIFIED_KEY_MESSAGE });
+      }
+      const { id } = await addRouterKey(provider, clean);
       res.json({ success: true, id });
     } catch (err: any) { res.status(400).json({ error: err.message }); }
   });
@@ -2168,7 +2251,16 @@ process.on('uncaughtException', (err) => {
   console.error('[uncaughtException]', err);
 });
 
-startServer().catch((err) => {
-  console.error('[startup] Fatal server error:', err);
-  process.exit(1);
-});
+// Phase 4A: only boot the HTTP server when this file is the entry point
+// (`npx tsx server.ts` — the dev/start script). Importing server.ts must
+// not bind a port or start Vite: the failover proof imports
+// verifyNewSecretsKeys / verifyRouterKey from here, and any other
+// importer must not get a running server as a side effect.
+const isMainModule = Boolean(process.argv[1])
+  && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isMainModule) {
+  startServer().catch((err) => {
+    console.error('[startup] Fatal server error:', err);
+    process.exit(1);
+  });
+}
