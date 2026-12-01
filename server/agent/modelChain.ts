@@ -383,6 +383,17 @@ async function readProviderKeysFromStores(provider: 'gemini' | 'groq'): Promise<
   return out;
 }
 
+/**
+ * Voice calling (TTS + Live proxy) reads the Gemini pool through here —
+ * env lists, the dashboard pool and the synced secrets pool, deduped.
+ * Values are used only to call Google; they are never logged or sent to
+ * a client. The Live proxy must use this list + keyState, never the
+ * single-key client in geminiService.ts.
+ */
+export async function listProviderKeys(provider: 'gemini' | 'groq'): Promise<string[]> {
+  return readProviderKeysFromStores(provider);
+}
+
 // Configured-provider free models.
 //
 // The live catalogs (FreeLLMAPI + OpenRouter) never list Gemini models —

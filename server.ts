@@ -64,6 +64,7 @@ import {
 } from './server/agent/apiOrchestrator.ts';
 import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, setLiveSessionPaused, isPoolFullError, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies } from './server/agent/browserWorker.ts';
 import { flushStoreSave } from './server/agent/nexusStore.ts';
+import { handleVoiceSpeak } from './server/agent/voiceTts.ts';
 
 dotenv.config();
 
@@ -1625,6 +1626,16 @@ service cloud.firestore {
       }
       return res.status(lastError?.status === 429 ? 429 : 502).json({ error: lastError?.message || 'Groq Whisper failed on every configured key.' });
     } catch (err: any) { res.status(500).json({ error: err.message }); }
+  });
+
+  // ---- Voice reply (free Gemini TTS, Slice 1 of voice calling) -----------
+  // POST /api/voice/speak { text, voice?, conversationId?, userText? }
+  // -> { audio (base64 PCM16 mono), mimeType, sampleRateHz, model, voice }.
+  // Keys stay server-side (modelChain pool + keyState failover, see
+  // server/agent/voiceTts.ts); auth comes from the /api requireServerAuth
+  // mount above, like /api/voice/transcribe.
+  app.post('/api/voice/speak', (req, res) => {
+    void handleVoiceSpeak(req, res);
   });
 
   // File Delete
