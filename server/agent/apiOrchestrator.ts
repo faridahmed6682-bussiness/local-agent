@@ -1501,7 +1501,7 @@ function mapToolToActionStep(toolName: string, args: unknown): { kind: ActionSte
 // result), so it decides its next action from the visible page — Muse-like
 // driving instead of acting blind. Bounds: at most 12 driving actions and
 // 6 live views per turn, frames over ~150 KB are skipped (tokens).
-const BROWSER_DRIVE_TOOLS = new Set(['browser_goto', 'browser_click', 'browser_type', 'browser_press_key']);
+const BROWSER_DRIVE_TOOLS = new Set(['browser_goto', 'browser_click', 'browser_type', 'browser_press_key', 'browser_back', 'browser_forward', 'browser_reload']);
 const BROWSER_DRIVE_STEP_CAP = 12;
 const LIVE_VIEW_MAX_PER_TURN = 6;
 const LIVE_VIEW_MAX_FRAME_BYTES = 150 * 1024;

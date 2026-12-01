@@ -65,7 +65,8 @@ import {
   type OrchestratedChatRequest,
   type OrchestratedChatResponse,
 } from './server/agent/apiOrchestrator.ts';
-import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, setLiveSessionPaused, isPoolFullError, waitForWorkerReady, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies } from './server/agent/browserWorker.ts';
+import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveHistory, setLiveSessionPaused, isPoolFullError, isWorkerSessionGoneError, waitForWorkerReady, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies } from './server/agent/browserWorker.ts';
+import { registerLiveTabs } from './server/agent/liveKeepAlive.ts';
 import { searchWeb } from './server/agent/webSearch.ts';
 import { attachVoiceLive, closeAllVoiceLiveSessions } from './server/agent/voiceLive.ts';
 import { attachLiveScreencast } from './server/agent/liveScreencastProxy.ts';
@@ -674,6 +675,12 @@ async function startServer() {
       const result = await liveAction(sessionId, action, rest);
       res.json({ success: true, result: result ?? null });
     } catch (err: unknown) {
+      // Session gone (idle timeout / 60-min max life / worker restart):
+      // the client shows Restore instead of the wake-retry loop.
+      if (isWorkerSessionGoneError(err)) {
+        res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
+        return;
+      }
       res.status(502).json({ success: false, error: errMsg(err, 'Live browser action failed') });
     }
   }));
@@ -688,6 +695,10 @@ async function startServer() {
       await liveInput(sessionId, event);
       res.json({ success: true });
     } catch (err: unknown) {
+      if (isWorkerSessionGoneError(err)) {
+        res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
+        return;
+      }
       res.status(502).json({ success: false, error: errMsg(err, 'Live browser input failed') });
     }
   }));
@@ -710,9 +721,55 @@ async function startServer() {
       const frame = await getLiveFrame(sessionId);
       res.json({ success: true, image: frame.image, width: frame.width, height: frame.height });
     } catch (err: unknown) {
+      if (isWorkerSessionGoneError(err)) {
+        res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
+        return;
+      }
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to fetch a live browser frame') });
     }
   }));
+
+  // Phase 2 — navigation history: where one live tab sits in its
+  // history (canGoBack/canGoForward for the back/forward buttons, plus
+  // the current URL so the URL bar stays in step with link clicks).
+  // Read-only on the worker, so it answers even while the session is
+  // paused. A gone session answers sessionGone:true — the client shows
+  // Restore, not the wake-retry loop.
+  app.get('/api/browser/live/history', toAsyncHandler(async (req, res) => {
+    try {
+      const sessionId = queryStr(req.query.sessionId);
+      if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
+      const history = await getLiveHistory(sessionId);
+      res.json({ success: true, ...history });
+    } catch (err: unknown) {
+      if (isWorkerSessionGoneError(err)) {
+        res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
+        return;
+      }
+      res.status(502).json({ success: false, error: errMsg(err, 'Failed to fetch live browser history') });
+    }
+  }));
+
+  // Phase 2 — background-tab keep-alive: the panel reports every live
+  // tab it still has open (active + background) and the server touches
+  // each with one frame per 5 min so background tabs don't idle-die
+  // after 10 min. Bounded: entries the client stops reporting expire
+  // after 10 min, and the per-session touch stops after 3 failures.
+  // Cost: ~12 tiny frame fetches per open tab per hour; the Render
+  // instance is already awake while any tab streams, so background
+  // tabs add no extra instance-hours.
+  // (sync handler — registerLiveTabs is synchronous, so no
+  // toAsyncHandler wrapper is needed; the try/catch covers failures.)
+  app.post('/api/browser/live/keepalive', (req, res) => {
+    try {
+      const body = bodyRecord(req);
+      const ids = Array.isArray(body.sessionIds) ? body.sessionIds.filter((id): id is string => typeof id === 'string') : [];
+      const count = registerLiveTabs(ids);
+      res.json({ success: true, keptAlive: count });
+    } catch (err: unknown) {
+      res.status(502).json({ success: false, error: errMsg(err, 'Failed to register live tab keep-alive') });
+    }
+  });
 
   // SSE screencast relay: polls the worker's frame endpoint (~2 fps) and
   // pushes data-URL frames to the Browser tab. Polling keeps this working
@@ -755,6 +812,15 @@ async function startServer() {
       } catch (err: unknown) {
         if (isClosed()) return;
         state.failures++;
+        // Session gone (idle timeout / 60-min max life / worker
+        // restart): the client shows Restore — no point retrying
+        // frames for a dead session, so end the stream at once.
+        if (isWorkerSessionGoneError(err)) {
+          res.write(`data: ${JSON.stringify({ type: 'error', sessionGone: true, error: errMsg(err, 'Live browser session is gone') })}\n\n`);
+          clearInterval(timer);
+          res.end();
+          return;
+        }
         if (state.failures >= 5) {
           res.write(`data: ${JSON.stringify({ type: 'error', error: errMsg(err, 'Live browser frame unavailable') })}\n\n`);
           clearInterval(timer);

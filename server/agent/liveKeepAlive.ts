@@ -1,0 +1,122 @@
+// Background-tab keep-alive registry (browser-parity Phase 2).
+//
+// Phase 1 keeps the ACTIVE tab alive: the screencast proxy fetches one
+// frame every 5 min while its WebSocket is open. Inactive tabs fetch no
+// frames, so nothing touched them — they idle-died after 10 min while
+// the user watched another tab. This registry covers every tab the
+// Browser tab still has open (active + background): the panel reports
+// its tab list, and one frame touch per session per interval keeps each
+// session alive on the worker AND keeps the Render instance awake.
+//
+// Bounded, never 24/7:
+//   - A session is touched only while the client keeps reporting it
+//     (the panel reports on every tab change + a 5-min heartbeat while
+//     mounted). Stop reporting and the entry expires after 10 min.
+//   - The per-session touch itself stops after 3 consecutive failures
+//     (startLiveKeepAlive: the session is gone).
+//   - The worker still caps every session at 60 min max life.
+// Cost: ~12 tiny JPEG frame fetches per open tab per hour (one per
+// 5 min). The Render instance is already awake while any tab streams,
+// so background tabs add no extra instance-hours — only the screenshot
+// CPU of one frame per tab per 5 min.
+
+import { startLiveKeepAlive } from './browserWorker.ts';
+
+export interface LiveKeepAliveOptions {
+  /** Touch starter (default startLiveKeepAlive) — injectable for tests. */
+  touch?: (sessionId: string, intervalMs?: number) => () => void;
+  /** Touch interval (default 5 min — well under the 10-min idle cap). */
+  intervalMs?: number;
+  /** Entries the client has not reported for this long are stopped
+   * (default 10 min — the panel heartbeats every 5 min while mounted). */
+  staleAfterMs?: number;
+  /** Sweep cadence for stale entries (default 60 s). */
+  sweepIntervalMs?: number;
+}
+
+interface KeepAliveEntry {
+  stop: () => void;
+  lastSeenMs: number;
+}
+
+const DEFAULT_INTERVAL_MS = 5 * 60 * 1000;
+const DEFAULT_STALE_AFTER_MS = 10 * 60 * 1000;
+const DEFAULT_SWEEP_MS = 60 * 1000;
+
+const entries = new Map<string, KeepAliveEntry>();
+let sweepTimer: ReturnType<typeof setInterval> | null = null;
+
+function sweep(nowMs: number, staleAfterMs: number): void {
+  for (const [id, entry] of [...entries]) {
+    if (nowMs - entry.lastSeenMs > staleAfterMs) {
+      try {
+        entry.stop();
+      } catch {
+        /* already stopped */
+      }
+      entries.delete(id);
+    }
+  }
+  if (entries.size === 0 && sweepTimer) {
+    clearInterval(sweepTimer);
+    sweepTimer = null;
+  }
+}
+
+function ensureSweep(sweepIntervalMs: number, staleAfterMs: number): void {
+  if (sweepTimer) return;
+  sweepTimer = setInterval(() => {
+    sweep(Date.now(), staleAfterMs);
+  }, sweepIntervalMs);
+  sweepTimer.unref();
+}
+
+/**
+ * Register the session ids the Browser tab still has open. Starts one
+ * frame touch per new id; re-reporting an id only refreshes its
+ * last-seen time. Returns how many sessions are now kept alive.
+ * Ids that stop being reported expire (staleAfterMs) and are stopped.
+ */
+export function registerLiveTabs(
+  sessionIds: string[],
+  opts: LiveKeepAliveOptions = {},
+): number {
+  const touch = opts.touch ?? startLiveKeepAlive;
+  const intervalMs = opts.intervalMs ?? DEFAULT_INTERVAL_MS;
+  const staleAfterMs = opts.staleAfterMs ?? DEFAULT_STALE_AFTER_MS;
+  const sweepIntervalMs = opts.sweepIntervalMs ?? DEFAULT_SWEEP_MS;
+  const now = Date.now();
+  const valid = sessionIds.filter((id) => typeof id === 'string' && id.length > 0);
+  ensureSweep(sweepIntervalMs, staleAfterMs);
+  for (const id of valid) {
+    const existing = entries.get(id);
+    if (existing) {
+      existing.lastSeenMs = now;
+      continue;
+    }
+    const stop = touch(id, intervalMs);
+    entries.set(id, { stop, lastSeenMs: now });
+  }
+  return entries.size;
+}
+
+/** Sessions currently kept alive (for tests / status). */
+export function liveKeepAliveCount(): number {
+  return entries.size;
+}
+
+/** Stop every keep-alive (tests / shutdown). */
+export function stopAllLiveKeepAlive(): void {
+  for (const entry of [...entries.values()]) {
+    try {
+      entry.stop();
+    } catch {
+      /* already stopped */
+    }
+  }
+  entries.clear();
+  if (sweepTimer) {
+    clearInterval(sweepTimer);
+    sweepTimer = null;
+  }
+}

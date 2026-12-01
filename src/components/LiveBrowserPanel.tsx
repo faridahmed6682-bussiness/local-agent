@@ -1,12 +1,17 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Globe, Hand, Bot, X, RefreshCw, AlertTriangle, MousePointerClick, Keyboard, Maximize2, Minimize2, ChevronDown, Plus, CornerDownLeft, Send, StretchHorizontal, ArrowRight } from 'lucide-react';
+import { Globe, Hand, Bot, X, RefreshCw, AlertTriangle, MousePointerClick, Keyboard, Maximize2, Minimize2, ChevronDown, Plus, CornerDownLeft, Send, StretchHorizontal, ArrowRight, ArrowLeft, RotateCw } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { GoogleCookieImport } from './GoogleCookieImport';
 
 export interface LiveBrowserSession {
   id: string;
   url?: string;
+  /** Phase 2: navigation-history state (from GET /api/browser/live/history).
+   * Undefined = not fetched yet — the back/forward buttons stay disabled
+   * until the first fetch answers, so they never promise a dead click. */
+  canGoBack?: boolean;
+  canGoForward?: boolean;
 }
 
 /** Functional tabs updater (C-MED-8): the panel upserts against the latest
@@ -48,6 +53,13 @@ type StreamStatus = 'idle' | 'connecting' | 'waking' | 'live' | 'error' | 'stall
 const WAKE_RETRY_DELAYS_MS = [5000, 15000, 30000];
 const MAX_WAKE_RETRIES = WAKE_RETRY_DELAYS_MS.length;
 
+/** Phase 2: how often the panel reports its open tabs for keep-alive
+ * (server touches each with one frame per 5 min) and how often it
+ * refreshes the active tab's navigation history (link clicks move the
+ * page without the panel noticing). */
+const KEEPALIVE_REPORT_MS = 5 * 60 * 1000;
+const HISTORY_REFRESH_MS = 30 * 1000;
+
 /** One message from the live-browser SSE stream. */
 interface LiveStreamMessage {
   type?: string;
@@ -55,6 +67,9 @@ interface LiveStreamMessage {
   width?: number;
   height?: number;
   error?: string;
+  /** Phase 2: the worker session is gone (idle timeout / 60-min max
+   * life / worker restart) — the panel shows Restore, not wake-retry. */
+  sessionGone?: boolean;
 }
 
 /** One message from the worker screencast WebSocket (via the site proxy):
@@ -135,6 +150,12 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const [starting, setStarting] = useState(false);
   const [busy, setBusy] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  // Phase 2: the worker session died (idle timeout / 60-min max life /
+  // worker restart) — the frame is dead, not sleeping. Show Restore
+  // instead of the wake-retry loop: a dead session cannot be woken back.
+  const [sessionGone, setSessionGone] = useState(false);
+  // Phase 2: a back/forward/reload round-trip is in flight.
+  const [navBusy, setNavBusy] = useState(false);
   // Bumps to re-run the stream effect (Restart session button).
   const [streamNonce, setStreamNonce] = useState(0);
   // Fit-width zoom: the frame fills the panel width (top-anchored, pan by
@@ -173,6 +194,14 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   // C-LOW-14: timestamp of the last frame received — the watchdog below
   // uses it to spot a frozen stream (frames stop but the badge says Live).
   const lastFrameAtRef = useRef(0);
+  // Phase 2: latest active-tab id + tab list for async callbacks (a
+  // late history/keep-alive response must not act on a tab the user
+  // already left) and for the keep-alive interval, which reads the ref
+  // so it doesn't re-subscribe on every history refresh.
+  const activeTabIdRef = useRef<string | null>(null);
+  useEffect(() => { activeTabIdRef.current = activeTabId; }, [activeTabId]);
+  const tabsRef = useRef<LiveBrowserSession[]>([]);
+  useEffect(() => { tabsRef.current = tabs; }, [tabs]);
 
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
   const takenOver = activeTabId ? takenOverById[activeTabId] : false;
@@ -185,8 +214,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
 
   // Restart the live stream after a dead-stream error: clear the stale
   // frame/error and reconnect (new EventSource). If the worker session
-  // itself is gone, the error comes back and the tab can be closed and
-  // reopened. A manual restart resets the wake-retry budget too.
+  // itself is gone, the stream error carries sessionGone and the panel
+  // shows Restore instead (handleRestoreTab reopens the same URL) — a
+  // manual restart resets the wake-retry budget too.
   const restartStream = useCallback(() => {
     if (wakeRetryTimerRef.current) {
       clearTimeout(wakeRetryTimerRef.current);
@@ -198,9 +228,128 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     hadFrameRef.current = false;
     lastFrameAtRef.current = 0;
     setErrorMsg(null);
+    setSessionGone(false);
     setStatus('connecting');
     setStreamNonce((n) => n + 1);
   }, []);
+
+  // Phase 2 — navigation history: where one tab sits in its history
+  // (back/forward button state + the URL bar after link clicks).
+  // Read-only on the worker, so it answers even while the user drives.
+  // Best-effort: a failed fetch leaves the buttons in their last state.
+  // A gone session (502 + sessionGone) shows Restore — but only if the
+  // tab is still the active one when the answer lands.
+  const fetchHistory = useCallback(async (tabId: string): Promise<void> => {
+    try {
+      const res = await fetch(`/api/browser/live/history?sessionId=${encodeURIComponent(tabId)}`);
+      const json = (await res.json().catch(() => ({}))) as LiveApiResponse | null;
+      if (!res.ok) {
+        if (json?.sessionGone === true && tabId === activeTabIdRef.current) setSessionGone(true);
+        return;
+      }
+      const canGoBack = json?.canGoBack === true;
+      const canGoForward = json?.canGoForward === true;
+      const url = typeof json?.url === 'string' ? json.url : undefined;
+      onTabsChange((prev) => prev.map((t) => (t.id === tabId
+        ? { ...t, canGoBack, canGoForward, ...(url ? { url } : {}) }
+        : t)));
+    } catch {
+      /* history is best-effort — the buttons keep their last state */
+    }
+  }, [onTabsChange]);
+
+  // Phase 2 — keep the back/forward buttons and the URL bar honest:
+  // refresh history for the active tab when it changes and every 30 s
+  // (link clicks move the page without the panel noticing).
+  useEffect(() => {
+    if (!activeTabId) return;
+    void fetchHistory(activeTabId);
+    const timer = setInterval(() => { void fetchHistory(activeTabId); }, HISTORY_REFRESH_MS);
+    return () => { clearInterval(timer); };
+  }, [activeTabId, fetchHistory]);
+
+  // Phase 2 — background-tab keep-alive: the panel reports every live
+  // tab it still has open (active + background) and the server touches
+  // each with one frame per 5 min, so a background tab no longer
+  // idle-dies after 10 min while the user watches another tab. The
+  // server stops entries the client stops reporting (10 min), and the
+  // per-session touch stops after 3 failures — never 24/7. The interval
+  // reads tabsRef so it doesn't re-subscribe on every history refresh;
+  // unmounting the panel clears it (the server then expires the entries).
+  useEffect(() => {
+    let stopped = false;
+    const report = (): void => {
+      if (stopped) return;
+      const ids = tabsRef.current.map((t) => t.id);
+      if (ids.length === 0) return;
+      void fetch('/api/browser/live/keepalive', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionIds: ids }),
+      }).catch(() => { /* best-effort — the active stream keeps its own tab alive */ });
+    };
+    report();
+    const timer = setInterval(report, KEEPALIVE_REPORT_MS);
+    return () => { stopped = true; clearInterval(timer); };
+  }, []);
+
+  // Phase 2 — back / forward / reload for the active tab (the agent has
+  // matching browser_back / browser_forward / browser_reload tools).
+  // The worker reports navigated:false instead of failing at a history
+  // bound, and the buttons are disabled there anyway.
+  const handleTabAction = useCallback(async (action: 'back' | 'forward' | 'reload'): Promise<void> => {
+    if (!activeTab || navBusy) return;
+    const tabId = activeTab.id;
+    setNavBusy(true);
+    try {
+      const json = await postLive('action', { sessionId: tabId, action });
+      const result = (typeof json.result === 'object' && json.result !== null ? json.result : {}) as LiveApiResponse;
+      const url = typeof result.url === 'string' ? result.url : undefined;
+      onTabsChange((prev) => prev.map((t) => (t.id === tabId
+        ? { ...t, ...(url ? { url } : {}) }
+        : t)));
+      await fetchHistory(tabId);
+    } catch (err) {
+      // A gone session surfaces here too (the stream may not have
+      // noticed yet) — show Restore instead of a bare error.
+      const msg = err instanceof Error ? err.message : '';
+      if (/session is gone/i.test(msg)) setSessionGone(true);
+    } finally {
+      setNavBusy(false);
+    }
+  }, [activeTab, navBusy, fetchHistory, onTabsChange]);
+
+  // Phase 2 — session restore: the worker session died (idle timeout,
+  // 60-min max life, worker restart). Reopen the same URL in a fresh
+  // session and swap the dead tab for it — the tab keeps its place in
+  // the strip. The old session id is gone for good; the new session
+  // starts with a fresh history.
+  const handleRestoreTab = useCallback(async (): Promise<void> => {
+    if (!activeTab || starting) return;
+    const url = activeTab.url || '';
+    const oldId = activeTab.id;
+    setStarting(true);
+    try {
+      const json = await postLive('start', { url: url || undefined });
+      const sessionId = typeof json.sessionId === 'string' ? json.sessionId : '';
+      if (!sessionId) throw new Error('The browser worker did not return a session.');
+      const newUrl = typeof json.url === 'string' && json.url ? json.url : url;
+      onTabsChange((prev) => prev.map((t) => (t.id === oldId
+        ? { id: sessionId, url: newUrl, canGoBack: false, canGoForward: false }
+        : t)));
+      onActiveTabChange(sessionId);
+      setSessionGone(false);
+      setErrorMsg(null);
+      setFrame(null);
+      hadFrameRef.current = false;
+      lastFrameAtRef.current = 0;
+      setStreamNonce((n) => n + 1);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not restore the live browser tab.');
+    } finally {
+      setStarting(false);
+    }
+  }, [activeTab, starting, onTabsChange, onActiveTabChange]);
 
   // (Re)connect the screencast stream for the ACTIVE tab only, whenever it
   // changes. Inactive tabs fetch no frames. Tries the CDP screencast
@@ -213,6 +362,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     hadFrameRef.current = false;
     lastFrameAtRef.current = 0;
     setErrorMsg(null);
+    setSessionGone(false);
     // New tab: fresh wake-retry budget, no pending retry. A nonce-bump
     // retry re-runs this effect for the SAME tab — it keeps its budget.
     if (wakeBudgetTabRef.current !== activeTabId) {
@@ -233,6 +383,10 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     let ws: WebSocket | null = null;
     let wsOpenTimer: ReturnType<typeof setTimeout> | null = null;
     let fellBack = false;
+    // Phase 2: the session is gone (set by onFrameData below). The
+    // wake-retry / stalled paths must not fight it — a dead session
+    // cannot be woken back, and Restore owns recovery from here.
+    let sessionGoneLocal = false;
 
     // Shared frame handling for both transports.
     const onFrameData = (data: LiveStreamMessage): void => {
@@ -245,8 +399,22 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         setStatus('live');
         setErrorMsg(null);
       } else if (data.type === 'error') {
-        setStatus('error');
-        setErrorMsg(data.error || 'Live stream failed.');
+        // Phase 2: the session is gone (idle timeout / 60-min max life /
+        // worker restart) — show Restore, not the wake-retry loop. Close
+        // the transports now: the SSE route already ended the stream,
+        // but EventSource would auto-reconnect and hammer a dead
+        // session forever. Restore (not retry) owns recovery.
+        if (data.sessionGone) {
+          sessionGoneLocal = true;
+          setSessionGone(true);
+          setStatus('error');
+          setErrorMsg(data.error || 'Live browser session is gone.');
+          try { es?.close(); } catch { /* already closed */ }
+          try { ws?.close(); } catch { /* already closed */ }
+        } else {
+          setStatus('error');
+          setErrorMsg(data.error || 'Live stream failed.');
+        }
       }
     };
     // Stream died before any frame arrived: the Render Free worker sleeps
@@ -255,6 +423,12 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     // all retries are exhausted. A retry already scheduled wins — the
     // EventSource auto-reconnect must not stack timers.
     const onNoFrameError = (): void => {
+      // Phase 2: the session is gone — no wake-retry. Restore owns recovery.
+      if (sessionGoneLocal) {
+        setStatus('error');
+        setErrorMsg('Live browser session is gone.');
+        return;
+      }
       if (wakeRetryTimerRef.current) return;
       if (wakeAttemptRef.current < MAX_WAKE_RETRIES) {
         const delay = WAKE_RETRY_DELAYS_MS[wakeAttemptRef.current] ?? 30000;
@@ -274,6 +448,13 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     // frozen. Mark it stalled (never leave a "Live" badge on a frozen
     // frame); the next frame heals it back to live.
     const onStalled = (): void => {
+      // Phase 2: the session is gone — the stalled overlay's Restore
+      // button owns recovery, not the Restart path.
+      if (sessionGoneLocal) {
+        setStatus('error');
+        setErrorMsg('Live browser session is gone.');
+        return;
+      }
       setStatus('stalled');
       setErrorMsg('Stream stalled — the live picture stopped updating. Restart to reconnect.');
     };
@@ -371,10 +552,14 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       if (Date.now() - lastFrameAtRef.current > 10000) {
         setStatus('stalled');
         setErrorMsg('Stream stalled — no new frames for 10s. Restart to reconnect.');
+        // Phase 2: a stall can mean the session died (60-min cap while
+        // watching) — probe history; a gone session shows Restore in
+        // the stalled overlay instead of Restart.
+        if (activeTabId) void fetchHistory(activeTabId);
       }
     }, 5000);
     return () => { clearInterval(t); };
-  }, [status, activeTabId]);
+  }, [status, activeTabId, fetchHistory]);
 
   const sendInput = useCallback(async (event: LiveInputEvent) => {
     if (!activeTabId) return;
@@ -494,6 +679,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         // C-MED-8: functional upsert — the awaited call above means the
         // `tabs` prop may be stale (an agent-opened tab arrived meanwhile).
         onTabsChange((prev) => prev.map((t) => (t.id === activeTab.id ? { ...t, url } : t)));
+        // Phase 2: a goto adds a history entry — refresh so the back
+        // button enables at once instead of waiting for the 30 s tick.
+        await fetchHistory(activeTab.id);
       } else {
         const started = await postLive('start', { url });
         const sessionId = typeof started.sessionId === 'string' ? started.sessionId : '';
@@ -618,6 +806,38 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           <span className="flex-1 min-w-0 truncate text-[11px] text-slate-300" title={activeTab?.url}>
             {activeTab?.url || 'Live browser'}
           </span>
+          {/* Phase 2: back / forward / reload — icon-only, back/forward
+              disabled at the history bounds. */}
+          {activeTab && (
+            <button
+              onClick={() => void handleTabAction('back')}
+              disabled={navBusy || !activeTab.canGoBack}
+              className="p-1 text-slate-400 hover:text-white disabled:opacity-40 rounded-md transition-colors cursor-pointer flex-shrink-0"
+              title="Back"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+            </button>
+          )}
+          {activeTab && (
+            <button
+              onClick={() => void handleTabAction('forward')}
+              disabled={navBusy || !activeTab.canGoForward}
+              className="p-1 text-slate-400 hover:text-white disabled:opacity-40 rounded-md transition-colors cursor-pointer flex-shrink-0"
+              title="Forward"
+            >
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          )}
+          {activeTab && (
+            <button
+              onClick={() => void handleTabAction('reload')}
+              disabled={navBusy}
+              className="p-1 text-slate-400 hover:text-white disabled:opacity-40 rounded-md transition-colors cursor-pointer flex-shrink-0"
+              title="Reload"
+            >
+              <RotateCw className="w-3.5 h-3.5" />
+            </button>
+          )}
           {activeTab && !takenOver && (
             <button
               onClick={() => void handleTakeOver()}
@@ -689,13 +909,25 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             <div className="text-center px-4">
               <AlertTriangle className="w-6 h-6 text-rose-400 mx-auto mb-1" />
               <p className="text-slate-500 text-[11px]">{errorMsg || 'Live stream unavailable.'}</p>
-              <button
-                onClick={() => { restartStream(); }}
-                className="mt-2 p-1.5 bg-slate-700 hover:bg-slate-600 text-white rounded-md transition-colors cursor-pointer"
-                title="Restart session"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-              </button>
+              {/* Phase 2: a gone session gets Restore, not Restart. */}
+              {sessionGone ? (
+                <button
+                  onClick={() => void handleRestoreTab()}
+                  disabled={starting}
+                  className="mt-2 p-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-md transition-colors cursor-pointer"
+                  title="Restore this tab — reopen the same page in a fresh session"
+                >
+                  <RotateCw className="w-3.5 h-3.5" />
+                </button>
+              ) : (
+                <button
+                  onClick={() => { restartStream(); }}
+                  className="mt-2 p-1.5 bg-slate-700 hover:bg-slate-600 text-white rounded-md transition-colors cursor-pointer"
+                  title="Restart session"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
           )}
           {frame && (
@@ -711,14 +943,25 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               and offer Restart instead of leaving a "Live" badge on it. */}
           {status === 'stalled' && frame && (
             <div className="absolute inset-x-0 bottom-0 bg-amber-950/90 border-t border-amber-500/40 px-3 py-2 flex items-center justify-between gap-2">
-              <span className="text-[11px] text-amber-200">Stream stalled — showing the last frame.</span>
-              <button
-                onClick={() => { restartStream(); }}
-                className="p-1.5 bg-amber-500 hover:bg-amber-400 text-black rounded-md transition-colors cursor-pointer flex-shrink-0"
-                title="Restart"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-              </button>
+              <span className="text-[11px] text-amber-200">{sessionGone ? 'Session ended — the live tab is gone.' : 'Stream stalled — showing the last frame.'}</span>
+              {sessionGone ? (
+                <button
+                  onClick={() => void handleRestoreTab()}
+                  disabled={starting}
+                  className="p-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-md transition-colors cursor-pointer flex-shrink-0"
+                  title="Restore this tab"
+                >
+                  <RotateCw className="w-3.5 h-3.5" />
+                </button>
+              ) : (
+                <button
+                  onClick={() => { restartStream(); }}
+                  className="p-1.5 bg-amber-500 hover:bg-amber-400 text-black rounded-md transition-colors cursor-pointer flex-shrink-0"
+                  title="Restart"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -815,6 +1058,39 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       {!isViewMode && (
       <div className="flex items-center gap-2 px-3 py-2 border-b border-slate-800 flex-shrink-0 flex-wrap">
         <Globe className="w-4 h-4 text-slate-400 flex-shrink-0" />
+        {/* Phase 2: back / forward / reload — icon-only (no labels), and
+            back/forward disabled at the history bounds. The URL bar
+            keeps min-w so the row still fits at 360px. */}
+        {activeTab && (
+          <button
+            onClick={() => void handleTabAction('back')}
+            disabled={navBusy || !activeTab.canGoBack}
+            className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-lg transition-colors cursor-pointer flex-shrink-0"
+            title="Back"
+          >
+            <ArrowLeft className="w-4 h-4" />
+          </button>
+        )}
+        {activeTab && (
+          <button
+            onClick={() => void handleTabAction('forward')}
+            disabled={navBusy || !activeTab.canGoForward}
+            className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-lg transition-colors cursor-pointer flex-shrink-0"
+            title="Forward"
+          >
+            <ArrowRight className="w-4 h-4" />
+          </button>
+        )}
+        {activeTab && (
+          <button
+            onClick={() => void handleTabAction('reload')}
+            disabled={navBusy}
+            className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-lg transition-colors cursor-pointer flex-shrink-0"
+            title="Reload"
+          >
+            <RotateCw className="w-4 h-4" />
+          </button>
+        )}
         <input
           value={urlInput}
           onChange={(e) => { setUrlInput(e.target.value); }}
@@ -906,6 +1182,32 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             <span className="p-1 text-amber-400" title="You are driving">
               <Hand className="w-4 h-4" />
             </span>
+            {/* Phase 2: back / forward / reload in view mode too —
+                icon-only, back/forward disabled at the history bounds. */}
+            <button
+              onClick={() => void handleTabAction('back')}
+              disabled={navBusy || !activeTab?.canGoBack}
+              className="p-1 text-slate-300 hover:text-white rounded-full transition-colors cursor-pointer disabled:opacity-40"
+              title="Back"
+            >
+              <ArrowLeft className="w-4 h-4" />
+            </button>
+            <button
+              onClick={() => void handleTabAction('forward')}
+              disabled={navBusy || !activeTab?.canGoForward}
+              className="p-1 text-slate-300 hover:text-white rounded-full transition-colors cursor-pointer disabled:opacity-40"
+              title="Forward"
+            >
+              <ArrowRight className="w-4 h-4" />
+            </button>
+            <button
+              onClick={() => void handleTabAction('reload')}
+              disabled={navBusy}
+              className="p-1 text-slate-300 hover:text-white rounded-full transition-colors cursor-pointer disabled:opacity-40"
+              title="Reload"
+            >
+              <RotateCw className="w-4 h-4" />
+            </button>
             <button
               onClick={() => { setShowViewType((v) => !v); }}
               className={cn("p-1 rounded-full transition-colors cursor-pointer", showViewType ? "bg-indigo-600 text-white" : "text-slate-300 hover:text-white")}
@@ -996,13 +1298,27 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           <div className="text-center px-6 max-w-md">
             <AlertTriangle className="w-8 h-8 text-rose-400 mx-auto mb-2" />
             <p className="text-slate-500 text-xs leading-relaxed">{errorMsg || 'The browser worker did not return frames.'}</p>
-            <button
-              onClick={() => { restartStream(); }}
-              className="mt-3 p-2 bg-slate-700 hover:bg-slate-600 text-white rounded-lg transition-colors cursor-pointer"
-              title="Restart session"
-            >
-              <RefreshCw className="w-4 h-4" />
-            </button>
+            {/* Phase 2: a gone session gets Restore (reopen the same URL
+                in a fresh session), not Restart — a dead session cannot
+                be woken back. */}
+            {sessionGone ? (
+              <button
+                onClick={() => void handleRestoreTab()}
+                disabled={starting}
+                className="mt-3 p-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg transition-colors cursor-pointer"
+                title="Restore this tab — reopen the same page in a fresh session"
+              >
+                <RotateCw className="w-4 h-4" />
+              </button>
+            ) : (
+              <button
+                onClick={() => { restartStream(); }}
+                className="mt-3 p-2 bg-slate-700 hover:bg-slate-600 text-white rounded-lg transition-colors cursor-pointer"
+                title="Restart session"
+              >
+                <RefreshCw className="w-4 h-4" />
+              </button>
+            )}
           </div>
         )}
         {frame && (
@@ -1018,14 +1334,25 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             and offer Restart instead of leaving a "Live" badge on it. */}
         {status === 'stalled' && frame && (
           <div className="absolute inset-x-0 bottom-0 bg-amber-950/90 border-t border-amber-500/40 px-4 py-2.5 flex items-center justify-between gap-3">
-            <span className="text-xs text-amber-200">Stream stalled — showing the last frame.</span>
-            <button
-              onClick={() => { restartStream(); }}
-              className="p-1.5 bg-amber-500 hover:bg-amber-400 text-black rounded-lg transition-colors cursor-pointer flex-shrink-0"
-              title="Restart"
-            >
-              <RefreshCw className="w-4 h-4" />
-            </button>
+            <span className="text-xs text-amber-200">{sessionGone ? 'Session ended — the live tab is gone.' : 'Stream stalled — showing the last frame.'}</span>
+            {sessionGone ? (
+              <button
+                onClick={() => void handleRestoreTab()}
+                disabled={starting}
+                className="p-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg transition-colors cursor-pointer flex-shrink-0"
+                title="Restore this tab"
+              >
+                <RotateCw className="w-4 h-4" />
+              </button>
+            ) : (
+              <button
+                onClick={() => { restartStream(); }}
+                className="p-1.5 bg-amber-500 hover:bg-amber-400 text-black rounded-lg transition-colors cursor-pointer flex-shrink-0"
+                title="Restart"
+              >
+                <RefreshCw className="w-4 h-4" />
+              </button>
+            )}
           </div>
         )}
       </div>

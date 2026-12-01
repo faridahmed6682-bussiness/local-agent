@@ -926,6 +926,27 @@ export const nexusTools: FunctionDeclaration[] = [
     parameters: { type: Type.OBJECT, properties: {}, required: [] },
   },
   {
+    name: 'browser_back',
+    description: 'Go back to the previous page in a live browser tab (browser_goto first) — the tab\'s own history, like a browser back button. Reports "already at the first page" instead of failing when there is no previous page. Needs BROWSER_WORKER_URL + BROWSER_WORKER_KEY.',
+    parameters: { type: Type.OBJECT, properties: {
+      tab: S('Which live tab: its number (1-4, e.g. "2") or its session id. Omit for the active tab.'),
+    }, required: [] },
+  },
+  {
+    name: 'browser_forward',
+    description: 'Go forward to the next page in a live browser tab (browser_goto first) — after browser_back, like a browser forward button. Reports "already at the latest page" instead of failing when there is no next page. Needs BROWSER_WORKER_URL + BROWSER_WORKER_KEY.',
+    parameters: { type: Type.OBJECT, properties: {
+      tab: S('Which live tab: its number (1-4, e.g. "2") or its session id. Omit for the active tab.'),
+    }, required: [] },
+  },
+  {
+    name: 'browser_reload',
+    description: 'Reload the current page in a live browser tab (browser_goto first) — re-fetches the page, like a browser reload button. Use it when a page looks stale or a load failed halfway. Needs BROWSER_WORKER_URL + BROWSER_WORKER_KEY.',
+    parameters: { type: Type.OBJECT, properties: {
+      tab: S('Which live tab: its number (1-4, e.g. "2") or its session id. Omit for the active tab.'),
+    }, required: [] },
+  },
+  {
     name: 'gmail_list',
     description: 'List the newest Gmail messages (subject + sender). Needs Google OAuth env (GOOGLE_OAUTH_CLIENT_ID/SECRET/REFRESH_TOKEN).',
     parameters: { type: Type.OBJECT, properties: { maxResults: I('How many (default 5).') }, required: [] },
@@ -2002,6 +2023,67 @@ function execBrowserListTabs(_args: ToolArgs, execCtx?: LiveExecCtx): ToolResult
   return { success: true, message: `Live browser tabs (${String(tabs.length)}/4):\n${lines.join('\n')}\nYou drive one tab at a time — pass tab: <number> to any browser_* tool, or browser_goto with new_tab: true to open another.` };
 }
 
+/** One field out of a liveAction result (an untyped record). */
+function liveResultField(result: unknown, name: string): unknown {
+  if (typeof result === 'object' && result !== null && name in result) {
+    return (result as Record<string, unknown>)[name];
+  }
+  return undefined;
+}
+
+/** Shared back/forward/reload executor: run the worker action, sync the
+ * tab's URL from the result, and say plainly where the tab landed.
+ * A no-op (already at the first/latest page) is a success with a clear
+ * message, not an error. */
+async function execBrowserNavigate(
+  args: ToolArgs,
+  execCtx: LiveExecCtx | undefined,
+  action: 'back' | 'forward' | 'reload',
+): Promise<ToolResult> {
+  const { tab, error } = resolveLiveTab(execCtx, args.tab);
+  if (!tab) return { error };
+  const id = tab.id;
+  try {
+    const result = await liveAction(id, action, {});
+    const url = liveResultField(result, 'url');
+    const navigated = liveResultField(result, 'navigated') === true;
+    if (typeof url === 'string' && url) {
+      tab.url = url;
+      if (execCtx?.liveSessionId === id) execCtx.liveSessionUrl = url;
+    }
+    const n = liveTabNumber(execCtx, tab);
+    const where = typeof url === 'string' && url ? url : 'the current page';
+    const out: ToolResult = { success: true, message: '', liveSessionId: id };
+    if (typeof url === 'string' && url) out.liveSessionUrl = url;
+    if (action === 'back') {
+      out.message = navigated
+        ? `Went back in live browser tab ${String(n)} to ${where}.`
+        : `Live browser tab ${String(n)} is already at the first page — nothing to go back to.`;
+    } else if (action === 'forward') {
+      out.message = navigated
+        ? `Went forward in live browser tab ${String(n)} to ${where}.`
+        : `Live browser tab ${String(n)} is already at the latest page — nothing to go forward to.`;
+    } else {
+      out.message = `Reloaded live browser tab ${String(n)} (${where}).`;
+    }
+    return out;
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
+  }
+}
+
+async function execBrowserBack(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
+  return execBrowserNavigate(args, execCtx, 'back');
+}
+
+async function execBrowserForward(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
+  return execBrowserNavigate(args, execCtx, 'forward');
+}
+
+async function execBrowserReload(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
+  return execBrowserNavigate(args, execCtx, 'reload');
+}
+
 async function execGoogle(args: ToolArgs, kind: string): Promise<ToolResult> {
   try {
     switch (kind) {
@@ -2256,6 +2338,9 @@ export async function executeNexusTool(
       case 'browser_press_key': return await execBrowserPressKey(args, execCtx);
       case 'browser_screenshot': return await execBrowserScreenshot(args, execCtx);
       case 'browser_list_tabs': return execBrowserListTabs(args, execCtx);
+      case 'browser_back': return await execBrowserBack(args, execCtx);
+      case 'browser_forward': return await execBrowserForward(args, execCtx);
+      case 'browser_reload': return await execBrowserReload(args, execCtx);
       case 'gmail_list': case 'gmail_search': case 'gmail_send': case 'gmail_draft':
       case 'calendar_list': case 'calendar_create':
       case 'drive_list': case 'docs_create': case 'docs_read':

@@ -160,6 +160,15 @@ export function withPoolFullHint(err: unknown): Error {
   return httpError(`${message} — the 4-context pool is full because live browser tabs are open; close a live tab in the Browser tab first, then retry.`, 429);
 }
 
+/** A live session is gone (idle timeout, 60-min max life, or worker
+ * restart): the worker answers 404 'live session not found' on every
+ * live endpoint for that id. The Browser tab maps this to its one-tap
+ * Restore affordance instead of the wake-retry loop — a dead session
+ * cannot be woken back. */
+export function isWorkerSessionGoneError(err: unknown): boolean {
+  return errorStatus(err) === 404;
+}
+
 /** POST /api/browse {task, url?} — returns the worker's summary/result text. */
 export async function runBrowseTask(task: string, url?: string): Promise<string> {
   const cfg = getWorkerConfig();
@@ -544,6 +553,32 @@ export async function getLiveFrame(sessionId: string): Promise<{ image: string; 
   const buf = await workerFetchBinary(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/frame`, 15000);
   if (!buf.length) throw new Error('Browser worker returned no live frame.');
   return { image: `data:image/jpeg;base64,${buf.toString('base64')}` };
+}
+
+/** Navigation-history state for one live tab (Phase 2). */
+export interface LiveHistory {
+  sessionId: string;
+  url?: string;
+  canGoBack: boolean;
+  canGoForward: boolean;
+}
+
+/** GET /api/live/:id/history — where the tab sits in its history
+ * (CDP Page.getNavigationHistory on the worker). Read-only: the worker
+ * answers it even while the session is paused, so the Browser tab can
+ * keep the back/forward buttons' disabled state correct while the user
+ * drives. Throws a 404 (isWorkerSessionGoneError) when the session is gone. */
+export async function getLiveHistory(sessionId: string): Promise<LiveHistory> {
+  const cfg = getWorkerConfig();
+  if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  if (!sessionId) throw new Error('getLiveHistory needs a session id.');
+  const body = await workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/history`, {}, 15000);
+  return {
+    sessionId: strField(body, 'sessionId') || sessionId,
+    url: strField(body, 'url'),
+    canGoBack: isRecord(body) ? Boolean(body.canGoBack) : false,
+    canGoForward: isRecord(body) ? Boolean(body.canGoForward) : false,
+  };
 }
 
 export interface WorkerSearchResult { title: string; url: string; snippet: string; }
