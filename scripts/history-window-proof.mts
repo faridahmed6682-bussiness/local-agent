@@ -18,6 +18,8 @@ import assert from 'node:assert';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import type { Summarizer } from '../server/agent/historyWindow.ts';
+import { asNumber, asRecord, asRecordArray, asString, parseJsonObject } from './proof-helpers.ts';
 
 // --- Fake keys (obviously not real) / no keys at all ------------------------
 // The summary path is exercised with a STUB summarizer; the default
@@ -33,12 +35,16 @@ delete process.env.HISTORY_WINDOW_TURNS;
 // --- Fake 40-turn session ----------------------------------------------------
 const USER_PAD = 'please add a hero section with a headline and a call to action button. ';
 const MODEL_PAD = 'Done — I added the hero section to index.html with the headline, subtext and button, then verified the build. ';
-const fakeSession: any[] = [];
+interface HistoryMessage { role: 'user' | 'model'; parts: Array<{ text: string }>; }
+const fakeSession: HistoryMessage[] = [];
 for (let i = 1; i <= 40; i++) {
-  fakeSession.push({ role: 'user', parts: [{ text: `User request #${i}: ${USER_PAD}` }] });
-  fakeSession.push({ role: 'model', parts: [{ text: `Assistant reply #${i}: ${MODEL_PAD}` }] });
+  fakeSession.push({ role: 'user', parts: [{ text: `User request #${String(i)}: ${USER_PAD}` }] });
+  fakeSession.push({ role: 'model', parts: [{ text: `Assistant reply #${String(i)}: ${MODEL_PAD}` }] });
 }
-const textOf = (m: any) => m.parts?.[0]?.text || '';
+const textOf = (m: unknown): string => {
+  const parts = asRecordArray(asRecord(m).parts);
+  return parts.length > 0 ? asString(parts[0].text) : '';
+};
 const allText = fakeSession.map(textOf).join('\n');
 
 // --- Isolated data dir (memory.ts resolves data/ from process.cwd()) --------
@@ -59,8 +65,8 @@ const { convertToOpenAIMessages } = await import('../server/agent/apiOrchestrato
 const { trimMessagesToWindow } = await import('../src/lib/gemini.ts');
 
 const tokensBefore = estimateTokens(allText);
-console.log(`Window turns (default): ${historyWindowTurns()}`);
-console.log(`Fake session: 40 turns / ${fakeSession.length} messages, ~${tokensBefore} tokens`);
+console.log(`Window turns (default): ${String(historyWindowTurns())}`);
+console.log(`Fake session: 40 turns / ${String(fakeSession.length)} messages, ~${String(tokensBefore)} tokens`);
 
 // --- 1. Pure window split ----------------------------------------------------
 const { recent, dropped } = splitHistoryWindow(fakeSession);
@@ -68,28 +74,29 @@ assert.strictEqual(recent.length, 24, 'recent must be the last 12 turns (24 mess
 assert.strictEqual(dropped.length, 56, 'dropped must be the older 28 turns (56 messages)');
 assert.ok(textOf(recent[0]).includes('#29'), 'window must start at turn #29');
 assert.ok(textOf(recent[recent.length - 1]).includes('#40'), 'window must end at turn #40');
-console.log(`1. splitHistoryWindow: recent=${recent.length} msgs, dropped=${dropped.length} msgs — OK`);
+console.log(`1. splitHistoryWindow: recent=${String(recent.length)} msgs, dropped=${String(dropped.length)} msgs — OK`);
 
 // --- 2. Gemini sanitizer hard cap --------------------------------------------
 const sanitized = prepareGeminiHistoryAndLastMessage(fakeSession);
-assert.ok(sanitized.history.length <= 24, `Gemini history must be capped, got ${sanitized.history.length}`);
+assert.ok(sanitized.history.length <= 24, `Gemini history must be capped, got ${String(sanitized.history.length)}`);
 assert.ok(sanitized.lastMessage.includes('#40'), 'lastMessage must be the newest user turn');
 assert.ok(!JSON.stringify(sanitized.history).includes('#1:'), 'Gemini history must not contain turn #1');
-console.log(`2. prepareGeminiHistoryAndLastMessage: history=${sanitized.history.length} entries, lastMessage=turn #40 — OK`);
+console.log(`2. prepareGeminiHistoryAndLastMessage: history=${String(sanitized.history.length)} entries, lastMessage=turn #40 — OK`);
 
 // --- 3. OpenAI converter hard cap --------------------------------------------
 const openAi = convertToOpenAIMessages(fakeSession, 'general');
-assert.strictEqual(openAi[0].role, 'system', 'first entry stays the system prompt');
-assert.ok(openAi.length <= 25, `OpenAI messages must be system + <=24 turns, got ${openAi.length}`);
+const openAiFirst = asRecord(openAi[0]);
+assert.strictEqual(asString(openAiFirst.role), 'system', 'first entry stays the system prompt');
+assert.ok(openAi.length <= 25, `OpenAI messages must be system + <=24 turns, got ${String(openAi.length)}`);
 assert.ok(!JSON.stringify(openAi).includes('User request #1'), 'OpenAI messages must not contain turn #1');
 assert.ok(JSON.stringify(openAi).includes('User request #40'), 'OpenAI messages must contain turn #40');
-console.log(`3. convertToOpenAIMessages: ${openAi.length} entries (system + ${openAi.length - 1} turns) — OK`);
+console.log(`3. convertToOpenAIMessages: ${String(openAi.length)} entries (system + ${String(openAi.length - 1)} turns) — OK`);
 
 // --- 4. Client send trim -------------------------------------------------------
 const sent = trimMessagesToWindow(fakeSession);
 assert.strictEqual(sent.length, 24, 'client must send only the last 12 turns');
 assert.ok(textOf(sent[0]).includes('#29'), 'client window must start at turn #29');
-console.log(`4. trimMessagesToWindow (client): sends ${sent.length} of ${fakeSession.length} messages — OK`);
+console.log(`4. trimMessagesToWindow (client): sends ${String(sent.length)} of ${String(fakeSession.length)} messages — OK`);
 
 // --- 5. Rolling summary: produced, persisted, refreshed incrementally --------
 const sessionId = 'proof-session';
@@ -107,9 +114,9 @@ await fs.writeFile(
 );
 
 const summaryCalls: string[] = [];
-const stubSummarizer = async (opts: { system: string; user: string; maxTokens: number }) => {
+const stubSummarizer: Summarizer = (opts) => {
   summaryCalls.push(opts.user);
-  return 'FAKE SUMMARY: hero section built, headline + CTA decided, pending: footer links.';
+  return Promise.resolve('FAKE SUMMARY: hero section built, headline + CTA decided, pending: footer links.');
 };
 
 const first = await ensureRollingSummary(sessionId, stubSummarizer);
@@ -119,14 +126,16 @@ assert.strictEqual(first.refreshed, true, 'first call must refresh');
 assert.strictEqual(first.coversBeyondWindow, true, 'stored session must extend beyond the window');
 assert.strictEqual(summaryCalls.length, 1, 'exactly one summary call on the first turn');
 assert.ok(summaryCalls[0].includes('User request #1'), 'first summary input must include the oldest dropped turn');
-const persisted = JSON.parse(await fs.readFile(storedPath, 'utf-8'));
-assert.strictEqual(persisted.summary, first.summary, 'summary must be persisted to the stored chat');
-assert.strictEqual(persisted.summaryUpTo, 56, 'summaryUpTo must be persisted');
-console.log(`5a. ensureRollingSummary: summary produced + persisted (summaryUpTo=${first.summaryUpTo}) — OK`);
+const persisted = parseJsonObject(await fs.readFile(storedPath, 'utf-8'));
+assert.strictEqual(asString(persisted.summary), first.summary, 'summary must be persisted to the stored chat');
+assert.strictEqual(asNumber(persisted.summaryUpTo), 56, 'summaryUpTo must be persisted');
+console.log(`5a. ensureRollingSummary: summary produced + persisted (summaryUpTo=${String(first.summaryUpTo)}) — OK`);
 
 // Simulate the next turn: one more user+model turn lands in stored history.
-const stored2 = JSON.parse(await fs.readFile(storedPath, 'utf-8'));
-stored2.messages.push(
+const stored2 = parseJsonObject(await fs.readFile(storedPath, 'utf-8'));
+const stored2Messages = stored2.messages;
+if (!Array.isArray(stored2Messages)) throw new Error('expected stored messages to be an array');
+stored2Messages.push(
   { role: 'user', text: 'User request #41: add a footer with links.', at: Date.now() },
   { role: 'model', text: 'Assistant reply #41: footer added.', at: Date.now() }
 );
@@ -141,15 +150,13 @@ assert.ok(!summaryCalls[1].includes('User request #1'), 'refresh input must NOT 
 console.log(`5b. Rolling summary refresh is incremental (newly-dropped turns only, prev summary carried) — OK`);
 
 // The summary turn the model actually sees:
-const withSummary = [summaryTurn(second.summary), ...splitHistoryWindow(fakeSession).recent];
-const tokensAfter = estimateTokens(withSummary.map((m: any) => m.parts?.[0]?.text || '').join('\n'));
-console.log(`5c. Tokens per turn: before ~${tokensBefore} -> after ~${tokensAfter} (window + summary), ` +
-  `-${Math.round((1 - tokensAfter / tokensBefore) * 100)}% — and FLAT as the session grows`);
+const withSummary: HistoryMessage[] = [summaryTurn(second.summary), ...splitHistoryWindow(fakeSession).recent];
+const tokensAfter = estimateTokens(withSummary.map(textOf).join('\n'));
+console.log(`5c. Tokens per turn: before ~${String(tokensBefore)} -> after ~${String(tokensAfter)} (window + summary), ` +
+  `-${String(Math.round((1 - tokensAfter / tokensBefore) * 100))}% — and FLAT as the session grows`);
 
 // --- 6. Fail-soft: summarizer throws (no keys / cheap model down) -------------
-const failing = await ensureRollingSummary(sessionId, async () => {
-  throw new Error('NO_PROVIDER_KEYS (simulated)');
-});
+const failing = await ensureRollingSummary(sessionId, () => Promise.reject(new Error('NO_PROVIDER_KEYS (simulated)')));
 // Stored summary already exists from 5b, so the state keeps it; the key
 // point is no throw and the turn can proceed with the window alone.
 assert.ok(failing.summary.length >= 0, 'fail-soft must not throw');
@@ -162,9 +169,7 @@ await fs.writeFile(
   }),
   'utf-8'
 );
-const freshFail = await ensureRollingSummary(freshId, async () => {
-  throw new Error('NO_PROVIDER_KEYS (simulated)');
-});
+const freshFail = await ensureRollingSummary(freshId, () => Promise.reject(new Error('NO_PROVIDER_KEYS (simulated)')));
 assert.strictEqual(freshFail.summary, '', 'fresh session + failing summarizer must yield empty summary, not a throw');
 assert.strictEqual(freshFail.refreshed, false, 'failed summary must not be marked refreshed');
 console.log('6. Failing summarizer fails soft (empty summary, no throw) — OK');
