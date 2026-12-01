@@ -8,10 +8,28 @@
 // connect, every project gets Firebase in one click (SDK + Auth + Firestore
 // wired into the built app). Free Spark plan, no card needed.
 import React, { useState, useEffect } from 'react';
-import { Flame, X, Loader2, AlertCircle, CheckCircle, LogOut, CloudUpload } from 'lucide-react';
+import { Flame, X, Loader2, AlertCircle, LogOut, CloudUpload } from 'lucide-react';
+
+interface FirebaseConnectionState {
+  connected: boolean;
+  projectId?: string;
+  authDomain?: string;
+}
+
+/** Narrow an unknown JSON value to a plain object. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+/** The `error` string field of an API error body, if present. */
+function errorField(data: unknown): string | undefined {
+  return isRecord(data) && typeof data.error === 'string' ? data.error : undefined;
+}
+
+type FirebaseConnectPayload = { googleServices: unknown } | { config: unknown };
 
 export const FirebaseConnectButton: React.FC = () => {
-  const [conn, setConn] = useState<{ connected: boolean; projectId?: string; authDomain?: string } | null>(null);
+  const [conn, setConn] = useState<FirebaseConnectionState | null>(null);
   const [open, setOpen] = useState(false);
   const [text, setText] = useState('');
   const [loading, setLoading] = useState(false);
@@ -20,33 +38,36 @@ export const FirebaseConnectButton: React.FC = () => {
   const refresh = async () => {
     try {
       const r = await fetch('/api/firebase/connection');
-      setConn(await r.json());
-    } catch {}
+      const data: unknown = await r.json();
+      setConn(data as FirebaseConnectionState);
+    } catch {
+      /* best-effort probe — a failed refresh leaves the previous state */
+    }
   };
 
-  useEffect(() => { refresh(); }, []);
+  useEffect(() => { void refresh(); }, []);
 
   const connect = async () => {
     if (!text.trim()) return;
     setLoading(true);
     setError(null);
     try {
-      let payload: any = null;
-      const parsed = JSON.parse(text.trim());
-      if (parsed.project_info || parsed.client) payload = { googleServices: parsed };
+      let payload: FirebaseConnectPayload | null = null;
+      const parsed: unknown = JSON.parse(text.trim());
+      if (isRecord(parsed) && (parsed.project_info || parsed.client)) payload = { googleServices: parsed };
       else payload = { config: parsed };
       const res = await fetch('/api/firebase/connect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to connect');
+      const data: unknown = await res.json();
+      if (!res.ok) throw new Error(errorField(data) || 'Failed to connect');
       setOpen(false);
       setText('');
-      refresh();
-    } catch (e: any) {
-      setError(e.message);
+      void refresh();
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : '');
     } finally {
       setLoading(false);
     }
@@ -57,7 +78,9 @@ export const FirebaseConnectButton: React.FC = () => {
     try {
       await fetch('/api/firebase/disconnect', { method: 'POST' });
       setConn({ connected: false });
-    } catch {}
+    } catch {
+      /* disconnect is best-effort — the button stays usable */
+    }
     setLoading(false);
   };
 
@@ -69,7 +92,7 @@ export const FirebaseConnectButton: React.FC = () => {
           <span className="hidden sm:inline">{conn.projectId}</span>
           <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
         </span>
-        <button onClick={disconnect} disabled={loading} title="Disconnect Firebase" className="p-1.5 text-slate-400 hover:text-rose-400 rounded-lg transition-colors">
+        <button onClick={() => void disconnect()} disabled={loading} title="Disconnect Firebase" className="p-1.5 text-slate-400 hover:text-rose-400 rounded-lg transition-colors">
           <LogOut className="w-3.5 h-3.5" />
         </button>
       </div>
@@ -103,7 +126,7 @@ export const FirebaseConnectButton: React.FC = () => {
               rows={7}
               className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white placeholder:text-slate-500 focus:outline-none font-mono mb-3"
             />
-            <button onClick={connect} disabled={loading || !text.trim()} className="w-full py-2.5 bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white rounded-xl text-sm font-semibold flex items-center justify-center gap-2">
+            <button onClick={() => void connect()} disabled={loading || !text.trim()} className="w-full py-2.5 bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white rounded-xl text-sm font-semibold flex items-center justify-center gap-2">
               {loading && <Loader2 className="w-4 h-4 animate-spin" />} Validate &amp; connect
             </button>
             {error && <p className="text-xs text-rose-400 mt-3 flex items-center gap-1.5"><AlertCircle className="w-3.5 h-3.5" /> {error}</p>}
@@ -160,17 +183,21 @@ export const AddFirebaseButton: React.FC<{ sessionId?: string | null }> = ({ ses
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionId: sessionId || undefined }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to add Firebase');
+      const data: unknown = await res.json();
+      if (!res.ok) throw new Error(errorField(data) || 'Failed to add Firebase');
+      const files = isRecord(data) && Array.isArray(data.files) ? (data.files as string[]) : [];
+      const needsInstall = isRecord(data) ? data.needsInstall : undefined;
       setState('done');
-      setMsg(`Firebase wired into this project (${(data.files || []).join(', ')}).${data.needsInstall ? ' Run npm install in the project to install the Firebase SDK.' : ''}`);
+      setMsg(`Firebase wired into this project (${files.join(', ')}).${needsInstall ? ' Run npm install in the project to install the Firebase SDK.' : ''}`);
       // Persist so the hosting button survives a reload (see above).
       if (sessionId) {
-        try { localStorage.setItem(`nexus-firebase-added-${sessionId}`, '1'); } catch {}
+        try { localStorage.setItem(`nexus-firebase-added-${sessionId}`, '1'); } catch {
+          /* storage unavailable — the hosting button just won't survive a reload */
+        }
       }
-    } catch (e: any) {
+    } catch (e: unknown) {
       setState('error');
-      setMsg(e.message);
+      setMsg(e instanceof Error ? e.message : '');
     }
   };
 
@@ -183,25 +210,27 @@ export const AddFirebaseButton: React.FC<{ sessionId?: string | null }> = ({ ses
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionId: sessionId || undefined }),
       });
-      const data = await res.json();
-      if (data.status === 'setup-needed') {
+      const data: unknown = await res.json();
+      if (isRecord(data) && data.status === 'setup-needed') {
         setHosting('setup-needed');
-        setHostingMsg((data.steps || []).join(' '));
+        const steps = Array.isArray(data.steps) ? (data.steps as string[]) : [];
+        setHostingMsg(steps.join(' '));
         return;
       }
-      if (!res.ok) throw new Error(data.error || 'Hosting deploy failed');
+      if (!res.ok) throw new Error(errorField(data) || 'Hosting deploy failed');
       setHosting('done');
-      setHostingMsg(data.liveUrl ? `Live on Firebase Hosting: ${data.liveUrl}` : 'Deployed to Firebase Hosting.');
-    } catch (e: any) {
+      const liveUrl = isRecord(data) && typeof data.liveUrl === 'string' ? data.liveUrl : undefined;
+      setHostingMsg(liveUrl ? `Live on Firebase Hosting: ${liveUrl}` : 'Deployed to Firebase Hosting.');
+    } catch (e: unknown) {
       setHosting('error');
-      setHostingMsg(e.message);
+      setHostingMsg(e instanceof Error ? e.message : '');
     }
   };
 
   return (
     <div className="flex flex-col gap-1">
       <button
-        onClick={add}
+        onClick={() => void add()}
         disabled={state === 'working' || !sessionId}
         className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-600/20 hover:bg-amber-600/30 text-amber-300 rounded-xl text-xs font-semibold transition-all border border-amber-500/30 disabled:opacity-50"
         title="Wire Firebase (Auth + Firestore) into the current project"
@@ -210,7 +239,7 @@ export const AddFirebaseButton: React.FC<{ sessionId?: string | null }> = ({ ses
         <span className="hidden sm:inline">Add Firebase</span>
       </button>
       {state === 'done' && (
-        <button onClick={deployHosting} disabled={hosting === 'working'} className="flex items-center gap-1.5 px-2 py-1 text-[11px] text-sky-300 hover:text-sky-200">
+        <button onClick={() => void deployHosting()} disabled={hosting === 'working'} className="flex items-center gap-1.5 px-2 py-1 text-[11px] text-sky-300 hover:text-sky-200">
           <CloudUpload className="w-3 h-3" /> Deploy to Firebase Hosting
         </button>
       )}
