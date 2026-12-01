@@ -1,9 +1,20 @@
 import React, { useState, useEffect } from 'react';
-import { X, Flame, Shield, CheckCircle, AlertCircle, Loader2, Save, Send } from 'lucide-react';
+import { X, Flame, Shield, CheckCircle, AlertCircle, Loader2, Save } from 'lucide-react';
 
 interface FirebaseModalProps {
   isOpen: boolean;
   onClose: () => void;
+}
+
+// ---- Unknown-JSON narrowing helpers -------------------------------------
+// fetch().json() returns `any`; every access below goes through these
+// guards. (Same helpers as LogsModal.tsx / GitHubSyncModal.tsx.)
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
 }
 
 export const FirebaseModal: React.FC<FirebaseModalProps> = ({ isOpen, onClose }) => {
@@ -16,16 +27,22 @@ export const FirebaseModal: React.FC<FirebaseModalProps> = ({ isOpen, onClose })
   useEffect(() => {
     if (isOpen) {
       fetch('/api/firebase/status')
-        .then(res => res.json())
-        .then(data => {
-          if (data.projectId) setProjectId(data.projectId);
+        .then((res): Promise<unknown> => res.json())
+        .then((data: unknown) => {
+          if (isRecord(data)) {
+            const projectId = asString(data.projectId);
+            if (projectId) setProjectId(projectId);
+          }
         })
         .catch(() => {});
 
       fetch('/api/firebase/rules')
-        .then(res => res.json())
-        .then(data => {
-          if (data.rules) setRules(data.rules);
+        .then((res): Promise<unknown> => res.json())
+        .then((data: unknown) => {
+          if (isRecord(data)) {
+            const rules = asString(data.rules);
+            if (rules) setRules(rules);
+          }
         })
         .catch(() => {});
     }
@@ -43,16 +60,16 @@ export const FirebaseModal: React.FC<FirebaseModalProps> = ({ isOpen, onClose })
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ rules }),
       });
-      const data = await res.json();
+      const data: unknown = await res.json();
       if (res.ok) {
         setStatusMessage('Firestore security rules updated successfully.');
       } else {
         setIsError(true);
-        setStatusMessage(data.error || 'Failed to update rules');
+        setStatusMessage(asString(isRecord(data) ? data.error : undefined) || 'Failed to update rules');
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setIsError(true);
-      setStatusMessage(err.message);
+      setStatusMessage(err instanceof Error ? err.message : 'Failed to update rules');
     } finally {
       setIsLoading(false);
     }
@@ -73,16 +90,16 @@ export const FirebaseModal: React.FC<FirebaseModalProps> = ({ isOpen, onClose })
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ projectId: projectId.trim() }),
       });
-      const data = await res.json();
+      const data: unknown = await res.json();
       if (res.ok) {
         setStatusMessage(`Firebase initialized for project: ${projectId}`);
       } else {
         setIsError(true);
-        setStatusMessage(data.error || 'Failed to initialize Firebase');
+        setStatusMessage(asString(isRecord(data) ? data.error : undefined) || 'Failed to initialize Firebase');
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setIsError(true);
-      setStatusMessage(err.message);
+      setStatusMessage(err instanceof Error ? err.message : 'Failed to initialize Firebase');
     } finally {
       setIsLoading(false);
     }
@@ -123,7 +140,7 @@ export const FirebaseModal: React.FC<FirebaseModalProps> = ({ isOpen, onClose })
                 className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-white text-xs focus:outline-none focus:border-amber-500"
               />
               <button
-                onClick={handleSetup}
+                onClick={() => { void handleSetup(); }}
                 disabled={isLoading || !projectId}
                 className="px-3.5 py-2 bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white rounded-xl font-semibold flex items-center gap-1.5"
               >
@@ -139,7 +156,7 @@ export const FirebaseModal: React.FC<FirebaseModalProps> = ({ isOpen, onClose })
                 <span>firestore.rules:</span>
               </label>
               <button
-                onClick={handleSaveRules}
+                onClick={() => { void handleSaveRules(); }}
                 disabled={isLoading}
                 className="text-amber-400 hover:text-amber-300 flex items-center gap-1 text-[11px] font-semibold"
               >
