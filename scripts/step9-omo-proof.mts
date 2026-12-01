@@ -16,6 +16,7 @@
 //     one planner attempt.
 import assert from 'node:assert';
 import http from 'node:http';
+import { asNumber, asString, parseJsonObject } from './proof-helpers.ts';
 
 // --- Fake key (obviously not real) / no provider keys at all ---------------
 delete process.env.GEMINI_API_KEY;
@@ -33,10 +34,10 @@ const PLAN_TEXT =
   'FILE OPERATIONS: write_to_file src/App.tsx; write_to_file src/components/Hero.tsx.';
 const server = http.createServer((req, res) => {
   let body = '';
-  req.on('data', (c) => { body += c; });
+  req.on('data', (chunk: Buffer) => { body += chunk.toString(); });
   req.on('end', () => {
-    const parsed = JSON.parse(body || '{}');
-    requests.push({ model: parsed.model, max_tokens: parsed.max_tokens, messages: parsed.messages });
+    const parsed = parseJsonObject(body || '{}');
+    requests.push({ model: asString(parsed.model), max_tokens: asNumber(parsed.max_tokens), messages: parsed.messages });
     if (failMode) {
       res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'stub failure (simulated cheap-model outage)' }));
@@ -50,8 +51,10 @@ const server = http.createServer((req, res) => {
   });
 });
 await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-const port = (server.address() as any).port;
-process.env.FREE_LLM_API_URL = `http://127.0.0.1:${port}`;
+const address = server.address();
+if (address === null || typeof address === 'string') throw new Error('stub server did not bind a port');
+const port = address.port;
+process.env.FREE_LLM_API_URL = `http://127.0.0.1:${String(port)}`;
 
 // --- Imports AFTER env setup -------------------------------------------------
 const { runOmoCoordinate } = await import('../server/agent/geminiService.ts');
@@ -73,20 +76,20 @@ const result = await runOmoCoordinate(
     sessionId: 'step9-proof',
     // Hostile invoker: the old code called this (turn model = Hydrogen).
     // The new code must never touch it.
-    llmInvoker: async () => {
+    llmInvoker: () => {
       llmInvokerCalls.push(1);
-      throw new Error('llmInvoker must not be called (Step 9)');
+      return Promise.reject(new Error('llmInvoker must not be called (Step 9)'));
     },
     onAgentStep: () => {},
   }
 );
 
-assert.strictEqual(requests.length, 1, `exactly ONE planner sub-call expected, got ${requests.length}`);
+assert.strictEqual(requests.length, 1, `exactly ONE planner sub-call expected, got ${String(requests.length)}`);
 assert.strictEqual(requests[0].model, chain[0], `planner call must use the cheap chain head (${chain[0]}), got ${requests[0].model}`);
 assert.ok(!/hydrogen/i.test(requests[0].model), `planner call model must not be Hydrogen, got ${requests[0].model}`);
-assert.strictEqual(requests[0].max_tokens, 600, `planner call must carry the output cap max_tokens=600, got ${requests[0].max_tokens}`);
+assert.strictEqual(requests[0].max_tokens, 600, `planner call must carry the output cap max_tokens=600, got ${String(requests[0].max_tokens)}`);
 console.log(`1. Exactly one planner sub-call (was two) — OK`);
-console.log(`2. Model=${requests[0].model} (cheap chain head, not Hydrogen), max_tokens=${requests[0].max_tokens} (cap) — OK`);
+console.log(`2. Model=${requests[0].model} (cheap chain head, not Hydrogen), max_tokens=${String(requests[0].max_tokens)} (cap) — OK`);
 assert.strictEqual(llmInvokerCalls.length, 0, 'execCtx.llmInvoker must never be called');
 console.log('3. execCtx.llmInvoker never called (old Hydrogen path dead) — OK');
 
