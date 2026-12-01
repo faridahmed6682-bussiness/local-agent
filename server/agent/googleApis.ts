@@ -8,6 +8,72 @@
 // are missing — the tools are never registered dead.
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 
+/** Minimal shapes of the Google API responses this file reads. */
+interface TokenResponse {
+  access_token?: string;
+  expires_in?: number;
+  error?: string;
+  error_description?: string;
+}
+
+interface GmailMessageRef {
+  id: string;
+}
+
+interface GmailMessageList {
+  messages?: GmailMessageRef[];
+}
+
+interface GmailHeader {
+  name?: string;
+  value?: string;
+}
+
+interface GmailMessage {
+  payload?: { headers?: GmailHeader[] };
+  snippet?: string;
+}
+
+interface GmailSendResponse {
+  id?: string;
+}
+
+interface CalendarEvent {
+  summary?: string;
+  start?: { dateTime?: string; date?: string };
+  htmlLink?: string;
+  id?: string;
+}
+
+interface CalendarEventList {
+  items?: CalendarEvent[];
+}
+
+interface DriveFile {
+  id: string;
+  name: string;
+}
+
+interface DriveFileList {
+  files?: DriveFile[];
+}
+
+interface DocsDocument {
+  documentId?: string;
+}
+
+interface DocsParagraphElement {
+  textRun?: { content?: string };
+}
+
+interface DocsStructuralElement {
+  paragraph?: { elements?: DocsParagraphElement[] };
+}
+
+interface DocsDocumentFull {
+  body?: { content?: DocsStructuralElement[] };
+}
+
 let cachedAccessToken: { token: string; expiresAt: number } | null = null;
 
 function isGoogleConfigured(): boolean {
@@ -39,10 +105,10 @@ async function getAccessToken(): Promise<string> {
     // R-MED-4: a hung token refresh used to block the call forever.
     signal: AbortSignal.timeout(30000),
   });
-  const body = (await res.json()) as { access_token?: string; expires_in?: number; error?: string; error_description?: string };
+  const body = (await res.json()) as TokenResponse;
   if (!res.ok || !body.access_token) {
     cachedAccessToken = null;
-    throw new Error(`Google token refresh failed: ${body.error_description || body.error || `HTTP ${res.status}`}`);
+    throw new Error(`Google token refresh failed: ${body.error_description || body.error || `HTTP ${String(res.status)}`}`);
   }
   cachedAccessToken = {
     token: body.access_token,
@@ -51,16 +117,27 @@ async function getAccessToken(): Promise<string> {
   return body.access_token;
 }
 
-async function googleFetch(url: string, opts: RequestInit = {}, _retried = false): Promise<any> {
+async function googleFetch<T = unknown>(url: string, opts: RequestInit = {}, _retried = false): Promise<T> {
   const token = await getAccessToken();
+  // Merge caller headers over the defaults. (Spreading opts.headers directly
+  // is a type error: HeadersInit may be an array of pairs.)
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+  };
+  if (opts.headers) {
+    new Headers(opts.headers).forEach((value, key) => {
+      headers[key] = value;
+    });
+  }
   const res = await fetch(url, {
     ...opts,
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    headers,
     // R-MED-4: a hung Google API call used to block the tool forever.
     signal: AbortSignal.timeout(30000),
   });
   const text = await res.text();
-  let body: any = text;
+  let body: unknown = text;
   try { body = JSON.parse(text); } catch { /* plain text */ }
   // R-MED-4: a 401 means the cached token is stale (revoked/expired) —
   // clear it and retry once with a fresh token instead of failing.
@@ -69,9 +146,9 @@ async function googleFetch(url: string, opts: RequestInit = {}, _retried = false
     return googleFetch(url, opts, true);
   }
   if (!res.ok) {
-    throw new Error(`Google API error (HTTP ${res.status}): ${text.slice(0, 200)}`);
+    throw new Error(`Google API error (HTTP ${String(res.status)}): ${text.slice(0, 200)}`);
   }
-  return body;
+  return body as T;
 }
 
 export { isGoogleConfigured };
@@ -86,35 +163,35 @@ function rfc822(to: string, subject: string, body: string): string {
 
 // --- Gmail -----------------------------------------------------------------
 export async function gmailList(maxResults = 5): Promise<string> {
-  const list = await googleFetch(
-    `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${maxResults}`,
+  const list = await googleFetch<GmailMessageList>(
+    `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${String(maxResults)}`,
   );
-  const messages: any[] = list.messages || [];
+  const messages = list.messages ?? [];
   if (!messages.length) return 'Inbox is empty.';
   const lines: string[] = [];
   for (const m of messages.slice(0, maxResults)) {
-    const full = await googleFetch(
+    const full = await googleFetch<GmailMessage>(
       `https://gmail.googleapis.com/gmail/v1/users/me/messages/${m.id}?format=metadata&metadataHeaders=Subject&metadataHeaders=From`,
     );
-    const headers: any[] = full.payload?.headers || [];
+    const headers = full.payload?.headers ?? [];
     const get = (n: string) => headers.find((h) => h.name?.toLowerCase() === n.toLowerCase())?.value || '';
-    lines.push(`• ${get('Subject') || '(no subject)'} — ${get('From') || ''}${full.snippet ? `\n  ${(full.snippet as string).slice(0, 120)}` : ''}`);
+    lines.push(`• ${get('Subject') || '(no subject)'} — ${get('From') || ''}${full.snippet ? `\n  ${full.snippet.slice(0, 120)}` : ''}`);
   }
   return lines.join('\n');
 }
 
 export async function gmailSearch(query: string, maxResults = 5): Promise<string> {
-  const list = await googleFetch(
-    `https://gmail.googleapis.com/gmail/v1/users/me/messages?q=${encodeURIComponent(query)}&maxResults=${maxResults}`,
+  const list = await googleFetch<GmailMessageList>(
+    `https://gmail.googleapis.com/gmail/v1/users/me/messages?q=${encodeURIComponent(query)}&maxResults=${String(maxResults)}`,
   );
-  const messages: any[] = list.messages || [];
+  const messages = list.messages ?? [];
   if (!messages.length) return `No messages found for "${query}".`;
   const lines: string[] = [];
   for (const m of messages.slice(0, maxResults)) {
-    const full = await googleFetch(
+    const full = await googleFetch<GmailMessage>(
       `https://gmail.googleapis.com/gmail/v1/users/me/messages/${m.id}?format=metadata&metadataHeaders=Subject&metadataHeaders=From`,
     );
-    const headers: any[] = full.payload?.headers || [];
+    const headers = full.payload?.headers ?? [];
     const get = (n: string) => headers.find((h) => h.name?.toLowerCase() === n.toLowerCase())?.value || '';
     lines.push(`• ${get('Subject') || '(no subject)'} — ${get('From') || ''}`);
   }
@@ -124,29 +201,29 @@ export async function gmailSearch(query: string, maxResults = 5): Promise<string
 export async function gmailSend(to: string, subject: string, body: string): Promise<string> {
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) throw new Error(`Invalid recipient email: ${to}`);
   const raw = base64url(rfc822(to, subject, body));
-  const sent = await googleFetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
+  const sent = await googleFetch<GmailSendResponse>('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
     method: 'POST',
     body: JSON.stringify({ raw }),
   });
-  return `Email sent to ${to} (message id: ${sent.id}).`;
+  return `Email sent to ${to} (message id: ${String(sent.id)}).`;
 }
 
 export async function gmailDraft(to: string, subject: string, body: string): Promise<string> {
   const raw = base64url(rfc822(to, subject, body));
-  const draft = await googleFetch('https://gmail.googleapis.com/gmail/v1/users/me/drafts', {
+  const draft = await googleFetch<GmailSendResponse>('https://gmail.googleapis.com/gmail/v1/users/me/drafts', {
     method: 'POST',
     body: JSON.stringify({ message: { raw } }),
   });
-  return `Draft saved (id: ${draft.id}).`;
+  return `Draft saved (id: ${String(draft.id)}).`;
 }
 
 // --- Calendar ---------------------------------------------------------------
 export async function calendarList(maxResults = 5): Promise<string> {
   const now = new Date().toISOString();
-  const data = await googleFetch(
-    `https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=${encodeURIComponent(now)}&maxResults=${maxResults}&singleEvents=true&orderBy=startTime`,
+  const data = await googleFetch<CalendarEventList>(
+    `https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=${encodeURIComponent(now)}&maxResults=${String(maxResults)}&singleEvents=true&orderBy=startTime`,
   );
-  const items: any[] = data.items || [];
+  const items = data.items ?? [];
   if (!items.length) return 'No upcoming events.';
   return items
     .map((e) => `• ${e.summary || '(no title)'} — ${e.start?.dateTime || e.start?.date || ''}`)
@@ -154,7 +231,7 @@ export async function calendarList(maxResults = 5): Promise<string> {
 }
 
 export async function calendarCreate(title: string, start: string, end: string): Promise<string> {
-  const event = await googleFetch('https://www.googleapis.com/calendar/v3/calendars/primary/events', {
+  const event = await googleFetch<CalendarEvent>('https://www.googleapis.com/calendar/v3/calendars/primary/events', {
     method: 'POST',
     body: JSON.stringify({
       summary: title,
@@ -162,43 +239,43 @@ export async function calendarCreate(title: string, start: string, end: string):
       end: { dateTime: new Date(end).toISOString() },
     }),
   });
-  return `Event created: "${event.summary}" — ${event.htmlLink || event.id}`;
+  return `Event created: "${String(event.summary)}" — ${String(event.htmlLink || event.id)}`;
 }
 
 // --- Drive / Docs ------------------------------------------------------------
 export async function driveList(query = '', pageSize = 10): Promise<string> {
   const q = query ? `name contains '${query.replace(/'/g, "\\'")}'` : '';
-  const data = await googleFetch(
-    `https://www.googleapis.com/drive/v3/files?${q ? `q=${encodeURIComponent(q)}&` : ''}fields=files(id,name)&pageSize=${pageSize}`,
+  const data = await googleFetch<DriveFileList>(
+    `https://www.googleapis.com/drive/v3/files?${q ? `q=${encodeURIComponent(q)}&` : ''}fields=files(id,name)&pageSize=${String(pageSize)}`,
   );
-  const files: any[] = data.files || [];
+  const files = data.files ?? [];
   if (!files.length) return 'No files found (Drive scope sees only files this app created).';
   return files.map((f) => `• ${f.name} (${f.id})`).join('\n');
 }
 
 export async function docsCreate(title: string, text: string): Promise<string> {
-  const doc = await googleFetch('https://docs.googleapis.com/v1/documents', {
+  const doc = await googleFetch<DocsDocument>('https://docs.googleapis.com/v1/documents', {
     method: 'POST',
     body: JSON.stringify({ title }),
   });
   if (text) {
-    await googleFetch(`https://docs.googleapis.com/v1/documents/${doc.documentId}:batchUpdate`, {
+    await googleFetch(`https://docs.googleapis.com/v1/documents/${String(doc.documentId)}:batchUpdate`, {
       method: 'POST',
       body: JSON.stringify({
         requests: [{ insertText: { location: { index: 1 }, text } }],
       }),
     });
   }
-  return `Created document "${title}": https://docs.google.com/document/d/${doc.documentId}/edit`;
+  return `Created document "${title}": https://docs.google.com/document/d/${String(doc.documentId)}/edit`;
 }
 
 export async function docsRead(name: string): Promise<string> {
-  const found = await googleFetch(
+  const found = await googleFetch<DriveFileList>(
     `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(`name='${name.replace(/'/g, "\\'")}'`)}&fields=files(id,name)&pageSize=1`,
   );
   const file = found.files?.[0];
   if (!file) return `No document named "${name}" found.`;
-  const doc = await googleFetch(`https://docs.googleapis.com/v1/documents/${file.id}`);
+  const doc = await googleFetch<DocsDocumentFull>(`https://docs.googleapis.com/v1/documents/${file.id}`);
   const parts: string[] = [];
   for (const el of doc.body?.content || []) {
     for (const pe of el.paragraph?.elements || []) {
