@@ -21,11 +21,12 @@ import { mkdtemp, readFile, writeFile, mkdir, symlink, access } from 'node:fs/pr
 import { tmpdir, homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { asRecord, asRecordArray, asString, asStringArray, asNumber, asBoolean, isRecord, parseJsonObject } from './proof-helpers.ts';
 
 const WORKTREE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TEST_TOKEN = 'e2e-paperclip-test-token'; // test-only, fake — never a real secret
-const PORT = 3456;
-const BASE = `http://localhost:${PORT}`;
+const PORT: number = 3456;
+const BASE = `http://localhost:${String(PORT)}`;
 
 // --- Fake keys (obviously not real) ---------------------------------------
 process.env.GEMINI_API_KEYS = 'AIzaFAKEGEMINIONE,AIzaFAKEGEMINITWO,AIzaFAKEGEMINITHREE';
@@ -74,8 +75,8 @@ const realFetch = globalThis.fetch;
 let streamCalls = 0;
 const fetchLog: string[] = [];
 
-globalThis.fetch = (async (input: any, init?: any) => {
-  const url = String(input);
+globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+  const url = typeof input === 'string' ? input : input instanceof Request ? input.url : input.href;
   fetchLog.push(url);
   // Localhost (our own HTTP calls + CDP) passes through to the real fetch.
   if (url.startsWith('http://localhost:') || url.startsWith('http://127.0.0.1:')) {
@@ -111,11 +112,11 @@ globalThis.fetch = (async (input: any, init?: any) => {
   }
   // OpenAI-compatible chat completions (router: planner, coders, reviewer).
   if (url.includes('/chat/completions')) {
-    const body = init?.body ? JSON.parse(String(init.body)) : {};
-    const msgs = Array.isArray(body.messages) ? body.messages : [];
-    const sys = String(msgs.find((m: any) => m.role === 'system')?.content || '');
+    const body: Record<string, unknown> = typeof init?.body === 'string' ? parseJsonObject(init.body) : {};
+    const msgs = asRecordArray(body.messages);
+    const sys = asString(msgs.find((m) => asString(m.role) === 'system')?.content);
     let content: string;
-    let usage: any;
+    let usage: Record<string, unknown>;
     if (sys.includes('Planner Sub-Agent')) {
       content = PLAN_TEXT; usage = { prompt_tokens: 900, completion_tokens: 260, total_tokens: 1160 };
     } else if (sys.includes('background Coder worker')) {
@@ -128,7 +129,7 @@ globalThis.fetch = (async (input: any, init?: any) => {
     return new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content } }], usage }), { status: 200, headers: { 'Content-Type': 'application/json' } });
   }
   throw new Error('Unexpected fetch (stub has no canned response): ' + url);
-}) as any;
+});
 
 // --- Start the real server in-process ---------------------------------------
 await import('../server.ts');
@@ -147,22 +148,24 @@ async function waitForHealth(): Promise<void> {
 await waitForHealth();
 console.log('[e2e] server healthy on', BASE);
 const pair = await realFetch(`${BASE}/api/auth/pair`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: TEST_TOKEN }) });
-assert.ok(pair.ok, `pairing with the test token must succeed, got ${pair.status}`);
+assert.ok(pair.ok, `pairing with the test token must succeed, got ${String(pair.status)}`);
 console.log('[e2e] paired with test token');
 
 // --- Helpers ------------------------------------------------------------------
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** POST a chat turn over real HTTP SSE; drains the stream to the end. */
-async function postChat(sessionId: string, text: string): Promise<{ events: any[] }> {
+async function postChat(sessionId: string, text: string): Promise<{ events: Array<Record<string, unknown>> }> {
   const res = await realFetch(`${BASE}/api/gemini/chat`, {
     method: 'POST',
     headers: authHeaders,
     body: JSON.stringify({ messages: [{ role: 'user', parts: [{ text }] }], mode: 'coding', sessionId }),
   });
-  assert.ok(res.ok, `chat POST must be 200, got ${res.status}`);
-  const events: any[] = [];
-  const reader = res.body!.getReader();
+  assert.ok(res.ok, `chat POST must be 200, got ${String(res.status)}`);
+  const events: Array<Record<string, unknown>> = [];
+  const body = res.body;
+  assert.ok(body, 'chat response must have a body');
+  const reader = body.getReader();
   const dec = new TextDecoder();
   let buf = '';
   const deadline = Date.now() + 180000;
@@ -176,7 +179,10 @@ async function postChat(sessionId: string, text: string): Promise<{ events: any[
       buf = buf.slice(idx + 2);
       for (const line of raw.split('\n')) {
         if (line.startsWith('data: ')) {
-          try { events.push(JSON.parse(line.slice(6))); } catch { /* ignore */ }
+          try {
+            const parsed: unknown = JSON.parse(line.slice(6));
+            if (isRecord(parsed)) events.push(parsed);
+          } catch { /* ignore */ }
         }
       }
     }
@@ -196,7 +202,7 @@ assert.ok(!turnErr, `turn must not error, got: ${JSON.stringify(turnErr)}`);
 assert.ok(turn1.events.some((e) => e.type === 'done'), 'turn must emit a done event');
 const usageSummaryEv = turn1.events.find((e) => e.type === 'usage_summary');
 assert.ok(usageSummaryEv, 'turn must emit a usage_summary event');
-console.log(`[e2e] (a) turn events: ${turn1.events.length} (done + usage_summary present)`);
+console.log(`[e2e] (a) turn events: ${String(turn1.events.length)} (done + usage_summary present)`);
 
 // The parallel coders must have written all four files with their markers.
 for (const f of ['projects/index.html', 'projects/shop.html', 'projects/styles.css', 'projects/app.js']) {
@@ -207,38 +213,42 @@ console.log('[e2e] (a) parallel coders wrote all 4 files with markers');
 
 // Per-agent usage via the real API route.
 const usageRes = await realFetch(`${BASE}/api/agent-usage`, { headers: authHeaders });
-assert.ok(usageRes.ok, `/api/agent-usage must be 200, got ${usageRes.status}`);
-const usage = await usageRes.json();
-assert.ok(usage.turnCount >= 1, `expected >=1 persisted turn, got ${usage.turnCount}`);
-const turn = usage.turns.find((t: any) => t.sessionId === 'e2e-paperclip-turn');
+assert.ok(usageRes.ok, `/api/agent-usage must be 200, got ${String(usageRes.status)}`);
+const usage = asRecord(await usageRes.json(), 'agent-usage');
+assert.ok(asNumber(usage.turnCount) >= 1, `expected >=1 persisted turn, got ${String(asNumber(usage.turnCount))}`);
+const turns = asRecordArray(usage.turns);
+const turn = turns.find((t) => asString(t.sessionId) === 'e2e-paperclip-turn');
 assert.ok(turn, 'the turn must be persisted with its session id');
-const stepAgents = new Set(turn.steps.map((s: any) => s.agent));
+const turnSteps = asRecordArray(turn.steps);
+const stepAgents = new Set(turnSteps.map((s) => asString(s.agent)));
 for (const a of ['planner', 'parallel-coder', 'coder']) {
   assert.ok(stepAgents.has(a), `turn steps must include agent ${a}, got [${[...stepAgents].join(', ')}]`);
 }
-const pcSteps = turn.steps.filter((s: any) => s.agent === 'parallel-coder');
-assert.ok(pcSteps.length >= 2, `expected >=2 parallel-coder steps (one per part), got ${pcSteps.length}`);
-assert.ok(pcSteps.every((s: any) => s.estimated === false), 'parallel-coder steps must be provider-reported (estimated=false)');
-assert.ok(pcSteps.every((s: any) => (s.note || '').startsWith('parallel coder')), 'parallel-coder steps must name the part in the note');
+const pcSteps = turnSteps.filter((s) => asString(s.agent) === 'parallel-coder');
+assert.ok(pcSteps.length >= 2, `expected >=2 parallel-coder steps (one per part), got ${String(pcSteps.length)}`);
+assert.ok(pcSteps.every((s) => !asBoolean(s.estimated)), 'parallel-coder steps must be provider-reported (estimated=false)');
+assert.ok(pcSteps.every((s) => asString(s.note).startsWith('parallel coder')), 'parallel-coder steps must name the part in the note');
 // Exact provider-reported totals: planner 900/260 + 3 coders x (1100/700)
 // + coder aggregate (last usageMetadata wins: 2400/220).
-assert.strictEqual(turn.promptTokens, 900 + 3 * 1100 + 2400, `turn prompt tokens must be the exact stubbed sum, got ${turn.promptTokens}`);
-assert.strictEqual(turn.completionTokens, 260 + 3 * 700 + 220, `turn completion tokens must be the exact stubbed sum, got ${turn.completionTokens}`);
-assert.strictEqual(usage.byAgent['parallel-coder'].tokens, 3 * 1800, `byAgent parallel-coder tokens must be 5400, got ${usage.byAgent['parallel-coder'].tokens}`);
-assert.ok(usage.byAgent.planner.tokens > 0, 'byAgent planner must have tokens');
-assert.ok(usage.byAgent.coder.tokens > 0, 'byAgent coder must have tokens');
-assert.strictEqual(usage.byAgent.tester.tokens, 0, 'tester must be 0 tokens (no model calls by design)');
-assert.strictEqual(usage.costUsd, 0, 'cost must stay $0.00 (free tiers only)');
-console.log(`[e2e] (a) per-agent usage OK: planner ${usage.byAgent.planner.tokens} tok, parallel-coder ${usage.byAgent['parallel-coder'].tokens} tok, coder ${usage.byAgent.coder.tokens} tok, tester 0, cost $0.00`);
+assert.strictEqual(asNumber(turn.promptTokens), 900 + 3 * 1100 + 2400, `turn prompt tokens must be the exact stubbed sum, got ${String(asNumber(turn.promptTokens))}`);
+assert.strictEqual(asNumber(turn.completionTokens), 260 + 3 * 700 + 220, `turn completion tokens must be the exact stubbed sum, got ${String(asNumber(turn.completionTokens))}`);
+const usageByAgent = asRecord(usage.byAgent, 'byAgent');
+const pcTokens = asNumber(asRecord(usageByAgent['parallel-coder'], 'parallel-coder').tokens);
+assert.strictEqual(pcTokens, 3 * 1800, `byAgent parallel-coder tokens must be 5400, got ${String(pcTokens)}`);
+assert.ok(asNumber(asRecord(usageByAgent.planner, 'planner').tokens) > 0, 'byAgent planner must have tokens');
+assert.ok(asNumber(asRecord(usageByAgent.coder, 'coder').tokens) > 0, 'byAgent coder must have tokens');
+assert.strictEqual(asNumber(asRecord(usageByAgent.tester, 'tester').tokens), 0, 'tester must be 0 tokens (no model calls by design)');
+assert.strictEqual(asNumber(usage.costUsd), 0, 'cost must stay $0.00 (free tiers only)');
+console.log(`[e2e] (a) per-agent usage OK: planner ${String(asNumber(asRecord(usageByAgent.planner, 'planner').tokens))} tok, parallel-coder ${String(pcTokens)} tok, coder ${String(asNumber(asRecord(usageByAgent.coder, 'coder').tokens))} tok, tester 0, cost $0.00`);
 
 // Persisted on disk too (the Dashboard reads this file via the API).
-let diskTurn: any = null;
+let diskTurn: Record<string, unknown> | null = null;
 for (let i = 0; i < 20; i++) {
   try {
     const raw = await readFile(path.join(tmp, 'data', 'agent-usage.json'), 'utf-8');
-    const parsed = JSON.parse(raw);
-    const turns = Array.isArray(parsed) ? parsed : parsed.turns || [];
-    diskTurn = turns.find((t: any) => t.sessionId === 'e2e-paperclip-turn');
+    const parsed: unknown = JSON.parse(raw);
+    const diskTurns = Array.isArray(parsed) ? asRecordArray(parsed) : asRecordArray(asRecord(parsed, 'agent-usage file').turns);
+    diskTurn = diskTurns.find((t) => asString(t.sessionId) === 'e2e-paperclip-turn') ?? null;
     if (diskTurn) break;
   } catch { /* not written yet */ }
   await sleep(500);
@@ -253,34 +263,36 @@ const jobRes = await realFetch(`${BASE}/api/jobs`, {
   headers: authHeaders,
   body: JSON.stringify({ prompt: 'Build a three-page bakery website with home, menu, styles and cart logic', sessionId: 'e2e-paperclip-job' }),
 });
-assert.ok(jobRes.status === 202, `POST /api/jobs must be 202, got ${jobRes.status}`);
-const createdJob: any = await jobRes.json();
+assert.ok(jobRes.status === 202, `POST /api/jobs must be 202, got ${String(jobRes.status)}`);
+const createdJob = asRecord(await jobRes.json(), 'created job');
 assert.ok(createdJob.id, 'created job must have an id');
 
-let job: any = null;
+let job: Record<string, unknown> | null = null;
 for (let i = 0; i < 150; i++) {
-  const r = await realFetch(`${BASE}/api/jobs/${createdJob.id}`, { headers: authHeaders });
-  assert.ok(r.ok, `GET /api/jobs/:id must be 200, got ${r.status}`);
-  job = await r.json();
-  if (job.status === 'done' || job.status === 'failed') break;
+  const r = await realFetch(`${BASE}/api/jobs/${asString(createdJob.id)}`, { headers: authHeaders });
+  assert.ok(r.ok, `GET /api/jobs/:id must be 200, got ${String(r.status)}`);
+  job = asRecord(await r.json(), 'job');
+  if (asString(job.status) === 'done' || asString(job.status) === 'failed') break;
   await sleep(1000);
 }
 assert.ok(job, 'job must be readable');
-assert.strictEqual(job.status, 'done', `job must finish done, got ${job.status}: ${job.error || ''}`);
-assert.ok(job.startedAt && job.finishedAt && job.finishedAt > job.startedAt, 'job duration (finishedAt-startedAt) must be positive');
+assert.strictEqual(asString(job.status), 'done', `job must finish done, got ${asString(job.status)}: ${asString(job.error)}`);
+assert.ok(asNumber(job.startedAt) > 0 && asNumber(job.finishedAt) > asNumber(job.startedAt), 'job duration (finishedAt-startedAt) must be positive');
 assert.deepStrictEqual(
-  [...(job.filesChanged || [])].sort(),
+  asStringArray(job.filesChanged).sort(),
   ['projects/app.js', 'projects/index.html', 'projects/shop.html', 'projects/styles.css'],
   `job filesChanged must be the 4 coder files, got ${JSON.stringify(job.filesChanged)}`,
 );
-assert.ok(job.tokenUsage && job.tokenUsage.promptTokens > 0 && job.tokenUsage.completionTokens > 0, 'job tokenUsage must have real totals');
+const jobTokenUsage = asRecord(job.tokenUsage, 'job tokenUsage');
+assert.ok(asNumber(jobTokenUsage.promptTokens) > 0 && asNumber(jobTokenUsage.completionTokens) > 0, 'job tokenUsage must have real totals');
+const jobByAgent = asRecord(jobTokenUsage.byAgent, 'job byAgent');
 for (const a of ['planner', 'parallel-coder', 'coder']) {
-  const t = job.tokenUsage.byAgent?.[a];
-  assert.ok(t && t.promptTokens + t.completionTokens > 0, `job tokenUsage.byAgent.${a} must have tokens, got ${JSON.stringify(t)}`);
+  const t = isRecord(jobByAgent[a]) ? jobByAgent[a] : null;
+  assert.ok(t && asNumber(t.promptTokens) + asNumber(t.completionTokens) > 0, `job tokenUsage.byAgent.${a} must have tokens, got ${JSON.stringify(t)}`);
 }
-assert.ok(job.summary && job.summary.length > 0, 'job must have a summary');
+assert.ok(asString(job.summary).length > 0, 'job must have a summary');
 assert.ok(job.previewUrl, 'job must have a previewUrl');
-console.log(`[e2e] (b) job done in ${job.finishedAt - job.startedAt}ms: ${job.filesChanged.length} files, ${job.tokenUsage.promptTokens + job.tokenUsage.completionTokens} tok (planner/coder/parallel-coder present)`);
+console.log(`[e2e] (b) job done in ${String(asNumber(job.finishedAt) - asNumber(job.startedAt))}ms: ${String(asStringArray(job.filesChanged).length)} files, ${String(asNumber(jobTokenUsage.promptTokens) + asNumber(jobTokenUsage.completionTokens))} tok (planner/coder/parallel-coder present)`);
 
 // --- (c) Dashboard at 360px in a real headless Chromium (CDP) ----------------
 console.log('[e2e] (c) launching headless Chromium for the 360px Dashboard check ...');
@@ -295,11 +307,11 @@ for (const c of chromeCandidates) {
 assert.ok(chromeBin, 'no headless chromium binary found (checked playwright cache + /opt/meta-chromium)');
 console.log(`[e2e] (c) chromium: ${chromeBin}`);
 
-const CDP_PORT = 9223;
+const CDP_PORT: number = 9223;
 const userDataDir = path.join(tmp, 'chrome-profile');
 await mkdir(userDataDir, { recursive: true });
 const browser: ChildProcess = spawn(chromeBin, [
-  `--remote-debugging-port=${CDP_PORT}`,
+  `--remote-debugging-port=${String(CDP_PORT)}`,
   `--user-data-dir=${userDataDir}`,
   '--window-size=360,800',
   '--no-sandbox',
@@ -307,37 +319,54 @@ const browser: ChildProcess = spawn(chromeBin, [
   'about:blank',
 ], { stdio: 'ignore' });
 
+/** A parsed CDP message (only the fields this proof reads). */
+interface CdpMessage {
+  id?: number;
+  result?: Record<string, unknown>;
+  method?: string;
+  params?: Record<string, unknown>;
+  error?: unknown;
+}
+
 try {
   // Wait for the DevTools endpoint and a page target.
-  let targets: any[] = [];
+  let targets: Array<Record<string, unknown>> = [];
   for (let i = 0; i < 30; i++) {
     try {
-      const r = await realFetch(`http://localhost:${CDP_PORT}/json/list`);
-      targets = await r.json();
-      if (targets.some((t: any) => t.type === 'page')) break;
+      const r = await realFetch(`http://localhost:${String(CDP_PORT)}/json/list`);
+      targets = asRecordArray(await r.json());
+      if (targets.some((t) => asString(t.type) === 'page')) break;
     } catch { /* not up yet */ }
     await sleep(500);
   }
-  const pageTarget = targets.find((t: any) => t.type === 'page');
+  const pageTarget = targets.find((t) => asString(t.type) === 'page');
   assert.ok(pageTarget, 'CDP must expose a page target');
 
-  const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+  const ws = new WebSocket(asString(pageTarget.webSocketDebuggerUrl));
   await new Promise<void>((resolve, reject) => {
     ws.onopen = () => { resolve(); };
     ws.onerror = () => { reject(new Error('CDP websocket failed to open')); };
   });
   let msgId = 0;
-  const pending = new Map<number, { resolve: (v: any) => void; reject: (e: any) => void }>();
-  ws.onmessage = (ev: any) => {
-    let msg: any;
-    try { msg = JSON.parse(String(ev.data)); } catch { return; }
-    if (msg.id && pending.has(msg.id)) {
-      const p = pending.get(msg.id)!;
-      pending.delete(msg.id);
-      p.resolve(msg);
+  const pending = new Map<number, { resolve: (v: CdpMessage) => void; reject: (e: unknown) => void }>();
+  ws.onmessage = (ev: MessageEvent) => {
+    const parsed: unknown = JSON.parse(String(ev.data));
+    if (!isRecord(parsed)) return;
+    const msg: CdpMessage = {
+      ...(typeof parsed.id === 'number' ? { id: parsed.id } : {}),
+      ...(isRecord(parsed.result) ? { result: parsed.result } : {}),
+      ...(typeof parsed.method === 'string' ? { method: parsed.method } : {}),
+      ...(isRecord(parsed.params) ? { params: parsed.params } : {}),
+    };
+    if (typeof msg.id === 'number') {
+      const p = pending.get(msg.id);
+      if (p) {
+        pending.delete(msg.id);
+        p.resolve(msg);
+      }
     }
   };
-  const send = (method: string, params: any = {}): Promise<any> => new Promise((resolve, reject) => {
+  const send = (method: string, params: Record<string, unknown> = {}): Promise<CdpMessage> => new Promise((resolve, reject) => {
     const id = ++msgId;
     pending.set(id, { resolve, reject });
     ws.send(JSON.stringify({ id, method, params }));
@@ -345,16 +374,17 @@ try {
       if (pending.has(id)) { pending.delete(id); reject(new Error(`CDP timeout: ${method}`)); }
     }, 30000);
   });
-  const evalJs = async (expr: string): Promise<any> => {
+  const evalJs = async (expr: string): Promise<unknown> => {
     const r = await send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true });
-    if (r.result?.exceptionDetails) {
+    if (!isRecord(r.result)) return undefined;
+    if (isRecord(r.result.exceptionDetails)) {
       throw new Error(`page JS error: ${JSON.stringify(r.result.exceptionDetails).slice(0, 500)}`);
     }
-    return r.result?.result?.value;
+    return isRecord(r.result.result) ? r.result.result.value : undefined;
   };
-  const waitFor = async (expr: string, label: string, timeoutMs = 30000): Promise<any> => {
+  const waitFor = async (expr: string, label: string, timeoutMs = 30000): Promise<unknown> => {
     const deadline = Date.now() + timeoutMs;
-    let last: any = null;
+    let last: unknown = null;
     while (Date.now() < deadline) {
       last = await evalJs(expr).catch(() => null);
       if (last) return last;
@@ -367,14 +397,22 @@ try {
   await send('Runtime.enable');
   // Capture page JS errors / console errors for diagnosis.
   const pageErrors: string[] = [];
-  ws.addEventListener('message', (ev: any) => {
-    let msg: any;
-    try { msg = JSON.parse(String(ev.data)); } catch { return; }
-    if (msg.method === 'Runtime.exceptionThrown') {
-      pageErrors.push('exception: ' + JSON.stringify(msg.params?.exceptionDetails?.exception?.description || msg.params?.exceptionDetails?.text || msg.params).slice(0, 400));
+  ws.addEventListener('message', (ev: MessageEvent) => {
+    const parsed: unknown = JSON.parse(String(ev.data));
+    if (!isRecord(parsed)) return;
+    const params = isRecord(parsed.params) ? parsed.params : {};
+    if (parsed.method === 'Runtime.exceptionThrown') {
+      const exDetails = isRecord(params.exceptionDetails) ? params.exceptionDetails : null;
+      const exDesc = exDetails && isRecord(exDetails.exception) ? asString(exDetails.exception.description) : '';
+      const desc = exDesc || (exDetails ? asString(exDetails.text) : '') || JSON.stringify(params);
+      pageErrors.push('exception: ' + JSON.stringify(desc).slice(0, 400));
     }
-    if (msg.method === 'Runtime.consoleAPICalled' && msg.params?.type === 'error') {
-      pageErrors.push('console.error: ' + JSON.stringify(msg.params?.args?.map((a: any) => a.value ?? a.description ?? '').join(' ')).slice(0, 400));
+    if (parsed.method === 'Runtime.consoleAPICalled' && asString(params.type) === 'error') {
+      const args = asRecordArray(params.args);
+      pageErrors.push('console.error: ' + JSON.stringify(args.map((a) => {
+        const v = a.value;
+        return typeof v === 'string' ? v : asString(a.description);
+      }).join(' ')).slice(0, 400));
     }
   });
   await send('Emulation.setDeviceMetricsOverride', { width: 360, height: 800, deviceScaleFactor: 2, mobile: true });
@@ -383,15 +421,15 @@ try {
   // profile yet) — wait for the page to settle, then pair via localStorage.
   await waitFor(`document.readyState === 'complete' ? 'loaded' : null`, 'first page load');
   await sleep(1500);
-  const firstPaint = await evalJs(`({ title: document.title, text: document.body.innerText.slice(0, 160), hasDashBtn: !!document.querySelector('[title^="Dashboard"]') })`);
-  console.log(`[e2e] (c) first load: title=${JSON.stringify(firstPaint.title)} hasDashBtn=${firstPaint.hasDashBtn} text=${JSON.stringify(firstPaint.text)}`);
+  const firstPaint = asRecord(await evalJs(`({ title: document.title, text: document.body.innerText.slice(0, 160), hasDashBtn: !!document.querySelector('[title^="Dashboard"]') })`), 'firstPaint');
+  console.log(`[e2e] (c) first load: title=${JSON.stringify(firstPaint.title)} hasDashBtn=${String(asBoolean(firstPaint.hasDashBtn))} text=${JSON.stringify(firstPaint.text)}`);
   // Pair this browser tab (localStorage token; the cookie was set by /pair
   // for fetch, but the lock UI hides only when the token is in localStorage).
   await evalJs(`localStorage.setItem('nexus_server_token', ${JSON.stringify(TEST_TOKEN)}); 'ok'`);
   await send('Page.navigate', { url: `${BASE}/` });
   // Diagnose the reload instead of failing blind: log state while waiting.
   const mountDeadline = Date.now() + 30000;
-  let mounted: any = null;
+  let mounted: unknown = null;
   while (Date.now() < mountDeadline) {
     mounted = await evalJs(`document.querySelector('[title^="Dashboard"]') ? 'mounted' : null`).catch(() => null);
     if (mounted) break;
@@ -406,7 +444,7 @@ try {
   await evalJs(`document.querySelector('[title="Switch Mode"]').click(); 'ok'`);
   await sleep(800);
   const menuViaElClick = await evalJs(`document.body.innerText.includes('SELECT AGENT MODE') ? 'menu-open' : 'menu-closed'`);
-  console.log(`[e2e] (c) control — Switch Mode via el.click(): ${menuViaElClick}`);
+  console.log(`[e2e] (c) control — Switch Mode via el.click(): ${asString(menuViaElClick)}`);
   if (menuViaElClick === 'menu-open') {
     // Close it via the backdrop's own el.click() (same dispatch method).
     await evalJs(`document.querySelector('[aria-label="Close mode menu"]')?.click(); 'ok'`);
@@ -414,14 +452,14 @@ try {
   }
   await evalJs(`document.querySelector('[title^="Dashboard"]').click(); 'ok'`);
   await sleep(1000);
-  const rightAfter = await evalJs(`({ hasDashH3: [...document.querySelectorAll('h3')].some(h => h.textContent === 'Dashboard'), hasUsageBtn: [...document.querySelectorAll('button')].some(b => b.textContent.trim() === 'Usage') })`);
+  const rightAfter = asRecord(await evalJs(`({ hasDashH3: [...document.querySelectorAll('h3')].some(h => h.textContent === 'Dashboard'), hasUsageBtn: [...document.querySelectorAll('button')].some(b => b.textContent.trim() === 'Usage') })`), 'rightAfter');
   console.log(`[e2e] (c) right after click: ${JSON.stringify(rightAfter)}`);
   await waitFor(`[...document.querySelectorAll('h3')].some(h => h.textContent === 'Dashboard') ? 'dashboard-open' : null`, 'dashboard modal');
 
   // Usage tab: per-agent section.
   await evalJs(`[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Usage').click(); 'ok'`);
   await sleep(2000);
-  const usageText: string = await evalJs(`document.body.innerText`);
+  const usageText = asString(await evalJs(`document.body.innerText`));
   for (const s of ['Per-agent tokens', 'planner', 'parallel-coder', 'coder', 'Per-turn history']) {
     assert.ok(usageText.includes(s), `Usage tab must show ${JSON.stringify(s)}`);
   }
@@ -430,24 +468,25 @@ try {
   // Jobs tab: list, then click the finished job -> detail view.
   await evalJs(`[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Jobs').click(); 'ok'`);
   await sleep(2000);
-  const jobsText: string = await evalJs(`document.body.innerText`);
+  const jobsText = asString(await evalJs(`document.body.innerText`));
   assert.ok(jobsText.includes('Build a three-page bakery'), 'Jobs tab must list the finished job');
   await evalJs(`[...document.querySelectorAll('[role="button"]')].find(el => el.textContent.includes('Build a three-page bakery')).click(); 'ok'`);
   await sleep(1000);
-  const detailText: string = await evalJs(`document.body.innerText`);
+  const detailText = asString(await evalJs(`document.body.innerText`));
   for (const s of ['Timeline', 'Queued', 'Started', 'Finished', 'Duration', 'Files changed (4)', 'projects/index.html', 'Tokens by agent', 'Total', 'Open chat', 'Open project']) {
     assert.ok(detailText.includes(s), `Job detail must show ${JSON.stringify(s)}`);
   }
   console.log('[e2e] (c) Job detail shows timeline, duration, 4 files, tokens by agent, Open chat/project');
 
   // 360px: no horizontal overflow.
-  const overflow = await evalJs(`({ sw: document.documentElement.scrollWidth, iw: window.innerWidth })`);
-  assert.ok(overflow.sw <= overflow.iw, `no horizontal overflow at 360px (scrollWidth ${overflow.sw} > innerWidth ${overflow.iw})`);
-  console.log(`[e2e] (c) no horizontal overflow at 360px (scrollWidth=${overflow.sw}, innerWidth=${overflow.iw})`);
+  const overflow = asRecord(await evalJs(`({ sw: document.documentElement.scrollWidth, iw: window.innerWidth })`), 'overflow');
+  assert.ok(asNumber(overflow.sw) <= asNumber(overflow.iw), `no horizontal overflow at 360px (scrollWidth ${String(asNumber(overflow.sw))} > innerWidth ${String(asNumber(overflow.iw))})`);
+  console.log(`[e2e] (c) no horizontal overflow at 360px (scrollWidth=${String(asNumber(overflow.sw))}, innerWidth=${String(asNumber(overflow.iw))})`);
 
   // Screenshots for the record.
   await mkdir('/tmp/paperclip-e2e', { recursive: true });
   const shot = await send('Page.captureScreenshot', { format: 'png' });
+  if (!isRecord(shot.result) || typeof shot.result.data !== 'string') throw new Error('screenshot capture failed');
   await writeFile('/tmp/paperclip-e2e/dashboard-jobs-detail-360.png', Buffer.from(shot.result.data, 'base64'));
   console.log('[e2e] (c) screenshot: /tmp/paperclip-e2e/dashboard-jobs-detail-360.png');
   ws.close();
@@ -457,7 +496,7 @@ try {
 
 console.log('\npaperclip-e2e-proof: ALL PASSED');
 console.log(`  (a) turn usage: planner/coder/parallel-coder recorded, exact stubbed totals, tester 0, $0.00`);
-console.log(`  (b) job ${createdJob.id}: done, files + tokens by agent, duration ${job.finishedAt - job.startedAt}ms`);
+console.log(`  (b) job ${asString(createdJob.id)}: done, files + tokens by agent, duration ${String(asNumber(job.finishedAt) - asNumber(job.startedAt))}ms`);
 console.log('  (c) Dashboard at 360px: per-agent Usage + job detail render, no horizontal overflow');
 console.log(`  temp workspace kept at: ${tmp}`);
 process.exit(0);
