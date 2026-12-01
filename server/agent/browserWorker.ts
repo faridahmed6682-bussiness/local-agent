@@ -25,32 +25,93 @@ export function isWorkerConfigured(): boolean {
   return getWorkerConfig() !== null;
 }
 
+// --- Unknown/JSON narrowing helpers (ESLint strict typing) -----------------
+// Worker responses arrive untyped; these narrow them without `any`.
+
+/** Narrow an `unknown` value to a string-keyed record. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+/** The named string field of an unknown value, or `undefined` when absent / not a string. */
+function strField(value: unknown, key: string): string | undefined {
+  if (!isRecord(value)) return undefined;
+  const field: unknown = value[key];
+  return typeof field === 'string' ? field : undefined;
+}
+
+/** The named number field of an unknown value, or `undefined` when absent / not a number. */
+function numField(value: unknown, key: string): number | undefined {
+  if (!isRecord(value)) return undefined;
+  const field: unknown = value[key];
+  return typeof field === 'number' ? field : undefined;
+}
+
+/** String form of an unknown value for display: strings as-is, numbers/booleans stringified, `Error.message` for errors, anything else ''. */
+function toDisplayString(value: unknown): string {
+  if (!value) return '';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+  if (value instanceof Error) return value.message;
+  return '';
+}
+
+/** Best-effort message text for a caught value: `Error.message`, a `{ message }` object's message, else ''. */
+function errorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (isRecord(error)) return toDisplayString(error.message);
+  return '';
+}
+
+/** The `status` field of a thrown worker error (an Error with `.status` attached), or `undefined`. */
+function errorStatus(error: unknown): unknown {
+  return isRecord(error) ? error.status : undefined;
+}
+
+/** A worker HTTP error: an Error carrying the HTTP status code. */
+interface WorkerHttpError extends Error {
+  status: number;
+}
+
+function httpError(message: string, status: number): WorkerHttpError {
+  const err = new Error(message) as WorkerHttpError;
+  err.status = status;
+  return err;
+}
+
+/** A `HeadersInit` value normalised to a plain string record (a `Headers`
+ * instance / tuple array cannot be spread into an object literal). */
+function toHeaderRecord(headers: HeadersInit | undefined): Record<string, string> {
+  if (!headers) return {};
+  if (headers instanceof Headers) return Object.fromEntries(headers.entries());
+  if (Array.isArray(headers)) return Object.fromEntries(headers);
+  return { ...headers };
+}
+
 async function workerFetch(
   cfg: WorkerConfig,
   baseUrl: string,
   path: string,
   opts: RequestInit = {},
   timeoutMs = 30000,
-): Promise<any> {
+): Promise<unknown> {
   const controller = new AbortController();
   const timer = setTimeout(() => { controller.abort(); }, timeoutMs);
   try {
     const res = await fetch(`${baseUrl}${path}`, {
       ...opts,
-      headers: { 'x-api-key': cfg.apiKey, 'Content-Type': 'application/json', ...(opts.headers || {}) },
+      headers: { 'x-api-key': cfg.apiKey, 'Content-Type': 'application/json', ...toHeaderRecord(opts.headers) },
       signal: controller.signal,
     });
     const text = await res.text();
-    let body: any = text;
+    let body: unknown = text;
     try {
       body = JSON.parse(text);
     } catch {
       // plain-text response
     }
     if (!res.ok) {
-      const err: any = new Error(`Browser worker HTTP ${res.status}: ${text.slice(0, 200)}`);
-      err.status = res.status;
-      throw err;
+      throw httpError(`Browser worker HTTP ${String(res.status)}: ${text.slice(0, 200)}`, res.status);
     }
     return body;
   } finally {
@@ -74,9 +135,7 @@ async function workerFetchBinary(
     });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
-      const err: any = new Error(`Browser worker HTTP ${res.status}: ${text.slice(0, 200)}`);
-      err.status = res.status;
-      throw err;
+      throw httpError(`Browser worker HTTP ${String(res.status)}: ${text.slice(0, 200)}`, res.status);
     }
     return Buffer.from(await res.arrayBuffer());
   } finally {
@@ -87,18 +146,17 @@ async function workerFetchBinary(
 /** The worker pool holds 4 browser contexts total. When it is full, the
  * worker refuses with 429 + a BN+EN message ("4 browsers already running").
  * That message reaches the site through workerFetch (err.status = 429). */
-export function isPoolFullError(err: any): boolean {
-  const msg = String(err?.message || '');
-  return err?.status === 429 && /4 browsers already running|already running/i.test(msg);
+export function isPoolFullError(err: unknown): boolean {
+  const msg = errorMessage(err);
+  return errorStatus(err) === 429 && /4 browsers already running|already running/i.test(msg);
 }
 
 /** Pool-full errors get one actionable line appended: the 4-context pool is
  * full because live browser tabs are open — close one first, then retry. */
-export function withPoolFullHint(err: any): Error {
+export function withPoolFullHint(err: unknown): Error {
   if (!isPoolFullError(err)) return err instanceof Error ? err : new Error(String(err));
-  const e: any = new Error(`${err.message} — the 4-context pool is full because live browser tabs are open; close a live tab in the Browser tab first, then retry.`);
-  e.status = err.status;
-  return e;
+  const message = errorMessage(err);
+  return httpError(`${message} — the 4-context pool is full because live browser tabs are open; close a live tab in the Browser tab first, then retry.`, 429);
 }
 
 /** POST /api/browse {task, url?} — returns the worker's summary/result text. */
@@ -109,8 +167,8 @@ export async function runBrowseTask(task: string, url?: string): Promise<string>
     method: 'POST',
     body: JSON.stringify({ task, ...(url ? { url } : {}) }),
   }, 180000);
-  const text = body?.result || body?.summary || body?.text || (typeof body === 'string' ? body : '');
-  return String(text || '').slice(0, 6000);
+  const text = strField(body, 'result') || strField(body, 'summary') || strField(body, 'text') || (typeof body === 'string' ? body : '');
+  return text.slice(0, 6000);
 }
 
 export interface BrowseJobInput {
@@ -155,23 +213,23 @@ export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSeconda
   if (!input.url) throw new Error('browse_job requires a url.');
   const base = opts?.preferSecondary && cfg.secondaryUrl ? cfg.secondaryUrl : cfg.primaryUrl;
   // Flat top-level JSON body — never wrapped in `params`.
-  let created: any;
+  let created: unknown;
   try {
     created = await workerFetch(cfg, base, '/api/job', {
       method: 'POST',
       body: JSON.stringify({ type: input.type || 'read', ...input }),
     }, 30000);
-  } catch (err: any) {
+  } catch (err: unknown) {
     // Pool full (4 live tabs open): surface the close-a-tab guidance
     // instead of a bare worker 429 — the job needs a free context.
     throw withPoolFullHint(err);
   }
-  const jobId = created?.jobId || created?.id || '';
+  const jobId = strField(created, 'jobId') || strField(created, 'id') || '';
   if (!jobId) throw new Error('Browser worker did not return a job id.');
   const deadline = Date.now() + 10 * 60 * 1000;
   const MAX_CONSECUTIVE_TRANSPORT_ERRORS = 5;
   let consecutiveErrors = 0;
-  let last: any = {};
+  let last: unknown = {};
   while (Date.now() < deadline) {
     if (opts?.isCancelled?.()) {
       return { jobId, workerUrl: base, status: 'cancelled', error: 'Cancelled by the user.' };
@@ -183,23 +241,23 @@ export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSeconda
     try {
       last = await workerFetch(cfg, base, `/api/job/${encodeURIComponent(jobId)}`, {}, 30000);
       consecutiveErrors = 0;
-    } catch (err: any) {
+    } catch (err: unknown) {
       // Transport error: a few are tolerated (Render free sleeps, worker
       // restarts), but a dead worker must fail fast instead of hanging
       // the turn for the full 10 minutes.
       consecutiveErrors++;
       if (consecutiveErrors >= MAX_CONSECUTIVE_TRANSPORT_ERRORS) {
-        return { jobId, workerUrl: base, status: 'error', error: `Browser worker unreachable after ${consecutiveErrors} consecutive poll failures: ${String(err?.message || err).slice(0, 200)}` };
+        return { jobId, workerUrl: base, status: 'error', error: `Browser worker unreachable after ${String(consecutiveErrors)} consecutive poll failures: ${errorMessage(err) || String(err)}`.slice(0, 200) };
       }
       continue;
     }
-    const status = String(last?.status || '').toLowerCase();
+    const status = (strField(last, 'status') ?? '').toLowerCase();
     if (TERMINAL_OK.has(status)) {
-      const result = last?.result;
+      const result: unknown = isRecord(last) ? last.result : undefined;
       return { jobId, workerUrl: base, status, result: typeof result === 'string' ? result.slice(0, 4000) : JSON.stringify(result ?? '').slice(0, 4000) };
     }
     if (TERMINAL_FAIL.has(status)) {
-      return { jobId, workerUrl: base, status, error: String(last?.error || 'Job failed').slice(0, 300) };
+      return { jobId, workerUrl: base, status, error: ((isRecord(last) ? toDisplayString(last.error) : '') || 'Job failed').slice(0, 300) };
     }
     if (NEEDS_USER.has(status)) {
       return {
@@ -217,20 +275,20 @@ export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSeconda
 export async function getScreenshot(url: string, selector?: string): Promise<{ jpegBase64: string; width?: number; height?: number }> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
-  let body: any;
+  let body: unknown;
   try {
     body = await workerFetch(cfg, cfg.primaryUrl, '/api/screenshot', {
       method: 'POST',
       body: JSON.stringify({ url, ...(selector ? { selector } : {}) }),
     }, 60000);
-  } catch (err: any) {
+  } catch (err: unknown) {
     // Pool full (4 live tabs open): the screenshot needs a free context —
     // tell the caller to close a live tab first.
     throw withPoolFullHint(err);
   }
-  const jpegBase64 = body?.jpegBase64 || body?.jpeg || body?.image || '';
+  const jpegBase64 = strField(body, 'jpegBase64') || strField(body, 'jpeg') || strField(body, 'image') || '';
   if (!jpegBase64) throw new Error('Browser worker returned no screenshot (the worker may not expose /api/screenshot).');
-  return { jpegBase64, width: body?.width, height: body?.height };
+  return { jpegBase64, width: numField(body, 'width'), height: numField(body, 'height') };
 }
 
 /** POST /api/job/:id/resume {cookies} — resume a paused job after the user solved a challenge.
@@ -285,7 +343,7 @@ export async function startLiveSession(
 ): Promise<LiveSessionInfo> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
-  let body: any;
+  let body: unknown;
   try {
     body = await workerFetch(cfg, cfg.primaryUrl, '/api/live/start', {
       method: 'POST',
@@ -295,22 +353,22 @@ export async function startLiveSession(
         ...(opts?.height ? { height: opts.height } : {}),
       }),
     }, 30000);
-  } catch (err: any) {
+  } catch (err: unknown) {
     // Pool full: a 5th tab has no context — the caller turns this into
     // the "close a tab first" message for the user/agent.
     throw withPoolFullHint(err);
   }
-  const id = body?.sessionId || body?.id || '';
+  const id = strField(body, 'sessionId') || strField(body, 'id') || '';
   if (!id) throw new Error('Browser worker did not return a live session id.');
-  return { id, url: body?.url || url, width: body?.width, height: body?.height, paused: Boolean(body?.paused) };
+  return { id, url: strField(body, 'url') || url, width: numField(body, 'width'), height: numField(body, 'height'), paused: isRecord(body) ? Boolean(body.paused) : false };
 }
 
 /** POST /api/live/:id/action {action, ...payload} — goto / pause / resume / etc. */
 export async function liveAction(
   sessionId: string,
   action: string,
-  payload?: Record<string, any>,
-): Promise<any> {
+  payload?: Record<string, unknown>,
+): Promise<unknown> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('liveAction needs a session id.');
@@ -331,13 +389,13 @@ export async function liveAction(
  * Scroll without a point defaults to the viewport centre (683, 384). */
 export async function liveInput(
   sessionId: string,
-  event: Record<string, any>,
-): Promise<any> {
+  event: Record<string, unknown>,
+): Promise<unknown> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('liveInput needs a session id.');
-  const ev = event || {};
-  let out: Record<string, any>;
+  const ev = event;
+  let out: Record<string, unknown>;
   if (ev.type === 'click') {
     out = { type: 'mouse', kind: 'click', x: Number(ev.x) || 0, y: Number(ev.y) || 0, button: ev.button || 'left', ...(ev.clickCount ? { clickCount: ev.clickCount } : {}) };
   } else if (ev.type === 'scroll') {
@@ -375,7 +433,7 @@ export async function closeLiveSession(sessionId: string): Promise<boolean> {
 /** Pause/resume a live session (Take over / Give back to agent).
  * Uses the worker's dedicated pause endpoint — the worker's /action
  * switch does NOT accept 'pause'/'resume'. */
-export async function setLiveSessionPaused(sessionId: string, paused: boolean): Promise<any> {
+export async function setLiveSessionPaused(sessionId: string, paused: boolean): Promise<unknown> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('setLiveSessionPaused needs a session id.');
@@ -412,10 +470,10 @@ export async function searchWorkerSites(query: string): Promise<WorkerSearchResu
       method: 'POST',
       body: JSON.stringify({ q }),
     }, 30000);
-    const results = Array.isArray(body?.results) ? body.results : [];
+    const results: unknown[] = isRecord(body) && Array.isArray(body.results) ? body.results : [];
     return results
-      .filter((r: any) => typeof r?.url === 'string' && r.url)
-      .map((r: any) => ({ title: String(r.title || ''), url: String(r.url), snippet: String(r.snippet || '') }));
+      .filter((r: unknown) => isRecord(r) && typeof r.url === 'string' && r.url !== '')
+      .map((r: unknown) => ({ title: strField(r, 'title') ?? '', url: strField(r, 'url') ?? '', snippet: strField(r, 'snippet') ?? '' }));
   } catch {
     return [];
   }
@@ -438,10 +496,13 @@ export interface GoogleCookiesStatus {
   count: number;
 }
 
-function normalizeGoogleCookiesStatus(body: any): GoogleCookiesStatus {
-  const domains = Array.isArray(body?.domains) ? body.domains.map(String) : [];
-  const count = typeof body?.count === 'number' ? body.count : domains.length;
-  return { stored: Boolean(body?.stored ?? count > 0), domains, count };
+function normalizeGoogleCookiesStatus(body: unknown): GoogleCookiesStatus {
+  const domains: string[] = isRecord(body) && Array.isArray(body.domains)
+    ? body.domains.map((domain: unknown) => String(domain))
+    : [];
+  const count = isRecord(body) && typeof body.count === 'number' ? body.count : domains.length;
+  const stored: unknown = isRecord(body) ? body.stored : undefined;
+  return { stored: Boolean(stored ?? count > 0), domains, count };
 }
 
 /** GET /api/live/google-cookies — status only (counts/domains, never values). */
