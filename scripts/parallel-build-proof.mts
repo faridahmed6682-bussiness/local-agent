@@ -15,10 +15,14 @@
 //  9. Cancel before launch -> nothing written, cancelled reported.
 // 10. tryRunParallelBuild runs once per turn (second call for the same session
 //     is a no-op) and merges via the real hook path.
+// 11. Phase 5 project diversity: assignDistinctKeys prefers DISTINCT Gemini
+//     project units — two Gemini keys in one project + one Groq key yields
+//     the Groq key + exactly one of the Gemini keys.
 import assert from 'node:assert';
 import { mkdtemp, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import type { RouterKey } from '../server/router/keys.ts';
 
 // --- Fake keys (obviously not real) ---------------------------------------
 process.env.GEMINI_API_KEYS = 'AIzaFAKEGEMINIONE,AIzaFAKEGEMINITWO,AIzaFAKEGEMINITHREE';
@@ -74,6 +78,7 @@ globalThis.fetch = (async (input: any, init?: any) => {
 const { splitPlanIntoParts, assignDistinctKeys, runParallelCoders, parseCoderOutput, tryRunParallelBuild, clearParallelBuildForSession } =
   await import('../server/agent/parallelBuild.ts');
 const { listRouterKeys } = await import('../server/router/keys.ts');
+const { setProjectId } = await import('../server/agent/keyState.ts');
 const { routeChatCompletion } = await import('../server/router/index.ts');
 const { refreshCatalog } = await import('../server/agent/modelChain.ts');
 
@@ -275,6 +280,29 @@ ok('second call in the same turn is a no-op (once-per-turn guard)', () => {
   assert.equal(hookAgain, null);
 });
 clearParallelBuildForSession('parallel-proof-hook');
+
+// 11. Phase 5 project diversity ----------------------------------------------
+// NOTE: this script chdir'd into a mkdtemp dir BEFORE importing the server
+// modules, and keyState/keys resolve data/key-state.json from process.cwd()
+// at import time — so the labels set here live only under that throwaway
+// tmp dir and can never touch real state. They are still removed below so
+// the tmp pool is left clean.
+await setProjectId('gemini', 'AIzaFAKEGEMINIONE', 'proj-shared');
+await setProjectId('gemini', 'AIzaFAKEGEMINITWO', 'proj-shared');
+const diverse = await assignDistinctKeys(2);
+ok('assignDistinctKeys(2) prefers distinct project units (same-project Gemini + Groq -> Groq + one Gemini)', () => {
+  assert.equal(diverse.length, 2, `expected 2 keys, got ${String(diverse.length)}`);
+  const geminiPicked = diverse.filter((k: RouterKey) => k.provider === 'gemini');
+  const groqPicked = diverse.filter((k: RouterKey) => k.provider === 'groq');
+  assert.equal(geminiPicked.length, 1, `expected exactly one Gemini key, got ${String(geminiPicked.length)}`);
+  assert.equal(groqPicked.length, 1, `expected exactly one Groq key, got ${String(groqPicked.length)}`);
+  assert.ok(geminiPicked[0].key === 'AIzaFAKEGEMINIONE' || geminiPicked[0].key === 'AIzaFAKEGEMINITWO',
+    'Gemini pick must be one of the two same-project keys');
+  assert.equal(groqPicked[0].key, 'gsk_FAKEGROQONE', `expected the Groq key, got ${groqPicked[0].key}`);
+  console.log('  diverse keys:', diverse.map((k: RouterKey) => `${k.provider}:${k.id}`).join(' | '));
+});
+await setProjectId('gemini', 'AIzaFAKEGEMINIONE', undefined);
+await setProjectId('gemini', 'AIzaFAKEGEMINITWO', undefined);
 
 globalThis.fetch = realFetch;
 console.log(`\nparallel-build-proof: ${passed} passed`);

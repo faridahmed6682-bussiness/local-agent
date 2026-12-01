@@ -38,6 +38,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { chatOnce, cheapChain } from './llmClient.ts';
 import { listRouterKeys, type RouterKey, type RouterProvider } from '../router/keys.ts';
+import { keyFingerprint } from './keyState.ts';
 import { executeServerTool, type ToolExecutionContext } from './geminiService.ts';
 import { deployHtmlFile } from './websiteDeployer.ts';
 import { addLlmStep, costTierOfModel, estimateTokens, type TurnUsage } from './usage.ts';
@@ -210,6 +211,17 @@ export function splitPlanIntoParts(planText: string, maxParts: number = PARALLEL
  * keys (no cooldown) before cooling-down ones, so each pick prefers a
  * healthy key. Returns fewer keys than parts when the pool is short — the
  * caller caps the parts to the keys (minimum 2, else serial).
+ *
+ * Phase 5: for Gemini, prefer DISTINCT project units — two keys in one
+ * Google Cloud project share one 500/day budget, so giving two workers
+ * keys from the same project burns the same budget twice. A Gemini key
+ * whose project unit is already assigned is skipped when another key in
+ * that provider's list still has a fresh unit; when no fresh unit is
+ * left, the same-unit key is taken as a fallback (parallel on a shared
+ * project still beats going serial). Groq (org-wide) and OpenRouter
+ * (account-wide) quotas are shared across all keys, so the rule is
+ * Gemini-only. An unlabeled key is its own unit
+ * (`key:<fingerprint>`), so unlabeled keys never block each other.
  */
 export async function assignDistinctKeys(partCount: number): Promise<RouterKey[]> {
   const providers: RouterProvider[] = ['gemini', 'groq', 'openrouter'];
@@ -221,15 +233,28 @@ export async function assignDistinctKeys(partCount: number): Promise<RouterKey[]
   }
   const assigned: RouterKey[] = [];
   const seen = new Set<string>();
+  const usedUnits = new Set<string>();
   let round = 0;
   while (assigned.length < partCount) {
     let progressed = false;
-    for (const list of perProvider) {
+    for (let pi = 0; pi < perProvider.length; pi++) {
       if (assigned.length >= partCount) break;
-      const k = list[round];
-      if (k && !seen.has(k.id)) {
-        seen.add(k.id);
-        assigned.push(k);
+      const list = perProvider[pi];
+      const provider = providers[pi];
+      let pick: RouterKey | undefined;
+      let fallback: RouterKey | undefined;
+      for (const k of list.slice(round)) {
+        if (seen.has(k.id)) continue;
+        if (provider !== 'gemini') { pick = k; break; }
+        const unit = routerKeyUnit(k);
+        if (!usedUnits.has(unit)) { pick = k; break; }
+        fallback ??= k;
+      }
+      const chosen = pick ?? fallback;
+      if (chosen) {
+        seen.add(chosen.id);
+        if (provider === 'gemini') usedUnits.add(routerKeyUnit(chosen));
+        assigned.push(chosen);
         progressed = true;
       }
     }
@@ -237,6 +262,12 @@ export async function assignDistinctKeys(partCount: number): Promise<RouterKey[]
     round++;
   }
   return assigned;
+}
+
+/** Phase 5 project unit of a router key: `project:<id>` for a labelled
+ * key, `key:<fingerprint>` for an unlabeled key (its own unit). */
+function routerKeyUnit(k: RouterKey): string {
+  return k.projectId ? `project:${k.projectId}` : `key:${keyFingerprint(k.key)}`;
 }
 
 // ---------------------------------------------------------------------------

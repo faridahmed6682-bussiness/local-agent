@@ -26,7 +26,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
 import { classifyRateLimit, limitLabel, parseRetryAfter, type RateLimitKind } from '../agent/modelChain.ts';
-import { disableKey, getKeyState, isKeyOverDailyBudget, recordKeyFailure, recordKeySuccess, INVALID_KEY_MESSAGE, type KeyStateView } from '../agent/keyState.ts';
+import { disableKey, getKeyState, isKeyOverDailyBudget, isProjectOverDailyBudget, recordKeyFailure, recordKeySuccess, setProjectId, INVALID_KEY_MESSAGE, type KeyStateView } from '../agent/keyState.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const KEYS_FILE = path.join(DATA_DIR, 'router-keys.json');
@@ -51,6 +51,11 @@ export interface RouterKey {
    * does not re-enable a disabled key. */
   invalidKey?: boolean;
   uses: number;
+  /** Phase 5: the Gemini project this key belongs to (user-supplied label,
+   * stored on the dashboard entry and in the unified key-state store).
+   * Keys in one project share one 500/day Gemini budget; an unlabeled key
+   * is its own project unit. Env keys have no label. */
+  projectId?: string;
 }
 
 export interface RouterKeyStatus {
@@ -222,7 +227,7 @@ function parseEnvList(value: string | undefined): string[] {
 async function doLoadKeys(): Promise<void> {
   const next: RouterKey[] = [];
   const seen = new Set<string>();
-  const add = (provider: RouterProvider, key: string, source: 'env' | 'dashboard', id?: string) => {
+  const add = (provider: RouterProvider, key: string, source: 'env' | 'dashboard', id?: string, projectId?: string) => {
     if (!key || seen.has(key)) return;
     seen.add(key);
     next.push({
@@ -233,6 +238,7 @@ async function doLoadKeys(): Promise<void> {
       source,
       cooldownUntil: 0,
       uses: 0,
+      projectId,
     });
   };
   for (const k of parseEnvList(process.env.GEMINI_API_KEYS)) add('gemini', k, 'env');
@@ -243,9 +249,9 @@ async function doLoadKeys(): Promise<void> {
   if (process.env.OPENROUTER_API_KEY) add('openrouter', process.env.OPENROUTER_API_KEY, 'env');
   try {
     const raw = await fs.readFile(KEYS_FILE, 'utf-8');
-    let stored: Array<{ id: string; provider: RouterProvider; key: string }> | null = null;
+    let stored: Array<{ id: string; provider: RouterProvider; key: string; projectId?: string }> | null = null;
     try {
-      const parsed = JSON.parse(raw) as Array<{ id: string; provider: RouterProvider; key: string }>;
+      const parsed = JSON.parse(raw) as Array<{ id: string; provider: RouterProvider; key: string; projectId?: string }>;
       if (!Array.isArray(parsed)) throw new Error('router-keys.json is not an array');
       stored = parsed;
     } catch (parseErr) {
@@ -259,9 +265,19 @@ async function doLoadKeys(): Promise<void> {
       stored = [];
     }
     for (const s of stored || []) {
-      if (s?.key && s?.provider) add(s.provider, s.key, 'dashboard', s.id);
+      if (s?.key && s?.provider) add(s.provider, s.key, 'dashboard', s.id, typeof s.projectId === 'string' ? s.projectId : undefined);
     }
   } catch { /* no dashboard keys yet */ }
+  // Phase 5: a dashboard key's stored project label is pushed into the
+  // unified store on load — only when a label is present. A dashboard
+  // entry WITHOUT a label never deletes a label (setProjectId is only
+  // ever called with a label here), so a label set another way survives
+  // a restart even if the dashboard entry was saved before labels existed.
+  for (const k of next) {
+    if (k.source === 'dashboard' && k.projectId) {
+      await setProjectId(k.provider, k.key, k.projectId).catch((e: unknown) => { console.error('[router-keys] Failed to persist project label:', e); });
+    }
+  }
   // Phase 2: rehydrate each pool key's runtime state from the unified
   // persisted store — a key parked until midnight Pacific (or 24 h for an
   // invalid key) stays parked after a restart instead of coming back live.
@@ -279,15 +295,20 @@ async function doLoadKeys(): Promise<void> {
 
 async function saveDashboardKeys(): Promise<void> {
   await fs.mkdir(DATA_DIR, { recursive: true });
-  const stored = keys.filter((k) => k.source === 'dashboard').map((k) => ({ id: k.id, provider: k.provider, key: k.key }));
+  const stored = keys.filter((k) => k.source === 'dashboard').map((k) => ({
+    id: k.id, provider: k.provider, key: k.key, ...(k.projectId ? { projectId: k.projectId } : {}),
+  }));
   // LOW bug (silent write failure): the old code swallowed write errors
   // (`.catch(() => {})`), so addRouterKey reported success while the key
   // was never persisted. Let the error propagate to the caller.
   await fs.writeFile(KEYS_FILE, JSON.stringify(stored, null, 2), 'utf-8');
 }
 
-/** Add a provider key from the dashboard. Returns the key id (never the value). */
-export async function addRouterKey(provider: RouterProvider, key: string): Promise<{ id: string }> {
+/** Add a provider key from the dashboard. Returns the key id (never the value).
+ * Phase 5: an optional Gemini project label is stored on the dashboard
+ * entry (data/router-keys.json) and pushed into the unified store right
+ * away, so the label is live immediately — not only after a restart. */
+export async function addRouterKey(provider: RouterProvider, key: string, projectId?: string): Promise<{ id: string }> {
   await loadKeys();
   const clean = (key || '').trim();
   if (!clean) throw new Error('Key is empty.');
@@ -295,9 +316,13 @@ export async function addRouterKey(provider: RouterProvider, key: string): Promi
   // The same value in the synced secrets pool is the same key — don't add
   // a second copy of it to the router pool.
   if ((await readSecretsPool()).some((k) => k.apiKey === clean)) throw new Error('This key is already in the pool.');
+  const cleanLabel = (projectId || '').trim() || undefined;
   const id = `dashboard-${provider}-${Date.now().toString(36)}`;
-  keys.push({ id, provider, name: `${provider} key (dashboard)`, key: clean, source: 'dashboard', cooldownUntil: 0, uses: 0 });
+  keys.push({ id, provider, name: `${provider} key (dashboard)`, key: clean, source: 'dashboard', cooldownUntil: 0, uses: 0, projectId: cleanLabel });
   await saveDashboardKeys();
+  if (cleanLabel) {
+    await setProjectId(provider, clean, cleanLabel).catch((e: unknown) => { console.error('[router-keys] Failed to persist project label:', e); });
+  }
   return { id };
 }
 
@@ -359,24 +384,41 @@ export async function listRouterKeys(provider: RouterProvider): Promise<RouterKe
       uses: overlay.uses,
     });
   }
-  // Phase 3: pre-send daily budget — drop keys at/over their provider's
-  // daily budget BEFORE the sort, so neither routeChatCompletion's inner
-  // key loop nor parallelBuild's key assignment can send on them. The
-  // check reads the persisted store (isKeyOverDailyBudget), not the
-  // in-memory `uses` counters, so it survives restarts and sees uses from
-  // every pool (router, secrets, orchestrator) for the same key value.
-  // A provider whose only keys are over budget reads as keyless here, so
-  // the chain drops its models instead of burning attempts on dead keys.
+  // Phase 3 (updated Phase 5): pre-send daily budget — drop keys at/over
+  // their provider's daily budget BEFORE the sort, so neither
+  // routeChatCompletion's inner key loop nor parallelBuild's key
+  // assignment can send on them. The check reads the persisted store,
+  // not the in-memory `uses` counters, so it survives restarts and sees
+  // uses from every pool (router, secrets, orchestrator) for the same
+  // key value. A provider whose only keys are over budget reads as
+  // keyless here, so the chain drops its models instead of burning
+  // attempts on dead keys.
+  //
+  // Phase 5: for Gemini the check is per PROJECT, not per key
+  // (isProjectOverDailyBudget) — Google's quota is per project, so two
+  // keys in one project share one 500/day budget and the PROJECT total
+  // decides. An unlabeled key is its own project unit, so the project
+  // check subsumes the per-key check for Gemini. Groq (org-wide) and
+  // OpenRouter (account-wide) quotas are shared across ALL keys, so
+  // project grouping does not apply to them and they keep the per-key
+  // check (Phase 3), which stops the worst case — one key hammered past
+  // the whole budget alone.
+  //
   // Phase 4A: also drop keys disabled by a 401 (router-side permanent
   // disable) — the check reads the persisted store (getKeyState), so it
   // survives restarts. Do NOT use isKeyUsable here: it is also false
   // for any key whose park hasn't expired, which would silently drop
-  // all cooldown-parked keys from selection.
+  // all cooldown-parked keys from selection. The same getKeyState call
+  // also supplies the Phase 5 project label for the returned RouterKey.
   const selectable: RouterKey[] = [];
   for (const k of out) {
-    if (await isKeyOverDailyBudget(k.provider, k.key)) continue;
+    const overBudget = k.provider === 'gemini'
+      ? await isProjectOverDailyBudget(k.provider, k.key)
+      : await isKeyOverDailyBudget(k.provider, k.key);
+    if (overBudget) continue;
     const state = await getKeyState(k.provider, k.key).catch(() => null);
     if (state?.status === 'disabled') continue;
+    if (state?.projectId) k.projectId = state.projectId;
     selectable.push(k);
   }
   selectable.sort((a, b) => (a.cooldownUntil > now ? 1 : 0) - (b.cooldownUntil > now ? 1 : 0) || a.uses - b.uses);

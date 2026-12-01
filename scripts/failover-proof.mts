@@ -68,6 +68,29 @@ async function restoreKeyStateBackup(): Promise<void> {
   } catch { /* best-effort cleanup */ }
 }
 
+// --- router-keys backup (Phase 5 tests) -------------------------------------
+// The Phase 5 tests add fake dashboard keys via addRouterKey, which writes
+// data/router-keys.json (the real file may hold real keys). Back it up up
+// front and restore at the end so the proof never leaves fake keys behind
+// — or clobbers the real dashboard key list.
+const ROUTER_KEYS_PATH = path.resolve(process.cwd(), 'data/router-keys.json');
+let routerKeysBackup: Buffer | null = null;
+let routerKeysExisted = false;
+try {
+  routerKeysBackup = await fs.readFile(ROUTER_KEYS_PATH);
+  routerKeysExisted = true;
+} catch { /* no router-keys file yet */ }
+async function restoreRouterKeysBackup(): Promise<void> {
+  try {
+    if (routerKeysExisted && routerKeysBackup) {
+      await fs.mkdir(KEY_STATE_DIR, { recursive: true });
+      await fs.writeFile(ROUTER_KEYS_PATH, routerKeysBackup);
+    } else {
+      await fs.rm(ROUTER_KEYS_PATH, { force: true });
+    }
+  } catch { /* best-effort cleanup */ }
+}
+
 // --- Fake keys (obviously not real) ---------------------------------------
 process.env.GEMINI_API_KEYS = 'AIzaFAKEKEYONE,AIzaFAKEKEYTWO';
 process.env.GROQ_API_KEYS = 'gsk_FAKEGROQKEY';
@@ -131,7 +154,7 @@ globalThis.fetch = (async (input: any, init?: any) => {
 const { refreshCatalog, getChainForTask, nextAfterFailure, isModelExcluded, nextMidnightPacificMs } =
   await import('../server/agent/modelChain.ts');
 const { routeChatCompletion } = await import('../server/router/index.ts');
-const { recordRouterKeyFailure, listRouterKeys, routerKeyStatus, hasAnyRouterKey, NO_PROVIDER_KEYS_CODE } =
+const { recordRouterKeyFailure, listRouterKeys, routerKeyStatus, hasAnyRouterKey, addRouterKey, removeRouterKey, NO_PROVIDER_KEYS_CODE } =
   await import('../server/router/keys.ts');
 const { parseJsonSafe, SERVER_WAKING_MESSAGE } =
   await import('../src/components/SecretsModal.tsx');
@@ -140,6 +163,7 @@ const {
   getKeyState, listKeyStates, isKeyUsable,
   recordKeySuccess: ksSuccess, recordKeyFailure: ksFailure,
   disableKey, enableKey,
+  setProjectId, getProjectId, projectUsesToday,
   resetKeyStateCacheForTests, keyFingerprint,
   dailyBudgetFor, isOverDailyBudget, isKeyOverDailyBudget, pacificDayString,
 } = await import('../server/agent/keyState.ts');
@@ -366,7 +390,7 @@ try {
   // recordKeySuccess calls would be 500 atomic file writes — then drop
   // the in-memory cache so the next read reloads from disk. Reads the
   // current file first so earlier fake entries survive.
-  async function setUsesToday(provider: string, apiKey: string, usesToday: number, dayBucket?: string): Promise<void> {
+  async function setUsesToday(provider: string, apiKey: string, usesToday: number, dayBucket?: string, projectId?: string): Promise<void> {
     const bucket = dayBucket ?? pacificDayString();
     let file: { version: 1; entries: Record<string, unknown> } = { version: 1, entries: {} };
     try {
@@ -380,6 +404,7 @@ try {
       lastError: null, lastSuccessAt: now, lastUsedAt: now,
       totalRequests: usesToday, usesToday, dayBucket: bucket,
       consecutiveFailures: 0, disabledReason: null, firstSeenAt: now,
+      ...(projectId ? { projectId } : {}),
     };
     await fs.writeFile(KEY_STATE_PATH, JSON.stringify(file, null, 2), 'utf-8');
     resetKeyStateCacheForTests();
@@ -495,6 +520,11 @@ try {
 
   // 22. Restart: over-budget state on disk still skips the key on both
   // paths after the in-memory cache is dropped.
+  // 23. Phase 4 gate fix: an all-disabled pool fails the no-key gate.
+  // 24-26. Project-unit budgets (failover Phase 5, router side): two Gemini
+  //     keys in one project share one 500/day budget (combined uses decide,
+  //     both skipped); unlabeled keys are distinct units; a project label
+  //     survives a simulated restart and shows on the RouterKey.
   await setUsesToday('gemini', 'AIzaFAKEKEYONE', 500);
   await setUsesToday('gemini', KS_P3_RESTART, 500);
   assert.equal(await isKeyOverDailyBudget('gemini', 'AIzaFAKEKEYONE'), true);
@@ -537,8 +567,75 @@ try {
   ok('gate: re-enabling one key passes hasAnyRouterKey again', () => {
     assert.equal(gateOneLive, true, 'one live key must pass the gate');
   });
+
+  // 24-26. Project-unit budgets (failover Phase 5, router side) -----------
+  // Fake dashboard keys, added via addRouterKey with project labels (the
+  // router-keys.json backup at the top of this script is restored in the
+  // finally below, and the keys are removed again at the end of test 26).
+  const P5_SAME_A = 'AIzaFAKEKEYP5SAMEA';
+  const P5_SAME_B = 'AIzaFAKEKEYP5SAMEB';
+  const P5_DIFF = 'AIzaFAKEKEYP5DIFF';
+  const P5_UNLAB_A = 'AIzaFAKEKEYP5UNLABA';
+  const P5_UNLAB_B = 'AIzaFAKEKEYP5UNLABB';
+  const P5_LABEL = 'AIzaFAKEKEYP5LABEL';
+  const p5Ids: string[] = [];
+
+  // 24. Two Gemini keys in ONE project share one 500/day budget: 300 + 200
+  // combined uses = 500, so BOTH are skipped by listRouterKeys even though
+  // neither key alone is at budget; a third key in a different project,
+  // under budget, stays selectable.
+  p5Ids.push((await addRouterKey('gemini', P5_SAME_A, 'proj-alpha')).id);
+  p5Ids.push((await addRouterKey('gemini', P5_SAME_B, 'proj-alpha')).id);
+  p5Ids.push((await addRouterKey('gemini', P5_DIFF, 'proj-beta')).id);
+  await setUsesToday('gemini', P5_SAME_A, 300, undefined, 'proj-alpha');
+  await setUsesToday('gemini', P5_SAME_B, 200, undefined, 'proj-alpha');
+  await setUsesToday('gemini', P5_DIFF, 10, undefined, 'proj-beta');
+  const p5Combined = await projectUsesToday('gemini', P5_SAME_A);
+  const p5CombinedB = await projectUsesToday('gemini', P5_SAME_B);
+  const p5Gemini = await listRouterKeys('gemini');
+  ok('projectBudget: two keys in one project at 300+200 combined are BOTH skipped', () => {
+    assert.equal(p5Combined, 500, `expected project total 500 for key A, got ${String(p5Combined)}`);
+    assert.equal(p5CombinedB, 500, `expected project total 500 for key B, got ${String(p5CombinedB)}`);
+    assert.ok(!p5Gemini.some((k) => k.key === P5_SAME_A), 'proj-alpha key A at combined 500 must be skipped');
+    assert.ok(!p5Gemini.some((k) => k.key === P5_SAME_B), 'proj-alpha key B at combined 500 must be skipped');
+    assert.ok(p5Gemini.some((k) => k.key === P5_DIFF), 'proj-beta key under budget must stay');
+  });
+
+  // 25. Unlabeled keys are distinct units: one at 500 does not block the
+  // other (each unlabeled key is its own project unit).
+  p5Ids.push((await addRouterKey('gemini', P5_UNLAB_A)).id);
+  p5Ids.push((await addRouterKey('gemini', P5_UNLAB_B)).id);
+  await setUsesToday('gemini', P5_UNLAB_A, 500);
+  await setUsesToday('gemini', P5_UNLAB_B, 0);
+  const p5UnlabAUses = await projectUsesToday('gemini', P5_UNLAB_A);
+  const p5UnlabBUses = await projectUsesToday('gemini', P5_UNLAB_B);
+  const p5Unlab = await listRouterKeys('gemini');
+  ok('projectBudget: unlabeled keys are distinct units (500 on one does not block the other)', () => {
+    assert.equal(p5UnlabAUses, 500, `expected 500 uses for the unlabeled key at budget, got ${String(p5UnlabAUses)}`);
+    assert.equal(p5UnlabBUses, 0, `expected 0 uses for the other unlabeled key, got ${String(p5UnlabBUses)}`);
+    assert.ok(!p5Unlab.some((k) => k.key === P5_UNLAB_A), 'unlabeled key at 500 must be skipped');
+    assert.ok(p5Unlab.some((k) => k.key === P5_UNLAB_B), 'unlabeled key at 0 must stay');
+  });
+
+  // 26. A project label survives a simulated restart and shows on the
+  // RouterKey (listRouterKeys populates projectId from the unified store).
+  p5Ids.push((await addRouterKey('gemini', P5_LABEL, 'proj-gamma')).id);
+  // Label via the contract function directly, then a simulated restart.
+  await setProjectId('gemini', P5_LABEL, 'proj-gamma');
+  const p5LabelBefore = await getProjectId('gemini', P5_LABEL);
+  resetKeyStateCacheForTests(); // simulated restart: drop the in-memory cache
+  const p5LabelAfter = await getProjectId('gemini', P5_LABEL);
+  const p5LabelKey = (await listRouterKeys('gemini')).find((k) => k.key === P5_LABEL);
+  ok('projectBudget: project label survives a simulated restart and shows on the RouterKey', () => {
+    assert.equal(p5LabelBefore, 'proj-gamma', `expected label proj-gamma before restart, got ${String(p5LabelBefore)}`);
+    assert.equal(p5LabelAfter, 'proj-gamma', `label must survive a reload from disk, got ${String(p5LabelAfter)}`);
+    assert.ok(p5LabelKey, 'expected the labelled key in the router pool');
+    assert.equal(p5LabelKey.projectId, 'proj-gamma', `RouterKey must carry its project label, got ${String(p5LabelKey.projectId)}`);
+  });
+  for (const id of p5Ids) await removeRouterKey(id);
 } finally {
   await restoreKeyStateBackup();
+  await restoreRouterKeysBackup();
 }
 
 globalThis.fetch = realFetch;
