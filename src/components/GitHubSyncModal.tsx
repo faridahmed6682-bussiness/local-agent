@@ -1,14 +1,68 @@
 import React, { useState, useEffect } from 'react';
-import { X, Github, CheckCircle, AlertCircle, Loader2, RefreshCw, GitCommit, ExternalLink } from 'lucide-react';
+import { X, Github, CheckCircle, AlertCircle, Loader2, GitCommit } from 'lucide-react';
 
 interface GitHubSyncModalProps {
   isOpen: boolean;
   onClose: () => void;
 }
 
+interface GitHubUser {
+  login: string;
+  name?: string | null;
+  avatar_url?: string;
+}
+
+// ---- Unknown-JSON narrowing helpers -------------------------------------
+// fetch().json() returns `any`; every access below goes through these
+// guards so a malformed payload degrades to an error message / null instead
+// of an unsafe value flowing into state and the UI. (Same helpers as
+// Dashboard.tsx.)
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function errorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'string') return err;
+  return 'Unknown error';
+}
+
+// Error string from an unknown JSON payload, or `fallback` when absent.
+function errorField(data: unknown, fallback: string): string {
+  return isRecord(data) ? asString(data.error) || fallback : fallback;
+}
+
+// The live server returns the authenticated user as separate scalar fields
+// (`user`: login string, `name`, `avatar`) — not a user object — so build
+// the GitHubUser the UI renders from those fields. A user object is also
+// accepted, so either wire shape works.
+function toGitHubUser(value: unknown): GitHubUser | null {
+  if (!isRecord(value)) return null;
+  const userField = value.user;
+  if (typeof userField === 'string') {
+    return {
+      login: userField,
+      name: asString(value.name) ?? null,
+      avatar_url: asString(value.avatar),
+    };
+  }
+  if (isRecord(userField) && typeof userField.login === 'string') {
+    return {
+      login: userField.login,
+      name: asString(userField.name) ?? null,
+      avatar_url: asString(userField.avatar_url),
+    };
+  }
+  return null;
+}
+
 export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({ isOpen, onClose }) => {
   const [token, setToken] = useState('');
-  const [user, setUser] = useState<any>(null);
+  const [user, setUser] = useState<GitHubUser | null>(null);
   const [repo, setRepo] = useState('');
   const [commitMessage, setCommitMessage] = useState('feat: update project via Nexus AI');
   const [isLoading, setIsLoading] = useState(false);
@@ -18,11 +72,12 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({ isOpen, onClos
   useEffect(() => {
     if (isOpen) {
       fetch('/api/github/status')
-        .then(res => res.json())
+        .then((res): Promise<unknown> => res.json())
         .then(data => {
-          if (data.configured) {
-            setUser(data.user);
-            setRepo(data.repo || '');
+          if (isRecord(data) && data.configured === true) {
+            const githubUser = toGitHubUser(data);
+            if (githubUser !== null) setUser(githubUser);
+            setRepo(asString(data.repo) || '');
           }
         })
         .catch(() => {});
@@ -42,17 +97,23 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({ isOpen, onClos
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ token: token.trim() }),
       });
-      const data = await res.json();
-      if (res.ok && data.user) {
-        setUser(data.user);
-        setStatusMessage(`Connected as @${data.user.login}`);
+      const data: unknown = await res.json();
+      if (res.ok && isRecord(data)) {
+        const githubUser = toGitHubUser(data);
+        if (githubUser !== null) {
+          setUser(githubUser);
+          setStatusMessage(`Connected as @${githubUser.login}`);
+        } else {
+          setIsError(true);
+          setStatusMessage(errorField(data, 'Failed to verify token'));
+        }
       } else {
         setIsError(true);
-        setStatusMessage(data.error || 'Failed to verify token');
+        setStatusMessage(errorField(data, 'Failed to verify token'));
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setIsError(true);
-      setStatusMessage(err.message);
+      setStatusMessage(errorMessage(err));
     } finally {
       setIsLoading(false);
     }
@@ -77,16 +138,16 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({ isOpen, onClos
           message: commitMessage.trim(),
         }),
       });
-      const data = await res.json();
-      if (res.ok && data.success) {
+      const data: unknown = await res.json();
+      if (res.ok && isRecord(data) && data.success === true) {
         setStatusMessage(`Successfully synced with ${repo}!`);
       } else {
         setIsError(true);
-        setStatusMessage(data.error || 'Failed to sync with GitHub');
+        setStatusMessage(errorField(data, 'Failed to sync with GitHub'));
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setIsError(true);
-      setStatusMessage(err.message);
+      setStatusMessage(errorMessage(err));
     } finally {
       setIsLoading(false);
     }
@@ -99,6 +160,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({ isOpen, onClos
         <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-lg bg-slate-800 text-white flex items-center justify-center border border-slate-700">
+              {/* eslint-disable-next-line @typescript-eslint/no-deprecated -- lucide-react deprecated brand icons with no drop-in replacement; the icon still renders. */}
               <Github className="w-4 h-4" />
             </div>
             <div>
@@ -142,7 +204,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({ isOpen, onClos
                   className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
                 />
                 <button
-                  onClick={handleVerify}
+                  onClick={() => void handleVerify()}
                   disabled={isLoading || !token}
                   className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl font-semibold flex items-center gap-1.5"
                 >
@@ -190,7 +252,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({ isOpen, onClos
               Close
             </button>
             <button
-              onClick={handleSync}
+              onClick={() => void handleSync()}
               disabled={isLoading || !repo}
               className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl font-semibold flex items-center gap-1.5"
             >
