@@ -170,8 +170,8 @@ export async function saveCheckpoint(cp: Checkpoint): Promise<void> {
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(CHECKPOINT_STORE, 'readwrite');
     const request = transaction.objectStore(CHECKPOINT_STORE).put(cp);
-    request.onsuccess = () => resolve();
-    request.onerror = () => reject(request.error);
+    request.onsuccess = () => { resolve(); };
+    request.onerror = () => { reject(request.error); };
   });
 }
 
@@ -181,8 +181,8 @@ export async function getCheckpoint(sessionId: string): Promise<Checkpoint | nul
     return new Promise((resolve, reject) => {
       const transaction = db.transaction(CHECKPOINT_STORE, 'readonly');
       const request = transaction.objectStore(CHECKPOINT_STORE).get(sessionId);
-      request.onsuccess = () => resolve(request.result || null);
-      request.onerror = () => reject(request.error);
+      request.onsuccess = () => { resolve(request.result || null); };
+      request.onerror = () => { reject(request.error); };
     });
   } catch {
     return null;

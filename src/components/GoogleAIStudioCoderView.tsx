@@ -342,11 +342,11 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       } catch { /* preview sync is best-effort — disk restore already succeeded */ }
       setPreviewKey((k) => k + 1);
       setVersionNotice('✅ ভার্সন ফিরিয়ে আনা হয়েছে — প্রিভিউ আপডেট হচ্ছে');
-      setTimeout(() => setVersionNotice(null), 4000);
+      setTimeout(() => { setVersionNotice(null); }, 4000);
       await loadVersions(currentSessionId);
     } catch (err: any) {
       setVersionNotice(`⚠ ফেরানো যায়নি: ${err?.message || 'অজানা ত্রুটি'}`);
-      setTimeout(() => setVersionNotice(null), 4000);
+      setTimeout(() => { setVersionNotice(null); }, 4000);
     } finally {
       setRestoringVersionId(null);
     }
@@ -428,7 +428,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       }
     };
     window.addEventListener('message', onMessage);
-    return () => window.removeEventListener('message', onMessage);
+    return () => { window.removeEventListener('message', onMessage); };
   }, []);
 
   // S3: push the annotation flag into the preview iframe whenever the
@@ -632,8 +632,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         setInput((prev) => (prev ? `${prev} ${transcript}` : transcript));
         setIsListening(false);
       };
-      recognition.onerror = () => setIsListening(false);
-      recognition.onend = () => setIsListening(false);
+      recognition.onerror = () => { setIsListening(false); };
+      recognition.onend = () => { setIsListening(false); };
       recognition.start();
     } catch {
       setIsListening(false);
@@ -662,7 +662,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   const handleCheckpoint = async () => {
     if (!currentSessionId) {
       setCheckpointToast("⚠ No session yet — send a message first, then save a checkpoint");
-      setTimeout(() => setCheckpointToast(null), 3000);
+      setTimeout(() => { setCheckpointToast(null); }, 3000);
       return;
     }
     try {
@@ -679,7 +679,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     } catch {
       setCheckpointToast("⚠ Checkpoint could not be saved (storage unavailable)");
     }
-    setTimeout(() => setCheckpointToast(null), 3000);
+    setTimeout(() => { setCheckpointToast(null); }, 3000);
   };
 
   const handleRestoreCheckpoint = async () => {
@@ -688,15 +688,15 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       const cp = await getCheckpoint(currentSessionId);
       if (!cp) {
         setCheckpointToast("⚠ No checkpoint saved for this session yet");
-        setTimeout(() => setCheckpointToast(null), 3000);
+        setTimeout(() => { setCheckpointToast(null); }, 3000);
         return;
       }
       onRestoreCheckpoint(cp);
       setCheckpointToast("✓ Checkpoint restored");
-      setTimeout(() => setCheckpointToast(null), 3000);
+      setTimeout(() => { setCheckpointToast(null); }, 3000);
     } catch {
       setCheckpointToast("⚠ Checkpoint could not be restored (storage unavailable)");
-      setTimeout(() => setCheckpointToast(null), 3000);
+      setTimeout(() => { setCheckpointToast(null); }, 3000);
     }
   };
 
@@ -951,7 +951,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
           {/* Mode Badge — opens the 4-mode menu (General / Coder / Image / Search) */}
           <div className="relative">
             <button
-              onClick={() => setModeMenuOpen((v) => !v)}
+              onClick={() => { setModeMenuOpen((v) => !v); }}
               className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1 rounded-full text-[11px] font-semibold bg-indigo-500/10 text-indigo-300 border border-indigo-500/25 hover:bg-indigo-500/20 transition-colors cursor-pointer"
               title="Switch Mode"
             >
@@ -965,7 +965,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 <button
                   className="fixed inset-0 z-40 cursor-default"
                   aria-label="Close mode menu"
-                  onClick={() => setModeMenuOpen(false)}
+                  onClick={() => { setModeMenuOpen(false); }}
                 />
                 <div className="absolute right-0 top-full mt-2 w-64 z-50 bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl p-2">
                   <div className="px-3 pt-1 pb-2 text-[10px] font-bold tracking-widest text-slate-500">SELECT AGENT MODE</div>
@@ -1056,7 +1056,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     {STARTER_PROMPTS.map((item, idx) => (
                       <button
                         key={idx}
-                        onClick={() => handleSend(item.prompt)}
+                        onClick={() => { handleSend(item.prompt); }}
                         className="p-3.5 rounded-2xl bg-[#1e2024]/70 hover:bg-[#25272c] border border-slate-800 hover:border-slate-700 transition-all flex items-start gap-3 text-left group"
                       >
                         <div className={cn("w-8 h-8 rounded-xl flex items-center justify-center bg-gradient-to-br border flex-shrink-0 mt-0.5", item.color)}>
@@ -1169,7 +1169,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                               onClick={() => {
                                 navigator.clipboard.writeText(m.parts[0]?.text || '');
                                 setCheckpointToast("✓ Copied to clipboard");
-                                setTimeout(() => setCheckpointToast(null), 2000);
+                                setTimeout(() => { setCheckpointToast(null); }, 2000);
                               }}
                               className="p-1 hover:text-white transition-colors cursor-pointer"
                               title="Copy"
@@ -1219,7 +1219,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   <div className="flex items-center gap-2 flex-shrink-0">
                     {onAnalyzeError && (
                       <button
-                        onClick={() => onAnalyzeError(error)}
+                        onClick={() => { onAnalyzeError(error); }}
                         className="px-3 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/30 rounded-xl font-bold text-[11px] flex items-center gap-1.5 transition-all cursor-pointer shadow-sm"
                       >
                         <Bug className="w-3.5 h-3.5 text-amber-400" />
@@ -1256,8 +1256,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     onActiveTabChange={(id) => onActiveLiveBrowserTabChange?.(id)}
                     onTakeOver={() => onStopTurn?.()}
                     isAgentRunning={isBusy}
-                    onExpand={() => setActiveCoderTab('browser')}
-                    onCollapse={() => setMiniBrowserOpen(false)}
+                    onExpand={() => { setActiveCoderTab('browser'); }}
+                    onCollapse={() => { setMiniBrowserOpen(false); }}
                   />
                 </div>
               </div>
@@ -1266,7 +1266,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
               <div className="px-3 sm:px-4 pt-2 pb-1 bg-[#131314] flex-shrink-0">
                 <div className="max-w-2xl mx-auto">
                   <button
-                    onClick={() => setMiniBrowserOpen(true)}
+                    onClick={() => { setMiniBrowserOpen(true); }}
                     className="w-full flex items-center gap-2 px-3 py-2 rounded-xl bg-[#1e2024] hover:bg-[#25272c] border border-slate-800 text-xs text-slate-300 transition-colors cursor-pointer"
                     title="Show the live browser inside the chat"
                   >
@@ -1301,7 +1301,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 <textarea
                   ref={chatInputRef}
                   value={input}
-                  onChange={(e) => setInput(e.target.value)}
+                  onChange={(e) => { setInput(e.target.value); }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault();
@@ -1355,7 +1355,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                           <div className="flex items-center justify-between border-b border-slate-800 pb-2">
                             <span className="text-xs font-bold text-white">System Instructions & Format</span>
                             <button
-                              onClick={() => setShowPersonaPopover(false)}
+                              onClick={() => { setShowPersonaPopover(false); }}
                               className="text-[11px] text-slate-400 hover:text-white cursor-pointer"
                             >
                               Done
@@ -1449,13 +1449,13 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                           <button
                             className="fixed inset-0 z-40 cursor-default"
                             aria-label="Close model menu"
-                            onClick={() => setShowModelDropdown(false)}
+                            onClick={() => { setShowModelDropdown(false); }}
                           />
                           <div className="absolute bottom-full mb-2 right-0 bg-[#1c1d22] border border-slate-700 rounded-xl p-1.5 shadow-2xl z-50 min-w-[240px]">
                             {MODEL_OPTIONS.map((m) => (
                               <button
                                 key={m.id}
-                                onClick={() => handleSelectModel(m.id)}
+                                onClick={() => { handleSelectModel(m.id); }}
                                 className="w-full text-left px-3 py-2 rounded-lg text-xs hover:bg-slate-800 text-slate-200 flex items-center justify-between gap-2 cursor-pointer"
                               >
                                 <div>
@@ -1488,7 +1488,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                         C-MED-7: disabled during cooldown (like the fallback
                         view) and shows the remaining seconds on the button. */}
                     <button
-                      onClick={() => handleSend()}
+                      onClick={() => { handleSend(); }}
                       disabled={(!isBusy && !input.trim()) || cooldown > 0}
                       className={cn(
                         "w-8 h-8 rounded-full flex items-center justify-center transition-all",
@@ -1539,7 +1539,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
               <div className="flex items-center gap-1.5">
                 {/* Desktop / Mobile Switch */}
                 <button
-                  onClick={() => setPreviewDevice('desktop')}
+                  onClick={() => { setPreviewDevice('desktop'); }}
                   className={cn(
                     "p-1.5 rounded-lg text-xs transition-colors",
                     previewDevice === 'desktop' ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white"
@@ -1549,7 +1549,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   <Monitor className="w-4 h-4" />
                 </button>
                 <button
-                  onClick={() => setPreviewDevice('mobile')}
+                  onClick={() => { setPreviewDevice('mobile'); }}
                   className={cn(
                     "p-1.5 rounded-lg text-xs transition-colors",
                     previewDevice === 'mobile' ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white"
@@ -1565,7 +1565,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     change it. Icon-only at 360px (label shows ≥sm). While
                     on, preview clicks are captured, not followed. */}
                 <button
-                  onClick={() => setAnnotationMode((v) => !v)}
+                  onClick={() => { setAnnotationMode((v) => !v); }}
                   disabled={noProjectYet}
                   aria-pressed={annotationMode}
                   className={cn(
@@ -1583,7 +1583,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
                 {/* Reload */}
                 <button
-                  onClick={() => setPreviewKey(k => k + 1)}
+                  onClick={() => { setPreviewKey(k => k + 1); }}
                   className="p-1.5 text-slate-400 hover:text-white rounded-lg transition-colors"
                   title="Reload"
                 >
@@ -1665,7 +1665,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   </button>
                   <button
                     type="button"
-                    onClick={() => setPreviewErrors([])}
+                    onClick={() => { setPreviewErrors([]); }}
                     className="p-1 text-rose-300 hover:text-white rounded-md cursor-pointer"
                     title="Dismiss error"
                   >
@@ -1684,7 +1684,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 </p>
                 <button
                   type="button"
-                  onClick={() => setAnnotationMode(false)}
+                  onClick={() => { setAnnotationMode(false); }}
                   className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-white text-[11px] font-bold flex-shrink-0 transition-colors cursor-pointer"
                 >
                   বন্ধ করুন
@@ -1716,7 +1716,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     <iframe
                       key={`mob-${previewKey}`}
                       ref={previewIframeRef}
-                      onLoad={() => sendAnnotationModeToPreview(annotationMode)}
+                      onLoad={() => { sendAnnotationModeToPreview(annotationMode); }}
                       srcDoc={currentSessionHtml}
                       className="w-full h-full border-none bg-white pt-4"
                       title="Mobile Preview"
@@ -1726,7 +1726,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     <iframe
                       key={`mob-url-${previewKey}`}
                       ref={previewIframeRef}
-                      onLoad={() => sendAnnotationModeToPreview(annotationMode)}
+                      onLoad={() => { sendAnnotationModeToPreview(annotationMode); }}
                       src={previewUrl || '/projects/index.html'}
                       className="w-full h-full border-none bg-white pt-4"
                       title="Mobile Preview"
@@ -1739,7 +1739,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   <iframe
                     key={`desk-${previewKey}`}
                     ref={previewIframeRef}
-                    onLoad={() => sendAnnotationModeToPreview(annotationMode)}
+                    onLoad={() => { sendAnnotationModeToPreview(annotationMode); }}
                     srcDoc={currentSessionHtml}
                     className="w-full h-full border-none bg-white"
                     title="Live Preview"
@@ -1749,7 +1749,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   <iframe
                     key={`desk-url-${previewKey}`}
                     ref={previewIframeRef}
-                    onLoad={() => sendAnnotationModeToPreview(annotationMode)}
+                    onLoad={() => { sendAnnotationModeToPreview(annotationMode); }}
                     src={previewUrl || '/projects/index.html'}
                     className="w-full h-full border-none bg-white"
                     title="Live Preview"
@@ -1821,7 +1821,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 ].map((file) => (
                   <button
                     key={file.path}
-                    onClick={() => setSelectedArtifact(file.path)}
+                    onClick={() => { setSelectedArtifact(file.path); }}
                     className={cn(
                       "w-full text-left px-3 py-2 rounded-xl text-xs flex items-center justify-between transition-all",
                       selectedArtifact === file.path 
@@ -1929,7 +1929,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     {isEditingArtifact ? (
                       <>
                         <button
-                          onClick={() => setIsEditingArtifact(false)}
+                          onClick={() => { setIsEditingArtifact(false); }}
                           className="px-3 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-medium transition-colors"
                         >
                           Cancel
@@ -1975,7 +1975,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 {isEditingArtifact ? (
                   <textarea
                     value={editedArtifactContent}
-                    onChange={(e) => setEditedArtifactContent(e.target.value)}
+                    onChange={(e) => { setEditedArtifactContent(e.target.value); }}
                     spellCheck={false}
                     className="flex-1 whitespace-pre text-slate-300 font-mono text-xs leading-relaxed overflow-auto p-2 bg-[#090d16] rounded-xl border border-indigo-500/50 focus:outline-none focus:border-indigo-400 resize-none"
                     aria-label={`Edit ${selectedArtifact}`}
@@ -2019,7 +2019,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         {/* Center Pill Segmented Switcher matching screenshot: [ Chat | Preview | Artifacts ] */}
         <div className="flex items-center bg-[#1e2024] p-1 rounded-full border border-slate-800">
           <button
-            onClick={() => setActiveCoderTab('chat')}
+            onClick={() => { setActiveCoderTab('chat'); }}
             className={cn(
               "px-4 py-1.5 rounded-full text-xs font-semibold transition-all cursor-pointer",
               activeCoderTab === 'chat' 
@@ -2049,7 +2049,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             ) : null}
           </button>
           <button
-            onClick={() => setActiveCoderTab('artifacts')}
+            onClick={() => { setActiveCoderTab('artifacts'); }}
             className={cn(
               "px-4 py-1.5 rounded-full text-xs font-semibold transition-all cursor-pointer",
               activeCoderTab === 'artifacts' 
@@ -2060,7 +2060,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             Artifacts
           </button>
           <button
-            onClick={() => setActiveCoderTab('browser')}
+            onClick={() => { setActiveCoderTab('browser'); }}
             className={cn(
               "px-4 py-1.5 rounded-full text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer",
               activeCoderTab === 'browser' 

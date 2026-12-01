@@ -113,7 +113,7 @@ async function startServer() {
     'http://127.0.0.1:5173',
   ].filter(Boolean);
   app.use((req, res, next) => {
-    const origin = req.headers.origin as string | undefined;
+    const origin = req.headers.origin;
     if (origin) {
       const host = req.headers.host || '';
       const allowed = allowedCorsOrigins.includes(origin)
@@ -263,7 +263,7 @@ async function startServer() {
         stat = await fs.stat(filePath);
       }
       if (stat.size > 20) {
-        return res.sendFile(filePath);
+        res.sendFile(filePath); return;
       }
     } catch {}
 
@@ -284,7 +284,7 @@ async function startServer() {
       const fallbackPath = path.join(process.cwd(), 'projects', 'index.html');
       const fbStat = await fs.stat(fallbackPath);
       if (fbStat.size > 20) {
-        return res.sendFile(fallbackPath);
+        res.sendFile(fallbackPath); return;
       }
     } catch {}
     res.send(`<!DOCTYPE html>
@@ -1238,28 +1238,28 @@ service cloud.firestore {
 
   // ---- GitHub one-click connect (OAuth App or PAT fallback) ------------
   app.get('/api/github/oauth/config', (req, res) => {
-    res.json({ configured: isOAuthConfigured(), callbackUrl: getOAuthCallbackUrl((req.headers.origin as string) || '', req.headers.host as string) });
+    res.json({ configured: isOAuthConfigured(), callbackUrl: getOAuthCallbackUrl((req.headers.origin as string) || '', req.headers.host) });
   });
   app.get('/api/github/oauth/start', async (req, res) => {
     if (!isOAuthConfigured()) return res.status(400).json({ error: 'GitHub OAuth App is not configured (GITHUB_OAUTH_CLIENT_ID / GITHUB_OAUTH_CLIENT_SECRET). Use the PAT fallback instead.' });
     const state = await newOAuthState();
     // R-HIGH-1: pass the request Host so the callback URL falls back to
     // RENDER_EXTERNAL_URL, then https://<host> — never Origin alone.
-    const callbackUrl = getOAuthCallbackUrl((req.headers.origin as string) || '', req.headers.host as string);
+    const callbackUrl = getOAuthCallbackUrl((req.headers.origin as string) || '', req.headers.host);
     res.redirect(buildAuthorizeUrl(callbackUrl, state));
   });
   app.get('/api/github/oauth/callback', async (req, res) => {
     const { code, state } = req.query as Record<string, string>;
-    const origin = getOAuthCallbackUrl((req.headers.origin as string) || '', req.headers.host as string).replace(/\/api\/github\/oauth\/callback$/, '');
-    const redirect = (params: string) => res.redirect(`${origin}/?github=${params}`);
-    if (!code || !state || !(await consumeOAuthState(state))) return redirect('error=invalid_state');
+    const origin = getOAuthCallbackUrl((req.headers.origin as string) || '', req.headers.host).replace(/\/api\/github\/oauth\/callback$/, '');
+    const redirect = (params: string) => { res.redirect(`${origin}/?github=${params}`); };
+    if (!code || !state || !(await consumeOAuthState(state))) { redirect('error=invalid_state'); return; }
     try {
-      const callbackUrl = getOAuthCallbackUrl((req.headers.origin as string) || '', req.headers.host as string);
+      const callbackUrl = getOAuthCallbackUrl((req.headers.origin as string) || '', req.headers.host);
       const token = await exchangeCodeForToken(code, callbackUrl);
       await storeGitHubToken(token, 'oauth');
-      return redirect('connected');
+      redirect('connected'); return;
     } catch (err: any) {
-      return redirect('error=' + encodeURIComponent(String(err?.message || 'exchange_failed').slice(0, 120)));
+      redirect('error=' + encodeURIComponent(String(err?.message || 'exchange_failed').slice(0, 120))); return;
     }
   });
   app.post('/api/github/connect-pat', async (req, res) => {
@@ -1438,14 +1438,14 @@ service cloud.firestore {
       for (const k of (process.env.GROQ_API_KEYS || '').split(',')) addGroqKey(k);
       addGroqKey(process.env.GROQ_API_KEY || '');
       for (const k of await loadSecrets()) {
-        if (k.provider === 'groq' && k.isActive !== false) addGroqKey(k.apiKey);
+        if (k.provider === 'groq' && k.isActive) addGroqKey(k.apiKey);
       }
       if (!groqKeys.length) return res.status(400).json({ error: 'No Groq key configured (GROQ_API_KEYS env). Voice transcription needs a free Groq key.' });
       if (!req.body || !(req.body instanceof Buffer) || req.body.length === 0) return res.status(400).json({ error: 'No audio received.' });
       let lastError: { status: number; message: string } | null = null;
       for (const groqKey of groqKeys) {
         const form = new FormData();
-        form.append('file', new Blob([req.body], { type: (req.headers['content-type'] as string) || 'audio/webm' }), 'voice.webm');
+        form.append('file', new Blob([req.body], { type: (req.headers['content-type']) || 'audio/webm' }), 'voice.webm');
         form.append('model', 'whisper-large-v3-turbo');
         form.append('language', 'bn');
         form.append('response_format', 'json');
@@ -2035,7 +2035,7 @@ service cloud.firestore {
           resolve({ summary: chunks.join('').slice(0, 2000) || 'Job finished.', previewUrl, filesChanged, tokenUsage });
         },
       };
-      handleOrchestratedChat({ messages: [{ role: 'user', parts: [{ text: job.prompt }] }], sessionId: job.sessionId }, fakeRes as any).catch((e) => {
+      handleOrchestratedChat({ messages: [{ role: 'user', parts: [{ text: job.prompt }] }], sessionId: job.sessionId }, fakeRes).catch((e) => {
         if (!finished) { finished = true; reject(e); }
       });
     });
@@ -2083,7 +2083,7 @@ service cloud.firestore {
   // /api/* (instead of Express's default HTML error page).
   app.use((err: any, req: Request, res: Response, next: NextFunction) => {
     console.error('[api-error]', req.method, req.path, err);
-    if (res.headersSent) return next(err);
+    if (res.headersSent) { next(err); return; }
     if (req.path.startsWith('/api')) {
       return res.status(500).json({ error: err?.message || 'Internal server error' });
     }
@@ -2096,10 +2096,10 @@ service cloud.firestore {
   // ~25 s timeout so a hung refresh can never block listen() forever.
   // The refresh keeps running in the background when it times out.
   const catalogPromise = initModelChain();
-  catalogPromise.catch((e) => console.error('[startup] Model catalog refresh failed:', e));
+  catalogPromise.catch((e) => { console.error('[startup] Model catalog refresh failed:', e); });
   const catalogReady = await Promise.race([
     catalogPromise.then(() => true),
-    new Promise<false>((resolve) => setTimeout(() => resolve(false), 25000)),
+    new Promise<false>((resolve) => setTimeout(() => { resolve(false); }, 25000)),
   ]);
   if (catalogReady) {
     console.log(`[startup] Model catalog ready: ${catalogStatus().total} models`);

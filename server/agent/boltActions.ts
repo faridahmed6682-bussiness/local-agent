@@ -248,7 +248,7 @@ export function normalizeBoltAction(action: BoltAction): NormalizedBoltAction {
     case 'supabase':
       return { kind: 'unsupported_supabase', action, tool: null, reason: REASON_SUPABASE };
     default:
-      return { kind: 'unsupported_shell', action: action as BoltAction, tool: null, reason: `Unknown bolt action type: ${(action as { type?: string }).type}` };
+      return { kind: 'unsupported_shell', action: action, tool: null, reason: `Unknown bolt action type: ${(action as { type?: string }).type}` };
   }
 }
 

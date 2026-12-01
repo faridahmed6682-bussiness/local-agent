@@ -23,7 +23,7 @@ function CopyButton({ text, label }: { text: string; label?: string }) {
   const [copied, setCopied] = useState(false);
   return (
     <button
-      onClick={() => { navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 1500); }}
+      onClick={() => { navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => { setCopied(false); }, 1500); }}
       className="px-2 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
       title={label || 'Copy'}
     >
@@ -148,7 +148,7 @@ export const DesignTools: React.FC = () => {
           return (
             <button
               key={t.id}
-              onClick={() => setSubTab(t.id)}
+              onClick={() => { setSubTab(t.id); }}
               className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 border cursor-pointer ${
                 subTab === t.id ? 'bg-indigo-600/25 border-indigo-500 text-indigo-300' : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
               }`}
@@ -164,8 +164,8 @@ export const DesignTools: React.FC = () => {
         <div className="space-y-3">
           <div className="flex items-center gap-2">
             <label className="text-slate-300 font-medium">Base colour:</label>
-            <input type="color" value={isValidHex(baseColor) ? normalizeHex(baseColor) : '#6366f1'} onChange={(e) => setBaseColor(e.target.value)} className="w-10 h-8 bg-slate-900 border border-slate-700 rounded-lg cursor-pointer" />
-            <input type="text" value={baseColor} onChange={(e) => setBaseColor(e.target.value)} spellCheck={false} className="w-28 bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500" />
+            <input type="color" value={isValidHex(baseColor) ? normalizeHex(baseColor) : '#6366f1'} onChange={(e) => { setBaseColor(e.target.value); }} className="w-10 h-8 bg-slate-900 border border-slate-700 rounded-lg cursor-pointer" />
+            <input type="text" value={baseColor} onChange={(e) => { setBaseColor(e.target.value); }} spellCheck={false} className="w-28 bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500" />
             {!isValidHex(baseColor) && <span className="text-rose-400">Enter a hex colour like #6366f1.</span>}
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2">
@@ -184,13 +184,13 @@ export const DesignTools: React.FC = () => {
         <div className="space-y-3">
           <div className="flex flex-wrap items-center gap-3">
             <label className="text-slate-300 font-medium">Letter(s):</label>
-            <input type="text" value={favLetter} maxLength={2} onChange={(e) => setFavLetter(e.target.value)} className="w-16 bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500" />
+            <input type="text" value={favLetter} maxLength={2} onChange={(e) => { setFavLetter(e.target.value); }} className="w-16 bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500" />
             <label className="text-slate-300 font-medium">Background:</label>
-            <input type="color" value={favBg} onChange={(e) => setFavBg(e.target.value)} className="w-10 h-8 bg-slate-900 border border-slate-700 rounded-lg cursor-pointer" />
+            <input type="color" value={favBg} onChange={(e) => { setFavBg(e.target.value); }} className="w-10 h-8 bg-slate-900 border border-slate-700 rounded-lg cursor-pointer" />
             <label className="text-slate-300 font-medium">Text:</label>
-            <input type="color" value={favFg} onChange={(e) => setFavFg(e.target.value)} className="w-10 h-8 bg-slate-900 border border-slate-700 rounded-lg cursor-pointer" />
+            <input type="color" value={favFg} onChange={(e) => { setFavFg(e.target.value); }} className="w-10 h-8 bg-slate-900 border border-slate-700 rounded-lg cursor-pointer" />
             <label className="text-slate-300 font-medium">Size:</label>
-            <select value={favSize} onChange={(e) => setFavSize(Number(e.target.value))} className="bg-slate-900 border border-slate-700 rounded-xl px-2 py-2 text-white text-xs">
+            <select value={favSize} onChange={(e) => { setFavSize(Number(e.target.value)); }} className="bg-slate-900 border border-slate-700 rounded-xl px-2 py-2 text-white text-xs">
               {[16, 32, 48, 64, 128, 180, 192, 512].map((s) => (<option key={s} value={s}>{s}×{s}</option>))}
             </select>
           </div>
@@ -212,12 +212,12 @@ export const DesignTools: React.FC = () => {
         <div className="space-y-3">
           <p className="text-slate-400">Runs the <code className="text-indigo-300">applet-seo</code> checklist as code: synced title / description / OpenGraph / Twitter card, canonical URL and JSON-LD.</p>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-            <input type="text" value={seoTitle} onChange={(e) => setSeoTitle(e.target.value)} placeholder="Page title (≤ 60 chars)" className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white text-xs focus:outline-none focus:border-indigo-500" />
-            <input type="text" value={seoUrl} onChange={(e) => setSeoUrl(e.target.value)} placeholder="Page URL (https://…)" className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white text-xs focus:outline-none focus:border-indigo-500" />
-            <input type="text" value={seoDesc} onChange={(e) => setSeoDesc(e.target.value)} placeholder="Meta description (≤ 160 chars)" className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white text-xs focus:outline-none focus:border-indigo-500 md:col-span-2" />
-            <input type="text" value={seoImage} onChange={(e) => setSeoImage(e.target.value)} placeholder="Social preview image URL (optional)" className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white text-xs focus:outline-none focus:border-indigo-500" />
-            <input type="text" value={seoSiteName} onChange={(e) => setSeoSiteName(e.target.value)} placeholder="Site name (optional)" className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white text-xs focus:outline-none focus:border-indigo-500" />
-            <input type="text" value={seoAuthor} onChange={(e) => setSeoAuthor(e.target.value)} placeholder="Author (optional, for JSON-LD)" className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white text-xs focus:outline-none focus:border-indigo-500" />
+            <input type="text" value={seoTitle} onChange={(e) => { setSeoTitle(e.target.value); }} placeholder="Page title (≤ 60 chars)" className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white text-xs focus:outline-none focus:border-indigo-500" />
+            <input type="text" value={seoUrl} onChange={(e) => { setSeoUrl(e.target.value); }} placeholder="Page URL (https://…)" className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white text-xs focus:outline-none focus:border-indigo-500" />
+            <input type="text" value={seoDesc} onChange={(e) => { setSeoDesc(e.target.value); }} placeholder="Meta description (≤ 160 chars)" className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white text-xs focus:outline-none focus:border-indigo-500 md:col-span-2" />
+            <input type="text" value={seoImage} onChange={(e) => { setSeoImage(e.target.value); }} placeholder="Social preview image URL (optional)" className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white text-xs focus:outline-none focus:border-indigo-500" />
+            <input type="text" value={seoSiteName} onChange={(e) => { setSeoSiteName(e.target.value); }} placeholder="Site name (optional)" className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white text-xs focus:outline-none focus:border-indigo-500" />
+            <input type="text" value={seoAuthor} onChange={(e) => { setSeoAuthor(e.target.value); }} placeholder="Author (optional, for JSON-LD)" className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white text-xs focus:outline-none focus:border-indigo-500" />
           </div>
           <div className="flex flex-wrap gap-1.5">
             {seo.checklist.map((c) => (
@@ -230,7 +230,7 @@ export const DesignTools: React.FC = () => {
             <span className="text-slate-300 font-medium">Paste into &lt;head&gt; of index.html:</span>
             <div className="flex gap-2">
               <CopyButton text={seo.headSnippet} label="Copy head snippet" />
-              <button onClick={() => downloadTextFile('seo-head.html', seo.headSnippet, 'text/html')} className="px-2 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer">
+              <button onClick={() => { downloadTextFile('seo-head.html', seo.headSnippet, 'text/html'); }} className="px-2 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer">
                 <Download className="w-3 h-3" /> Download
               </button>
             </div>
@@ -243,11 +243,11 @@ export const DesignTools: React.FC = () => {
         <div className="space-y-3">
           <div className="flex flex-wrap items-center gap-3">
             <label className="text-slate-300 font-medium">Text:</label>
-            <input type="color" value={isValidHex(fgColor) ? normalizeHex(fgColor) : '#ffffff'} onChange={(e) => setFgColor(e.target.value)} className="w-10 h-8 bg-slate-900 border border-slate-700 rounded-lg cursor-pointer" />
-            <input type="text" value={fgColor} onChange={(e) => setFgColor(e.target.value)} spellCheck={false} className="w-28 bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500" />
+            <input type="color" value={isValidHex(fgColor) ? normalizeHex(fgColor) : '#ffffff'} onChange={(e) => { setFgColor(e.target.value); }} className="w-10 h-8 bg-slate-900 border border-slate-700 rounded-lg cursor-pointer" />
+            <input type="text" value={fgColor} onChange={(e) => { setFgColor(e.target.value); }} spellCheck={false} className="w-28 bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500" />
             <label className="text-slate-300 font-medium">Background:</label>
-            <input type="color" value={isValidHex(bgColor) ? normalizeHex(bgColor) : '#111827'} onChange={(e) => setBgColor(e.target.value)} className="w-10 h-8 bg-slate-900 border border-slate-700 rounded-lg cursor-pointer" />
-            <input type="text" value={bgColor} onChange={(e) => setBgColor(e.target.value)} spellCheck={false} className="w-28 bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500" />
+            <input type="color" value={isValidHex(bgColor) ? normalizeHex(bgColor) : '#111827'} onChange={(e) => { setBgColor(e.target.value); }} className="w-10 h-8 bg-slate-900 border border-slate-700 rounded-lg cursor-pointer" />
+            <input type="text" value={bgColor} onChange={(e) => { setBgColor(e.target.value); }} spellCheck={false} className="w-28 bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500" />
           </div>
           {verdict ? (
             <div className="space-y-2">
@@ -286,9 +286,9 @@ export const DesignTools: React.FC = () => {
             <>
               <div className="flex flex-wrap items-center gap-4">
                 <label className="text-slate-300 font-medium">Max dimension: <span className="text-white font-mono">{maxDim}px</span></label>
-                <input type="range" min={256} max={2048} step={64} value={maxDim} onChange={(e) => setMaxDim(Number(e.target.value))} className="w-40" />
+                <input type="range" min={256} max={2048} step={64} value={maxDim} onChange={(e) => { setMaxDim(Number(e.target.value)); }} className="w-40" />
                 <label className="text-slate-300 font-medium">Quality: <span className="text-white font-mono">{Math.round(quality * 100)}%</span></label>
-                <input type="range" min={0.1} max={1} step={0.05} value={quality} onChange={(e) => setQuality(Number(e.target.value))} className="w-40" />
+                <input type="range" min={0.1} max={1} step={0.05} value={quality} onChange={(e) => { setQuality(Number(e.target.value)); }} className="w-40" />
                 <button onClick={runCompress} disabled={compressing} className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-xl font-semibold flex items-center gap-1.5 cursor-pointer">
                   {compressing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ImageDown className="w-3.5 h-3.5" />} Compress (JPEG)
                 </button>

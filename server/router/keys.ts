@@ -195,7 +195,7 @@ async function doLoadKeys(): Promise<void> {
       // with no trace (same pattern as jobs.ts). Preserve the corrupt
       // file for inspection and start with env keys only.
       const backup = `${KEYS_FILE}.corrupt-${Date.now()}`;
-      await fs.rename(KEYS_FILE, backup).catch((e) => console.error('[router-keys] Could not preserve corrupt router-keys.json as ' + backup + ':', e));
+      await fs.rename(KEYS_FILE, backup).catch((e) => { console.error('[router-keys] Could not preserve corrupt router-keys.json as ' + backup + ':', e); });
       console.error(`[router-keys] router-keys.json is corrupt JSON — preserved as ${backup}, starting with env keys only:`, parseErr);
       stored = [];
     }

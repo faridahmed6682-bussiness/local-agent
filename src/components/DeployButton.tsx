@@ -58,7 +58,7 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
   const copyLiveUrl = (url: string) => {
     navigator.clipboard.writeText(url).then(() => {
       setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      setTimeout(() => { setCopied(false); }, 1500);
     }).catch(() => {});
   };
   // S2: explicit Copy + Open buttons for a live URL (Bengali-first, 360px-safe:
@@ -66,7 +66,7 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
   const liveUrlActions = (url: string) => (
     <div className="mt-2 flex flex-wrap gap-2">
       <button
-        onClick={() => copyLiveUrl(url)}
+        onClick={() => { copyLiveUrl(url); }}
         className="px-3 py-1.5 bg-slate-700 hover:bg-slate-600 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
       >
         <Copy className="w-3.5 h-3.5" /> কপি করুন
@@ -152,7 +152,7 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
   return (
     <>
       <button
-        onClick={() => setOpen(true)}
+        onClick={() => { setOpen(true); }}
         className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-semibold transition-all shadow-lg shadow-emerald-600/20"
         title="Deploy — build, push to GitHub, trigger Render, show the live URL"
       >
@@ -160,11 +160,11 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
         <span className="hidden sm:inline">Deploy</span>
       </button>
       {open && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={() => setOpen(false)}>
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5" onClick={(e) => e.stopPropagation()}>
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={() => { setOpen(false); }}>
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5" onClick={(e) => { e.stopPropagation(); }}>
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-white font-bold flex items-center gap-2"><Rocket className="w-5 h-5 text-emerald-400" /> Deploy this project</h3>
-              <button onClick={() => setOpen(false)} className="text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
+              <button onClick={() => { setOpen(false); }} className="text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
             </div>
 
             {statusError && !status && (
@@ -194,14 +194,14 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
             <label className="text-xs text-slate-400 block mb-1">GitHub repo (name or owner/repo)</label>
             <input
               value={repo}
-              onChange={(e) => setRepo(e.target.value)}
+              onChange={(e) => { setRepo(e.target.value); }}
               placeholder="my-shop"
               className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2.5 text-sm text-white placeholder:text-slate-500 focus:outline-none mb-2"
             />
             <label className="text-xs text-slate-400 block mb-1">Branch</label>
             <input
               value={branch}
-              onChange={(e) => setBranch(e.target.value)}
+              onChange={(e) => { setBranch(e.target.value); }}
               className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2.5 text-sm text-white focus:outline-none mb-3"
             />
 

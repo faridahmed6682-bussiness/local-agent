@@ -60,7 +60,7 @@ export async function initServerAuth(): Promise<string> {
     // silently overwritten by the generated token below — the old value
     // vanished with no trace. Preserve it for inspection first.
     const backup = `${TOKEN_FILE}.corrupt-${Date.now()}`;
-    await fs.rename(TOKEN_FILE, backup).catch((e) => console.error('[auth] Could not preserve corrupt server auth token as ' + backup + ':', e));
+    await fs.rename(TOKEN_FILE, backup).catch((e) => { console.error('[auth] Could not preserve corrupt server auth token as ' + backup + ':', e); });
     console.error(`[auth] Server auth token file is corrupt (too short) — preserved as ${backup}; generating a new token. Clients must re-pair with the new token.`);
   }
   const generated = crypto.randomBytes(32).toString('hex');

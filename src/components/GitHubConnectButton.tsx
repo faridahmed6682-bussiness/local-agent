@@ -55,8 +55,8 @@ export const GitHubConnectButton: React.FC = () => {
   // C-LOW-15: notices auto-dismiss after 4 s, in both branches.
   useEffect(() => {
     if (!notice) return;
-    const t = setTimeout(() => setNotice(null), 4000);
-    return () => clearTimeout(t);
+    const t = setTimeout(() => { setNotice(null); }, 4000);
+    return () => { clearTimeout(t); };
   }, [notice]);
 
   const connectPat = async () => {
@@ -107,7 +107,7 @@ export const GitHubConnectButton: React.FC = () => {
             (it used to be a hidden span here, so "Connected as @x" after a
             PAT connect was never seen). Auto-dismisses via the effect. */}
         {notice && (
-          <span className="fixed bottom-4 right-4 z-50 px-3 py-2 bg-emerald-600 text-white text-xs rounded-xl shadow-lg" onClick={() => setNotice(null)}>
+          <span className="fixed bottom-4 right-4 z-50 px-3 py-2 bg-emerald-600 text-white text-xs rounded-xl shadow-lg" onClick={() => { setNotice(null); }}>
             {notice}
           </span>
         )}
