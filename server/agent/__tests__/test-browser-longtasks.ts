@@ -183,23 +183,21 @@ await check('budget: 0 steps allowed; 40 actions spent; time spent; spent messag
   const budget = newBrowserTaskBudget(1000);
   const fresh = checkBrowserTaskBudget(0, budget, 2000);
   assert.strictEqual(fresh.allowed, true, '0 steps must be allowed');
-  if (fresh.allowed) assert.strictEqual(fresh.actionsLeft, 40, '40 actions must be left at 0 steps');
+  // (assert.strictEqual narrows the discriminated union, so actionsLeft
+  // is reachable here without another condition.)
+  assert.strictEqual(fresh.actionsLeft, 40, '40 actions must be left at 0 steps');
   const spentActions = checkBrowserTaskBudget(40, budget, 2000);
   assert.strictEqual(spentActions.allowed, false, '40 steps must be spent');
-  if (!spentActions.allowed) {
-    assert.strictEqual(spentActions.reason, 'actions', 'reason must be actions');
-    const msg = formatBrowserTaskBudgetSpent(spentActions, budget);
-    assert.ok(msg.includes('BROWSER TASK BUDGET SPENT'), 'spent message must name the budget');
-    assert.ok(msg.includes('40 of 40'), 'spent message must say 40 of 40 actions used');
-    assert.ok(msg.includes('Summarise briefly what you did'), 'spent message must ask for a done-vs-left summary');
-    assert.ok(msg.includes('do NOT call another browser_* tool'), 'spent message must stop the driving');
-  }
+  assert.strictEqual(spentActions.reason, 'actions', 'reason must be actions');
+  const msg = formatBrowserTaskBudgetSpent(spentActions, budget);
+  assert.ok(msg.includes('BROWSER TASK BUDGET SPENT'), 'spent message must name the budget');
+  assert.ok(msg.includes('40 of 40'), 'spent message must say 40 of 40 actions used');
+  assert.ok(msg.includes('Summarise briefly what you did'), 'spent message must ask for a done-vs-left summary');
+  assert.ok(msg.includes('do NOT call another browser_* tool'), 'spent message must stop the driving');
   const spentTime = checkBrowserTaskBudget(3, budget, 1000 + 10 * 60 * 1000);
   assert.strictEqual(spentTime.allowed, false, '10 minutes must be spent');
-  if (!spentTime.allowed) {
-    assert.strictEqual(spentTime.reason, 'time', 'reason must be time');
-    assert.ok(formatBrowserTaskBudgetSpent(spentTime, budget).includes('10m used'), 'time message must say 10m used');
-  }
+  assert.strictEqual(spentTime.reason, 'time', 'reason must be time');
+  assert.ok(formatBrowserTaskBudgetSpent(spentTime, budget).includes('10m used'), 'time message must say 10m used');
   assert.strictEqual(browserTaskProgressText(14, budget), '14/40 browser actions', 'progress text must be "14/40 browser actions"');
 });
 
@@ -373,7 +371,7 @@ await check('/api/agent/browse is NOT added: no Phase 5 item needs it', () => {
 });
 
 if (failures.length > 0) {
-  console.error(`\n${checks - failures.length}/${checks} checks passed; failures:\n${failures.map((f) => `  - ${f}`).join('\n')}`);
+  console.error(`\n${String(checks - failures.length)}/${String(checks)} checks passed; failures:\n${failures.map((f) => `  - ${f}`).join('\n')}`);
   process.exit(1);
 }
-console.log(`\n${checks}/${checks} checks passed`);
+console.log(`\n${String(checks)}/${String(checks)} checks passed`);
