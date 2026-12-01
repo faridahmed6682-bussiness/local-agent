@@ -5,10 +5,7 @@ import {
   RefreshCw, 
   Trash2, 
   Key, 
-  AlertTriangle, 
-  CheckCircle, 
-  Info, 
-  AlertCircle 
+  AlertTriangle 
 } from 'lucide-react';
 
 interface LogsModalProps {
@@ -17,8 +14,79 @@ interface LogsModalProps {
   onOpenSecrets?: () => void;
 }
 
+// Log entry shape, mirroring the server's SystemLogEntry
+// (server/agent/apiOrchestrator.ts) as served by GET /api/system-logs.
+// All fields optional: the payload arrives as unknown JSON and is narrowed
+// through toLogEntry below, so a missing/malformed field degrades to
+// undefined instead of an unsafe value flowing into state and the UI.
+// `text` is not a server field — the UI renders `message || text`, so it
+// is tolerated from other payloads.
+type LogLevel = 'error' | 'warn' | 'info' | 'success';
+
+interface LogEntry {
+  id?: string;
+  timestamp?: number;
+  level?: LogLevel;
+  message?: string;
+  text?: string;
+  details?: string;
+  keyName?: string;
+  model?: string;
+}
+
+// ---- Unknown-JSON narrowing helpers -------------------------------------
+// fetch().json() returns `any`; every access below goes through these
+// guards. (Same helpers as GitHubSyncModal.tsx / Dashboard.tsx.)
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function isUnknownArray(value: unknown): value is unknown[] {
+  return Array.isArray(value);
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function asNumber(value: unknown): number | undefined {
+  return typeof value === 'number' ? value : undefined;
+}
+
+function asLogLevel(value: unknown): LogLevel | undefined {
+  return value === 'error' || value === 'warn' || value === 'info' || value === 'success'
+    ? value
+    : undefined;
+}
+
+function toLogEntry(value: unknown): LogEntry | null {
+  if (!isRecord(value)) return null;
+  return {
+    id: asString(value.id),
+    timestamp: asNumber(value.timestamp),
+    level: asLogLevel(value.level),
+    message: asString(value.message),
+    text: asString(value.text),
+    details: asString(value.details),
+    keyName: asString(value.keyName),
+    model: asString(value.model),
+  };
+}
+
+// The server answers `{ logs: [...] }`; a bare array is also accepted.
+function toLogEntries(value: unknown): LogEntry[] {
+  const rawList: unknown = isUnknownArray(value) ? value : isRecord(value) ? value.logs : undefined;
+  if (!isUnknownArray(rawList)) return [];
+  const entries: LogEntry[] = [];
+  for (const item of rawList) {
+    const entry = toLogEntry(item);
+    if (entry !== null) entries.push(entry);
+  }
+  return entries;
+}
+
 export const LogsModal: React.FC<LogsModalProps> = ({ isOpen, onClose, onOpenSecrets }) => {
-  const [logs, setLogs] = useState<any[]>([]);
+  const [logs, setLogs] = useState<LogEntry[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   // C-LOW-18: fetch failure message — shown instead of "No logs recorded
   // for this filter" when the fetch itself failed.
@@ -31,13 +99,14 @@ export const LogsModal: React.FC<LogsModalProps> = ({ isOpen, onClose, onOpenSec
       const res = await fetch('/api/system-logs');
       // C-LOW-18: check res.ok BEFORE touching logs — a failed fetch must
       // never wipe the list to [] and masquerade as "no logs".
-      if (!res.ok) throw new Error(`Logs request failed (HTTP ${res.status})`);
-      const data = await res.json();
-      setLogs(Array.isArray(data) ? data : (data.logs || []));
+      if (!res.ok) throw new Error(`Logs request failed (HTTP ${String(res.status)})`);
+      const data: unknown = await res.json();
+      setLogs(toLogEntries(data));
       setFetchError(null);
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.warn("Failed to fetch logs:", err);
-      setFetchError(err?.message || 'Could not load logs — check the server and retry.');
+      const message = err instanceof Error ? err.message : undefined;
+      setFetchError(message || 'Could not load logs — check the server and retry.');
     } finally {
       setIsLoading(false);
     }
@@ -54,7 +123,7 @@ export const LogsModal: React.FC<LogsModalProps> = ({ isOpen, onClose, onOpenSec
 
   useEffect(() => {
     if (isOpen) {
-      fetchLogs();
+      void fetchLogs();
     }
   }, [isOpen]);
 
@@ -65,7 +134,7 @@ export const LogsModal: React.FC<LogsModalProps> = ({ isOpen, onClose, onOpenSec
     return log.level === filter;
   });
 
-  const getLevelBadge = (level: string) => {
+  const getLevelBadge = (level: LogLevel | undefined) => {
     switch (level) {
       case 'error':
         return <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-400 font-bold text-[9px]">ERR</span>;
@@ -94,7 +163,7 @@ export const LogsModal: React.FC<LogsModalProps> = ({ isOpen, onClose, onOpenSec
           </div>
           <div className="flex items-center gap-2">
             <button
-              onClick={fetchLogs}
+              onClick={() => void fetchLogs()}
               disabled={isLoading}
               className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors"
               title="Refresh logs"
@@ -102,7 +171,7 @@ export const LogsModal: React.FC<LogsModalProps> = ({ isOpen, onClose, onOpenSec
               <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />
             </button>
             <button
-              onClick={clearLogs}
+              onClick={() => void clearLogs()}
               className="p-1.5 text-slate-400 hover:text-rose-400 rounded-lg hover:bg-slate-800 transition-colors"
               title="Clear all logs"
             >
@@ -152,7 +221,7 @@ export const LogsModal: React.FC<LogsModalProps> = ({ isOpen, onClose, onOpenSec
                 <AlertTriangle className="w-3.5 h-3.5" /> {fetchError}
               </p>
               <button
-                onClick={fetchLogs}
+                onClick={() => void fetchLogs()}
                 disabled={isLoading}
                 className="mt-3 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg font-sans text-xs cursor-pointer disabled:opacity-50"
               >
