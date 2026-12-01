@@ -18,22 +18,26 @@ function errorMessage(e: unknown): string {
 }
 
 export function registerMemoryRoutes(app: Express): void {
-  app.get('/api/memory/status', async (_req: Request, res: Response) => {
-    try {
-      res.json(await getStatus());
-    } catch (e) {
-      res.status(500).json({ error: errorMessage(e) });
-    }
+  app.get('/api/memory/status', (_req: Request, res: Response) => {
+    void (async () => {
+      try {
+        res.json(await getStatus());
+      } catch (e) {
+        res.status(500).json({ error: errorMessage(e) });
+      }
+    })();
   });
 
-  app.post('/api/memory/sync', async (_req: Request, res: Response) => {
-    try {
-      const down = await syncDown();
-      const up = await syncUp();
-      const status = await getStatus();
-      res.json({ down, up, lastSyncAtMs: status.lastSyncAtMs, mode: status.mode });
-    } catch (e) {
-      res.status(500).json({ error: errorMessage(e) });
-    }
+  app.post('/api/memory/sync', (_req: Request, res: Response) => {
+    void (async () => {
+      try {
+        const down = await syncDown();
+        const up = await syncUp();
+        const status = await getStatus();
+        res.json({ down, up, lastSyncAtMs: status.lastSyncAtMs, mode: status.mode });
+      } catch (e) {
+        res.status(500).json({ error: errorMessage(e) });
+      }
+    })();
   });
 }

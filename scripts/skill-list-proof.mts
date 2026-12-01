@@ -35,11 +35,11 @@ const { estimateTokens } = await import('../server/agent/usage.ts');
 const { serverTools } = await import('../server/agent/geminiService.ts');
 
 const skills = CODING_SKILLS_REGISTRY;
-assert.strictEqual(skills.length, 642, `registry should hold 642 skills, got ${skills.length}`);
+assert.strictEqual(skills.length, 642, `registry should hold 642 skills, got ${String(skills.length)}`);
 
 // --- Old (pre-step-5) section, exact formula from HEAD ----------------------
 const oldSection = skills
-  .map((s, i) => `${i + 1}. [${s.name}]: ${s.description}`)
+  .map((s, i) => `${String(i + 1)}. [${s.name}]: ${s.description}`)
   .join('\n');
 
 const newPrompt = getNexusSystemInstruction('general');
@@ -69,11 +69,11 @@ const newIntro = newPrompt.slice(newIntroStart, newIntroEnd);
 const oldPrompt = newPrompt
   .replace(newSection, oldSection)
   .replace(newIntro, OLD_INTRO)
-  .replace(`(${skills.length} CODING SKILLS — NAMES ONLY)`, `(${skills.length} CODING SKILLS)`)
+  .replace(`(${String(skills.length)} CODING SKILLS — NAMES ONLY)`, `(${String(skills.length)} CODING SKILLS)`)
   .replace('`deploy_firebase`, `cloudsql_execute_sql`).',
     '`deploy_firebase`, `set_up_oauth`, `cloudsql_execute_sql`, `figma_import`, `focus_mode`, `schedule`).');
 assert.ok(oldPrompt.length > newPrompt.length,
-  `reconstructed old prompt (${oldPrompt.length} chars) should exceed the new names-only prompt (${newPrompt.length} chars)`);
+  `reconstructed old prompt (${String(oldPrompt.length)} chars) should exceed the new names-only prompt (${String(newPrompt.length)} chars)`);
 // NOTE (2026-12-01, skills import 49 -> 89): the old fixed baseline
 // (16384 chars, measured when the registry held 34 skills) is retired —
 // the reconstruction is built from the CURRENT registry, so it grows with
@@ -88,16 +88,18 @@ assert.ok(after.section.tokens < before.section.tokens, 'skill section tokens mu
 assert.ok(after.prompt.tokens < before.prompt.tokens, 'full prompt tokens must drop');
 const savedSection = before.section.tokens - after.section.tokens;
 const savedPrompt = before.prompt.tokens - after.prompt.tokens;
-assert.ok(savedSection >= 1000, `expected >=1000 tokens saved in the section, got ${savedSection}`);
+assert.ok(savedSection >= 1000, `expected >=1000 tokens saved in the section, got ${String(savedSection)}`);
 
 // --- 2. Matched-skill preload intact ----------------------------------------
-const frontend = skills.find((s) => s.name === 'frontend-design')!;
+const frontend = skills.find((s) => s.name === 'frontend-design');
+assert.ok(frontend, 'expected frontend-design skill in registry');
 const matched = getNexusSystemInstruction('general', {
   matchedSkills: `### ${frontend.name}\n${frontend.instructions}`,
 });
 assert.ok(matched.includes('PRE-LOADED SKILLS FOR THIS REQUEST'), 'matched-skills header missing');
 assert.ok(matched.includes(frontend.instructions), 'matched skill instructions must be preloaded verbatim');
-const testing = skills.find((s) => s.name === 'testing')!;
+const testing = skills.find((s) => s.name === 'testing');
+assert.ok(testing, 'expected testing skill in registry');
 assert.ok(!newPrompt.includes(testing.instructions),
   'non-matched skill instructions must NOT be in the default prompt');
 
@@ -107,10 +109,10 @@ assert.ok(resolved && resolved.instructions.includes('Anti-AI Slop'),
   'getSkillByName should resolve frontend-design with full instructions');
 assert.strictEqual(getSkillByName('no-such-skill'), undefined, 'unknown skill should resolve to undefined');
 const summaries = listAllSkillsSummary();
-assert.strictEqual(summaries.length, 642, `read_skill 'list' should summarise 642 skills, got ${summaries.length}`);
+assert.strictEqual(summaries.length, 642, `read_skill 'list' should summarise 642 skills, got ${String(summaries.length)}`);
 assert.ok(summaries.every((s) => s.description && s.triggers.length > 0),
   'every list summary should carry a description + triggers');
-assert.ok(serverTools.some((t: any) => t.name === 'read_skill'), 'read_skill declaration missing from serverTools');
+assert.ok(serverTools.some((t) => typeof t === 'object' && 'name' in t && t.name === 'read_skill'), 'read_skill declaration missing from serverTools');
 
 // --- 4. Bonus: no dropped tool named in the prompt --------------------------
 const DROPPED_17 = [
@@ -126,8 +128,8 @@ for (const name of DROPPED_17) {
 
 // --- Report ------------------------------------------------------------------
 console.log('STEP 5 PROOF — all assertions passed');
-console.log(`  skill section: ${before.section.chars} chars / ${before.section.tokens} tokens -> ${after.section.chars} chars / ${after.section.tokens} tokens (saved ${savedSection} tokens, -${((savedSection / before.section.tokens) * 100).toFixed(1)}%)`);
-console.log(`  full prompt:   ${before.prompt.chars} chars / ${before.prompt.tokens} tokens -> ${after.prompt.chars} chars / ${after.prompt.tokens} tokens (saved ${savedPrompt} tokens, -${((savedPrompt / before.prompt.tokens) * 100).toFixed(1)}%)`);
-console.log(`  matched preload: frontend-design instructions (${frontend.instructions.length} chars) present verbatim; non-matched 'testing' instructions absent from default prompt`);
+console.log(`  skill section: ${String(before.section.chars)} chars / ${String(before.section.tokens)} tokens -> ${String(after.section.chars)} chars / ${String(after.section.tokens)} tokens (saved ${String(savedSection)} tokens, -${((savedSection / before.section.tokens) * 100).toFixed(1)}%)`);
+console.log(`  full prompt:   ${String(before.prompt.chars)} chars / ${String(before.prompt.tokens)} tokens -> ${String(after.prompt.chars)} chars / ${String(after.prompt.tokens)} tokens (saved ${String(savedPrompt)} tokens, -${((savedPrompt / before.prompt.tokens) * 100).toFixed(1)}%)`);
+console.log(`  matched preload: frontend-design instructions (${String(frontend.instructions.length)} chars) present verbatim; non-matched 'testing' instructions absent from default prompt`);
 console.log(`  read_skill: resolves 'frontend-design' by name; 'list' summarises 642 skills; declaration present in serverTools`);
 console.log(`  stale tools: 0 of the 17 dropped tools named in the prompt`);

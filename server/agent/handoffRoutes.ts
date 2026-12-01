@@ -27,36 +27,42 @@ function errorMessage(e: unknown): string {
 }
 
 export function registerHandoffRoutes(app: Express): void {
-  app.get('/api/handoff/conversations', async (_req: Request, res: Response) => {
-    try {
-      res.json({ conversations: await listCloudConversations() });
-    } catch (e) {
-      res.status(500).json({ error: errorMessage(e) });
-    }
-  });
-
-  app.post('/api/handoff/:id/continue', async (req: Request, res: Response) => {
-    try {
-      const body = (req.body ?? {}) as { sessionId?: unknown };
-      const sessionId =
-        typeof body.sessionId === 'string' && body.sessionId.trim()
-          ? body.sessionId.trim()
-          : undefined;
-      res.json(await continueInSite(req.params.id, sessionId));
-    } catch (e) {
-      if (e instanceof HandoffError) {
-        res.status(e.status).json({ error: e.message });
-        return;
+  app.get('/api/handoff/conversations', (_req: Request, res: Response) => {
+    void (async () => {
+      try {
+        res.json({ conversations: await listCloudConversations() });
+      } catch (e) {
+        res.status(500).json({ error: errorMessage(e) });
       }
-      res.status(500).json({ error: errorMessage(e) });
-    }
+    })();
   });
 
-  app.get('/api/handoff/status', async (_req: Request, res: Response) => {
-    try {
-      res.json(await getHandoffStatus());
-    } catch (e) {
-      res.status(500).json({ error: errorMessage(e) });
-    }
+  app.post('/api/handoff/:id/continue', (req: Request, res: Response) => {
+    void (async () => {
+      try {
+        const body = (req.body ?? {}) as { sessionId?: unknown };
+        const sessionId =
+          typeof body.sessionId === 'string' && body.sessionId.trim()
+            ? body.sessionId.trim()
+            : undefined;
+        res.json(await continueInSite(req.params.id, sessionId));
+      } catch (e) {
+        if (e instanceof HandoffError) {
+          res.status(e.status).json({ error: e.message });
+          return;
+        }
+        res.status(500).json({ error: errorMessage(e) });
+      }
+    })();
+  });
+
+  app.get('/api/handoff/status', (_req: Request, res: Response) => {
+    void (async () => {
+      try {
+        res.json(await getHandoffStatus());
+      } catch (e) {
+        res.status(500).json({ error: errorMessage(e) });
+      }
+    })();
   });
 }

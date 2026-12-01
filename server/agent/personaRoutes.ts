@@ -22,7 +22,6 @@ import {
   loadPersonaWithSource,
   savePersona,
   type PersonaPatch,
-  type Personality,
 } from './persona.ts';
 
 function errorMessage(e: unknown): string {
@@ -34,65 +33,70 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 export function registerPersonaRoutes(app: Express): void {
-  app.get('/api/persona', async (_req: Request, res: Response) => {
-    try {
-      const { snapshot, source } = await loadPersonaWithSource();
-      res.json({ snapshot, source });
-    } catch (e) {
-      res.status(500).json({ error: errorMessage(e) });
-    }
+  app.get('/api/persona', (_req: Request, res: Response) => {
+    void (async () => {
+      try {
+        const { snapshot, source } = await loadPersonaWithSource();
+        res.json({ snapshot, source });
+      } catch (e) {
+        res.status(500).json({ error: errorMessage(e) });
+      }
+    })();
   });
 
-  app.post('/api/persona', async (req: Request, res: Response) => {
-    try {
-      const body: unknown = req.body ?? {};
-      if (!isPlainObject(body)) {
-        res.status(400).json({ error: 'Request body must be a JSON object.' });
-        return;
-      }
-      const patch: PersonaPatch = {};
-
-      if (body.assistantName !== undefined) {
-        if (typeof body.assistantName !== 'string') {
-          res.status(400).json({ error: 'assistantName must be a string.' });
+  app.post('/api/persona', (req: Request, res: Response) => {
+    void (async () => {
+      try {
+        const body: unknown = req.body ?? {};
+        if (!isPlainObject(body)) {
+          res.status(400).json({ error: 'Request body must be a JSON object.' });
           return;
         }
-        if (body.assistantName.trim().length > MAX_NAME_CHARS) {
-          res.status(400).json({ error: `assistantName must be at most ${MAX_NAME_CHARS} characters.` });
-          return;
-        }
-        patch.assistantName = body.assistantName;
-      }
+        const patch: PersonaPatch = {};
 
-      if (body.personality !== undefined) {
-        if (!isPersonality(body.personality)) {
-          res.status(400).json({ error: 'personality must be one of: warm, playful, concise.' });
-          return;
-        }
-        patch.personality = body.personality as Personality;
-      }
-
-      for (const field of ['memoryText', 'characterText', 'identityText'] as const) {
-        if (body[field] !== undefined) {
-          if (typeof body[field] !== 'string') {
-            res.status(400).json({ error: `${field} must be a string.` });
+        if (body.assistantName !== undefined) {
+          if (typeof body.assistantName !== 'string') {
+            res.status(400).json({ error: 'assistantName must be a string.' });
             return;
           }
-          if ((body[field] as string).length > MAX_TEXT_CHARS) {
-            res.status(400).json({ error: `${field} must be at most ${MAX_TEXT_CHARS} characters.` });
+          if (body.assistantName.trim().length > MAX_NAME_CHARS) {
+            res.status(400).json({ error: `assistantName must be at most ${String(MAX_NAME_CHARS)} characters.` });
             return;
           }
-          patch[field] = body[field] as string;
+          patch.assistantName = body.assistantName;
         }
-      }
 
-      const snapshot = await savePersona(patch);
-      // Re-read to report the effective source after the save: 'cloud'
-      // when the Firestore mirror holds the newer copy, else 'local'.
-      const { source } = await loadPersonaWithSource();
-      res.json({ snapshot, source });
-    } catch (e) {
-      res.status(500).json({ error: errorMessage(e) });
-    }
+        if (body.personality !== undefined) {
+          if (!isPersonality(body.personality)) {
+            res.status(400).json({ error: 'personality must be one of: warm, playful, concise.' });
+            return;
+          }
+          patch.personality = body.personality;
+        }
+
+        for (const field of ['memoryText', 'characterText', 'identityText'] as const) {
+          const val = body[field];
+          if (val !== undefined) {
+            if (typeof val !== 'string') {
+              res.status(400).json({ error: `${field} must be a string.` });
+              return;
+            }
+            if (val.length > MAX_TEXT_CHARS) {
+              res.status(400).json({ error: `${field} must be at most ${String(MAX_TEXT_CHARS)} characters.` });
+              return;
+            }
+            patch[field] = val;
+          }
+        }
+
+        const snapshot = await savePersona(patch);
+        // Re-read to report the effective source after the save: 'cloud'
+        // when the Firestore mirror holds the newer copy, else 'local'.
+        const { source } = await loadPersonaWithSource();
+        res.json({ snapshot, source });
+      } catch (e) {
+        res.status(500).json({ error: errorMessage(e) });
+      }
+    })();
   });
 }

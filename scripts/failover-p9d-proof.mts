@@ -197,7 +197,7 @@ try {
     stream: false,
   });
   await routed.response.text();
-  ok('route serves via the other-project key and never calls the skipped keys', () => {
+  await ok('route serves via the other-project key and never calls the skipped keys', () => {
     const served = chatCalls();
     assert.ok(served.length > 0, 'expected provider calls');
     assert.ok(!served.some((c) => c.key === KEY_A), 'skipped key A must never be called');

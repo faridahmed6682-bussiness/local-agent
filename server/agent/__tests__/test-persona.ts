@@ -41,8 +41,11 @@ function check(name: string, fn: () => void): void {
   }
 }
 
+type PersonaModule = typeof import('../persona');
+type PersonaSnapshot = import('../persona').Snapshot;
+
 async function main(): Promise<void> {
-  let persona: any;
+  let persona: PersonaModule;
   try {
     persona = await import('../persona');
   } catch (err) {
@@ -53,8 +56,9 @@ async function main(): Promise<void> {
     process.exitCode = 1;
     return;
   }
+  const personaRecord: Record<string, unknown> = persona;
   for (const fn of ['cleanName', 'buildIdentityLine', 'buildMemoryFilesBlock', 'buildFactsBlock', 'buildBasePrompt', 'defaultSnapshot']) {
-    if (typeof persona[fn] !== 'function') {
+    if (typeof personaRecord[fn] !== 'function') {
       console.log(`FAIL: server/agent/persona.ts does not export ${fn}() — W1 has not landed it yet.`);
       process.exitCode = 1;
       return;
@@ -64,7 +68,7 @@ async function main(): Promise<void> {
 
   // Snapshot builder: defaults + overrides, so the tests pin behaviour
   // without depending on field defaults.
-  const snap = (over: Record<string, unknown>): any => ({ ...defaultSnapshot(), ...over });
+  const snap = (over: Partial<PersonaSnapshot>): PersonaSnapshot => ({ ...defaultSnapshot(), ...over });
 
   console.log('persona: defaultSnapshot');
   check('default snapshot is Nexus / warm', () => {
@@ -242,7 +246,7 @@ async function main(): Promise<void> {
     assert.ok(bare.includes('No saved facts about the user yet.'), 'empty-facts line present when there are no facts');
   });
 
-  console.log(`\npersona: ${checks - failures.length}/${checks} checks passed`);
+  console.log(`\npersona: ${String(checks - failures.length)}/${String(checks)} checks passed`);
   if (failures.length > 0) {
     console.log('failures:');
     for (const f of failures) console.log(`  - ${f}`);
@@ -250,7 +254,7 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
+main().catch((err: unknown) => {
   console.log(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
   process.exitCode = 1;
 });

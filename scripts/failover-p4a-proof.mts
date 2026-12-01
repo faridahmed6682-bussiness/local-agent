@@ -21,6 +21,8 @@
 import assert from 'node:assert';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import type { KeyConfig } from '../server/agent/apiOrchestrator.ts';
+import type { VerifyKeyFn } from '../server.ts';
 
 // --- Fake keys (obviously not real) ---------------------------------------
 const ROUTER_KEY_1 = 'AIzaFAKEP4AROUTERONE';
@@ -67,15 +69,15 @@ const { getKeyState, resetKeyStateCacheForTests, INVALID_KEY_MESSAGE } = await i
 // text that must NEVER reach a response -------------------------------------
 const GOOD_VALUES = new Set([SECRETS_GOOD_KEY, SECRETS_KNOWN_KEY, ROUTER_KEY_1, ROUTER_KEY_2, ROUTER_KEY_3, SECRETS_GROQ_KEY]);
 let verifyCalls = 0;
-async function stubVerify(_provider: string, apiKey: string) {
+const stubVerify: VerifyKeyFn = (_provider, apiKey) => {
   verifyCalls++;
-  if (GOOD_VALUES.has(apiKey)) return { success: true, latencyMs: 1, message: 'Connected' };
-  return { success: false, latencyMs: 1, message: 'API key not valid (401) — raw provider detail sk-xyz' };
-}
-async function throwingVerify() {
+  if (GOOD_VALUES.has(apiKey)) return Promise.resolve({ success: true, latencyMs: 1, message: 'Connected' });
+  return Promise.resolve({ success: false, latencyMs: 1, message: 'API key not valid (401) — raw provider detail sk-xyz' });
+};
+const throwingVerify: VerifyKeyFn = () => {
   verifyCalls++;
-  throw new Error('socket hang up');
-}
+  return Promise.reject(new Error('socket hang up'));
+};
 
 // --- Harness ----------------------------------------------------------------
 let passed = 0;
@@ -93,7 +95,7 @@ async function check(name: string, fn: () => Promise<void> | void): Promise<void
   }
 }
 
-function keyCfg(id: string, provider: 'gemini' | 'groq', apiKey: string) {
+function keyCfg(id: string, provider: 'gemini' | 'groq', apiKey: string): KeyConfig {
   return {
     id,
     provider,
@@ -102,7 +104,7 @@ function keyCfg(id: string, provider: 'gemini' | 'groq', apiKey: string) {
     model: provider === 'gemini' ? 'gemini-3.1-flash-lite' : 'llama-3.3-70b-versatile',
     isActive: true,
     rpmLimit: 15,
-  } as const;
+  };
 }
 
 try {
@@ -111,7 +113,7 @@ try {
     verifyCalls = 0;
     const known = new Set([SECRETS_KNOWN_KEY]);
     const { accepted, rejected } = await verifyNewSecretsKeys(
-      [keyCfg('p4a-known-1', 'gemini', SECRETS_KNOWN_KEY)], known, stubVerify as any,
+      [keyCfg('p4a-known-1', 'gemini', SECRETS_KNOWN_KEY)], known, stubVerify,
     );
     assert.strictEqual(accepted.length, 1);
     assert.strictEqual(rejected.length, 0);
@@ -122,7 +124,7 @@ try {
     verifyCalls = 0;
     const { accepted, rejected } = await verifyNewSecretsKeys(
       [keyCfg('p4a-good-1', 'gemini', SECRETS_GOOD_KEY), keyCfg('p4a-bad-1', 'gemini', SECRETS_BAD_KEY)],
-      new Set<string>(), stubVerify as any,
+      new Set<string>(), stubVerify,
     );
     assert.strictEqual(accepted.length, 1);
     assert.strictEqual(accepted[0].apiKey, SECRETS_GOOD_KEY);
@@ -136,7 +138,7 @@ try {
 
   await check('1c throwing verify is a rejection, not a crash', async () => {
     const { accepted, rejected } = await verifyNewSecretsKeys(
-      [keyCfg('p4a-throw-1', 'gemini', SECRETS_GOOD_KEY)], new Set<string>(), throwingVerify as any,
+      [keyCfg('p4a-throw-1', 'gemini', SECRETS_GOOD_KEY)], new Set<string>(), throwingVerify,
     );
     assert.strictEqual(accepted.length, 0);
     assert.strictEqual(rejected.length, 1);
@@ -145,9 +147,9 @@ try {
 
   // 2. verifyRouterKey ------------------------------------------------------
   await check('2a verifyRouterKey good/bad/throwing', async () => {
-    assert.strictEqual(await verifyRouterKey('gemini', ROUTER_KEY_1, stubVerify as any), true);
-    assert.strictEqual(await verifyRouterKey('gemini', SECRETS_BAD_KEY, stubVerify as any), false);
-    assert.strictEqual(await verifyRouterKey('gemini', ROUTER_KEY_1, throwingVerify as any), false);
+    assert.strictEqual(await verifyRouterKey('gemini', ROUTER_KEY_1, stubVerify), true);
+    assert.strictEqual(await verifyRouterKey('gemini', SECRETS_BAD_KEY, stubVerify), false);
+    assert.strictEqual(await verifyRouterKey('gemini', ROUTER_KEY_1, throwingVerify), false);
   });
 
   // 3. Bulk sync end-to-end --------------------------------------------------
@@ -156,17 +158,17 @@ try {
     // source) already contains it.
     await saveSecrets([keyCfg('p4a-known-1', 'gemini', SECRETS_KNOWN_KEY)]);
     const current = await loadSecrets();
-    const knownValues = new Set(current.map((k: any) => (k.apiKey || '').trim()).filter(Boolean));
+    const knownValues = new Set(current.map((k) => (k.apiKey || '').trim()).filter(Boolean));
     assert.ok(knownValues.has(SECRETS_KNOWN_KEY), 'seeded known key must be in the known set');
     const incoming = [
       keyCfg('p4a-good-1', 'gemini', SECRETS_GOOD_KEY),
       keyCfg('p4a-bad-1', 'gemini', SECRETS_BAD_KEY),
       keyCfg('p4a-known-1', 'gemini', SECRETS_KNOWN_KEY),
     ];
-    const { accepted, rejected } = await verifyNewSecretsKeys(incoming, knownValues, stubVerify as any);
-    await saveSecrets(accepted as any);
+    const { accepted, rejected } = await verifyNewSecretsKeys(incoming, knownValues, stubVerify);
+    await saveSecrets(accepted);
     const saved = await loadSecrets();
-    const savedValues = new Set(saved.map((k: any) => k.apiKey));
+    const savedValues = new Set(saved.map((k) => k.apiKey));
     assert.ok(savedValues.has(SECRETS_GOOD_KEY), 'good new key must be saved');
     assert.ok(savedValues.has(SECRETS_KNOWN_KEY), 'known key must stay saved');
     assert.ok(!savedValues.has(SECRETS_BAD_KEY), 'bad new key must NOT be saved');
@@ -213,7 +215,7 @@ try {
       keyCfg('p4a-good-1', 'gemini', SECRETS_GOOD_KEY),
       keyCfg('p4a-known-1', 'gemini', SECRETS_KNOWN_KEY),
       keyCfg('p4a-groq-1', 'groq', SECRETS_GROQ_KEY),
-    ] as any);
+    ]);
     const keys = await listRouterKeys('groq');
     const target = keys.find((k) => k.key === SECRETS_GROQ_KEY);
     assert.ok(target, 'secrets groq key must be listed before the 401');
@@ -249,5 +251,5 @@ try {
   resetKeyStateCacheForTests();
 }
 
-console.log(`\nPhase 4A proof: ${passed} passed, ${failed} failed${failures.length ? ` — ${failures.join(', ')}` : ''}`);
+console.log(`\nPhase 4A proof: ${String(passed)} passed, ${String(failed)} failed${failures.length ? ` — ${failures.join(', ')}` : ''}`);
 process.exit(failed ? 1 : 0);

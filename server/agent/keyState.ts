@@ -222,12 +222,21 @@ function mapKey(provider: string, fingerprint: string): string {
   return `${provider}:${fingerprint}`;
 }
 
-function normalizeEntry(raw: any): KeyStateEntry | null {
-  if (!raw || typeof raw !== 'object') return null;
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null;
+}
+
+function normalizeEntry(raw: unknown): KeyStateEntry | null {
+  if (!isRecord(raw)) return null;
   const provider = typeof raw.provider === 'string' ? raw.provider : '';
   const fingerprint = typeof raw.fingerprint === 'string' ? raw.fingerprint : '';
   if (!provider || !/^[0-9a-f]{64}$/.test(fingerprint)) return null;
   const now = Date.now();
+  const leaseRaw = isRecord(raw.lease) ? raw.lease : null;
+  const lease: KeyLease | undefined =
+    leaseRaw && typeof leaseRaw.holder === 'string' && typeof leaseRaw.expiresAt === 'number'
+      ? { holder: leaseRaw.holder, expiresAt: leaseRaw.expiresAt }
+      : undefined;
   return {
     provider,
     fingerprint,
@@ -243,7 +252,7 @@ function normalizeEntry(raw: any): KeyStateEntry | null {
     consecutiveFailures: typeof raw.consecutiveFailures === 'number' ? raw.consecutiveFailures : 0,
     disabledReason: typeof raw.disabledReason === 'string' ? raw.disabledReason : null,
     projectId: typeof raw.projectId === 'string' ? raw.projectId : undefined,
-    lease: raw.lease && typeof raw.lease.holder === 'string' && typeof raw.lease.expiresAt === 'number' ? raw.lease : undefined,
+    lease,
     firstSeenAt: typeof raw.firstSeenAt === 'number' ? raw.firstSeenAt : now,
   };
 }
@@ -251,25 +260,26 @@ function normalizeEntry(raw: any): KeyStateEntry | null {
 async function doLoadEntries(): Promise<void> {
   try {
     const raw = await fs.readFile(KEY_STATE_FILE, 'utf-8');
-    let parsed: any = null;
+    let parsedEntries: Record<string, unknown> | null = null;
     try {
-      parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== 'object' || !parsed.entries || typeof parsed.entries !== 'object') {
+      const parsed: unknown = JSON.parse(raw);
+      if (!isRecord(parsed) || !isRecord(parsed.entries)) {
         throw new Error('key-state.json has no entries object');
       }
+      parsedEntries = parsed.entries;
     } catch (parseErr) {
       // D4 (same handling as router-keys.json / .secrets.json): a corrupt
       // store is preserved for inspection, never silently discarded, and
       // the store starts empty — boot must not crash on a bad file.
-      const backup = `${KEY_STATE_FILE}.corrupt-${Date.now()}`;
-      await fs.rename(KEY_STATE_FILE, backup).catch((e) => { console.error('[key-state] Could not preserve corrupt key-state.json as ' + backup + ':', e); });
+      const backup = `${KEY_STATE_FILE}.corrupt-${String(Date.now())}`;
+      await fs.rename(KEY_STATE_FILE, backup).catch((e: unknown) => { console.error('[key-state] Could not preserve corrupt key-state.json as ' + backup + ':', e); });
       console.error(`[key-state] key-state.json is corrupt JSON — preserved as ${backup}, starting with an empty key-state store:`, parseErr);
       entries = new Map();
       entriesLoaded = true;
       return;
     }
     const next = new Map<string, KeyStateEntry>();
-    for (const [k, v] of Object.entries(parsed.entries)) {
+    for (const [, v] of Object.entries(parsedEntries)) {
       const entry = normalizeEntry(v);
       if (entry) next.set(mapKey(entry.provider, entry.fingerprint), entry);
     }
@@ -292,7 +302,7 @@ async function loadEntries(): Promise<void> {
 async function writeKeyStateAtomic(): Promise<void> {
   await fs.mkdir(DATA_DIR, { recursive: true });
   const file: StoredFile = { version: 1, entries: Object.fromEntries(entries) };
-  const tmp = `${KEY_STATE_FILE}.tmp-${process.pid}`;
+  const tmp = `${KEY_STATE_FILE}.tmp-${String(process.pid)}`;
   await fs.writeFile(tmp, JSON.stringify(file, null, 2), 'utf-8');
   await fs.rename(tmp, KEY_STATE_FILE);
 }
@@ -452,7 +462,7 @@ export async function recordKeyFailure(
     entry.status = 'cooldown';
     entry.limitKind = null;
     entry.cooldownUntil = now + 60 * 1000;
-    entry.lastError = opts.message ? opts.message.slice(0, 120) : `HTTP ${status || 'error'}`;
+    entry.lastError = opts.message ? opts.message.slice(0, 120) : `HTTP ${String(status || 'error')}`;
   }
   // A failure never silently re-enables a manually disabled key.
   if (wasDisabled) entry.status = 'disabled';
@@ -552,7 +562,6 @@ export async function isProjectOverDailyBudget(provider: string, apiKey: string)
 // coder's lease expires by TTL instead of needing cleanup. Default TTL
 // 10 min (a coder step times out at 90 s; 10 min covers retries). An
 // expired lease is no lease at all. Only the holder may release.
-export interface KeyLease { holder: string; expiresAt: number; }
 export const KEY_LEASE_TTL_MS = 10 * 60 * 1000;
 
 function liveLease(entry: KeyStateEntry, now: number): KeyLease | null {

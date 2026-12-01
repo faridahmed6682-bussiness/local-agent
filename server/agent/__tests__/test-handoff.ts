@@ -63,11 +63,15 @@ function sortedKeys(obj: Record<string, unknown>): string {
   return Object.keys(obj).sort().join(',');
 }
 
+import type { StoredChat } from '../memory';
+
+type HandoffModule = typeof import('../handoff');
+
 async function main(): Promise<void> {
   delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
   delete process.env.AGENT_FIRESTORE_UID;
 
-  let handoff: any;
+  let handoff: HandoffModule;
   try {
     handoff = await import('../handoff');
   } catch (err) {
@@ -78,9 +82,10 @@ async function main(): Promise<void> {
     process.exitCode = 1;
     return;
   }
+  const handoffRecord: Record<string, unknown> = handoff;
   const required = ['listCloudConversations', 'continueInSite', 'syncSiteTurnToCloud'];
   for (const fn of required) {
-    if (typeof handoff[fn] !== 'function') {
+    if (typeof handoffRecord[fn] !== 'function') {
       console.log(`FAIL: server/agent/handoff.ts does not export ${fn}() — W3 has not landed it yet.`);
       process.exitCode = 1;
       return;
@@ -94,16 +99,17 @@ async function main(): Promise<void> {
     assert.deepEqual(await handoff.listCloudConversations(), []);
   });
   await checkAsync('continueInSite() rejects with HandoffError 503 with no cloud', async () => {
-    let caught: any = null;
+    let caught: unknown = null;
     try {
       await handoff.continueInSite('missing-conversation-id');
     } catch (err) {
       caught = err;
     }
-    assert.ok(caught !== null, 'continueInSite must reject when cloud is not configured');
+    assert.ok(caught instanceof Error, 'continueInSite must reject with Error when cloud is not configured');
     assert.equal(caught.name, 'HandoffError');
-    assert.equal(caught.status, 503);
-    assert.ok(String(caught.message).includes('Cloud memory is not configured'), `unexpected message: ${caught.message}`);
+    const status = typeof caught === 'object' && 'status' in caught ? caught.status : undefined;
+    assert.equal(status, 503);
+    assert.ok(caught.message.includes('Cloud memory is not configured'), `unexpected message: ${caught.message}`);
   });
   await checkAsync('syncSiteTurnToCloud() resolves with no cloud / unknown session', async () => {
     await handoff.syncSiteTurnToCloud('nonexistent-session-id');
@@ -111,7 +117,7 @@ async function main(): Promise<void> {
 
   console.log('handoff: site chat JSON <-> Firestore docs round-trip');
   const mappers = ['siteChatToCloudConversation', 'siteMessageToCloudMessage', 'cloudConversationToSiteChat'];
-  const missingMappers = mappers.filter((f) => typeof handoff[f] !== 'function');
+  const missingMappers = mappers.filter((f) => typeof handoffRecord[f] !== 'function');
   if (missingMappers.length > 0) {
     console.log(
       `FAIL: server/agent/handoff.ts does not export mapper(s): ${missingMappers.join(', ')} — ` +
@@ -122,7 +128,7 @@ async function main(): Promise<void> {
   }
   const { siteChatToCloudConversation, siteMessageToCloudMessage, cloudConversationToSiteChat } = handoff;
 
-  const siteChat = {
+  const siteChat: StoredChat = {
     id: 'sess-abc',
     title: 'Razor prices',
     createdAt: 1000,
@@ -136,7 +142,7 @@ async function main(): Promise<void> {
 
   check('site -> cloud conversation: exact field names and values', () => {
     const conv = siteChatToCloudConversation(siteChat);
-    assert.equal(sortedKeys(conv), 'createdAtMs,id,isScheduled,title,updatedAtMs');
+    assert.equal(sortedKeys({ ...conv }), 'createdAtMs,id,isScheduled,title,updatedAtMs');
     assert.equal(conv.id, 'sess-abc');
     assert.equal(conv.title, 'Razor prices');
     assert.equal(conv.createdAtMs, 1000);
@@ -145,7 +151,7 @@ async function main(): Promise<void> {
   });
   check('site -> cloud message: user maps to USER, exact field names', () => {
     const msg = siteMessageToCloudMessage(siteChat.messages[0], 'm1');
-    assert.equal(sortedKeys(msg), 'createdAtMs,id,role,text');
+    assert.equal(sortedKeys({ ...msg }), 'createdAtMs,id,role,text');
     assert.equal(msg.id, 'm1');
     assert.equal(msg.text, 'Gillette Guard koto?');
     assert.equal(msg.role, 'USER');
@@ -160,8 +166,8 @@ async function main(): Promise<void> {
   });
   check('round-trip: cloud -> site restores title, timestamps, texts, roles', () => {
     const conv = siteChatToCloudConversation(siteChat);
-    const cloudMessages = siteChat.messages.map((m: any, i: number) =>
-      siteMessageToCloudMessage(m, `m${i + 1}`),
+    const cloudMessages = siteChat.messages.map((m, i) =>
+      siteMessageToCloudMessage(m, `m${String(i + 1)}`),
     );
     const back = cloudConversationToSiteChat(conv, cloudMessages);
     assert.equal(back.id, 'sess-abc');
@@ -170,7 +176,7 @@ async function main(): Promise<void> {
     assert.equal(back.updatedAt, 3000);
     assert.equal(back.messages.length, 3);
     assert.deepEqual(
-      back.messages.map((m: any) => [m.role, m.text, m.at]),
+      back.messages.map((m) => [m.role, m.text, m.at]),
       [
         ['user', 'Gillette Guard koto?', 1000],
         ['model', '240 taka per dozen.', 2000],
@@ -188,7 +194,7 @@ async function main(): Promise<void> {
       ],
     );
     assert.deepEqual(
-      back.messages.map((m: any) => m.role),
+      back.messages.map((m) => m.role),
       ['user', 'model', 'model'],
     );
     assert.equal(back.messages[2].text, '[search] tool ran', 'TOOL label is preserved as a "[label] " text prefix (as-built W3)');
@@ -204,7 +210,7 @@ async function main(): Promise<void> {
     assert.equal(back.messages.length, 0);
   });
 
-  console.log(`\nhandoff: ${checks - failures.length}/${checks} checks passed`);
+  console.log(`\nhandoff: ${String(checks - failures.length)}/${String(checks)} checks passed`);
   if (failures.length > 0) {
     console.log('failures:');
     for (const f of failures) console.log(`  - ${f}`);
@@ -212,7 +218,7 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
+main().catch((err: unknown) => {
   console.log(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
   process.exitCode = 1;
 });

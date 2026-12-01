@@ -122,23 +122,26 @@ interface SecretsPoolEntry {
 async function readSecretsPool(): Promise<SecretsPoolEntry[]> {
   try {
     const raw = await fs.readFile(SECRETS_FILE, 'utf-8');
-    const parsed = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter((k: any) => k
-        && (k.provider === 'gemini' || k.provider === 'groq' || k.provider === 'openrouter')
-        && typeof k.apiKey === 'string' && k.apiKey.trim()
-        && k.isActive !== false
-        && k.id !== 'env-freellmapi'
-        && k.apiKey.trim() !== ROUTER_API_KEY)
-      .map((k: any) => ({
-        id: String(k.id || ''),
-        provider: k.provider as RouterProvider,
-        apiKey: k.apiKey.trim(),
+    return parsed.flatMap((item): SecretsPoolEntry[] => {
+      if (typeof item !== 'object' || item === null) return [];
+      const k = item as Record<string, unknown>;
+      if (k.provider !== 'gemini' && k.provider !== 'groq' && k.provider !== 'openrouter') return [];
+      if (typeof k.apiKey !== 'string') return [];
+      const apiKey = k.apiKey.trim();
+      if (!apiKey || k.isActive === false || k.id === 'env-freellmapi' || apiKey === ROUTER_API_KEY) {
+        return [];
+      }
+      return [{
+        id: typeof k.id === 'string' ? k.id : '',
+        provider: k.provider,
+        apiKey,
         name: typeof k.name === 'string' ? k.name : undefined,
         model: typeof k.model === 'string' ? k.model : undefined,
-        isActive: k.isActive,
-      }));
+        isActive: typeof k.isActive === 'boolean' ? k.isActive : undefined,
+      }];
+    });
   } catch {
     return [];
   }
@@ -231,9 +234,9 @@ async function doLoadKeys(): Promise<void> {
     if (!key || seen.has(key)) return;
     seen.add(key);
     next.push({
-      id: id || `${provider}-${source}-${next.filter((k) => k.provider === provider).length + 1}`,
+      id: id || `${provider}-${source}-${String(next.filter((k) => k.provider === provider).length + 1)}`,
       provider,
-      name: `${provider} key ${next.filter((k) => k.provider === provider).length + 1} (${source})`,
+      name: `${provider} key ${String(next.filter((k) => k.provider === provider).length + 1)} (${source})`,
       key,
       source,
       cooldownUntil: 0,
@@ -249,9 +252,9 @@ async function doLoadKeys(): Promise<void> {
   if (process.env.OPENROUTER_API_KEY) add('openrouter', process.env.OPENROUTER_API_KEY, 'env');
   try {
     const raw = await fs.readFile(KEYS_FILE, 'utf-8');
-    let stored: Array<{ id: string; provider: RouterProvider; key: string; projectId?: string }> | null = null;
+    let stored: unknown[] = [];
     try {
-      const parsed = JSON.parse(raw) as Array<{ id: string; provider: RouterProvider; key: string; projectId?: string }>;
+      const parsed: unknown = JSON.parse(raw);
       if (!Array.isArray(parsed)) throw new Error('router-keys.json is not an array');
       stored = parsed;
     } catch (parseErr) {
@@ -259,13 +262,24 @@ async function doLoadKeys(): Promise<void> {
       // (`catch {}` → empty pool) — the whole dashboard key list vanished
       // with no trace (same pattern as jobs.ts). Preserve the corrupt
       // file for inspection and start with env keys only.
-      const backup = `${KEYS_FILE}.corrupt-${Date.now()}`;
-      await fs.rename(KEYS_FILE, backup).catch((e) => { console.error('[router-keys] Could not preserve corrupt router-keys.json as ' + backup + ':', e); });
+      const backup = `${KEYS_FILE}.corrupt-${String(Date.now())}`;
+      await fs.rename(KEYS_FILE, backup).catch((e: unknown) => { console.error('[router-keys] Could not preserve corrupt router-keys.json as ' + backup + ':', e); });
       console.error(`[router-keys] router-keys.json is corrupt JSON — preserved as ${backup}, starting with env keys only:`, parseErr);
       stored = [];
     }
-    for (const s of stored || []) {
-      if (s?.key && s?.provider) add(s.provider, s.key, 'dashboard', s.id, typeof s.projectId === 'string' ? s.projectId : undefined);
+    for (const item of stored) {
+      if (typeof item !== 'object' || item === null) continue;
+      const s = item as Record<string, unknown>;
+      const provider = s.provider === 'gemini' || s.provider === 'groq' || s.provider === 'openrouter' ? s.provider : undefined;
+      if (provider && typeof s.key === 'string' && s.key) {
+        add(
+          provider,
+          s.key,
+          'dashboard',
+          typeof s.id === 'string' ? s.id : undefined,
+          typeof s.projectId === 'string' ? s.projectId : undefined,
+        );
+      }
     }
   } catch { /* no dashboard keys yet */ }
   // Phase 5: a dashboard key's stored project label is pushed into the
@@ -454,8 +468,8 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
         // accounting), then disableKey — disableKey alone doesn't update
         // those. The 24 h park recordKeyFailure writes is replaced in
         // observable behaviour by the 'disabled' status below.
-        await recordKeyFailure(s.provider, s.apiKey, { status, retryAfter, message }).catch((e) => { console.error('[router-keys] Failed to persist key failure state:', e); });
-        await disableKey(s.provider, s.apiKey, INVALID_KEY_MESSAGE).catch((e) => { console.error('[router-keys] Failed to persist key disable state:', e); });
+        await recordKeyFailure(s.provider, s.apiKey, { status, retryAfter, message }).catch((e: unknown) => { console.error('[router-keys] Failed to persist key failure state:', e); });
+        await disableKey(s.provider, s.apiKey, INVALID_KEY_MESSAGE).catch((e: unknown) => { console.error('[router-keys] Failed to persist key disable state:', e); });
       }
       return;
     }
@@ -477,7 +491,7 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
       secretsCooldownUntil.set(keyId, Date.now() + 60_000);
     }
     const s = (await readSecretsPool()).find((x) => x.id === keyId);
-    if (s) await recordKeyFailure(s.provider, s.apiKey, { status, retryAfter, message }).catch((e) => { console.error('[router-keys] Failed to persist key failure state:', e); });
+    if (s) await recordKeyFailure(s.provider, s.apiKey, { status, retryAfter, message }).catch((e: unknown) => { console.error('[router-keys] Failed to persist key failure state:', e); });
     return;
   }
   if (status === 429) {
@@ -505,14 +519,14 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
     k.lastError = INVALID_KEY_MESSAGE;
   } else {
     k.cooldownUntil = Date.now() + 60_000;
-    k.lastError = message ? message.slice(0, 120) : `HTTP ${status || 'error'}`;
+    k.lastError = message ? message.slice(0, 120) : `HTTP ${String(status || 'error')}`;
   }
   // Phase 2: persist through the unified store (see above).
-  await recordKeyFailure(k.provider, k.key, { status, retryAfter, message }).catch((e) => { console.error('[router-keys] Failed to persist key failure state:', e); });
+  await recordKeyFailure(k.provider, k.key, { status, retryAfter, message }).catch((e: unknown) => { console.error('[router-keys] Failed to persist key failure state:', e); });
   // Phase 4A: recordKeyFailure FIRST (counters + lastUsedAt for prune
   // accounting), then disableKey — disableKey alone doesn't update those.
   if (status === 401) {
-    await disableKey(k.provider, k.key, INVALID_KEY_MESSAGE).catch((e) => { console.error('[router-keys] Failed to persist key disable state:', e); });
+    await disableKey(k.provider, k.key, INVALID_KEY_MESSAGE).catch((e: unknown) => { console.error('[router-keys] Failed to persist key disable state:', e); });
   }
 }
 
@@ -530,7 +544,7 @@ export async function recordRouterKeySuccess(keyId: string): Promise<void> {
     // Phase 2: persist through the unified store (a failed persist must
     // never break the chat path — the in-memory counters above are set).
     const s = (await readSecretsPool()).find((x) => x.id === keyId);
-    if (s) await recordKeySuccess(s.provider, s.apiKey).catch((e) => { console.error('[router-keys] Failed to persist key success state:', e); });
+    if (s) await recordKeySuccess(s.provider, s.apiKey).catch((e: unknown) => { console.error('[router-keys] Failed to persist key success state:', e); });
     return;
   }
   k.uses++;
@@ -539,7 +553,7 @@ export async function recordRouterKeySuccess(keyId: string): Promise<void> {
   k.lastError = undefined;
   k.invalidKey = undefined;
   // Phase 2: persist through the unified store (see above).
-  await recordKeySuccess(k.provider, k.key).catch((e) => { console.error('[router-keys] Failed to persist key success state:', e); });
+  await recordKeySuccess(k.provider, k.key).catch((e: unknown) => { console.error('[router-keys] Failed to persist key success state:', e); });
 }
 
 export async function routerKeyStatus(): Promise<RouterKeyStatus[]> {

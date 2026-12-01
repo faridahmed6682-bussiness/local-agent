@@ -53,6 +53,10 @@ function isPersonality(v: unknown): v is Personality {
   return v === 'warm' || v === 'playful' || v === 'concise';
 }
 
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null;
+}
+
 export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose }) => {
   const [persona, setPersona] = useState<PersonaSnapshot>(EMPTY_PERSONA);
   const [personaAvailable, setPersonaAvailable] = useState(false);
@@ -77,9 +81,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose }) => {
     // failure means the server could not be reached. Both are plain notes.
     fetch('/api/persona')
       .then(async (res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const d = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(`HTTP ${String(res.status)}`);
+        const raw: unknown = await res.json().catch(() => ({}));
         if (cancelled) return;
+        const d = isRecord(raw) ? raw : {};
         setPersona({
           assistantName: typeof d.assistantName === 'string' ? d.assistantName : '',
           personality: isPersonality(d.personality) ? d.personality : 'warm',
@@ -104,17 +109,19 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose }) => {
     // endpoint never hides the other.
     fetch('/api/memory/status')
       .then(async (res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const d = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(`HTTP ${String(res.status)}`);
+        const raw: unknown = await res.json().catch(() => ({}));
         if (cancelled) return;
+        const d = isRecord(raw) ? raw : {};
+        const counts = isRecord(d.counts) ? d.counts : null;
         setMemoryStatus({
           mode: d.mode === 'cloud' ? 'cloud' : 'local',
           configured: d.configured === true,
           uidLinked: d.uidLinked === true,
           uid: typeof d.uid === 'string' ? d.uid : null,
           counts: {
-            facts: typeof d.counts?.facts === 'number' ? d.counts.facts : 0,
-            conversations: typeof d.counts?.conversations === 'number' ? d.counts.conversations : 0,
+            facts: counts && typeof counts.facts === 'number' ? counts.facts : 0,
+            conversations: counts && typeof counts.conversations === 'number' ? counts.conversations : 0,
           },
           lastSyncAtMs: typeof d.lastSyncAtMs === 'number' ? d.lastSyncAtMs : null,
         });
@@ -145,12 +152,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose }) => {
           identityText: persona.identityText,
         }),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const d = await res.json().catch(() => ({}));
-      if (typeof d.assistantName === 'string') {
+      if (!res.ok) throw new Error(`HTTP ${String(res.status)}`);
+      const d: unknown = await res.json().catch(() => ({}));
+      if (isRecord(d) && typeof d.assistantName === 'string') {
+        const nextName = d.assistantName;
         setPersona((prev) => ({
           ...prev,
-          assistantName: d.assistantName,
+          assistantName: nextName,
           personality: isPersonality(d.personality) ? d.personality : prev.personality,
           memoryText: typeof d.memoryText === 'string' ? d.memoryText : prev.memoryText,
           characterText: typeof d.characterText === 'string' ? d.characterText : prev.characterText,
@@ -176,7 +184,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose }) => {
       const sync = memoryStatus.lastSyncAtMs
         ? ` · শেষ সিঙ্ক: ${new Date(memoryStatus.lastSyncAtMs).toLocaleString()}`
         : ' · এখনো সিঙ্ক হয়নি';
-      return `ক্লাউড সংযুক্ত — ${memoryStatus.counts.facts}টি তথ্য, ${memoryStatus.counts.conversations}টি কথোপকথন${sync}`;
+      return `ক্লাউড সংযুক্ত — ${String(memoryStatus.counts.facts)}টি তথ্য, ${String(memoryStatus.counts.conversations)}টি কথোপকথন${sync}`;
     }
     return 'শুধু এই সাইটে সংরক্ষিত (Local only) — ক্লাউড সংযুক্ত হয়নি।';
   })();
@@ -237,7 +245,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose }) => {
                 <input
                   value={persona.assistantName}
                   disabled={!personaAvailable}
-                  onChange={(e) => setPersona((p) => ({ ...p, assistantName: e.target.value.slice(0, 30) }))}
+                  onChange={(e) => { setPersona((p) => ({ ...p, assistantName: e.target.value.slice(0, 30) })); }}
                   placeholder="Nexus"
                   className="w-full px-3 py-2.5 rounded-xl bg-slate-900 border border-slate-800 text-white text-sm placeholder:text-slate-500 focus:outline-none focus:border-indigo-500 disabled:opacity-50"
                 />
@@ -269,7 +277,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose }) => {
                 <textarea
                   value={persona.memoryText}
                   disabled={!personaAvailable}
-                  onChange={(e) => setPersona((p) => ({ ...p, memoryText: e.target.value }))}
+                  onChange={(e) => { setPersona((p) => ({ ...p, memoryText: e.target.value })); }}
                   placeholder="যেমন: আমার দোকানের নাম, পছন্দ, গুরুত্বপূর্ণ তথ্য…"
                   rows={3}
                   className="w-full px-3 py-2.5 rounded-xl bg-slate-900 border border-slate-800 text-white text-sm placeholder:text-slate-500 focus:outline-none focus:border-indigo-500 disabled:opacity-50 resize-y"
@@ -282,7 +290,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose }) => {
                 <textarea
                   value={persona.characterText}
                   disabled={!personaAvailable}
-                  onChange={(e) => setPersona((p) => ({ ...p, characterText: e.target.value }))}
+                  onChange={(e) => { setPersona((p) => ({ ...p, characterText: e.target.value })); }}
                   placeholder="সহকারী কেমনভাবে কথা বলবে…"
                   rows={3}
                   className="w-full px-3 py-2.5 rounded-xl bg-slate-900 border border-slate-800 text-white text-sm placeholder:text-slate-500 focus:outline-none focus:border-indigo-500 disabled:opacity-50 resize-y"
@@ -295,7 +303,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose }) => {
                 <textarea
                   value={persona.identityText}
                   disabled={!personaAvailable}
-                  onChange={(e) => setPersona((p) => ({ ...p, identityText: e.target.value }))}
+                  onChange={(e) => { setPersona((p) => ({ ...p, identityText: e.target.value })); }}
                   placeholder="সহকারীর পরিচয়…"
                   rows={3}
                   className="w-full px-3 py-2.5 rounded-xl bg-slate-900 border border-slate-800 text-white text-sm placeholder:text-slate-500 focus:outline-none focus:border-indigo-500 disabled:opacity-50 resize-y"
@@ -314,7 +322,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose }) => {
               )}
 
               <button
-                onClick={handleSave}
+                onClick={() => { void handleSave(); }}
                 disabled={!personaAvailable || saving}
                 className="w-full py-2.5 px-3.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl font-semibold text-xs flex items-center justify-center gap-2 transition-all shadow-lg shadow-indigo-600/20 cursor-pointer"
               >

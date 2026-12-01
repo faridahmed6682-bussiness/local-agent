@@ -127,9 +127,9 @@ function saveUsageSoon(): void {
       .then(() => fs.writeFile(USAGE_FILE, JSON.stringify({ ...Object.fromEntries(usageByModel), byKey: Object.fromEntries(usageByKey) }, null, 2), 'utf-8'))
       // LOW bug (silent write failure): the old `.catch(() => {})` dropped
       // usage data without a trace. Log it as an error.
-      .catch((e) => { console.error('[router] Failed to persist usage:', e); });
+      .catch((e: unknown) => { console.error('[router] Failed to persist usage:', e); });
   }, 5000);
-  saveTimer.unref?.();
+  saveTimer.unref();
 }
 
 function recordUsage(model: string, promptTokens: number, completionTokens: number, keyPrefix?: string): void {
@@ -154,12 +154,14 @@ function recordUsage(model: string, promptTokens: number, completionTokens: numb
 // (`usageMetadata: { promptTokenCount, candidatesTokenCount }`). Returns
 // null when the chunk carries no usage. The usage chunk is the LAST chunk,
 // so the last non-null value wins (never summed — it is a turn total).
-export function parseSseUsageChunk(json: any): { promptTokens: number; completionTokens: number } | null {
-  const u = json?.usage;
+export function parseSseUsageChunk(json: unknown): { promptTokens: number; completionTokens: number } | null {
+  if (!isRecord(json)) return null;
+  const u = isRecord(json.usage) ? json.usage : null;
   if (u && typeof u.prompt_tokens === 'number') {
     return { promptTokens: u.prompt_tokens, completionTokens: typeof u.completion_tokens === 'number' ? u.completion_tokens : 0 };
   }
-  const m = json?.usageMetadata ?? json?.usage_metadata;
+  const rawMeta = json.usageMetadata ?? json.usage_metadata;
+  const m = isRecord(rawMeta) ? rawMeta : null;
   if (m && typeof m.promptTokenCount === 'number') {
     return { promptTokens: m.promptTokenCount, completionTokens: typeof m.candidatesTokenCount === 'number' ? m.candidatesTokenCount : 0 };
   }
@@ -181,10 +183,10 @@ export function estimateTokensFromChars(chars: number): number {
 export function meterStreamUsage(model: string, req: RouterChatRequest, upstream: Response, keyPrefix?: string): Response {
   const upstreamBody = upstream.body;
   if (!upstreamBody) {
-    recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages ?? []).length + JSON.stringify(req.tools ?? []).length), 0, keyPrefix);
+    recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length + JSON.stringify(req.tools ?? []).length), 0, keyPrefix);
     return upstream;
   }
-  const promptChars = JSON.stringify(req.messages ?? []).length + JSON.stringify(req.tools ?? []).length;
+  const promptChars = JSON.stringify(req.messages).length + JSON.stringify(req.tools ?? []).length;
   let usage: { promptTokens: number; completionTokens: number } | null = null;
   let completionChars = 0;
   let recorded = false;
@@ -203,7 +205,7 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
         for (;;) {
           const { done, value } = await reader.read();
           if (done) break;
-          if (value) controller.enqueue(value);
+          controller.enqueue(value);
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split('\n');
           buffer = lines.pop() || '';
@@ -211,10 +213,13 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
             const trimmed = line.trim();
             if (!trimmed.startsWith('data:') || trimmed === 'data: [DONE]') continue;
             try {
-              const json = JSON.parse(trimmed.slice(5).trim());
+              const json: unknown = JSON.parse(trimmed.slice(5).trim());
               const u = parseSseUsageChunk(json);
               if (u) usage = u;
-              const content = json?.choices?.[0]?.delta?.content;
+              const choices = isRecord(json) && Array.isArray(json.choices) ? json.choices : null;
+              const first = choices && isRecord(choices[0]) ? choices[0] : null;
+              const delta = first && isRecord(first.delta) ? first.delta : null;
+              const content = delta?.content;
               if (typeof content === 'string') completionChars += content.length;
             } catch { /* not a JSON SSE data line — ignore */ }
           }
@@ -277,14 +282,22 @@ export interface RoutedResult {
  * the chain is quality-ordered per task, so a hardcoded 'coding' sent chat
  * turns down the coding chain and vice versa. */
 function taskOfRequest(req: RouterChatRequest): TaskKind {
-  const text = (req.messages || [])
-    .filter((m: any) => m?.role === 'user')
-    .map((m: any) => (typeof m?.content === 'string' ? m.content : ''))
+  const text = (Array.isArray(req.messages) ? req.messages : [])
+    .filter((m): m is Record<string, unknown> => isRecord(m) && m.role === 'user')
+    .map((m) => (typeof m.content === 'string' ? m.content : ''))
     .join('\n')
     .toLowerCase();
   if (/(build|make|create|website|web ?site|web ?app|app|page|landing|shop|store|dashboard|portfolio|game|code|coding|fix|bug|error|debug|deploy|html|css|javascript|typescript|react|component|function|api|database|firebase|button|form|layout|design|clone|repo|github|preview|edit|change|update|add|remove|style|responsive|pwa|install)/.test(text)) return 'coding';
   if (/(why|explain|compare|versus|analyse|analyze|reason|think|plan|decide|which is better|pros and cons|trade-?off|proof|calculate|math|research|strategy|should i|what if|evaluate|review)/.test(text)) return 'planning';
   return 'chat';
+}
+
+class RouterCodedError extends Error {
+  code: string;
+  constructor(message: string, code: string) {
+    super(message);
+    this.code = code;
+  }
 }
 
 export async function routeChatCompletion(req: RouterChatRequest): Promise<RoutedResult> {
@@ -295,9 +308,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // Phase 6: the gate takes the request's lease holder, so a parallel
   // run holding every key still sees its own keys as selectable.
   if (!(await hasAnyRouterKey(req.leaseHolder))) {
-    const err: any = new Error(NO_PROVIDER_KEYS_MESSAGE);
-    err.code = NO_PROVIDER_KEYS_CODE;
-    throw err;
+    throw new RouterCodedError(NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE);
   }
   const task = taskOfRequest(req);
   let model = req.model || 'auto:balanced';
@@ -373,7 +384,6 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
     const orderedKeys = pinned
       ? [pinned, ...keysForModel.filter((k) => k !== pinned)]
       : keysForModel;
-    let modelUnavailable = false;
     for (const key of orderedKeys) {
       noteModelAttempt(model, key.id);
       try {
@@ -387,16 +397,17 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
           if (!req.stream) {
             const text = await res.text();
             try {
-              const body = JSON.parse(text);
-              const u = body?.usage;
+              const body: unknown = JSON.parse(text);
+              const u = isRecord(body) && isRecord(body.usage) ? body.usage : null;
               if (u && typeof u.prompt_tokens === 'number') {
-                recordUsage(model, u.prompt_tokens, u.completion_tokens || 0, keyPrefix);
+                const comp = typeof u.completion_tokens === 'number' ? u.completion_tokens : 0;
+                recordUsage(model, u.prompt_tokens, comp, keyPrefix);
               } else {
                 // No usage in the body: estimate from request + reply text
                 // rather than recording (0, 0) (STEP 15 (b)).
-                recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages ?? []).length + JSON.stringify(req.tools ?? []).length), estimateTokensFromChars(text.length), keyPrefix);
+                recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length + JSON.stringify(req.tools ?? []).length), estimateTokensFromChars(text.length), keyPrefix);
               }
-            } catch { recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages ?? []).length), estimateTokensFromChars(text.length), keyPrefix); }
+            } catch { recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length), estimateTokensFromChars(text.length), keyPrefix); }
             return { response: new Response(text, { status: res.status, headers: { 'Content-Type': 'application/json' } }), model, provider, keyName: key.name };
           }
           // Streaming: meter the SSE (usage chunk when the provider sends
@@ -407,19 +418,20 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         const retryAfter = res.headers.get('retry-after');
         recordModelFailure(model, res.status, retryAfter, errText);
         await recordRouterKeyFailure(key.id, res.status, retryAfter, errText);
-        lastErr = new Error(`Model ${model} failed (HTTP ${res.status}): ${errText.slice(0, 200)}`);
+        lastErr = new Error(`Model ${model} failed (HTTP ${String(res.status)}): ${errText.slice(0, 200)}`);
         // Model unavailable for every key — stop burning keys on it.
-        if (res.status === 404 || res.status === 400) { modelUnavailable = true; break; }
+        if (res.status === 404 || res.status === 400) { break; }
         // 429 / 5xx / other: try the next key, SAME model.
-      } catch (err: any) {
+      } catch (err: unknown) {
         // AbortSignal.timeout aborts with a TimeoutError, not an
         // AbortError — both are timeouts for cooldown purposes.
-        const isTimeout = err?.name === 'AbortError' || err?.name === 'TimeoutError';
-        recordModelFailure(model, isTimeout ? 408 : undefined, null, err?.message || '');
-        await recordRouterKeyFailure(key.id, isTimeout ? 408 : undefined, null, err?.message || '');
-        lastErr = err;
+        const errName = err instanceof Error ? err.name : '';
+        const errMsg = err instanceof Error ? err.message : '';
+        const isTimeout = errName === 'AbortError' || errName === 'TimeoutError';
+        recordModelFailure(model, isTimeout ? 408 : undefined, null, errMsg);
+        await recordRouterKeyFailure(key.id, isTimeout ? 408 : undefined, null, errMsg);
+        lastErr = err instanceof Error ? err : new Error(String(err));
       }
-      modelUnavailable;
     }
   }
   throw lastErr;
@@ -449,67 +461,74 @@ export function mountRouter(app: Express): void {
     res.status(401).json({ error: { message: 'Invalid router API key. Set ROUTER_API_KEY env (or use the agent itself, which calls this endpoint internally).', type: 'invalid_request_error' } });
   };
 
-  app.post('/v1/chat/completions', requireRouterKey, async (req, res) => {
-    try {
-      const body = req.body || {};
-      if (!body.model || !Array.isArray(body.messages)) {
-        return res.status(400).json({ error: { message: 'model and messages are required.', type: 'invalid_request_error' } });
-      }
-      // Key-pin follow-up (2026-12-01): the HTTP mount used to drop
-      // pinKeyId / leaseHolder — no HTTP caller could pin at all, so the
-      // leased/assigned key never reached the call path over HTTP (the
-      // main loop's router-mode calls and the app's /api/gemini/chat
-      // path both go through here). Forward the validated string
-      // fields; unknown/missing fields simply mean "no pin", exactly
-      // as before. pinKeyFingerprint is a SHA-256 hex, never a value.
-      const pinKeyId = typeof body.pinKeyId === 'string' && body.pinKeyId ? body.pinKeyId : undefined;
-      const pinKeyFingerprint = typeof body.pinKeyFingerprint === 'string' && body.pinKeyFingerprint ? body.pinKeyFingerprint : undefined;
-      const leaseHolder = typeof body.leaseHolder === 'string' && body.leaseHolder ? body.leaseHolder : undefined;
-      const { response, model, provider, keyName } = await routeChatCompletion({
-        model: String(body.model),
-        messages: body.messages,
-        tools: body.tools,
-        tool_choice: body.tool_choice,
-        stream: Boolean(body.stream),
-        max_tokens: body.max_tokens,
-        reasoning_effort: body.reasoning_effort,
-        pinKeyId,
-        pinKeyFingerprint,
-        leaseHolder,
-      });
-      res.setHeader('X-Served-Model', model);
-      res.setHeader('X-Served-Provider', provider);
-      res.setHeader('X-Served-Key', keyName);
-      if (body.stream) {
-        res.setHeader('Content-Type', 'text/event-stream');
-        res.setHeader('Cache-Control', 'no-cache');
-        const reader = (response.body as any)?.getReader?.();
-        if (reader) {
-          try {
-            for (;;) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              res.write(Buffer.from(value));
-            }
-          } finally {
-            reader.releaseLock?.();
-          }
-          return res.end();
+  app.post('/v1/chat/completions', requireRouterKey, (req, res) => {
+    void (async () => {
+      try {
+        const body: unknown = req.body ?? {};
+        if (!isRecord(body) || typeof body.model !== 'string' || !body.model || !Array.isArray(body.messages)) {
+          res.status(400).json({ error: { message: 'model and messages are required.', type: 'invalid_request_error' } });
+          return;
         }
-        // Fallback: pipe the web stream.
-        const nodeStream = (Response as any).prototype;
-        nodeStream;
-        res.status(502).json({ error: { message: 'Upstream stream could not be relayed.', type: 'server_error' } });
-        return;
+        // Key-pin follow-up (2026-12-01): the HTTP mount used to drop
+        // pinKeyId / leaseHolder — no HTTP caller could pin at all, so the
+        // leased/assigned key never reached the call path over HTTP (the
+        // main loop's router-mode calls and the app's /api/gemini/chat
+        // path both go through here). Forward the validated string
+        // fields; unknown/missing fields simply mean "no pin", exactly
+        // as before. pinKeyFingerprint is a SHA-256 hex, never a value.
+        const pinKeyId = typeof body.pinKeyId === 'string' && body.pinKeyId ? body.pinKeyId : undefined;
+        const pinKeyFingerprint = typeof body.pinKeyFingerprint === 'string' && body.pinKeyFingerprint ? body.pinKeyFingerprint : undefined;
+        const leaseHolder = typeof body.leaseHolder === 'string' && body.leaseHolder ? body.leaseHolder : undefined;
+        const stream = Boolean(body.stream);
+        const { response, model, provider, keyName } = await routeChatCompletion({
+          model: body.model,
+          messages: body.messages as unknown[],
+          tools: Array.isArray(body.tools) ? (body.tools as unknown[]) : undefined,
+          tool_choice: body.tool_choice,
+          stream,
+          max_tokens: typeof body.max_tokens === 'number' ? body.max_tokens : undefined,
+          reasoning_effort: typeof body.reasoning_effort === 'string' ? body.reasoning_effort : undefined,
+          pinKeyId,
+          pinKeyFingerprint,
+          leaseHolder,
+        });
+        res.setHeader('X-Served-Model', model);
+        res.setHeader('X-Served-Provider', provider);
+        res.setHeader('X-Served-Key', keyName);
+        if (stream) {
+          res.setHeader('Content-Type', 'text/event-stream');
+          res.setHeader('Cache-Control', 'no-cache');
+          const reader = response.body?.getReader();
+          if (reader) {
+            try {
+              for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                res.write(Buffer.from(value));
+              }
+            } finally {
+              reader.releaseLock();
+            }
+            res.end();
+            return;
+          }
+          res.status(502).json({ error: { message: 'Upstream stream could not be relayed.', type: 'server_error' } });
+          return;
+        }
+        const text = await response.text();
+        res.setHeader('Content-Type', 'application/json');
+        res.status(response.status).send(text);
+      } catch (err: unknown) {
+        const msg = err instanceof Error
+          ? err.message
+          : typeof err === 'string'
+            ? err
+            : 'Router failed';
+        const code = isRecord(err) ? err.code : undefined;
+        const status = code === NO_PROVIDER_KEYS_CODE || /No .* key is configured/i.test(msg) ? 400 : 502;
+        res.status(status).json({ error: { message: msg.slice(0, 500), type: 'server_error' } });
       }
-      const text = await response.text();
-      res.setHeader('Content-Type', 'application/json');
-      res.status(response.status).send(text);
-    } catch (err: any) {
-      const msg = String(err?.message || err || 'Router failed');
-      const status = err?.code === NO_PROVIDER_KEYS_CODE || /No .* key is configured/i.test(msg) ? 400 : 502;
-      res.status(status).json({ error: { message: msg.slice(0, 500), type: 'server_error' } });
-    }
+    })();
   });
 
   app.get('/v1/models', requireRouterKey, (_req, res) => {
@@ -520,8 +539,15 @@ export function mountRouter(app: Express): void {
     });
   });
 
-  app.get('/v1/router/status', requireRouterKey, async (_req, res) => {
-    res.json(await routerStatus());
+  app.get('/v1/router/status', requireRouterKey, (_req, res) => {
+    void (async () => {
+      try {
+        res.json(await routerStatus());
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Status failed';
+        res.status(500).json({ error: { message: msg, type: 'server_error' } });
+      }
+    })();
   });
 }
 

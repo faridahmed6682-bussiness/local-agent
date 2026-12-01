@@ -104,52 +104,57 @@ const calls: Array<{ url: string; model?: string; key?: string }> = [];
 
 // --- Global fetch stub -----------------------------------------------------
 const realFetch = globalThis.fetch;
-globalThis.fetch = (async (input: any, init?: any) => {
-  const url = String(input);
-  const body = init?.body ? JSON.parse(String(init.body)) : null;
-  const auth = String(init?.headers?.Authorization || init?.headers?.authorization || '');
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+const stubFetch: typeof fetch = (input, init) => {
+  const url = input instanceof Request ? input.url : String(input);
+  const body: unknown = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+  const bodyModel = isRecord(body) && typeof body.model === 'string' ? body.model : undefined;
+  const auth = new Headers(init?.headers).get('authorization') ?? '';
   const key = auth.replace(/^Bearer /, '');
-  calls.push({ url, model: body?.model, key: key.slice(0, 12) });
+  calls.push({ url, model: bodyModel, key: key.slice(0, 12) });
 
   // Catalog discovery
   if (url.startsWith('https://generativelanguage.googleapis.com/v1beta/models?key=')) {
-    return new Response(JSON.stringify({ models: [
+    return Promise.resolve(new Response(JSON.stringify({ models: [
       { name: 'models/gemini-4-hydrogen', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-3.1-flash-lite', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-4-argon', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-1.5-flash', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-embedding-001', supportedGenerationMethods: ['embedContent'] },
-    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
   if (url === 'https://openrouter.ai/api/v1/models') {
-    return new Response(JSON.stringify({ data: [
+    return Promise.resolve(new Response(JSON.stringify({ data: [
       { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', context_length: 100000 },
       { id: 'google/gemma-4-31b-it:free', context_length: 100000 },
       { id: 'baidu/ernie-5.5-flash:free', context_length: 100000 },
-    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
 
   // Provider chat completions (router path): 429 for gemini-4-hydrogen on
   // BOTH fake keys, success on gemini-3.8-flash.
   if (url.includes('generativelanguage.googleapis.com/v1beta/openai/chat/completions')) {
-    if (body?.model === 'gemini-4-hydrogen') {
-      return new Response(JSON.stringify({ error: { message: 'Quota exceeded for quota metric generate_requests_per_minute_per_project', code: 429 } }),
-        { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '30' } });
+    if (bodyModel === 'gemini-4-hydrogen') {
+      return Promise.resolve(new Response(JSON.stringify({ error: { message: 'Quota exceeded for quota metric generate_requests_per_minute_per_project', code: 429 } }),
+        { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '30' } }));
     }
-    return new Response(JSON.stringify({ choices: [{ message: { content: 'ok from ' + body?.model } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } });
+    return Promise.resolve(new Response(JSON.stringify({ choices: [{ message: { content: 'ok from ' + String(bodyModel) } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
   if (url.includes('api.groq.com')) {
-    return new Response(JSON.stringify({ choices: [{ message: { content: 'groq ok' } }] }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } });
+    return Promise.resolve(new Response(JSON.stringify({ choices: [{ message: { content: 'groq ok' } }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
   if (url.includes('openrouter.ai/api/v1/chat/completions')) {
-    return new Response(JSON.stringify({ choices: [{ message: { content: 'or ok' } }] }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } });
+    return Promise.resolve(new Response(JSON.stringify({ choices: [{ message: { content: 'or ok' } }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
-  throw new Error('Unexpected fetch: ' + url);
-}) as any;
+  return Promise.reject(new Error('Unexpected fetch: ' + url));
+};
+globalThis.fetch = stubFetch;
 
 const { refreshCatalog, getChainForTask, nextAfterFailure, isModelExcluded, nextMidnightPacificMs } =
   await import('../server/agent/modelChain.ts');
@@ -197,10 +202,10 @@ ok('nextAfterFailure returns the entry AFTER the failed model', () => {
   const chain = getChainForTask('coding', undefined, 12);
   const first = chain[0].model;
   const next = nextAfterFailure(first, 'coding');
-  assert.ok(next && next.model !== first, `next after ${first} must differ, got ${next?.model}`);
+  assert.ok(next && next.model !== first, `next after ${first} must differ, got ${String(next?.model)}`);
   const idx = chain.findIndex((e) => e.model === first);
   const nextIdx = chain.findIndex((e) => e.model === next.model);
-  assert.ok(nextIdx > idx, `next (${nextIdx}) must come after failed (${idx}) in chain`);
+  assert.ok(nextIdx > idx, `next (${String(nextIdx)}) must come after failed (${String(idx)}) in chain`);
 });
 
 // 2+3. Router failover -------------------------------------------------------
@@ -212,14 +217,14 @@ const result = await routeChatCompletion({
 });
 const servedText = await result.response.text();
 console.log('  served model:', result.model, '| provider:', result.provider, '| key:', result.keyName);
-console.log('  provider calls:', calls.filter((c) => c.model).map((c) => `${c.model}@${c.key}`).join(' | '));
+console.log('  provider calls:', calls.filter((c) => c.model).map((c) => `${String(c.model)}@${String(c.key)}`).join(' | '));
 ok('router reaches Gemini despite keyless OpenRouter :free models in catalog', () => {
   assert.equal(result.provider, 'gemini');
   assert.ok(!result.model.endsWith(':free'));
 });
 ok('all keys tried on model 1 before dropping to model 2 (same-model rotation)', () => {
   const hydrogenCalls = calls.filter((c) => c.model === 'gemini-4-hydrogen');
-  assert.equal(hydrogenCalls.length, 2, `expected 2 keys tried on hydrogen, got ${hydrogenCalls.length}`);
+  assert.equal(hydrogenCalls.length, 2, `expected 2 keys tried on hydrogen, got ${String(hydrogenCalls.length)}`);
   assert.equal(result.model, 'gemini-3.8-flash');
   assert.ok(servedText.includes('gemini-3.8-flash'));
 });
@@ -232,11 +237,12 @@ const key = geminiKeys[0];
 assert.ok(key, 'expected a gemini key');
 const httpDate = new Date(Date.now() + 300_000).toUTCString(); // 300 s out
 await recordRouterKeyFailure(key.id, 429, httpDate, 'rate limit');
-const status = (await routerKeyStatus()).find((k) => k.id === key.id)!;
+const status = (await routerKeyStatus()).find((k) => k.id === key.id);
+assert.ok(status, 'expected routerKeyStatus entry for key');
 console.log('  key cooldown retryInSec for HTTP-date Retry-After (300s):', status.retryInSec);
 ok('HTTP-date Retry-After honoured (~300 s, not the 65 s floor)', () => {
-  assert.ok(status.retryInSec! > 200 && status.retryInSec! <= 300,
-    `expected ~300 s, got ${status.retryInSec}`);
+  assert.ok(typeof status.retryInSec === 'number' && status.retryInSec > 200 && status.retryInSec <= 300,
+    `expected ~300 s, got ${String(status.retryInSec)}`);
 });
 
 // 6. Key-test HTML guard -------------------------------------------------------
@@ -298,10 +304,10 @@ try {
   const usable401 = await isKeyUsable('gemini', KS_401);
   ok("keyState: 401 parks 24 h as 'limited' with the invalid-key label", () => {
     assert.ok(s401);
-    assert.equal(s401!.status, 'limited');
-    assert.equal(s401!.lastError, 'Invalid API key — check the key');
-    assert.ok(s401!.cooldownUntil >= t401Before + 24 * 3600 * 1000 - 5000, `cooldownUntil ${s401!.cooldownUntil} too early`);
-    assert.ok(s401!.cooldownUntil <= Date.now() + 24 * 3600 * 1000 + 5000, `cooldownUntil ${s401!.cooldownUntil} too late`);
+    assert.equal(s401.status, 'limited');
+    assert.equal(s401.lastError, 'Invalid API key — check the key');
+    assert.ok(s401.cooldownUntil >= t401Before + 24 * 3600 * 1000 - 5000, `cooldownUntil ${String(s401.cooldownUntil)} too early`);
+    assert.ok(s401.cooldownUntil <= Date.now() + 24 * 3600 * 1000 + 5000, `cooldownUntil ${String(s401.cooldownUntil)} too late`);
     assert.equal(usable401, false);
   });
 
@@ -312,10 +318,10 @@ try {
   console.log('  RPD cooldownUntil vs midnight Pacific:', sRpd?.cooldownUntil, 'vs', expectedMidnight);
   ok('keyState: 429 RPD parks until midnight Pacific', () => {
     assert.ok(sRpd);
-    assert.equal(sRpd!.status, 'limited');
-    assert.equal(sRpd!.limitKind, 'rpd');
-    assert.ok(Math.abs(sRpd!.cooldownUntil - expectedMidnight) < 2000,
-      `cooldownUntil ${sRpd!.cooldownUntil} != midnight Pacific ${expectedMidnight}`);
+    assert.equal(sRpd.status, 'limited');
+    assert.equal(sRpd.limitKind, 'rpd');
+    assert.ok(Math.abs(sRpd.cooldownUntil - expectedMidnight) < 2000,
+      `cooldownUntil ${String(sRpd.cooldownUntil)} != midnight Pacific ${String(expectedMidnight)}`);
   });
 
   // 12. 429 RPM -> max(65, Retry-After) seconds (Retry-After 30 -> 65 s floor)
@@ -324,10 +330,10 @@ try {
   const sRpm = await getKeyState('gemini', KS_RPM);
   ok('keyState: 429 RPM honours max(65, Retry-After)', () => {
     assert.ok(sRpm);
-    assert.equal(sRpm!.status, 'cooldown');
-    assert.equal(sRpm!.limitKind, 'rpm');
-    assert.ok(sRpm!.cooldownUntil >= tRpmBefore + 64_000 && sRpm!.cooldownUntil <= tRpmBefore + 67_000,
-      `cooldownUntil ${sRpm!.cooldownUntil} not ~65 s out`);
+    assert.equal(sRpm.status, 'cooldown');
+    assert.equal(sRpm.limitKind, 'rpm');
+    assert.ok(sRpm.cooldownUntil >= tRpmBefore + 64_000 && sRpm.cooldownUntil <= tRpmBefore + 67_000,
+      `cooldownUntil ${String(sRpm.cooldownUntil)} not ~65 s out`);
   });
 
   // 13. corrupt key-state file -> preserved + empty store + no crash
@@ -348,7 +354,7 @@ try {
   const sharedFp = keyFingerprint(KS_SHARED);
   const sharedEntries = (await listKeyStates()).filter((e) => e.fingerprint === sharedFp);
   ok('keyState: same value via two ids is ONE entry', () => {
-    assert.equal(sharedEntries.length, 1, `expected 1 entry for ${sharedFp.slice(0, 12)}, got ${sharedEntries.length}`);
+    assert.equal(sharedEntries.length, 1, `expected 1 entry for ${sharedFp.slice(0, 12)}, got ${String(sharedEntries.length)}`);
     assert.equal(sharedEntries[0].totalRequests, 2);
   });
   // Router level: a failure recorded under the router-pool id for
@@ -381,7 +387,7 @@ try {
       assert.equal(st.status, 'cooldown');
       assert.equal(st.limitKind, 'rpd');
       assert.ok(st.dailyResetAt && Math.abs(st.dailyResetAt - expectedMidnight2) < 2000,
-        `dailyResetAt ${st.dailyResetAt} != midnight Pacific ${expectedMidnight2}`);
+        `dailyResetAt ${String(st.dailyResetAt)} != midnight Pacific ${String(expectedMidnight2)}`);
     }
   });
   // 17-21. Pre-send daily budgets (failover Phase 3) ----------------------
@@ -394,8 +400,10 @@ try {
     const bucket = dayBucket ?? pacificDayString();
     let file: { version: 1; entries: Record<string, unknown> } = { version: 1, entries: {} };
     try {
-      const parsed = JSON.parse(await fs.readFile(KEY_STATE_PATH, 'utf-8'));
-      if (parsed && typeof parsed === 'object' && parsed.entries && typeof parsed.entries === 'object') file = parsed;
+      const parsed: unknown = JSON.parse(await fs.readFile(KEY_STATE_PATH, 'utf-8'));
+      if (isRecord(parsed) && isRecord(parsed.entries)) {
+        file = { version: 1, entries: parsed.entries };
+      }
     } catch { /* start empty */ }
     const fp = keyFingerprint(apiKey);
     const now = Date.now();
@@ -443,7 +451,7 @@ try {
     stream: false,
   });
   const budgetText = await budgetResult.response.text();
-  console.log('  budget-run provider calls:', calls.filter((c) => c.model).map((c) => `${c.model}@${c.key}`).join(' | '));
+  console.log('  budget-run provider calls:', calls.filter((c) => c.model).map((c) => `${String(c.model)}@${String(c.key)}`).join(' | '));
   ok('dailyBudget: router never sends on an at-budget key', () => {
     assert.ok(!calls.some((c) => (c.key || '').startsWith('AIzaFAKEKEYO')), `no call may use AIzaFAKEKEYONE, got ${JSON.stringify(calls)}`);
     assert.ok(calls.some((c) => (c.key || '').startsWith('AIzaFAKEKEYT')), 'AIzaFAKEKEYTWO must serve instead');
@@ -462,7 +470,7 @@ try {
   await rehydrateKeyStats(p3Keys);
   ok('dailyBudget: orchestrator selectBestKey skips an at-budget key', () => {
     const picked = selectBestKey(p3Keys);
-    assert.ok(picked.key && picked.key.id === 'p3-under', `expected p3-under, got ${picked.key?.id}`);
+    assert.ok(picked.key && picked.key.id === 'p3-under', `expected p3-under, got ${String(picked.key?.id)}`);
   });
   ok('dailyBudget: orchestrator returns no key when the whole pool is at budget', () => {
     assert.equal(selectBestKey([p3Keys[0]]).key, null);
@@ -484,7 +492,7 @@ try {
   await rehydrateKeyStats(edgeKeys);
   ok('dailyBudget: a key under budget is still selected (orchestrator)', () => {
     const picked = selectBestKey(edgeKeys);
-    assert.ok(picked.key && picked.key.id === 'p3-edge', `expected p3-edge, got ${picked.key?.id}`);
+    assert.ok(picked.key && picked.key.id === 'p3-edge', `expected p3-edge, got ${String(picked.key?.id)}`);
   });
   await ksSuccess('gemini', KS_P3_EDGE);
   const overAfterBump = await isKeyOverDailyBudget('gemini', KS_P3_EDGE);
@@ -508,14 +516,14 @@ try {
   await rehydrateKeyStats(rollKeys);
   ok('dailyBudget: Pacific day rollover resets the budget (orchestrator)', () => {
     const picked = selectBestKey(rollKeys);
-    assert.ok(picked.key && picked.key.id === 'p3-roll', `expected p3-roll, got ${picked.key?.id}`);
+    assert.ok(picked.key && picked.key.id === 'p3-roll', `expected p3-roll, got ${String(picked.key?.id)}`);
   });
   await orchRecordKeySuccess('p3-roll', 'gemini', KS_P3_ROLL);
   const rolledState = await getKeyState('gemini', KS_P3_ROLL);
   ok('dailyBudget: a success after rollover counts from 1, not 501', () => {
     assert.ok(rolledState);
-    assert.equal(rolledState!.usesToday, 1, `expected usesToday 1, got ${rolledState!.usesToday}`);
-    assert.equal(rolledState!.dayBucket, pacificDayString());
+    assert.equal(rolledState.usesToday, 1, `expected usesToday 1, got ${String(rolledState.usesToday)}`);
+    assert.equal(rolledState.dayBucket, pacificDayString());
   });
 
   // 22. Restart: over-budget state on disk still skips the key on both
@@ -639,4 +647,4 @@ try {
 }
 
 globalThis.fetch = realFetch;
-console.log(`\nFAILOVER PROOF: ${passed} checks passed, 0 failed.`);
+console.log(`\nFAILOVER PROOF: ${String(passed)} checks passed, 0 failed.`);

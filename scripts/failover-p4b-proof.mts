@@ -80,15 +80,16 @@ const keyB = { id: 'p4b-groq-b', provider: 'groq' as const, name: 'P4B Groq B', 
 // Only the Groq chat-completions endpoint used by testApiKey is answered
 // (200 = the key works). Anything else is an unexpected network call.
 const fetchCalls: string[] = [];
-globalThis.fetch = (async (input: any, init?: any) => {
-  const url = String(input);
+const stubFetch: typeof fetch = (input) => {
+  const url = input instanceof Request ? input.url : String(input);
   fetchCalls.push(url);
   if (url === 'https://api.groq.com/openai/v1/chat/completions') {
-    return new Response(JSON.stringify({ choices: [{ message: { content: 'OK' } }] }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } });
+    return Promise.resolve(new Response(JSON.stringify({ choices: [{ message: { content: 'OK' } }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
-  throw new Error('Unexpected fetch (proof must not hit the network): ' + url);
-}) as any;
+  return Promise.reject(new Error('Unexpected fetch (proof must not hit the network): ' + url));
+};
+globalThis.fetch = stubFetch;
 
 const {
   recordKeyCooldown, recordKeyRateLimit, recordKeySuccess: orchRecordKeySuccess,
@@ -117,17 +118,20 @@ try {
   console.log('  key A state after orchestrator 401:', st?.status, '| reason:', st?.disabledReason);
   ok('401 disables the key in the persisted store (status disabled)', () => {
     assert.ok(st, 'expected a stored entry for key A');
-    assert.equal(st!.status, 'disabled');
-    assert.ok(st!.disabledReason && /invalid/i.test(st!.disabledReason), `reason must say invalid key, got: ${st!.disabledReason}`);
-    assert.ok(!/limited|cooldown/.test(st!.status), 'must NOT be a temporary park');
+    assert.equal(st.status, 'disabled');
+    assert.ok(st.disabledReason && /invalid/i.test(st.disabledReason), `reason must say invalid key, got: ${String(st.disabledReason)}`);
+    assert.ok(!/limited|cooldown/.test(st.status), 'must NOT be a temporary park');
   });
   const usableAfter401 = await isKeyUsable('groq', KEY_A);
   ok('disabled key is not usable', () => {
     assert.equal(usableAfter401, false);
   });
   // The disable is on disk, not just in memory.
-  const onDisk = JSON.parse(await fs.readFile(KEY_STATE_PATH, 'utf-8'));
-  const diskEntry = onDisk.entries[`groq:${keyFingerprint(KEY_A)}`];
+  const onDiskRaw: unknown = JSON.parse(await fs.readFile(KEY_STATE_PATH, 'utf-8'));
+  const diskEntries = typeof onDiskRaw === 'object' && onDiskRaw !== null && 'entries' in onDiskRaw && typeof onDiskRaw.entries === 'object' && onDiskRaw.entries !== null
+    ? (onDiskRaw.entries as Record<string, { status?: string } | undefined>)
+    : {};
+  const diskEntry = diskEntries[`groq:${keyFingerprint(KEY_A)}`];
   ok('disable is persisted to data/key-state.json on disk', () => {
     assert.ok(diskEntry, 'expected the entry in the file on disk');
     assert.equal(diskEntry.status, 'disabled');
@@ -142,7 +146,7 @@ try {
   ok('selectBestKey excludes the disabled key after restart', () => {
     const sel = selectBestKey([keyA, keyB]);
     assert.ok(sel.key, 'expected the other key to be selected');
-    assert.equal(sel.key!.id, keyB.id, `expected key B, got ${sel.key!.id}`);
+    assert.equal(sel.key.id, keyB.id, `expected key B, got ${sel.key.id}`);
   });
 
   // 2. Successful testApiKey re-enables the disabled key --------------------
@@ -164,7 +168,7 @@ try {
   ok('re-enabled key is selectable again after rehydrate', () => {
     const sel = selectBestKey([keyA, keyB]);
     assert.ok(sel.key, 'expected a key to be selected');
-    assert.equal(sel.key!.id, keyA.id, `expected key A back, got ${sel.key!.id}`);
+    assert.equal(sel.key.id, keyA.id, `expected key A back, got ${sel.key.id}`);
   });
 
   // 3. Normal turn success does NOT re-enable a disabled key ----------------
@@ -176,11 +180,13 @@ try {
   console.log('  key A state after normal turn success:', st?.status);
   ok('recordKeySuccess does NOT re-enable a disabled key', () => {
     assert.equal(st?.status, 'disabled');
-    assert.ok(st!.disabledReason && /invalid/i.test(st!.disabledReason));
+    assert.ok(st);
+    assert.ok(st.disabledReason && /invalid/i.test(st.disabledReason));
   });
   ok('selectBestKey still excludes it after the turn success', () => {
     const sel = selectBestKey([keyA, keyB]);
-    assert.equal(sel.key!.id, keyB.id);
+    assert.ok(sel.key, 'expected key B to be selected');
+    assert.equal(sel.key.id, keyB.id);
   });
 
   // 4. 429 rules unchanged ----------------------------------------------------
@@ -192,7 +198,7 @@ try {
     assert.equal(stRpd?.status, 'limited');
     assert.equal(stRpd?.limitKind, 'rpd');
     assert.ok(Math.abs((stRpd?.cooldownUntil || 0) - midnightMs(now)) < 60_000,
-      `RPD park must be midnight Pacific, got ${stRpd?.cooldownUntil} vs ${midnightMs(now)}`);
+      `RPD park must be midnight Pacific, got ${String(stRpd?.cooldownUntil)} vs ${String(midnightMs(now))}`);
   });
   await recordKeyRateLimit('p4b-groq-rpm', 'rpm', 30, 'rate limit', 'groq', KEY_RPM);
   const stRpm = await getKeyState('groq', KEY_RPM);
@@ -220,7 +226,7 @@ try {
     assert.equal(reenabledB, false);
   });
 
-  console.log(`\nPhase 4B proof: ${passed} checks passed.`);
+  console.log(`\nPhase 4B proof: ${String(passed)} checks passed.`);
 } finally {
   await restoreKeyStateBackup();
   await restoreStickyBackup();

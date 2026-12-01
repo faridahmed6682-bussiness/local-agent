@@ -63,11 +63,11 @@ let stubMode: 'case1' | 'case2' = 'case1';
 
 // --- Global fetch stub -----------------------------------------------------
 const realFetch = globalThis.fetch;
-globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-  const url = String(input);
-  const parsedBody: unknown = init?.body ? JSON.parse(String(init.body)) : null;
-  const model = typeof parsedBody === 'object' && parsedBody !== null && 'model' in parsedBody
-    ? String(parsedBody.model)
+globalThis.fetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+  const url = input instanceof Request ? input.url : String(input);
+  const parsedBody: unknown = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+  const model = typeof parsedBody === 'object' && parsedBody !== null && 'model' in parsedBody && typeof parsedBody.model === 'string'
+    ? parsedBody.model
     : undefined;
   const auth = new Headers(init?.headers).get('authorization') ?? '';
   const key = auth.replace(/^Bearer /, '');
@@ -76,15 +76,15 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise
   // Catalog discovery (same stub list as scripts/failover-proof.mts).
   if (url.startsWith('https://generativelanguage.googleapis.com/v1beta/models?key=')) {
     record(200);
-    return new Response(JSON.stringify({ models: [
+    return Promise.resolve(new Response(JSON.stringify({ models: [
       { name: 'models/gemini-4-hydrogen', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-3.1-flash-lite', supportedGenerationMethods: ['generateContent'] },
-    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
   if (url === 'https://openrouter.ai/api/v1/models') {
     record(200);
-    return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    return Promise.resolve(new Response(JSON.stringify({ data: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
 
   // Provider chat completions (router path).
@@ -96,14 +96,14 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise
     const retryAfter = stubMode === 'case1' ? '120' : '30';
     if (key === limitedKey) {
       record(429);
-      return new Response(JSON.stringify({ error: { message: 'Quota exceeded for quota metric generate_requests_per_minute_per_project', code: 429 } }),
-        { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': retryAfter } });
+      return Promise.resolve(new Response(JSON.stringify({ error: { message: 'Quota exceeded for quota metric generate_requests_per_minute_per_project', code: 429 } }),
+        { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': retryAfter } }));
     }
     record(200);
-    return new Response(JSON.stringify({ choices: [{ message: { content: 'ok from ' + String(model) } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } });
+    return Promise.resolve(new Response(JSON.stringify({ choices: [{ message: { content: 'ok from ' + String(model) } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }
-  throw new Error('Unexpected fetch: ' + url);
+  return Promise.reject(new Error('Unexpected fetch: ' + url));
 };
 
 const { refreshCatalog } = await import('../server/agent/modelChain.ts');
@@ -135,11 +135,11 @@ try {
   });
   const text1 = await result1.response.text();
   const chatCalls1 = calls.filter((c) => c.url.includes('/chat/completions'));
-  console.log('  case 1 provider calls:', chatCalls1.map((c) => `${c.model}@${c.key.slice(0, 12)}…:${c.status}`).join(' | '));
+  console.log('  case 1 provider calls:', chatCalls1.map((c) => `${String(c.model)}@${c.key.slice(0, 12)}…:${String(c.status)}`).join(' | '));
   console.log('  case 1 served model:', result1.model, '| provider:', result1.provider);
 
   ok('429 RPM Retry-After 120: router rotates to the next key, same model', () => {
-    assert.equal(chatCalls1.length, 2, `expected 2 provider calls, got ${chatCalls1.length}`);
+    assert.equal(chatCalls1.length, 2, `expected 2 provider calls, got ${String(chatCalls1.length)}`);
     assert.equal(chatCalls1[0].key, KEY_ONE, 'first attempt must be key ONE');
     assert.equal(chatCalls1[0].status, 429, 'first attempt must 429');
     assert.equal(chatCalls1[1].key, KEY_TWO, 'second attempt must be key TWO');
@@ -157,7 +157,7 @@ try {
     assert.equal(status1.status, 'cooldown');
     assert.equal(status1.limitKind, 'rpm');
     assert.ok(status1.retryInSec !== undefined && status1.retryInSec >= 115 && status1.retryInSec <= 120,
-      `expected retryInSec ~120, got ${status1.retryInSec}`);
+      `expected retryInSec ~120, got ${String(status1.retryInSec)}`);
   });
 
   const state1 = await getKeyState('gemini', KEY_ONE);
@@ -168,7 +168,7 @@ try {
     assert.notEqual(state1.status, 'disabled');
     assert.equal(state1.limitKind, 'rpm');
     assert.ok(state1.cooldownUntil >= t0 + 119_000 && state1.cooldownUntil <= t0 + 121_000,
-      `cooldownUntil ${state1.cooldownUntil} not ~120 s after ${t0}`);
+      `cooldownUntil ${String(state1.cooldownUntil)} not ~120 s after ${String(t0)}`);
   });
   const usableOneWhileParked = await isKeyUsable('gemini', KEY_ONE);
   ok('429 RPM Retry-After 120: parked key is NOT disabled — still listed, just unusable until the park ends', () => {
@@ -208,11 +208,11 @@ try {
   });
   const text2 = await result2.response.text();
   const chatCalls2 = calls.filter((c) => c.url.includes('/chat/completions'));
-  console.log('  case 2 provider calls:', chatCalls2.map((c) => `${c.model}@${c.key.slice(0, 12)}…:${c.status}`).join(' | '));
+  console.log('  case 2 provider calls:', chatCalls2.map((c) => `${String(c.model)}@${c.key.slice(0, 12)}…:${String(c.status)}`).join(' | '));
   console.log('  case 2 served model:', result2.model, '| provider:', result2.provider);
 
   ok('Retry-After 30: router rotates off key TWO and the parked key ONE serves', () => {
-    assert.equal(chatCalls2.length, 2, `expected 2 provider calls, got ${chatCalls2.length}`);
+    assert.equal(chatCalls2.length, 2, `expected 2 provider calls, got ${String(chatCalls2.length)}`);
     assert.equal(chatCalls2[0].key, KEY_TWO, 'first attempt must be key TWO (live, sorted first)');
     assert.equal(chatCalls2[0].status, 429, 'first attempt must 429');
     assert.equal(chatCalls2[1].key, KEY_ONE, 'second attempt must be key ONE (parked, sorted last, still attempted)');
@@ -230,7 +230,7 @@ try {
     assert.equal(status2.status, 'cooldown');
     assert.equal(status2.limitKind, 'rpm');
     assert.ok(status2.retryInSec !== undefined && status2.retryInSec >= 60 && status2.retryInSec <= 66,
-      `expected retryInSec ~65, got ${status2.retryInSec}`);
+      `expected retryInSec ~65, got ${String(status2.retryInSec)}`);
   });
 
   const state2 = await getKeyState('gemini', KEY_TWO);
@@ -241,7 +241,7 @@ try {
     assert.notEqual(state2.status, 'disabled');
     assert.equal(state2.limitKind, 'rpm');
     assert.ok(state2.cooldownUntil >= t1 + 64_000 && state2.cooldownUntil <= t1 + 66_000,
-      `cooldownUntil ${state2.cooldownUntil} not ~65 s after ${t1}`);
+      `cooldownUntil ${String(state2.cooldownUntil)} not ~65 s after ${String(t1)}`);
     assert.ok(state2.cooldownUntil - t1 >= 64_000,
       'a 30 s Retry-After must clamp UP to 65 s, not park for ~30 s');
   });
@@ -256,4 +256,4 @@ try {
 }
 
 globalThis.fetch = realFetch;
-console.log(`\nFAILOVER P9F PROOF: ${passed} checks passed, 0 failed.`);
+console.log(`\nFAILOVER P9F PROOF: ${String(passed)} checks passed, 0 failed.`);

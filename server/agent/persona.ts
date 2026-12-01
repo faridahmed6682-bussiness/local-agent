@@ -81,7 +81,7 @@ async function loadDurableMemory(): Promise<DurableMemoryModule | null> {
     // resolve this specifier while durableMemory.ts does not exist yet.
     const specifier: string = './durableMemory.ts';
     const mod = (await import(specifier)) as Partial<DurableMemoryModule>;
-    if (!mod || typeof mod.isCloudEnabled !== 'function' || !mod.isCloudEnabled()) return null;
+    if (typeof mod.isCloudEnabled !== 'function' || !mod.isCloudEnabled()) return null;
     if (typeof mod.readIdentityDoc !== 'function') return null;
     return mod as DurableMemoryModule;
   } catch {
@@ -247,7 +247,7 @@ async function readLocalFacts(): Promise<string[]> {
 function extractCloudFacts(doc: IdentityDocShape): string[] {
   if (!Array.isArray(doc.userFacts)) return [];
   return [...doc.userFacts]
-    .filter((f) => f && typeof f.text === 'string' && f.text.trim())
+    .filter((f) => typeof f.text === 'string' && f.text.trim())
     .sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0))
     .slice(0, MAX_FACTS)
     .map((f) => f.text.trim()); // No per-fact truncation (see readLocalFacts).

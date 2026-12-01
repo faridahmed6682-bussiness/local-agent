@@ -32,7 +32,6 @@ import {
   getApps,
   initializeApp,
   type App,
-  type ServiceAccount,
 } from 'firebase-admin';
 import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 import fs from 'fs/promises';
@@ -176,10 +175,12 @@ function ensureInit(): boolean {
   cachedUid = uid;
   if (!json || !uid) return false;
   try {
-    const sa = JSON.parse(json) as Record<string, unknown>;
+    const parsed: unknown = JSON.parse(json);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return false;
+    }
+    const sa = parsed as Record<string, unknown>;
     if (
-      !sa ||
-      typeof sa !== 'object' ||
       typeof sa.project_id !== 'string' ||
       !sa.project_id ||
       typeof sa.private_key !== 'string' ||
@@ -193,7 +194,7 @@ function ensureInit(): boolean {
       getApps().length > 0
         ? getApp()
         : initializeApp({
-            credential: cert(sa as ServiceAccount),
+            credential: cert(sa),
             projectId: sa.project_id,
           });
     cloudAvailable = true;
@@ -241,11 +242,7 @@ export function getCloudUid(): string | null {
 
 /** Drop undefined values — Firestore rejects undefined field values. */
 function clean<T extends Record<string, unknown>>(obj: T): T {
-  const out = { ...obj };
-  for (const k of Object.keys(out)) {
-    if (out[k] === undefined) delete out[k];
-  }
-  return out;
+  return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as T;
 }
 
 // ---------------------------------------------------------------------------
@@ -336,9 +333,9 @@ async function appendLocalMemoryFacts(texts: string[]): Promise<number> {
 async function readLocalChat(id: string): Promise<LocalChat | null> {
   try {
     const raw = await fs.readFile(path.join(CHATS_DIR, `${safeSessionId(id)}.json`), 'utf-8');
-    const chat = JSON.parse(raw) as LocalChat;
-    if (!chat || typeof chat !== 'object' || !Array.isArray(chat.messages)) return null;
-    return chat;
+    const chat: unknown = JSON.parse(raw);
+    if (!chat || typeof chat !== 'object' || !Array.isArray((chat as { messages?: unknown }).messages)) return null;
+    return chat as LocalChat;
   } catch {
     return null;
   }
@@ -355,8 +352,16 @@ async function listLocalChats(): Promise<LocalChat[]> {
   for (const f of files) {
     if (!f.endsWith('.json')) continue;
     try {
-      const chat = JSON.parse(await fs.readFile(path.join(CHATS_DIR, f), 'utf-8')) as LocalChat;
-      if (chat && typeof chat === 'object' && Array.isArray(chat.messages) && chat.id) out.push(chat);
+      const chat: unknown = JSON.parse(await fs.readFile(path.join(CHATS_DIR, f), 'utf-8'));
+      if (
+        chat &&
+        typeof chat === 'object' &&
+        Array.isArray((chat as { messages?: unknown }).messages) &&
+        typeof (chat as { id?: unknown }).id === 'string' &&
+        (chat as { id: string }).id
+      ) {
+        out.push(chat as LocalChat);
+      }
     } catch { /* skip corrupt files */ }
   }
   return out;
@@ -374,7 +379,7 @@ async function writeLocalChat(chat: LocalChat): Promise<void> {
 /** Same derived cloud message id as handoff.ts localToCloudMessage, so a
  * message synced up by either module upserts the same cloud document. */
 function localMessageToCloudId(m: LocalChatMessage): string {
-  return `site-${m.at}-${hashText(`${m.role}\n${m.text}`)}`;
+  return `site-${String(m.at)}-${hashText(`${m.role}\n${m.text}`)}`;
 }
 
 function localToCloudMessage(m: LocalChatMessage): CloudMessage {
@@ -461,7 +466,7 @@ function toIdentityDoc(data: Record<string, unknown>, uid: string): IdentityDoc 
   const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
   const facts = Array.isArray(data.userFacts)
     ? (data.userFacts as Array<Record<string, unknown>>)
-        .filter((f) => f && typeof f.text === 'string')
+        .filter((f) => typeof f.text === 'string')
         .map((f) => ({
           id: typeof f.id === 'string' ? f.id : factIdForText(String(f.text)),
           text: String(f.text),
@@ -471,7 +476,7 @@ function toIdentityDoc(data: Record<string, unknown>, uid: string): IdentityDoc 
     : [];
   const summaries = Array.isArray(data.summaries)
     ? (data.summaries as Array<Record<string, unknown>>)
-        .filter((s) => s && typeof s.summary === 'string')
+        .filter((s) => typeof s.summary === 'string')
         .map((s) => ({
           conversationId: typeof s.conversationId === 'string' ? s.conversationId : '',
           summary: String(s.summary),
@@ -501,7 +506,7 @@ export async function readIdentityDoc(): Promise<IdentityDoc | null> {
     if (!db || !uid) return null;
     const snap = await identityRef(db, uid).get();
     if (!snap.exists) return null;
-    return toIdentityDoc((snap.data() || {}) as Record<string, unknown>, uid);
+    return toIdentityDoc(snap.data() ?? {}, uid);
   } catch {
     return null;
   }
@@ -518,7 +523,7 @@ export async function writeIdentityDoc(patch: Partial<IdentityDoc> & { updatedAt
     const db = getDb();
     const uid = getUid();
     if (!db || !uid) return;
-    if (!patch || typeof patch.updatedAtMs !== 'number') return;
+    if (typeof patch.updatedAtMs !== 'number') return;
     const ref = identityRef(db, uid);
     const current = await readIdentityDoc();
     if (current && current.updatedAtMs >= patch.updatedAtMs) return; // stale — keep cloud
@@ -560,7 +565,7 @@ export async function listFacts(): Promise<Fact[]> {
     const uid = getUid();
     if (!db || !uid) return [];
     const snap = await factsRef(db, uid).get();
-    return snap.docs.map((d) => toFact(d.id, (d.data() || {}) as Record<string, unknown>));
+    return snap.docs.map((d) => toFact(d.id, d.data()));
   } catch {
     return [];
   }
@@ -571,7 +576,7 @@ export async function upsertFact(fact: Fact): Promise<void> {
     const db = getDb();
     const uid = getUid();
     if (!db || !uid) return;
-    if (!fact || !fact.id || typeof fact.text !== 'string') return;
+    if (!fact.id || typeof fact.text !== 'string') return;
     await factsRef(db, uid)
       .doc(fact.id)
       .set(
@@ -607,7 +612,7 @@ export async function listCloudConversations(): Promise<CloudConversation[]> {
     const uid = getUid();
     if (!db || !uid) return [];
     const snap = await conversationsRef(db, uid).get();
-    const out = snap.docs.map((d) => toConversation(d.id, (d.data() || {}) as Record<string, unknown>));
+    const out = snap.docs.map((d) => toConversation(d.id, d.data()));
     out.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
     return out;
   } catch {
@@ -625,7 +630,7 @@ export async function getCloudMessages(conversationId: string): Promise<CloudMes
       .collection('messages')
       .get();
     const out: CloudMessage[] = snap.docs.map((d) => {
-      const data = (d.data() || {}) as Record<string, unknown>;
+      const data = d.data();
       const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
       return clean({
         id: d.id,
@@ -633,7 +638,7 @@ export async function getCloudMessages(conversationId: string): Promise<CloudMes
         role: typeof data.role === 'string' ? data.role : 'ASSISTANT',
         toolLabel: typeof data.toolLabel === 'string' ? data.toolLabel : undefined,
         createdAtMs: num(data.createdAtMs),
-      }) as CloudMessage;
+      });
     });
     out.sort((a, b) => a.createdAtMs - b.createdAtMs);
     return out;
@@ -647,7 +652,7 @@ export async function upsertCloudConversation(conv: CloudConversation): Promise<
     const db = getDb();
     const uid = getUid();
     if (!db || !uid) return;
-    if (!conv || !conv.id) return;
+    if (!conv.id) return;
     await conversationsRef(db, uid)
       .doc(conv.id)
       .set(
@@ -655,7 +660,7 @@ export async function upsertCloudConversation(conv: CloudConversation): Promise<
           title: conv.title || 'Untitled chat',
           createdAtMs: conv.createdAtMs || Date.now(),
           updatedAtMs: conv.updatedAtMs || Date.now(),
-          isScheduled: conv.isScheduled === true,
+          isScheduled: conv.isScheduled,
         }),
         { merge: true },
       );
@@ -669,7 +674,7 @@ export async function upsertCloudMessage(conversationId: string, msg: CloudMessa
     const db = getDb();
     const uid = getUid();
     if (!db || !uid) return;
-    if (!conversationId || !msg || !msg.id) return;
+    if (!conversationId || !msg.id) return;
     await conversationsRef(db, uid)
       .doc(conversationId)
       .collection('messages')
