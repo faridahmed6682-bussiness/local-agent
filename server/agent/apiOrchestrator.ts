@@ -21,7 +21,7 @@ import { parseSseUsageChunk } from "../router/index.ts";
 import { tryRunParallelBuild, clearParallelBuildForSession } from "./parallelBuild.ts";
 import { describeImage, describeLiveView, visualQACheck, asksAboutImage } from "./vision.ts";
 import { getLiveFrame, getScreenshot } from "./browserWorker.ts";
-import { checkBrowserTaskBudget, formatBrowserTaskBudgetSpent, browserTaskProgressText, newBrowserTaskBudget, BROWSER_TASK_MAX_ROUNDS, BROWSER_TASK_LIVE_VIEW_MAX, type BrowserTaskBudget } from "./browserTaskBudget.ts";
+import { checkBrowserTaskBudget, formatBrowserTaskBudgetSpent, browserTaskProgressText, newBrowserTaskBudget, BROWSER_TASK_MAX_ROUNDS, BROWSER_TASK_LIVE_VIEW_MAX } from "./browserTaskBudget.ts";
 import { CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import {
   getChainForTask, nextAfterFailure, noteModelAttempt, recordModelSuccess, recordModelFailure,
