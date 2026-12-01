@@ -15,15 +15,6 @@ export interface SpeakOptions {
   userText?: string;
 }
 
-interface SpeakResponse {
-  audio?: unknown;
-  mimeType?: unknown;
-  sampleRateHz?: unknown;
-  model?: unknown;
-  voice?: unknown;
-  error?: unknown;
-}
-
 let audioCtx: AudioContext | null = null;
 let currentSource: AudioBufferSourceNode | null = null;
 let currentAbort: AbortController | null = null;
@@ -57,6 +48,7 @@ export function isSpeaking(): boolean {
 
 interface WindowWithWebkitAudio extends Window {
   webkitAudioContext?: typeof AudioContext;
+  AudioContext?: typeof AudioContext;
 }
 
 /** Create (or resume) the shared context. Call from a tap gesture —
@@ -66,7 +58,7 @@ export function ensureAudioContext(): AudioContext | null {
   try {
     if (!audioCtx) {
       const win = window as unknown as WindowWithWebkitAudio;
-      const Ctor = window.AudioContext || win.webkitAudioContext;
+      const Ctor = win.AudioContext || win.webkitAudioContext;
       if (!Ctor) return null;
       audioCtx = new Ctor();
     }
@@ -140,7 +132,7 @@ export async function speakReply(text: string, opts: SpeakOptions = {}): Promise
   const abort = new AbortController();
   currentAbort = abort;
   const seq = speakSeq;
-  let mySource: AudioBufferSourceNode | null = null;
+  let source: AudioBufferSourceNode | null = null;
   setSpeaking(true);
   try {
     const res = await fetch('/api/voice/speak', {
@@ -165,12 +157,24 @@ export async function speakReply(text: string, opts: SpeakOptions = {}): Promise
         ? data.sampleRateHz
         : 24000;
     if (!audioBase64) throw new Error('Voice reply contained no audio.');
-    if (abort.signal.aborted) return;
+    // Stopped while fetching (stopSpeaking bumps the generation) — do
+    // not start playback. The generation counter is the live check: the
+    // AbortSignal's `aborted` flag is narrowed to false by control flow
+    // after the first check, so it cannot see a stop here.
+    if (speakSeq !== seq) return;
     const samples = base64ToFloat32(audioBase64);
     const buffer = ctx.createBuffer(1, samples.length, sampleRate);
     buffer.copyToChannel(samples as Float32Array<ArrayBuffer>, 0);
     if (ctx.state === 'suspended') await ctx.resume().catch(() => undefined);
-    if (abort.signal.aborted) return;
+    if (speakSeq !== seq) return;
+    // The source is created outside the promise so the finally block can
+    // compare against a plain local — a source assigned only inside the
+    // executor is narrowed to null by control flow after the await.
+    source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(ctx.destination);
+    currentSource = source;
+    const started = source;
     await new Promise<void>((resolve) => {
       let done = false;
       const finish = () => {
@@ -178,14 +182,9 @@ export async function speakReply(text: string, opts: SpeakOptions = {}): Promise
         done = true;
         resolve();
       };
-      const source = ctx.createBufferSource();
-      source.buffer = buffer;
-      source.connect(ctx.destination);
-      source.onended = finish;
-      currentSource = source;
-      mySource = source;
+      started.onended = finish;
       try {
-        source.start();
+        started.start();
       } catch {
         finish();
       }
@@ -195,7 +194,7 @@ export async function speakReply(text: string, opts: SpeakOptions = {}): Promise
     // Only clear the source this call owns — a newer speak may already
     // have replaced it, and its onended must stay live.
     const owned = currentSource;
-    if (mySource && owned && owned === mySource) {
+    if (owned && owned === source) {
       owned.onended = null;
       currentSource = null;
     }
