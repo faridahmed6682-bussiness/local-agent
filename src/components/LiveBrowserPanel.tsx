@@ -40,7 +40,13 @@ interface LiveBrowserPanelProps {
   onCollapse?: () => void;
 }
 
-type StreamStatus = 'idle' | 'connecting' | 'live' | 'error' | 'stalled';
+type StreamStatus = 'idle' | 'connecting' | 'waking' | 'live' | 'error' | 'stalled';
+
+/** Backoff between stream reconnect attempts while the worker wakes up:
+ * 5 s, 15 s, 30 s — 3 attempts, ~50 s of retries on top of the server's
+ * own wake-wait, before the hard "Stream error" appears. */
+const WAKE_RETRY_DELAYS_MS = [5000, 15000, 30000];
+const MAX_WAKE_RETRIES = WAKE_RETRY_DELAYS_MS.length;
 
 /** One message from the live-browser SSE stream. */
 interface LiveStreamMessage {
@@ -119,6 +125,14 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const [isFullscreen, setIsFullscreen] = useState(false);
   // Bumps to re-run the stream effect (Restart session button).
   const [streamNonce, setStreamNonce] = useState(0);
+  // Wake-retry bookkeeping: how many reconnect attempts the current
+  // connect has used while the worker wakes up, and the pending retry
+  // timer (cleared on tab change / unmount so a dead tab never reconnects).
+  // The budget belongs to a tab, not to an effect run — a nonce-bump
+  // retry must NOT reset it, or retries would never be exhausted.
+  const wakeAttemptRef = useRef(0);
+  const wakeBudgetTabRef = useRef<string | null>(null);
+  const wakeRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Esc exits fullscreen.
   useEffect(() => {
@@ -146,8 +160,13 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   // Restart the live stream after a dead-stream error: clear the stale
   // frame/error and reconnect (new EventSource). If the worker session
   // itself is gone, the error comes back and the tab can be closed and
-  // reopened.
+  // reopened. A manual restart resets the wake-retry budget too.
   const restartStream = useCallback(() => {
+    if (wakeRetryTimerRef.current) {
+      clearTimeout(wakeRetryTimerRef.current);
+      wakeRetryTimerRef.current = null;
+    }
+    wakeAttemptRef.current = 0;
     setFrame(null);
     setFrameSize(null);
     hadFrameRef.current = false;
@@ -165,6 +184,16 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     hadFrameRef.current = false;
     lastFrameAtRef.current = 0;
     setErrorMsg(null);
+    // New tab: fresh wake-retry budget, no pending retry. A nonce-bump
+    // retry re-runs this effect for the SAME tab — it keeps its budget.
+    if (wakeBudgetTabRef.current !== activeTabId) {
+      wakeBudgetTabRef.current = activeTabId;
+      wakeAttemptRef.current = 0;
+      if (wakeRetryTimerRef.current) {
+        clearTimeout(wakeRetryTimerRef.current);
+        wakeRetryTimerRef.current = null;
+      }
+    }
     if (!activeTabId) {
       setStatus('idle');
       return;
@@ -177,6 +206,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         if (data.type === 'frame' && data.image) {
           hadFrameRef.current = true;
           lastFrameAtRef.current = Date.now();
+          wakeAttemptRef.current = 0;
           setFrame(data.image);
           if (data.width && data.height) setFrameSize({ w: data.width, h: data.height });
           setStatus('live');
@@ -193,8 +223,23 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       // EventSource auto-reconnects; only surface an error if no frame
       // ever arrived, otherwise keep showing the last frame.
       if (!hadFrameRef.current) {
-        setStatus('error');
-        setErrorMsg('Could not connect to the live browser stream. Is the browser worker running?');
+        // Render Free worker sleeps after 15 min idle: the first connects
+        // fail while it boots. Retry with backoff (5 s / 15 s / 30 s) and
+        // show "waking up" instead of the hard error — the error appears
+        // only after all retries are exhausted.
+        if (wakeAttemptRef.current < MAX_WAKE_RETRIES) {
+          const delay = WAKE_RETRY_DELAYS_MS[wakeAttemptRef.current] ?? 30000;
+          wakeAttemptRef.current += 1;
+          setStatus('waking');
+          setErrorMsg(null);
+          wakeRetryTimerRef.current = setTimeout(() => {
+            wakeRetryTimerRef.current = null;
+            setStreamNonce((n) => n + 1);
+          }, delay);
+        } else {
+          setStatus('error');
+          setErrorMsg('Could not connect to the live browser stream. Is the browser worker running?');
+        }
       } else {
         // C-LOW-14: frames arrived before, then the stream died — the
         // last frame is now frozen. Mark it stalled (never leave a "Live"
@@ -203,7 +248,13 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         setErrorMsg('Stream stalled — the live picture stopped updating. Restart to reconnect.');
       }
     };
-    return () => { es.close(); };
+    return () => {
+      es.close();
+      if (wakeRetryTimerRef.current) {
+        clearTimeout(wakeRetryTimerRef.current);
+        wakeRetryTimerRef.current = null;
+      }
+    };
   }, [activeTabId, streamNonce]);
 
   // C-LOW-14: frame-age watchdog — even without an EventSource error, a
@@ -418,7 +469,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           <span className="text-[10px] text-slate-500 flex-shrink-0">
             {status === 'live' ? (takenOver ? 'You are driving' : 'Live')
               : status === 'error' ? 'Stream error'
-              : status === 'stalled' ? 'Stalled — Restart' : 'Connecting…'}
+              : status === 'stalled' ? 'Stalled — Restart'
+              : status === 'waking' ? 'Waking up…' : 'Connecting…'}
           </span>
           {activeTab && !takenOver && (
             <button
@@ -481,10 +533,15 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           {!activeTab && (
             <p className="text-slate-500 text-xs px-4 text-center">No live browser session yet.</p>
           )}
-          {activeTab && status === 'connecting' && !frame && (
+          {activeTab && (status === 'connecting' || status === 'waking') && !frame && (
             <div className="text-center">
               <RefreshCw className="w-5 h-5 text-slate-500 mx-auto mb-1 animate-spin" />
-              <p className="text-slate-400 text-[11px]">Connecting…</p>
+              <p className="text-slate-400 text-[11px]">
+                {status === 'waking' ? 'Waking up the browser worker — please wait…' : 'Connecting…'}
+              </p>
+              {status === 'waking' && (
+                <p className="text-slate-500 text-[11px] mt-0.5">ব্রাউজার জেগে উঠছে — একটু অপেক্ষা করুন…</p>
+              )}
             </div>
           )}
           {activeTab && status === 'error' && !frame && (
@@ -675,7 +732,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             "bg-slate-500/10 text-slate-400"
           )}>
             <span className={cn("w-1.5 h-1.5 rounded-full", status === 'live' ? "bg-emerald-400 animate-pulse" : status === 'error' ? "bg-rose-400" : status === 'stalled' ? "bg-amber-400" : "bg-slate-400 animate-pulse")} />
-            {status === 'live' ? (takenOver ? 'You are driving' : 'Live') : status === 'error' ? 'Stream error' : status === 'stalled' ? 'Stalled' : status === 'connecting' ? 'Connecting…' : 'Idle'}
+            {status === 'live' ? (takenOver ? 'You are driving' : 'Live') : status === 'error' ? 'Stream error' : status === 'stalled' ? 'Stalled' : status === 'waking' ? 'Waking up…' : status === 'connecting' ? 'Connecting…' : 'Idle'}
           </span>
         )}
       </div>
@@ -698,19 +755,40 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       >
         {!activeTab && (
           <div className="text-center px-6 max-w-md">
-            <MousePointerClick className="w-10 h-10 text-slate-600 mx-auto mb-3" />
-            <p className="text-slate-300 text-sm font-semibold mb-1">No live browser tab yet</p>
-            <p className="text-slate-500 text-xs leading-relaxed">
-              Ask the agent to open pages (“open example.com and wikipedia.org in the browser”),
-              or paste a URL above and start browsing yourself. The agent and you share the same live tabs — up to 4 at once.
-              The agent works one tab at a time and switches between your open tabs as you ask it to.
-            </p>
+            {starting ? (
+              <>
+                <RefreshCw className="w-10 h-10 text-slate-500 mx-auto mb-3 animate-spin" />
+                <p className="text-slate-300 text-sm font-semibold mb-1">Starting the live browser…</p>
+                <p className="text-slate-500 text-xs leading-relaxed">
+                  Waking up the browser worker if it was asleep — this can take up to a minute.
+                </p>
+                <p className="text-slate-500 text-xs leading-relaxed mt-1">ব্রাউজার জেগে উঠছে — একটু অপেক্ষা করুন…</p>
+              </>
+            ) : (
+              <>
+                <MousePointerClick className="w-10 h-10 text-slate-600 mx-auto mb-3" />
+                <p className="text-slate-300 text-sm font-semibold mb-1">No live browser tab yet</p>
+                <p className="text-slate-500 text-xs leading-relaxed">
+                  Ask the agent to open pages (“open example.com and wikipedia.org in the browser”),
+                  or paste a URL above and start browsing yourself. The agent and you share the same live tabs — up to 4 at once.
+                  The agent works one tab at a time and switches between your open tabs as you ask it to.
+                </p>
+              </>
+            )}
           </div>
         )}
-        {activeTab && status === 'connecting' && !frame && (
+        {activeTab && (status === 'connecting' || status === 'waking') && !frame && (
           <div className="text-center">
             <RefreshCw className="w-6 h-6 text-slate-500 mx-auto mb-2 animate-spin" />
-            <p className="text-slate-400 text-xs">Connecting to the live browser…</p>
+            <p className="text-slate-400 text-xs">
+              {status === 'waking' ? 'Waking up the browser worker — please wait…' : 'Connecting to the live browser…'}
+            </p>
+            {status === 'waking' && (
+              <>
+                <p className="text-slate-500 text-xs mt-1">ব্রাউজার জেগে উঠছে — একটু অপেক্ষা করুন…</p>
+                <p className="text-slate-500 text-[11px] mt-1">The worker sleeps when idle — this can take up to a minute.</p>
+              </>
+            )}
           </div>
         )}
         {activeTab && status === 'error' && !frame && (
