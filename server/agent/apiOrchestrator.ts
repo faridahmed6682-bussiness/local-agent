@@ -8,6 +8,7 @@ import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHist
 import { routeTurnModel, turnReasoningEffort, classifyTask, pickPlanningEffort, planningChain, cheapChain, codingChain, chatOnce, chatChain, type PlanningEffort } from "./llmClient.ts";
 import { getRouterApiKey, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE } from "../router/keys.ts";
 import { decideIntent, getCasualSystem } from "./intentGate.ts";
+import { loadPerChatMemory, buildPerChatMemoryBlock, recordChatTurn } from "./perChatMemory.ts";
 import { buildBasePrompt, loadPersona } from "./persona.ts";
 import { matchDirectCommand, resolveBrowserWork, getCachedToolResult, setCachedToolResult, applyDirectEdit } from "./directTools.ts";
 import { buildCacheKey, getBuildCacheEntry, setBuildCacheEntry, normalizeBuildPrompt, BUILD_CACHE_MAX_HTML_BYTES } from "./buildCache.ts";
@@ -3784,7 +3785,7 @@ export async function handleOrchestratedChat(
       // it to answer (it cannot see the image). With no image the two are
       // identical, so plain casual turns are unchanged.
       const { text, model, usage } = await chatOnce({
-        system: await getCasualSystem(),
+        system: await getCasualSystem(sessionId),
         user: lastMessage,
         chain: chatChain(),
         maxTokens: 800,
@@ -3803,6 +3804,12 @@ export async function handleOrchestratedChat(
       finalAssistantText = text;
       sendEvent({ type: 'done', fullText: text, model, direct: false, apiCalls: 1 });
       await saveChatTurn(sessionId || 'default', initialLastMessage, text).catch(() => {});
+      // Per-chat memory: casual turn with no work records nothing — only
+      // the turn counter (chat file) advances; a due summary refresh may
+      // still run inside recordChatTurn. Fire-and-forget, never blocks.
+      if (sessionId) {
+        recordChatTurn(sessionId, { userText: initialLastMessage, assistantText: text }).catch(() => {});
+      }
       const totals = usageTotals(usageLedger);
       recordTurnUsage(sessionId || 'default', totals, usageLedger.startedAt);
       sendEvent({ type: 'usage_summary', usage: totals });
@@ -3862,6 +3869,16 @@ export async function handleOrchestratedChat(
   try {
     systemOptions.personaPrompt = buildBasePrompt(await loadPersona());
   } catch { /* persona unavailable — default persona applies */ }
+
+  // Per-chat memory (docs/PER_CHAT_MEMORY.md): recall ONLY this
+  // conversation's record and append it after the persona base prompt.
+  // Best-effort — a recall failure never breaks the turn.
+  try {
+    if (sessionId && systemOptions.personaPrompt) {
+      const perChatBlock = buildPerChatMemoryBlock(await loadPerChatMemory(sessionId));
+      if (perChatBlock) systemOptions.personaPrompt = `${systemOptions.personaPrompt}\n\n${perChatBlock}`;
+    }
+  } catch { /* per-chat recall unavailable — continue without it */ }
 
   // STEP 3 (P0, continued): this turn reaches a model loop, so refresh the
   // rolling summary from the server-stored history (one cheap-model call,
@@ -4893,6 +4910,15 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   // Save the turn to server chat history + record usage for the UI.
   if (finalAssistantText) {
     await saveChatTurn(sessionId || 'default', initialLastMessage, finalAssistantText).catch(() => {});
+  }
+  // Per-chat memory write-back (docs/PER_CHAT_MEMORY.md): record this
+  // turn's files changed. Fire-and-forget — never blocks the reply.
+  if (sessionId) {
+    recordChatTurn(sessionId, {
+      userText: initialLastMessage,
+      assistantText: finalAssistantText || '',
+      filesChanged: turnCheckpoint.mutatedFiles,
+    }).catch(() => {});
   }
   // S1 — version checkpoint: snapshot projects/<sessionId>/ after a
   // successful turn. createVersion is a no-op when there is no project

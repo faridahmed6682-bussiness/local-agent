@@ -37,6 +37,7 @@ import { wireNexusScheduler } from './server/agent/nexusTools.ts';
 import { readUserMemory, appendUserMemory, setUserMemory, loadChat, listChats, listProjects, cloneProject, exportBackup } from './server/agent/memory.ts';
 import { registerPersonaRoutes } from './server/agent/personaRoutes.ts';
 import { registerMemoryRoutes } from './server/agent/memoryRoutes.ts';
+import { registerPerChatMemoryRoutes } from './server/agent/perChatMemoryRoutes.ts';
 import { registerHandoffRoutes } from './server/agent/handoffRoutes.ts';
 import { listVersions, restoreVersion } from './server/agent/versions.ts';
 import { readLessons } from './server/agent/lessons.ts';
@@ -1480,6 +1481,7 @@ service cloud.firestore {
   // cross-surface handoff. All under the /api requireServerAuth mount.
   registerPersonaRoutes(app);
   registerMemoryRoutes(app);
+  registerPerChatMemoryRoutes(app);
   registerHandoffRoutes(app);
 
   app.get('/api/chats', async (_req, res) => { res.json({ chats: await listChats() }); });

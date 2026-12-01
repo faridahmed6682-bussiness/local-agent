@@ -14,6 +14,7 @@
 // is continuing the build, not chatting.
 import { chatOnce, chatChain } from './llmClient.ts';
 import { buildBasePrompt, defaultSnapshot, loadPersona } from './persona.ts';
+import { loadPerChatMemory, buildPerChatMemoryBlock } from './perChatMemory.ts';
 
 export type Intent = 'casual' | 'task' | 'unclear';
 
@@ -164,11 +165,16 @@ export const CASUAL_SYSTEM = `${buildBasePrompt(defaultSnapshot())}\n\n${CASUAL_
 
 /** System prompt for the casual direct answer with the live persona
  * (data/persona.json, plus the Firestore identity doc when cloud is
- * enabled). Never throws — falls back to CASUAL_SYSTEM. */
-export async function getCasualSystem(): Promise<string> {
+ * enabled). The per-chat memory block for THIS conversation only is
+ * appended to the per-request prompt — never to the static CASUAL_SYSTEM
+ * const. Never throws — falls back to CASUAL_SYSTEM. */
+export async function getCasualSystem(conversationId?: string): Promise<string> {
   try {
     const snapshot = await loadPersona();
-    return `${buildBasePrompt(snapshot)}\n\n${CASUAL_SUFFIX}`;
+    const base = `${buildBasePrompt(snapshot)}\n\n${CASUAL_SUFFIX}`;
+    if (!conversationId) return base;
+    const block = buildPerChatMemoryBlock(await loadPerChatMemory(conversationId));
+    return block ? `${base}\n\n${block}` : base;
   } catch {
     return CASUAL_SYSTEM;
   }

@@ -223,9 +223,20 @@ function getDb(): Firestore | null {
   }
 }
 
+/** Shared Firestore handle for sibling memory modules (per-chat memory).
+ * Same env-gating as getDb: null when cloud is disabled/unreachable. */
+export function getFirestoreDb(): Firestore | null {
+  return getDb();
+}
+
 function getUid(): string | null {
   if (!ensureInit()) return null;
   return cachedUid;
+}
+
+/** Linked uid for sibling memory modules; null when cloud is disabled. */
+export function getCloudUid(): string | null {
+  return getUid();
 }
 
 /** Drop undefined values — Firestore rejects undefined field values. */
