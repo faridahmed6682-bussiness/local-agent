@@ -213,9 +213,14 @@ export function classifyRateLimit(status: number | undefined, message?: string |
 export function nextMidnightPacificMs(nowMs = Date.now()): number {
   const dtf = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', year: 'numeric', month: 'numeric', day: 'numeric' });
   const p = dtf.formatToParts(new Date(nowMs));
-  const y = Number(p.find((x) => x.type === 'year')!.value);
-  const mo = Number(p.find((x) => x.type === 'month')!.value);
-  const d = Number(p.find((x) => x.type === 'day')!.value);
+  const partValue = (type: Intl.DateTimeFormatPartTypes): string => {
+    const found = p.find((x) => x.type === type);
+    if (!found) throw new Error(`nextMidnightPacificMs: missing ${type} part`);
+    return found.value;
+  };
+  const y = Number(partValue('year'));
+  const mo = Number(partValue('month'));
+  const d = Number(partValue('day'));
   // Wall-clock midnight at the start of tomorrow in PT, converted to UTC.
   const wallAsUTC = Date.UTC(y, mo - 1, d + 1, 0, 0, 0);
   const offFmt = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', hour12: false, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -229,8 +234,8 @@ export function nextMidnightPacificMs(nowMs = Date.now()): number {
 /** Human status text for a limit kind. Never shows a raw 429 to the user. */
 export function limitLabel(kind: RateLimitKind, retryInSec?: number): string {
   if (kind === 'rpd') return 'daily limit — resets midnight Pacific';
-  if (kind === 'tpm') return `tokens-per-minute limit — retrying in ${Math.max(1, retryInSec ?? 60)}s`;
-  if (kind === 'rpm') return `per-minute limit — retrying in ${Math.max(1, retryInSec ?? 60)}s`;
+  if (kind === 'tpm') return `tokens-per-minute limit — retrying in ${String(Math.max(1, retryInSec ?? 60))}s`;
+  if (kind === 'rpm') return `per-minute limit — retrying in ${String(Math.max(1, retryInSec ?? 60))}s`;
   return 'rate limit — retrying shortly';
 }
 
@@ -253,8 +258,6 @@ function rpmCap(id: string): number {
   if (/groq/i.test(id)) return 30;
   return 20; // OpenRouter free shared 20 RPM
 }
-
-const OPENROUTER_FREE_POOL = '__openrouter_free_pool__';
 
 // ---------------------------------------------------------------------------
 // State
@@ -299,6 +302,62 @@ function pruneMinuteStamps(u: ModelUsage, now: number): void {
 }
 
 // ---------------------------------------------------------------------------
+// Unknown-value narrowing — the fetch/parse sites below deal with untyped
+// JSON (res.json(), JSON.parse), so values arrive as `unknown` and are
+// narrowed here instead of `any`.
+// ---------------------------------------------------------------------------
+/** True when `value` is a non-null object (a JSON record). */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+/** Best-effort message text for a caught value: `Error.message`, a `{ message }` object's message, else `String(err)`. */
+function errorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message || String(err);
+  if (isRecord(err) && typeof err.message === 'string' && err.message) return err.message;
+  return String(err);
+}
+
+interface StoredKeyEntry { provider?: unknown; key?: unknown; apiKey?: unknown; isActive?: unknown }
+
+/** Key-store JSON is an array of entries (or something else when the file is corrupt/empty). */
+function parseStoredKeyEntries(raw: string): StoredKeyEntry[] {
+  const parsed: unknown = JSON.parse(raw);
+  if (!Array.isArray(parsed)) return [];
+  return parsed.filter((s): s is StoredKeyEntry => isRecord(s));
+}
+
+interface OpenRouterModelEntry { id: string; context_length?: number }
+
+/** OpenRouter model entry: a string id is required; context_length, when present, must be a number. */
+function isOpenRouterModelEntry(value: unknown): value is OpenRouterModelEntry {
+  if (!isRecord(value)) return false;
+  if (typeof value.id !== 'string') return false;
+  return value.context_length === undefined || typeof value.context_length === 'number';
+}
+
+interface GeminiModelEntry { name?: unknown; supportedGenerationMethods: unknown[] }
+
+/** Gemini model entry that supports generateContent. */
+function isGeminiGenerativeModel(value: unknown): value is GeminiModelEntry {
+  if (!isRecord(value)) return false;
+  return Array.isArray(value.supportedGenerationMethods) && value.supportedGenerationMethods.includes('generateContent');
+}
+
+/** Narrow a persisted catalog entry back to DiscoveredModel; null when malformed. */
+function toCatalogEntry(value: unknown): DiscoveredModel | null {
+  if (!isRecord(value)) return null;
+  if (typeof value.id !== 'string') return null;
+  const providers: unknown = value.providers;
+  return {
+    id: value.id,
+    providers: Array.isArray(providers) ? providers.filter((p): p is string => typeof p === 'string') : [],
+    contextLength: typeof value.contextLength === 'number' ? value.contextLength : undefined,
+    source: typeof value.source === 'string' ? value.source : 'persisted',
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Discovery
 // ---------------------------------------------------------------------------
 async function fetchFreeLLMAPI(): Promise<string[]> {
@@ -309,9 +368,12 @@ async function fetchFreeLLMAPI(): Promise<string[]> {
     headers: { Authorization: `Bearer ${apiKey}` },
     signal: AbortSignal.timeout(20000),
   });
-  if (!res.ok) throw new Error(`FreeLLMAPI /v1/models HTTP ${res.status}`);
-  const body: any = await res.json();
-  const ids: string[] = (body?.data || []).map((m: any) => m?.id).filter(Boolean);
+  if (!res.ok) throw new Error(`FreeLLMAPI /v1/models HTTP ${String(res.status)}`);
+  const body: unknown = await res.json();
+  const data: unknown[] = isRecord(body) && Array.isArray(body.data) ? (body.data as unknown[]) : [];
+  const ids: string[] = data
+    .map((m) => (isRecord(m) ? m.id : undefined))
+    .filter((id): id is string => typeof id === 'string' && id.length > 0);
   return ids;
 }
 
@@ -320,11 +382,12 @@ async function fetchOpenRouter(): Promise<Array<{ id: string; contextLength?: nu
     headers: { Accept: 'application/json' },
     signal: AbortSignal.timeout(20000),
   });
-  if (!res.ok) throw new Error(`OpenRouter /v1/models HTTP ${res.status}`);
-  const body: any = await res.json();
-  const all: any[] = body?.data || [];
+  if (!res.ok) throw new Error(`OpenRouter /v1/models HTTP ${String(res.status)}`);
+  const body: unknown = await res.json();
+  const all: unknown[] = isRecord(body) && Array.isArray(body.data) ? (body.data as unknown[]) : [];
   return all
-    .filter((m) => typeof m?.id === 'string' && m.id.endsWith(':free'))
+    .filter(isOpenRouterModelEntry)
+    .filter((m) => m.id.endsWith(':free'))
     .map((m) => ({ id: m.id, contextLength: m.context_length }));
 }
 
@@ -338,16 +401,16 @@ export async function fetchGeminiModels(apiKey: string): Promise<string[]> {
     headers: { Accept: 'application/json' },
     signal: AbortSignal.timeout(20000),
   });
-  if (!res.ok) throw new Error(`Gemini /v1beta/models HTTP ${res.status}`);
-  const body: any = await res.json();
-  const models: any[] = body?.models || [];
+  if (!res.ok) throw new Error(`Gemini /v1beta/models HTTP ${String(res.status)}`);
+  const body: unknown = await res.json();
+  const models: unknown[] = isRecord(body) && Array.isArray(body.models) ? (body.models as unknown[]) : [];
   // STEP 16 (a): NO cap on the live list. The old `.slice(0, 25)` silently
   // dropped any free model past position 25. Paid/retired models are
   // dropped at ingestion (isModelExcluded in refreshCatalog), never by
   // position, so the full live list is safe to keep.
   return models
-    .filter((m) => Array.isArray(m?.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
-    .map((m) => String(m?.name || '').replace(/^models\//, ''))
+    .filter(isGeminiGenerativeModel)
+    .map((m) => (typeof m.name === 'string' ? m.name : '').replace(/^models\//, ''))
     .filter((id) => id && !id.includes('1.0') && !id.includes('1.5'));
 }
 
@@ -372,12 +435,14 @@ async function readProviderKeysFromStores(provider: 'gemini' | 'groq'): Promise<
   }
   try {
     const raw = await fs.readFile(path.join(DATA_DIR, 'router-keys.json'), 'utf-8');
-    for (const s of JSON.parse(raw) || []) if (s?.provider === provider) add(s.key);
+    for (const s of parseStoredKeyEntries(raw)) {
+      if (s.provider === provider && typeof s.key === 'string') add(s.key);
+    }
   } catch { /* no dashboard keys yet */ }
   try {
     const raw = await fs.readFile(path.join(process.cwd(), '.secrets.json'), 'utf-8');
-    for (const s of JSON.parse(raw) || []) {
-      if (s?.provider === provider && s?.isActive !== false) add(s.apiKey);
+    for (const s of parseStoredKeyEntries(raw)) {
+      if (s.provider === provider && s.isActive !== false && typeof s.apiKey === 'string') add(s.apiKey);
     }
   } catch { /* no secrets pool yet */ }
   return out;
@@ -432,8 +497,10 @@ async function seedConfiguredProviderModels(skipGemini = false): Promise<number>
       catalog.set(m.id, { id: m.id, providers: [...m.providers], source: 'configured' });
       added++;
     } else {
-      const prev = catalog.get(m.id)!;
-      for (const p of m.providers) if (!prev.providers.includes(p)) prev.providers.push(p);
+      const prev = catalog.get(m.id);
+      if (prev) {
+        for (const p of m.providers) if (!prev.providers.includes(p)) prev.providers.push(p);
+      }
     }
   }
   return added;
@@ -459,15 +526,15 @@ export async function refreshCatalog(): Promise<{ freellmapi: number; openrouter
         catalog.set(id, prev);
       }
       counts.geminiLive = liveGeminiIds.length - excluded;
-      if (excluded) console.log(`[model-chain] Gemini live: dropped ${excluded} paid/retired models`);
+      if (excluded) console.log(`[model-chain] Gemini live: dropped ${String(excluded)} paid/retired models`);
       if (liveGeminiIds.length) sources.push('gemini-live');
       // Prune stale live entries the new list no longer contains.
       for (const [id, entry] of [...catalog]) {
         if (entry.source === 'gemini-live' && !liveGeminiIds.includes(id)) catalog.delete(id);
       }
     }
-  } catch (err: any) {
-    console.warn(`[model-chain] Gemini live catalog fetch failed: ${err?.message || String(err)}`);
+  } catch (err: unknown) {
+    console.warn(`[model-chain] Gemini live catalog fetch failed: ${errorMessage(err)}`);
   }
   try {
     const ids = await fetchFreeLLMAPI();
@@ -483,7 +550,7 @@ export async function refreshCatalog(): Promise<{ freellmapi: number; openrouter
       catalog.set(id, prev);
     }
     counts.freellmapi = ids.length - excluded;
-    if (excluded) console.log(`[model-chain] FreeLLMAPI: dropped ${excluded} paid/retired models (argon/neon/carbon/pro-preview/media/retired)`);
+    if (excluded) console.log(`[model-chain] FreeLLMAPI: dropped ${String(excluded)} paid/retired models (argon/neon/carbon/pro-preview/media/retired)`);
     if (ids.length) sources.push('freellmapi');
     // M6: prune stale freellmapi entries the new list no longer contains —
     // same as the gemini-live prune above. Only on a SUCCESSFUL fetch, so
@@ -491,8 +558,8 @@ export async function refreshCatalog(): Promise<{ freellmapi: number; openrouter
     for (const [id, entry] of [...catalog]) {
       if (entry.source === 'freellmapi' && !keptFreellmapi.has(id)) catalog.delete(id);
     }
-  } catch (err: any) {
-    console.warn(`[model-chain] FreeLLMAPI catalog fetch failed: ${err?.message || String(err)}`);
+  } catch (err: unknown) {
+    console.warn(`[model-chain] FreeLLMAPI catalog fetch failed: ${errorMessage(err)}`);
   }
   try {
     const models = await fetchOpenRouter();
@@ -506,14 +573,14 @@ export async function refreshCatalog(): Promise<{ freellmapi: number; openrouter
       catalog.set(m.id, prev);
     }
     counts.openrouter = models.length - excluded;
-    if (excluded) console.log(`[model-chain] OpenRouter: dropped ${excluded} paid/retired models`);
+    if (excluded) console.log(`[model-chain] OpenRouter: dropped ${String(excluded)} paid/retired models`);
     if (models.length) sources.push('openrouter');
     // M6: same stale-entry prune for openrouter (successful fetch only).
     for (const [id, entry] of [...catalog]) {
       if (entry.source === 'openrouter' && !keptOpenRouter.has(id)) catalog.delete(id);
     }
-  } catch (err: any) {
-    console.warn(`[model-chain] OpenRouter catalog fetch failed: ${err?.message || String(err)}`);
+  } catch (err: unknown) {
+    console.warn(`[model-chain] OpenRouter catalog fetch failed: ${errorMessage(err)}`);
   }
   counts.total = catalog.size;
   // Configured providers' documented free models (Gemini/Groq) are not in
@@ -532,21 +599,25 @@ export async function refreshCatalog(): Promise<{ freellmapi: number; openrouter
       'utf-8',
     );
   } catch { /* persistence is best-effort */ }
-  console.log(`[model-chain] Catalog refreshed: ${counts.freellmapi} FreeLLMAPI + ${counts.openrouter} OpenRouter-free = ${counts.total} models (${sources.join(', ') || 'no live source — using persisted list'})`);
+  console.log(`[model-chain] Catalog refreshed: ${String(counts.freellmapi)} FreeLLMAPI + ${String(counts.openrouter)} OpenRouter-free = ${String(counts.total)} models (${sources.join(', ') || 'no live source — using persisted list'})`);
   return counts;
 }
 
 async function loadPersistedCatalog(): Promise<void> {
   try {
     const raw = await fs.readFile(CATALOG_FILE, 'utf-8');
-    const parsed = JSON.parse(raw);
-    for (const m of parsed.models || []) {
+    const parsed: unknown = JSON.parse(raw);
+    const models: unknown[] = isRecord(parsed) && Array.isArray(parsed.models) ? (parsed.models as unknown[]) : [];
+    for (const m of models) {
       // 'configured'-source models are re-seeded from the env on each boot;
       // drop stale ones here so removing a provider's keys removes its models.
-      if (typeof m?.id === 'string' && !isModelExcluded(m.id) && m.source !== 'configured') catalog.set(m.id, m);
+      const entry = toCatalogEntry(m);
+      if (entry && !isModelExcluded(entry.id) && entry.source !== 'configured') catalog.set(entry.id, entry);
     }
-    catalogFetchedAt = parsed.fetchedAt || null;
-    catalogSources = parsed.sources || [];
+    catalogFetchedAt = isRecord(parsed) && typeof parsed.fetchedAt === 'number' ? parsed.fetchedAt : null;
+    catalogSources = isRecord(parsed) && Array.isArray(parsed.sources)
+      ? parsed.sources.filter((s): s is string => typeof s === 'string')
+      : [];
   } catch { /* no persisted catalog yet */ }
 }
 
@@ -556,7 +627,7 @@ export async function initModelChain(): Promise<void> {
   await refreshCatalog();
   if (!refreshTimer) {
     refreshTimer = setInterval(() => { refreshCatalog().catch(() => {}); }, 24 * 3600 * 1000);
-    refreshTimer.unref?.();
+    refreshTimer.unref();
   }
 }
 
@@ -625,9 +696,10 @@ export async function firstOpenRouterFreeModel(): Promise<string | null> {
   }
   try {
     const raw = await fs.readFile(CATALOG_FILE, 'utf-8');
-    const parsed = JSON.parse(raw);
-    for (const m of parsed.models || []) {
-      if (typeof m?.id === 'string' && m.id.endsWith(':free') && !isModelExcluded(m.id)) return m.id;
+    const parsed: unknown = JSON.parse(raw);
+    const models: unknown[] = isRecord(parsed) && Array.isArray(parsed.models) ? (parsed.models as unknown[]) : [];
+    for (const m of models) {
+      if (isRecord(m) && typeof m.id === 'string' && m.id.endsWith(':free') && !isModelExcluded(m.id)) return m.id;
     }
   } catch { /* no persisted catalog yet */ }
   return null;
@@ -656,7 +728,11 @@ export function noteModelAttempt(model: string, keyId?: string): void {
     if (openRouterPoolDay.dayKey !== day) openRouterPoolDay = { dayKey: day, count: 0 };
     openRouterPoolDay.count++;
   }
-  keyId; // per-key rotation is tracked by the orchestrator's key pool
+  // Per-key rotation is tracked by the orchestrator's key pool; the key id
+  // is accepted for callers but intentionally not stored here.
+  if (keyId !== undefined) {
+    // No per-key bookkeeping in this file by design.
+  }
 }
 
 export function recordModelSuccess(model: string): void {
@@ -685,16 +761,16 @@ export function recordModelFailure(model: string, status?: number, retryAfter?: 
       // chain rotates to the next key/model immediately.
       const waitSec = Math.max(65, ra ?? 65);
       u.cooldownUntil = now + waitSec * 1000;
-      u.lastError = `${limitLabel(kind, waitSec)}${ra ? ` (Retry-After ${ra}s)` : ''}`;
+      u.lastError = `${limitLabel(kind, waitSec)}${ra ? ` (Retry-After ${String(ra)}s)` : ''}`;
     }
   } else if (status === 404 || status === 400) {
     // Model not found / not valid — dead for the day (dropped from chains).
     u.dead = true;
     u.deadUntil = undefined;
-    u.lastError = `HTTP ${status} — model unavailable`;
+    u.lastError = `HTTP ${String(status)} — model unavailable`;
   } else {
     u.cooldownUntil = now + 60 * 1000;
-    u.lastError = status ? `HTTP ${status}` : 'request failed';
+    u.lastError = status ? `HTTP ${String(status)}` : 'request failed';
   }
 }
 
