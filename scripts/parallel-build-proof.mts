@@ -75,10 +75,10 @@ globalThis.fetch = (async (input: any, init?: any) => {
   throw new Error('Unexpected fetch: ' + url);
 }) as any;
 
-const { splitPlanIntoParts, assignDistinctKeys, runParallelCoders, parseCoderOutput, tryRunParallelBuild, clearParallelBuildForSession } =
+const { splitPlanIntoParts, assignDistinctKeys, runParallelCoders, parseCoderOutput, tryRunParallelBuild, clearParallelBuildForSession, parallelBuildLeaseHolder } =
   await import('../server/agent/parallelBuild.ts');
 const { listRouterKeys } = await import('../server/router/keys.ts');
-const { setProjectId } = await import('../server/agent/keyState.ts');
+const { setProjectId, releaseKey } = await import('../server/agent/keyState.ts');
 const { routeChatCompletion } = await import('../server/router/index.ts');
 const { refreshCatalog } = await import('../server/agent/modelChain.ts');
 
@@ -126,6 +126,11 @@ ok('no PARTS: section -> file-list fallback groups files', () => {
 });
 
 // 4. Distinct-key assignment --------------------------------------------------
+// Phase 6: assignDistinctKeys leases what it assigns (default holder
+// parallel-build:standalone here), so the keys stay leased until the
+// holder releases them. This test releases them explicitly afterwards —
+// a direct assignDistinctKeys caller that never runs the coders owns
+// its leases (runParallelCoders releases in a finally instead).
 const assigned = await assignDistinctKeys(4);
 ok('assignDistinctKeys(4) -> 4 distinct keys, round-robin across providers', () => {
   assert.equal(assigned.length, 4, `expected 4 keys, got ${assigned.length}`);
@@ -133,11 +138,38 @@ ok('assignDistinctKeys(4) -> 4 distinct keys, round-robin across providers', () 
   assert.deepEqual(assigned.map((k: any) => k.provider), ['gemini', 'groq', 'openrouter', 'gemini']);
   console.log('  assigned keys:', assigned.map((k: any) => `${k.provider}:${k.id}`).join(' | '));
 });
+const defaultHolder = parallelBuildLeaseHolder();
+// The assigned keys' values come from the pool itself (never literal
+// key strings in the test — see the lease test below).
+const geminiAssigned = assigned.filter((k: RouterKey) => k.provider === 'gemini').map((k: RouterKey) => k.key);
+await ok('assignDistinctKeys leases are visible to the holder and hidden without one, then released', async () => {
+  assert.ok(geminiAssigned.length >= 2, `expected >=2 assigned Gemini keys, got ${String(geminiAssigned.length)}`);
+  const withoutHolder = (await listRouterKeys('gemini')).map((k: RouterKey) => k.key);
+  for (const v of geminiAssigned) {
+    assert.ok(!withoutHolder.includes(v), 'a leased Gemini key must be hidden without a holder');
+  }
+  const withHolder = (await listRouterKeys('gemini', { leaseHolder: defaultHolder })).map((k: RouterKey) => k.key);
+  for (const v of geminiAssigned) {
+    assert.ok(withHolder.includes(v), 'a leased Gemini key must stay for its holder');
+  }
+  for (const k of assigned) {
+    await releaseKey(k.provider, k.key, defaultHolder);
+  }
+  const afterRelease = (await listRouterKeys('gemini')).map((k: RouterKey) => k.key);
+  for (const v of geminiAssigned) {
+    assert.ok(afterRelease.includes(v), 'a Gemini key must be selectable again after release');
+  }
+});
 
 // 5-6. Parallel run with stub coders ------------------------------------------
+// Phase 6: assignment and the runs share ONE holder (as tryRunParallelBuild
+// does) — otherwise the assignment leases (default holder) would never be
+// released by the runs' finally, and the keys would stay hidden from
+// later holder-less listRouterKeys calls in this script.
 const execCtx: any = { sessionId: 'parallel-proof', onAgentStep: () => {} };
 const parts = splitPlanIntoParts(PLAN_3_PARTS)!;
-const keys = await assignDistinctKeys(parts.length);
+const runHolder = parallelBuildLeaseHolder('parallel-proof');
+const keys = await assignDistinctKeys(parts.length, runHolder);
 
 const coderCalls: Array<{ pinKeyId?: string; startedAt: number; endedAt: number }> = [];
 const stubCoder = async (o: any) => {
@@ -159,6 +191,7 @@ const result = await runParallelCoders({
   parts,
   keys,
   sessionId: 'parallel-proof',
+  leaseHolder: runHolder,
   execCtx,
   coderFn: stubCoder,
 });
@@ -199,6 +232,7 @@ const result2 = await runParallelCoders({
   parts,
   keys,
   sessionId: 'parallel-proof-2',
+  leaseHolder: runHolder,
   execCtx: { sessionId: 'parallel-proof-2', onAgentStep: () => {} },
   coderFn: failingCoder,
 });

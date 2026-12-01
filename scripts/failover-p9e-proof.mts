@@ -9,11 +9,10 @@
 //      produce one router-usage.json byKey entry per serving key,
 //      keyed by the key's 12-char fingerprint prefix (never a key
 //      value or a full fingerprint), with per-key request counts.
-//      — KNOWN FAILURE on this base: the router byKey work (Phase 7)
-//      is not in this tree yet; must go green at integration.
 //  (c) A legacy router-usage.json without byKey loads fine (per-model
 //      data untouched) and gains a byKey map after a turn.
-//      — KNOWN FAILURE on this base, same reason as (b).
+//  On a base without the Phase 7 byKey work (b) and (c) fail and are
+//  reported as known failures; on the integrated branch they must pass.
 import assert from 'node:assert';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -88,17 +87,19 @@ globalThis.fetch = (input: string | URL | Request): Promise<Response> => {
 
 const { listRouterKeys } = await import('../server/router/keys.ts');
 const { routeChatCompletion } = await import('../server/router/index.ts');
-const { fingerprintPrefix } = await import('../server/agent/keyState.ts');
+const { fingerprintPrefix, keyFingerprint } = await import('../server/agent/keyState.ts');
 const { newTurnUsage, addLlmStep } = await import('../server/agent/usage.ts');
 const { refreshCatalog } = await import('../server/agent/modelChain.ts');
 
 await refreshCatalog();
 
-// A legacy router-usage.json: per-model data only, no byKey — the shape
-// written before Phase 7. The router must load it fine and gain byKey.
+// A legacy router-usage.json: per-model entries at the TOP level (the
+// real file shape — see saveUsageSoon), no byKey. The router must load
+// it fine and gain byKey. Written BEFORE the router module loads
+// (loadUsage runs once per process).
 await fs.mkdir(path.dirname(USAGE_PATH), { recursive: true });
 await fs.writeFile(USAGE_PATH, JSON.stringify({
-  models: { 'gemini-3.8-flash': { requests: 7, promptTokens: 70, completionTokens: 7 } },
+  'gemini-3.8-flash': { requests: 7, promptTokens: 70, completionTokens: 7 },
 }, null, 2), 'utf-8');
 
 let passed = 0;
@@ -119,8 +120,8 @@ const keyA = allGemini.find((k) => k.key === KEY_A);
 const keyB = allGemini.find((k) => k.key === KEY_B);
 assert.ok(keyA, 'expected fake key A in the router pool');
 assert.ok(keyB, 'expected fake key B in the router pool');
-const prefixA = fingerprintPrefix(KEY_A);
-const prefixB = fingerprintPrefix(KEY_B);
+const prefixA = fingerprintPrefix(keyFingerprint(KEY_A));
+const prefixB = fingerprintPrefix(keyFingerprint(KEY_B));
 
 try {
   // (a) Ledger step carries keyName (direct addLlmStep check).
@@ -141,20 +142,24 @@ try {
   });
 
   // (b) Two turns, one pinned to each key, then read router-usage.json.
+  // Direct model (not auto:smart) so the served model is deterministic.
   const routedA = await routeChatCompletion({
-    model: 'auto:smart',
+    model: 'gemini-3.8-flash',
     messages: [{ role: 'user', content: 'attribution turn A' }],
     stream: false,
     pinKeyId: keyA.id,
   });
   await routedA.response.text();
   const routedB = await routeChatCompletion({
-    model: 'auto:smart',
+    model: 'gemini-3.8-flash',
     messages: [{ role: 'user', content: 'attribution turn B' }],
     stream: false,
     pinKeyId: keyB.id,
   });
   await routedB.response.text();
+  // The usage file is written by a 5 s debounced save (saveUsageSoon) —
+  // wait past it before reading the file, as the p7b proof does.
+  await new Promise((resolve) => { setTimeout(resolve, 6000); });
   await check('router: byKey gains one entry per serving key prefix', async () => {
     const parsed: unknown = JSON.parse(await fs.readFile(USAGE_PATH, 'utf-8'));
     assert.ok(isRecord(parsed), 'router-usage.json must parse to an object');
@@ -169,13 +174,13 @@ try {
     assert.ok(typeof entryA.lastUsedAt === 'number' && entryA.lastUsedAt > 0, 'key A entry must carry lastUsedAt');
   });
 
-  // (c) The legacy per-model data survived the load + the turns.
+  // (c) The legacy per-model data survived the load + the turns: the
+  // top-level gemini-3.8-flash entry keeps its 7 requests plus the 2
+  // turns, and the file gained a byKey map.
   await check('router: legacy per-model data untouched, file gained byKey', async () => {
     const parsed: unknown = JSON.parse(await fs.readFile(USAGE_PATH, 'utf-8'));
     assert.ok(isRecord(parsed), 'router-usage.json must parse to an object');
-    const models = parsed.models;
-    assert.ok(isRecord(models), 'models map must survive');
-    const flash = models['gemini-3.8-flash'];
+    const flash = parsed['gemini-3.8-flash'];
     assert.ok(isRecord(flash), 'the legacy gemini-3.8-flash entry must survive');
     assert.equal(flash.requests, 9, 'legacy 7 requests + 2 turns must total 9');
     assert.ok(isRecord(parsed.byKey), 'the legacy file must have gained a byKey map');
@@ -190,7 +195,7 @@ try {
 
 console.log(`\nFAILOVER P9E PROOF: ${String(passed)} checks passed, ${String(failures.length)} failed.`);
 if (failures.length) {
-  console.log('Known failures (router byKey not yet in this tree — Phase 7 work):');
+  console.log('Failures (on the integrated branch these must all pass):');
   for (const f of failures) console.log(`  - ${f}`);
   process.exit(1);
 }

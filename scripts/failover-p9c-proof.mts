@@ -17,15 +17,13 @@
 //     (listRouterKeys + assignDistinctKeys).
 //  7. After release, a pinned route serves on the key again.
 //
-// NOTE — expected failures in this tree: the lease-exclusion behaviour
-// (checks 3-5) is being implemented by a parallel agent and is NOT in
-// this tree yet — listRouterKeys has no lease check, so it still returns
-// the leased key, assignDistinctKeys inherits that, and the router still
-// honours the pin. Those checks are EXPECTED to fail here. Unlike the
-// other proofs this drill records failures per check and keeps going
-// (instead of aborting on the first assert), then exits non-zero listing
-// exactly which checks failed, so the missing behaviour is documented
-// rather than hidden.
+// NOTE — integration: the lease-exclusion behaviour (checks 3-5) lives
+// in the p6b/p6c branches; on a base without them these checks fail and
+// are reported as known failures. On the integrated branch they must all
+// pass. Unlike the other proofs this drill records failures per check
+// and keeps going (instead of aborting on the first assert), then exits
+// non-zero listing exactly which checks failed, so missing behaviour is
+// documented rather than hidden.
 import assert from 'node:assert';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -119,7 +117,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise
 const { refreshCatalog } = await import('../server/agent/modelChain.ts');
 const { routeChatCompletion } = await import('../server/router/index.ts');
 const { listRouterKeys } = await import('../server/router/keys.ts');
-const { assignDistinctKeys } = await import('../server/agent/parallelBuild.ts');
+const { assignDistinctKeys, parallelBuildLeaseHolder } = await import('../server/agent/parallelBuild.ts');
 const { leaseKey, releaseKey, getKeyLease } = await import('../server/agent/keyState.ts');
 
 await refreshCatalog();
@@ -169,8 +167,7 @@ try {
     assert.equal(lease.holder, HOLDER_A);
   });
 
-  // 3. listRouterKeys excludes the leased key. EXPECTED FAIL in this tree:
-  // listRouterKeys has no lease check yet (parallel agent's work).
+  // 3. listRouterKeys excludes the leased key.
   await check('listRouterKeys excludes the leased key', async () => {
     const keys = await listRouterKeys('gemini');
     assert.ok(!keys.some((k) => k.key === LEASED_KEY), 'leased key must be excluded');
@@ -179,15 +176,21 @@ try {
 
   // 4. assignDistinctKeys never assigns the leased key. EXPECTED FAIL in
   // this tree: it derives from listRouterKeys, which still lists it.
+  // Phase 6 (integration note): assignDistinctKeys leases what it
+  // assigns, so the spare key it assigns here is released right after
+  // the assertions — otherwise it stays leased under the default holder
+  // and the later holder-less route calls would read as keyless.
   await check('assignDistinctKeys never assigns the leased key', async () => {
     const assigned = await assignDistinctKeys(2);
     assert.ok(!assigned.some((k) => k.id === leasedId), `leased key id must not be assigned, got [${assigned.map((k) => k.id).join(', ')}]`);
     assert.ok(assigned.some((k) => k.id === spareId), 'spare key must still be assignable');
+    for (const k of assigned) {
+      await releaseKey(k.provider, k.key, parallelBuildLeaseHolder());
+    }
   });
 
   // 5. A route with the leased key pinned (holder-B's pin) falls through
-  // to another key. EXPECTED FAIL in this tree: the pin is honoured and
-  // the leased key serves, because listRouterKeys still contains it.
+  // to another key.
   await check('routeChatCompletion pinned to the leased key falls through to another key', async () => {
     const mark = calls.length;
     const result = await routeChatCompletion({
@@ -213,6 +216,10 @@ try {
     assert.ok(keys.some((k) => k.key === LEASED_KEY), 'leased key must be listed again after release');
     const assigned = await assignDistinctKeys(2);
     assert.ok(assigned.some((k) => k.id === leasedId), 'leased key must be assignable again after release');
+    // Same release as check 4: assignDistinctKeys leases what it assigns.
+    for (const k of assigned) {
+      await releaseKey(k.provider, k.key, parallelBuildLeaseHolder());
+    }
   });
 
   // 7. After release, a pinned route serves on the key again.
@@ -237,7 +244,7 @@ try {
 globalThis.fetch = realFetch;
 console.log(`\nFAILOVER P9c PROOF: ${passed} checks passed, ${failures.length} failed.`);
 if (failures.length) {
-  console.log('Known failures (lease exclusion not yet in this tree — parallel agent work):');
+  console.log('Failures (on the integrated branch these must all pass):');
   for (const f of failures) console.log(`  - ${f}`);
   process.exit(1);
 }
