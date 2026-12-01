@@ -256,16 +256,14 @@ function fakeOctokit(overrides: {
   const api = {
     rest: {
       repos: {
-        get: overrides.repoGet ?? (async () => {
-          throw Object.assign(new Error('Not Found'), { status: 404 });
-        }),
-        createForAuthenticatedUser: overrides.create ?? (async () => {
+        get: overrides.repoGet ?? (() => Promise.reject(Object.assign(new Error('Not Found'), { status: 404 }))),
+        createForAuthenticatedUser: overrides.create ?? (() => {
           created = true;
-          return { data: { html_url: 'https://github.com/test-user/new-repo' } };
+          return Promise.resolve({ data: { html_url: 'https://github.com/test-user/new-repo' } });
         }),
       },
       users: {
-        getAuthenticated: async () => ({ data: { login: overrides.login ?? 'test-user' } }),
+        getAuthenticated: () => Promise.resolve({ data: { login: overrides.login ?? 'test-user' } }),
       },
     },
   };
@@ -289,7 +287,7 @@ await check('H4 positive: create under the connected account works', async () =>
 
 await check('H5: ensureRepo refuses a visibility mismatch', async () => {
   const octokit = fakeOctokit({
-    repoGet: async () => ({ data: { html_url: 'https://github.com/test-user/my-shop', private: true } }),
+    repoGet: () => Promise.resolve({ data: { html_url: 'https://github.com/test-user/my-shop', private: true } }),
   });
   await assert.rejects(
     ensureRepo(octokit, 'test-user', 'my-shop', false),
@@ -299,7 +297,7 @@ await check('H5: ensureRepo refuses a visibility mismatch', async () => {
 
 await check('H5 positive: matching visibility returns the repo', async () => {
   const octokit = fakeOctokit({
-    repoGet: async () => ({ data: { html_url: 'https://github.com/test-user/my-shop', private: false } }),
+    repoGet: () => Promise.resolve({ data: { html_url: 'https://github.com/test-user/my-shop', private: false } }),
   });
   const url = await ensureRepo(octokit, 'test-user', 'my-shop', false);
   assert.equal(url, 'https://github.com/test-user/my-shop');
@@ -432,7 +430,7 @@ await check('H11: orphan service re-attached by name, no duplicate create', asyn
   const createsAfter = renderCalls.filter((c) => c.url === 'https://api.render.com/v1/services' && c.method === 'POST').length;
   assert.equal(createsAfter, createsBefore);
   const done = getDeployJob(job.id);
-  assert.ok(done?.dashboardUrl?.includes('srv-orphan'), `dashboardUrl was ${done?.dashboardUrl}`);
+  assert.ok(done?.dashboardUrl?.includes('srv-orphan'), `dashboardUrl was ${done?.dashboardUrl ?? ''}`);
   assert.ok(renderCalls.some((c) => c.url === 'https://api.render.com/v1/services/srv-orphan/deploys' && c.method === 'POST'));
   const record = await getDeployServiceRecord('test-user/my-shop', 'main', null);
   assert.equal(record?.serviceId, 'srv-orphan');
@@ -443,9 +441,9 @@ await check('H11: orphan service re-attached by name, no duplicate create', asyn
 // ---------------------------------------------------------------------------
 await check('S13-H2: queued jobs run in arrival order', async () => {
   const ran: string[] = [];
-  startJobWorker(async (job) => {
+  startJobWorker((job) => {
     ran.push(job.id);
-    return { summary: `did ${job.id}` };
+    return Promise.resolve({ summary: `did ${job.id}` });
   });
   const a = await createJob('job A', 'session_test', null);
   const b = await createJob('job B', 'session_test', null);

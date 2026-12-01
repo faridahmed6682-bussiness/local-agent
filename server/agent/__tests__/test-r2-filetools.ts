@@ -176,7 +176,8 @@ await check('H41: compile catches a real type error in the session project', asy
   await fs.writeFile(path.join(proj, 'bad.ts'), 'const n: number = "not a number";\n', 'utf-8');
   const r = await tool('compile_applet', {});
   assert.equal(r.success, false, JSON.stringify(r));
-  assert.ok(String(r.output || r.message).includes('bad.ts') || String(r.output || '').includes('not assignable'), JSON.stringify(r));
+  const outText = typeof r.output === 'string' ? r.output : typeof r.message === 'string' ? r.message : '';
+  assert.ok(outText.includes('bad.ts') || outText.includes('not assignable'), JSON.stringify(r));
   await fs.rm(path.join(proj, 'bad.ts'));
 });
 await check('H41: lint with no lint script says so honestly', async () => {

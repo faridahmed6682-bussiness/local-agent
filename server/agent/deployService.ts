@@ -370,10 +370,13 @@ export async function deleteDeployServiceRecord(repo: string, branch: string, pa
     }
   }
   const records = await readDeployServicesFile();
+  const next: Record<string, DeployServiceRecord> = {};
   let changed = false;
-  if (key in records) { delete records[key]; changed = true; }
-  if (legacyKey && legacyKey in records) { delete records[legacyKey]; changed = true; }
-  if (changed) await writeDeployServicesFile(records);
+  for (const [k, v] of Object.entries(records)) {
+    if (k === key || (legacyKey !== null && k === legacyKey)) { changed = true; continue; }
+    next[k] = v;
+  }
+  if (changed) await writeDeployServicesFile(next);
 }
 
 /** Find any stored record for a repo, regardless of branch (used by

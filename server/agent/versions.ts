@@ -161,7 +161,7 @@ async function fingerprintOf(files: WalkedFile[]): Promise<string> {
         const stream = createReadStream(f.abs);
         stream.on('data', (chunk: string | Buffer) => hash.update(chunk));
         stream.on('error', reject);
-        stream.on('end', () => resolve());
+        stream.on('end', () => { resolve(); });
       });
     } catch { /* unreadable file — size + path still identify it */ }
   }

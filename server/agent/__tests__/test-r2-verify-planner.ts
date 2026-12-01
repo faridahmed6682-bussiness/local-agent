@@ -120,7 +120,7 @@ const READY_HTML = '<!DOCTYPE html>\n<!-- nexus-built-in-ready-page -->\n<html l
 const REAL_HTML = '<!DOCTYPE html><html lang="en"><head><title>My Shop</title></head><body><h1>Welcome</h1><p>Real content here.</p></body></html>';
 await check('H47: a page with the ready marker fails ok', async () => {
   const prevFetch = globalThis.fetch;
-  (globalThis as unknown as { fetch: typeof fetch }).fetch = (async () => new Response(READY_HTML, { status: 200, headers: { 'Content-Type': 'text/html' } })) as typeof fetch;
+  (globalThis as unknown as { fetch: typeof fetch }).fetch = () => Promise.resolve(new Response(READY_HTML, { status: 200, headers: { 'Content-Type': 'text/html' } }));
   try {
     const r = await checkPreviewPage('http://127.0.0.1:3000/projects/x/index.html', '/projects/x/index.html', false);
     assert.equal(r.ok, false, `ready page verified ok: ${JSON.stringify(r)}`);
@@ -131,7 +131,7 @@ await check('H47: a page with the ready marker fails ok', async () => {
 });
 await check('H47: a real page still verifies ok', async () => {
   const prevFetch = globalThis.fetch;
-  (globalThis as unknown as { fetch: typeof fetch }).fetch = (async () => new Response(REAL_HTML, { status: 200, headers: { 'Content-Type': 'text/html' } })) as typeof fetch;
+  (globalThis as unknown as { fetch: typeof fetch }).fetch = () => Promise.resolve(new Response(REAL_HTML, { status: 200, headers: { 'Content-Type': 'text/html' } }));
   try {
     const r = await checkPreviewPage('http://127.0.0.1:3000/projects/x/index.html', '/projects/x/index.html', false);
     assert.equal(r.ok, true, JSON.stringify(r));
@@ -156,11 +156,11 @@ await check('H48: visual QA with no worker returns ran:false passed:false + reas
 
 // --- H50: the reviewer fails closed -------------------------------------------
 function reviewerFetch(text: string | null, status = 200, throws = false): typeof fetch {
-  return (async () => {
-    if (throws) throw new Error('network down');
-    if (status !== 200) return new Response('error', { status });
-    return new Response(JSON.stringify({ choices: [{ message: { content: text ?? '' } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
-  }) as unknown as typeof fetch;
+  return (() => {
+    if (throws) return Promise.reject(new Error('network down'));
+    if (status !== 200) return Promise.resolve(new Response('error', { status }));
+    return Promise.resolve(new Response(JSON.stringify({ choices: [{ message: { content: text ?? '' } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+  });
 }
 await check('H50: reviewer HTTP failure is skipped, not approved', async () => {
   const prevFetch = globalThis.fetch;

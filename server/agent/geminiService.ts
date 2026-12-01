@@ -1251,7 +1251,7 @@ function blockedCommandReason(cmd: string, baseDir: string): string | null {
   // an absolute path outside it could overwrite server files.
   const redir = cmd.match(/(?:^|[|;&\s])(?:\d*)>>?\s*("([^"]+)"|'([^']+)'|(\S+))/);
   if (redir) {
-    const target = redir[2] ?? redir[3] ?? redir[4] ?? '';
+    const target = redir[2] || redir[3] || redir[4] || '';
     if (target) {
       const resolved = path.resolve(baseDir, target);
       if (!isPathInside(baseDir, resolved)) return `redirect target ${target} is outside the working directory`;
