@@ -1,0 +1,461 @@
+// Live-call client tests (Slice 3) — no mic, no network, no server.
+//
+// Run: npx tsx src/lib/__tests__/test-live-call.ts
+// Exit 0 on pass, non-zero on failure.
+//
+// Pins src/lib/liveCall.ts + the PCM helpers in src/lib/voiceAudio.ts
+// against a fake WebSocket and a fake mic/playback backend:
+//   - WS message parsing (valid / malformed / key-free payloads)
+//   - WS URL shape (wss on https, token only when stored)
+//   - PCM base64 round-trip, 48k -> 16k downsample, RMS level
+//   - Ready flow: transcripts, model audio, speaking state, mute, End
+//   - Barge-in: user speech while the model speaks stops playback
+//   - Wake-retry: failed connects retry 3x with the 5s/15s/30s gaps,
+//     then fall back to push-to-talk
+//   - 20 s setup watchdog: a socket that never says `ready` fails the
+//     attempt instead of hanging
+//   - Mic denied/unavailable fails fast with a plain message, no WS attempt
+
+import assert from 'node:assert';
+import {
+  LiveCallClient,
+  buildLiveWsUrl,
+  parseLiveServerMessage,
+  LIVE_CONNECT_FAILED_MESSAGE,
+  LIVE_MIC_DENIED_MESSAGE,
+  LIVE_MIC_UNAVAILABLE_MESSAGE,
+  type LiveCallAudio,
+  type LiveCallState,
+  type LiveSocket,
+} from '../liveCall.ts';
+import {
+  computeRmsLevel,
+  decodePcm16Base64,
+  downsampleTo16k,
+  encodePcm16Base64,
+} from '../voiceAudio.ts';
+
+const failures: string[] = [];
+let checks = 0;
+
+function check(name: string, fn: () => void): void {
+  checks += 1;
+  try {
+    fn();
+  } catch (err) {
+    failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => { setTimeout(resolve, ms); });
+}
+
+// ---- Fakes ---------------------------------------------------------------
+
+class FakeSocket implements LiveSocket {
+  readyState = 0;
+  onopen: ((ev: Event) => void) | null = null;
+  onmessage: ((ev: MessageEvent) => void) | null = null;
+  onerror: ((ev: Event) => void) | null = null;
+  onclose: ((ev: CloseEvent) => void) | null = null;
+  sent: string[] = [];
+  closed = false;
+
+  send(data: string): void {
+    this.sent.push(data);
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.readyState = 3;
+    const handler = this.onclose;
+    if (handler) handler(new CloseEvent('close'));
+  }
+
+  emitOpen(): void {
+    this.readyState = 1;
+    const handler = this.onopen;
+    if (handler) handler(new Event('open'));
+  }
+
+  emitMessage(value: unknown): void {
+    const data = typeof value === 'string' ? value : JSON.stringify(value);
+    const handler = this.onmessage;
+    if (handler) handler({ data } as unknown as MessageEvent);
+  }
+
+  emitError(): void {
+    const handler = this.onerror;
+    if (handler) handler(new Event('error'));
+  }
+
+  emitClose(): void {
+    this.readyState = 3;
+    const handler = this.onclose;
+    if (handler) handler(new CloseEvent('close'));
+  }
+}
+
+class FakeAudio implements LiveCallAudio {
+  micStarted = false;
+  micStopped = false;
+  playbackStopped = false;
+  played: Array<{ pcm: Int16Array; sampleRate: number }> = [];
+  failMicWith: Error | null = null;
+  private onFrame: ((pcm: Int16Array) => void) | null = null;
+  private onLevel: ((level: number) => void) | null = null;
+
+  startMic(
+    onFrame: (pcm: Int16Array) => void,
+    onLevel: (level: number) => void,
+  ): Promise<void> {
+    if (this.failMicWith) return Promise.reject(this.failMicWith);
+    this.micStarted = true;
+    this.onFrame = onFrame;
+    this.onLevel = onLevel;
+    return Promise.resolve();
+  }
+
+  stopMic(): void {
+    this.micStopped = true;
+  }
+
+  playAudio(pcm: Int16Array, sampleRate: number): void {
+    this.played.push({ pcm, sampleRate });
+  }
+
+  stopPlayback(): void {
+    this.playbackStopped = true;
+  }
+
+  driveFrame(pcm: Int16Array): void {
+    const fn = this.onFrame;
+    if (fn) fn(pcm);
+  }
+
+  driveLevel(level: number): void {
+    const fn = this.onLevel;
+    if (fn) fn(level);
+  }
+}
+
+interface Callbacks {
+  states: LiveCallState[];
+  userTurns: string[];
+  assistantTurns: string[];
+  levels: number[];
+  errors: Array<{ message: string; fallback: boolean }>;
+}
+
+function makeCallbacks(): { cb: Callbacks; handlers: {
+  onState: (s: LiveCallState) => void;
+  onUserTranscript: (t: string, f: boolean) => void;
+  onAssistantTranscript: (t: string, f: boolean) => void;
+  onLevel: (l: number) => void;
+  onError: (m: string, f: boolean) => void;
+} } {
+  const cb: Callbacks = { states: [], userTurns: [], assistantTurns: [], levels: [], errors: [] };
+  return {
+    cb,
+    handlers: {
+      onState: (s: LiveCallState) => { cb.states.push(s); },
+      onUserTranscript: (t: string, f: boolean) => { if (f) cb.userTurns.push(t); },
+      onAssistantTranscript: (t: string, f: boolean) => { if (f) cb.assistantTurns.push(t); },
+      onLevel: (l: number) => { cb.levels.push(l); },
+      onError: (m: string, f: boolean) => { cb.errors.push({ message: m, fallback: f }); },
+    },
+  };
+}
+
+/** Factory that auto-opens every fake socket on the next microtask. */
+function autoOpenFactory(fakes: FakeSocket[]): (url: string) => WebSocket {
+  return (): WebSocket => {
+    const fake = new FakeSocket();
+    fakes.push(fake);
+    queueMicrotask(() => { fake.emitOpen(); });
+    return fake as unknown as WebSocket;
+  };
+}
+
+async function main(): Promise<void> {
+  // 1. Message parsing.
+  check('parse ready', () => {
+    assert.deepStrictEqual(parseLiveServerMessage('{"type":"ready"}'), { type: 'ready' });
+  });
+  check('parse user transcript', () => {
+    assert.deepStrictEqual(
+      parseLiveServerMessage({ type: 'user_transcript', text: 'হ্যালো', final: true }),
+      { type: 'user_transcript', text: 'হ্যালো', final: true },
+    );
+  });
+  check('parse audio defaults sampleRate absent', () => {
+    assert.deepStrictEqual(parseLiveServerMessage({ type: 'audio', data: 'AAAA' }), { type: 'audio', data: 'AAAA' });
+  });
+  check('parse audio keeps sampleRate', () => {
+    assert.deepStrictEqual(
+      parseLiveServerMessage({ type: 'audio', data: 'AAAA', sampleRate: 16000 }),
+      { type: 'audio', data: 'AAAA', sampleRate: 16000 },
+    );
+  });
+  check('parse speaking + error', () => {
+    assert.deepStrictEqual(parseLiveServerMessage({ type: 'speaking', speaking: true }), { type: 'speaking', speaking: true });
+    assert.deepStrictEqual(
+      parseLiveServerMessage({ type: 'error', message: 'busy', fallback: 'push-to-talk' }),
+      { type: 'error', message: 'busy', fallback: 'push-to-talk' },
+    );
+  });
+  check('parse rejects malformed frames', () => {
+    assert.strictEqual(parseLiveServerMessage('not json'), null);
+    assert.strictEqual(parseLiveServerMessage('{}'), null);
+    assert.strictEqual(parseLiveServerMessage({ type: 'audio' }), null);
+    assert.strictEqual(parseLiveServerMessage({ type: 'user_transcript', text: 'x' }), null);
+    assert.strictEqual(parseLiveServerMessage({ type: 'nope' }), null);
+    assert.strictEqual(parseLiveServerMessage(null), null);
+  });
+  check('parsed messages carry no key/token field', () => {
+    const msg = parseLiveServerMessage({ type: 'ready', key: 'sk-secret', token: 'abc' });
+    assert.ok(msg !== null && !('key' in msg) && !('token' in msg));
+  });
+
+  // 2. WS URL shape.
+  check('ws url is wss on https, plain path, no token when none stored', () => {
+    const url = buildLiveWsUrl('https://example.onrender.com', '');
+    assert.strictEqual(url, 'wss://example.onrender.com/api/voice/live');
+  });
+  check('ws url is ws on http and appends token once', () => {
+    const url = buildLiveWsUrl('http://localhost:3000', 'tok123');
+    assert.strictEqual(url, 'ws://localhost:3000/api/voice/live?token=tok123');
+  });
+
+  // 3. PCM helpers.
+  check('base64 round-trip', () => {
+    const pcm = new Int16Array([0, 1, -1, 32767, -32768, 12345, -12345]);
+    const decoded = decodePcm16Base64(encodePcm16Base64(pcm));
+    assert.ok(decoded !== null);
+    assert.deepStrictEqual(Array.from(decoded), Array.from(pcm));
+  });
+  check('base64 rejects malformed input', () => {
+    assert.strictEqual(decodePcm16Base64('!!!'), null);
+    assert.strictEqual(decodePcm16Base64(''), null);
+    assert.strictEqual(decodePcm16Base64('AAA'), null);
+  });
+  check('downsample 48k -> 16k', () => {
+    const input = new Float32Array(4800).fill(0.5);
+    const out = downsampleTo16k(input, 48000);
+    assert.strictEqual(out.length, 1600);
+    assert.ok(out[0] > 16000 && out[0] <= 16384);
+  });
+  check('downsample passes 16k through', () => {
+    const input = new Float32Array([0.25, -0.25, 0]);
+    const out = downsampleTo16k(input, 16000);
+    assert.strictEqual(out.length, 3);
+    assert.strictEqual(out[0], 8191);
+  });
+  check('rms level', () => {
+    assert.strictEqual(computeRmsLevel(new Float32Array(100)), 0);
+    assert.strictEqual(computeRmsLevel(new Float32Array([0.25, -0.25])), 0.5);
+    assert.strictEqual(computeRmsLevel(new Float32Array([1, -1])), 1);
+  });
+
+  // 4. Ready flow: transcripts, audio, speaking, mute, End.
+  {
+    const fakes: FakeSocket[] = [];
+    const audio = new FakeAudio();
+    const { cb, handlers } = makeCallbacks();
+    const client = new LiveCallClient(handlers, {
+      audio,
+      socketFactory: autoOpenFactory(fakes),
+      origin: 'https://example.onrender.com',
+      sleep: () => Promise.resolve(),
+    });
+    const started = client.start();
+    await sleep(10);
+    const socket = fakes[0];
+    check('mic starts before connect', () => { assert.strictEqual(audio.micStarted, true); });
+    check('no audio sent before ready', () => { assert.strictEqual(socket.sent.length, 0); });
+    socket.emitMessage({ type: 'ready' });
+    assert.strictEqual(await started, true);
+    check('ready -> listening', () => { assert.strictEqual(client.currentState, 'listening'); });
+
+    socket.emitMessage({ type: 'user_transcript', text: 'একটা ওয়েবসাইট বানাও', final: true });
+    socket.emitMessage({ type: 'assistant_transcript', text: 'বানাচ্ছি', final: false });
+    socket.emitMessage({ type: 'assistant_transcript', text: 'বানাচ্ছি', final: true });
+    check('final transcripts become turns, interim does not', () => {
+      assert.deepStrictEqual(cb.userTurns, ['একটা ওয়েবসাইট বানাও']);
+      assert.deepStrictEqual(cb.assistantTurns, ['বানাচ্ছি']);
+    });
+
+    const pcm = new Int16Array([100, -100, 200]);
+    socket.emitMessage({ type: 'audio', data: encodePcm16Base64(pcm) });
+    check('model audio plays at 24k by default', () => {
+      assert.strictEqual(audio.played.length, 1);
+      assert.strictEqual(audio.played[0]?.sampleRate, 24000);
+      assert.deepStrictEqual(Array.from(audio.played[0]?.pcm ?? []), [100, -100, 200]);
+    });
+
+    socket.emitMessage({ type: 'speaking', speaking: true });
+    check('speaking true -> speaking state', () => { assert.strictEqual(client.currentState, 'speaking'); });
+    audio.driveLevel(0.5);
+    check('barge-in stops playback and returns to listening', () => {
+      assert.strictEqual(audio.playbackStopped, true);
+      assert.strictEqual(client.currentState, 'listening');
+    });
+
+    client.setMuted(true);
+    check('mute sends mute frame', () => {
+      const last = socket.sent[socket.sent.length - 1] ?? '';
+      assert.deepStrictEqual(JSON.parse(last) as unknown, { type: 'mute', muted: true });
+    });
+    const sentBefore = socket.sent.length;
+    audio.driveFrame(new Int16Array(1600));
+    check('no audio frames while muted', () => { assert.strictEqual(socket.sent.length, sentBefore); });
+
+    client.setMuted(false);
+    audio.driveFrame(new Int16Array(800).fill(7));
+    audio.driveFrame(new Int16Array(800).fill(7));
+    check('frames batch to 100ms (1600 samples) before sending', () => {
+      const audioFrames = socket.sent.filter((s) => (JSON.parse(s) as { type?: string }).type === 'audio');
+      assert.strictEqual(audioFrames.length, 1);
+      const data = (JSON.parse(audioFrames[0] ?? '') as { data?: string }).data ?? '';
+      const decoded = decodePcm16Base64(data);
+      assert.ok(decoded !== null && decoded.length === 1600);
+    });
+    check('client payloads carry no key/token', () => {
+      for (const s of socket.sent) {
+        assert.ok(!s.includes('key') && !s.includes('token'));
+      }
+    });
+
+    client.end();
+    check('end closes socket, stops mic + playback, back to idle', () => {
+      assert.strictEqual(socket.closed, true);
+      assert.strictEqual(audio.micStopped, true);
+      assert.strictEqual(audio.playbackStopped, true);
+      assert.strictEqual(client.currentState, 'idle');
+    });
+    check('end is idempotent', () => { client.end(); });
+  }
+
+  // 5. Wake-retry: sockets that error immediately -> 3 attempts, 5s/15s gaps.
+  {
+    const fakes: FakeSocket[] = [];
+    const audio = new FakeAudio();
+    const { cb, handlers } = makeCallbacks();
+    const delays: number[] = [];
+    const client = new LiveCallClient(handlers, {
+      audio,
+      socketFactory: (): WebSocket => {
+        const fake = new FakeSocket();
+        fakes.push(fake);
+        queueMicrotask(() => { fake.emitOpen(); fake.emitError(); });
+        return fake as unknown as WebSocket;
+      },
+      origin: 'https://example.onrender.com',
+      maxAttempts: 3,
+      wakeDelaysMs: [5000, 15000],
+      sleep: (ms: number) => { delays.push(ms); return Promise.resolve(); },
+    });
+    assert.strictEqual(await client.start(), false);
+    check('wake-retry tries 3 times', () => { assert.strictEqual(fakes.length, 3); });
+    check('wake-retry waits 5s then 15s', () => { assert.deepStrictEqual(delays, [5000, 15000]); });
+    check('wake-retry visits waking state', () => { assert.ok(cb.states.includes('waking')); });
+    check('wake-retry ends in error with fallback', () => {
+      assert.strictEqual(client.currentState, 'error');
+      assert.strictEqual(cb.errors.length, 1);
+      assert.strictEqual(cb.errors[0]?.message, LIVE_CONNECT_FAILED_MESSAGE);
+      assert.strictEqual(cb.errors[0]?.fallback, true);
+    });
+    check('wake-retry stops the mic', () => { assert.strictEqual(audio.micStopped, true); });
+  }
+
+  // 6. Setup watchdog: socket opens but never says `ready`.
+  {
+    const fakes: FakeSocket[] = [];
+    const audio = new FakeAudio();
+    const { cb, handlers } = makeCallbacks();
+    const client = new LiveCallClient(handlers, {
+      audio,
+      socketFactory: autoOpenFactory(fakes),
+      origin: 'https://example.onrender.com',
+      maxAttempts: 2,
+      setupTimeoutMs: 60,
+      wakeDelaysMs: [5],
+      sleep: () => Promise.resolve(),
+    });
+    const startedAt = Date.now();
+    assert.strictEqual(await client.start(), false);
+    const elapsed = Date.now() - startedAt;
+    check('watchdog fails attempts instead of hanging', () => {
+      assert.strictEqual(fakes.length, 2);
+      assert.ok(elapsed >= 100, `elapsed ${String(elapsed)}ms`);
+    });
+    check('watchdog ends in error with fallback', () => {
+      assert.strictEqual(client.currentState, 'error');
+      assert.strictEqual(cb.errors.length, 1);
+      assert.strictEqual(cb.errors[0]?.fallback, true);
+    });
+  }
+
+  // 7. Mic denied / unavailable fails fast, no WS attempt.
+  for (const [code, message] of [
+    ['MIC_DENIED', LIVE_MIC_DENIED_MESSAGE],
+    ['MIC_UNAVAILABLE', LIVE_MIC_UNAVAILABLE_MESSAGE],
+  ] as const) {
+    const fakes: FakeSocket[] = [];
+    const audio = new FakeAudio();
+    audio.failMicWith = new Error(code);
+    const { cb, handlers } = makeCallbacks();
+    const client = new LiveCallClient(handlers, {
+      audio,
+      socketFactory: autoOpenFactory(fakes),
+      origin: 'https://example.onrender.com',
+      sleep: () => Promise.resolve(),
+    });
+    assert.strictEqual(await client.start(), false);
+    check(`mic ${code} fails fast with plain message`, () => {
+      assert.strictEqual(fakes.length, 0);
+      assert.strictEqual(cb.errors.length, 1);
+      assert.strictEqual(cb.errors[0]?.message, message);
+      assert.strictEqual(cb.errors[0]?.fallback, true);
+    });
+  }
+
+  // 8. Server closes mid-call -> error with fallback, mic stopped.
+  {
+    const fakes: FakeSocket[] = [];
+    const audio = new FakeAudio();
+    const { cb, handlers } = makeCallbacks();
+    const client = new LiveCallClient(handlers, {
+      audio,
+      socketFactory: autoOpenFactory(fakes),
+      origin: 'https://example.onrender.com',
+      sleep: () => Promise.resolve(),
+    });
+    const started = client.start();
+    await sleep(10);
+    const socket = fakes[0];
+    socket.emitMessage({ type: 'ready' });
+    assert.strictEqual(await started, true);
+    socket.emitClose();
+    check('server close mid-call ends with fallback', () => {
+      assert.strictEqual(client.currentState, 'error');
+      assert.strictEqual(cb.errors.length, 1);
+      assert.strictEqual(cb.errors[0]?.fallback, true);
+      assert.strictEqual(audio.micStopped, true);
+    });
+  }
+
+  console.log(`\nlive-call: ${String(checks - failures.length)}/${String(checks)} checks passed`);
+  if (failures.length > 0) {
+    console.log('failures:');
+    for (const f of failures) console.log(`  - ${f}`);
+    process.exitCode = 1;
+  }
+}
+
+main().catch((err: unknown) => {
+  console.log(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+  process.exitCode = 1;
+});
