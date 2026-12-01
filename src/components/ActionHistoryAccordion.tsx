@@ -117,7 +117,7 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
           </div>
 
           {/* Real Modified Files Section with green checkmarks matching screenshot */}
-          {modifiedFiles && modifiedFiles.length > 0 && (
+          {modifiedFiles.length > 0 && (
             <div className="space-y-2 py-1">
               <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
                 <span className="text-emerald-400">✎</span> Edited {modifiedFiles.length} {modifiedFiles.length === 1 ? 'file' : 'files'}

@@ -76,8 +76,8 @@ export function installServerAuthFetch(): void {
       // Peek at the error body without consuming it (clone): only the
       // server-lock 401 pops the lock screen, not other 401s.
       try {
-        const body = await res.clone().json();
-        if (body?.code === SERVER_AUTH_REQUIRED_CODE) {
+        const body: unknown = await res.clone().json();
+        if (typeof body === 'object' && body !== null && 'code' in body && body.code === SERVER_AUTH_REQUIRED_CODE) {
           window.dispatchEvent(new CustomEvent('nexus:auth-required'));
         }
       } catch { /* non-JSON 401 — not the lock screen's business */ }

@@ -17,9 +17,12 @@ import type { RouterProvider } from './keys.ts';
 
 export interface RouterChatRequest {
   model: string;
-  messages: any[];
-  tools?: any[];
-  tool_choice?: any;
+  // OpenAI-compatible chat payloads — the router only JSON-serialises them
+  // (and narrows message records where it needs to), so `unknown` is the
+  // honest type; callers pass their own concrete message/tool shapes.
+  messages: unknown[];
+  tools?: unknown[];
+  tool_choice?: unknown;
   stream?: boolean;
   max_tokens?: number;
   reasoning_effort?: string;

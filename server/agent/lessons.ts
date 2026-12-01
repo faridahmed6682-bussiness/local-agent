@@ -41,7 +41,7 @@ export async function readLessons(): Promise<string> {
     return await fs.readFile(LESSONS_FILE, 'utf-8');
   } catch {
     await ensureDataDir();
-    await fs.writeFile(LESSONS_FILE, DEFAULT_LESSONS, 'utf-8').catch((e) => { console.error('[lessons] Failed to persist default lessons:', e); });
+    await fs.writeFile(LESSONS_FILE, DEFAULT_LESSONS, 'utf-8').catch((e: unknown) => { console.error('[lessons] Failed to persist default lessons:', e); });
     return DEFAULT_LESSONS;
   }
 }
@@ -71,7 +71,7 @@ export async function recordLesson(error: string, fix: string, context?: string)
   }
   // L4: atomic save — write to a tmp file and rename, so a crash mid-write
   // can never leave a half-written lessons.md behind.
-  const tmp = `${LESSONS_FILE}.tmp-${process.pid}`;
+  const tmp = `${LESSONS_FILE}.tmp-${String(process.pid)}`;
   await fs.writeFile(tmp, next, 'utf-8').catch(() => {});
   await fs.rename(tmp, LESSONS_FILE).catch(() => {});
 }

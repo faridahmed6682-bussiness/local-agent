@@ -55,14 +55,14 @@ export default function ServerLock() {
           type="password"
           value={token}
           onChange={(e) => { setToken(e.target.value); }}
-          onKeyDown={(e) => { if (e.key === 'Enter') unlock(); }}
+          onKeyDown={(e) => { if (e.key === 'Enter') void unlock(); }}
           placeholder="টোকেনটি এখানে বসান (paste the server token)"
           className="mt-4 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-slate-100 outline-none placeholder:text-slate-600 focus:border-indigo-500"
           autoFocus
         />
         {error && <p className="mt-2 text-xs text-rose-400">{error}</p>}
         <button
-          onClick={unlock}
+          onClick={() => { void unlock(); }}
           disabled={busy || !token.trim()}
           className="mt-4 w-full rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
         >

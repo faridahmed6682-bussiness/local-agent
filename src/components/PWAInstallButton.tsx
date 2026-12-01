@@ -59,7 +59,7 @@ export const PWAInstallButton: React.FC = () => {
   return (
     <>
       <button
-        onClick={handleInstallClick}
+        onClick={() => { void handleInstallClick(); }}
         className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1 sm:py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-full sm:rounded-xl text-[11px] font-semibold transition-all shadow-md shadow-emerald-600/20 cursor-pointer flex-shrink-0"
         title="মোবাইলে Nexus AI অ্যাপ ইন্সটল করুন"
       >
