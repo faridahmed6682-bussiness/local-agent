@@ -1,0 +1,584 @@
+// Voice Live proxy tests — Slice B of the website-builder site calling system.
+//
+// Run: npx tsx server/agent/__tests__/test-voice-live.ts
+// Exit 0 on pass, non-zero on failure.
+//
+// Pins server/agent/voiceLive.ts against a stubbed Google Live socket (no
+// real Google call, no real key, no file writes — key store, key list, Live
+// connect and both recorders are injected fakes):
+//   - 20 s setup watchdog fires (short watchdog in-test) -> error +
+//     fallback to push-to-talk, lease released, nothing recorded
+//   - key failover on 429: first key parked, second key opens the session
+//   - lease released on client disconnect, Live session closed
+//   - transcript recorded once via saveTurn (chat history) + recordTurn
+//     (per-chat memory), with the conversationId from the WS URL
+//   - audio relay both ways (16 kHz PCM up, model audio down) + barge-in
+//   - upgrade auth: cookie or ?token= opens, missing/wrong token gets 401
+//   - session cap: extras get 503, never a crash
+//   - no key value ever appears in any message sent to the browser
+//
+// The browser side is a real `ws` client over a real local HTTP server, so
+// the upgrade routing, auth check and cap are exercised end to end.
+
+import assert from 'node:assert';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import WebSocket from 'ws';
+import { initServerAuth } from '../../auth.ts';
+import {
+  attachVoiceLive,
+  activeVoiceLiveCount,
+  closeAllVoiceLiveSessions,
+  VOICE_LIVE_MODELS,
+  type LiveConnectCallbacks,
+  type LiveConnectFn,
+  type LiveKeyStore,
+  type LiveRecorder,
+  type LiveSessionHandle,
+  type VoiceLiveOptions,
+} from '../voiceLive.ts';
+
+const failures: string[] = [];
+let checks = 0;
+
+function check(name: string, fn: () => void): void {
+  checks += 1;
+  try {
+    fn();
+  } catch (err) {
+    failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function waitFor(
+  cond: () => boolean,
+  timeoutMs = 5000,
+  label = 'condition',
+): Promise<void> {
+  const started = Date.now();
+  while (!cond()) {
+    if (Date.now() - started > timeoutMs) throw new Error(`timed out waiting for ${label}`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Fakes
+// ---------------------------------------------------------------------------
+class FakeKeyStore implements LiveKeyStore {
+  leased = new Map<string, string>();
+  failures: Array<{ key: string; status?: number; message?: string | null }> = [];
+  successes: string[] = [];
+  usableKeys: Set<string>;
+  overBudgetKeys = new Set<string>();
+
+  constructor(keys: string[]) {
+    this.usableKeys = new Set(keys);
+  }
+
+  isUsable(key: string): Promise<boolean> {
+    return Promise.resolve(this.usableKeys.has(key));
+  }
+
+  isOverBudget(key: string): Promise<boolean> {
+    return Promise.resolve(this.overBudgetKeys.has(key));
+  }
+
+  lease(key: string, holder: string): Promise<boolean> {
+    const held = this.leased.get(key);
+    if (held && held !== holder) return Promise.resolve(false);
+    this.leased.set(key, holder);
+    return Promise.resolve(true);
+  }
+
+  release(key: string, holder: string): Promise<void> {
+    if (this.leased.get(key) === holder) this.leased.delete(key);
+    return Promise.resolve();
+  }
+
+  recordSuccess(key: string): Promise<void> {
+    this.successes.push(key);
+    return Promise.resolve();
+  }
+
+  recordFailure(key: string, status?: number, message?: string | null): Promise<void> {
+    this.failures.push({ key, status, message });
+    return Promise.resolve();
+  }
+}
+
+interface FakeLiveCall {
+  apiKey: string;
+  model: string;
+  callbacks: LiveConnectCallbacks;
+  closed: boolean;
+  sentAudio: unknown[];
+  sentContent: unknown[];
+}
+
+class FakeLiveFactory {
+  calls: FakeLiveCall[] = [];
+  behavior: (call: FakeLiveCall) => void | Promise<void>;
+
+  constructor(behavior: (call: FakeLiveCall) => void | Promise<void>) {
+    this.behavior = behavior;
+  }
+
+  connect: LiveConnectFn = async (input) => {
+    const call: FakeLiveCall = {
+      apiKey: input.apiKey,
+      model: input.model,
+      callbacks: input.callbacks,
+      closed: false,
+      sentAudio: [],
+      sentContent: [],
+    };
+    this.calls.push(call);
+    await this.behavior(call);
+    const handle: LiveSessionHandle = {
+      sendRealtimeInput: (params) => {
+        call.sentAudio.push(params);
+      },
+      sendClientContent: (params) => {
+        call.sentContent.push(params);
+      },
+      close: () => {
+        call.closed = true;
+      },
+    };
+    return handle;
+  };
+}
+
+class FakeRecorder implements LiveRecorder {
+  saved: Array<{ conversationId: string; userText: string; assistantText: string }> = [];
+  recorded: Array<{ conversationId: string; userText: string; assistantText: string }> = [];
+
+  saveTurn(conversationId: string, userText: string, assistantText: string): Promise<void> {
+    this.saved.push({ conversationId, userText, assistantText });
+    return Promise.resolve();
+  }
+
+  recordTurn(conversationId: string, userText: string, assistantText: string): Promise<void> {
+    this.recorded.push({ conversationId, userText, assistantText });
+    return Promise.resolve();
+  }
+}
+
+function assertNoKeyLeak(messages: unknown[], keys: string[]): void {
+  const blob = JSON.stringify(messages);
+  for (const key of keys) {
+    assert.ok(!blob.includes(key), `a client message leaked key material (${key.slice(0, 6)}…)`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Test server + browser client
+// ---------------------------------------------------------------------------
+/** Decode a `ws` message payload to text without Object's default toString. */
+function rawDataToString(d: WebSocket.RawData): string {
+  if (typeof d === 'string') return d;
+  if (Buffer.isBuffer(d)) return d.toString('utf-8');
+  if (Array.isArray(d)) return Buffer.concat(d).toString('utf-8');
+  return Buffer.from(d).toString('utf-8');
+}
+
+interface TestServer {
+  server: Server;
+  url: string;
+  close: () => Promise<void>;
+}
+
+async function startTestServer(options: VoiceLiveOptions): Promise<TestServer> {
+  const server = createServer((_req, res) => {
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  attachVoiceLive(server, options);
+  const port = (server.address() as AddressInfo).port;
+  return {
+    server,
+    url: `http://127.0.0.1:${String(port)}`,
+    close: async () => {
+      await closeAllVoiceLiveSessions();
+      await new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      });
+    },
+  };
+}
+
+interface ClientCapture {
+  ws: WebSocket;
+  messages: unknown[];
+  closeCode: number | null;
+  closeReason: string | null;
+}
+
+/** Connect a browser client. Rejects with `HTTP <status>` on upgrade refusal. */
+async function connectClient(url: string, query: string, extraHeaders: Record<string, string> = {}): Promise<ClientCapture> {
+  const ws = new WebSocket(`${url}/api/voice/live${query}`, { headers: extraHeaders });
+  const cap: ClientCapture = { ws, messages: [], closeCode: null, closeReason: null };
+  ws.on('message', (d) => {
+    const text = rawDataToString(d);
+    try {
+      cap.messages.push(JSON.parse(text));
+    } catch {
+      cap.messages.push(text);
+    }
+  });
+  ws.on('close', (code, reason) => {
+    cap.closeCode = code;
+    cap.closeReason = reason.toString();
+  });
+  await new Promise<void>((resolve, reject) => {
+    ws.once('open', () => {
+      resolve();
+    });
+    ws.once('unexpected-response', (_req, res) => {
+      reject(new Error(`HTTP ${String(res.statusCode)}`));
+    });
+    ws.once('error', (err) => {
+      reject(err);
+    });
+  });
+  return cap;
+}
+
+function driveSetup(call: FakeLiveCall): void {
+  call.callbacks.onmessage({ setupComplete: true });
+}
+
+const TEST_TOKEN = 'test-server-token-0123456789abcdef0123456789';
+
+async function main(): Promise<void> {
+  process.env.SERVER_AUTH_TOKEN = TEST_TOKEN;
+  await initServerAuth();
+
+  const keys = ['key-A-111111', 'key-B-222222'];
+
+  // 1. Watchdog fires: Live connect never resolves -> setup-timeout error,
+  //    fallback to push-to-talk, lease released, nothing recorded.
+  {
+    const store = new FakeKeyStore(keys);
+    const recorder = new FakeRecorder();
+    const factory = new FakeLiveFactory(() => new Promise<void>(() => undefined));
+    const t = await startTestServer({
+      watchdogMs: 300,
+      retryDelaysMs: [50],
+      listKeys: () => Promise.resolve([...keys]),
+      keyStore: store,
+      connectLive: factory.connect,
+      recorder,
+    });
+    try {
+      const client = await connectClient(t.url, `?token=${TEST_TOKEN}`);
+      await waitFor(() => client.messages.some((m) => (m as { type?: string }).type === 'error'), 5000, 'watchdog error');
+      const err = client.messages.find((m) => (m as { type?: string }).type === 'error') as {
+        code?: string;
+        fallback?: string;
+      };
+      check('watchdog error code is setup-timeout', () => {
+        assert.strictEqual(err.code, 'setup-timeout');
+      });
+      check('watchdog error falls back to push-to-talk', () => {
+        assert.strictEqual(err.fallback, 'push-to-talk');
+      });
+      await waitFor(() => client.closeCode !== null, 5000, 'browser socket closed after watchdog');
+      check('watchdog releases the key lease', () => {
+        assert.strictEqual(store.leased.size, 0);
+      });
+      check('watchdog records no transcript', () => {
+        assert.strictEqual(recorder.saved.length, 0);
+        assert.strictEqual(recorder.recorded.length, 0);
+      });
+      check('watchdog leaks no key to the client', () => {
+        assertNoKeyLeak(client.messages, keys);
+      });
+    } finally {
+      await t.close();
+    }
+  }
+
+  // 2. Key failover on 429: key-A fails, key-B opens the session.
+  {
+    const store = new FakeKeyStore(keys);
+    const recorder = new FakeRecorder();
+    const factory = new FakeLiveFactory((call) => {
+      if (call.apiKey === 'key-A-111111') throw new Error('Live connect failed: HTTP 429 Too Many Requests');
+      call.callbacks.onopen?.();
+    });
+    const t = await startTestServer({
+      watchdogMs: 5000,
+      retryDelaysMs: [50],
+      listKeys: () => Promise.resolve([...keys]),
+      keyStore: store,
+      connectLive: factory.connect,
+      recorder,
+    });
+    try {
+      const client = await connectClient(t.url, `?token=${TEST_TOKEN}`);
+      await waitFor(() => factory.calls.length >= 2, 5000, 'second connect attempt');
+      check('failover tried the next key after 429', () => {
+        assert.strictEqual(factory.calls[0].apiKey, 'key-A-111111');
+        assert.strictEqual(factory.calls[1].apiKey, 'key-B-222222');
+      });
+      check('failover tried the first Live model first', () => {
+        assert.strictEqual(factory.calls[0].model, VOICE_LIVE_MODELS[0]);
+      });
+      driveSetup(factory.calls[1]);
+      await waitFor(() => client.messages.some((m) => (m as { type?: string }).type === 'ready'), 5000, 'ready');
+      check('failover recorded the 429 against key-A', () => {
+        assert.strictEqual(store.failures.length, 1);
+        assert.strictEqual(store.failures[0].key, 'key-A-111111');
+        assert.strictEqual(store.failures[0].status, 429);
+      });
+      check('failover recorded success for key-B', () => {
+        assert.deepStrictEqual(store.successes, ['key-B-222222']);
+      });
+      check('failover leaks no key to the client', () => {
+        assertNoKeyLeak(client.messages, keys);
+      });
+      client.ws.close();
+      await waitFor(() => activeVoiceLiveCount() === 0, 5000, 'session count back to 0');
+    } finally {
+      await t.close();
+    }
+  }
+
+  // 3. Lease released on client disconnect; Live session closed; mic audio
+  //    streamed up as 16 kHz PCM.
+  {
+    const store = new FakeKeyStore(keys);
+    const recorder = new FakeRecorder();
+    const factory = new FakeLiveFactory((call) => {
+      call.callbacks.onopen?.();
+    });
+    const t = await startTestServer({
+      watchdogMs: 5000,
+      retryDelaysMs: [50],
+      listKeys: () => Promise.resolve([...keys]),
+      keyStore: store,
+      connectLive: factory.connect,
+      recorder,
+    });
+    try {
+      const client = await connectClient(t.url, `?token=${TEST_TOKEN}`);
+      await waitFor(() => factory.calls.length >= 1, 5000, 'connect attempt');
+      driveSetup(factory.calls[0]);
+      await waitFor(() => client.messages.some((m) => (m as { type?: string }).type === 'ready'), 5000, 'ready');
+      check('session holds a key lease while live', () => {
+        assert.strictEqual(store.leased.size, 1);
+      });
+      client.ws.send(JSON.stringify({ type: 'audio', data: Buffer.from([0, 1, 2, 3]).toString('base64') }));
+      await waitFor(() => factory.calls[0].sentAudio.length >= 1, 5000, 'audio relayed up');
+      check('mic audio relayed as 16 kHz PCM', () => {
+        const sent = factory.calls[0].sentAudio[0] as { audio?: { mimeType?: string; data?: string } };
+        assert.ok(sent.audio);
+        assert.strictEqual(sent.audio.mimeType, 'audio/pcm;rate=16000');
+        assert.ok((sent.audio.data || '').length > 0);
+      });
+      client.ws.close();
+      await waitFor(() => factory.calls[0].closed, 5000, 'Live session closed');
+      check('disconnect releases the key lease', () => {
+        assert.strictEqual(store.leased.size, 0);
+      });
+      check('disconnect with no transcript records nothing', () => {
+        assert.strictEqual(recorder.saved.length, 0);
+        assert.strictEqual(recorder.recorded.length, 0);
+      });
+      check('disconnect leaks no key to the client', () => {
+        assertNoKeyLeak(client.messages, keys);
+      });
+    } finally {
+      await t.close();
+    }
+  }
+
+  // 4. Full turn: model audio down + barge-in + transcripts recorded once
+  //    (chat history AND per-chat memory) with the URL conversationId.
+  {
+    const store = new FakeKeyStore(keys);
+    const recorder = new FakeRecorder();
+    const factory = new FakeLiveFactory((call) => {
+      call.callbacks.onopen?.();
+    });
+    const t = await startTestServer({
+      watchdogMs: 5000,
+      retryDelaysMs: [50],
+      listKeys: () => Promise.resolve([...keys]),
+      keyStore: store,
+      connectLive: factory.connect,
+      recorder,
+    });
+    try {
+      const client = await connectClient(t.url, `?token=${TEST_TOKEN}&conversationId=chat-1`);
+      await waitFor(() => factory.calls.length >= 1, 5000, 'connect attempt');
+      driveSetup(factory.calls[0]);
+      await waitFor(() => client.messages.some((m) => (m as { type?: string }).type === 'ready'), 5000, 'ready');
+      const call = factory.calls[0];
+      call.callbacks.onmessage({
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: 'AAAACg==' } }] },
+        },
+      });
+      await waitFor(
+        () => client.messages.some((m) => (m as { type?: string }).type === 'audio'),
+        5000,
+        'model audio down',
+      );
+      check('model audio relayed down with sample rate', () => {
+        const audio = client.messages.find((m) => (m as { type?: string }).type === 'audio') as {
+          data?: string;
+          sampleRate?: number;
+        };
+        assert.strictEqual(audio.data, 'AAAACg==');
+        assert.strictEqual(audio.sampleRate, 24000);
+      });
+      call.callbacks.onmessage({ serverContent: { interrupted: true } });
+      await waitFor(
+        () => client.messages.some((m) => (m as { type?: string }).type === 'interrupted'),
+        5000,
+        'interrupted',
+      );
+      check('barge-in forwards an interrupted message', () => {
+        assert.ok(client.messages.some((m) => (m as { type?: string }).type === 'interrupted'));
+      });
+      call.callbacks.onmessage({
+        serverContent: { inputTranscription: { text: 'আমি একটি দোকান বানাতে চাই' }, turnComplete: true },
+      });
+      call.callbacks.onmessage({
+        serverContent: { outputTranscription: { text: 'অবশ্যই, কী ধরনের দোকান?' }, turnComplete: true },
+      });
+      await waitFor(
+        () => client.messages.filter((m) => (m as { type?: string }).type === 'transcript').length >= 2,
+        5000,
+        'transcripts',
+      );
+      client.ws.send(JSON.stringify({ type: 'end' }));
+      await waitFor(() => recorder.saved.length >= 1, 5000, 'saveTurn called');
+      await waitFor(() => recorder.recorded.length >= 1, 5000, 'recordTurn called');
+      check('transcript saved to chat history exactly once', () => {
+        assert.strictEqual(recorder.saved.length, 1);
+        assert.strictEqual(recorder.saved[0].conversationId, 'chat-1');
+        assert.strictEqual(recorder.saved[0].userText, 'আমি একটি দোকান বানাতে চাই');
+        assert.strictEqual(recorder.saved[0].assistantText, 'অবশ্যই, কী ধরনের দোকান?');
+      });
+      check('transcript recorded in per-chat memory exactly once', () => {
+        assert.strictEqual(recorder.recorded.length, 1);
+        assert.strictEqual(recorder.recorded[0].conversationId, 'chat-1');
+        assert.strictEqual(recorder.recorded[0].userText, 'আমি একটি দোকান বানাতে চাই');
+        assert.strictEqual(recorder.recorded[0].assistantText, 'অবশ্যই, কী ধরনের দোকান?');
+      });
+      check('turn leaks no key to the client', () => {
+        assertNoKeyLeak(client.messages, keys);
+      });
+      await waitFor(() => activeVoiceLiveCount() === 0, 5000, 'session count back to 0');
+    } finally {
+      await t.close();
+    }
+  }
+
+  // 5. Upgrade auth: no token -> 401, wrong token -> 401, cookie -> open.
+  {
+    const store = new FakeKeyStore(keys);
+    const recorder = new FakeRecorder();
+    const factory = new FakeLiveFactory((call) => {
+      call.callbacks.onopen?.();
+    });
+    const t = await startTestServer({
+      watchdogMs: 5000,
+      retryDelaysMs: [50],
+      listKeys: () => Promise.resolve([...keys]),
+      keyStore: store,
+      connectLive: factory.connect,
+      recorder,
+    });
+    try {
+      let noTokenErr = '';
+      try {
+        await connectClient(t.url, '');
+      } catch (err) {
+        noTokenErr = err instanceof Error ? err.message : String(err);
+      }
+      check('no token is rejected with 401', () => {
+        assert.strictEqual(noTokenErr, 'HTTP 401');
+      });
+      let wrongTokenErr = '';
+      try {
+        await connectClient(t.url, '?token=wrong-token');
+      } catch (err) {
+        wrongTokenErr = err instanceof Error ? err.message : String(err);
+      }
+      check('wrong token is rejected with 401', () => {
+        assert.strictEqual(wrongTokenErr, 'HTTP 401');
+      });
+      const cookieClient = await connectClient(t.url, '', { Cookie: `nexus_auth=${TEST_TOKEN}` });
+      check('paired cookie opens the socket', () => {
+        assert.strictEqual(cookieClient.ws.readyState, WebSocket.OPEN);
+      });
+      cookieClient.ws.close();
+      await waitFor(() => activeVoiceLiveCount() === 0, 5000, 'session count back to 0');
+    } finally {
+      await t.close();
+    }
+  }
+
+  // 6. Session cap: maxSessions=2, the third connection gets 503.
+  {
+    const store = new FakeKeyStore(keys);
+    const recorder = new FakeRecorder();
+    const factory = new FakeLiveFactory((call) => {
+      call.callbacks.onopen?.();
+    });
+    const t = await startTestServer({
+      watchdogMs: 5000,
+      retryDelaysMs: [50],
+      maxSessions: 2,
+      listKeys: () => Promise.resolve([...keys]),
+      keyStore: store,
+      connectLive: factory.connect,
+      recorder,
+    });
+    try {
+      const c1 = await connectClient(t.url, `?token=${TEST_TOKEN}`);
+      const c2 = await connectClient(t.url, `?token=${TEST_TOKEN}`);
+      await waitFor(() => activeVoiceLiveCount() === 2, 5000, 'two sessions live');
+      let thirdErr = '';
+      try {
+        await connectClient(t.url, `?token=${TEST_TOKEN}`);
+      } catch (err) {
+        thirdErr = err instanceof Error ? err.message : String(err);
+      }
+      check('third session over the cap is rejected with 503', () => {
+        assert.strictEqual(thirdErr, 'HTTP 503');
+      });
+      check('cap does not crash the live sessions', () => {
+        assert.strictEqual(c1.ws.readyState, WebSocket.OPEN);
+        assert.strictEqual(c2.ws.readyState, WebSocket.OPEN);
+      });
+      c1.ws.close();
+      c2.ws.close();
+      await waitFor(() => activeVoiceLiveCount() === 0, 5000, 'session count back to 0');
+    } finally {
+      await t.close();
+    }
+  }
+
+  console.log(`\nvoice-live: ${String(checks - failures.length)}/${String(checks)} checks passed`);
+  if (failures.length > 0) {
+    console.log('failures:');
+    for (const f of failures) console.log(`  - ${f}`);
+    process.exitCode = 1;
+  }
+}
+
+main().catch((err: unknown) => {
+  console.log(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+  process.exitCode = 1;
+});
