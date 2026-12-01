@@ -63,12 +63,18 @@ async function loadCache(): Promise<void> {
 async function doLoadCache(): Promise<void> {
   try {
     const raw = await fs.readFile(CACHE_FILE, 'utf-8');
-    const parsed = JSON.parse(raw) as Record<string, BuildCacheEntry>;
+    // JSON.parse can return null / a scalar for a corrupt cache file —
+    // type it honestly and only walk it when it is actually an object.
+    const parsed: unknown = JSON.parse(raw);
     const now = Date.now();
-    for (const [k, v] of Object.entries(parsed || {})) {
-      if (!v || typeof v.html !== 'string' || typeof v.reply !== 'string') continue;
-      if (now - (v.createdAt || 0) > BUILD_CACHE_MAX_AGE_MS) continue; // expired
-      entries.set(k, v);
+    if (typeof parsed === 'object' && parsed !== null) {
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v !== 'object' || v === null) continue;
+        const entry = v as Partial<BuildCacheEntry>;
+        if (typeof entry.html !== 'string' || typeof entry.reply !== 'string') continue;
+        if (now - (entry.createdAt ?? 0) > BUILD_CACHE_MAX_AGE_MS) continue; // expired
+        entries.set(k, entry as BuildCacheEntry);
+      }
     }
     // Enforce the entry bound on load (oldest-served first out).
     trimToMaxEntries();
@@ -112,9 +118,9 @@ function saveCacheSoon(): void {
       .then(() => fs.writeFile(CACHE_FILE, JSON.stringify(Object.fromEntries(entries), null, 2), 'utf-8'))
       // LOW bug (silent write failure): the old `.catch(() => {})` dropped
       // cache data without a trace. Log it as an error.
-      .catch((e) => { console.error('[build-cache] Failed to persist cache:', e); });
+      .catch((e: unknown) => { console.error('[build-cache] Failed to persist cache:', e); });
   }, 5000);
-  saveTimer.unref?.();
+  saveTimer.unref();
 }
 
 /** Exact hit: returns the entry (bumping hits / lastServedAt) or null. */
@@ -143,7 +149,7 @@ export async function setBuildCacheEntry(entry: BuildCacheEntry): Promise<boolea
   trimToMaxEntries();
   if (!entries.has(entry.key) && entries.size >= BUILD_CACHE_MAX_ENTRIES) {
     // trimToMaxEntries only shrinks when over the bound; make room first.
-    const oldest = [...entries.values()].sort((a, b) => (a.lastServedAt || a.createdAt || 0) - (b.lastServedAt || b.createdAt || 0))[0];
+    const oldest = [...entries.values()].sort((a, b) => (a.lastServedAt || a.createdAt || 0) - (b.lastServedAt || b.createdAt || 0)).at(0);
     if (oldest) entries.delete(oldest.key);
   }
   const prev = entries.get(entry.key);
