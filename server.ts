@@ -63,6 +63,7 @@ import {
   type KeyConfig
 } from './server/agent/apiOrchestrator.ts';
 import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, setLiveSessionPaused, isPoolFullError, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies } from './server/agent/browserWorker.ts';
+import { attachVoiceLive, closeAllVoiceLiveSessions } from './server/agent/voiceLive.ts';
 import { flushStoreSave } from './server/agent/nexusStore.ts';
 
 dotenv.config();
@@ -2284,6 +2285,11 @@ service cloud.firestore {
     shuttingDown = true;
     console.log(`[shutdown] ${signal} received — stopping...`);
     try {
+      await closeAllVoiceLiveSessions();
+    } catch (e) {
+      console.error('[shutdown] Failed to close voice live sessions:', e);
+    }
+    try {
       await flushStoreSave();
     } catch (e) {
       console.error('[shutdown] Failed to flush nexus store:', e);
@@ -2299,6 +2305,13 @@ service cloud.firestore {
   };
   process.once('SIGTERM', () => void gracefulShutdown('SIGTERM'));
   process.once('SIGINT', () => void gracefulShutdown('SIGINT'));
+
+  // Slice B — voice Live proxy: WS /api/voice/live on this same server
+  // (works in dev with Vite middlewareMode + HMR and in prod behind
+  // express.static). The server holds the Gemini Live socket; keys never
+  // go to the browser. Mounted before listen() so upgrades are accepted
+  // from the first connection.
+  attachVoiceLive(httpServer);
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://localhost:${PORT}`);
