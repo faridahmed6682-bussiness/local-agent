@@ -128,13 +128,12 @@ export function parseAiderEdits(text: string, allowedFiles?: string[]): AiderEdi
 /** Count non-overlapping occurrences of `needle` in `haystack`. */
 function countOccurrences(haystack: string, needle: string): number {
   let n = 0;
-  let i = 0;
-  while (true) {
-    const j = haystack.indexOf(needle, i);
-    if (j < 0) return n;
+  let j = haystack.indexOf(needle, 0);
+  while (j >= 0) {
     n++;
-    i = j + needle.length;
+    j = haystack.indexOf(needle, j + needle.length);
   }
+  return n;
 }
 
 /**
@@ -154,7 +153,7 @@ export function applyAiderEdits(content: string, edits: AiderEdit[]): string {
     }
     const n = countOccurrences(out, e.search);
     if (n === 0) throw new Error(`Aider edit to ${e.file}: SEARCH text not found (must match exactly, character for character).`);
-    if (n > 1) throw new Error(`Aider edit to ${e.file}: SEARCH text matches ${n} places — include more surrounding lines to make it unique.`);
+    if (n > 1) throw new Error(`Aider edit to ${e.file}: SEARCH text matches ${String(n)} places — include more surrounding lines to make it unique.`);
     const i = out.indexOf(e.search);
     out = out.slice(0, i) + e.replace + out.slice(i + e.search.length);
   }

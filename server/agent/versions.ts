@@ -146,7 +146,7 @@ async function fingerprintOf(files: WalkedFile[]): Promise<string> {
 async function readMeta(sessionId: string, versionId: string): Promise<VersionMeta | null> {
   try {
     const raw = await fs.readFile(metaPath(sessionId, versionId), 'utf-8');
-    const meta = JSON.parse(raw) as VersionMeta;
+    const meta = JSON.parse(raw) as VersionMeta | null;
     if (!meta || typeof meta.id !== 'string' || typeof meta.createdAt !== 'number') return null;
     return meta;
   } catch {
@@ -170,7 +170,13 @@ export async function listVersions(sessionId: string): Promise<ProjectVersion[]>
     if (!isSafeVersionId(name)) continue;
     const meta = await readMeta(sessionId, name);
     if (!meta) continue;
-    const { fingerprint: _fp, ...pub } = meta;
+    const pub: ProjectVersion = {
+      id: meta.id,
+      createdAt: meta.createdAt,
+      label: meta.label,
+      files: meta.files,
+      sizeBytes: meta.sizeBytes,
+    };
     out.push(pub);
   }
   out.sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : -1));
@@ -216,12 +222,13 @@ export async function createVersion(sessionId: string, labelText?: string): Prom
     let versionId = String(Date.now());
     // Same-millisecond double snapshot (two turns finishing together)
     // must not merge into one directory — bump until the dir is fresh.
-    while (true) {
+    let dirTaken = true;
+    while (dirTaken) {
       try {
         await fs.stat(versionDir(sessionId, versionId));
         versionId = String(Number(versionId) + 1);
       } catch {
-        break;
+        dirTaken = false;
       }
     }
     const dest = versionDir(sessionId, versionId);
@@ -237,7 +244,13 @@ export async function createVersion(sessionId: string, labelText?: string): Prom
     };
     await fs.writeFile(metaPath(sessionId, versionId), JSON.stringify(meta, null, 2), 'utf-8');
     await pruneOldVersions(sessionId).catch(() => {});
-    const { fingerprint: _fp, ...pub } = meta;
+    const pub: ProjectVersion = {
+      id: meta.id,
+      createdAt: meta.createdAt,
+      label: meta.label,
+      files: meta.files,
+      sizeBytes: meta.sizeBytes,
+    };
     return pub;
   } catch {
     return null;
@@ -284,6 +297,12 @@ export async function restoreVersion(sessionId: string, versionId: string): Prom
       await fs.copyFile(s, d);
     }
   }
-  const { fingerprint: _fp, ...pub } = meta;
+  const pub: ProjectVersion = {
+    id: meta.id,
+    createdAt: meta.createdAt,
+    label: meta.label,
+    files: meta.files,
+    sizeBytes: meta.sizeBytes,
+  };
   return pub;
 }

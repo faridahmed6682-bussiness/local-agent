@@ -52,14 +52,23 @@ function isBinaryPath(p: string, content: Buffer): boolean {
   return content.subarray(0, 1024).includes(0);
 }
 
+/** Read an HTTP-ish `.status` off a thrown value without using `any`. */
+function errorStatus(err: unknown): number | undefined {
+  if (typeof err === 'object' && err !== null && 'status' in err) {
+    const status = err.status;
+    return typeof status === 'number' ? status : undefined;
+  }
+  return undefined;
+}
+
 async function apiCall<T>(fn: () => Promise<T>, attempts = 3): Promise<T> {
-  let lastErr: any;
+  let lastErr: unknown;
   for (let i = 0; i < attempts; i++) {
     try {
       return await fn();
-    } catch (err: any) {
+    } catch (err) {
       lastErr = err;
-      const status = err?.status;
+      const status = errorStatus(err);
       if (status === 429 || status === 403) {
         await new Promise((r) => setTimeout(r, 1000 * (i + 1)));
         continue;
@@ -95,8 +104,8 @@ export async function ensureRepo(
   try {
     const { data } = await apiCall(() => octokit.rest.repos.get({ owner, repo }));
     return data.html_url;
-  } catch (err: any) {
-    if (err?.status !== 404) throw err;
+  } catch (err) {
+    if (errorStatus(err) !== 404) throw err;
     try {
       const { data } = await apiCall(() =>
         octokit.rest.repos.createForAuthenticatedUser({
@@ -107,8 +116,9 @@ export async function ensureRepo(
         }),
       );
       return data.html_url;
-    } catch (createErr: any) {
-      if (createErr?.status === 403 || createErr?.status === 404) {
+    } catch (createErr) {
+      const createStatus = errorStatus(createErr);
+      if (createStatus === 403 || createStatus === 404) {
         throw new Error(
           'GitHub App installation tokens cannot create repos — use a PAT with repo scope (connect GitHub with a PAT, or set GITHUB_TOKEN).',
         );
@@ -154,11 +164,12 @@ export async function pushFilesToGitHub(opts: {
   let baseTreeSha: string | null = null;
   try {
     const { data: ref } = await apiCall(() => octokit.rest.git.getRef({ owner, repo, ref: `heads/${branch}` }));
-    headSha = ref.object.sha;
-    const { data: commit } = await apiCall(() => octokit.rest.git.getCommit({ owner, repo, commit_sha: headSha! }));
+    const sha = ref.object.sha;
+    headSha = sha;
+    const { data: commit } = await apiCall(() => octokit.rest.git.getCommit({ owner, repo, commit_sha: sha }));
     baseTreeSha = commit.tree.sha;
-  } catch (err: any) {
-    if (err?.status !== 404) throw err;
+  } catch (err) {
+    if (errorStatus(err) !== 404) throw err;
   }
 
   // Blobs.
@@ -203,8 +214,8 @@ export async function pushFilesToGitHub(opts: {
         octokit.rest.git.createRef({ owner, repo, ref: `refs/heads/${branch}`, sha: newCommit.sha }),
       );
     }
-  } catch (err: any) {
-    if (err?.status === 422) {
+  } catch (err) {
+    if (errorStatus(err) === 422) {
       throw new Error(
         `Push rejected: the ${branch} branch moved since the push started (non-fast-forward). Pull the latest changes and push again.`,
       );

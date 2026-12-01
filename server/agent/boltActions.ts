@@ -248,7 +248,7 @@ export function normalizeBoltAction(action: BoltAction): NormalizedBoltAction {
     case 'supabase':
       return { kind: 'unsupported_supabase', action, tool: null, reason: REASON_SUPABASE };
     default:
-      return { kind: 'unsupported_shell', action: action, tool: null, reason: `Unknown bolt action type: ${(action as { type?: string }).type}` };
+      return { kind: 'unsupported_shell', action: action, tool: null, reason: `Unknown bolt action type: ${String((action as { type?: string }).type)}` };
   }
 }
 
@@ -416,7 +416,7 @@ export class BoltActionRunner {
     }
     const bytes = Buffer.byteLength(action.content || '', 'utf8');
     if (bytes > BOLT_MAX_FILE_BYTES) {
-      throw new Error(`File too large (${bytes} bytes > ${BOLT_MAX_FILE_BYTES} cap): ${clean}`);
+      throw new Error(`File too large (${String(bytes)} bytes > ${String(BOLT_MAX_FILE_BYTES)} cap): ${clean}`);
     }
     const abs = path.join(this.projectDir, clean);
     const root = path.resolve(this.projectDir);
