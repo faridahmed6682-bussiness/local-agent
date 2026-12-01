@@ -525,14 +525,15 @@ export async function runParallelCoders(opts: {
     const partResults: ParallelCoderPartResult[] = [];
     let previewUrl: string | undefined;
     let deployedHtml: string | undefined;
-    // The index page's own content, as written (not re-read from disk — a
-    // later .html part overwrites the deployed index.html, see below).
+    // The index page's own content, as written (kept from the merge, not
+    // re-read from disk).
     let indexContent: string | undefined;
     // L1: snapshot the PREVIOUS session index.html BEFORE any part writes.
-    // Every .html write calls deployHtmlFile(), which overwrites the session
-    // index.html with THAT file's content — so if no part writes index.html,
-    // the preview would be left showing a sub-page. The snapshot is
-    // re-deployed below in that case (best-effort; files on disk stay correct).
+    // Each .html part now lands in its own file (deployHtmlFile takes a
+    // filename), so no part overwrites the index — the snapshot is only a
+    // fallback for when no part writes index.html at all, so the preview
+    // still shows the entry point. The snapshot is re-deployed below in
+    // that case (best-effort; files on disk stay correct).
     let previousIndexContent: string | undefined;
     try {
       const prevPath = opts.sessionId
@@ -652,15 +653,11 @@ export async function runParallelCoders(opts: {
       });
     }
 
-    // Preview fix: every .html write calls deployHtmlFile(), which
-    // overwrites the session index.html with THAT file's content — so the
-    // last HTML part written would hijack the live preview (e.g.
-    // shop.html's content served as index.html). After the merge, re-deploy
-    // the real index page's own content (kept from the merge, not re-read
-    // from disk — the disk copy was already overwritten) so the preview shows
-    // the site's entry point. When no part wrote index.html at all, re-deploy
-    // the PREVIOUS session index.html (L1 snapshot above) for the same reason.
-    // Best-effort: the files on disk are already correct.
+    // Preview fix: re-deploy the real index page's own content (kept from
+    // the merge, not re-read from disk) so the live preview shows the
+    // site's entry point. When no part wrote index.html at all, re-deploy
+    // the PREVIOUS session index.html (L1 snapshot above) for the same
+    // reason. Best-effort: the files on disk are already correct.
     const restoreContent = indexContent ?? previousIndexContent;
     if (restoreContent !== undefined && !opts.isCancelled?.()) {
       try {

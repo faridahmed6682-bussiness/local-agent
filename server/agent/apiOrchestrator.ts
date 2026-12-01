@@ -2309,11 +2309,23 @@ async function verifyBuiltSite(
   execCtx: ToolExecutionContext
 ): Promise<{ ok: boolean; brief: string }> {
   try {
-    const result = await executeToolWithLiveEvents('verify_live_preview', { targetUrl, checkAssets: true }, sendEvent, execCtx);
+    // Multi-page (shop phase, 2026-12-02): when the session holds more
+    // than one .html page, verify every page (checkAllPages) so a broken
+    // sub-page or a missing SEO pack is caught before delivery.
+    let multiPage = false;
+    try {
+      const sessionDirName = execCtx.sessionId
+        ? `projects/${execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
+        : 'projects';
+      const entries = await fs.readdir(path.resolve(process.cwd(), sessionDirName), { withFileTypes: true });
+      multiPage = entries.filter((e) => e.isFile() && e.name.toLowerCase().endsWith('.html')).length > 1;
+    } catch { multiPage = false; }
+    const result = await executeToolWithLiveEvents('verify_live_preview', { targetUrl, checkAssets: true, checkAllPages: multiPage }, sendEvent, execCtx);
     const statusVal = numField(result, 'status');
     const htmlBytesVal = numField(result, 'htmlBytes') ?? 0;
     const scriptsCheckedVal = numField(result, 'scriptsChecked') ?? 0;
     const assetsCheckedVal = numField(result, 'assetsCheckedCount') ?? 0;
+    const pagesVal = Array.isArray(result.pages) ? result.pages : [];
     if (result.ok) {
       // S4: deterministic checks passed — now LOOK at the page. Visual
       // findings feed the same repair rounds as a failed check: the brief
@@ -2322,7 +2334,7 @@ async function verifyBuiltSite(
       if (visual.ran && !visual.passed) {
         return { ok: false, brief: `Preview loads OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes), but VISUAL QA found issues:\n- ${visual.brief}` };
       }
-      return { ok: true, brief: `Preview OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes, ${String(scriptsCheckedVal)} inline scripts, ${String(assetsCheckedVal)} assets)${visual.ran ? ' — visual QA passed.' : ''}` };
+      return { ok: true, brief: `Preview OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes, ${String(scriptsCheckedVal)} inline scripts, ${String(assetsCheckedVal)} assets${pagesVal.length > 0 ? `, ${String(pagesVal.length)} pages verified` : ''})${visual.ran ? ' — visual QA passed.' : ''}` };
     }
     const problems: string[] = [];
     const errStr = strField(result, 'error');
@@ -2345,6 +2357,44 @@ async function verifyBuiltSite(
       : [];
     if (placeholderMarkers.length > 0) {
       problems.push(`placeholder / fake content found in the built page: ${placeholderMarkers.join(', ')} — replace it with real, working content`);
+    }
+    const seoIssues = Array.isArray(result.seoIssues)
+      ? result.seoIssues.filter((m): m is string => typeof m === 'string')
+      : [];
+    for (const s of seoIssues) problems.push(`SEO: ${s}`);
+    const jsSyntaxErrors = Array.isArray(result.jsSyntaxErrors) ? result.jsSyntaxErrors : [];
+    for (const j of jsSyntaxErrors) {
+      if (isRecord(j)) {
+        problems.push(`local JS syntax error: ${strField(j, 'url') || ''} — ${strField(j, 'error') || 'unknown'}`);
+      }
+    }
+    // Multi-page: per-page failures, so the repair round knows exactly
+    // which page is broken and how.
+    for (const p of pagesVal) {
+      if (!isRecord(p) || p.ok !== false) continue;
+      const pageUrl = strField(p, 'url') || '';
+      const pageIssues: string[] = [];
+      const pErr = strField(p, 'error');
+      if (pErr) pageIssues.push(`fetch error: ${pErr}`);
+      if (p.hasDocStructure === false) pageIssues.push('missing HTML document structure');
+      for (const e of (Array.isArray(p.syntaxErrors) ? p.syntaxErrors : [])) {
+        if (isRecord(e)) pageIssues.push(`inline script #${String(numField(e, 'scriptIndex') ?? '?')} JS syntax error: ${strField(e, 'error') || 'unknown'}`);
+      }
+      for (const b of (Array.isArray(p.brokenAssets) ? p.brokenAssets : [])) {
+        if (isRecord(b)) pageIssues.push(`broken asset: ${strField(b, 'url') || ''} (HTTP ${String(numField(b, 'status') ?? '?')})`);
+      }
+      for (const m of (Array.isArray(p.placeholderMarkers) ? p.placeholderMarkers : [])) {
+        if (typeof m === 'string') pageIssues.push(`placeholder / fake content: ${m}`);
+      }
+      for (const s of (Array.isArray(p.seoIssues) ? p.seoIssues : [])) {
+        if (typeof s === 'string') pageIssues.push(`SEO: ${s}`);
+      }
+      for (const j of (Array.isArray(p.jsSyntaxErrors) ? p.jsSyntaxErrors : [])) {
+        if (isRecord(j)) pageIssues.push(`local JS syntax error: ${strField(j, 'url') || ''} — ${strField(j, 'error') || 'unknown'}`);
+      }
+      const pStatus = numField(p, 'status');
+      if (pStatus && pStatus !== 200) pageIssues.push(`HTTP ${String(pStatus)}`);
+      problems.push(`page ${pageUrl}: ${pageIssues.length > 0 ? pageIssues.join('; ') : 'failed'}`);
     }
     if (statusVal && statusVal !== 200) problems.push(`preview HTTP ${String(statusVal)}`);
     return { ok: false, brief: problems.length > 0 ? problems.join('\n- ') : 'Live preview verification failed for an unknown reason.' };

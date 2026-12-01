@@ -25,6 +25,7 @@ import {
   Timer,
   type LucideIcon,
 } from 'lucide-react';
+import { SHOP_FILES, SHOP_INDEX_HTML } from './shopTemplate';
 
 export interface StaticTemplate {
   id: string;
@@ -36,6 +37,9 @@ export interface StaticTemplate {
   color: string;
   /** Complete standalone HTML document (inline CSS, no external deps). */
   html: string;
+  /** Multi-page templates: extra files (pages + shared JS/CSS). Written in
+   * order with index.html last; single-html templates leave this unset. */
+  files?: Array<{ path: string; html: string }>;
 }
 
 export const STATIC_TEMPLATES: StaticTemplate[] = [
@@ -204,114 +208,11 @@ footer{text-align:center;color:#64748b;padding:28px;font-size:13px}
     title: 'দোকান / ই-কমার্স শপ',
     kind: 'Shop',
     badge: 'টেমপ্লেট • ফ্রি',
-    description: 'পণ্যের তালিকা, ফিল্টার ও কার্ট — ছোট দোকানের অনলাইন শপ।',
+    description: 'মাল্টি-পেজ শপ: পণ্য, সার্চ, কার্ট, COD অর্ডার, হোয়াটসঅ্যাপ — কার্ট রিফ্রেশেও থাকে।',
     icon: ShoppingBag,
     color: 'from-emerald-500/20 to-teal-500/20 border-emerald-500/30 text-emerald-300',
-    html: `<!DOCTYPE html>
-<html lang="bn">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="theme-color" content="#059669">
-<title>মুনসি স্টোর — অনলাইন শপ</title>
-<style>
-*{margin:0;padding:0;box-sizing:border-box}
-body{font-family:'Hind Siliguri','Noto Sans Bengali',system-ui,sans-serif;background:#f0fdf4;color:#0f172a;line-height:1.6}
-header{background:#065f46;color:#fff;position:sticky;top:0;z-index:10}
-.nav{max-width:1080px;margin:0 auto;padding:14px 20px;display:flex;justify-content:space-between;align-items:center}
-.logo{font-size:22px;font-weight:800}
-.cart-btn{background:#fff;color:#065f46;border:0;padding:9px 18px;border-radius:999px;font-weight:800;cursor:pointer;font-size:14px}
-.hero{background:linear-gradient(135deg,#059669,#065f46);color:#fff;text-align:center;padding:52px 20px}
-.hero h1{font-size:34px;margin-bottom:8px}
-.hero p{opacity:.9}
-.wrap{max-width:1080px;margin:0 auto;padding:28px 20px}
-.filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:22px}
-.filters button{border:1px solid #a7f3d0;background:#fff;color:#065f46;padding:8px 16px;border-radius:999px;cursor:pointer;font-weight:700;font-size:13px}
-.filters button.on{background:#059669;color:#fff}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:16px}
-.card{background:#fff;border:1px solid #d1fae5;border-radius:16px;padding:18px;text-align:center}
-.card .pic{font-size:52px;margin-bottom:8px}
-.card h3{font-size:16px}
-.card .pr{color:#059669;font-weight:800;font-size:19px;margin:6px 0}
-.card .old{color:#94a3b8;text-decoration:line-through;font-size:13px;margin-left:6px}
-.card button{background:#059669;color:#fff;border:0;padding:10px 20px;border-radius:999px;font-weight:700;cursor:pointer;width:100%}
-.card button:hover{background:#047857}
-#cartBox{background:#fff;border:2px solid #059669;border-radius:16px;padding:20px;margin-top:28px}
-#cartBox h2{font-size:19px;margin-bottom:10px}
-#cartItems{color:#475569;font-size:14px}
-#cartItems div{display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px dashed #d1fae5}
-.total{font-weight:800;font-size:18px;margin-top:12px;text-align:right}
-.order{background:#059669;color:#fff;border:0;padding:12px 26px;border-radius:999px;font-weight:800;cursor:pointer;margin-top:12px;width:100%}
-.note{text-align:center;color:#64748b;font-size:13px;margin-top:22px}
-footer{background:#064e3b;color:#a7f3d0;text-align:center;padding:22px;font-size:13px}
-</style>
-</head>
-<body>
-<header><div class="nav"><div class="logo">🛒 মুনসি স্টোর</div><button class="cart-btn" onclick="document.getElementById('cartBox').scrollIntoView({behavior:'smooth'})">🛒 কার্ট (<span id="cartCount">0</span>)</button></div></header>
-<div class="hero"><h1>প্রয়োজনীয় সব পণ্য এক জায়গায়</h1><p>ক্যাশ অন ডেলিভারি • সারা দেশে ডেলিভারি • সহজ রিটার্ন</p></div>
-<div class="wrap">
-<div class="filters">
-<button class="on" onclick="filterCat('all',this)">সবগুলো</button>
-<button onclick="filterCat('grooming',this)">গ্রুমিং</button>
-<button onclick="filterCat('home',this)">হোম</button>
-<button onclick="filterCat('fashion',this)">ফ্যাশন</button>
-</div>
-<div class="grid" id="grid"></div>
-<div id="cartBox"><h2>🛒 আপনার কার্ট</h2><div id="cartItems">কার্ট এখনো খালি — পছন্দের পণ্য যোগ করুন।</div><div class="total" id="cartTotal"></div><button class="order" onclick="orderNow()">হোয়াটসঅ্যাপে অর্ডার করুন</button></div>
-<p class="note">ডেলিভারি চার্জ: ঢাকায় ৳৬০, ঢাকার বাইরে ৳১২০ • ৳১,০০০+ অর্ডারে ফ্রি ডেলিভারি</p>
-</div>
-<footer>© ২০২৬ মুনসি স্টোর • রংপুর • ফোন: ০১৭০০-০০০০০০</footer>
-<script>
-var products=[
-{name:'জিলেট গার্ড রেজার (১২ পিস)',price:240,old:280,cat:'grooming',pic:'🪒'},
-{name:'লর্ড ডিসপোজেবল রেজার',price:40,old:50,cat:'grooming',pic:'✂️'},
-{name:'হ্যান্ডমেড ক্রোশে ব্যাগ',price:850,old:1100,cat:'fashion',pic:'👜'},
-{name:'গ্র্যানি স্কয়ার কুশন কভার',price:650,old:800,cat:'home',pic:'🧶'},
-{name:'সানফ্লাওয়ার টোট ব্যাগ',price:950,old:1200,cat:'fashion',pic:'🌻'},
-{name:'বাঁশের টুথব্রাশ (৪ পিস)',price:180,old:240,cat:'grooming',pic:'🪥'},
-{name:'হ্যান্ডমেড টেবিল রানার',price:550,old:700,cat:'home',pic:'🏠'},
-{name:'ক্রোশে ভেস্ট',price:1250,old:1500,cat:'fashion',pic:'🧥'}
-];
-var cart={};
-function render(list){
-var g=document.getElementById('grid');g.innerHTML='';
-list.forEach(function(p,i){
-var d=document.createElement('div');d.className='card';
-d.innerHTML='<div class="pic">'+p.pic+'</div><h3>'+p.name+'</h3><div class="pr">৳'+p.price+'<span class="old">৳'+p.old+'</span></div><button onclick="addToCart('+products.indexOf(p)+')">কার্টে যোগ করুন</button>';
-g.appendChild(d);
-});
-}
-function filterCat(c,btn){
-document.querySelectorAll('.filters button').forEach(function(b){b.classList.remove('on')});
-btn.classList.add('on');
-render(c==='all'?products:products.filter(function(p){return p.cat===c}));
-}
-function addToCart(i){
-var p=products[i];cart[p.name]=cart[p.name]||{p:p,q:0};cart[p.name].q++;
-renderCart();
-}
-function renderCart(){
-var items=document.getElementById('cartItems');var total=0;var count=0;var html='';
-Object.keys(cart).forEach(function(k){
-var it=cart[k];total+=it.p.price*it.q;count+=it.q;
-html+='<div><span>'+it.p.name+' × '+it.q+'</span><span>৳'+(it.p.price*it.q)+'</span></div>';
-});
-document.getElementById('cartCount').textContent=count;
-if(!html){items.textContent='কার্ট এখনো খালি — পছন্দের পণ্য যোগ করুন।';document.getElementById('cartTotal').textContent='';return;}
-items.innerHTML=html;
-document.getElementById('cartTotal').textContent='মোট: ৳'+total;
-}
-function orderNow(){
-var total=0;var lines=[];
-Object.keys(cart).forEach(function(k){var it=cart[k];total+=it.p.price*it.q;lines.push(it.p.name+' × '+it.q);});
-if(!lines.length){alert('প্রথমে কার্টে পণ্য যোগ করুন।');return;}
-var msg=encodeURIComponent('আসসালামু আলাইকুম, আমি অর্ডার করতে চাই:%0A'+lines.join('%0A')+'%0Aমোট: ৳'+total);
-window.open('https://wa.me/8801700000000?text='+msg,'_blank');
-}
-render(products);
-</script>
-</body>
-</html>`,
+    html: SHOP_INDEX_HTML,
+    files: SHOP_FILES,
   },
   {
     id: 'restaurant',

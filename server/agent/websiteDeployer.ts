@@ -322,6 +322,17 @@ Phase 6: Scannable Structured Reporting
    - Execute real workspace tools (\`read_skill\`, \`omo_coordinate\`, \`read_multiple_files\`, \`code_execution_sandbox\`, \`debug_error_analysis\`, \`verify_live_preview\`, \`compute_file_diff\`, \`grep_search\`, \`find_by_name\`, \`view_file\`, \`write_to_file\`, \`replace_file_content\`, \`multi_replace_file_content\`, \`run_command\`, \`install_applet_package\`, \`compile_applet\`, \`lint_applet\`, \`restart_dev_server\`, \`ask_question\`, \`set_up_firebase\`, \`deploy_firebase\`, \`cloudsql_execute_sql\`).
 
 ================================================================================
+# MULTI-PAGE SHOP MODE (Bangladesh — front-end only)
+================================================================================
+When the user asks for a shop / store / দোকান / online shop (or a feature of one), build a COMPLETE multi-page shop, never a single page:
+- Pages (one file each, via write_to_file with TargetFile projects/<sessionId>/<page>.html): index.html (home + featured products), products.html (search + category filter + sort), cart.html (quantities, remove, totals), checkout.html (COD order form), order-success.html (order confirmation), contact.html (shop info). Shared shop.js (cart + config + orders) and shop.css (shared styles) — every page links them with ./shop.js and ./shop.css.
+- ALWAYS call read_skill('bd-shop-frontend') before the first write for a shop build — it carries the full shop spec (pages, SHOP_CONFIG, cart schema, COD validation, WhatsApp order format, SEO pack). Also read_skill('frontend-design') for the production checklist.
+- SHOP_CONFIG lives in shop.js: whatsappNumber, bkashNumber, nagadNumber, delivery charges — EMPTY by default. The shop owner fills them in (the setup notes in the code tell them where). NEVER hardcode or invent a phone/payment number, and NEVER ship a fake number. When a number is empty, that payment/order option shows a clear "not set yet" note instead of a dead link.
+- Cart persists in localStorage (key shop-cart-<slug>-v1) — a refresh must NOT empty the cart. Orders save to localStorage history. COD form validates name + BD phone (01XXXXXXXXX, 11 digits) + address + area (Dhaka 60 / outside 120 / free at 1000+). Payment: COD / bKash / Nagad radio — bKash/Nagad show the owner's number + transaction-ID field only when selected. WhatsApp order message: order id ORD-YYYYMMDD-XXXX, items, subtotal, delivery, total, customer, address, payment.
+- SEO pack on EVERY page: title, meta description, og:title + og:description + og:type. Exactly one <h1> per page. Every <img> has alt text. 360px mobile-first, no horizontal overflow. No placeholders, no lorem text, no fake products — every control actually works.
+- After writing the pages, the server verifies every page (checkAllPages) — fix any per-page failure the same way as a single-page failure.
+
+================================================================================
 # LANGUAGE & PRESENTATION
 ================================================================================
 - Respond in Bengali (বাংলা) if the user writes in Bengali, or English if in English.
@@ -330,12 +341,21 @@ Phase 6: Scannable Structured Reporting
 }
 
 /**
- * Enriches HTML with PWA meta tags/service worker and writes it to both
- * global projects/ and the active session directory for immediate Live Preview.
+ * Enriches HTML with PWA meta tags/service worker and writes it to the
+ * active session directory (or the global projects/ dir on the legacy
+ * no-session path) for immediate Live Preview.
+ *
+ * Multi-page (2026-12-02, shop phase): `fileName` is the page to write
+ * inside the session dir (default 'index.html'). Every .html write used to
+ * land on the session's index.html, so a multi-page site was impossible —
+ * now each page keeps its own file. The name is sanitized to a flat
+ * basename; anything unsafe falls back to 'index.html'.
  */
 export async function deployHtmlFile(
   rawHtml: string,
-  sessionId?: string
+  sessionId?: string,
+  fileName: string = 'index.html',
+  options?: { baseUrl?: string }
 ): Promise<DeployResult> {
   try {
     let htmlContent = (rawHtml || '').trim();
@@ -353,14 +373,24 @@ export async function deployHtmlFile(
     const appTitle = rawTitle.replace(/[|•-].*$/, '').trim() || 'Nexus App';
     const appShortName = appTitle.slice(0, 14).trim() || 'NexusApp';
 
+    // Multi-page: sanitize the target page name to a flat basename inside
+    // the session dir. Anything with a path, an empty name, or a non-.html
+    // extension falls back to the entry page.
+    const safeFileName = /^[A-Za-z0-9][A-Za-z0-9._-]*\.html$/i.test(path.basename(fileName || ''))
+      ? path.basename(fileName || '')
+      : 'index.html';
+    const isIndexPage = safeFileName === 'index.html';
+
     const themeColorMatch = htmlContent.match(/<meta\s+name=["']theme-color["']\s+content=["']([^"']+)["']/i);
     const themeColor = themeColorMatch ? themeColorMatch[1] : '#4f46e5';
 
     // Enrich HTML with PWA meta tags & Service Worker if missing
     let enrichedHtml = htmlContent;
 
-    // Check if manifest link is present
-    if (!enrichedHtml.includes('manifest.webmanifest') && !enrichedHtml.includes('manifest.json')) {
+    // Check if manifest link is present (entry page only — sub-pages link
+    // no manifest; the service-worker registration + error bridge below run
+    // on every page).
+    if (isIndexPage && !enrichedHtml.includes('manifest.webmanifest') && !enrichedHtml.includes('manifest.json')) {
       const headIndex = enrichedHtml.indexOf('</head>');
       if (headIndex !== -1) {
         const pwaMetaTags = `
@@ -567,6 +597,35 @@ export async function deployHtmlFile(
       }
     }
 
+    // Multi-page: resolve the target dir NOW (session dir, or the global
+    // projects/ dir on the legacy no-session path) so the service-worker
+    // precache list can cover every page of the site, not just the entry
+    // page. Fresh-session isolation (2026-12-02): session builds write ONLY
+    // to the session dir — the global copies are written only for the
+    // legacy no-session path.
+    const projectsDir = path.resolve(process.cwd(), 'projects');
+    await fs.mkdir(projectsDir, { recursive: true });
+    const safeSessionId = sessionId ? sessionId.replace(/[^a-zA-Z0-9_-]/g, '_') : null;
+    const targetDir = safeSessionId ? path.join(projectsDir, safeSessionId) : projectsDir;
+    await fs.mkdir(targetDir, { recursive: true });
+    const targetUrl = safeSessionId ? `/projects/${safeSessionId}/${safeFileName}` : `/projects/${safeFileName}`;
+    const targetPath = safeSessionId ? `projects/${safeSessionId}/${safeFileName}` : `projects/${safeFileName}`;
+
+    // Service-worker precache covers every page in the session dir (the
+    // page being written counts too — it lands on disk below). Sub-pages
+    // also work offline after first visit via the network-first document
+    // handler, even when the precache was built before they existed.
+    let listedPages: string[] = [];
+    try {
+      const entries = await fs.readdir(targetDir, { withFileTypes: true });
+      listedPages = entries.filter((e) => e.isFile() && e.name.toLowerCase().endsWith('.html')).map((e) => e.name);
+    } catch { /* dir just created — nothing listed yet */ }
+    const precachePages = Array.from(new Set([...listedPages, safeFileName]))
+      .sort((a, b) => (a === 'index.html' ? -1 : b === 'index.html' ? 1 : a.localeCompare(b)))
+      .slice(0, 20);
+    const precacheUrls = ['./', ...precachePages.map((f) => `./${f}`), './manifest.webmanifest'];
+    const precacheBlock = precacheUrls.map((u) => `  '${u}',`).join('\n');
+
     // Create standard PWA Manifest JSON
     const manifestContent = JSON.stringify({
       id: './',
@@ -605,9 +664,7 @@ export async function deployHtmlFile(
     const swContent = `// Nexus PWA Service Worker (Auto-generated by Nexus AI)
 const CACHE_NAME = 'nexus-pwa-${String(Date.now())}';
 const PRECACHE_URLS = [
-  './',
-  './index.html',
-  './manifest.webmanifest'
+${precacheBlock}
 ];
 
 self.addEventListener('install', (event) => {
@@ -668,39 +725,42 @@ self.addEventListener('fetch', (event) => {
 });
 `;
 
-    const projectsDir = path.resolve(process.cwd(), 'projects');
-    await fs.mkdir(projectsDir, { recursive: true });
+    // Write the page to its own file inside the target dir (multi-page:
+    // a sub-page never overwrites the entry page). The manifest is written
+    // on index deploys — its name comes from the entry page — or when it
+    // is missing; the worker is rewritten when the page set changed so the
+    // precache stays fresh (otherwise it is left untouched).
+    await fs.writeFile(path.join(targetDir, safeFileName), enrichedHtml, 'utf-8');
+    const manifestPath = path.join(targetDir, 'manifest.webmanifest');
+    const swPath = path.join(targetDir, 'sw.js');
+    let writeManifest = isIndexPage;
+    let writeSw = isIndexPage;
+    if (!writeManifest) {
+      try { await fs.access(manifestPath); } catch { writeManifest = true; }
+    }
+    if (!writeSw) {
+      try {
+        const existingSw = await fs.readFile(swPath, 'utf-8');
+        const existingList = extractPrecacheUrls(existingSw);
+        writeSw = !existingList || existingList.join('|') !== precacheUrls.join('|');
+      } catch { writeSw = true; }
+    }
+    if (writeManifest) await fs.writeFile(manifestPath, manifestContent, 'utf-8');
+    if (writeSw) await fs.writeFile(swPath, swContent, 'utf-8');
 
-    // Fresh-session isolation (2026-12-02): session builds write ONLY to
-    // the session dir. The old code ALWAYS mirrored every build to the
-    // shared projects/index.html, so the previous session's site leaked
-    // into every new chat (preview + agent context). The global copies
-    // are written only for the legacy no-session path.
-    let targetUrl = '/projects/index.html';
-    let targetPath = 'projects/index.html';
-
-    // If chat session ID provided, deploy to chat session folder
-    if (sessionId) {
-      const safeSessionId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
-      const sessionDir = path.join(projectsDir, safeSessionId);
-      await fs.mkdir(sessionDir, { recursive: true });
-
-      await fs.writeFile(path.join(sessionDir, 'index.html'), enrichedHtml, 'utf-8');
-      await fs.writeFile(path.join(sessionDir, 'manifest.webmanifest'), manifestContent, 'utf-8');
-      await fs.writeFile(path.join(sessionDir, 'sw.js'), swContent, 'utf-8');
-
-      targetUrl = `/projects/${safeSessionId}/index.html`;
-      targetPath = `projects/${safeSessionId}/index.html`;
-    } else {
-      await fs.writeFile(path.join(projectsDir, 'index.html'), enrichedHtml, 'utf-8');
-      await fs.writeFile(path.join(projectsDir, 'manifest.webmanifest'), manifestContent, 'utf-8');
-      await fs.writeFile(path.join(projectsDir, 'sw.js'), swContent, 'utf-8');
+    // SEO files for the built site (best-effort — never fails the deploy).
+    // baseUrl: explicit option (execCtx.origin) first, then the Render /
+    // site env vars. Without a public base URL the sitemap is skipped
+    // entirely — never write a sitemap with invalid URLs.
+    const seoBaseUrl = options?.baseUrl ?? process.env.RENDER_EXTERNAL_URL ?? process.env.SITE_URL ?? process.env.PUBLIC_URL;
+    if (seoBaseUrl) {
+      try { await generateSiteSeoFiles(targetDir, seoBaseUrl); } catch { /* SEO files are best-effort */ }
     }
 
-    return { 
-      success: true, 
-      html: enrichedHtml, 
-      path: targetPath, 
+    return {
+      success: true,
+      html: enrichedHtml,
+      path: targetPath,
       url: targetUrl,
       isPWA: true
     };
@@ -708,6 +768,49 @@ self.addEventListener('fetch', (event) => {
     console.warn("Failed to deploy HTML and PWA files:", err);
     return { success: false };
   }
+}
+
+/**
+ * Reads the PRECACHE_URLS list out of a generated sw.js, or null when the
+ * file has no such list. Used to decide whether the worker needs rewriting
+ * when the site's page set changed.
+ */
+export function extractPrecacheUrls(swContent: string): string[] | null {
+  const m = (swContent || '').match(/const PRECACHE_URLS = \[([\s\S]*?)\];/);
+  if (!m) return null;
+  return Array.from(m[1].matchAll(/'([^']+)'/g)).map((x) => x[1]);
+}
+
+/**
+ * Writes sitemap.xml + robots.txt for a built site (shop phase,
+ * 2026-12-02). Lists every .html page in the session dir (index first).
+ * Skipped entirely when no public base URL is known — never write a
+ * sitemap with invalid URLs. Exported for tests.
+ */
+export async function generateSiteSeoFiles(
+  sessionDir: string,
+  baseUrl?: string
+): Promise<{ written: boolean; pages: number }> {
+  const base = (baseUrl || '').trim().replace(/\/+$/, '');
+  if (!base) return { written: false, pages: 0 };
+  let pages: string[] = [];
+  try {
+    const entries = await fs.readdir(sessionDir, { withFileTypes: true });
+    pages = entries.filter((e) => e.isFile() && e.name.toLowerCase().endsWith('.html')).map((e) => e.name);
+  } catch {
+    return { written: false, pages: 0 };
+  }
+  pages.sort((a, b) => (a === 'index.html' ? -1 : b === 'index.html' ? 1 : a.localeCompare(b)));
+  const today = new Date().toISOString().slice(0, 10);
+  const urls = pages.map((p) => {
+    const loc = p === 'index.html' ? `${base}/` : `${base}/${encodeURIComponent(p)}`;
+    return `  <url><loc>${loc}</loc><lastmod>${today}</lastmod></url>`;
+  });
+  const sitemap = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.join('\n')}\n</urlset>\n`;
+  const robots = `User-agent: *\nAllow: /\nSitemap: ${base}/sitemap.xml\n`;
+  await fs.writeFile(path.join(sessionDir, 'sitemap.xml'), sitemap, 'utf-8');
+  await fs.writeFile(path.join(sessionDir, 'robots.txt'), robots, 'utf-8');
+  return { written: true, pages: pages.length };
 }
 
 /**

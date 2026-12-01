@@ -7697,6 +7697,19 @@ export const CODING_SKILLS_REGISTRY: SkillDefinition[] = [
 4. Free models only; no keys or secrets in code, logs, or chat.
 5. Full verbatim text: server/agent/skills/aitmpl/zapier-make-patterns/SKILL.md — read it with view_file before following this skill.`
   },
+  {
+    name: 'bd-shop-frontend',
+    category: 'design',
+    description: 'Complete multi-page Bangladeshi online shop (front-end only): persistent cart, COD order form, WhatsApp orders, manual bKash/Nagad, SEO pack per page.',
+    triggers: ['shop', 'দোকান', 'store', 'ecommerce', 'e-commerce', 'cart', 'কার্ট', 'order', 'অর্ডার', 'cod', 'cash on delivery', 'bkash', 'bikash', 'nagad', 'whatsapp order', 'online shop'],
+    instructions: `# BD Shop Frontend Skill — complete multi-page shop, front-end only (no backend, no Firebase in this phase).
+1. PAGES (one file each, TargetFile projects/<sessionId>/<page>.html): index.html (home + featured products), products.html (search + category filter + sort by price/name), cart.html (quantity +/- , remove, totals), checkout.html (COD order form), order-success.html (order confirmation from localStorage), contact.html (shop info + WhatsApp button). Shared shop.js (cart + config + orders) and shop.css (shared styles) — every page links them with ./shop.js and ./shop.css. Navigation links every page to every other page.
+2. SHOP_CONFIG lives in shop.js: whatsappNumber, bkashNumber, nagadNumber, deliveryDhaka (60), deliveryOutside (120), freeDeliveryOver (1000), slug. Defaults are EMPTY strings for the numbers — the shop owner fills them in (the setup notes in the code say where). NEVER hardcode or invent a phone/payment number, and NEVER ship a fake number. When a number is empty, that payment/order option shows a clear "not set yet" note instead of a dead link.
+3. CART (localStorage, key shop-cart-<slug>-v1, items {id, name, price, qty}): add / setQty / remove / clear, subtotal + count. A refresh must NOT empty the cart — load from localStorage on every page. Orders save to localStorage history (key shop-orders-<slug>-v1) and the latest order to shop-last-order-<slug>-v1.
+4. COD ORDER FORM (checkout.html): fields name, BD phone, address, area (Dhaka / outside Dhaka), payment radio COD / bKash / Nagad. Validate before placing: name non-empty, phone matches 01XXXXXXXXX (11 digits, starts with 01), address non-empty, area selected. bKash/Nagad show the owner's number + transaction-ID field ONLY when selected, and the transaction ID is required then. Delivery charge: subtotal >= 1000 is free; Dhaka 60; outside Dhaka 120.
+5. WHATSAPP ORDER: on placing an order, build the message — order id ORD-YYYYMMDD-XXXX, item lines (name x qty = amount), subtotal, delivery, total, customer name, phone, address, area, payment method (+ transaction ID when bKash/Nagad). Open https://wa.me/<whatsappNumber>?text=<encoded message>. If whatsappNumber is empty, show the setup note and do NOT open a link. After placing, go to order-success.html which reads the latest order from localStorage.
+6. SEO PACK ON EVERY PAGE: <title>, meta description, og:title + og:description + og:type. Exactly one <h1> per page. Every <img> has alt text. 360px mobile-first, no horizontal overflow. No placeholder text, no lorem text, no fake products — every control actually works.`
+  },
 ];
 
 export function getSkillByName(name: string): SkillDefinition | undefined {

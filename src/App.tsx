@@ -1041,16 +1041,27 @@ export default function App() {
     let html = template.html;
     let previewTarget = `${window.location.origin}/${targetPath}`;
     let savedToDisk = false;
+    // Multi-page templates (shop phase): write every file in order, the
+    // entry page last, so the preview ends on index.html. Single-file
+    // templates go through the same path with one file.
+    const templateFiles = template.files && template.files.length > 0
+      ? template.files
+      : [{ path: 'index.html', html: template.html }];
+    const writtenPaths: string[] = [];
     try {
-      const res = await fetch('/api/tools/file-write', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ filePath: targetPath, content: template.html, sessionId }),
-      });
-      if (res.ok) {
+      for (const f of templateFiles) {
+        const filePath = `projects/${sessionId}/${f.path}`;
+        const res = await fetch('/api/tools/file-write', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ filePath, content: f.html, sessionId }),
+        });
+        if (!res.ok) continue;
         const data: unknown = await res.json().catch(() => ({}));
         const body = isRecord(data) ? data : {};
-        if (asBoolean(body.success)) {
+        if (!asBoolean(body.success)) continue;
+        writtenPaths.push(filePath);
+        if (f.path === 'index.html') {
           savedToDisk = true;
           const deployedHtml = asString(body.deployedHtml);
           if (deployedHtml) html = deployedHtml;
@@ -1075,10 +1086,14 @@ export default function App() {
       }
     }
 
+    const savedCount = writtenPaths.length;
+    const savedText = savedCount > 1
+      ? `✅ "${template.title}" টেমপ্লেটটি তৈরি — কোনো AI কল ছাড়াই! ${String(savedCount)}টি ফাইল projects/${sessionId} এ সংরক্ষিত হয়েছে (PWA ম্যানিফেস্ট ও সার্ভিস ওয়ার্কারসহ) এবং নিচের প্রিভিউতে দেখা যাচ্ছে। এডিট করতে চাইলে চ্যাটে বলুন — যেমন "হেডারে দোকানের নাম বদলে দাও"।`
+      : `✅ "${template.title}" টেমপ্লেটটি তৈরি — কোনো AI কল ছাড়াই! ফাইলটি ${targetPath} এ সংরক্ষিত হয়েছে (PWA ম্যানিফেস্ট ও সার্ভিস ওয়ার্কারসহ) এবং নিচের প্রিভিউতে দেখা যাচ্ছে। এডিট করতে চাইলে চ্যাটে বলুন — যেমন "হেডারে দোকানের নাম বদলে দাও"।`;
     const modelMessage: ChatMessage = {
       role: 'model',
       parts: [{ text: savedToDisk
-        ? `✅ "${template.title}" টেমপ্লেটটি তৈরি — কোনো AI কল ছাড়াই! ফাইলটি ${targetPath} এ সংরক্ষিত হয়েছে (PWA ম্যানিফেস্ট ও সার্ভিস ওয়ার্কারসহ) এবং নিচের প্রিভিউতে দেখা যাচ্ছে। এডিট করতে চাইলে চ্যাটে বলুন — যেমন "হেডারে দোকানের নাম বদলে দাও"।`
+        ? savedText
         : `✅ "${template.title}" টেমপ্লেটটি প্রিভিউতে দেখা যাচ্ছে — কোনো AI কল ছাড়াই! (সার্ভারে সংরক্ষণ করা যায়নি, তাই পেজ রিলোড করলে এটি হারিয়ে যাবে — সংরক্ষণ করতে Download বাটন ব্যবহার করুন।)` }],
     };
     const finalMessages = [...newMessages, modelMessage];
@@ -1088,7 +1103,13 @@ export default function App() {
     setPreviewUrl(previewTarget.startsWith('blob:')
       ? previewTarget
       : `${previewTarget}${previewTarget.includes('?') ? '&' : '?'}t=${String(Date.now())}`);
-    setModifiedFiles(prev => prev.includes(targetPath) ? prev : [...prev, targetPath]);
+    setModifiedFiles(prev => {
+      const next = [...prev];
+      for (const p of (writtenPaths.length > 0 ? writtenPaths : [targetPath])) {
+        if (!next.includes(p)) next.push(p);
+      }
+      return next;
+    });
     setShowCodePreview(true);
     setPreviewKey(k => k + 1);
     try {

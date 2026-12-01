@@ -1041,7 +1041,9 @@ async function startServer() {
       const normalized = filePath.replace(/\\/g, '/').replace(/^\/+/, '');
       if (normalized.startsWith('projects/') && normalized.endsWith('.html')) {
         try {
-          const deployed = await deployHtmlFile(content, typeof sessionId === 'string' ? sessionId : undefined);
+          // Multi-page (shop phase): the target filename goes through so
+          // a sub-page is enriched in place instead of overwriting index.
+          const deployed = await deployHtmlFile(content, typeof sessionId === 'string' ? sessionId : undefined, path.basename(normalized));
           if (deployed.success) {
             return res.json({ success: true, previewUrl: deployed.url, deployedHtml: deployed.html, path: deployed.path });
           }

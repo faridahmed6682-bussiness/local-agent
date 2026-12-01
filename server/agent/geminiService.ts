@@ -723,6 +723,7 @@ const verifyLivePreviewTool: FunctionDeclaration = {
     properties: {
       targetUrl: { type: Type.STRING, description: "Relative preview URL (e.g. '/projects/index.html' or '/projects/<sessionId>/index.html')." },
       checkAssets: { type: Type.BOOLEAN, description: "Whether to verify local assets and PWA companion files return HTTP 200 (default: true)." },
+      checkAllPages: { type: Type.BOOLEAN, description: "When true, also verify every other .html page in the same session directory (max 10) with the same checks plus SEO checks, and report per-page results (default: false)." },
     },
   },
 };
@@ -1808,6 +1809,163 @@ export function scanForPlaceholderMarkers(html: string): string[] {
   return found;
 }
 
+export interface PreviewPageCheck {
+  ok: boolean;
+  status: number;
+  url: string;
+  title: string;
+  htmlBytes: number;
+  hasDocStructure: boolean;
+  hasPwaManifest: boolean;
+  hasServiceWorker: boolean;
+  scriptsChecked: number;
+  syntaxErrors: Array<{ scriptIndex: number; error: string }>;
+  assetsCheckedCount: number;
+  brokenAssets: Array<{ url: string; status: number | string }>;
+  placeholderMarkers: string[];
+  seoIssues: string[];
+  jsSyntaxErrors: Array<{ url: string; error: string }>;
+}
+
+/**
+ * SEO checks for one built page (shop phase, 2026-12-02). Deterministic,
+ * no network: title + meta description + og:title present, exactly one
+ * <h1>, every <img> has an alt attribute. Returns the issue list (empty =
+ * pass). Exported for tests.
+ */
+export function checkSeoOfHtml(html: string): string[] {
+  const issues: string[] = [];
+  const text = html || '';
+  const titleMatch = text.match(/<title>([\s\S]*?)<\/title>/i);
+  if (!titleMatch || !titleMatch[1].trim()) issues.push('missing <title>');
+  const descMatch = text.match(/<meta\s+[^>]*name=["']description["'][^>]*>/i);
+  const descContent = descMatch ? (descMatch[0].match(/content=["']([^"']*)["']/i)?.[1] || '') : '';
+  if (!descContent.trim()) issues.push('missing meta description');
+  if (!/<meta\s+[^>]*property=["']og:title["'][^>]*>/i.test(text)) issues.push('missing og:title');
+  const h1Count = (text.match(/<h1[\s>]/gi) || []).length;
+  if (h1Count !== 1) issues.push(`expected exactly one <h1>, found ${String(h1Count)}`);
+  const imgTags = text.match(/<img\b[^>]*>/gi) || [];
+  const missingAlt = imgTags.filter((tag) => !/\balt\s*=/i.test(tag)).length;
+  if (missingAlt > 0) issues.push(`${String(missingAlt)} <img> without alt text`);
+  return issues;
+}
+
+/**
+ * Full deterministic check of one preview page: HTTP status, document
+ * structure, inline-script syntax, local assets (HTTP 200), esbuild syntax
+ * for local .js assets, placeholder markers, and SEO. The `ok` flag covers
+ * the original single-page checks; SEO + local-JS-syntax failures are
+ * reported in their own arrays and only fail the page when the caller
+ * counts them (checkAllPages mode) — single-page behaviour is unchanged.
+ */
+async function checkPreviewPage(
+  pageUrl: string,
+  displayUrl: string,
+  checkAssets: boolean
+): Promise<PreviewPageCheck> {
+  const pageRes = await fetch(pageUrl, { signal: AbortSignal.timeout(5000) });
+  const html = await pageRes.text();
+  const placeholderMarkers = scanForPlaceholderMarkers(html);
+  const titleMatch = html.match(/<title>([\s\S]*?)<\/title>/i);
+  const title = titleMatch ? titleMatch[1].trim() : '';
+  const hasDocStructure = /<!doctype\s+html|<html|<body/i.test(html);
+  const hasPwaManifest = /manifest\.webmanifest|manifest\.json/i.test(html);
+  const hasServiceWorker = /serviceWorker\.register/i.test(html);
+  const seoIssues = checkSeoOfHtml(html);
+
+  // Check inline <script> blocks for real JS syntax errors
+  const scriptRegex = /<script([^>]*)>([\s\S]*?)<\/script>/gi;
+  let scriptsChecked = 0;
+  const syntaxErrors: Array<{ scriptIndex: number; error: string }> = [];
+  let sMatch: RegExpExecArray | null;
+  while ((sMatch = scriptRegex.exec(html)) !== null) {
+    const attrs = sMatch[1] || '';
+    const code = (sMatch[2] || '').trim();
+    if (!code || /\bsrc\s*=/i.test(attrs)) continue;
+    const typeMatch = attrs.match(/\btype\s*=\s*["']([^"']+)["']/i);
+    const scriptType = typeMatch ? typeMatch[1].toLowerCase() : 'text/javascript';
+    if (scriptType === 'application/json' || scriptType === 'application/ld+json' || scriptType === 'importmap') {
+      continue;
+    }
+    scriptsChecked++;
+    if (scriptType === 'module') {
+      try {
+        const esbuild = await import('esbuild');
+        await esbuild.transform(code, { loader: 'js', format: 'esm' });
+      } catch (err: unknown) {
+        syntaxErrors.push({ scriptIndex: scriptsChecked, error: err instanceof Error ? err.message || String(err) : String(err) });
+      }
+    } else {
+      try {
+        new vm.Script(code, { filename: `inline-script-${String(scriptsChecked)}.js` });
+      } catch (err: unknown) {
+        syntaxErrors.push({ scriptIndex: scriptsChecked, error: err instanceof Error ? err.message || String(err) : String(err) });
+      }
+    }
+  }
+
+  // Check local asset references: HTTP 200, plus an esbuild syntax check
+  // for local .js assets (a broken shop.js must fail the multi-page check).
+  const assetsChecked: Array<{ url: string; status: number }> = [];
+  const brokenAssets: Array<{ url: string; status: number | string }> = [];
+  const jsSyntaxErrors: Array<{ url: string; error: string }> = [];
+  if (checkAssets) {
+    const assetMatches = new Set<string>();
+    const attrRegex = /(?:src|href)\s*=\s*["']([^"']+)["']/gi;
+    let aMatch: RegExpExecArray | null;
+    while ((aMatch = attrRegex.exec(html)) !== null) {
+      const ref = (aMatch[1] || '').trim();
+      if (!ref || ref.startsWith('http://') || ref.startsWith('https://') || ref.startsWith('data:') || ref.startsWith('blob:') || ref.startsWith('#') || ref.startsWith('mailto:') || ref.startsWith('javascript:')) {
+        continue;
+      }
+      assetMatches.add(ref);
+    }
+    const baseUrlObj = new URL(pageUrl);
+    for (const assetRef of Array.from(assetMatches).slice(0, 15)) {
+      try {
+        const resolved = new URL(assetRef, baseUrlObj).toString();
+        const aRes = await fetch(resolved, { method: 'GET', signal: AbortSignal.timeout(3000) });
+        assetsChecked.push({ url: assetRef, status: aRes.status });
+        if (!aRes.ok) {
+          brokenAssets.push({ url: assetRef, status: aRes.status });
+          continue;
+        }
+        if (assetRef.split('?')[0].toLowerCase().endsWith('.js')) {
+          try {
+            const jsCode = await aRes.text();
+            const esbuild = await import('esbuild');
+            await esbuild.transform(jsCode, { loader: 'js' });
+          } catch (err: unknown) {
+            jsSyntaxErrors.push({ url: assetRef, error: err instanceof Error ? err.message || String(err) : String(err) });
+          }
+        }
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : '';
+        brokenAssets.push({ url: assetRef, status: message || 'fetch failed' });
+      }
+    }
+  }
+
+  const ok = pageRes.ok && hasDocStructure && syntaxErrors.length === 0 && brokenAssets.length === 0 && placeholderMarkers.length === 0;
+  return {
+    ok,
+    status: pageRes.status,
+    url: displayUrl,
+    title,
+    htmlBytes: html.length,
+    hasDocStructure,
+    hasPwaManifest,
+    hasServiceWorker,
+    scriptsChecked,
+    syntaxErrors,
+    assetsCheckedCount: assetsChecked.length,
+    brokenAssets,
+    placeholderMarkers,
+    seoIssues,
+    jsSyntaxErrors,
+  };
+}
+
 export async function executeServerTool(
   name: string,
   args: unknown,
@@ -1958,7 +2116,7 @@ export async function executeServerTool(
         let deployedHtml: string | undefined;
         if ((relative.startsWith('projects/') || relative === 'index.html') && relative.endsWith('.html')) {
           const fullHtml = toolArgs.Append ? await fs.readFile(abs, 'utf-8') : code;
-          const deployed = await deployHtmlFile(fullHtml, execCtx?.sessionId);
+          const deployed = await deployHtmlFile(fullHtml, execCtx?.sessionId, path.basename(relative), { baseUrl: execCtx?.origin });
           if (deployed.success) {
             previewUrl = deployed.url;
             deployedHtml = deployed.html;
@@ -2005,7 +2163,7 @@ export async function executeServerTool(
         let previewUrl: string | undefined;
         let deployedHtml: string | undefined;
         if (relative.startsWith('projects/') && relative.endsWith('.html')) {
-          const deployed = await deployHtmlFile(content, execCtx?.sessionId);
+          const deployed = await deployHtmlFile(content, execCtx?.sessionId, path.basename(relative), { baseUrl: execCtx?.origin });
           if (deployed.success) {
             previewUrl = deployed.url;
             deployedHtml = deployed.html;
@@ -2052,7 +2210,7 @@ export async function executeServerTool(
         let previewUrl: string | undefined;
         let deployedHtml: string | undefined;
         if (relative.startsWith('projects/') && relative.endsWith('.html')) {
-          const deployed = await deployHtmlFile(content, execCtx?.sessionId);
+          const deployed = await deployHtmlFile(content, execCtx?.sessionId, path.basename(relative), { baseUrl: execCtx?.origin });
           if (deployed.success) {
             previewUrl = deployed.url;
             deployedHtml = deployed.html;
@@ -2599,94 +2757,60 @@ export async function executeServerTool(
           ? rawTarget
           : `http://127.0.0.1:${String(port)}${rawTarget.startsWith('/') ? rawTarget : `/${rawTarget}`}`;
         const shouldCheckAssets = toolArgs.checkAssets !== false;
+        // Multi-page (shop phase, 2026-12-02): when true, every sibling
+        // .html page in the same session dir is checked with the same rules
+        // plus SEO, and failures are reported per page.
+        const shouldCheckAllPages = toolArgs.checkAllPages === true;
 
         try {
-          const pageRes = await fetch(normalizedPath, { signal: AbortSignal.timeout(5000) });
-          const html = await pageRes.text();
-          const placeholderMarkers = scanForPlaceholderMarkers(html);
-          const titleMatch = html.match(/<title>([\s\S]*?)<\/title>/i);
-          const title = titleMatch ? titleMatch[1].trim() : '';
-          const hasDocStructure = /<!doctype\s+html|<html|<body/i.test(html);
-          const hasPwaManifest = /manifest\.webmanifest|manifest\.json/i.test(html);
-          const hasServiceWorker = /serviceWorker\.register/i.test(html);
-
-          // Check inline <script> blocks for real JS syntax errors
-          const scriptRegex = /<script([^>]*)>([\s\S]*?)<\/script>/gi;
-          let scriptsChecked = 0;
-          const syntaxErrors: Array<{ scriptIndex: number; error: string }> = [];
-          let sMatch: RegExpExecArray | null;
-          while ((sMatch = scriptRegex.exec(html)) !== null) {
-            const attrs = sMatch[1] || '';
-            const code = (sMatch[2] || '').trim();
-            if (!code || /\bsrc\s*=/i.test(attrs)) continue;
-            const typeMatch = attrs.match(/\btype\s*=\s*["']([^"']+)["']/i);
-            const scriptType = typeMatch ? typeMatch[1].toLowerCase() : 'text/javascript';
-            if (scriptType === 'application/json' || scriptType === 'application/ld+json' || scriptType === 'importmap') {
-              continue;
-            }
-            scriptsChecked++;
-            if (scriptType === 'module') {
+          const main = await checkPreviewPage(normalizedPath, rawTarget, shouldCheckAssets);
+          // Single-page behaviour is unchanged: SEO + local-JS-syntax only
+          // fail the check in checkAllPages mode.
+          let ok = main.ok && (!shouldCheckAllPages || (main.seoIssues.length === 0 && main.jsSyntaxErrors.length === 0));
+          const pages: PreviewPageCheck[] = [];
+          if (shouldCheckAllPages) {
+            // Sibling .html pages in the same session dir (cap 10). A
+            // missing/unreadable session dir degrades to "no extra pages"
+            // — it never fails the main check by itself.
+            try {
+              let targetPathname = rawTarget;
               try {
-                const esbuild = await import('esbuild');
-                await esbuild.transform(code, { loader: 'js', format: 'esm' });
-              } catch (err: unknown) {
-                syntaxErrors.push({ scriptIndex: scriptsChecked, error: err instanceof Error ? err.message || String(err) : String(err) });
-              }
-            } else {
-              try {
-                new vm.Script(code, { filename: `inline-script-${String(scriptsChecked)}.js` });
-              } catch (err: unknown) {
-                syntaxErrors.push({ scriptIndex: scriptsChecked, error: err instanceof Error ? err.message || String(err) : String(err) });
-              }
-            }
-          }
-
-          // Check local asset references
-          const assetsChecked: Array<{ url: string; status: number }> = [];
-          const brokenAssets: Array<{ url: string; status: number | string }> = [];
-          if (shouldCheckAssets) {
-            const assetMatches = new Set<string>();
-            const attrRegex = /(?:src|href)\s*=\s*["']([^"']+)["']/gi;
-            let aMatch: RegExpExecArray | null;
-            while ((aMatch = attrRegex.exec(html)) !== null) {
-              const ref = (aMatch[1] || '').trim();
-              if (!ref || ref.startsWith('http://') || ref.startsWith('https://') || ref.startsWith('data:') || ref.startsWith('blob:') || ref.startsWith('#') || ref.startsWith('mailto:') || ref.startsWith('javascript:')) {
-                continue;
-              }
-              assetMatches.add(ref);
-            }
-            const baseUrlObj = new URL(normalizedPath);
-            for (const assetRef of Array.from(assetMatches).slice(0, 15)) {
-              try {
-                const resolved = new URL(assetRef, baseUrlObj).toString();
-                const aRes = await fetch(resolved, { method: 'GET', signal: AbortSignal.timeout(3000) });
-                assetsChecked.push({ url: assetRef, status: aRes.status });
-                if (!aRes.ok) {
-                  brokenAssets.push({ url: assetRef, status: aRes.status });
+                if (rawTarget.startsWith('http://') || rawTarget.startsWith('https://')) targetPathname = new URL(rawTarget).pathname;
+              } catch { /* keep rawTarget */ }
+              const dirMatch = targetPathname.match(/^\/projects\/([A-Za-z0-9_-]+)\/[^/]+\.html$/);
+              const sessionDir = dirMatch ? `projects/${dirMatch[1]}` : (targetPathname.startsWith('/projects/') ? 'projects' : null);
+              const targetFileName = targetPathname.split('/').pop() || 'index.html';
+              if (sessionDir) {
+                const dirAbs = path.resolve(process.cwd(), sessionDir);
+                const entries = await fs.readdir(dirAbs, { withFileTypes: true });
+                const siblings = entries
+                  .filter((e) => e.isFile() && e.name.toLowerCase().endsWith('.html') && e.name !== targetFileName)
+                  .map((e) => e.name)
+                  .sort((a, b) => (a === 'index.html' ? -1 : b === 'index.html' ? 1 : a.localeCompare(b)))
+                  .slice(0, 10);
+                for (const file of siblings) {
+                  const displayUrl = `/${sessionDir}/${file}`;
+                  const pageUrl = `http://127.0.0.1:${String(port)}${displayUrl}`;
+                  try {
+                    const p = await checkPreviewPage(pageUrl, displayUrl, shouldCheckAssets);
+                    const pageOk = p.ok && p.seoIssues.length === 0 && p.jsSyntaxErrors.length === 0;
+                    pages.push({ ...p, ok: pageOk });
+                    if (!pageOk) ok = false;
+                  } catch (err: unknown) {
+                    const message = err instanceof Error ? err.message : '';
+                    pages.push({
+                      ok: false, status: 0, url: displayUrl, title: '', htmlBytes: 0,
+                      hasDocStructure: false, hasPwaManifest: false, hasServiceWorker: false,
+                      scriptsChecked: 0, syntaxErrors: [], assetsCheckedCount: 0, brokenAssets: [],
+                      placeholderMarkers: [], seoIssues: [`fetch error: ${message || 'failed to verify page'}`], jsSyntaxErrors: [],
+                    });
+                    ok = false;
+                  }
                 }
-              } catch (err: unknown) {
-                const message = err instanceof Error ? err.message : '';
-                brokenAssets.push({ url: assetRef, status: message || 'fetch failed' });
               }
-            }
+            } catch { /* sibling discovery is best-effort */ }
           }
-
-          const ok = pageRes.ok && hasDocStructure && syntaxErrors.length === 0 && brokenAssets.length === 0 && placeholderMarkers.length === 0;
-          return {
-            ok,
-            status: pageRes.status,
-            url: rawTarget,
-            title,
-            htmlBytes: html.length,
-            hasDocStructure,
-            hasPwaManifest,
-            hasServiceWorker,
-            scriptsChecked,
-            syntaxErrors,
-            assetsCheckedCount: assetsChecked.length,
-            brokenAssets,
-            placeholderMarkers,
-          };
+          return { ...main, ok, pages };
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : '';
           return {
