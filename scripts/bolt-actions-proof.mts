@@ -25,6 +25,7 @@ import {
   normalizeBoltAction,
 } from '../server/agent/boltActions.ts';
 import { executeNexusTool } from '../server/agent/nexusTools.ts';
+import { asNumber, asRecord, asString } from './proof-helpers.ts';
 
 const ARTIFACT = `<boltArtifact title="Test shop">
 <boltAction type="file" filePath="index.html"><html><body>hi</body></html></boltAction>
@@ -44,8 +45,8 @@ function ok(name: string, fn: () => void | Promise<void>): Promise<void> {
       passed += 1;
       console.log(`PASS  ${name}`);
     })
-    .catch((err) => {
-      console.error(`FAIL  ${name}: ${err instanceof Error ? err.message : String(err)}`);
+    .catch((err: unknown) => {
+      console.error(`FAIL  ${name}:`, err);
       process.exitCode = 1;
     });
 }
@@ -60,12 +61,16 @@ async function main(): Promise<void> {
       parsed[0].actions.map((a) => a.type),
       ['file', 'file', 'shell', 'start', 'build', 'supabase'],
     );
-    assert.equal((parsed[0].actions[0] as { filePath: string }).filePath, 'index.html');
-    assert.equal((parsed[0].actions[5] as { operation: string }).operation, 'migration');
+    const firstAction = parsed[0].actions[0];
+    if (firstAction.type !== 'file') assert.fail(`first action must be a file action, got ${firstAction.type}`);
+    assert.equal(firstAction.filePath, 'index.html');
+    const lastAction = parsed[0].actions[5];
+    if (lastAction.type !== 'supabase') assert.fail(`last action must be a supabase action, got ${lastAction.type}`);
+    assert.equal(lastAction.operation, 'migration');
     assert.equal(parseBoltActions('no artifact here').length, 0);
   });
 
-  await ok('2. BoltActionParser: same actions from 7-char streaming chunks', async () => {
+  await ok('2. BoltActionParser: same actions from 7-char streaming chunks', () => {
     const seen: string[] = [];
     const parser = new BoltActionParser((action) => seen.push(action.type));
     for (let i = 0; i < ARTIFACT.length; i += 7) {
@@ -96,7 +101,7 @@ async function main(): Promise<void> {
       assert.equal(early[0].status, 'failed');
       assert.equal(early[1].status, 'failed');
       const states = await runner.runAll(parsed);
-      const byType = new Map(states.map((s) => [s.action.type + ':' + ((s.action as { filePath?: string }).filePath || ''), s]));
+      const byType = new Map(states.map((s) => [`${s.action.type}:${'filePath' in s.action ? (s.action.filePath ?? '') : ''}`, s]));
       assert.equal(byType.get('file:index.html')?.status, 'complete');
       assert.equal(await readFile(path.join(dir, 'index.html'), 'utf8'), '<html><body>hi</body></html>');
       assert.equal(byType.get('file:style.css')?.status, 'complete');
@@ -104,9 +109,9 @@ async function main(): Promise<void> {
       assert.match(byType.get('shell:')?.error || '', /not executed/);
       assert.equal(byType.get('supabase:')?.status, 'failed');
       assert.equal(byType.get('start:')?.status, 'complete');
-      assert.equal((byType.get('start:')?.result as { previewUrl: string }).previewUrl, '/projects/index.html');
+      assert.equal(asString(asRecord(byType.get('start:')?.result).previewUrl), '/projects/index.html');
       assert.equal(byType.get('build:')?.status, 'complete');
-      assert.equal((byType.get('build:')?.result as { files: number }).files, 2);
+      assert.equal(asNumber(asRecord(byType.get('build:')?.result).files), 2);
       assert.ok(alerts.some((a) => a.title === 'Shell action not run'));
       assert.ok(alerts.some((a) => a.title === 'Supabase action not run'));
       // Traversal escape is refused, nothing written outside.
@@ -136,19 +141,19 @@ async function main(): Promise<void> {
       );
       assert.equal(result.success, true, JSON.stringify(result));
       assert.equal(await readFile(path.join(sessionDir, 'index.html'), 'utf8'), '<html><body>tool</body></html>');
-      assert.match(result.message, /2 action\(s\), 2 done/);
+      assert.match(result.message ?? '', /2 action\(s\), 2 done/);
       const bad = await executeNexusTool('bolt_actions', { artifact: 'nothing here' }, { sessionId });
-      assert.match(String(bad.error || ''), /No <boltAction> found/);
+      assert.match(bad.error || '', /No <boltAction> found/);
     } finally {
       await rm(sessionDir, { recursive: true, force: true });
     }
   });
 
-  console.log(`\n${passed}/5 bolt-actions proofs passed`);
+  console.log(`\n${String(passed)}/5 bolt-actions proofs passed`);
   if (process.exitCode) console.log('SOME PROOFS FAILED');
 }
 
-main().catch((err) => {
-  console.error('FAIL  bolt-actions proof harness:', err instanceof Error ? err.message : String(err));
+main().catch((err: unknown) => {
+  console.error('FAIL  bolt-actions proof harness:', err);
   process.exit(1);
 });
