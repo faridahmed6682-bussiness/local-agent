@@ -35,6 +35,12 @@ import {
   recordKeyFailure as persistKeyFailure,
   disableKey as persistDisableKey,
   reenableIfDisabled as persistReenableIfDisabled,
+  dailyBudgetFor,
+  getProjectId as getPersistedProjectId,
+  keyFingerprint,
+  listKeyStates,
+  projectUnitKey,
+  setProjectId as persistSetProjectId,
   INVALID_KEY_MESSAGE,
 } from "./keyState.ts";
 
@@ -51,6 +57,11 @@ export interface KeyConfig {
   rpmLimit: number;
   status?: 'healthy' | 'cooldown' | 'error';
   lastError?: string | null;
+  /** Phase 5: user-supplied Gemini project label. Keys sharing a label
+   * share one 500/day project budget; a key with no label is its own
+   * project unit. Groq/OpenRouter quotas are org/account-wide, so the
+   * label does not group them — it is still stored and shown. */
+  projectId?: string;
 }
 
 interface KeyRuntimeStats {
@@ -76,6 +87,36 @@ interface KeyRuntimeStats {
 }
 
 const keyStatsMap = new Map<string, KeyRuntimeStats>();
+
+// Phase 5: per-project uses today, keyed by project unit
+// (`project:<id>` for a labelled key, `key:<fingerprint>` for an
+// unlabeled key — see projectUnitKey in keyState.ts). Rebuilt from the
+// persisted store at every rehydrate (loadSecrets, once per turn) and
+// bumped by recordKeySuccess, so selectBestKey sees this turn's
+// successes without an async store read. Gemini's free quota is per
+// Google Cloud project (500/day) — two keys in one project share one
+// budget; Groq/OpenRouter quotas are org/account-wide, so the map is
+// only consulted for Gemini. A stale bucket reads as 0 (fail open —
+// the next rehydrate rebuilds it).
+const projectUsesMap = new Map<string, number>();
+let projectUsesDayBucket = '';
+
+function projectUnitOf(k: KeyConfig): string {
+  return k.projectId ? `project:${k.projectId}` : `key:${keyFingerprint(k.apiKey)}`;
+}
+
+function rollProjectUsesIfNeeded(now: number): void {
+  const today = pacificDayString(now);
+  if (projectUsesDayBucket !== today) {
+    projectUsesMap.clear();
+    projectUsesDayBucket = today;
+  }
+}
+
+function projectUsesTodayFor(unit: string): number {
+  rollProjectUsesIfNeeded(Date.now());
+  return projectUsesMap.get(unit) ?? 0;
+}
 
 // ---------------------------------------------------------------------------
 // Per-turn cancellation (Live Browser tab "Take over" + the Stop button).
@@ -691,6 +732,28 @@ export async function rehydrateKeyStats(keys: KeyConfig[]): Promise<void> {
       ? (st.disabledReason || 'Key disabled')
       : st.lastError;
   }
+  // Phase 5: push a present project label into the persisted store (only
+  // when a label exists — never delete on load), then rebuild the
+  // per-project uses map from the store. The store is authoritative: it
+  // also sees router-path uses for the same value, and keys from every
+  // pool. A failed label/map sync must never break rehydration.
+  for (const k of keys) {
+    if (k.projectId) {
+      await persistSetProjectId(k.provider, k.apiKey, k.projectId).catch(() => {});
+    }
+  }
+  try {
+    const today = pacificDayString(Date.now());
+    projectUsesMap.clear();
+    projectUsesDayBucket = today;
+    for (const st of await listKeyStates()) {
+      if (st.dayBucket !== today) continue;
+      const unit = projectUnitKey(st);
+      projectUsesMap.set(unit, (projectUsesMap.get(unit) ?? 0) + st.usesToday);
+    }
+  } catch (e) {
+    console.error('[key-state] Failed to rebuild project uses map:', e);
+  }
 }
 
 // D5: atomic secrets write — tmp file + rename (jobs.ts saveJobs
@@ -785,6 +848,7 @@ export function getKeyPoolStatus(keys: KeyConfig[]) {
       limitLabel: limitKind ? limitLabel(limitKind, limitKind === 'rpd' ? undefined : Math.max(1, retryInSec)) : null,
       dailyResetAt: limitKind === 'rpd' && stats.dailyResetAt ? stats.dailyResetAt : null,
       retryInSec,
+      projectId: k.projectId ?? null,
     };
   });
 }
@@ -811,7 +875,18 @@ export function selectBestKey(
   // pool. Per-key rpmLimit (per-minute) is a different thing and is
   // checked separately below; the budget skip changes nothing else about
   // selection order.
+  // Phase 5: Gemini's daily budget is per PROJECT, not per key — a key
+  // whose project unit is at/over 500 is unavailable even when the key
+  // alone is under it. The project map is rebuilt at every rehydrate and
+  // bumped by recordKeySuccess. Groq/OpenRouter quotas are shared across
+  // all keys, so their per-key check below is the enforcement.
   candidates = candidates.filter(k => {
+    if (k.provider === 'gemini') {
+      const budget = dailyBudgetFor('gemini');
+      if (budget !== undefined) {
+        return projectUsesTodayFor(projectUnitOf(k)) < budget;
+      }
+    }
     const stats = getOrCreateStats(k.id);
     return !isOverDailyBudget(k.provider, stats.usesToday, stats.dayBucket);
   });
@@ -941,6 +1016,14 @@ export async function recordKeySuccess(keyId: string, provider?: ApiProviderId, 
   stats.lastError = null;
   if (provider && apiKey) {
     await persistKeySuccess(provider, apiKey).catch((e) => { console.error('[key-state] Failed to persist key success:', e); });
+    // Phase 5: bump this key's project unit in memory, so selectBestKey
+    // sees the success without waiting for the next turn's rehydrate.
+    // The label is read from the persisted store (loadSecrets pushed it
+    // there at rehydrate); an unlabeled key is its own unit.
+    const pid = await getPersistedProjectId(provider, apiKey).catch(() => undefined);
+    const unit = pid ? `project:${pid}` : `key:${keyFingerprint(apiKey)}`;
+    rollProjectUsesIfNeeded(now);
+    projectUsesMap.set(unit, (projectUsesMap.get(unit) ?? 0) + 1);
   }
 }
 
