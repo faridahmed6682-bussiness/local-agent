@@ -7,37 +7,150 @@
 // mechanically from the Kotlin sources — see /tmp/extract-nexus-data.py).
 import { Type, type FunctionDeclaration } from '@google/genai';
 import fs from 'fs/promises';
-import { readFileSync } from 'fs';
+import { readFileSync, type Dirent } from 'fs';
 import path from 'path';
 import { Octokit } from 'octokit';
 import AdmZip from 'adm-zip';
-import { pushFilesToGitHub, ensureRepo, getGitHubLogin, resolveGitHubToken, sanitizeRepoPath } from './githubPush.ts';
-import { getGitHubConnection } from './githubAuth.ts';
+import { pushFilesToGitHub, resolveGitHubToken, sanitizeRepoPath } from './githubPush.ts';
 import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, isPoolFullError } from './browserWorker.ts';
 import { chatOnce, codingChain } from './llmClient.ts';
 import { verifyLive } from './modelChain.ts';
-import { loadStore, saveStoreSoon, newId, startNexusScheduler, onReminder, onWatchHit, type VectorEntry } from './nexusStore.ts';
+import { loadStore, saveStoreSoon, newId, startNexusScheduler, onReminder, onWatchHit, type VectorEntry, type WatchEntry } from './nexusStore.ts';
 import * as googleApis from './googleApis.ts';
-import { startDeploy, getDeployJob, resolveProjectDir } from './deployService.ts';
+import { startDeploy } from './deployService.ts';
 import { parseBoltActions, BoltActionRunner, normalizeBoltAction } from './boltActions.ts';
+
+// ---------------------------------------------------------------------------
+// Types for tool arguments/results + small narrowing helpers.
+// Tool args arrive from the model as untyped JSON, so every executor takes
+// ToolArgs (a record of unknowns) and narrows each field it uses instead
+// of trusting `any`. Template literals in this file must contain strings
+// only (strict lint), so numbers/booleans are wrapped in String(...).
+// ---------------------------------------------------------------------------
+type ToolArgs = Record<string, unknown>;
+
+interface ToolResult {
+  success?: boolean;
+  error?: string;
+  message?: string;
+  liveSessionId?: string;
+  liveSessionUrl?: string;
+  liveTab?: number;
+  liveTabCount?: number;
+  actions?: unknown;
+  alerts?: unknown;
+  [key: string]: unknown;
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function isStringArray(v: unknown): v is string[] {
+  return Array.isArray(v) && v.every((x) => typeof x === 'string');
+}
+
+/** Error message for a caught value (Octokit errors also carry .status). */
+function errMsg(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'string') return err;
+  if (typeof err === 'number' || typeof err === 'boolean' || typeof err === 'bigint') return String(err);
+  return 'Unknown error';
+}
+
+/** Coerce an untyped tool argument to a string: strings pass through,
+ * numbers/booleans stringify, anything else (objects, null, undefined)
+ * yields the fallback instead of "[object Object]". */
+function toolString(v: unknown, fallback = ''): string {
+  if (typeof v === 'string') return v;
+  if (typeof v === 'number' || typeof v === 'boolean' || typeof v === 'bigint') return String(v);
+  return fallback;
+}
+
+/** Record index access may miss; the result is possibly undefined
+ * (without noUncheckedIndexedAccess the type alone would claim otherwise). */
+function recordGet<T>(rec: Record<string, T>, key: string): T | undefined {
+  return rec[key];
+}
+
+function errStatus(err: unknown): number | undefined {
+  return isRecord(err) && typeof errStatus(err) === 'number' ? errStatus(err) : undefined;
+}
+
+/** Optional string field of a loosely-shaped JSON record. */
+function recordString(v: unknown, key: string): string | undefined {
+  return isRecord(v) && typeof v[key] === 'string' ? v[key] : undefined;
+}
+
+/** Optional number field of a loosely-shaped JSON record. */
+function recordNumber(v: unknown, key: string): number | undefined {
+  return isRecord(v) && typeof v[key] === 'number' ? v[key] : undefined;
+}
 
 // ---------------------------------------------------------------------------
 // Bundled data (loaded once; empty arrays on failure — tools degrade cleanly)
 // ---------------------------------------------------------------------------
 const DATA_DIR = path.resolve(process.cwd(), 'server/agent/nexusData');
-function loadJson<T>(file: string, fallback: T): T {
+/** Parse a bundled JSON file, validating its shape; the fallback is used
+ * when the file is missing, unparsable, or the wrong shape. */
+function loadJson<T>(file: string, fallback: T, validate: (v: unknown) => v is T): T {
   try {
-    return JSON.parse(readFileSync(path.join(DATA_DIR, file), 'utf-8')) as T;
+    const parsed: unknown = JSON.parse(readFileSync(path.join(DATA_DIR, file), 'utf-8'));
+    return validate(parsed) ? parsed : fallback;
   } catch {
     return fallback;
   }
 }
 interface PublicApiEntry { name: string; url: string; auth: string; category: string; descriptionBn: string; descriptionEn: string }
 interface FreeTierEntry { name: string; category: string; freeTierEn: string; freeTierBn: string; needsCard: boolean; url: string }
-const PUBLIC_APIS = loadJson<PublicApiEntry[]>('public-apis.json', []);
-const FREE_TIERS = loadJson<FreeTierEntry[]>('free-tiers.json', []);
-const DESH_DATA = loadJson<any>('desh-data.json', { districtsByDivision: {}, numberWords0_99: [], banglaMonths: [], bijoy: {} });
-const RAG_STOPWORDS = loadJson<{ EN_STOPWORDS: string[]; BN_STOPWORDS: string[] }>('rag-stopwords.json', { EN_STOPWORDS: [], BN_STOPWORDS: [] });
+interface DeshData {
+  districtsByDivision?: Record<string, string[]>;
+  numberWords0_99?: string[];
+  banglaMonths?: string[];
+  bijoy?: {
+    BIJOY_SINGLE?: Record<string, string>;
+    BIJOY_CONSONANT_KEYS?: string[];
+    UNICODE_TO_BIJOY_CONSONANT?: Record<string, string>;
+    UNICODE_TO_BIJOY?: Record<string, string>;
+  };
+}
+function isRecordOfStringArrays(v: unknown): v is Record<string, string[]> {
+  return isRecord(v) && Object.values(v).every((x) => isStringArray(x));
+}
+function isRecordOfStrings(v: unknown): v is Record<string, string> {
+  return isRecord(v) && Object.values(v).every((x) => typeof x === 'string');
+}
+function isDeshData(v: unknown): v is DeshData {
+  if (!isRecord(v)) return false;
+  if (v.districtsByDivision !== undefined && !isRecordOfStringArrays(v.districtsByDivision)) return false;
+  if (v.numberWords0_99 !== undefined && !isStringArray(v.numberWords0_99)) return false;
+  if (v.banglaMonths !== undefined && !isStringArray(v.banglaMonths)) return false;
+  if (v.bijoy !== undefined) {
+    if (!isRecord(v.bijoy)) return false;
+    if (v.bijoy.BIJOY_SINGLE !== undefined && !isRecordOfStrings(v.bijoy.BIJOY_SINGLE)) return false;
+    if (v.bijoy.BIJOY_CONSONANT_KEYS !== undefined && !isStringArray(v.bijoy.BIJOY_CONSONANT_KEYS)) return false;
+    if (v.bijoy.UNICODE_TO_BIJOY_CONSONANT !== undefined && !isRecordOfStrings(v.bijoy.UNICODE_TO_BIJOY_CONSONANT)) return false;
+    if (v.bijoy.UNICODE_TO_BIJOY !== undefined && !isRecordOfStrings(v.bijoy.UNICODE_TO_BIJOY)) return false;
+  }
+  return true;
+}
+function isPublicApiList(v: unknown): v is PublicApiEntry[] {
+  return Array.isArray(v) && v.every((e) =>
+    isRecord(e) && typeof e.name === 'string' && typeof e.url === 'string' && typeof e.auth === 'string' &&
+    typeof e.category === 'string' && typeof e.descriptionBn === 'string' && typeof e.descriptionEn === 'string');
+}
+function isFreeTierList(v: unknown): v is FreeTierEntry[] {
+  return Array.isArray(v) && v.every((e) =>
+    isRecord(e) && typeof e.name === 'string' && typeof e.category === 'string' && typeof e.freeTierEn === 'string' &&
+    typeof e.freeTierBn === 'string' && typeof e.needsCard === 'boolean' && typeof e.url === 'string');
+}
+function isRagStopwords(v: unknown): v is { EN_STOPWORDS: string[]; BN_STOPWORDS: string[] } {
+  return isRecord(v) && isStringArray(v.EN_STOPWORDS) && isStringArray(v.BN_STOPWORDS);
+}
+const PUBLIC_APIS = loadJson<PublicApiEntry[]>('public-apis.json', [], isPublicApiList);
+const FREE_TIERS = loadJson<FreeTierEntry[]>('free-tiers.json', [], isFreeTierList);
+const DESH_DATA = loadJson<DeshData>('desh-data.json', { districtsByDivision: {}, numberWords0_99: [], banglaMonths: [], bijoy: {} }, isDeshData);
+const RAG_STOPWORDS = loadJson<{ EN_STOPWORDS: string[]; BN_STOPWORDS: string[] }>('rag-stopwords.json', { EN_STOPWORDS: [], BN_STOPWORDS: [] }, isRagStopwords);
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -46,7 +159,7 @@ const TOOL_TEXT_CAP = 3000;
 
 function cap(text: string, n = TOOL_TEXT_CAP): string {
   if (text.length <= n) return text;
-  return `${text.slice(0, n)}… (First ${n} characters — ask for more to continue.)`;
+  return `${text.slice(0, n)}… (First ${String(n)} characters — ask for more to continue.)`;
 }
 
 function stripHtmlToText(html: string): string {
@@ -72,7 +185,7 @@ async function fetchText(url: string, timeoutMs = 20000): Promise<string> {
       headers: { 'User-Agent': 'Mozilla/5.0 (Linux; Android 14) NexusAI/1.1' },
       signal: controller.signal,
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
+    if (!res.ok) throw new Error(`HTTP ${String(res.status)} fetching ${url}`);
     return await res.text();
   } finally {
     clearTimeout(timer);
@@ -133,12 +246,12 @@ async function collectRagPassages(): Promise<Passage[]> {
   const passages: Passage[] = [];
   const store = await loadStore();
   for (const g of store.goals) {
-    passages.push({ id: `goal:${g.title}`, source: 'goals', text: `${g.title} — progress ${g.progress}%` });
+    passages.push({ id: `goal:${g.title}`, source: 'goals', text: `${g.title} — progress ${String(g.progress)}%` });
   }
   // Workspace files: newest 20 by mtime, ≤200 KB, text only.
   const files: Array<{ abs: string; rel: string; mtime: number }> = [];
   async function walk(dir: string, rel: string) {
-    let entries: any[] = [];
+    let entries: Dirent[] = [];
     try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
     for (const e of entries) {
       if (SKIP_RAG_DIRS.has(e.name)) continue;
@@ -170,7 +283,7 @@ async function collectRagPassages(): Promise<Passage[]> {
     try {
       const content = (await fs.readFile(f.abs, 'utf-8')).slice(0, 20000);
       for (const [i, chunk] of chunkText(content).entries()) {
-        passages.push({ id: `file:${f.rel}#${i}`, source: f.rel, text: chunk });
+        passages.push({ id: `file:${f.rel}#${String(i)}`, source: f.rel, text: chunk });
       }
       n++;
       if (n >= 20) break;
@@ -275,14 +388,14 @@ const BN_DIGITS = '০১২৩৪৫৬৭৮৯';
 const LATIN_DIGITS = '0123456789';
 
 function toBanglaDigits(text: string): string {
-  return [...text].map((ch) => {
+  return Array.from(text).map((ch) => {
     const i = LATIN_DIGITS.indexOf(ch);
     return i >= 0 ? BN_DIGITS[i] : ch;
   }).join('');
 }
 
 function toLatinDigits(text: string): string {
-  return [...text].map((ch) => {
+  return Array.from(text).map((ch) => {
     const i = BN_DIGITS.indexOf(ch);
     return i >= 0 ? LATIN_DIGITS[i] : ch;
   }).join('');
@@ -466,27 +579,51 @@ function incomeTax(monthlyIncome: number): number {
 
 const DESH_API_BASE = (process.env.DESH_API_BASE_URL || 'https://deshapi.riadul.com').replace(/\/$/, '');
 
-async function deshCached<T>(key: string, ttlMs: number, fetcher: () => Promise<T>): Promise<T | null> {
+/** Shapes of the Desh API responses we use (all fields optional — the
+ * API may omit them; call sites fall back to ''). */
+interface DeshBank { nameBn?: string; name?: string; code?: string }
+interface DeshBranch { nameBn?: string; name?: string; district?: string; routingNumber?: string }
+interface DeshGold { perVoriBdt?: number; perGramBdt?: number; updatedAt?: string }
+type DeshUnion = string | { nameBn?: string; name?: string };
+function isDeshBankList(v: unknown): v is DeshBank[] {
+  return Array.isArray(v) && v.every(isRecord);
+}
+function isDeshBranchList(v: unknown): v is DeshBranch[] {
+  return Array.isArray(v) && v.every(isRecord);
+}
+function isDeshGold(v: unknown): v is DeshGold {
+  return isRecord(v);
+}
+function isDeshUnionList(v: unknown): v is DeshUnion[] {
+  return Array.isArray(v) && v.every((u) => typeof u === 'string' || isRecord(u));
+}
+
+/** Cached Desh fetch: the cached value is re-validated on read (the store
+ * is plain JSON on disk, so a stale entry could hold any shape). */
+async function deshCached<T>(key: string, ttlMs: number, fetcher: () => Promise<unknown>, validate: (v: unknown) => v is T): Promise<T | null> {
   const store = await loadStore();
-  const hit = store.deshCache[key];
-  if (hit && hit.expiresAt > Date.now()) return hit.value as T;
+  const hit = recordGet(store.deshCache, key);
+  const cached: unknown = hit?.value;
+  if (hit && hit.expiresAt > Date.now() && validate(cached)) return cached;
   try {
-    const value = await fetcher();
-    store.deshCache[key] = { value, expiresAt: Date.now() + ttlMs };
+    const raw: unknown = await fetcher();
+    if (!validate(raw)) return hit && validate(cached) ? cached : null;
+    store.deshCache[key] = { value: raw, expiresAt: Date.now() + ttlMs };
     saveStoreSoon();
-    return value;
+    return raw;
   } catch {
-    return hit ? (hit.value as T) : null;
+    return hit && validate(cached) ? cached : null;
   }
 }
 
-async function deshGet(pathname: string): Promise<any> {
+async function deshGet(pathname: string): Promise<unknown> {
   const res = await fetch(`${DESH_API_BASE}${pathname}`, {
     headers: { 'User-Agent': 'NexusAIStudio/1.0 (Desh API tools; Node)' },
     signal: AbortSignal.timeout(20000),
   });
-  if (!res.ok) throw new Error(`Desh API HTTP ${res.status}`);
-  return res.json();
+  if (!res.ok) throw new Error(`Desh API HTTP ${String(res.status)}`);
+  const data: unknown = await res.json();
+  return data;
 }
 
 // ---------------------------------------------------------------------------
@@ -878,254 +1015,261 @@ function stripCodeFences(text: string): string {
   return t.trim();
 }
 
-async function execGithubPush(args: any): Promise<any> {
-  const filesInput = args.files;
+async function execGithubPush(args: ToolArgs): Promise<ToolResult> {
+  const filesInput: unknown = args.files;
   if (!Array.isArray(filesInput) || !filesInput.length) {
     return { error: 'github_push needs files: [{repoPath, content}].' };
   }
-  const files = filesInput.map((f: any) => ({
-    repoPath: String(f.repoPath || ''),
-    content: String(f.content ?? ''),
-    isBinary: Boolean(f.isBinary),
-  }));
+  const files = filesInput.map((f) => {
+    const rec: Record<string, unknown> = isRecord(f) ? f : {};
+    return {
+      repoPath: toolString(rec.repoPath),
+      content: toolString(rec.content),
+      isBinary: Boolean(rec.isBinary),
+    };
+  });
   try {
     const result = await pushFilesToGitHub({
-      owner: args.owner || undefined,
-      repo: String(args.repo || ''),
-      branch: args.branch || 'main',
-      message: String(args.message || 'Update from Nexus AI Studio'),
+      owner: toolString(args.owner) || undefined,
+      repo: toolString(args.repo, ''),
+      branch: toolString(args.branch, 'main'),
+      message: toolString(args.message, 'Update from Nexus AI Studio'),
       files,
       isPrivate: Boolean(args.isPrivate),
     });
-    return { success: true, message: `Pushed ${result.filesPushed} file(s): ${result.commitUrl}` };
-  } catch (err: any) {
-    return { error: err.message || String(err) };
+    return { success: true, message: `Pushed ${String(result.filesPushed)} file(s): ${result.commitUrl}` };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
   }
 }
 
-async function execGithubCreateRepo(args: any): Promise<any> {
-  const name = String(args.name || '').trim();
+async function execGithubCreateRepo(args: ToolArgs): Promise<ToolResult> {
+  const name = toolString(args.name, '').trim();
   if (!name || /[/\s]/.test(name)) return { error: 'Repository name must not contain "/" or spaces.' };
   try {
     const token = await resolveGitHubToken();
     const octokit = new Octokit({ auth: token });
     const { data } = await octokit.rest.repos.createForAuthenticatedUser({
       name,
-      description: args.description || 'Built with Nexus AI Studio',
+      description: typeof args.description === 'string' && args.description ? args.description : 'Built with Nexus AI Studio',
       private: Boolean(args.private),
       auto_init: false,
     });
     return { success: true, message: `Created repository ${data.full_name}: ${data.html_url}` };
-  } catch (err: any) {
-    if (err?.status === 403 || err?.status === 404) {
+  } catch (err: unknown) {
+    if (errStatus(err) === 403 || errStatus(err) === 404) {
       return { error: 'GitHub App installation tokens cannot create repos — use a PAT with repo scope (connect GitHub with a PAT, or set GITHUB_TOKEN).' };
     }
-    return { error: err.message || String(err) };
+    return { error: errMsg(err) };
   }
 }
 
-async function execGithubRepos(args: any): Promise<any> {
+async function execGithubRepos(args: ToolArgs): Promise<ToolResult> {
   try {
     const octokit = await githubClient();
     if (args.username) {
-      const { data } = await octokit.rest.repos.listForUser({ username: String(args.username), per_page: 30, sort: 'updated' });
-      if (!data.length) return { success: true, message: `No public repos for ${args.username}.` };
-      return { success: true, message: data.map((r: any) => `• ${r.full_name} — ${r.description || ''}`).join('\n') };
+      const { data } = await octokit.rest.repos.listForUser({ username: toolString(args.username), per_page: 30, sort: 'updated' });
+      if (!data.length) return { success: true, message: `No public repos for ${toolString(args.username)}.` };
+      return { success: true, message: data.map((r) => `• ${r.full_name} — ${r.description || ''}`).join('\n') };
     }
     const token = await resolveGitHubToken().catch(() => '');
     if (!token) return { error: 'GitHub is not connected. Connect GitHub once in the UI or set GITHUB_TOKEN.' };
     const { data } = await octokit.rest.repos.listForAuthenticatedUser({ per_page: 30, sort: 'updated' });
     if (!data.length) return { success: true, message: 'No repos yet.' };
-    return { success: true, message: data.map((r: any) => `• ${r.full_name} — ${r.description || ''}`).join('\n') };
-  } catch (err: any) {
-    return { error: err.message || String(err) };
+    return { success: true, message: data.map((r) => `• ${r.full_name} — ${r.description || ''}`).join('\n') };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
   }
 }
 
-async function execGithubFile(args: any): Promise<any> {
+async function execGithubFile(args: ToolArgs): Promise<ToolResult> {
   try {
     const octokit = await githubClient();
     const { data } = await octokit.rest.repos.getContent({
-      owner: String(args.owner), repo: String(args.repo), path: String(args.path),
+      owner: toolString(args.owner), repo: toolString(args.repo), path: toolString(args.path),
     });
     if (Array.isArray(data) || data.type !== 'file') return { error: 'That path is not a file.' };
-    const content = Buffer.from((data as any).content.replace(/\n/g, ''), 'base64').toString('utf-8');
+    const content = Buffer.from(data.content.replace(/\n/g, ''), 'base64').toString('utf-8');
     return { success: true, message: cap(content) };
-  } catch (err: any) {
-    return { error: err.status === 404 ? 'File not found.' : err.message || String(err) };
+  } catch (err: unknown) {
+    return { error: errStatus(err) === 404 ? 'File not found.' : errMsg(err) };
   }
 }
 
-async function execGithubIssues(args: any, kind: 'issues' | 'prs'): Promise<any> {
+async function execGithubIssues(args: ToolArgs, kind: 'issues' | 'prs'): Promise<ToolResult> {
   try {
     const octokit = await githubClient();
     const path = kind === 'issues' ? octokit.rest.issues.listForRepo : octokit.rest.pulls.list;
-    const { data } = await path({ owner: String(args.owner), repo: String(args.repo), state: 'open', per_page: 10 });
+    const { data } = await path({ owner: toolString(args.owner), repo: toolString(args.repo), state: 'open', per_page: 10 });
     if (!data.length) return { success: true, message: `No open ${kind}.` };
-    return { success: true, message: data.map((i: any) => `• #${i.number} ${i.title}`).join('\n') };
-  } catch (err: any) {
-    return { error: err.message || String(err) };
+    return { success: true, message: data.map((i) => `• #${String(i.number)} ${i.title}`).join('\n') };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
   }
 }
 
-async function execGithubCreateIssue(args: any): Promise<any> {
+async function execGithubCreateIssue(args: ToolArgs): Promise<ToolResult> {
   try {
     const token = await resolveGitHubToken();
     const octokit = new Octokit({ auth: token });
     const { data } = await octokit.rest.issues.create({
-      owner: String(args.owner), repo: String(args.repo),
-      title: String(args.title), body: args.body ? String(args.body) : undefined,
+      owner: toolString(args.owner), repo: toolString(args.repo),
+      title: toolString(args.title), body: args.body ? toolString(args.body) : undefined,
     });
-    return { success: true, message: `Issue created: #${data.number} — ${data.html_url}` };
-  } catch (err: any) {
-    return { error: err.message || String(err) };
+    return { success: true, message: `Issue created: #${String(data.number)} — ${data.html_url}` };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
   }
 }
 
-async function execGithubCreatePr(args: any): Promise<any> {
+async function execGithubCreatePr(args: ToolArgs): Promise<ToolResult> {
   try {
     const token = await resolveGitHubToken();
     const octokit = new Octokit({ auth: token });
     const { data } = await octokit.rest.pulls.create({
-      owner: String(args.owner), repo: String(args.repo),
-      title: String(args.title), body: args.body ? String(args.body) : undefined,
-      head: String(args.head), base: String(args.base || 'main'),
+      owner: toolString(args.owner), repo: toolString(args.repo),
+      title: toolString(args.title), body: args.body ? toolString(args.body) : undefined,
+      head: toolString(args.head), base: toolString(args.base, 'main'),
     });
     return { success: true, message: `Created pull request: ${data.html_url}` };
-  } catch (err: any) {
-    return { error: err.message || String(err) };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
   }
 }
 
-async function execGithubPullRequest(args: any): Promise<any> {
+async function execGithubPullRequest(args: ToolArgs): Promise<ToolResult> {
   try {
-    const action = String(args.action || 'list');
+    const action = toolString(args.action, 'list');
     const octokit = action === 'list' ? await githubClient() : new Octokit({ auth: await resolveGitHubToken() });
-    const owner = String(args.owner);
-    const repo = String(args.repo);
+    const owner = toolString(args.owner);
+    const repo = toolString(args.repo);
     if (action === 'create') {
       const { data } = await octokit.rest.pulls.create({
         owner, repo,
-        title: String(args.title), body: args.body ? String(args.body) : undefined,
-        head: String(args.head), base: String(args.base || 'main'),
+        title: toolString(args.title), body: args.body ? toolString(args.body) : undefined,
+        head: toolString(args.head), base: toolString(args.base, 'main'),
       });
       return { success: true, message: `Created pull request: ${data.html_url}` };
     }
     const { data } = await octokit.rest.pulls.list({ owner, repo, state: 'open', per_page: 10 });
     if (!data.length) return { success: true, message: 'No open pull requests.' };
-    return { success: true, message: data.map((p: any) => `• #${p.number} ${p.title} (${p.head.ref} → ${p.base.ref})`).join('\n') };
-  } catch (err: any) {
-    return { error: err.message || String(err) };
+    return { success: true, message: data.map((p) => `• #${String(p.number)} ${p.title} (${p.head.ref} → ${p.base.ref})`).join('\n') };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
   }
 }
 
-async function execGithubIssuesUnified(args: any): Promise<any> {
-  const action = String(args.action || 'list');
+async function execGithubIssuesUnified(args: ToolArgs): Promise<ToolResult> {
+  const action = toolString(args.action, 'list');
   try {
-    if (action === 'create') return execGithubCreateIssue(args);
+    if (action === 'create') return await execGithubCreateIssue(args);
     if (action === 'comment') {
       const token = await resolveGitHubToken();
       const octokit = new Octokit({ auth: token });
       if (!args.number) return { error: 'number is required to comment on an issue.' };
       if (!args.body) return { error: 'body is required for a comment.' };
       const { data } = await octokit.rest.issues.createComment({
-        owner: String(args.owner), repo: String(args.repo),
-        issue_number: Number(args.number), body: String(args.body),
+        owner: toolString(args.owner), repo: toolString(args.repo),
+        issue_number: Number(args.number), body: toolString(args.body),
       });
       return { success: true, message: `Comment added: ${data.html_url}` };
     }
-    return execGithubIssues(args, 'issues');
-  } catch (err: any) {
-    return { error: err.message || String(err) };
+    return await execGithubIssues(args, 'issues');
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
   }
 }
 
-async function execGithubActions(args: any): Promise<any> {
+async function execGithubActions(args: ToolArgs): Promise<ToolResult> {
   try {
-    const action = String(args.action || 'list_runs');
-    const owner = String(args.owner);
-    const repo = String(args.repo);
+    const action = toolString(args.action, 'list_runs');
+    const owner = toolString(args.owner);
+    const repo = toolString(args.repo);
     if (action === 'trigger') {
-      const workflow = String(args.workflow || '');
+      const workflow = toolString(args.workflow, '');
       if (!workflow) return { error: 'workflow is required to trigger a run (e.g. "ci.yml").' };
+      const ref = typeof args.ref === 'string' && args.ref ? args.ref : 'main';
       const token = await resolveGitHubToken();
       const octokit = new Octokit({ auth: token });
-      await octokit.rest.actions.createWorkflowDispatch({ owner, repo, workflow_id: workflow, ref: String(args.ref || 'main') });
-      return { success: true, message: `Triggered workflow ${workflow} on ${args.ref || 'main'}. Check github_actions list_runs in a minute for the result.` };
+      await octokit.rest.actions.createWorkflowDispatch({ owner, repo, workflow_id: workflow, ref });
+      return { success: true, message: `Triggered workflow ${workflow} on ${ref}. Check github_actions list_runs in a minute for the result.` };
     }
     const octokit = await githubClient();
     const { data } = await octokit.rest.actions.listWorkflowRunsForRepo({
       owner, repo, per_page: 5,
-      ...(args.branch ? { branch: String(args.branch) } : {}),
+      ...(args.branch ? { branch: toolString(args.branch) } : {}),
     });
     if (!data.workflow_runs.length) return { success: true, message: 'No workflow runs found.' };
-    return { success: true, message: data.workflow_runs.map((r: any) => `• ${r.name} #${r.run_number} — ${r.status}${r.conclusion ? ` / ${r.conclusion}` : ''} (${r.head_branch}) ${r.html_url}`).join('\n') };
-  } catch (err: any) {
-    return { error: err.message || String(err) };
+    return { success: true, message: data.workflow_runs.map((r) => `• ${(r.name ?? '')} #${String(r.run_number)} — ${(r.status ?? '')}${r.conclusion ? ` / ${r.conclusion}` : ''} (${(r.head_branch ?? '')}) ${r.html_url}`).join('\n') };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
   }
 }
 
-async function execGithubRelease(args: any): Promise<any> {
+async function execGithubRelease(args: ToolArgs): Promise<ToolResult> {
   try {
     const token = await resolveGitHubToken();
     const octokit = new Octokit({ auth: token });
-    const owner = String(args.owner);
-    const repo = String(args.repo);
-    const tag = String(args.tag);
+    const owner = toolString(args.owner);
+    const repo = toolString(args.repo);
+    const tag = toolString(args.tag);
     const { data: rel } = await octokit.rest.repos.createRelease({
       owner, repo, tag_name: tag,
-      name: args.name ? String(args.name) : tag,
-      body: args.body ? String(args.body) : undefined,
+      name: args.name ? toolString(args.name) : tag,
+      body: args.body ? toolString(args.body) : undefined,
     });
     let assetMsg = '';
     if (args.assetPath) {
-      const filePath = path.resolve(process.cwd(), String(args.assetPath));
+      const filePath = path.resolve(process.cwd(), toolString(args.assetPath));
       if (!filePath.startsWith(path.resolve(process.cwd()))) return { error: 'assetPath must be inside the workspace.' };
       const buf = await fs.readFile(filePath);
       if (buf.length > 100 * 1024 * 1024) return { error: 'Asset is too large (100 MB cap for uploads through this tool).' };
-      const assetName = String(args.assetName || path.basename(filePath));
+      const assetName = toolString(args.assetName, path.basename(filePath));
+      // Octokit's generated types declare this binary body as `string`
+      // (OpenAPI: application/octet-stream), but the endpoint needs the
+      // raw bytes and fetch accepts a Buffer as the body — the cast only
+      // bridges that typing gap; the value sent is unchanged.
       const up = await octokit.rest.repos.uploadReleaseAsset({
         owner, repo, release_id: rel.id,
         name: assetName,
-        data: buf as any,
+        data: buf as unknown as string,
         headers: { 'content-type': 'application/octet-stream', 'content-length': String(buf.length) },
       });
-      assetMsg = ` Asset uploaded: ${up.data?.browser_download_url || assetName}`;
+      assetMsg = ` Asset uploaded: ${up.data.browser_download_url || assetName}`;
     }
     return { success: true, message: `Release published: ${rel.html_url}${assetMsg}` };
-  } catch (err: any) {
-    return { error: err.message || String(err) };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
   }
 }
 
-async function execGithubCodeSearch(args: any): Promise<any> {
+async function execGithubCodeSearch(args: ToolArgs): Promise<ToolResult> {
   try {
     const octokit = await githubClient();
-    let q = String(args.query || '').trim();
+    let q = toolString(args.query, '').trim();
     if (!q) return { error: 'query is required.' };
-    if (args.repo) q += ` repo:${String(args.repo)}`;
+    if (args.repo) q += ` repo:${toolString(args.repo)}`;
     const { data } = await octokit.rest.search.code({ q, per_page: 5 });
     if (!data.items.length) return { success: true, message: 'No code matches found.' };
-    return { success: true, message: data.items.map((i: any) => `• ${i.repository.full_name} — ${i.path}\n  ${i.html_url}`).join('\n') };
-  } catch (err: any) {
-    return { error: err.message || String(err) };
+    return { success: true, message: data.items.map((i) => `• ${i.repository.full_name} — ${i.path}\n  ${i.html_url}`).join('\n') };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
   }
 }
 
-async function execGithubImport(args: any, execCtx?: { sessionId?: string }): Promise<any> {
-  const repoUrl = String(args.repoUrl || '');
+async function execGithubImport(args: ToolArgs): Promise<ToolResult> {
+  const repoUrl = toolString(args.repoUrl, '');
   let owner: string, repo: string;
-  try { ({ owner, repo } = parseOwnerRepo(repoUrl)); } catch (err: any) { return { error: err.message }; }
+  try { ({ owner, repo } = parseOwnerRepo(repoUrl)); } catch (err: unknown) { return { error: errMsg(err) }; }
   try {
     const octokit = await githubClient();
     const { data: repoInfo } = await octokit.rest.repos.get({ owner, repo });
     const branch = repoInfo.default_branch || 'main';
     const { data: tree } = await octokit.rest.git.getTree({ owner, repo, tree_sha: branch, recursive: 'true' });
-    const entries = (tree.tree || []).filter((e: any) => e.type === 'blob');
+    const entries = tree.tree.filter((e) => e.type === 'blob');
     const destDir = path.resolve(process.cwd(), 'projects', `import_${repo}_${Date.now().toString(36)}`);
     await fs.mkdir(destDir, { recursive: true });
-    const BINARY_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'ico', 'bmp', 'pdf', 'zip', 'mp3', 'mp4', 'wav', 'ttf', 'otf', 'woff', 'woff2']);
-    let imported = 0; let totalBytes = 0; const skipped: string[] = []; const importedFiles: string[] = [];
+        let imported = 0; let totalBytes = 0; const skipped: string[] = []; const importedFiles: string[] = [];
     for (const entry of entries.slice(0, 200)) {
       const p = entry.path || '';
       if (p.startsWith('.git/') || p.includes('node_modules/')) { skipped.push(p); continue; }
@@ -1135,9 +1279,8 @@ async function execGithubImport(args: any, execCtx?: { sessionId?: string }): Pr
       if (!clean) { skipped.push(p); continue; }
       try {
         const { data } = await octokit.rest.repos.getContent({ owner, repo, path: p, ref: branch });
-        if (Array.isArray(data) || data.type !== 'file' || !(data as any).content) { skipped.push(p); continue; }
-        const ext = p.split('.').pop()?.toLowerCase() || '';
-        const buf = Buffer.from((data as any).content.replace(/\n/g, ''), 'base64');
+        if (Array.isArray(data) || data.type !== 'file' || !data.content) { skipped.push(p); continue; }
+        const buf = Buffer.from(data.content.replace(/\n/g, ''), 'base64');
         const abs = path.join(destDir, clean);
         await fs.mkdir(path.dirname(abs), { recursive: true });
         await fs.writeFile(abs, buf);
@@ -1151,18 +1294,18 @@ async function execGithubImport(args: any, execCtx?: { sessionId?: string }): Pr
     const interesting = importedFiles.filter((f) => /^(README|package\.json|index\.html|src\/index|main\.|app\.|vite\.config|tsconfig)/i.test(f)).slice(0, 10);
     return {
       success: true,
-      message: `Imported ${owner}/${repo} (@${branch}, ${imported} file(s)) into ${path.relative(process.cwd(), destDir)}/. ` +
+      message: `Imported ${owner}/${repo} (@${branch}, ${String(imported)} file(s)) into ${path.relative(process.cwd(), destDir)}/. ` +
         (interesting.length ? `Entry points: ${interesting.join(', ')}. ` : '') +
-        (skipped.length ? `Skipped ${skipped.length} file(s) (binary/large/git). ` : '') +
+        (skipped.length ? `Skipped ${String(skipped.length)} file(s) (binary/large/git). ` : '') +
         `Work on it with the file tools (read_file / write_to_file / replace_file_content).`,
     };
-  } catch (err: any) {
-    return { error: err.status === 404 ? `Repo ${owner}/${repo} not found (or private).` : err.message || String(err) };
+  } catch (err: unknown) {
+    return { error: errStatus(err) === 404 ? `Repo ${owner}/${repo} not found (or private).` : errMsg(err) };
   }
 }
 
-async function execBuildPage(args: any): Promise<any> {
-  const description = String(args.description || '').trim();
+async function execBuildPage(args: ToolArgs): Promise<ToolResult> {
+  const description = toolString(args.description, '').trim();
   if (!description) return { error: 'build_page needs a description.' };
   try {
     const { text, model } = await chatOnce({
@@ -1174,18 +1317,18 @@ async function execBuildPage(args: any): Promise<any> {
     });
     const html = stripCodeFences(text);
     if (!/<html/i.test(html)) return { error: `The model did not return a complete HTML page (model: ${model}). Try again with a clearer description.` };
-    const fileName = `page-${Date.now()}.html`;
+    const fileName = `page-${String(Date.now())}.html`;
     const abs = path.resolve(process.cwd(), 'projects', fileName);
     await fs.mkdir(path.dirname(abs), { recursive: true });
     await fs.writeFile(abs, html, 'utf-8');
     return { success: true, message: `Page built with ${model}: /projects/${fileName} — preview it at /projects/${fileName} and download from the preview.` };
-  } catch (err: any) {
-    return { error: err.message || String(err) };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
   }
 }
 
-async function execBoltActions(args: any, execCtx?: { sessionId?: string }): Promise<any> {
-  const artifact = String(args.artifact || '').trim();
+async function execBoltActions(args: ToolArgs, execCtx?: { sessionId?: string }): Promise<ToolResult> {
+  const artifact = toolString(args.artifact, '').trim();
   if (!artifact) return { error: 'bolt_actions needs the <boltArtifact>…</boltArtifact> text.' };
   if (artifact.length > 500 * 1024) return { error: 'Artifact too large (500 KB cap).' };
   const sessionId = typeof args.sessionId === 'string' && args.sessionId
@@ -1204,15 +1347,15 @@ async function execBoltActions(args: any, execCtx?: { sessionId?: string }): Pro
   const states = await runner.runAll(actions);
   const lines = states.map((s) => {
     const label = s.action.type === 'file'
-      ? `file ${(s.action as { filePath?: string }).filePath || ''}`
+      ? `file ${s.action.filePath || ''}`
       : s.action.type;
     if (s.status === 'complete') {
       const extra = s.action.type === 'start' && s.result
-        ? ` -> preview ${(s.result as { previewUrl: string }).previewUrl}`
+        ? ` -> preview ${recordString(s.result, 'previewUrl') || ''}`
         : s.action.type === 'build' && s.result
-          ? ` (${(s.result as { files: number }).files} files)`
+          ? ` (${String(recordNumber(s.result, 'files') ?? 0)} files)`
           : s.action.type === 'file' && s.result
-            ? ` (${(s.result as { bytes: number }).bytes} bytes)`
+            ? ` (${String(recordNumber(s.result, 'bytes') ?? 0)} bytes)`
             : '';
       return `• ${label}: done${extra}`;
     }
@@ -1222,13 +1365,13 @@ async function execBoltActions(args: any, execCtx?: { sessionId?: string }): Pro
   const wrote = states.filter((s) => s.status === 'complete' && s.action.type === 'file').length;
   return {
     success: failed === 0,
-    message: `Bolt artifact: ${states.length} action(s), ${states.filter((s) => s.status === 'complete').length} done, ${failed} failed. ${wrote} file(s) written to ${path.relative(process.cwd(), runner.getProjectDir()) || 'projects/'}.`
+    message: `Bolt artifact: ${String(states.length)} action(s), ${String(states.filter((s) => s.status === 'complete').length)} done, ${String(failed)} failed. ${String(wrote)} file(s) written to ${path.relative(process.cwd(), runner.getProjectDir()) || 'projects/'}.`
       + (failed > 0 ? ' Refused actions (shell/supabase) are listed below — they were not executed.' : '')
       + '\n' + lines.join('\n'),
     actions: states.map((s) => ({
       type: s.action.type,
       status: s.status,
-      filePath: s.action.type === 'file' ? (s.action as { filePath?: string }).filePath : undefined,
+      filePath: s.action.type === 'file' ? s.action.filePath : undefined,
       error: s.error,
       result: s.result,
       normalized: normalizeBoltAction(s.action).kind,
@@ -1237,17 +1380,17 @@ async function execBoltActions(args: any, execCtx?: { sessionId?: string }): Pro
   };
 }
 
-async function execBuildSite(args: any): Promise<any> {
+async function execBuildSite(args: ToolArgs): Promise<ToolResult> {
   if (!isWorkerConfigured()) {
     return { error: 'build_site needs the browser worker (BROWSER_WORKER_URL + BROWSER_WORKER_KEY).' };
   }
-  const builder = String(args.builder || '').toLowerCase();
+  const builder = toolString(args.builder, '').toLowerCase();
   if (builder !== 'aistudio' && builder !== 'lovable') {
     return { error: 'build_site builder must be "aistudio" or "lovable".' };
   }
-  const prompt = String(args.prompt || '').trim();
+  const prompt = toolString(args.prompt, '').trim();
   if (!prompt) return { error: 'build_site needs a prompt.' };
-  const projectName = (String(args.projectName || 'nexus-site') || 'nexus-site').replace(/[^A-Za-z0-9-_]/g, '-');
+  const projectName = (toolString(args.projectName, 'nexus-site') || 'nexus-site').replace(/[^A-Za-z0-9-_]/g, '-');
   const siteUrl = builder === 'aistudio' ? 'https://aistudio.google.com/' : 'https://lovable.dev';
   const task = builder === 'aistudio'
     ? `Open ${siteUrl}. If a Google sign-in page appears and nobody is signed in, stop and reply exactly LOGIN_REQUIRED. Create a new app build named "${projectName}" with this prompt: ${prompt}. Wait for the build to finish (up to 10 minutes). If a free-quota or limit error appears, reply exactly LIMIT_REACHED. When the build is done, download the project ZIP. End your summary with DOWNLOAD: <download URL or file path, or NONE> and FILES: <number of files>.`
@@ -1267,28 +1410,28 @@ async function execBuildSite(args: any): Promise<any> {
     }
     // Download the ZIP through the worker (≤8 MB) and import it.
     const job = await runBrowseJob({ type: 'download', url: dlMatch[1] });
-    let payload: any = null;
+    let payload: unknown = null;
     try { payload = JSON.parse(job.result || ''); } catch { /* not JSON */ }
-    const b64 = payload?.base64;
+    const b64 = recordString(payload, 'base64');
     if (!b64) return { success: true, message: `Build done (${filesMatch?.[1] || '?'} files) but the ZIP download failed: ${job.error || 'no file returned'}. Download URL was: ${dlMatch[1]}` };
     const zip = new AdmZip(Buffer.from(b64, 'base64'));
     const destDir = path.resolve(process.cwd(), 'projects', projectName);
     await fs.mkdir(destDir, { recursive: true });
     zip.extractAllTo(destDir, true);
     const entries = zip.getEntries().map((e) => e.entryName).slice(0, 20);
-    return { success: true, message: `Site built: ${path.relative(process.cwd(), destDir)}/ (${filesMatch?.[1] || entries.length} file(s)). Files: ${entries.join(', ')}. Preview it at /projects/${projectName}/index.html.` };
-  } catch (err: any) {
-    return { error: err.message || String(err) };
+    return { success: true, message: `Site built: ${path.relative(process.cwd(), destDir)}/ (${String(filesMatch?.[1] || entries.length)} file(s)). Files: ${entries.join(', ')}. Preview it at /projects/${projectName}/index.html.` };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
   }
 }
 
-async function execDeploySite(args: any): Promise<any> {
-  const repo = String(args.repo || '').trim();
+async function execDeploySite(args: ToolArgs): Promise<ToolResult> {
+  const repo = toolString(args.repo, '').trim();
   if (!repo) return { error: 'deploy_site needs a repo (owner/repo or a plain name).' };
   const job = await startDeploy({
-    sessionId: args.sessionId ? String(args.sessionId) : undefined,
+    sessionId: args.sessionId ? toolString(args.sessionId) : undefined,
     repo,
-    branch: args.branch ? String(args.branch) : 'main',
+    branch: args.branch ? toolString(args.branch) : 'main',
     commitMessage: 'Deploy site from Nexus AI Studio',
   });
   // L6: return immediately with the job id — do NOT block the turn polling
@@ -1299,67 +1442,83 @@ async function execDeploySite(args: any): Promise<any> {
   return { success: true, message: `Deploy started (job ${job.id}). The Deploy button in the UI polls live status — the site goes live once the job reaches 'live'.` };
 }
 
-async function execWebSearch(args: any): Promise<any> {
-  const q = String(args.query || '').trim();
+interface DuckDuckGoResult {
+  AbstractText?: string;
+  AbstractSource?: string;
+  RelatedTopics?: Array<{ Text?: string; FirstURL?: { URL?: string } }>;
+}
+
+async function execWebSearch(args: ToolArgs): Promise<ToolResult> {
+  const q = toolString(args.query, '').trim();
   if (!q) return { error: 'web_search needs a query.' };
   try {
     const res = await fetch(`https://api.duckduckgo.com/?q=${encodeURIComponent(q)}&format=json&no_html=1&skip_disambig=1`, {
       headers: { 'User-Agent': 'NexusAI/1.1' },
       signal: AbortSignal.timeout(15000),
     });
-    const data: any = await res.json();
+    const raw: unknown = await res.json();
+    const data: DuckDuckGoResult = isRecord(raw) ? {
+      AbstractText: recordString(raw, 'AbstractText'),
+      AbstractSource: recordString(raw, 'AbstractSource'),
+      RelatedTopics: Array.isArray(raw.RelatedTopics)
+        ? raw.RelatedTopics.filter(isRecord).map((t) => ({
+            Text: recordString(t, 'Text'),
+            FirstURL: isRecord(t.FirstURL) ? { URL: recordString(t.FirstURL, 'URL') } : undefined,
+          }))
+        : [],
+    } : {};
     const lines: string[] = [`Search: ${q}`];
     if (data.AbstractText) lines.push(`${data.AbstractText}${data.AbstractSource ? ` (${data.AbstractSource})` : ''}`);
-    const topics: any[] = data.RelatedTopics || [];
+    const topics = data.RelatedTopics || [];
     for (const t of topics.slice(0, 5)) {
       if (t.Text) lines.push(`• ${t.Text}${t.FirstURL?.URL ? ` (${t.FirstURL.URL})` : ''}`);
     }
     if (lines.length === 1) return { success: true, message: `No instant answer found for "${q}". Try opening the page in the Browser tab.` };
     return { success: true, message: lines.join('\n') };
-  } catch (err: any) {
-    return { error: `Web search failed: ${err.message || String(err)}` };
+  } catch (err: unknown) {
+    return { error: `Web search failed: ${errMsg(err)}` };
   }
 }
 
-async function execReadPage(args: any): Promise<any> {
-  const url = String(args.url || '').trim();
+async function execReadPage(args: ToolArgs): Promise<ToolResult> {
+  const url = toolString(args.url, '').trim();
   if (!url) return { error: 'read_page needs a url.' };
   try {
     const html = await fetchText(url);
     const text = stripHtmlToText(html);
     if (!text) return { success: true, message: '(Page returned no readable text — it may be JS-rendered; use browse_task instead.)' };
     return { success: true, message: cap(text) };
-  } catch (err: any) {
-    return { error: err.message || String(err) };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
   }
 }
 
-async function execGenerateImage(args: any): Promise<any> {
-  const prompt = String(args.prompt || '').trim().slice(0, 300);
+async function execGenerateImage(args: ToolArgs): Promise<ToolResult> {
+  const prompt = toolString(args.prompt, '').trim().slice(0, 300);
   if (!prompt) return { error: 'generate_image_pollinations needs a prompt.' };
   const width = Math.min(Math.max(Number(args.width) || 512, 64), 1024);
   const height = Math.min(Math.max(Number(args.height) || 512, 64), 1024);
   try {
-    const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=${width}&height=${height}&model=flux&nologo=true`;
+    const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=${String(width)}&height=${String(height)}&model=flux&nologo=true`;
     const res = await fetch(url, {
       headers: { 'User-Agent': 'NexusAI/1.1' },
       signal: AbortSignal.timeout(90000),
     });
-    if (!res.ok) throw new Error(`Pollinations HTTP ${res.status}`);
+    if (!res.ok) throw new Error(`Pollinations HTTP ${String(res.status)}`);
     const buf = Buffer.from(await res.arrayBuffer());
     if (buf.length < 1024) return { error: 'Pollinations returned an empty image. Try a different prompt.' };
-    const fileName = `image-${Date.now()}.png`;
+    const fileName = `image-${String(Date.now())}.png`;
     const dir = path.resolve(process.cwd(), 'public/generated');
     await fs.mkdir(dir, { recursive: true });
     await fs.writeFile(path.join(dir, fileName), buf);
     return { success: true, message: `Image generated: /generated/${fileName} (Pollinations, free, no key).` };
-  } catch (err: any) {
-    return { error: err.message || String(err) };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
   }
 }
 
-async function execFileGrep(args: any): Promise<any> {
-  const query = String(args.query || '').toLowerCase();
+async function execFileGrep(args: ToolArgs): Promise<ToolResult> {
+  const query = toolString(args.query, '').toLowerCase();
   if (!query) return { error: 'file_grep needs a query.' };
   // H2: secret-file guard shared with geminiService (grep_search there).
   // Dynamic import, NOT a static one: geminiService imports nexusTools
@@ -1372,7 +1531,7 @@ async function execFileGrep(args: any): Promise<any> {
   const hits: string[] = [];
   async function walk(dir: string, rel: string) {
     if (hits.length >= 20) return;
-    let entries: any[] = [];
+    let entries: Dirent[] = [];
     try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
     for (const e of entries) {
       if (hits.length >= 20) return;
@@ -1392,7 +1551,7 @@ async function execFileGrep(args: any): Promise<any> {
           const lines = content.split('\n');
           lines.forEach((line, i) => {
             if (hits.length < 20 && line.toLowerCase().includes(query)) {
-              hits.push(`${rel ? `${rel}/` : ''}${e.name}:${i + 1}: ${line.trim().slice(0, 120)}`);
+              hits.push(`${rel ? `${rel}/` : ''}${e.name}:${String(i + 1)}: ${line.trim().slice(0, 120)}`);
             }
           });
         } catch { /* skip unreadable */ }
@@ -1400,27 +1559,27 @@ async function execFileGrep(args: any): Promise<any> {
     }
   }
   await walk(process.cwd(), '');
-  if (!hits.length) return { success: true, message: `No matches for "${args.query}".` };
+  if (!hits.length) return { success: true, message: `No matches for "${toolString(args.query)}".` };
   return { success: true, message: hits.join('\n') };
 }
 
-async function execLocalRag(args: any): Promise<any> {
-  const query = String(args.query || '').trim();
+async function execLocalRag(args: ToolArgs): Promise<ToolResult> {
+  const query = toolString(args.query, '').trim();
   if (!query) return { error: 'local_rag needs a query.' };
   const passages = await collectRagPassages();
   if (!passages.length) return { success: true, message: 'EMPTY_INDEX — the local corpus is empty (no project files or goals yet).' };
   const ranked = rankRag(query, passages, Math.min(Math.max(Number(args.topK) || 5, 1), 10));
   if (!ranked.length) return { success: true, message: `NOT_FOUND — nothing in the local corpus matches "${query}".` };
-  const lines = ranked.map((r, i) => `${i + 1}. [${r.score.toFixed(2)}] [${r.passage.source}]\n   ${r.snippet}`);
+  const lines = ranked.map((r, i) => `${String(i + 1)}. [${r.score.toFixed(2)}] [${r.passage.source}]\n   ${r.snippet}`);
   return { success: true, message: `FOUND:\n${lines.join('\n')}` };
 }
 
-async function execVectorStore(args: any): Promise<any> {
-  const action = String(args.action || '').toLowerCase();
+async function execVectorStore(args: ToolArgs): Promise<ToolResult> {
+  const action = toolString(args.action, '').toLowerCase();
   const store = await loadStore();
   if (action === 'add') {
-    const id = String(args.id || '').trim();
-    const text = String(args.text || '').trim();
+    const id = toolString(args.id, '').trim();
+    const text = toolString(args.text, '').trim();
     if (!id || !text) return { error: 'vector_store add needs id + text.' };
     const embedding = hashEmbed(text);
     const idx = store.vectorStore.findIndex((e) => e.id === id);
@@ -1428,15 +1587,15 @@ async function execVectorStore(args: any): Promise<any> {
     if (idx >= 0) store.vectorStore[idx] = entry;
     else store.vectorStore.push(entry);
     saveStoreSoon();
-    return { success: true, message: `Stored "${id}" (${idx >= 0 ? 'replaced' : 'new'}). Store size: ${store.vectorStore.length}.` };
+    return { success: true, message: `Stored "${id}" (${idx >= 0 ? 'replaced' : 'new'}). Store size: ${String(store.vectorStore.length)}.` };
   }
   if (action === 'search') {
-    const query = String(args.query || '').trim();
+    const query = toolString(args.query, '').trim();
     if (!query) return { error: 'vector_store search needs a query.' };
     // Rebuild from local_rag passages first (Nexus-ai6 behaviour).
     const passages = await collectRagPassages();
     for (const [i, p] of passages.entries()) {
-      const id = `rag:${i}`;
+      const id = `rag:${String(i)}`;
       if (!store.vectorStore.some((e) => e.id === id)) {
         store.vectorStore.push({ id, text: p.text, embedding: hashEmbed(p.text), metadata: { source: p.source } });
       }
@@ -1445,14 +1604,14 @@ async function execVectorStore(args: any): Promise<any> {
     if (!store.vectorStore.length) return { success: true, message: 'Vector store is empty.' };
     const hits = await vectorSearch(query, Math.min(Math.max(Number(args.topK) || 5, 1), 10));
     if (!hits.length) return { success: true, message: 'No hits.' };
-    return { success: true, message: hits.map((h, i) => `${i + 1}. [${h.score.toFixed(2)}] [${h.entry.metadata.source || h.entry.id}]\n   ${h.entry.text.slice(0, 300)}`).join('\n') };
+    return { success: true, message: hits.map((h, i) => `${String(i + 1)}. [${h.score.toFixed(2)}] [${h.entry.metadata.source || h.entry.id}]\n   ${h.entry.text.slice(0, 300)}`).join('\n') };
   }
   if (action === 'list') {
     if (!store.vectorStore.length) return { success: true, message: 'Vector store is empty.' };
-    return { success: true, message: `${store.vectorStore.length} entries:\n${store.vectorStore.slice(0, 20).map((e) => `• ${e.id} — ${e.text.slice(0, 80)}`).join('\n')}` };
+    return { success: true, message: `${String(store.vectorStore.length)} entries:\n${store.vectorStore.slice(0, 20).map((e) => `• ${e.id} — ${e.text.slice(0, 80)}`).join('\n')}` };
   }
   if (action === 'remove') {
-    const id = String(args.id || '').trim();
+    const id = toolString(args.id, '').trim();
     const before = store.vectorStore.length;
     store.vectorStore = store.vectorStore.filter((e) => e.id !== id);
     saveStoreSoon();
@@ -1472,13 +1631,13 @@ function authLabel(auth: string): string {
   return 'OAuth';
 }
 
-async function execPublicApiDiscovery(args: any): Promise<any> {
-  const q = String(args.query || '').trim();
+function execPublicApiDiscovery(args: ToolArgs): ToolResult {
+  const q = toolString(args.query, '').trim();
   const categories = [...new Set(PUBLIC_APIS.map((a) => a.category))].sort();
-  if (!q) return { success: true, message: `API categories (${categories.length}): ${categories.join(', ')}. Give a category or a keyword to search.` };
+  if (!q) return { success: true, message: `API categories (${String(categories.length)}): ${categories.join(', ')}. Give a category or a keyword to search.` };
   if (q.toLowerCase() === 'nokey') {
     const list = PUBLIC_APIS.filter((a) => a.auth === 'none').slice(0, 10);
-    return { success: true, message: `No-key APIs (${PUBLIC_APIS.filter((a) => a.auth === 'none').length} total, showing ${list.length}):\n${list.map((a) => `• ${a.name} — ${a.category} • No key\n  ${a.descriptionBn}\n  ${a.url}`).join('\n')}` };
+    return { success: true, message: `No-key APIs (${String(PUBLIC_APIS.filter((a) => a.auth === 'none').length)} total, showing ${String(list.length)}):\n${list.map((a) => `• ${a.name} — ${a.category} • No key\n  ${a.descriptionBn}\n  ${a.url}`).join('\n')}` };
   }
   const catMatch = categories.find((c) => c.toLowerCase() === q.toLowerCase());
   let results: PublicApiEntry[] = [];
@@ -1491,7 +1650,7 @@ async function execPublicApiDiscovery(args: any): Promise<any> {
   }
   if (!results.length) return { success: true, message: `No APIs found for "${q}".` };
   const shown = results.slice(0, 10);
-  return { success: true, message: `${results.length} result(s)${results.length > 10 ? ` (showing 10)` : ''}:\n${shown.map((a) => `• ${a.name} — ${a.category} • ${authLabel(a.auth)}\n  ${a.descriptionBn}\n  ${a.url}`).join('\n')}\nSnapshot checked Nov 2026 — verify the live API before using it.` };
+  return { success: true, message: `${String(results.length)} result(s)${results.length > 10 ? ` (showing 10)` : ''}:\n${shown.map((a) => `• ${a.name} — ${a.category} • ${authLabel(a.auth)}\n  ${a.descriptionBn}\n  ${a.url}`).join('\n')}\nSnapshot checked Nov 2026 — verify the live API before using it.` };
 }
 
 const NEED_TO_CATEGORY: Array<[RegExp, string]> = [
@@ -1505,8 +1664,8 @@ const NEED_TO_CATEGORY: Array<[RegExp, string]> = [
   [/auth|login|sign|user/i, 'auth'],
 ];
 
-async function execFreeTierDirectory(args: any): Promise<any> {
-  const q = String(args.query || '').trim();
+function execFreeTierDirectory(args: ToolArgs): ToolResult {
+  const q = toolString(args.query, '').trim();
   const note = 'Snapshot checked Nov 2026 — free tiers change; verify the current tier on the provider’s pricing page before choosing.';
   if (!q) {
     const cats = [...new Set(FREE_TIERS.map((s) => s.category))].sort();
@@ -1523,11 +1682,11 @@ async function execFreeTierDirectory(args: any): Promise<any> {
   }
   if (!results.length) return { success: true, message: `No free-tier services found for "${q}".` };
   const shown = results.slice(0, 8);
-  return { success: true, message: `${results.length} result(s)${results.length > 8 ? ' (showing 8)' : ''}:\n${shown.map((s) => `• ${s.name} — ${s.freeTierEn} ${s.needsCard ? 'A card is required.' : 'No card needed.'}\n  ${s.url}`).join('\n')}\n${note}` };
+  return { success: true, message: `${String(results.length)} result(s)${results.length > 8 ? ' (showing 8)' : ''}:\n${shown.map((s) => `• ${s.name} — ${s.freeTierEn} ${s.needsCard ? 'A card is required.' : 'No card needed.'}\n  ${s.url}`).join('\n')}\n${note}` };
 }
 
-async function execDeshApi(args: any): Promise<any> {
-  const raw = String(args.command || '').trim();
+async function execDeshApi(args: ToolArgs): Promise<ToolResult> {
+  const raw = toolString(args.command, '').trim();
   if (!raw) return { error: 'desh_api needs a command, e.g. "divisions", "districts ঢাকা", "number 1250", "tax 30000", "banks", "gold".' };
   const [head, ...rest] = raw.split(/\s+/);
   const tail = rest.join(' ');
@@ -1540,14 +1699,15 @@ async function execDeshApi(args: any): Promise<any> {
     }
     case 'districts': {
       const div = tail || raw;
-      const list = districts[div] || Object.entries(districts).find(([k]) => k.includes(div) || div.includes(k))?.[1];
+      const byName = recordGet(districts, div);
+      const list = byName ?? Object.entries(districts).find(([k]) => k.includes(div) || div.includes(k))?.[1];
       if (!list) return { success: true, message: `Unknown division "${div}". Try: ${Object.keys(districts).join(', ')}.` };
-      return { success: true, message: `Districts of ${div} (${list.length}): ${list.join(', ')}` };
+      return { success: true, message: `Districts of ${div} (${String(list.length)}): ${list.join(', ')}` };
     }
     case 'number': {
       const n = parseInt(toLatinDigits(tail), 10);
       if (!Number.isFinite(n)) return { error: `"number" needs an integer, e.g. "number 1250".` };
-      return { success: true, message: `${n} = ${banglaNumberWords(n)}` };
+      return { success: true, message: `${String(n)} = ${banglaNumberWords(n)}` };
     }
     case 'taka': {
       const amount = parseFloat(toLatinDigits(tail).replace(/,/g, ''));
@@ -1587,31 +1747,31 @@ async function execDeshApi(args: any): Promise<any> {
       return { success: true, message: unicodeToBijoy(tail) };
     }
     case 'banks': {
-      const banks = await deshCached<any[]>('banks', 7 * 24 * 3600 * 1000, () => deshGet('/v1/banks'));
+      const banks = await deshCached<DeshBank[]>('banks', 7 * 24 * 3600 * 1000, () => deshGet('/v1/banks'), isDeshBankList);
       if (!banks) return { success: true, message: 'Bank list is unavailable offline right now (no cached data and the Desh API could not be reached).' };
-      return { success: true, message: `${banks.length} banks:\n${banks.slice(0, 20).map((b: any) => `• ${b.nameBn || b.name} (${b.code || ''})`).join('\n')}${banks.length > 20 ? `\n…${banks.length - 20} more` : ''}` };
+      return { success: true, message: `${String(banks.length)} banks:\n${banks.slice(0, 20).map((b) => `• ${b.nameBn || b.name || ''} (${b.code || ''})`).join('\n')}${banks.length > 20 ? `\n…${String(banks.length - 20)} more` : ''}` };
     }
     case 'branches': {
       const [bankCode, district] = tail.split(/\s+/);
       if (!bankCode) return { error: `"branches" needs a bank code, e.g. "branches dbbl".` };
       const key = `branches:${bankCode}:${district || ''}`;
-      const branches = await deshCached<any[]>(key, 7 * 24 * 3600 * 1000, () =>
-        deshGet(`/v1/banks/${encodeURIComponent(bankCode)}/branches${district ? `?district=${encodeURIComponent(district)}` : ''}`));
+      const branches = await deshCached<DeshBranch[]>(key, 7 * 24 * 3600 * 1000, () =>
+        deshGet(`/v1/banks/${encodeURIComponent(bankCode)}/branches${district ? `?district=${encodeURIComponent(district)}` : ''}`), isDeshBranchList);
       if (!branches) return { success: true, message: 'Branch list is unavailable offline right now.' };
-      return { success: true, message: `${branches.length} branches:\n${branches.slice(0, 15).map((b: any) => `• ${b.nameBn || b.name} — ${b.district || ''}${b.routingNumber ? ` (routing ${b.routingNumber})` : ''}`).join('\n')}${branches.length > 15 ? `\n…${branches.length - 15} more` : ''}` };
+      return { success: true, message: `${String(branches.length)} branches:\n${branches.slice(0, 15).map((b) => `• ${b.nameBn || b.name || ''} — ${b.district || ''}${b.routingNumber ? ` (routing ${b.routingNumber})` : ''}`).join('\n')}${branches.length > 15 ? `\n…${String(branches.length - 15)} more` : ''}` };
     }
     case 'gold': {
-      const gold = await deshCached<any>('gold', 24 * 3600 * 1000, () => deshGet('/v1/gold/prices'));
+      const gold = await deshCached<DeshGold>('gold', 24 * 3600 * 1000, () => deshGet('/v1/gold/prices'), isDeshGold);
       if (!gold) return { success: true, message: 'Gold price is unavailable offline right now (no cached data and the Desh API could not be reached).' };
-      return { success: true, message: `Gold (BAJUS 22k): ৳${Number(gold.perVoriBdt || 0).toLocaleString('en-US')} per vori, ৳${Number(gold.perGramBdt || 0).toLocaleString('en-US')} per gram${gold.updatedAt ? ` (updated ${gold.updatedAt})` : ''}.` };
+      return { success: true, message: `Gold (BAJUS 22k): ৳${(gold.perVoriBdt || 0).toLocaleString('en-US')} per vori, ৳${(gold.perGramBdt || 0).toLocaleString('en-US')} per gram${gold.updatedAt ? ` (updated ${gold.updatedAt})` : ''}.` };
     }
     case 'unions': {
       const upazila = tail.trim();
       if (!upazila) return { error: `"unions" needs an upazila slug, e.g. "unions palashbari".` };
-      const unions = await deshCached<any[]>(`unions:${upazila}`, 7 * 24 * 3600 * 1000, () => deshGet(`/v1/unions?upazila=${encodeURIComponent(upazila)}`));
+      const unions = await deshCached<DeshUnion[]>(`unions:${upazila}`, 7 * 24 * 3600 * 1000, () => deshGet(`/v1/unions?upazila=${encodeURIComponent(upazila)}`), isDeshUnionList);
       if (!unions) return { success: true, message: 'Union list is unavailable offline right now.' };
-      const names = unions.map((u: any) => (typeof u === 'string' ? u : u.nameBn || u.name)).filter(Boolean);
-      return { success: true, message: `Unions of ${upazila} (${names.length}): ${names.join(', ')}` };
+      const names = unions.map((u) => (typeof u === 'string' ? u : u.nameBn || u.name)).filter((n): n is string => typeof n === 'string');
+      return { success: true, message: `Unions of ${upazila} (${String(names.length)}): ${names.join(', ')}` };
     }
     default: {
       // Bare text falls back to a district search, then number words.
@@ -1619,28 +1779,28 @@ async function execDeshApi(args: any): Promise<any> {
       if (list) return { success: true, message: `${raw} is a district of ${list[0]} division.` };
       const n = parseInt(toLatinDigits(raw), 10);
       if (Number.isFinite(n) && String(n) === toLatinDigits(raw).trim()) {
-        return { success: true, message: `${n} = ${banglaNumberWords(n)}` };
+        return { success: true, message: `${String(n)} = ${banglaNumberWords(n)}` };
       }
       return { error: `Unknown desh_api command "${head}". Try: divisions, districts <division>, number <n>, taka <amount>, date <yyyy-mm-dd>, nid <n>, plate <plate>, tax <monthly>, zakat <assets>, bijoy <text>, unicode <text>, banks, branches <code>, gold, unions <upazila>.` };
     }
   }
 }
 
-async function execBrowseTask(args: any): Promise<any> {
+async function execBrowseTask(args: ToolArgs): Promise<ToolResult> {
   try {
-    const text = await runBrowseTask(String(args.task || ''), args.url ? String(args.url) : undefined);
+    const text = await runBrowseTask(toolString(args.task, ''), args.url ? toolString(args.url) : undefined);
     return { success: true, message: text || '(The browser worker returned no text.)' };
-  } catch (err: any) {
-    return { error: err.message || String(err) };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
   }
 }
 
-async function execBrowseJob(args: any, execCtx?: LiveExecCtx): Promise<any> {
+async function execBrowseJob(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   try {
     const result = await runBrowseJob({
-      type: args.type ? String(args.type) : 'read',
-      url: String(args.url || ''),
-      selector: args.selector ? String(args.selector) : undefined,
+      type: args.type ? toolString(args.type) : 'read',
+      url: toolString(args.url, ''),
+      selector: args.selector ? toolString(args.selector) : undefined,
       submit: Boolean(args.submit),
     }, { isCancelled: execCtx?.isCancelled });
     if (['done', 'completed', 'success'].includes(result.status)) {
@@ -1650,14 +1810,14 @@ async function execBrowseJob(args: any, execCtx?: LiveExecCtx): Promise<any> {
       return { success: true, message: `Job ${result.jobId} is paused and needs you (CAPTCHA / login). Solve the challenge in your browser, then call browse_resume with jobId ${result.jobId}.` };
     }
     return { error: `Browse job ${result.status}: ${result.error || 'failed'}` };
-  } catch (err: any) {
-    return { error: err.message || String(err) };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
   }
 }
 
-async function execBrowseVision(args: any): Promise<any> {
-  const url = String(args.url || '').trim();
-  const question = String(args.question || '').trim();
+async function execBrowseVision(args: ToolArgs): Promise<ToolResult> {
+  const url = toolString(args.url, '').trim();
+  const question = toolString(args.question, '').trim();
   if (!url || !question) return { error: 'browse_vision needs url + question.' };
   // 1. Text first.
   let pageText = '';
@@ -1671,10 +1831,10 @@ async function execBrowseVision(args: any): Promise<any> {
     const shot = await getScreenshot(url);
     const byteLen = Math.floor(shot.jpegBase64.length * 0.75);
     if (byteLen > 120 * 1024) {
-      return { success: true, message: `The screenshot is too large for vision (${Math.round(byteLen / 1024)} KB > 120 KB cap), so here is the page text instead:\n${cap(pageText || '(no readable text)')}` };
+      return { success: true, message: `The screenshot is too large for vision (${String(Math.round(byteLen / 1024))} KB > 120 KB cap), so here is the page text instead:\n${cap(pageText || '(no readable text)')}` };
     }
     const visionChain = [...verifyLive(['gemini-3.8-flash', 'gemini-4-hydrogen']), 'auto:smart'];
-    const { text, model } = await chatOnce({
+    const { text } = await chatOnce({
       system: 'You are a vision assistant. Answer the question using ONLY what is visible in the screenshot. If it cannot be answered from the image, say so — never invent an answer.',
       user: question,
       imageBase64: shot.jpegBase64,
@@ -1683,17 +1843,18 @@ async function execBrowseVision(args: any): Promise<any> {
       maxTokens: 2000,
     });
     return { success: true, message: text || '(The vision model returned no answer.)' };
-  } catch (err: any) {
-    return { success: true, message: `Vision failed (${err.message || String(err)}). Page text instead:\n${cap(pageText || '(no readable text)')}` };
+  } catch (err: unknown) {
+    return { success: true, message: `Vision failed (${errMsg(err)}). Page text instead:\n${cap(pageText || '(no readable text)')}` };
   }
 }
 
-async function execBrowseResume(args: any): Promise<any> {
+async function execBrowseResume(args: ToolArgs): Promise<ToolResult> {
+  const jobId = toolString(args.jobId, '');
   try {
-    await resumeBrowseJob(String(args.jobId || ''), []);
-    return { success: true, message: `Resume requested for job ${args.jobId}. Poll its status with browse_job if needed.` };
-  } catch (err: any) {
-    return { error: err.message || String(err) };
+    await resumeBrowseJob(jobId, []);
+    return { success: true, message: `Resume requested for job ${jobId}. Poll its status with browse_job if needed.` };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
   }
 }
 
@@ -1734,7 +1895,7 @@ function liveTabNumber(execCtx: LiveExecCtx | undefined, tab: LiveTab): number {
 
 /** Resolve a `tab` argument: 1-based tab number, or a session id. No arg
  * means the active tab. Returns the tab or a clear error naming the open tabs. */
-function resolveLiveTab(execCtx: LiveExecCtx | undefined, tabArg: any): { tab?: LiveTab; error?: string } {
+function resolveLiveTab(execCtx: LiveExecCtx | undefined, tabArg: unknown): { tab?: LiveTab; error?: string } {
   const tabs = liveTabList(execCtx);
   if (tabs.length === 0) return { error: 'No live browser session yet — call browser_goto with a url first.' };
   if (tabArg === undefined || tabArg === null || tabArg === '') {
@@ -1743,19 +1904,19 @@ function resolveLiveTab(execCtx: LiveExecCtx | undefined, tabArg: any): { tab?: 
   const n = Number(tabArg);
   if (Number.isInteger(n)) {
     if (n >= 1 && n <= tabs.length) return { tab: tabs[n - 1] };
-    return { error: `There is no live browser tab ${n} — ${tabs.length} tab(s) open (${tabs.map((t, i) => `${i + 1}: ${t.url || t.id}`).join(', ')}). Use browser_list_tabs to see them.` };
+    return { error: `There is no live browser tab ${String(n)} — ${String(tabs.length)} tab(s) open (${tabs.map((t, i) => `${String(i + 1)}: ${t.url || t.id}`).join(', ')}). Use browser_list_tabs to see them.` };
   }
-  const byId = tabs.find((t) => t.id === String(tabArg));
+  const byId = tabs.find((t) => t.id === toolString(tabArg));
   if (byId) return { tab: byId };
-  return { error: `No live browser tab "${String(tabArg)}" — ${tabs.length} tab(s) open. Use browser_list_tabs to see them.` };
+  return { error: `No live browser tab "${toolString(tabArg)}" — ${String(tabs.length)} tab(s) open. Use browser_list_tabs to see them.` };
 }
 
 /** Refusing a 5th tab: the pool is full, so the only way forward is for
  * the user to close a tab in the Browser tab first. */
 const POOL_FULL_ERROR = 'The live browser already has 4 tabs open — close a tab in the Browser tab first, then try again.';
 
-async function execBrowserGoto(args: any, execCtx?: LiveExecCtx): Promise<any> {
-  const url = String(args.url || '').trim();
+async function execBrowserGoto(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
+  const url = toolString(args.url, '').trim();
   if (!url) return { error: 'browser_goto needs a url.' };
   const newTab = Boolean(args.new_tab);
   try {
@@ -1767,7 +1928,7 @@ async function execBrowserGoto(args: any, execCtx?: LiveExecCtx): Promise<any> {
       active.url = url;
       if (execCtx) execCtx.liveSessionUrl = url;
       const n = tabs.indexOf(active) + 1;
-      return { success: true, message: `Navigated live browser tab ${n} to ${url}.`, liveSessionId: active.id, liveSessionUrl: url, liveTab: n, liveTabCount: tabs.length };
+      return { success: true, message: `Navigated live browser tab ${String(n)} to ${url}.`, liveSessionId: active.id, liveSessionUrl: url, liveTab: n, liveTabCount: tabs.length };
     }
     // A new tab (first tab, or new_tab=true): the worker pool holds 4.
     if (tabs.length >= MAX_LIVE_TABS) return { error: POOL_FULL_ERROR };
@@ -1775,14 +1936,14 @@ async function execBrowserGoto(args: any, execCtx?: LiveExecCtx): Promise<any> {
     const tab: LiveTab = { id: session.id, url };
     tabs.push(tab);
     setActiveLiveTab(execCtx, tab);
-    return { success: true, message: `Opened ${url} in the live browser (tab ${tabs.length} of ${tabs.length}, session ${session.id}). The user can watch it in the Browser tab — narrate what you do there.`, liveSessionId: session.id, liveSessionUrl: url, liveTab: tabs.length, liveTabCount: tabs.length };
-  } catch (err: any) {
+    return { success: true, message: `Opened ${url} in the live browser (tab ${String(tabs.length)} of ${String(tabs.length)}, session ${session.id}). The user can watch it in the Browser tab — narrate what you do there.`, liveSessionId: session.id, liveSessionUrl: url, liveTab: tabs.length, liveTabCount: tabs.length };
+  } catch (err: unknown) {
     if (isPoolFullError(err)) return { error: POOL_FULL_ERROR };
-    return { error: err.message || String(err) };
+    return { error: errMsg(err) };
   }
 }
 
-async function execBrowserClick(args: any, execCtx?: LiveExecCtx): Promise<any> {
+async function execBrowserClick(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const { tab, error } = resolveLiveTab(execCtx, args.tab);
   if (!tab) return { error };
   const id = tab.id;
@@ -1791,90 +1952,90 @@ async function execBrowserClick(args: any, execCtx?: LiveExecCtx): Promise<any> 
       // Selector clicks must go through the worker's /action endpoint
       // (page.click(selector)); liveInput drops the selector and would
       // click (0,0) instead.
-      await liveAction(id, 'click', { selector: String(args.selector), button: String(args.button || 'left') });
-      return { success: true, message: `Clicked ${args.selector} in live browser tab ${liveTabNumber(execCtx, tab)}.`, liveSessionId: id };
+      await liveAction(id, 'click', { selector: toolString(args.selector), button: toolString(args.button, 'left') });
+      return { success: true, message: `Clicked ${toolString(args.selector)} in live browser tab ${String(liveTabNumber(execCtx, tab))}.`, liveSessionId: id };
     }
     const x = Number(args.x);
     const y = Number(args.y);
     if (!Number.isFinite(x) || !Number.isFinite(y)) return { error: 'browser_click needs x + y viewport coordinates (or a selector).' };
-    await liveInput(id, { type: 'click', x, y, button: String(args.button || 'left') });
-    return { success: true, message: `Clicked (${x}, ${y}) in live browser tab ${liveTabNumber(execCtx, tab)}.`, liveSessionId: id };
-  } catch (err: any) {
-    return { error: err.message || String(err) };
+    await liveInput(id, { type: 'click', x, y, button: toolString(args.button, 'left') });
+    return { success: true, message: `Clicked (${String(x)}, ${String(y)}) in live browser tab ${String(liveTabNumber(execCtx, tab))}.`, liveSessionId: id };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
   }
 }
 
-async function execBrowserType(args: any, execCtx?: LiveExecCtx): Promise<any> {
+async function execBrowserType(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const { tab, error } = resolveLiveTab(execCtx, args.tab);
   if (!tab) return { error };
   const id = tab.id;
-  const text = String(args.text ?? '');
+  const text = toolString(args.text);
   if (!text) return { error: 'browser_type needs text.' };
   try {
     if (args.selector) {
       // Selector typing must go through /action (page.fill(selector));
       // liveInput drops the selector and would type into whatever is
       // focused (or nothing).
-      await liveAction(id, 'type', { selector: String(args.selector), text });
+      await liveAction(id, 'type', { selector: toolString(args.selector), text });
     } else {
       await liveInput(id, { type: 'type', text });
     }
-    return { success: true, message: `Typed ${text.length} chars in live browser tab ${liveTabNumber(execCtx, tab)}.`, liveSessionId: id };
-  } catch (err: any) {
-    return { error: err.message || String(err) };
+    return { success: true, message: `Typed ${String(text.length)} chars in live browser tab ${String(liveTabNumber(execCtx, tab))}.`, liveSessionId: id };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
   }
 }
 
-async function execBrowserPressKey(args: any, execCtx?: LiveExecCtx): Promise<any> {
+async function execBrowserPressKey(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const { tab, error } = resolveLiveTab(execCtx, args.tab);
   if (!tab) return { error };
   const id = tab.id;
-  const key = String(args.key || '').trim();
+  const key = toolString(args.key, '').trim();
   if (!key) return { error: 'browser_press_key needs a key (e.g. "Enter").' };
   try {
     await liveInput(id, { type: 'key', key });
-    return { success: true, message: `Pressed ${key} in live browser tab ${liveTabNumber(execCtx, tab)}.`, liveSessionId: id };
-  } catch (err: any) {
-    return { error: err.message || String(err) };
+    return { success: true, message: `Pressed ${key} in live browser tab ${String(liveTabNumber(execCtx, tab))}.`, liveSessionId: id };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
   }
 }
 
-async function execBrowserScreenshot(args: any, execCtx?: LiveExecCtx): Promise<any> {
+async function execBrowserScreenshot(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const { tab, error } = resolveLiveTab(execCtx, args.tab);
   if (!tab) return { error };
   const id = tab.id;
   try {
     const frame = await getLiveFrame(id);
-    const size = frame.width && frame.height ? ` (${frame.width}x${frame.height})` : '';
-    return { success: true, message: `Captured the current frame of live browser tab ${liveTabNumber(execCtx, tab)}${size} — it is visible in the Browser tab.`, liveSessionId: id };
-  } catch (err: any) {
-    return { error: err.message || String(err) };
+    const size = frame.width && frame.height ? ` (${String(frame.width)}x${String(frame.height)})` : '';
+    return { success: true, message: `Captured the current frame of live browser tab ${String(liveTabNumber(execCtx, tab))}${size} — it is visible in the Browser tab.`, liveSessionId: id };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
   }
 }
 
-async function execBrowserListTabs(_args: any, execCtx?: LiveExecCtx): Promise<any> {
+function execBrowserListTabs(_args: ToolArgs, execCtx?: LiveExecCtx): ToolResult {
   const tabs = liveTabList(execCtx);
   if (tabs.length === 0) return { success: true, message: 'No live browser tabs open yet — call browser_goto with a url to open the first tab (up to 4 tabs at once).' };
-  const lines = tabs.map((t, i) => `${i + 1}. ${t.url || '(blank page)'}${t.id === execCtx?.liveSessionId ? ' [active]' : ''} (session ${t.id})`);
-  return { success: true, message: `Live browser tabs (${tabs.length}/4):\n${lines.join('\n')}\nYou drive one tab at a time — pass tab: <number> to any browser_* tool, or browser_goto with new_tab: true to open another.` };
+  const lines = tabs.map((t, i) => `${String(i + 1)}. ${t.url || '(blank page)'}${t.id === execCtx?.liveSessionId ? ' [active]' : ''} (session ${t.id})`);
+  return { success: true, message: `Live browser tabs (${String(tabs.length)}/4):\n${lines.join('\n')}\nYou drive one tab at a time — pass tab: <number> to any browser_* tool, or browser_goto with new_tab: true to open another.` };
 }
 
-async function execGoogle(args: any, kind: string): Promise<any> {
+async function execGoogle(args: ToolArgs, kind: string): Promise<ToolResult> {
   try {
     switch (kind) {
       case 'gmail_list': return { success: true, message: await googleApis.gmailList(Number(args.maxResults) || 5) };
-      case 'gmail_search': return { success: true, message: await googleApis.gmailSearch(String(args.query || '')) };
-      case 'gmail_send': return { success: true, message: await googleApis.gmailSend(String(args.to || ''), String(args.subject || ''), String(args.body || '')) };
-      case 'gmail_draft': return { success: true, message: await googleApis.gmailDraft(String(args.to || ''), String(args.subject || ''), String(args.body || '')) };
+      case 'gmail_search': return { success: true, message: await googleApis.gmailSearch(toolString(args.query, '')) };
+      case 'gmail_send': return { success: true, message: await googleApis.gmailSend(toolString(args.to, ''), toolString(args.subject, ''), toolString(args.body, '')) };
+      case 'gmail_draft': return { success: true, message: await googleApis.gmailDraft(toolString(args.to, ''), toolString(args.subject, ''), toolString(args.body, '')) };
       case 'calendar_list': return { success: true, message: await googleApis.calendarList(Number(args.maxResults) || 5) };
-      case 'calendar_create': return { success: true, message: await googleApis.calendarCreate(String(args.title || ''), String(args.start || ''), String(args.end || '')) };
-      case 'drive_list': return { success: true, message: await googleApis.driveList(String(args.query || '')) };
-      case 'docs_create': return { success: true, message: await googleApis.docsCreate(String(args.title || ''), String(args.text || '')) };
-      case 'docs_read': return { success: true, message: await googleApis.docsRead(String(args.name || '')) };
+      case 'calendar_create': return { success: true, message: await googleApis.calendarCreate(toolString(args.title, ''), toolString(args.start, ''), toolString(args.end, '')) };
+      case 'drive_list': return { success: true, message: await googleApis.driveList(toolString(args.query, '')) };
+      case 'docs_create': return { success: true, message: await googleApis.docsCreate(toolString(args.title, ''), toolString(args.text, '')) };
+      case 'docs_read': return { success: true, message: await googleApis.docsRead(toolString(args.name, '')) };
       default: return { error: `Unknown Google tool ${kind}.` };
     }
-  } catch (err: any) {
-    return { error: err.message || String(err) };
+  } catch (err: unknown) {
+    return { error: errMsg(err) };
   }
 }
 
@@ -1912,11 +2073,11 @@ function parseReminderInput(input: string): { dueAt: Date; message: string } | {
   return { error: 'Use "in 30 minutes :: message" or "at 18:30 :: message".' };
 }
 
-async function execRemind(args: any): Promise<any> {
-  const action = String(args.action || '').toLowerCase();
+async function execRemind(args: ToolArgs): Promise<ToolResult> {
+  const action = toolString(args.action, '').toLowerCase();
   const store = await loadStore();
   if (action === 'add') {
-    const parsed = parseReminderInput(String(args.input || ''));
+    const parsed = parseReminderInput(toolString(args.input, ''));
     if ('error' in parsed) return { error: parsed.error };
     const entry = { id: newId('rem'), message: parsed.message, dueAt: parsed.dueAt.toISOString(), fired: false, createdAt: new Date().toISOString() };
     store.reminders.push(entry);
@@ -1936,13 +2097,13 @@ async function execRemind(args: any): Promise<any> {
   return { error: 'remind action must be add | list | due.' };
 }
 
-async function execGoals(args: any): Promise<any> {
-  const action = String(args.action || '').toLowerCase();
-  const input = String(args.input || '').trim();
+async function execGoals(args: ToolArgs): Promise<ToolResult> {
+  const action = toolString(args.action, '').toLowerCase();
+  const input = toolString(args.input, '').trim();
   const store = await loadStore();
   if (action === 'list') {
     if (!store.goals.length) return { success: true, message: 'No goals yet. Add one with: goals add :: <title>.' };
-    return { success: true, message: store.goals.map((g) => `• ${g.title} — ${g.progress}%`).join('\n') };
+    return { success: true, message: store.goals.map((g) => `• ${g.title} — ${String(g.progress)}%`).join('\n') };
   }
   if (action === 'add') {
     const title = input.replace(/^add\s*::\s*/i, '').trim();
@@ -1962,7 +2123,7 @@ async function execGoals(args: any): Promise<any> {
     goal.progress = Math.min(100, Math.max(0, Number(m[2])));
     goal.updatedAt = new Date().toISOString();
     saveStoreSoon();
-    return { success: true, message: `Goal "${goal.title}" is now ${goal.progress}%.` };
+    return { success: true, message: `Goal "${goal.title}" is now ${String(goal.progress)}%.` };
   }
   return { error: 'goals action must be list | add | progress.' };
 }
@@ -1974,6 +2135,11 @@ function extractPrice(text: string): number | null {
   return Number.isFinite(v) ? v : null;
 }
 
+/** WatchEntry (nexusStore.ts) declares no `lastHit`, but the persisted
+ * store JSON round-trips this extra runtime field, so this local view
+ * names it instead of reaching for `any`. */
+interface WatchEntryWithHit extends WatchEntry { lastHit?: string }
+
 export async function checkWatchNow(watchId: string): Promise<string> {
   const store = await loadStore();
   const w = store.watches.find((x) => x.id === watchId);
@@ -1982,31 +2148,31 @@ export async function checkWatchNow(watchId: string): Promise<string> {
     const text = stripHtmlToText(await fetchText(w.url));
     if (w.kind === 'offer') {
       const hit = w.keyword ? text.toLowerCase().includes(w.keyword.toLowerCase()) : false;
-      w.lastValue = hit ? `keyword "${w.keyword}" found` : 'keyword not found';
-      if (hit) (w as any).lastHit = new Date().toISOString();
+      w.lastValue = hit ? `keyword "${(w.keyword ?? '')}" found` : 'keyword not found';
+      if (hit) (w as WatchEntryWithHit).lastHit = new Date().toISOString();
       saveStoreSoon();
-      return hit ? `Offer watch HIT: "${w.keyword}" appeared on ${w.url}.` : `Offer watch: "${w.keyword}" not found on ${w.url} yet.`;
+      return hit ? `Offer watch HIT: "${(w.keyword ?? '')}" appeared on ${w.url}.` : `Offer watch: "${(w.keyword ?? '')}" not found on ${w.url} yet.`;
     }
     const price = extractPrice(text);
-    w.lastValue = price !== null ? `৳${price}` : 'no price found';
+    w.lastValue = price !== null ? `৳${String(price)}` : 'no price found';
     if (price !== null && w.targetPrice !== undefined && price <= w.targetPrice) {
-      (w as any).lastHit = new Date().toISOString();
+      (w as WatchEntryWithHit).lastHit = new Date().toISOString();
       saveStoreSoon();
-      return `Price watch HIT: ${w.url} is now ৳${price} (target ≤ ৳${w.targetPrice}).`;
+      return `Price watch HIT: ${w.url} is now ৳${String(price)} (target ≤ ৳${String(w.targetPrice)}).`;
     }
     saveStoreSoon();
-    return price !== null ? `Price watch: ${w.url} is ৳${price} (target ≤ ৳${w.targetPrice}).` : `Price watch: no price found on ${w.url}.`;
-  } catch (err: any) {
-    return `Watch check failed: ${err.message || String(err)}`;
+    return price !== null ? `Price watch: ${w.url} is ৳${String(price)} (target ≤ ৳${String(w.targetPrice ?? '')}).` : `Price watch: no price found on ${w.url}.`;
+  } catch (err: unknown) {
+    return `Watch check failed: ${errMsg(err)}`;
   }
 }
 
-async function execScheduledBrowse(args: any): Promise<any> {
-  const action = String(args.action || '').toLowerCase();
+async function execScheduledBrowse(args: ToolArgs): Promise<ToolResult> {
+  const action = toolString(args.action, '').toLowerCase();
   const store = await loadStore();
   if (action === 'add') {
-    const url = String(args.url || '').trim();
-    const kind: 'price' | 'offer' = (String(args.kind || 'offer').toLowerCase() === 'price' ? 'price' : 'offer');
+    const url = toolString(args.url, '').trim();
+    const kind: 'price' | 'offer' = (toolString(args.kind, 'offer').toLowerCase() === 'price' ? 'price' : 'offer');
     if (!url) return { error: 'scheduled_browse add needs a url.' };
     const interval = Math.max(15, Number(args.intervalMinutes) || 60);
     if (kind === 'price' && args.targetPrice === undefined) return { error: 'A price watch needs targetPrice.' };
@@ -2014,23 +2180,23 @@ async function execScheduledBrowse(args: any): Promise<any> {
     const watch = {
       id: newId('watch'), url, kind,
       selector: 'body',
-      keyword: args.keyword ? String(args.keyword) : undefined,
+      keyword: args.keyword ? toolString(args.keyword) : undefined,
       targetPrice: args.targetPrice !== undefined ? Number(args.targetPrice) : undefined,
       intervalMinutes: interval, createdAt: new Date().toISOString(),
     };
     store.watches.push(watch);
     saveStoreSoon();
-    return { success: true, message: `Watch added (${watch.id}): ${kind} on ${url}, every ${interval} min (minimum 15).` };
+    return { success: true, message: `Watch added (${watch.id}): ${kind} on ${url}, every ${String(interval)} min (minimum 15).` };
   }
   if (action === 'list') {
     if (!store.watches.length) return { success: true, message: 'No browse watches. Add one with: scheduled_browse add.' };
     return {
       success: true,
-      message: store.watches.map((w) => `• ${w.id} — ${w.kind} ${w.url} (every ${w.intervalMinutes} min)${w.lastValue ? ` — last: ${w.lastValue}` : ''}${(w as any).lastHit ? ` — HIT at ${(w as any).lastHit}` : ''}`).join('\n'),
+      message: store.watches.map((w) => `• ${w.id} — ${w.kind} ${w.url} (every ${String(w.intervalMinutes)} min)${w.lastValue ? ` — last: ${w.lastValue}` : ''}${(w as WatchEntryWithHit).lastHit ? ` — HIT at ${((w as WatchEntryWithHit).lastHit ?? '')}` : ''}`).join('\n'),
     };
   }
   if (action === 'remove') {
-    const id = String(args.id || '').trim();
+    const id = toolString(args.id, '').trim();
     const before = store.watches.length;
     store.watches = store.watches.filter((w) => w.id !== id);
     saveStoreSoon();
@@ -2063,57 +2229,57 @@ export function wireNexusScheduler(): void {
 // ---------------------------------------------------------------------------
 export async function executeNexusTool(
   name: string,
-  args: any,
+  args: ToolArgs,
   execCtx?: LiveExecCtx,
-): Promise<any> {
+): Promise<ToolResult> {
   try {
     switch (name) {
-      case 'github_push': return execGithubPush(args);
-      case 'github_create_repo': return execGithubCreateRepo(args);
-      case 'github_repos': return execGithubRepos(args);
-      case 'github_file': return execGithubFile(args);
-      case 'github_issues': return execGithubIssuesUnified(args);
-      case 'github_prs': return execGithubIssues(args, 'prs');
-      case 'github_create_issue': return execGithubCreateIssue(args);
-      case 'github_create_pr': return execGithubCreatePr(args);
-      case 'github_pull_request': return execGithubPullRequest(args);
-      case 'github_actions': return execGithubActions(args);
-      case 'github_release': return execGithubRelease(args);
-      case 'github_code_search': return execGithubCodeSearch(args);
-      case 'github_import': return execGithubImport(args, execCtx);
-      case 'build_page': return execBuildPage(args);
-      case 'bolt_actions': return execBoltActions(args, execCtx);
-      case 'build_site': return execBuildSite(args);
-      case 'deploy_site': return execDeploySite(args);
-      case 'web_search': return execWebSearch(args);
-      case 'read_page': return execReadPage(args);
-      case 'generate_image_pollinations': return execGenerateImage(args);
-      case 'file_grep': return execFileGrep(args);
-      case 'local_rag': return execLocalRag(args);
-      case 'vector_store': return execVectorStore(args);
+      case 'github_push': return await execGithubPush(args);
+      case 'github_create_repo': return await execGithubCreateRepo(args);
+      case 'github_repos': return await execGithubRepos(args);
+      case 'github_file': return await execGithubFile(args);
+      case 'github_issues': return await execGithubIssuesUnified(args);
+      case 'github_prs': return await execGithubIssues(args, 'prs');
+      case 'github_create_issue': return await execGithubCreateIssue(args);
+      case 'github_create_pr': return await execGithubCreatePr(args);
+      case 'github_pull_request': return await execGithubPullRequest(args);
+      case 'github_actions': return await execGithubActions(args);
+      case 'github_release': return await execGithubRelease(args);
+      case 'github_code_search': return await execGithubCodeSearch(args);
+      case 'github_import': return await execGithubImport(args);
+      case 'build_page': return await execBuildPage(args);
+      case 'bolt_actions': return await execBoltActions(args, execCtx);
+      case 'build_site': return await execBuildSite(args);
+      case 'deploy_site': return await execDeploySite(args);
+      case 'web_search': return await execWebSearch(args);
+      case 'read_page': return await execReadPage(args);
+      case 'generate_image_pollinations': return await execGenerateImage(args);
+      case 'file_grep': return await execFileGrep(args);
+      case 'local_rag': return await execLocalRag(args);
+      case 'vector_store': return await execVectorStore(args);
       case 'public_api_discovery': return execPublicApiDiscovery(args);
       case 'free_tier_directory': return execFreeTierDirectory(args);
-      case 'desh_api': return execDeshApi(args);
-      case 'browse_task': return execBrowseTask(args);
-      case 'browse_job': return execBrowseJob(args, execCtx);
-      case 'browse_vision': return execBrowseVision(args);
-      case 'browse_resume': return execBrowseResume(args);
-      case 'browser_goto': return execBrowserGoto(args, execCtx);
-      case 'browser_click': return execBrowserClick(args, execCtx);
-      case 'browser_type': return execBrowserType(args, execCtx);
-      case 'browser_press_key': return execBrowserPressKey(args, execCtx);
-      case 'browser_screenshot': return execBrowserScreenshot(args, execCtx);
+      case 'desh_api': return await execDeshApi(args);
+      case 'browse_task': return await execBrowseTask(args);
+      case 'browse_job': return await execBrowseJob(args, execCtx);
+      case 'browse_vision': return await execBrowseVision(args);
+      case 'browse_resume': return await execBrowseResume(args);
+      case 'browser_goto': return await execBrowserGoto(args, execCtx);
+      case 'browser_click': return await execBrowserClick(args, execCtx);
+      case 'browser_type': return await execBrowserType(args, execCtx);
+      case 'browser_press_key': return await execBrowserPressKey(args, execCtx);
+      case 'browser_screenshot': return await execBrowserScreenshot(args, execCtx);
       case 'browser_list_tabs': return execBrowserListTabs(args, execCtx);
       case 'gmail_list': case 'gmail_search': case 'gmail_send': case 'gmail_draft':
       case 'calendar_list': case 'calendar_create':
       case 'drive_list': case 'docs_create': case 'docs_read':
-        return execGoogle(args, name);
-      case 'remind': return execRemind(args);
-      case 'goals': return execGoals(args);
-      case 'scheduled_browse': return execScheduledBrowse(args);
+        return await execGoogle(args, name);
+      case 'remind': return await execRemind(args);
+      case 'goals': return await execGoals(args);
+      case 'scheduled_browse': return await execScheduledBrowse(args);
       default: return { error: `Unknown Nexus tool: ${name}` };
     }
-  } catch (err: any) {
-    return { error: err.message || `Error executing tool ${name}` };
+  } catch (err: unknown) {
+    return { error: errMsg(err) || `Error executing tool ${name}` };
   }
 }
