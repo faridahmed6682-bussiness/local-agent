@@ -404,6 +404,18 @@ actually revokes the OAuth token / deletes the stored token). "Push to GitHub"
 is one click: create the repo if needed + push the current project
 (`github_push` implementation).
 
+**Multi-user:** each browser that pairs with the site gets its own GitHub
+connection. Pairing (`POST /api/auth/pair`) mints a per-browser id
+(`nexus_pair_id` cookie) and that browser's token lives in its own slot
+(Firestore `nexus_users/{uid}/githubTokens/{pairingId}` or
+`data/github-token-{pairingId}.enc.json`); deploys always push with the
+current browser's token — one user's token is never used for another's
+deploy. Browsers paired BEFORE this change have no pairing id and keep
+using the legacy/default token, as do Bearer-only API clients (the app).
+A browser paired after the change must Connect GitHub once in that
+browser. Disconnect deletes only that browser's token (after revoking
+it at GitHub).
+
 ### Deploy button (one click)
 
 Build the current project → push to the GitHub repo → trigger the Render

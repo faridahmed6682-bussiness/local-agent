@@ -375,7 +375,10 @@ export async function readStoredGitHubToken(pairingId?: string | null): Promise<
   // file is the fallback for installs without cloud storage.
   const cloud = await readTokenFromFirestore(pairing);
   if (cloud) return cloud;
-  if (lastTokenReadError) return null;
+  // Read the error via the getter: the module variable is assigned null
+  // just above, so a direct `if (lastTokenReadError)` reads as always
+  // falsy to the type checker even though the awaited read may set it.
+  if (getGitHubTokenReadError()) return null;
   let raw: string;
   try {
     raw = await fs.readFile(tokenFileFor(pairing), 'utf-8');
