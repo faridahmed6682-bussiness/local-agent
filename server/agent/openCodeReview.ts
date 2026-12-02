@@ -1,8 +1,8 @@
 // Alibaba Open Code Review (OCR) — DELEGATION mode only. Report Part 1 #1.
 //
 // Repo: https://github.com/alibaba/open-code-review (Apache-2.0, Go CLI).
-// This is NOT raye-deng/open-code-review (a different project, commercial
-// licence) — that one is never installed or referenced anywhere here.
+// (Alibaba's project — identified by that URL and licence, not by name
+// alone; there are unrelated projects with similar names.)
 //
 // Delegation mode: OCR controls file selection, bundling and rule matching
 // (`ocr delegate preview` + `ocr delegate rule <files...>`); the site's own
@@ -23,8 +23,8 @@
 // than 1.11.1 is refused. Install with `npm i -g @alibaba-group/open-code-review`.
 //
 // No token-ratio claim is made anywhere in this module, its skill, or its
-// tests: the vendor's "~1/9 the tokens of Claude Code review" figure is
-// unverified and must not be asserted.
+// tests: the vendor's token-ratio figure is unverified and must not be
+// asserted.
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 

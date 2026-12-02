@@ -139,8 +139,9 @@ function parseAstGrepJson(stdout: string): AstGrepMatch[] {
   }
   if (!Array.isArray(parsed)) return [];
   const out: AstGrepMatch[] = [];
-  for (const item of parsed as AstGrepJsonMatch[]) {
-    if (typeof item !== 'object' || item === null) continue;
+  for (const raw of parsed as unknown[]) {
+    if (typeof raw !== 'object' || raw === null) continue;
+    const item = raw as AstGrepJsonMatch;
     const file = typeof item.file === 'string' ? item.file : '';
     const start = item.range?.start;
     const line = typeof start?.line === 'number' ? start.line + 1 : 0;
@@ -351,7 +352,7 @@ async function loadProject(
   return { project, scopeDir };
 }
 
-async function snapshotContents(project: TsMorphProject): Promise<Map<string, string>> {
+function snapshotContents(project: TsMorphProject): Map<string, string> {
   const snap = new Map<string, string>();
   for (const sf of project.getSourceFiles()) {
     try {
@@ -395,7 +396,7 @@ function findRenameable(sf: SourceFile, symbol: string): RenameableNode | null {
   );
 }
 
-function countReferences(node: Node): number {
+function countReferences(node: RenameableNode): number {
   try {
     const refs = (node as { findReferencesAsNodes?: () => Node[] }).findReferencesAsNodes?.();
     return refs ? refs.length : 0;
@@ -460,7 +461,7 @@ export async function renameSymbol(opts: {
       return { success: false, error: `No declaration named "${symbol}" was found in ${opts.file} (checked function / class / interface / type alias / enum / variable). Rename the declaration's file, or use ast_grep_rewrite for a syntax-only rename.` };
     }
     const references = countReferences(target);
-    const before = await snapshotContents(project);
+    const before = snapshotContents(project);
     target.rename(newName);
     await project.save();
     const changed = changedFilesSince(project, before);
@@ -523,7 +524,7 @@ export async function moveTsFile(opts: {
     if (!sf) {
       return { success: false, error: `File ${opts.from} is not part of the loaded TypeScript program (it may be excluded by tsconfig).` };
     }
-    const before = await snapshotContents(project);
+    const before = snapshotContents(project);
     await fs.mkdir(path.dirname(toAbs), { recursive: true });
     sf.move(toAbs);
     await project.save();

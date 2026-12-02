@@ -4954,8 +4954,8 @@ export const CODING_SKILLS_REGISTRY: SkillDefinition[] = [
 3. WHEN IT RUNS: the server appends OCR's selection to the reviewer-pass brief automatically when the \`ocr\` CLI is installed. You do not call the CLI yourself in a normal build turn. If you are asked to run a delegation review explicitly, run \`ocr delegate preview\` in the session project directory, then \`ocr delegate rule\` on the files it selected, then review those files yourself against the resolved rules and report findings as file + line + what is wrong.
 4. VERSION FLOOR: refuse any \`ocr\` binary older than 1.11.1 (the September 2026 advisory — rule files could pull host files into the prompt — was fixed in 1.11.1). Check with \`ocr --version\`. The server enforces this floor; if you run it by hand, enforce it too.
 5. ABSENT CLI: when \`ocr\` is not installed, delegation is SKIPPED with a logged reason — never install anything, never fail the build, never block delivery. The normal reviewer pass is the whole review then. Install command for a host that wants it: \`npm i -g @alibaba-group/open-code-review\`.
-6. NEVER CONFUSE IT with raye-deng/open-code-review (a different project, commercial licence) — never install or reference that one.
-7. NEVER ASSERT A TOKEN-RATIO CLAIM: do not say OCR uses a fraction (e.g. one-ninth) of the tokens of another reviewer — that vendor figure is unverified. Say only that deterministic file selection + rule matching keeps the review focused.`
+6. Identify the project by its repo URL (https://github.com/alibaba/open-code-review) and Apache-2.0 licence — there are unrelated projects with similar names; this integration uses only Alibaba's.
+7. NEVER ASSERT A TOKEN-RATIO CLAIM: do not say OCR uses a fraction of the tokens of another reviewer — that vendor figure is unverified. Say only that deterministic file selection + rule matching keeps the review focused.`
   },
   {
     name: 'agent-browser',
