@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Globe, Hand, Bot, X, RefreshCw, AlertTriangle, MousePointerClick, Keyboard, Maximize2, Minimize2, ChevronDown, Plus, CornerDownLeft, Send, StretchHorizontal, ArrowRight, ArrowLeft, RotateCw, Search, ChevronUp, Copy, Check, Upload, Download, ExternalLink, MapPin, Camera, Mic, Bell, BookOpen, Languages, Printer, FileDown, Shield, Smartphone, Monitor, History } from 'lucide-react';
+import { Globe, Hand, Bot, X, RefreshCw, AlertTriangle, MousePointerClick, Keyboard, Maximize2, Minimize2, ChevronDown, ChevronRight, Plus, CornerDownLeft, Send, StretchHorizontal, ArrowRight, ArrowLeft, RotateCw, Search, ChevronUp, Copy, Check, Upload, Download, ExternalLink, MapPin, Camera, Mic, Bell, BookOpen, Languages, Printer, FileDown, Shield, Smartphone, Monitor, History } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { GoogleCookieImport, SiteCookieImport } from './GoogleCookieImport';
 import { loadAddressHistory, recordAddress, type AddressHistoryStore } from '../lib/browserHistory';
@@ -359,6 +359,20 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
   const takenOver = activeTabId ? takenOverById[activeTabId] : false;
 
+  // R2 S05 L-A: the single-row toolbar hides ~half its controls at 360px
+  // with no scroll cue (scrollbar hidden, no fade). Track whether the
+  // row can still scroll right; a fade + chevron at the right edge says
+  // so. Re-checked whenever the row's contents change (tab, history,
+  // downloads, takeover state) and on every scroll.
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
+  const [toolbarCanScrollRight, setToolbarCanScrollRight] = useState(false);
+  const updateToolbarScrollCue = useCallback(() => {
+    const el = toolbarRef.current;
+    if (!el) return;
+    setToolbarCanScrollRight(el.scrollWidth > el.clientWidth + 4 && el.scrollLeft < el.scrollWidth - el.clientWidth - 4);
+  }, []);
+  useEffect(() => { updateToolbarScrollCue(); }, [updateToolbarScrollCue, activeTab, tabs.length, addressHistory.length, downloads.length, takenOver]);
+
   // Phase 3 — one-line transient feedback (upload result, copy
   // failure). Auto-clears after 5 s; the timer is reset per notice.
   const showNotice = useCallback((msg: string): void => {
@@ -447,6 +461,42 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       /* downloads are best-effort — the list keeps its last state */
     }
   }, []);
+
+  // R2 S03 L4: a stale download id used to be a plain <a> to the bytes
+  // route — a 404 there downloads a JSON error blob instead of telling
+  // the user anything. Re-check the live list first; a missing id shows
+  // an honest error and drops the stale row, and a failed check says so
+  // instead of downloading. Only a confirmed-live id navigates, so the
+  // bytes route is never asked for a file that is already gone.
+  const handleDownloadClick = async (e: React.MouseEvent<HTMLAnchorElement>, d: LiveDownloadItem): Promise<void> => {
+    e.preventDefault();
+    if (!activeTab) return;
+    const bytesUrl = `/api/browser/live/downloads/${encodeURIComponent(d.id)}?sessionId=${encodeURIComponent(activeTab.id)}`;
+    try {
+      const res = await fetch(`/api/browser/live/downloads?sessionId=${encodeURIComponent(activeTab.id)}`);
+      const json = (await res.json().catch(() => ({}))) as LiveApiResponse | null;
+      if (!res.ok) {
+        showNotice('Could not check this download — the live session may be gone. Try reopening the tab.');
+        return;
+      }
+      const list: unknown[] = Array.isArray(json?.downloads) ? json.downloads : [];
+      const stillThere = list.some((x) => typeof x === 'object' && x !== null && (x as Record<string, unknown>).id === d.id);
+      if (!stillThere) {
+        showNotice(`“${d.fileName}” is no longer available — the download expired.`);
+        setDownloads((prev) => prev.filter((x) => x.id !== d.id));
+        return;
+      }
+      // Still there — let the phone's browser download it natively.
+      const a = document.createElement('a');
+      a.href = bytesUrl;
+      a.download = d.fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } catch {
+      showNotice('Could not check this download — try again.');
+    }
+  };
 
   // Phase 5 — popups the active tab adopted (worker GET
   // /api/live/:id/popups). Read-only, like history/downloads — the
@@ -1853,6 +1903,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           disabled={starting || tabs.length >= MAX_LIVE_TABS}
           className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-lg transition-colors cursor-pointer flex-shrink-0"
           title={tabs.length >= MAX_LIVE_TABS ? POOL_FULL_MSG : 'Open a new live tab'}
+          aria-label={tabs.length >= MAX_LIVE_TABS ? POOL_FULL_MSG : 'Open a new live tab'}
         >
           <Plus className="w-3.5 h-3.5" />
         </button>
@@ -1862,9 +1913,13 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       {/* Toolbar: URL bar + takeover controls (for the active tab). Hidden in view mode.
           R1 S05 M6: a single horizontally scrollable row below sm — the old
           flex-wrap row grew to 3–4 rows at 360px and squeezed the screencast.
-          The URL input keeps a smaller min-width so the row still fits. */}
+          The URL input keeps a smaller min-width so the row still fits.
+          R2 S05 L-A: the row hides ~half its controls at 360px with no
+          scroll cue, so a right-edge fade + chevron (shown only while the
+          row can still scroll right) says the row scrolls. */}
       {!isViewMode && (
-      <div className="flex items-center gap-1.5 sm:gap-2 px-2 sm:px-3 py-2 border-b border-slate-800 flex-shrink-0 flex-nowrap overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+      <div className="relative flex-shrink-0">
+      <div ref={toolbarRef} onScroll={() => { updateToolbarScrollCue(); }} className="flex items-center gap-1.5 sm:gap-2 px-2 sm:px-3 py-2 border-b border-slate-800 flex-nowrap overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         <Globe className="w-4 h-4 text-slate-400 flex-shrink-0" />
         {/* Phase 2: back / forward / reload — icon-only (no labels), and
             back/forward disabled at the history bounds. The URL bar
@@ -2013,6 +2068,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             disabled={userInputLocked}
             className={cn("p-1.5 rounded-lg transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40", adblockById[activeTab.id] ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white")}
             title={adblockById[activeTab.id] ? 'Ads blocked — tap to allow ads again' : 'Block ads and trackers'}
+            aria-label={adblockById[activeTab.id] ? 'Ads blocked — tap to allow ads again' : 'Block ads and trackers'}
           >
             <Shield className="w-4 h-4" />
           </button>
@@ -2023,6 +2079,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             disabled={userInputLocked}
             className={cn("p-1.5 rounded-lg transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40", viewportMobileById[activeTab.id] ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white")}
             title={viewportMobileById[activeTab.id] ? 'Mobile width (360px) — tap for desktop width' : 'Desktop width (1366px) — tap for mobile width (360px)'}
+            aria-label={viewportMobileById[activeTab.id] ? 'Mobile width (360px) — tap for desktop width' : 'Desktop width (1366px) — tap for mobile width (360px)'}
           >
             {viewportMobileById[activeTab.id] ? <Smartphone className="w-4 h-4" /> : <Monitor className="w-4 h-4" />}
           </button>
@@ -2064,6 +2121,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           disabled={starting || !urlInput.trim()}
           className="p-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg transition-colors cursor-pointer"
           title={activeTab ? 'Go' : 'Start browsing'}
+          aria-label={activeTab ? 'Go' : 'Start browsing'}
         >
           <ArrowRight className="w-4 h-4" />
         </button>
@@ -2104,6 +2162,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             onClick={() => { setFitWidth((v) => !v); }}
             className={cn("p-1.5 rounded-lg transition-colors cursor-pointer", fitWidth ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white")}
             title={fitWidth ? 'Fit screen — show the whole page' : 'Fit width — fill the screen width'}
+            aria-label={fitWidth ? 'Fit screen — show the whole page' : 'Fit width — fill the screen width'}
           >
             <StretchHorizontal className="w-4 h-4" />
           </button>
@@ -2113,10 +2172,17 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             onClick={() => { setIsFullscreen((v) => !v); }}
             className="p-1.5 text-slate-400 hover:text-white rounded-lg transition-colors cursor-pointer"
             title={isFullscreen ? 'Exit fullscreen (Esc)' : 'Fullscreen — fill the whole screen (Esc to exit)'}
+            aria-label={isFullscreen ? 'Exit fullscreen (Esc)' : 'Fullscreen — fill the whole screen (Esc to exit)'}
           >
             {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
           </button>
         )}
+      </div>
+      {toolbarCanScrollRight && (
+        <div className="pointer-events-none absolute right-0 top-0 bottom-0 w-10 bg-gradient-to-l from-[#0b0e14] via-[#0b0e14]/80 to-transparent flex items-center justify-end pr-1" aria-hidden="true">
+          <ChevronRight className="w-4 h-4 text-slate-300" />
+        </div>
+      )}
       </div>
       )}
 
@@ -2202,9 +2268,10 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       )}
 
       {/* Phase 3 — downloads from the active tab. The list refreshes
-          with the history poll (30 s); each file is a plain link to the
-          bytes route, so the phone's browser downloads it natively.
-          Full tab only. */}
+          with the history poll (30 s); each file is checked against the
+          live list on tap first (R2 S03 L4 — a stale id used to download
+          a JSON error blob), then the phone's browser downloads it
+          natively. Full tab only. */}
       {activeTab && downloadsOpen && !isViewMode && (
         <div className="px-3 py-1.5 border-b border-slate-800 flex-shrink-0">
           {downloads.length === 0 ? (
@@ -2217,6 +2284,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                   <a
                     href={`/api/browser/live/downloads/${encodeURIComponent(d.id)}?sessionId=${encodeURIComponent(activeTab.id)}`}
                     download={d.fileName}
+                    onClick={(e) => { void handleDownloadClick(e, d); }}
                     className="flex-1 min-w-0 truncate text-[11px] text-indigo-300 hover:text-indigo-200"
                     title={d.fileName}
                   >
@@ -2357,6 +2425,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               onClick={() => { setFitWidth((v) => !v); }}
               className={cn("p-1 rounded-full transition-colors cursor-pointer", fitWidth ? "bg-indigo-600 text-white" : "text-slate-300 hover:text-white")}
               title={fitWidth ? 'Fit screen — show the whole page' : 'Fit width — fill the screen width'}
+              aria-label={fitWidth ? 'Fit screen — show the whole page' : 'Fit width — fill the screen width'}
             >
               <StretchHorizontal className="w-4 h-4" />
             </button>

@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { Download, Smartphone, Share, MoreVertical, X } from 'lucide-react';
+import { useModalKeyboard } from '../lib/useModalKeyboard';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -12,6 +13,10 @@ export const PWAInstallButton: React.FC = () => {
   const [isInstalled, setIsInstalled] = useState(false);
   const [isIOS, setIsIOS] = useState(false);
   const [showGuideModal, setShowGuideModal] = useState(false);
+  // R2 S05 M-B: Escape-to-close + focus into the dialog on open + focus
+  // return on close (fallback: the More button, when the trigger is
+  // hidden inside the closed phone menu at close time).
+  const { dialogRef, triggerRef } = useModalKeyboard(showGuideModal, () => { setShowGuideModal(false); }, { fallbackFocusSelector: '[aria-label="More actions"]' });
 
   useEffect(() => {
     const isStandalone =
@@ -60,6 +65,7 @@ export const PWAInstallButton: React.FC = () => {
   return (
     <>
       <button
+        ref={triggerRef}
         onClick={() => { void handleInstallClick(); }}
         className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1 sm:py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-full sm:rounded-xl text-[11px] font-semibold transition-all shadow-md shadow-emerald-600/20 cursor-pointer flex-shrink-0"
         title="মোবাইলে Nexus AI অ্যাপ ইন্সটল করুন"
@@ -73,10 +79,12 @@ export const PWAInstallButton: React.FC = () => {
           handler hides the dropdown subtree — the guide modal vanished
           the moment Install was tapped) and scrollable on short
           viewports. The native install prompt itself is browser UI and
-          was never affected. */}
+          was never affected. R2 S05 L-C: backdrop-click close, like the
+          other three header modals. R2 S05 M-B: Escape + focus handling
+          via useModalKeyboard. */}
       {showGuideModal && createPortal(
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm overflow-y-auto">
-          <div className="w-full max-w-sm bg-[#0f172a] border border-slate-700 rounded-2xl p-5 shadow-2xl space-y-4 text-left max-h-[90vh] overflow-y-auto my-auto">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm overflow-y-auto" onClick={() => { setShowGuideModal(false); }}>
+          <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={-1} className="w-full max-w-sm bg-[#0f172a] border border-slate-700 rounded-2xl p-5 shadow-2xl space-y-4 text-left max-h-[90vh] overflow-y-auto my-auto" onClick={(e) => { e.stopPropagation(); }}>
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <div className="flex items-center gap-2">
                 <div className="w-8 h-8 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
@@ -88,6 +96,7 @@ export const PWAInstallButton: React.FC = () => {
                 </div>
               </div>
               <button
+                data-modal-autofocus
                 onClick={() => { setShowGuideModal(false); }}
                 className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
                 aria-label="Close install guide"
