@@ -3176,6 +3176,17 @@ service cloud.firestore {
     const append = body.append;
     const content = body.content;
     const owner = ownerKeyForPairing(resolvePairingId(req));
+    // R4 F-02: the memory payload is capped — a whole-file set over the
+    // 512 KB budget is rejected (413) instead of being written and then
+    // trimmed, and a single append over 64 KB is rejected too (the
+    // per-line cap in appendUserMemory is 8 KB; anything larger is a
+    // paste, not a fact).
+    if (typeof content === 'string' && Buffer.byteLength(content, 'utf-8') > USER_MEMORY_MAX_BYTES) {
+      return res.status(413).json({ error: `Memory content exceeds the ${String(USER_MEMORY_MAX_BYTES / 1024)} KB limit.` });
+    }
+    if (typeof append === 'string' && Buffer.byteLength(append, 'utf-8') > 64 * 1024) {
+      return res.status(413).json({ error: 'Memory append exceeds the 64 KB limit.' });
+    }
     if (typeof content === 'string') { await setUserMemory(content, owner); return res.json({ success: true }); }
     if (typeof append === 'string') { await appendUserMemory(append, owner); return res.json({ success: true }); }
     return res.status(400).json({ error: 'Provide {append} or {content}.' });

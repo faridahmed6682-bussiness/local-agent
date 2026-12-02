@@ -161,6 +161,37 @@ async function ensureDataDir(): Promise<void> {
 // ---------------------------------------------------------------------------
 // User memory file
 // ---------------------------------------------------------------------------
+/** R4 MEMORY F-02: memory.md is bounded like lessons.md (64 KB) and the
+ * chat-history file (512 KB) already are — the old code appended
+ * forever, read the whole file on every turn, merged it with the whole
+ * cloud-facts collection, and buffered it whole into every backup ZIP.
+ * 512 KB of `- fact` lines is far past any realistic durable memory;
+ * the trim drops the OLDEST fact lines first, so the newest facts —
+ * the ones the user still cares about — survive. */
+export const USER_MEMORY_MAX_BYTES = 512 * 1024;
+/** One appended fact line is at most this long — a runaway agent loop
+ * appending one huge fact per turn cannot jump the budget in one call. */
+export const USER_MEMORY_MAX_LINE_CHARS = 8 * 1024;
+
+/** Trim memory text to the byte budget, oldest fact lines first.
+ * Header/comment lines are kept while any `- ` fact line can still be
+ * dropped; a single pathological line is cut to the budget tail. */
+export function trimUserMemoryToBudget(content: string, maxBytes: number = USER_MEMORY_MAX_BYTES): string {
+  if (Buffer.byteLength(content, 'utf-8') <= maxBytes) return content;
+  const lines = content.split('\n');
+  while (lines.length > 1 && Buffer.byteLength(lines.join('\n'), 'utf-8') > maxBytes) {
+    const factIdx = lines.findIndex((l) => l.startsWith('- '));
+    if (factIdx === -1) lines.shift();
+    else lines.splice(factIdx, 1);
+  }
+  let out = lines.join('\n');
+  if (Buffer.byteLength(out, 'utf-8') > maxBytes) {
+    const bytes = Buffer.from(out, 'utf-8');
+    out = bytes.subarray(bytes.length - maxBytes).toString('utf-8');
+  }
+  return out;
+}
+
 export async function readUserMemory(ownerKey?: string): Promise<string> {
   const owner = ownerKeyForPairing(ownerKey ?? null);
   const file = memoryFileFor(owner);
@@ -195,13 +226,17 @@ export async function readUserMemory(ownerKey?: string): Promise<string> {
 }
 
 export async function appendUserMemory(line: string, ownerKey?: string): Promise<void> {
-  const clean = (line || '').trim();
+  const clean = (line || '').trim().slice(0, USER_MEMORY_MAX_LINE_CHARS);
   if (!clean) return;
   const owner = ownerKeyForPairing(ownerKey ?? null);
   const file = memoryFileFor(owner);
   const current = await readUserMemory(owner);
   if (current.includes(clean)) return; // already recorded
-  await fs.appendFile(file, `\n- ${clean}\n`, 'utf-8');
+  // R4 F-02: rewrite (not appendFile) through the byte budget, so the
+  // file can never exceed USER_MEMORY_MAX_BYTES — oldest facts trim out.
+  const next = trimUserMemoryToBudget(`${current.endsWith('\n') ? current : `${current}\n`}- ${clean}\n`);
+  await ensureDataDir();
+  await fs.writeFile(file, next, 'utf-8');
   // Durable-memory write-through (chat-agent SITE phase): the same fact is
   // also upserted to Firestore when cloud is enabled. Best-effort — a
   // cloud failure never breaks the local save. The fact is stamped with
@@ -225,7 +260,10 @@ export async function appendUserMemory(line: string, ownerKey?: string): Promise
 export async function setUserMemory(content: string, ownerKey?: string): Promise<void> {
   const owner = ownerKeyForPairing(ownerKey ?? null);
   await ensureDataDir();
-  await fs.writeFile(memoryFileFor(owner), content, 'utf-8');
+  // R4 F-02: a whole-file set is trimmed to the budget (newest kept) —
+  // the POST /api/memory route additionally rejects payloads over the
+  // budget with 413 instead of silently trimming a user's paste.
+  await fs.writeFile(memoryFileFor(owner), trimUserMemoryToBudget(content), 'utf-8');
 }
 
 // ---------------------------------------------------------------------------
