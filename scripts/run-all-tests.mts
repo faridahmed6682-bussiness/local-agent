@@ -1,0 +1,94 @@
+// Test runner (C5, 2026-12-02) — the suite's single runnable definition.
+//
+// Run: npm test   (or: npx tsx scripts/run-all-tests.mts)
+// Runs every server/agent/__tests__/test-*.ts + every scripts/*-proof.mts
+// as its own subprocess (each file is a standalone script that exits 0 on
+// pass, non-zero on failure), aggregates per-file pass/fail, and exits
+// non-zero if ANY file fails, times out, or cannot be started. Until this
+// runner existed the suite had no aggregator, no `npm test`, and no CI
+// gate — every "full suite: N/N" claim was unenforceable.
+//
+// DESIGN.md Rules name this file as the suite command (`npm test`).
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const TESTS_DIR = path.join(REPO_ROOT, 'server', 'agent', '__tests__');
+const SCRIPTS_DIR = path.join(REPO_ROOT, 'scripts');
+/** Per-file wall-clock budget — a hung test fails instead of stalling CI. */
+const PER_FILE_TIMEOUT_MS = 5 * 60 * 1000;
+
+function listFiles(dir: string, predicate: (name: string) => boolean): string[] {
+  return fs
+    .readdirSync(dir)
+    .filter(predicate)
+    .sort()
+    .map((name) => path.join(dir, name));
+}
+
+const testFiles = listFiles(TESTS_DIR, (n) => n.startsWith('test-') && n.endsWith('.ts'));
+const proofFiles = listFiles(SCRIPTS_DIR, (n) => n.endsWith('-proof.mts'));
+const files = [...testFiles, ...proofFiles];
+
+if (files.length === 0) {
+  console.error('run-all-tests: no test or proof files found — refusing to report a vacuous pass.');
+  process.exit(1);
+}
+
+// tsx ships in devDependencies; run it from the repo's own node_modules
+// (never a globally installed copy, so CI gets the pinned version).
+const tsxBin = path.join(REPO_ROOT, 'node_modules', '.bin', 'tsx');
+const runner = fs.existsSync(tsxBin) ? tsxBin : 'npx';
+const runnerArgs = fs.existsSync(tsxBin) ? [] : ['tsx'];
+
+interface FileResult {
+  file: string;
+  ok: boolean;
+  ms: number;
+  detail: string;
+}
+
+const results: FileResult[] = [];
+for (const file of files) {
+  const rel = path.relative(REPO_ROOT, file);
+  const started = Date.now();
+  const run = spawnSync(runner, [...runnerArgs, file], {
+    cwd: REPO_ROOT,
+    encoding: 'utf-8',
+    timeout: PER_FILE_TIMEOUT_MS,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const ms = Date.now() - started;
+  const tail = (s: string | undefined): string => {
+    if (!s) return '';
+    const lines = s.trimEnd().split('\n');
+    return lines.slice(-15).join('\n');
+  };
+  let ok = run.status === 0;
+  let detail = '';
+  if (run.error) {
+    ok = false;
+    detail = `could not start: ${run.error.message}`;
+  } else if (run.status === null) {
+    ok = false;
+    detail = `timed out after ${String(PER_FILE_TIMEOUT_MS / 1000)}s`;
+  } else if (!ok) {
+    detail = tail(run.stderr) || tail(run.stdout) || `exit ${String(run.status)}`;
+  }
+  results.push({ file: rel, ok, ms, detail });
+  console.log(`${ok ? 'PASS' : 'FAIL'} ${rel} (${String((ms / 1000).toFixed(1))}s)`);
+}
+
+const passed = results.filter((r) => r.ok);
+const failed = results.filter((r) => !r.ok);
+console.log(`\nrun-all-tests: ${String(passed.length)}/${String(results.length)} files passed`);
+if (failed.length > 0) {
+  console.log('Failed files:');
+  for (const f of failed) {
+    console.log(`  - ${f.file}`);
+    for (const line of f.detail.split('\n')) console.log(`      ${line}`);
+  }
+  process.exit(1);
+}
