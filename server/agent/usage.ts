@@ -108,8 +108,9 @@ export interface UsageTotals {
    * FULL step list at totals time. Retained steps are trimmed (see
    * USAGE_MAX_RETAINED_STEPS), so a later reader cannot recompute this
    * split from `steps` — it reads this field instead (byAgentPrompt-
-   * Completion prefers it). */
-  byAgentPc: Record<AgentName, { promptTokens: number; completionTokens: number }>;
+   * Completion prefers it). Optional: totals built before this field
+   * existed (older tests, disk rows) fall back to summing steps. */
+  byAgentPc?: Record<AgentName, { promptTokens: number; completionTokens: number }>;
   steps: UsageStep[];
   /** R3 MEMORY M4: how many middle steps were dropped by the retention
    * trim (0 / absent when nothing was dropped). The aggregates above
@@ -233,6 +234,18 @@ export const USAGE_MAX_SESSIONS = 200;
 /** Session count, for tests / the Usage tab. */
 export function usageSessionCount(): number {
   return sessionTurns.size;
+}
+
+/** Test-only: total steps retained across the in-memory session lists
+ * and the persisted rows — the deterministic measure of M4's bound
+ * (heap sampling would need --expose-gc and is noisy). */
+export function usageRetainedStepCountForTests(): number {
+  let n = 0;
+  for (const list of sessionTurns.values()) {
+    for (const t of list) n += t.steps.length;
+  }
+  for (const t of persistedTurns) n += t.steps.length;
+  return n;
 }
 
 export function recordTurnUsage(sessionId: string, totals: UsageTotals, startedAt?: number): void {
