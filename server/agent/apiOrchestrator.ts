@@ -52,6 +52,7 @@ import {
   reenableIfDisabled as persistReenableIfDisabled,
   dailyBudgetFor,
   getProjectId as getPersistedProjectId,
+  providerUsesToday as getPersistedProviderUsesToday,
   keyFingerprint,
   listKeyStates,
   projectUnitKey,
@@ -202,6 +203,28 @@ function rollProjectUsesIfNeeded(now: number): void {
 function projectUsesTodayFor(unit: string): number {
   rollProjectUsesIfNeeded(Date.now());
   return projectUsesMap.get(unit) ?? 0;
+}
+
+// A20 (M88): in-memory SHARED day-counters for Groq / OpenRouter, the
+// selectBestKey-side mirror of keyState.ts's persisted provider
+// day-counters. Their quotas are org/account-wide, so one key's
+// usesToday under-counts the pool — this map counts every success for
+// the provider (bumped by recordKeySuccess, rebuilt from the persisted
+// store at rehydrate alongside projectUsesMap) and selectBestKey
+// consults it alongside the per-key check. A stale bucket reads as 0
+// (fail open — the next rehydrate rebuilds it).
+const sharedProviderUsesMap = new Map<string, number>();
+
+function sharedProviderUsesTodayFor(provider: string): number {
+  rollProjectUsesIfNeeded(Date.now());
+  return sharedProviderUsesMap.get((provider || '').toLowerCase()) ?? 0;
+}
+
+/** Test-only: set the in-memory shared-provider count (lets a test
+ * drive selectBestKey's shared-budget skip without a store round-trip). */
+export function setSharedProviderUsesForTests(provider: string, usesToday: number): void {
+  rollProjectUsesIfNeeded(Date.now());
+  sharedProviderUsesMap.set((provider || '').toLowerCase(), usesToday);
 }
 
 // ---------------------------------------------------------------------------
@@ -1082,10 +1105,17 @@ export async function rehydrateKeyStats(keys: KeyConfig[]): Promise<void> {
     const today = pacificDayString(Date.now());
     projectUsesMap.clear();
     projectUsesDayBucket = today;
+    sharedProviderUsesMap.clear();
     for (const st of await listKeyStates()) {
       if (st.dayBucket !== today) continue;
       const unit = projectUnitKey(st);
       projectUsesMap.set(unit, (projectUsesMap.get(unit) ?? 0) + st.usesToday);
+    }
+    // A20 (M88): rebuild the shared-provider map from the persisted
+    // provider day-counters (same store) — the in-memory map must see
+    // router-path uses for the same provider, not just this pool's.
+    for (const p of ['groq', 'openrouter'] as const) {
+      sharedProviderUsesMap.set(p, await getPersistedProviderUsesToday(p).catch(() => 0));
     }
   } catch (e) {
     console.error('[key-state] Failed to rebuild project uses map:', e);
@@ -1281,6 +1311,12 @@ export function selectBestKey(
         return projectUsesTodayFor(projectUnitOf(k)) < budget;
       }
     }
+    // A20 (M88): Groq / OpenRouter budgets are SHARED across all keys
+    // — the provider-wide count governs, not one key's usesToday.
+    if (k.provider === 'groq' || k.provider === 'openrouter') {
+      const budget = dailyBudgetFor(k.provider);
+      if (budget !== undefined && sharedProviderUsesTodayFor(k.provider) >= budget) return false;
+    }
     const stats = getOrCreateStats(k.id);
     return !isOverDailyBudget(k.provider, stats.usesToday, stats.dayBucket);
   });
@@ -1426,6 +1462,12 @@ export async function recordKeySuccess(keyId: string, provider?: ApiProviderId, 
     const unit = pid ? `project:${pid}` : `key:${keyFingerprint(apiKey)}`;
     rollProjectUsesIfNeeded(now);
     projectUsesMap.set(unit, (projectUsesMap.get(unit) ?? 0) + 1);
+    // A20 (M88): bump the SHARED provider counter too, so selectBestKey
+    // sees this turn's Groq / OpenRouter successes without an async
+    // store read (mirror of keyState.ts's persisted provider counter).
+    if (provider === 'groq' || provider === 'openrouter') {
+      sharedProviderUsesMap.set(provider, (sharedProviderUsesMap.get(provider) ?? 0) + 1);
+    }
   }
 }
 

@@ -26,7 +26,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
 import { classifyRateLimit, limitLabel, parseRetryAfter, type RateLimitKind } from '../agent/modelChain.ts';
-import { disableKey, getKeyState, getKeyLease, isKeyOverDailyBudget, isProjectOverDailyBudget, recordKeyFailure, recordKeySuccess, setProjectId, INVALID_KEY_MESSAGE, type KeyStateView } from '../agent/keyState.ts';
+import { disableKey, getKeyState, getKeyLease, isKeyOverDailyBudget, isProjectOverDailyBudget, isProviderOverDailyBudget, dailyBudgetFor, recordKeyFailure, recordKeySuccess, setProjectId, INVALID_KEY_MESSAGE, type KeyStateView } from '../agent/keyState.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const KEYS_FILE = path.join(DATA_DIR, 'router-keys.json');
@@ -444,11 +444,12 @@ export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHol
   // (isProjectOverDailyBudget) — Google's quota is per project, so two
   // keys in one project share one 500/day budget and the PROJECT total
   // decides. An unlabeled key is its own project unit, so the project
-  // check subsumes the per-key check for Gemini. Groq (org-wide) and
-  // OpenRouter (account-wide) quotas are shared across ALL keys, so
-  // project grouping does not apply to them and they keep the per-key
-  // check (Phase 3), which stops the worst case — one key hammered past
-  // the whole budget alone.
+  // check subsumes the per-key check for Gemini. A20 (M88): Groq
+  // (org-wide) and OpenRouter (account-wide) quotas are shared across
+  // ALL keys, so they now consult the PERSISTED shared provider
+  // day-counter (isProviderOverDailyBudget) alongside the per-key
+  // check — the per-key check alone stops only the worst case (one key
+  // hammered past the whole budget alone), never the shared pool.
   //
   // Phase 4A: also drop keys disabled by a 401 (router-side permanent
   // disable) — the check reads the persisted store (getKeyState), so it
@@ -465,7 +466,7 @@ export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHol
     if (opts?.ownerKey !== undefined && !isRouterKeyVisibleTo(k, opts.ownerKey)) continue;
     const overBudget = k.provider === 'gemini'
       ? await isProjectOverDailyBudget(k.provider, k.key)
-      : await isKeyOverDailyBudget(k.provider, k.key);
+      : (await isProviderOverDailyBudget(k.provider)) || (await isKeyOverDailyBudget(k.provider, k.key));
     if (overBudget) continue;
     const state = await getKeyState(k.provider, k.key).catch(() => null);
     if (state?.status === 'disabled') continue;
@@ -618,22 +619,43 @@ export async function routerKeyStatus(ownerKey?: string): Promise<RouterKeyStatu
   // R2 S01 M-2: when the caller threads an owner, only that pairing's
   // keys + the server-wide env keys are listed (no owner = unfiltered,
   // for the readiness probe's counts).
-  const list: RouterKeyStatus[] = keys
-    .filter((k) => ownerKey === undefined || isRouterKeyVisibleTo(k, ownerKey))
-    .map((k) => {
+  const list: RouterKeyStatus[] = [];
+  // A20 (M90): a key the pre-send GATE drops (daily budget reached)
+  // is surfaced here as 'limited' with a gate label — the Keys tab
+  // must say the gate (not the provider) dropped it, instead of
+  // silently showing no live key. The gate budgets are safe defaults
+  // (Gemini 500/day per project, configurable via GEMINI_DAILY_BUDGET;
+  // Groq 1,000/day shared; OpenRouter 50/day shared).
+  const gateLabelFor = async (provider: RouterProvider, apiKey: string): Promise<string | null> => {
+    if (provider === 'gemini') {
+      if (await isProjectOverDailyBudget(provider, apiKey)) {
+        return `Daily budget reached (gate, not provider) — Gemini safe default ${String(dailyBudgetFor('gemini') ?? 500)}/day per project`;
+      }
+      return null;
+    }
+    if (await isProviderOverDailyBudget(provider)) {
+      return `Shared daily budget reached (gate, not provider) — ${provider === 'groq' ? 'Groq 1,000/day per org' : 'OpenRouter 50/day account-wide'}`;
+    }
+    return null;
+  };
+  for (const k of keys.filter((k) => ownerKey === undefined || isRouterKeyVisibleTo(k, ownerKey))) {
     const retryInSec = k.cooldownUntil > now ? Math.ceil((k.cooldownUntil - now) / 1000) : 0;
-    return {
+    const gateLabel = await gateLabelFor(k.provider, k.key).catch(() => null);
+    const status: RouterKeyStatus['status'] = gateLabel
+      ? 'limited'
+      : (k.cooldownUntil > now ? (k.limitKind === 'rpd' || k.invalidKey ? 'limited' : 'cooldown') : 'live');
+    list.push({
       id: k.id,
       provider: k.provider,
       name: k.name,
       source: k.source,
-      status: k.cooldownUntil > now ? (k.limitKind === 'rpd' || k.invalidKey ? 'limited' : 'cooldown') : 'live',
+      status,
       limitKind: k.limitKind || null,
-      limitLabel: k.lastError || undefined,
+      limitLabel: gateLabel || k.lastError || undefined,
       retryInSec: retryInSec || undefined,
       uses: k.uses,
-    };
-  });
+    });
+  }
   // Secrets-pool keys (added in the "Free API Keys" panel) are listed too,
   // marked source 'secrets' — otherwise the Keys tab claims "No provider
   // keys yet" while the pool has keys (live bug 2026-11-27). They are
@@ -651,14 +673,15 @@ export async function routerKeyStatus(ownerKey?: string): Promise<RouterKeyStatu
     });
     const cd = overlay.cooldownUntil;
     const invalid = overlay.invalidKey;
+    const gateLabel = await gateLabelFor(s.provider, s.apiKey).catch(() => null);
     list.push({
       id: s.id,
       provider: s.provider,
       name: s.name || `${s.provider} key (secrets)`,
       source: 'secrets',
-      status: cd > now ? (overlay.limitKind === 'rpd' || invalid ? 'limited' : 'cooldown') : 'live',
+      status: gateLabel ? 'limited' : (cd > now ? (overlay.limitKind === 'rpd' || invalid ? 'limited' : 'cooldown') : 'live'),
       limitKind: overlay.limitKind,
-      limitLabel: overlay.lastError || (invalid ? 'Invalid API key — check the key' : undefined),
+      limitLabel: gateLabel || overlay.lastError || (invalid ? 'Invalid API key — check the key' : undefined),
       retryInSec: cd > now ? Math.ceil((cd - now) / 1000) : undefined,
       uses: overlay.uses,
     });
