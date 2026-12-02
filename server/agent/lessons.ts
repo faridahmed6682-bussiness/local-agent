@@ -47,7 +47,25 @@ export async function readLessons(): Promise<string> {
 }
 
 /** Append one lesson. Keeps the file bounded (~64 KB) by trimming the oldest entries. */
+/** R4 MEMORY F-11: saves serialised through one in-process promise
+ * chain (the saveSecretsQueue / keyState saveQueue pattern) with a
+ * unique tmp name per save — the old code used one pid-only tmp name
+ * with no chain, so two concurrent recordLesson calls could read the
+ * same current text, stringify/write in either order, and the older
+ * snapshot won the rename (lost update). The whole read-compute-write
+ * runs inside the chain, so a later call always reads the earlier
+ * call's write. */
+let saveQueue: Promise<void> = Promise.resolve();
+
 export async function recordLesson(error: string, fix: string, context?: string): Promise<void> {
+  const task = saveQueue.then(() => recordLessonNow(error, fix, context));
+  // The chain itself must never break on a failure — the caller still
+  // sees the rejection via `task`, while the next save runs normally.
+  saveQueue = task.catch(() => {});
+  return task;
+}
+
+async function recordLessonNow(error: string, fix: string, context?: string): Promise<void> {
   const e = (error || '').trim().slice(0, 500);
   const f = (fix || '').trim().slice(0, 500);
   if (!e || !f) return;
@@ -70,8 +88,10 @@ export async function recordLesson(error: string, fix: string, context?: string)
     next = [...lines.slice(0, headerEnd), ...body].join('\n');
   }
   // L4: atomic save — write to a tmp file and rename, so a crash mid-write
-  // can never leave a half-written lessons.md behind.
-  const tmp = `${LESSONS_FILE}.tmp-${String(process.pid)}`;
+  // can never leave a half-written lessons.md behind. R4 F-11: unique tmp
+  // name (pid + timestamp + random), like usage.ts — two concurrent saves
+  // must never share one tmp path.
+  const tmp = `${LESSONS_FILE}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
   await fs.writeFile(tmp, next, 'utf-8').catch(() => {});
   await fs.rename(tmp, LESSONS_FILE).catch(() => {});
 }
