@@ -48,17 +48,17 @@ await check('M56: read_skill inlines the referenced SKILL.md', async () => {
   // 'using-superpowers' is a stub skill pointing at a real SKILL.md.
   const skill = getSkillByName('using-superpowers');
   assert.ok(skill, 'using-superpowers must exist');
-  const out = await executeServerTool('read_skill', { SkillName: 'using-superpowers' }) as unknown;
+  const out = await executeServerTool('read_skill', { SkillName: 'using-superpowers' });
   assert.ok(isRecord(out), 'read_skill must return an object');
   assert.strictEqual(out.fullTextIncluded, true);
   assert.ok(typeof out.fullTextSource === 'string' && out.fullTextSource.endsWith('SKILL.md'));
-  const text = String(out.instructions || '');
-  assert.ok(text.length > (skill?.instructions.length || 0), 'inlined instructions must be longer than the stub');
+  const text = typeof out.instructions === 'string' ? out.instructions : '';
+  assert.ok(text.length > (skill.instructions.length || 0), 'inlined instructions must be longer than the stub');
   assert.ok(text.includes('Full skill text (inlined server-side'), 'inlined text must be marked as inlined');
 });
 
 await check('M56: a hand-written skill with no pointer returns as-is', async () => {
-  const out = await executeServerTool('read_skill', { SkillName: 'frontend-design' }) as unknown;
+  const out = await executeServerTool('read_skill', { SkillName: 'frontend-design' });
   assert.ok(isRecord(out));
   assert.strictEqual(out.fullTextIncluded, false);
   assert.strictEqual(out.name, 'frontend-design');
@@ -74,11 +74,11 @@ await check('M56: an unreadable pointer becomes a STOP first line, not a bare st
   } as never;
   const out = await inlineSkillFullText(stub);
   assert.strictEqual(out.fullTextIncluded, false);
-  assert.ok(String(out.instructions).startsWith('STOP —'), 'stub must start with an explicit STOP instruction');
+  assert.ok(out.instructions.startsWith('STOP —'), 'stub must start with an explicit STOP instruction');
 });
 
 await check('H25: read_skill with an inexact name errors with close matches', async () => {
-  const out = await executeServerTool('read_skill', { SkillName: 'frontend' }) as unknown;
+  const out = await executeServerTool('read_skill', { SkillName: 'frontend' });
   assert.ok(isRecord(out));
   assert.ok(typeof out.error === 'string' && out.error.includes('not found'), `expected a not-found error, got ${JSON.stringify(out)}`);
   assert.ok(Array.isArray(out.closeMatches) && (out.closeMatches as unknown[]).includes('frontend-design'), 'error must list frontend-design as a close match');
@@ -86,15 +86,15 @@ await check('H25: read_skill with an inexact name errors with close matches', as
 });
 
 await check('H25: read_skill with an exact name still works', async () => {
-  const out = await executeServerTool('read_skill', { SkillName: 'frontend-design' }) as unknown;
+  const out = await executeServerTool('read_skill', { SkillName: 'frontend-design' });
   assert.ok(isRecord(out));
   assert.strictEqual(out.name, 'frontend-design');
   assert.strictEqual(out.error, undefined);
 });
 
 if (failures.length > 0) {
-  console.error(`a20-read-skill: ${failures.length}/${checks} checks failed:`);
+  console.error(`a20-read-skill: ${String(failures.length)}/${String(checks)} checks failed:`);
   for (const f of failures) console.error(`  - ${f}`);
   process.exit(1);
 }
-console.log(`a20-read-skill: all ${checks} checks passed`);
+console.log(`a20-read-skill: all ${String(checks)} checks passed`);
