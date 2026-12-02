@@ -38,7 +38,7 @@
 //         50 concurrent recordLesson() calls keep every lesson.
 
 import assert from 'node:assert';
-import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -295,14 +295,18 @@ const { registerLiveTabs, liveKeepAliveCount, stopAllLiveKeepAlive, LIVE_KEEP_AL
 await check('F-03 registering 50 live-tab ids starts at most 10 frame touches', () => {
   try {
     let touches = 0;
-    const touch = (_id: string): (() => void) => {
+    const touchedIds = new Set<string>();
+    const touch = (id: string): (() => void) => {
       touches++;
+      touchedIds.add(id);
       return () => {};
     };
     const ids = Array.from({ length: 50 }, (_v, i) => `session-${String(i)}`);
     const count = registerLiveTabs(ids, { touch });
     assert.strictEqual(count, LIVE_KEEP_ALIVE_MAX_ENTRIES, `live keep-alive count is ${String(count)}, expected cap ${String(LIVE_KEEP_ALIVE_MAX_ENTRIES)}`);
     assert.strictEqual(touches, LIVE_KEEP_ALIVE_MAX_ENTRIES, `touch was called ${String(touches)} times, expected ${String(LIVE_KEEP_ALIVE_MAX_ENTRIES)}`);
+    assert.ok(touchedIds.has('session-0') && touchedIds.has('session-9'), 'the first 10 ids must have been touched');
+    assert.ok(!touchedIds.has('session-10'), 'the 11th id must not have been touched');
     assert.strictEqual(liveKeepAliveCount(), LIVE_KEEP_ALIVE_MAX_ENTRIES, 'liveKeepAliveCount must stay at the cap');
     // Re-reporting the same ids must not start new touches.
     registerLiveTabs(ids.slice(0, 10), { touch });
@@ -428,7 +432,7 @@ await check('F-06 capDeployServiceRecords keeps the 200 newest records', () => {
   for (let i = 0; i < 500; i++) {
     records[`k-${String(i)}`] = { serviceId: `svc-${String(i)}`, repo: `acme/r-${String(i)}`, branch: 'main', createdAtMs: i, updatedAtMs: i, schemaVersion: 1 };
   }
-  const capped = capDeployServiceRecords(records as never);
+  const capped = capDeployServiceRecords(records);
   assert.strictEqual(Object.keys(capped).length, DEPLOY_SERVICES_MAX_RECORDS, `capped records: ${String(Object.keys(capped).length)}`);
   assert.ok('k-499' in capped, 'newest record must survive');
   assert.ok(!('k-0' in capped), 'oldest record must be evicted');
@@ -586,7 +590,7 @@ await check('F-11 50 concurrent saveStore() calls keep the last mutation', async
   const raw = await fs.readFile(path.join(TMP_DIR, 'data', 'nexus-store.json'), 'utf-8');
   const parsed = JSON.parse(raw) as { goals?: Array<{ title?: string }> };
   assert.strictEqual(parsed.goals?.length, 50, `store file holds ${String(parsed.goals?.length ?? 0)} goals, expected 50`);
-  assert.ok(parsed.goals?.some((g) => g.title === 'r4-goal-49'), 'the last mutation must be in the file');
+  assert.ok(parsed.goals.some((g) => g.title === 'r4-goal-49'), 'the last mutation must be in the file');
   const leftovers = (await fs.readdir(path.join(TMP_DIR, 'data'))).filter((f) => f.startsWith('nexus-store.json.tmp-'));
   assert.deepStrictEqual(leftovers, [], `leftover tmp files: ${leftovers.join(', ')}`);
 });

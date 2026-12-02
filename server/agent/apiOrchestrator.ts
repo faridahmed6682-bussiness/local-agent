@@ -291,7 +291,7 @@ export function makeTurnAbortSignal(sessionId: string | undefined, timeoutMs: nu
   poll.unref();
   return {
     signal: controller.signal,
-    dispose: () => { clearTimeout(timer); if (poll) clearInterval(poll); },
+    dispose: () => { clearTimeout(timer); clearInterval(poll); },
   };
 }
 
