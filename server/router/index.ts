@@ -31,8 +31,10 @@ import {
   resolveUncataloguedModelKey,
   parseRetryAfter,
   isModelExcluded,
+  isNonGenerativeModel,
   type TaskKind,
 } from '../agent/modelChain.ts';
+import { classifyTask } from '../agent/llmClient.ts';
 import { listRouterKeys, recordRouterKeyFailure, recordRouterKeySuccess, routerKeyStatus, getRouterApiKey, hasAnyRouterKey, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE, type RouterProvider } from './keys.ts';
 import { keyFingerprint, fingerprintPrefix, reserveDailyUse, refundDailyUse } from '../agent/keyState.ts';
 import { callProvider, type RouterChatRequest } from './providers.ts';
@@ -405,16 +407,17 @@ export interface RoutedResult {
 
 /** The task this turn is really doing, derived from the user messages —
  * the chain is quality-ordered per task, so a hardcoded 'coding' sent chat
- * turns down the coding chain and vice versa. */
+ * turns down the coding chain and vice versa.
+ * M1 (R1): classifyTask (llmClient) is the single classifier — word
+ * boundaries, the translation override and bare-noun demotion live there.
+ * The router has no TaskKind 'reasoning'; it maps to 'planning'. */
 function taskOfRequest(req: RouterChatRequest): TaskKind {
   const text = (Array.isArray(req.messages) ? req.messages : [])
     .filter((m): m is Record<string, unknown> => isRecord(m) && m.role === 'user')
     .map((m) => (typeof m.content === 'string' ? m.content : ''))
-    .join('\n')
-    .toLowerCase();
-  if (/(build|make|create|website|web ?site|web ?app|app|page|landing|shop|store|dashboard|portfolio|game|code|coding|fix|bug|error|debug|deploy|html|css|javascript|typescript|react|component|function|api|database|firebase|button|form|layout|design|clone|repo|github|preview|edit|change|update|add|remove|style|responsive|pwa|install)/.test(text)) return 'coding';
-  if (/(why|explain|compare|versus|analyse|analyze|reason|think|plan|decide|which is better|pros and cons|trade-?off|proof|calculate|math|research|strategy|should i|what if|evaluate|review)/.test(text)) return 'planning';
-  return 'chat';
+    .join('\n');
+  const classified = classifyTask(text);
+  return classified === 'reasoning' ? 'planning' : classified;
 }
 
 class RouterCodedError extends Error {
@@ -464,11 +467,25 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   pushChain(getChainForTask(task, 'gemini', 12));
   pushChain(getChainForTask(task, undefined, 40));
   // The explicitly requested model goes first when it is keyed and live.
-  if (!isModelExcluded(model) && keyedProviders.has(providerOfModel(model)) && !seenModels.has(model)) {
+  // L2 (R1): non-generative models (embeddings, Decision 1) are never
+  // a text chain head, even when explicitly requested.
+  if (!isModelExcluded(model) && !isNonGenerativeModel(model) && keyedProviders.has(providerOfModel(model)) && !seenModels.has(model)) {
     ordered.unshift(model);
   } else if (seenModels.has(model)) {
     ordered.splice(ordered.indexOf(model), 1);
     ordered.unshift(model);
+  }
+  // M4 (R1): cold boot — the catalog is empty, so the chain above holds
+  // at most the single explicit model. Append the same 5-model cold-boot
+  // default list buildGeminiModelChain uses, filtered by keyed provider,
+  // so one dead/rate-limited model does not end the turn.
+  if (ordered.length <= 1) {
+    for (const fallback of ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']) {
+      if (seenModels.has(fallback) || isModelExcluded(fallback) || isNonGenerativeModel(fallback)) continue;
+      if (!keyedProviders.has(providerOfModel(fallback))) continue;
+      seenModels.add(fallback);
+      ordered.push(fallback);
+    }
   }
   if (!ordered.length) {
     throw new Error('No keyed provider has a live model for this request. Add a key for Gemini, Groq or OpenRouter in the Keys tab.');

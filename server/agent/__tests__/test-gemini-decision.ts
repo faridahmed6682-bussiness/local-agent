@@ -3,7 +3,7 @@
 // Proves, with fetch stubbed (no live keys, no network):
 //   (a) the request goes to POST /v1beta/decisions with model
 //       gemini-decision-1 and the right shape (shared input + typed
-//       questions, x-goog-api-key header, one key, one attempt);
+//       questions, x-goog-api-key header, at most 2 keys — L1 rotation);
 //   (b) the top-probability choice is picked from the response;
 //   (c) any failure (404 / 429 / timeout / malformed / low confidence)
 //       falls back to the old cheap-model classifier with identical
@@ -31,7 +31,7 @@ const { classifyWithDecision, classifyWithFastModel } = await import('../intentG
 
 type FetchCall = { url: string; method?: string; headers: Record<string, string>; body: string };
 const calls: FetchCall[] = [];
-let decisionMode: 'ok-task' | 'ok-casual' | 'http404' | 'http429' | 'hang' | 'malformed' | 'low-confidence' = 'ok-task';
+let decisionMode: 'ok-task' | 'ok-casual' | 'http404' | 'http429' | 'retry-then-ok' | 'hang' | 'malformed' | 'low-confidence' = 'ok-task';
 let chatAnswer = 'TASK';
 
 const realFetch = globalThis.fetch;
@@ -52,6 +52,10 @@ globalThis.fetch = async (input: unknown, init?: RequestInit): Promise<Response>
     }
     if (decisionMode === 'http404') return new Response('{"error":{"message":"not found"}}', { status: 404 });
     if (decisionMode === 'http429') return new Response('{"error":{"message":"quota"}}', { status: 429 });
+    // L1: first Decision call 429s, the retry (second key) succeeds.
+    if (decisionMode === 'retry-then-ok' && decisionCalls().length === 1) {
+      return new Response('{"error":{"message":"quota"}}', { status: 429 });
+    }
     if (decisionMode === 'malformed') return new Response('{"nope":true}', { status: 200 });
     // One answer per question the request asked for (decideWithGemini
     // rejects a response that omits any requested question). The intent
@@ -152,6 +156,34 @@ await check('request goes to /v1beta/decisions with model + key + typed question
   // 0 output tokens in the usage block.
   assert.strictEqual(result.totalInputTokens, 42);
   assert.strictEqual(result.answers.intent.type, 'choice');
+});
+
+// 1b. (L1) A key-specific failure (429) rotates to the second key and
+// succeeds — the two attempts use different keys; a 404 never rotates
+// (covered by the fallback checks in section 7).
+await check('L1: 429 on key 1 rotates to key 2 and succeeds', async () => {
+  const saved = process.env.GEMINI_API_KEYS;
+  process.env.GEMINI_API_KEYS = 'test-decision-key-one,test-decision-key-two';
+  try {
+    calls.length = 0;
+    decisionMode = 'retry-then-ok';
+    const result = await decideWithGemini({
+      input: 'Build me a landing page',
+      questions: {
+        intent: {
+          type: 'choice',
+          instructions: 'Is this work or casual chat?',
+          criteria: { casual: 'Casual chat.', task: 'Work requested.' },
+        },
+      },
+    });
+    assert.strictEqual(decisionCalls().length, 2, 'exactly two attempts');
+    assert.strictEqual(decisionCalls()[0]?.headers['x-goog-api-key'], 'test-decision-key-one');
+    assert.strictEqual(decisionCalls()[1]?.headers['x-goog-api-key'], 'test-decision-key-two');
+    assert.strictEqual(result.answers.intent.choice, 'task');
+  } finally {
+    process.env.GEMINI_API_KEYS = saved;
+  }
 });
 
 // 2. (b) Top-probability choice is picked — probabilities beat the
@@ -288,7 +320,7 @@ await check('fallback on 429: old classifier answer (TASK) is returned', async (
 await check('fallback on timeout: old classifier answer is returned', async () => {
   decisionMode = 'hang';
   chatAnswer = 'CASUAL';
-  // classifyWithDecision waits the full 10 s Decision timeout, then the
+  // classifyWithDecision waits the full 3 s Decision timeout, then the
   // cheap-model classifier answers — same as before Decision existed.
   assert.strictEqual(await classifyWithFastModel('some unclear message'), 'casual');
 });

@@ -8,7 +8,7 @@ import vm from "node:vm";
 import net from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { deployHtmlFile } from "./websiteDeployer.ts";
-import { getSkillByName, listAllSkillsSummary, CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
+import { getSkillByName, suggestSkills, listAllSkillsSummary, CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import { nexusTools, executeNexusTool, NEXUS_TOOL_NAMES } from "./nexusTools.ts";
 import { searchWeb } from "./webSearch.ts";
 import { addFirebaseToProject, deployFirebaseHosting } from "./firebaseConnect.ts";
@@ -74,6 +74,16 @@ export interface ToolExecutionContext {
    * CoderEngine in parallelBuild.ts (kept literal here to avoid a
    * runtime import cycle — parallelBuild imports this module). */
   coderEngine?: 'chat' | 'antigravity';
+  /** Parallel-coder TOTAL failure (2026-12-02 live failure): set by the
+   * orchestrator when a parallel build ran but wrote ZERO files, so the
+   * agent loops can nudge the main agent to write the files itself and
+   * the turn can never end silently — the post-loop guard appends a
+   * diagnosable error to the reply. Cleared implicitly: execCtx is
+   * rebuilt per turn. */
+  parallelBuildFailure?: {
+    failedFiles: string[];
+    parts: Array<{ title: string; reason: string; rawPreview: string }>;
+  };
   /** Per-turn usage ledger (usage.ts) — the orchestrator sets this on the
    * execCtx it builds per turn, so sub-agent calls made through tools
    * (OmO planner, parallel coders, vision-in-the-loop) can record their
@@ -2197,6 +2207,14 @@ export async function runClawPrompt(prompt: string, role: string = 'developer', 
   };
 }
 
+// Planner system prompt — PROSE-ONLY (coding-power slice 8a, report
+// Part 2 #4a / #1). The planner turn is a plain chatOnce call with ZERO
+// tool definitions, so naming tools in its prompt is pure overhead: the
+// planner writes a plan, it never calls a tool. No tool name, no tool
+// assignment, no output-cap pressure on the plan itself — the output cap
+// (OMO_PLAN_MAX_TOKENS) stays on the call, not in the prompt.
+export const OMO_PLANNER_SYSTEM = 'You are the Planner in a multi-agent engineering pipeline. Output a concrete plan only: an architectural specification, then the exact workspace file operations, then the parallel-work split. For UI builds: read the design guidance first, then inspect the workspace, write the files, then compile, lint and verify the live preview; for bug fixes: inspect the failing file and the error, apply a surgical fix, then re-verify; backend work is front-end only unless the user asked for it (Firebase is the default backend when asked); verification is a live-preview check plus a review pass. Never assign work that does not fit the task type.';
+
 // STEP 9 (P1-2): omo_coordinate makes ONE planner sub-call on the CHEAP
 // chain (never Hydrogen) with an output cap. The old code made TWO sub-calls
 // through execCtx.llmInvoker — the turn model's invoker (Hydrogen on coding
@@ -2855,9 +2873,29 @@ async function fetchPreviewUrl(url: string, init?: RequestInit): Promise<Respons
  * must live under /projects/, and an absolute URL must be loopback /
  * localhost or the site's own origin, again under /projects/. Anything
  * else is refused before any fetch happens. Exported for tests. */
+/** R4 S01 F5: what verify_live_preview may target. The old dispatch
+ * passed a model-supplied absolute URL verbatim to checkPreviewPage,
+ * which fetched it raw — `http://169.254.169.254/…` or a loopback
+ * `/api/…` were fetched with the server token attached. Only the
+ * session's own preview pages are legitimate targets: a relative path
+ * must live under /projects/, and an absolute URL must be loopback /
+ * localhost or the site's own origin, again under /projects/. Anything
+ * else is refused before any fetch happens. Exported for tests. */
 export function verifyPreviewTargetRefusal(rawTarget: string, execCtx?: ToolExecutionContext): string | null {
   const target = (rawTarget || '').trim();
   if (!target) return 'verify_live_preview needs a targetUrl under /projects/.';
+  // M39 (20-agent audit): verify is session-scoped — a second pairing's
+  // turn must not verify (or enumerate, via sibling discovery) another
+  // session's pages. When the caller has a session id, the target's
+  // session segment must be that session.
+  const ownSession = (execCtx?.sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const sessionRefusal = (pathname: string): string | null => {
+    if (!ownSession) return null;
+    const seg = pathname.match(/^\/projects\/([A-Za-z0-9_-]+)\//)?.[1] || '';
+    if (!seg) return 'verify_live_preview only verifies pages inside your own session directory — this target has no session segment.';
+    if (seg !== ownSession) return `verify_live_preview only verifies your own session's pages — ${target} belongs to another session.`;
+    return null;
+  };
   if (target.startsWith('http://') || target.startsWith('https://')) {
     let u: URL;
     try {
@@ -2883,13 +2921,13 @@ export function verifyPreviewTargetRefusal(rawTarget: string, execCtx?: ToolExec
     if (!u.pathname.startsWith('/projects/')) {
       return `verify_live_preview only verifies preview pages under /projects/ — ${target} is outside it.`;
     }
-    return null;
+    return sessionRefusal(u.pathname);
   }
   const relPath = target.startsWith('/') ? target : `/${target}`;
   if (!relPath.startsWith('/projects/')) {
     return `verify_live_preview only verifies preview pages under /projects/ — ${target} is outside it.`;
   }
-  return null;
+  return sessionRefusal(relPath);
 }
 
 /**
@@ -2901,20 +2939,175 @@ export function verifyPreviewTargetRefusal(rawTarget: string, execCtx?: ToolExec
  * HTML `placeholder="..."` attribute is NOT flagged (real form UX).
  * Exported for the front-end-setup test (test-frontend-setup.ts).
  */
-export function scanForPlaceholderMarkers(html: string): string[] {
-  const text = html || '';
-  const markers: Array<{ label: string; re: RegExp }> = [
-    { label: 'TODO', re: /\bTODO\b/ },
+/** M37 (20-agent audit): one shared attribute-tolerant <title> regex —
+ * checkSeoOfHtml and checkPreviewPage used to disagree (`<title
+ * lang="en">` reported `title: ''` in the result while SEO said the
+ * title was fine). */
+export const TITLE_RE = /<title\b[^>]*>([\s\S]*?)<\/title>/i;
+
+/** Strip JS line/block comments, preserving string literals (so `//`
+ * inside 'https://…' survives). Used by the placeholder scan for raw-JS
+ * input — comments are never rendered, so a "never a fake map" code
+ * comment must not flag as fake content. */
+function stripJsComments(code: string): string {
+  let out = '';
+  let i = 0;
+  const n = code.length;
+  while (i < n) {
+    const ch = code[i] || '';
+    const next = code[i + 1] || '';
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const quote = ch;
+      out += ch;
+      i++;
+      while (i < n) {
+        const c = code[i] || '';
+        out += c;
+        if (c === '\\') {
+          if (i + 1 < n) { out += code[i + 1] || ''; i += 2; continue; }
+        }
+        if (c === quote) { i++; break; }
+        i++;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      out += ' ';
+      i += 2;
+      while (i < n && code[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      out += ' ';
+      i += 2;
+      while (i < n && !(code[i] === '*' && code[i + 1] === '/')) {
+        if (code[i] === '\n') out += '\n';
+        i++;
+      }
+      if (i < n) i += 2;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+/** H16 (20-agent audit): visible text of a page — comments, <script> /
+ * <style> contents and all tags stripped, entities de-spaced. A
+ * JS-rendered shell (`<div id="root"></div><script src="app.js">`) has
+ * no visible text, so it must fail verify even though it is valid HTML.
+ * Exported for tests. */
+export function extractVisibleText(html: string): string {
+  const text = (html || '')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'");
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+/** M37 (20-agent audit): HTML with comments, <script> / <style> /
+ * <template> contents removed — used before counting structural tags
+ * (<h1>) so a commented-out or script-string `<h1>` is not counted. */
+export function stripNonRenderedHtml(html: string): string {
+  return (html || '')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<template\b[^>]*>[\s\S]*?<\/template>/gi, ' ');
+}
+
+/** H16: at least one heading/paragraph carrying real text — the
+ * alternative to the >= 20 visible-chars rule, so a short-but-real
+ * page (`<h1>Hi</h1><p>Yo.</p>`) passes while an empty shell (no
+ * headings, no paragraphs, no text) fails. Exported for tests. */
+export function hasHeadingOrParagraphText(html: string): boolean {
+  const rendered = stripNonRenderedHtml(html || '');
+  const re = /<(h[1-6]|p)\b[^>]*>([\s\S]*?)<\/\1>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(rendered)) !== null) {
+    const inner = (m[2] || '').replace(/<[^>]+>/g, '').replace(/&nbsp;/gi, ' ').trim();
+    if (inner.length > 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Placeholder / fake-content scan for verify_live_preview. Deterministic:
+ * scans the fetched page HTML (including inline scripts) for markers that
+ * mean the build shipped unfinished content. Returns the matched marker
+ * labels, deduplicated, in a fixed order. Deliberately narrow — "coming
+ * soon" is NOT flagged (a coming-soon page can be a real product), and the
+ * HTML `placeholder="..."` attribute is NOT flagged (real form UX).
+ * M35 (20-agent audit): HTML comments are stripped first (an invisible
+ * `<!-- TODO: … -->` is not shipped content), a legit `TODO LIST`
+ * heading is not a TODO marker, and the list now also covers TBD,
+ * sample/mock/example text/data, `fake`, demo content, `your text here`
+ * / `add your …`, fake contact data (John Doe, 123 Main St, 555-…),
+ * `$0.00` prices, and rendered `undefined` / `NaN` / `[object Object]`
+ * (visible text only — those three are ordinary JS tokens inside code,
+ * so pass `{ includeRendered: false }` when scanning a fetched .js body).
+ * Raw-JS input (a .js body or template file — no <html>/<body>/<script>
+ * structure) is never checked for rendered markers: `typeof x !==
+ * 'undefined'` is language, not shipped content. The `fake` marker
+ * alone ignores JS comments — a "never a fake map" code comment
+ * describes what the code avoids — while TODO/FIXME in a .js comment
+ * still flag (unfinished work).
+ * Exported for the front-end-setup test (test-frontend-setup.ts).
+ */
+export function scanForPlaceholderMarkers(html: string, opts?: { includeRendered?: boolean }): string[] {
+  const withoutComments = (html || '').replace(/<!--[\s\S]*?-->/g, ' ');
+  const includeRendered = opts?.includeRendered !== false;
+  const looksLikeHtml = /<(!doctype|html|head|body|script)\b/i.test(withoutComments);
+  // Haystack with JS comments stripped, used only by the `fake` marker:
+  // a comment saying "never a fake map" describes what the code
+  // AVOIDS, not shipped fake content — while TODO/FIXME deliberately
+  // still count inside comments (unfinished work). For HTML input,
+  // comments are stripped inside <script> blocks only; for raw-JS
+  // input (a .js body or template file), the whole input.
+  const scannedNoJsComments = looksLikeHtml
+    ? withoutComments.replace(/(<script\b[^>]*>)([\s\S]*?)(<\/script>)/gi, (_m: string, open: string, code: string, close: string) => open + stripJsComments(code) + close)
+    : stripJsComments(withoutComments);
+  const markers: Array<{ label: string; re: RegExp; rendered?: boolean; ignoreJsComments?: boolean }> = [
+    // (?!…) keeps a legit "TODO LIST" heading from flagging as a TODO.
+    { label: 'TODO', re: /\bTODO\b(?!\s+LIST\b)/ },
     { label: 'FIXME', re: /\bFIXME\b/ },
     { label: 'XXX', re: /\bXXX\b/ },
+    { label: 'TBD', re: /\bTBD\b/ },
     { label: 'lorem ipsum', re: /lorem ipsum/i },
     { label: 'dummy text', re: /dummy text/i },
     { label: 'dummy data', re: /dummy data/i },
     { label: 'placeholder text', re: /placeholder text/i },
+    { label: 'sample text', re: /sample text/i },
+    { label: 'sample data', re: /sample data/i },
+    { label: 'mock text', re: /mock text/i },
+    { label: 'mock data', re: /mock data/i },
+    { label: 'example text', re: /example text/i },
+    { label: 'example data', re: /example data/i },
+    { label: 'fake', re: /\bfake\b/i, ignoreJsComments: true },
+    { label: 'demo content', re: /demo content/i },
+    { label: 'your text here', re: /your text here/i },
+    { label: 'add your …', re: /add your (…|\.\.\.)/i },
+    { label: 'John Doe', re: /john doe/i },
+    { label: '123 Main St', re: /123 main st/i },
+    { label: '555 number', re: /555[-.\s]?\d{3}[-.\s]?\d{4}/ },
+    { label: '$0.00 price', re: /\$0\.00\b/ },
+    { label: 'undefined', re: /\bundefined\b/, rendered: true },
+    { label: 'NaN', re: /\bNaN\b/, rendered: true },
+    { label: '[object Object]', re: /\[object Object\]/, rendered: true },
   ];
+  const visibleText = includeRendered && looksLikeHtml ? extractVisibleText(withoutComments) : '';
   const found: string[] = [];
   for (const m of markers) {
-    if (m.re.test(text) && !found.includes(m.label)) found.push(m.label);
+    const haystack = m.rendered ? visibleText : m.ignoreJsComments ? scannedNoJsComments : withoutComments;
+    if (m.re.test(haystack) && !found.includes(m.label)) found.push(m.label);
   }
   return found;
 }
@@ -2945,6 +3138,13 @@ export interface PreviewPageCheck {
    * this page (empty = pass). A page with a11y issues fails verify
    * (fail-closed) in every mode. */
   a11yIssues: string[];
+  /** M36 (20-agent audit): advisory notes that are NOT failures — e.g.
+   * when contrast could not be checked at all. Recorded so a skip
+   * never reads as a pass. */
+  a11yNotes?: string[];
+  /** H16 (20-agent audit): true when the page has >= 20 chars of
+   * visible text. A JS-rendered shell has none and fails verify. */
+  hasVisibleText?: boolean;
   /** Phase 5: deterministic performance findings for this page (empty =
    * pass). Reported in every mode; only fails the page in checkAllPages
    * mode, like seoIssues. */
@@ -2966,16 +3166,29 @@ export interface PreviewPageCheck {
  * <h1>, every <img> has an alt attribute. Returns the issue list (empty =
  * pass). Exported for tests.
  */
+/**
+ * SEO checks for one built page (shop phase, 2026-12-02). Deterministic,
+ * no network: title + meta description + og:title present, exactly one
+ * <h1>, every <img> has an alt attribute. Returns the issue list (empty =
+ * pass). Exported for tests.
+ */
 export function checkSeoOfHtml(html: string): string[] {
   const issues: string[] = [];
   const text = html || '';
-  const titleMatch = text.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+  const titleMatch = text.match(TITLE_RE);
   if (!titleMatch || !titleMatch[1].trim()) issues.push('missing <title>');
   const descMatch = text.match(/<meta\s+[^>]*name=["']description["'][^>]*>/i);
   const descContent = descMatch ? (descMatch[0].match(/content=["']([^"']*)["']/i)?.[1] || '') : '';
   if (!descContent.trim()) issues.push('missing meta description');
-  if (!/<meta\s+[^>]*property=["']og:title["'][^>]*>/i.test(text)) issues.push('missing og:title');
-  const h1Count = (text.match(/<h1[\s>]/gi) || []).length;
+  // M37 (20-agent audit): og:title is presence-only no more — an empty
+  // content="" used to pass.
+  const ogMatch = text.match(/<meta\s+[^>]*property=["']og:title["'][^>]*>/i);
+  const ogContent = ogMatch ? (ogMatch[0].match(/content=["']([^"']*)["']/i)?.[1] || '') : '';
+  if (!ogMatch || !ogContent.trim()) issues.push('missing og:title');
+  // M37: count <h1> only in rendered HTML — a commented-out <h1>, one
+  // inside a <script> string or a <template> block is not a heading.
+  const rendered = stripNonRenderedHtml(text);
+  const h1Count = (rendered.match(/<h1[\s>]/gi) || []).length;
   if (h1Count !== 1) issues.push(`expected exactly one <h1>, found ${String(h1Count)}`);
   const imgTags = text.match(/<img\b[^>]*>/gi) || [];
   const missingAlt = imgTags.filter((tag) => !/\balt\s*=/i.test(tag)).length;
@@ -3111,6 +3324,136 @@ function findDeclaredBodyColor(html: string, prop: 'color' | 'background'): stri
  * its colours with classes, which this check cannot see). Returns the
  * issue list (empty = pass). Exported for tests.
  */
+/** M36 (20-agent audit): every text/background colour pair this check can
+ * actually evaluate. The body's declared colours (inline style, a
+ * <style> body{} rule, or legacy attributes), plus each element with an
+ * inline style="color/…": its own colour against its EFFECTIVE
+ * background — its own inline background, else the nearest ancestor's
+ * (inline style or a <style> .class rule), else the body's. An element
+ * whose background cannot be resolved that way is SKIPPED, never judged
+ * against the body background: a white heading inside a dark
+ * `.cta-band{background:#0f172a}` section is fine, and judging it
+ * against a light body background would be a false failure.
+ * Colours set by Tailwind classes or CSS variables are invisible here,
+ * so those pairs are absent — and a11yContrastNote() says so instead
+ * of implying a pass. */
+function contrastPairs(html: string): Array<{ fg: string; bg: string; what: string }> {
+  const pairs: Array<{ fg: string; bg: string; what: string }> = [];
+  const bodyFg = findDeclaredBodyColor(html, 'color');
+  const bodyBg = findDeclaredBodyColor(html, 'background');
+  if (bodyFg && bodyBg) pairs.push({ fg: bodyFg, bg: bodyBg, what: 'body text' });
+
+  // Simple .class rules from <style> blocks, in source order (later
+  // rules win, as in CSS). Compound selectors like `.hero .cta2{…}`
+  // register under their last class — an approximation, good enough
+  // for resolving an ancestor's background.
+  const classRules: Array<{ cls: string; fg: string | null; bg: string | null }> = [];
+  const styleBlocks = html.match(/<style\b[^>]*>([\s\S]*?)<\/style>/gi) || [];
+  for (const block of styleBlocks) {
+    const inner = block.replace(/^<style\b[^>]*>/i, '').replace(/<\/style>$/i, '');
+    const ruleRe = /\.([A-Za-z0-9_-]+)\s*\{([^}]*)\}/g;
+    let r: RegExpExecArray | null;
+    while ((r = ruleRe.exec(inner)) !== null) {
+      classRules.push({
+        cls: r[1] || '',
+        fg: extractColorDecl(r[2] || '', 'color'),
+        bg: extractColorDecl(r[2] || '', 'background'),
+      });
+    }
+  }
+  const classColor = (classes: string[], prop: 'color' | 'background'): string | null => {
+    let found: string | null = null;
+    for (const rule of classRules) {
+      if (!classes.includes(rule.cls)) continue;
+      const v = prop === 'color' ? rule.fg : rule.bg;
+      if (v) found = v; // later rule wins
+    }
+    return found;
+  };
+
+  // Walk the tags, tracking each open element's resolved colours
+  // (own declaration, else inherited from its parent). Script/style
+  // contents are blanked first so a '<div>' inside a JS string cannot
+  // fake an open element.
+  const walkable = html
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '<script></script>')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '<style></style>');
+  const VOID = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
+  const bodyTag = walkable.match(/<body\b[^>]*>/i);
+  const bodyAttrs = bodyTag ? bodyTag[0] : '';
+  const bodyStyle = bodyAttrs.match(/\bstyle\s*=\s*["']([^"']*)["']/i)?.[1] || '';
+  const bodyClasses = bodyAttrs.match(/\bclass\s*=\s*["']([^"']*)["']/i)?.[1]?.split(/\s+/).filter(Boolean) || [];
+  const seed: { tag: string; fg: string | null; bg: string | null } = {
+    tag: 'body',
+    fg: extractColorDecl(bodyStyle, 'color') || classColor(bodyClasses, 'color') || bodyFg,
+    bg: extractColorDecl(bodyStyle, 'background') || classColor(bodyClasses, 'background') || bodyBg,
+  };
+  const stack: Array<{ tag: string; fg: string | null; bg: string | null }> = [seed];
+  const tagRe = /<(\/?)([a-z][a-z0-9]*)\b([^>]*)>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = tagRe.exec(walkable)) !== null) {
+    const closing = m[1] === '/';
+    const tagName = (m[2] || '').toLowerCase();
+    const attrs = m[3] || '';
+    if (closing) {
+      for (let i = stack.length - 1; i > 0; i--) {
+        if (stack[i] && stack[i].tag === tagName) { stack.length = i; break; }
+      }
+      continue;
+    }
+    if (tagName === 'script' || tagName === 'style' || tagName === 'html' || tagName === 'head') continue;
+    const style = attrs.match(/\bstyle\s*=\s*["']([^"']*)["']/i)?.[1] || '';
+    const classes = attrs.match(/\bclass\s*=\s*["']([^"']*)["']/i)?.[1]?.split(/\s+/).filter(Boolean) || [];
+    const parent = stack[stack.length - 1] || seed;
+    const ownFg = extractColorDecl(style, 'color') || classColor(classes, 'color');
+    const ownBg = extractColorDecl(style, 'background') || classColor(classes, 'background');
+    const frame = {
+      tag: tagName,
+      fg: ownFg || parent.fg,
+      bg: ownBg || parent.bg,
+    };
+    if (tagName !== 'body' && !VOID.has(tagName)) {
+      const inlineFg = extractColorDecl(style, 'color');
+      if (inlineFg && frame.fg && frame.bg) {
+        const id = attrs.match(/\bid\s*=\s*["']([^"']+)["']/i)?.[1];
+        const cls = classes[0];
+        const what = `<${tagName}${id ? `#${id}` : cls ? `.${cls}` : ''}> text`;
+        if (!pairs.some((p) => p.fg === frame.fg && p.bg === frame.bg && p.what === what)) {
+          pairs.push({ fg: frame.fg, bg: frame.bg, what });
+        }
+      }
+    }
+    const selfClosing = /\/\s*$/.test(attrs);
+    if (!VOID.has(tagName) && !selfClosing) stack.push(frame);
+  }
+  return pairs;
+}
+
+/** M36: how many contrast pairs were actually evaluated (0 = the check
+ * could not see any colours — recorded, not passed). Exported for
+ * checkPreviewPage's advisory note. */
+export function countCheckedContrastPairs(html: string): number {
+  return contrastPairs(html).length;
+}
+
+/** M36: why contrast was skipped, or null when at least one pair was
+ * checked. Callers record this as an advisory note — a page whose
+ * colours all come from Tailwind classes must not read as "contrast
+ * passed". Exported for tests. */
+export function a11yContrastNote(html: string): string | null {
+  if (countCheckedContrastPairs(html) > 0) return null;
+  return 'text/background contrast was not checked: no colours are declared inline (colours come from classes or CSS variables, which this check cannot see)';
+}
+
+/**
+ * Deterministic accessibility checks for one built page (Phase 5).
+ * Pure function of the HTML string, no network: <html lang>, every
+ * form control has a label, every button has an accessible name, and
+ * body text contrast (only when BOTH colours are declared in CSS —
+ * undeclared colours are skipped, never guessed: a Tailwind page sets
+ * its colours with classes, which this check cannot see). Returns the
+ * issue list (empty = pass). Exported for tests.
+ */
 export function checkA11yOfHtml(html: string): string[] {
   const issues: string[] = [];
   const text = html || '';
@@ -3174,23 +3517,39 @@ export function checkA11yOfHtml(html: string): string[] {
       /<img\b[^>]*\balt\s*=\s*["'][^"']+["']/i.test(inner);
     if (!named) issues.push('button without an accessible name');
   }
-  // 4. Body text contrast, WCAG AA 4.5:1 — only when both colours are
-  // declared (see findDeclaredBodyColor).
-  const fg = findDeclaredBodyColor(text, 'color');
-  const bg = findDeclaredBodyColor(text, 'background');
-  if (fg && bg) {
-    const fgRgb = parseCssColor(fg);
-    const bgRgb = parseCssColor(bg);
-    if (fgRgb && bgRgb) {
-      const ratio = contrastRatioLocal(fgRgb, bgRgb);
-      if (ratio < 4.5) {
-        issues.push(`body text contrast ${ratio.toFixed(2)}:1 is below WCAG AA 4.5:1 (text ${fg}, background ${bg})`);
-      }
+  // 3b. M36 (20-agent audit): every <img> needs alt text — this used to
+  // live only in checkSeoOfHtml, which is report-only in single-page
+  // mode, so a single-page build with 20 images missing alt passed
+  // outright. A11y fails the page in every mode (fail-closed).
+  const imgTags = text.match(/<img\b[^>]*>/gi) || [];
+  const missingAlt = imgTags.filter((tag) => !/\balt\s*=/i.test(tag)).length;
+  if (missingAlt > 0) issues.push(`${String(missingAlt)} <img> without alt text`);
+  // 4. Text contrast, WCAG AA 4.5:1 — the body's declared colours, plus
+  // inline style="color/…" on ALL elements (M36: the old check only
+  // looked at <body>, so a Tailwind build's per-element colours were
+  // never evaluated). Only pairs whose colours are declared are
+  // checked; undeclared colours are skipped, never guessed — and
+  // a11yContrastNote() records the skip for the caller.
+  for (const pair of contrastPairs(text)) {
+    const fgRgb = parseCssColor(pair.fg);
+    const bgRgb = parseCssColor(pair.bg);
+    if (!fgRgb || !bgRgb) continue;
+    const ratio = contrastRatioLocal(fgRgb, bgRgb);
+    if (ratio < 4.5) {
+      const issue = `${pair.what} contrast ${ratio.toFixed(2)}:1 is below WCAG AA 4.5:1 (text ${pair.fg}, background ${pair.bg})`;
+      if (!issues.includes(issue)) issues.push(issue);
     }
   }
   return issues;
 }
 
+/**
+ * Deterministic performance checks for one built page (Phase 5).
+ * Pure function of the HTML string + the local-asset byte sizes the
+ * caller measured (remote assets are not downloaded — only local
+ * assets count toward the weight budget). Reports numbers, not vague
+ * grades. Exported for tests.
+ */
 /**
  * Deterministic performance checks for one built page (Phase 5).
  * Pure function of the HTML string + the local-asset byte sizes the
@@ -3243,7 +3602,17 @@ export function checkPerfOfHtml(
   let missingDims = 0;
   let missingLazy = 0;
   for (const tag of imgTags) {
-    if (!/\bwidth\s*=/i.test(tag) || !/\bheight\s*=/i.test(tag)) missingDims++;
+    // L43 (20-agent audit): an <img> sized by CSS is not a layout-shift
+    // risk — accept an aspect-ratio signal (inline style aspect-ratio,
+    // a Tailwind aspect-* class, or explicit style width+height) in
+    // place of the width/height attributes.
+    const styleAttr = tag.match(/\bstyle\s*=\s*["']([^"']*)["']/i)?.[1] || '';
+    const classAttr = tag.match(/\bclass\s*=\s*["']([^"']*)["']/i)?.[1] || '';
+    const cssSized =
+      /aspect-ratio\s*:/i.test(styleAttr) ||
+      /(^|\s)aspect(-|\[)/.test(classAttr) ||
+      (/width\s*:/i.test(styleAttr) && /height\s*:/i.test(styleAttr));
+    if ((!/\bwidth\s*=/i.test(tag) || !/\bheight\s*=/i.test(tag)) && !cssSized) missingDims++;
     // R2 F-09: an image counts as lazy-ok when loading is "lazy" OR
     // "eager" — the old `|| decoding` clause flagged a correct hero
     // image (loading="eager", no decoding="async") as "without lazy
@@ -3287,6 +3656,190 @@ export function checkPerfOfHtml(
  * behaviour is unchanged for those.
  */
 // Exported for the round-2 verify/planner proof (test-r2-verify-planner.ts).
+/** L42 (20-agent audit): read a response body as text with a hard byte
+ * cap — the main page body used to be read unbounded (5 s timeout
+ * only), so a huge or slow-drip page could spike server memory before
+ * the timeout fired. Throws when the body passes the cap. */
+const PREVIEW_PAGE_MAX_BYTES = 5 * 1024 * 1024;
+async function readCappedText(res: Response, capBytes: number, label: string): Promise<string> {
+  const reader = res.body?.getReader();
+  if (!reader) return await res.text();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > capBytes) {
+      await reader.cancel().catch(() => {});
+      throw new Error(`${label} exceeds the ${String(Math.round(capBytes / 1024 / 1024))} MB size cap`);
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf-8');
+}
+
+/** L44 (20-agent audit): blank JS string literals, template literals
+ * and comments, preserving line breaks — so a heuristic scan for
+ * top-level `import`/`export` cannot trip on the words inside a
+ * string, and the import-specifier regex keeps the quotes it needs
+ * (it runs on comment-stripped code instead). Small char scanner;
+ * never used for execution. */
+function blankJsStringsAndComments(code: string): string {
+  let out = '';
+  let i = 0;
+  const n = code.length;
+  while (i < n) {
+    const ch = code[i] || '';
+    const next = code[i + 1] || '';
+    if (ch === '/' && next === '/') {
+      while (i < n && code[i] !== '\n') { out += ' '; i++; }
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      out += '  ';
+      i += 2;
+      while (i < n && !(code[i] === '*' && code[i + 1] === '/')) {
+        out += code[i] === '\n' ? '\n' : ' ';
+        i++;
+      }
+      if (i < n) { out += '  '; i += 2; }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const quote = ch;
+      out += ' ';
+      i++;
+      while (i < n) {
+        const c = code[i] || '';
+        if (c === '\\') { out += '  '; i += 2; continue; }
+        if (c === quote) { out += ' '; i++; break; }
+        out += c === '\n' ? '\n' : ' ';
+        i++;
+      }
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+/** H18 (20-agent audit): content-type vs extension check for a fetched
+ * asset. A bare HTTP 200 used to pass any asset — an SPA/error-page
+ * HTML fallback for a missing /images/hero.png counted as good.
+ * Returns a mismatch description, or null when the type is compatible
+ * or absent (a missing content-type header is not a failure — some
+ * servers omit it). Exported for tests. */
+export function assetContentTypeMismatch(ref: string, contentType: string | null): string | null {
+  if (!contentType) return null;
+  const type = contentType.split(';')[0].trim().toLowerCase();
+  const base = (ref.split('?')[0] || '').toLowerCase();
+  if (/\.(png|jpe?g|gif|webp|avif|svg|ico|bmp)$/.test(base)) {
+    return type.startsWith('image/') ? null : `expected an image content-type, got ${type}`;
+  }
+  if (base.endsWith('.js') || base.endsWith('.mjs')) {
+    return type === 'application/javascript' || type === 'text/javascript' || type === 'application/x-javascript' || type === 'text/ecmascript' || type === 'application/ecmascript'
+      ? null
+      : `expected a JavaScript content-type, got ${type}`;
+  }
+  if (base.endsWith('.css')) {
+    return type === 'text/css' ? null : `expected text/css, got ${type}`;
+  }
+  if (/\.(woff2?|ttf|otf|eot)$/.test(base)) {
+    return type.startsWith('font/') || type === 'application/font-woff' || type === 'application/font-sfnt' || type === 'application/octet-stream'
+      ? null
+      : `expected a font content-type, got ${type}`;
+  }
+  return null;
+}
+
+/** L44: true when classic-script code contains a static top-level
+ * `import`/`export` — legal only in a module. A dynamic `import` call
+ * and `import.meta` are valid in classic scripts and do NOT match.
+ * (Written with plain string checks, not a regex: the r3-memory /
+ * r3-precompile M5-compat checks scan the source for a literal
+ * dynamic-import call.) Exported for tests. */
+export function hasTopLevelEsmSyntax(code: string): boolean {
+  const blanked = blankJsStringsAndComments(code || '');
+  for (const line of blanked.split('\n')) {
+    const t = line.trimStart();
+    // Static import: `import` followed by whitespace, a quote, `{`
+    // or `*`. A dynamic call or `import.meta` has `(` / `.` next
+    // and does not match.
+    if (t.startsWith('import') && [' ', '\t', '"', "'", '{', '*'].includes(t[6] || '')) return true;
+    if (t.startsWith('export') && [' ', '\t', '{', '*'].includes(t[6] || '')) return true;
+  }
+  return false;
+}
+
+/** L44: relative import specifiers (`import … from '…'`, `import('…')`,
+ * `export … from '…'`) in JS code — bare package specifiers (e.g.
+ * 'react') are not fetchable and are dropped. Exported for tests. */
+export function collectJsImportSpecifiers(code: string): string[] {
+  const stripped = (code || '').replace(/\/\*[\s\S]*?\*\//g, ' ');
+  const found = new Set<string>();
+  const patterns = [
+    /import\s+(?:[^'"]*?\sfrom\s+)?['"]([^'"]+)['"]/g,
+    /import\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
+    /export\s+(?:[^'"]*?\sfrom\s+)['"]([^'"]+)['"]/g,
+  ];
+  for (const re of patterns) {
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(stripped)) !== null) {
+      const spec = m[1] || '';
+      if (spec.startsWith('./') || spec.startsWith('../') || spec.startsWith('/')) found.add(spec);
+    }
+  }
+  return [...found];
+}
+
+/** M38 (20-agent audit): recursive walk of a session directory for
+ * .html files. Returns paths relative to the dir, sorted (index.html
+ * first). Bounded: at most maxFiles entries collected, at most 500
+ * directory entries visited — a session dir is a built site, not a
+ * repo. Exported for verifyBuiltSite's multi-page detection. */
+export async function listSessionHtmlFiles(dirAbs: string, maxFiles = 50): Promise<string[]> {
+  const found: string[] = [];
+  let visited = 0;
+  const walk = async (dir: string, rel: string): Promise<void> => {
+    if (found.length >= maxFiles || visited > 500) return;
+    let entries: import('node:fs').Dirent[];
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const sorted = [...entries].sort((a, b) => (a.name === 'index.html' ? -1 : b.name === 'index.html' ? 1 : a.name.localeCompare(b.name)));
+    for (const e of sorted) {
+      if (found.length >= maxFiles || visited > 500) return;
+      visited++;
+      const childRel = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) {
+        if (e.name.startsWith('.') || e.name === 'node_modules') continue;
+        await walk(path.join(dir, e.name), childRel);
+      } else if (e.isFile() && e.name.toLowerCase().endsWith('.html')) {
+        found.push(childRel);
+      }
+    }
+  };
+  await walk(dirAbs, '');
+  return found;
+}
+
+/**
+ * Full deterministic check of one preview page: HTTP status, document
+ * structure, inline-script syntax, local assets (HTTP 200), esbuild syntax
+ * for local .js assets, placeholder markers, SEO, accessibility and
+ * performance (Phase 5). The `ok` flag covers the original single-page
+ * checks plus accessibility (fail-closed) plus local-JS syntax errors
+ * (R3 F-02: a broken external .js is functional breakage, not a quality
+ * grade — it used to pass single-page verification as OK); SEO +
+ * performance failures are reported in their own arrays and only fail the
+ * page when the caller counts them (checkAllPages mode) — single-page
+ * behaviour is unchanged for those.
+ */
+// Exported for the round-2 verify/planner proof (test-r2-verify-planner.ts).
 export async function checkPreviewPage(
   pageUrl: string,
   displayUrl: string,
@@ -3294,18 +3847,50 @@ export async function checkPreviewPage(
   execCtx?: ToolExecutionContext
 ): Promise<PreviewPageCheck> {
   const pageRes = await fetchPreviewUrl(pageUrl, { headers: selfFetchHeaders(pageUrl, execCtx), signal: AbortSignal.timeout(5000) });
-  const html = await pageRes.text();
+  // L42: bounded read — the old `pageRes.text()` had no size cap.
+  const html = await readCappedText(pageRes, PREVIEW_PAGE_MAX_BYTES, 'preview page body');
   const placeholderMarkers = scanForPlaceholderMarkers(html);
-  const titleMatch = html.match(/<title>([\s\S]*?)<\/title>/i);
+  const titleMatch = html.match(TITLE_RE);
   const title = titleMatch ? titleMatch[1].trim() : '';
   // H47 (round-2): the server's built-in "Live Canvas Ready" page is a
   // valid HTTP-200 HTML document — without this check it verified as a
   // working site. A page carrying the marker is never a real build.
-  const isBuiltInReadyPage = html.includes('nexus-built-in-ready-page');
+  // L41 (20-agent audit): match the marker as the distinctive HTML
+  // comment the server emits (`<!-- nexus-built-in-ready-page -->`,
+  // server.ts), not a bare substring — a real build that merely
+  // mentions the string in text must not false-positive as the
+  // placeholder. A test pins the server-side marker to this check.
+  const isBuiltInReadyPage = /<!--\s*nexus-built-in-ready-page\s*-->/.test(html);
   const hasDocStructure = /<!doctype\s+html|<html|<body/i.test(html);
+  // H16 (20-agent audit): a client-rendered shell (`<div
+  // id="root"></div><script src="app.js">`) is valid HTML with no
+  // visible text — it used to pass every check. Require >= 20 chars
+  // of visible text, or a heading/paragraph carrying real text, for
+  // `ok` in every mode.
+  const hasVisibleText = extractVisibleText(html).length >= 20 || hasHeadingOrParagraphText(html);
   const hasPwaManifest = /manifest\.webmanifest|manifest\.json/i.test(html);
   const hasServiceWorker = /serviceWorker\.register/i.test(html);
   const seoIssues = checkSeoOfHtml(html);
+
+  // L44 (20-agent audit): map each <script src> (resolved against the
+  // page URL) to whether it loads as a module, so an external .js file
+  // is syntax-checked with the format it actually runs as — a top-level
+  // `import` in a classic script is a runtime throw, not valid JS.
+  const scriptSrcTypes = new Map<string, boolean>();
+  const srcScriptRe = /<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>/gi;
+  let srcMatch: RegExpExecArray | null;
+  while ((srcMatch = srcScriptRe.exec(html)) !== null) {
+    const src = srcMatch[1] || '';
+    const typeAttr = (srcMatch[0].match(/\btype\s*=\s*["']([^"']+)["']/i)?.[1] || '').toLowerCase();
+    try {
+      scriptSrcTypes.set(new URL(src, new URL(pageUrl)).toString(), typeAttr === 'module');
+    } catch { /* unresolvable src — the asset loop reports it */ }
+  }
+  // L44: relative import specifiers found in module scripts / .js
+  // bodies, resolved later as additional assets to fetch.
+  const importTargets: Array<{ spec: string; base: string }> = [];
+  // M35: placeholder markers found in fetched local .js bodies.
+  const jsPlaceholderMarkers = new Set<string>();
 
   // Check inline <script> blocks for real JS syntax errors
   const scriptRegex = /<script([^>]*)>([\s\S]*?)<\/script>/gi;
@@ -3330,6 +3915,9 @@ export async function checkPreviewPage(
       try {
         const esbuild = await import('esbuild');
         await esbuild.transform(code, { loader: 'js', format: 'esm' });
+        for (const spec of collectJsImportSpecifiers(code)) {
+          importTargets.push({ spec, base: pageUrl });
+        }
       } catch (err: unknown) {
         syntaxErrors.push({ scriptIndex: scriptsChecked, error: err instanceof Error ? err.message || String(err) : String(err) });
       }
@@ -3386,6 +3974,19 @@ export async function checkPreviewPage(
     }
     const baseUrlObj = new URL(pageUrl);
     const assetList = Array.from(assetMatches);
+    // L44: imports of inline module scripts are additional assets —
+    // resolved against the page URL; an import target always loads as
+    // a module.
+    for (const t of importTargets) {
+      try {
+        const abs = new URL(t.spec, baseUrlObj).toString();
+        if (!assetList.includes(abs)) assetList.push(abs);
+        scriptSrcTypes.set(abs, true);
+      } catch { /* unresolvable specifier — ignored */ }
+    }
+    // L44: imports found inside fetched .js bodies, fetched after the
+    // main asset loop (one level deep).
+    const pendingImportTargets: Array<{ spec: string; base: string }> = [];
     for (let assetIdx = 0; assetIdx < assetList.length; assetIdx++) {
       const assetRef = assetList[assetIdx];
       // Past the GET cap: HEAD only — the status is still checked, so
@@ -3397,7 +3998,12 @@ export async function checkPreviewPage(
           const aRes = await fetchPreviewUrl(resolved, { method: 'HEAD', headers: selfFetchHeaders(resolved, execCtx), signal: AbortSignal.timeout(3000) });
           assetsChecked.push({ url: assetRef, status: aRes.status, bytes: 0 });
           if (!aRes.ok) brokenAssets.push({ url: assetRef, status: aRes.status });
-          else assetsWithUnknownBytes.push(assetRef);
+          else {
+            // H18: content-type is checked on HEAD-only assets too.
+            const ctMismatch = assetContentTypeMismatch(assetRef, aRes.headers.get('content-type'));
+            if (ctMismatch) brokenAssets.push({ url: assetRef, status: `content-type mismatch: ${ctMismatch}` });
+            else assetsWithUnknownBytes.push(assetRef);
+          }
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : '';
           brokenAssets.push({ url: assetRef, status: message || 'fetch failed' });
@@ -3418,12 +4024,40 @@ export async function checkPreviewPage(
           brokenAssets.push({ url: assetRef, status: aRes.status });
           continue;
         }
-        if (assetRef.split('?')[0].toLowerCase().endsWith('.js')) {
+        // H18: a 200 with the wrong content-type is a broken asset (an
+        // SPA/error-page HTML fallback for a missing image used to
+        // count as good). Recorded, not a skip — a .js body is still
+        // syntax-checked below so its error names the file.
+        const ctMismatch = assetContentTypeMismatch(assetRef, aRes.headers.get('content-type'));
+        if (ctMismatch) brokenAssets.push({ url: assetRef, status: `content-type mismatch: ${ctMismatch}` });
+        if (assetRef.split('?')[0].toLowerCase().endsWith('.js') || assetRef.split('?')[0].toLowerCase().endsWith('.mjs')) {
           try {
             const jsCode = await aRes.text();
             assetBytes = Buffer.byteLength(jsCode, 'utf-8');
+            // M35: placeholders hiding in a fetched .js body (TODO,
+            // lorem, $0.00, …) are shipped content too — rendered
+            // markers (undefined/NaN) are skipped here, they are
+            // ordinary JS tokens inside code.
+            for (const pm of scanForPlaceholderMarkers(jsCode, { includeRendered: false })) {
+              jsPlaceholderMarkers.add(pm);
+            }
+            // L44: check the file with the format it actually runs as.
+            // A top-level import/export in a classic script throws at
+            // runtime even though esbuild parses it fine, so it is
+            // flagged explicitly; the esbuild pass still runs to catch
+            // any other syntax error in the file.
+            const isModule = scriptSrcTypes.get(resolved) ?? /\.mjs$/i.test(assetRef.split('?')[0] || '');
+            if (!isModule && hasTopLevelEsmSyntax(jsCode)) {
+              jsSyntaxErrors.push({ url: assetRef, error: 'ESM import/export in a classic script — this file is loaded via <script src> without type="module", so the import/export throws at runtime; load it with type="module" or remove the import/export' });
+            }
             const esbuild = await import('esbuild');
-            await esbuild.transform(jsCode, { loader: 'js' });
+            await esbuild.transform(jsCode, { loader: 'js', format: isModule ? 'esm' : 'cjs' });
+            // L44: the file's own relative imports are additional
+            // assets to fetch (one level — import targets always load
+            // as modules).
+            for (const spec of collectJsImportSpecifiers(jsCode)) {
+              pendingImportTargets.push({ spec, base: resolved });
+            }
           } catch (err: unknown) {
             jsSyntaxErrors.push({ url: assetRef, error: err instanceof Error ? err.message || String(err) : String(err) });
           }
@@ -3439,25 +4073,86 @@ export async function checkPreviewPage(
         brokenAssets.push({ url: assetRef, status: message || 'fetch failed' });
       }
     }
+    // L44: one level of import targets from fetched .js bodies — a
+    // missing `./helper.js` is never caught otherwise. Bounded at 10
+    // targets; already-checked URLs are skipped.
+    const seenImportUrls = new Set<string>();
+    for (const a of assetList) {
+      try { seenImportUrls.add(new URL(a, baseUrlObj).toString()); } catch { /* ignore */ }
+    }
+    let importTargetsChecked = 0;
+    for (const t of pendingImportTargets) {
+      if (importTargetsChecked >= 10) break;
+      let abs: string;
+      try {
+        abs = new URL(t.spec, t.base).toString();
+      } catch { continue; }
+      if (seenImportUrls.has(abs)) continue;
+      seenImportUrls.add(abs);
+      importTargetsChecked++;
+      try {
+        const iRes = await fetchPreviewUrl(abs, { method: 'GET', headers: selfFetchHeaders(abs, execCtx), signal: AbortSignal.timeout(3000) });
+        if (!iRes.ok) {
+          assetsChecked.push({ url: t.spec, status: iRes.status, bytes: 0 });
+          brokenAssets.push({ url: t.spec, status: iRes.status });
+          continue;
+        }
+        const iMismatch = assetContentTypeMismatch(t.spec, iRes.headers.get('content-type'));
+        if (iMismatch) brokenAssets.push({ url: t.spec, status: `content-type mismatch: ${iMismatch}` });
+        const iLen = iRes.headers.get('content-length');
+        let iBytes = iLen ? parseInt(iLen, 10) : 0;
+        if (!Number.isFinite(iBytes) || iBytes < 0) iBytes = 0;
+        const isJsTarget = /\.m?js$/i.test(t.spec.split('?')[0] || '');
+        if (isJsTarget) {
+          try {
+            const iCode = await iRes.text();
+            iBytes = Buffer.byteLength(iCode, 'utf-8');
+            const esbuild = await import('esbuild');
+            await esbuild.transform(iCode, { loader: 'js', format: 'esm' });
+          } catch (err: unknown) {
+            jsSyntaxErrors.push({ url: t.spec, error: err instanceof Error ? err.message || String(err) : String(err) });
+          }
+        } else if (!iLen) {
+          const measured = await measureBodyBytes(iRes).catch(() => null);
+          if (measured === null) assetsWithUnknownBytes.push(t.spec);
+          else iBytes = measured;
+        }
+        assetsChecked.push({ url: t.spec, status: iRes.status, bytes: iBytes });
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : '';
+        brokenAssets.push({ url: t.spec, status: message || 'fetch failed' });
+      }
+    }
   }
 
   // Phase 5: accessibility fails the page in every mode (fail-closed);
   // performance is reported always and fails in checkAllPages mode
   // (like SEO) — the executor counts perfIssues there.
+  // M35: merge the placeholder markers found in fetched .js bodies.
+  for (const pm of jsPlaceholderMarkers) {
+    if (!placeholderMarkers.includes(pm)) placeholderMarkers.push(pm);
+  }
   const a11yIssues = checkA11yOfHtml(html);
+  // M36: record when contrast could not be checked at all, so the
+  // caller can say so instead of implying it passed.
+  const a11yNote = a11yContrastNote(html);
   const perf = checkPerfOfHtml(html, assetsChecked.map((a) => ({ url: a.url, bytes: a.bytes })), assetsWithUnknownBytes);
   // R3 F-02: a local .js syntax error fails the page in EVERY mode —
   // the old `ok` excluded jsSyntaxErrors, so a single-page build with
   // a broken external .js verified as OK (only checkAllPages mode
   // counted them). SEO/perf stay report-only in single-page mode.
-  const ok = pageRes.ok && hasDocStructure && !isBuiltInReadyPage && syntaxErrors.length === 0 && jsSyntaxErrors.length === 0 && brokenAssets.length === 0 && placeholderMarkers.length === 0 && a11yIssues.length === 0;
+  // H16: a page with no visible text (empty body / JS-rendered shell)
+  // fails `ok` in every mode.
+  const ok = pageRes.ok && hasDocStructure && hasVisibleText && !isBuiltInReadyPage && syntaxErrors.length === 0 && jsSyntaxErrors.length === 0 && brokenAssets.length === 0 && placeholderMarkers.length === 0 && a11yIssues.length === 0;
   return {
     ok,
     isBuiltInReadyPage,
     status: pageRes.status,
     url: displayUrl,
     title,
-    htmlBytes: html.length,
+    // L39: htmlBytes is BYTES, not chars — html.length understated
+    // Bengali/emoji-heavy pages.
+    htmlBytes: Buffer.byteLength(html, 'utf-8'),
     hasDocStructure,
     hasPwaManifest,
     hasServiceWorker,
@@ -3469,10 +4164,55 @@ export async function checkPreviewPage(
     seoIssues,
     jsSyntaxErrors,
     a11yIssues,
+    a11yNotes: a11yNote ? [a11yNote] : [],
+    hasVisibleText,
     perfIssues: perf.issues,
     perfNumbers: perf.numbers,
     assetsWithUnknownBytes,
   };
+}
+
+// A20 (M56): inline the SKILL.md a registry stub points at, so
+// read_skill returns the real procedure in one call instead of a stub
+// the model might act on alone. The pointer is a repo-relative path
+// (server/agent/skills/<name>/SKILL.md) inside the instructions text;
+// only paths under server/agent/skills/ are read, and the inlined text
+// is capped at 32 KiB (a SKILL.md is normally a few KiB). When the
+// pointer is missing or unreadable, the stub gains an explicit STOP
+// first line instead — never silently return a stub as the whole skill.
+export const SKILL_FULL_TEXT_MAX_CHARS = 32 * 1024;
+
+export async function inlineSkillFullText(skill: {
+  name: string;
+  category: string;
+  description: string;
+  triggers: string[];
+  instructions: string;
+}): Promise<typeof skill & { fullTextIncluded: boolean; fullTextSource?: string }> {
+  const m = skill.instructions.match(/server\/agent\/skills\/[A-Za-z0-9_./-]+\/SKILL\.md/);
+  if (!m) return { ...skill, fullTextIncluded: false };
+  const rel = m[0];
+  const abs = path.resolve(process.cwd(), rel);
+  const allowedRoot = path.resolve(process.cwd(), 'server', 'agent', 'skills');
+  if (!abs.startsWith(allowedRoot + path.sep)) return { ...skill, fullTextIncluded: false };
+  try {
+    const raw = await fs.readFile(abs, 'utf-8');
+    const text = raw.length > SKILL_FULL_TEXT_MAX_CHARS
+      ? raw.slice(0, SKILL_FULL_TEXT_MAX_CHARS) + '\n\n[…truncated at 32 KiB — read the rest with view_file.]'
+      : raw;
+    return {
+      ...skill,
+      instructions: `${skill.instructions}\n\n--- Full skill text (inlined server-side from ${rel}) ---\n${text}`,
+      fullTextIncluded: true,
+      fullTextSource: rel,
+    };
+  } catch {
+    return {
+      ...skill,
+      instructions: `STOP — the full text of this skill (${rel}) could not be read; do not act on this stub alone. Call view_file on the SKILL.md path first.\n${skill.instructions}`,
+      fullTextIncluded: false,
+    };
+  }
 }
 
 /**
@@ -4038,12 +4778,22 @@ export async function executeServerTool(
         }
         const skill = getSkillByName(skillName);
         if (!skill) {
+          // A20 (H25): getSkillByName is exact-match only now — an
+          // inexact name returns an error listing close matches instead
+          // of silently returning the wrong skill.
+          const close = suggestSkills(skillName);
           return {
-            error: `Skill "${skillName}" not found.`,
+            error: `Skill "${skillName}" not found.${close.length ? ` Did you mean: ${close.join(', ')}?` : ''} Use one of the exact names from the skill list.`,
+            closeMatches: close,
             availableSkills: listAllSkillsSummary().map(s => s.name),
           };
         }
-        return skill;
+        // A20 (M56): ~600 of the 646 registry entries are short stubs
+        // whose real procedure lives in the referenced SKILL.md — the
+        // model used to get only the stub and might act on it alone.
+        // Inline the referenced SKILL.md content server-side (capped)
+        // so read_skill returns the real procedure in one call.
+        return await inlineSkillFullText(skill);
       }
 
       case 'analyze_project': {
@@ -4845,27 +5595,41 @@ export async function executeServerTool(
           // in every mode (fail-closed, Phase 5).
           let ok = main.ok && (!shouldCheckAllPages || (main.seoIssues.length === 0 && main.perfIssues.length === 0));
           const pages: PreviewPageCheck[] = [];
+          // M38 (20-agent audit): sibling pages are discovered by a
+          // RECURSIVE walk of the session dir — nested pages used to be
+          // invisible, and the old 10-page cap silently dropped the
+          // rest. The result now reports checked N of M pages and
+          // lists the unchecked ones. A missing/unreadable session dir
+          // degrades to "no extra pages" — it never fails the main
+          // check by itself.
+          let pagesChecked = 1;
+          let pagesTotal = 1;
+          let uncheckedPages: string[] = [];
           if (shouldCheckAllPages) {
-            // Sibling .html pages in the same session dir (cap 10). A
-            // missing/unreadable session dir degrades to "no extra pages"
-            // — it never fails the main check by itself.
             try {
               let targetPathname = rawTarget;
               try {
                 if (rawTarget.startsWith('http://') || rawTarget.startsWith('https://')) targetPathname = new URL(rawTarget).pathname;
               } catch { /* keep rawTarget */ }
-              const dirMatch = targetPathname.match(/^\/projects\/([A-Za-z0-9_-]+)\/[^/]+\.html$/);
-              const sessionDir = dirMatch ? `projects/${dirMatch[1]}` : (targetPathname.startsWith('/projects/') ? 'projects' : null);
-              const targetFileName = targetPathname.split('/').pop() || 'index.html';
+              const dirMatch = targetPathname.match(/^\/projects\/([A-Za-z0-9_-]+)\/(.+\.html)$/);
+              // M39: sibling discovery stays inside the caller's own
+              // session — the target was already session-checked, so
+              // the session dir comes from it; the old 'projects'
+              // fallback is kept only when no session id is present.
+              const sessionDir = dirMatch
+                ? `projects/${dirMatch[1]}`
+                : (!execCtx?.sessionId && targetPathname.startsWith('/projects/') ? 'projects' : null);
+              const targetRel = dirMatch ? dirMatch[2] : (targetPathname.split('/').pop() || 'index.html');
               if (sessionDir) {
                 const dirAbs = path.resolve(process.cwd(), sessionDir);
-                const entries = await fs.readdir(dirAbs, { withFileTypes: true });
-                const siblings = entries
-                  .filter((e) => e.isFile() && e.name.toLowerCase().endsWith('.html') && e.name !== targetFileName)
-                  .map((e) => e.name)
-                  .sort((a, b) => (a === 'index.html' ? -1 : b === 'index.html' ? 1 : a.localeCompare(b)))
-                  .slice(0, 10);
-                for (const file of siblings) {
+                const allHtml = await listSessionHtmlFiles(dirAbs, 200);
+                const siblings = allHtml.filter((f) => f !== targetRel);
+                pagesTotal = allHtml.length;
+                const PAGE_CHECK_CAP = 25;
+                const toCheck = siblings.slice(0, PAGE_CHECK_CAP);
+                uncheckedPages = siblings.slice(PAGE_CHECK_CAP).map((f) => `/${sessionDir}/${f}`);
+                pagesChecked = 1 + toCheck.length;
+                for (const file of toCheck) {
                   const displayUrl = `/${sessionDir}/${file}`;
                   const pageUrl = `http://127.0.0.1:${String(port)}${displayUrl}`;
                   try {
@@ -4889,7 +5653,7 @@ export async function executeServerTool(
               }
             } catch { /* sibling discovery is best-effort */ }
           }
-          return { ...main, ok, pages };
+          return { ...main, ok, pages, pagesChecked, pagesTotal, uncheckedPages };
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : '';
           return {

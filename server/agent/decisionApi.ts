@@ -35,16 +35,18 @@
 //
 // Keys come from the SAME pool as the chat chain — readGeminiKeysFromStores
 // (env lists, dashboard pool, synced secrets pool) — no new key store.
-// One key, one attempt per call: no rotation, no retry. A 429 here is a
-// signal to fall back, not to burn the next key on the same decision.
-import { readGeminiKeysFromStores } from './modelChain.ts';
+// At most 2 keys per call: a key-specific failure (401/403/429/5xx/
+// timeout/network) rotates to the second key; a 404 or malformed
+// response throws at once. A 429 here is a signal to fall back, not to
+// burn the next key on the same decision.
+import { readGeminiKeysFromStores, recordModelFailure } from './modelChain.ts';
 
 export const DECISION_MODEL_ID = 'gemini-decision-1';
 export const DECISIONS_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/decisions';
 export const DECISION_MAX_QUESTIONS = 1000;
-/** Decision 1 answers in ~150-250 ms; 10 s is a generous ceiling — past
+/** Decision 1 answers in ~150-250 ms; 3 s is a generous ceiling — past
  * it the caller falls back instead of stalling the turn. */
-export const DECISION_DEFAULT_TIMEOUT_MS = 10000;
+export const DECISION_DEFAULT_TIMEOUT_MS = 3000;
 
 export type DecisionQuestionType = 'noul' | 'choice' | 'score';
 
@@ -122,8 +124,10 @@ function validateQuestions(questions: Record<string, DecisionQuestion>): void {
 /**
  * One Decisions API call: shared `input` + typed `questions`, answered by
  * gemini-decision-1 with a probability + confidence per question and zero
- * output tokens. One key (the first from the Gemini pool), one attempt —
- * any failure throws a DecisionError for the caller to fall back on.
+ * output tokens. L1 (R1): at most 2 keys (the first two from the Gemini
+ * pool) — a key-specific failure (401/403/429/5xx/timeout/network)
+ * rotates to the next key and is recorded via recordModelFailure; a 404
+ * or a malformed response is NOT key-specific and throws immediately.
  * `apiKey` is a test override only; production always reads the pool.
  * Never logs or returns any key value.
  * R1 M2: `ownerKey` scopes the pool to the caller's own keys (+ shared
@@ -143,68 +147,83 @@ export async function decideWithGemini(opts: {
   const keys = opts.apiKey ? [opts.apiKey] : await readGeminiKeysFromStores(opts.ownerKey);
   if (!keys.length) throw new DecisionError('decideWithGemini: no Gemini API key configured');
   const timeoutMs = opts.timeoutMs ?? DECISION_DEFAULT_TIMEOUT_MS;
-  const controller = new AbortController();
-  const timer = setTimeout(() => { controller.abort(); }, timeoutMs);
-  let res: Response;
-  try {
-    res = await fetch(DECISIONS_ENDPOINT, {
-      method: 'POST',
-      headers: { 'x-goog-api-key': keys[0], 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: DECISION_MODEL_ID, input: opts.input, questions: opts.questions }),
-      signal: controller.signal,
-    });
-  } catch (e) {
-    if (e instanceof Error && e.name === 'AbortError') {
-      throw new DecisionError(`decideWithGemini: timed out after ${String(timeoutMs)}ms`);
+  const attempts = keys.slice(0, 2);
+  let lastError: DecisionError | null = null;
+  for (let i = 0; i < attempts.length; i++) {
+    const key = attempts[i];
+    const controller = new AbortController();
+    const timer = setTimeout(() => { controller.abort(); }, timeoutMs);
+    let res: Response;
+    try {
+      res = await fetch(DECISIONS_ENDPOINT, {
+        method: 'POST',
+        headers: { 'x-goog-api-key': key, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: DECISION_MODEL_ID, input: opts.input, questions: opts.questions }),
+        signal: controller.signal,
+      });
+    } catch (e) {
+      clearTimeout(timer);
+      const timedOut = e instanceof Error && e.name === 'AbortError';
+      recordModelFailure(DECISION_MODEL_ID, timedOut ? 408 : undefined);
+      lastError = timedOut
+        ? new DecisionError(`decideWithGemini: timed out after ${String(timeoutMs)}ms`)
+        : new DecisionError(`decideWithGemini: request failed: ${e instanceof Error ? e.message : String(e)}`);
+      if (i + 1 < attempts.length) continue;
+      throw lastError;
     }
-    throw new DecisionError(`decideWithGemini: request failed: ${e instanceof Error ? e.message : String(e)}`);
-  } finally {
     clearTimeout(timer);
-  }
-  const text = await res.text();
-  if (!res.ok) {
-    throw new DecisionError(`decideWithGemini: HTTP ${String(res.status)}`, res.status);
-  }
-  let body: unknown;
-  try {
-    body = JSON.parse(text) as unknown;
-  } catch {
-    throw new DecisionError('decideWithGemini: invalid JSON response');
-  }
-  if (!isRecord(body) || !isRecord(body.answers)) {
-    throw new DecisionError('decideWithGemini: response has no answers object');
-  }
-  const answers: Record<string, DecisionAnswer> = {};
-  for (const key of Object.keys(opts.questions)) {
-    const a: unknown = body.answers[key];
-    if (!isRecord(a) || typeof a.confidence !== 'number' || typeof a.type !== 'string') {
-      throw new DecisionError(`decideWithGemini: missing or malformed answer for question "${key}"`);
+    const text = await res.text();
+    if (!res.ok) {
+      recordModelFailure(DECISION_MODEL_ID, res.status);
+      lastError = new DecisionError(`decideWithGemini: HTTP ${String(res.status)}`, res.status);
+      // 404 is not key-specific — the endpoint/model is wrong, not the
+      // key — so it never rotates. Other key-specific statuses do.
+      if (res.status === 404) throw lastError;
+      if (i + 1 < attempts.length && (res.status === 401 || res.status === 403 || res.status === 429 || res.status >= 500)) continue;
+      throw lastError;
     }
-    const answer: DecisionAnswer = { type: a.type as DecisionQuestionType, confidence: a.confidence };
-    if (typeof a.noul === 'number') answer.noul = a.noul;
-    if (typeof a.choice === 'string') answer.choice = a.choice;
-    if (typeof a.score === 'number') answer.score = a.score;
-    if (isRecord(a.probabilities)) {
-      const probs: Record<string, number> = {};
-      for (const [k, v] of Object.entries(a.probabilities)) {
-        if (typeof v === 'number') probs[k] = v;
+    let body: unknown;
+    try {
+      body = JSON.parse(text) as unknown;
+    } catch {
+      throw new DecisionError('decideWithGemini: invalid JSON response');
+    }
+    if (!isRecord(body) || !isRecord(body.answers)) {
+      throw new DecisionError('decideWithGemini: response has no answers object');
+    }
+    const answers: Record<string, DecisionAnswer> = {};
+    for (const key of Object.keys(opts.questions)) {
+      const a: unknown = body.answers[key];
+      if (!isRecord(a) || typeof a.confidence !== 'number' || typeof a.type !== 'string') {
+        throw new DecisionError(`decideWithGemini: missing or malformed answer for question "${key}"`);
       }
-      answer.probabilities = probs;
-    }
-    if (isRecord(a.legend)) {
-      const legend: Record<string, string> = {};
-      for (const [k, v] of Object.entries(a.legend)) {
-        if (typeof v === 'string') legend[k] = v;
+      const answer: DecisionAnswer = { type: a.type as DecisionQuestionType, confidence: a.confidence };
+      if (typeof a.noul === 'number') answer.noul = a.noul;
+      if (typeof a.choice === 'string') answer.choice = a.choice;
+      if (typeof a.score === 'number') answer.score = a.score;
+      if (isRecord(a.probabilities)) {
+        const probs: Record<string, number> = {};
+        for (const [k, v] of Object.entries(a.probabilities)) {
+          if (typeof v === 'number') probs[k] = v;
+        }
+        answer.probabilities = probs;
       }
-      answer.legend = legend;
+      if (isRecord(a.legend)) {
+        const legend: Record<string, string> = {};
+        for (const [k, v] of Object.entries(a.legend)) {
+          if (typeof v === 'string') legend[k] = v;
+        }
+        answer.legend = legend;
+      }
+      answers[key] = answer;
     }
-    answers[key] = answer;
+    const result: DecisionResult = { answers };
+    if (isRecord(body.usage) && typeof body.usage.total_input_tokens === 'number') {
+      result.totalInputTokens = body.usage.total_input_tokens;
+    }
+    return result;
   }
-  const result: DecisionResult = { answers };
-  if (isRecord(body.usage) && typeof body.usage.total_input_tokens === 'number') {
-    result.totalInputTokens = body.usage.total_input_tokens;
-  }
-  return result;
+  throw lastError ?? new DecisionError('decideWithGemini: no Gemini API key configured');
 }
 
 /** Top-probability option of a choice answer. The `probabilities` map
