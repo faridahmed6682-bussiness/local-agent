@@ -90,7 +90,25 @@ export async function readLessons(ownerKey?: string): Promise<string> {
 /** Append one lesson. Keeps the file bounded (~64 KB) by trimming the oldest entries.
  * The lesson lands in the caller's own file (ownerKey, default legacy) —
  * never in another pairing's file. */
+/** R4 MEMORY F-11: saves serialised through one in-process promise
+ * chain (the saveSecretsQueue / keyState saveQueue pattern) with a
+ * unique tmp name per save — the old code used one pid-only tmp name
+ * with no chain, so two concurrent recordLesson calls could read the
+ * same current text, stringify/write in either order, and the older
+ * snapshot won the rename (lost update). The whole read-compute-write
+ * runs inside the chain, so a later call always reads the earlier
+ * call's write. */
+let saveQueue: Promise<void> = Promise.resolve();
+
 export async function recordLesson(error: string, fix: string, context?: string, ownerKey?: string): Promise<void> {
+  const task = saveQueue.then(() => recordLessonNow(error, fix, context, ownerKey));
+  // The chain itself must never break on a failure — the caller still
+  // sees the rejection via `task`, while the next save runs normally.
+  saveQueue = task.catch(() => {});
+  return task;
+}
+
+async function recordLessonNow(error: string, fix: string, context?: string, ownerKey?: string): Promise<void> {
   const owner = ownerKeyForPairing(ownerKey ?? null);
   const file = lessonsFileFor(owner);
   const seed = file === LESSONS_FILE ? DEFAULT_LESSONS : DEFAULT_LESSONS_OTHER;
@@ -116,8 +134,11 @@ export async function recordLesson(error: string, fix: string, context?: string,
     next = [...lines.slice(0, headerEnd), ...body].join('\n');
   }
   // L4: atomic save — write to a tmp file and rename, so a crash mid-write
-  // can never leave a half-written lessons.md behind.
-  const tmp = `${file}.tmp-${String(process.pid)}`;
+  // can never leave a half-written lessons.md behind. R4 F-11: unique tmp
+  // name (pid + timestamp + random), like usage.ts — two concurrent saves
+  // must never share one tmp path. The tmp sits beside the caller's own
+  // lessons file (per-pairing), not the legacy file.
+  const tmp = `${file}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
   await fs.writeFile(tmp, next, 'utf-8').catch(() => {});
   await fs.rename(tmp, file).catch(() => {});
 }

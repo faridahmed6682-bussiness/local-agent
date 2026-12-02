@@ -122,7 +122,25 @@ export async function loadStore(): Promise<NexusStoreShape> {
   return cache;
 }
 
+/** R4 MEMORY F-11: saves serialised through one in-process promise
+ * chain (the saveSecretsQueue / keyState saveQueue pattern) with a
+ * unique tmp name per save — the old code used one pid-only tmp name
+ * with no chain, so a direct saveStore() could overlap the debounced
+ * saveStoreSoon() write: A stringifies, B stringifies, B renames, A
+ * renames → the file ends up with A's older snapshot (lost update;
+ * the rename itself is atomic, so the file was never corrupt, only
+ * stale). */
+let saveQueue: Promise<void> = Promise.resolve();
+
 export async function saveStore(): Promise<void> {
+  const task = saveQueue.then(() => writeStoreNow());
+  // The chain itself must never break on a failure — the caller still
+  // sees the rejection via `task`, while the next save runs normally.
+  saveQueue = task.catch(() => {});
+  return task;
+}
+
+async function writeStoreNow(): Promise<void> {
   if (!cache) return;
   // D13: enforce the vector-store cap at write time too (callers push
   // directly onto the array, so the cap cannot live only in loadStore).
@@ -132,7 +150,8 @@ export async function saveStore(): Promise<void> {
   await fs.mkdir(DATA_DIR, { recursive: true });
   // D6: atomic tmp+rename (jobs.ts saveJobs pattern) — a crash mid-write
   // used to corrupt the file, and the next load then discarded it.
-  const tmp = `${STORE_FILE}.tmp-${String(process.pid)}`;
+  // R4 F-11: unique tmp name (pid + timestamp + random), like usage.ts.
+  const tmp = `${STORE_FILE}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
   await fs.writeFile(tmp, JSON.stringify(cache, null, 2), 'utf-8');
   await fs.rename(tmp, STORE_FILE);
 }
