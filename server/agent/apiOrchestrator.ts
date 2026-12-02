@@ -4657,8 +4657,6 @@ The server will execute it immediately and send back the result so you can conti
   if (visualQaSkippedNote) {
     committedText += `\n\n[Note: visual QA skipped: ${visualQaSkippedNote} — the site passed deterministic checks only; its visual appearance was not reviewed.]`;
   }
-  }
-
   // Enforced fallback (2026-12-02 live failure): a turn that wrote zero
   // files must never end silently — report the failure with the coder's
   // raw output attached. A stop is not a failure (the empty-reply check
@@ -5513,8 +5511,6 @@ export async function runGeminiAgentLoop(
   if (visualQaSkippedNote) {
     committedText += `\n\n[Note: visual QA skipped: ${visualQaSkippedNote} — the site passed deterministic checks only; its visual appearance was not reviewed.]`;
   }
-  }
-
   // Enforced fallback (2026-12-02 live failure): a turn that wrote zero
   // files must never end silently — report the failure with the coder's
   // raw output attached. A stop is not a failure (the empty-reply check
