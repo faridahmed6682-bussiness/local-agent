@@ -821,11 +821,9 @@ export async function runParallelCoders(opts: {
     // refuses bare src/... writes for non-legacy pairings, and bare src/...
     // otherwise pollutes the repo root). Files already under projects/ are
     // left as-is. Session id sanitized like the L1 snapshot above.
-    const sessionIdForPaths = (opts.sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
-    const sessionTargetFile = (f: string): string => {
-      if (f.startsWith('projects/')) return f;
-      return sessionIdForPaths ? `projects/${sessionIdForPaths}/${f}` : `projects/${f}`;
-    };
+    // (Single rule: exported sessionFileTarget, also used by the main
+    // agent's fallback nudges in apiOrchestrator.ts.)
+    const sessionTargetFile = (f: string): string => sessionFileTarget(f, opts.sessionId);
 
     // Merge one coder's output into the workspace. A file already written
     // by an earlier attempt is skipped — write_to_file refuses an existing
@@ -1135,6 +1133,23 @@ export async function runParallelCoders(opts: {
 // Hook entry point (called from executeToolWithLiveEvents after a successful
 // omo_coordinate). Returns null when the build stays serial.
 // ---------------------------------------------------------------------------
+/**
+ * Session-target mapping (2026-12-02 live failure, dashboard build):
+ * coder files are website files for THIS session, so they belong under
+ * projects/<sessionId>/ — the only place the preview/verify read, and the
+ * only place a paired turn may write (S18 modelRepoSourceWriteDenied
+ * refuses bare src/... writes for non-legacy pairings, and bare src/...
+ * otherwise pollutes the repo root). Files already under projects/ are
+ * left as-is. Session id sanitized like the L1 snapshot above.
+ * The main agent's fallback nudges use this same rule so the model is
+ * told the prefixed path, never the bare name.
+ */
+export function sessionFileTarget(f: string, sessionId?: string | null): string {
+  if (f.startsWith('projects/')) return f;
+  const safe = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  return safe ? `projects/${safe}/${f}` : `projects/${f}`;
+}
+
 export async function tryRunParallelBuild(opts: {
   planText: string;
   task: string;

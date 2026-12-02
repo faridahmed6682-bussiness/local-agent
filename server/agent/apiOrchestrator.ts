@@ -19,7 +19,7 @@ import { splitHistoryWindow, ensureRollingSummary, summaryTurn } from "./history
 import { readLessons, recordLesson } from "./lessons.ts";
 import { newTurnUsage, addLlmStep, addToolCall, usageTotals, recordTurnUsage, costTierOfModel, estimateTokens, toolsSchemaTokensEstimate, sessionUsageSummary, type TurnUsage } from "./usage.ts";
 import { parseSseUsageChunk } from "../router/index.ts";
-import { tryRunParallelBuild, clearParallelBuildForSession } from "./parallelBuild.ts";
+import { tryRunParallelBuild, clearParallelBuildForSession, sessionFileTarget } from "./parallelBuild.ts";
 import { describeImage, describeLiveView, visualQACheck, asksAboutImage } from "./vision.ts";
 import { getLiveFrame, getScreenshot } from "./browserWorker.ts";
 import { checkBrowserTaskBudget, formatBrowserTaskBudgetSpent, browserTaskProgressText, newBrowserTaskBudget, BROWSER_TASK_MAX_ROUNDS, BROWSER_TASK_LIVE_VIEW_MAX } from "./browserTaskBudget.ts";
@@ -268,7 +268,30 @@ export function parallelBuildFailureNudge(execCtx: ToolExecutionContext, didMuta
   const f = execCtx.parallelBuildFailure;
   if (!f || didMutateFiles) return null;
   const reasons = f.parts.map((p) => `${p.title}: ${p.reason}`).join('; ');
-  return `The parallel background coders wrote nothing (${reasons}). Write the files yourself NOW with write_to_file — ${f.failedFiles.join(', ') || 'the planned files'}. Do not narrate next steps and do not end the turn without writing these files. Then verify with compile_applet and lint_applet.`;
+  // Main-agent session paths (2026-12-02): the failed names are bare plan
+  // paths (src/...) — telling the model to write those gets refused by the
+  // S18 file guard for paired turns, exactly like the coders' writes were.
+  // Name the session-prefixed paths instead (same rule as mergePart).
+  const files = f.failedFiles.map((file) => sessionFileTarget(file, execCtx.sessionId));
+  return `The parallel background coders wrote nothing (${reasons}). Write the files yourself NOW with write_to_file at these exact session paths — ${files.join(', ') || 'the planned files'}. Never write them as bare repo paths like src/... (the file guard refuses those writes). Do not narrate next steps and do not end the turn without writing these files. Then verify with compile_applet and lint_applet.`;
+}
+
+/**
+ * Progress note for the omo_coordinate tool result after a parallel build
+ * (2026-12-02, main-agent session paths): file lists use the
+ * session-prefixed paths, so a "write them yourself" instruction never
+ * hands the model a bare repo path the file guard refuses.
+ */
+export function parallelBuildProgressNote(
+  pb: { writtenFiles: string[]; failedFiles: string[]; parts: Array<{ title: string; failureReason?: string }> },
+  sessionId?: string | null,
+): string {
+  const written = pb.writtenFiles.map((f) => sessionFileTarget(f, sessionId));
+  const failed = pb.failedFiles.map((f) => sessionFileTarget(f, sessionId));
+  if (written.length) {
+    return `Parallel background coders already wrote these files — do NOT rewrite them: ${written.join(', ')}. ${failed.length ? `Still to do — write them yourself at these exact session paths: ${failed.join(', ')}.` : 'Verify the build (compile_applet / lint_applet), fix any gaps, then summarise.'}`;
+  }
+  return `Parallel background coders could not write any files even after a retry (${pb.parts.map((p) => `${p.title}: ${p.failureReason || 'no usable output'}`).join('; ')}). You MUST write them yourself with write_to_file at these exact session paths (${failed.join(', ') || 'no output'}) — do NOT end the turn without writing these files. If a file cannot be written, say so in your reply.`;
 }
 
 /**
@@ -1832,9 +1855,7 @@ async function executeToolWithLiveEvents(
         workers: pb.parts.map((p) => ({ provider: p.provider, model: p.model, status: p.status })),
         writtenFiles: pb.writtenFiles,
         failedFiles: pb.failedFiles,
-        note: pb.writtenFiles.length
-          ? `Parallel background coders already wrote these files — do NOT rewrite them: ${pb.writtenFiles.join(', ')}. ${pb.failedFiles.length ? `Still to do — write them yourself: ${pb.failedFiles.join(', ')}.` : 'Verify the build (compile_applet / lint_applet), fix any gaps, then summarise.'}`
-          : `Parallel background coders could not write any files even after a retry (${pb.parts.map((p) => `${p.title}: ${p.failureReason || 'no usable output'}`).join('; ')}). You MUST write them yourself with write_to_file as planned (${pb.failedFiles.join(', ') || 'no output'}) — do NOT end the turn without writing these files. If a file cannot be written, say so in your reply.`,
+        note: parallelBuildProgressNote(pb, execCtx.sessionId),
       };
       toolResult = {
         parallelBuild: summary,
