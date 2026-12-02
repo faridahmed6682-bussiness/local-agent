@@ -5,7 +5,7 @@
 one-click deploy. Free-only — Gemini / Groq / OpenRouter free tiers, $0, no card.
 
 > **সৎ দাবি (honest claim):** this system is stronger than a single Pro plan **at building
-> work** — many providers, many good models, quotas that stack, plus 98 tools, 34 skills,
+> work** — many providers, many good models, quotas that stack, plus 114 tools, 646 skills,
 > plan-first, verify-then-fix loops, memory and a multi-agent team. Raw single-model
 > frontier capability (paid Gemini Pro / Argon) is still above any single free model —
 > the win is at **system level**, not raw model level. See "Why it beats Pro" below.
@@ -44,10 +44,12 @@ Open `http://localhost:3000` in the phone browser. Ports are env-configurable
 2. Render dashboard → **New → Web Service → from the repo** (or Blueprint with
    `render.yaml` — one service, `website-builder-agent`, free plan).
    - Build: `npm install --include=dev && npm run build`
-   - Start: `npx tsx server.ts`
+   - Start: `node dist-server/server.js`
    - Health check: `/api/health`
 3. Set the env vars below in the Render dashboard (never in code).
 4. Open the service URL. Done — one service, one link.
+
+> The start command MUST match `render.yaml` — the Blueprint is the source of truth for the deploy (the dashboard value wins on a Blueprint-detached service, so if the service was ever set up by hand, update the dashboard to match `render.yaml`). The pre-R3 `npx tsx server.ts` start is retired: under tsx the server boots at ~338 MB RSS vs ~162 MB on plain Node, back into the failure mode R2 fixed.
 
 **Render free limits (honest):** 750 instance-hours/month per workspace (one
 always-on service fits); sleeps after 15 min idle (~1 min wake); no persistent
@@ -126,13 +128,16 @@ optional external override (`FREE_LLM_API_URL` + `FREE_LLM_API_KEY`).
 
 ## 4. What the agent has — tools & skills (verified live)
 
-- **34 skills** (Nexus-hi registry + 5 new: `code-review`, `testing`,
-  `security-audit`, `accessibility`, `performance-optimization`). The registry
-  loads at runtime; `read_skill` fetches any skill by name (its description
-  list is generated from the registry, never a hardcoded copy that drifts);
+- **646 skills** (Nexus-hi registry + 5 new: `code-review`, `testing`,
+  `security-audit`, `accessibility`, `performance-optimization`, plus the
+  three skill-import batches that grew the registry to 646 — most entries
+  are short stubs whose full text lives in their `SKILL.md`, inlined
+  server-side by `read_skill`). The registry loads at runtime; `read_skill`
+  fetches any skill by name (its description list is generated from the
+  registry, never a hardcoded copy that drifts);
   the agent loop auto-triggers skills from the `triggers` field (top 3
   matches pre-loaded with full instruction text intact).
-- **98 tools** registered in the agent loop, **81 in the model-facing
+- **114 tools** registered in the agent loop, **96 in the model-facing
   allow-list** (the rest are legacy aliases, setup helpers or coordination
   protocols the model does not call — e.g. `fileRead`/`fileWrite` are aliases
   of `view_file`/`write_to_file`; `bash` is an alias of `run_command`):
@@ -145,6 +150,11 @@ optional external override (`FREE_LLM_API_URL` + `FREE_LLM_API_KEY`).
     `delete_file`, `delete_dir`, `install_applet_dependencies` (fixed to take
     an optional project path — it used to always install in the service's own
     directory).
+  (The family breakdown above is from the original 98-tool layout and no
+  longer sums to the live 114 — the live counts are
+  `CODING_SKILLS_REGISTRY.length` (646) and `CORE_TOOL_NAMES.size` (96),
+  pinned by `server/agent/__tests__/test-readme-counts.ts`, which fails
+  when this README's numbers drift.)
 - New GitHub tools: `github_pull_request` (create/list PRs — review instead of
   direct push), `github_issues` (create/list/comment — bug tracking),
   `github_actions` (trigger + check CI runs), `github_release` (publish a
@@ -203,9 +213,17 @@ error — **never a dead tool**.
 | Tier | Model | Work |
 |---|---|---|
 | **0 — zero cost** | rule-based routing (local intent matcher) | Deterministic commands ("show file X", "list files", "git status") — **no model call at all** |
-| **1 — cheap loop** | Gemini Flash-Lite across the 10 keys (500 RPD each ≈ 5,000/day, published reference) + Groq `gpt-oss-20b` / `auto:fast` | Tool calling, simple tasks end-to-end — **without Hydrogen** |
+| **1 — cheap loop** | `gemini-3.5-flash-lite` first, then `gemini-3.1-flash-lite`, Groq `gpt-oss-20b`, OpenRouter `google/gemma-4-31b-it:free`, `nvidia/nemotron-3-ultra-550b-a55b:free`, `auto:fast` (500 RPD each Gemini project ≈ 5,000/day, published reference) | Tool calling, simple tasks end-to-end — **without Hydrogen** |
 | **2 — planning** | Gemini 4 Hydrogen `high` (default knee) / `xhigh` (hard plans only) — or a free reasoning model via OpenRouter (verified live) | Plans, reasoning |
-| **3 — coding** | Hydrogen across all 10 Gemini keys first → Gemini 3.8 Flash → live-discovered OpenRouter free coding models → Groq free coding models | Coding, debugging, final review |
+| **3 — coding** | Hydrogen across all 10 Gemini keys first → `gemini-3.8-flash` → `gemini-3.6-flash` → `gemini-3.1-flash-lite` → live-discovered OpenRouter free coding models (`particle-ai/particle-1:free`, `nvidia/nemotron-3-ultra-550b-a55b:free`, `google/gemma-4-31b-it:free`) → Groq free coding models (`openai/gpt-oss-120b`, `openai/gpt-oss-20b`) | Coding, debugging, final review |
+
+**Pinned seed order (source of truth):** the chains above are the pinned
+seeds in `server/agent/llmClient.ts` (`CHEAP_SEED`, `CODING_SEED`,
+`PLANNING_SEED`), verified live before use and pinned by
+`test-parallel-coder-failure.ts` / `test-escalation-openrouter.ts`. The
+model that answers FIRST is what determines cost — if this section ever
+disagrees with those seeds, the seeds + the chain tests win. Live
+`/api/skills` + pool-status output is the other live source of truth.
 
 **Escalation guardrail:** if the cheap loop model makes bad tool choices
 (wrong tool/args, or the same call 3×), that step escalates to Hydrogen.
@@ -314,7 +332,7 @@ planning with 1M context.
 Pro = one provider, one frontier model, one limit — when it hits, work stops
 or throttles. This system = three providers (Gemini + Groq + OpenRouter), many
 good models, quotas that stack (10 Gemini projects + Groq + OpenRouter), plus
-98 tools, 34 skills, plan-first, verify-then-fix loops, memory — at $0.
+114 tools, 646 skills, plan-first, verify-then-fix loops, memory — at $0.
 **Honest limit:** raw single-model frontier capability (paid Argon/Pro) is
 still above any single free model. The win is system-level: more total daily
 work, no single point of failure, and the agent loop.
@@ -558,11 +576,17 @@ The model itself is stateless — memory comes from the system:
 
 ---
 
-## 16. Verified vs NOT verified (2026-11-27, sandbox)
+## 16. Verified vs NOT verified (2026-12-02, sandbox)
+
+> This section is a dated snapshot — `npm test` (the full suite, every
+> `server/agent/__tests__/test-*.ts` file plus the `scripts/*-proof.mts`
+> proofs) is the living verification record. The numbers below were true
+> on 2026-12-02; `server/agent/__tests__/test-readme-counts.ts` fails if
+> the skill/tool counts in this README drift from the live registry.
 
 **Verified:**
 - `npx tsc --noEmit` — 0 errors. `npm run build` — OK (PWA precache 17 entries).
-- Server boots (`npx tsx server.ts`); `/api/health` OK; `/api/skills` → **34 skills / 98 tools** (81 in the model-facing allow-list).
+- Server boots (`node dist-server/server.js` — plain Node, not tsx); `/api/health` OK; `/api/skills` → **646 skills / 114 tools** (96 in the model-facing allow-list).
 - Live discovery: catalog refreshes from OpenRouter (11 free models); with
   Gemini keys configured the coding chain starts with `gemini-4-hydrogen`
   (catalog 23 = 11 OpenRouter + 12 configured); 10/10 dummy Gemini keys live
@@ -595,9 +619,12 @@ The model itself is stateless — memory comes from the system:
   values are stored anywhere in the repo.
 
 **NOT verified (needs the user's keys + a live deploy):**
-- No live end-to-end "make me a shop website" run with a real LLM — the
-  sandbox has no real provider keys (dummy keys only). The chain, tools and
-  UI are proven; a real model call is not.
+- No live end-to-end "make me a shop website" run with a real LLM in this
+  sandbox — it has no real provider keys (dummy keys only). The chain, tools
+  and UI are proven; a real model call is not. (Live builds ARE documented
+  in the repo itself — e.g. `test-parallel-coder-failure.ts` documents a
+  live 2026-12-02 dashboard build and `test-resolve-safe-path.ts` a live
+  fresh-chat re-proof — but neither is a full shop build from this sandbox.)
 - Render deploy not applied (the operator deploys from the repo).
 - Termux run not executed on the phone.
 - Image generation via the router not live-tested; Firebase Identity Toolkit

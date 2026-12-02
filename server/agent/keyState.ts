@@ -176,6 +176,14 @@ export function resetProviderDayCountsForTests(): void {
   providerDayCounts = new Map();
 }
 
+/** Test-only: set the shared provider counter for today (in-memory
+ * only). Lets a test drive the shared-budget gate at the boundary
+ * (999 vs 1000) without burning a thousand real requests. */
+export function setProviderDayCountForTests(provider: string, count: number): void {
+  const today = pacificDayString();
+  providerDayCounts.set(providerDayKey(provider), { day: today, count });
+}
+
 // ---------------------------------------------------------------------------
 // A20 (L103): reserve-then-send. The budget check and the send are two
 // separate steps, so two concurrent turns could both pass at 499/500
