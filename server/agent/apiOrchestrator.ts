@@ -1070,6 +1070,11 @@ export function selectBestKey(
   }
 
   // Prefer keys not currently in cooldown; if all remaining keys are in a soft cooldown (not 401-disabled), still allow testing them!
+  // R1 F-15: the old final fallback returned the UNFILTERED candidates
+  // pool, so when every candidate carried an 'Invalid API key' error
+  // the "never retry a dead key" guarantee was defeated — a 401 key was
+  // reselected whenever all keys had that error. The fallback is now
+  // the non-permanent-error set, and an empty set means no key at all.
   const readyKeys = candidates.filter(k => {
     const stats = getOrCreateStats(k.id);
     return stats.cooldownUntil <= now;
@@ -1082,7 +1087,10 @@ export function selectBestKey(
 
   const effectiveReady = readyKeys.length > 0
     ? readyKeys
-    : (nonPermanentErrorKeys.length > 0 ? nonPermanentErrorKeys : candidates);
+    : nonPermanentErrorKeys;
+  if (effectiveReady.length === 0) {
+    return { key: null, reason: 'All remaining keys previously reported an invalid API key — none will be retried.' };
+  }
 
   // Filter out keys that have reached their RPM quota if others have spare RPM
   const underRpmKeys = effectiveReady.filter(k => {
@@ -2006,6 +2014,30 @@ export function isActionOrBuildPrompt(promptText: string): boolean {
   return TASK_VERBS.test(text) || ACTION_EXTRA_VERBS.test(text);
 }
 
+// R1 F-05 (S06): is this turn a front-end build? The prompt calls
+// read_skill('frontend-design') mandatory for front-end builds
+// (website, landing page, dashboard, store, portfolio, game, or any
+// UI) — the plan-first guard enforces it for these prompts. English
+// keywords are \b-bounded; Bengali stays substring (JS \b is
+// ASCII-only), mirroring TASK_VERBS.
+export function isFrontendBuildPrompt(promptText: string): boolean {
+  const text = promptText || '';
+  return /(\b(website|web\s*site|landing|dashboard|store|shop|portfolio|game|web\s*app|ui|user\s*interface)\b|ওয়েবসাইট|দোকান|গেম|ড্যাশবোর্ড)/i.test(text);
+}
+
+// R1 F-05: the skill name a read_skill call asked for, from the tool
+// args as the model emitted them (SkillName is canonical; the other
+// spellings are defensive — the executor reads 'SkillName'). Null when
+// the call listed skills or named none.
+export function skillNameFromArgs(args: unknown): string | null {
+  if (!isRecord(args)) return null;
+  for (const key of ['SkillName', 'skillName', 'skill', 'name']) {
+    const value = args[key];
+    if (typeof value === 'string' && value.trim()) return value.trim().toLowerCase();
+  }
+  return null;
+}
+
 function isCasualOrConversationalOnly(promptText: string): boolean {
   const trimmed = (promptText || '').trim();
   if (!trimmed) return false;
@@ -2627,8 +2659,12 @@ async function buildReviewBrief(sessionId: string | undefined, rawUserPrompt: st
 }
 
 // Reviewer pass (OmO Reviewer): one short, tool-free call over the same
-// endpoint. Returns approved=true when the build is fine (or when the
-// reviewer itself is unreachable — never block delivery on reviewer errors).
+// endpoint. Returns approved=true only on an exact "APPROVED" reply;
+// when the reviewer itself is unreachable it returns
+// { approved: false, skipped: true } and the caller delivers without a
+// review — never block delivery on reviewer errors. (R1 F-12: the old
+// comment claimed an unreachable reviewer returned approved=true; the
+// code never did — the comment is corrected to match the code.)
 // Exported for the round-2 verify/planner proof (test-r2-verify-planner.ts).
 export async function runReviewerPass(
   endpoint: string,
@@ -2673,6 +2709,47 @@ export async function runReviewerPass(
     // H50 (round-2): a clean pass is exactly "APPROVED" and nothing else.
     // The old /^approved\b/i prefix match approved "Approved, but …" —
     // a qualified approval with real findings was reported as a pass.
+    if (/^approved$/i.test(text)) return { approved: true, findings: '' };
+    return { approved: false, findings: text.slice(0, 2000) };
+  } catch {
+    return { approved: false, skipped: true, findings: 'reviewer request failed (network/model error)' };
+  }
+}
+
+// Reviewer pass for the Gemini loop (R1 F-03): the STEP-8 conditional
+// reviewer existed only in the OpenAI loop, yet Gemini is the primary
+// provider path — the majority of build turns were never reviewed at
+// all. Same contract as runReviewerPass (one short, tool-free call over
+// the same model; exactly bare "APPROVED" passes; an unreachable
+// reviewer returns { approved: false, skipped: true } and the caller
+// delivers without a review — never block delivery on reviewer errors),
+// but via the Gemini SDK instead of the OpenAI-compatible endpoint.
+// Usage is metered as a 'review' step from usageMetadata when the
+// response carries it, else estimated from the brief + reply.
+export async function runGeminiReviewerPass(
+  client: GoogleGenAI,
+  model: string,
+  reviewBrief: string,
+  usageLedger?: TurnUsage
+): Promise<{ approved: boolean; findings: string; skipped?: boolean }> {
+  try {
+    const res = await client.models.generateContent({
+      model,
+      contents: reviewBrief,
+      config: {
+        systemInstruction: 'You are a senior code reviewer. Review the built website described below for completeness and quality. Reply with exactly "APPROVED" if it fully implements the request with no material issues. Otherwise reply with a short bullet list of concrete issues to fix (file + what is wrong). No praise, no filler.',
+        maxOutputTokens: 700,
+      },
+    });
+    const text = (res.text || '').trim();
+    if (usageLedger && text) {
+      const meta = res.usageMetadata;
+      const pTok = typeof meta?.promptTokenCount === 'number' ? meta.promptTokenCount : undefined;
+      const cTok = typeof meta?.candidatesTokenCount === 'number' ? meta.candidatesTokenCount : undefined;
+      addLlmStep(usageLedger, { kind: 'review', agent: 'reviewer', model, tier: costTierOfModel(model), promptTokens: pTok ?? estimateTokens(reviewBrief), completionTokens: cTok ?? estimateTokens(text), estimated: pTok === undefined, note: 'reviewer pass' });
+    }
+    if (!text) return { approved: false, skipped: true, findings: 'reviewer returned no text' };
+    // H50: a clean pass is exactly "APPROVED" and nothing else.
     if (/^approved$/i.test(text)) return { approved: true, findings: '' };
     return { approved: false, findings: text.slice(0, 2000) };
   } catch {
@@ -2853,13 +2930,43 @@ export async function streamOpenAICompatible(
   let verificationFailedThisTurn = false;
   let repairRounds = 0;
   let lastVerificationBrief = '';
+  // R1 F-05: skills actually read this turn (successful read_skill
+  // results only) + whether this is a front-end build, for the
+  // plan-first gate's frontend-design enforcement below.
+  const skillsRead = new Set<string>();
+  const frontendBuild = isFrontendBuildPrompt(rawUserPrompt);
+  // R1 F-05: record a plan step AND which skill was read (a real,
+  // non-empty read_skill result only — a 'list' or an error counts for
+  // neither). Called after every tool execution in both loops.
+  const notePlanTool = (toolName: string, args: Record<string, unknown>, toolResult: Record<string, unknown>): void => {
+    if (PLAN_TOOLS.has(toolName) && isRealPlanResult(toolName, toolResult)) planCompleted = true;
+    if (toolName === 'read_skill' && isRealPlanResult(toolName, toolResult)) {
+      const skillName = skillNameFromArgs(args);
+      if (skillName) skillsRead.add(skillName);
+    }
+  };
+  // R1 F-05: why the first write is still blocked, or null when the
+  // gate passes. The old gate accepted ANY plan tool, so a build that
+  // called only read_skill('bd-shop-frontend') + omo_coordinate wrote
+  // without ever loading frontend-design, although the prompt calls
+  // that read mandatory for front-end builds.
+  const planBlockReason = (): string | null => {
+    if (!requiresImplementation) return null;
+    if (!planCompleted) return 'PLAN-FIRST: no plan step has run yet. Before writing any code, call omo_coordinate with the task (Architect → Executor → Reviewer) and read_skill for each relevant skill. For front-end builds (website, landing page, dashboard, store, portfolio, game, or any UI), read_skill(\'frontend-design\') is required — plus read_skill(\'frontend-developer\') for React apps. Only call ask_question if the request is genuinely ambiguous — otherwise plan with sensible defaults and proceed.';
+    if (frontendBuild && !skillsRead.has('frontend-design')) return 'PLAN-FIRST: a plan step ran, but this is a front-end build and read_skill(\'frontend-design\') has not been called yet — it is mandatory before the first write (anti-AI-slop, real state, responsive). Call read_skill with SkillName \'frontend-design\' first, then write.';
+    return null;
+  };
 
   // STEP 15 (a): total rounds across key rotations are capped at 16 — a
   // resumed turn continues its round budget, it does not get a fresh 16.
   // Phase 5: a browser-work turn runs a long task (up to 40 drive
   // actions), so it gets the task's round budget instead — 16 rounds
   // could never spend a 40-action budget.
-  const maxRounds = allowTools ? Math.max(1, (browserWorkMode ? BROWSER_TASK_MAX_ROUNDS : 16) - (checkpoint?.roundsCompleted ?? 0)) : 1;
+  // R1 F-10: `let`, not `const` — a repair round queued on the final
+  // round extends the budget by one round (bounded by
+  // MAX_REPAIR_ROUNDS), so a last-round verification failure can be
+  // repaired instead of delivered broken with a note.
+  let maxRounds = allowTools ? Math.max(1, (browserWorkMode ? BROWSER_TASK_MAX_ROUNDS : 16) - (checkpoint?.roundsCompleted ?? 0)) : 1;
   for (let round = 0; round < maxRounds; round++) {
     if (checkpoint) checkpoint.roundsCompleted++;
     // Take over / Stop: never issue another tool call after the user stopped the turn.
@@ -3213,6 +3320,31 @@ The server will execute it immediately and send back the result so you can conti
     }
     sendEvent({ type: 'text', text: committedText });
 
+    // Usage ledger: one step per model round (R1 F-02 / S13-H1). STEP 15
+    // (b): use the provider-reported usage when the stream carried it
+    // (estimated: false); otherwise estimate — and count the tool-schema
+    // cost on the estimate path via toolsSchemaTokensEstimate (the schema
+    // is sent as input tokens on every round that offers tools;
+    // provider-reported usage already includes it, so it is never added
+    // twice). This is a once-per-round closure, declared BEFORE the
+    // tool-call branches: both of them `continue` before the terminal
+    // text round, so recording only there dropped every tool-call
+    // round's tokens from the per-agent Usage tab. Tool-call rounds
+    // record here too — even with empty roundText, when the provider
+    // reported usage for the round.
+    let roundUsageRecorded = false;
+    const recordRoundUsage = (): void => {
+      if (roundUsageRecorded || !usageLedger) return;
+      if (!roundText && !streamUsage) return;
+      roundUsageRecorded = true;
+      const toolsSentThisRound = sendToolsThisRound;
+      if (streamUsage) {
+        addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, provider: trackedKey?.provider, keyName: trackedKey?.name, tier: costTierOfModel(targetModel), promptTokens: streamUsage.promptTokens, completionTokens: streamUsage.completionTokens, estimated: false, note: 'provider-reported stream usage' });
+      } else {
+        addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, provider: trackedKey?.provider, keyName: trackedKey?.name, tier: costTierOfModel(targetModel), promptTokens: estimateTokens(JSON.stringify(openAiMessages).slice(-20000)) + (toolsSentThisRound ? toolsSchemaTokens : 0), completionTokens: estimateTokens(roundText), estimated: true, note: toolsSentThisRound ? `estimate, incl. ~${String(toolsSchemaTokens)} tool-schema tokens` : 'estimate (no usage reported by provider)' });
+      }
+    };
+
     if (nativeCalls.length > 0) {
       calledAnyTool = true;
       openAiMessages.push({
@@ -3230,19 +3362,22 @@ The server will execute it immediately and send back the result so you can conti
           parsedArgs = {};
         }
         const toolName = tc.function.name;
-        // PLAN-FIRST guard: refuse the first code write until a plan step ran.
-        if (requiresImplementation && !planCompleted && FILE_WRITE_TOOL_NAMES.has(toolName)) {
+        // PLAN-FIRST guard: refuse the first code write until a plan step ran
+        // (R1 F-05: and, for front-end builds, until frontend-design was read).
+        const planBlock = planBlockReason();
+        if (planBlock && FILE_WRITE_TOOL_NAMES.has(toolName)) {
           openAiMessages.push({
             role: 'tool',
             tool_call_id: tc.id,
-            content: JSON.stringify({ error: 'PLAN-FIRST: no plan step has run yet. Before writing any code, call omo_coordinate with the task (Architect → Executor → Reviewer) and read_skill for each relevant skill. For front-end builds (website, landing page, dashboard, store, portfolio, game, or any UI), read_skill(\'frontend-design\') is required — plus read_skill(\'frontend-developer\') for React apps. Only call ask_question if the request is genuinely ambiguous — otherwise plan with sensible defaults and proceed.' }),
+            content: JSON.stringify({ error: planBlock }),
           });
           sendEvent({ type: 'action', action: '⛔ Plan-first: write blocked until omo_coordinate / read_skill runs.' });
           continue;
         }
         const toolResult = await executeToolWithLiveEvents(toolName, parsedArgs, sendEvent, execCtx);
         // H35: a plan step counts only on a successful, non-empty result.
-        if (PLAN_TOOLS.has(toolName) && isRealPlanResult(toolName, toolResult)) planCompleted = true;
+        // R1 F-05: also records which skill was read (frontend-design gate).
+        notePlanTool(toolName, parsedArgs, toolResult);
         if (FILE_WRITE_TOOL_NAMES.has(toolName)) {
           didMutateFiles = true;
           verificationDone = false;
@@ -3255,6 +3390,7 @@ The server will execute it immediately and send back the result so you can conti
           content: truncateToolOutput(toolResult),
         });
       }
+      recordRoundUsage(); // R1 F-02: meter tool-call rounds before the continue
       syncCheckpoint(); // STEP 15 (a): tool results persist for the next key
       continue;
     }
@@ -3267,13 +3403,15 @@ The server will execute it immediately and send back the result so you can conti
       });
       const resultSummaries: Array<{ tool: string; result: unknown }> = [];
       for (const tc of textParsedCalls) {
-        if (requiresImplementation && !planCompleted && FILE_WRITE_TOOL_NAMES.has(tc.name)) {
-          resultSummaries.push({ tool: tc.name, result: { error: 'PLAN-FIRST: call omo_coordinate (and read_skill for relevant skills) before writing any code.' } });
+        const planBlock = planBlockReason();
+        if (planBlock && FILE_WRITE_TOOL_NAMES.has(tc.name)) {
+          resultSummaries.push({ tool: tc.name, result: { error: planBlock } });
           continue;
         }
         const toolResult = await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
         // H35: a plan step counts only on a successful, non-empty result.
-        if (PLAN_TOOLS.has(tc.name) && isRealPlanResult(tc.name, toolResult)) planCompleted = true;
+        // R1 F-05: also records which skill was read (frontend-design gate).
+        notePlanTool(tc.name, tc.args, toolResult);
         if (FILE_WRITE_TOOL_NAMES.has(tc.name)) {
           didMutateFiles = true;
           verificationDone = false;
@@ -3288,24 +3426,14 @@ The server will execute it immediately and send back the result so you can conti
           ? `[TOOL EXECUTION RESULTS]:\n${JSON.stringify(resultSummaries)}\n\nContinue immediately in the live browser using the browser_* tools (browser_click / browser_type / browser_press_key, or browse_vision to read the page). Do NOT write any files and do NOT call omo_coordinate.`
           : `[TOOL EXECUTION RESULTS]:\n${JSON.stringify(resultSummaries)}\n\nContinue immediately: implement all requested features directly in workspace files using write_to_file or replace_file_content (never output tool_calls JSON or full code in chat), then verify and summarize.`,
       });
+      recordRoundUsage(); // R1 F-02: meter tool-call rounds before the continue
       syncCheckpoint(); // STEP 15 (a): tool results persist for the next key
       continue;
     }
 
-    // Usage ledger: one step per model round. STEP 15 (b): use the
-    // provider-reported usage when the stream carried it (estimated: false);
-    // otherwise estimate — and count the tool-schema cost on the estimate
-    // path via toolsSchemaTokensEstimate (the schema is sent as input
-    // tokens on every round that offers tools; provider-reported usage
-    // already includes it, so it is never added twice).
-    if (roundText && usageLedger) {
-      const toolsSentThisRound = sendToolsThisRound;
-      if (streamUsage) {
-        addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, provider: trackedKey?.provider, keyName: trackedKey?.name, tier: costTierOfModel(targetModel), promptTokens: streamUsage.promptTokens, completionTokens: streamUsage.completionTokens, estimated: false, note: 'provider-reported stream usage' });
-      } else {
-        addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, provider: trackedKey?.provider, keyName: trackedKey?.name, tier: costTierOfModel(targetModel), promptTokens: estimateTokens(JSON.stringify(openAiMessages).slice(-20000)) + (toolsSentThisRound ? toolsSchemaTokens : 0), completionTokens: estimateTokens(roundText), estimated: true, note: toolsSentThisRound ? `estimate, incl. ~${String(toolsSchemaTokens)} tool-schema tokens` : 'estimate (no usage reported by provider)' });
-      }
-    }
+    // Terminal text round: record this round's usage (no-op when a
+    // tool-call branch already recorded it above).
+    recordRoundUsage();
     syncCheckpoint();
     // Multi-agent team status (sequential: Planner -> Coder -> Reviewer ->
     // Tester). Planner works until the plan-first gate passes, then Coder.
@@ -3362,6 +3490,10 @@ The server will execute it immediately and send back the result so you can conti
           // second pair of eyes even if the diff is small.
           verificationFailedThisTurn = true;
           repairRounds++;
+          // R1 F-10: a repair queued on the final round gets a round to
+          // run in — otherwise the repair prompt is pushed and the loop
+          // exits, delivering the broken build with only a note.
+          if (round === maxRounds - 1) maxRounds++;
           openAiMessages.push({ role: 'assistant', content: roundText || 'Verifying build.' });
           openAiMessages.push({ role: 'user', content: `[BUILD VERIFICATION FAILED — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.` });
           sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
@@ -3408,6 +3540,8 @@ The server will execute it immediately and send back the result so you can conti
           } else if (!review.approved) {
             lastFailureForLesson = `Reviewer: ${review.findings.slice(0, 300)}`;
             repairRounds++;
+            // R1 F-10: see the verification-failure extension above.
+            if (round === maxRounds - 1) maxRounds++;
             openAiMessages.push({ role: 'assistant', content: roundText || 'Reviewing build.' });
             openAiMessages.push({ role: 'user', content: `[REVIEWER PASS — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n${review.findings}\nFix every issue above in the workspace files with the file tools, then stop.` });
             sendEvent({ type: 'action', action: `🔍 Reviewer found issues — repair round ${String(repairRounds)}...` });
@@ -3530,6 +3664,31 @@ export async function runGeminiAgentLoop(
   let verificationDone = false;
   let repairRounds = 0;
   let lastVerificationBrief = '';
+  // R1 F-03: the Gemini loop had no reviewer pass at all — these mirror
+  // the OpenAI loop's STEP-8 state (reviewed, failed-and-fixed sticky,
+  // mutatedChars for the large-diff gate) so the conditional reviewer
+  // below can run here too.
+  let reviewed = false;
+  let verificationFailedThisTurn = false;
+  let mutatedChars = 0;
+  // R1 F-05: skills actually read this turn + front-end-build flag, for
+  // the plan-first gate's frontend-design enforcement (see the OpenAI
+  // loop's notePlanTool / planBlockReason — same shape here).
+  const skillsRead = new Set<string>();
+  const frontendBuild = isFrontendBuildPrompt(rawUserPrompt);
+  const notePlanTool = (toolName: string, args: Record<string, unknown>, toolResult: Record<string, unknown>): void => {
+    if (PLAN_TOOLS.has(toolName) && isRealPlanResult(toolName, toolResult)) planCompleted = true;
+    if (toolName === 'read_skill' && isRealPlanResult(toolName, toolResult)) {
+      const skillName = skillNameFromArgs(args);
+      if (skillName) skillsRead.add(skillName);
+    }
+  };
+  const planBlockReason = (): string | null => {
+    if (!requiresImplementation) return null;
+    if (!planCompleted) return 'PLAN-FIRST: no plan step has run yet. Before writing any code, call omo_coordinate with the task (Architect → Executor → Reviewer) and read_skill for each relevant skill. For front-end builds (website, landing page, dashboard, store, portfolio, game, or any UI), read_skill(\'frontend-design\') is required — plus read_skill(\'frontend-developer\') for React apps. Only call ask_question if the request is genuinely ambiguous — otherwise plan with sensible defaults and proceed.';
+    if (frontendBuild && !skillsRead.has('frontend-design')) return 'PLAN-FIRST: a plan step ran, but this is a front-end build and read_skill(\'frontend-design\') has not been called yet — it is mandatory before the first write (anti-AI-slop, real state, responsive). Call read_skill with SkillName \'frontend-design\' first, then write.';
+    return null;
+  };
   const requiresImplementation = isActionOrBuildPrompt(rawUserPrompt);
   // BROWSER WORK: the model works in the live browser, never in workspace
   // files — so the file-write nudges below must not fire. (H3: the Gemini
@@ -3540,7 +3699,8 @@ export async function runGeminiAgentLoop(
   // Phase 5: a browser-work turn runs a long task (up to 40 drive
   // actions), so it gets the task's round budget instead — 16 rounds
   // could never spend a 40-action budget.
-  const maxRounds = allowTools ? Math.max(1, (browserWorkMode ? BROWSER_TASK_MAX_ROUNDS : 16) - (checkpoint?.roundsCompleted ?? 0)) : 1;
+  // R1 F-10: `let`, not `const` — see the OpenAI loop's note.
+  let maxRounds = allowTools ? Math.max(1, (browserWorkMode ? BROWSER_TASK_MAX_ROUNDS : 16) - (checkpoint?.roundsCompleted ?? 0)) : 1;
 
   for (let round = 0; round < maxRounds; round++) {
     if (checkpoint) checkpoint.roundsCompleted++;
@@ -3657,22 +3817,29 @@ export async function runGeminiAgentLoop(
       const validResponses: Part[] = [];
       for (const call of functionCalls) {
         if (!call.name) continue;
-        // PLAN-FIRST guard: refuse the first code write until a plan step ran.
-        if (requiresImplementation && !planCompleted && FILE_WRITE_TOOL_NAMES.has(call.name)) {
+        // PLAN-FIRST guard: refuse the first code write until a plan step ran
+        // (R1 F-05: and, for front-end builds, until frontend-design was read).
+        const planBlock = planBlockReason();
+        if (planBlock && FILE_WRITE_TOOL_NAMES.has(call.name)) {
           sendEvent({ type: 'action', action: '⛔ Plan-first: write blocked until omo_coordinate / read_skill runs.' });
           const blockedFr = new FunctionResponse();
           blockedFr.name = call.name;
-          blockedFr.response = { output: JSON.stringify({ error: 'PLAN-FIRST: no plan step has run yet. Before writing any code, call omo_coordinate with the task (Architect → Executor → Reviewer) and read_skill for each relevant skill. Only call ask_question if the request is genuinely ambiguous — otherwise plan with sensible defaults and proceed.' }) };
+          blockedFr.response = { output: JSON.stringify({ error: planBlock }) };
           validResponses.push({ functionResponse: blockedFr });
           continue;
         }
         const callArgs = isRecord(call.args) ? call.args : {};
         const toolResult = await executeToolWithLiveEvents(call.name, callArgs, sendEvent, execCtx);
         // H35: a plan step counts only on a successful, non-empty result.
-        if (PLAN_TOOLS.has(call.name) && isRealPlanResult(call.name, toolResult)) planCompleted = true;
+        // R1 F-05: also records which skill was read (frontend-design gate).
+        notePlanTool(call.name, callArgs, toolResult);
         if (FILE_WRITE_TOOL_NAMES.has(call.name)) {
           didMutateFiles = true;
           verificationDone = false;
+          reviewed = false;
+          // R1 F-03: only successful writes grow the diff — the reviewer
+          // gate's "large diff" signal (mirrors the OpenAI loop's noteToolCall).
+          if (!toolResult.error && toolResult.success !== false) mutatedChars += writtenCharsForToolCall(call.name, callArgs);
         }
         const fp = toolResult.cleanPath ?? callArgs.TargetFile ?? callArgs.filePath ?? callArgs.path;
         if (typeof fp === 'string' && fp) mutatedFiles.add(fp);
@@ -3683,6 +3850,7 @@ export async function runGeminiAgentLoop(
         if (Array.isArray(pbFiles) && pbFiles.length) {
           didMutateFiles = true;
           verificationDone = false;
+          reviewed = false;
           for (const f of pbFiles) {
             if (typeof f === 'string') mutatedFiles.add(f);
           }
@@ -3706,17 +3874,24 @@ export async function runGeminiAgentLoop(
       for (const tc of textParsedCalls) {
         // H3: plan-first (mirror streamOpenAICompatible) — refuse the
         // write and report the refusal instead of executing it.
-        if (requiresImplementation && !planCompleted && FILE_WRITE_TOOL_NAMES.has(tc.name)) {
-          results.push({ tool: tc.name, result: { error: 'PLAN-FIRST: call omo_coordinate (and read_skill for relevant skills) before writing any code.' } });
+        // R1 F-05: the refusal names the missing step (plan and/or frontend-design).
+        const planBlock = planBlockReason();
+        if (planBlock && FILE_WRITE_TOOL_NAMES.has(tc.name)) {
+          results.push({ tool: tc.name, result: { error: planBlock } });
           sendEvent({ type: 'action', action: '⛔ Plan-first: write blocked until omo_coordinate / read_skill runs.' });
           continue;
         }
         const toolResult = await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
         // H35: a plan step counts only on a successful, non-empty result.
-        if (PLAN_TOOLS.has(tc.name) && isRealPlanResult(tc.name, toolResult)) planCompleted = true;
+        // R1 F-05: also records which skill was read (frontend-design gate).
+        notePlanTool(tc.name, tc.args, toolResult);
         if (FILE_WRITE_TOOL_NAMES.has(tc.name)) {
           didMutateFiles = true;
           verificationDone = false;
+          reviewed = false;
+          // R1 F-03: only successful writes grow the diff (see the
+          // functionCalls branch above).
+          if (!toolResult.error && toolResult.success !== false) mutatedChars += writtenCharsForToolCall(tc.name, tc.args);
         }
         const fp = toolResult.cleanPath ?? tc.args.TargetFile ?? tc.args.filePath ?? tc.args.path;
         if (typeof fp === 'string' && fp) mutatedFiles.add(fp);
@@ -3725,6 +3900,7 @@ export async function runGeminiAgentLoop(
         if (Array.isArray(pbFiles) && pbFiles.length) {
           didMutateFiles = true;
           verificationDone = false;
+          reviewed = false;
           for (const f of pbFiles) {
             if (typeof f === 'string') mutatedFiles.add(f);
           }
@@ -3757,25 +3933,71 @@ export async function runGeminiAgentLoop(
       continue;
     }
 
-    // H3: VERIFY-THEN-FIX (deterministic, server-side — mirrors
-    // streamOpenAICompatible): never present a broken build as done.
-    // Runs when the turn wrote files and verification has not passed yet;
-    // on failure the brief goes back to the model for a repair round
-    // (max MAX_REPAIR_ROUNDS in total). No reviewer pass here — the task
-    // for H3 is verification + repair only.
+    // H3: VERIFY-THEN-FIX + REVIEWER PASS (deterministic, server-side —
+    // mirrors streamOpenAICompatible): never present a broken build as
+    // done. Verification runs first, then the conditional STEP-8 reviewer
+    // (first build / large diff / failed-and-fixed); findings go back to
+    // the model for a repair round (max MAX_REPAIR_ROUNDS in total).
+    // R1 F-03: the Gemini loop is the primary provider path and had NO
+    // reviewer pass at all — the reviewer gate existed only in the
+    // OpenAI loop, so the majority of build turns were never reviewed.
     if (didMutateFiles && repairRounds < MAX_REPAIR_ROUNDS) {
       const previewTarget = systemOptions.sessionId
         ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
         : '/projects/index.html';
-      const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
-      if (!verification.ok) {
-        lastVerificationBrief = verification.brief;
-        repairRounds++;
-        nextPayload = `[BUILD VERIFICATION FAILED — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.`;
-        sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
-        continue;
+      if (!verificationDone) {
+        const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
+        if (!verification.ok) {
+          lastVerificationBrief = verification.brief;
+          // STEP 8 (P1): condition (a) for the reviewer gate — a real
+          // defect slipped through once this turn; the repair deserves a
+          // second pair of eyes even if the diff is small.
+          verificationFailedThisTurn = true;
+          repairRounds++;
+          // R1 F-10: a repair queued on the final round gets a round to
+          // run in (see the OpenAI loop).
+          if (round === maxRounds - 1) maxRounds++;
+          nextPayload = `[BUILD VERIFICATION FAILED — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.`;
+          sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
+          continue;
+        }
+        verificationDone = true;
       }
-      verificationDone = true;
+      if (!reviewed) {
+        reviewed = true;
+        // STEP 8 (P1): conditional reviewer — run ONLY when the build
+        // warrants it (verification failed-and-was-fixed, large diff, or
+        // first build of session). A small clean build skips the 1 call +
+        // ~2,000-token brief; the skip is logged so the activity feed
+        // shows the decision. `reviewed` stays true for this pass, but a
+        // later write resets it (see the write branches above) and the
+        // gate re-evaluates with the grown diff / new failure state.
+        const gate = shouldRunReviewerPass({
+          verificationFailedAndFixed: verificationFailedThisTurn,
+          mutatedFileCount: mutatedFiles.size,
+          mutatedChars,
+          isFirstBuildOfSession: systemOptions.isFirstBuildOfSession ?? false,
+        });
+        if (!gate.run) {
+          sendEvent({ type: 'action', action: `⏭️ Reviewer skipped — small clean build (${String(mutatedChars)} chars in ${String(mutatedFiles.size)} file(s), verification passed first try).` });
+        } else {
+          const brief = await buildReviewBrief(systemOptions.sessionId, rawUserPrompt);
+          const review = await runGeminiReviewerPass(client, targetModel, brief, usageLedger);
+          // H50: the reviewer itself being unreachable is not a finding —
+          // starting a repair round with an empty findings list would send
+          // the model to "fix" nothing. Log the skip and deliver.
+          if (review.skipped) {
+            sendEvent({ type: 'action', action: `⏭️ Reviewer unavailable (${review.findings}) — delivering without a reviewer pass.` });
+          } else if (!review.approved) {
+            repairRounds++;
+            // R1 F-10: see the verification-failure extension above.
+            if (round === maxRounds - 1) maxRounds++;
+            nextPayload = `[REVIEWER PASS — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n${review.findings}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.`;
+            sendEvent({ type: 'action', action: `🔍 Reviewer found issues — repair round ${String(repairRounds)}...` });
+            continue;
+          }
+        }
+      }
     }
 
     break;
