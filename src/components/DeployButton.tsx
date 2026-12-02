@@ -10,6 +10,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Rocket, X, Loader2, CheckCircle, AlertCircle, ExternalLink, Copy } from 'lucide-react';
+import { useModalKeyboard } from '../lib/useModalKeyboard';
 
 interface DeployStatus {
   githubConnected: boolean;
@@ -90,6 +91,16 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
     </div>
   );
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
+  // S02 M-R2-4 (R2): the open-effect below reads the latest job through
+  // this ref — the effect itself only depends on `open`, so it must not
+  // close over a stale `job` value.
+  const jobRef = useRef<DeployJob | null>(null);
+  useEffect(() => { jobRef.current = job; }, [job]);
+  // R2 S05 M-B: Escape-to-close + focus into the dialog on open + focus
+  // return on close. The trigger lives in the phone More menu, which
+  // closes (display: none) when the dialog opens — so the fallback is
+  // the More button itself when the trigger is hidden at close time.
+  const { dialogRef, triggerRef } = useModalKeyboard(open, () => { setOpen(false); }, { fallbackFocusSelector: '[aria-label="More actions"]' });
 
   const loadStatus = async () => {
     try {
@@ -109,6 +120,15 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
     if (open) {
       void loadStatus();
       try { setLastLiveUrl(localStorage.getItem(liveUrlKey)); } catch { /* ignore */ }
+      // S02 M-R2-4 (R2): closing the modal mid-deploy cleared the poll
+      // timer and nothing resumed it — reopening left Deploy disabled
+      // on a stale non-terminal stage until page reload. Re-fetch the
+      // job and resume polling when the modal reopens with a job still
+      // running.
+      const running = jobRef.current;
+      if (running !== null && !TERMINAL.has(running.stage)) {
+        void resumeJobPoll(running.id);
+      }
     }
     return () => { if (timer.current) clearInterval(timer.current); };
   }, [open ]);
@@ -127,6 +147,26 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
       } catch { /* ignore */ }
     };
     timer.current = setInterval(() => { void tick(); }, 2000);
+  };
+
+  // S02 M-R2-4 (R2): re-fetch a running job when the modal reopens and
+  // resume its poll. If the server no longer has the job (restart), the
+  // stale job is cleared with an explanation instead of leaving Deploy
+  // disabled forever on a stage that will never advance.
+  const resumeJobPoll = async (jobId: string) => {
+    try {
+      const r = await fetch(`/api/deploy/${jobId}`);
+      if (r.status === 404) {
+        setJob(null);
+        setError('The previous deploy is no longer tracked by the server (it may have restarted) — you can deploy again.');
+        return;
+      }
+      if (!r.ok) return;
+      const j = (await r.json()) as DeployJob;
+      setJob(j);
+      rememberLiveUrl(j.liveUrl);
+      if (!TERMINAL.has(j.stage)) poll(jobId);
+    } catch { /* leave the last known job — the user can retry Deploy */ }
   };
 
   const deploy = async () => {
@@ -163,6 +203,7 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
   return (
     <>
       <button
+        ref={triggerRef}
         onClick={() => { setOpen(true); }}
         className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-semibold transition-all shadow-lg shadow-emerald-600/20"
         title="Deploy — build, push to GitHub, trigger Render, show the live URL"
@@ -177,10 +218,10 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
           viewports (max-h + overflow-y-auto, Secrets/Dashboard pattern). */}
       {open && createPortal(
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 overflow-y-auto" onClick={() => { setOpen(false); }}>
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5 max-h-[90vh] overflow-y-auto my-auto" onClick={(e) => { e.stopPropagation(); }}>
+          <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={-1} className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5 max-h-[90vh] overflow-y-auto my-auto" onClick={(e) => { e.stopPropagation(); }}>
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-white font-bold flex items-center gap-2"><Rocket className="w-5 h-5 text-emerald-400" /> Deploy this project</h3>
-              <button onClick={() => { setOpen(false); }} className="text-slate-400 hover:text-white" aria-label="Close deploy dialog"><X className="w-5 h-5" /></button>
+              <button data-modal-autofocus onClick={() => { setOpen(false); }} className="text-slate-400 hover:text-white" aria-label="Close deploy dialog"><X className="w-5 h-5" /></button>
             </div>
 
             {statusError && !status && (
