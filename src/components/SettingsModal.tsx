@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Cpu
 } from 'lucide-react';
+import { useModalKeyboard } from '../lib/useModalKeyboard';
 
 // Lucide deprecated its brand icons (`Github` included) with no drop-in
 // replacement, so this file keeps the same mark as a local inline SVG —
@@ -45,11 +46,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenGitHub,
   onOpenFirebase,
 }) => {
+  // R2 S05 M-B: Escape-to-close + focus into the dialog on open + focus
+  // return on close. R2 S05 M-C: scroll containment on short viewports
+  // (Secrets/Dashboard pattern) — the card used to clip with no way to
+  // reach its bottom actions on a 360x640 phone.
+  const { dialogRef } = useModalKeyboard(isOpen, onClose);
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in">
-      <div className="w-full max-w-md bg-[#0b1329] border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in overflow-y-auto">
+      <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={-1} className="w-full max-w-md bg-[#0b1329] border border-slate-800 rounded-2xl shadow-2xl overflow-y-auto max-h-[90vh] my-auto flex flex-col">
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
@@ -62,8 +68,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
           <button 
+            data-modal-autofocus
             onClick={onClose}
             className="w-8 h-8 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 flex items-center justify-center transition-colors"
+            aria-label="Close settings"
           >
             <X className="w-4 h-4" />
           </button>
