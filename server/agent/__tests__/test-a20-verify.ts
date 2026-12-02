@@ -48,9 +48,9 @@ const {
   listSessionHtmlFiles,
 } = await import('../geminiService.js');
 const { parseVisualQAVerdict } = await import('../vision.js');
-const { runVisualQA, truncateFindingsAtBullet } = await import('../apiOrchestrator.js');
+const { runVisualQA, truncateFindingsAtBullet, verifyBuiltSite } = await import('../apiOrchestrator.js');
 
-let failures: string[] = [];
+const failures: string[] = [];
 async function check(name: string, fn: () => void | Promise<void>): Promise<void> {
   try {
     await fn();
@@ -152,7 +152,7 @@ await check('image returning an HTML 200 is a broken asset (negative control)', 
     const u = String(url);
     if (u.endsWith('/hero.png')) return Promise.resolve(new Response('<html><body>not found page</body></html>', { status: 200, headers: { 'content-type': 'text/html' } }));
     return Promise.resolve(new Response(goodPage('<img src="./hero.png" alt="hero" width="100" height="100" loading="lazy">')));
-  }) as typeof fetch;
+  });
   try {
     const r = await checkPreviewPage('http://127.0.0.1:3000/projects/x/index.html', '/projects/x/index.html', true);
     assert.equal(r.ok, false, 'HTML fallback for an image must fail');
@@ -207,11 +207,12 @@ await check('extended markers fail', () => {
   }
 });
 await check('rendered undefined/NaN/[object Object] fail; code tokens do not', () => {
-  assert.ok(scanForPlaceholderMarkers('<p>Price: undefined</p>').includes('undefined'), 'rendered undefined must fail');
-  assert.ok(scanForPlaceholderMarkers('<p>Total: NaN</p>').includes('NaN'), 'rendered NaN must fail');
-  assert.ok(scanForPlaceholderMarkers('<p>[object Object]</p>').includes('[object Object]'), 'rendered [object Object] must fail');
+  assert.ok(scanForPlaceholderMarkers(goodPage('<p>Price: undefined</p>')).includes('undefined'), 'rendered undefined must fail');
+  assert.ok(scanForPlaceholderMarkers(goodPage('<p>Total: NaN</p>')).includes('NaN'), 'rendered NaN must fail');
+  assert.ok(scanForPlaceholderMarkers(goodPage('<p>[object Object]</p>')).includes('[object Object]'), 'rendered [object Object] must fail');
   assert.deepEqual(scanForPlaceholderMarkers('if (x === undefined) return;', { includeRendered: false }), [], 'undefined inside JS code must not fail');
   assert.deepEqual(scanForPlaceholderMarkers('var t = NaN;', { includeRendered: false }), [], 'NaN inside JS code must not fail');
+  assert.deepEqual(scanForPlaceholderMarkers("if (typeof window !== 'undefined' && window.localStorage) return window.localStorage;\n// never a fake map, only keyless embeds"), [], 'JS tokens + JS comments must not fail');
 });
 await check('HTML comments are stripped; TODO LIST heading is not a TODO', () => {
   assert.deepEqual(scanForPlaceholderMarkers('<!-- TODO: add pricing here -->'), [], 'invisible comment TODO must not fail');
@@ -225,7 +226,7 @@ await check('placeholders in a fetched .js body are flagged', async () => {
     const u = String(url);
     if (u.endsWith('/app.js')) return Promise.resolve(new Response('// TODO: finish this\nconsole.log("ok");', { status: 200, headers: { 'content-type': 'text/javascript' } }));
     return Promise.resolve(new Response(goodPage('<script src="./app.js"></script>')));
-  }) as typeof fetch;
+  });
   try {
     const r = await checkPreviewPage('http://127.0.0.1:3000/projects/x/index.html', '/projects/x/index.html', true);
     assert.equal(r.ok, false, 'TODO in a fetched .js body must fail the page');
@@ -248,6 +249,12 @@ await check('inline style color on any element is contrast-checked', () => {
   const fine = checkA11yOfHtml(goodPage('<p style="color:#0f172a">Dark text</p>').replace('<body>', '<body style="background-color:#ffffff">'));
   assert.deepEqual(fine, [], 'dark-on-white inline color passes');
 });
+await check('white inline color inside a dark class-rule section is NOT a failure', () => {
+  const html = '<!DOCTYPE html><html lang="en"><head><title>T</title><style>.cta-band{background:#0f172a;color:#fff}</style></head><body style="background-color:#f8fafc;color:#0f172a"><div class="cta-band"><h2 style="color:#fff">Order now</h2></div></body></html>';
+  assert.deepEqual(checkA11yOfHtml(html), [], `white-on-dark section must pass: ${JSON.stringify(checkA11yOfHtml(html))}`);
+  const bad = '<!DOCTYPE html><html lang="en"><head><title>T</title><style>.band{background:#f8fafc}</style></head><body style="background-color:#f8fafc;color:#0f172a"><div class="band"><h2 style="color:#fff">Order now</h2></div></body></html>';
+  assert.ok(checkA11yOfHtml(bad).some((i) => i.includes('contrast')), 'white on a light class-rule section must still fail');
+});
 await check('contrast skip is recorded, not implied as passed', () => {
   assert.ok(a11yContrastNote(goodPage('')) !== null, 'Tailwind-class page must record a contrast skip');
   assert.equal(a11yContrastNote(goodPage('').replace('<body>', '<body style="color:#0f172a;background-color:#ffffff">')), null, 'declared colours mean contrast was checked');
@@ -264,7 +271,7 @@ await check('empty og:title fails; h1 in comment/script/template not counted', (
 await check('title with attributes is parsed by checkPreviewPage', async () => {
   const prevFetch = globalThis.fetch;
   (globalThis as unknown as { fetch: typeof fetch }).fetch = (() =>
-    Promise.resolve(new Response(goodPage('').replace('<title>Test page</title>', '<title lang="en">Test page</title>')))) as typeof fetch;
+    Promise.resolve(new Response(goodPage('').replace('<title>Test page</title>', '<title lang="en">Test page</title>'))));
   try {
     const r = await checkPreviewPage('http://127.0.0.1:3000/projects/x/index.html', '/projects/x/index.html', false);
     assert.equal(r.title, 'Test page', `attributed title must parse, got ${JSON.stringify(r.title)}`);
@@ -336,7 +343,7 @@ console.log('L39 — htmlBytes is bytes, not chars:');
 await check('Bengali page reports byte length', async () => {
   const prevFetch = globalThis.fetch;
   const bn = goodPage('<p>আমি একজন ছোট ব্যবসায়ী। রংপুর থেকে কাজ করি।</p>');
-  (globalThis as unknown as { fetch: typeof fetch }).fetch = (() => Promise.resolve(new Response(bn))) as typeof fetch;
+  (globalThis as unknown as { fetch: typeof fetch }).fetch = (() => Promise.resolve(new Response(bn)));
   try {
     const r = await checkPreviewPage('http://127.0.0.1:3000/projects/x/index.html', '/projects/x/index.html', false);
     assert.equal(r.htmlBytes, Buffer.byteLength(bn, 'utf-8'), `htmlBytes must be byte length, got ${String(r.htmlBytes)}`);
@@ -353,7 +360,7 @@ await check('server comment marker flags; bare string in text does not', async (
   const withMarker = goodPage('<!-- nexus-built-in-ready-page -->');
   const bareString = goodPage('<p>The nexus-built-in-ready-page string appears here.</p>');
   (globalThis as unknown as { fetch: typeof fetch }).fetch = ((url: unknown) =>
-    Promise.resolve(new Response(String(url).includes('marker') ? withMarker : bareString))) as typeof fetch;
+    Promise.resolve(new Response(String(url).includes('marker') ? withMarker : bareString)));
   try {
     const flagged = await checkPreviewPage('http://127.0.0.1:3000/projects/x/marker.html', '/projects/x/marker.html', false);
     assert.equal(flagged.isBuiltInReadyPage, true, 'server comment marker must flag');
@@ -375,7 +382,7 @@ console.log('L42 — page-body size cap:');
 await check('page body past 5 MB fails instead of buffering unbounded', async () => {
   const prevFetch = globalThis.fetch;
   const huge = `<!DOCTYPE html><html><head><title>Big</title></head><body><p>${'x'.repeat(6 * 1024 * 1024)}</p></body></html>`;
-  (globalThis as unknown as { fetch: typeof fetch }).fetch = (() => Promise.resolve(new Response(huge))) as typeof fetch;
+  (globalThis as unknown as { fetch: typeof fetch }).fetch = (() => Promise.resolve(new Response(huge)));
   try {
     await assert.rejects(checkPreviewPage('http://127.0.0.1:3000/projects/x/index.html', '/projects/x/index.html', false), /size cap/);
   } finally {
@@ -416,7 +423,7 @@ await check('classic .js with a top-level import fails; module .js does not', as
     if (u.endsWith('/helper.js')) return Promise.resolve(new Response('export const x = 1;', { status: 200, headers: { 'content-type': 'text/javascript' } }));
     if (u.includes('module')) return Promise.resolve(new Response(goodPage('<script type="module" src="./app.js"></script>')));
     return Promise.resolve(new Response(goodPage('<script src="./app.js"></script>')));
-  }) as typeof fetch;
+  });
   try {
     const classic = await checkPreviewPage('http://127.0.0.1:3000/projects/x/index.html', '/projects/x/index.html', true);
     assert.equal(classic.ok, false, 'classic script with import must fail');
@@ -434,13 +441,59 @@ await check('missing import target is a broken asset', async () => {
     if (u.endsWith('/app.js')) return Promise.resolve(new Response("import { x } from './missing.js';\nconsole.log(x);", { status: 200, headers: { 'content-type': 'text/javascript' } }));
     if (u.endsWith('/missing.js')) return Promise.resolve(new Response('Not found', { status: 404 }));
     return Promise.resolve(new Response(goodPage('<script type="module" src="./app.js"></script>')));
-  }) as typeof fetch;
+  });
   try {
     const r = await checkPreviewPage('http://127.0.0.1:3000/projects/x/index.html', '/projects/x/index.html', true);
     assert.equal(r.ok, false, 'missing import target must fail');
     assert.ok(r.brokenAssets.some((b) => b.url.includes('missing.js')), `brokenAssets must name missing.js: ${JSON.stringify(r.brokenAssets)}`);
   } finally {
     globalThis.fetch = prevFetch;
+  }
+});
+
+// ---------------------------------------------------------------- M42
+console.log('M42 — SEO/perf advisory in the single-page success brief:');
+const noEvent = () => {};
+await check('single-page success brief carries SEO/perf issues as advisory', async () => {
+  const sessionId = 'sess-a20-m42';
+  const sessionDir = path.join(tmpDir, 'projects', sessionId);
+  fs.mkdirSync(sessionDir, { recursive: true });
+  // Good page except: no meta description, no og:title, one oversized
+  // local image (perf issue) — all report-only in single-page mode.
+  const page = '<!DOCTYPE html><html lang="en"><head><title>Shop</title></head><body><h1>Shop</h1><p>Real shop page with real visible text for testing.</p><img src="./big.png" alt="Big" width="100" height="100" loading="lazy"></body></html>';
+  fs.writeFileSync(path.join(sessionDir, 'index.html'), page, 'utf-8');
+  fs.writeFileSync(path.join(sessionDir, 'big.png'), Buffer.alloc(600 * 1024, 0));
+  (globalThis as { fetch: typeof fetch }).fetch = makeDiskStub(sessionId, sessionDir);
+  try {
+    const r = await verifyBuiltSite(`/projects/${sessionId}/index.html`, noEvent, { sessionId });
+    assert.equal(r.ok, true, `single-page mode stays report-only: ${r.brief}`);
+    assert.ok(r.brief.includes('Advisory'), `success brief must carry the advisory: ${r.brief}`);
+    assert.ok(r.brief.includes('missing meta description'), `advisory must name the SEO issue: ${r.brief}`);
+    assert.ok(r.brief.includes('oversized image'), `advisory must name the perf issue: ${r.brief}`);
+    // Negative control: a fully clean page has no advisory. It declares
+    // body colours so the contrast-skip note does not fire either.
+    fs.writeFileSync(path.join(sessionDir, 'index.html'), goodPage('').replace('<body>', '<body style="color:#0f172a;background-color:#ffffff">'), 'utf-8');
+    const clean = await verifyBuiltSite(`/projects/${sessionId}/index.html`, noEvent, { sessionId });
+    assert.equal(clean.ok, true, clean.brief);
+    assert.ok(!clean.brief.includes('Advisory'), `clean page must have no advisory: ${clean.brief}`);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+await check('visual-QA skip is reported on the verify result (M41 channel)', async () => {
+  const sessionId = 'sess-a20-m41b';
+  const sessionDir = path.join(tmpDir, 'projects', sessionId);
+  fs.mkdirSync(sessionDir, { recursive: true });
+  fs.writeFileSync(path.join(sessionDir, 'index.html'), goodPage(''), 'utf-8');
+  (globalThis as { fetch: typeof fetch }).fetch = makeDiskStub(sessionId, sessionDir);
+  try {
+    // No origin / no worker env here: visual QA cannot run.
+    const r = await verifyBuiltSite(`/projects/${sessionId}/index.html`, noEvent, { sessionId });
+    assert.equal(r.ok, true, r.brief);
+    assert.ok(r.visualQaSkipped !== undefined && r.visualQaSkipped.includes('no public URL'), `skip reason must be reported: ${JSON.stringify(r.visualQaSkipped)}`);
+    assert.ok(r.brief.includes('visual QA skipped'), `success brief must name the skip: ${r.brief}`);
+  } finally {
+    globalThis.fetch = realFetch;
   }
 });
 
@@ -470,7 +523,7 @@ function makeVisualStub(opts: {
 }): typeof fetch {
   let desktopFailsLeft = opts.desktop === 'fail-once' ? 1 : 0;
   return ((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const url = String(input);
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     if (url.startsWith('https://worker.test/api/screenshot')) {
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
       const isMobile = body.viewport !== undefined;
@@ -498,12 +551,11 @@ function makeVisualStub(opts: {
       }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
     }
     return Promise.reject(new Error(`Unexpected fetch: ${url}`));
-  }) as typeof fetch;
+  });
 }
 
 process.env.BROWSER_WORKER_URL = 'https://worker.test';
 process.env.BROWSER_WORKER_KEY = 'fake-key-for-a20-verify-only';
-const noEvent = () => {};
 
 await check('desktop fails but mobile still runs (independent passes)', async () => {
   const counts = { screenshot: { desktop: 0, mobile: 0 }, vision: 0 };

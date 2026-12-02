@@ -119,7 +119,7 @@ await check('F-02: single page + valid external .js still verifies ok', async ()
   const prevFetch = globalThis.fetch;
   (globalThis as unknown as { fetch: typeof fetch }).fetch = (url: unknown) => {
     const u = String(url);
-    if (u.endsWith('/good.js')) return Promise.resolve(new Response('console.log("ok");'));
+    if (u.endsWith('/good.js')) return Promise.resolve(new Response('console.log("ok");', { status: 200, headers: { 'content-type': 'text/javascript' } }));
     return Promise.resolve(new Response(PAGE('<script src="./good.js"></script>')));
   };
   try {

@@ -184,7 +184,7 @@ await check('worker honours viewport + both PASS -> 2 vision calls, passed', asy
   globalThis.fetch = makeFetchStub({ honorViewport: true, visionReplies: ['PASS', 'PASS'], visionCalls: calls });
   const { events, sendEvent } = collectEvents();
   const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof', origin: 'https://site.test' });
-  assert.deepEqual(r, { ran: true, passed: true, brief: '' });
+  assert.deepEqual(r, { ran: true, passed: true, brief: '', skippedReasons: [] });
   assert.equal(calls.n, 2, `expected 2 vision calls (desktop + mobile), got ${String(calls.n)}`);
   assert.equal(events.length, 0);
 });
@@ -193,7 +193,8 @@ await check('worker ignores viewport -> mobile skipped, desktop result stands, 1
   globalThis.fetch = makeFetchStub({ honorViewport: false, visionReplies: ['PASS', 'PASS'], visionCalls: calls });
   const { events, sendEvent } = collectEvents();
   const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof', origin: 'https://site.test' });
-  assert.deepEqual(r, { ran: true, passed: true, brief: '' });
+  // M41: the mobile skip is recorded in skippedReasons, not dropped.
+  assert.deepEqual(r, { ran: true, passed: true, brief: '', skippedReasons: ['mobile 360px screenshot unavailable'] });
   assert.equal(calls.n, 1, `expected 1 vision call (desktop only), got ${String(calls.n)}`);
   assert.equal(events.length, 0);
 });
