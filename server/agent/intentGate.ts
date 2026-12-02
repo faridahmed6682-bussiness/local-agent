@@ -157,8 +157,54 @@ function historyEndsWithQuestion(h: HistoryTurn[]): boolean {
 // the model can call web_search. Checked BEFORE the explain-questions
 // rule (so "what is the gold price today?" is a task, not casual);
 // greetings are excluded so "আজ কেমন আছো?" stays casual.
-const CURRENT_RE =
-  /(\btoday\b|\bnow\b|\blatest\b|\bcurrent\b|\bbreaking\b|\bnews\b|\bweather\b|\btonight\b|\bthis week\b|\bthis month\b|\bprice\b|\bprices\b|আজ|এখন|সর্বশেষ|বর্তমান|দাম|খবর|আবহাওয়া|আজকের|এখনকার)/i;
+// A20 M51: the old CURRENT_RE fired on bare topic words (news/weather/
+// price) with no time qualifier, so pure explanations ("what does
+// price mean", "explain what news is", "what is weather") were sent to
+// the full agent loop + a web search for a definition. The regex is
+// now split: TIME words alone route to task; TOPIC words route to task
+// only with a time word or a concrete subject present (see
+// isCurrentQuestion). A20 M55 adds tomorrow|yesterday|live|score|
+// update|results|stock and আগামীকাল|গতকাল|লাইভ|আপডেট|ফলাফল|স্কোর.
+// A20 L54: Bengali words are matched as WHOLE TOKENS (split on
+// non-Bengali letters), never as bare substrings — "আজব" is not "আজ",
+// "বাদাম" is not "দাম", "এখনও" is not "এখন", "খবরদার" is not "খবর".
+const CURRENT_TIME_EN_RE =
+  /\b(today|now|latest|current|tonight|tomorrow|yesterday|live|update|updates|updated|this week|this month)\b/i;
+const CURRENT_TIME_BN = new Set([
+  'আজ', 'আজকের', 'এখন', 'এখনকার', 'সর্বশেষ', 'বর্তমান', 'আগামীকাল', 'গতকাল', 'লাইভ', 'আপডেট',
+]);
+const CURRENT_TOPIC_EN_RE =
+  /\b(breaking|news|weather|price|prices|score|scores|result|results|stock|stocks)\b/i;
+const CURRENT_TOPIC_BN = new Set(['খবর', 'দাম', 'আবহাওয়া', 'ফলাফল', 'স্কোর']);
+// Words that mark a topic question as a pure explanation, not a subject.
+const CURRENT_EXPLAIN_WORDS = new Set([
+  'mean', 'means', 'meaning', 'define', 'definition', 'explain', 'explains',
+  'is', 'are', 'was', 'were', 'what', 'does', 'do', 'did', 'the', 'a', 'an', 'of', 'about',
+]);
+
+/** Bengali tokens of a prompt (split on non-Bengali letters). */
+function bengaliTokens(text: string): string[] {
+  return (text || '').split(/[^\u0980-\u09FF]+/).filter(Boolean);
+}
+
+/**
+ * True when the prompt is a time-sensitive question that needs the
+ * agent loop (and web_search). Time words alone suffice; a topic word
+ * needs a time word or a concrete subject — "what is weather" and
+ * "what does price mean" name no subject, so they stay explanations
+ * for the STEP 7 cheap direct answer.
+ */
+export function isCurrentQuestion(prompt: string): boolean {
+  const bn = bengaliTokens(prompt);
+  if (CURRENT_TIME_EN_RE.test(prompt) || bn.some((t) => CURRENT_TIME_BN.has(t))) return true;
+  if (!CURRENT_TOPIC_EN_RE.test(prompt) && !bn.some((t) => CURRENT_TOPIC_BN.has(t))) return false;
+  const topicWords = new Set([
+    'breaking', 'news', 'weather', 'price', 'prices', 'score', 'scores',
+    'result', 'results', 'stock', 'stocks', ...CURRENT_TOPIC_BN,
+  ]);
+  const words = (prompt || '').toLowerCase().split(/[\s,;:.!?()"'’।]+/).filter(Boolean);
+  return words.some((w) => w.length >= 3 && !CURRENT_EXPLAIN_WORDS.has(w) && !topicWords.has(w));
+}
 
 /** Local-only classification. No model call, no network. */
 export function classifyIntentLocal(prompt: string, history: HistoryTurn[] = []): Intent {
@@ -172,8 +218,12 @@ export function classifyIntentLocal(prompt: string, history: HistoryTurn[] = [])
   // excluded — GREETING_RE is whole-string anchored, so it cannot see
   // the greeting phrase inside a longer string.
   const cleanEarly = trimmed.toLowerCase().replace(/[!?.।,~`'"]+/g, '').trim();
-  const isGreetingPhrase = GREETING_RE.test(cleanEarly) || /(কেমন\s*আছো|কেমন\s*আছেন|কি\s*খবর|কী\s*খবর)/.test(cleanEarly);
-  if (CURRENT_RE.test(trimmed) && !isGreetingPhrase) return 'task';
+  // A20 M52: the greeting exclusion was Bengali-only — English
+  // greetings containing "today" ("how are you today?", "what's up
+  // today?") routed to the full agent loop. The CASUAL_QUESTION_RE
+  // phrases ("how are you", "what's up", …) now count as greetings too.
+  const isGreetingPhrase = GREETING_RE.test(cleanEarly) || CASUAL_QUESTION_RE.test(cleanEarly) || /(কেমন\s*আছো|কেমন\s*আছেন|কি\s*খবর|কী\s*খবর)/.test(cleanEarly);
+  if (isCurrentQuestion(trimmed) && !isGreetingPhrase) return 'task';
   // STEP 7 (P1/F4): pure explanation questions get one direct cheap-model
   // answer (casual path) — no tools, no agent loop. Checked BEFORE the
   // task-verb test, but only when the question is not about the user's

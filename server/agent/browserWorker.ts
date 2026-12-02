@@ -102,6 +102,14 @@ async function workerFetch(
 ): Promise<unknown> {
   const controller = new AbortController();
   const timer = setTimeout(() => { controller.abort(); }, timeoutMs);
+  // A20 L51: an external signal (the caller's race abort) aborts this
+  // fetch too — the old code ignored it, so a lost race still ran the
+  // worker call to its own 30 s timeout.
+  const externalSignal = opts.signal;
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener('abort', () => { controller.abort(); }, { once: true });
+  }
   try {
     const res = await fetch(`${baseUrl}${path}`, {
       ...opts,
@@ -1535,8 +1543,10 @@ export async function adoptLiveSession(
 
 /** POST /api/search {q} — the worker's 11-leg web search (Tavily → … →
  * DuckDuckGo → Wikipedia). Returns [] when unconfigured or on any error —
- * callers fall back to opening a search page in the live browser. */
-export async function searchWorkerSites(query: string): Promise<WorkerSearchResult[]> {
+ * callers fall back to opening a search page in the live browser.
+ * `signal` (A20 L51) aborts the in-flight worker call when the caller
+ * loses its race — without it a lost race still burned the worker. */
+export async function searchWorkerSites(query: string, signal?: AbortSignal): Promise<WorkerSearchResult[]> {
   const cfg = getWorkerConfig();
   if (!cfg) return [];
   const q = (query || '').trim();
@@ -1545,6 +1555,7 @@ export async function searchWorkerSites(query: string): Promise<WorkerSearchResu
     const body = await workerFetch(cfg, cfg.primaryUrl, '/api/search', {
       method: 'POST',
       body: JSON.stringify({ q }),
+      ...(signal ? { signal } : {}),
     }, 30000);
     const results: unknown[] = isRecord(body) && Array.isArray(body.results) ? body.results : [];
     return results

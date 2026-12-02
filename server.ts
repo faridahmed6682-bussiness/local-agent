@@ -2662,9 +2662,35 @@ async function startServer() {
   // Wikipedia. The old route called the DuckDuckGo instant-answer API
   // only, with NO timeout, and returned nothing for prices, news and
   // "latest" queries. Shape is unchanged for the ToolsModal client.
+  // A20 M53: light per-pairing throttle on the two search routes (20
+  // requests per minute per pairing/IP) — the keyless legs have no
+  // quota of their own, so an accidental loop must not burn them.
+  // Entries are pruned lazily and the map is bounded by the prune.
+  const searchThrottle = new Map<string, { windowStart: number; count: number }>();
+  const SEARCH_THROTTLE_MAX = 20;
+  const SEARCH_THROTTLE_WINDOW_MS = 60_000;
+  function searchRouteAllowed(req: Request): boolean {
+    const key = resolvePairingId(req) || req.ip || 'unknown';
+    const now = Date.now();
+    if (searchThrottle.size > 1000) {
+      for (const [k, v] of searchThrottle) {
+        if (now - v.windowStart > SEARCH_THROTTLE_WINDOW_MS) searchThrottle.delete(k);
+      }
+    }
+    const entry = searchThrottle.get(key);
+    if (!entry || now - entry.windowStart > SEARCH_THROTTLE_WINDOW_MS) {
+      searchThrottle.set(key, { windowStart: now, count: 1 });
+      return true;
+    }
+    entry.count += 1;
+    return entry.count <= SEARCH_THROTTLE_MAX;
+  }
   app.post('/api/tools/web-search', toAsyncHandler(async (req, res) => {
     const query = strVal(bodyRecord(req).query);
     try {
+      if (!searchRouteAllowed(req)) {
+        return res.status(429).json({ error: 'Too many searches — please wait a minute and try again.' });
+      }
       if (!query) return res.status(400).json({ error: 'query is required' });
       const outcome = await searchWeb(query);
       const results = outcome.results.map((r) => ({ text: r.snippet || r.title, url: r.url }));
@@ -2675,6 +2701,10 @@ async function startServer() {
         searchUrl: `https://www.google.com/search?q=${encodeURIComponent(query)}`
       });
     } catch (error: unknown) {
+      // A20 L53: an overlong query is a client error, not a 500.
+      if (errMsg(error).includes('too long')) {
+        return res.status(400).json({ error: errMsg(error) });
+      }
       console.error('Search error:', error);
       res.status(500).json({
         error: "Search failed. You can use the direct link below.",
@@ -2689,8 +2719,19 @@ async function startServer() {
   app.get('/api/search', toAsyncHandler(async (req, res) => {
     const query = typeof req.query.q === 'string' ? req.query.q : (typeof req.query.query === 'string' ? req.query.query : '');
     if (!query.trim()) return res.status(400).json({ error: 'query is required (?q=...)' });
-    const outcome = await searchWeb(query.trim());
-    res.json({ query: query.trim(), provider: outcome.provider, results: outcome.results });
+    if (!searchRouteAllowed(req)) {
+      return res.status(429).json({ error: 'Too many searches — please wait a minute and try again.' });
+    }
+    try {
+      const outcome = await searchWeb(query.trim());
+      res.json({ query: query.trim(), provider: outcome.provider, results: outcome.results });
+    } catch (error: unknown) {
+      // A20 L53: an overlong query is a client error, not a 500.
+      if (errMsg(error).includes('too long')) {
+        return res.status(400).json({ error: errMsg(error) });
+      }
+      throw error;
+    }
   }));
 
   // Project Analysis — R2 S01 H-5: this used to walk the whole workspace

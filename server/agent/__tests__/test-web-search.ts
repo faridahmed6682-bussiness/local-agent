@@ -23,7 +23,7 @@ process.env.BROWSER_WORKER_KEY = 'test-worker-key';
 process.env.BROWSER_WORKER_URL2 = '';
 process.env.SEARXNG_URL = 'https://searxng.test';
 
-const { searchWeb, formatSearchResults } = await import('../webSearch.ts');
+const { searchWeb, formatSearchResults, clearSearchCacheForTests } = await import('../webSearch.ts');
 const { classifyIntentLocal } = await import('../intentGate.ts');
 
 const failures: string[] = [];
@@ -31,6 +31,11 @@ let checks = 0;
 
 async function check(name: string, fn: () => Promise<void> | void): Promise<void> {
   checks += 1;
+  // A20 M53: searchWeb caches identical queries for 60 s — each case
+  // below reuses the same query under a different stub mode, so the
+  // cache must be cleared or every case after the first would replay
+  // the first outcome.
+  clearSearchCacheForTests();
   try {
     await fn();
   } catch (err) {

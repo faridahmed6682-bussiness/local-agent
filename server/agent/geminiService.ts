@@ -12,7 +12,7 @@ import { countExactOccurrences } from "./aiderEditFormat.ts";
 import { getSkillByName, listAllSkillsSummary, CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import { nexusTools, executeNexusTool, NEXUS_TOOL_NAMES } from "./nexusTools.ts";
 import { runAstGrepSearch, runAstGrepRewrite, renameSymbol, moveTsFile } from "./preciseEdit.ts";
-import { searchWeb } from "./webSearch.ts";
+import { searchWeb, formatSearchResults, MAX_SEARCH_QUERY_CHARS } from "./webSearch.ts";
 import { addFirebaseToProject, deployFirebaseHosting } from "./firebaseConnect.ts";
 import { readUserMemory, appendUserMemory } from "./memory.ts";
 import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, newSessionId, LEGACY_OWNER, isOwnerKey, filterGitStatusForOwner, filterGitDiffForOwner } from "./sessionOwnership.ts";
@@ -4717,17 +4717,25 @@ export async function executeServerTool(
         const toolArgs = args as Record<string, unknown>;
         const query = (typeof toolArgs.query === 'string' ? toolArgs.query : '').trim();
         if (!query) return { error: "Query is required" };
+        // A20 L53: overlong queries fail every leg — say so clearly.
+        if (query.length > MAX_SEARCH_QUERY_CHARS) {
+          return { error: `Search query too long (max ${String(MAX_SEARCH_QUERY_CHARS)} characters, got ${String(query.length)})` };
+        }
         // One shared implementation (server/agent/webSearch.ts): worker
         // multi-provider chain first, then SearXNG, DuckDuckGo, Wikipedia.
         // The old inline DDG-instant + Wikipedia code returned nothing for
         // prices, news and "latest" queries, so search usually failed.
+        // A20 H22/L57: the two search executors now share one formatter
+        // and one cap (8 results) — search_web returns the same Sources
+        // footer and do-not-invent instruction as web_search, so the
+        // model cites sources (or refuses to invent) whichever
+        // declaration it picks.
         const outcome = await searchWeb(query);
-        const results = outcome.results.slice(0, 6);
         return {
           query,
-          count: results.length,
-          results,
-          message: results.length > 0 ? `Found ${String(results.length)} search results` : "No direct search results found",
+          count: outcome.results.length,
+          results: outcome.results,
+          message: formatSearchResults(outcome, query),
         };
       }
 
