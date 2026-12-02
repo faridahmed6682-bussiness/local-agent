@@ -25,7 +25,7 @@ import assert from 'node:assert';
 import express from 'express';
 import { createServer as createHttpServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { speakText, handleVoiceSpeak, TtsUpstreamError, TTS_VOICES, TTS_PRIMARY_MODEL, TTS_FALLBACK_MODEL } from '../voiceTts.ts';
+import { speakText, handleVoiceSpeak, TtsUpstreamError, TTS_VOICES, TTS_PRIMARY_MODEL, TTS_FALLBACK_MODEL, type TtsKeyStore } from '../voiceTts.ts';
 import { getKeyState, resetKeyStateCacheForTests } from '../keyState.ts';
 
 const failures: string[] = [];
@@ -371,6 +371,175 @@ async function main(): Promise<void> {
           body: JSON.stringify({ text: 'hi', voice: 'Nope' }),
         });
         assert.strictEqual(badVoice.status, 400);
+      } finally {
+        await new Promise<void>((resolve) => {
+          server.close(() => {
+            resolve();
+          });
+        });
+      }
+    });
+
+    // 8. Audit A20 M75: each TTS attempt leases its key and releases it
+    //    right after — and a key held by another holder is skipped, not
+    //    shared with a live call.
+    await check('TTS leases the attempted key and releases it after success', async () => {
+      scripted = [geminiAudioResponse(FAKE_AUDIO_B64)];
+      calledUrls.length = 0;
+      const leases: Array<{ key: string; holder: string }> = [];
+      const releases: Array<{ key: string; holder: string }> = [];
+      const keyStore: TtsKeyStore = {
+        lease: (key, holder) => {
+          leases.push({ key, holder });
+          return Promise.resolve(true);
+        },
+        release: (key, holder) => {
+          releases.push({ key, holder });
+          return Promise.resolve();
+        },
+      };
+      const result = await speakText('হ্যালো', {
+        keys: [fakeKey('tts-key-g1')],
+        fetchImpl: stubFetch,
+        keyStore,
+      });
+      assert.strictEqual(result.audioBase64, FAKE_AUDIO_B64);
+      assert.strictEqual(leases.length, 1);
+      assert.strictEqual(leases[0]?.key, fakeKey('tts-key-g1'));
+      assert.strictEqual(releases.length, 1);
+      assert.strictEqual(releases[0]?.key, fakeKey('tts-key-g1'));
+      assert.strictEqual(releases[0]?.holder, leases[0]?.holder);
+    });
+
+    await check('TTS skips a key leased by another holder (negative control)', async () => {
+      scripted = [geminiAudioResponse(FAKE_AUDIO_B64)];
+      calledUrls.length = 0;
+      const leasedKeys = new Set<string>();
+      const keyStore: TtsKeyStore = {
+        lease: (key) => {
+          // key-h1 is held by a live call — the lease must fail.
+          if (key === fakeKey('tts-key-h1')) return Promise.resolve(false);
+          leasedKeys.add(key);
+          return Promise.resolve(true);
+        },
+        release: (key) => {
+          leasedKeys.delete(key);
+          return Promise.resolve();
+        },
+      };
+      const result = await speakText('হ্যালো', {
+        keys: [fakeKey('tts-key-h1'), fakeKey('tts-key-h2')],
+        fetchImpl: stubFetch,
+        keyStore,
+      });
+      assert.strictEqual(result.audioBase64, FAKE_AUDIO_B64);
+      assert.strictEqual(calledUrls.length, 1);
+      assert.ok(calledUrls[0].includes('key=tts-key-h2'), 'only the free key is tried');
+      assert.ok(!calledUrls[0].includes('key=tts-key-h1'), 'held key is never called');
+      assert.strictEqual(leasedKeys.size, 0, 'lease released after the attempt');
+    });
+
+    // 9. Audit A20 M76: a stalled upstream aborts at the overall deadline
+    //    instead of stacking 60 s attempts — the call must fail in well
+    //    under the old worst case.
+    await check('overall failover deadline aborts a stalled upstream', async () => {
+      let fetchCalls = 0;
+      const hangingFetch: typeof fetch = (_input, init) => {
+        fetchCalls += 1;
+        return new Promise((_resolve, reject) => {
+          const signal = init?.signal;
+          if (signal?.aborted) {
+            reject(new DOMException('aborted', 'AbortError'));
+            return;
+          }
+          signal?.addEventListener('abort', () => {
+            reject(new DOMException('aborted', 'AbortError'));
+          }, { once: true });
+        });
+      };
+      // AbortSignal.timeout() timers are UNREFED — they never fire once
+      // the Node event loop empties, so awaiting a hung fetch with no
+      // other live handle exits the test process before the deadline.
+      // Hold the loop open for the await (production is unaffected: the
+      // HTTP server holds the loop open there).
+      const keepAlive = setInterval(() => undefined, 1000);
+      const startedAt = Date.now();
+      let caught: unknown = null;
+      try {
+        await speakText('হ্যালো', {
+          keys: [fakeKey('tts-key-i1'), fakeKey('tts-key-i2')],
+          fetchImpl: hangingFetch,
+          overallTimeoutMs: 300,
+        });
+      } catch (err: unknown) {
+        caught = err;
+      } finally {
+        clearInterval(keepAlive);
+      }
+      const elapsed = Date.now() - startedAt;
+      assert.ok(caught instanceof TtsUpstreamError, 'throws TtsUpstreamError');
+      assert.strictEqual(caught.status, 502);
+      assert.ok(elapsed < 5000, `deadline respected (elapsed ${String(elapsed)}ms, not minutes)`);
+      assert.strictEqual(fetchCalls, 1, 'no second attempt starts past the deadline');
+    });
+
+    // 10. Audit A20 H35: the handler binds the conversationId to the
+    //     caller's pairing before recording — a foreign id is dropped
+    //     (audio still returns 200), an own id is recorded.
+    await check('handler drops a foreign conversationId, records an own one', async () => {
+      process.env.GEMINI_API_KEYS = fakeKey('handler-key-2');
+      process.env.GEMINI_API_KEY = '';
+      const recorded: Array<{ conversationId: string; userText: string }> = [];
+      const app = express();
+      app.use(express.json());
+      app.post('/api/voice/speak', (req, res) => {
+        void handleVoiceSpeak(req, res, {
+          ownerKey: 'some-other-pairing',
+          recordTurn: (conversationId, turn) => {
+            recorded.push({ conversationId, userText: turn.userText });
+            return Promise.resolve();
+          },
+        });
+      });
+      app.post('/api/voice/speak-own', (req, res) => {
+        void handleVoiceSpeak(req, res, {
+          ownerKey: 'legacy',
+          recordTurn: (conversationId, turn) => {
+            recorded.push({ conversationId, userText: turn.userText });
+            return Promise.resolve();
+          },
+        });
+      });
+      const server = createHttpServer(app);
+      await new Promise<void>((resolve) => {
+        server.listen(0, '127.0.0.1', () => {
+          resolve();
+        });
+      });
+      try {
+        const port = (server.address() as AddressInfo).port;
+        const base = `http://127.0.0.1:${String(port)}`;
+        // Foreign: 'default' belongs to legacy only — a non-legacy caller
+        // must never record into it.
+        scripted = [geminiAudioResponse(FAKE_AUDIO_B64)];
+        const foreign = await realFetch(`${base}/api/voice/speak`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: 'হ্যালো', conversationId: 'default', userText: 'হ্যালো বলো' }),
+        });
+        assert.strictEqual(foreign.status, 200);
+        assert.strictEqual(recorded.length, 0, 'foreign conversationId is dropped, not recorded');
+        // Own: legacy caller recording into 'default' is allowed.
+        scripted = [geminiAudioResponse(FAKE_AUDIO_B64)];
+        const own = await realFetch(`${base}/api/voice/speak-own`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: 'হ্যালো', conversationId: 'default', userText: 'হ্যালো বলো' }),
+        });
+        assert.strictEqual(own.status, 200);
+        assert.strictEqual(recorded.length, 1);
+        assert.strictEqual(recorded[0]?.conversationId, 'default');
+        assert.strictEqual(recorded[0]?.userText, 'হ্যালো বলো');
       } finally {
         await new Promise<void>((resolve) => {
           server.close(() => {
