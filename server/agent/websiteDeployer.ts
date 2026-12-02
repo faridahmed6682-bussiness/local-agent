@@ -1129,10 +1129,10 @@ export async function autoDeployWebsiteFromText(
       if (!doc) return;
       const trimmed = doc.trim();
       if (trimmed.length < 50) return;
-      // Dedup on whitespace-normalised text: the ```html, DOCTYPE and
+      // Dedup on whitespace-stripped text: the ```html, DOCTYPE and
       // <html> matchers can all find the same document with different
       // surrounding whitespace.
-      const key = trimmed.replace(/\s+/g, ' ');
+      const key = trimmed.replace(/\s+/g, '');
       if (seen.has(key)) return;
       seen.add(key);
       docs.push(trimmed);
