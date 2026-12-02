@@ -43,6 +43,15 @@ const DEFAULT_INTERVAL_MS = 5 * 60 * 1000;
 const DEFAULT_STALE_AFTER_MS = 10 * 60 * 1000;
 const DEFAULT_SWEEP_MS = 60 * 1000;
 
+/** R4 MEMORY F-03: the registry is count-bounded as well as TTL-bounded.
+ * One 5-min frame-fetch interval runs per reported session id, and the
+ * worker pool holds only 4 contexts — 10 live tabs is already generous
+ * (a browser tab reports the handful of tabs it actually has open).
+ * Past the cap, extra ids are ignored (oldest-first would evict a tab
+ * the user is still watching; ignoring the newcomer keeps the live set
+ * stable) and the drop is logged once per call so a flood is visible. */
+export const LIVE_KEEP_ALIVE_MAX_ENTRIES = 10;
+
 const entries = new Map<string, KeepAliveEntry>();
 let sweepTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -88,14 +97,24 @@ export function registerLiveTabs(
   const now = Date.now();
   const valid = sessionIds.filter((id) => typeof id === 'string' && id.length > 0);
   ensureSweep(sweepIntervalMs, staleAfterMs);
+  let dropped = 0;
   for (const id of valid) {
     const existing = entries.get(id);
     if (existing) {
       existing.lastSeenMs = now;
       continue;
     }
+    // R4 F-03: count cap — ignore ids past the cap instead of starting
+    // another frame-fetch interval per reported session id.
+    if (entries.size >= LIVE_KEEP_ALIVE_MAX_ENTRIES) {
+      dropped++;
+      continue;
+    }
     const stop = touch(id, intervalMs);
     entries.set(id, { stop, lastSeenMs: now });
+  }
+  if (dropped > 0) {
+    console.warn(`[live-keep-alive] Ignored ${String(dropped)} session(s): keep-alive cap ${String(LIVE_KEEP_ALIVE_MAX_ENTRIES)} reached.`);
   }
   return entries.size;
 }

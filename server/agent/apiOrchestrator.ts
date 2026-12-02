@@ -156,6 +156,12 @@ interface KeyRuntimeStats {
 
 const keyStatsMap = new Map<string, KeyRuntimeStats>();
 
+/** Test-only: how many entries the in-memory key-stats map holds
+ * (R4 F-10: entries for deleted keys must be pruned on rehydrate). */
+export function keyStatsCountForTests(): number {
+  return keyStatsMap.size;
+}
+
 // Phase 5: per-project uses today, keyed by project unit
 // (`project:<id>` for a labelled key, `key:<fingerprint>` for an
 // unlabeled key — see projectUnitKey in keyState.ts). Rebuilt from the
@@ -258,19 +264,34 @@ export function isTurnCancelledFor(execCtx: { sessionId?: string; jobId?: string
 // immediately instead of waiting for the next round boundary. Callers MUST
 // call dispose() when the round's stream phase ends (it is called in a
 // finally-equivalent spot after the reader loop); the timers are unref'd,
-// so even a missed dispose only costs a bounded ≤120 s of 250 ms polls.
-// Exported for the black-hole stall tests (scripts / ad-hoc verification).
+// so even a missed dispose never keeps the process alive — and (R4 F-04)
+// the poll now self-clears when the signal aborts, so a missed dispose
+// costs at most one 250 ms poll after the abort, not a leaked interval
+// firing for the life of the process.
 export function makeTurnAbortSignal(sessionId: string | undefined, timeoutMs: number, jobId?: string): { signal: AbortSignal; dispose: () => void } {
   const controller = new AbortController();
-  const timer = setTimeout(() => { controller.abort(new Error(`Request timed out after ${String(timeoutMs)}ms`)); }, timeoutMs);
+  let poll: ReturnType<typeof setInterval> | null = null;
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`Request timed out after ${String(timeoutMs)}ms`));
+    // R4 F-04: the timeout used to abort the controller but never clear
+    // the poll interval, so the "bounded ≤120 s" comment was false — a
+    // missed dispose leaked the 250 ms poll forever.
+    if (poll) clearInterval(poll);
+  }, timeoutMs);
   timer.unref();
-  const poll = setInterval(() => {
+  poll = setInterval(() => {
+    if (controller.signal.aborted) {
+      // R4 F-04: self-clear once aborted — a missed dispose after a
+      // cancel/timeout cannot leak this interval either.
+      if (poll) clearInterval(poll);
+      return;
+    }
     if (isTurnCancelled(sessionId) || isJobTurnCancelled(jobId)) controller.abort(new Error('Turn cancelled by user'));
   }, 250);
   poll.unref();
   return {
     signal: controller.signal,
-    dispose: () => { clearTimeout(timer); clearInterval(poll); },
+    dispose: () => { clearTimeout(timer); if (poll) clearInterval(poll); },
   };
 }
 
@@ -856,6 +877,13 @@ export async function loadSecrets(): Promise<KeyConfig[]> {
  * per-minute timestamps window is transient and is never overwritten.
  */
 export async function rehydrateKeyStats(keys: KeyConfig[]): Promise<void> {
+  // R4 MEMORY F-10: a key deleted from .secrets.json kept its stats
+  // entry in keyStatsMap forever (rehydrate only upserted). Drop
+  // entries whose key id is absent from the current key list.
+  const liveIds = new Set(keys.map((k) => k.id));
+  for (const id of [...keyStatsMap.keys()]) {
+    if (!liveIds.has(id)) keyStatsMap.delete(id);
+  }
   for (const k of keys) {
     const st = await getPersistedKeyState(k.provider, k.apiKey).catch(() => null);
     if (!st) continue;
@@ -3392,7 +3420,10 @@ The server will execute it immediately and send back the result so you can conti
     }
 
     const reader = res.body?.getReader();
-    if (!reader) throw new Error("No response stream available");
+    // R4 F-04: dispose before throwing — the old code threw here without
+    // disposing, bypassing every dispose in this loop and leaking the
+    // 250 ms cancel poll for the life of the process.
+    if (!reader) { turnAbort.dispose(); throw new Error("No response stream available"); }
 
     const decoder = new TextDecoder();
     let buffer = '';
