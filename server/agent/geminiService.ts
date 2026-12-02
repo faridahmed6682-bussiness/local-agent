@@ -3068,6 +3068,10 @@ export async function executeServerTool(
             const rel = path.relative(process.cwd(), full);
             // R2 S01 H-5: never list (or descend into) another pairing's
             // session project — its filenames alone leak session ids.
+            // Secret paths (all of data/ + key basenames) are never listed
+            // either — a data/chats/<session>.json name alone leaks a
+            // session id.
+            if (isSecretRelativePath(rel)) continue;
             if (!isModelPathReadableByOwner(rel, analyzeOwner)) continue;
             if (entry.isDirectory()) {
               results.push(`${rel}/`);
