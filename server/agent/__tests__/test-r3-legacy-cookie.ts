@@ -129,8 +129,8 @@ await check('M-6 adoption promotes a second browser; revoke clears it', () => {
 await check('C-1 pairing list marks the owner (revoked entries excluded)', () => {
   const list = listPairings();
   const ownerEntry = list.find((x) => x.id === PAIRING_OWNER);
-  assert.ok(ownerEntry && ownerEntry.isOwner === true, `owner entry: ${JSON.stringify(list)}`);
-  assert.ok(list.some((x) => x.id === PAIRING_B && x.isOwner === false), `B entry: ${JSON.stringify(list)}`);
+  assert.ok(ownerEntry && ownerEntry.isOwner, `owner entry: ${JSON.stringify(list)}`);
+  assert.ok(list.some((x) => x.id === PAIRING_B && !x.isOwner), `B entry: ${JSON.stringify(list)}`);
   assert.ok(!list.some((x) => x.id === PAIRING_C), 'revoked C must not be listed');
 });
 await check('C-1 owner pairing can use legacy-owned sessions; B cannot', () => {
@@ -171,12 +171,12 @@ function stubResponse(body: string, status = 200, headers?: Record<string, strin
 
 await check('M-3 redirect to a loopback target is refused (no second fetch)', async () => {
   const calls: string[] = [];
-  const stub = async (url: string): Promise<Response> => {
+  const stub = (url: string): Promise<Response> => {
     calls.push(url);
     if (calls.length === 1) {
-      return stubResponse('', 302, { location: 'http://127.0.0.1:9/secret' });
+      return Promise.resolve(stubResponse('', 302, { location: 'http://127.0.0.1:9/secret' }));
     }
-    return stubResponse('pwned', 200);
+    return Promise.resolve(stubResponse('pwned', 200));
   };
   let err: unknown = null;
   try {
@@ -188,24 +188,24 @@ await check('M-3 redirect to a loopback target is refused (no second fetch)', as
   assert.strictEqual(calls.length, 1, `loopback target must never be fetched, calls: ${JSON.stringify(calls)}`);
 });
 await check('M-3 redirect to a metadata address is refused', async () => {
-  const stub = async (): Promise<Response> => stubResponse('', 302, { location: 'http://169.254.169.254/latest/meta-data/' });
+  const stub = (): Promise<Response> => Promise.resolve(stubResponse('', 302, { location: 'http://169.254.169.254/latest/meta-data/' }));
   await assert.rejects(fetchAllowlisted('http://8.8.8.8/redirect', { fetchImpl: stub }), isSsrfRefusal);
 });
 await check('M-3 a direct loopback URL is refused without any fetch', async () => {
   let calls = 0;
-  const stub = async (): Promise<Response> => {
+  const stub = (): Promise<Response> => {
     calls += 1;
-    return stubResponse('pwned', 200);
+    return Promise.resolve(stubResponse('pwned', 200));
   };
   await assert.rejects(fetchAllowlisted('http://127.0.0.1:3000/api/chats', { fetchImpl: stub }), isSsrfRefusal);
   assert.strictEqual(calls, 0);
 });
 await check('M-3 a same-origin public redirect is still followed', async () => {
   const calls: string[] = [];
-  const stub = async (url: string): Promise<Response> => {
+  const stub = (url: string): Promise<Response> => {
     calls.push(url);
-    if (url === 'http://8.8.8.8/a') return stubResponse('', 302, { location: '/b' });
-    return stubResponse('final', 200);
+    if (url === 'http://8.8.8.8/a') return Promise.resolve(stubResponse('', 302, { location: '/b' }));
+    return Promise.resolve(stubResponse('final', 200));
   };
   const res = await fetchAllowlisted('http://8.8.8.8/a', { fetchImpl: stub });
   assert.strictEqual(res.status, 200);
@@ -214,11 +214,11 @@ await check('M-3 a same-origin public redirect is still followed', async () => {
 });
 await check('M-3 a cross-origin redirect drops the Authorization header', async () => {
   const seen: Array<Record<string, string>> = [];
-  const stub = async (url: string, init?: RequestInit): Promise<Response> => {
+  const stub = (url: string, init?: RequestInit): Promise<Response> => {
     const headers = new Headers(init?.headers);
     seen.push({ authorization: headers.get('authorization') || '' });
-    if (seen.length === 1) return stubResponse('', 302, { location: 'http://1.1.1.1/b' });
-    return stubResponse('final', 200);
+    if (seen.length === 1) return Promise.resolve(stubResponse('', 302, { location: 'http://1.1.1.1/b' }));
+    return Promise.resolve(stubResponse('final', 200));
   };
   const res = await fetchAllowlisted('http://8.8.8.8/a', {
     headers: { Authorization: 'Bearer test-server-token' },
@@ -229,7 +229,7 @@ await check('M-3 a cross-origin redirect drops the Authorization header', async 
   assert.strictEqual(seen[1].authorization, '', 'credential must not leak to the redirect target');
 });
 await check('M-3 a redirect loop is refused after the hop limit', async () => {
-  const stub = async (): Promise<Response> => stubResponse('', 302, { location: 'http://8.8.8.8/a' });
+  const stub = (): Promise<Response> => Promise.resolve(stubResponse('', 302, { location: 'http://8.8.8.8/a' }));
   await assert.rejects(fetchAllowlisted('http://8.8.8.8/a', { fetchImpl: stub }), isSsrfRefusal);
 });
 
@@ -297,7 +297,8 @@ await check('S03 M2 the owner harvests its own tab and resumes', async () => {
     { sessionId: 'session_a', pairingId: PAIRING_OWNER },
   );
   assert.strictEqual(out.success, true, JSON.stringify(out));
-  assert.ok(String(out.message || '').includes('1 harvested cookie'), String(out.message));
+  const msg = typeof out.message === 'string' ? out.message : '';
+  assert.ok(msg.includes('1 harvested cookie'), msg);
   assert.ok(fetchLog.some((c) => c.includes('/api/live/live-a/cookies')), `cookies never harvested: ${JSON.stringify(fetchLog)}`);
   assert.ok(fetchLog.some((c) => c.includes('/api/job/job-x/resume')), `job never resumed: ${JSON.stringify(fetchLog)}`);
 });
@@ -365,7 +366,7 @@ attachVoiceLive(server, {
 });
 attachLiveScreencast(server);
 await new Promise<void>((resolve) => {
-  server.listen(0, '127.0.0.1', () => resolve());
+  server.listen(0, '127.0.0.1', () => { resolve(); });
 });
 const port = (server.address() as AddressInfo).port;
 const base = `http://127.0.0.1:${String(port)}`;
@@ -456,7 +457,7 @@ await check('D voice: a cookie-less caller still opens (unprivileged use preserv
 await closeAllVoiceLiveSessions();
 closeAllLiveScreencasts();
 await new Promise<void>((resolve) => {
-  server.close(() => resolve());
+  server.close(() => { resolve(); });
 });
 
 if (failures.length > 0) {

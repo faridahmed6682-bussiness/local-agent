@@ -42,7 +42,7 @@ import { registerPerChatMemoryRoutes } from './server/agent/perChatMemoryRoutes.
 import { registerHandoffRoutes } from './server/agent/handoffRoutes.ts';
 import { createVersion, listVersions, restoreVersion } from './server/agent/versions.ts';
 import { readLessons } from './server/agent/lessons.ts';
-import { ensureSessionAccess, ownerKeyForPairing, ownerMatches, getSessionOwner, LEGACY_OWNER } from './server/agent/sessionOwnership.ts';
+import { ensureSessionAccess, ownerKeyForPairing, ownerMatches, getSessionOwner } from './server/agent/sessionOwnership.ts';
 import { createJob, listJobs, getJob, cancelJob, startJobWorker, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion } from './server/agent/usage.ts';

@@ -393,8 +393,8 @@ if (!bootFailed) {
     assert.strictEqual(r.status, 200, `expected 200, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
     const pairings = (Array.isArray(r.json.pairings) ? r.json.pairings : []) as Array<{ id: string; isOwner: boolean }>;
     const ownerEntry = pairings.find((x) => x.id === OWNER_ID);
-    assert.ok(ownerEntry && ownerEntry.isOwner === true, `owner entry missing/not owner: ${JSON.stringify(pairings)}`);
-    assert.ok(pairings.some((x) => x.id === B_ID && x.isOwner === false), `B entry missing: ${JSON.stringify(pairings)}`);
+    assert.ok(ownerEntry && ownerEntry.isOwner, `owner entry missing/not owner: ${JSON.stringify(pairings)}`);
+    assert.ok(pairings.some((x) => x.id === B_ID && !x.isOwner), `B entry missing: ${JSON.stringify(pairings)}`);
   });
   // --- R3 S01 C-1: the shared cookie store is owner-gated, not legacy-open.
   // The child has no worker configured, so a request that PASSES the
