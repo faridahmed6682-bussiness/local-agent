@@ -25,7 +25,48 @@ import { claimSession, filterOwnedSessionIds, ownerKeyForPairing } from './sessi
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const MEMORY_FILE = path.join(DATA_DIR, 'memory.md');
 const CHATS_DIR = path.join(DATA_DIR, 'chats');
+const CHAT_IMAGES_DIR = path.join(DATA_DIR, 'chat-images');
 const PROJECTS_DIR = path.resolve(process.cwd(), 'projects');
+
+/** R2 MEMORY F4: stored chat history is bounded three ways. The old
+ * code kept 500 messages with unbounded text and base64 images inline,
+ * then re-parsed + pretty-printed the whole file on every turn.
+ *   CHAT_MAX_MESSAGE_CHARS — per-message stored text (the model feed
+ *     is already windowed to 12 turns; the file is only for re-display).
+ *   CHAT_MAX_FILE_BYTES — whole-file budget; oldest messages are
+ *     dropped until the file fits (at least the last 2 stay).
+ *   Images are never stored inline — they go to data/chat-images/
+ *     and the message keeps the relative path instead. */
+export const CHAT_MAX_MESSAGE_CHARS = 8 * 1024;
+export const CHAT_MAX_FILE_BYTES = 512 * 1024;
+const CHAT_MAX_SUMMARY_CHARS = 8 * 1024;
+
+function truncateStoredText(text: string): string {
+  if ((text || '').length <= CHAT_MAX_MESSAGE_CHARS) return text || '';
+  return `${text.slice(0, CHAT_MAX_MESSAGE_CHARS)}\n…[stored history truncated to ${String(CHAT_MAX_MESSAGE_CHARS / 1024)} KB]`;
+}
+
+/** Store an attached image out-of-band and return the relative path
+ * to keep in the message (never the base64 inline). Returns null
+ * when the image is not decodable base64 — the turn is still saved,
+ * just without the image. */
+async function storeChatImage(sessionId: string, image: string): Promise<string | null> {
+  try {
+    const m = /^data:([a-zA-Z0-9/+.-]+);base64,([\s\S]+)$/.exec(image.trim());
+    const b64 = m ? m[2] : image.trim();
+    const mime = m ? m[1] : 'image/jpeg';
+    if (!/^[A-Za-z0-9+/=\s]+$/.test(b64)) return null;
+    const buf = Buffer.from(b64.replace(/\s+/g, ''), 'base64');
+    if (!buf.length || buf.length > 10 * 1024 * 1024) return null;
+    const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : mime === 'image/gif' ? 'gif' : 'jpg';
+    await fs.mkdir(CHAT_IMAGES_DIR, { recursive: true });
+    const name = `${safeSessionId(sessionId)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
+    await fs.writeFile(path.join(CHAT_IMAGES_DIR, name), buf);
+    return `chat-images/${name}`;
+  } catch {
+    return null;
+  }
+}
 
 /** Per-pairing memory file (S18-H3): the owner keeps data/memory.md;
  * every other pairing gets its own data/memory-<pairing>.md, so one
@@ -140,6 +181,10 @@ export interface ChatMessage {
   role: 'user' | 'model';
   text: string;
   at: number;
+  /** R2 MEMORY F4: relative path of an attached image under
+   * data/chat-images/ — never inline base64 (old chats may still
+   * hold inline data URLs; they are dropped by the file byte budget
+   * as the chat grows). */
   image?: string;
 }
 
@@ -179,7 +224,11 @@ function titleFrom(text: string): string {
   return t || 'Untitled chat';
 }
 
-/** Append one turn (user + assistant) to the session's stored history. */
+/** Append one turn (user + assistant) to the session's stored history.
+ * R2 MEMORY F4: stored text is truncated per message, inline images
+ * are stored out-of-band, the file is capped at CHAT_MAX_FILE_BYTES
+ * (oldest messages dropped), and the write is compact JSON (the old
+ * pretty-print roughly doubled the per-turn stringify cost). */
 export async function saveChatTurn(sessionId: string, userText: string, assistantText: string, image?: string): Promise<void> {
   if (!sessionId) return;
   await fs.mkdir(CHATS_DIR, { recursive: true });
@@ -192,17 +241,29 @@ export async function saveChatTurn(sessionId: string, userText: string, assistan
     updatedAt: now,
     messages: [],
   };
+  // R2 MEMORY F4: an attached image is stored as a file, never inline
+  // base64 — a few pasted screenshots used to bloat the history file
+  // by megabytes and get re-parsed on every turn.
+  let imageRef: string | undefined;
+  if (image) imageRef = (await storeChatImage(sessionId, image)) ?? undefined;
   const push = (m: ChatMessage) => {
     const prev = chat.messages.at(-1);
     if (prev && prev.role === m.role && prev.text === m.text) return; // dedupe retries
     chat.messages.push(m);
   };
-  push({ role: 'user', text: userText, at: now, ...(image ? { image } : {}) });
-  push({ role: 'model', text: assistantText, at: now });
+  push({ role: 'user', text: truncateStoredText(userText), at: now, ...(imageRef ? { image: imageRef } : {}) });
+  push({ role: 'model', text: truncateStoredText(assistantText), at: now });
   // Cap history at 500 messages (oldest dropped) so the file stays small.
   if (chat.messages.length > 500) chat.messages = chat.messages.slice(-500);
   chat.updatedAt = now;
-  await fs.writeFile(chatPath(sessionId), JSON.stringify(chat, null, 2), 'utf-8').catch(() => {});
+  // Whole-file byte budget: drop oldest messages until the serialised
+  // file fits (always keep at least the last 2).
+  let serialised = JSON.stringify(chat);
+  while (Buffer.byteLength(serialised, 'utf-8') > CHAT_MAX_FILE_BYTES && chat.messages.length > 2) {
+    chat.messages.shift();
+    serialised = JSON.stringify(chat);
+  }
+  await fs.writeFile(chatPath(sessionId), serialised, 'utf-8').catch(() => {});
 }
 
 /** Persist a refreshed rolling summary (Step 3). `upTo` counts the stored
@@ -212,10 +273,10 @@ export async function updateChatSummary(sessionId: string, summary: string, upTo
   if (!sessionId) return;
   const chat = await loadChat(sessionId);
   if (!chat) return;
-  chat.summary = summary;
+  chat.summary = summary.slice(0, CHAT_MAX_SUMMARY_CHARS);
   chat.summaryUpTo = upTo;
   chat.updatedAt = Date.now();
-  await fs.writeFile(chatPath(sessionId), JSON.stringify(chat, null, 2), 'utf-8').catch(() => {});
+  await fs.writeFile(chatPath(sessionId), JSON.stringify(chat), 'utf-8').catch(() => {});
 }
 
 /** List stored chats, newest first. When ownerKey is given, only that
@@ -372,7 +433,7 @@ export async function cloneProject(sourceId: string, ownerKey?: string): Promise
       updatedAt: now,
     };
     await fs.mkdir(CHATS_DIR, { recursive: true });
-    await fs.writeFile(chatPath(newId), JSON.stringify(clone, null, 2), 'utf-8');
+    await fs.writeFile(chatPath(newId), JSON.stringify(clone), 'utf-8');
   }
   return { sessionId: newId, title, url: hasDir ? `/projects/${newId}/index.html` : null, files };
 }

@@ -181,6 +181,8 @@ interface BackgroundTask {
   finishedAt?: number;
   exitCode?: number | null;
   output: string;
+  /** True once older output was dropped by the F2 cap. */
+  outputTruncated?: boolean;
   process?: ChildProcess;
   /** R2 S01 M-5: pairing that spawned the task (owner key — 'legacy'
    * when the turn carried no pairing). Tasks spawned before this stamp
@@ -188,12 +190,62 @@ interface BackgroundTask {
   ownerKey?: string;
 }
 
+/** R2 MEMORY F2: retained daemon output is capped — the old code did
+ * `task.output += String(d)` with no bound, so a chatty daemon grew
+ * one ever-growing string forever (O(n²) copy cost per append) and
+ * finished tasks were never deleted. Keep only the last 128 KB per
+ * task; older output is dropped (the task records that it was cut). */
+export const BACKGROUND_TASK_MAX_OUTPUT_CHARS = 128 * 1024;
+/** Finished tasks are deleted this long after the child exits. */
+export const BACKGROUND_TASK_TTL_MS = 60 * 60 * 1000; // 1 hour
+/** Hard cap on live task records (evict oldest finished first). */
+export const BACKGROUND_TASK_MAX_TASKS = 20;
+
 const backgroundTasks = new Map<string, BackgroundTask>();
 
 /** True when `ownerKey` may see/touch `task` — its owner, or the legacy
  * owner for an unstamped (pre-ownership) task. */
 function backgroundTaskVisibleTo(task: BackgroundTask, ownerKey: string): boolean {
   return (task.ownerKey ?? 'legacy') === ownerKey;
+}
+
+/** Append one output chunk, keeping only the newest
+ * BACKGROUND_TASK_MAX_OUTPUT_CHARS. Appending to a bounded string
+ * keeps each append O(cap) instead of O(total output ever). */
+function appendTaskOutput(task: BackgroundTask, chunk: string): void {
+  if (!chunk) return;
+  const next = task.output + chunk;
+  if (next.length <= BACKGROUND_TASK_MAX_OUTPUT_CHARS) {
+    task.output = next;
+    return;
+  }
+  task.output = next.slice(-BACKGROUND_TASK_MAX_OUTPUT_CHARS);
+  task.outputTruncated = true;
+}
+
+/** Delete finished tasks older than the TTL. Called on every insert
+ * and on the per-task expiry timer, so finished tasks cannot
+ * accumulate across turns, chats, and days. Exported for tests
+ * (pass a future `now` to prove expiry without waiting an hour). */
+export function pruneFinishedBackgroundTasks(now: number = Date.now()): number {
+  let removed = 0;
+  for (const [id, task] of backgroundTasks) {
+    if (task.status !== 'running' && task.finishedAt !== undefined && now - task.finishedAt > BACKGROUND_TASK_TTL_MS) {
+      backgroundTasks.delete(id);
+      removed++;
+    }
+  }
+  return removed;
+}
+
+/** Schedule the TTL deletion for one finished task. The timer is
+ * unref'd so it never keeps the process alive on its own. */
+function scheduleTaskExpiry(taskId: string): void {
+  const timer = setTimeout(() => {
+    const task = backgroundTasks.get(taskId);
+    if (task && task.status !== 'running') backgroundTasks.delete(taskId);
+  }, BACKGROUND_TASK_TTL_MS);
+  timer.unref();
 }
 
 export function listBackgroundTasks(ownerKey?: string) {
@@ -208,8 +260,11 @@ export function listBackgroundTasks(ownerKey?: string) {
       startedAt: task.startedAt,
       finishedAt: task.finishedAt,
       exitCode: task.exitCode,
-      output: task.output,
+      // R2 MEMORY F2: the full retained output is no longer returned —
+      // a chatty daemon's 128 KB per task × N tasks used to come back
+      // in one response object. Callers get the tail only.
       outputTail: task.output.slice(-2000),
+      outputTruncated: task.outputTruncated === true,
     }));
 }
 
@@ -3197,13 +3252,26 @@ export async function executeServerTool(
             // ever lists/touches the caller's own tasks.
             ownerKey: modelToolOwnerKey(execCtx),
           };
-          child.stdout.on('data', (d: unknown) => { task.output += String(d); });
-          child.stderr.on('data', (d: unknown) => { task.output += String(d); });
+          child.stdout.on('data', (d: unknown) => { appendTaskOutput(task, String(d)); });
+          child.stderr.on('data', (d: unknown) => { appendTaskOutput(task, String(d)); });
           child.on('close', (code) => {
             task.status = code === 0 ? 'completed' : 'failed';
             task.exitCode = code;
             task.finishedAt = Date.now();
+            // R2 MEMORY F2: a finished task is deleted after the TTL
+            // instead of living in the map until process restart.
+            scheduleTaskExpiry(taskId);
           });
+          // R2 MEMORY F2: bound the map — evict the oldest finished
+          // task first so a burst of daemons cannot grow it without
+          // limit. (When every task is still running nothing is
+          // evicted; running daemons are bounded by agent behaviour.)
+          pruneFinishedBackgroundTasks();
+          if (backgroundTasks.size >= BACKGROUND_TASK_MAX_TASKS) {
+            for (const [id, t] of backgroundTasks) {
+              if (t.status !== 'running') { backgroundTasks.delete(id); break; }
+            }
+          }
           backgroundTasks.set(taskId, task);
           await new Promise(r => setTimeout(r, 800));
           return {

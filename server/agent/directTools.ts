@@ -621,6 +621,12 @@ interface CacheEntry {
 
 const CACHE = new Map<string, CacheEntry>();
 const CACHE_MAX = 100;
+/** R2 MEMORY F12: per-entry byte cap. The count cap (100) and 120 s
+ * TTL were enforced, but a tool returning a large raw result was
+ * stored whole — 100 such entries could reach tens of MB. Entries
+ * over 64 KB serialised are refused (the caller still gets the fresh
+ * result; it just is not cached). */
+export const DIRECT_CACHE_MAX_ENTRY_BYTES = 64 * 1024;
 const CACHE_STATS = { hits: 0, misses: 0 };
 
 // --- Cache persistence (Step 14) -------------------------------------------
@@ -762,6 +768,17 @@ export async function getCachedToolResult(tool: string, args: Record<string, unk
 
 export async function setCachedToolResult(tool: string, args: Record<string, unknown>, result: unknown, ownerKey?: string): Promise<void> {
   if (!CACHEABLE_TOOLS.has(tool)) return;
+  // R2 MEMORY F12: refuse oversized entries — never cache a raw
+  // result whose serialised size exceeds the per-entry cap.
+  let sizeBytes = 0;
+  try {
+    const serialised: unknown = JSON.stringify(result);
+    if (typeof serialised !== 'string') return; // undefined / function / symbol — never cache it.
+    sizeBytes = Buffer.byteLength(serialised, 'utf-8');
+  } catch {
+    return; // unserialisable result — never cache it.
+  }
+  if (sizeBytes > DIRECT_CACHE_MAX_ENTRY_BYTES) return;
   await loadPersistedCache();
   const fp = await fileFingerprint(args);
   const ttlMs = 120_000;

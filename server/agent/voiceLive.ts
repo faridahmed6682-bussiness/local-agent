@@ -94,6 +94,12 @@ export const VOICE_LIVE_MODELS: readonly string[] = [
 export const VOICE_LIVE_SETUP_WATCHDOG_MS = 20_000;
 /** Render Free cap: same as the browser-worker tab cap. */
 export const VOICE_LIVE_MAX_SESSIONS = 4;
+/** R2 MEMORY F9: voice transcripts used to accumulate unboundedly for
+ * the session lifetime (every turn pushed, nothing ever trimmed). Keep
+ * only the last 200 turns per side — the full transcript is already
+ * saved turn-by-turn to chat history via saveChatTurn, so trimming
+ * the in-memory copy loses nothing the user can re-read. */
+export const VOICE_LIVE_MAX_TRANSCRIPT_TURNS = 200;
 /** Per-pairing share of the live-call cap (S18-M3, R1): one second
  * pairing holding all 4 sessions used to lock the owner out — the
  * same starvation shape H8 fixed for browser tabs. */
@@ -660,10 +666,17 @@ export class VoiceLiveSession {
     this.pendingAssistant = '';
     if (user) {
       this.userLines.push(user);
+      // R2 MEMORY F9: cap the transcript (see VOICE_LIVE_MAX_TRANSCRIPT_TURNS).
+      if (this.userLines.length > VOICE_LIVE_MAX_TRANSCRIPT_TURNS) {
+        this.userLines.splice(0, this.userLines.length - VOICE_LIVE_MAX_TRANSCRIPT_TURNS);
+      }
       this.sendToBrowser({ type: 'transcript', role: 'user', text: user, final: true });
     }
     if (assistant) {
       this.assistantLines.push(assistant);
+      if (this.assistantLines.length > VOICE_LIVE_MAX_TRANSCRIPT_TURNS) {
+        this.assistantLines.splice(0, this.assistantLines.length - VOICE_LIVE_MAX_TRANSCRIPT_TURNS);
+      }
       this.sendToBrowser({ type: 'transcript', role: 'model', text: assistant, final: true });
     }
   }
