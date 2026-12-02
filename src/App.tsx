@@ -1932,11 +1932,14 @@ export default function App() {
           </div>
         )}
 
-        {/* Input */}
-        <div className="p-6 bg-gradient-to-t from-[#020617] via-[#020617] to-transparent">
+        {/* Input — FRONTEND-360 C2: below sm the wrapper is p-3 (not p-6)
+            so the row has 336px, not 312px, to fit its fixed chrome. */}
+        <div className="p-3 sm:p-6 bg-gradient-to-t from-[#020617] via-[#020617] to-transparent">
           <div className="max-w-4xl mx-auto relative flex flex-col gap-2">
             <div className="relative flex items-center bg-slate-900/80 border border-slate-800 rounded-2xl focus-within:border-indigo-500 transition-all shadow-xl">
-              <div className="flex items-center gap-1 px-3 py-2 border-r border-slate-800">
+              {/* C2: px-2 below sm — the Plus cluster is fixed chrome, every
+                  pixel here is a pixel the text field loses at 360px. */}
+              <div className="flex items-center gap-1 px-2 sm:px-3 py-2 border-r border-slate-800">
                 <button 
                   onClick={() => imageInputRef.current?.click()}
                   className="p-2 text-slate-400 hover:text-indigo-400 hover:bg-indigo-500/10 rounded-xl transition-all group/upload"
@@ -2065,9 +2068,11 @@ export default function App() {
                   e.target.value = '';
                 }}
               />
+              {/* C2: hidden below sm — the Plus cluster above opens the same
+                  image picker, so this is a duplicate 44px at 360px. */}
               <button
                 onClick={() => imageInputRef.current?.click()}
-                className="p-2.5 bg-slate-800 hover:bg-slate-700 rounded-xl transition-all flex items-center justify-center min-w-[44px]"
+                className="p-2.5 bg-slate-800 hover:bg-slate-700 rounded-xl transition-all items-center justify-center min-w-[44px] hidden sm:flex"
                 title="Upload a design/screenshot — the agent builds a site matching it"
                 aria-label="Upload a design/screenshot — the agent builds a site matching it"
               >
@@ -2106,7 +2111,8 @@ export default function App() {
               >
                 <Phone className="w-5 h-5 text-white" />
               </button>
-              <div className="px-3">
+              {/* C2: px-2 below sm — same fixed-chrome saving as the left cluster. */}
+              <div className="px-2 sm:px-3">
                 {/* Same Stop behaviour as the coding view: while ANY work
                     runs (chat turn or background job) this is a Stop
                     button — clicking it stops the work and never sends

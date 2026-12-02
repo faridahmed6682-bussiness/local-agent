@@ -200,7 +200,10 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
           onClick={() => { onToggleVoiceMute(); }}
           disabled={disabled}
           title={voiceMuted ? 'Voice replies muted — tap to hear replies spoken' : 'Voice replies on — tap to mute spoken replies'}
-          className="p-2.5 rounded-xl transition-all flex items-center justify-center min-w-[44px] bg-slate-800 hover:bg-slate-700 disabled:opacity-50"
+          // FRONTEND-360 C2: mute hides below sm — the row has room for one
+          // 44px VoiceInput button at 360px (the mic); muting stays
+          // available at sm+ and speech can still be stopped via the mic.
+          className="p-2.5 rounded-xl transition-all items-center justify-center min-w-[44px] bg-slate-800 hover:bg-slate-700 disabled:opacity-50 hidden sm:flex"
         >
           {voiceMuted ? (
             <VolumeX className="w-5 h-5 text-slate-400" />
