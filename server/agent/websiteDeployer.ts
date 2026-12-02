@@ -729,10 +729,10 @@ export async function deployHtmlFile(
       const entries = await fs.readdir(targetDir, { withFileTypes: true });
       listedPages = entries.filter((e) => e.isFile() && e.name.toLowerCase().endsWith('.html')).map((e) => e.name);
     } catch { /* dir just created — nothing listed yet */ }
-    // A20 L84: the precache used to cover at most 20 pages
-    // (.slice(0, 20)) — pages past 20 worked offline only after a
-    // first online visit. Precache ALL pages; the SW's install
-    // handler already tolerates a failed addAll.
+    // A20 L84: the precache used to cover at most 20 pages — pages
+    // past 20 worked offline only after a first online visit.
+    // Precache ALL pages; the SW's install handler already tolerates
+    // a failed addAll.
     const precachePages = Array.from(new Set([...listedPages, safeFileName]))
       .sort((a, b) => (a === 'index.html' ? -1 : b === 'index.html' ? 1 : a.localeCompare(b)));
     const precacheUrls = ['./', ...precachePages.map((f) => `./${f}`), './manifest.webmanifest'];
