@@ -113,6 +113,7 @@ async function loadDurableMemory(): Promise<DurableMemoryModule | null> {
     console.error('[persona] durableMemory import failed — persona stays local-only:', err instanceof Error ? err.message : String(err));
     return null;
   }
+}
 
 export function defaultSnapshot(): Snapshot {
   return {
