@@ -67,7 +67,7 @@ assert.equal(gym.kind, 'Gym');
 for (const id of ['landing', 'portfolio', 'shop', 'restaurant', 'salon', 'blog', 'business', 'gallery']) {
   assert.ok(getTemplateById(id), `${id} starter must still exist`);
 }
-assert.ok(STATIC_TEMPLATES.length >= 16, `expected at least 16 starters, got ${STATIC_TEMPLATES.length}`);
+assert.ok(STATIC_TEMPLATES.length >= 16, `expected at least 16 starters, got ${String(STATIC_TEMPLATES.length)}`);
 
 for (const [name, tpl] of [['news', news], ['gym', gym]] as const) {
   assert.ok(isCompleteHtml(tpl.html), `${name} must be a complete HTML document`);
@@ -133,7 +133,7 @@ const mkEntry = (savedAt: number) => ({
   key: checkpointHistoryKey('s', savedAt),
   sessionId: 's',
   savedAt,
-  label: `entry ${savedAt}`,
+  label: `entry ${String(savedAt)}`,
   messages: [],
   currentSessionHtml: null,
   modifiedFiles: [],
