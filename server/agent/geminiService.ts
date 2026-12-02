@@ -1062,7 +1062,7 @@ export const serverTools: FunctionDeclaration[] = [
   readMemoryTool,
   saveLessonTool,
   queueJobTool,
-  // Nexus tools (37, re-implemented in TypeScript in server/nexusTools.ts):
+  // Nexus tools (57, re-implemented in TypeScript in server/nexusTools.ts):
   // GitHub push/create/repos/file, build_page/build_site, web_search,
   // read_page, Pollinations images, local_rag/vector_store/file_grep,
   // public_api_discovery, free_tier_directory, desh_api, browser-worker
@@ -1077,7 +1077,7 @@ export const serverTools: FunctionDeclaration[] = [
 // call (~10,400 tokens of schema); the OpenAI-compatible path only ever
 // sent the 96 tools below (toOpenAITools, apiOrchestrator.ts). Both loops
 // now filter through CORE_TOOL_NAMES, so the Gemini path matches the
-// OpenAI path exactly. The 17 tools NOT in this set are excluded from
+// OpenAI path exactly. The 18 tools NOT in this set are excluded from
 // both loops' native declarations:
 //   - Legacy aliases — canonical tool kept: fileRead (view_file),
 //     fileWrite (write_to_file), fileEdit (replace_file_content), bash
@@ -1095,7 +1095,11 @@ export const serverTools: FunctionDeclaration[] = [
 //     executor was fixed 2026-11-27 to store a real reminder, so the old
 //     "sets no timer" reason no longer applies — the exclusion stands
 //     because the capability is already covered, not because it is broken.)
-// Executors for all 17 stay in executeServerTool, and KNOWN_TOOL_NAMES
+//   - bolt_actions: the bulk <boltArtifact> executor — its executor lives
+//     in executeNexusTool (server/nexusTools.ts), reached via the default
+//     delegation below, and it stays callable through the text-JSON
+//     fallback like the other excluded tools.
+// Executors for all 18 stay in executeServerTool, and KNOWN_TOOL_NAMES
 // (apiOrchestrator.ts) still accepts them in the text-JSON fallback —
 // exactly as the OpenAI path already did. Only the per-call declaration
 // cost is removed; no capability is deleted.
@@ -1145,7 +1149,7 @@ export const CORE_TOOL_NAMES: Set<string> = new Set([
   'read_memory',
   'save_lesson',
   'queue_job',
-  // Nexus tools (46) — every one has a working implementation in
+  // Nexus tools (56) — every one has a working implementation in
   // server/nexusTools.ts and is delegated in geminiService.executeServerTool.
   'github_push',
   'github_create_repo',
@@ -1889,6 +1893,30 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false): { 
  * rule also covers copies in subdirectories. */
 const SECRET_FILE_NAMES = new Set(['.secrets.json', '.env', '.env.local', '.env.production', '.nexus_sticky_key.json', '.server-auth-token']);
 const SECRET_REL_PATHS = new Set(['data/router-keys.json', 'data/session-owners.json', 'data/jobs.json', 'data/agent-usage.json', 'data/firebase-config.enc.json', 'data/firebase-enc-key', 'data/github-oauth-states.json', 'data/deploy-services.json', 'data/nexus-store.json', 'data/key-state.json', 'data/persona.json']);
+// R1 S06 F-01: bounded walk — true when any file under dirAbs is a
+// secret by isSecretRelativePath (basename rule, so a moved copy of
+// .env / router-keys.json is caught wherever it sits). The walk is
+// capped (200 entries) because the directory-confinement check in the
+// move case is the real guard; this is belt-and-braces.
+export async function dirContainsSecret(dirAbs: string, budget = 200): Promise<boolean> {
+  let seen = 0;
+  const walk = async (dir: string): Promise<boolean> => {
+    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => null);
+    if (!entries) return false;
+    for (const entry of entries) {
+      if (++seen > budget) return false;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (await walk(full)) return true;
+      } else if (isSecretRelativePath(path.relative(process.cwd(), full))) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return walk(dirAbs);
+}
+
 export function isSecretRelativePath(relative: string): boolean {
   const rel = (relative || '').replace(/\\/g, '/');
   if (SECRET_REL_PATHS.has(rel)) return true;
@@ -2533,7 +2561,7 @@ export async function executeServerTool(
   }
 
   try {
-    // Nexus tools (46) are delegated to their own dispatcher — every one has
+    // Nexus tools (56) are delegated to their own dispatcher — every one has
     // a working implementation in server/nexusTools.ts. This must run before
     // the switch below: the switch's `default:` case would otherwise return
     // a fake "Tool executed" for a name it does not know.
@@ -2755,8 +2783,7 @@ export async function executeServerTool(
         };
       }
 
-      case 'list_dir':
-      case 'listDir': {
+      case 'list_dir': {
         const dir = strField(toolArgs, 'DirectoryPath') || strField(toolArgs, 'dirPath') || '.';
         const { abs, relative } = resolveSafePath(dir);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
@@ -2957,8 +2984,7 @@ export async function executeServerTool(
         return manageBackgroundTask(taskAction, strField(toolArgs, 'TaskId'), strField(toolArgs, 'Input'));
       }
 
-      case 'install_applet_package':
-      case 'installPackage': {
+      case 'install_applet_package': {
         const toolArgs = args as Record<string, unknown>;
         const rawPackages: unknown = toolArgs.PackageNames || (toolArgs.packageName ? [toolArgs.packageName] : []);
         const packages: unknown[] = Array.isArray(rawPackages) ? rawPackages : [];
@@ -3015,8 +3041,7 @@ export async function executeServerTool(
         }
       }
 
-      case 'compile_applet':
-      case 'compileProject': {
+      case 'compile_applet': {
         // H41 (round-2): this used to run `npx tsc --noEmit` at the
         // server's own repo root — it checked the site's code, never the
         // user's project, and reported the site's result as the applet's.
@@ -3046,8 +3071,7 @@ export async function executeServerTool(
         }
       }
 
-      case 'lint_applet':
-      case 'lintProject': {
+      case 'lint_applet': {
         // H41 (round-2): this used to run `npm run lint` at the server's
         // own repo root — it linted the site, never the user's project.
         // It now runs the session project's own lint script, and reports
@@ -3075,8 +3099,7 @@ export async function executeServerTool(
         }
       }
 
-      case 'restart_dev_server':
-      case 'restartServer': {
+      case 'restart_dev_server': {
         // REAL implementation (was a fake unconditional success before
         // 2026-12-02): this deployment has no dev-server process to
         // restart — the Express server serves the session preview fresh
@@ -3091,7 +3114,12 @@ export async function executeServerTool(
           ? `/projects/${execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
           : '/projects/index.html';
         try {
-          const res = await fetch(`http://127.0.0.1:${String(port)}${previewPath}`, { signal: AbortSignal.timeout(5000) });
+          // R1 F-04: /projects is auth-gated with no loopback bypass, so
+          // the old headerless fetch always 401'd on a locked server and
+          // the tool could never succeed in production. Send the same
+          // self-fetch auth checkPreviewPage uses (selfFetchHeaders).
+          const previewUrl = `http://127.0.0.1:${String(port)}${previewPath}`;
+          const res = await fetch(previewUrl, { headers: selfFetchHeaders(previewUrl, execCtx), signal: AbortSignal.timeout(5000) });
           const body = await res.text();
           if (!res.ok) return { success: false, error: `Preview serves HTTP ${String(res.status)} after refresh — not live yet.` };
           return { success: true, message: `Preview refreshed and serving fresh (HTTP ${String(res.status)}, ${String(body.length)} bytes). No process restart exists in this deployment; server.ts/config changes need a redeploy from main.`, httpStatus: res.status, bytes: body.length };
@@ -3100,8 +3128,7 @@ export async function executeServerTool(
         }
       }
 
-      case 'delete_file':
-      case 'fileDelete': {
+      case 'delete_file': {
         const toolArgs = args as Record<string, unknown>;
         const rawTarget = (typeof toolArgs.TargetFile === 'string' && toolArgs.TargetFile) || (typeof toolArgs.filePath === 'string' && toolArgs.filePath) || '';
         const { abs, relative, isProtected, isSecret } = resolveSafePath(rawTarget);
@@ -3133,9 +3160,6 @@ export async function executeServerTool(
         if (relSlash === 'projects' || !relSlash.startsWith('projects/')) {
           return { error: `Protected directory: delete_dir only removes directories inside projects/ (got /${relSlash})` };
         }
-        if (['src', 'server', 'node_modules', 'data', '.git'].includes(relSlash)) {
-          return { error: `Protected directory: cannot delete ${relSlash}` };
-        }
         // The tool promises Force gates recursion: without it, a non-empty
         // directory is refused instead of silently wiped.
         const force = Boolean(toolArgs.Force);
@@ -3155,8 +3179,7 @@ export async function executeServerTool(
         return { success: true, message: `Deleted directory /${relSlash}` };
       }
 
-      case 'move':
-      case 'moveFile': {
+      case 'move': {
         const toolArgs = args as Record<string, unknown>;
         const src = (typeof toolArgs.SourcePath === 'string' && toolArgs.SourcePath) || (typeof toolArgs.sourcePath === 'string' && toolArgs.sourcePath) || '';
         const dest = (typeof toolArgs.DestinationPath === 'string' && toolArgs.DestinationPath) || (typeof toolArgs.destinationPath === 'string' && toolArgs.destinationPath) || '';
@@ -3169,14 +3192,30 @@ export async function executeServerTool(
         if (!isPathInside(process.cwd(), safeSrc.abs) || !isPathInside(process.cwd(), safeDest.abs)) return { error: "Access denied" };
         if (safeSrc.isSecret || safeDest.isSecret) return { error: "Access denied — secret files cannot be moved." };
         if (safeSrc.isProtected || safeDest.isProtected) return { error: "Protected file: cannot move server.ts / vite.config.ts / tsconfig.json." };
+        // R1 S06 F-01 (HIGH): directory moves were unconfined — moving
+        // `data/` (or server/, src/, .git, node_modules) out into
+        // projects/ moved the secret files inside it, and view_file /
+        // grep then read them there (the basename rule only matches
+        // data/router-keys.json). A directory source may only move
+        // inside projects/ (same confinement as delete_dir); file moves
+        // keep the secret/protected checks above. A moved directory
+        // containing any secret file is refused outright.
+        const srcStat = await fs.stat(safeSrc.abs).catch(() => null);
+        if (srcStat?.isDirectory()) {
+          const relSrc = safeSrc.relative.replace(/\\/g, '/');
+          const relDest = safeDest.relative.replace(/\\/g, '/');
+          if (relSrc === 'projects' || !relSrc.startsWith('projects/') || relDest === 'projects' || !relDest.startsWith('projects/')) {
+            return { error: `Protected directory: move only relocates directories inside projects/ (got /${relSrc} -> /${relDest})` };
+          }
+          if (await dirContainsSecret(safeSrc.abs)) return { error: 'Access denied — secret files cannot be moved.' };
+        }
 
         await fs.mkdir(path.dirname(safeDest.abs), { recursive: true });
         await fs.rename(safeSrc.abs, safeDest.abs);
         return { success: true, from: src, to: dest };
       }
 
-      case 'search_web':
-      case 'webSearch': {
+      case 'search_web': {
         const toolArgs = args as Record<string, unknown>;
         const query = (typeof toolArgs.query === 'string' ? toolArgs.query : '').trim();
         if (!query) return { error: "Query is required" };
@@ -3251,8 +3290,7 @@ export async function executeServerTool(
         }
       }
 
-      case 'generate_image':
-      case 'generateImage': {
+      case 'generate_image': {
         const toolArgs = args as Record<string, unknown>;
         const prompt = (typeof toolArgs.Prompt === 'string' && toolArgs.Prompt) || (typeof toolArgs.prompt === 'string' && toolArgs.prompt) || 'Modern web application interface';
         const rawName = (typeof toolArgs.ImageName === 'string' && toolArgs.ImageName ? toolArgs.ImageName : `img_${String(Date.now())}`).replace(/[^a-zA-Z0-9_-]/g, '_');
