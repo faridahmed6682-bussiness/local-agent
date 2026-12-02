@@ -149,8 +149,12 @@ async function loadDurableMemory(): Promise<DurableMemoryClient | null> {
   let mod: Record<string, unknown>;
   try {
     mod = await import('./durableMemory.ts');
-  } catch {
-    return null; // module not there yet — local-only mode
+  } catch (err: unknown) {
+    // R3 M5: durableMemory.ts exists now (literal precompile import) —
+    // a failure here is a real breakage, not "not landed yet". Log it
+    // loudly instead of silently falling back to local-only mode.
+    console.error('[handoff] durableMemory import failed — handoff runs local-only:', err instanceof Error ? err.message : String(err));
+    return null;
   }
   const client: DurableMemoryClient = {
     isCloudEnabled: () =>

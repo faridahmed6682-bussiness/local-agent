@@ -106,10 +106,13 @@ async function loadDurableMemory(): Promise<DurableMemoryModule | null> {
     if (typeof mod.isCloudEnabled !== 'function' || !mod.isCloudEnabled()) return null;
     if (typeof mod.readIdentityDoc !== 'function') return null;
     return mod as DurableMemoryModule;
-  } catch {
+  } catch (err: unknown) {
+    // R3 M5: durableMemory.ts exists now (literal precompile import) —
+    // a failure here is a real breakage, not "not landed yet". Log it
+    // loudly instead of silently staying in local mode.
+    console.error('[persona] durableMemory import failed — persona stays local-only:', err instanceof Error ? err.message : String(err));
     return null;
   }
-}
 
 export function defaultSnapshot(): Snapshot {
   return {
