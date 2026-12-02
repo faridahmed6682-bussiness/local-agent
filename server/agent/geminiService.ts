@@ -5,6 +5,8 @@ import fs from "fs/promises";
 import path from "path";
 import { fileURLToPath } from "url";
 import vm from "node:vm";
+import dns from "node:dns";
+import net from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import type { Response } from "express";
 import { autoDeployWebsiteFromText, deployHtmlFile, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage } from "./websiteDeployer.ts";
@@ -2062,6 +2064,67 @@ function commandPathRefusal(cmd: string, baseDir: string, ownerKey: string): str
   return null;
 }
 
+/** R2 S01 L-3 — SSRF allowlist for the model webFetch tool (mirrors
+ * server.ts fetchUrlRefusal; the two cannot share an import — server.ts
+ * imports this module). Without it, a prompt-injected model could
+ * webFetch http://127.0.0.1:<port>/api/… and selfFetchHeaders would
+ * attach the server token for the loopback host, so the model read the
+ * owner's chats/keys through the server's own API with no pairing
+ * cookie (which reads as the legacy owner). Public URLs only. */
+export function isPrivateOrReservedIp(ip: string): boolean {
+  if (net.isIPv4(ip)) {
+    const parts = ip.split('.').map(Number);
+    const a = parts[0];
+    const b = parts[1];
+    if (a === 10) return true;
+    if (a === 127) return true;
+    if (a === 172 && b !== undefined && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 0 || a >= 224) return true;
+    return false;
+  }
+  if (net.isIPv6(ip)) {
+    const low = ip.toLowerCase();
+    if (low === '::1' || low === '::') return true;
+    if (low.startsWith('::ffff:')) return isPrivateOrReservedIp(low.slice('::ffff:'.length));
+    if (low.startsWith('fe8') || low.startsWith('fe9') || low.startsWith('fea') || low.startsWith('feb')) return true;
+    if (low.startsWith('fc') || low.startsWith('fd')) return true;
+    return false;
+  }
+  return false;
+}
+
+export async function fetchUrlRefusal(rawUrl: string): Promise<string | null> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return 'url must be a valid absolute URL';
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return 'only http(s) URLs may be fetched';
+  const host = parsed.hostname;
+  if (!host) return 'url must have a host';
+  if (net.isIP(host)) {
+    return isPrivateOrReservedIp(host)
+      ? `refusing to fetch ${host}: private/loopback/link-local addresses may not be fetched`
+      : null;
+  }
+  let addrs: string[];
+  try {
+    addrs = (await dns.promises.lookup(host, { all: true })).map((a) => a.address);
+  } catch {
+    return `could not resolve ${host}`;
+  }
+  if (addrs.length === 0) return `could not resolve ${host}`;
+  for (const a of addrs) {
+    if (isPrivateOrReservedIp(a)) {
+      return `refusing to fetch ${host}: it resolves to a private/loopback address (${a})`;
+    }
+  }
+  return null;
+}
+
 /** Directory-confinement check (LOW bug: `abs.startsWith(process.cwd())`
  * is a prefix check, not a directory check — a sibling like /app-evil
  * passes for cwd /app). A path is inside only when it IS the dir or starts
@@ -3680,6 +3743,13 @@ export async function executeServerTool(
         const toolArgs = args as Record<string, unknown>;
         const targetUrl = (typeof toolArgs.url === 'string' ? toolArgs.url : '').trim();
         if (!targetUrl) return { error: "URL is required" };
+        // R2 S01 L-3: SSRF allowlist — refuse private/loopback targets
+        // BEFORE either fetch below. The direct fetch attaches the server
+        // token for loopback hosts (selfFetchHeaders), so an unfettered
+        // webFetch of http://127.0.0.1:<port>/api/… read the owner's
+        // data through the server's own API as the legacy owner.
+        const fetchRefused = await fetchUrlRefusal(targetUrl);
+        if (fetchRefused) return { url: targetUrl, error: fetchRefused, success: false };
 
         try {
           const jinaUrl = `https://r.jina.ai/${targetUrl}`;
