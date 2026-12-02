@@ -127,10 +127,10 @@ interface DurableMemoryClient {
   upsertCloudMessage: (conversationId: string, msg: CloudMessage) => Promise<void>;
 }
 
-/** Variable specifier on purpose: tsc must not fail while W2's module does
- * not exist yet, and the import must resolve it once it lands. */
-const DURABLE_MEMORY_SPEC = './durableMemory.ts';
-
+/** Literal specifier (R3 precompile): durableMemory.ts now exists, so the
+ * import is a string literal — esbuild bundles it into the plain-Node
+ * server bundle instead of leaving a runtime import that plain node
+ * cannot resolve ('./durableMemory.ts' has no .js counterpart on disk). */
 let cachedClient: DurableMemoryClient | null = null;
 
 function isFn(v: unknown): v is (...args: never[]) => unknown {
@@ -147,7 +147,7 @@ async function loadDurableMemory(): Promise<DurableMemoryClient | null> {
   if (cachedClient) return cachedClient;
   let mod: Record<string, unknown>;
   try {
-    mod = (await import(DURABLE_MEMORY_SPEC)) as Record<string, unknown>;
+    mod = (await import('./durableMemory.ts')) as Record<string, unknown>;
   } catch {
     return null; // module not there yet — local-only mode
   }

@@ -4,7 +4,12 @@ services:
     runtime: node
     plan: free
     buildCommand: npm install --include=dev && npm run build
-    startCommand: npx tsx server.ts
+    # R3 PRECOMPILE (2026-12-02): plain-Node start — `npm run build` now
+    # also bundles the server with esbuild (package.json build:server) into
+    # dist-server/server.js, so the server runs on stock node with no tsx
+    # (~160 MB RSS saved; boot RSS ~162 MB vs ~338 MB via tsx, R2 audit).
+    # dist-server/ is gitignored build output, rebuilt on every deploy.
+    startCommand: node dist-server/server.js
     healthCheckPath: /api/health
     autoDeploy: true
     envVars:
@@ -16,7 +21,10 @@ services:
       # RSS alone is ~338 MB via tsx, so a 384 MB heap let V8 grow past
       # the point where Render's cgroup kills the process (five
       # 'exceeded its memory limit' restarts on 2026-12-01). 256 MB
-      # leaves ~250 MB for native/tsx RSS + spikes. NOTE: this value
+      # leaves ~250 MB for native/tsx RSS + spikes. R3 PRECOMPILE: the
+      # server now runs on plain node (boot RSS ~162 MB), so the 256 MB
+      # cap now has far more headroom — kept as-is, do not raise it
+      # without re-measuring live RSS. NOTE: this value
       # lives in render.yaml (Blueprint source of truth); if the
       # Render dashboard start command / env vars were ever set by
       # hand instead of from this file, update the dashboard
