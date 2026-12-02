@@ -27,12 +27,22 @@ interface UsageModelRow {
   requests: number;
   promptTokens: number;
   completionTokens: number;
+  /** A20 (L105): true when the numbers are a character-count estimate. */
+  estimated?: boolean;
+}
+
+interface UsageKeyRow {
+  keyPrefix: string;
+  requests: number;
+  lastUsedAt: number;
 }
 
 interface RouterUsage {
   totalRequests: number;
   totalTokens: number;
   byModel: UsageModelRow[];
+  /** A20 (L106): per-key attribution (fingerprint prefix). */
+  byKey?: UsageKeyRow[];
 }
 
 interface AgentUsageStep {
@@ -40,6 +50,8 @@ interface AgentUsageStep {
   promptTokens?: number;
   completionTokens?: number;
   model?: string;
+  /** A20 (L107): which key served the step (name, never a value). */
+  keyName?: string;
   estimated?: boolean;
   requests?: number;
 }
@@ -49,12 +61,22 @@ interface AgentUsageTurn {
   startedAt?: number;
   totalTokens?: number;
   directServed?: boolean;
+  /** A20 (H42): per-agent totals + in/out split persisted with the
+   * turn — the retained steps are trimmed to 10, so summing steps
+   * undercounts any turn with >10 steps. */
+  byAgent?: Record<string, { requests?: number; tokens?: number }>;
+  byAgentPc?: Record<string, { promptTokens?: number; completionTokens?: number }>;
+  stepsDropped?: number;
   steps?: AgentUsageStep[];
 }
 
 interface AgentUsage {
   turns?: AgentUsageTurn[];
   turnCount?: number;
+  /** A20 (H42): summary-level per-agent totals + in/out split — the
+   * totals section renders THESE, never a re-sum of trimmed steps. */
+  byAgent?: Record<string, { requests?: number; tokens?: number }>;
+  byAgentPc?: Record<string, { promptTokens?: number; completionTokens?: number }>;
 }
 
 interface ChainEntry {
@@ -140,7 +162,15 @@ function isUsageModelRow(value: unknown): value is UsageModelRow {
   return typeof value.model === 'string'
     && typeof value.requests === 'number'
     && typeof value.promptTokens === 'number'
-    && typeof value.completionTokens === 'number';
+    && typeof value.completionTokens === 'number'
+    && (value.estimated === undefined || typeof value.estimated === 'boolean');
+}
+
+function isUsageKeyRow(value: unknown): value is UsageKeyRow {
+  if (!isRecord(value)) return false;
+  return typeof value.keyPrefix === 'string'
+    && typeof value.requests === 'number'
+    && typeof value.lastUsedAt === 'number';
 }
 
 function asRouterUsage(value: unknown): RouterUsage | null {
@@ -150,6 +180,7 @@ function asRouterUsage(value: unknown): RouterUsage | null {
     totalRequests: value.totalRequests,
     totalTokens: value.totalTokens,
     byModel: Array.isArray(value.byModel) ? value.byModel.filter(isUsageModelRow) : [],
+    byKey: Array.isArray(value.byKey) ? value.byKey.filter(isUsageKeyRow) : [],
   };
 }
 
@@ -163,11 +194,44 @@ function isAgentUsageTurn(value: unknown): value is AgentUsageTurn {
   return true;
 }
 
+function asAgentUsageMap(value: unknown): Record<string, { requests?: number; tokens?: number }> | undefined {
+  if (!isRecord(value)) return undefined;
+  const out: Record<string, { requests?: number; tokens?: number }> = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (isRecord(v) && (typeof v.requests === 'number' || typeof v.tokens === 'number')) {
+      out[k] = { requests: asNumber(v.requests), tokens: asNumber(v.tokens) };
+    }
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+function asAgentUsagePcMap(value: unknown): Record<string, { promptTokens?: number; completionTokens?: number }> | undefined {
+  if (!isRecord(value)) return undefined;
+  const out: Record<string, { promptTokens?: number; completionTokens?: number }> = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (isRecord(v) && (typeof v.promptTokens === 'number' || typeof v.completionTokens === 'number')) {
+      out[k] = { promptTokens: asNumber(v.promptTokens), completionTokens: asNumber(v.completionTokens) };
+    }
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 function asAgentUsage(value: unknown): AgentUsage | null {
   if (!isRecord(value)) return null;
+  const turns = Array.isArray(value.turns) ? value.turns.filter(isAgentUsageTurn) : [];
+  // A20 (H42): carry the persisted per-turn aggregates through the
+  // narrowing guard — the turn rows below render from these.
+  const enrichedTurns: AgentUsageTurn[] = turns.map((t) => ({
+    ...t,
+    byAgent: asAgentUsageMap((t as Record<string, unknown>).byAgent),
+    byAgentPc: asAgentUsagePcMap((t as Record<string, unknown>).byAgentPc),
+    stepsDropped: asNumber((t as Record<string, unknown>).stepsDropped),
+  }));
   return {
-    turns: Array.isArray(value.turns) ? value.turns.filter(isAgentUsageTurn) : [],
+    turns: enrichedTurns,
     turnCount: asNumber(value.turnCount),
+    byAgent: asAgentUsageMap(value.byAgent),
+    byAgentPc: asAgentUsagePcMap(value.byAgentPc),
   };
 }
 
@@ -435,8 +499,36 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   // Aggregate one turn's steps per agent: in/out tokens, models used,
   // request count, and whether any step was estimated (provider gave no
   // usage). Used for both the totals and the per-turn rows.
-  type AgentRow = { in: number; out: number; models: Set<string>; estimated: boolean; requests: number };
+  // A20 (H42): per-turn rows render the turn's persisted byAgent /
+  // byAgentPc aggregates — the retained steps are trimmed to 10, so
+  // summing steps undercounts any turn with >10 steps. When a legacy
+  // row has byAgent but no byAgentPc, the in/out split is marked
+  // "detail trimmed" instead of being recomputed from the trimmed steps.
+  type AgentRow = { in: number; out: number; tokens?: number; models: Set<string>; estimated: boolean; requests: number; trimmed?: boolean };
   const agentRowsForTurn = (turn: AgentUsageTurn): Array<[string, AgentRow]> => {
+    if (turn.byAgent) {
+      const map = new Map<string, AgentRow>();
+      for (const [agent, v] of Object.entries(turn.byAgent)) {
+        const pc = turn.byAgentPc?.[agent];
+        map.set(agent, {
+          in: pc?.promptTokens ?? 0,
+          out: pc?.completionTokens ?? 0,
+          tokens: v.tokens ?? 0,
+          models: new Set<string>(),
+          estimated: false,
+          requests: v.requests ?? 0,
+          trimmed: pc === undefined,
+        });
+      }
+      // Retained steps still supply the model names + estimated flag.
+      for (const s of turn.steps ?? []) {
+        const a = map.get(s.agent) || { in: 0, out: 0, models: new Set<string>(), estimated: false, requests: 0 };
+        if (s.model) a.models.add(s.model);
+        if (s.estimated) a.estimated = true;
+        map.set(s.agent, a);
+      }
+      return [...map.entries()].sort((a, b) => (b[1].in + b[1].out) - (a[1].in + a[1].out));
+    }
     const map = new Map<string, AgentRow>();
     for (const s of turn.steps ?? []) {
       const a = map.get(s.agent) || { in: 0, out: 0, models: new Set<string>(), estimated: false, requests: 0 };
@@ -449,9 +541,36 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
     }
     return [...map.entries()].sort((a, b) => (b[1].in + b[1].out) - (a[1].in + a[1].out));
   };
-  const agentTotals = (turns: AgentUsageTurn[]): Array<[string, AgentRow]> => {
+  // A20 (H42): the totals section renders the SUMMARY's byAgent /
+  // byAgentPc — never a re-sum of the (trimmed) per-turn steps. Legacy
+  // summaries without byAgent fall back to summing the turn rows.
+  const agentTotals = (usage: AgentUsage): Array<[string, AgentRow]> => {
+    if (usage.byAgent) {
+      const map = new Map<string, AgentRow>();
+      for (const [agent, v] of Object.entries(usage.byAgent)) {
+        const pc = usage.byAgentPc?.[agent];
+        map.set(agent, {
+          in: pc?.promptTokens ?? 0,
+          out: pc?.completionTokens ?? 0,
+          tokens: v.tokens ?? 0,
+          models: new Set<string>(),
+          estimated: false,
+          requests: v.requests ?? 0,
+          trimmed: pc === undefined,
+        });
+      }
+      for (const t of usage.turns ?? []) {
+        for (const s of t.steps ?? []) {
+          const a = map.get(s.agent);
+          if (!a) continue;
+          if (s.model) a.models.add(s.model);
+          if (s.estimated) a.estimated = true;
+        }
+      }
+      return [...map.entries()].sort((a, b) => (b[1].in + b[1].out) - (a[1].in + a[1].out));
+    }
     const map = new Map<string, AgentRow>();
-    for (const t of turns) {
+    for (const t of usage.turns ?? []) {
       for (const [agent, row] of agentRowsForTurn(t)) {
         const a = map.get(agent) || { in: 0, out: 0, models: new Set<string>(), estimated: false, requests: 0 };
         a.in += row.in; a.out += row.out; a.requests += row.requests;
@@ -590,11 +709,24 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
               <div className="space-y-2">
                 {usage.byModel.map((m) => (
                   <div key={m.model} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs flex justify-between">
-                    <span className="text-white font-mono">{m.model}</span>
+                    <span className="text-white font-mono">{m.model}{m.estimated ? ' ~est' : ''}</span>
                     <span className="text-slate-400">{m.requests} req · {m.promptTokens.toLocaleString()} in / {m.completionTokens.toLocaleString()} out</span>
                   </div>
                 ))}
               </div>
+              {(usage.byKey?.length ?? 0) > 0 && (
+                <div className="mt-4">
+                  <p className="text-xs font-semibold text-white mb-2">Per-key requests</p>
+                  <div className="space-y-1.5">
+                    {usage.byKey!.map((k) => (
+                      <div key={k.keyPrefix} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs flex justify-between">
+                        <span className="text-white font-mono">key {k.keyPrefix}…</span>
+                        <span className="text-slate-400">{k.requests} req · last {k.lastUsedAt ? new Date(k.lastUsedAt).toLocaleString() : '—'}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
               <p className="text-[11px] text-slate-500 mt-3">Token counts come from the provider when reported; streaming steps report requests only. Per-turn usage (which model served each step) is shown under each chat reply.</p>
 
               {/* Per-agent usage (Feature 1): the main agent loop bypasses
@@ -608,11 +740,11 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                     Main-loop turns the router store never sees — planner, coder, reviewer, parallel coders, vision. “~est” means the provider did not report usage, so the number is a character-count estimate. Tester makes no model calls, so it is always 0.
                   </p>
                   <div className="space-y-1.5 mb-4">
-                    {agentTotals(agentUsage.turns ?? []).map(([agent, a]) => (
+                    {agentTotals(agentUsage).map(([agent, a]) => (
                       <div key={agent} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
                         <span className="text-white font-medium">{agent}{a.estimated ? ' ~est' : ''}</span>
                         <span className="text-slate-500 font-mono truncate max-w-[45%]">{[...a.models].join(', ') || '—'}</span>
-                        <span className="text-slate-400 shrink-0">{a.requests} req · {(a.in + a.out).toLocaleString()} tok ({a.in.toLocaleString()} in / {a.out.toLocaleString()} out)</span>
+                        <span className="text-slate-400 shrink-0">{a.requests} req · {((a.tokens ?? (a.in + a.out))).toLocaleString()} tok {a.trimmed ? '(detail trimmed)' : `(${a.in.toLocaleString()} in / ${a.out.toLocaleString()} out)`}</span>
                       </div>
                     ))}
                     <div className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
@@ -634,7 +766,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                           <div key={agent} className="flex items-center justify-between gap-2 text-[11px] mt-1">
                             <span className="text-slate-300 font-medium shrink-0">{agent}{a.estimated ? ' ~est' : ''}</span>
                             <span className="text-slate-500 font-mono truncate">{[...a.models].join(', ') || '—'}</span>
-                            <span className="text-slate-400 shrink-0">{a.requests} req · {a.in.toLocaleString()} in / {a.out.toLocaleString()} out</span>
+                            <span className="text-slate-400 shrink-0">{a.requests} req · {a.trimmed ? `${((a.tokens ?? (a.in + a.out))).toLocaleString()} tok (detail trimmed)` : `${a.in.toLocaleString()} in / ${a.out.toLocaleString()} out`}</span>
                           </div>
                         ))}
                         {t.directServed && <p className="text-[11px] text-slate-500 mt-1">Direct (Tier 0) — no model calls this turn.</p>}

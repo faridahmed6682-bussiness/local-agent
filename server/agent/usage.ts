@@ -436,6 +436,12 @@ export interface PersistedTurnUsage {
   byAgent?: Record<AgentName, { requests: number; tokens: number }>;
   /** Slice 1: cached tokens per agent, same provenance as byAgent. */
   byAgentCached?: Record<AgentName, number>;
+  /** A20 (H42): per-agent prompt/completion SPLIT, computed from the
+   * full step list before the trim (same reason as byAgent — the
+   * retained steps are trimmed to 10, so the split cannot be recomputed
+   * from `steps` later). The Dashboard reads this for per-turn rows
+   * and marks the split "detail trimmed" when a legacy row lacks it. */
+  byAgentPc?: Record<AgentName, { promptTokens: number; completionTokens: number }>;
   /** R3 MEMORY M4: steps dropped by the retention trim (see usageTotals). */
   stepsDropped?: number;
   steps: Array<{
@@ -443,6 +449,10 @@ export interface PersistedTurnUsage {
     kind: UsageStep['kind'];
     model?: string;
     provider?: string;
+    /** A20 (L107): which key served the step (name as recorded on the
+     * step, never a key value) — per-key attribution for agent-loop
+     * turns, which the persisted shape used to drop. */
+    keyName?: string;
     requests: number;
     promptTokens: number;
     completionTokens: number;
@@ -552,12 +562,14 @@ export async function persistTurnUsage(sessionId: string, totals: UsageTotals, s
     directServed: retained.directServed,
     byAgent: retained.byAgent,
     byAgentCached: retained.byAgentCached,
+    byAgentPc: retained.byAgentPc,
     stepsDropped: retained.stepsDropped,
     steps: retained.steps.map((s) => ({
       agent: s.agent,
       kind: s.kind,
       model: s.model,
       provider: s.provider,
+      keyName: s.keyName,
       requests: s.requests,
       promptTokens: s.promptTokens,
       completionTokens: s.completionTokens,
@@ -591,6 +603,11 @@ export async function agentUsageSummary(ownerKey?: string): Promise<{
   /** Slice 1: cached input tokens summed over the visible turns. */
   totalCachedTokens: number;
   byAgent: Record<AgentName, { requests: number; tokens: number }>;
+  /** A20 (H42): summary-level per-agent in/out split, aggregated from
+   * the turns' persisted byAgentPc (legacy rows fall back to summing
+   * their steps). The Dashboard renders THIS for the totals section —
+   * never a re-sum of the trimmed steps. */
+  byAgentPc: Record<AgentName, { promptTokens: number; completionTokens: number }>;
   costUsd: 0;
 }> {
   await loadPersistedTurns();
@@ -605,6 +622,15 @@ export async function agentUsageSummary(ownerKey?: string): Promise<{
     'parallel-coder': { requests: 0, tokens: 0 },
     main: { requests: 0, tokens: 0 },
     vision: { requests: 0, tokens: 0 },
+  };
+  const byAgentPc: Record<AgentName, { promptTokens: number; completionTokens: number }> = {
+    planner: { promptTokens: 0, completionTokens: 0 },
+    coder: { promptTokens: 0, completionTokens: 0 },
+    reviewer: { promptTokens: 0, completionTokens: 0 },
+    tester: { promptTokens: 0, completionTokens: 0 },
+    'parallel-coder': { promptTokens: 0, completionTokens: 0 },
+    main: { promptTokens: 0, completionTokens: 0 },
+    vision: { promptTokens: 0, completionTokens: 0 },
   };
   let totalRequests = 0;
   let totalTokens = 0;
@@ -622,12 +648,27 @@ export async function agentUsageSummary(ownerKey?: string): Promise<{
         byAgent[a].requests += t.byAgent[a].requests || 0;
         byAgent[a].tokens += t.byAgent[a].tokens || 0;
       }
+      if (t.byAgentPc) {
+        for (const a of AGENT_NAMES) {
+          byAgentPc[a].promptTokens += t.byAgentPc[a].promptTokens || 0;
+          byAgentPc[a].completionTokens += t.byAgentPc[a].completionTokens || 0;
+        }
+      } else {
+        for (const s of t.steps) {
+          const a = s.agent in byAgentPc ? byAgentPc[s.agent] : byAgentPc.main;
+          a.promptTokens += s.promptTokens;
+          a.completionTokens += s.completionTokens;
+        }
+      }
       continue;
     }
     for (const s of t.steps) {
       const a = s.agent in byAgent ? byAgent[s.agent] : byAgent.main;
       a.requests += s.requests || 0;
       a.tokens += s.promptTokens + s.completionTokens;
+      const pc = s.agent in byAgentPc ? byAgentPc[s.agent] : byAgentPc.main;
+      pc.promptTokens += s.promptTokens;
+      pc.completionTokens += s.completionTokens;
     }
   }
   return {
@@ -637,6 +678,7 @@ export async function agentUsageSummary(ownerKey?: string): Promise<{
     totalTokens,
     totalCachedTokens,
     byAgent,
+    byAgentPc,
     costUsd: 0, // free tiers only — cost is always $0
   };
 }
