@@ -25,6 +25,16 @@ import { getLiveFrame, getScreenshot } from "./browserWorker.ts";
 import { checkBrowserTaskBudget, formatBrowserTaskBudgetSpent, browserTaskProgressText, newBrowserTaskBudget, BROWSER_TASK_MAX_ROUNDS, BROWSER_TASK_LIVE_VIEW_MAX } from "./browserTaskBudget.ts";
 import { CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import {
+  batchFingerprint,
+  createLoopTracker,
+  dedupeToolCalls,
+  loopDetectedNote,
+  nativeToolCallIdentity,
+  toolCallFingerprint,
+  LOOP_DETECTION_REPEATS,
+  type AgentLoopStopReason,
+} from "./agentLoop.ts";
+import {
   getChainForTask, nextAfterFailure, noteModelAttempt, recordModelSuccess, recordModelFailure,
   parseRetryAfter, degradationBetween, handoffNote, isModelLive, isModelExcluded,
   classifyRateLimit, limitLabel, nextMidnightPacificMs, firstOpenRouterFreeModel, type TaskKind, type RateLimitKind,
@@ -3327,6 +3337,13 @@ export async function streamOpenAICompatible(
   let verificationFailedThisTurn = false;
   let repairRounds = 0;
   let lastVerificationBrief = '';
+  // Qwen Code agent-loop: duplicate calls + loop detection (see
+  // server/agent/agentLoop.ts). A batch the model repeats verbatim
+  // three rounds running is a stuck loop — stop it with a named
+  // reason instead of burning the remaining rounds.
+  const loopTracker = createLoopTracker();
+  let loopStopReason: AgentLoopStopReason | null = null;
+  let loopDetectedTools = '';
   // R1 F-05: skills actually read this turn (successful read_skill
   // results only) + whether this is a front-end build, for the
   // plan-first gate's frontend-design enforcement below.
@@ -3781,6 +3798,24 @@ The server will execute it immediately and send back the result so you can conti
     }
     sendEvent({ type: 'text', text: committedText });
 
+    // Qwen Code agent-loop: this round's tool batch, fingerprinted.
+    // Three identical batches in a row is a stuck loop — stop with a
+    // named reason instead of burning the remaining rounds. A
+    // duplicate call inside one round is answered with the first
+    // call's result, never re-executed (see the branches below).
+    const batchIdentities = [
+      ...nativeCalls.map((c) => nativeToolCallIdentity(c)),
+      ...textParsedCalls.map((c) => ({ name: c.name, args: c.args })),
+    ];
+    if (batchIdentities.length > 0 && loopTracker.noteBatch(batchFingerprint(batchIdentities))) {
+      loopStopReason = 'loop_detected';
+      loopDetectedTools = loopTracker.lastBatchToolNames().join(', ');
+      sendEvent({ type: 'action', action: `🔁 Loop detected — the same tool calls (${loopDetectedTools}) repeated ${String(LOOP_DETECTION_REPEATS)} rounds in a row. Stopping instead of burning more rounds.` });
+      break;
+    }
+    const nativeDeduped = dedupeToolCalls(nativeCalls, (c) => toolCallFingerprint(nativeToolCallIdentity(c)));
+    const textDeduped = dedupeToolCalls(textParsedCalls, (c) => toolCallFingerprint({ name: c.name, args: c.args }));
+
     // Usage ledger: one step per model round (R1 F-02 / S13-H1). STEP 15
     // (b): use the provider-reported usage when the stream carried it
     // (estimated: false); otherwise estimate — and count the tool-schema
@@ -3855,7 +3890,7 @@ The server will execute it immediately and send back the result so you can conti
       sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
     };
 
-    if (nativeCalls.length > 0) {
+    if (nativeDeduped.unique.length > 0) {
       calledAnyTool = true;
       openAiMessages.push({
         role: 'assistant',
@@ -3863,7 +3898,7 @@ The server will execute it immediately and send back the result so you can conti
         tool_calls: nativeCalls,
       });
 
-      for (const tc of nativeCalls) {
+      for (const tc of nativeDeduped.unique) {
         let parsedArgs: Record<string, unknown> = {};
         try {
           const rawParsed: unknown = tc.function.arguments ? JSON.parse(tc.function.arguments) : {};
@@ -3876,11 +3911,16 @@ The server will execute it immediately and send back the result so you can conti
         // (R1 F-05: and, for front-end builds, until frontend-design was read).
         const planBlock = planBlockReason();
         if (planBlock && FILE_WRITE_TOOL_NAMES.has(toolName)) {
+          const blockedContent = JSON.stringify({ error: planBlock });
           openAiMessages.push({
             role: 'tool',
             tool_call_id: tc.id,
-            content: JSON.stringify({ error: planBlock }),
+            content: blockedContent,
           });
+          // Duplicates of this call get the same refusal, unexecuted.
+          for (const dup of nativeDeduped.duplicates) {
+            if (dup.first === tc) openAiMessages.push({ role: 'tool', tool_call_id: dup.call.id, content: blockedContent });
+          }
           sendEvent({ type: 'action', action: '⛔ Plan-first: write blocked until omo_coordinate / read_skill runs.' });
           continue;
         }
@@ -3897,11 +3937,16 @@ The server will execute it immediately and send back the result so you can conti
           reviewed = false;
         }
         noteToolCall(toolName, parsedArgs, toolResult);
+        const nativeResultText = truncateToolOutput(toolResult);
         openAiMessages.push({
           role: 'tool',
           tool_call_id: tc.id,
-          content: truncateToolOutput(toolResult),
+          content: nativeResultText,
         });
+        // Duplicates of this call get the first call's result, unexecuted.
+        for (const dup of nativeDeduped.duplicates) {
+          if (dup.first === tc) openAiMessages.push({ role: 'tool', tool_call_id: dup.call.id, content: nativeResultText });
+        }
       }
       await verifyFinalToolRound(); // R2 F-02: last-round writes are verified here, not only post-loop
       recordRoundUsage(); // R1 F-02: meter tool-call rounds before the continue
@@ -3910,17 +3955,21 @@ The server will execute it immediately and send back the result so you can conti
       continue;
     }
 
-    if (textParsedCalls.length > 0) {
+    if (textDeduped.unique.length > 0) {
       calledAnyTool = true;
       openAiMessages.push({
         role: 'assistant',
         content: roundText,
       });
       const resultSummaries: Array<{ tool: string; result: unknown }> = [];
-      for (const tc of textParsedCalls) {
+      for (const tc of textDeduped.unique) {
         const planBlock = planBlockReason();
         if (planBlock && FILE_WRITE_TOOL_NAMES.has(tc.name)) {
-          resultSummaries.push({ tool: tc.name, result: { error: planBlock } });
+          const blockedResult = { error: planBlock };
+          resultSummaries.push({ tool: tc.name, result: blockedResult });
+          for (const dup of textDeduped.duplicates) {
+            if (dup.first === tc) resultSummaries.push({ tool: dup.call.name, result: blockedResult });
+          }
           continue;
         }
         const toolResult = await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
@@ -3935,7 +3984,12 @@ The server will execute it immediately and send back the result so you can conti
           reviewed = false;
         }
         noteToolCall(tc.name, tc.args, toolResult);
-        resultSummaries.push({ tool: tc.name, result: truncateToolOutput(toolResult) });
+        const textResult = truncateToolOutput(toolResult);
+        resultSummaries.push({ tool: tc.name, result: textResult });
+        // Duplicates of this call get the first call's result, unexecuted.
+        for (const dup of textDeduped.duplicates) {
+          if (dup.first === tc) resultSummaries.push({ tool: dup.call.name, result: textResult });
+        }
       }
       openAiMessages.push({
         role: 'user',
@@ -4114,6 +4168,14 @@ The server will execute it immediately and send back the result so you can conti
     committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} repair rounds — ${lastVerificationBrief}]`;
   }
 
+  // Qwen Code agent-loop: a loop-detected stop is reported honestly —
+  // the turn ended because the model repeated itself, not because the
+  // work finished. The note names the repeated calls (captured when
+  // the loop broke) so the user can rephrase instead of retrying blind.
+  if (loopStopReason === 'loop_detected') {
+    committedText += `\n\n[${loopDetectedNote(loopDetectedTools ? loopDetectedTools.split(', ') : [])}]`;
+  }
+
   // Enforced fallback (2026-12-02 live failure): a turn that wrote zero
   // files must never end silently — report the failure with the coder's
   // raw output attached. A stop is not a failure (the empty-reply check
@@ -4255,6 +4317,11 @@ export async function runGeminiAgentLoop(
   let verificationDone = false;
   let repairRounds = 0;
   let lastVerificationBrief = '';
+  // Qwen Code agent-loop: duplicate calls + loop detection, mirroring
+  // the OpenAI loop above (see server/agent/agentLoop.ts).
+  const loopTracker = createLoopTracker();
+  let loopStopReason: AgentLoopStopReason | null = null;
+  let loopDetectedTools = '';
   // R1 F-03: the Gemini loop had no reviewer pass at all — these mirror
   // the OpenAI loop's STEP-8 state (reviewed, failed-and-fixed sticky,
   // mutatedChars for the large-diff gate) so the conditional reviewer
@@ -4421,6 +4488,25 @@ export async function runGeminiAgentLoop(
     sendEvent({ type: 'text', text: committedText });
     syncCheckpoint(); // STEP 15 (a): text produced so far persists
 
+    // Qwen Code agent-loop: same duplicate + loop-detection check as
+    // the OpenAI loop — three identical tool batches in a row stops
+    // the turn with a named reason; duplicates inside one round are
+    // answered from the first call's result (see the branches below).
+    const batchIdentities = [
+      ...functionCalls.map((c) => ({ name: c.name ?? '', args: c.args ?? {} })),
+      ...textParsedCalls.map((c) => ({ name: c.name, args: c.args })),
+    ];
+    if (batchIdentities.length > 0 && loopTracker.noteBatch(batchFingerprint(batchIdentities))) {
+      loopStopReason = 'loop_detected';
+      loopDetectedTools = loopTracker.lastBatchToolNames().join(', ');
+      sendEvent({ type: 'action', action: `🔁 Loop detected — the same tool calls (${loopDetectedTools}) repeated ${String(LOOP_DETECTION_REPEATS)} rounds in a row. Stopping instead of burning more rounds.` });
+      break;
+    }
+    const textDeduped = dedupeToolCalls(textParsedCalls, (c) => toolCallFingerprint({ name: c.name, args: c.args }));
+    // Responses already produced this round, by call fingerprint — a
+    // duplicate function call is answered from here, never re-executed.
+    const executedResponses = new Map<string, string>();
+
     // R2 F-02: the OpenAI loop's verifyFinalToolRound, mirrored for
     // Gemini — a tool-call round `continue`s before the verify hook,
     // so a last-round write was never verified in-loop. Returns the
@@ -4456,6 +4542,18 @@ export async function runGeminiAgentLoop(
       const validResponses: Part[] = [];
       for (const call of functionCalls) {
         if (!call.name) continue;
+        // Qwen Code agent-loop: a duplicate call (same name + args as
+        // an earlier call this round) is answered from the first
+        // call's result, never re-executed.
+        const callFp = toolCallFingerprint({ name: call.name, args: isRecord(call.args) ? call.args : {} });
+        const cachedOutput = executedResponses.get(callFp);
+        if (cachedOutput !== undefined) {
+          const dupFr = new FunctionResponse();
+          dupFr.name = call.name;
+          dupFr.response = { output: cachedOutput };
+          validResponses.push({ functionResponse: dupFr });
+          continue;
+        }
         // PLAN-FIRST guard: refuse the first code write until a plan step ran
         // (R1 F-05: and, for front-end builds, until frontend-design was read).
         const planBlock = planBlockReason();
@@ -4465,6 +4563,7 @@ export async function runGeminiAgentLoop(
           blockedFr.name = call.name;
           blockedFr.response = { output: JSON.stringify({ error: planBlock }) };
           validResponses.push({ functionResponse: blockedFr });
+          executedResponses.set(callFp, JSON.stringify({ error: planBlock }));
           continue;
         }
         const callArgs = isRecord(call.args) ? call.args : {};
@@ -4507,8 +4606,10 @@ export async function runGeminiAgentLoop(
         }
         const okFr = new FunctionResponse();
         okFr.name = call.name;
-        okFr.response = { output: truncateToolOutput(toolResult) };
+        const okOutput = truncateToolOutput(toolResult);
+        okFr.response = { output: okOutput };
         validResponses.push({ functionResponse: okFr });
+        executedResponses.set(callFp, okOutput);
       }
       if (validResponses.length === 0) break;
       // R2 F-02: a repair brief rides WITH the tool results (a text
@@ -4522,16 +4623,20 @@ export async function runGeminiAgentLoop(
       continue;
     }
 
-    if (textParsedCalls.length > 0) {
+    if (textDeduped.unique.length > 0) {
       calledAnyTool = true;
       const results: Array<{ tool: string; result: unknown }> = [];
-      for (const tc of textParsedCalls) {
+      for (const tc of textDeduped.unique) {
         // H3: plan-first (mirror streamOpenAICompatible) — refuse the
         // write and report the refusal instead of executing it.
         // R1 F-05: the refusal names the missing step (plan and/or frontend-design).
         const planBlock = planBlockReason();
         if (planBlock && FILE_WRITE_TOOL_NAMES.has(tc.name)) {
-          results.push({ tool: tc.name, result: { error: planBlock } });
+          const blockedResult = { error: planBlock };
+          results.push({ tool: tc.name, result: blockedResult });
+          for (const dup of textDeduped.duplicates) {
+            if (dup.first === tc) results.push({ tool: dup.call.name, result: blockedResult });
+          }
           sendEvent({ type: 'action', action: '⛔ Plan-first: write blocked until omo_coordinate / read_skill runs.' });
           continue;
         }
@@ -4566,7 +4671,12 @@ export async function runGeminiAgentLoop(
             if (typeof f === 'string') mutatedFiles.add(f);
           }
         }
-        results.push({ tool: tc.name, result: truncateToolOutput(toolResult) });
+        const geminiTextResult = truncateToolOutput(toolResult);
+        results.push({ tool: tc.name, result: geminiTextResult });
+        // Duplicates of this call get the first call's result, unexecuted.
+        for (const dup of textDeduped.duplicates) {
+          if (dup.first === tc) results.push({ tool: dup.call.name, result: geminiTextResult });
+        }
       }
       const repairBrief = await verifyFinalToolRound(); // R2 F-02: last-round writes are verified here, not only post-loop
       nextPayload = browserWorkMode
@@ -4694,6 +4804,13 @@ export async function runGeminiAgentLoop(
   }
   if (didMutateFiles && !verificationDone && lastVerificationBrief) {
     committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} repair rounds — ${lastVerificationBrief}]`;
+  }
+
+  // Qwen Code agent-loop: a loop-detected stop is reported honestly —
+  // the turn ended because the model repeated itself, not because the
+  // work finished (mirrors the OpenAI loop above).
+  if (loopStopReason === 'loop_detected') {
+    committedText += `\n\n[${loopDetectedNote(loopDetectedTools ? loopDetectedTools.split(', ') : [])}]`;
   }
 
   // Enforced fallback (2026-12-02 live failure): a turn that wrote zero

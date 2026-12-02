@@ -125,8 +125,8 @@ export function parseAiderEdits(text: string, allowedFiles?: string[]): AiderEdi
   return out;
 }
 
-/** Count non-overlapping occurrences of `needle` in `haystack`. */
-function countOccurrences(haystack: string, needle: string): number {
+/** Count non-overlapping occurrences of `needle` in `haystack` (exported: the live replace tools share the Aider exactly-once rule — see geminiService.ts). */
+export function countExactOccurrences(haystack: string, needle: string): number {
   let n = 0;
   let j = haystack.indexOf(needle, 0);
   while (j >= 0) {
@@ -151,7 +151,7 @@ export function applyAiderEdits(content: string, edits: AiderEdit[]): string {
       out = e.replace;
       continue;
     }
-    const n = countOccurrences(out, e.search);
+    const n = countExactOccurrences(out, e.search);
     if (n === 0) throw new Error(`Aider edit to ${e.file}: SEARCH text not found (must match exactly, character for character).`);
     if (n > 1) throw new Error(`Aider edit to ${e.file}: SEARCH text matches ${String(n)} places — include more surrounding lines to make it unique.`);
     const i = out.indexOf(e.search);

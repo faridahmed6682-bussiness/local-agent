@@ -8,6 +8,7 @@ import vm from "node:vm";
 import net from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { deployHtmlFile } from "./websiteDeployer.ts";
+import { countExactOccurrences } from "./aiderEditFormat.ts";
 import { getSkillByName, listAllSkillsSummary, CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import { nexusTools, executeNexusTool, NEXUS_TOOL_NAMES } from "./nexusTools.ts";
 import { searchWeb } from "./webSearch.ts";
@@ -3709,6 +3710,11 @@ export async function executeServerTool(
         if (!rawTarget || targetText === undefined || replacementText === undefined) {
           return { error: "Missing required arguments: TargetFile, TargetContent, and ReplacementContent" };
         }
+        // Qwen Code edit rule (also the Aider rule in aiderEditFormat.ts):
+        // an empty target would match everywhere — refuse it outright.
+        if (targetText === '') {
+          return { error: "TargetContent must not be empty — replace_file_content needs the exact text to replace." };
+        }
 
         const { abs, relative, isProtected, isSecret } = resolveSafePath(rawTarget, false);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
@@ -3742,12 +3748,28 @@ export async function executeServerTool(
           if (!slice.includes(targetText)) {
             return { error: `Target content not found in lines ${String(from)}–${String(to)} of /${relative}. The same text may exist elsewhere in the file — narrow the range or fix the line numbers.` };
           }
+          // Qwen Code / Aider exactly-once rule: a target matching 2+
+          // places must not silently replace the FIRST one (that was a
+          // live mis-edit class — the wrong identical block changed).
+          // The model narrows with StartLine/EndLine or more context,
+          // or sets AllowMultiple to replace all of them on purpose.
+          const rangeMatches = countExactOccurrences(slice, targetText);
+          if (rangeMatches > 1 && !toolArgs.AllowMultiple) {
+            return { error: `Target content matches ${String(rangeMatches)} places in lines ${String(from)}–${String(to)} of /${relative}. Include more surrounding lines to make it unique, narrow StartLine/EndLine to the block you mean, or set AllowMultiple: true to replace all ${String(rangeMatches)}.` };
+          }
           const replaced = toolArgs.AllowMultiple ? slice.split(targetText).join(replacementText) : slice.replace(targetText, replacementText);
           lines.splice(from - 1, to - from + 1, ...replaced.split('\n'));
           content = lines.join('\n');
         } else {
           if (!content.includes(targetText)) {
             return { error: `Target content not found in file /${relative}. Verify exact whitespace and lines.` };
+          }
+          // Qwen Code / Aider exactly-once rule (see the range branch
+          // above): refuse an ambiguous target instead of replacing
+          // the first match and hoping it was the right one.
+          const fileMatches = countExactOccurrences(content, targetText);
+          if (fileMatches > 1 && !toolArgs.AllowMultiple) {
+            return { error: `Target content matches ${String(fileMatches)} places in /${relative}. Include more surrounding lines to make it unique, set StartLine/EndLine to the block you mean, or set AllowMultiple: true to replace all ${String(fileMatches)}.` };
           }
           if (toolArgs.AllowMultiple) {
             content = content.split(targetText).join(replacementText);
@@ -3807,6 +3829,12 @@ export async function executeServerTool(
           if (chunkTarget === undefined || chunkReplacement === undefined) {
             return { error: `Chunk ${String(i + 1)} TargetContent not found in /${relative}` };
           }
+          // Qwen Code / Aider exactly-once rule (see replace_file_content
+          // above): an empty or ambiguous chunk target must not silently
+          // edit the first match.
+          if (chunkTarget === '') {
+            return { error: `Chunk ${String(i + 1)} TargetContent must not be empty.` };
+          }
           // H44: a chunk's StartLine/EndLine is honoured the same way —
           // the chunk must match inside its range.
           const cStart = numField(chunk, 'StartLine');
@@ -3820,12 +3848,18 @@ export async function executeServerTool(
             if (!slice.includes(chunkTarget)) {
               return { error: `Chunk ${String(i + 1)} TargetContent not found in lines ${String(from)}–${String(to)} of /${relative}` };
             }
+            if (countExactOccurrences(slice, chunkTarget) > 1) {
+              return { error: `Chunk ${String(i + 1)} TargetContent matches ${String(countExactOccurrences(slice, chunkTarget))} places in lines ${String(from)}–${String(to)} of /${relative}. Include more surrounding lines to make it unique, or narrow StartLine/EndLine to the block you mean.` };
+            }
             const replaced = slice.replace(chunkTarget, chunkReplacement);
             lines.splice(from - 1, to - from + 1, ...replaced.split('\n'));
             content = lines.join('\n');
           } else {
             if (!content.includes(chunkTarget)) {
               return { error: `Chunk ${String(i + 1)} TargetContent not found in /${relative}` };
+            }
+            if (countExactOccurrences(content, chunkTarget) > 1) {
+              return { error: `Chunk ${String(i + 1)} TargetContent matches ${String(countExactOccurrences(content, chunkTarget))} places in /${relative}. Include more surrounding lines to make it unique, or set StartLine/EndLine to the block you mean.` };
             }
             content = content.replace(chunkTarget, chunkReplacement);
           }

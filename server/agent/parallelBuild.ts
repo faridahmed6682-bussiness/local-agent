@@ -371,7 +371,22 @@ const CODER_SYSTEM = [
   AIDER_EDIT_FORMAT_INSTRUCTIONS,
 ].join('\n');
 
-function coderUserPrompt(task: string, architecture: string, partIndex: number, partCount: number, part: BuildPart): string {
+/**
+ * VTJ.PRO coder-prompt pattern (vtj.pro `_docs/prompts/coder_v3.md` —
+ * studied by reading, adapted here for React): the output format is
+ * repeated as the LAST thing the worker reads, so it survives a long
+ * architecture spec above it. Rules: SEARCH text verbatim (indentation
+ * included) and exactly-once; never rewrite a whole file for a small
+ * change — that is the token saving the diff format exists for.
+ */
+export const CODER_FORMAT_SUFFIX = [
+  'Output-format reminder (read last):',
+  '- NEW files: --- FILE: <path> --- whole-file blocks.',
+  '- SMALL change to an EXISTING file: an Aider SEARCH/REPLACE block instead of rewriting the whole file — never rewrite a whole file for a small change.',
+  '- SEARCH text must be copied verbatim from the file, indentation included, and must match exactly ONE place — include enough surrounding lines to make it unique.',
+].join('\n');
+
+export function coderUserPrompt(task: string, architecture: string, partIndex: number, partCount: number, part: BuildPart): string {
   return [
     `Task: ${task}`,
     '',
@@ -383,6 +398,8 @@ function coderUserPrompt(task: string, architecture: string, partIndex: number, 
     ...part.files.map((f) => `- ${f}`),
     '',
     'Write the complete content of each file now.',
+    '',
+    CODER_FORMAT_SUFFIX,
   ].join('\n');
 }
 
@@ -399,6 +416,8 @@ function coderRetryPrompt(task: string, architecture: string, partIndex: number,
     '<complete file content>',
     '--- END FILE ---',
     'Write the complete content of each file now.',
+    '',
+    CODER_FORMAT_SUFFIX,
   ].join('\n');
 }
 
