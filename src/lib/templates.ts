@@ -210,8 +210,10 @@ footer{text-align:center;color:#64748b;padding:28px;font-size:13px}
 <div class="skill"><div class="row"><span>UI / UX Design</span><span>88%</span></div><div class="bar"><i style="width:88%"></i></div></div>
 <div class="skill"><div class="row"><span>Digital Marketing</span><span>80%</span></div><div class="bar"><i style="width:80%"></i></div></div>
 </section>
-<section><h2>What clients say</h2><div class="testi">"Mehedi delivered our shop website in two days — sales doubled in the first month. Highly recommended." — Rahim Uddin, Rangpur</div></section>
-<section id="contact"><div class="contact"><h2>Let's build something great</h2><p>Available for freelance projects — reply within 24 hours.</p><a href="mailto:hello@example.com">hello@example.com</a></div></section>
+<section><h2>What clients say</h2><p>Real client words go here — never write an invented quote. Add a testimonial only when a real client has said it.</p><!-- Real client words go here when you have them, e.g.:
+<div class="testi">"...client's real words, quoted exactly..." — Real client name, place</div>
+--></section>
+<section id="contact"><div class="contact"><h2>Let's build something great</h2><p>Available for freelance projects — reply within 24 hours.</p><a href="mailto:">your-email@example.com</a><!-- Replace with your real email address; example.com is not a real mailbox. --></div></section>
 </div>
 <footer>© 2026 Mehedi Hasan • Rangpur, Bangladesh</footer>
 </body>
@@ -386,7 +388,7 @@ footer{background:#881337;color:#fbcfe8;text-align:center;padding:22px;font-size
 <div class="svc"><div class="ic">💅</div><h3>মেনিকিউর ও পেডিকিউর</h3><p>নখের যত্ন, নেইল পলিশ ও আর্ট।</p><div class="pr">৳৪০০ <span>থেকে</span></div></div>
 <div class="svc"><div class="ic">✨</div><h3>ফেসিয়াল</h3><p>গোল্ড, হারবাল ও হাইড্রা ফেসিয়াল।</p><div class="pr">৳৮০০ <span>থেকে</span></div></div>
 <div class="svc"><div class="ic">👰</div><h3>ব্রাইডাল মেকআপ</h3><p>বিয়ের দিনের সম্পূর্ণ প্যাকেজ — মেকআপ, হেয়ার ও শাড়ি।</p><div class="pr">৳৫,০০০ <span>থেকে</span></div></div>
-<div class="svc"><div class="ic">🎨</div><h3>হেয়ার কালার</h3><p>গ্লোবাল কালার, হাইলাইট ও কেরাটিন।</p><div class="pr">৳১,৫০০ <span>থেকে</span></div></div>
+<div class="svc"><div class="ic">🎨</div><h3>হেয়ার কালার</h3><p>গ্লোবাল কালার, হাইলাইট ও কেরাটিন।</p><div class="pr">৳১,২০০ <span>থেকে</span></div></div>
 <div class="svc"><div class="ic">🧖‍♀️</div><h3>হেয়ার স্পা</h3><p>ডিপ কন্ডিশনিং ও স্ক্যাল্প ট্রিটমেন্ট।</p><div class="pr">৳৭০০ <span>থেকে</span></div></div>
 </div>
 <h2 style="margin-top:44px">আমাদের কাজের ঝলক</h2>
@@ -395,7 +397,7 @@ footer{background:#881337;color:#fbcfe8;text-align:center;padding:22px;font-size
 <form onsubmit="return bookNow(event)">
 <label for="salonName">আপনার নাম</label><input id="salonName" required placeholder="যেমন: ফাতেমা খাতুন">
 <label for="salonPhone">ফোন নম্বর</label><input id="salonPhone" required placeholder="01XXXXXXXXX">
-<label for="salonService">সার্ভিস বেছে নিন</label><select id="salonService"><option>হেয়ার কাট ও স্টাইলিং — ৳৩০০</option><option>মেনিকিউর ও পেডিকিউর — ৳৪০০</option><option>ফেসিয়াল — ৳৮০০</option><option>ব্রাইডাল মেকআপ — ৳৫,০০০</option><option>হেয়ার কালার — ৳১,৫০০</option><option>হেয়ার স্পা — ৳৭০০</option></select>
+<label for="salonService">সার্ভিস বেছে নিন</label><select id="salonService"><option>হেয়ার কাট ও স্টাইলিং — ৳৩০০</option><option>মেনিকিউর ও পেডিকিউর — ৳৪০০</option><option>ফেসিয়াল — ৳৮০০</option><option>ব্রাইডাল মেকআপ — ৳৫,০০০</option><option>হেয়ার কালার — ৳১,২০০</option><option>হেয়ার স্পা — ৳৭০০</option></select>
 <label for="salonDate">পছন্দের তারিখ</label><input id="salonDate" type="date" required>
 <button type="submit">বুকিং নিশ্চিত করুন</button>
 </form><div id="done">✅ ধন্যবাদ! আপনার বুকিংটি পেয়েছি — শীঘ্রই ফোনে নিশ্চিত করা হবে।</div></div>
@@ -467,13 +469,13 @@ footer{background:#1e3a8a;color:#bfdbfe;text-align:center;padding:22px;font-size
 </head>
 <body>
 <header><div class="nav"><div class="logo">📚 আলো কোচিং</div><a href="#admit">ভর্তি হোন</a></div></header>
-<div class="hero"><span class="badge">🎓 ২০২৬ শিক্ষাবর্ষে ভর্তি চলছে</span><h1>ভালো ফলাফলের নিশ্চিত ঠিকানা</h1><p>অভিজ্ঞ শিক্ষক, ছোট ব্যাচ, নিয়মিত পরীক্ষা ও অভিভাবক মিটিং — আপনার সন্তানের সাফল্য আমাদের অঙ্গীকার।</p></div>
+<div class="hero"><span class="badge">🎓 ২০২৬ শিক্ষাবর্ষে ভর্তি চলছে</span><h1>ভালো ফলাফলের ঠিকানা</h1><p>অভিজ্ঞ শিক্ষক, ছোট ব্যাচ, নিয়মিত পরীক্ষা ও অভিভাবক মিটিং — আপনার সন্তানের সাফল্য আমাদের অঙ্গীকার।</p></div>
 <div class="wrap">
 <div class="stats">
-<div><b>১২+</b>অভিজ্ঞ শিক্ষক</div>
-<div><b>৪৫০+</b>শিক্ষার্থী</div>
-<div><b>৯৮%</b>পাসের হার</div>
-<div><b>১০ বছর</b>অভিজ্ঞতা</div>
+<div><b>—</b>অভিজ্ঞ শিক্ষক (সংখ্যা বসান)</div>
+<div><b>—</b>শিক্ষার্থী (সংখ্যা বসান)</div>
+<div><b>—</b>পাসের হার (আসল হার বসান)</div>
+<div><b>—</b>অভিজ্ঞতা (আসল সংখ্যা বসান)</div>
 </div>
 <h2>আমাদের কোর্সসমূহ</h2><p class="sub">৬ষ্ঠ থেকে দ্বাদশ শ্রেণি — বিজ্ঞান, ব্যবসায় শিক্ষা ও মানবিক</p>
 <div class="courses">
@@ -487,11 +489,11 @@ footer{background:#1e3a8a;color:#bfdbfe;text-align:center;padding:22px;font-size
 <tr><td>সকাল ব্যাচ</td><td>সকাল ৭টা — ১০টা</td><td>শনি – বৃহস্পতি</td></tr>
 <tr><td>বিকেল ব্যাচ</td><td>বিকেল ৩টা — ৬টা</td><td>শনি – বৃহস্পতি</td></tr>
 <tr><td>সন্ধ্যা ব্যাচ</td><td>সন্ধ্যা ৬টা — ৯টা</td><td>শনি – বৃহস্পতি</td></tr></table>
-<h2 style="margin-top:40px">আমাদের শিক্ষকবৃন্দ</h2><p class="sub">ঢাকা বিশ্ববিদ্যালয় ও বুয়েটের মেধাবী শিক্ষক</p>
+<h2 style="margin-top:40px">আমাদের শিক্ষকবৃন্দ</h2><p class="sub">অভিজ্ঞ শিক্ষক — নিচে আসল শিক্ষকদের নাম ও বিষয় বসান।</p>
 <div class="teachers">
-<div class="t"><div class="av">র</div><b>মোঃ রফিকুল ইসলাম</b><br><span style="color:#64748b;font-size:13px">গণিত • ঢাকা বিশ্ববিদ্যালয়</span></div>
-<div class="t"><div class="av">স</div><b>সালমা আক্তার</b><br><span style="color:#64748b;font-size:13px">ইংরেজি • রাজশাহী বিশ্ববিদ্যালয়</span></div>
-<div class="t"><div class="av">ত</div><b>তানভীর হাসান</b><br><span style="color:#64748b;font-size:13px">পদার্থবিজ্ঞান • বুয়েট</span></div>
+<div class="t"><div class="av">শি</div><b>(শিক্ষকের নাম বসান)</b><br><span style="color:#64748b;font-size:13px">বিষয় • বিশ্ববিদ্যালয় বসান</span></div>
+<div class="t"><div class="av">শি</div><b>(শিক্ষকের নাম বসান)</b><br><span style="color:#64748b;font-size:13px">বিষয় • বিশ্ববিদ্যালয় বসান</span></div>
+<div class="t"><div class="av">শি</div><b>(শিক্ষকের নাম বসান)</b><br><span style="color:#64748b;font-size:13px">বিষয় • বিশ্ববিদ্যালয় বসান</span></div>
 </div>
 <div class="form" id="admit"><h2>ভর্তির ফর্ম</h2>
 <form onsubmit="return admitNow(event)">
@@ -557,7 +559,8 @@ footer{background:#134e4a;color:#99f6e4;text-align:center;padding:22px;font-size
 <header><div class="moon">☪️</div><h1>জামে মসজিদ, রংপুর</h1><p>বিসমিল্লাহির রাহমানির রাহিম — নামাজ কায়েম করুন, যাকাত দিন</p></header>
 <div class="wrap">
 <div class="notice">📢 <b>জরুরি নোটিশ:</b> আগামী শুক্রবার জুমার খুতবা শুরু দুপুর ১২:৩০ মিনিটে। মসজিদের নতুন ভবনের ছাদ ঢালাইয়ের কাজ চলছে — দানের জন্য কমিটির সঙ্গে যোগাযোগ করুন।</div>
-<h2>🕌 আজকের নামাজের সময়সূচি</h2>
+<h2>🕌 নামাজের সময়সূচি</h2>
+<p style="color:#475569;font-size:14px;margin-bottom:12px">উদাহরণ সময়সূচি — নিজের মসজিদের সময় বসান। নিচের সময়গুলো আসল সময় নয়।</p>
 <table>
 <tr><th>নামাজ</th><th>আজান</th><th>জামাত</th></tr>
 <tr><td>ফজর</td><td>ভোর ৫:০০</td><td class="now">ভোর ৫:৩০</td></tr>
@@ -569,13 +572,13 @@ footer{background:#134e4a;color:#99f6e4;text-align:center;padding:22px;font-size
 </table>
 <div class="grid">
 <div class="card"><h3>📖 কুরআন শিক্ষা</h3><p>শিশুদের জন্য প্রতিদিন বাদ ফজর ও বাদ আসর কুরআন শিক্ষার ক্লাস। ভর্তি সম্পূর্ণ ফ্রি।</p></div>
-<div class="card"><h3>🕌 ইমাম ও খতিব</h3><p><b>হাফেজ মাওলানা আব্দুল করিম</b></p></div>
-<div class="card"><h3>💰 এ মাসের দান</h3><p class="big">৳৮৫,৪০০</p><p>লক্ষ্য: ৳২,০০,০০০ (নতুন ভবন)</p></div>
+<div class="card"><h3>🕌 ইমাম ও খতিব</h3><p><b>(ইমামের নাম বসান)</b></p></div>
+<div class="card"><h3>💰 এ মাসের দান</h3><p class="big">—</p><p>নিজের মসজিদের আসল দানের হিসাব ও লক্ষ্য এখানে বসান।</p></div>
 <div class="card"><h3>📅 আসন্ন অনুষ্ঠান</h3><p>ইসলামিক আলোচনা সভা — আগামী শুক্রবার বাদ মাগরিব। সবার আমন্ত্রণ রইল।</p></div>
 </div>
 <div class="donate"><h2 style="color:#fff">মসজিদের উন্নয়নে দান করুন</h2><p>সদকায়ে জারিয়া — আপনার দানেই গড়ে উঠবে আল্লাহর ঘর। দান করতে মসজিদ কমিটির সঙ্গে যোগাযোগ করুন।</p></div>
 </div>
-<footer>© ২০২৬ জামে মসজিদ কমিটি • রংপুর • সভাপতি: মোঃ আব্দুর রহিম</footer>
+<footer>© ২০২৬ জামে মসজিদ কমিটি • রংপুর • সভাপতি: (নাম বসান)</footer>
 </body>
 </html>`,
   },
@@ -627,12 +630,12 @@ p{font-size:14px}
 <div class="page">
 <h1>Mehedi Hasan</h1>
 <div class="role">Small Business Owner &amp; Web Developer</div>
-<div class="contact"><span>📍 Rangpur, Bangladesh</span><span>✉️ hello@example.com</span><span>🌐 facebook.com/mehedihasan</span></div>
+<div class="contact"><span>📍 Rangpur, Bangladesh</span><span>✉️ (your email here)</span><span>🌐 (your Facebook profile link here)</span></div>
 <h2>Profile</h2>
 <p>Entrepreneur and self-taught web developer from Rangpur with 3+ years of experience running a retail shop and building websites for local businesses. I combine practical business sense with modern web skills — landing pages, online shops and PWA apps that work on any phone.</p>
 <h2>Experience</h2>
-<div class="job"><div class="row"><b>Owner — Munsi Store</b><i>2023 — Present</i></div><ul><li>Run a retail shop in Rangpur; manage sourcing, pricing and daily sales.</li><li>Built the shop's online store with cart, bKash payment and order tracking.</li><li>Grew monthly revenue by 40% through Facebook marketing and WhatsApp orders.</li></ul></div>
-<div class="job"><div class="row"><b>Freelance Web Developer</b><i>2024 — Present</i></div><ul><li>Delivered 10+ websites for local shops, coaching centres and restaurants.</li><li>Specialise in fast, mobile-first sites that work offline as PWA apps.</li></ul></div>
+<div class="job"><div class="row"><b>Owner — Munsi Store</b><i>2023 — Present</i></div><ul><li>Run a retail shop in Rangpur; manage sourcing, pricing and daily sales.</li><li>Built the shop's online store with cart, bKash payment and order tracking.</li><li>Run Facebook marketing and WhatsApp orders for the shop.</li></ul></div>
+<div class="job"><div class="row"><b>Freelance Web Developer</b><i>2024 — Present</i></div><ul><li>Built websites for local shops, coaching centres and restaurants.</li><li>Specialise in fast, mobile-first sites that work offline as PWA apps.</li></ul></div>
 <div class="job"><div class="row"><b>Handmade Crochet Exporter</b><i>2025 — Present</i></div><ul><li>Export handmade crochet products to buyers in the USA and UK.</li><li>Manage product photography, wholesale pricing and international shipping.</li></ul></div>
 <h2>Skills</h2>
 <div class="skills"><span>HTML / CSS / JavaScript</span><span>React</span><span>PWA</span><span>Firebase</span><span>GitHub</span><span>Digital Marketing</span><span>Facebook Ads</span><span>Wholesale Sourcing</span></div>
@@ -662,9 +665,9 @@ p{font-size:14px}
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#be185d">
-<title>মেহেদী ❤️ ফাতেমা — বিয়ের আমন্ত্রণ</title>
+<title>বিয়ের আমন্ত্রণ</title>
 <meta name="description" content="কাউন্টডাউন, অনুষ্ঠানসূচি ও RSVP — বিয়ের আমন্ত্রণপত্র।">
-<meta property="og:title" content="মেহেদী ❤️ ফাতেমা — বিয়ের আমন্ত্রণ">
+<meta property="og:title" content="বিয়ের আমন্ত্রণ">
 <meta property="og:description" content="কাউন্টডাউন, অনুষ্ঠানসূচি ও RSVP — বিয়ের আমন্ত্রণপত্র।">
 <meta property="og:type" content="website">
 <style>
@@ -699,9 +702,10 @@ footer{padding:26px;color:#9f1239;font-size:14px}
 <body>
 <div class="hero">
 <div class="ring">💍</div>
-<h1>মেহেদী ❤️ ফাতেমা</h1>
+<!-- নিজের নাম, তারিখ ও ভেন্যু বসান — নিচের নাম/তারিখ খালি জায়গা, উদাহরণ নয়। -->
+<h1>বর ❤️ কনে</h1>
 <p>আমাদের বিয়েতে আপনাদের সাদর আমন্ত্রণ</p>
-<span class="date">📅 শুক্রবার, ১২ ডিসেম্বর ২০২৬</span>
+<span class="date">📅 (বিয়ের তারিখ বসান)</span>
 <div class="count">
 <div><b id="d">--</b><span>দিন</span></div>
 <div><b id="h">--</b><span>ঘণ্টা</span></div>
@@ -712,12 +716,12 @@ footer{padding:26px;color:#9f1239;font-size:14px}
 <div class="wrap">
 <div class="card"><h2>💌 আমন্ত্রণ</h2><p>আলহামদুলিল্লাহ, আল্লাহর অশেষ রহমতে আমাদের বিয়ের দিন ঠিক হয়েছে। এই আনন্দের দিনে আপনার উপস্থিতি আমাদের জন্য সবচেয়ে বড় উপহার। আপনি ও আপনার পরিবার সাদরে আমন্ত্রিত।</p></div>
 <div class="card"><h2>🎉 অনুষ্ঠানসূচি</h2><div class="program">
-<div><span>🎊 হলুদ</span><b>বৃহস্পতিবার, সন্ধ্যা ৭টা</b></div>
-<div><span>💍 বিয়ে (আকদ)</span><b>শুক্রবার, সকাল ১১টা</b></div>
-<div><span>🍽️ ওয়ালিমা / ভোজ</span><b>শুক্রবার, দুপুর ১টা</b></div>
-<div><span>🎁 বৌভাত</span><b>শনিবার, সন্ধ্যা ৭টা</b></div>
+<div><span>🎊 হলুদ</span><b>(দিন ও সময় বসান)</b></div>
+<div><span>💍 বিয়ে (আকদ)</span><b>(দিন ও সময় বসান)</b></div>
+<div><span>🍽️ ওয়ালিমা / ভোজ</span><b>(দিন ও সময় বসান)</b></div>
+<div><span>🎁 বৌভাত</span><b>(দিন ও সময় বসান)</b></div>
 </div></div>
-<div class="card"><h2>📍 ভেন্যু</h2><p class="venue"><b>রংপুর কমিউনিটি সেন্টার</b><br>জাহাজ কোম্পানি মোড়, রংপুর<br>পার্কিংয়ের ব্যবস্থা আছে</p></div>
+<div class="card"><h2>📍 ভেন্যু</h2><p class="venue"><b>(ভেন্যুর নাম বসান)</b><br>(ঠিকানা বসান)</p></div>
 <div class="card"><h2>✅ উপস্থিতি জানান (RSVP)</h2>
 <form onsubmit="return rsvpNow(event)">
 <label for="rsvpName">আপনার নাম</label><input id="rsvpName" required placeholder="আপনার নাম">
@@ -725,10 +729,11 @@ footer{padding:26px;color:#9f1239;font-size:14px}
 <button type="submit">উপস্থিতি নিশ্চিত করুন</button>
 </form><div id="done">❤️ ধন্যবাদ! আপনার উপস্থিতির অপেক্ষায় থাকব।</div></div>
 </div>
-<footer>মেহেদী ও ফাতেমা পরিবার • রংপুর, বাংলাদেশ</footer>
+<footer>(দুই পরিবারের নাম বসান) • রংপুর, বাংলাদেশ</footer>
 <script>
-var target=new Date('2026-12-12T11:00:00+06:00').getTime();
+var target=null; /* নিজের বিয়ের তারিখ ও সময় বসান, যেমন: new Date('2026-12-12T11:00:00+06:00').getTime() — তারিখ না বসালে কাউন্টডাউন '—' দেখাবে। */
 function tick(){
+if(target===null){document.getElementById('d').textContent='—';document.getElementById('h').textContent='—';document.getElementById('m').textContent='—';document.getElementById('s').textContent='—';return;}
 var diff=target-Date.now();
 if(diff<0){diff=0;}
 document.getElementById('d').textContent=Math.floor(diff/86400000);
@@ -993,14 +998,15 @@ footer{opacity:.7;font-size:12px;margin-top:28px}
 <div class="card">
 <div class="avatar">MH</div>
 <h1>মেহেদী হাসান</h1>
-<p class="sub">@mehedihasan • রংপুর, বাংলাদেশ</p>
+<p class="sub">@your-handle • রংপুর, বাংলাদেশ</p>
+<p class="bio">নিচের লিংকগুলো নিজের আসল প্রোফাইলের লিংক দিয়ে বদলান — যাচাই না করা হ্যান্ডেল বসাবেন না।</p>
 <p class="bio">ছোট ব্যবসায়ী ও ওয়েব ডেভেলপার 🛒 হাতে বানানো ক্রোশে, রেজার ও নিত্যপ্রয়োজনীয় পণ্য — অনলাইনে অর্ডার করুন 👇</p>
 <div class="links">
-<a href="https://facebook.com/mehedihasan" target="_blank" rel="noopener"><span class="ic">📘</span>ফেসবুক পেজ<span class="go">→</span></a>
-<a href="https://youtube.com/@mehedihasan" target="_blank" rel="noopener"><span class="ic">▶️</span>ইউটিউব চ্যানেল<span class="go">→</span></a>
-<a href="https://instagram.com/mehedihasan" target="_blank" rel="noopener"><span class="ic">📸</span>ইনস্টাগ্রাম<span class="go">→</span></a>
-<a href="https://tiktok.com/@mehedihasan" target="_blank" rel="noopener"><span class="ic">🎵</span>টিকটক<span class="go">→</span></a>
-<a href="mailto:hello@example.com"><span class="ic">✉️</span>ইমেইল করুন<span class="go">→</span></a>
+<a href="#" target="_blank" rel="noopener"><span class="ic">📘</span>ফেসবুক পেজ<span class="go">→</span></a>
+<a href="#" target="_blank" rel="noopener"><span class="ic">▶️</span>ইউটিউব চ্যানেল<span class="go">→</span></a>
+<a href="#" target="_blank" rel="noopener"><span class="ic">📸</span>ইনস্টাগ্রাম<span class="go">→</span></a>
+<a href="#" target="_blank" rel="noopener"><span class="ic">🎵</span>টিকটক<span class="go">→</span></a>
+<a href="mailto:"><span class="ic">✉️</span>ইমেইল করুন<span class="go">→</span></a>
 </div>
 <footer>© ২০২৬ মেহেদী হাসান • সব লিংক এক জায়গায়</footer>
 </div>
@@ -1064,7 +1070,7 @@ footer{margin-top:28px;color:#64748b;font-size:13px}
 <button type="submit">জানিয়ে দিন 🔔</button>
 </form>
 <div id="done">✅ ধন্যবাদ! লঞ্চের দিন আপনাকেই প্রথম জানানো হবে।</div>
-<div class="social"><a href="https://facebook.com/mehedihasan">ফেসবুক</a><a href="mailto:hello@example.com">ইমেইল</a></div>
+<div class="social"><a href="#">ফেসবুক</a><a href="mailto:">ইমেইল</a></div><!-- নিজের আসল ফেসবুক লিংক ও ইমেইল বসান। -->
 <footer>© ২০২৬ সহজ বাজার • রংপুর, বাংলাদেশ</footer>
 </div>
 <script>
