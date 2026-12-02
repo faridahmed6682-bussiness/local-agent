@@ -2055,26 +2055,36 @@ export function isActionOrBuildPrompt(promptText: string): boolean {
 // R2 F-11 + S06 R2-F04: the bare keyword test over-triggered on
 // backend-only turns that merely mention a shop/store/game ("add a
 // shop API endpoint" was held to a frontend-design read). The
-// strong front-end words (website/landing/dashboard/portfolio/game/
-// UI/…) still match on their own; the weak words (store/shop) now
+// strong front-end words (website/landing/dashboard/portfolio/UI/…)
+// still match on their own; the weak words (store/shop/game) now
 // need a front-end signal in the same prompt (page, UI, design, html,
-// css, …) and no backend-only signal (API, endpoint, database, …).
-// Bengali matches are unchanged (no backend-signal vocabulary to
-// split on there).
+// css, …).
+// R3 F-04: the old backend veto was all-or-nothing — one backend word
+// anywhere ("build a shop page with an API") defeated a clear
+// front-end signal. The veto is gone from the weak branch: a
+// front-end signal word present in the prompt IS the strong signal,
+// so a backend mention alongside it no longer blocks the gate. A
+// weak word with NO front-end signal ("add a shop API endpoint")
+// still returns false.
+// R3 S06-F02: "game"/গেম moved from the strong set to the weak set
+// ("add a game API endpoint" no longer matches on its own), and the
+// unconditional Bengali দোকান fallback is gone — দোকান/গেম now need
+// a front-end signal too (Bengali পেজ/ডিজাইন/ওয়েবসাইট/সাইট or a
+// Bengali build verb, or an English signal word), so "দোকানে পণ্যের
+// দাম API দিয়ে আনো" (price lookup, no front-end word) is not a
+// front-end build, while "দোকান বানাও" still is.
 const FRONTEND_STRONG_RE =
-  /(\b(website|web\s*site|landing|dashboard|portfolio|game|web\s*app|webpage|web\s*page|ui|user\s*interface)\b|ওয়েবসাইট|গেম|ড্যাশবোর্ড)/i;
-const FRONTEND_WEAK_RE = /\b(store|shop)\b/i;
+  /(\b(website|web\s*site|landing|dashboard|portfolio|web\s*app|webpage|web\s*page|ui|user\s*interface)\b|ওয়েবসাইট|ড্যাশবোর্ড)/i;
+const FRONTEND_WEAK_RE = /\b(store|shop|game)\b|গেম/i;
 const FRONTEND_SIGNAL_RE =
   /\b(website|web\s*site|web\s*app|webpage|web\s*page|page|ui|user\s*interface|design|html|css|landing|responsive|frontend|front-end|component|layout|style|theme|screen|mobile)\b/i;
-const BACKEND_ONLY_RE =
-  /\b(api|endpoint|database|sql|server|backend|back-end|route|routes|webhook|query|migration|schema|auth|jwt|oauth)\b/i;
+const FRONTEND_SIGNAL_BN_RE = /(পেজ|পেইজ|ডিজাইন|ওয়েবসাইট|সাইট|বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর)/;
+const FRONTEND_WEAK_BN_RE = /দোকান/;
 export function isFrontendBuildPrompt(promptText: string): boolean {
   const text = promptText || '';
   if (FRONTEND_STRONG_RE.test(text)) return true;
-  if (FRONTEND_WEAK_RE.test(text) && FRONTEND_SIGNAL_RE.test(text) && !BACKEND_ONLY_RE.test(text)) return true;
-  // Bengali দোকান (shop) on its own: no English backend vocabulary to
-  // split on, so it stays a front-end signal as before.
-  return /দোকান/.test(text);
+  if ((FRONTEND_WEAK_RE.test(text) || FRONTEND_WEAK_BN_RE.test(text)) && (FRONTEND_SIGNAL_RE.test(text) || FRONTEND_SIGNAL_BN_RE.test(text))) return true;
+  return false;
 }
 
 // R1 F-05: the skill name a read_skill call asked for, from the tool
@@ -2926,12 +2936,18 @@ export async function streamOpenAICompatible(
     toolCallCounts.set(key, (toolCallCounts.get(key) || 0) + 1);
     const failed = Boolean(toolResult.error || toolResult.success === false);
     consecutiveToolFailures = failed ? consecutiveToolFailures + 1 : 0;
-    if (['write_to_file', 'fileWrite', 'replace_file_content', 'fileEdit', 'multi_replace_file_content'].includes(toolName)) {
+    // R3 F-01: a refused or failed write changed nothing on disk, so
+    // it must not join mutatedFiles or mark the turn mutated — the
+    // old code gated only mutatedChars on success, so a secret /
+    // ownership refusal still triggered verify-then-fix + the
+    // reviewer on an unchanged site and persisted a never-written
+    // file in the checkpoint.
+    if (['write_to_file', 'fileWrite', 'replace_file_content', 'fileEdit', 'multi_replace_file_content'].includes(toolName) && !failed) {
       const fp = toolResult.cleanPath ?? args.path ?? args.filePath ?? args.file;
       if (typeof fp === 'string' && fp) mutatedFiles.add(fp);
       // STEP 8 (P1): only successful writes grow the diff — a refused or
       // failed write changed nothing on disk.
-      if (!failed) mutatedChars += writtenCharsForToolCall(toolName, args);
+      mutatedChars += writtenCharsForToolCall(toolName, args);
     }
     // Parallel build: files the background coders wrote (attached to the
     // omo_coordinate result as modifiedFiles) count as mutations, so the
@@ -2939,7 +2955,9 @@ export async function streamOpenAICompatible(
     // today. (verificationDone / reviewed are declared just below this
     // closure — they are only read at call time, during rounds, so this is
     // safe.)
-    if (Array.isArray(toolResult.modifiedFiles) && toolResult.modifiedFiles.length) {
+    // R3 F-01: same success gate — a failed parallel build wrote
+    // nothing, so its claimed files must not mark the turn mutated.
+    if (!failed && Array.isArray(toolResult.modifiedFiles) && toolResult.modifiedFiles.length) {
       for (const f of toolResult.modifiedFiles) {
         if (typeof f === 'string') mutatedFiles.add(f);
       }
@@ -3525,7 +3543,10 @@ The server will execute it immediately and send back the result so you can conti
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
         if (notePlanTool(toolName, parsedArgs, toolResult)) planCompleted = true;
-        if (FILE_WRITE_TOOL_NAMES.has(toolName)) {
+        // R3 F-01: only a SUCCESSFUL write marks the turn mutated —
+        // a refused/failed write changed nothing, so it must not
+        // trigger verify-then-fix + the reviewer on an unchanged site.
+        if (FILE_WRITE_TOOL_NAMES.has(toolName) && !toolResult.error && toolResult.success !== false) {
           didMutateFiles = true;
           verificationDone = false;
           reviewed = false;
@@ -3560,7 +3581,9 @@ The server will execute it immediately and send back the result so you can conti
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
         if (notePlanTool(tc.name, tc.args, toolResult)) planCompleted = true;
-        if (FILE_WRITE_TOOL_NAMES.has(tc.name)) {
+        // R3 F-01: only a SUCCESSFUL write marks the turn mutated
+        // (see the native-calls branch above).
+        if (FILE_WRITE_TOOL_NAMES.has(tc.name) && !toolResult.error && toolResult.success !== false) {
           didMutateFiles = true;
           verificationDone = false;
           reviewed = false;
@@ -4032,13 +4055,17 @@ export async function runGeminiAgentLoop(
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
         if (notePlanTool(call.name, callArgs, toolResult)) planCompleted = true;
-        if (FILE_WRITE_TOOL_NAMES.has(call.name)) {
+        // R3 F-01: only a SUCCESSFUL write marks the turn mutated or
+        // joins mutatedFiles — a secret/ownership-refused write changed
+        // nothing on disk (its fp would fall back to args.TargetFile
+        // and be added anyway under the old code).
+        if (FILE_WRITE_TOOL_NAMES.has(call.name) && !toolResult.error && toolResult.success !== false) {
           didMutateFiles = true;
           verificationDone = false;
           reviewed = false;
           // R1 F-03: only successful writes grow the diff — the reviewer
           // gate's "large diff" signal (mirrors the OpenAI loop's noteToolCall).
-          if (!toolResult.error && toolResult.success !== false) mutatedChars += writtenCharsForToolCall(call.name, callArgs);
+          mutatedChars += writtenCharsForToolCall(call.name, callArgs);
           // R2 F-04: only WRITES join mutatedFiles. The old unconditional
           // add counted every read-only call (view_file/fileRead carry
           // filePath/AbsolutePath and return cleanPath), inflating the
@@ -4051,7 +4078,9 @@ export async function runGeminiAgentLoop(
         // the omo_coordinate result as modifiedFiles) count as mutations
         // for the checkpoint, so verify / reviewer see the merged result.
         const pbFiles = toolResult.modifiedFiles;
-        if (Array.isArray(pbFiles) && pbFiles.length) {
+        // R3 F-01: a failed parallel build wrote nothing — its claimed
+        // files must not mark the turn mutated.
+        if (!toolResult.error && toolResult.success !== false && Array.isArray(pbFiles) && pbFiles.length) {
           didMutateFiles = true;
           verificationDone = false;
           reviewed = false;
@@ -4093,13 +4122,15 @@ export async function runGeminiAgentLoop(
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
         if (notePlanTool(tc.name, tc.args, toolResult)) planCompleted = true;
-        if (FILE_WRITE_TOOL_NAMES.has(tc.name)) {
+        // R3 F-01: only a SUCCESSFUL write marks the turn mutated
+        // (see the functionCalls branch above).
+        if (FILE_WRITE_TOOL_NAMES.has(tc.name) && !toolResult.error && toolResult.success !== false) {
           didMutateFiles = true;
           verificationDone = false;
           reviewed = false;
           // R1 F-03: only successful writes grow the diff (see the
           // functionCalls branch above).
-          if (!toolResult.error && toolResult.success !== false) mutatedChars += writtenCharsForToolCall(tc.name, tc.args);
+          mutatedChars += writtenCharsForToolCall(tc.name, tc.args);
           // R2 F-04: only WRITES join mutatedFiles (see the
           // functionCalls branch above) — read-only calls must not
           // inflate the reviewer large-diff gate.
@@ -4108,7 +4139,9 @@ export async function runGeminiAgentLoop(
         }
         // Parallel build: see the functionCalls branch above.
         const pbFiles = toolResult.modifiedFiles;
-        if (Array.isArray(pbFiles) && pbFiles.length) {
+        // R3 F-01: a failed parallel build wrote nothing — its claimed
+        // files must not mark the turn mutated.
+        if (!toolResult.error && toolResult.success !== false && Array.isArray(pbFiles) && pbFiles.length) {
           didMutateFiles = true;
           verificationDone = false;
           reviewed = false;
