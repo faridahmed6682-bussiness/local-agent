@@ -107,10 +107,12 @@ export function decodePcm16Base64(b64: string): Int16Array | null {
   return pcm;
 }
 
-/** Resample a mono Float32 frame to 16 kHz (linear interpolation). Input
- * rates below 16 kHz are passed through unchanged. */
+/** Resample a mono Float32 frame to 16 kHz (linear interpolation).
+ * Input below 16 kHz is UPSAMPLED to 16 kHz (audit A20 L89 — passing
+ * it through unchanged mislabelled 8 kHz audio as 16 kHz, so it
+ * arrived at half speed); input above is downsampled. */
 export function downsampleTo16k(input: Float32Array, inputRate: number): Int16Array {
-  if (inputRate <= 16000) {
+  if (inputRate === 16000) {
     const out = new Int16Array(input.length);
     for (let i = 0; i < input.length; i += 1) out[i] = clamp16((input[i] ?? 0) * 32767);
     return out;
@@ -174,6 +176,9 @@ export class PcmPlayer {
 
   stop(): void {
     this.queue = [];
+    // Audit A20 L87: pumping must reset here too — a wedge left it true
+    // and every later play() returned early forever.
+    this.pumping = false;
     const src = this.current;
     this.current = null;
     if (src) {
@@ -186,7 +191,18 @@ export class PcmPlayer {
     const next = this.queue.shift();
     if (!next) return;
     this.pumping = true;
-    const buffer = this.ctx.createBuffer(1, next.pcm.length, next.sampleRate);
+    // Audit A20 L87: createBuffer throws on a bad sample rate — the old
+    // code set pumping = true first with no try/catch, so one bad chunk
+    // wedged playback for the page lifetime (queue growing unboundedly).
+    // Drop the bad chunk, reset, and keep pumping the rest.
+    let buffer: AudioBuffer;
+    try {
+      buffer = this.ctx.createBuffer(1, next.pcm.length, next.sampleRate);
+    } catch {
+      this.pumping = false;
+      this.pump();
+      return;
+    }
     buffer.getChannelData(0).set(toFloat32(next.pcm));
     const src = this.ctx.createBufferSource();
     src.buffer = buffer;

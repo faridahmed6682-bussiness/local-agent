@@ -8,18 +8,33 @@
 // ?token= at connect (WS cannot set an Authorization header). The token is
 // never logged.
 //
-// Message contract (mirrors server/agent/voiceLive.ts):
+// Message contract (mirrors server/agent/voiceLive.ts — audit A20 C3:
+// the client used to accept a DIFFERENT dialect (user_transcript /
+// assistant_transcript / speaking-only) and dropped every server
+// transcript, speaking, interrupted and ended message, so no live
+// transcript ever appeared and barge-in was dead. ONE contract now):
 //   client -> server: { type: 'audio', data: '<base64 PCM16 16kHz mono>' }
+//                     { type: 'config', conversationId } // first message
 //                     { type: 'mute', muted: boolean }
 //                     { type: 'end' }
 //   server -> client: { type: 'ready' }
-//                     { type: 'user_transcript', text, final }
-//                     { type: 'assistant_transcript', text, final }
+//                     { type: 'transcript', role: 'user'|'model', text, final, turnId? }
 //                     { type: 'audio', data: '<base64 PCM16>', sampleRate? }
 //                       (sampleRate defaults to 24000, Gemini Live native;
 //                       the proxy may send 16000 if it resamples)
 //                     { type: 'speaking', speaking: boolean }
-//                     { type: 'error', message, fallback?: 'push-to-talk' }
+//                     { type: 'interrupted' }        // barge-in: stop playback
+//                     { type: 'turn-complete' }
+//                     { type: 'status', message }    // e.g. wake-retry notice
+//                     { type: 'ended', reason? }
+//                     { type: 'error', code?, message, fallback?: 'push-to-talk' }
+//                       // code 'pool-full' means the call pool is full:
+//                       // fail fast with the message, never wake-retry.
+//
+// Recording ownership (audit A20 M77): the SERVER owns the durable
+// record (saveChatTurn + recordTurn at close). Final transcripts the
+// client receives are for DISPLAY in the call bar / chat only —
+// VoiceCall/App must not persist them (see VoiceCall.tsx header).
 //
 // Wake-retry reuses the browser-worker pattern: the Render Free worker may
 // be asleep, so a failed connect retries 3x with 5s / 15s / 30s gaps while
@@ -60,6 +75,9 @@ export const LIVE_MIC_DENIED_MESSAGE =
   'Microphone permission was denied. Allow mic access, or use push-to-talk instead.';
 export const LIVE_ENDED_MESSAGE = 'The live call ended. Use push-to-talk to continue.';
 
+export const LIVE_POOL_FULL_MESSAGE =
+  'Too many live calls — close one and retry.';
+
 export type LiveCallState =
   | 'idle'
   | 'waking'
@@ -70,21 +88,28 @@ export type LiveCallState =
 
 export type LiveClientMessage =
   | { type: 'audio'; data: string }
+  | { type: 'config'; conversationId: string }
   | { type: 'mute'; muted: boolean }
   | { type: 'end' };
 
+/** The ONE server->client contract (audit A20 C3). `transcript` carries
+ * the speaking side in `role`; `turnId` is the server's dedupe key
+ * (audit A20 M77) — the client must not display the same turnId twice. */
 export type LiveServerMessage =
   | { type: 'ready' }
-  | { type: 'user_transcript'; text: string; final: boolean }
-  | { type: 'assistant_transcript'; text: string; final: boolean }
+  | { type: 'transcript'; role: 'user' | 'model'; text: string; final: boolean; turnId?: string }
   | { type: 'audio'; data: string; sampleRate?: number }
   | { type: 'speaking'; speaking: boolean }
-  | { type: 'error'; message: string; fallback?: string };
+  | { type: 'interrupted' }
+  | { type: 'turn-complete' }
+  | { type: 'status'; message: string }
+  | { type: 'ended'; reason?: string }
+  | { type: 'error'; code?: string; message: string; fallback?: string };
 
 export interface LiveCallCallbacks {
   onState(state: LiveCallState, detail?: string): void;
-  onUserTranscript(text: string, final: boolean): void;
-  onAssistantTranscript(text: string, final: boolean): void;
+  onUserTranscript(text: string, final: boolean, turnId?: string): void;
+  onAssistantTranscript(text: string, final: boolean, turnId?: string): void;
   /** Mic level 0..1, throttled (~10 Hz) — drives the waveform. */
   onLevel(level: number): void;
   /** fallbackToPushToTalk is true for every setup/connect failure: the
@@ -97,6 +122,9 @@ export interface LiveCallOptions {
   socketFactory?: (url: string) => WebSocket;
   /** Test override for window.location.origin (defaults to the page origin). */
   origin?: string;
+  /** Audit A20 H34: the active chat session — threaded onto the WS URL
+   * as ?conversationId= so the call records into the open chat. */
+  conversationId?: string;
   maxAttempts?: number;
   setupTimeoutMs?: number;
   wakeDelaysMs?: readonly number[];
@@ -135,7 +163,9 @@ function asNumber(value: unknown): number | undefined {
 }
 
 /** Parse one server WS message. Returns null for anything malformed — a bad
- * frame never crashes the call, it is dropped. */
+ * frame never crashes the call, it is dropped. Audit A20 L87: an audio
+ * frame whose sample rate is outside 8000–48000 Hz is dropped too — a
+ * bad rate used to wedge PcmPlayer permanently (see voiceAudio.ts). */
 export function parseLiveServerMessage(data: unknown): LiveServerMessage | null {
   if (typeof data === 'string') {
     let parsed: unknown;
@@ -149,16 +179,21 @@ export function parseLiveServerMessage(data: unknown): LiveServerMessage | null 
   if (!isRecord(data)) return null;
   const type = asString(data.type);
   if (type === 'ready') return { type: 'ready' };
-  if (type === 'user_transcript' || type === 'assistant_transcript') {
+  if (type === 'transcript') {
+    const role = asString(data.role);
     const text = asString(data.text);
     const final = asBoolean(data.final);
-    if (text === undefined || final === undefined) return null;
-    return { type, text, final };
+    if ((role !== 'user' && role !== 'model') || text === undefined || final === undefined) return null;
+    const turnId = asString(data.turnId);
+    return turnId === undefined
+      ? { type: 'transcript', role, text, final }
+      : { type: 'transcript', role, text, final, turnId };
   }
   if (type === 'audio') {
     const audio = asString(data.data);
     if (audio === undefined) return null;
     const sampleRate = asNumber(data.sampleRate);
+    if (sampleRate !== undefined && (sampleRate < 8000 || sampleRate > 48000)) return null;
     return sampleRate === undefined
       ? { type: 'audio', data: audio }
       : { type: 'audio', data: audio, sampleRate };
@@ -168,24 +203,42 @@ export function parseLiveServerMessage(data: unknown): LiveServerMessage | null 
     if (speaking === undefined) return null;
     return { type: 'speaking', speaking };
   }
+  if (type === 'interrupted') return { type: 'interrupted' };
+  if (type === 'turn-complete') return { type: 'turn-complete' };
+  if (type === 'status') {
+    const message = asString(data.message);
+    if (message === undefined) return null;
+    return { type: 'status', message };
+  }
+  if (type === 'ended') {
+    const reason = asString(data.reason);
+    return reason === undefined ? { type: 'ended' } : { type: 'ended', reason };
+  }
   if (type === 'error') {
     const message = asString(data.message);
     if (message === undefined) return null;
+    const code = asString(data.code);
     const fallback = asString(data.fallback);
-    return fallback === undefined
-      ? { type: 'error', message }
-      : { type: 'error', message, fallback };
+    return {
+      type: 'error',
+      ...(code !== undefined ? { code } : {}),
+      message,
+      ...(fallback !== undefined ? { fallback } : {}),
+    };
   }
   return null;
 }
 
 /** WS URL for the live proxy: same origin, ws(s) scheme. The server-lock
  * token is appended ONCE at connect when one is stored (paired cookie is
- * the primary auth). Callers must never log the returned URL. */
-export function buildLiveWsUrl(origin: string, token: string): string {
+ * the primary auth). Callers must never log the returned URL. Audit A20
+ * H34: the active chat's conversationId rides on the URL so the call
+ * records into the open chat (the server binds it to the caller). */
+export function buildLiveWsUrl(origin: string, token: string, conversationId?: string): string {
   const wsOrigin = origin.replace(/^http/, 'ws');
   const url = new URL(LIVE_WS_PATH, wsOrigin);
   if (token) url.searchParams.set('token', token);
+  if (conversationId) url.searchParams.set('conversationId', conversationId);
   return url.toString();
 }
 
@@ -196,6 +249,7 @@ export class LiveCallClient {
   private readonly audio: LiveCallAudio | null;
   private readonly socketFactory: (url: string) => WebSocket;
   private readonly origin: string;
+  private readonly conversationId?: string;
   private readonly maxAttempts: number;
   private readonly setupTimeoutMs: number;
   private readonly wakeDelaysMs: readonly number[];
@@ -206,6 +260,9 @@ export class LiveCallClient {
   private audioImpl: LiveCallAudio | null = null;
   private muted = false;
   private ended = false;
+  /** Audit A20 M78: set when the server rejects the session as pool-full
+   * before `ready` — start() then fails fast instead of wake-retrying. */
+  private poolFullMessage: string | null = null;
   private watchdog: ReturnType<typeof setTimeout> | null = null;
   private frameQueue: Int16Array[] = [];
   private frameQueued = 0;
@@ -216,6 +273,7 @@ export class LiveCallClient {
     this.socketFactory = options.socketFactory ?? ((url: string) => new WebSocket(url));
     this.origin = options.origin ??
       (typeof window !== 'undefined' ? window.location.origin : 'http://localhost');
+    this.conversationId = options.conversationId;
     this.maxAttempts = options.maxAttempts ?? LIVE_MAX_ATTEMPTS;
     this.setupTimeoutMs = options.setupTimeoutMs ?? LIVE_SETUP_TIMEOUT_MS;
     this.wakeDelaysMs = options.wakeDelaysMs ?? LIVE_WAKE_RETRY_DELAYS_MS;
@@ -243,25 +301,14 @@ export class LiveCallClient {
     if (this.state !== 'idle' && this.state !== 'error') return false;
     this.ended = false;
     this.muted = false;
+    this.poolFullMessage = null;
     this.setState('connecting');
 
     // Mic first: a denied/unavailable mic fails fast, before burning a
     // WS attempt (and the permission prompt follows the user's tap).
     const audio = this.audio ?? new BrowserLiveCallAudio();
     this.audioImpl = audio;
-    try {
-      await audio.startMic(
-        (pcm) => { this.onMicFrame(pcm); },
-        (level) => { this.onMicLevel(level); },
-      );
-    } catch (err) {
-      const message = err instanceof Error && err.message === 'MIC_DENIED'
-        ? LIVE_MIC_DENIED_MESSAGE
-        : LIVE_MIC_UNAVAILABLE_MESSAGE;
-      this.cleanupAudio();
-      this.fail(message);
-      return false;
-    }
+    if (!(await this.startMic(audio))) return false;
 
     for (let attempt = 1; attempt <= this.maxAttempts; attempt += 1) {
       if (this.isEnded()) {
@@ -279,8 +326,21 @@ export class LiveCallClient {
         this.setState('idle');
         return false;
       }
+      // Audit A20 M78: a full pool can never succeed until someone hangs
+      // up — fail fast with the server's message instead of burning the
+      // wake-retry sleeps telling the user the service is waking up.
+      if (this.poolFullMessage) {
+        this.cleanupAudio();
+        this.fail(this.poolFullMessage);
+        return false;
+      }
       if (attempt < this.maxAttempts) {
         // Worker may be asleep on Render Free — wait, then retry.
+        // Audit A20 L91: the mic stays hot through the 5s/15s/30s waits
+        // with no call in existence — stop it for the wait and restart
+        // it before the next attempt (permission is already granted, so
+        // no second prompt).
+        audio.stopMic();
         this.setState('waking', LIVE_WAKING_MESSAGE);
         const delay = this.wakeDelaysMs[attempt - 1] ?? 5000;
         await this.sleepFn(delay);
@@ -289,12 +349,32 @@ export class LiveCallClient {
           this.setState('idle');
           return false;
         }
+        if (!(await this.startMic(audio))) return false;
         this.setState('connecting');
       }
     }
     this.cleanupAudio();
     this.fail(LIVE_CONNECT_FAILED_MESSAGE);
     return false;
+  }
+
+  /** Open the mic (fail-fast on denied/unavailable, with a plain message).
+   * Returns false when the mic could not start (error already reported). */
+  private async startMic(audio: LiveCallAudio): Promise<boolean> {
+    try {
+      await audio.startMic(
+        (pcm) => { this.onMicFrame(pcm); },
+        (level) => { this.onMicLevel(level); },
+      );
+      return true;
+    } catch (err) {
+      const message = err instanceof Error && err.message === 'MIC_DENIED'
+        ? LIVE_MIC_DENIED_MESSAGE
+        : LIVE_MIC_UNAVAILABLE_MESSAGE;
+      this.cleanupAudio();
+      this.fail(message);
+      return false;
+    }
   }
 
   /** End the call from any state. Idempotent: safe to call twice, from
@@ -332,7 +412,7 @@ export class LiveCallClient {
    * any close/error/timeout before it. The 20 s watchdog bounds the wait. */
   private connectOnce(): Promise<boolean> {
     return new Promise<boolean>((resolve) => {
-      const url = buildLiveWsUrl(this.origin, getServerToken());
+      const url = buildLiveWsUrl(this.origin, getServerToken(), this.conversationId);
       let socket: LiveSocket;
       try {
         socket = this.socketFactory(url);
@@ -350,7 +430,14 @@ export class LiveCallClient {
         resolve(ok);
       };
       this.watchdog = setTimeout(() => { settle(false); }, this.setupTimeoutMs);
-      socket.onopen = () => { /* wait for the server's `ready` */ };
+      socket.onopen = () => {
+        // Audit A20 H34 (belt-and-braces): the conversation id rides the
+        // URL, and is also sent as the first config message — the server
+        // binds either to the caller's pairing.
+        if (this.conversationId) {
+          this.sendMessage({ type: 'config', conversationId: this.conversationId });
+        }
+      };
       socket.onmessage = (ev: MessageEvent) => {
         const raw: unknown = ev.data;
         const msg = parseLiveServerMessage(raw);
@@ -363,7 +450,11 @@ export class LiveCallClient {
           return;
         }
         if (msg.type === 'error') {
-          // Server rejected the session before it opened (e.g. pool full).
+          // Server rejected the session before it opened. A full pool
+          // (audit A20 M78) must fail fast — remember it for start().
+          if (msg.code === 'pool-full') {
+            this.poolFullMessage = msg.message || LIVE_POOL_FULL_MESSAGE;
+          }
           this.closeSocket();
           settle(false);
           return;
@@ -379,12 +470,9 @@ export class LiveCallClient {
     const raw: unknown = ev.data;
     const msg = parseLiveServerMessage(raw);
     if (!msg) return;
-    if (msg.type === 'user_transcript') {
-      this.callbacks.onUserTranscript(msg.text, msg.final);
-      return;
-    }
-    if (msg.type === 'assistant_transcript') {
-      this.callbacks.onAssistantTranscript(msg.text, msg.final);
+    if (msg.type === 'transcript') {
+      if (msg.role === 'user') this.callbacks.onUserTranscript(msg.text, msg.final, msg.turnId);
+      else this.callbacks.onAssistantTranscript(msg.text, msg.final, msg.turnId);
       return;
     }
     if (msg.type === 'audio') {
@@ -398,6 +486,31 @@ export class LiveCallClient {
       if (this.state === 'listening' || this.state === 'speaking') {
         this.setState(msg.speaking ? 'speaking' : 'listening');
       }
+      return;
+    }
+    if (msg.type === 'interrupted') {
+      // Server-side barge-in (audit A20 C3): the model was cut off — stop
+      // playback now instead of letting queued audio play over the user.
+      this.audioImpl?.stopPlayback();
+      if (this.state === 'speaking' || this.state === 'listening') {
+        this.setState('listening');
+      }
+      return;
+    }
+    if (msg.type === 'turn-complete') {
+      if (this.state === 'speaking') this.setState('listening');
+      return;
+    }
+    if (msg.type === 'status') {
+      // Server notice (e.g. wake-retry) — surface it as state detail
+      // without changing the state.
+      this.callbacks.onState(this.state, msg.message);
+      return;
+    }
+    if (msg.type === 'ended') {
+      const message = msg.reason ? `The live call ended (${msg.reason}).` : LIVE_ENDED_MESSAGE;
+      this.end();
+      this.fail(message);
       return;
     }
     if (msg.type === 'error') {
