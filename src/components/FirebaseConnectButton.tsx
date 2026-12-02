@@ -10,6 +10,7 @@
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { Flame, X, Loader2, AlertCircle, LogOut, CloudUpload } from 'lucide-react';
+import { useModalKeyboard } from '../lib/useModalKeyboard';
 
 interface FirebaseConnectionState {
   connected: boolean;
@@ -36,6 +37,10 @@ export const FirebaseConnectButton: React.FC = () => {
   const [text, setText] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // R2 S05 M-B: Escape-to-close + focus into the dialog on open + focus
+  // return on close (fallback: the More button, when the trigger is
+  // hidden inside the closed phone menu at close time).
+  const { dialogRef, triggerRef } = useModalKeyboard(open, () => { setOpen(false); }, { fallbackFocusSelector: '[aria-label="More actions"]' });
 
   const refresh = async () => {
     try {
@@ -111,6 +116,7 @@ export const FirebaseConnectButton: React.FC = () => {
   return (
     <>
       <button
+        ref={triggerRef}
         onClick={() => { setOpen(true); setError(conn?.error ?? null); }}
         className={`flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-semibold transition-all border ${
           conn?.error ? 'border-rose-500/60' : 'border-slate-700'
@@ -125,10 +131,10 @@ export const FirebaseConnectButton: React.FC = () => {
           viewports. */}
       {open && createPortal(
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 overflow-y-auto" onClick={() => { setOpen(false); }}>
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5 max-h-[90vh] overflow-y-auto my-auto" onClick={(e) => { e.stopPropagation(); }}>
+          <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={-1} className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5 max-h-[90vh] overflow-y-auto my-auto" onClick={(e) => { e.stopPropagation(); }}>
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-white font-bold flex items-center gap-2"><Flame className="w-5 h-5 text-amber-400" /> Connect Firebase</h3>
-              <button onClick={() => { setOpen(false); }} className="text-slate-400 hover:text-white" aria-label="Close Firebase connect dialog"><X className="w-5 h-5" /></button>
+              <button data-modal-autofocus onClick={() => { setOpen(false); }} className="text-slate-400 hover:text-white" aria-label="Close Firebase connect dialog"><X className="w-5 h-5" /></button>
             </div>
             <p className="text-xs text-slate-400 mb-3 leading-relaxed">
               Paste your Firebase web config (Project settings → Your apps → Web app → firebaseConfig) or the whole google-services.json. It is validated + tested, then stored encrypted on the server. The API key is never shown or logged.

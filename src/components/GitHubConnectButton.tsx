@@ -10,6 +10,7 @@ import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { X, Loader2, AlertCircle, LogOut } from 'lucide-react';
 import { getServerToken, pairServerToken } from '../lib/serverAuth';
+import { useModalKeyboard } from '../lib/useModalKeyboard';
 
 interface Connection {
   connected: boolean;
@@ -65,6 +66,10 @@ export const GitHubConnectButton: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  // R2 S05 M-B: Escape-to-close + focus into the dialog on open + focus
+  // return on close (fallback: the More button, when the trigger is
+  // hidden inside the closed phone menu at close time).
+  const { dialogRef, triggerRef } = useModalKeyboard(open, () => { setOpen(false); }, { fallbackFocusSelector: '[aria-label="More actions"]' });
 
   const refresh = async (): Promise<void> => {
     try {
@@ -175,7 +180,7 @@ export const GitHubConnectButton: React.FC = () => {
             R1 S05 C1: portaled — the chip lives in the phone More menu,
             whose close hides its whole subtree. */}
         {notice && createPortal(
-          <span className="fixed bottom-4 right-4 z-50 px-3 py-2 bg-emerald-600 text-white text-xs rounded-xl shadow-lg" onClick={() => { setNotice(null); }}>
+          <span className="fixed bottom-24 right-4 z-50 px-3 py-2 bg-emerald-600 text-white text-xs rounded-xl shadow-lg" onClick={() => { setNotice(null); }}>
             {notice}
           </span>,
           document.body,
@@ -187,6 +192,7 @@ export const GitHubConnectButton: React.FC = () => {
   return (
     <>
       <button
+        ref={triggerRef}
         onClick={() => { setOpen(true); setError(null); }}
         className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-semibold transition-all border border-slate-700"
         title="Connect GitHub — one click, then every push is one click"
@@ -199,17 +205,17 @@ export const GitHubConnectButton: React.FC = () => {
           short viewports. The toast below is portaled too — it used to
           sit inside the dropdown and vanish with it. */}
       {notice && createPortal(
-        <span className="fixed bottom-4 right-4 z-50 px-3 py-2 bg-emerald-600 text-white text-xs rounded-xl shadow-lg" onClick={() => { setNotice(null); }}>
+        <span className="fixed bottom-24 right-4 z-50 px-3 py-2 bg-emerald-600 text-white text-xs rounded-xl shadow-lg" onClick={() => { setNotice(null); }}>
           {notice}
         </span>,
         document.body,
       )}
       {open && createPortal(
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 overflow-y-auto" onClick={() => { setOpen(false); }}>
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5 max-h-[90vh] overflow-y-auto my-auto" onClick={(e) => { e.stopPropagation(); }}>
+          <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={-1} className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5 max-h-[90vh] overflow-y-auto my-auto" onClick={(e) => { e.stopPropagation(); }}>
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-white font-bold flex items-center gap-2"><GithubIcon className="w-5 h-5" /> Connect GitHub</h3>
-              <button onClick={() => { setOpen(false); }} className="text-slate-400 hover:text-white" aria-label="Close GitHub connect dialog"><X className="w-5 h-5" /></button>
+              <button data-modal-autofocus onClick={() => { setOpen(false); }} className="text-slate-400 hover:text-white" aria-label="Close GitHub connect dialog"><X className="w-5 h-5" /></button>
             </div>
             <p className="text-xs text-slate-400 mb-4 leading-relaxed">
               One click to connect — after that, every push is one click. The token is stored encrypted on the server, never shown anywhere.
