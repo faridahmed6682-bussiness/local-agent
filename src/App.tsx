@@ -1467,6 +1467,7 @@ export default function App() {
               onClick={() => { setIsDrawerOpen(true); }}
               className="w-10 h-10 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white border border-slate-800 flex items-center justify-center transition-all shadow-sm focus:outline-none"
               title="Open Navigation Menu (মেনু খুলুন)"
+              aria-label="Open Navigation Menu (মেনু খুলুন)"
             >
               <Menu className="w-5 h-5" />
             </button>
@@ -1501,6 +1502,7 @@ export default function App() {
               onClick={() => void handleNewChat()}
               className="flex items-center gap-1.5 px-2 sm:px-3 py-1.5 text-xs font-semibold text-slate-300 hover:text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-all border border-slate-800 shrink-0"
               title="Start New Chat Session"
+              aria-label="Start New Chat Session"
             >
               <Plus className="w-3.5 h-3.5 text-indigo-400" />
               <span className="hidden sm:inline">New Chat</span>
@@ -1512,6 +1514,7 @@ export default function App() {
               onClick={() => { setShowSettingsModal(true); }}
               className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-100 bg-slate-900 hover:bg-slate-800 rounded-lg transition-all border border-indigo-500/40 hover:border-indigo-500 shadow-sm"
               title="Settings (সেটিংস: এপিআই সিক্রেটস ও গিটহাব)"
+              aria-label="Settings (সেটিংস: এপিআই সিক্রেটস ও গিটহাব)"
             >
               <Settings className="w-3.5 h-3.5 text-indigo-400" />
               <span className="hidden sm:inline">সেটিংস</span>
@@ -1528,6 +1531,7 @@ export default function App() {
               onClick={() => { setShowLogsModal(true); }}
               className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-rose-300 bg-slate-900 hover:bg-rose-950/40 rounded-lg transition-all border border-rose-500/30 hover:border-rose-500/60 shadow-sm"
               title="সিস্টেম সমস্যা ও এরর লগ"
+              aria-label="সিস্টেম সমস্যা ও এরর লগ"
             >
               <ScrollText className="w-3.5 h-3.5 text-rose-400" />
               <span className="hidden sm:inline">লগ</span>
@@ -1538,6 +1542,7 @@ export default function App() {
               onClick={() => { setShowCodePreview(!showCodePreview); }}
               className="flex items-center gap-1.5 px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-semibold transition-all shadow-lg shadow-indigo-600/20"
               title="Toggle Live Website Canvas Preview"
+              aria-label="Toggle Live Website Canvas Preview"
             >
               <Layout className="w-3.5 h-3.5" />
               <span>{showCodePreview ? 'Hide' : 'Preview'}</span>
@@ -1552,6 +1557,7 @@ export default function App() {
               onClick={() => { setDashboardOpen(true); }}
               className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-semibold transition-all border border-slate-700 shrink-0"
               title="Dashboard — Keys, Usage, Chain, Projects, Jobs"
+              aria-label="Dashboard — Keys, Usage, Chain, Projects, Jobs"
             >
               <LayoutDashboard className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Dashboard</span>
@@ -1854,6 +1860,7 @@ export default function App() {
                 onClick={() => { setFallbackMiniOpen(true); }}
                 className="w-full flex items-center gap-2 px-3 py-2 rounded-xl bg-slate-900/60 hover:bg-slate-900 border border-slate-800 text-xs text-slate-300 transition-colors cursor-pointer"
                 title="Show the live browser inside the chat"
+                aria-label="Show the live browser inside the chat"
               >
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse flex-shrink-0" />
                 <Globe className="w-3.5 h-3.5 text-slate-400 flex-shrink-0" />
@@ -1892,6 +1899,7 @@ export default function App() {
                   onClick={() => imageInputRef.current?.click()}
                   className="p-2 text-slate-400 hover:text-indigo-400 hover:bg-indigo-500/10 rounded-xl transition-all group/upload"
                   title="Upload File"
+                  aria-label="Upload File"
                 >
                   <Plus className="w-5 h-5 group-hover/upload:scale-110 transition-transform" />
                 </button>
@@ -1906,6 +1914,7 @@ export default function App() {
                         : "bg-indigo-600/20 text-indigo-400"
                     )}
                     title="Select Mode"
+                    aria-label="Select Mode"
                   >
                     {(activeMode as string) === 'coding' && <Code className="w-5 h-5" />}
                     {activeMode === 'image' && <ImageIcon className="w-5 h-5" />}
@@ -1980,6 +1989,7 @@ export default function App() {
                     onClick={() => { setAttachedImage(null); }}
                     className="absolute -top-1.5 -right-1.5 w-4 h-4 bg-rose-600 rounded-full flex items-center justify-center text-white"
                     title="Remove image"
+                    aria-label="Remove image"
                   >
                     <X className="w-3 h-3" />
                   </button>
@@ -2017,6 +2027,7 @@ export default function App() {
                 onClick={() => imageInputRef.current?.click()}
                 className="p-2.5 bg-slate-800 hover:bg-slate-700 rounded-xl transition-all flex items-center justify-center min-w-[44px]"
                 title="Upload a design/screenshot — the agent builds a site matching it"
+                aria-label="Upload a design/screenshot — the agent builds a site matching it"
               >
                 <ImagePlus className="w-5 h-5 text-white" />
               </button>
@@ -2137,6 +2148,7 @@ export default function App() {
                       disabled={isLoading}
                       className="px-2 py-1 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-300 text-[11px] font-semibold hover:bg-amber-500/20 disabled:opacity-50 transition-colors flex-shrink-0"
                       title="ক্যাশ বাইপাস করে মডেল দিয়ে নতুন করে বানান"
+                      aria-label="ক্যাশ বাইপাস করে মডেল দিয়ে নতুন করে বানান"
                     >
                       Rebuild anyway
                     </button>
@@ -2180,6 +2192,7 @@ export default function App() {
                       : "text-slate-400 hover:text-white hover:bg-slate-800"
                   )}
                   title="Desktop View (ডেস্কটপ ভিউ)"
+                  aria-label="Desktop View (ডেস্কটপ ভিউ)"
                 >
                   <Monitor className="w-4 h-4" />
                 </button>
@@ -2197,6 +2210,7 @@ export default function App() {
                       : "text-slate-400 hover:text-white hover:bg-slate-800"
                   )}
                   title="Mobile View (মোবাইল ভিউ)"
+                  aria-label="Mobile View (মোবাইল ভিউ)"
                 >
                   <Smartphone className="w-4 h-4" />
                 </button>
@@ -2214,6 +2228,7 @@ export default function App() {
                         : "text-slate-400 hover:text-white hover:bg-slate-800"
                     )}
                     title="Copy Source Code (কোড কপি)"
+                    aria-label="Copy Source Code (কোড কপি)"
                   >
                     {copiedCode ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
                   </button>
@@ -2224,6 +2239,7 @@ export default function App() {
                   onClick={() => { setPreviewKey(k => k + 1); }}
                   className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-all"
                   title="Reload Website Preview (রিফ্রেশ)"
+                  aria-label="Reload Website Preview (রিফ্রেশ)"
                 >
                   <RefreshCw className="w-4 h-4" />
                 </button>
@@ -2234,6 +2250,7 @@ export default function App() {
                     onClick={handleDownloadHtml}
                     className="p-1.5 rounded-lg text-slate-400 hover:text-emerald-400 hover:bg-slate-800 transition-all"
                     title="Download this Website HTML & PWA (ডাউনলোড)"
+                    aria-label="Download this Website HTML & PWA (ডাউনলোড)"
                   >
                     <Download className="w-4 h-4" />
                   </button>
@@ -2254,6 +2271,7 @@ export default function App() {
                   }}
                   className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-all"
                   title="Open Website in New Tab (নতুন ট্যাবে খুলুন)"
+                  aria-label="Open Website in New Tab (নতুন ট্যাবে খুলুন)"
                 >
                   <ExternalLink className="w-4 h-4" />
                 </button>
@@ -2263,6 +2281,7 @@ export default function App() {
                   onClick={() => { setShowCodePreview(false); }} 
                   className="p-1.5 hover:bg-slate-800 rounded-lg text-slate-400 hover:text-white transition-all ml-1"
                   title="Close Preview (প্রিভিউ বন্ধ করুন)"
+                  aria-label="Close Preview (প্রিভিউ বন্ধ করুন)"
                 >
                   <X className="w-4 h-4" />
                 </button>

@@ -42,12 +42,14 @@ import {
   X,
   History,
   Share2,
-  QrCode
+  QrCode,
+  Phone
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { motion, AnimatePresence } from 'motion/react';
 import { ActionHistoryAccordion } from './ActionHistoryAccordion';
+import { VoiceCall, type VoiceCallControl } from './VoiceCall';
 import { PWAInstallButton } from './PWAInstallButton';
 import { GitHubConnectButton } from './GitHubConnectButton';
 import { DeployButton } from './DeployButton';
@@ -271,6 +273,19 @@ interface GoogleAIStudioCoderViewProps {
   onActiveLiveBrowserTabChange?: (id: string | null) => void;
   // Stop the running agent turn (Stop button / Browser-tab "Take over").
   onStopTurn?: () => void;
+  // R1 S05 H2 — live voice call, wired into the main UI (same state the
+  // fallback view already owns in App.tsx: liveCallMode swaps the
+  // push-to-talk Mic for the live VoiceCall; liveCallActive makes Send
+  // act as Stop via App.handleSend; controlRef is shared with the
+  // fallback mount — only one mounts at a time, by mode).
+  liveCallMode?: boolean;
+  onLiveCallModeChange?: (enabled: boolean) => void;
+  liveCallActive?: boolean;
+  onLiveCallActiveChange?: (active: boolean) => void;
+  liveCallControlRef?: { current: VoiceCallControl | null };
+  onLiveCallUserTurn?: (text: string) => void;
+  onLiveCallAssistantTurn?: (text: string) => void;
+  liveCallDisabled?: boolean;
   // A background job running under this session (Jobs panel / queue_job).
   // The chat turn's isLoading is false while a job runs, so the Send
   // button must show Stop for this too — otherwise the work keeps running
@@ -377,6 +392,14 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   onActiveLiveBrowserTabChange,
   onStopTurn,
   isBackgroundJobRunning = false,
+  liveCallMode = false,
+  onLiveCallModeChange,
+  liveCallActive = false,
+  onLiveCallActiveChange,
+  liveCallControlRef,
+  onLiveCallUserTurn,
+  onLiveCallAssistantTurn,
+  liveCallDisabled = false,
 }) => {
   // Busy = a chat turn is streaming OR a background job is running under
   // this session. The Send button shows Stop for both; the streaming-only
@@ -1111,7 +1134,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   };
 
   return (
-    <div className="flex flex-col h-screen bg-[#131314] text-slate-100 font-sans overflow-hidden select-none">
+    <div className="flex flex-col h-screen bg-[#131314] text-slate-100 font-sans overflow-hidden">
       {/* Toast Notification */}
       <AnimatePresence>
         {checkpointToast && (
@@ -1134,6 +1157,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             onClick={onOpenDrawer}
             className="p-1.5 -ml-1 max-sm:min-h-10 max-sm:min-w-10 max-sm:p-2 text-slate-400 hover:text-white rounded-lg transition-colors cursor-pointer shrink-0 flex items-center justify-center"
             title="Menu"
+            aria-label="Menu"
           >
             <Menu className="w-5 h-5" />
           </button>
@@ -1182,6 +1206,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
               onClick={onOpenSecrets}
               className="flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-full text-[11px] font-medium bg-[#1e2024] hover:bg-[#282a30] text-slate-200 border border-slate-700/60 transition-colors cursor-pointer"
               title="Manage API Keys & Secrets"
+              aria-label="Manage API Keys & Secrets"
             >
               <Key className="w-3.5 h-3.5 text-amber-400" />
               <span className="hidden sm:inline">
@@ -1201,6 +1226,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
               onClick={onOpenLogs}
               className="flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-full text-[11px] font-medium bg-[#1e2024] hover:bg-rose-950/40 text-rose-300 border border-rose-500/30 transition-colors cursor-pointer"
               title="সিস্টেম সমস্যা ও এরর লগ"
+              aria-label="সিস্টেম সমস্যা ও এরর লগ"
             >
               <ScrollText className="w-3.5 h-3.5 text-rose-400" />
               <span className="hidden md:inline">লগ</span>
@@ -1228,6 +1254,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
               onClick={() => { setModeMenuOpen((v) => !v); }}
               className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1 rounded-full text-[11px] font-semibold bg-indigo-500/10 text-indigo-300 border border-indigo-500/25 hover:bg-indigo-500/20 transition-colors cursor-pointer"
               title="Switch Mode"
+              aria-label="Switch Mode"
             >
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
               <span className="hidden sm:inline">{activeMode === 'general' ? 'General Assistant' : activeMode === 'coding' ? 'Nexus Coder' : activeMode}</span>
@@ -1273,6 +1300,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             onClick={handleNewChat}
             className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800/80 rounded-lg transition-colors cursor-pointer shrink-0"
             title="New Chat (+)"
+            aria-label="New Chat (+)"
           >
             <Plus className="w-5 h-5" />
           </button>
@@ -1285,6 +1313,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
               onClick={onOpenDashboard}
               className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800/80 rounded-lg transition-colors cursor-pointer shrink-0"
               title="Dashboard — Keys, Usage, Chain, Projects, Jobs"
+              aria-label="Dashboard — Keys, Usage, Chain, Projects, Jobs"
             >
               <LayoutDashboard className="w-5 h-5" />
             </button>
@@ -1299,7 +1328,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
           grey/idle when no run is active. */}
       {(showTeamPanel || teamStatuses.length > 0) && (
         <div className="px-4 pt-2 pb-1 border-b border-slate-800/60 bg-[#131314] flex-shrink-0">
-          <div className="max-w-2xl mx-auto w-full flex items-center gap-2">
+          <div className="max-w-2xl xl:max-w-4xl mx-auto w-full flex items-center gap-2">
             <span className="text-[10px] font-bold uppercase tracking-widest text-slate-500 flex-shrink-0">Team</span>
             <TeamStatus statuses={teamStatuses} />
           </div>
@@ -1311,11 +1340,13 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         {/* --- TAB 1: CHAT VIEW --- */}
         {activeCoderTab === 'chat' && (
           <div className="flex-1 flex flex-col h-full overflow-hidden">
-            {/* Conversation Messages */}
-            <div className="flex-1 overflow-y-auto px-4 py-5 space-y-6 scrollbar-thin scrollbar-thumb-slate-800">
+            {/* Conversation Messages — R1 S05 L1: select-text so chat
+                text can be long-pressed and copied on phones (the root
+                used to be select-none). */}
+            <div className="flex-1 overflow-y-auto px-4 py-5 space-y-6 scrollbar-thin scrollbar-thumb-slate-800 select-text">
               {/* Empty State / Starter Templates */}
               {messages.length === 0 && (
-                <div className="h-full flex flex-col items-center justify-center max-w-2xl mx-auto py-6 text-center">
+                <div className="h-full flex flex-col items-center justify-center max-w-2xl xl:max-w-4xl mx-auto py-6 text-center">
                   <div className="w-14 h-14 bg-gradient-to-tr from-sky-500/20 to-indigo-500/20 border border-sky-500/30 rounded-2xl flex items-center justify-center mb-4 text-sky-400 shadow-xl">
                     <Sparkles className="w-7 h-7" />
                   </div>
@@ -1369,7 +1400,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 const hasHtmlUpdate = msgFiles.some((f) => f.endsWith('.html'));
 
                 return (
-                  <div key={i} className="max-w-2xl mx-auto w-full space-y-2">
+                  <div key={i} className="max-w-2xl xl:max-w-4xl mx-auto w-full space-y-2">
                     {!isUser ? (
                       /* Model Message matching Google AI Studio screenshot */
                       <div className="space-y-2">
@@ -1419,6 +1450,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                               onClick={() => void handleCheckpoint()}
                               className="inline-flex items-center gap-1.5 hover:text-white transition-colors cursor-pointer"
                               title="Save Checkpoint"
+                              aria-label="Save Checkpoint"
                             >
                               <Flag className="w-3.5 h-3.5 text-slate-400" />
                               <span>Checkpoint</span>
@@ -1431,6 +1463,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                                 onClick={() => void handleRestoreCheckpoint()}
                                 className="inline-flex items-center gap-1.5 hover:text-white transition-colors cursor-pointer"
                                 title="Restore the saved checkpoint (chat, HTML, files, steps)"
+                                aria-label="Restore the saved checkpoint (chat, HTML, files, steps)"
                               >
                                 <RotateCcw className="w-3.5 h-3.5 text-slate-400" />
                                 <span>Restore</span>
@@ -1447,6 +1480,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                               }}
                               className="p-1 hover:text-white transition-colors cursor-pointer"
                               title="Copy"
+                              aria-label="Copy"
                             >
                               <Copy className="w-4 h-4" />
                             </button>
@@ -1454,6 +1488,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                               onClick={handleRedoRetry}
                               className="p-1 hover:text-white transition-colors cursor-pointer"
                               title="Redo / Retry — resend your last message"
+                              aria-label="Redo / Retry — resend your last message"
                             >
                               <RotateCcw className="w-4 h-4" />
                             </button>
@@ -1474,7 +1509,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
               {/* Real-time Execution Card before first text chunk arrives */}
               {isLoading && messages[messages.length - 1]?.role !== 'model' && (
-                <div className="max-w-2xl mx-auto w-full space-y-3 pt-2">
+                <div className="max-w-2xl xl:max-w-4xl mx-auto w-full space-y-3 pt-2">
                   <ActionHistoryAccordion
                     steps={actionSteps}
                     modifiedFiles={modifiedFiles}
@@ -1488,7 +1523,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
               {/* Error box */}
               {error && (
-                <div className="max-w-2xl mx-auto w-full p-3.5 bg-rose-500/10 border border-rose-500/25 rounded-2xl text-rose-300 text-xs flex flex-wrap items-center justify-between gap-2.5 shadow-lg">
+                <div className="max-w-2xl xl:max-w-4xl mx-auto w-full p-3.5 bg-rose-500/10 border border-rose-500/25 rounded-2xl text-rose-300 text-xs flex flex-wrap items-center justify-between gap-2.5 shadow-lg">
                   <div className="flex-1 whitespace-pre-wrap leading-relaxed">{error}</div>
                   <div className="flex items-center gap-2 flex-shrink-0">
                     {onAnalyzeError && (
@@ -1521,7 +1556,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 Docked above the input so the input is never crowded. */}
             {activeLiveBrowserTab && miniBrowserOpen && (
               <div className="px-3 sm:px-4 pt-2 pb-1 bg-[#131314] flex-shrink-0">
-                <div className="max-w-2xl mx-auto">
+                <div className="max-w-2xl xl:max-w-4xl mx-auto">
                   <LiveBrowserPanel
                     variant="mini"
                     tabs={liveBrowserTabs}
@@ -1538,11 +1573,12 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             )}
             {activeLiveBrowserTab && !miniBrowserOpen && (
               <div className="px-3 sm:px-4 pt-2 pb-1 bg-[#131314] flex-shrink-0">
-                <div className="max-w-2xl mx-auto">
+                <div className="max-w-2xl xl:max-w-4xl mx-auto">
                   <button
                     onClick={() => { setMiniBrowserOpen(true); }}
                     className="w-full flex items-center gap-2 px-3 py-2 rounded-xl bg-[#1e2024] hover:bg-[#25272c] border border-slate-800 text-xs text-slate-300 transition-colors cursor-pointer"
                     title="Show the live browser inside the chat"
+                    aria-label="Show the live browser inside the chat"
                   >
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse flex-shrink-0" />
                     <Globe className="w-3.5 h-3.5 text-slate-400 flex-shrink-0" />
@@ -1562,7 +1598,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 with a real key. */}
             {isLoading && (
               <div className="px-4 pt-2 flex-shrink-0">
-                <div className="max-w-2xl mx-auto flex items-center gap-2 text-xs text-slate-400">
+                <div className="max-w-2xl xl:max-w-4xl mx-auto flex items-center gap-2 text-xs text-slate-400">
                   <span className="w-2 h-2 rounded-full bg-indigo-500 animate-pulse flex-shrink-0" />
                   <span className="truncate font-mono">{actionLog || 'Thinking & Executing Tools...'}</span>
                 </div>
@@ -1571,7 +1607,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
             {/* Input Card Container matching screenshot */}
             <div className="px-4 py-3 bg-[#131314] flex-shrink-0">
-              <div className="max-w-2xl mx-auto bg-[#1e2024] border border-slate-700/60 rounded-3xl p-3 shadow-2xl flex flex-col gap-2">
+              <div className="max-w-2xl xl:max-w-4xl mx-auto bg-[#1e2024] border border-slate-700/60 rounded-3xl p-3 shadow-2xl flex flex-col gap-2">
                 <textarea
                   ref={chatInputRef}
                   value={input}
@@ -1594,6 +1630,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                       onClick={onOpenTools}
                       className="p-1.5 text-slate-400 hover:text-white rounded-full hover:bg-slate-800 transition-colors cursor-pointer"
                       title="Coding Tools, Sandbox & Skills"
+                      aria-label="Coding Tools, Sandbox & Skills"
                     >
                       <PlusCircle className="w-5 h-5" />
                     </button>
@@ -1616,6 +1653,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                             : "bg-[#27282d] hover:bg-[#2f3137] border-slate-700/80 text-slate-300"
                         )}
                         title="System Instructions, Developer Persona & Output Format"
+                        aria-label="System Instructions, Developer Persona & Output Format"
                       >
                         <SlidersHorizontal className="w-3.5 h-3.5" />
                         <span className="hidden sm:inline">
@@ -1695,6 +1733,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                             : "bg-[#27282d] hover:bg-[#2f3137] border-slate-700/80 text-slate-400"
                         )}
                         title="Multi-Agent Orchestration (Architect → Executor → Reviewer) — টিম প্যানেল খুলুন"
+                        aria-label="Multi-Agent Orchestration (Architect → Executor → Reviewer) — টিম প্যানেল খুলুন"
                       >
                         <Bot className="w-3.5 h-3.5" />
                         <span className="hidden sm:inline">Multi-Agent</span>
@@ -1744,41 +1783,72 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                       )}
                     </div>
 
-                    {/* Mic speech recognition button */}
+                    {/* Voice: live call in the main UI (R1 S05 H2) — the
+                        same VoiceCall the fallback view mounts, with the
+                        same wake-retry / barge-in / mute / Send-as-Stop
+                        stack. The Phone button toggles live mode; the Mic
+                        stays as push-to-talk dictation when live is off. */}
+                    {liveCallMode ? (
+                      <VoiceCall
+                        disabled={liveCallDisabled}
+                        onUserTurn={(text) => { onLiveCallUserTurn?.(text); }}
+                        onAssistantTurn={(text) => { onLiveCallAssistantTurn?.(text); }}
+                        onActiveChange={(active) => { onLiveCallActiveChange?.(active); }}
+                        onRequestPushToTalk={() => { onLiveCallModeChange?.(false); }}
+                        controlRef={liveCallControlRef}
+                      />
+                    ) : (
+                      <button
+                        onClick={handleVoiceInput}
+                        className={cn(
+                          "p-2 rounded-full transition-colors",
+                          isListening ? "bg-red-500/20 text-red-400 animate-pulse" : "text-slate-400 hover:text-white hover:bg-slate-800"
+                        )}
+                        title="Voice Input (ভয়েস টাইপিং)"
+                        aria-label="Voice input — dictate a message"
+                      >
+                        <Mic className="w-4 h-4" />
+                      </button>
+                    )}
                     <button
-                      onClick={handleVoiceInput}
+                      onClick={() => { onLiveCallModeChange?.(!liveCallMode); }}
+                      disabled={liveCallActive}
                       className={cn(
-                        "p-2 rounded-full transition-colors",
-                        isListening ? "bg-red-500/20 text-red-400 animate-pulse" : "text-slate-400 hover:text-white hover:bg-slate-800"
+                        "p-2 rounded-full transition-colors disabled:opacity-50",
+                        liveCallMode ? "bg-emerald-600/20 text-emerald-400" : "text-slate-400 hover:text-white hover:bg-slate-800"
                       )}
-                      title="Voice Input (ভয়েস টাইপিং)"
+                      title={liveCallMode ? 'Live call mode — tap to switch back to push-to-talk' : 'Live voice call — tap to switch to live mode'}
+                      aria-label={liveCallMode ? 'Switch back to push-to-talk voice input' : 'Switch to live voice call'}
                     >
-                      <Mic className="w-4 h-4" />
+                      <Phone className="w-4 h-4" />
                     </button>
 
                     {/* Circular Send / Stop button — Stop while ANY work
-                        runs (chat turn or background job); clicking it
-                        stops the work and never sends the input text.
+                        runs (chat turn or background job) or while a live
+                        call is active (Send-as-Stop, R1 S05 H2 — App's
+                        handleSend ends the call first); clicking it stops
+                        the work and never sends the input text.
                         C-MED-7: disabled during cooldown (like the fallback
                         view) and shows the remaining seconds on the button. */}
                     <button
                       onClick={() => { handleSend(); }}
-                      disabled={(!isBusy && !input.trim()) || cooldown > 0}
+                      disabled={(!isBusy && !liveCallActive && !input.trim()) || cooldown > 0}
                       className={cn(
                         "w-8 h-8 rounded-full flex items-center justify-center transition-all",
                         cooldown > 0
                           ? "bg-slate-800 text-slate-400 cursor-not-allowed"
-                          : isBusy
+                          : isBusy || liveCallActive
                             ? "bg-slate-800 text-white hover:bg-slate-700"
                             : input.trim()
                               ? "bg-white text-slate-900 hover:bg-slate-200 shadow-md cursor-pointer"
                               : "bg-slate-800 text-slate-500 cursor-not-allowed"
                       )}
-                      title={cooldown > 0 ? `Wait ${String(cooldown)}s — rate limit cooldown` : isBusy ? "Stop" : "Send"}
+                      title={cooldown > 0 ? `Wait ${String(cooldown)}s — rate limit cooldown` : isBusy || liveCallActive ? "Stop" : "Send"}
+                      aria-label={cooldown > 0 ? `Wait ${String(cooldown)} seconds — rate limit cooldown` : isBusy || liveCallActive ? "Stop" : "Send message"}
                     >
                       {cooldown > 0 ? (
                         <span className="text-[11px] font-bold">{cooldown}s</span>
-                      ) : isBusy ? (
+                      ) : isBusy || liveCallActive ? (
                         <Square className="w-3.5 h-3.5 fill-current" />
                       ) : (
                         <ArrowUp className="w-4 h-4 stroke-[2.5]" />
@@ -1822,6 +1892,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     previewDevice === 'desktop' ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white"
                   )}
                   title="Desktop View"
+                  aria-label="Desktop View"
                 >
                   <Monitor className="w-4 h-4" />
                 </button>
@@ -1832,6 +1903,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     previewDevice === 'mobile' ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white"
                   )}
                   title="Mobile View"
+                  aria-label="Mobile View"
                 >
                   <Smartphone className="w-4 h-4" />
                 </button>
@@ -1863,6 +1935,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   onClick={() => { setPreviewKey(k => k + 1); }}
                   className="p-1.5 text-slate-400 hover:text-white rounded-lg transition-colors"
                   title="Reload"
+                  aria-label="Reload"
                 >
                   <RefreshCw className="w-4 h-4" />
                 </button>
@@ -1873,6 +1946,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     onClick={handleCopyCode}
                     className="p-1.5 text-slate-400 hover:text-emerald-400 rounded-lg transition-colors"
                     title="Copy HTML"
+                    aria-label="Copy HTML"
                   >
                     {copiedCode ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
                   </button>
@@ -1884,6 +1958,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     onClick={handleDownloadHtml}
                     className="p-1.5 text-slate-400 hover:text-emerald-400 rounded-lg transition-colors"
                     title="Download HTML & PWA"
+                    aria-label="Download HTML & PWA"
                   >
                     <Download className="w-4 h-4" />
                   </button>
@@ -1904,6 +1979,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   }}
                   className="p-1.5 text-slate-400 hover:text-white rounded-lg transition-colors"
                   title="Open in New Tab"
+                  aria-label="Open in New Tab"
                 >
                   <ExternalLink className="w-4 h-4" />
                 </button>
@@ -1919,6 +1995,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     shareOpen ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white"
                   )}
                   title="প্রিভিউ শেয়ার করুন / QR কোড"
+                  aria-label="প্রিভিউ শেয়ার করুন / QR কোড"
                 >
                   <Share2 className="w-4 h-4" />
                 </button>
@@ -1940,6 +2017,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                       onClick={() => { setShareOpen(false); }}
                       className="p-1 text-slate-400 hover:text-white rounded-lg cursor-pointer"
                       title="বন্ধ করুন"
+                      aria-label="বন্ধ করুন"
                     >
                       <X className="w-4 h-4" />
                     </button>
@@ -2020,6 +2098,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     onClick={() => { setPreviewErrors([]); }}
                     className="p-1 text-rose-300 hover:text-white rounded-md cursor-pointer"
                     title="Dismiss error"
+                    aria-label="Dismiss error"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
@@ -2044,9 +2123,14 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
               </div>
             )}
 
-            {/* Frame Body */}
+            {/* Frame Body — R1 S05 H1: the mobile frame is 375px + 16px
+                border = 391px; the old `justify-center` pushed its left
+                edge off-screen at 360px with no way to scroll to it.
+                `m-auto` on the child is safe centring (centres when it
+                fits, scrolls from both edges when it overflows) and
+                `max-w-full` caps the frame to the container width. */}
             <div className={cn(
-              "flex-1 overflow-auto flex items-center justify-center",
+              "flex-1 overflow-auto flex",
               previewDevice === 'mobile' ? "bg-slate-900/60 p-4" : "bg-white"
             )}>
               {noProjectYet ? (
@@ -2060,7 +2144,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   </p>
                 </div>
               ) : previewDevice === 'mobile' ? (
-                <div className="w-[375px] h-[700px] rounded-[36px] border-[8px] border-slate-700 bg-white shadow-2xl flex flex-col overflow-hidden relative">
+                <div className="w-[375px] max-w-full m-auto h-[700px] rounded-[36px] border-[8px] border-slate-700 bg-white shadow-2xl flex flex-col overflow-hidden relative shrink-0">
                   <div className="absolute top-0 left-1/2 -translate-x-1/2 w-28 h-4 bg-slate-700 rounded-b-xl z-30 flex items-center justify-center">
                     <div className="w-10 h-1 bg-slate-600 rounded-full" />
                   </div>
@@ -2128,6 +2212,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 onClick={handleDownloadZip}
                 className="inline-flex items-center gap-1.5 px-3 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-semibold transition-all shadow-sm"
                 title="Download Entire Project (ZIP)"
+                aria-label="Download Entire Project (ZIP)"
               >
                 <FolderArchive className="w-3.5 h-3.5" />
                 <span>Download All (ZIP)</span>
@@ -2204,6 +2289,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     onClick={() => { if (currentSessionId) void loadVersions(currentSessionId); }}
                     className="text-[10px] text-slate-400 hover:text-slate-200 flex items-center gap-1 cursor-pointer"
                     title="ভার্সন তালিকা রিফ্রেশ করুন"
+                    aria-label="ভার্সন তালিকা রিফ্রেশ করুন"
                   >
                     <RefreshCw className="w-3 h-3" />
                     <span>রিফ্রেশ</span>
@@ -2246,6 +2332,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                           disabled={restoringVersionId !== null}
                           className="flex-shrink-0 px-2.5 py-1.5 bg-amber-600 hover:bg-amber-500 disabled:bg-slate-700 disabled:text-slate-500 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer"
                           title="এই ভার্সনে প্রজেক্ট ফিরিয়ে আনুন"
+                          aria-label="এই ভার্সনে প্রজেক্ট ফিরিয়ে আনুন"
                         >
                           <RotateCcw className="w-3 h-3" />
                           <span>{restoringVersionId === v.id ? 'ফেরানো হচ্ছে…' : 'ফেরান'}</span>
@@ -2270,6 +2357,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     onClick={() => { if (currentSessionId) void loadCheckpointHistory(currentSessionId); }}
                     className="text-[10px] text-slate-400 hover:text-slate-200 flex items-center gap-1 cursor-pointer"
                     title="চেকপয়েন্ট ইতিহাস রিফ্রেশ করুন"
+                    aria-label="চেকপয়েন্ট ইতিহাস রিফ্রেশ করুন"
                   >
                     <RefreshCw className="w-3 h-3" />
                     <span>রিফ্রেশ</span>
@@ -2302,6 +2390,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                           onClick={() => { handleRestoreHistoryEntry(entry); }}
                           className="flex-shrink-0 px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer"
                           title="এই চেকপয়েন্টে ফিরে যান (চ্যাট, HTML, ফাইল)"
+                          aria-label="এই চেকপয়েন্টে ফিরে যান (চ্যাট, HTML, ফাইল)"
                         >
                           <RotateCcw className="w-3 h-3" />
                           <span>ফেরান</span>
@@ -2310,6 +2399,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                           onClick={() => { void handleDeleteHistoryEntry(entry); }}
                           className="flex-shrink-0 p-1.5 text-slate-500 hover:text-rose-300 rounded-lg transition-colors cursor-pointer"
                           title="এই চেকপয়েন্ট মুছুন"
+                          aria-label="এই চেকপয়েন্ট মুছুন"
                         >
                           <X className="w-3.5 h-3.5" />
                         </button>
@@ -2431,6 +2521,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
           }}
           className="p-1.5 sm:p-2 text-slate-400 hover:text-white rounded-lg transition-colors cursor-pointer"
           title="Back"
+          aria-label="Back"
         >
           <ArrowLeft className="w-5 h-5" />
         </button>
@@ -2487,6 +2578,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 : "text-slate-400 hover:text-slate-200"
             )}
             title="Browser"
+            aria-label="Browser"
           >
             <Globe className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">Browser</span>
@@ -2501,6 +2593,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
           onClick={onOpenDrawer}
           className="p-1.5 sm:p-2 text-slate-400 hover:text-white rounded-lg transition-colors cursor-pointer"
           title="More Options"
+          aria-label="More Options"
         >
           <MoreHorizontal className="w-5 h-5" />
         </button>
