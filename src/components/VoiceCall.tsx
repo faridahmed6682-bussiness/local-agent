@@ -163,9 +163,10 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
     <div className="relative shrink-0">
       {/* Call bar: status + waveform + interim transcript + mute/End.
           Anchored above the button like VoiceInput's error bubble so the
-          input row layout never shifts. */}
+          input row layout never shifts. R1 S05 M2: width is capped to the
+          viewport — the fixed w-72 bar sat ~64px off-screen left at 360px. */}
       {isActive && (
-        <div className="absolute bottom-full right-0 mb-2 w-72 z-50 px-3 py-2.5 bg-slate-900/95 border border-slate-700 rounded-xl shadow-2xl">
+        <div className="absolute bottom-full right-0 mb-2 w-[min(18rem,calc(100vw-32px))] z-50 px-3 py-2.5 bg-slate-900/95 border border-slate-700 rounded-xl shadow-2xl">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-semibold text-slate-200 truncate">
               {stateLabel(callState, stateDetail)}
@@ -204,6 +205,7 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
               disabled={callState !== 'listening' && callState !== 'speaking'}
               className="flex-1 px-2 py-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 rounded-lg text-[11px] font-semibold text-white flex items-center justify-center gap-1.5"
               title={muted ? 'Unmute microphone' : 'Mute microphone'}
+              aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
             >
               {muted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
               {muted ? 'Unmute' : 'Mute'}
@@ -212,6 +214,7 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
               onClick={endCall}
               className="flex-1 px-2 py-1.5 bg-rose-600 hover:bg-rose-500 rounded-lg text-[11px] font-semibold text-white flex items-center justify-center gap-1.5"
               title="End live call"
+              aria-label="End live call"
             >
               <PhoneOff className="w-3.5 h-3.5" />
               End
@@ -222,7 +225,7 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
       {/* Error bubble — same C-MED-10 pattern as VoiceInput: visible above
           the button, never sr-only. */}
       {error && callState === 'error' && (
-        <div className="absolute bottom-full right-0 mb-2 w-56 z-50 px-3 py-2 bg-rose-950/95 border border-rose-500/40 rounded-xl text-[11px] text-rose-200 leading-snug shadow-2xl">
+        <div className="absolute bottom-full right-0 mb-2 w-[min(14rem,calc(100vw-32px))] z-50 px-3 py-2 bg-rose-950/95 border border-rose-500/40 rounded-xl text-[11px] text-rose-200 leading-snug shadow-2xl">
           {error}
           {errorFallback && onRequestPushToTalk && (
             <button
@@ -249,6 +252,7 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
         onClick={toggle}
         disabled={disabled}
         title={isActive ? 'Tap to end the live call' : 'Live voice call — tap to start'}
+        aria-label={isActive ? 'End the live voice call' : 'Start a live voice call'}
         className={`p-2.5 rounded-xl transition-all flex items-center justify-center min-w-[44px] ${
           callState === 'listening' ? 'bg-rose-600 hover:bg-rose-500' :
           callState === 'speaking' ? 'bg-emerald-600 hover:bg-emerald-500' :

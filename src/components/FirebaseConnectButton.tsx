@@ -8,6 +8,7 @@
 // connect, every project gets Firebase in one click (SDK + Auth + Firestore
 // wired into the built app). Free Spark plan, no card needed.
 import React, { useState, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { Flame, X, Loader2, AlertCircle, LogOut, CloudUpload } from 'lucide-react';
 
 interface FirebaseConnectionState {
@@ -100,7 +101,7 @@ export const FirebaseConnectButton: React.FC = () => {
           <span className="hidden sm:inline">{conn.projectId}</span>
           <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
         </span>
-        <button onClick={() => void disconnect()} disabled={loading} title="Disconnect Firebase" className="p-1.5 text-slate-400 hover:text-rose-400 rounded-lg transition-colors">
+        <button onClick={() => void disconnect()} disabled={loading} title="Disconnect Firebase" aria-label="Disconnect Firebase" className="p-1.5 text-slate-400 hover:text-rose-400 rounded-lg transition-colors">
           <LogOut className="w-3.5 h-3.5" />
         </button>
       </div>
@@ -119,12 +120,15 @@ export const FirebaseConnectButton: React.FC = () => {
         <Flame className={`w-3.5 h-3.5 ${conn?.error ? 'text-rose-400' : 'text-amber-400'}`} />
         <span className="hidden sm:inline">{conn?.error ? 'Reconnect Firebase' : 'Connect Firebase'}</span>
       </button>
-      {open && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={() => { setOpen(false); }}>
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5" onClick={(e) => { e.stopPropagation(); }}>
+      {/* R1 S05 C1+M3: portaled out of the phone More dropdown (its click
+          handler hides the dropdown subtree) and scrollable on short
+          viewports. */}
+      {open && createPortal(
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 overflow-y-auto" onClick={() => { setOpen(false); }}>
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5 max-h-[90vh] overflow-y-auto my-auto" onClick={(e) => { e.stopPropagation(); }}>
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-white font-bold flex items-center gap-2"><Flame className="w-5 h-5 text-amber-400" /> Connect Firebase</h3>
-              <button onClick={() => { setOpen(false); }} className="text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
+              <button onClick={() => { setOpen(false); }} className="text-slate-400 hover:text-white" aria-label="Close Firebase connect dialog"><X className="w-5 h-5" /></button>
             </div>
             <p className="text-xs text-slate-400 mb-3 leading-relaxed">
               Paste your Firebase web config (Project settings → Your apps → Web app → firebaseConfig) or the whole google-services.json. It is validated + tested, then stored encrypted on the server. The API key is never shown or logged.
@@ -144,7 +148,8 @@ export const FirebaseConnectButton: React.FC = () => {
               The agent cannot create a Firebase project inside your Google account — create it once at console.firebase.google.com (free Spark plan, no card), then connect here. After that, “Add Firebase” works in one click per project.
             </p>
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </>
   );

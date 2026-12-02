@@ -8,6 +8,7 @@
 // from Settings). If Render is not configured, the button says exactly what
 // setup is still needed instead of pretending to deploy.
 import React, { useState, useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { Rocket, X, Loader2, CheckCircle, AlertCircle, ExternalLink, Copy } from 'lucide-react';
 
 interface DeployStatus {
@@ -169,12 +170,17 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
         <Rocket className="w-3.5 h-3.5" />
         <span className="hidden sm:inline">Deploy</span>
       </button>
-      {open && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={() => { setOpen(false); }}>
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5" onClick={(e) => { e.stopPropagation(); }}>
+      {/* R1 S05 C1: the modal is portaled to document.body — this button
+          lives inside the phone More dropdown, whose click handler hides
+          the whole dropdown subtree; an inline modal was hidden the
+          moment Deploy was tapped. R1 S05 M3: the dialog scrolls on short
+          viewports (max-h + overflow-y-auto, Secrets/Dashboard pattern). */}
+      {open && createPortal(
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 overflow-y-auto" onClick={() => { setOpen(false); }}>
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5 max-h-[90vh] overflow-y-auto my-auto" onClick={(e) => { e.stopPropagation(); }}>
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-white font-bold flex items-center gap-2"><Rocket className="w-5 h-5 text-emerald-400" /> Deploy this project</h3>
-              <button onClick={() => { setOpen(false); }} className="text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
+              <button onClick={() => { setOpen(false); }} className="text-slate-400 hover:text-white" aria-label="Close deploy dialog"><X className="w-5 h-5" /></button>
             </div>
 
             {statusError && !status && (
@@ -281,7 +287,8 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
             )}
             {error && <p className="text-xs text-rose-400 mt-3 flex items-center gap-1.5"><AlertCircle className="w-3.5 h-3.5" /> {error}</p>}
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </>
   );

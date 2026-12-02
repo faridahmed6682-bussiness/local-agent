@@ -1503,6 +1503,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             onClick={() => { handleDismissPopup(popup); }}
             className="p-0.5 text-amber-300/70 hover:text-white rounded transition-colors cursor-pointer flex-shrink-0"
             title="Dismiss"
+            aria-label="Dismiss"
           >
             <X className="w-3 h-3" />
           </button>
@@ -1568,6 +1569,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               disabled={navBusy || !activeTab.canGoBack}
               className="p-1 text-slate-400 hover:text-white disabled:opacity-40 rounded-md transition-colors cursor-pointer flex-shrink-0"
               title="Back"
+              aria-label="Back"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
             </button>
@@ -1578,6 +1580,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               disabled={navBusy || !activeTab.canGoForward}
               className="p-1 text-slate-400 hover:text-white disabled:opacity-40 rounded-md transition-colors cursor-pointer flex-shrink-0"
               title="Forward"
+              aria-label="Forward"
             >
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
@@ -1588,6 +1591,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               disabled={navBusy}
               className="p-1 text-slate-400 hover:text-white disabled:opacity-40 rounded-md transition-colors cursor-pointer flex-shrink-0"
               title="Reload"
+              aria-label="Reload"
             >
               <RotateCw className="w-3.5 h-3.5" />
             </button>
@@ -1598,6 +1602,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               disabled={busy}
               className="p-1.5 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-black rounded-md transition-colors cursor-pointer flex-shrink-0"
               title="Take over — pause the agent and drive the browser yourself"
+              aria-label="Take over — pause the agent and drive the browser yourself"
             >
               <Hand className="w-3.5 h-3.5" />
             </button>
@@ -1608,6 +1613,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               disabled={busy}
               className="p-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-md transition-colors cursor-pointer flex-shrink-0"
               title="Give back — resume the session so the agent can drive it again"
+              aria-label="Give back — resume the session so the agent can drive it again"
             >
               <Bot className="w-3.5 h-3.5" />
             </button>
@@ -1616,6 +1622,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             onClick={() => onExpand?.()}
             className="p-1 text-slate-400 hover:text-white rounded-md transition-colors cursor-pointer flex-shrink-0"
             title="Open the full Browser tab (same session)"
+            aria-label="Open the full Browser tab (same session)"
           >
             <Maximize2 className="w-3.5 h-3.5" />
           </button>
@@ -1623,6 +1630,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             onClick={() => onCollapse?.()}
             className="p-1 text-slate-400 hover:text-white rounded-md transition-colors cursor-pointer flex-shrink-0"
             title="Hide the mini browser — the session keeps running, chat stays as is"
+            aria-label="Hide the mini browser — the session keeps running, chat stays as is"
           >
             <ChevronDown className="w-3.5 h-3.5" />
           </button>
@@ -1631,6 +1639,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               onClick={() => void handleCloseTab(activeTab.id)}
               className="p-1 text-slate-400 hover:text-white rounded-md transition-colors cursor-pointer flex-shrink-0"
               title="Close live session"
+              aria-label="Close live session"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -1673,6 +1682,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                   disabled={starting}
                   className="mt-2 p-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-md transition-colors cursor-pointer"
                   title="Restore this tab — reopen the same page in a fresh session"
+                  aria-label="Restore this tab — reopen the same page in a fresh session"
                 >
                   <RotateCw className="w-3.5 h-3.5" />
                 </button>
@@ -1681,6 +1691,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                   onClick={() => { restartStream(); }}
                   className="mt-2 p-1.5 bg-slate-700 hover:bg-slate-600 text-white rounded-md transition-colors cursor-pointer"
                   title="Restart session"
+                  aria-label="Restart session"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
                 </button>
@@ -1707,6 +1718,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                   disabled={starting}
                   className="p-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-md transition-colors cursor-pointer flex-shrink-0"
                   title="Restore this tab"
+                  aria-label="Restore this tab"
                 >
                   <RotateCw className="w-3.5 h-3.5" />
                 </button>
@@ -1715,6 +1727,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                   onClick={() => { restartStream(); }}
                   className="p-1.5 bg-amber-500 hover:bg-amber-400 text-black rounded-md transition-colors cursor-pointer flex-shrink-0"
                   title="Restart"
+                  aria-label="Restart"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
                 </button>
@@ -1743,6 +1756,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               disabled={!typeText || userInputLocked}
               className="p-1.5 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-white rounded-md transition-colors cursor-pointer flex-shrink-0"
               title="Type into the page"
+              aria-label="Type into the page"
             >
               <Send className="w-3.5 h-3.5" />
             </button>
@@ -1751,6 +1765,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               disabled={userInputLocked}
               className="p-1.5 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-white rounded-md transition-colors cursor-pointer flex-shrink-0"
               title="Press Enter on the page"
+              aria-label="Press Enter on the page"
             >
               <CornerDownLeft className="w-3.5 h-3.5" />
             </button>
@@ -1792,6 +1807,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                 onClick={(e) => { e.stopPropagation(); void handleCloseTab(tab.id); }}
                 className="p-0.5 text-slate-500 hover:text-white rounded transition-colors cursor-pointer"
                 title="Close this tab"
+                aria-label="Close this tab"
               >
                 <X className="w-3 h-3" />
               </button>
@@ -1822,6 +1838,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             disabled={navBusy || !activeTab.canGoBack}
             className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-lg transition-colors cursor-pointer flex-shrink-0"
             title="Back"
+            aria-label="Back"
           >
             <ArrowLeft className="w-4 h-4" />
           </button>
@@ -1832,6 +1849,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             disabled={navBusy || !activeTab.canGoForward}
             className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-lg transition-colors cursor-pointer flex-shrink-0"
             title="Forward"
+            aria-label="Forward"
           >
             <ArrowRight className="w-4 h-4" />
           </button>
@@ -1842,6 +1860,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             disabled={navBusy}
             className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-lg transition-colors cursor-pointer flex-shrink-0"
             title="Reload"
+            aria-label="Reload"
           >
             <RotateCw className="w-4 h-4" />
           </button>
@@ -1861,6 +1880,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             disabled={userInputLocked}
             className={cn("p-1.5 rounded-lg transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40", findOpen ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white")}
             title="Find on page (Ctrl+F)"
+            aria-label="Find on page (Ctrl+F)"
           >
             <Search className="w-4 h-4" />
           </button>
@@ -1871,6 +1891,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             disabled={userInputLocked}
             className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-lg transition-colors cursor-pointer flex-shrink-0"
             title="Copy the page's text"
+            aria-label="Copy the page's text"
           >
             {copied ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
           </button>
@@ -1881,6 +1902,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             disabled={userInputLocked}
             className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-lg transition-colors cursor-pointer flex-shrink-0"
             title="Upload a file to this page (max 500 KB)"
+            aria-label="Upload a file to this page (max 500 KB)"
           >
             <Upload className="w-4 h-4" />
           </button>
@@ -1890,6 +1912,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             onClick={() => { setDownloadsOpen((v) => !v); }}
             className={cn("relative p-1.5 rounded-lg transition-colors cursor-pointer flex-shrink-0", downloadsOpen ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white")}
             title="Downloads from this tab"
+            aria-label="Downloads from this tab"
           >
             <Download className="w-4 h-4" />
             {downloads.length > 0 && (
@@ -1909,6 +1932,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             disabled={userInputLocked}
             className={cn("p-1.5 rounded-lg transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40", readerOpen && translatedText === null ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white")}
             title="Reader — clean article text"
+            aria-label="Reader — clean article text"
           >
             <BookOpen className="w-4 h-4" />
           </button>
@@ -1919,6 +1943,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             disabled={userInputLocked}
             className={cn("p-1.5 rounded-lg transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40", translatedText !== null ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white")}
             title="Translate this page (Bengali)"
+            aria-label="Translate this page (Bengali)"
           >
             <Languages className="w-4 h-4" />
           </button>
@@ -1929,6 +1954,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             disabled={userInputLocked || pdfBusy}
             className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-lg transition-colors cursor-pointer flex-shrink-0"
             title="Save this page as PDF"
+            aria-label="Save this page as PDF"
           >
             <FileDown className="w-4 h-4" />
           </button>
@@ -1939,6 +1965,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             disabled={userInputLocked || pdfBusy}
             className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-lg transition-colors cursor-pointer flex-shrink-0"
             title="Print this page"
+            aria-label="Print this page"
           >
             <Printer className="w-4 h-4" />
           </button>
@@ -1982,6 +2009,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             onClick={() => { setHistoryOpen((v) => !v); }}
             className={cn("p-1.5 rounded-lg transition-colors cursor-pointer flex-shrink-0", historyOpen ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white")}
             title="Recent addresses"
+            aria-label="Recent addresses"
           >
             <History className="w-4 h-4" />
           </button>
@@ -2008,6 +2036,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             disabled={busy}
             className="p-1.5 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-black rounded-lg transition-colors cursor-pointer"
             title="Take over — pause the agent and drive the browser yourself"
+            aria-label="Take over — pause the agent and drive the browser yourself"
           >
             <Hand className="w-4 h-4" />
           </button>
@@ -2018,6 +2047,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             disabled={busy}
             className="p-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-lg transition-colors cursor-pointer"
             title="Give back — resume the session so the agent can drive it again on your next message"
+            aria-label="Give back — resume the session so the agent can drive it again on your next message"
           >
             <Bot className="w-4 h-4" />
           </button>
@@ -2027,6 +2057,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             onClick={() => void handleCloseTab(activeTab.id)}
             className="p-1.5 text-slate-400 hover:text-white rounded-lg transition-colors cursor-pointer"
             title="Close this live tab"
+            aria-label="Close this live tab"
           >
             <X className="w-4 h-4" />
           </button>
@@ -2061,6 +2092,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             onClick={() => { setNotice(null); }}
             className="p-0.5 text-slate-400 hover:text-white rounded transition-colors cursor-pointer flex-shrink-0"
             title="Dismiss"
+            aria-label="Dismiss"
           >
             <X className="w-3 h-3" />
           </button>
@@ -2108,6 +2140,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             disabled={findBusy || findCount === 0}
             className="p-1 text-slate-400 hover:text-white disabled:opacity-40 rounded-md transition-colors cursor-pointer flex-shrink-0"
             title="Previous match (Shift+Enter)"
+            aria-label="Previous match (Shift+Enter)"
           >
             <ChevronUp className="w-4 h-4" />
           </button>
@@ -2116,6 +2149,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             disabled={findBusy || findCount === 0}
             className="p-1 text-slate-400 hover:text-white disabled:opacity-40 rounded-md transition-colors cursor-pointer flex-shrink-0"
             title="Next match (Enter)"
+            aria-label="Next match (Enter)"
           >
             <ChevronDown className="w-4 h-4" />
           </button>
@@ -2123,6 +2157,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             onClick={() => void handleFindClose()}
             className="p-1 text-slate-400 hover:text-white rounded-md transition-colors cursor-pointer flex-shrink-0"
             title="Close find (Esc)"
+            aria-label="Close find (Esc)"
           >
             <X className="w-4 h-4" />
           </button>
@@ -2182,6 +2217,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               onClick={() => { setReaderOpen(false); setTranslatedText(null); setReaderError(null); }}
               className="p-1 text-slate-400 hover:text-white rounded-md transition-colors cursor-pointer flex-shrink-0"
               title="Close reader"
+              aria-label="Close reader"
             >
               <X className="w-4 h-4" />
             </button>
@@ -2250,6 +2286,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               disabled={navBusy || !activeTab?.canGoBack}
               className="p-1 text-slate-300 hover:text-white rounded-full transition-colors cursor-pointer disabled:opacity-40"
               title="Back"
+              aria-label="Back"
             >
               <ArrowLeft className="w-4 h-4" />
             </button>
@@ -2258,6 +2295,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               disabled={navBusy || !activeTab?.canGoForward}
               className="p-1 text-slate-300 hover:text-white rounded-full transition-colors cursor-pointer disabled:opacity-40"
               title="Forward"
+              aria-label="Forward"
             >
               <ArrowRight className="w-4 h-4" />
             </button>
@@ -2266,6 +2304,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               disabled={navBusy}
               className="p-1 text-slate-300 hover:text-white rounded-full transition-colors cursor-pointer disabled:opacity-40"
               title="Reload"
+              aria-label="Reload"
             >
               <RotateCw className="w-4 h-4" />
             </button>
@@ -2273,6 +2312,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               onClick={() => { setShowViewType((v) => !v); }}
               className={cn("p-1 rounded-full transition-colors cursor-pointer", showViewType ? "bg-indigo-600 text-white" : "text-slate-300 hover:text-white")}
               title="Type into the page"
+              aria-label="Type into the page"
             >
               <Keyboard className="w-4 h-4" />
             </button>
@@ -2288,6 +2328,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               disabled={busy}
               className="p-1 text-slate-300 hover:text-white rounded-full transition-colors cursor-pointer disabled:opacity-50"
               title="Give back — resume the session so the agent can drive it again"
+              aria-label="Give back — resume the session so the agent can drive it again"
             >
               <Bot className="w-4 h-4" />
             </button>
@@ -2295,6 +2336,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               onClick={() => { setIsFullscreen(false); }}
               className="p-1 text-slate-300 hover:text-white rounded-full transition-colors cursor-pointer"
               title="Exit fullscreen (Esc)"
+              aria-label="Exit fullscreen (Esc)"
             >
               <Minimize2 className="w-4 h-4" />
             </button>
@@ -2316,6 +2358,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               disabled={!typeText || userInputLocked}
               className="p-1 text-slate-200 hover:text-white rounded-full transition-colors cursor-pointer disabled:opacity-50"
               title="Type into the page"
+              aria-label="Type into the page"
             >
               <Send className="w-4 h-4" />
             </button>
@@ -2324,6 +2367,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               disabled={userInputLocked}
               className="p-1 text-slate-200 hover:text-white rounded-full transition-colors cursor-pointer disabled:opacity-50"
               title="Press Enter on the page"
+              aria-label="Press Enter on the page"
             >
               <CornerDownLeft className="w-4 h-4" />
             </button>
@@ -2368,6 +2412,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                 disabled={starting}
                 className="mt-3 p-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg transition-colors cursor-pointer"
                 title="Restore this tab — reopen the same page in a fresh session"
+                aria-label="Restore this tab — reopen the same page in a fresh session"
               >
                 <RotateCw className="w-4 h-4" />
               </button>
@@ -2376,6 +2421,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                 onClick={() => { restartStream(); }}
                 className="mt-3 p-2 bg-slate-700 hover:bg-slate-600 text-white rounded-lg transition-colors cursor-pointer"
                 title="Restart session"
+                aria-label="Restart session"
               >
                 <RefreshCw className="w-4 h-4" />
               </button>
@@ -2402,6 +2448,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                 disabled={starting}
                 className="p-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg transition-colors cursor-pointer flex-shrink-0"
                 title="Restore this tab"
+                aria-label="Restore this tab"
               >
                 <RotateCw className="w-4 h-4" />
               </button>
@@ -2410,6 +2457,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                 onClick={() => { restartStream(); }}
                 className="p-1.5 bg-amber-500 hover:bg-amber-400 text-black rounded-lg transition-colors cursor-pointer flex-shrink-0"
                 title="Restart"
+                aria-label="Restart"
               >
                 <RefreshCw className="w-4 h-4" />
               </button>
@@ -2435,6 +2483,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             disabled={!typeText || userInputLocked}
             className="p-1.5 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-white rounded-lg transition-colors cursor-pointer"
             title="Type into the page"
+            aria-label="Type into the page"
           >
             <Send className="w-4 h-4" />
           </button>
@@ -2443,6 +2492,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             disabled={userInputLocked}
             className="p-1.5 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-white rounded-lg transition-colors cursor-pointer"
             title="Press Enter on the page (e.g. advance after typing an email)"
+            aria-label="Press Enter on the page (e.g. advance after typing an email)"
           >
             <CornerDownLeft className="w-4 h-4" />
           </button>
