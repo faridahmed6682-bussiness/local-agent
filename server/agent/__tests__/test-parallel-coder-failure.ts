@@ -36,6 +36,8 @@ const { parseCoderOutput, diagnoseCoderOutput, runParallelCoders } = await impor
 const { CHEAP_SEED, cheapChain, codingChain } = await import('../llmClient.js');
 const { verifyLive } = await import('../modelChain.js');
 const { parallelBuildFailureNudge, formatParallelBuildFailureError } = await import('../apiOrchestrator.js');
+const { BROWSER_VISION_SEED, browserVisionChain } = await import('../vision.js');
+const { setCatalogIdsForTests } = await import('../modelChain.js');
 
 const FILES = ['src/components/Navbar.tsx', 'src/components/Hero.tsx'];
 const NAV = "import React from 'react';\nexport default function Navbar() { return <nav>Cha-Bari</nav>; }";
@@ -454,6 +456,39 @@ check('error: no raw output section when every preview is empty', () => {
   });
   assert.ok(err.includes('Build failed'));
   assert.ok(!err.includes("raw output"));
+});
+
+// --- (f) browser vision chain: cheap only, OpenRouter free LAST -----------
+check('vision seed: 3.8-flash, Flash-Lite, Gemma 4 free — no Hydrogen', () => {
+  assert.deepStrictEqual(BROWSER_VISION_SEED, [
+    'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'google/gemma-4-31b-it:free',
+  ]);
+  assert.ok(!BROWSER_VISION_SEED.some((m: string) => m.includes('hydrogen')));
+});
+
+check('vision chain: seeded catalog yields the seed order + auto:smart floor', () => {
+  setCatalogIdsForTests(['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'google/gemma-4-31b-it:free']);
+  try {
+    assert.deepStrictEqual(browserVisionChain(), [
+      'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'google/gemma-4-31b-it:free', 'auto:smart',
+    ]);
+  } finally {
+    setCatalogIdsForTests(null);
+  }
+});
+
+check('vision chain: an ID missing from the live catalog is dropped', () => {
+  setCatalogIdsForTests(['gemini-3.8-flash', 'google/gemma-4-31b-it:free']);
+  try {
+    // Flash-Lite is not in the catalog here, so verification drops it;
+    // Gemma 4 free (last) still follows 3.8-flash.
+    assert.deepStrictEqual(browserVisionChain(), [
+      'gemini-3.8-flash', 'google/gemma-4-31b-it:free', 'auto:smart',
+    ]);
+    assert.deepStrictEqual(verifyLive(['definitely-not-a-real-model-xyz:free']), []);
+  } finally {
+    setCatalogIdsForTests(null);
+  }
 });
 
 console.log(`\n${String(checks)} checks passed — test-parallel-coder-failure`);

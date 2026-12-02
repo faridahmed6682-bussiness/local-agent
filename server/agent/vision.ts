@@ -64,12 +64,29 @@ const LIVE_VIEW_SYSTEM = `You are the eyes of a browser-driving agent. Look at t
 5. Whether the page looks fully loaded or still loading.
 Keep it under ~150 words. Do not invent elements, labels, or text that are not visible. If text is unreadable, say so.`;
 
-/** Describe the current live-browser frame for the driving model. Same free
- * vision chain as browse_vision (cheap flash first, Hydrogen fallback).
- * Throws when no model answers — callers treat that as "no view this round"
- * and drive on from the tool result alone. */
+/** Browser vision seed (2026-12-02, user decision): browsing runs on
+ * cheap models + OpenRouter free only — NO Hydrogen (saved for
+ * planning/coding). 3.8-flash first: it is a cheap flash model and
+ * vision accuracy decides whether the driver clicks the right labels;
+ * Flash-Lite vision is weaker and Gemma 4 free is capped at 50/day per
+ * account, so they sit behind it. */
+export const BROWSER_VISION_SEED = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'google/gemma-4-31b-it:free'];
+
+/** Browser vision chain for describeLiveView, browse_vision and
+ * visualQACheck: the seed verified live (a dead ID is dropped) with
+ * auto:smart as the floor. describeImage (build from an uploaded
+ * image) is NOT browsing — it stays on planningChain(). */
+export function browserVisionChain(): string[] {
+  return [...verifyLive(BROWSER_VISION_SEED), 'auto:smart'];
+}
+
+/** Describe the current live-browser frame for the driving model. Same
+ * browser vision chain as browse_vision (3.8-flash first, Flash-Lite
+ * second, OpenRouter free Gemma 4 last; no Hydrogen). Throws when no
+ * model answers — callers treat that as "no view this round" and drive
+ * on from the tool result alone. */
 export async function describeLiveView(imageBase64: string, task: string): Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } }> {
-  const chain = [...verifyLive(['gemini-3.8-flash', 'gemini-4-hydrogen']), 'auto:smart'];
+  const chain = browserVisionChain();
   const { text, model, usage } = await chatOnce({
     system: LIVE_VIEW_SYSTEM,
     user: `The agent is doing this in the browser: "${task}". Describe what is visible now so it can choose its next action.`,
@@ -85,8 +102,9 @@ export async function describeLiveView(imageBase64: string, task: string): Promi
 // --- S4 Visual QA: the verify loop SEES the built site -------------------
 // After verify_live_preview passes its deterministic checks (HTTP, HTML
 // structure, inline-JS syntax, assets), the orchestrator screenshots the
-// live preview and asks the SAME cheap free vision chain as browse_vision
-// (flash first, Hydrogen fallback) to judge it as a QA reviewer: only
+// live preview and asks the SAME browser vision chain as browse_vision
+// (3.8-flash first, Flash-Lite second, OpenRouter free Gemma 4 last; no
+// Hydrogen) to judge it as a QA reviewer: only
 // concrete, visible defects count — layout breaks, text overflow/clipping,
 // overlapping elements, unreadable or low-contrast text, misalignment,
 // broken/missing images, horizontal scrolling, content cut off at the
@@ -104,12 +122,12 @@ const VISUAL_QA_SYSTEM = `You are a visual QA reviewer for a freshly built websi
 
 Start your reply with exactly PASS if there are no defects. Otherwise start with exactly ISSUES: followed by one short bullet per defect (what is wrong + where on the page, e.g. "hero heading overlaps the nav button"). Keep it under ~200 words. Do NOT invent defects, do NOT comment on taste or style, and do NOT ask for features that are not visible. If the screenshot is blank, still loading, or unreadable, start with ISSUES: and say so in one line.`;
 
-/** Visual-QA verdict for a screenshot of the built site. Same free vision
- * chain as browse_vision / describeLiveView. Throws when no model answers
+/** Visual-QA verdict for a screenshot of the built site. Same browser
+ * vision chain as browse_vision / describeLiveView. Throws when no model answers
  * (incl. an empty reply) — callers treat that as "no QA this round" and
  * the deterministic verification result stands on its own. */
 export async function visualQACheck(imageBase64: string, task: string): Promise<{ passed: boolean; findings: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } }> {
-  const chain = [...verifyLive(['gemini-3.8-flash', 'gemini-4-hydrogen']), 'auto:smart'];
+  const chain = browserVisionChain();
   const { text, model, usage } = await chatOnce({
     system: VISUAL_QA_SYSTEM,
     user: `Visual QA for this built site (${task}). Start your reply with PASS or ISSUES: as instructed.`,

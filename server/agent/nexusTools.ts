@@ -17,7 +17,7 @@ import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerCo
 import { translateLivePage, normalizeTranslateLang, TRANSLATE_TARGET_LANGS } from './liveTranslate.ts';
 import { searchWeb, formatSearchResults } from './webSearch.ts';
 import { chatOnce, codingChain } from './llmClient.ts';
-import { verifyLive } from './modelChain.ts';
+import { browserVisionChain } from './vision.ts';
 import { loadStore, saveStoreSoon, enforceVectorStoreCap, enforceNexusStoreCaps, newId, startNexusScheduler, onReminder, onWatchHit, type VectorEntry, type WatchEntry } from './nexusStore.ts';
 import * as googleApis from './googleApis.ts';
 import { startDeploy } from './deployService.ts';
@@ -2002,7 +2002,10 @@ async function execBrowseVision(args: ToolArgs): Promise<ToolResult> {
     if (byteLen > 120 * 1024) {
       return { success: true, message: `The screenshot is too large for vision (${String(Math.round(byteLen / 1024))} KB > 120 KB cap), so here is the page text instead:\n${cap(pageText || '(no readable text)')}` };
     }
-    const visionChain = [...verifyLive(['gemini-3.8-flash', 'gemini-4-hydrogen']), 'auto:smart'];
+    // Browser vision chain (2026-12-02): 3.8-flash first, Flash-Lite
+    // second, OpenRouter free Gemma 4 last — NO Hydrogen (saved for
+    // planning/coding). See browserVisionChain in vision.ts.
+    const visionChain = browserVisionChain();
     const { text } = await chatOnce({
       system: 'You are a vision assistant. Answer the question using ONLY what is visible in the screenshot. If it cannot be answered from the image, say so — never invent an answer.',
       user: question,
