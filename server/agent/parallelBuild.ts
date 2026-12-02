@@ -285,10 +285,17 @@ function parsePartFileList(raw: string, sessionId?: string): string[] {
 function balanceParts(parts: BuildPart[], count: number): BuildPart[] {
   if (parts.length <= count) return parts;
   const allFiles = parts.flatMap((p) => p.files);
-  const perPart = Math.ceil(allFiles.length / count);
+  // Deal the files so ALL `count` parts stay non-empty (a ceil-sized
+  // chunk would collapse 6 files into 3 parts of 2, breaking the cap
+  // the proofs assert): first `rem` parts take base + 1, the rest base.
+  const base = Math.floor(allFiles.length / count);
+  const rem = allFiles.length % count;
   const kept: BuildPart[] = [];
+  let at = 0;
   for (let i = 0; i < count; i++) {
-    const files = allFiles.slice(i * perPart, (i + 1) * perPart);
+    const size = base + (i < rem ? 1 : 0);
+    const files = allFiles.slice(at, at + size);
+    at += size;
     if (files.length) kept.push({ title: parts[i]?.title ?? `Part ${String(i + 1)}`, files });
   }
   return kept;

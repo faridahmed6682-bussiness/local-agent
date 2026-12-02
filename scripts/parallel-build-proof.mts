@@ -221,10 +221,12 @@ ok('no two workers share a key', () => {
   assert.deepEqual([...result.parts.map((p) => p.keyId)].sort(), [...usedKeys].sort());
 });
 await okAsync('merge writes every part file with the right content + preview URL', async () => {
-  assert.deepEqual([...result.writtenFiles].sort(), ['projects/app.js', 'projects/index.html', 'projects/shop.html', 'projects/styles.css']);
+  // C1 (audit20): bare projects/<file> plan paths are re-rooted into the
+  // session dir — writtenFiles are session targets, not global projects/.
+  assert.deepEqual([...result.writtenFiles].sort(), ['projects/parallel-proof/app.js', 'projects/parallel-proof/index.html', 'projects/parallel-proof/shop.html', 'projects/parallel-proof/styles.css']);
   assert.deepEqual(result.failedFiles, []);
   for (const f of ['projects/index.html', 'projects/shop.html', 'projects/styles.css', 'projects/app.js']) {
-    const content = await readFile(path.join(tmp, f), 'utf-8');
+    const content = await readFile(path.join(tmp, 'projects/parallel-proof', f.slice('projects/'.length)), 'utf-8');
     assert.ok(content.includes(`MARKER-${f}`), `${f} must contain its marker`);
   }
   assert.ok(result.previewUrl, 'expected a preview URL from the HTML write');
@@ -248,9 +250,12 @@ const result2 = await runParallelCoders({
   coderFn: failingCoder,
 });
 ok('failing worker -> only its files fail, other parts still merge', () => {
+  // failedFiles are plan strings (the established contract — the
+  // orchestrator maps them to session targets downstream); writtenFiles
+  // are session targets (C1). Session here is 'parallel-proof-2'.
   assert.deepEqual(result2.failedFiles, ['projects/styles.css']);
-  assert.ok(result2.writtenFiles.includes('projects/index.html'));
-  assert.ok(result2.writtenFiles.includes('projects/app.js'));
+  assert.ok(result2.writtenFiles.includes('projects/parallel-proof-2/index.html'));
+  assert.ok(result2.writtenFiles.includes('projects/parallel-proof-2/app.js'));
   assert.equal(result2.parts.find((p) => p.title.startsWith('Styling'))?.status, 'failed');
 });
 
@@ -312,7 +317,8 @@ const hookResult = await tryRunParallelBuild({
 });
 ok('tryRunParallelBuild merges via the hook path', () => {
   assert.ok(hookResult && hookResult.ran, 'expected the hook to run the parallel build');
-  assert.deepEqual([...hookResult.writtenFiles].sort(), ['projects/app.js', 'projects/index.html', 'projects/shop.html', 'projects/styles.css']);
+  // C1 (audit20): session 'parallel-proof-hook' — session targets.
+  assert.deepEqual([...hookResult.writtenFiles].sort(), ['projects/parallel-proof-hook/app.js', 'projects/parallel-proof-hook/index.html', 'projects/parallel-proof-hook/shop.html', 'projects/parallel-proof-hook/styles.css']);
 });
 const hookAgain = await tryRunParallelBuild({
   planText: PLAN_3_PARTS,

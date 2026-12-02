@@ -161,6 +161,17 @@ check('H13: per-part cap scales with file count, capped at 32000', () => {
   assert.strictEqual(parallelCoderMaxTokensForPart(20), 32000);
 });
 
+check('H13: over-cap parts are dealt evenly WITHOUT dropping a part (6 files, cap 4)', () => {
+  const parts = splitPlanIntoParts(
+    'PARTS:\n1. P1 — files: p1.html\n2. P2 — files: p2.html\n3. P3 — files: p3.html\n4. P4 — files: p4.html\n5. P5 — files: p5.html\n6. P6 — files: p6.html\n',
+    4, 'sess-h13',
+  );
+  assert.ok(parts);
+  assert.strictEqual(parts.length, 4, `cap must still yield 4 parts, got ${String(parts.length)}`);
+  assert.deepStrictEqual(parts.map((p) => p.files.length), [2, 2, 1, 1]);
+  assert.strictEqual(parts.flatMap((p) => p.files).length, 6, 'every file must stay covered');
+});
+
 // --- M31: architecture extraction ----------------------------------------------
 check('M31: extractArchitecture returns the design section, not the intro', () => {
   const plan = [

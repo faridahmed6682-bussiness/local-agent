@@ -129,7 +129,9 @@ await ok('leases are held during the run and released in finally', async () => {
   for (const k of keys) {
     assert.equal(await getKeyLease(k.provider, k.key), null, `key ${k.id} must be released after the run`);
   }
-  assert.deepEqual([...result.writtenFiles].sort(), ['projects/app.js', 'projects/index.html', 'projects/shop.html', 'projects/styles.css']);
+  // C1 (audit20): bare projects/<file> plan paths land in the session
+  // dir — writtenFiles are session targets, not global projects/.
+  assert.deepEqual([...result.writtenFiles].sort(), ['projects/p6c-proof/app.js', 'projects/p6c-proof/index.html', 'projects/p6c-proof/shop.html', 'projects/p6c-proof/styles.css']);
 });
 
 await ok('ledger steps carry keyName — the pool key id pinned per coder', () => {
@@ -164,8 +166,10 @@ const result2 = await runParallelCoders({
   leaseHolder: holder2,
 });
 await ok('throwing coder: its files fail, others merge, all leases released', async () => {
+  // failedFiles are plan strings (established contract); writtenFiles are
+  // session targets (C1) — session 'p6c-proof-throw'.
   assert.deepEqual(result2.failedFiles, ['projects/styles.css']);
-  assert.ok(result2.writtenFiles.includes('projects/index.html'));
+  assert.ok(result2.writtenFiles.includes('projects/p6c-proof-throw/index.html'));
   for (const k of keys2) {
     assert.equal(await getKeyLease(k.provider, k.key), null, `key ${k.id} must be released after a throwing run`);
   }

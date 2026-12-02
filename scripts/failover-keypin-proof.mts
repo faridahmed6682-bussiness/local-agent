@@ -237,7 +237,8 @@ try {
   });
   await ok('each coder call uses its assigned leased key (real defaultCoderFn)', () => {
     assert.equal(result.ran, true, 'parallel run must have run');
-    assert.deepEqual(result.writtenFiles.sort(), ['projects/app.js', 'projects/index.html', 'projects/shop.html', 'projects/styles.css']);
+    // C1 (audit20): session 'keypin-proof' — writtenFiles are session targets.
+    assert.deepEqual(result.writtenFiles.sort(), ['projects/keypin-proof/app.js', 'projects/keypin-proof/index.html', 'projects/keypin-proof/shop.html', 'projects/keypin-proof/styles.css']);
     const chatCalls = calls.filter((c) => c.url.includes('/chat/completions'));
     assert.equal(chatCalls.length, 2, `expected exactly 2 coder provider calls, got ${String(chatCalls.length)}`);
     const usedFps = new Set(chatCalls.map((c) => keyFingerprint(c.key || '')));
