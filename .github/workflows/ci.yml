@@ -1,0 +1,23 @@
+# CI (C5, 2026-12-02) — typecheck, build, then the full test suite.
+# The suite is scripts/run-all-tests.mts (every test-*.ts + *-proof.mts,
+# per-file pass/fail aggregation, non-zero exit on any failure).
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+      - run: npm test
