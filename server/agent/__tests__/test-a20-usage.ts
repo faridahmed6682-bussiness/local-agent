@@ -124,7 +124,7 @@ await check('M90/M92: two keys in one project share one budget; the Keys tab say
   assert.ok(gemRows.length >= 2, 'both gemini keys must be listed');
   for (const row of gemRows) {
     assert.strictEqual(row.status, 'limited');
-    assert.ok((row.limitLabel || '').includes('gate'), `gate drop must be labelled as the gate, got: ${row.limitLabel}`);
+    assert.ok((row.limitLabel || '').includes('gate'), `gate drop must be labelled as the gate, got: ${row.limitLabel ?? ''}`);
   }
 });
 
@@ -150,11 +150,11 @@ await check('M91: 429 does NOT disable (negative control)', async () => {
 await check('M91: chatOnce 401 moves to the next model instead of aborting', async () => {
   const realFetch = globalThis.fetch;
   let calls = 0;
-  globalThis.fetch = (async () => {
+  globalThis.fetch = (() => {
     calls++;
-    if (calls === 1) return new Response('invalid key', { status: 401 });
-    return new Response(JSON.stringify({ choices: [{ message: { content: 'second model answered' } }] }), { status: 200 });
-  }) as typeof fetch;
+    if (calls === 1) return Promise.resolve(new Response('invalid key', { status: 401 }));
+    return Promise.resolve(new Response(JSON.stringify({ choices: [{ message: { content: 'second model answered' } }] }), { status: 200 }));
+  });
   try {
     process.env.FREE_LLM_API_URL = 'https://fake-freellm.example';
     process.env.FREE_LLM_API_KEY = 'fake-key';
@@ -211,15 +211,15 @@ await check('L103: recordKeySuccess with alreadyReserved does not double-count',
 
 // --- L104: verify counts as a use ----------------------------------------------
 await check('L104: a successful verify is recorded as a use', async () => {
-  const fakeOk = async () => ({ success: true, latencyMs: 1 });
+  const fakeOk = () => Promise.resolve({ success: true, latencyMs: 1 });
   assert.strictEqual(await server.verifyRouterKey('groq', 'gsk_FAKEVERIFYKEY', fakeOk), true);
   const st = await keyState.getKeyState('groq', 'gsk_FAKEVERIFYKEY');
   assert.strictEqual(st?.usesToday, 1);
-  assert.strictEqual(st?.totalRequests, 1);
+  assert.strictEqual(st.totalRequests, 1);
 });
 
 await check('L104: a failed verify records no use (negative control)', async () => {
-  const fakeFail = async () => ({ success: false, latencyMs: 1 });
+  const fakeFail = () => Promise.resolve({ success: false, latencyMs: 1 });
   assert.strictEqual(await server.verifyRouterKey('groq', 'gsk_FAKEVERIFYKEY2', fakeFail), false);
   assert.strictEqual(await keyState.getKeyState('groq', 'gsk_FAKEVERIFYKEY2'), null);
 });
@@ -256,7 +256,7 @@ await check('M56: every SKILL.md pointer in the registry resolves on disk', () =
       if (!fs.existsSync(path.join(REPO_ROOT, p))) missing.push(`${s.name} -> ${p}`);
     }
   }
-  assert.ok(total >= 600, `expected 600+ pointers, got ${total}`);
+  assert.ok(total >= 600, `expected 600+ pointers, got ${String(total)}`);
   assert.deepStrictEqual(missing, []);
 });
 
@@ -327,10 +327,10 @@ await check('H42: summary byAgent/byAgentPc cover all 30 steps, not just the 10 
   assert.strictEqual(summary.byAgentPc.coder.completionTokens, 30 * 50);
   const row = summary.turns.find((t) => t.sessionId === 'session-h42');
   assert.ok(row, 'turn row must exist');
-  assert.strictEqual(row?.steps.length, 10, 'only 10 steps are retained');
-  assert.strictEqual(row?.byAgent?.coder.tokens, 30 * 150);
-  assert.strictEqual(row?.byAgentPc?.coder.promptTokens, 30 * 100);
-  assert.strictEqual(row?.stepsDropped, 20);
+  assert.strictEqual(row.steps.length, 10, 'only 10 steps are retained');
+  assert.strictEqual(row.byAgent.coder.tokens, 30 * 150);
+  assert.strictEqual(row.byAgentPc.coder.promptTokens, 30 * 100);
+  assert.strictEqual(row.stepsDropped, 20);
 });
 
 await check('L107: persisted steps keep keyName', async () => {
@@ -346,10 +346,10 @@ await check('L105/L106: provider-reported usage is exact and attributed per key'
   const summary = await router.routerUsageSummary();
   const row = summary.byModel.find((m) => m.model === 'gemini-3.5-flash-lite');
   assert.ok(row, 'model row must exist');
-  assert.strictEqual(row?.estimated, false);
+  assert.strictEqual(row.estimated, false);
   const keyRow = summary.byKey.find((k) => k.keyPrefix === 'abcdef123456');
   assert.ok(keyRow, 'byKey must include the serving key');
-  assert.strictEqual(keyRow?.requests, 1);
+  assert.strictEqual(keyRow.requests, 1);
 });
 
 await check('L105: a stream with no usage chunk is flagged estimated', async () => {
@@ -360,12 +360,12 @@ await check('L105: a stream with no usage chunk is flagged estimated', async () 
   const summary = await router.routerUsageSummary();
   const row = summary.byModel.find((m) => m.model === 'gemini-3.5-flash-lite');
   assert.ok(row, 'model row must exist');
-  assert.strictEqual(row?.estimated, true, 'estimate rows must be flagged, not presented as exact');
+  assert.strictEqual(row.estimated, true, 'estimate rows must be flagged, not presented as exact');
 });
 
 if (failures.length > 0) {
-  console.error(`a20-usage: ${failures.length}/${checks} checks failed:`);
+  console.error(`a20-usage: ${String(failures.length)}/${String(checks)} checks failed:`);
   for (const f of failures) console.error(`  - ${f}`);
   process.exit(1);
 }
-console.log(`a20-usage: all ${checks} checks passed`);
+console.log(`a20-usage: all ${String(checks)} checks passed`);
