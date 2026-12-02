@@ -357,7 +357,11 @@ export function normalizeRepoRef(value: string): string {
  * static_site + the linked repo (normalised: scheme/host, trailing
  * .git and case are ignored) + the branch when the caller provides
  * one and the listed service carries one. Anything else (list failure,
- * no match) returns null and the caller creates a fresh service.
+ * no match) returns null and the caller creates a fresh service —
+ * EXCEPT a transient verification failure (R4-F7): when a
+ * name-matching candidate cannot be verified after one retry, this
+ * THROWS instead of returning null, so the caller never creates a
+ * duplicate service on a guess.
  *
  * `name` may be a list of candidate names, tried in order with a
  * SINGLE list fetch: the caller passes the current (owner-qualified)
@@ -398,8 +402,19 @@ export async function findRenderServiceByName(
       // when the check confirms the repo (and branch, when it reports
       // one). A check that cannot confirm the repo is a miss, not a
       // match — the caller creates fresh instead.
+      //
+      // R4-F7: a check that comes back 'unknown' (transient Render API
+      // failure) is NOT a miss — treating it as one created a duplicate
+      // service, the exact outcome re-attach exists to prevent. Retry
+      // once; if the service still cannot be verified, refuse to
+      // create a duplicate and fail loudly so the deploy ends in an
+      // error job ("try again") instead of a second service.
       if (wantedRepo && !s.repo) {
-        const check = await checkRenderService(apiKey, s.id, fetchFn);
+        let check = await checkRenderService(apiKey, s.id, fetchFn);
+        if (check.state === 'unknown') check = await checkRenderService(apiKey, s.id, fetchFn);
+        if (check.state === 'unknown') {
+          throw new Error(`Could not verify the existing Render service "${candidate}" (the Render API did not answer) — refusing to create a possible duplicate service. Try Deploy again.`);
+        }
         if (check.state !== 'exists') continue;
         if (!check.repo || normalizeRepoRef(check.repo) !== wantedRepo) continue;
         if (wantedBranch && check.branch && check.branch !== wantedBranch) continue;

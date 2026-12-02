@@ -6,7 +6,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { Octokit } from 'octokit';
-import { getGitHubToken } from './githubAuth.ts';
+import { getGitHubToken, normalizePairingId } from './githubAuth.ts';
 
 export interface PushFileInput {
   /** Repo-relative path, e.g. "index.html" or "assets/style.css". */
@@ -136,6 +136,15 @@ export async function resolveGitHubToken(provided?: string, pairingId?: string |
   if (provided) return provided;
   const connected = await getGitHubToken(pairingId ?? null);
   if (connected) return connected.token;
+  // R4-F4: the GITHUB_TOKEN env var is legacy-only (L-R2-10) — a
+  // non-legacy pairing cannot use it, so do not offer it as an
+  // alternative. The message keeps the "GitHub is not connected" prefix
+  // the deploy catch maps to a setup-needed job.
+  if (normalizePairingId(pairingId ?? null) !== null) {
+    throw new Error(
+      'GitHub is not connected. Connect GitHub once with the "Connect GitHub" button (OAuth or PAT), then press Deploy again.',
+    );
+  }
   throw new Error(
     'GitHub is not connected. Connect GitHub once in the UI (OAuth or PAT) or set the GITHUB_TOKEN env var.',
   );

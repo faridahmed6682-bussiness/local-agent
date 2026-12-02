@@ -12,6 +12,7 @@
 // `setup-needed` with the exact one-time steps instead of a fake success.
 import fs from 'fs/promises';
 import path from 'path';
+import crypto from 'node:crypto';
 import type { Firestore } from 'firebase-admin/firestore';
 import { pushFilesToGitHub, collectProjectDir } from './githubPush.ts';
 import { getGitHubToken } from './githubAuth.ts';
@@ -260,16 +261,45 @@ export function sanitizeDeployServiceKeyPart(value: string): string {
  * — records are keyed by (pairing, repo, branch), never by the service
  * name, so renaming what a NEW service is called cannot break a stored
  * record's lookup. */
-export function deriveRenderServiceNames(owner: string, repoName: string, branch: string): { name: string; legacyName: string } {
+/** R4-F10: sanitisation must not collapse two different repos onto
+ * one Render name (`my_shop`, `my-shop` and `my.shop` all cleaned to
+ * `my-shop`, so the second deploy 409d with "rename the repo" as the
+ * only recovery — renaming does not help when the collision comes from
+ * sanitisation). When sanitisation (other than lowercasing, R3-L2)
+ * changes any part, the name gains a short hash of the raw
+ * `owner/repo/branch` so the two repos stay distinct — while a repo
+ * that is already clean keeps its exact old name, so existing services
+ * re-attach unchanged. `candidates` is the re-attach order: the new
+ * name first, then the old unsuffixed qualified name (services created
+ * before this change), then the legacy repo-only name. Names are also
+ * capped at 64 chars (hash preserved) instead of being passed to
+ * Render unchecked. */
+export function deriveRenderServiceNames(owner: string, repoName: string, branch: string): { name: string; legacyName: string; candidates: string[] } {
   // R3-L2: service names are lowercased — repo identity is
   // case-insensitive, so `Alice/My-Shop` and `alice/my-shop` must derive
   // the same Render service name or a re-attach misses on case alone.
-  const clean = (v: string) => v.toLowerCase().replace(/[^a-z0-9-]/g, '-');
-  const repoPart = clean(repoName);
-  const branchPart = branch === 'main' ? '' : `-${clean(branch)}`;
-  const legacyName = `${repoPart}${branchPart}`;
-  const ownerPart = clean(owner);
-  return { name: ownerPart ? `${ownerPart}-${legacyName}` : legacyName, legacyName };
+  const cleanPart = (v: string): { cleaned: string; altered: boolean } => {
+    const lower = v.toLowerCase();
+    const cleaned = lower.replace(/[^a-z0-9-]/g, '-');
+    return { cleaned, altered: cleaned !== lower };
+  };
+  const repoPart = cleanPart(repoName);
+  const branchPart = cleanPart(branch);
+  const branchSuffix = branch === 'main' ? '' : `-${branchPart.cleaned}`;
+  const legacyName = `${repoPart.cleaned}${branchSuffix}`;
+  const ownerPart = cleanPart(owner);
+  const qualified = ownerPart.cleaned ? `${ownerPart.cleaned}-${legacyName}` : legacyName;
+  const altered = repoPart.altered || ownerPart.altered || (branch !== 'main' && branchPart.altered);
+  // The hash is over the lowercased raw triple, so case variants of one
+  // repo still hash alike (R3-L2) while repos that differ only by
+  // sanitised-away characters hash apart.
+  const digest = crypto.createHash('sha256').update(`${owner}/${repoName}/${branch}`.toLowerCase()).digest('hex').slice(0, 6);
+  let name = altered ? `${qualified}-${digest}` : qualified;
+  if (name.length > 64) name = `${name.slice(0, 57)}-${digest}`;
+  const candidates = [name];
+  if (qualified !== name) candidates.push(qualified);
+  if (legacyName !== name && legacyName !== qualified) candidates.push(legacyName);
+  return { name, legacyName, candidates };
 }
 
 /** L-R2-7: owner/repo parts use the same validation as the legacy
@@ -496,8 +526,17 @@ export async function storeDeployServiceRecord(record: DeployServiceRecord): Pro
  * so the next deploy re-creates (or re-attaches by name) instead of
  * re-triggering a dead service forever. When the caller is the legacy
  * owner, the pre-pairing key is dropped too — the record may have been
- * read through that fallback. */
-export async function deleteDeployServiceRecord(repo: string, branch: string, pairingId?: string | null): Promise<void> {
+ * read through that fallback.
+ *
+ * R4-F3: returns true when the record is gone from every store, false
+ * when the Firestore delete failed. On failure the local file copy is
+ * KEPT and no success is claimed — the old code fell through to a
+ * file-only delete, so the Firestore doc survived and the next
+ * Firestore-first read resurrected the "deleted" record. Callers that
+ * delete as a cleanup step (a dead/mismatched service about to be
+ * re-created) ignore the return and let the later store overwrite the
+ * key; callers that delete on a user's behalf must surface `false`. */
+export async function deleteDeployServiceRecord(repo: string, branch: string, pairingId?: string | null): Promise<boolean> {
   const key = deployServiceDocKey(repo, branch, pairingId);
   const legacyKey = (pairingId ?? null) === null ? legacyDeployServiceDocKey(repo, branch) : null;
   const handle = getDeployServicesCloudHandle();
@@ -509,9 +548,13 @@ export async function deleteDeployServiceRecord(repo: string, branch: string, pa
       // fallback re-stores it on the next read and the delete does not
       // stick (a poisoned file record could then never be deleted).
       await removeDeployServiceKeysFromFile(legacyKey ? [key, legacyKey] : [key]);
-      return;
+      return true;
     } catch (err) {
-      console.error('[deploy] Failed to delete deploy service record from Firestore; falling back to local file:', err);
+      // R4-F3: a failed Firestore delete is NOT a delete — keep the
+      // file copy and report it, so a retry can finish the job instead
+      // of the record silently coming back on the next read.
+      console.error('[deploy] Failed to delete deploy service record from Firestore; record kept, delete did not complete:', err);
+      return false;
     }
   }
   const records = await readDeployServicesFile();
@@ -522,6 +565,7 @@ export async function deleteDeployServiceRecord(repo: string, branch: string, pa
     next[k] = v;
   }
   if (changed) await writeDeployServicesFile(next);
+  return true;
 }
 
 /** L-R2-8: a stored record's `repo` is always the full `owner/repo`
@@ -539,7 +583,15 @@ export function deployRecordMatchesRepo(recordRepo: string, wanted: string): boo
 /** Find any stored record for a repo, regardless of branch (used by
  * deployStatus, which has no branch). Only records this pairing may see
  * are returned (S18-H6) — a second pairing never learns another
- * pairing's service exists, let alone its id. */
+ * pairing's service exists, let alone its id.
+ *
+ * R4-F8: a bare wanted name (`my-shop`) suffix-matches both
+ * `alice/my-shop` and `bob/my-shop`, and the old code returned
+ * whichever the scan hit first. An exact owner-qualified match now
+ * wins over a suffix match in both stores, so a dialog that passes the
+ * full `owner/repo` once known always gets that owner's record. A bare
+ * query with two qualified matches is still ambiguous (first match
+ * wins) — only the caller can disambiguate it by passing the full name. */
 export async function findDeployServiceRecordForRepo(repo: string, pairingId?: string | null): Promise<DeployServiceRecord | null> {
   const wanted = repo.trim();
   const handle = getDeployServicesCloudHandle();
@@ -550,10 +602,13 @@ export async function findDeployServiceRecordForRepo(repo: string, pairingId?: s
         .doc(handle.uid)
         .collection(DEPLOY_SERVICES_COLLECTION)
         .get();
+      const records: DeployServiceRecord[] = [];
       for (const doc of snap.docs) {
         const data: unknown = doc.data();
-        if (isDeployServiceRecord(data) && deployRecordMatchesRepo(data.repo, wanted) && recordVisibleTo(data, pairingId)) return data;
+        if (isDeployServiceRecord(data) && recordVisibleTo(data, pairingId)) records.push(data);
       }
+      const match = pickRepoRecord(records, wanted);
+      if (match) return match;
       // R2 S02 M-R2-2: same hole as getDeployServiceRecord above — a
       // Firestore scan that finds no match must NOT return null yet;
       // the record may live only in the local file. Fall through to
@@ -564,13 +619,23 @@ export async function findDeployServiceRecordForRepo(repo: string, pairingId?: s
     }
   }
   const records = await readDeployServicesFile();
-  for (const record of Object.values(records)) {
-    if (deployRecordMatchesRepo(record.repo, wanted) && recordVisibleTo(record, pairingId)) {
-      await restoreFileRecordToFirestore(handle, record);
-      return record;
-    }
+  const visible = Object.values(records).filter((record) => recordVisibleTo(record, pairingId));
+  const match = pickRepoRecord(visible, wanted);
+  if (match) {
+    await restoreFileRecordToFirestore(handle, match);
+    return match;
   }
   return null;
+}
+
+/** R4-F8: prefer an exact (owner-qualified, case-insensitive) repo
+ * match; only then fall back to the bare-name suffix match. */
+function pickRepoRecord(records: DeployServiceRecord[], wanted: string): DeployServiceRecord | null {
+  const w = wanted.trim().toLowerCase();
+  if (!w) return null;
+  const exact = records.find((r) => r.repo.trim().toLowerCase() === w);
+  if (exact) return exact;
+  return records.find((r) => deployRecordMatchesRepo(r.repo, wanted)) ?? null;
 }
 
 /** Directory-confinement check (same semantics as geminiService.ts):
@@ -766,7 +831,7 @@ export function startDeploy(opts: {
         // (`Alice/My-Shop`) used to leak into the derived name while
         // the owner came from the canonical URL.
         const [serviceOwner, canonicalRepoName] = repoFull.split('/');
-        const { name: serviceName, legacyName } = deriveRenderServiceNames(serviceOwner || '', canonicalRepoName || repoName, branch);
+        const { name: serviceName, candidates: serviceNameCandidates } = deriveRenderServiceNames(serviceOwner || '', canonicalRepoName || repoName, branch);
         if (serviceId) {
           // R2-H10: verify the stored service still exists before
           // reusing it — a service deleted on the dashboard used to be
@@ -808,7 +873,7 @@ export function startDeploy(opts: {
           // R2 S02 M-R2-3: try the qualified name first, then the
           // legacy repo-only name, so services created before
           // owner-qualification still re-attach.
-          const reattached = await findRenderServiceByName(apiKey, [serviceName, legacyName], { repoUrl: push.repoUrl, branch });
+          const reattached = await findRenderServiceByName(apiKey, serviceNameCandidates, { repoUrl: push.repoUrl, branch });
           if (reattached) {
             serviceId = reattached.id;
             serviceUrl = reattached.url || serviceUrl;
@@ -923,11 +988,20 @@ export function startDeploy(opts: {
     } catch (err) {
       const msg = stringField(err, 'message') || String(err);
       if (/GitHub is not connected/.test(msg)) {
+        // R4-F4: the GITHUB_TOKEN env var is legacy-only (L-R2-10) — a
+        // second pairing cannot set a server env var at all, and even
+        // the owner setting it would not connect that pairing. Offer
+        // the env-var alternative only to the legacy caller; a paired
+        // caller gets the Connect GitHub button only.
+        const callerIsLegacy = (opts.pairingId ?? null) === null;
         update({
           stage: 'setup-needed',
           message: 'GitHub is not connected yet.',
-          setupNeeded: [
+          setupNeeded: callerIsLegacy ? [
             'Connect GitHub once with the "Connect GitHub" button (OAuth App or a one-time PAT), or set the GITHUB_TOKEN env var on this service.',
+            'Then press Deploy again — the push + Render deploy run in one click.',
+          ] : [
+            'Connect GitHub once with the "Connect GitHub" button (OAuth App or a one-time PAT).',
             'Then press Deploy again — the push + Render deploy run in one click.',
           ],
           error: msg,

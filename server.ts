@@ -29,7 +29,7 @@ import {
 } from './server/agent/geminiService.ts';
 import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsRegistry.ts';
 import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
-import { getGitHubConnection, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, readStoredGitHubToken, getGitHubTokenReadError, deleteStoredGitHubToken, revokeOAuthToken } from './server/agent/githubAuth.ts';
+import { getGitHubConnection, getGitHubToken, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, readStoredGitHubToken, getGitHubTokenReadError, deleteStoredGitHubToken, revokeOAuthToken } from './server/agent/githubAuth.ts';
 import { startDeploy, getDeployJob, deployStatus } from './server/agent/deployService.ts';
 import { deployHtmlFile } from './server/agent/websiteDeployer.ts';
 import { initModelChain, refreshCatalog, getChainForTask, catalogStatus, modelChainStatus, type TaskKind } from './server/agent/modelChain.ts';
@@ -299,6 +299,17 @@ function errMsg(err: unknown, fallback = 'Unknown error'): string {
   if (msg) return msg;
   if (typeof err === 'string' && err) return err;
   return fallback;
+}
+
+/** R4-F5: where a refused OAuth start/callback sends the user. The
+ * L-R2-12 refusal (no APP_URL / RENDER_EXTERNAL_URL, remote Host) used
+ * to throw into the error middleware as bare 500 JSON — on the callback
+ * the user had just authorised on github.com and landed on raw JSON
+ * instead of the `?github=error=` redirect the UI parses. A relative
+ * redirect keeps the user on this site (same-origin, unsteerable —
+ * neither Host nor Origin is trusted here). Exported for tests. */
+export function oauthRefusalRedirectTarget(err: unknown): string {
+  return `/?github=error=${encodeURIComponent(errMsg(err, 'GitHub OAuth is not configured.').slice(0, 120))}`;
 }
 
 function errNum(err: unknown, key: string): number | undefined {
@@ -2584,10 +2595,18 @@ async function startServer() {
       // "not connected" — surface the failure so the UI can say the token
       // is unreadable and must be reconnected. (The read itself is a
       // cheap local decrypt attempt; it populates the error state.)
-      const stored = await readStoredGitHubToken(resolvePairingId(req));
+      //
+      // R4-F1: resolve through getGitHubToken, never with an inline
+      // `process.env.GITHUB_TOKEN` fallback — the env token is the
+      // LEGACY owner's only (L-R2-10), and the old fallback reported a
+      // second pairing with no stored token as connected under the
+      // owner's login. getGitHubToken performs the stored-token read
+      // (populating the D15 error state) and applies the legacy-only
+      // rule in one place.
+      const resolved = await getGitHubToken(resolvePairingId(req));
       const readError = getGitHubTokenReadError();
       if (readError) return res.json({ configured: false, error: readError });
-      const token = stored?.token || process.env.GITHUB_TOKEN;
+      const token = resolved?.token;
       if (!token) return res.json({ configured: false });
       const octokit = new Octokit({ auth: token });
       const { data: user } = await octokit.rest.users.getAuthenticated();
@@ -2639,8 +2658,12 @@ async function startServer() {
       const isPrivate = Boolean(body.isPrivate);
       const bodyCommitMessage = strVal(body.commitMessage);
       const bodyMessage = strVal(body.message);
-      const stored = await readStoredGitHubToken(resolvePairingId(req)).catch(() => null);
-      const token = clientToken || stored?.token || process.env.GITHUB_TOKEN;
+      // R4-F2: resolve through getGitHubToken — the GITHUB_TOKEN env
+      // fallback is legacy-only (L-R2-10). A second pairing with no
+      // stored token gets 401 here, never the owner's env token (which
+      // this route would then use to force-push the service's own code).
+      const resolved = await getGitHubToken(resolvePairingId(req)).catch(() => null);
+      const token = clientToken || resolved?.token;
       if (!token) return res.status(401).json({ error: 'GitHub Personal Access Token is required.' });
       const rawRepo = (bodyRepoName || bodyRepo).trim().replace(/^\/+|\/+$/g, '');
       if (!rawRepo) return res.status(400).json({ error: 'Repository name is required.' });
@@ -2924,19 +2947,40 @@ service cloud.firestore {
   });
   app.get('/api/github/oauth/start', toAsyncHandler(async (req, res) => {
     if (!isOAuthConfigured()) return res.status(400).json({ error: 'GitHub OAuth App is not configured (GITHUB_OAUTH_CLIENT_ID / GITHUB_OAUTH_CLIENT_SECRET). Use the PAT fallback instead.' });
+    // R4-F5: resolve the callback URL BEFORE minting state — the old
+    // order minted (and orphaned) a state, then threw the L-R2-12
+    // refusal into the error middleware as bare 500 JSON on a
+    // top-level navigation. A refusal now redirects to the UI's
+    // ?github=error= path instead.
+    let callbackUrl: string;
+    try {
+      // R-HIGH-1: pass the request Host so the callback URL falls back to
+      // RENDER_EXTERNAL_URL, then https://<host> — never Origin alone.
+      callbackUrl = getOAuthCallbackUrl(req.headers.origin || '', req.headers.host);
+    } catch (err: unknown) {
+      res.redirect(oauthRefusalRedirectTarget(err));
+      return;
+    }
     // R2 S01 M-6: the state is bound to the pairing that started the flow,
     // so the callback stores the token in THAT pairing's slot even when
     // the callback arrives without a pairing cookie (see the callback).
     const state = await newOAuthState(resolvePairingId(req));
-    // R-HIGH-1: pass the request Host so the callback URL falls back to
-    // RENDER_EXTERNAL_URL, then https://<host> — never Origin alone.
-    const callbackUrl = getOAuthCallbackUrl(req.headers.origin || '', req.headers.host);
     res.redirect(buildAuthorizeUrl(callbackUrl, state));
   }));
   app.get('/api/github/oauth/callback', toAsyncHandler(async (req, res) => {
     const code = queryStr(req.query.code);
     const state = queryStr(req.query.state);
-    const origin = getOAuthCallbackUrl(req.headers.origin || '', req.headers.host).replace(/\/api\/github\/oauth\/callback$/, '');
+    // R4-F5: same refusal as /oauth/start — the old code computed the
+    // origin first and threw, so a user fresh from authorising on
+    // github.com landed on raw 500 JSON instead of the ?github=error=
+    // redirect the UI parses. Refuse with that redirect instead.
+    let origin: string;
+    try {
+      origin = getOAuthCallbackUrl(req.headers.origin || '', req.headers.host).replace(/\/api\/github\/oauth\/callback$/, '');
+    } catch (err: unknown) {
+      res.redirect(oauthRefusalRedirectTarget(err));
+      return;
+    }
     const redirect = (params: string) => { res.redirect(`${origin}/?github=${params}`); };
     if (!code || !state) { redirect('error=invalid_state'); return; }
     // R2 S01 M-6: the state is bound to the pairing that started the flow
@@ -2980,7 +3024,12 @@ service cloud.firestore {
         const stored = await readStoredGitHubToken(pairingId);
         if (stored) await revokeOAuthToken(stored.token).catch(() => {});
       }
-      await deleteStoredGitHubToken(pairingId);
+      // R4-F3: a failed Firestore delete is reported, not claimed —
+      // deleteStoredGitHubToken returns false and keeps the file copy
+      // when the cloud delete fails, so Disconnect must not answer
+      // { success: true } while the token is still stored.
+      const deleted = await deleteStoredGitHubToken(pairingId);
+      if (!deleted) return res.status(500).json({ error: 'Could not delete the stored GitHub token — the cloud store was unreachable and the token is still stored. Try disconnecting again.' });
       res.json({ success: true });
     } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }
   }));
