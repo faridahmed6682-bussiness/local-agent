@@ -1145,9 +1145,11 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             initial={{ opacity: 0, y: -20 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -20 }}
-            className="fixed top-16 left-1/2 -translate-x-1/2 bg-[#1c1d22] border border-emerald-500/40 text-emerald-300 px-4 py-2 rounded-full text-xs font-semibold shadow-2xl z-50 flex items-center gap-2"
+            {/* L77: max-w + text-center — the longest toast (~63 chars,
+                ~400px+) used to run past both viewport edges at 360px. */}
+            className="fixed top-16 left-1/2 -translate-x-1/2 max-w-[calc(100vw-32px)] text-center bg-[#1c1d22] border border-emerald-500/40 text-emerald-300 px-4 py-2 rounded-full text-xs font-semibold shadow-2xl z-50 flex items-center gap-2"
           >
-            <Check className="w-4 h-4 text-emerald-400" />
+            <Check className="w-4 h-4 text-emerald-400 flex-shrink-0" />
             <span>{checkpointToast}</span>
           </motion.div>
         )}
@@ -2219,22 +2221,28 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         {/* --- TAB 3: ARTIFACTS VIEW --- */}
         {activeCoderTab === 'artifacts' && (
           <div className="flex-1 flex flex-col h-full bg-[#131314] overflow-hidden">
-            {/* Artifacts Header */}
-            <div className="h-12 border-b border-slate-800 px-4 bg-[#18191d] flex items-center justify-between flex-shrink-0">
-              <div className="flex items-center gap-2">
-                <FileCode className="w-4 h-4 text-sky-400" />
-                <span className="text-xs font-bold uppercase tracking-wider text-slate-200">
+            {/* Artifacts Header — M69: title is "Artifacts" below sm (the
+                full title is ~273px + a ~152px button vs 328px available
+                and wrapped to 2–4 lines inside the fixed 48px bar);
+                the ZIP button is icon-only below sm. */}
+            <div className="h-12 border-b border-slate-800 px-4 bg-[#18191d] flex items-center justify-between gap-2 flex-shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <FileCode className="w-4 h-4 text-sky-400 flex-shrink-0" />
+                <span className="text-xs font-bold uppercase tracking-wider text-slate-200 truncate sm:hidden">
+                  Artifacts
+                </span>
+                <span className="text-xs font-bold uppercase tracking-wider text-slate-200 truncate hidden sm:inline">
                   Project Artifacts & Workspace Files
                 </span>
               </div>
               <button
                 onClick={handleDownloadZip}
-                className="inline-flex items-center gap-1.5 px-3 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-semibold transition-all shadow-sm"
+                className="inline-flex items-center gap-1.5 px-3 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-semibold transition-all shadow-sm flex-shrink-0"
                 title="Download Entire Project (ZIP)"
                 aria-label="Download Entire Project (ZIP)"
               >
                 <FolderArchive className="w-3.5 h-3.5" />
-                <span>Download All (ZIP)</span>
+                <span className="hidden sm:inline">Download All (ZIP)</span>
               </button>
             </div>
 
@@ -2431,23 +2439,31 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
               {/* Code Inspection Column */}
               <div className="flex-1 bg-[#0d1117] p-4 flex flex-col overflow-hidden">
-                <div className="flex items-center justify-between pb-3 mb-2 border-b border-slate-800 flex-shrink-0">
-                  <div className="flex items-center gap-2 text-xs font-mono text-slate-300">
-                    <FileCode className="w-4 h-4 text-sky-400" />
-                    <span className="font-semibold">{selectedArtifact}</span>
+                {/* H30: path truncates (min-w-0) and the button group never
+                    shrinks — before, the 60-char session path (~432px)
+                    clipped Edit/Copy off the right edge at 360px. Below sm
+                    only the file name shows; the full path is in `title`
+                    and in the tree's desc line. */}
+                <div className="flex items-center justify-between gap-2 pb-3 mb-2 border-b border-slate-800 flex-shrink-0">
+                  <div className="flex items-center gap-2 text-xs font-mono text-slate-300 min-w-0">
+                    <FileCode className="w-4 h-4 text-sky-400 flex-shrink-0" />
+                    <span className="font-semibold truncate sm:hidden" title={selectedArtifact}>{selectedArtifact.split('/').pop()}</span>
+                    <span className="font-semibold truncate hidden sm:inline" title={selectedArtifact}>{selectedArtifact}</span>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-shrink-0">
                     {/* Step 12 (P1): save status — saved / error, cleared on file switch or next edit */}
                     {artifactSaveStatus === 'saved' && (
-                      <span className="text-xs text-emerald-400 flex items-center gap-1">
-                        <Check className="w-3.5 h-3.5" />
-                        <span>Saved — preview refreshed</span>
+                      <span className="text-xs text-emerald-400 flex items-center gap-1 flex-shrink-0">
+                        <Check className="w-3.5 h-3.5 flex-shrink-0" />
+                        {/* H30: text hidden below sm — the icon still signals
+                            saved; the words would push Save off-screen. */}
+                        <span className="hidden sm:inline">Saved — preview refreshed</span>
                       </span>
                     )}
                     {artifactSaveStatus === 'error' && (
-                      <span className="text-xs text-rose-400 flex items-center gap-1" title={artifactSaveError || undefined}>
-                        <AlertTriangle className="w-3.5 h-3.5" />
-                        <span>Save failed{artifactSaveError ? `: ${artifactSaveError}` : ''}</span>
+                      <span className="text-xs text-rose-400 flex items-center gap-1 min-w-0" title={artifactSaveError || undefined}>
+                        <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0" />
+                        <span className="truncate max-w-[90px] sm:max-w-none">Save failed{artifactSaveError ? `: ${artifactSaveError}` : ''}</span>
                       </span>
                     )}
                     {isEditingArtifact ? (
