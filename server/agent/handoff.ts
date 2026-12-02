@@ -147,7 +147,7 @@ async function loadDurableMemory(): Promise<DurableMemoryClient | null> {
   if (cachedClient) return cachedClient;
   let mod: Record<string, unknown>;
   try {
-    mod = (await import('./durableMemory.ts')) as Record<string, unknown>;
+    mod = await import('./durableMemory.ts');
   } catch {
     return null; // module not there yet — local-only mode
   }
