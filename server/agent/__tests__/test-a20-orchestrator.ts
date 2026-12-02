@@ -125,7 +125,7 @@ async function driveGemini(
     [],
     prompt,
     prompt,
-    sendEvent as never,
+    sendEvent,
     { sessionId },
     undefined,
     true,
@@ -147,7 +147,7 @@ function sseTextRound(text: string): string {
 function sseToolRound(calls: Array<{ name: string; args: Record<string, unknown> }>): string {
   const deltas = calls.map((c, i) => ({
     index: i,
-    id: `call_${i}`,
+    id: `call_${String(i)}`,
     type: 'function',
     function: { name: c.name, arguments: JSON.stringify(c.args) },
   }));
@@ -226,7 +226,7 @@ await check('H9: cancelled OpenAI turn returns the stop note, never the partial 
           textHits++;
           if (textHits >= 2) cancelTurn(sessionId);
         }
-      }) as never,
+      }),
       { sessionId },
       { sessionId },
       'build a page',
@@ -286,18 +286,18 @@ await check('H10 negative: fresh checkpoint still refuses the first write (PLAN-
   };
   const client = Object.assign(new GoogleGenAI({ apiKey: 'fake-key-for-a20' }), {
     chats: { create: () => fakeChat },
-    models: { generateContent: async () => ({ text: 'APPROVED' }) },
+    models: { generateContent: () => ({ text: 'APPROVED' }) },
   });
   const checkpoint = newTurnCheckpoint();
   await runGeminiAgentLoop(
-    client as never,
+    client,
     'fake-model-a20',
     'general',
     { sessionId, isFirstBuildOfSession: true },
     [],
     'build a test landing page',
     'build a test landing page',
-    (() => {}) as never,
+    (() => {}),
     { sessionId },
     undefined,
     true,
@@ -327,7 +327,7 @@ await check('M19: OpenAI loop writes its tool summary into geminiLastToolResults
       {},
       [{ role: 'user', content: 'hello' }],
       'general',
-      (() => {}) as never,
+      (() => {}),
       { sessionId: 'a20-m19' },
       {},
       'hello',
@@ -383,10 +383,10 @@ await check('M20: Stop between batch calls — the second call never runs', asyn
       'general',
       ((data: unknown) => {
         const rec = data as { type?: string; step?: { toolName?: string; status?: string } };
-        if (rec.type === 'action_step' && rec.step?.toolName === 'read_skill' && rec.step?.status === 'done') {
+        if (rec.type === 'action_step' && rec.step?.toolName === 'read_skill' && rec.step.status === 'done') {
           cancelTurn(sessionId);
         }
-      }) as never,
+      }),
       { sessionId },
       { sessionId },
       'build a page',
@@ -424,7 +424,7 @@ await check('M20 control: without Stop the second batch call DOES run (proves th
       {},
       [{ role: 'user', content: 'build a page' }],
       'general',
-      (() => {}) as never,
+      (() => {}),
       { sessionId },
       { sessionId },
       'build a page',
@@ -447,7 +447,7 @@ await check('M20: cancelTurn wakes a turn parked on ask_question', async () => {
   cancelTurn('a20-m20-q');
   const result = await Promise.race([
     promise,
-    new Promise<string>((resolve) => setTimeout(() => resolve('still-pending'), 3000)),
+    new Promise<string>((resolve) => setTimeout(() => { resolve('still-pending'); }, 3000)),
   ]);
   assert.notEqual(result, 'still-pending', 'cancelTurn did not wake the pending question within 3s');
   assert.equal((result as { skipped?: boolean }).skipped, true, 'woken question was not marked skipped');
@@ -459,7 +459,7 @@ await check('M20 negative: cancelling another session leaves the question parked
   cancelTurn('a20-other-session');
   const result = await Promise.race([
     promise.then(() => 'resolved'),
-    new Promise<string>((resolve) => setTimeout(() => resolve('still-pending'), 500)),
+    new Promise<string>((resolve) => setTimeout(() => { resolve('still-pending'); }, 500)),
   ]);
   assert.equal(result, 'still-pending', 'foreign cancel resolved this turn\u2019s question');
   assert.equal(pendingQuestionOwner(questionId), 'owner-a20', 'question entry lost on foreign cancel');
@@ -470,7 +470,7 @@ await check('M20: cancelJobTurn wakes only its own job\u2019s question', async (
   cancelJobTurn('job-a20');
   const result = await Promise.race([
     promise,
-    new Promise<string>((resolve) => setTimeout(() => resolve('still-pending'), 3000)),
+    new Promise<string>((resolve) => setTimeout(() => { resolve('still-pending'); }, 3000)),
   ]);
   assert.notEqual(result, 'still-pending', 'cancelJobTurn did not wake the job\u2019s question within 3s');
 });
@@ -495,7 +495,7 @@ await check('M21: final-round text tool calls get another tool round (OpenAI)', 
       {},
       [{ role: 'user', content: 'build a page' }],
       'general',
-      (() => {}) as never,
+      (() => {}),
       { sessionId: 'a20-m21' },
       {},
       'build a page',
@@ -571,7 +571,7 @@ await check('M24: budget-exhausted resume runs zero further rounds (OpenAI)', as
         {},
         [{ role: 'user', content: 'build a page' }],
         'general',
-        (() => {}) as never,
+        (() => {}),
         { sessionId: 'a20-m24' },
         {},
         'build a page',
@@ -618,7 +618,7 @@ await check('M24: budget-exhausted Gemini resume runs zero rounds', async () => 
       [],
       'build a page',
       'build a page',
-      (() => {}) as never,
+      (() => {}),
       { sessionId: 'a20-m24-gem' },
       undefined,
       true,
