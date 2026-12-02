@@ -23,7 +23,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { checkVoiceLiveAuth } from './voiceLive.ts';
 import { resolvePairingId } from '../auth.ts';
 import { isPairingRevoked } from './pairingRegistry.ts';
-import { canAccessLiveSession, getWorkerConfig, startLiveKeepAlive } from './browserWorker.ts';
+import { canAccessLiveSession, ensureLiveSessionOwnersReady, getWorkerConfig, startLiveKeepAlive } from './browserWorker.ts';
 import { ownerKeyForPairing } from './sessionOwnership.ts';
 
 /** WS path the Browser tab connects to (same origin as the site). */
@@ -168,7 +168,7 @@ export function attachLiveScreencast(
     };
   };
 
-  httpServer.on('upgrade', (req, socket, head) => {
+  httpServer.on('upgrade', async (req, socket, head) => {
     let pathname = '';
     let sessionId = '';
     try {
@@ -201,6 +201,10 @@ export function attachLiveScreencast(
     // pairing must never be able to watch (or keep-alive) a session it
     // did not open. Sessions that predate ownership tracking belong to
     // the legacy owner only.
+    // R4 S03-M5: hydrate the durable live-session map first, so a
+    // stream opened right after a restart is not 403'd on a record
+    // that survived in Firestore.
+    await ensureLiveSessionOwnersReady();
     if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
       rejectUpgrade(socket, 403, 'Forbidden', 'This live browser session belongs to another browser.');
       return;

@@ -69,7 +69,8 @@ import {
   type OrchestratedChatRequest,
   type OrchestratedChatResponse,
 } from './server/agent/apiOrchestrator.ts';
-import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, validateLiveSessionCookies, waitForWorkerReady, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES } from './server/agent/browserWorker.ts';
+import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES } from './server/agent/browserWorker.ts';
+import { initDurableRegistries } from './server/agent/durableRegistries.ts';
 import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTranslate.ts';
 import { registerLiveTabs } from './server/agent/liveKeepAlive.ts';
 import { searchWeb } from './server/agent/webSearch.ts';
@@ -960,6 +961,17 @@ async function startServer() {
     res.json({ success: true });
   });
 
+  // R4 S03-M5: every live route first makes sure the durable
+  // live-session owner map has been hydrated from Firestore (once per
+  // process; a no-op after that). Without this, a request served after
+  // a restart whose boot hydrate was skipped or failed would 403 the
+  // owner's own tab. The cookie routes do their own ensure (they
+  // hydrate the cookie claims, not this map).
+  app.use('/api/browser/live', toAsyncHandler(async (_req, _res, next) => {
+    await ensureLiveSessionOwnersReady();
+    next();
+  }));
+
   // --- Live browser tab (Muse-like): proxy to the browser worker's live
   // sessions. The worker key never leaves the server — the frontend only
   // ever sees session ids and frames. ------------------------------------
@@ -1062,6 +1074,10 @@ async function startServer() {
       await closeLiveSession(sessionId);
       res.json({ success: true });
     } catch (err: unknown) {
+      // R4 S03-L7: a close that 409s while the user has taken over
+      // answers the typed pause like the other 11 routes, not a
+      // generic 502.
+      if (pausedResponse(res, err)) return;
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to close the live browser session') });
     }
   }));
@@ -1353,6 +1369,9 @@ async function startServer() {
         res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
         return;
       }
+      // R4 S03-L7: a cookie inject that 409s while the user has taken
+      // over answers the typed pause like the other 11 routes.
+      if (pausedResponse(res, err)) return;
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to set live browser cookies') });
     }
   }));
@@ -1718,18 +1737,35 @@ async function startServer() {
   // its pairing id; the owner's first pair claims ownership.
   // R3 S03-H1/M1/L6: the claim is now PER STORE (google and site are
   // independent worker buckets — deleting one releases only that
-  // store's claim) and PERSISTED to data/cookie-store-owners.json, so
-  // a restart never resets a store to "unclaimed". Every handler first
-  // seals the store (sealCookieStoreIfOccupied): a store that already
-  // holds cookies but has no recorded claim is owned-by-unknown, and
-  // no non-legacy pairing may touch it. POST claims the store BEFORE
-  // the worker import and rolls the claim back if the import fails,
-  // so two concurrent first imports cannot both pass the gate.
+  // store's claim) and DURABLE in Firestore (R4 S03-H1/H2 — the
+  // data/cookie-store-owners.json file is only the offline fallback),
+  // so a redeploy never resets a store to "unclaimed". Every handler
+  // first loads the durable record (ensureCookieStoreClaimsReady)
+  // BEFORE any gate/seal decision. POST/DELETE seal the store
+  // (sealCookieStoreIfOccupied): a store that already holds cookies
+  // but has no recorded claim is owned-by-unknown, and no non-owner
+  // pairing may touch it — but a status GET NEVER seals (R4 S03-M3:
+  // merely opening the cookie panel must not seal a store out from
+  // under its first importer). POST claims the store BEFORE the worker
+  // import and rolls the claim back if the import fails, so two
+  // concurrent first imports cannot both pass the gate; the claim is
+  // flushed to Firestore before the response, so it survives the next
+  // redeploy. An owner pairing may reclaim an unknown-sealed store by
+  // importing into it (R4 S03-M4 — the dead legacy-reclaim path is
+  // removed; see browserWorker.ts).
   // Merged R3: per-store claims AND the owner/403 logic — the owner
   // pairing passes, a cookie-less caller 403s with
   // OWNER_PAIRING_REQUIRED, and any other pairing must own the store.
   // (An unknown-sealed store can no longer be reclaimed by a direct
-  // import — the owner deletes it first, which releases the claim.)
+  // import — the owner deletes it first, which releases the claim —
+  // or reclaims it by importing as an owner pairing.)
+  // R4 S03 (403 wording): the two 403s below say WHAT happened and
+  // WHAT TO DO. A store sealed as 'unknown' holds cookies whose owner
+  // record was lost (saved before ownership tracking, or before a
+  // site update) — the old "belong to the owner" text blamed
+  // ownership for that case and told the owner nothing useful.
+  const sealedStoreMessage = 'These stored sign-in cookies were saved before this site kept ownership records, so the site no longer knows which browser imported them. The owner\u2019s browser can clear them and re-import its cookies.txt — keep that cookies.txt export, because clearing deletes the only stored copy of the sign-in.';
+  const foreignStoreMessage = 'Stored sign-in cookies belong to the owner. Only the browser that first imported them — or the owner\u2019s browser — can read or change them.';
   const forbidNonLegacyCookieStore = (req: Request, res: Response, store: 'google' | 'site'): boolean => {
     if (isOwnerRequest(req)) return false;
     const pairingId = resolvePairingId(req);
@@ -1738,14 +1774,18 @@ async function startServer() {
       return true;
     }
     if (!canAccessCookieStore(store, ownerKeyForPairing(pairingId), { forImport: req.method === 'POST' })) {
-      res.status(403).json({ success: false, error: 'Stored sign-in cookies belong to the owner. Only the browser that first imported them — or the owner\'s browser — can read or change them.' });
+      const message = getCookieStoreOwner(store) === 'unknown' ? sealedStoreMessage : foreignStoreMessage;
+      res.status(403).json({ success: false, error: message });
       return true;
     }
     return false;
   };
   app.get('/api/browser/live/google-cookies', toAsyncHandler(async (req, res) => {
     try {
-      await sealCookieStoreIfOccupied('google', getGoogleCookiesStatus);
+      // R4 S03-M3: a status GET never seals — the seal lives only in
+      // POST/DELETE. The durable record is still loaded first, so the
+      // gate sees the Firestore claim, not a post-redeploy blank.
+      await ensureCookieStoreClaimsReady();
       if (forbidNonLegacyCookieStore(req, res, 'google')) return;
       const status = await getGoogleCookiesStatus();
       res.json({ success: true, stored: status.stored, domains: status.domains, count: status.count });
@@ -1757,6 +1797,7 @@ async function startServer() {
 
   app.post('/api/browser/live/google-cookies', toAsyncHandler(async (req, res) => {
     try {
+      await ensureCookieStoreClaimsReady();
       await sealCookieStoreIfOccupied('google', getGoogleCookiesStatus);
       if (forbidNonLegacyCookieStore(req, res, 'google')) return;
       const cookiesText = bodyRecord(req).cookiesText;
@@ -1772,7 +1813,8 @@ async function startServer() {
       // R3 S03-L6: claim BEFORE the import (first claim wins, persisted
       // at once). A caller that lost the race 403s WITHOUT importing.
       if (owner !== 'legacy' && !tryClaimCookieStoreOwner('google', owner)) {
-        return res.status(403).json({ success: false, error: 'Stored sign-in cookies belong to the owner. Only the browser that first imported them — or the owner\'s original browser — can read or change them.' });
+        const message = ownerBefore === 'unknown' ? sealedStoreMessage : foreignStoreMessage;
+        return res.status(403).json({ success: false, error: message });
       }
       let status;
       try {
@@ -1780,13 +1822,19 @@ async function startServer() {
       } catch (err: unknown) {
         // The import failed — roll back a claim this import just made,
         // so a failed first import does not squat on the store.
-        if (owner !== 'legacy' && ownerBefore === null) releaseCookieStoreOwner('google');
+        if (owner !== 'legacy' && ownerBefore === null) {
+          releaseCookieStoreOwner('google');
+          await flushCookieStoreClaimsToCloud();
+        }
         throw err;
       }
       // A successful import claims the store (no-op when tryClaim
-      // already claimed it above); a legacy import reclaims a store
-      // sealed as unknown. See claimCookieStoreOwner.
+      // already claimed it above); an owner-pairing import reclaims a
+      // store sealed as unknown. See claimCookieStoreOwner.
       claimCookieStoreOwner('google', owner);
+      // R4 S03-H1/H2: the claim is durable before the response — a
+      // redeploy straight after this import must not lose it.
+      await flushCookieStoreClaimsToCloud();
       res.json({ success: true, stored: status.stored, domains: status.domains, count: status.count });
     } catch (err: unknown) {
       if (errNum(err, 'status') === 404) return res.status(502).json({ success: false, error: googleCookiesPending });
@@ -1796,12 +1844,14 @@ async function startServer() {
 
   app.delete('/api/browser/live/google-cookies', toAsyncHandler(async (req, res) => {
     try {
+      await ensureCookieStoreClaimsReady();
       await sealCookieStoreIfOccupied('google', getGoogleCookiesStatus);
       if (forbidNonLegacyCookieStore(req, res, 'google')) return;
       await clearGoogleCookies();
       // R3 S03-M1: deleting the Google store releases ONLY the Google
       // claim — the site-cookies claim is untouched.
       releaseCookieStoreOwner('google');
+      await flushCookieStoreClaimsToCloud();
       res.json({ success: true, stored: false, domains: [], count: 0 });
     } catch (err: unknown) {
       if (errNum(err, 'status') === 404) return res.status(502).json({ success: false, error: googleCookiesPending });
@@ -1820,7 +1870,8 @@ async function startServer() {
   const siteCookiesPending = 'The browser worker does not support all-sites cookie import yet — its deploy is still pending. Try again after the worker redeploys.';
   app.get('/api/browser/live/site-cookies', toAsyncHandler(async (req, res) => {
     try {
-      await sealCookieStoreIfOccupied('site', getSiteCookiesStatus);
+      // R4 S03-M3: a status GET never seals (see the Google GET above).
+      await ensureCookieStoreClaimsReady();
       if (forbidNonLegacyCookieStore(req, res, 'site')) return;
       const status = await getSiteCookiesStatus();
       res.json({ success: true, stored: status.stored, domains: status.domains, count: status.count });
@@ -1832,6 +1883,7 @@ async function startServer() {
 
   app.post('/api/browser/live/site-cookies', toAsyncHandler(async (req, res) => {
     try {
+      await ensureCookieStoreClaimsReady();
       await sealCookieStoreIfOccupied('site', getSiteCookiesStatus);
       if (forbidNonLegacyCookieStore(req, res, 'site')) return;
       const cookiesText = bodyRecord(req).cookiesText;
@@ -1847,7 +1899,8 @@ async function startServer() {
       // R3 S03-L6: claim BEFORE the import (first claim wins, persisted
       // at once). A caller that lost the race 403s WITHOUT importing.
       if (owner !== 'legacy' && !tryClaimCookieStoreOwner('site', owner)) {
-        return res.status(403).json({ success: false, error: 'Stored sign-in cookies belong to the owner. Only the browser that first imported them — or the owner\'s original browser — can read or change them.' });
+        const message = ownerBefore === 'unknown' ? sealedStoreMessage : foreignStoreMessage;
+        return res.status(403).json({ success: false, error: message });
       }
       let status;
       try {
@@ -1855,13 +1908,18 @@ async function startServer() {
       } catch (err: unknown) {
         // The import failed — roll back a claim this import just made,
         // so a failed first import does not squat on the store.
-        if (owner !== 'legacy' && ownerBefore === null) releaseCookieStoreOwner('site');
+        if (owner !== 'legacy' && ownerBefore === null) {
+          releaseCookieStoreOwner('site');
+          await flushCookieStoreClaimsToCloud();
+        }
         throw err;
       }
       // A successful import claims the store (no-op when tryClaim
-      // already claimed it above); a legacy import reclaims a store
-      // sealed as unknown. See claimCookieStoreOwner.
+      // already claimed it above); an owner-pairing import reclaims a
+      // store sealed as unknown. See claimCookieStoreOwner.
       claimCookieStoreOwner('site', owner);
+      // R4 S03-H1/H2: the claim is durable before the response.
+      await flushCookieStoreClaimsToCloud();
       res.json({ success: true, stored: status.stored, domains: status.domains, count: status.count });
     } catch (err: unknown) {
       if (errNum(err, 'status') === 404) return res.status(502).json({ success: false, error: siteCookiesPending });
@@ -1871,12 +1929,14 @@ async function startServer() {
 
   app.delete('/api/browser/live/site-cookies', toAsyncHandler(async (req, res) => {
     try {
+      await ensureCookieStoreClaimsReady();
       await sealCookieStoreIfOccupied('site', getSiteCookiesStatus);
       if (forbidNonLegacyCookieStore(req, res, 'site')) return;
       await clearSiteCookies();
       // R3 S03-M1: deleting the site store releases ONLY the site
       // claim — the Google claim is untouched.
       releaseCookieStoreOwner('site');
+      await flushCookieStoreClaimsToCloud();
       res.json({ success: true, stored: false, domains: [], count: 0 });
     } catch (err: unknown) {
       if (errNum(err, 'status') === 404) return res.status(502).json({ success: false, error: siteCookiesPending });
@@ -4231,6 +4291,15 @@ service cloud.firestore {
   wireNexusScheduler();
   startJobWorker(runJobTurn);
 
+  // R4 S03-H1/H2/M5: hydrate the durable registries (cookie-store
+  // claims, session owners, pairings, live-session owners) from
+  // Firestore BEFORE listen() — after a redeploy the first request
+  // must see the Firestore records, not a wiped data/ dir. Bounded
+  // (15 s) and never throws: a Firestore outage degrades to the
+  // file fallback for this boot, and the cookie routes / live routes
+  // retry the hydrate lazily on first touch.
+  await initDurableRegistries();
+
   // D9: log memory at boot so an OOM on Render free (512 MB) can be
   // diagnosed from the log (NODE_OPTIONS caps old-space at 384 MB).
   const bootMem = process.memoryUsage();
@@ -4287,6 +4356,21 @@ service cloud.firestore {
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://localhost:${String(PORT)}`);
   });
+
+  // R4 S03-M5: re-adopt surviving worker sessions in the background
+  // (the map is already hydrated, so the gates work immediately —
+  // this only drops records for sessions the worker says are gone and
+  // frees their cap slots). Best-effort: a sleeping worker reads
+  // 'unknown' and keeps every record, never orphans a live tab.
+  void readoptLiveSessions()
+    .then(({ kept, dropped }) => {
+      if (kept > 0 || dropped > 0) {
+        console.log(`[startup] Live sessions re-adopted after restart: ${String(kept)} kept, ${String(dropped)} gone.`);
+      }
+    })
+    .catch(() => {
+      /* best-effort — the hydrated map still serves the gates */
+    });
 }
 
 // D8: never let an unhandled rejection / uncaught exception die silently
