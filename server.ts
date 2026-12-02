@@ -43,6 +43,8 @@ import { registerHandoffRoutes } from './server/agent/handoffRoutes.ts';
 import { createVersion, listVersions, restoreVersion } from './server/agent/versions.ts';
 import { readLessons } from './server/agent/lessons.ts';
 import { ensureSessionAccess, ownerKeyForPairing, ownerMatches, getSessionOwner, filterGitStatusForOwner, filterGitDiffForOwner } from './server/agent/sessionOwnership.ts';
+import { isSecretBasename, isArchiveExcludedBasename } from './server/agent/secretDenyList.ts';
+import { canonicalizePath, canonicalInside } from './server/agent/pathSafety.ts';
 import { createJob, listJobs, getJob, cancelJob, startJobWorker, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion } from './server/agent/usage.ts';
@@ -95,10 +97,11 @@ const execFilePromise = promisify(execFile);
 // is a prefix check, not a directory check — a sibling like
 // /app-evil passes for cwd /app. A path is inside only when it IS the dir
 // or starts with dir + separator).
+// A20-H2: canonical (realpath) confinement, not lexical: both sides are
+// canonicalized, so a symlink component escaping the root is refused
+// even when the lexical path looks inside (see server/agent/pathSafety.ts).
 function isPathInside(dir: string, target: string): boolean {
-  const d = path.resolve(dir);
-  const t = path.resolve(target);
-  return t === d || t.startsWith(d + path.sep);
+  return canonicalInside(dir, target);
 }
 
 /** R2 S01 L-3 — SSRF allowlist for the server-side fetch routes
@@ -116,8 +119,11 @@ function isPathInside(dir: string, target: string): boolean {
 
 /** Secret basenames the download endpoints deny (GET /api/project/download
  * and /api/projects/:id/download) — a file with one of these names must
- * never be served from /projects either. Exported for tests. */
-export const PROJECT_SECRET_FILE_NAMES = new Set(['.secrets.json', '.env', '.env.local', '.env.production', '.nexus_sticky_key.json', '.server-auth-token', 'google-services.json', '.nexus_local.db']);
+ * never be served from /projects either. Exported for tests. Kept in sync
+ * with server/agent/secretDenyList.ts (the shared list — see
+ * isSecretBasename); this Set is the exact-name subset for callers that
+ * need a Set. */
+export const PROJECT_SECRET_FILE_NAMES = new Set(['.secrets.json', '.env', '.env.local', '.env.production', '.nexus_sticky_key.json', '.server-auth-token', 'google-services.json', '.nexus_local.db', 'router-keys.json', 'secrets.json', '.npmrc', '.netrc', 'id_rsa', 'id_ed25519', '.oauth-config.json', 'firebase-enc-key', 'github-enc-key']);
 
 /** True when a /projects request must never be served: any dotfile path
  * segment (`.env`, `.secrets.json`, `.git/…`), a secret basename
@@ -129,7 +135,12 @@ export function isForbiddenProjectFile(requestedFile: string): boolean {
   const segments = rel.split('/').filter((s) => s.length > 0);
   if (segments.some((s) => s.startsWith('.'))) return true;
   const base = segments[segments.length - 1] || '';
-  if (PROJECT_SECRET_FILE_NAMES.has(base)) return true;
+  // A20-M3/L102/H38: basename-wide shared deny-list (prefix rules cover
+  // .env.* variants and .secrets.json.corrupt-*/.tmp-*).
+  // NOTE: firebase.js is deliberately NOT denied here — the built site's
+  // own pages load ./firebase.js at runtime (H40 excludes it only from
+  // offline copies: backups/downloads/snapshots that leave the server).
+  if (isSecretBasename(base)) return true;
   if (base.endsWith('.pem') || base.endsWith('.key')) return true;
   return false;
 }
@@ -167,7 +178,14 @@ const DATA_STORE_REL_PATHS = new Set([
 export function isForbiddenToolFile(relativePath: string): boolean {
   const rel = (relativePath || '').replace(/\\/g, '/');
   const base = rel.split('/').pop() || '';
-  if (PROJECT_SECRET_FILE_NAMES.has(base)) return true;
+  // A20-H39: the whole .git/ tree is forbidden — .git/config used to
+  // carry a plaintext GitHub token (sync route) and is readable via
+  // file-read otherwise; no tool needs .git/ internals.
+  if (rel === '.git' || rel.startsWith('.git/')) return true;
+  // A20-M3/L102/H38: basename-wide shared deny-list — prefix rules
+  // cover .env.* variants, .secrets.json.corrupt-*/.tmp-* and
+  // router-keys.json copies anywhere (not just data/).
+  if (isSecretBasename(base)) return true;
   if (base.endsWith('.pem') || base.endsWith('.key')) return true;
   if (rel === 'data/router-keys.json') return true;
   if (DATA_STORE_REL_PATHS.has(rel)) return true;
@@ -807,6 +825,15 @@ async function startServer() {
   // forbidden files here so neither layer can serve them.
   app.use('/projects', (req, res, next) => {
     if (isForbiddenProjectFile(req.path || '')) {
+      res.status(403).send('Access denied');
+      return;
+    }
+    // A20-H2: express.static follows symlinks — a symlink inside a
+    // project pointing at data/ (or anywhere outside projects/) would
+    // otherwise be served with no further check. Refuse anything whose
+    // canonical path escapes projects/ before static ever sees it.
+    const projectsRoot = path.resolve(process.cwd(), 'projects');
+    if (!isPathInside(projectsRoot, canonicalizePath(path.resolve(projectsRoot, `.${req.path || ''}`)))) {
       res.status(403).send('Access denied');
       return;
     }
@@ -2146,16 +2173,20 @@ async function startServer() {
   }));
 
   // System Logs: Diagnostic logs for error tracking, key rotation & execution
-  app.get('/api/system-logs', (_req, res) => {
+  // A20-M8: owner-only — any paired browser used to read the shared log
+  // (which can carry provider error text) and wipe it for everyone.
+  app.get('/api/system-logs', (req, res) => {
     try {
+      if (!isOwnerRequest(req)) return res.status(403).json({ error: 'System logs belong to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
       res.json({ logs: getSystemLogs() });
     } catch (err: unknown) {
       res.status(500).json({ error: errMsg(err) });
     }
   });
 
-  app.delete('/api/system-logs', (_req, res) => {
+  app.delete('/api/system-logs', (req, res) => {
     try {
+      if (!isOwnerRequest(req)) return res.status(403).json({ error: 'System logs belong to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
       clearSystemLogs();
       res.json({ success: true, message: 'লগ মুছে ফেলা হয়েছে' });
     } catch (err: unknown) {
@@ -2183,13 +2214,13 @@ async function startServer() {
       // (.secrets.json, data/router-keys.json, .env) — anyone with the
       // download got every API key. Deny secret files by basename at ANY
       // depth, and the top-level data/ dir (key pool, usage, jobs, cache).
-      const secretNames = new Set(['.secrets.json', '.env', '.env.local', '.env.production', '.nexus_sticky_key.json', '.server-auth-token', 'google-services.json']);
+      // A20-H40/M85: the shared deny-list (secretDenyList.ts) — the old
+      // hand-kept set missed .env.* variants, corrupt/tmp secret files
+      // and firebase.js (plaintext Firebase apiKey in every Firebase-wired
+      // project), so a project ZIP could still leak API keys.
       const isSecretEntry = (name: string, isDir: boolean, isTopLevel: boolean): boolean => {
         if (ignoreList.includes(name)) return true;
-        if (secretNames.has(name)) return true;
-        if (!isDir && name.endsWith('.pem')) return true;
-        // R-LOW-5: private keys by extension, at any depth.
-        if (!isDir && name.endsWith('.key')) return true;
+        if (isArchiveExcludedBasename(name)) return true;
         if (isDir && isTopLevel && name === 'data') return true;
         return false;
       };
@@ -2285,12 +2316,12 @@ async function startServer() {
       const ignoreList = ['node_modules', 'dist', '.git', '.next', 'nexus-project.zip'];
       // Same secret deny-list as /api/project/download above — keep the two
       // in sync: a project ZIP must never carry keys either.
-      const secretNames = new Set(['.secrets.json', '.env', '.env.local', '.env.production', '.nexus_sticky_key.json', '.server-auth-token', 'google-services.json']);
+      // A20-H40/M85: the shared deny-list (secretDenyList.ts) — the old
+      // hand-kept set missed .env.* variants, corrupt/tmp secret files
+      // and firebase.js (plaintext Firebase apiKey).
       const isSecretEntry = (name: string, isDir: boolean): boolean => {
         if (ignoreList.includes(name)) return true;
-        if (secretNames.has(name)) return true;
-        if (!isDir && name.endsWith('.pem')) return true;
-        if (!isDir && name.endsWith('.key')) return true;
+        if (isArchiveExcludedBasename(name)) return true;
         return false;
       };
       const addFilesToZip = async (dir: string, zipPath: string) => {
@@ -2343,7 +2374,10 @@ async function startServer() {
       const filePath = strVal(bodyRecord(req).filePath);
       if (!filePath) return res.status(400).json({ error: 'filePath is required' });
       
-      const absolutePath = path.resolve(process.cwd(), filePath);
+      // A20-H2: canonicalize before ANY check — a symlink
+      // projects/<own>/leak -> data/ must be judged as data/, not as
+      // the caller's own project.
+      const absolutePath = canonicalizePath(path.resolve(process.cwd(), filePath));
       if (!isPathInside(process.cwd(), absolutePath)) {
         return res.status(403).json({ error: 'Access denied' });
       }
@@ -2391,7 +2425,8 @@ async function startServer() {
       const sessionId = body.sessionId;
       if (!filePath || typeof content !== 'string') return res.status(400).json({ error: 'filePath and content are required' });
 
-      const absolutePath = path.resolve(process.cwd(), filePath);
+      // A20-H2: canonicalize before ANY check (see file-read).
+      const absolutePath = canonicalizePath(path.resolve(process.cwd(), filePath));
       if (!isPathInside(process.cwd(), absolutePath)) {
         return res.status(403).json({ error: 'Access denied' });
       }
@@ -2473,7 +2508,8 @@ async function startServer() {
       const oldText = strVal(body.oldText);
       const newText = strVal(body.newText);
       if (!filePath) return res.status(400).json({ error: 'filePath is required' });
-      const absolutePath = path.resolve(process.cwd(), filePath);
+      // A20-H2: canonicalize before ANY check (see file-read).
+      const absolutePath = canonicalizePath(path.resolve(process.cwd(), filePath));
       if (!isPathInside(process.cwd(), absolutePath)) return res.status(403).json({ error: 'Access denied' });
       // S18 wave: same secret/protected deny-list as file-read, and the
       // whole data/ directory is off-limits (see file-write).
@@ -2538,11 +2574,16 @@ async function startServer() {
       // R1 C-2: the search path itself must stay inside the workspace,
       // never inside data/ (chats, tokens, jobs of every pairing), and
       // never inside another pairing's project.
-      const searchAbs = path.resolve(process.cwd(), searchPath);
+      // A20-H2: canonicalize first — a symlink inside the caller's own
+      // project pointing at data/ must be judged as data/. Grep itself
+      // runs on the canonical relative path so its output stays
+      // workspace-relative.
+      const searchAbs = canonicalizePath(path.resolve(process.cwd(), searchPath));
       if (!isPathInside(process.cwd(), searchAbs)) {
         return res.status(403).json({ error: 'Access denied' });
       }
       const searchRel = path.relative(process.cwd(), searchAbs).replace(/\\/g, '/');
+      const searchRoot = searchRel === '' ? '.' : searchRel;
       const owner = ownerKeyForPairing(resolvePairingId(req));
       if (searchRel === 'data' || searchRel.startsWith('data/') || !isToolPathReadableByOwner(searchRel === '' ? '.' : searchRel, owner)) {
         return res.status(403).json({ error: 'Access denied' });
@@ -2550,7 +2591,7 @@ async function startServer() {
       try {
         const { stdout } = await execFilePromise(
           'grep',
-          ['-rnE', pattern, '--exclude-dir=node_modules', '--exclude-dir=.git', '--exclude-dir=dist', '--exclude-dir=data', '--', searchPath],
+          ['-rnE', pattern, '--exclude-dir=node_modules', '--exclude-dir=.git', '--exclude-dir=dist', '--exclude-dir=data', '--', searchRoot],
           { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024 }
         );
         const matches = stdout.split('\n').filter(f => f.trim() !== '').map(f => f.replace(/^\.\//, '')).slice(0, 100)
@@ -2720,8 +2761,13 @@ async function startServer() {
   }));
 
   // Verify Personal Access Token
+  // A20-L7: owner-only, like /api/secrets/test-key and /api/secrets/models
+  // — the route is a validity oracle for arbitrary GitHub tokens.
   app.post('/api/github/verify-token', toAsyncHandler(async (req, res) => {
     try {
+      if (!isOwnerRequest(req)) {
+        return res.status(403).json({ error: 'Verifying a GitHub token belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
+      }
       const token = strVal(bodyRecord(req).token);
       if (!token) return res.status(400).json({ error: 'Token is required' });
       const octokit = new Octokit({ auth: token });
@@ -2747,6 +2793,11 @@ async function startServer() {
   app.post('/api/github/sync', toAsyncHandler(async (req, res) => {
     if (process.env.ALLOW_GITHUB_SYNC !== 'true') {
       return res.status(403).json({ error: 'GitHub full sync is disabled by default (it force-pushes this service’s own code). Use the Deploy button / POST /api/deploy to push a built project instead. Set ALLOW_GITHUB_SYNC=true to re-enable it.' });
+    }
+    // A20-H39: owner-only, like the other shell-equivalent routes — the
+    // route force-pushes and used to embed the GitHub token in .git/config.
+    if (!isOwnerRequest(req)) {
+      return res.status(403).json({ error: 'GitHub full sync belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
     }
     try {
       const body = bodyRecord(req);
@@ -2812,17 +2863,21 @@ async function startServer() {
       await execFilePromise('git', ['config', 'user.name', user.name || user.login], { cwd: process.cwd() });
       await execFilePromise('git', ['config', 'user.email', user.email || `${user.login}@users.noreply.github.com`], { cwd: process.cwd() });
 
-      // Stage files and commit
-      await execFilePromise('git', ['add', '-A'], { cwd: process.cwd() });
+      // Stage files and commit — never projects/ (every pairing's built
+      // sites) or public/generated/ (generated assets): a sync used to
+      // force-push all of them into the caller's repo (A20-H39).
+      await execFilePromise('git', ['add', '-A', '--', ':!projects', ':!public/generated'], { cwd: process.cwd() });
       await execFilePromise('git', ['commit', '-m', commitMessage], { cwd: process.cwd() }).catch(() => { /* nothing to commit */ });
 
-      // Configure remote and push (the token rides in the remote URL as an
-      // argv value — never through a shell — and is stored in .git/config
-      // exactly as before; this endpoint stays disabled by default).
-      const remoteUrl = `https://x-access-token:${token}@github.com/${targetOwner}/${targetRepo}.git`;
+      // Configure remote and push. A20-H39: the token NEVER persists in
+      // .git/config (the old code embedded it in the remote URL, readable
+      // via file-read). The remote is token-free; the push authenticates
+      // through a one-shot credential helper fed from the child-process
+      // env — the token travels in memory only, never in a file or argv.
+      const remoteUrl = `https://github.com/${targetOwner}/${targetRepo}.git`;
       await execFilePromise('git', ['remote', 'remove', 'origin'], { cwd: process.cwd() }).catch(() => {});
       await execFilePromise('git', ['remote', 'add', 'origin', remoteUrl], { cwd: process.cwd() });
-      const { stdout, stderr } = await execFilePromise('git', ['push', '-u', 'origin', 'main', '--force'], { cwd: process.cwd() });
+      const { stdout, stderr } = await execFilePromise('git', ['-c', 'credential.helper=!f() { echo username=x-access-token; echo password="$GIT_SYNC_TOKEN"; }; f', 'push', '-u', 'origin', 'main', '--force'], { cwd: process.cwd(), env: { ...process.env, GIT_SYNC_TOKEN: token } });
 
       res.json({
         success: true,
@@ -3477,7 +3532,8 @@ service cloud.firestore {
     try {
       const filePath = strVal(bodyRecord(req).filePath);
       if (!filePath) return res.status(400).json({ error: 'filePath is required' });
-      const absolutePath = path.resolve(process.cwd(), filePath);
+      // A20-H2: canonicalize before ANY check (see file-read).
+      const absolutePath = canonicalizePath(path.resolve(process.cwd(), filePath));
       if (!isPathInside(process.cwd(), absolutePath)) return res.status(403).json({ error: 'Access denied' });
       // S18 wave: same secret/protected deny-list as file-read — and the
       // data/ directory itself is never deletable (recursive delete of
@@ -3509,6 +3565,17 @@ service cloud.firestore {
         return res.status(403).json({ error: 'Only the owner browser may write files outside projects/' });
       }
       if (stat.isDirectory()) {
+        // A20-M5: mirror the model delete_dir rule — a non-empty
+        // directory is refused without an explicit { force: true },
+        // instead of silently wiping it (the old code always passed
+        // recursive:true + force:true).
+        if (!bodyRecord(req).force) {
+          let entries: string[] = [];
+          try { entries = await fs.readdir(absolutePath); } catch { /* missing dir — rm below handles it */ }
+          if (entries.length > 0) {
+            return res.status(400).json({ error: `Directory ${filePath} is not empty — pass { force: true } to delete it recursively.` });
+          }
+        }
         await fs.rm(absolutePath, { recursive: true, force: true });
       } else {
         await fs.unlink(absolutePath);
@@ -3523,7 +3590,9 @@ service cloud.firestore {
   app.post('/api/tools/list-dir', toAsyncHandler(async (req, res) => {
     try {
       const dirPath = strVal(bodyRecord(req).dirPath, '.') || '.';
-      const targetDir = path.resolve(process.cwd(), dirPath);
+      // A20-H2: canonicalize before ANY check (see file-read) — a
+      // symlinked dir must be judged as its target (data/ is refused).
+      const targetDir = canonicalizePath(path.resolve(process.cwd(), dirPath));
       if (!isPathInside(process.cwd(), targetDir)) return res.status(403).json({ error: 'Access denied' });
       // S18 wave: the data/ directory holds every key/token store plus
       // chats and memory — its listing would enumerate per-pairing token
@@ -3573,8 +3642,8 @@ service cloud.firestore {
       if (!sourcePath || !destinationPath) {
         return res.status(400).json({ error: 'sourcePath and destinationPath are required' });
       }
-      const absSrc = path.resolve(process.cwd(), sourcePath);
-      const absDest = path.resolve(process.cwd(), destinationPath);
+      const absSrc = canonicalizePath(path.resolve(process.cwd(), sourcePath));
+      const absDest = canonicalizePath(path.resolve(process.cwd(), destinationPath));
       if (!isPathInside(process.cwd(), absSrc) || !isPathInside(process.cwd(), absDest)) {
         return res.status(403).json({ error: 'Access denied' });
       }
@@ -3735,9 +3804,36 @@ service cloud.firestore {
   // backticks in a commit message executed as shell.
   app.post('/api/tools/git-commit', toAsyncHandler(async (req, res) => {
     try {
+      // A20-H3: owner-only, like bash/sandbox/verify-build — any paired
+      // browser used to commit every pairing's uncommitted work (including
+      // foreign sessions' projects/) into shared history.
+      if (!isOwnerRequest(req)) {
+        return res.status(403).json({ error: 'Committing belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
+      }
       const message = strVal(bodyRecord(req).message);
       if (!message) return res.status(400).json({ error: 'Commit message is required' });
+      // A20-M84: refuse to stage secret files — `git add .` would
+      // otherwise stage .secrets.json.corrupt-*, *.pem, *.key,
+      // google-services.json and friends (see .gitignore).
+      const { stdout: statusOut } = await execFilePromise('git', ['status', '--porcelain', '--', '.'], { cwd: process.cwd() }).catch(() => ({ stdout: '' }));
+      const changed = statusOut.split('\n')
+        .map((l) => l.slice(3).trim().replace(/^"(.+)"$/, '$1'))
+        .filter(Boolean)
+        .map((f) => f.split(' -> ').pop() || f);
+      const secret = changed.filter((f) => isSecretBasename(path.basename(f)) || isForbiddenToolFile(f));
+      if (secret.length > 0) {
+        return res.status(400).json({ error: `Refusing to commit: these files hold key material and must never be staged: ${secret.join(', ')}` });
+      }
       await execFilePromise('git', ['add', '.'], { cwd: process.cwd() });
+      // Defence in depth: verify nothing secret actually landed in the
+      // index (e.g. a force-add elsewhere) — unstage it and refuse.
+      const { stdout: cached } = await execFilePromise('git', ['diff', '--cached', '--name-only'], { cwd: process.cwd() }).catch(() => ({ stdout: '' }));
+      const stagedSecret = cached.split('\n').map((s) => s.trim()).filter(Boolean)
+        .filter((f) => isSecretBasename(path.basename(f)) || isForbiddenToolFile(f));
+      if (stagedSecret.length > 0) {
+        await execFilePromise('git', ['reset', '-q', '--', ...stagedSecret], { cwd: process.cwd() }).catch(() => {});
+        return res.status(400).json({ error: `Refusing to commit: these files hold key material and were unstaged: ${stagedSecret.join(', ')}` });
+      }
       const { stdout } = await execFilePromise('git', ['commit', '-m', message], { cwd: process.cwd() }).catch((e: unknown) => ({ stdout: strField(e, 'stdout') || 'Nothing to commit' }));
       res.json({ success: true, stdout: stdout.trim() });
     } catch (error: unknown) {
@@ -3875,8 +3971,14 @@ service cloud.firestore {
   }));
 
   // Detect Hardcoded Secrets
-  app.post('/api/tools/detect-secrets', toAsyncHandler(async (_req, res) => {
+  // A20-M86: owner-only, and the report carries file/line/pattern ONLY —
+  // the old code returned the matched line itself (up to 80 chars), so a
+  // hardcoded secret in src/ was handed to any paired caller verbatim.
+  app.post('/api/tools/detect-secrets', toAsyncHandler(async (req, res) => {
     try {
+      if (!isOwnerRequest(req)) {
+        return res.status(403).json({ error: 'Detecting hardcoded secrets belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
+      }
       const secretPatterns = [
         /(?:api[_-]?key|secret|token|password|auth|bearer)\s*[:=]\s*['"][a-zA-Z0-9_-]{16,}['"]/gi
       ];
@@ -3890,7 +3992,9 @@ service cloud.firestore {
         return files.flat();
       };
       const files = await getFilesRecursively(path.resolve(process.cwd(), 'src'));
-      const detected: Array<{ file: string; line: number; preview: string }> = [];
+      // A20-M86: no `preview` — the matched line itself can BE the
+      // secret. Report where it is and what shape matched, never the text.
+      const detected: Array<{ file: string; line: number; pattern: string }> = [];
       for (const file of files) {
         const content = await fs.readFile(file, 'utf-8');
         const lines = content.split('\n');
@@ -3900,7 +4004,7 @@ service cloud.firestore {
               detected.push({
                 file: path.relative(process.cwd(), file),
                 line: index + 1,
-                preview: line.trim().slice(0, 80)
+                pattern: 'apiKey|secret|token|password|auth|bearer assignment'
               });
             }
           }
@@ -4086,7 +4190,9 @@ service cloud.firestore {
   // --- UltraWorkers & Claw Code Harness API Routes ---
 
   // Claw Doctor: Health check for environment, runtimes, port, memory, API keys
-  app.all('/api/tools/claw-doctor', toAsyncHandler(async (req, res) => {
+  // A20-H1: explicit GET+POST (was app.all — an unauthenticated OPTIONS
+  // request used to execute this via the auth bypass).
+  const clawDoctorHandler = toAsyncHandler(async (req: Request, res: Response) => {
     try {
       const source = req.method === 'POST' ? bodyRecord(req) : req.query;
       const runNetworkCheck = Boolean(source.runNetworkCheck);
@@ -4095,10 +4201,12 @@ service cloud.firestore {
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });
     }
-  }));
+  });
+  app.get('/api/tools/claw-doctor', clawDoctorHandler);
+  app.post('/api/tools/claw-doctor', clawDoctorHandler);
 
-  // Claw Status: Harness runtime state & metrics
-  app.all('/api/tools/claw-status', toAsyncHandler(async (_req, res) => {
+  // Claw Status: Harness runtime state & metrics (GET only)
+  app.get('/api/tools/claw-status', toAsyncHandler(async (_req, res) => {
     try {
       const result = await getClawStatus();
       res.json(result);
@@ -4107,8 +4215,8 @@ service cloud.firestore {
     }
   }));
 
-  // Claw ACP: Agent Client Protocol capabilities & handshake
-  app.all('/api/tools/claw-acp', (req, res) => {
+  // Claw ACP: Agent Client Protocol capabilities & handshake (GET+POST)
+  const clawAcpHandler = (req: Request, res: Response): void => {
     try {
       const action = req.method === 'POST'
         ? (strVal(bodyRecord(req).action, 'status') || 'status')
@@ -4118,7 +4226,9 @@ service cloud.firestore {
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });
     }
-  });
+  };
+  app.get('/api/tools/claw-acp', clawAcpHandler);
+  app.post('/api/tools/claw-acp', clawAcpHandler);
 
   // Claw Prompt: Direct task execution harness
   app.post('/api/tools/claw-prompt', toAsyncHandler(async (req, res) => {
@@ -4166,8 +4276,8 @@ service cloud.firestore {
     }
   }));
 
-  // ClawHip: Event & Notification Router
-  app.all('/api/tools/clawhip', (req, res) => {
+  // ClawHip: Event & Notification Router (GET+POST; was app.all — A20-H1)
+  const clawHipHandler = (req: Request, res: Response): void => {
     try {
       const postBody = req.method === 'POST' ? bodyRecord(req) : null;
       const action = postBody ? (strVal(postBody.action, 'list') || 'list') : (queryStr(req.query.action) || 'list');
@@ -4179,7 +4289,9 @@ service cloud.firestore {
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });
     }
-  });
+  };
+  app.get('/api/tools/clawhip', clawHipHandler);
+  app.post('/api/tools/clawhip', clawHipHandler);
 
   // Gajae-Code / LazyCodex: Autonomous Task Runner with compiler verification
   app.post('/api/tools/lazycodex', toAsyncHandler(async (req, res) => {

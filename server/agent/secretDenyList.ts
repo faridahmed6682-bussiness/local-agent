@@ -1,0 +1,84 @@
+// Shared secret deny-list (A20 SECURITY cluster, 2026-12-02).
+//
+// Before this module, three hand-maintained lists had already drifted
+// apart: server.ts PROJECT_SECRET_FILE_NAMES / isForbiddenToolFile,
+// geminiService.ts SECRET_FILE_NAMES / isSecretRelativePath, and
+// versions.ts SNAPSHOT_SECRET_BASENAMES — each missing entries the
+// others had (.env.* variants, router-keys.json copies outside data/,
+// secrets.json, .npmrc/.netrc, bare id_rsa/id_ed25519, corrupt/tmp
+// secret variants). Every deny check in the codebase must consult
+// THIS module instead of keeping its own set (M85).
+//
+// Matching is BASENAME-wide, not path-specific (M3/L102): a secret
+// store is denied wherever it sits (projects/<session>/router-keys.json
+// is the same material as data/router-keys.json), and prefix rules
+// cover the variants the exact-match sets missed:
+// - any basename starting with `.secrets.json` — covers
+//   `.secrets.json.corrupt-<ts>` and `.secrets.json.tmp-<pid>` (H38)
+// - any basename starting with `router-keys.json` or `.env`
+//   (covers `.env.staging`, `.env.development`, `.env.bak`, …)
+// - any basename starting with `github-token`
+// - any basename ending `.pem` / `.key`
+//
+// NOTE: this list is about KEY MATERIAL, not about files that merely
+// reference a key. `firebase.js` / `src/lib/firebase.ts` carry a
+// plaintext Firebase apiKey, so archives/snapshots/downloads exclude
+// them (H40/M85) — but they are ordinary project files for the
+// read/write tools, so they are NOT in the read deny-list. Use
+// isArchiveExcludedBasename() for zip/snapshot/clone exclusion.
+
+/** Exact secret basenames (no key material by these names, anywhere). */
+export const SECRET_BASENAMES: ReadonlySet<string> = new Set([
+  '.secrets.json',
+  '.env',
+  '.nexus_sticky_key.json',
+  '.server-auth-token',
+  '.nexus_local.db',
+  'google-services.json',
+  'router-keys.json',
+  'secrets.json',
+  '.npmrc',
+  '.netrc',
+  'id_rsa',
+  'id_ed25519',
+  '.oauth-config.json',
+  'firebase-enc-key',
+  'github-enc-key',
+]);
+
+/** Basename prefixes that are secret whatever follows them. */
+const SECRET_BASENAME_PREFIXES = [
+  '.secrets.json', // + .corrupt-<ts> / .tmp-<pid> (H38)
+  'router-keys.json',
+  '.env', // + .local / .production / .staging / .bak / … (L102)
+  'github-token', // + github-token-<pairing>.enc.json
+];
+
+/** True when `name` (a basename, or a path whose basename is used) is a secret store. */
+export function isSecretBasename(name: string): boolean {
+  const base = (name || '').replace(/\\/g, '/').split('/').pop() || '';
+  if (!base) return false;
+  if (SECRET_BASENAMES.has(base)) return true;
+  for (const prefix of SECRET_BASENAME_PREFIXES) {
+    if (base.startsWith(prefix)) return true;
+  }
+  if (base.endsWith('.pem') || base.endsWith('.key')) return true;
+  return false;
+}
+
+/** Basenames excluded from archives/snapshots/clones/downloads IN
+ * ADDITION to the secret list: files that embed a plaintext Firebase
+ * apiKey (H40). `firebase.ts` is the Vite path (src/lib/firebase.ts);
+ * matching by basename keeps both spellings out. */
+export const ARCHIVE_EXCLUDED_BASENAMES: ReadonlySet<string> = new Set([
+  'firebase.js',
+  'firebase.ts',
+]);
+
+/** True when a file must never be zipped, snapshotted, cloned or downloaded. */
+export function isArchiveExcludedBasename(name: string): boolean {
+  const base = (name || '').replace(/\\/g, '/').split('/').pop() || '';
+  if (!base) return false;
+  if (ARCHIVE_EXCLUDED_BASENAMES.has(base)) return true;
+  return isSecretBasename(base);
+}
