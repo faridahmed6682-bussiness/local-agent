@@ -574,6 +574,36 @@ async function main(): Promise<void> {
     });
   }
 
+  // 9. Server ends the call with `ended` (audit A20 C3 — the message
+  //    used to be dropped, so a server-side end was only learned via
+  //    socket close): the client ends cleanly with fallback, mic stopped.
+  {
+    const fakes: FakeSocket[] = [];
+    const audio = new FakeAudio();
+    const { cb, handlers } = makeCallbacks();
+    const client = new LiveCallClient(handlers, {
+      audio,
+      socketFactory: autoOpenFactory(fakes),
+      origin: 'https://example.onrender.com',
+      sleep: () => Promise.resolve(),
+    });
+    const started = client.start();
+    await sleep(10);
+    const socket = fakes[0];
+    socket.emitMessage({ type: 'ready' });
+    assert.strictEqual(await started, true);
+    socket.emitMessage({ type: 'ended', reason: 'server-shutdown' });
+    await sleep(10);
+    check('server ended ends the call with fallback', () => {
+      assert.strictEqual(client.currentState, 'error');
+      assert.strictEqual(cb.errors.length, 1);
+      assert.strictEqual(cb.errors[0]?.fallback, true);
+      assert.ok((cb.errors[0]?.message || '').includes('server-shutdown'));
+      assert.strictEqual(audio.micStopped, true);
+      assert.strictEqual(audio.playbackStopped, true);
+    });
+  }
+
   console.log(`\nlive-call: ${String(checks - failures.length)}/${String(checks)} checks passed`);
   if (failures.length > 0) {
     console.log('failures:');

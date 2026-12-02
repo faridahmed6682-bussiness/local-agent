@@ -666,13 +666,17 @@ export default function App() {
   // the same IndexedDB persist as handleSend — so the transcript is
   // recorded via the existing per-chat-memory path. The server also calls
   // recordChatTurn once at session end (Slice 2); this is the client half.
-  // Audit A20 M77 (recording ownership): voice turns are appended to the
-  // VISIBLE chat for display only — NEVER persisted to IndexedDB. The
-  // server owns the durable record (saveChatTurn + recordTurn at close);
-  // persisting here too would record the same turn twice, once per store.
-  // A turn replays in this view until reload; the server-side chat history
-  // is the durable copy. turnId is the server's dedupe key — a repeated
-  // delivery of the same turn is skipped.
+  // Audit A20 M77 (recording ownership — REVISED for the user bar #7):
+  // a voice turn is recorded in BOTH stores, exactly like a typed turn —
+  // the client persists it into the UI session (IndexedDB) so the call
+  // stays in the open chat after reload, and the server saves the same
+  // turn at close into the durable server-side chat history + per-chat
+  // memory. One copy per store (no visible duplication: the UI reads
+  // IndexedDB only; the server file feeds memory/handoff). The server
+  // owns the durable record; the client owns the UI-session mirror.
+  // turnId is the server's dedupe key — a repeated delivery of the same
+  // turn is skipped client-side, and the server's close-time save runs
+  // once per session by construction.
   const seenVoiceTurnIdsRef = useRef(new Set<string>());
   const appendVoiceTurn = (role: 'user' | 'model', text: string, turnId?: string) => {
     const trimmed = text.trim();
@@ -682,19 +686,35 @@ export default function App() {
       seenVoiceTurnIdsRef.current.add(turnId);
     }
     const message: ChatMessage = { role, parts: [{ text: trimmed }], text: trimmed, isFinished: true };
-    if (!currentSessionId) {
-      // No open session yet: mint an in-memory id so the turn has a chat
-      // to display in. The call itself records server-side into the
-      // caller's default conversation (no conversationId was threaded).
-      const sessionId = newSessionId();
+    let sessionId = currentSessionId;
+    if (!sessionId) {
+      sessionId = newSessionId();
       const title = generateSessionTitle(trimmed);
       setCurrentSessionId(sessionId);
       currentSessionIdRef.current = sessionId;
       setCurrentSessionTitle(title);
-      setMessages((prev) => [...prev, message]);
+      const newMessages = [...messages, message];
+      setMessages(newMessages);
+      void saveSession({
+        id: sessionId,
+        title,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        messages: newMessages,
+        mode: activeMode,
+      }).catch((err: unknown) => { console.warn('IndexedDB save error:', err); });
       return;
     }
-    setMessages((prev) => [...prev, message]);
+    const sid: string = sessionId;
+    setMessages(prev => {
+      const updated = [...prev, message];
+      void getSession(sid).then(sess => {
+        if (sess) {
+          void saveSession({ ...sess, messages: updated, updatedAt: Date.now() });
+        }
+      }).catch(() => {});
+      return updated;
+    });
   };
 
   const handleSend = async (overrideText?: string | React.MouseEvent, options?: { bypassCache?: boolean }) => {

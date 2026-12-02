@@ -39,12 +39,13 @@
 //   No message in either direction ever carries an API key or a model name.
 //
 // Recording ownership (audit A20 M77 — decided BEFORE the C3 protocol
-// fix): the SERVER owns the durable record. At session close it saves
-// the joined transcript once via saveChatTurn + recordTurn, exactly once
-// (close() is idempotent). The client appends final transcripts to the
-// visible chat for DISPLAY ONLY and never persists them — a client
-// persist would create a second copy of the same turn in a different
-// store. Dedupe key: every final transcript carries `turnId`
+// fix, revised for user bar #7): the SERVER owns the durable
+// server-side record (saveChatTurn + recordTurn at close, exactly once).
+// The client mirrors each final transcript into the UI session
+// (IndexedDB) exactly like a typed turn, so the call stays in the open
+// chat after reload — one copy per store, no visible duplication (the
+// UI reads IndexedDB only; the server file feeds memory/handoff).
+// Dedupe key: every final transcript carries `turnId`
 // (`live-<sessionId>-<role>-<hash of the text>`); the client skips a
 // turnId it already displayed, and the server's close-time save runs
 // once per session by construction.
@@ -73,9 +74,11 @@
 // lost) and then recordChatTurn once (toolsUsed: ['voice-live'] so the turn
 // is actually recorded — a casual no-work turn would otherwise record
 // nothing). Both calls are best-effort and never throw into close().
-// OWNERSHIP (audit A20 M77): the server is the SOLE owner of the durable
-// record — the client appends final transcripts for display only (see the
-// wire-protocol comment above) and never persists them.
+// OWNERSHIP (audit A20 M77, revised for user bar #7): the server is
+// the owner of the durable SERVER-SIDE record — the client mirrors each
+// final transcript into the UI session (IndexedDB) exactly like a typed
+// turn, so the call stays in the open chat after reload. One copy per
+// store; the client dedupes by turnId.
 //
 // Concurrency: one Live session per browser connection, capped at 4
 // (Render Free, 512 MB — same as the browser-worker tab cap). Extras get a

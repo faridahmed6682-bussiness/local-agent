@@ -10,12 +10,13 @@
 //
 // Voice turns land in the chat like normal turns: final user + assistant
 // transcripts are handed to App via onUserTurn/onAssistantTurn, which
-// appends them as ChatMessages for DISPLAY ONLY — never persisted (audit
-// A20 M77: the SERVER owns the durable record — saveChatTurn + recordTurn
-// at close — so a client persist would record the same turn twice, once
-// per store). Interim transcripts are shown in the call bar only, never
-// appended. Each final transcript carries the server's turnId dedupe key;
-// App skips a turnId it already displayed.
+// appends them as ChatMessages and persists them with the session —
+// exactly like a typed turn (audit A20 M77, revised for user bar #7:
+// the server owns the durable server-side record + per-chat memory,
+// the client owns the UI-session mirror, one copy per store). Interim
+// transcripts are shown in the call bar only, never appended. Each
+// final transcript carries the server's turnId dedupe key; App skips a
+// turnId it already displayed.
 import React, { useEffect, useRef, useState } from 'react';
 import { Mic, MicOff, PhoneOff, Loader2 } from 'lucide-react';
 import { LiveCallClient, type LiveCallState } from '../lib/liveCall';
@@ -29,9 +30,10 @@ interface VoiceCallProps {
   /** Audit A20 H34: the active chat session — threaded to the live
    * client so the call records into the open chat. */
   conversationId?: string;
-  /** Final transcripts for DISPLAY ONLY (audit A20 M77) — App appends
-   * them to the visible chat without persisting; the server owns the
-   * durable record. turnId is the server's dedupe key. */
+  /** Final transcripts for the chat (audit A20 M77) — App appends them
+   * to the visible chat and persists them with the session, like a typed
+   * turn; the server owns the durable server-side record. turnId is the
+   * server's dedupe key. */
   onUserTurn: (text: string, turnId?: string) => void;
   onAssistantTurn: (text: string, turnId?: string) => void;
   onActiveChange?: (active: boolean) => void;

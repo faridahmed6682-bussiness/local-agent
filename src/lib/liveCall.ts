@@ -31,10 +31,12 @@
 //                       // code 'pool-full' means the call pool is full:
 //                       // fail fast with the message, never wake-retry.
 //
-// Recording ownership (audit A20 M77): the SERVER owns the durable
-// record (saveChatTurn + recordTurn at close). Final transcripts the
-// client receives are for DISPLAY in the call bar / chat only —
-// VoiceCall/App must not persist them (see VoiceCall.tsx header).
+// Recording ownership (audit A20 M77, revised for user bar #7): the
+// SERVER owns the durable server-side record (saveChatTurn + recordTurn
+// at close). Final transcripts the client receives are appended to the
+// open chat and persisted with the session, exactly like a typed turn —
+// one copy per store, no visible duplication. VoiceCall/App must dedupe
+// by turnId, never display the same turn twice.
 //
 // Wake-retry reuses the browser-worker pattern: the Render Free worker may
 // be asleep, so a failed connect retries 3x with 5s / 15s / 30s gaps while
