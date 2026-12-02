@@ -15,6 +15,13 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
+      # A20 (L109): pin the Node major version — the build uses the
+      # TypeScript 6 alias + @typescript/native side-by-side setup,
+      # which is version-sensitive; without this the build depends on
+      # Render's default Node, which may drop below package.json
+      # engines (>=20.19) without any change in this repo.
+      - key: NODE_VERSION
+        value: "22"
       # D9: cap the V8 old-space heap below Render free's 512 MB limit so
       # the process OOMs less readily (headroom for RSS outside the heap).
       # R2 MEMORY F1: 384 MB was ABOVE what the instance can hold — boot

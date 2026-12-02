@@ -1302,7 +1302,7 @@ export const serverTools: FunctionDeclaration[] = [
 
 // ---------------------------------------------------------------------------
 // STEP 4 (P0): the single shared tool allowlist for BOTH agent loops.
-// The Gemini path used to send all 98 serverTools declarations on every
+// The Gemini path used to send all 114 serverTools declarations on every
 // call (~10,400 tokens of schema); the OpenAI-compatible path only ever
 // sent the 100 tools below (toOpenAITools, apiOrchestrator.ts). Both loops
 // now filter through CORE_TOOL_NAMES, so the Gemini path matches the

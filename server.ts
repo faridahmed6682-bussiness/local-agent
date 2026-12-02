@@ -4565,7 +4565,7 @@ service cloud.firestore {
   await initDurableRegistries();
 
   // D9: log memory at boot so an OOM on Render free (512 MB) can be
-  // diagnosed from the log (NODE_OPTIONS caps old-space at 384 MB).
+  // diagnosed from the log (NODE_OPTIONS caps old-space at 256 MB).
   const bootMem = process.memoryUsage();
   console.log(`[startup] memory rss=${String(Math.round(bootMem.rss / 1048576))} MB heapUsed=${String(Math.round(bootMem.heapUsed / 1048576))} MB heapTotal=${String(Math.round(bootMem.heapTotal / 1048576))} MB (Render limit 512 MB)`);
 
