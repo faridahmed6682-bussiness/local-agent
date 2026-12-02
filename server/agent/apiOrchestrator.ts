@@ -2687,6 +2687,47 @@ export function shouldRunReviewerPass(state: ReviewerGateState): { run: boolean;
   return { run: reasons.length > 0, reasons };
 }
 
+// A20-M24: rounds left in this turn's budget. When the checkpoint
+// already used the whole budget, the resumed attempt runs ZERO further
+// rounds — the old Math.max(1, 0) granted a 17th (or 41st) round on
+// every budget-exhausted resume. The minimum of 1 applies only to a
+// fresh turn (roundsCompleted === 0); a turn with no rounds left is
+// budget-exhausted, and the loops return/throw that state instead of
+// running another round.
+export function remainingRounds(browserWorkMode: boolean, checkpoint?: TurnCheckpoint): number {
+  const budget = browserWorkMode ? BROWSER_TASK_MAX_ROUNDS : 16;
+  const done = checkpoint?.roundsCompleted ?? 0;
+  return done <= 0 ? budget : Math.max(0, budget - done);
+}
+
+// A20-L30: chars a shell command actually wrote, from the executor's
+// filesystem snapshot (changedFiles are relative to the turn's session
+// project dir — the run_command cwd). The reviewer gate's "large diff"
+// leg counted 0 for every shell-written build because
+// writtenCharsForToolCall returns 0 for run_command; a scaffolded app
+// written entirely via the shell could then skip the reviewer on the
+// chars leg. Sizes come from disk (stat), never invented; a missing
+// file (deleted by the same command) counts 0.
+export function shellWrittenChars(toolName: string, toolResult: unknown, sessionId?: string): number {
+  if (toolName !== 'run_command' && toolName !== 'bash') return 0;
+  const res = isRecord(toolResult) ? toolResult : null;
+  const changed = res && Array.isArray(res.changedFiles)
+    ? res.changedFiles.filter((f): f is string => typeof f === 'string')
+    : [];
+  if (changed.length === 0) return 0;
+  const base = sessionId
+    ? path.resolve(process.cwd(), 'projects', sessionId.replace(/[^a-zA-Z0-9_-]/g, '_'))
+    : process.cwd();
+  let total = 0;
+  for (const f of changed) {
+    try {
+      const st = fsSync.statSync(path.resolve(base, f));
+      if (st.isFile()) total += st.size;
+    } catch { /* deleted mid-command — counts 0 */ }
+  }
+  return total;
+}
+
 // Chars actually written by one file-write tool call — the reviewer gate's
 // "large diff" signal. Mirrors the executor's arg shapes in geminiService
 // (write_to_file/fileWrite: CodeContent|content; replace_file_content/
@@ -2794,6 +2835,18 @@ export interface TurnCheckpoint {
   geminiNextPayload: string | Part[] | null;
   geminiLastToolResults: string;
   geminiHasProgress: boolean;
+  /** A20-H10/H17/M18 (2026-12-02): plan-first + repair/continuation
+   * budgets are PER-TURN, not per key attempt. Before this, a 429
+   * rotation re-initialised them to 0/false, so the first write after a
+   * resume was refused with PLAN-FIRST and the repair cap (max 2)
+   * restarted from scratch on every key. Both loops initialise their
+   * locals from these fields and sync them back in syncCheckpoint(). */
+  planCompleted: boolean;
+  skillsRead: string[];
+  repairRounds: number;
+  verificationDone: boolean;
+  continuationNudges: number;
+  reviewed: boolean;
 }
 
 export function newTurnCheckpoint(): TurnCheckpoint {
@@ -2807,6 +2860,12 @@ export function newTurnCheckpoint(): TurnCheckpoint {
     geminiNextPayload: null,
     geminiLastToolResults: '',
     geminiHasProgress: false,
+    planCompleted: false,
+    skillsRead: [],
+    repairRounds: 0,
+    verificationDone: false,
+    continuationNudges: 0,
+    reviewed: false,
   };
 }
 
@@ -3367,8 +3426,30 @@ export async function streamOpenAICompatible(
     checkpoint.didMutateFiles = didMutateFiles;
     checkpoint.calledAnyTool = calledAnyTool;
     checkpoint.mutatedFiles = [...mutatedFiles];
+    // A20-H10/H17/M18: plan-first + repair/continuation budgets persist
+    // across key rotations (per-turn, not per-attempt).
+    checkpoint.planCompleted = planCompleted;
+    checkpoint.skillsRead = [...skillsRead];
+    checkpoint.repairRounds = repairRounds;
+    checkpoint.verificationDone = verificationDone;
+    checkpoint.continuationNudges = continuationNudges;
+    checkpoint.reviewed = reviewed;
+    // A20-M19: cross-provider resume — the Gemini loop reads
+    // geminiLastToolResults for its resume brief, so the OpenAI loop
+    // writes a truncated summary of its last tool results here (and
+    // marks progress, so the Gemini resume brief is used at all).
+    const toolSummary = openAiMessages
+      .filter((m) => m.role === 'tool' && typeof m.content === 'string' && m.content.trim())
+      .slice(-3)
+      .map((m) => (m.content as string).slice(0, 300))
+      .join('\n');
+    if (toolSummary) {
+      checkpoint.geminiLastToolResults = toolSummary.slice(0, 1000);
+      checkpoint.geminiHasProgress = true;
+    }
   };
-  let continuationNudges = 0;
+  // A20-H10/H17/M18: budgets resume from the checkpoint, not from 0.
+  let continuationNudges = checkpoint?.continuationNudges ?? 0;
   const requiresImplementation = isActionOrBuildPrompt(rawUserPrompt);
   // BROWSER WORK: the model works in the live browser, never in workspace
   // files — so the file-write nudges below must not fire, and the
@@ -3501,6 +3582,13 @@ export async function streamOpenAICompatible(
       // failed write changed nothing on disk.
       mutatedChars += writtenCharsForToolCall(toolName, args);
     }
+    // A20-L30: a shell command that changed files grows the diff too —
+    // writtenCharsForToolCall returns 0 for run_command, so a build
+    // written entirely via the shell never tripped the reviewer's
+    // large-diff chars leg. Sizes come from disk (shellWrittenChars).
+    if ((toolName === 'run_command' || toolName === 'bash') && toolCallMutation(toolName, toolResult, args).mutated) {
+      mutatedChars += shellWrittenChars(toolName, toolResult, execCtx.sessionId);
+    }
     // Parallel build: files the background coders wrote (attached to the
     // omo_coordinate result as modifiedFiles) count as mutations, so the
     // verify-then-fix + reviewer gates below check the merged result as
@@ -3559,14 +3647,14 @@ export async function streamOpenAICompatible(
   if (teamEnabled) {
     sendEvent({ type: 'agent_status', agent: 'planner', status: 'working' });
   }
-  let planCompleted: boolean = false;
-  let verificationDone = false;
-  let reviewed = false;
+  let planCompleted: boolean = checkpoint?.planCompleted ?? false;
+  let verificationDone = checkpoint?.verificationDone ?? false;
+  let reviewed = checkpoint?.reviewed ?? false;
   // STEP 8 (P1): sticky for the turn — set the first time verification
   // fails, never cleared, so a later passing verification still counts as
   // "failed and was fixed" for the reviewer gate.
   let verificationFailedThisTurn = false;
-  let repairRounds = 0;
+  let repairRounds = checkpoint?.repairRounds ?? 0;
   let lastVerificationBrief = '';
   // Qwen Code agent-loop: duplicate calls + loop detection (see
   // server/agent/agentLoop.ts). A batch the model repeats verbatim
@@ -3608,7 +3696,7 @@ export async function streamOpenAICompatible(
   // R1 F-05: skills actually read this turn (successful read_skill
   // results only) + whether this is a front-end build, for the
   // plan-first gate's frontend-design enforcement below.
-  const skillsRead = new Set<string>();
+  const skillsRead = new Set<string>(checkpoint?.skillsRead ?? []);
   const frontendBuild = isFrontendBuildPrompt(rawUserPrompt);
   // R1 F-05: record a plan step AND which skill was read (a real,
   // non-empty read_skill result only — a 'list' or an error counts for
@@ -3657,7 +3745,7 @@ export async function streamOpenAICompatible(
   // (c)), so a +1 extension handed the model a repair prompt it could
   // not act on (except via uninstructed text-embedded tool calls).
   // +2 gives one tool round to do the repair plus the summary round.
-  let maxRounds = allowTools ? Math.max(1, (browserWorkMode ? BROWSER_TASK_MAX_ROUNDS : 16) - (checkpoint?.roundsCompleted ?? 0)) : 1;
+  let maxRounds = allowTools ? remainingRounds(browserWorkMode, checkpoint) : 1;
   // R2 F-01: whether this provider accepts stream_options.include_usage.
   // Cleared on the first rejection naming it — the estimate path in
   // recordRoundUsage then meters the round instead (see below).
@@ -4124,6 +4212,8 @@ The server will execute it immediately and send back the result so you can conti
     // No-op on any other round, when nothing was written, when the
     // build is already verified, or when the repair budget is spent.
     const verifyFinalToolRound = async (): Promise<void> => {
+      // A20-H9: a cancelled turn never verifies — Stop means stop.
+      if (isTurnCancelledFor(execCtx)) return;
       if (round !== maxRounds - 1 || !didMutateFiles || verificationDone || repairRounds >= MAX_REPAIR_ROUNDS) return;
       const previewTarget = systemOptions.sessionId
         ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
@@ -4152,6 +4242,7 @@ The server will execute it immediately and send back the result so you can conti
       lastFailureForLesson = verification.brief;
       verificationFailedThisTurn = true;
       repairRounds++;
+      syncCheckpoint(); // A20-H10/H17/M18: the spent repair round persists even if the next round 429s
       maxRounds += 2; // R2 F-02: one tool round for the repair + the summary round
       openAiMessages.push({ role: 'assistant', content: roundText || 'Verifying build.' });
       // Slice 8d: the repair prompt carries the failing-test output only;
@@ -4163,6 +4254,11 @@ The server will execute it immediately and send back the result so you can conti
     };
 
     if (nativeDeduped.unique.length > 0) {
+      // A20-M21: a final-round tool call must not execute blind — the
+      // loop exits right after, so its result is discarded. Extend the
+      // budget (one tool round + the summary round, R2 F-02) so the
+      // call's result is actually seen by a model round.
+      if (isFinalRound) maxRounds += 2;
       calledAnyTool = true;
       openAiMessages.push({
         role: 'assistant',
@@ -4171,6 +4267,10 @@ The server will execute it immediately and send back the result so you can conti
       });
 
       for (const tc of nativeDeduped.unique) {
+        // A20-M20: Stop ends the batch — a later call in the same batch
+        // (including a file write/delete) must not run after the user
+        // stopped the turn.
+        if (isTurnCancelledFor(execCtx)) break;
         let parsedArgs: Record<string, unknown> = {};
         try {
           const rawParsed: unknown = tc.function.arguments ? JSON.parse(tc.function.arguments) : {};
@@ -4228,6 +4328,9 @@ The server will execute it immediately and send back the result so you can conti
     }
 
     if (textDeduped.unique.length > 0) {
+      // A20-M21: same final-round extension as the native branch — a
+      // text-embedded call on the final round used to execute blind.
+      if (isFinalRound) maxRounds += 2;
       calledAnyTool = true;
       openAiMessages.push({
         role: 'assistant',
@@ -4235,6 +4338,8 @@ The server will execute it immediately and send back the result so you can conti
       });
       const resultSummaries: Array<{ tool: string; result: unknown }> = [];
       for (const tc of textDeduped.unique) {
+        // A20-M20: Stop ends the batch (see the native branch above).
+        if (isTurnCancelledFor(execCtx)) break;
         const planBlock = planBlockReason();
         if (planBlock && FILE_WRITE_TOOL_NAMES.has(tc.name)) {
           const blockedResult = { error: planBlock };
@@ -4328,7 +4433,7 @@ The server will execute it immediately and send back the result so you can conti
     // never present a broken build as done. Verification runs first, then
     // one reviewer pass; findings go back to the model for repair
     // (max MAX_REPAIR_ROUNDS repair rounds in total).
-    if (didMutateFiles && repairRounds < MAX_REPAIR_ROUNDS) {
+    if (didMutateFiles && repairRounds < MAX_REPAIR_ROUNDS && !isTurnCancelledFor(execCtx)) {
       const previewTarget = systemOptions.sessionId
         ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
         : '/projects/index.html';
@@ -4344,6 +4449,7 @@ The server will execute it immediately and send back the result so you can conti
           // second pair of eyes even if the diff is small.
           verificationFailedThisTurn = true;
           repairRounds++;
+          syncCheckpoint(); // A20-H10/H17/M18: the spent repair round persists even if the next round 429s
           // R1 F-10: a repair queued on the final round gets rounds to
           // run in — otherwise the repair prompt is pushed and the loop
           // exits, delivering the broken build with only a note.
@@ -4418,6 +4524,7 @@ The server will execute it immediately and send back the result so you can conti
             // this flag the post-loop check is skipped (verificationDone
             // is still true) and the "fix" ships with no warning.
             reviewerRepairQueued = true;
+            syncCheckpoint(); // A20-H10/H17/M18: the spent repair round persists even if the next round 429s
             // R1 F-10: see the verification-failure extension above
             // (R2 F-02: +2 so the repair round actually offers tools).
             if (round === maxRounds - 1) maxRounds += 2;
@@ -4447,7 +4554,8 @@ The server will execute it immediately and send back the result so you can conti
   // M40: when a reviewer repair round was queued, force one post-loop
   // verifyBuiltSite regardless of verificationDone/writes — a no-write
   // "fix" otherwise ships with no warning.
-  if (didMutateFiles && (!verificationDone || reviewerRepairQueued)) {
+  // A20-H9: a cancelled turn never verifies after Stop.
+  if (didMutateFiles && (!verificationDone || reviewerRepairQueued) && !isTurnCancelledFor(execCtx)) {
     const previewTarget = systemOptions.sessionId
       ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
       : '/projects/index.html';
@@ -4461,7 +4569,7 @@ The server will execute it immediately and send back the result so you can conti
       verificationDone = false;
     }
   }
-  if (didMutateFiles && !verificationDone && lastVerificationBrief) {
+  if (didMutateFiles && !verificationDone && lastVerificationBrief && !isTurnCancelledFor(execCtx)) {
     // Slice 8d: name the escalation outcome in the failure note — the
     // Hydrogen-escalated repair also failed, or the escalation is due on
     // the next fix attempt (parked: this key could not serve it here).
@@ -4485,6 +4593,7 @@ The server will execute it immediately and send back the result so you can conti
   // only in the model brief.
   if (visualQaSkippedNote) {
     committedText += `\n\n[Note: visual QA skipped: ${visualQaSkippedNote} — the site passed deterministic checks only; its visual appearance was not reviewed.]`;
+  }
   }
 
   // Enforced fallback (2026-12-02 live failure): a turn that wrote zero
@@ -4523,10 +4632,13 @@ The server will execute it immediately and send back the result so you can conti
   // user saw an empty reply with no error. An empty reply is a failure:
   // throw so the outer loop rotates to the next key/model and, when the
   // whole chain is exhausted, the friendly `!succeeded` error is sent.
+  // A20-H9: a cancelled turn returns the stop note even when the model
+  // already produced text — partial text is never delivered as success.
+  if (isTurnCancelledFor(execCtx)) return '⏹ Turn stopped — you took over the browser.';
   if (!committedText.trim()) {
-    // A stop is not a failure: the user took over, so return a short note
-    // instead of throwing (which would rotate keys and retry the turn).
-    if (isTurnCancelledFor(execCtx)) return '⏹ Turn stopped — you took over the browser.';
+    // A20-M24: the round budget was already spent before this attempt
+    // ran a round — report the exhausted budget, not a generic empty reply.
+    if (maxRounds === 0) throw new Error('Turn round budget already exhausted — no rounds left this turn.');
     throw new Error('The model returned an empty response (no text produced).');
   }
   recordModelSuccess(targetModel);
@@ -4742,7 +4854,7 @@ export async function runGeminiAgentLoop(
   // actions), so it gets the task's round budget instead — 16 rounds
   // could never spend a 40-action budget.
   // R1 F-10: `let`, not `const` — see the OpenAI loop's note.
-  let maxRounds = allowTools ? Math.max(1, (browserWorkMode ? BROWSER_TASK_MAX_ROUNDS : 16) - (checkpoint?.roundsCompleted ?? 0)) : 1;
+  let maxRounds = allowTools ? remainingRounds(browserWorkMode, checkpoint) : 1;
 
   for (let round = 0; round < maxRounds; round++) {
     if (checkpoint) checkpoint.roundsCompleted++;
@@ -5129,7 +5241,7 @@ export async function runGeminiAgentLoop(
     // R1 F-03: the Gemini loop is the primary provider path and had NO
     // reviewer pass at all — the reviewer gate existed only in the
     // OpenAI loop, so the majority of build turns were never reviewed.
-    if (didMutateFiles && repairRounds < MAX_REPAIR_ROUNDS) {
+    if (didMutateFiles && repairRounds < MAX_REPAIR_ROUNDS && !isTurnCancelledFor(execCtx)) {
       const previewTarget = systemOptions.sessionId
         ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
         : '/projects/index.html';
@@ -5223,7 +5335,8 @@ export async function runGeminiAgentLoop(
   // M40: when a reviewer repair round was queued, force one post-loop
   // verifyBuiltSite regardless of verificationDone/writes — a no-write
   // "fix" otherwise ships with no warning.
-  if (didMutateFiles && (!verificationDone || reviewerRepairQueued)) {
+  // A20-H9: a cancelled turn never verifies after Stop.
+  if (didMutateFiles && (!verificationDone || reviewerRepairQueued) && !isTurnCancelledFor(execCtx)) {
     const previewTarget = systemOptions.sessionId
       ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
       : '/projects/index.html';
@@ -5237,7 +5350,7 @@ export async function runGeminiAgentLoop(
       verificationDone = false;
     }
   }
-  if (didMutateFiles && !verificationDone && lastVerificationBrief) {
+  if (didMutateFiles && !verificationDone && lastVerificationBrief && !isTurnCancelledFor(execCtx)) {
     // Slice 8d: name the escalation outcome — this loop cannot switch
     // models mid-turn, so after two failures the escalation is DUE on
     // the next fix attempt (the switch itself is carried, not faked).
@@ -5258,6 +5371,7 @@ export async function runGeminiAgentLoop(
   // only in the model brief.
   if (visualQaSkippedNote) {
     committedText += `\n\n[Note: visual QA skipped: ${visualQaSkippedNote} — the site passed deterministic checks only; its visual appearance was not reviewed.]`;
+  }
   }
 
   // Enforced fallback (2026-12-02 live failure): a turn that wrote zero
@@ -5294,10 +5408,13 @@ export async function runGeminiAgentLoop(
   // FIX (2026-11-27): see the same guard in streamOpenAICompatible — an
   // empty reply is a failure, not a success. Throw so the outer loop
   // rotates to the next key/model instead of sending an empty `done`.
+  // A20-H9: a cancelled turn returns the stop note even when the model
+  // already produced text — partial text is never delivered as success.
+  if (isTurnCancelledFor(execCtx)) return '⏹ Turn stopped — you took over the browser.';
   if (!committedText.trim()) {
-    // A stop is not a failure: the user took over, so return a short note
-    // instead of throwing (which would rotate keys and retry the turn).
-    if (isTurnCancelledFor(execCtx)) return '⏹ Turn stopped — you took over the browser.';
+    // A20-M24: the round budget was already spent before this attempt
+    // ran a round — report the exhausted budget, not a generic empty reply.
+    if (maxRounds === 0) throw new Error('Turn round budget already exhausted — no rounds left this turn.');
     throw new Error('The model returned an empty response (no text produced).');
   }
   recordModelSuccess(targetModel);
