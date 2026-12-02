@@ -384,13 +384,13 @@ export const SECTION_LIBRARY: SectionDef[] = [
   {
     id: 'hero',
     name: 'হিরো (Hero)',
-    description: 'পেজের প্রথম সেকশন: একটাই h1, সংক্ষিপ্ত পরিচয়, দুটি বোতাম আর একটি হিরো ছবি (eager — পেজের প্রথম ছবি)।',
+    description: 'পেজের প্রথম সেকশন: একটাই h1, সংক্ষিপ্ত পরিচয়, একটি বোতাম আর একটি হিরো ছবি (eager — পেজের প্রথম ছবি)। দ্বিতীয় বোতামটি ("আমাদের সম্পর্কে") লেখা মাত্র — সাইটে আসল "সম্পর্কে" পাতা থাকলে তবেই তাকে লিংক করুন, হোমে ফেরত পাঠাবেন না।',
     html: `<section class="py-14 px-6 text-center max-w-4xl mx-auto">
 <h1 class="text-3xl md:text-4xl font-bold leading-snug">রংপুরের বিশ্বস্ত দোকান — আসল পণ্য, ন্যায্য দাম</h1>
 <p class="mt-4 text-lg text-slate-600">দৈনন্দিন প্রয়োজনীয় পণ্য, হোম ডেলিভারি আর ক্যাশ অন ডেলিভারি — অর্ডার করতে কল বা হোয়াটসঅ্যাপ করুন।</p>
 <div class="mt-6 flex gap-3 justify-center flex-wrap">
 <a href="./index.html" class="bg-teal-700 text-white px-6 py-3 rounded-full font-bold">দোকান দেখুন</a>
-<a href="./index.html" class="border-2 border-teal-700 text-teal-700 px-6 py-3 rounded-full font-bold">আমাদের সম্পর্কে</a>
+<span class="border-2 border-teal-700 text-teal-700 px-6 py-3 rounded-full font-bold">আমাদের সম্পর্কে</span>
 </div>
 <img src="https://images.unsplash.com/photo-1506905925346-21bda4d32df4?auto=format&amp;fit=crop&amp;w=1200&amp;h=800&amp;q=80" srcset="https://images.unsplash.com/photo-1506905925346-21bda4d32df4?auto=format&amp;fit=crop&amp;w=400&amp;h=267&amp;q=80 400w, https://images.unsplash.com/photo-1506905925346-21bda4d32df4?auto=format&amp;fit=crop&amp;w=800&amp;h=533&amp;q=80 800w, https://images.unsplash.com/photo-1506905925346-21bda4d32df4?auto=format&amp;fit=crop&amp;w=1200&amp;h=800&amp;q=80 1200w" sizes="(max-width: 600px) 400px, (max-width: 1000px) 800px, 1200px" width="1200" height="800" loading="eager" decoding="async" alt="ভোরের আলোয় মেঘের ওপরে উঁচু পাহাড়ের চূড়া" class="mt-8 w-full max-w-3xl mx-auto rounded-2xl">
 </section>`,
@@ -426,13 +426,13 @@ export const SECTION_LIBRARY: SectionDef[] = [
   {
     id: 'pricing',
     name: 'দাম (Pricing)',
-    description: 'তিনটি সেবার দাম — নিচের দামগুলো সেলুন টেমপ্লেটের আসল দাম (চুল কাটা ৳৩০০, ফেসিয়াল ৳৮০০, ব্রাইডাল ৳৫০০০)। অন্য ব্যবসার সাইটে সেই ব্যবসার আসল দাম বসান।',
+    description: 'তিনটি সেবার দাম — নিচের দামগুলো সেলুন টেমপ্লেটের আসল দাম (চুল কাটা ৳৩০০, ফেসিয়াল ৳৮০০, ব্রাইডাল ৳৫০০০)। অন্য ব্যবসার সাইটে সেই ব্যবসার আসল দাম বসান। "বুক করুন" লেখাগুলো লেখা মাত্র — সাইটে আসল বুকিং পাতা (যেমন business টেমপ্লেটের booking.html) থাকলে তবেই সেগুলোকে সেই পাতার লিংক করুন।',
     html: `<section class="py-12 px-6 max-w-6xl mx-auto" aria-labelledby="pricing-title">
 <h2 id="pricing-title" class="text-2xl font-bold text-center">সেবার দাম</h2>
 <div class="mt-8 grid gap-6 md:grid-cols-3">
-<article class="border rounded-2xl p-6"><h3 class="text-lg font-bold">চুল কাটা</h3><p class="mt-2 text-3xl font-bold">৳৩০০</p><p class="mt-1 text-slate-600">৪৫ মিনিট</p><a href="./index.html" class="mt-4 inline-block bg-teal-700 text-white px-5 py-2 rounded-full font-bold">বুক করুন</a></article>
-<article class="border rounded-2xl p-6"><h3 class="text-lg font-bold">ফেসিয়াল</h3><p class="mt-2 text-3xl font-bold">৳৮০০</p><p class="mt-1 text-slate-600">৬০ মিনিট</p><a href="./index.html" class="mt-4 inline-block bg-teal-700 text-white px-5 py-2 rounded-full font-bold">বুক করুন</a></article>
-<article class="border rounded-2xl p-6"><h3 class="text-lg font-bold">ব্রাইডাল প্যাকেজ</h3><p class="mt-2 text-3xl font-bold">৳৫০০০</p><p class="mt-1 text-slate-600">১৮০ মিনিট</p><a href="./index.html" class="mt-4 inline-block bg-teal-700 text-white px-5 py-2 rounded-full font-bold">বুক করুন</a></article>
+<article class="border rounded-2xl p-6"><h3 class="text-lg font-bold">চুল কাটা</h3><p class="mt-2 text-3xl font-bold">৳৩০০</p><p class="mt-1 text-slate-600">৪৫ মিনিট</p><span class="mt-4 inline-block bg-teal-700 text-white px-5 py-2 rounded-full font-bold">বুক করুন</span></article>
+<article class="border rounded-2xl p-6"><h3 class="text-lg font-bold">ফেসিয়াল</h3><p class="mt-2 text-3xl font-bold">৳৮০০</p><p class="mt-1 text-slate-600">৬০ মিনিট</p><span class="mt-4 inline-block bg-teal-700 text-white px-5 py-2 rounded-full font-bold">বুক করুন</span></article>
+<article class="border rounded-2xl p-6"><h3 class="text-lg font-bold">ব্রাইডাল প্যাকেজ</h3><p class="mt-2 text-3xl font-bold">৳৫০০০</p><p class="mt-1 text-slate-600">১৮০ মিনিট</p><span class="mt-4 inline-block bg-teal-700 text-white px-5 py-2 rounded-full font-bold">বুক করুন</span></article>
 </div>
 </section>`,
   },
@@ -462,11 +462,11 @@ export const SECTION_LIBRARY: SectionDef[] = [
   {
     id: 'cta',
     name: 'আহ্বান (CTA)',
-    description: 'একটি স্পষ্ট কাজের আহ্বান: বোতামটি সাইটের আসল পেজে যায়। লিংক বদলাতে হলে সাইটের আসল পেজের লিংক বসান — ভাঙা লিংক রাখবেন না।',
+    description: 'একটি স্পষ্ট কাজের আহ্বান: বোতামটি এখন লেখা মাত্র — গ্যালারি/পণ্যের আসল পাতা থাকলে তবেই তাকে সেই পাতার লিংক করুন; হোমে ফেরত পাঠাবেন না, ভাঙা লিংক রাখবেন না।',
     html: `<section class="py-14 px-6 text-center bg-teal-700 text-white">
 <h2 class="text-2xl font-bold">আজই অর্ডার করুন</h2>
 <p class="mt-2 opacity-90">আসল পণ্য, ন্যায্য দাম — ক্যাশ অন ডেলিভারি।</p>
-<a href="./index.html" class="mt-6 inline-block bg-white text-teal-800 px-6 py-3 rounded-full font-bold">ছবি দেখে পছন্দ করুন</a>
+<span class="mt-6 inline-block bg-white text-teal-800 px-6 py-3 rounded-full font-bold">ছবি দেখে পছন্দ করুন</span>
 </section>`,
   },
   {
