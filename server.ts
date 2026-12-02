@@ -42,13 +42,13 @@ import { registerPerChatMemoryRoutes } from './server/agent/perChatMemoryRoutes.
 import { registerHandoffRoutes } from './server/agent/handoffRoutes.ts';
 import { createVersion, listVersions, restoreVersion } from './server/agent/versions.ts';
 import { readLessons } from './server/agent/lessons.ts';
-import { ensureSessionAccess, ownerKeyForPairing, ownerMatches, getSessionOwner, filterGitStatusForOwner, filterGitDiffForOwner } from './server/agent/sessionOwnership.ts';
+import { ensureSessionAccess, ownerKeyForPairing, ownerMatches, getSessionOwner, isOwnerKey, newSessionId, filterGitStatusForOwner, filterGitDiffForOwner } from './server/agent/sessionOwnership.ts';
 import { isSecretBasename, isArchiveExcludedBasename } from './server/agent/secretDenyList.ts';
 import { canonicalizePath, canonicalInside } from './server/agent/pathSafety.ts';
 import { createJob, listJobs, getJob, cancelJob, startJobWorker, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion } from './server/agent/usage.ts';
-import { addRouterKey, removeRouterKey, routerKeyStatus, routerKeyCounts } from './server/router/keys.ts';
+import { addRouterKey, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo } from './server/router/keys.ts';
 import { recordKeySuccess } from './server/agent/keyState.ts';
 import {
   handleOrchestratedChat,
@@ -265,6 +265,19 @@ export function isToolPathReadableByOwner(relativePath: string, ownerKey: string
  * UI can tell the owner browser to pair again (Settings → Pair this
  * browser) instead of showing a dead-end error. */
 export const OWNER_PAIRING_REQUIRED_CODE = 'OWNER_PAIRING_REQUIRED';
+
+/** R1 L4: masked form of a key for GET /api/secrets. Env keys are
+ * server-wide, so every pairing sees them in the list — but the old
+ * first-4 + last-4 mask still confirms key identity across pairings
+ * and marginally aids offline guessing. A non-owner pairing sees only
+ * '****' for env keys; the owner (legacy or an owner pairing) keeps
+ * the 4+4 mask, and a pairing's own dashboard/secrets keys keep it
+ * too. Exported for tests. */
+export function maskSecretApiKey(apiKey: string, isEnvKey: boolean, isOwner: boolean): string {
+  if (!apiKey) return '';
+  if (isEnvKey && !isOwner) return '****';
+  return apiKey.length > 8 ? `${apiKey.slice(0, 4)}...${apiKey.slice(-4)}` : '****';
+}
 
 /** R1 H-2 (2026-12-02): true when a file-tool WRITE to `rel` must be
  * refused for this caller because the path belongs to another pairing's
@@ -746,7 +759,7 @@ async function startServer() {
     }
     res.json({ pairings: listPairings() });
   });
-  app.post('/api/auth/pairings/:id/revoke', (req, res) => {
+  app.post('/api/auth/pairings/:id/revoke', toAsyncHandler(async (req, res) => {
     if (!isOwnerRequest(req)) {
       return res.status(403).json({ error: 'Pairing management belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
     }
@@ -759,8 +772,20 @@ async function startServer() {
     // revocation itself is already recorded above.
     closeVoiceLiveSessionsForOwner(ownerKeyForPairing(id)).catch(() => undefined);
     try { closeLiveScreencastsForOwner(ownerKeyForPairing(id)); } catch { /* revocation already recorded */ }
+    // R1 L9: revoking must also delete the pairing's stored GitHub
+    // token — otherwise the encrypted token sits in Firestore under a
+    // dead id indefinitely — and release any cookie-store claims it
+    // holds, so the next importer can own those stores again.
+    // Best-effort: the revocation is already recorded; a failed token
+    // delete is logged, not reported as a revoke failure.
+    const tokenDeleted = await deleteStoredGitHubToken(id).catch(() => false);
+    if (!tokenDeleted) console.warn(`[pairings] Revoked pairing ${id}: its stored GitHub token could not be deleted (Firestore delete failed — the local file copy was kept).`);
+    const revokedOwner = ownerKeyForPairing(id);
+    for (const store of ['google', 'site'] as const) {
+      if (getCookieStoreOwner(store) === revokedOwner) releaseCookieStoreOwner(store);
+    }
     res.json({ success: true });
-  });
+  }));
   // R3 S01 M-6: adopt a pairing into the owner set — the owner's own
   // second browser/phone pairs (getting its own id) and the owner
   // promotes it from an already-owner browser, so Verify/Lint/Install
@@ -2092,7 +2117,9 @@ async function startServer() {
             isActive: k.isActive,
             rpmLimit: k.rpmLimit,
             projectId: k.projectId ?? null,
-            apiKeyMasked: k.apiKey ? (k.apiKey.length > 8 ? `${k.apiKey.slice(0, 4)}...${k.apiKey.slice(-4)}` : '****') : '',
+            // R1 L4: env keys are '****' for non-owner pairings — the
+            // old 4+4 mask confirmed key identity across pairings.
+            apiKeyMasked: maskSecretApiKey(k.apiKey, k.id === 'env-freellmapi' || k.id.startsWith('env-'), isOwnerKey(owner)),
             status: st?.status || 'healthy',
             cooldownRemainingSec: st?.cooldownRemainingSec || 0,
             requestsThisMinute: st?.requestsThisMinute || 0,
@@ -2278,6 +2305,10 @@ async function startServer() {
         const entries = await fs.readdir(dir, { withFileTypes: true });
         for (const entry of entries) {
           if (isSecretEntry(entry.name, entry.isDirectory(), isTopLevel)) continue;
+          // R1 L3: never follow a symlink out of the workspace — a link
+          // to data/ or outside would be zipped under an innocent name.
+          // (addFile lstat-guards too, belt-and-braces.)
+          if (entry.isSymbolicLink()) continue;
 
           const fullPath = path.join(dir, entry.name);
           const relativePath = path.join(zipPath, entry.name);
@@ -2375,6 +2406,10 @@ async function startServer() {
         const entries = await fs.readdir(dir, { withFileTypes: true });
         for (const entry of entries) {
           if (isSecretEntry(entry.name)) continue;
+          // R1 L3: never follow a symlink out of the project — a link
+          // to data/ or outside would be zipped under an innocent name.
+          // (addFile lstat-guards too, belt-and-braces.)
+          if (entry.isSymbolicLink()) continue;
           const fullPath = path.join(dir, entry.name);
           const relativePath = path.join(zipPath, entry.name);
           if (entry.isDirectory()) {
@@ -3117,6 +3152,18 @@ async function startServer() {
       // sites) or public/generated/ (generated assets): a sync used to
       // force-push all of them into the caller's repo (A20-H39).
       await execFilePromise('git', ['add', '-A', '--', ':!projects', ':!public/generated'], { cwd: process.cwd() });
+      // R1 L5: defence in depth — the same staged-secret check
+      // git-commit does. .gitignore covers the secret files, but a
+      // secret force-added to the index earlier (or a removed
+      // .gitignore entry) would otherwise be staged and force-pushed.
+      // Unstage + refuse instead of pushing.
+      const { stdout: cached } = await execFilePromise('git', ['diff', '--cached', '--name-only'], { cwd: process.cwd() }).catch(() => ({ stdout: '' }));
+      const stagedSecret = cached.split('\n').map((s) => s.trim()).filter(Boolean)
+        .filter((f) => isSecretBasename(path.basename(f)) || isForbiddenToolFile(f));
+      if (stagedSecret.length > 0) {
+        await execFilePromise('git', ['reset', '-q', '--', ...stagedSecret], { cwd: process.cwd() }).catch(() => {});
+        return res.status(400).json({ error: `Refusing to sync: these files hold key material and were unstaged: ${stagedSecret.join(', ')}` });
+      }
       await execFilePromise('git', ['commit', '-m', commitMessage], { cwd: process.cwd() }).catch(() => { /* nothing to commit */ });
 
       // Configure remote and push. A20-H39: the token NEVER persists in
@@ -3469,9 +3516,11 @@ service cloud.firestore {
     const job = getDeployJob(req.params.jobId);
     if (!job) return res.status(404).json({ error: 'Deploy job not found.' });
     // S18-H6: a deploy job belongs to the pairing that started it
-    // (unstamped jobs belong to the legacy owner).
-    const owner = (job.pairingId ?? null) === null ? 'legacy' : job.pairingId;
-    if (owner !== ownerKeyForPairing(resolvePairingId(req))) {
+    // (unstamped jobs belong to the legacy owner). R1 L1: ownerMatches,
+    // not strict !== — an adopted owner pairing must reach legacy-owned
+    // jobs, like the chats/projects list routes already allow.
+    const owner = job.pairingId ?? 'legacy';
+    if (!ownerMatches(owner, ownerKeyForPairing(resolvePairingId(req)))) {
       return res.status(403).json({ error: 'This deploy job belongs to another browser.' });
     }
     res.json(job);
@@ -3487,7 +3536,13 @@ service cloud.firestore {
   // /api/* routes (requireServerAuth is mounted on /api above). Triggers
   // the same refreshCatalog() as boot + the 24h timer and returns its
   // counts; a failed live fetch never wipes the catalog (see modelChain).
-  app.post('/api/models/refresh', (_req, res) => {
+  // R1 L7: owner-only — any paired caller could otherwise force
+  // repeated live model-list fetches against Google on the owner's
+  // first Gemini key, with no throttle at all.
+  app.post('/api/models/refresh', (req, res) => {
+    if (!isOwnerRequest(req)) {
+      return res.status(403).json({ error: 'Refreshing the model catalog belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
+    }
     refreshCatalog().then((counts) => {
       res.json({ success: true, ...counts, catalog: catalogStatus() });
     }).catch((err: unknown) => {
@@ -3598,9 +3653,12 @@ service cloud.firestore {
   // session copy under the returned id.
   app.post('/api/projects/:id/clone', toAsyncHandler(async (req, res) => {
     try {
-      // S18-H5: a pairing may only clone its own projects.
+      // S18-H5: a pairing may only clone its own projects. R1 L1:
+      // ownerMatches, not strict !== — an adopted owner pairing must
+      // clone legacy-owned (pre-Feature-B) projects, like the list
+      // routes already allow.
       const owner = ownerKeyForPairing(resolvePairingId(req));
-      if ((getSessionOwner(req.params.id) ?? 'legacy') !== owner) {
+      if (!ownerMatches(getSessionOwner(req.params.id) ?? 'legacy', owner)) {
         return res.status(403).json({ error: 'This project belongs to another browser.' });
       }
       const cloned = await cloneProject(req.params.id, owner);
@@ -3619,9 +3677,9 @@ service cloud.firestore {
   app.get('/api/projects/:id/versions', toAsyncHandler(async (req, res) => {
     try {
       // S18-H5: versions are that project's history — only its owner
-      // may list them.
+      // may list them. R1 L1: ownerMatches (see clone above).
       const owner = ownerKeyForPairing(resolvePairingId(req));
-      if ((getSessionOwner(req.params.id) ?? 'legacy') !== owner) {
+      if (!ownerMatches(getSessionOwner(req.params.id) ?? 'legacy', owner)) {
         return res.status(403).json({ error: 'This project belongs to another browser.' });
       }
       res.json({ versions: await listVersions(req.params.id) });
@@ -3632,8 +3690,9 @@ service cloud.firestore {
   app.post('/api/projects/:id/versions/:v/restore', toAsyncHandler(async (req, res) => {
     try {
       // S18-H5: restoring overwrites the project — owner only.
+      // R1 L1: ownerMatches (see clone above).
       const owner = ownerKeyForPairing(resolvePairingId(req));
-      if ((getSessionOwner(req.params.id) ?? 'legacy') !== owner) {
+      if (!ownerMatches(getSessionOwner(req.params.id) ?? 'legacy', owner)) {
         return res.status(403).json({ error: 'This project belongs to another browser.' });
       }
       const restored = await restoreVersion(req.params.id, req.params.v);
@@ -3670,7 +3729,10 @@ service cloud.firestore {
   app.post('/api/jobs', toAsyncHandler(async (req, res) => {
     const body = bodyRecord(req);
     const prompt = strVal(body.prompt);
-    const sessionId = strVal(body.sessionId) || `session_${String(Date.now())}`;
+    // R1 L8: the default session id is unguessable (newSessionId,
+    // 128-bit random) like the chat path — not session_<Date.now()>,
+    // which a second pairing could spray and first-claim.
+    const sessionId = strVal(body.sessionId) || newSessionId();
     if (!prompt) return res.status(400).json({ error: 'prompt is required.' });
     const owner = ownerKeyForPairing(resolvePairingId(req));
     if (!ensureSessionAccess(sessionId, owner)) {
@@ -3684,8 +3746,10 @@ service cloud.firestore {
     const job = await getJob(req.params.id);
     if (!job) return res.status(404).json({ error: 'Job not found.' });
     // A job queued before pairing stamps existed belongs to the owner.
-    const owner = (job.pairingId ?? null) === null ? 'legacy' : job.pairingId;
-    if (owner !== ownerKeyForPairing(resolvePairingId(req))) {
+    // R1 L1: ownerMatches, not strict !== — an adopted owner pairing
+    // must see/cancel legacy-owned jobs, like the list routes allow.
+    const owner = job.pairingId ?? 'legacy';
+    if (!ownerMatches(owner, ownerKeyForPairing(resolvePairingId(req)))) {
       return res.status(403).json({ error: 'This job belongs to another browser.' });
     }
     res.json(job);
@@ -3693,8 +3757,8 @@ service cloud.firestore {
   app.post('/api/jobs/:id/cancel', toAsyncHandler(async (req, res) => {
     const job = await getJob(req.params.id);
     if (!job) return res.status(404).json({ error: 'Job not found.' });
-    const owner = (job.pairingId ?? null) === null ? 'legacy' : job.pairingId;
-    if (owner !== ownerKeyForPairing(resolvePairingId(req))) {
+    const owner = job.pairingId ?? 'legacy';
+    if (!ownerMatches(owner, ownerKeyForPairing(resolvePairingId(req)))) {
       return res.status(403).json({ error: 'This job belongs to another browser.' });
     }
     const ok = await cancelJob(req.params.id);
@@ -3714,6 +3778,11 @@ service cloud.firestore {
       // R-MED-3: iterate the WHOLE Groq key list — env lists plus the
       // secrets-pool Groq keys — retrying Whisper on 429/5xx. The old code
       // used only the first env key, so one rate-limited key killed voice.
+      // R1 M2: the secrets-pool half is the CALLER's own Groq keys only
+      // (same S18-H7 rule as GET /api/secrets) — a second pairing's
+      // transcriptions must not burn the owner's Groq keys. Env keys
+      // stay shared (server-wide by design).
+      const owner = ownerKeyForPairing(resolvePairingId(req));
       const groqKeys: string[] = [];
       const seenGroq = new Set<string>();
       const addGroqKey = (k: string) => {
@@ -3723,7 +3792,8 @@ service cloud.firestore {
       for (const k of (process.env.GROQ_API_KEYS || '').split(',')) addGroqKey(k);
       addGroqKey(process.env.GROQ_API_KEY || '');
       for (const k of await loadSecrets()) {
-        if (k.provider === 'groq' && k.isActive) addGroqKey(k.apiKey);
+        if (k.provider === 'groq' && k.isActive
+          && isRouterKeyVisibleTo({ id: k.id, source: 'secrets', addedBy: k.addedBy ?? null }, owner)) addGroqKey(k.apiKey);
       }
       if (!groqKeys.length) return res.status(400).json({ error: 'No Groq key configured (GROQ_API_KEYS env). Voice transcription needs a free Groq key.' });
       const audioBody: unknown = req.body;
@@ -4215,9 +4285,14 @@ service cloud.firestore {
     }
   }));
 
-  // Scan Security Vulnerabilities
-  app.post('/api/tools/scan-vulnerabilities', toAsyncHandler(async (_req, res) => {
+  // Scan Security Vulnerabilities — R1 M3: owner-only like
+  // compile-project (it runs `npm audit` as the server user, and a
+  // looped call spawns unbounded npm processes on a 512 MB instance).
+  app.post('/api/tools/scan-vulnerabilities', toAsyncHandler(async (req, res) => {
     try {
+      if (!isOwnerRequest(req)) {
+        return res.status(403).json({ error: 'Scanning for vulnerabilities belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
+      }
       const { stdout, stderr } = await execPromise('npm audit --audit-level=moderate || true', { cwd: process.cwd() });
       res.json({ report: stdout || stderr || 'No vulnerabilities found.' });
     } catch (error: unknown) {
@@ -4347,7 +4422,9 @@ service cloud.firestore {
           if (isForbiddenToolFile(relativePath)) return null;
           if (relativePath === 'projects' || relativePath.startsWith('projects/')) {
             const sessionId = relativePath.split('/')[1];
-            if (sessionId && (getSessionOwner(sessionId) ?? 'legacy') !== owner) return null;
+            // R1 L1: ownerMatches — an adopted owner pairing must see
+            // legacy-owned projects in the tree, like the list routes.
+            if (sessionId && !ownerMatches(getSessionOwner(sessionId) ?? 'legacy', owner)) return null;
           }
           if (entry.isDirectory()) {
             return { name: entry.name, path: relativePath, type: 'directory', children: await getFiles(resPath) };
@@ -4449,6 +4526,12 @@ service cloud.firestore {
   // request used to execute this via the auth bypass).
   const clawDoctorHandler = toAsyncHandler(async (req: Request, res: Response) => {
     try {
+      // R1 M3: owner-only like compile-project — it spawns `node -v`,
+      // `python3 --version`, `git --version`, `npx tsx -v` (and
+      // optionally fetches google.com) per call, with no throttle.
+      if (!isOwnerRequest(req)) {
+        return res.status(403).json({ error: 'Running the environment health check belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
+      }
       const source = req.method === 'POST' ? bodyRecord(req) : req.query;
       const runNetworkCheck = Boolean(source.runNetworkCheck);
       const result = await runClawDoctor(runNetworkCheck);
@@ -4501,8 +4584,15 @@ service cloud.firestore {
   }));
 
   // OmO (oh-my-openagent): Multi-Agent Coordination (Architect -> Executor -> Reviewer)
+  // R1 M3: owner-only — each call spends a real cheap-chain LLM call
+  // (600 max tokens, 30 s timeout) with no throttle, so a looped call
+  // burns shared quota; the sibling LLM/compute routes are owner-gated
+  // for the same reason.
   app.post('/api/tools/omo-coordinate', toAsyncHandler(async (req, res) => {
     try {
+      if (!isOwnerRequest(req)) {
+        return res.status(403).json({ error: 'Running multi-agent coordination belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
+      }
       const body = bodyRecord(req);
       const task = strVal(body.task);
       const context = typeof body.context === 'string' ? body.context : undefined;
@@ -4549,8 +4639,13 @@ service cloud.firestore {
   app.post('/api/tools/clawhip', clawHipHandler);
 
   // Gajae-Code / LazyCodex: Autonomous Task Runner with compiler verification
+  // R1 M3: owner-only like compile-project — it runs `npx tsc --noEmit`
+  // as the server user, with no throttle.
   app.post('/api/tools/lazycodex', toAsyncHandler(async (req, res) => {
     try {
+      if (!isOwnerRequest(req)) {
+        return res.status(403).json({ error: 'Running LazyCodex belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
+      }
       const body = bodyRecord(req);
       const task = strVal(body.task);
       const targetFiles = Array.isArray(body.targetFiles)

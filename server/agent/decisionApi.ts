@@ -126,18 +126,21 @@ function validateQuestions(questions: Record<string, DecisionQuestion>): void {
  * any failure throws a DecisionError for the caller to fall back on.
  * `apiKey` is a test override only; production always reads the pool.
  * Never logs or returns any key value.
+ * R1 M2: `ownerKey` scopes the pool to the caller's own keys (+ shared
+ * env keys); without it the pool stays unfiltered (server-side use).
  */
 export async function decideWithGemini(opts: {
   input: string;
   questions: Record<string, DecisionQuestion>;
   timeoutMs?: number;
   apiKey?: string;
+  ownerKey?: string;
 }): Promise<DecisionResult> {
   if (typeof opts.input !== 'string' || !opts.input.trim()) {
     throw new DecisionError('decideWithGemini: non-empty input is required');
   }
   validateQuestions(opts.questions);
-  const keys = opts.apiKey ? [opts.apiKey] : await readGeminiKeysFromStores();
+  const keys = opts.apiKey ? [opts.apiKey] : await readGeminiKeysFromStores(opts.ownerKey);
   if (!keys.length) throw new DecisionError('decideWithGemini: no Gemini API key configured');
   const timeoutMs = opts.timeoutMs ?? DECISION_DEFAULT_TIMEOUT_MS;
   const controller = new AbortController();

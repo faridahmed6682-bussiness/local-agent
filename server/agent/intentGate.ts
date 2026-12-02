@@ -327,7 +327,7 @@ export function classifyIntentLocal(prompt: string, history: HistoryTurn[] = [],
  * Decision 1 is the ONLY decision routed through the Decisions API. */
 export const DECISION_MIN_CONFIDENCE = 0.6;
 
-export async function classifyWithDecision(prompt: string): Promise<'casual' | 'task' | null> {
+export async function classifyWithDecision(prompt: string, ownerKey?: string): Promise<'casual' | 'task' | null> {
   if (process.env.GEMINI_DECISION_ENABLED === '0' || process.env.GEMINI_DECISION_ENABLED === 'false') return null;
   try {
     const { answers } = await decideWithGemini({
@@ -343,6 +343,9 @@ export async function classifyWithDecision(prompt: string): Promise<'casual' | '
         },
       },
       timeoutMs: 10000,
+      // R1 M2: the Decision call runs on the caller's own keys (+ shared
+      // env keys) — the first pool key is no longer any pairing's key.
+      ownerKey,
     });
     const answer = answers.intent;
     if (answer.type !== 'choice') return null;
@@ -359,12 +362,12 @@ export async function classifyWithDecision(prompt: string): Promise<'casual' | '
 /** One fast-model classification call (chat chain, ~10 tokens out). Only used
  * when the local check is unclear. Any failure -> 'task' (safe default: run
  * the loop rather than refuse a task). */
-export async function classifyWithFastModel(prompt: string): Promise<'casual' | 'task'> {
+export async function classifyWithFastModel(prompt: string, ownerKey?: string): Promise<'casual' | 'task'> {
   // Decision-1 fast path first (see classifyWithDecision): on any failure
   // it returns null and the cheap-model classifier below runs exactly as
   // before — the Decision path can never change the outcome, only skip
   // the chat call when it answers confidently.
-  const fast = await classifyWithDecision(prompt);
+  const fast = await classifyWithDecision(prompt, ownerKey);
   if (fast) return fast;
   try {
     const chain = chatChain();
@@ -375,6 +378,8 @@ export async function classifyWithFastModel(prompt: string): Promise<'casual' | 
       chain,
       maxTokens: 10,
       timeoutMs: 15000,
+      // R1 M2: same owner scoping as the Decision call above.
+      ownerKey,
     });
     const first = (text || '').trim().toLowerCase();
     if (first.startsWith('casual')) return 'casual';

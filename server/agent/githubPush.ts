@@ -7,6 +7,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { Octokit } from 'octokit';
 import { getGitHubToken, normalizePairingId } from './githubAuth.ts';
+import { isArchiveExcludedBasename } from './secretDenyList.ts';
 
 export interface PushFileInput {
   /** Repo-relative path, e.g. "index.html" or "assets/style.css". */
@@ -43,6 +44,14 @@ export function sanitizeRepoPath(raw: string): string | null {
   if (segments.some((s) => /secret|credential/i.test(s))) return null;
   const fileName = segments[segments.length - 1];
   if (BLOCKED_FILENAME.test(fileName) || BLOCKED_EXTENSION.test(fileName)) return null;
+  // R1 M1: the shared archive deny-list — firebase.js / firebase.ts
+  // (plaintext Firebase apiKey, H40) and every secret store — is the
+  // last line of defence before a push. collectProjectDir already
+  // skips these (and reports them), but a file handed to
+  // pushFilesToGitHub directly must never reach the repo either.
+  // The files are still served from /projects/<id>/ at runtime — only
+  // the GitHub push excludes them, exactly like downloads/snapshots.
+  if (isArchiveExcludedBasename(fileName)) return null;
   return p;
 }
 
@@ -396,6 +405,17 @@ export async function collectProjectDir(dir: string): Promise<{ files: PushFileI
       if (files.length >= 500) return;
       const relPath = rel ? `${rel}/${entry.name}` : entry.name;
       const abs = path.join(current, entry.name);
+      // R1 M1: firebase.js / firebase.ts embed the project's plaintext
+      // Firebase apiKey (H40) — the same files downloads, backups,
+      // snapshots and clones already exclude. They are skipped here so
+      // a Firebase-wired project deploys without them, and the push
+      // guard in sanitizeRepoPath above is the backstop for files
+      // handed to pushFilesToGitHub directly. The files stay in the
+      // project dir and are still served at runtime.
+      if (isArchiveExcludedBasename(entry.name)) {
+        skipped.push(`${relPath} (excluded: carries key material)`);
+        continue;
+      }
       if (entry.isDirectory()) {
         if (!skipDirs.has(entry.name)) await walk(abs, relPath);
       } else if (entry.isFile()) {

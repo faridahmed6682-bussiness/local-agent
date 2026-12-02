@@ -45,6 +45,7 @@ import { planSliceForPart } from './planFile.ts';
 import { listRouterKeys, type RouterKey, type RouterProvider } from '../router/keys.ts';
 import { keyFingerprint, leaseKey, releaseKey } from './keyState.ts';
 import { executeServerTool, type ToolExecutionContext } from './geminiService.ts';
+import { ownerKeyForPairing } from './sessionOwnership.ts';
 import { deployHtmlFile } from './websiteDeployer.ts';
 import { addLlmStep, costTierOfModel, estimateTokens, type TurnUsage } from './usage.ts';
 import {
@@ -441,7 +442,7 @@ export function splitPlanIntoParts(planText: string, maxParts: number = PARALLEL
  * Gemini-only. An unlabeled key is its own unit
  * (`key:<fingerprint>`), so unlabeled keys never block each other.
  */
-export async function assignDistinctKeys(partCount: number, holder: string = parallelBuildLeaseHolder()): Promise<RouterKey[]> {
+export async function assignDistinctKeys(partCount: number, holder: string = parallelBuildLeaseHolder(), ownerKey?: string): Promise<RouterKey[]> {
   const providers: RouterProvider[] = ['gemini', 'groq', 'openrouter'];
   // SEQUENTIAL awaits, not Promise.all: listRouterKeys is cheap here and
   // sequential keeps the per-provider ordering deterministic.
@@ -452,7 +453,9 @@ export async function assignDistinctKeys(partCount: number, holder: string = par
     // re-taken under the same stable holder (`parallel-build:<sessionId>`)
     // instead of the assignment reading its own keys as reserved. Keys
     // leased to any OTHER holder are still dropped (see listRouterKeys).
-    perProvider.push(await listRouterKeys(p, { leaseHolder: holder }).catch(() => [] as RouterKey[]));
+    // R1 M2: pass the run's owner too — without it a parallel build
+    // queued by a second pairing assigns (and burns) the owner's keys.
+    perProvider.push(await listRouterKeys(p, { leaseHolder: holder, ownerKey }).catch(() => [] as RouterKey[]));
   }
   const assigned: RouterKey[] = [];
   const seen = new Set<string>();
@@ -524,6 +527,10 @@ export type CoderFn = (opts: {
    * coder's router calls carry it so its own leased key stays
    * selectable. Custom coderFns may ignore it. */
   leaseHolder?: string;
+  /** R1 M2: the calling pairing's owner key — the coder's router calls
+   * draw only the caller's own keys (+ shared env keys). Custom
+   * coderFns may ignore it; defaultCoderFn forwards it to chatOnce. */
+  ownerKey?: string;
   maxTokens: number;
   timeoutMs: number;
 }) => Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } }>;
@@ -536,6 +543,7 @@ const defaultCoderFn: CoderFn = (opts) =>
     pinKeyId: opts.pinKeyId,
     pinKeyFingerprint: opts.pinKeyFingerprint,
     leaseHolder: opts.leaseHolder,
+    ownerKey: opts.ownerKey,
     maxTokens: opts.maxTokens,
     timeoutMs: opts.timeoutMs,
   });
@@ -626,12 +634,15 @@ function coderRetryPrompt(task: string, architecture: string, partIndex: number,
  * from the failed attempt's. Best-effort — an empty list means the retry
  * runs unpinned on the cheap chain instead of not running at all.
  */
-async function assignSpareKeys(excludeIds: Set<string>, count: number, holder: string): Promise<RouterKey[]> {
+async function assignSpareKeys(excludeIds: Set<string>, count: number, holder: string, ownerKey?: string): Promise<RouterKey[]> {
   const spares: RouterKey[] = [];
   const providers: RouterProvider[] = ['gemini', 'groq', 'openrouter'];
   const lists: RouterKey[][] = [];
   for (const p of providers) {
-    lists.push(await listRouterKeys(p, { leaseHolder: holder }).catch(() => [] as RouterKey[]));
+    // R1 M2: same owner scoping as assignDistinctKeys above — spare
+    // keys for the retry pass are the caller's own keys, never another
+    // pairing's.
+    lists.push(await listRouterKeys(p, { leaseHolder: holder, ownerKey }).catch(() => [] as RouterKey[]));
   }
   // Round-robin across providers so the spares are not all one provider.
   const pool: RouterKey[] = [];
@@ -966,6 +977,9 @@ export async function runParallelCoders(opts: {
   // this run actually leased are released below. Taken AFTER the
   // pre-launch stop check, so a cancelled-before-launch run holds nothing.
   const leaseHolder = opts.leaseHolder ?? parallelBuildLeaseHolder(opts.sessionId);
+  // R1 M2: the run's owner — every key selection and coder call below
+  // draws only this pairing's keys (+ shared env keys).
+  const runOwnerKey = ownerKeyForPairing(opts.execCtx.pairingId ?? null);
   const leasedKeys: RouterKey[] = [];
   for (const key of keys) {
     const leased = await leaseKey(key.provider, key.key, leaseHolder).catch(() => false);
@@ -1020,6 +1034,7 @@ export async function runParallelCoders(opts: {
           // fingerprinted key first, then rotates on 429 as before.
           pinKeyFingerprint: keyFingerprint(keys[i].key),
           leaseHolder,
+          ownerKey: runOwnerKey,
           // H13: the cap scales with part size — a flat 8000 truncated
           // any part over ~2 files deterministically.
           maxTokens: parallelCoderMaxTokensForPart(part.files.length),
@@ -1323,7 +1338,7 @@ export async function runParallelCoders(opts: {
       // shorter than failedIdx (pool short, or a test passing fewer
       // spares), so spareKeys[p] is genuinely nullable and the retry
       // below must handle an unpinned spare.
-      const spareKeys: Array<RouterKey | undefined> = opts.spareKeys ?? await assignSpareKeys(new Set(keys.map((k) => k.id)), failedIdx.length, leaseHolder);
+      const spareKeys: Array<RouterKey | undefined> = opts.spareKeys ?? await assignSpareKeys(new Set(keys.map((k) => k.id)), failedIdx.length, leaseHolder, runOwnerKey);
       for (const sk of spareKeys) if (sk) leasedKeys.push(sk);
       for (const i of failedIdx) {
         onAgentStep?.({
@@ -1371,6 +1386,7 @@ export async function runParallelCoders(opts: {
             pinKeyId: spare?.id,
             pinKeyFingerprint: spare ? keyFingerprint(spare.key) : undefined,
             leaseHolder,
+            ownerKey: runOwnerKey,
             maxTokens: parallelCoderMaxTokensForPart(retryFiles.length),
             timeoutMs: PARALLEL_CODER_TIMEOUT_MS,
           });
@@ -1566,7 +1582,8 @@ export async function tryRunParallelBuild(opts: {
   // Phase 6: one holder for the whole run — assignDistinctKeys leases
   // under it, runParallelCoders releases under it in its finally.
   const leaseHolder = parallelBuildLeaseHolder(opts.sessionId);
-  const keys = await assignDistinctKeys(parts.length, leaseHolder);
+  // R1 M2: assign only the queuing pairing's keys (+ shared env keys).
+  const keys = await assignDistinctKeys(parts.length, leaseHolder, ownerKeyForPairing(opts.execCtx.pairingId ?? null));
   if (keys.length < 2) {
     // A run that never starts must not hold leases until the TTL.
     await Promise.allSettled(keys.map((k) => releaseKey(k.provider, k.key, leaseHolder)));

@@ -432,7 +432,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // misleading "trying <next model>" error (live QA 2026-11-27).
   // Phase 6: the gate takes the request's lease holder, so a parallel
   // run holding every key still sees its own keys as selectable.
-  if (!(await hasAnyRouterKey(req.leaseHolder))) {
+  if (!(await hasAnyRouterKey(req.leaseHolder, req.ownerKey))) {
     throw new RouterCodedError(NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE);
   }
   const task = taskOfRequest(req);
@@ -448,7 +448,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // pre-filtered OUT, so they can no longer burn attempts.
   const keyedProviders = new Set<RouterProvider>();
   for (const p of ['gemini', 'groq', 'openrouter'] as RouterProvider[]) {
-    if ((await listRouterKeys(p, { leaseHolder: req.leaseHolder })).length) keyedProviders.add(p);
+    if ((await listRouterKeys(p, { leaseHolder: req.leaseHolder, ownerKey: req.ownerKey })).length) keyedProviders.add(p);
   }
   const ordered: string[] = [];
   const seenModels = new Set<string>();
@@ -482,7 +482,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   for (const chainModel of ordered) {
     model = chainModel;
     const provider = providerOfModel(model);
-    const keysForModel = await listRouterKeys(provider, { leaseHolder: req.leaseHolder });
+    const keysForModel = await listRouterKeys(provider, { leaseHolder: req.leaseHolder, ownerKey: req.ownerKey });
     if (!keysForModel.length) continue;
     // Parallel-build key pin: a worker's sticky key is tried FIRST for
     // models of its provider, then the rest in normal order (deduped).

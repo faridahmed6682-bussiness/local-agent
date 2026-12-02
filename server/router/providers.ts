@@ -59,6 +59,16 @@ export interface RouterChatRequest {
    * which any leased key reads as reserved.
    */
   leaseHolder?: string;
+  /**
+   * R1 M2: the calling pairing's owner key (pairing id, or 'legacy').
+   * When threaded, listRouterKeys selects only the caller's own keys
+   * (+ shared env keys) — a second pairing's turns can no longer burn
+   * the owner's dashboard/secrets keys or park them with 429s. Absent
+   * for callers with no pairing identity (the /v1 HTTP mount, whose
+   * shared ROUTER_API_KEY auth has no pairing dimension — that pool
+   * stays shared by design, see apiOrchestrator's turnOwnerKey note).
+   */
+  ownerKey?: string;
 }
 
 const PROVIDER_ENDPOINTS: Record<RouterProvider, string> = {

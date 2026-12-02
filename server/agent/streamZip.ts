@@ -170,17 +170,23 @@ export class StreamingZipWriter {
    * (the caller lists them in the archive) instead of being read into
    * memory; missing/non-file paths are skipped the same way. Past the
    * entry-count cap the file is reported as 'skipped-too-many' — the
-   * caller lists it in `_skipped-large-files.txt` like an oversized file. */
+   * caller lists it in `_skipped-large-files.txt` like an oversized file.
+   * R1 L3: lstat, not stat — a symlink inside a project used to be
+   * followed and its target zipped under the innocent name (a
+   * `notes.txt -> ../../data/router-keys.json` link would have leaked
+   * the key store). Symlinks are skipped like missing files; the
+   * download walkers also skip them before calling here. */
   async addFile(name: string, filePath: string): Promise<'added' | 'skipped-too-large' | 'skipped-missing' | 'skipped-too-many'> {
     // Reserve the final slot for the caller's `_skipped-large-files.txt`
     // entry, so the list of what was left out can always be added.
     if (this.central.length >= ZIP_MAX_ENTRIES - 1) return 'skipped-too-many';
     let st: import('fs').Stats;
     try {
-      st = await fs.stat(filePath);
+      st = await fs.lstat(filePath);
     } catch {
       return 'skipped-missing';
     }
+    if (st.isSymbolicLink()) return 'skipped-missing';
     if (!st.isFile() || st.size > ZIP_ENTRY_MAX_BYTES) return 'skipped-too-large';
     const data = await fs.readFile(filePath);
     await this.addBuffer(name, data, st.mtime);

@@ -26,6 +26,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
 import { classifyRateLimit, limitLabel, parseRetryAfter, type RateLimitKind } from '../agent/modelChain.ts';
+import { isOwnerPairing } from '../agent/pairingRegistry.ts';
 import { disableKey, getKeyState, getKeyLease, isKeyOverDailyBudget, isProjectOverDailyBudget, isProviderOverDailyBudget, dailyBudgetFor, recordKeyFailure, recordKeySuccess, setProjectId, INVALID_KEY_MESSAGE, type KeyStateView } from '../agent/keyState.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -218,10 +219,10 @@ async function persistedOverlay(
  * listRouterKeys already drops disabled + over-budget keys, so the gate
  * mirrors selection exactly. Cooldown-parked keys still count — they go
  * live again when the park expires, and routeChatCompletion tries them. */
-export async function hasAnyRouterKey(leaseHolder?: string): Promise<boolean> {
+export async function hasAnyRouterKey(leaseHolder?: string, ownerKey?: string): Promise<boolean> {
   await loadKeys();
   for (const p of ['gemini', 'groq', 'openrouter'] as RouterProvider[]) {
-    if ((await listRouterKeys(p, { leaseHolder })).length > 0) return true;
+    if ((await listRouterKeys(p, { leaseHolder, ownerKey })).length > 0) return true;
   }
   return false;
 }
@@ -605,14 +606,18 @@ export async function recordRouterKeySuccess(keyId: string, opts: { alreadyReser
  * /api/secrets): env keys are server-wide; a key stamped with the
  * caller's pairing is theirs; unstamped / 'legacy'-stamped keys belong
  * to the legacy owner only. Exported for tests + the orchestrator's
- * chat-turn pool filter. */
+ * chat-turn pool filter.
+ * R1 M2: "legacy owner" means the legacy slot, which an owner pairing
+ * claims (ownerMatches) — so an adopted owner pairing sees/uses
+ * unstamped keys too, exactly like legacy-owned projects/jobs (R1 L1).
+ * A non-owner pairing never sees them. */
 export function isRouterKeyVisibleTo(
   entry: { id: string; source: 'env' | 'dashboard' | 'secrets'; addedBy?: string | null },
   ownerKey: string,
 ): boolean {
   if (entry.source === 'env' || entry.id === 'env-freellmapi' || entry.id.startsWith('env-')) return true;
   const addedBy = entry.addedBy ?? null;
-  if (ownerKey === 'legacy') return addedBy === null || addedBy === 'legacy';
+  if (addedBy === null || addedBy === 'legacy') return ownerKey === 'legacy' || isOwnerPairing(ownerKey);
   return addedBy === ownerKey;
 }
 
