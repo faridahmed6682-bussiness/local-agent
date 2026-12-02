@@ -5,7 +5,7 @@ import path from "path";
 import { serverTools, executeServerTool, isRecord, strField, CORE_TOOL_NAMES, filterCoreTools, type ToolExecutionContext } from "./geminiService.ts";
 import { matchSkillsForPrompt } from "./skillsRegistry.ts";
 import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage, type SystemInstructionOptions } from "./websiteDeployer.ts";
-import { routeTurnModel, turnReasoningEffort, classifyTask, modeTurnTask, pickPlanningEffort, planningChain, cheapChain, codingChain, chatOnce, chatChain, type PlanningEffort } from "./llmClient.ts";
+import { routeTurnModel, turnReasoningEffort, classifyTask, modeTurnTask, pickPlanningEffort, planningChain, cheapChain, chatOnce, chatChain, firstCheapOpenRouterFreeModel, type PlanningEffort } from "./llmClient.ts";
 import { getRouterApiKey, isRouterKeyVisibleTo, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE } from "../router/keys.ts";
 import { decideIntent, getCasualSystem, TASK_VERBS, isMidTaskConfirmation } from "./intentGate.ts";
 import { loadPerChatMemory, buildPerChatMemoryBlock, recordChatTurn } from "./perChatMemory.ts";
@@ -3050,6 +3050,30 @@ export async function runGeminiReviewerPass(
 // and scripts/step15-proof.mts), which drive the loop with a stubbed
 // fetch and record the request payloads — same pattern as
 // runGeminiAgentLoop below.
+/**
+ * Tool-failure escalation signal (2026-12-02, user: "ওপেনরাউটার করে দাও
+ * হাইড্রোজেন বাদ দিয়ে"). Thrown inside the OpenAI-compatible loop when
+ * the guard fires on a key whose provider cannot serve an OpenRouter model
+ * id (Groq / Cerebras / Mistral / Grok / custom endpoints only serve
+ * their own models — an OpenRouter id would 404 and the turn would rotate
+ * to the next key with the escalation lost). The outer key loop catches it
+ * and rotates to an OpenRouter key with this model instead of failing the
+ * turn. The key itself did not fail: no cooldown, no stats penalty.
+ */
+export class EscalateToOpenRouterError extends Error {
+  readonly escalateToOpenRouter = true;
+  readonly model: string;
+  constructor(model: string) {
+    super(`escalate to OpenRouter free model ${model}`);
+    this.name = 'EscalateToOpenRouterError';
+    this.model = model;
+  }
+}
+
+export function isEscalateToOpenRouterError(err: unknown): err is EscalateToOpenRouterError {
+  return err instanceof EscalateToOpenRouterError;
+}
+
 export async function streamOpenAICompatible(
   endpoint: string,
   apiKey: string,
@@ -3113,7 +3137,9 @@ export async function streamOpenAICompatible(
 
   // Tiered-routing guardrail state: the cheap loop model (Tier 1) is watched
   // for bad tool choices. 3 consecutive tool failures, or the same tool+args
-  // 3 times, escalates the turn to Hydrogen (Tier 2) once.
+  // 3 times, escalates the turn to an OpenRouter free model once (2026-12-02,
+  // user: "ওপেনরাউটার করে দাও হাইড্রোজেন বাদ দিয়ে" — Hydrogen is never the
+  // escalation target).
   let consecutiveToolFailures = 0;
   // Analyze-phase death watch (2026-12-02 live re-proof): the turn died
   // before omo_coordinate — 5 failed view_file calls (absolute-path
@@ -3133,7 +3159,23 @@ export async function streamOpenAICompatible(
   // only); counts the new content, so a 1-line edit to a big file stays
   // small while a full-page write counts in full.
   let mutatedChars = 0;
-  let escalatedToHydrogen = false;
+  let escalatedToOpenRouter = false;
+  // Parked cross-provider escalation: set by noteToolCall when the guard
+  // fires on a key whose provider cannot serve an OpenRouter model id.
+  // Thrown (as EscalateToOpenRouterError) at the end of the tool branch —
+  // after the tool result is recorded and the checkpoint synced, so the
+  // next key attempt resumes with a consistent history — and the outer
+  // key loop rotates to an OpenRouter key with this model.
+  let pendingOpenRouterEscalation: string | null = null;
+
+  /** Throw the parked cross-provider escalation, if any. */
+  const throwPendingOpenRouterEscalation = (): void => {
+    if (!pendingOpenRouterEscalation) return;
+    const m = pendingOpenRouterEscalation;
+    pendingOpenRouterEscalation = null;
+    openAiMessages.push({ role: 'system', content: handoffNote(targetModel, 'escalated to OpenRouter free after repeated tool failures', m) });
+    throw new EscalateToOpenRouterError(m);
+  };
 
   /** Compact handoff brief (~200-300 tokens): what was done, key files, tool
    * counts, last result — never the full tool output. The new model reads
@@ -3166,8 +3208,9 @@ export async function streamOpenAICompatible(
   };
 
   /** Watch one tool call for the escalation guardrail. Call after every tool
-   * execution in this loop. Escalates to Hydrogen once when the cheap loop
-   * model fails 3 tool calls in a row or repeats the same call 3 times. */
+   * execution in this loop. Escalates to an OpenRouter free model once when
+   * the cheap loop model fails 3 tool calls in a row or repeats the same
+   * call 3 times. Hydrogen is never the target. */
   const noteToolCall = (toolName: string, args: Record<string, unknown>, toolResult: Record<string, unknown>): void => {
     if (usageLedger) addToolCall(usageLedger, false);
     const key = `${toolName}:${JSON.stringify(args)}`;
@@ -3213,18 +3256,33 @@ export async function streamOpenAICompatible(
       verificationDone = false;
       reviewed = false;
     }
-    if (escalatedToHydrogen) return;
+    if (escalatedToOpenRouter) return;
     const isCheapLoop = cheapChain().includes(targetModel) || targetModel.startsWith('auto:');
     if (!isCheapLoop) return;
     const repeated = (toolCallCounts.get(key) || 0) >= 3;
     if (consecutiveToolFailures >= 3 || repeated) {
-      escalatedToHydrogen = true;
+      escalatedToOpenRouter = true;
       const why = repeated
         ? `the cheap loop model repeated the same tool call 3 times (${toolName})`
         : `the cheap loop model failed ${String(consecutiveToolFailures)} tool calls in a row`;
-      sendEvent({ type: 'action', action: `⬆️ Escalating to Hydrogen — ${why}. Hydrogen takes over the rest of this turn.` });
-      const hydrogen = codingChain()[0] || 'gemini-4-hydrogen';
-      switchModel(hydrogen, `escalated to Hydrogen: ${why}`);
+      const openRouterFree = firstCheapOpenRouterFreeModel();
+      if (trackedKey?.provider === 'openrouter' || trackedKey?.provider === 'freellmapi') {
+        // Both endpoints serve OpenRouter model ids: openrouter.ai
+        // directly, and the FreeLLMAPI router fans out to OpenRouter (its
+        // /v1/models advertises these ids). Switch in place — same key,
+        // same endpoint, no rotation needed.
+        sendEvent({ type: 'action', action: `⬆️ Escalating to OpenRouter free (${openRouterFree}) — ${why}.` });
+        switchModel(openRouterFree, `escalated to OpenRouter free: ${why}`);
+      } else {
+        // Groq / Cerebras / Mistral / Grok / custom endpoints only serve
+        // their own models — an OpenRouter id would 404 there and the turn
+        // would rotate to the next key with the escalation lost. Park it
+        // instead: the round loop throws EscalateToOpenRouterError below
+        // (after the tool result is recorded), and the outer key loop
+        // rotates to an OpenRouter key with this model.
+        sendEvent({ type: 'action', action: `⬆️ Escalating to OpenRouter free (${openRouterFree}) — ${why}. Rotating to an OpenRouter key...` });
+        pendingOpenRouterEscalation = openRouterFree;
+      }
     }
   };
 
@@ -3827,6 +3885,7 @@ The server will execute it immediately and send back the result so you can conti
       await verifyFinalToolRound(); // R2 F-02: last-round writes are verified here, not only post-loop
       recordRoundUsage(); // R1 F-02: meter tool-call rounds before the continue
       syncCheckpoint(); // STEP 15 (a): tool results persist for the next key
+      throwPendingOpenRouterEscalation();
       continue;
     }
 
@@ -3866,6 +3925,7 @@ The server will execute it immediately and send back the result so you can conti
       await verifyFinalToolRound(); // R2 F-02: last-round writes are verified here, not only post-loop
       recordRoundUsage(); // R1 F-02: meter tool-call rounds before the continue
       syncCheckpoint(); // STEP 15 (a): tool results persist for the next key
+      throwPendingOpenRouterEscalation();
       continue;
     }
 
@@ -5442,6 +5502,13 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   let didMinuteRolloverRetry = false;
   let didNetworkRetry = false;
   let lastFailureMessage = '';
+  // Tool-failure escalation target (2026-12-02, user: "ওপেনরাউটার করে দাও
+  // হাইড্রোজেন বাদ দিয়ে"): when the guard inside streamOpenAICompatible
+  // fires on a key whose provider cannot serve an OpenRouter model id, it
+  // throws EscalateToOpenRouterError; the catch below parks the model here,
+  // and the next key attempt prefers an OpenRouter key and uses this model
+  // instead of routeTurnModel's head. Hydrogen is never the target.
+  let escalatedOpenRouterModel: string | null = null;
   const failedGeminiModels = new Set<string>();
   // Turn-scoped (model -> keyIds) map of pairs that already 429'd this
   // turn. A 429 rotates keys on the SAME model; only when EVERY Gemini key
@@ -5494,8 +5561,11 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   while (attempts < maxAttempts && !succeeded) {
     attempts++;
     
-    // Select the best key: prioritizes remembered working key, otherwise rotates through every remaining active key
-    const { key, reason: selectionReason } = selectBestKey(activePool, preferredProvider, excludedKeyIds, reqStickyKeyId);
+    // Select the best key: prioritizes remembered working key, otherwise rotates through every remaining active key.
+    // A parked tool-failure escalation overrides the provider preference:
+    // the next attempt must land on an OpenRouter key (selectBestKey falls
+    // back to the unfiltered pool when no OpenRouter key exists).
+    const { key, reason: selectionReason } = selectBestKey(activePool, escalatedOpenRouterModel ? 'openrouter' : preferredProvider, excludedKeyIds, reqStickyKeyId);
 
     if (key) {
       excludedKeyIds.add(key.id);
@@ -5850,7 +5920,15 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // planning → strongest free reasoner; chat → fastest). The
           // configured model is the fallback when discovery has no data.
           const configuredModel = normalizeModelName(key.provider, key.model);
-          const targetModel = routeTurnModel(initialLastMessage, configuredModel, turnTask);
+          // Parked tool-failure escalation: the guard fired on an earlier
+          // key whose provider cannot serve an OpenRouter model id, so this
+          // attempt runs the parked OpenRouter free model — but only on a
+          // key that can serve it (openrouter.ai, or the FreeLLMAPI router
+          // which fans out to OpenRouter). Any other provider keeps the
+          // routed model (the escalation simply cannot land there).
+          const targetModel = escalatedOpenRouterModel && (key.provider === 'openrouter' || key.provider === 'freellmapi')
+            ? escalatedOpenRouterModel
+            : routeTurnModel(initialLastMessage, configuredModel, turnTask);
           const turnEffort = turnReasoningEffort(initialLastMessage);
           const endpoint = getOpenAICompatibleEndpoint(key.provider, key.baseUrl);
           const extraHeaders: Record<string, string> = key.provider === 'openrouter'
@@ -5978,6 +6056,26 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           break;
         }
       } catch (err: unknown) {
+        if (isEscalateToOpenRouterError(err)) {
+          // Tool-failure escalation to OpenRouter: the key itself did not
+          // fail — no cooldown, no stats penalty, no error classification.
+          // Park the model and rotate to an OpenRouter key on the next
+          // attempt (the key selection above prefers 'openrouter' while
+          // this is set).
+          escalatedOpenRouterModel = err.model;
+          addSystemLog({
+            level: 'info',
+            category: 'rotation',
+            keyName: key.name,
+            provider: key.provider,
+            message: `⬆️ Tool-failure escalation: rotating to an OpenRouter key (${err.model}).`,
+          });
+          sendEvent({
+            type: 'action',
+            action: `⬆️ Tool failures — rotating to OpenRouter free (${err.model})...`,
+          });
+          continue;
+        }
         const errMsg = errMsgText(err, 'Unknown error');
         const errStatus = errStatusNum(err);
         const errCode = errCodeVal(err);

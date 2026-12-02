@@ -29,8 +29,9 @@
 // its quality matters — the plan step, debugging, and the final review.
 // The cheap model hands Hydrogen a SHORT BRIEF (~200-300 tokens), never the
 // full tool output. If the cheap model makes bad tool choices, the guardrail
-// escalates that turn to Hydrogen (see apiOrchestrator.ts).
-import { getChainForTask, verifyLive, noteModelAttempt, recordModelSuccess, recordModelFailure, type TaskKind } from './modelChain.ts';
+// escalates that turn to an OpenRouter free model (see apiOrchestrator.ts).
+// Hydrogen is never the escalation target.
+import { getChainForTask, verifyLive, noteModelAttempt, recordModelSuccess, recordModelFailure, providerOf, type TaskKind } from './modelChain.ts';
 
 // ---------------------------------------------------------------------------
 // Unknown-value narrowing — the JSON bodies parsed below arrive as `unknown`
@@ -204,6 +205,22 @@ export function cheapChain(): string[] {
   if (override) return override;
   const verified = verifyLive(CHEAP_SEED.filter((m) => !m.startsWith('auto:')));
   return [...verified, 'auto:fast'];
+}
+
+/**
+ * First OpenRouter :free model in the cheap chain — the tool-failure
+ * escalation target (2026-12-02, user: "ওপেনরাউটার করে দাও হাইড্রোজেন বাদ
+ * দিয়ে"). The `:free` suffix is OpenRouter's free-tier marker; providerOf
+ * reports 'openrouter' for it (or 'freellmapi' when the router's own
+ * discovery listed it first — the router fans out to OpenRouter, so both
+ * count). Cold-boot fallback is the first OpenRouter free entry of
+ * CHEAP_SEED, google/gemma-4-31b-it:free. Hydrogen is never returned here.
+ */
+export function firstCheapOpenRouterFreeModel(): string {
+  const hit = cheapChain().find(
+    (m) => m.endsWith(':free') && (providerOf(m) === 'openrouter' || providerOf(m) === 'freellmapi'),
+  );
+  return hit || 'google/gemma-4-31b-it:free';
 }
 
 // Backwards-compatible names (now dynamic — call the getters for fresh chains).
