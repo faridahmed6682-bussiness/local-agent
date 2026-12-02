@@ -588,6 +588,7 @@ var Biz = (function () {
     box.innerHTML = html;
   }
   function initPage() {
+    renderHours();
     renderContact();
   }
   return {
