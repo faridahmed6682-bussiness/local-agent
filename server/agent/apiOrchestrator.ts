@@ -392,10 +392,26 @@ const systemLogs: SystemLogEntry[] = [];
 const MAX_LOGS = 200;
 
 export function addSystemLog(log: Omit<SystemLogEntry, 'id' | 'timestamp'>) {
+  // A20-M8 audit: two call sites pass raw provider error text as
+  // `details` — provider errors can contain key material or account
+  // ids, and the logs are now owner-gated but still stored verbatim.
+  // Scrub key-shaped values out of message/details at the source.
+  const scrub = (text: string | undefined): string | undefined => {
+    if (!text) return text;
+    return text
+      .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[removed]')
+      .replace(/sk-[A-Za-z0-9_-]{8,}/g, '[removed]')
+      .replace(/ghp_[A-Za-z0-9]{10,}/g, '[removed]')
+      .replace(/xox[baprs]-[A-Za-z0-9-]{8,}/g, '[removed]')
+      .replace(/Bearer\s+\S+/gi, 'Bearer [removed]')
+      .replace(/(api[_-]?key|secret|token|password)\s*[:=]\s*['"]?[A-Za-z0-9_\-]{16,}['"]?/gi, '$1=[removed]');
+  };
   const entry: SystemLogEntry = {
     id: `log_${String(Date.now())}_${Math.random().toString(36).slice(2, 7)}`,
     timestamp: Date.now(),
-    ...log
+    ...log,
+    message: scrub(log.message) || log.message,
+    details: scrub(log.details),
   };
   systemLogs.unshift(entry);
   if (systemLogs.length > MAX_LOGS) {
@@ -914,7 +930,14 @@ export async function loadSecrets(): Promise<KeyConfig[]> {
       // (`catch { parsed = [] }`) — every synced key vanished with no
       // trace (same pattern as jobs.ts). Preserve the corrupt file for
       // inspection and start from an empty persisted list.
-      const backup = `${SECRETS_FILE}.corrupt-${String(Date.now())}`;
+      // A20-H38: the preserved copy used to sit at the repo root as
+      // `.secrets.json.corrupt-<ts>`, where the exact-match deny-list
+      // missed it and any pairing could read every plaintext key via
+      // file-read. It now lives under data/ (gitignored + covered by
+      // the data/ read ban), still under a deny-listed basename.
+      const backupDir = path.resolve(process.cwd(), 'data');
+      await fs.mkdir(backupDir, { recursive: true }).catch(() => {});
+      const backup = path.join(backupDir, `.secrets.json.corrupt-${String(Date.now())}`);
       await fs.rename(SECRETS_FILE, backup).catch((e: unknown) => { console.error('[secrets] Could not preserve corrupt .secrets.json as ' + backup + ':', e); });
       console.error(`[secrets] .secrets.json is corrupt JSON — preserved as ${backup}, starting with an empty persisted key list:`, parseErr);
       parsed = [];
@@ -1435,6 +1458,34 @@ export async function recordKeyRateLimit(keyId: string, kind: RateLimitKind, ret
   }
 }
 
+// A20-M87: provider error text is NEVER forwarded verbatim from
+// testApiKey — it can contain key material, account ids or internal
+// detail (the verify-on-save path already honours this with a generic
+// message; the test-key path did not). Map raw errors to the same
+// plain-words message as verify-on-save, keeping only the failure
+// class (invalid key / rate-limited / unreachable) and the HTTP
+// status — never the provider's body.
+const TEST_KEY_GENERIC_MESSAGE = 'Could not verify this key — check the key and try again.';
+function sanitizeTestKeyError(raw: string, provider: string, status?: number): string {
+  const msg = (raw || '').trim();
+  if (!msg) return TEST_KEY_GENERIC_MESSAGE;
+  // Key-like material must never round-trip, even inside a provider error.
+  if (/AIza[0-9A-Za-z_-]{10,}|sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|xox[baprs]-[A-Za-z0-9-]{8,}|Bearer\s+\S+/i.test(msg)) {
+    return TEST_KEY_GENERIC_MESSAGE;
+  }
+  if (/API key not valid|API_KEY_INVALID|invalid (api )?key|incorrect api key|authentication failed|unauthorized|\b401\b/i.test(msg)) {
+    return 'The key was not accepted — check the key and try again.';
+  }
+  if (/\b429\b|rate limit|quota|RESOURCE_EXHAUSTED/i.test(msg)) {
+    return 'The provider rate-limited the test — try again shortly.';
+  }
+  if (/network|timeout|ECONN|ENOTFOUND|fetch failed/i.test(msg)) {
+    return 'Could not reach the provider — check the network and try again.';
+  }
+  if (status) return `${provider} returned status ${String(status)} — the key was not accepted.`;
+  return TEST_KEY_GENERIC_MESSAGE;
+}
+
 // Test an API key connectivity
 export async function testApiKey(
   provider: string,
@@ -1505,9 +1556,12 @@ export async function testApiKey(
             message: `Google সার্ভার এই AQ. কী-টি গ্রহণ করেনি (401 ACCESS_TOKEN_TYPE_UNSUPPORTED)। কারণ: (১) Google Cloud Console > Credentials-এ "API restrictions"-এ ভুল করে "Gemini API" দেওয়া থাকলে পরিবর্তন করে "Generative Language API" করুন অথবা "Don't restrict key" রাখুন; অথবা (২) কী-টি বাতিল/সীমাবদ্ধ হলে aistudio.google.com থেকে নতুন প্রজেক্টে নতুন কী তৈরি করুন।`
           };
         }
-        return { success: false, latencyMs, message: rawMsg };
+        // A20-M87: never forward the raw provider error.
+        return { success: false, latencyMs, message: sanitizeTestKeyError(rawMsg, provider) };
       }
     }
+
+    if (['openrouter', 'groq', 'cerebras', 'mistral', 'grok', 'custom', 'freellmapi'].includes(provider)) {
 
     if (['openrouter', 'groq', 'cerebras', 'mistral', 'grok', 'custom', 'freellmapi'].includes(provider)) {
       const targetModel = normalizeModelName(provider, model);
@@ -1542,7 +1596,7 @@ export async function testApiKey(
             message: "User not found: এই OpenRouter কী-টি অকার্যকর বা মেয়াদোত্তীর্ণ।"
           };
         }
-        return { success: false, latencyMs, message: rawMsg };
+        return { success: false, latencyMs, message: sanitizeTestKeyError(rawMsg, provider, res.status) };
       }
       await maybeReenable(apiKey);
       return { success: true, latencyMs, message: `Connected to ${provider.toUpperCase()} (${targetModel}) in ${String(latencyMs)}ms.` };
@@ -1550,7 +1604,7 @@ export async function testApiKey(
 
     return { success: false, latencyMs: 0, message: `Unknown provider: ${provider}` };
   } catch (err: unknown) {
-    return { success: false, latencyMs: Date.now() - start, message: errMsgText(err, 'Connection failed') };
+    return { success: false, latencyMs: Date.now() - start, message: sanitizeTestKeyError(errMsgText(err, 'Connection failed'), provider) };
   }
 }
 

@@ -20,6 +20,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { claimSession, filterOwnedSessionIds, ownerKeyForPairing } from './sessionOwnership.ts';
+import { isArchiveExcludedBasename, isSecretBasename } from './secretDenyList.ts';
 import { StreamingZipWriter, ZIP_ENTRY_MAX_BYTES, ZIP_MAX_ENTRIES } from './streamZip.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -510,6 +511,9 @@ async function copyDirRecursive(src: string, dest: string): Promise<number> {
   let count = 0;
   const entries = await fs.readdir(src, { withFileTypes: true });
   for (const e of entries) {
+    // A20-M85: a clone must never resurrect a secret the user deleted —
+    // secret stores and Firebase key files are skipped, like backups.
+    if (isArchiveExcludedBasename(e.name)) continue;
     const s = path.join(src, e.name);
     const d = path.join(dest, e.name);
     if (e.isDirectory()) {
@@ -588,6 +592,14 @@ async function addProjectDirToZip(
   for (const e of entries) {
     const fp = path.join(dir, e.name);
     const zp = `${zipPrefix}/${e.name}`;
+    // A20-H40: the backup used to copy EVERY file with only a size cap —
+    // secret stores, .pem/.key, dotfiles and firebase.js (plaintext
+    // Firebase apiKey) all landed in the ZIP. Same shared deny-list as
+    // the download endpoints, plus dotfiles.
+    if (e.name.startsWith('.') || isSecretBasename(e.name) || isArchiveExcludedBasename(e.name)) {
+      skipped.push(zp);
+      continue;
+    }
     if (e.isDirectory()) {
       await addProjectDirToZip(zip, fp, zp, skipped);
     } else if (e.isFile()) {

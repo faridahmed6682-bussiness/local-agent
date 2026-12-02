@@ -1197,9 +1197,25 @@ export async function runParallelCoders(opts: {
  * told the prefixed path, never the bare name.
  */
 export function sessionFileTarget(f: string, sessionId?: string | null): string {
-  if (f.startsWith('projects/')) return f;
   const safe = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
-  return safe ? `projects/${safe}/${f}` : `projects/${f}`;
+  const base = safe ? `projects/${safe}` : 'projects';
+  // A20-H2: a part file of `../x` (or an absolute path, or
+  // `projects/../../x`) used to escape the session dir — normalize and
+  // clamp anything escaping back inside the session dir (basename).
+  const cleaned = path.posix.normalize((f || '').replace(/\\/g, '/').replace(/^\/+/, ''));
+  if (cleaned === '.' || cleaned === '..' || cleaned.startsWith('../') || path.posix.isAbsolute(cleaned)) {
+    return `${base}/${path.posix.basename(cleaned)}`;
+  }
+  if (cleaned.startsWith('projects/')) {
+    // Already session-scoped by the caller — keep it, unless the
+    // normalization above let it escape projects/ (handled above).
+    return cleaned;
+  }
+  const resolved = path.posix.normalize(path.posix.join(base, cleaned));
+  if (resolved !== base && !resolved.startsWith(`${base}/`)) {
+    return `${base}/${path.posix.basename(cleaned)}`;
+  }
+  return resolved;
 }
 
 export async function tryRunParallelBuild(opts: {

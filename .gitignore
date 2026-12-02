@@ -11,6 +11,13 @@ coverage/
 !.env.example
 # Server-side key store + sticky-key state (may contain key material)
 .secrets.json
+# A20-H38/M84: corrupt/tmp secret files + key files must never be staged
+# (git-commit used to `git add .` them into shared history).
+.secrets.json.corrupt-*
+.secrets.json.tmp-*
+*.pem
+*.key
+google-services.json
 .nexus_sticky_key.json
 # Server-side runtime data: GitHub token store (encrypted), model catalog,
 # Nexus store (goals/reminders/watches), user memory + chat history.

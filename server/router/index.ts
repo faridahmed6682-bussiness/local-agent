@@ -18,6 +18,7 @@
 // counts for streams are not visible without reading the stream.
 import fs from 'fs/promises';
 import path from 'path';
+import crypto from 'crypto';
 import type { Express, Request, Response as ExpressResponse } from 'express';
 import {
   getChainForTask,
@@ -564,8 +565,12 @@ export async function routerStatus(ownerKey?: string): Promise<{
 // ---------------------------------------------------------------------------
 export function mountRouter(app: Express): void {
   const requireRouterKey = (req: Request, res: ExpressResponse, next: () => void): void => {
-    const auth = req.headers.authorization || '';
-    if (auth === `Bearer ${getRouterApiKey()}`) { next(); return; }
+    // A20-L2: timing-safe compare (was `===`) — the server-token check
+    // in server/auth.ts already uses crypto.timingSafeEqual.
+    const expected = Buffer.from(`Bearer ${getRouterApiKey()}`);
+    const actual = Buffer.from(req.headers.authorization || '');
+    const matches = actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+    if (matches) { next(); return; }
     res.status(401).json({ error: { message: 'Invalid router API key. Set ROUTER_API_KEY env (or use the agent itself, which calls this endpoint internally).', type: 'invalid_request_error' } });
   };
 

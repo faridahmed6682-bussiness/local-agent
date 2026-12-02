@@ -24,6 +24,7 @@ import fs from 'fs/promises';
 import { createReadStream } from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { isArchiveExcludedBasename } from './secretDenyList.ts';
 
 export const MAX_VERSIONS_PER_PROJECT = 20;
 const MAX_FILE_BYTES = 10 * 1024 * 1024; // mirror memory.ts copy cap
@@ -49,13 +50,18 @@ interface VersionMeta extends ProjectVersion {
  * — node_modules, dist, .git and secret files included — so a snapshot
  * was huge and slow, and restoring one could resurrect a secret the user
  * had deleted (S14-M5). Generated dirs and server-secret basenames are
- * never snapshotted now. */
+ * never snapshotted now.
+ * A20-M85: the secret set is the SHARED deny-list (secretDenyList.ts),
+ * not a hand-kept set — the old list here missed .env / .env.*,
+ * google-services.json, *.key, firebase.js and .secrets.json.corrupt-*,
+ * so a snapshot could still resurrect a deleted secret. */
 const SNAPSHOT_IGNORE_DIRS = new Set(['node_modules', 'dist', '.git', '.versions', '.next', 'coverage']);
-const SNAPSHOT_SECRET_BASENAMES = new Set(['.secrets.json', 'router-keys.json', '.server-auth-token']);
 function isSnapshotSkipped(name: string): boolean {
   if (SNAPSHOT_IGNORE_DIRS.has(name)) return true;
-  if (SNAPSHOT_SECRET_BASENAMES.has(name)) return true;
-  if (name.endsWith('.pem')) return true;
+  // Shared list: secret basenames (.env.* / corrupt / tmp variants,
+  // .pem / .key, router-keys.json, …) + firebase.js / firebase.ts
+  // (plaintext Firebase apiKey — H40).
+  if (isArchiveExcludedBasename(name)) return true;
   if (name.startsWith('github-token-') && name.endsWith('.enc.json')) return true;
   return false;
 }

@@ -24,6 +24,8 @@ import { persistPlanFiles } from "./planFile.ts";
 import { loadStore, saveStoreSoon, newId } from "./nexusStore.ts";
 import { addLlmStep, costTierOfModel, estimateTokens, type TurnUsage } from "./usage.ts";
 import { getServerAuthToken } from "../auth.ts";
+import { isSecretBasename } from "./secretDenyList.ts";
+import { canonicalizePath, canonicalInside } from "./pathSafety.ts";
 
 export interface AskQuestionItem {
   question: string;
@@ -2660,7 +2662,15 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false): { 
     abs = path.resolve(process.cwd(), cleaned);
   }
 
-  const relative = path.relative(process.cwd(), abs);
+  // A20-H2: canonicalize — a symlink component escaping the workspace
+  // (projects/<own>/leak -> data/, /etc, ../../server.ts) must be
+  // judged as its target, not its lexical path. Not-yet-existing files
+  // canonicalize via their nearest existing parent. The relative path
+  // is measured from the canonical cwd, so a symlinked cwd cannot make
+  // a canonical target look outside.
+  abs = canonicalizePath(abs);
+
+  const relative = path.relative(canonicalizePath(process.cwd()), abs);
   // R3 S01 L-3: package.json / package-lock.json join the protected list
   // (parity with isForbiddenToolWritePath on the HTTP routes) — no pairing
   // may rewrite the server's own dependency manifest through the file
@@ -2686,8 +2696,10 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false): { 
  * model tools (HIGH bug, live-proven: a prompt-injected model could read
  * .secrets.json / data/router-keys.json / .env and exfiltrate every API
  * key in chat). Matched against the workspace-relative path; the basename
- * rule also covers copies in subdirectories. */
-const SECRET_FILE_NAMES = new Set(['.secrets.json', '.env', '.env.local', '.env.production', '.nexus_sticky_key.json', '.server-auth-token', '.nexus_local.db', 'google-services.json']);
+ * rule also covers copies in subdirectories.
+ * A20-M3/M85: the basename set lives in the shared secretDenyList.ts —
+ * the old hand-kept set here missed .env.* variants, secrets.json,
+ * .npmrc/.netrc, bare id_rsa/id_ed25519 and corrupt/tmp secret files. */
 const SECRET_REL_PATHS = new Set(['data/router-keys.json', 'data/session-owners.json', 'data/jobs.json', 'data/agent-usage.json', 'data/firebase-config.enc.json', 'data/firebase-enc-key', 'data/github-oauth-states.json', 'data/deploy-services.json', 'data/nexus-store.json', 'data/key-state.json', 'data/persona.json', '.oauth-config.json']);
 // R1 S06 F-01: bounded walk — true when any file under dirAbs is a
 // secret by isSecretRelativePath (basename rule, so a moved copy of
@@ -2717,9 +2729,20 @@ export async function dirContainsSecret(dirAbs: string, budget = 200): Promise<b
     for (const entry of entries) {
       if (++seen > budget) return true;
       const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        if (await walk(full)) return true;
-      } else if (isSecretRelativePath(path.relative(process.cwd(), full))) {
+      // A20-H2: a symlink to a directory IS a directory — the old
+      // entry.isDirectory() check was false for symlinks, so a symlinked
+      // dir hiding a secret was never walked.
+      if (entry.isDirectory() || entry.isSymbolicLink()) {
+        let isDir = entry.isDirectory();
+        if (entry.isSymbolicLink()) {
+          try { isDir = (await fs.stat(full)).isDirectory(); } catch { return true; }
+        }
+        if (isDir) {
+          if (await walk(full)) return true;
+          continue;
+        }
+      }
+      if (isSecretRelativePath(path.relative(process.cwd(), full))) {
         return true;
       }
     }
@@ -2738,10 +2761,13 @@ export function isSecretRelativePath(relative: string): boolean {
   // read_memory, ...) are the only way in. This also covers write_to_file
   // / replace / delete / move / grep / find, which all consult this guard.
   if (rel === 'data' || rel.startsWith('data/')) return true;
+  // A20-H39: the whole .git/ tree is off-limits — .git/config used to
+  // carry a plaintext GitHub token.
+  if (rel === '.git' || rel.startsWith('.git/')) return true;
   const base = rel.split('/').pop() || '';
-  if (SECRET_FILE_NAMES.has(base)) return true;
-  if (base.endsWith('.pem') || base.endsWith('.key')) return true;
-  if (base.startsWith('github-token') || base === 'github-enc-key' || base === 'firebase-enc-key') return true;
+  // A20-M3/L102/H38: shared basename-wide deny-list (prefix rules cover
+  // .env.* variants and .secrets.json.corrupt-*/.tmp-*).
+  if (isSecretBasename(base)) return true;
   return false;
 }
 
@@ -2903,11 +2929,11 @@ export { fetchUrlRefusal, isPrivateOrReservedIp } from "./ssrfFetch.ts";
 /** Directory-confinement check (LOW bug: `abs.startsWith(process.cwd())`
  * is a prefix check, not a directory check — a sibling like /app-evil
  * passes for cwd /app). A path is inside only when it IS the dir or starts
- * with dir + separator. */
+ * with dir + separator.
+ * A20-H2: canonical (realpath) confinement — both sides are
+ * canonicalized, so a symlinked component escaping the root is refused. */
 function isPathInside(dir: string, target: string): boolean {
-  const d = path.resolve(dir);
-  const t = path.resolve(target);
-  return t === d || t.startsWith(d + path.sep);
+  return canonicalInside(dir, target);
 }
 
 // Server-side tool executor
