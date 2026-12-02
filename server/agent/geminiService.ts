@@ -211,8 +211,16 @@ export const BACKGROUND_TASK_MAX_TASKS = 20;
  * A spawn past the cap is REFUSED with a clear error — the agent can
  * kill a finished/old daemon with manage_task and retry. Never silently
  * kill a running daemon to make room: a build the user is watching must
- * not die because a later spawn arrived. */
+ * not die because a later spawn arrived.
+ * R4 MEMORY F-05: the 8-cap is ALSO per-pairing (4 per pairing) — the
+ * global cap alone let one pairing hold all 8 slots and starve every
+ * other pairing, which could not free them (manage_task is
+ * owner-scoped). 4 per pairing is safe for legitimate work: parallel
+ * builds use API coders (PARALLEL_CODERS_MAX, default 4), not daemons;
+ * daemons are only the model's run_command IsDaemon tool, and real
+ * agent work rarely needs more than a handful per pairing. */
 export const BACKGROUND_TASK_MAX_RUNNING = 8;
+export const BACKGROUND_TASK_MAX_RUNNING_PER_PAIRING = 4;
 /** R3 MEMORY H2: wall-clock kill for a daemon that never finishes
  * (a stuck `npm run dev` / `sleep` holds its running slot — and its
  * ~5 MB — forever). 2 h is far past any legitimate build on this box;
@@ -243,10 +251,15 @@ function backgroundTaskKillGraceMs(): number {
   return testKillGraceMs ?? BACKGROUND_TASK_KILL_GRACE_MS;
 }
 
-/** Number of daemons currently running (for the cap check and tests). */
-export function runningBackgroundTaskCount(): number {
+/** Number of daemons currently running (for the cap check and tests).
+ * With an ownerKey, counts only that pairing's running daemons. */
+export function runningBackgroundTaskCount(ownerKey?: string): number {
   let n = 0;
-  for (const t of backgroundTasks.values()) if (t.status === 'running') n++;
+  for (const t of backgroundTasks.values()) {
+    if (t.status !== 'running') continue;
+    if (ownerKey !== undefined && (t.ownerKey ?? 'legacy') !== ownerKey) continue;
+    n++;
+  }
   return n;
 }
 
@@ -4016,6 +4029,16 @@ export async function executeServerTool(
           // RSS outside the heap cap). The agent gets a clear refusal
           // and can kill an old daemon with manage_task and retry.
           pruneFinishedBackgroundTasks();
+          // R4 F-05: per-pairing share of the global cap — one pairing
+          // holding all 8 slots starved every other pairing. The
+          // refusal names the limit that bound, with the caller's own
+          // running count, so the agent knows whether to kill one of
+          // its own daemons or wait for the global pool.
+          const spawnOwner = modelToolOwnerKey(execCtx);
+          const ownRunning = runningBackgroundTaskCount(spawnOwner);
+          if (ownRunning >= BACKGROUND_TASK_MAX_RUNNING_PER_PAIRING) {
+            return { error: `Too many background tasks are already running for this browser (${String(ownRunning)} of ${String(BACKGROUND_TASK_MAX_RUNNING_PER_PAIRING)} max per browser). Kill one with manage_task (Action: kill) or wait for one to finish, then retry.` };
+          }
           if (runningBackgroundTaskCount() >= BACKGROUND_TASK_MAX_RUNNING) {
             return { error: `Too many background tasks are already running (${String(BACKGROUND_TASK_MAX_RUNNING)} max). Kill one with manage_task (Action: kill) or wait for one to finish, then retry.` };
           }
