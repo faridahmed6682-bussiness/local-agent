@@ -1466,7 +1466,7 @@ export async function recordKeyRateLimit(keyId: string, kind: RateLimitKind, ret
 // class (invalid key / rate-limited / unreachable) and the HTTP
 // status — never the provider's body.
 const TEST_KEY_GENERIC_MESSAGE = 'Could not verify this key — check the key and try again.';
-function sanitizeTestKeyError(raw: string, provider: string, status?: number): string {
+export function sanitizeTestKeyError(raw: string, provider: string, status?: number): string {
   const msg = (raw || '').trim();
   if (!msg) return TEST_KEY_GENERIC_MESSAGE;
   // Key-like material must never round-trip, even inside a provider error.

@@ -133,13 +133,13 @@ const AUTH_EXEMPT_PATHS = new Set([
 /** Express middleware: require the per-install token on /api/*. Mounted as
  * `app.use('/api', requireServerAuth)` — req.path is relative to /api. */
 export function requireServerAuth(req: Request, res: Response, next: NextFunction): void {
-  // A20-H1: NO blanket OPTIONS early-return here. The old
-  // `if (req.method === 'OPTIONS') { next(); return; }` let a direct
-  // no-Origin OPTIONS request sail past auth and execute the app.all()
-  // tool routes unauthenticated. Legitimate preflights carry Origin
-  // and are already terminated by the CORS middleware in server.ts
-  // (204 for allowed origins, 403 otherwise) before this middleware
-  // ever runs — so nothing legitimate needs this bypass.
+  // A20-H1: NO blanket OPTIONS early-return here. The old code passed
+  // every OPTIONS request straight through to next(), which let a
+  // direct no-Origin OPTIONS request sail past auth and execute the
+  // app.all() tool routes unauthenticated. Legitimate preflights carry
+  // Origin and are already terminated by the CORS middleware in
+  // server.ts (204 for allowed origins, 403 otherwise) before this
+  // middleware ever runs — so nothing legitimate needs this bypass.
   if (AUTH_EXEMPT_PATHS.has(req.path)) { next(); return; }
   const auth = req.headers.authorization || '';
   const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
