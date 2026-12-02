@@ -371,12 +371,24 @@ const CODER_SYSTEM = [
   AIDER_EDIT_FORMAT_INSTRUCTIONS,
 ].join('\n');
 
-function coderUserPrompt(task: string, architecture: string, partIndex: number, partCount: number, part: BuildPart): string {
+/** Shared prompt prefix for every parallel coder of one build (slice 8a,
+ * cache-stable ordering): task + shared architecture — byte-identical
+ * across parts, so the provider's implicit cache can reuse it. The
+ * per-part section is the volatile tail: coderUserPrompt appends it
+ * AFTER this prefix, never before it. Exported for the prefix-stability
+ * proof. */
+export function coderPromptSharedPrefix(task: string, architecture: string): string {
   return [
     `Task: ${task}`,
     '',
     'Architecture (shared design — follow it):',
     architecture || '(no architecture spec — use sensible defaults matching the task)',
+  ].join('\n');
+}
+
+export function coderUserPrompt(task: string, architecture: string, partIndex: number, partCount: number, part: BuildPart): string {
+  return [
+    coderPromptSharedPrefix(task, architecture),
     '',
     `YOUR PART (${String(partIndex + 1)} of ${String(partCount)}): ${part.title}`,
     'Files you must write (and nothing else):',
