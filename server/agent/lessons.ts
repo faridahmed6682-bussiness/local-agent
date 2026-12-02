@@ -10,9 +10,31 @@
 // the save_lesson tool. The file is plain text — the user can read and edit it.
 import fs from 'fs/promises';
 import path from 'path';
+import { ownerKeyForPairing } from './sessionOwnership.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const LESSONS_FILE = path.join(DATA_DIR, 'lessons.md');
+
+/** R4 S06 F-04: per-pairing lessons file, mirroring memoryFileFor
+ * (S18-H3 for memory.md). The owner keeps data/lessons.md; every other
+ * pairing gets its own data/lessons-<pairing>.md, so one pairing can
+ * never plant a crafted "lesson" that is then injected into the owner's
+ * turns (the shared file was injected into EVERY prompt). A non-owner
+ * turn is injected with the owner's lessons PLUS its own — never the
+ * reverse. The owner's seed entries are NEVER copied into a second
+ * pairing's file; a fresh per-pairing file starts from a short header. */
+export function lessonsFileFor(ownerKey: string): string {
+  const owner = ownerKeyForPairing(ownerKey ?? null);
+  if (!owner || owner === 'legacy') return LESSONS_FILE;
+  const safe = owner.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'other';
+  return path.join(DATA_DIR, `lessons-${safe}.md`);
+}
+
+const DEFAULT_LESSONS_OTHER = `# Lessons — mistakes this agent has made and fixed (plain text, editable).
+# The agent reads this at the start of every session and checks it before
+# writing similar code. New lessons are appended automatically when a build
+# fails and gets fixed. Format: one dated entry per lesson (error + fix).
+`;
 
 const DEFAULT_LESSONS = `# Lessons — mistakes this agent has made and fixed (plain text, editable).
 # The agent reads this at the start of every session and checks it before
@@ -36,25 +58,49 @@ async function ensureDataDir(): Promise<void> {
   await fs.mkdir(DATA_DIR, { recursive: true });
 }
 
-export async function readLessons(): Promise<string> {
+async function readLessonsFile(file: string, seed: string): Promise<string> {
   try {
-    return await fs.readFile(LESSONS_FILE, 'utf-8');
+    return await fs.readFile(file, 'utf-8');
   } catch {
     await ensureDataDir();
-    await fs.writeFile(LESSONS_FILE, DEFAULT_LESSONS, 'utf-8').catch((e: unknown) => { console.error('[lessons] Failed to persist default lessons:', e); });
-    return DEFAULT_LESSONS;
+    await fs.writeFile(file, seed, 'utf-8').catch((e: unknown) => { console.error('[lessons] Failed to persist default lessons:', e); });
+    return seed;
   }
 }
 
-/** Append one lesson. Keeps the file bounded (~64 KB) by trimming the oldest entries. */
-export async function recordLesson(error: string, fix: string, context?: string): Promise<void> {
+/** Lessons for a turn: the owner's (legacy) lessons, plus the caller's
+ * own file when the caller is a second pairing. A second pairing's
+ * lessons are never injected into an owner turn. No argument (or
+ * 'legacy') keeps the old behaviour — the legacy file only. */
+export async function readLessons(ownerKey?: string): Promise<string> {
+  const owner = ownerKeyForPairing(ownerKey ?? null);
+  const base = await readLessonsFile(LESSONS_FILE, DEFAULT_LESSONS);
+  if (!owner || owner === 'legacy') return base;
+  const ownFile = lessonsFileFor(owner);
+  let own = '';
+  try {
+    own = await fs.readFile(ownFile, 'utf-8');
+  } catch {
+    own = '';
+  }
+  if (!own.trim() || own.trim() === DEFAULT_LESSONS_OTHER.trim()) return base;
+  return `${base}\n${own}`;
+}
+
+/** Append one lesson. Keeps the file bounded (~64 KB) by trimming the oldest entries.
+ * The lesson lands in the caller's own file (ownerKey, default legacy) —
+ * never in another pairing's file. */
+export async function recordLesson(error: string, fix: string, context?: string, ownerKey?: string): Promise<void> {
+  const owner = ownerKeyForPairing(ownerKey ?? null);
+  const file = lessonsFileFor(owner);
+  const seed = file === LESSONS_FILE ? DEFAULT_LESSONS : DEFAULT_LESSONS_OTHER;
   const e = (error || '').trim().slice(0, 500);
   const f = (fix || '').trim().slice(0, 500);
   if (!e || !f) return;
   const now = new Date();
   const stamp = now.toISOString().slice(0, 16).replace('T', ' ');
   const entry = `\n## ${stamp}${context ? ` — ${context.slice(0, 80)}` : ''}\n- Error: ${e}\n- Fix: ${f}\n`;
-  const current = await readLessons();
+  const current = await readLessonsFile(file, seed);
   if (current.includes(e.slice(0, 120))) return; // same lesson already recorded
   let next = current + entry;
   if (next.length > 64 * 1024) {
@@ -71,7 +117,7 @@ export async function recordLesson(error: string, fix: string, context?: string)
   }
   // L4: atomic save — write to a tmp file and rename, so a crash mid-write
   // can never leave a half-written lessons.md behind.
-  const tmp = `${LESSONS_FILE}.tmp-${String(process.pid)}`;
+  const tmp = `${file}.tmp-${String(process.pid)}`;
   await fs.writeFile(tmp, next, 'utf-8').catch(() => {});
-  await fs.rename(tmp, LESSONS_FILE).catch(() => {});
+  await fs.rename(tmp, file).catch(() => {});
 }

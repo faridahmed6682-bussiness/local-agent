@@ -2875,7 +2875,7 @@ export async function streamOpenAICompatible(
     ? checkpoint.openAiMessages
     : convertToOpenAIMessages(messages, mode, systemOptions, enrichedLastMessage);
   if (checkpoint && !checkpoint.openAiMessages) checkpoint.openAiMessages = openAiMessages;
-  const openAiTools = allowTools ? toOpenAITools(serverTools) : [];
+  const openAiTools = allowTools ? toOpenAITools(filterCoreTools(serverTools, execCtx.pairingId ?? null)) : [];
   let targetModel = model;
   let toolsEnabled = allowTools;
   let committedText = checkpoint?.committedText ?? '';
@@ -3534,7 +3534,7 @@ The server will execute it immediately and send back the result so you can conti
         }
         // Learning from mistakes: a repair round fixed a real failure.
         if (lastFailureForLesson && repairRounds > 0) {
-          recordLesson(lastFailureForLesson, 'Fixed in a verify-then-fix repair round — the repaired files now pass the live-preview check.', rawUserPrompt).catch(() => {});
+          recordLesson(lastFailureForLesson, 'Fixed in a verify-then-fix repair round — the repaired files now pass the live-preview check.', rawUserPrompt, ownerKeyForPairing(execCtx.pairingId ?? null)).catch(() => {});
           lastFailureForLesson = '';
         }
         return;
@@ -3727,7 +3727,7 @@ The server will execute it immediately and send back the result so you can conti
         }
         // Learning from mistakes: a repair round fixed a real failure — record it.
         if (lastFailureForLesson && repairRounds > 0) {
-          recordLesson(lastFailureForLesson, 'Fixed in a verify-then-fix repair round — the repaired files now pass the live-preview check.', rawUserPrompt).catch(() => {});
+          recordLesson(lastFailureForLesson, 'Fixed in a verify-then-fix repair round — the repaired files now pass the live-preview check.', rawUserPrompt, ownerKeyForPairing(execCtx.pairingId ?? null)).catch(() => {});
           lastFailureForLesson = '';
         }
       }
@@ -3839,6 +3839,11 @@ export async function runGeminiAgentLoop(
   // same system instruction the chat was created with — a per-request
   // config replaces the chat config wholesale, it does not inherit it.
   const systemInstruction = getNexusSystemInstruction(mode, systemOptions);
+  // R4 S01 F1/F2/F3: the declarations this pairing may actually call —
+  // owner-only tools (run_command, code_execution_sandbox,
+  // cloudsql_execute_sql) are withheld from non-owner turns here as
+  // well as refused at the executor.
+  const coreToolsForTurn = filterCoreTools(serverTools, execCtx.pairingId ?? null);
   const chat = client.chats.create({
     model: targetModel,
     config: {
@@ -3847,7 +3852,7 @@ export async function runGeminiAgentLoop(
       maxOutputTokens: AGENT_LOOP_MAX_OUTPUT_TOKENS,
       // STEP 4 (P0): offer only the 96 core tools, never all 114
       // serverTools — same set the OpenAI-compatible loop sends.
-      ...(allowTools ? { tools: [{ functionDeclarations: filterCoreTools(serverTools) }] } : {}),
+      ...(allowTools ? { tools: [{ functionDeclarations: coreToolsForTurn }] } : {}),
     },
     history
   });
@@ -3982,7 +3987,7 @@ export async function runGeminiAgentLoop(
       maxOutputTokens: AGENT_LOOP_MAX_OUTPUT_TOKENS,
       httpOptions: { timeout: 120_000 },
       abortSignal: turnAbort.signal,
-      ...(allowTools && !isFinalRound ? { tools: [{ functionDeclarations: filterCoreTools(serverTools) }] } : {}),
+      ...(allowTools && !isFinalRound ? { tools: [{ functionDeclarations: coreToolsForTurn }] } : {}),
     };
     const currentResult = await chat.sendMessageStream({ message: nextPayload, config: roundConfig });
     let roundText = '';
@@ -4057,7 +4062,7 @@ export async function runGeminiAgentLoop(
       geminiEstimatedRounds++;
       geminiEstimatedPromptTokens +=
         estimateTokens(JSON.stringify(history).slice(-20000)) +
-        (allowTools && !isFinalRound ? toolsSchemaTokensEstimate(JSON.stringify(filterCoreTools(serverTools)).length) : 0);
+        (allowTools && !isFinalRound ? toolsSchemaTokensEstimate(JSON.stringify(coreToolsForTurn).length) : 0);
       geminiEstimatedCompletionTokens += estimateTokens(roundText) + estimateTokens(JSON.stringify(functionCalls));
     }
     // H4: the stream phase is over — release the abort timers. A Stop
@@ -4359,7 +4364,7 @@ export async function runGeminiAgentLoop(
   // rounds reporting usage now records the silent rounds as estimates
   // and marks the step estimated instead of overstating confidence.
   if (usageLedger && geminiRoundsRun > 0) {
-    const schemaTokens = toolsSchemaTokensEstimate(JSON.stringify(filterCoreTools(serverTools)).length);
+    const schemaTokens = toolsSchemaTokensEstimate(JSON.stringify(coreToolsForTurn).length);
     // M5: prompt tokens = MAX across rounds, completion tokens = SUM
     // across rounds (usageMetadata is per-request, not a turn total).
     // Silent rounds contribute per-round estimates on top of the
@@ -4813,7 +4818,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   // turn only ever reads the calling pairing's memory.
   try {
     systemOptions.memory = await readUserMemory(ownerKeyForPairing(req.pairingId ?? null));
-    systemOptions.lessons = await readLessons();
+    systemOptions.lessons = await readLessons(ownerKeyForPairing(req.pairingId ?? null));
   } catch { /* memory/lessons unavailable — continue without them */ }
 
   // Intent gate: tools/code ONLY when the message actually needs them.
