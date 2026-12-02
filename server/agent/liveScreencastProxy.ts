@@ -150,7 +150,6 @@ export function attachLiveScreencast(
       const workerUrl = buildWorkerStreamUrl(cfg.primaryUrl, sessionId, cfg.apiKey);
       const workerWs = new WebSocket(workerUrl);
       let workerOpen = false;
-      let hadFrame = false;
       let stopKeepAlive: (() => void) | null = null;
       // Worker never answered — close the browser socket so the panel
       // falls back to SSE polling instead of hanging on a dead WS.
@@ -174,14 +173,15 @@ export function attachLiveScreencast(
           stopKeepAlive = null;
         }
       };
-      // Worker WS gone: if no frame ever arrived, close the browser
-      // socket too so the panel falls back to SSE. After frames flowed,
-      // leave the browser socket open — the panel's stalled watchdog
-      // owns recovery from there (Restart re-runs this whole path).
+      // Worker WS gone: close the browser socket too, whether or not
+      // frames already flowed. The panel falls back to SSE polling on
+      // close (the R1 M3 path), so leaving the socket open after a
+      // mid-stream worker death only lingered a dead socket in
+      // activeSockets with its keep-alive already stopped.
       const onWorkerGone = (): void => {
         clearTimeout(openTimer);
         stopKeepAliveIfRunning();
-        if (!hadFrame && ws.readyState === WebSocket.OPEN) {
+        if (ws.readyState === WebSocket.OPEN) {
           try {
             ws.close(1011, 'Worker stream unavailable');
           } catch {
@@ -196,12 +196,6 @@ export function attachLiveScreencast(
       });
       workerWs.on('message', (data) => {
         const text = wsDataToString(data);
-        try {
-          const msg = JSON.parse(text) as { type?: string };
-          if (msg.type === 'frame') hadFrame = true;
-        } catch {
-          /* non-JSON — forward as-is */
-        }
         if (ws.readyState === WebSocket.OPEN) ws.send(text);
       });
       workerWs.on('close', onWorkerGone);

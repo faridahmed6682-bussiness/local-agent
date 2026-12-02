@@ -83,6 +83,9 @@ export interface LiveTranslation {
   sourceChars: number;
   chunks: number;
   truncated: boolean;
+  /** Chunks the model answered empty and were skipped (S03-L5, R2) —
+   * the returned text is missing those passages, not garbled. */
+  skippedEmptyChunks: number;
 }
 
 /** Translate page text with the free model. Throws when the text is
@@ -98,6 +101,7 @@ export async function translateText(text: string, targetLangCode: unknown): Prom
   const chunks = splitTranslateChunks(capped);
   const chain = cheapChain();
   const out: string[] = [];
+  let skippedEmptyChunks = 0;
   for (const chunk of chunks) {
     const { text: translated } = await chatOnce({
       system: `You are a translator. Translate the following web-page text into ${targetName}. Output ONLY the translation — no introduction, no explanation, no commentary, no quotation marks around it. Keep the same line breaks and structure. Leave URLs, numbers, and proper names as they are unless they have a natural ${targetName} translation.`,
@@ -107,9 +111,17 @@ export async function translateText(text: string, targetLangCode: unknown): Prom
       timeoutMs: 60000,
     });
     const piece = (translated || '').trim();
-    if (!piece) throw new Error('The translation came back empty.');
+    // S03-L5 (R2): one empty chunk used to discard the whole
+    // translation — skip the empty chunk and keep the rest instead.
+    // Only when EVERY chunk comes back empty is there nothing to
+    // return, and the call still throws.
+    if (!piece) {
+      skippedEmptyChunks += 1;
+      continue;
+    }
     out.push(piece);
   }
+  if (out.length === 0) throw new Error('The translation came back empty.');
   return {
     translatedText: out.join('\n\n'),
     targetLang,
@@ -117,6 +129,7 @@ export async function translateText(text: string, targetLangCode: unknown): Prom
     sourceChars: capped.length,
     chunks: chunks.length,
     truncated,
+    skippedEmptyChunks,
   };
 }
 

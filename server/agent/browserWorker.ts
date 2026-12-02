@@ -167,6 +167,20 @@ export function withPoolFullHint(err: unknown): Error {
   return httpError(`${message} — the 4-context pool is full because live browser tabs are open; close a live tab in the Browser tab first, then retry.`, 429);
 }
 
+/** The worker's JSON error body, parsed out of a workerFetch message
+ * ('Browser worker HTTP 404: {"error":"..."}'), when it carries one. */
+function workerErrorBody(err: unknown): unknown {
+  const msg = errorMessage(err);
+  const start = msg.indexOf('{');
+  const end = msg.lastIndexOf('}');
+  if (start < 0 || end <= start) return undefined;
+  try {
+    return JSON.parse(msg.slice(start, end + 1)) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
 /** A live session is gone (idle timeout, 60-min max life, or worker
  * restart): the worker answers 404 'live session not found' on every
  * live endpoint for that id. The Browser tab maps this to its one-tap
@@ -177,9 +191,32 @@ export function withPoolFullHint(err: unknown): Error {
  * worker 404 as a dead session — a missing download id (getLiveDownload
  * throws 404 'Download not found') showed Restore for a live tab, and
  * a worker deploy missing a route would too. Session-gone now requires
- * the worker's session-gone text as well as the 404. */
+ * the worker's session-gone text as well as the 404.
+ *
+ * S03-L4 (R2): the match is structural FIRST — a machine code
+ * (`code` / `error` === 'session_gone') or an `error` field that is
+ * exactly the session-gone text. Only a non-JSON (prose) 404 falls
+ * back to the regex below, and a structured 404 whose `error` field
+ * says something else (a missing download, a missing route) is NOT
+ * session-gone even if its prose would match. The durable contract is
+ * the 'session_gone' code — the regex exists because the worker today
+ * answers prose ('live session not found', owned by the worker's
+ * live-session handlers); if the worker ever rewords it, the regex
+ * silently degrades to a generic 502, so the worker should pin the
+ * code. */
 export function isWorkerSessionGoneError(err: unknown): boolean {
   if (errorStatus(err) !== 404) return false;
+  const body = workerErrorBody(err);
+  if (isRecord(body)) {
+    const code = strField(body, 'code') || strField(body, 'errorCode');
+    if (code === 'session_gone') return true;
+    const field = strField(body, 'error');
+    if (field === 'session_gone') return true;
+    if (field && /^live session not found$|^session not found$/i.test(field.trim())) return true;
+    // A structured 404 naming a different problem is not a dead
+    // session — do not let the prose fallback below reclassify it.
+    if (field) return false;
+  }
   return /live session not found|session not found/i.test(errorMessage(err));
 }
 
@@ -502,16 +539,41 @@ export function resetLiveSessionOwnersForTests(): void {
   liveSessionOwners.clear();
 }
 
-async function probeLiveSessionAlive(sessionId: string): Promise<boolean> {
+/** S03-M1 (R2): the cap probe must never delete a live record on a
+ * transient failure. It returns a tri-state instead of a boolean:
+ *   'alive'   — the worker answered the cheap status check;
+ *   'gone'    — the worker answered a session-gone 404 (only this
+ *               drops the ownership record);
+ *   'unknown' — anything else (timeout, 5xx, 429, network error, or a
+ *               sleeping worker): the record is KEPT, so a transient
+ *               failure can never delete a live tab's ownership.
+ * The probe is the cheap JSON `GET /api/live/:id` status
+ * (getLiveSessionStatus), not a full JPEG frame fetch — the old frame
+ * probe cost up to 15 s per owned session, sequential, before the
+ * worker wake even started. */
+type LiveSessionProbe = 'alive' | 'gone' | 'unknown';
+
+async function probeLiveSession(sessionId: string): Promise<LiveSessionProbe> {
   // No worker configured: we cannot tell whether the session is alive,
   // so assume it is — dropping the record would silently lift the cap.
-  if (!getWorkerConfig()) return true;
+  if (!getWorkerConfig()) return 'alive';
   try {
-    await getLiveFrame(sessionId);
-    return true;
-  } catch {
-    return false;
+    await getLiveSessionStatus(sessionId);
+    return 'alive';
+  } catch (err: unknown) {
+    return isWorkerSessionGoneError(err) ? 'gone' : 'unknown';
   }
+}
+
+/** How many live sessions this owner has recorded (after TTL pruning).
+ * Used to decide whether a pre-probe worker wake is worthwhile. */
+function ownedLiveSessionCount(owner: string): number {
+  pruneLiveSessionOwners();
+  let count = 0;
+  for (const rec of liveSessionOwners.values()) {
+    if (rec.owner === owner) count++;
+  }
+  return count;
 }
 
 /** Make room for one more live tab for this owner: drop dead (idle-
@@ -519,7 +581,9 @@ async function probeLiveSessionAlive(sessionId: string): Promise<boolean> {
  * S03-M4 (R1): the old loop probed only until the FIRST alive session,
  * so when the oldest owned tab was alive a dead tab further down the
  * list kept holding its cap slot and Restore answered 429. Every owned
- * session is now probed and every dead record dropped before refusing. */
+ * session is now probed and every dead record dropped before refusing.
+ * S03-M1 (R2): only a session-gone 404 drops a record — a probe that
+ * fails any other way ('unknown') keeps the record and its cap slot. */
 async function liveSessionCountFor(owner: string): Promise<number> {
   pruneLiveSessionOwners();
   const owned = [...liveSessionOwners.entries()]
@@ -527,7 +591,7 @@ async function liveSessionCountFor(owner: string): Promise<number> {
     .sort((a, b) => a[1].createdAtMs - b[1].createdAtMs);
   let count = owned.length;
   for (const [id] of owned) {
-    if (await probeLiveSessionAlive(id)) continue;
+    if ((await probeLiveSession(id)) !== 'gone') continue;
     liveSessionOwners.delete(id);
     count--;
   }
@@ -542,21 +606,29 @@ export async function startLiveSession(
 ): Promise<LiveSessionInfo> {
   // S18-H8: per-pairing tab cap (2 per second pairing, 4 for legacy) —
   // the worker pool holds 4 contexts total, so one pairing can never
-  // starve the owner (or another pairing) of every tab. Checked before
-  // the worker config so the cap is enforced (and testable) even when
-  // the worker is unreachable.
+  // starve the owner (or another pairing) of every tab.
   const owner = ownerKey || 'legacy';
   const cap = owner === 'legacy' ? LIVE_CAP_LEGACY : LIVE_CAP_OTHER;
+  const cfg = getWorkerConfig();
+  if (cfg) {
+    // S03-M1 (R2): wake BEFORE the cap probe. The probe used to run
+    // first, against a Render Free worker asleep after 15 min idle —
+    // and any probe error read as "dead", so the first action of a
+    // session deleted every owned record and a non-legacy pairing
+    // permanently lost its own tabs. The probe is now gone-only (see
+    // probeLiveSession), so a still-sleeping worker cannot delete
+    // records either; waking first just avoids probing a cold worker.
+    // (When the worker is unconfigured the cap is still enforced
+    // below, exactly as before — no pointless wait.)
+    const ready = await waitForWorkerReady();
+    if (!ready) throw new Error('Browser worker did not wake up in time — please try again in a moment.');
+  }
   const liveCount = await liveSessionCountFor(owner);
   if (liveCount >= cap) {
     throw new Error(`Live browser tab limit reached (${String(cap)} open tabs for this browser) — close a tab first.`);
   }
-  const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
-  // Render Free sleeps after 15 min idle — wake it first (up to 90 s)
-  // instead of failing this first call while the instance boots.
-  const ready = await waitForWorkerReady();
-  if (!ready) throw new Error('Browser worker did not wake up in time — please try again in a moment.');
+  // The worker is already awake (woken above) — start the session.
   let body: unknown;
   try {
     body = await workerFetch(cfg, cfg.primaryUrl, '/api/live/start', {
@@ -1064,6 +1136,17 @@ export async function adoptLiveSession(
     throw new Error('This live browser session belongs to another browser.');
   }
   const cap = owner === 'legacy' ? LIVE_CAP_LEGACY : LIVE_CAP_OTHER;
+  // S03-M1 (R2): best-effort wake before the cap probe, but only when
+  // this owner actually has recorded sessions — the only case where
+  // probing a cold worker could delete records. Best-effort (30 s,
+  // failure ignored): adopt has no hard wake step of its own, and the
+  // gone-only probe below keeps records on any non-404 failure anyway,
+  // so a still-sleeping worker costs a retry, never a lost tab. The
+  // popup/status calls after the cap check fail honestly if the worker
+  // is still down.
+  if (getWorkerConfig() && ownedLiveSessionCount(owner) > 0) {
+    await waitForWorkerReady(30000, 5000);
+  }
   const liveCount = await liveSessionCountFor(owner);
   if (liveCount >= cap) {
     throw new Error(`Live browser tab limit reached (${String(cap)} open tabs for this browser) — close a tab first.`);
@@ -1118,6 +1201,60 @@ export interface GoogleCookiesStatus {
   stored: boolean;
   domains: string[];
   count: number;
+}
+
+// S03-M2 (R2) — cookie-store ownership (site side). The worker's
+// google/site cookie stores are GLOBAL: the worker applies the stored
+// cookies to every new live session, and it has no per-pairing API.
+// The R1 legacy-only gate over-blocked: "legacy" is only "no pairing
+// cookie" (server/auth.ts, sessionOwnership.ts), so the owner's own
+// second browser — any browser paired after Feature B — got 403 on
+// its own import. The site-side allow-list below is the fix for this
+// round (a worker-side per-pairing store is the proper fix, but the
+// worker repo is out of scope here):
+//   * legacy (no pairing cookie) may always read / import / delete;
+//   * the pairing that FIRST imports into an unclaimed store owns it —
+//     only that pairing (and legacy) may then read / import / delete;
+//   * any other pairing gets 403 with an honest message;
+//   * deleting the store releases the claim, so the next importer owns it.
+// LIMITATION (documented, not fixable site-side): the store is one
+// global bucket, so a non-owner pairing CAN claim an empty store first
+// and its import then replaces whatever the owner stored; legacy can
+// always read/delete but cannot tell whose cookies they are. The real
+// fix is per-pairing worker stores.
+let cookieStoreOwner: string | null = null;
+
+/** True when this owner may touch the cookie stores: legacy always;
+ * the owning pairing always; anyone else only when importing into a
+ * store nobody has claimed yet (the import then claims it — see
+ * claimCookieStoreOwner). A non-legacy read/delete of an unclaimed
+ * store is refused: it may still hold the owner's pre-fix cookies. */
+export function canAccessCookieStore(ownerKey: string, opts?: { forImport?: boolean }): boolean {
+  if (ownerKey === 'legacy') return true;
+  if (cookieStoreOwner === null) return opts?.forImport === true;
+  return cookieStoreOwner === ownerKey;
+}
+
+/** Record the first importer as the store's owner. No-op for legacy
+ * (legacy needs no record — it always passes) and when the store is
+ * already claimed. Call only after a successful import. */
+export function claimCookieStoreOwner(ownerKey: string): void {
+  if (ownerKey === 'legacy') return;
+  if (cookieStoreOwner === null) cookieStoreOwner = ownerKey;
+}
+
+/** Release the claim when the store is deleted (it is empty again —
+ * the next importer owns it). */
+export function releaseCookieStoreOwner(): void {
+  cookieStoreOwner = null;
+}
+
+/** Test hooks (S03-M2): read / reset the cookie-store owner. */
+export function getCookieStoreOwnerForTests(): string | null {
+  return cookieStoreOwner;
+}
+export function resetCookieStoreOwnerForTests(): void {
+  cookieStoreOwner = null;
 }
 
 /** All-sites import uses the same status shape (counts/domains only,
