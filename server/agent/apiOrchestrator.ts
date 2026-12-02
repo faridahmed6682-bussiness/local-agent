@@ -2267,6 +2267,70 @@ const FILE_WRITE_TOOL_NAMES = new Set([
   'move',
 ]);
 
+// R4 M-1 + L-2: one shared answer to "did this tool call change files
+// on disk, and which files?" — used by all four loop gates and by the
+// OpenAI loop's noteToolCall, so the loops can never drift apart again.
+//   - File tools are atomic: a refused/failed write changed nothing
+//     (R3 F-01), so they count only on success.
+//   - run_command/bash key on the executor's filesystem snapshot, not
+//     the exit code: a command that writes files then fails still
+//     counts as mutated, and a failed command that wrote nothing does
+//     not. A daemon still counts as mutated (its writes land after the
+//     executor's 800 ms snapshot window). When the executor reports no
+//     snapshot (refused before execution), the old exit-code gate applies.
+//   - The mutated file path falls back through the arg spellings each
+//     tool uses, so deletes (TargetFile) and moves (DestinationPath)
+//     and directory deletes (DirectoryPath) join mutatedFiles just
+//     like writes do — the reviewer LARGE_DIFF_FILES gate and the
+//     checkpoint "files written" lists see them in both loops.
+export function mutatedFilePathForToolCall(toolName: string, toolResult: unknown, args: unknown): string | null {
+  const res = isRecord(toolResult) ? toolResult : null;
+  const clean = res ? strField(res, 'cleanPath') : undefined;
+  if (clean) return clean;
+  if (!isRecord(args)) return null;
+  for (const key of ['TargetFile', 'filePath', 'path', 'file', 'DestinationPath', 'destinationPath', 'DirectoryPath', 'dirPath']) {
+    const v = strField(args, key);
+    if (v) return v;
+  }
+  return null;
+}
+
+export function toolCallMutation(toolName: string, toolResult: unknown, args: unknown): { mutated: boolean; files: string[] } {
+  const res = isRecord(toolResult) ? toolResult : {};
+  if (!FILE_WRITE_TOOL_NAMES.has(toolName)) return { mutated: false, files: [] };
+  if (toolName === 'run_command' || toolName === 'bash') {
+    const changed = Array.isArray(res.changedFiles)
+      ? res.changedFiles.filter((f): f is string => typeof f === 'string')
+      : null;
+    if (changed !== null) {
+      return { mutated: changed.length > 0 || res.status === 'running_in_background', files: changed };
+    }
+    return { mutated: !res.error && res.success !== false, files: [] };
+  }
+  if (res.error || res.success === false) return { mutated: false, files: [] };
+  const fp = mutatedFilePathForToolCall(toolName, toolResult, args);
+  return { mutated: true, files: fp ? [fp] : [] };
+}
+
+// R3 F-09 + R4 L-6: is this 400/422 a generic parameter rejection of
+// stream_options/include_usage? R3 took the retry on any generic
+// parameter phrasing, but a 400 about a genuinely bad parameter (e.g.
+// a bad `model` value) also matches that phrasing, dropped
+// stream_options, and wasted one fetch per key. The generic phrase
+// must now sit next to stream_options/include_usage (within 80 chars
+// either side) — a rejection that names the field outright is already
+// caught by the caller's /stream_options|include_usage/ test. Cost of
+// the tightening: a provider whose generic rejection never names any
+// field no longer retries once here; it falls through to key/model
+// rotation as before F-09, which is still self-healing. Exported for tests.
+export function isStreamOptionsParamRejection(status: number, msg: string): boolean {
+  if (status !== 400 && status !== 422) return false;
+  const match = /unknown parameter|invalid (parameter|option)|unsupported (parameter|option)|unrecognized parameter|unexpected parameter/i.exec(msg);
+  if (!match) return false;
+  const window = msg.slice(Math.max(0, match.index - 80), match.index + match[0].length + 80);
+  return /stream_options|include_usage/i.test(window);
+}
+
 // --- Performance loops: plan-first / verify-then-fix / reviewer / briefs ---
 // Plan steps that satisfy the plan-first gate (any one before the first write).
 const PLAN_TOOLS = new Set(['omo_coordinate', 'ask_question', 'plan', 'read_skill']);
@@ -2635,6 +2699,15 @@ async function verifyBuiltSite(
     const perfNumbers = isRecord(result.perfNumbers) ? result.perfNumbers : null;
     const perfTotal = perfNumbers ? numField(perfNumbers, 'totalBytes') : null;
     const perfImages = perfNumbers ? numField(perfNumbers, 'imageBytes') : null;
+    // R4 L-1: assets whose bytes could not be measured (HEAD-only past
+    // the 30-asset cap) count as 0 in the weight above — the brief says
+    // so, so a passing page is not silently over budget.
+    const unknownBytesAssets = Array.isArray(result.assetsWithUnknownBytes)
+      ? result.assetsWithUnknownBytes.filter((u): u is string => typeof u === 'string')
+      : [];
+    const unknownBytesNote = unknownBytesAssets.length > 0
+      ? `; note: ${String(unknownBytesAssets.length)} asset(s) have unknown byte sizes (${unknownBytesAssets.slice(0, 5).join(', ')}${unknownBytesAssets.length > 5 ? ', …' : ''}) so the page weight above understates the real total`
+      : '';
     if (result.ok) {
       // S4: deterministic checks passed — now LOOK at the page. Visual
       // findings feed the same repair rounds as a failed check: the brief
@@ -2643,7 +2716,7 @@ async function verifyBuiltSite(
       if (visual.ran && !visual.passed) {
         return { ok: false, brief: `Preview loads OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes), but VISUAL QA found issues:\n- ${visual.brief}` };
       }
-      return { ok: true, brief: `Preview OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes, ${String(scriptsCheckedVal)} inline scripts, ${String(assetsCheckedVal)} assets${pagesVal.length > 0 ? `, ${String(pagesVal.length)} pages verified` : ''}${perfTotal !== null ? `, page weight ${String(perfTotal)} bytes (${String(perfImages ?? 0)} image bytes)` : ''})${visual.ran ? ' — visual QA passed.' : ` — ${visual.brief}`}` };
+      return { ok: true, brief: `Preview OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes, ${String(scriptsCheckedVal)} inline scripts, ${String(assetsCheckedVal)} assets${pagesVal.length > 0 ? `, ${String(pagesVal.length)} pages verified` : ''}${perfTotal !== null ? `, page weight ${String(perfTotal)} bytes (${String(perfImages ?? 0)} image bytes)` : ''}${unknownBytesNote})${visual.ran ? ' — visual QA passed.' : ` — ${visual.brief}`}` };
     }
     const problems: string[] = [];
     const errStr = strField(result, 'error');
@@ -2974,15 +3047,13 @@ export async function streamOpenAICompatible(
     toolCallCounts.set(key, (toolCallCounts.get(key) || 0) + 1);
     const failed = Boolean(toolResult.error || toolResult.success === false);
     consecutiveToolFailures = failed ? consecutiveToolFailures + 1 : 0;
-    // R3 F-01: a refused or failed write changed nothing on disk, so
-    // it must not join mutatedFiles or mark the turn mutated — the
-    // old code gated only mutatedChars on success, so a secret /
-    // ownership refusal still triggered verify-then-fix + the
-    // reviewer on an unchanged site and persisted a never-written
-    // file in the checkpoint.
+    // R4 M-1 + L-2: one shared mutation rule (see toolCallMutation) —
+    // deletes/moves join mutatedFiles too, and a shell command that
+    // changed files joins even when it exited non-zero. A refused or
+    // failed file write still changed nothing on disk, so it must not
+    // join mutatedFiles (R3 F-01).
+    for (const f of toolCallMutation(toolName, toolResult, args).files) mutatedFiles.add(f);
     if (['write_to_file', 'fileWrite', 'replace_file_content', 'fileEdit', 'multi_replace_file_content'].includes(toolName) && !failed) {
-      const fp = toolResult.cleanPath ?? args.path ?? args.filePath ?? args.file;
-      if (typeof fp === 'string' && fp) mutatedFiles.add(fp);
       // STEP 8 (P1): only successful writes grow the diff — a refused or
       // failed write changed nothing on disk.
       mutatedChars += writtenCharsForToolCall(toolName, args);
@@ -3180,10 +3251,11 @@ export async function streamOpenAICompatible(
       // never names the field — otherwise the turn falls through to
       // key/model rotation and retries WITH stream_options on every
       // new key, burning one failed attempt per key before the
-      // estimate path ever engages.
-      const isGenericParamRejection =
-        (res.status === 400 || res.status === 422) &&
-        /unknown parameter|invalid (parameter|option)|unsupported (parameter|option)|unrecognized parameter|unexpected parameter/i.test(msg);
+      // estimate path ever engages. R4 L-6: the generic phrase must
+      // sit next to stream_options/include_usage (see
+      // isStreamOptionsParamRejection), so a 400 about a genuinely
+      // bad parameter no longer misfires this retry.
+      const isGenericParamRejection = isStreamOptionsParamRejection(res.status, msg);
       if (streamOptionsSupported && (/stream_options|include_usage/i.test(msg) || isGenericParamRejection)) {
         // R2 F-01: this provider rejects stream_options — it is NOT a
         // "tools unsupported" error (that check below matches "support"
@@ -3595,10 +3667,10 @@ The server will execute it immediately and send back the result so you can conti
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
         if (notePlanTool(toolName, parsedArgs, toolResult)) planCompleted = true;
-        // R3 F-01: only a SUCCESSFUL write marks the turn mutated —
-        // a refused/failed write changed nothing, so it must not
-        // trigger verify-then-fix + the reviewer on an unchanged site.
-        if (FILE_WRITE_TOOL_NAMES.has(toolName) && !toolResult.error && toolResult.success !== false) {
+        // R4 M-1: mutation is decided by toolCallMutation — file tools
+        // count only on success (R3 F-01), shell commands on real
+        // filesystem changes regardless of exit code.
+        if (toolCallMutation(toolName, toolResult, parsedArgs).mutated) {
           didMutateFiles = true;
           verificationDone = false;
           reviewed = false;
@@ -3633,9 +3705,9 @@ The server will execute it immediately and send back the result so you can conti
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
         if (notePlanTool(tc.name, tc.args, toolResult)) planCompleted = true;
-        // R3 F-01: only a SUCCESSFUL write marks the turn mutated
-        // (see the native-calls branch above).
-        if (FILE_WRITE_TOOL_NAMES.has(tc.name) && !toolResult.error && toolResult.success !== false) {
+        // R4 M-1: mutation is decided by toolCallMutation (see the
+        // native-calls branch above).
+        if (toolCallMutation(tc.name, toolResult, tc.args).mutated) {
           didMutateFiles = true;
           verificationDone = false;
           reviewed = false;
@@ -4137,11 +4209,12 @@ export async function runGeminiAgentLoop(
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
         if (notePlanTool(call.name, callArgs, toolResult)) planCompleted = true;
-        // R3 F-01: only a SUCCESSFUL write marks the turn mutated or
-        // joins mutatedFiles — a secret/ownership-refused write changed
-        // nothing on disk (its fp would fall back to args.TargetFile
-        // and be added anyway under the old code).
-        if (FILE_WRITE_TOOL_NAMES.has(call.name) && !toolResult.error && toolResult.success !== false) {
+        // R4 M-1 + L-2: mutation is decided by toolCallMutation — file
+        // tools count only on success (R3 F-01), shell commands on real
+        // filesystem changes regardless of exit code, and deletes/moves
+        // join mutatedFiles via their arg spellings.
+        const callMutation = toolCallMutation(call.name, toolResult, callArgs);
+        if (callMutation.mutated) {
           didMutateFiles = true;
           verificationDone = false;
           reviewed = false;
@@ -4153,8 +4226,7 @@ export async function runGeminiAgentLoop(
           // filePath/AbsolutePath and return cleanPath), inflating the
           // reviewer's LARGE_DIFF_FILES gate and the checkpoint/handoff
           // "files written" lists with files merely read.
-          const fp = toolResult.cleanPath ?? callArgs.TargetFile ?? callArgs.filePath ?? callArgs.path;
-          if (typeof fp === 'string' && fp) mutatedFiles.add(fp);
+          for (const f of callMutation.files) mutatedFiles.add(f);
         }
         // Parallel build: files the background coders wrote (attached to
         // the omo_coordinate result as modifiedFiles) count as mutations
@@ -4204,9 +4276,10 @@ export async function runGeminiAgentLoop(
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
         if (notePlanTool(tc.name, tc.args, toolResult)) planCompleted = true;
-        // R3 F-01: only a SUCCESSFUL write marks the turn mutated
+        // R4 M-1 + L-2: mutation is decided by toolCallMutation
         // (see the functionCalls branch above).
-        if (FILE_WRITE_TOOL_NAMES.has(tc.name) && !toolResult.error && toolResult.success !== false) {
+        const tcMutation = toolCallMutation(tc.name, toolResult, tc.args);
+        if (tcMutation.mutated) {
           didMutateFiles = true;
           verificationDone = false;
           reviewed = false;
@@ -4216,8 +4289,7 @@ export async function runGeminiAgentLoop(
           // R2 F-04: only WRITES join mutatedFiles (see the
           // functionCalls branch above) — read-only calls must not
           // inflate the reviewer large-diff gate.
-          const fp = toolResult.cleanPath ?? tc.args.TargetFile ?? tc.args.filePath ?? tc.args.path;
-          if (typeof fp === 'string' && fp) mutatedFiles.add(fp);
+          for (const f of tcMutation.files) mutatedFiles.add(f);
         }
         // Parallel build: see the functionCalls branch above.
         const pbFiles = toolResult.modifiedFiles;

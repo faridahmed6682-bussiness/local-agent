@@ -371,14 +371,20 @@ try {
 } finally {
   globalThis.fetch = origFetch;
 }
-assert.strictEqual(resumeFetchCalls, 1, `resumed OA turn gets a 1-round budget (16 already used), got ${String(resumeFetchCalls)} fetches`);
-const resumeMsgs = asRecordArray(resumeBodies[0].messages);
-assert.ok(resumeMsgs.length > 10,
-  `resumed OA turn must reuse the accumulated messages, got ${String(resumeMsgs.length)} (a restart would send 2)`);
-assert.strictEqual(oaCheckpoint.roundsCompleted, 17, 'resumed OA turn shares the round budget (16 + 1)');
-console.log(`(a) OA checkpoint resume: second drive reused ${String(resumeMsgs.length)} accumulated messages in 1 round (budget 16 + 1 = 17)`);
-
-previewServer.close();
-setRouterKnownModelsForTests(null);
+// R4 L-5: the M2 test override reset used to sit after this point with
+// no finally around it, so a throwing assertion above left the
+// override set for any in-process importer. The reset (and the preview
+// server close) now run in a finally, whatever the assertions do.
+try {
+  assert.strictEqual(resumeFetchCalls, 1, `resumed OA turn gets a 1-round budget (16 already used), got ${String(resumeFetchCalls)} fetches`);
+  const resumeMsgs = asRecordArray(resumeBodies[0].messages);
+  assert.ok(resumeMsgs.length > 10,
+    `resumed OA turn must reuse the accumulated messages, got ${String(resumeMsgs.length)} (a restart would send 2)`);
+  assert.strictEqual(oaCheckpoint.roundsCompleted, 17, 'resumed OA turn shares the round budget (16 + 1)');
+  console.log(`(a) OA checkpoint resume: second drive reused ${String(resumeMsgs.length)} accumulated messages in 1 round (budget 16 + 1 = 17)`);
+} finally {
+  previewServer.close();
+  setRouterKnownModelsForTests(null);
+}
 
 console.log('step15 proof: PASS');
