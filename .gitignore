@@ -15,3 +15,7 @@ coverage/
 data/
 
 dev-dist/
+# R3 S01 L-1 (carried): the shared local SQLite demo store is a
+# runtime file at the repo root — never commit it (its rows are one
+# pairing's data, and git-commit used to be able to stage it).
+.nexus_local.db

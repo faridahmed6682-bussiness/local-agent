@@ -1,4 +1,5 @@
 import { GoogleGenAI, Type, FunctionResponse, type FunctionDeclaration, type FunctionCall, type GenerateContentConfig, type Content, type Part } from "@google/genai";
+import { fetchAllowlisted } from './ssrfFetch.ts';
 import fs from "fs/promises";
 import path from "path";
 import { serverTools, executeServerTool, isRecord, strField, CORE_TOOL_NAMES, filterCoreTools, type ToolExecutionContext } from "./geminiService.ts";
@@ -4593,7 +4594,11 @@ export async function handleOrchestratedChat(
   if (browserWork) {
     const isBn = /[\u0980-\u09FF]/.test(initialLastMessage);
     try {
-      const bwCtx: ToolExecutionContext = { sessionId };
+      // R3 S01 M-5 (carried): the pre-turn goto ran without a pairing, so
+// the live session was claimed for 'legacy' — the real caller could
+// not watch its own tab, and a cookie-less caller could drive it.
+// Thread the turn's pairing like the direct-command path above.
+const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? null };
       const gotoResult: unknown = await executeServerTool('browser_goto', { url: browserWork.url }, (a) => { sendEvent({ type: 'action', action: a }); }, bwCtx);
       const liveSessionId = isRecord(gotoResult) ? strField(gotoResult, 'liveSessionId') : undefined;
       if (!isRecord(gotoResult) || gotoResult.error || !liveSessionId) {
@@ -4920,7 +4925,9 @@ When modifying or adding features to the current session app, FIRST inspect the 
 
     try {
       // 1. Try Jina Reader for clean, high-fidelity markdown layout extraction
-      const jinaRes = await fetch(`https://r.jina.ai/${rawTargetUrl}`, {
+      // R3 S01 M-3: redirect-safe (a scraped URL that 302s to a
+      // private/loopback host must not be followed).
+      const jinaRes = await fetchAllowlisted(`https://r.jina.ai/${rawTargetUrl}`, {
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
           'Accept': 'text/plain,text/markdown,*/*',

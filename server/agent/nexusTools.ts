@@ -6,13 +6,14 @@
 // TOOL_RESULT_MAX_CHARS. Data catalogs live in server/nexusData/ (extracted
 // mechanically from the Kotlin sources — see /tmp/extract-nexus-data.py).
 import { Type, type FunctionDeclaration } from '@google/genai';
+import { fetchAllowlisted } from './ssrfFetch.ts';
 import fs from 'fs/promises';
 import { readFileSync, type Dirent } from 'fs';
 import path from 'path';
 import { Octokit } from 'octokit';
 import AdmZip from 'adm-zip';
 import { pushFilesToGitHub, resolveGitHubToken, sanitizeRepoPath } from './githubPush.ts';
-import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, isPoolFullError, liveFindText, livePageText, getLiveSessionCookies, adoptLiveSession, livePermissionLabel, liveReaderText, liveSetViewport, MOBILE_VIEWPORT, DESKTOP_VIEWPORT } from './browserWorker.ts';
+import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, isPoolFullError, liveFindText, livePageText, getLiveSessionCookies, adoptLiveSession, livePermissionLabel, liveReaderText, liveSetViewport, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, canAccessLiveSession } from './browserWorker.ts';
 import { translateLivePage, normalizeTranslateLang, TRANSLATE_TARGET_LANGS } from './liveTranslate.ts';
 import { searchWeb, formatSearchResults } from './webSearch.ts';
 import { chatOnce, codingChain } from './llmClient.ts';
@@ -20,7 +21,8 @@ import { verifyLive } from './modelChain.ts';
 import { loadStore, saveStoreSoon, enforceVectorStoreCap, newId, startNexusScheduler, onReminder, onWatchHit, type VectorEntry, type WatchEntry } from './nexusStore.ts';
 import * as googleApis from './googleApis.ts';
 import { startDeploy } from './deployService.ts';
-import { ownerKeyForPairing, getSessionOwner } from './sessionOwnership.ts';
+import { ownerKeyForPairing, getSessionOwner, isOwnerKey } from './sessionOwnership.ts';
+import { getJob } from './jobs.ts';
 import { parseBoltActions, BoltActionRunner, normalizeBoltAction } from './boltActions.ts';
 
 // ---------------------------------------------------------------------------
@@ -184,7 +186,10 @@ async function fetchText(url: string, timeoutMs = 20000): Promise<string> {
   const controller = new AbortController();
   const timer = setTimeout(() => { controller.abort(); }, timeoutMs);
   try {
-    const res = await fetch(url, {
+    // R3 S01 M-3: read_page / watch URLs are model- or user-supplied
+    // and previously had NO allowlist at all — validate the URL and
+    // every redirect target before fetching.
+    const res = await fetchAllowlisted(url, {
       headers: { 'User-Agent': 'Mozilla/5.0 (Linux; Android 14) NexusAI/1.1' },
       signal: controller.signal,
     });
@@ -2010,9 +2015,32 @@ async function execBrowseResume(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
   // With no live tab at all, resume with no cookies (the old behaviour)
   // and say so — the job may hit the challenge again.
   const sessionId = toolString(args.sessionId, '') || execCtx?.liveSessionId || '';
+  // R3 S03 M2: the harvest used to run on ANY model-supplied session id
+  // with no ownership check — the one agent path bypassing S18-H8. A
+  // foreign session's signed-in identity must never be applied to the
+  // caller's job. The turn's own tab (execCtx.liveSessionId) passes.
+  const callerKey = ownerKeyForPairing(execCtx?.pairingId ?? null);
+  if (jobId) {
+    // The job itself is pairing-stamped (S18-H9): resuming another
+    // pairing's job would hand the caller's cookies to a job it never
+    // authorised. A legacy (unstamped) job belongs to the owner — an
+    // owner pairing may resume it.
+    const job = await getJob(jobId).catch(() => null);
+    if (job) {
+      const jobOwner = job.pairingId ?? null;
+      const jobAllowed = jobOwner === (execCtx?.pairingId ?? null)
+        || (jobOwner === null && isOwnerKey(callerKey));
+      if (!jobAllowed) {
+        return { error: `Browse job ${jobId} belongs to another browser.` };
+      }
+    }
+  }
   let cookies: Array<{ name: string; value: string; domain?: string }> = [];
   let harvestedFrom = '';
   if (sessionId) {
+    if (!canAccessLiveSession(sessionId, callerKey)) {
+      return { error: 'This live browser session belongs to another browser.' };
+    }
     try {
       cookies = await getLiveSessionCookies(sessionId);
       harvestedFrom = sessionId;

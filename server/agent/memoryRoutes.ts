@@ -11,7 +11,7 @@
 // Every handler catches its own errors and answers 500 with a plain error
 // message (no secrets, no stack traces). Handlers never throw.
 import type { Express, Request, Response } from 'express';
-import { resolvePairingId } from '../auth.ts';
+import { resolvePairingId, isOwnerRequest } from '../auth.ts';
 import { getStatus, syncDown, syncUp } from './durableMemory.ts';
 import { ownerKeyForPairing } from './sessionOwnership.ts';
 
@@ -38,8 +38,9 @@ export function registerMemoryRoutes(app: Express): void {
         // S18-H3: sync merges the local memory file (data/memory.md —
         // the owner's file) with the cloud. A second pairing syncing
         // would push its facts into the owner's cloud pool and pull the
-        // owner's facts down — legacy owner only.
-        if (ownerKeyForPairing(resolvePairingId(req)) !== 'legacy') {
+        // owner's facts down — owner only (R3 S01 C-1: a recorded owner
+        // pairing, not "no pairing cookie").
+        if (!isOwnerRequest(req)) {
           res.status(403).json({ error: 'Cloud memory sync belongs to the owner.' });
           return;
         }

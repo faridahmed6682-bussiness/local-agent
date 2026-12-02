@@ -30,6 +30,7 @@
 // /api/tools/web-search and GET /api/search. browserWorker.ts is a leaf
 // module (no imports), so this static import cannot create a cycle.
 import { searchWorkerSites } from './browserWorker.ts';
+import { fetchAllowlisted } from './ssrfFetch.ts';
 
 export interface WebSearchResult {
   title: string;
@@ -111,7 +112,10 @@ function sleep(ms: number): Promise<void> {
 }
 
 async function fetchJson(url: string, timeoutMs: number): Promise<unknown> {
-  const res = await fetch(url, {
+  // R3 S01 M-3: provider URLs only, but follow redirects solely to
+  // allowlisted targets (a provider 302 to loopback must not be
+  // followed).
+  const res = await fetchAllowlisted(url, {
     headers: { 'User-Agent': 'NexusAI/1.1' },
     signal: AbortSignal.timeout(timeoutMs),
   });

@@ -9,7 +9,11 @@ import { getServerToken, pairServerToken } from '../lib/serverAuth.ts';
 // env var. After pairing, the page reloads and everything works.
 export default function ServerLock() {
   const [visible, setVisible] = useState(false);
-  const [token, setToken] = useState('');
+  // R3 S01 C-1/M-6: pre-fill with the stored token when one exists —
+  // re-pairing (e.g. after a redeploy wiped the pairing registry, or
+  // when an owner-only action 403s) is then one tap, with no
+  // copy-paste of the long token on the phone.
+  const [token, setToken] = useState(() => getServerToken());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 

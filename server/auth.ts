@@ -30,6 +30,7 @@ import crypto from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
 import type { NextFunction, Request, Response } from 'express';
+import { isOwnerPairing } from './agent/pairingRegistry.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const TOKEN_FILE = path.join(DATA_DIR, '.server-auth-token');
@@ -196,6 +197,22 @@ const PAIRING_ID_RE = /^[0-9a-f]{32}$/;
 export function resolvePairingId(req: { headers: { cookie?: string | string[] } }): string | null {
   const raw = parseCookies(req)[PAIRING_COOKIE] || '';
   return PAIRING_ID_RE.test(raw) ? raw : null;
+}
+
+/** R3 S01 C-1/M-6 — the owner test for owner-only gates. True ONLY
+ * when the request carries a pairing id recorded server-side as an
+ * owner pairing (first-pair-wins at registration, plus adoptions —
+ * see pairingRegistry.ts). A request with no pairing cookie is NEVER
+ * the owner: cookie-absence used to read as the "legacy owner", so
+ * any paired caller became the owner by dropping the cookie and
+ * bypassed every owner-only gate and revocation itself. Bearer-only
+ * / no-cookie callers are unprivileged for owner-only routes — the
+ * intended path for a cookie-less browser is the pair flow
+ * (POST /api/auth/pair), which mints a pairing id and registers it.
+ * Accepts an express Request or a raw http.IncomingMessage. */
+export function isOwnerRequest(req: { headers: { cookie?: string | string[] } }): boolean {
+  const id = resolvePairingId(req);
+  return id !== null && isOwnerPairing(id);
 }
 
 /** Mint a pairing id and set the cookie. When the request already carries

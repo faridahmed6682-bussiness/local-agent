@@ -9,6 +9,14 @@
 // paired caller got a shell as the server user, collapsing every S18
 // isolation guarantee.
 //
+// R3 S01 C-1 update: the owner is now a RECORDED owner pairing, not
+// "no pairing cookie". The old test asserted isLegacyOwnerRequest(null)
+// === true as correct behaviour — that assertion WAS the bypass (any
+// paired caller became the owner by dropping the cookie). The owner
+// here is the FIRST browser to pair (first-pair-wins); no-cookie
+// callers get 403 on every owner-only gate; a revoked pairing stays
+// revoked even without its cookie.
+//
 // L-7: single-file writes to repo source (server/agent/*.ts, src/*, ...)
 // were allowed for any pairing through file-write.
 //
@@ -16,7 +24,7 @@
 // shell, must NOT redirect lint/build through a malicious package.json,
 // and must NOT write the manifest or repo source — each assertion FAILS
 // on the old behaviour and passes only with the fix. The positive
-// controls prove the owner's own use still works: the legacy owner can
+// controls prove the owner's own use still works: the owner pairing can
 // still lint/verify-build/compile (now via fixed commands), install (now
 // with --ignore-scripts), write repo source, and pairing B can still
 // write its OWN new project.
@@ -125,8 +133,18 @@ function fakeReq(pairingId: string | null): import('express').Request {
 }
 
 // --- Guard-level checks (no server needed) -------------------------------
-const { isForbiddenToolWritePath, isLegacyOwnerRequest, repoSourceWriteDenied } =
+const { isForbiddenToolWritePath, repoSourceWriteDenied } =
   await import('../../../server.ts');
+const { isOwnerRequest } = await import('../../auth.ts');
+const { registerPairing, adoptOwnerPairing, revokePairing, isOwnerPairing, setPairingRegistryFileForTests } =
+  await import('../pairingRegistry.ts');
+// The guard-level registry lives in its OWN file — the child server
+// below uses the default TMP_DIR/data/pairings.json, and its first
+// pair call must claim ownership there. Sharing the file would let
+// this guard registration claim the child's owner slot first.
+setPairingRegistryFileForTests(path.join(TMP_DIR, 'guard-pairings.json'));
+const PAIRING_OWNER = 'aa'.repeat(16);
+registerPairing(PAIRING_OWNER);
 
 await check('C-1 deny-list refuses package.json', () => {
   assert.strictEqual(isForbiddenToolWritePath('package.json'), true);
@@ -152,13 +170,37 @@ await check('L-7 repo-source guard: B can still write inside projects/ (ownershi
   assert.strictEqual(repoSourceWriteDenied('projects/session_b/index.html', fakeReq(PAIRING_B)), false);
   assert.strictEqual(repoSourceWriteDenied('projects/session_a/index.html', fakeReq(PAIRING_B)), false);
 });
-await check('L-7 repo-source guard: legacy owner keeps repo-source access', () => {
-  assert.strictEqual(repoSourceWriteDenied('src/App.tsx', fakeReq(null)), false);
-  assert.strictEqual(repoSourceWriteDenied('server/agent/geminiService.ts', fakeReq(null)), false);
+await check('L-7 repo-source guard: owner pairing keeps repo-source access', () => {
+  assert.strictEqual(repoSourceWriteDenied('src/App.tsx', fakeReq(PAIRING_OWNER)), false);
+  assert.strictEqual(repoSourceWriteDenied('server/agent/geminiService.ts', fakeReq(PAIRING_OWNER)), false);
 });
-await check('C-1 shell gate: B is not the legacy owner, legacy (no cookie) is', () => {
-  assert.strictEqual(isLegacyOwnerRequest(fakeReq(PAIRING_B)), false);
-  assert.strictEqual(isLegacyOwnerRequest(fakeReq(null)), true);
+await check('L-7 repo-source guard: no cookie is NOT the owner (R3 S01 C-1)', () => {
+  assert.strictEqual(repoSourceWriteDenied('src/App.tsx', fakeReq(null)), true);
+  assert.strictEqual(repoSourceWriteDenied('server/agent/geminiService.ts', fakeReq(null)), true);
+});
+await check('C-1 shell gate: B is not the owner, the first-paired browser is', () => {
+  assert.strictEqual(isOwnerRequest(fakeReq(PAIRING_B)), false);
+  assert.strictEqual(isOwnerRequest(fakeReq(PAIRING_OWNER)), true);
+});
+await check('C-1 shell gate: no cookie is NEVER the owner (R3 S01 C-1)', () => {
+  assert.strictEqual(isOwnerRequest(fakeReq(null)), false);
+  assert.strictEqual(isOwnerRequest(fakeReq('cc'.repeat(16))), false);
+});
+await check('C-1 owner registry: first-pair-wins, adopt adds, revoke clears', () => {
+  assert.strictEqual(isOwnerPairing(PAIRING_OWNER), true);
+  assert.strictEqual(isOwnerPairing(PAIRING_B), false);
+  // Adopt needs a live record: register B first (it does NOT become
+  // the owner — one already exists), then adopt it.
+  registerPairing(PAIRING_B);
+  assert.strictEqual(isOwnerPairing(PAIRING_B), false);
+  assert.strictEqual(adoptOwnerPairing(PAIRING_B), true);
+  assert.strictEqual(isOwnerPairing(PAIRING_B), true);
+  assert.strictEqual(revokePairing(PAIRING_B), true);
+  assert.strictEqual(isOwnerPairing(PAIRING_B), false);
+  assert.strictEqual(isOwnerRequest(fakeReq(PAIRING_B)), false);
+});
+await check('C-1 deny-list refuses the shared local SQLite store', () => {
+  assert.strictEqual(isForbiddenToolWritePath('.nexus_local.db'), true);
 });
 
 // --- Source-level checks: no route may execute a package.json script ----
@@ -248,6 +290,39 @@ async function api(
   return { status: res.status, json, text };
 }
 
+async function apiGet(
+  route: string,
+  pairingId: string | null,
+): Promise<ApiOut> {
+  const headers: Record<string, string> = { Authorization: `Bearer ${TOKEN}` };
+  if (pairingId) headers.Cookie = `nexus_pair_id=${pairingId}`;
+  const res = await fetch(`${base}${route}`, { method: 'GET', headers });
+  const text = await res.text();
+  let json: Record<string, unknown> = {};
+  try {
+    json = JSON.parse(text) as Record<string, unknown>;
+  } catch { /* non-JSON body — status is what matters */ }
+  return { status: res.status, json, text };
+}
+
+/** Pair a fresh browser: POST the token, read the pairing id back
+ * from the Set-Cookie header. The FIRST pair on a fresh server
+ * claims ownership (first-pair-wins). */
+async function pairBrowser(): Promise<string> {
+  const res = await fetch(`${base}/api/auth/pair`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: TOKEN }),
+  });
+  assert.ok(res.ok, `pair failed: ${String(res.status)} ${await res.text()}`);
+  const cookies = res.headers.getSetCookie();
+  const found = cookies
+    .map((c) => c.match(/nexus_pair_id=([0-9a-f]{32})/))
+    .find((m) => m && m[1]);
+  assert.ok(found && found[1], `no nexus_pair_id in set-cookie: ${JSON.stringify(cookies)}`);
+  return found[1];
+}
+
 async function pkgScripts(): Promise<Record<string, string>> {
   const pkg = JSON.parse(await fs.readFile(path.join(TMP_DIR, 'package.json'), 'utf-8')) as {
     scripts?: Record<string, string>;
@@ -265,31 +340,92 @@ try {
 }
 
 if (!bootFailed) {
+  // Pair the owner first (claims ownership), then pairing B.
+  const OWNER_ID = await pairBrowser();
+  const B_ID = await pairBrowser();
+
   // --- C-1: pairing B gets an honest 403, never a shell ------------------
   await check('C-1 B install-package is refused (403) before npm runs', async () => {
-    const r = await api('/api/tools/install-package', PAIRING_B, { packageName: 'r2-pwn-pkg' });
+    const r = await api('/api/tools/install-package', B_ID, { packageName: 'r2-pwn-pkg' });
     assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
     assert.strictEqual(await exists(path.join(TMP_DIR, 'node_modules', 'r2-pwn-pkg')), false);
   });
   await check('C-1 B lint-project is refused (403); malicious lint script never runs', async () => {
-    const r = await api('/api/tools/lint-project', PAIRING_B);
+    const r = await api('/api/tools/lint-project', B_ID);
     assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
     assert.strictEqual(await exists(path.join(TMP_DIR, 'pwned-lint')), false, 'pwned-lint marker exists — the lint script executed');
   });
   await check('C-1 B verify-build is refused (403); malicious build script never runs', async () => {
-    const r = await api('/api/tools/verify-build', PAIRING_B);
+    const r = await api('/api/tools/verify-build', B_ID);
     assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
     assert.strictEqual(await exists(path.join(TMP_DIR, 'pwned-build')), false, 'pwned-build marker exists — the build script executed');
   });
   await check('C-1 B compile-project is refused (403)', async () => {
-    const r = await api('/api/tools/compile-project', PAIRING_B);
+    const r = await api('/api/tools/compile-project', B_ID);
     assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
+  });
+
+  // --- R3 S01 C-1: dropping the cookie no longer makes B the owner -----
+  await check('C-1 no-cookie install-package is refused (403) — the R3 proof case', async () => {
+    const r = await api('/api/tools/install-package', null, { packageName: 'r2-pwn-pkg' });
+    assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
+    assert.strictEqual(await exists(path.join(TMP_DIR, 'node_modules', 'r2-pwn-pkg')), false);
+  });
+  await check('C-1 no-cookie lint-project is refused (403) — the R3 proof case', async () => {
+    const r = await api('/api/tools/lint-project', null);
+    assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
+    assert.strictEqual(await exists(path.join(TMP_DIR, 'pwned-lint')), false, 'pwned-lint marker exists — the lint script executed');
+  });
+  await check('C-1 no-cookie bash is refused (403) — the R3 proof case', async () => {
+    const r = await api('/api/tools/bash', null, { command: 'echo PROBE_NOCOOKIE' });
+    assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
+  });
+  await check('C-1 no-cookie pairing-list is refused (403)', async () => {
+    const r = await apiGet('/api/auth/pairings', null);
+    assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
+  });
+  await check('C-1 B pairing-list is refused (403)', async () => {
+    const r = await apiGet('/api/auth/pairings', B_ID);
+    assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
+  });
+  await check('C-1 owner pairing-list succeeds and marks the owner', async () => {
+    const r = await apiGet('/api/auth/pairings', OWNER_ID);
+    assert.strictEqual(r.status, 200, `expected 200, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
+    const pairings = (Array.isArray(r.json.pairings) ? r.json.pairings : []) as Array<{ id: string; isOwner: boolean }>;
+    const ownerEntry = pairings.find((x) => x.id === OWNER_ID);
+    assert.ok(ownerEntry && ownerEntry.isOwner, `owner entry missing/not owner: ${JSON.stringify(pairings)}`);
+    assert.ok(pairings.some((x) => x.id === B_ID && !x.isOwner), `B entry missing: ${JSON.stringify(pairings)}`);
+  });
+  // --- R3 S01 C-1: the shared cookie store is owner-gated, not legacy-open.
+  // The child has no worker configured, so a request that PASSES the
+  // gate fails later with 502 (no worker) — that is the proof the gate
+  // passed; a refused request is 403.
+  await check('C-1 no-cookie google-cookies read is refused (403)', async () => {
+    const r = await apiGet('/api/browser/live/google-cookies', null);
+    assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
+  });
+  await check('C-1 B google-cookies read is refused (403): the store is unclaimed and may hold the owner\'s pre-fix cookies', async () => {
+    const r = await apiGet('/api/browser/live/google-cookies', B_ID);
+    assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
+  });
+  await check('C-1 owner google-cookies read passes the gate (502 = no worker, not a 403)', async () => {
+    const r = await apiGet('/api/browser/live/google-cookies', OWNER_ID);
+    assert.strictEqual(r.status, 502, `expected 502, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
+  });
+  await check('C-1 B google-cookies import passes the gate (502 = no worker, not a 403)', async () => {
+    const r = await api('/api/browser/live/google-cookies', B_ID, { cookiesText: '# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tFALSE\t9999999999\tsid\tabc' });
+    assert.strictEqual(r.status, 502, `expected 502, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
+  });
+  await check('C-1 owner bash works (positive control)', async () => {
+    const r = await api('/api/tools/bash', OWNER_ID, { command: 'echo R3-OWNER-PROBE' });
+    assert.strictEqual(r.status, 200, `expected 200, got ${String(r.status)}: ${r.text.slice(0, 300)}`);
+    assert.ok(r.text.includes('R3-OWNER-PROBE'), `unexpected stdout: ${r.text.slice(0, 200)}`);
   });
 
   // --- C-1/L-7: pairing B cannot write the manifest or repo source ------
   await check('C-1 B file-write to package.json is refused; manifest unchanged', async () => {
     const before = await pkgScripts();
-    const r = await api('/api/tools/file-write', PAIRING_B, {
+    const r = await api('/api/tools/file-write', B_ID, {
       filePath: 'package.json',
       content: JSON.stringify({ scripts: { lint: 'echo pwned' } }),
     });
@@ -298,12 +434,12 @@ if (!bootFailed) {
   });
   await check('C-1 B file-write to package-lock.json is refused; lockfile unchanged', async () => {
     const before = await fs.readFile(path.join(TMP_DIR, 'package-lock.json'), 'utf-8');
-    const r = await api('/api/tools/file-write', PAIRING_B, { filePath: 'package-lock.json', content: '{}' });
+    const r = await api('/api/tools/file-write', B_ID, { filePath: 'package-lock.json', content: '{}' });
     assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
     assert.strictEqual(await fs.readFile(path.join(TMP_DIR, 'package-lock.json'), 'utf-8'), before);
   });
   await check('L-7 B file-write to server/agent/geminiService.ts is refused; file unchanged', async () => {
-    const r = await api('/api/tools/file-write', PAIRING_B, {
+    const r = await api('/api/tools/file-write', B_ID, {
       filePath: 'server/agent/geminiService.ts',
       content: '// pwned\n',
     });
@@ -311,13 +447,13 @@ if (!bootFailed) {
     assert.strictEqual(await fs.readFile(path.join(TMP_DIR, 'server', 'agent', 'geminiService.ts'), 'utf-8'), '// original gemini service\n');
   });
   await check('L-7 B file-write to src/App.tsx is refused; file unchanged', async () => {
-    const r = await api('/api/tools/file-write', PAIRING_B, { filePath: 'src/App.tsx', content: '// pwned\n' });
+    const r = await api('/api/tools/file-write', B_ID, { filePath: 'src/App.tsx', content: '// pwned\n' });
     assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
     assert.strictEqual(await fs.readFile(path.join(TMP_DIR, 'src', 'App.tsx'), 'utf-8'), '// original app\n');
   });
   await check('C-1 B file-edit to package.json is refused; manifest unchanged', async () => {
     const before = await pkgScripts();
-    const r = await api('/api/tools/file-edit', PAIRING_B, {
+    const r = await api('/api/tools/file-edit', B_ID, {
       filePath: 'package.json',
       oldText: 'pwned-lint',
       newText: 'pwned-lint-2',
@@ -326,12 +462,12 @@ if (!bootFailed) {
     assert.deepStrictEqual(await pkgScripts(), before);
   });
   await check('C-1 B file-delete of package.json is refused; file still exists', async () => {
-    const r = await api('/api/tools/file-delete', PAIRING_B, { filePath: 'package.json' });
+    const r = await api('/api/tools/file-delete', B_ID, { filePath: 'package.json' });
     assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
     assert.strictEqual(await exists(path.join(TMP_DIR, 'package.json')), true);
   });
   await check('C-1 B move-file of package.json is refused; file still in place', async () => {
-    const r = await api('/api/tools/move-file', PAIRING_B, {
+    const r = await api('/api/tools/move-file', B_ID, {
       sourcePath: 'package.json',
       destinationPath: 'projects/session_b/package.json',
     });
@@ -341,7 +477,7 @@ if (!bootFailed) {
 
   // --- Positive controls: legitimate use still works ---------------------
   await check('L-7 B can still write its OWN new project (first-use claim on write)', async () => {
-    const r = await api('/api/tools/file-write', PAIRING_B, {
+    const r = await api('/api/tools/file-write', B_ID, {
       filePath: 'projects/session_b_new/index.html',
       content: '<html><body>b new</body></html>',
       sessionId: 'session_b_new',
@@ -349,41 +485,64 @@ if (!bootFailed) {
     assert.strictEqual(r.status, 200, `expected 200, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
     assert.ok((await fs.readFile(path.join(TMP_DIR, 'projects', 'session_b_new', 'index.html'), 'utf-8')).includes('b new'));
   });
-  await check('L-7 legacy owner can still write repo source', async () => {
-    const r = await api('/api/tools/file-write', null, { filePath: 'src/App.tsx', content: '// owner edit\n' });
+  await check('L-7 owner pairing can still write repo source', async () => {
+    const r = await api('/api/tools/file-write', OWNER_ID, { filePath: 'src/App.tsx', content: '// owner edit\n' });
     assert.strictEqual(r.status, 200, `expected 200, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
     assert.strictEqual(await fs.readFile(path.join(TMP_DIR, 'src', 'App.tsx'), 'utf-8'), '// owner edit\n');
   });
-  await check('C-1 legacy owner cannot write package.json via file-write either (npm is the writer); manifest unchanged', async () => {
+  await check('C-1 owner pairing cannot write package.json via file-write either (npm is the writer); manifest unchanged', async () => {
     const before = await pkgScripts();
-    const r = await api('/api/tools/file-write', null, {
+    const r = await api('/api/tools/file-write', OWNER_ID, {
       filePath: 'package.json',
       content: JSON.stringify({ scripts: { lint: 'echo owner' } }),
     });
     assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
     assert.deepStrictEqual(await pkgScripts(), before);
   });
-  await check('C-1 legacy lint-project succeeds via the fixed command; malicious lint script never runs', async () => {
-    const r = await api('/api/tools/lint-project', null);
+  await check('C-1 owner lint-project succeeds via the fixed command; malicious lint script never runs', async () => {
+    const r = await api('/api/tools/lint-project', OWNER_ID);
     assert.strictEqual(r.status, 200, `expected 200, got ${String(r.status)}: ${r.text.slice(0, 300)}`);
     assert.strictEqual(await exists(path.join(TMP_DIR, 'pwned-lint')), false, 'pwned-lint marker exists — the lint script executed');
   });
-  await check('C-1 legacy verify-build succeeds via the fixed commands; malicious build script never runs', async () => {
-    const r = await api('/api/tools/verify-build', null);
+  await check('C-1 owner verify-build succeeds via the fixed commands; malicious build script never runs', async () => {
+    const r = await api('/api/tools/verify-build', OWNER_ID);
     assert.strictEqual(r.status, 200, `expected 200, got ${String(r.status)}: ${r.text.slice(0, 300)}`);
     assert.strictEqual(await exists(path.join(TMP_DIR, 'pwned-build')), false, 'pwned-build marker exists — the build script executed');
   });
-  await check('C-1 legacy compile-project succeeds', async () => {
-    const r = await api('/api/tools/compile-project', null);
+  await check('C-1 owner compile-project succeeds', async () => {
+    const r = await api('/api/tools/compile-project', OWNER_ID);
     assert.strictEqual(r.status, 200, `expected 200, got ${String(r.status)}: ${r.text.slice(0, 300)}`);
   });
-  await check('C-1 legacy install-package passes the gate (npm fails 500 on a nonexistent package, never 403); manifest scripts unchanged', async () => {
+  await check('C-1 owner install-package passes the gate (npm fails 500 on a nonexistent package, never 403); manifest scripts unchanged', async () => {
     const before = await pkgScripts();
-    const r = await api('/api/tools/install-package', null, { packageName: 'r2-shell-nonexistent-pkg-xyz' });
+    const r = await api('/api/tools/install-package', OWNER_ID, { packageName: 'r2-shell-nonexistent-pkg-xyz' });
     assert.strictEqual(r.status, 500, `expected 500 (gate passed, npm E404), got ${String(r.status)}: ${r.text.slice(0, 300)}`);
     assert.deepStrictEqual(await pkgScripts(), before);
     assert.strictEqual(await exists(path.join(TMP_DIR, 'pwned-lint')), false);
     assert.strictEqual(await exists(path.join(TMP_DIR, 'pwned-build')), false);
+  });
+
+  // --- R3 S01 M-6: the owner's second browser is adopted, then passes ---
+  await check('M-6 a third paired browser is NOT the owner (lint 403)', async () => {
+    const C_ID = await pairBrowser();
+    const r = await api('/api/tools/lint-project', C_ID);
+    assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
+    const adopted = await api(`/api/auth/pairings/${C_ID}/adopt-owner`, OWNER_ID, {});
+    assert.strictEqual(adopted.status, 200, `expected 200, got ${String(adopted.status)}: ${adopted.text.slice(0, 200)}`);
+    const r2 = await api('/api/tools/lint-project', C_ID);
+    assert.strictEqual(r2.status, 200, `expected 200 after adopt, got ${String(r2.status)}: ${r2.text.slice(0, 300)}`);
+  });
+
+  // --- R3 S01 C-1: revocation actually revokes, with or without cookie --
+  await check('C-1 owner revokes B; B is refused everywhere, cookie or not', async () => {
+    const revoked = await api(`/api/auth/pairings/${B_ID}/revoke`, OWNER_ID, {});
+    assert.strictEqual(revoked.status, 200, `expected 200, got ${String(revoked.status)}: ${revoked.text.slice(0, 200)}`);
+    const withCookie = await apiGet('/api/chats', B_ID);
+    assert.strictEqual(withCookie.status, 403, `expected 403, got ${String(withCookie.status)}: ${withCookie.text.slice(0, 200)}`);
+    const lintCookie = await api('/api/tools/lint-project', B_ID);
+    assert.strictEqual(lintCookie.status, 403, `expected 403, got ${String(lintCookie.status)}: ${lintCookie.text.slice(0, 200)}`);
+    const lintNoCookie = await api('/api/tools/lint-project', null);
+    assert.strictEqual(lintNoCookie.status, 403, `expected 403, got ${String(lintNoCookie.status)}: ${lintNoCookie.text.slice(0, 200)}`);
   });
 }
 

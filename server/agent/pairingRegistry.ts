@@ -6,17 +6,30 @@
 // pairing.
 //
 // Registry file: data/pairings.json — { [pairingId]: { createdAt,
-// lastSeenAt, revokedAt? } }. The pairing id is a slot selector, not
-// a credential (every route still needs the server token), so the
-// registry itself holds no secrets. Sync fs, same shape as
-// sessionOwnership.ts: the checks run in synchronous route handlers.
+// lastSeenAt, revokedAt?, isOwner? } }. The pairing id is a slot
+// selector, not a credential (every route still needs the server
+// token), so the registry itself holds no secrets. Sync fs, same shape
+// as sessionOwnership.ts: the checks run in synchronous route handlers.
+//
+// OWNER (R3 S01 C-1/M-6): "legacy owner" used to mean "no pairing
+// cookie" — any paired caller became the owner by dropping the cookie,
+// bypassing every owner-only gate and revocation itself. Owner powers
+// are now bound to a server-side record instead: the `isOwner` flag on
+// a pairing record. The FIRST pairing ever registered becomes the
+// owner (first-pair-wins — the owner is the one who holds the server
+// token and pairs first); the owner can adopt further pairings
+// (their own second browser/phone) via adoptOwnerPairing, and
+// revoking an owner pairing clears its owner flag. A request with no
+// pairing cookie is never the owner. A genuinely legacy (pre-Feature-B)
+// browser re-pairs once through POST /api/auth/pair and its fresh id
+// is registered — if no owner exists yet it becomes the owner.
 //
 // Enforcement lives in server.ts: the /api middleware after
 // requireServerAuth 403s a revoked pairing id (except /api/auth/*, so
 // a revoked browser can still re-pair and get a fresh id). The WS
-// upgrades (voice live, screencast) check the server token only —
-// revocation does not close an already-open WS; that is a known gap,
-// recorded in the route comments.
+// upgrades (voice live, screencast) also check revocation and refuse
+// revoked pairings (R2 L-4); revoking closes the pairing's open voice
+// and screencast sessions (server.ts revoke handler).
 
 import fs from 'fs';
 import path from 'path';
@@ -25,6 +38,9 @@ export interface PairingRecord {
   createdAt: number;
   lastSeenAt: number;
   revokedAt?: number;
+  /** R3 S01 C-1: this pairing holds owner powers (see the header note).
+   * First-pair-wins at registration; the owner may adopt more. */
+  isOwner?: boolean;
 }
 
 let registryFileOverride: string | null = null;
@@ -58,6 +74,9 @@ function loadRegistry(): Record<string, PairingRecord> {
           if (typeof (v as Record<string, unknown>).revokedAt === 'number') {
             rec.revokedAt = (v as Record<string, unknown>).revokedAt as number;
           }
+          if ((v as Record<string, unknown>).isOwner === true) {
+            rec.isOwner = true;
+          }
           out[k] = rec;
         }
       }
@@ -83,10 +102,52 @@ export function resetPairingRegistryForTests(): void {
   registryCache = null;
 }
 
+/** The pairing ids recorded as owners (usually one — the first
+ * pairing — plus any the owner adopted). Empty when no pairing has
+ * ever been registered (e.g. after a data/ wipe on redeploy): the
+ * next registration becomes the owner (see registerPairing). */
+export function getOwnerPairingIds(): string[] {
+  return Object.entries(loadRegistry())
+    .filter(([, rec]) => rec.isOwner === true && !rec.revokedAt)
+    .map(([id]) => id);
+}
+
+/** True when this pairing id holds owner powers. A null/unknown id is
+ * never the owner — in particular a request with no pairing cookie is
+ * NOT the owner (R3 S01 C-1: cookie-absence was the old, bypassable
+ * owner test). */
+export function isOwnerPairing(pairingId: string | null | undefined): boolean {
+  if (typeof pairingId !== 'string' || pairingId.length === 0) return false;
+  const registry = loadRegistry();
+  if (!Object.prototype.hasOwnProperty.call(registry, pairingId)) return false;
+  const rec = registry[pairingId];
+  return rec.isOwner === true && !rec.revokedAt;
+}
+
+/** The owner adopts another pairing (their own second browser/phone)
+ * into the owner set, so it passes the owner-only gates too (R3 S01
+ * M-6: a browser paired after Feature B used to get 403 on
+ * Verify/Lint/Install from the owner's own second browser). Returns
+ * false when the id is unknown or revoked — only a live pairing can
+ * be adopted. */
+export function adoptOwnerPairing(pairingId: string): boolean {
+  if (pairingId.length === 0) return false;
+  const registry = loadRegistry();
+  if (!Object.prototype.hasOwnProperty.call(registry, pairingId)) return false;
+  const existing = registry[pairingId];
+  if (existing.revokedAt) return false;
+  if (existing.isOwner === true) return true;
+  existing.isOwner = true;
+  saveRegistry();
+  return true;
+}
+
 /** Record a pairing id (first pair, or re-pair of the same browser).
  * A revoked entry stays revoked — re-pairing a revoked browser must
  * mint a fresh id (server.ts clears the cookie first), never revive
- * the revoked one. */
+ * the revoked one. R3 S01 C-1: when no owner is recorded yet, this
+ * registration claims ownership — the first pairing to register is
+ * the owner's browser (it holds the server token and pairs first). */
 export function registerPairing(pairingId: string): void {
   if (pairingId.length === 0) return;
   const registry = loadRegistry();
@@ -100,7 +161,11 @@ export function registerPairing(pairingId: string): void {
     existing.lastSeenAt = Date.now();
   } else {
     const now = Date.now();
-    registry[pairingId] = { createdAt: now, lastSeenAt: now };
+    const rec: PairingRecord = { createdAt: now, lastSeenAt: now };
+    if (!Object.values(registry).some((r) => r.isOwner === true && !r.revokedAt)) {
+      rec.isOwner = true;
+    }
+    registry[pairingId] = rec;
   }
   saveRegistry();
 }
@@ -123,7 +188,10 @@ export function removePairing(pairingId: string): boolean {
 }
 
 /** Owner revokes a pairing: the id stays recorded with revokedAt so
- * the /api middleware keeps refusing it. Returns false when the id
+ * the /api middleware keeps refusing it. Revoking also clears the
+ * owner flag — a revoked pairing holds no owner powers even if it
+ * was adopted (if it was the only owner, the owner set empties and
+ * the next registration claims ownership). Returns false when the id
  * is unknown or already revoked. */
 export function revokePairing(pairingId: string): boolean {
   if (pairingId.length === 0) return false;
@@ -132,6 +200,7 @@ export function revokePairing(pairingId: string): boolean {
   const existing = registry[pairingId];
   if (existing.revokedAt) return false;
   existing.revokedAt = Date.now();
+  delete existing.isOwner;
   saveRegistry();
   return true;
 }
@@ -147,10 +216,12 @@ export function isPairingRevoked(pairingId: string | null | undefined): boolean 
   return registry[pairingId].revokedAt !== undefined;
 }
 
-/** Non-revoked pairings for the owner's list (newest first). */
-export function listPairings(): Array<{ id: string; createdAt: number; lastSeenAt: number }> {
+/** Non-revoked pairings for the owner's list (newest first). Each
+ * entry carries isOwner so the UI can show which browsers hold owner
+ * powers (and which can be adopted). */
+export function listPairings(): Array<{ id: string; createdAt: number; lastSeenAt: number; isOwner: boolean }> {
   return Object.entries(loadRegistry())
     .filter(([, rec]) => !rec.revokedAt)
-    .map(([id, rec]) => ({ id, createdAt: rec.createdAt, lastSeenAt: rec.lastSeenAt }))
+    .map(([id, rec]) => ({ id, createdAt: rec.createdAt, lastSeenAt: rec.lastSeenAt, isOwner: rec.isOwner === true }))
     .sort((a, b) => b.createdAt - a.createdAt);
 }
