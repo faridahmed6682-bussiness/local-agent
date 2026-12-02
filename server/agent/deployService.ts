@@ -285,7 +285,7 @@ export function isValidBranchName(value: string): boolean {
   if (!value || /[\s]/.test(value)) return false;
   if (value.includes('..') || value.includes('//')) return false;
   if (value.startsWith('/') || value.endsWith('/') || value.endsWith('.') || value.endsWith('.lock')) return false;
-  if (/[~^:?*\[\\]/.test(value)) return false;
+  if (/[~^:?*[\\]/.test(value)) return false;
   return true;
 }
 
@@ -389,14 +389,12 @@ async function writeDeployServicesFile(records: Record<string, DeployServiceReco
 async function removeDeployServiceKeysFromFile(keys: string[]): Promise<void> {
   try {
     const records = await readDeployServicesFile();
-    let changed = false;
-    for (const key of keys) {
-      if (key in records) {
-        delete records[key];
-        changed = true;
-      }
+    const unwanted = new Set(keys);
+    const next: Record<string, DeployServiceRecord> = {};
+    for (const [k, v] of Object.entries(records)) {
+      if (!unwanted.has(k)) next[k] = v;
     }
-    if (changed) await writeDeployServicesFile(records);
+    if (Object.keys(next).length !== Object.keys(records).length) await writeDeployServicesFile(next);
   } catch {
     // Best-effort only: a file failure must never break the Firestore path.
   }

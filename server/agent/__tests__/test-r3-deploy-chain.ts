@@ -105,6 +105,7 @@ const {
 } = await import('../githubAuth.ts');
 import type { Firestore } from 'firebase-admin/firestore';
 import type { Octokit } from 'octokit';
+import type { DeployServiceRecord } from '../deployService.ts';
 
 const failures: string[] = [];
 let checks = 0;
@@ -363,7 +364,7 @@ function setEnv(name: string, value: string | undefined): void {
 // ---------------------------------------------------------------------------
 // R3-L1 — a Firestore-success store/delete drops the stale file copy.
 // ---------------------------------------------------------------------------
-const STALE_RECORD = {
+const STALE_RECORD: DeployServiceRecord = {
   serviceId: 'srv-stale',
   repo: 'carol/shop',
   branch: 'main',
@@ -647,11 +648,11 @@ function fakeOctokit(impl: {
   return {
     rest: {
       repos: {
-        get: impl.get ?? (async () => { throw Object.assign(new Error('Not Found'), { status: 404 }); }),
-        createForAuthenticatedUser: impl.create ?? (async () => { throw Object.assign(new Error('Forbidden'), { status: 403 }); }),
+        get: impl.get ?? (() => Promise.reject(Object.assign(new Error('Not Found'), { status: 404 }))),
+        createForAuthenticatedUser: impl.create ?? (() => Promise.reject(Object.assign(new Error('Forbidden'), { status: 403 }))),
       },
       users: {
-        getAuthenticated: impl.getUser ?? (async () => ({ data: { login: 'alice' } })),
+        getAuthenticated: impl.getUser ?? (() => Promise.resolve({ data: { login: 'alice' } })),
       },
     },
   } as unknown as Octokit;
@@ -659,7 +660,7 @@ function fakeOctokit(impl: {
 
 await check('L-R2-5: a 403 on repo create no longer blames GitHub App installation tokens', async () => {
   const octokit = fakeOctokit({
-    create: async () => { throw Object.assign(new Error('Forbidden'), { status: 403 }); },
+    create: () => Promise.reject(Object.assign(new Error('Forbidden'), { status: 403 })),
   });
   await assert.rejects(
     () => ensureRepo(octokit, 'alice', 'shop', false),
@@ -675,7 +676,7 @@ await check('L-R2-5: a 403 on repo create no longer blames GitHub App installati
 
 await check('L-R2-5: a 404 on repo create gets the same neutral message', async () => {
   const octokit = fakeOctokit({
-    create: async () => { throw Object.assign(new Error('Not Found'), { status: 404 }); },
+    create: () => Promise.reject(Object.assign(new Error('Not Found'), { status: 404 })),
   });
   await assert.rejects(
     () => ensureRepo(octokit, 'alice', 'shop', false),
@@ -691,10 +692,10 @@ await check('L-R2-5: a 404 on repo create gets the same neutral message', async 
 await check('L-R2-6: a transient 502 is retried and then succeeds', async () => {
   let calls = 0;
   const octokit = fakeOctokit({
-    get: async () => {
+    get: () => {
       calls += 1;
-      if (calls <= 2) throw Object.assign(new Error('Bad Gateway'), { status: 502 });
-      return { data: { html_url: 'https://github.com/alice/shop', private: false } };
+      if (calls <= 2) return Promise.reject(Object.assign(new Error('Bad Gateway'), { status: 502 }));
+      return Promise.resolve({ data: { html_url: 'https://github.com/alice/shop', private: false } });
     },
   });
   const url = await ensureRepo(octokit, 'alice', 'shop', false);
@@ -705,9 +706,9 @@ await check('L-R2-6: a transient 502 is retried and then succeeds', async () => 
 await check('L-R2-6: a plain 403 fails at once — no wasted retries', async () => {
   let calls = 0;
   const octokit = fakeOctokit({
-    get: async () => {
+    get: () => {
       calls += 1;
-      throw Object.assign(new Error('Forbidden'), { status: 403 });
+      return Promise.reject(Object.assign(new Error('Forbidden'), { status: 403 }));
     },
   });
   await assert.rejects(() => ensureRepo(octokit, 'alice', 'shop', false), /Forbidden/);
@@ -717,15 +718,15 @@ await check('L-R2-6: a plain 403 fails at once — no wasted retries', async () 
 await check('L-R2-6: a 403 that IS a rate limit (Retry-After + message) is retried', async () => {
   let calls = 0;
   const octokit = fakeOctokit({
-    get: async () => {
+    get: () => {
       calls += 1;
       if (calls <= 2) {
-        throw Object.assign(new Error('API rate limit exceeded for user'), {
+        return Promise.reject(Object.assign(new Error('API rate limit exceeded for user'), {
           status: 403,
           response: { headers: { 'retry-after': '0' } },
-        });
+        }));
       }
-      return { data: { html_url: 'https://github.com/alice/shop', private: false } };
+      return Promise.resolve({ data: { html_url: 'https://github.com/alice/shop', private: false } });
     },
   });
   const url = await ensureRepo(octokit, 'alice', 'shop', false);
@@ -736,15 +737,15 @@ await check('L-R2-6: a 403 that IS a rate limit (Retry-After + message) is retri
 await check('L-R2-6: a 429 with Retry-After is retried', async () => {
   let calls = 0;
   const octokit = fakeOctokit({
-    get: async () => {
+    get: () => {
       calls += 1;
       if (calls === 1) {
-        throw Object.assign(new Error('Too Many Requests'), {
+        return Promise.reject(Object.assign(new Error('Too Many Requests'), {
           status: 429,
           response: { headers: { 'retry-after': '0' } },
-        });
+        }));
       }
-      return { data: { html_url: 'https://github.com/alice/shop', private: false } };
+      return Promise.resolve({ data: { html_url: 'https://github.com/alice/shop', private: false } });
     },
   });
   const url = await ensureRepo(octokit, 'alice', 'shop', false);
@@ -883,10 +884,12 @@ await check('L-R2-9: the env-token status path reports a token without repo scop
   behaviour.ghLogin = 'env-user';
   const conn = await getGitHubConnection(null);
   assert.equal(conn.connected, false);
+  if (conn.connected) throw new Error('expected not connected');
   assert.ok(/repo scope/.test(conn.error || ''), `error was: ${conn.error || ''}`);
   behaviour.ghScopes = 'repo';
   const connOk = await getGitHubConnection(null);
   assert.equal(connOk.connected, true);
+  if (!connOk.connected) throw new Error('expected connected');
   assert.equal(connOk.source, 'env');
   behaviour.ghScopes = null;
 });
