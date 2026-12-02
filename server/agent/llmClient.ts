@@ -115,6 +115,9 @@ export const CODING_SEED = [
   // then LIVE-discovered OpenRouter free coding models (verified 27 Nov 2026:
   // particle-1, nemotron-3-ultra, gemma-4-31b), then Groq free coding models
   // (gpt-oss-120b/20b). Every non-auto ID is verified live before use.
+  // AI Studio limits (user's account, no billing, 2026-12-03): Hydrogen
+  // 5 RPM / 250K TPM / 20 RPD (10/20 RPD already used); 3.8/3.6 Flash
+  // 5 RPM / 250K TPM / 20 RPD EACH, separate per-model buckets.
   'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.6-flash',
   'gemini-3.1-flash-lite', 'particle-ai/particle-1:free',
   'nvidia/nemotron-3-ultra-550b-a55b:free', 'google/gemma-4-31b-it:free',
@@ -138,20 +141,32 @@ export const CHAT_SEED = ['auto:fast', 'auto:balanced'];
 /** Cheapest capable free models for the TOOL LOOP (Tier 1). The default
  * cheap model is gemini-3.5-flash-lite (gemini-3.1-flash-lite shuts down
  * 7 May 2027, so it is kept only as a fallback while still live).
- * Flash-Lite's published reference is ~500 RPD per project — 10 projects
- * ≈ 5,000/day; observed limits apply. Groq gpt-oss-20b is the fast Groq
- * free model (30 RPM / 1,000 RPD per org). OpenRouter free models sit
- * LAST (after Groq, before auto:fast) — verified live 2026-12-02, the
- * free cap is only 50 req/day per account (all :free models share one
- * allowance; 1,000/day needs $10 of credits ever purchased, and there
- * is no card), so a tool loop that makes many calls per turn would burn
- * the whole day's allowance in one or two builds; they are a last-resort
- * fallback only, never the main model. auto:fast is the router's fast
- * profile (blends fast models across providers). Verified live before
- * use; if no cheap model is live, the chain is just ['auto:fast']. */
+ * Rate limits are the user's own AI Studio table (no billing, 2026-12-03):
+ * Flash-Lites 15 RPM / 250K TPM / 500 RPD — and his PEAK TPM is already
+ * OVER the cap (301K / 308K vs 250K), RPM 14/15, so Flash-Lite TPM is
+ * the bottleneck: that is the whole point of spreading load to 3.8/3.6
+ * Flash, which sit right after the Flash-Lites as the overflow path
+ * (5 RPM / 250K TPM / 20 RPD EACH, separate per-model buckets).
+ * Groq gpt-oss-20b is the fast Groq free model (30 RPM / 1,000 RPD per
+ * org). OpenRouter free models sit LAST (after Groq, before auto:fast)
+ * — verified live 2026-12-02, the free cap is only 50 req/day per
+ * account (all :free models share one allowance; 1,000/day needs $10 of
+ * credits ever purchased, and there is no card), so a tool loop that
+ * makes many calls per turn would burn the whole day's allowance in one
+ * or two builds; they are a last-resort fallback only, never the main
+ * model. Gemma 4 31B/26B (OpenRouter): 30 RPM / 16K TPM / 14.4K RPD.
+ * auto:fast is the router's fast profile (blends fast models across
+ * providers). Verified live before use; if no cheap model is live, the
+ * chain is just ['auto:fast']. */
 export const CHEAP_SEED = [
-  'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'openai/gpt-oss-20b',
-  'google/gemma-4-31b-it:free', 'nvidia/nemotron-3-ultra-550b-a55b:free', 'auto:fast',
+  // Flash-Lites first (cheapest), then 3.8/3.6 Flash as the overflow
+  // path (5 RPM / 250K TPM / 20 RPD each, separate buckets), then Groq,
+  // then OpenRouter free models last (see comment above).
+  'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.8-flash',
+  'gemini-3.6-flash', 'openai/gpt-oss-20b',
+  // Gemma 4 31B/26B (OpenRouter): 30 RPM / 16K TPM / 14.4K RPD.
+  'google/gemma-4-31b-it:free', 'google/gemma-4-26b-a4b-it:free',
+  'nvidia/nemotron-3-ultra-550b-a55b:free', 'auto:fast',
 ];
 
 function envChain(varName: string): string[] {

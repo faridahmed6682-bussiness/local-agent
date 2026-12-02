@@ -249,4 +249,46 @@ await check('planning chain still starts with Hydrogen', () => {
   assert.strictEqual(planningChain()[0], HYDROGEN);
 });
 
+// --- 7. free-text models (2026-12-03): 3.8/3.6 Flash + Gemma 4 26B -----
+// CHEAP_SEED order is the cheap-first contract: Flash-Lites first, then
+// 3.8/3.6 Flash (free on the Gemini API free tier; AI Studio 2026-12-03:
+// 5 RPM / 250K TPM / 20 RPD EACH, separate buckets — the overflow path
+// off the Flash-Lites, whose peak TPM is already over their 250K cap),
+// then Groq, then the OpenRouter :free models last (Gemma 4 26B right
+// after Gemma 4 31B; Gemma 4: 30 RPM / 16K TPM / 14.4K RPD).
+const GEMMA_26B = 'google/gemma-4-26b-a4b-it:free';
+await check('CHEAP_SEED order: Flash-Lites, 3.8/3.6, Groq, Gemma 4 31B then 26B', () => {
+  assert.deepStrictEqual(CHEAP_SEED, [
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
+    'gemini-3.8-flash',
+    'gemini-3.6-flash',
+    'openai/gpt-oss-20b',
+    'google/gemma-4-31b-it:free',
+    'google/gemma-4-26b-a4b-it:free',
+    'nvidia/nemotron-3-ultra-550b-a55b:free',
+    'auto:fast',
+  ]);
+});
+await check('cheapChain() is cheap-first: 3.8/3.6 after the Flash-Lites, Gemma 4 26B near the tail', () => {
+  const chain = cheapChain();
+  assert.strictEqual(chain[0], 'gemini-3.5-flash-lite');
+  assert.strictEqual(chain[1], 'gemini-3.1-flash-lite');
+  assert.strictEqual(chain[2], 'gemini-3.8-flash');
+  assert.strictEqual(chain[3], 'gemini-3.6-flash');
+  assert.ok(chain.indexOf(GEMMA_26B) > chain.indexOf(GEMMA_FREE), 'gemma-4-26b sits after gemma-4-31b');
+  assert.strictEqual(chain.at(-1), 'auto:fast');
+  assert.ok(!chain.includes(HYDROGEN), 'cheap chain never burns Hydrogen');
+});
+await check('codingChain() contains 3.8/3.6 after Hydrogen', () => {
+  const chain = codingChain();
+  assert.strictEqual(chain[0], HYDROGEN);
+  assert.ok(chain.includes('gemini-3.8-flash'), 'coding chain must include 3.8-flash');
+  assert.ok(chain.includes('gemini-3.6-flash'), 'coding chain must include 3.6-flash');
+  assert.ok(
+    chain.indexOf('gemini-3.8-flash') < chain.indexOf('gemini-3.6-flash'),
+    '3.8 scores above 3.6 for coding, so it comes first',
+  );
+});
+
 summary();
