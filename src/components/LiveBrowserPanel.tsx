@@ -85,6 +85,7 @@ const MAX_WAKE_RETRIES = WAKE_RETRY_DELAYS_MS.length;
  * page without the panel noticing). */
 const KEEPALIVE_REPORT_MS = 5 * 60 * 1000;
 const HISTORY_REFRESH_MS = 30 * 1000;
+const PERMISSIONS_REFRESH_MS = 10 * 1000;
 
 /** One message from the live-browser SSE stream. */
 interface LiveStreamMessage {
@@ -515,7 +516,10 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
 
   // Phase 2 — keep the back/forward buttons and the URL bar honest:
   // refresh history for the active tab when it changes and every 30 s
-  // (link clicks move the page without the panel noticing).
+  // (link clicks move the page without the panel noticing). R1 S03 L4:
+  // permission requests get their own 10 s poll — the 30 s tick left a
+  // page asking for location/camera blocked for up to 30 s before the
+  // Allow/Deny banner appeared (popups already push over the WS).
   useEffect(() => {
     if (!activeTabId) return;
     setPendingPermissions([]);
@@ -524,7 +528,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     void fetchPopups(activeTabId);
     void fetchPermissions(activeTabId);
     const timer = setInterval(() => { void fetchHistory(activeTabId); void fetchDownloads(activeTabId); void fetchPopups(activeTabId); void fetchPermissions(activeTabId); }, HISTORY_REFRESH_MS);
-    return () => { clearInterval(timer); };
+    const permTimer = setInterval(() => { void fetchPermissions(activeTabId); }, PERMISSIONS_REFRESH_MS);
+    return () => { clearInterval(timer); clearInterval(permTimer); };
   }, [activeTabId, fetchHistory, fetchDownloads, fetchPopups, fetchPermissions]);
 
   // Phase 2 — background-tab keep-alive: the panel reports every live
@@ -745,6 +750,12 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           setStreamNonce((n) => n + 1);
         }, delay);
       } else {
+        // R1 S03 L3: the wake-retry budget is exhausted — stop the
+        // EventSource too, or its native auto-reconnect keeps hitting the
+        // stream in the background and a late frame would silently clear
+        // this hard error. Restart owns recovery from here (the
+        // session-gone branch already closes the transports this way).
+        try { es?.close(); } catch { /* already closed */ }
         setStatus('error');
         setErrorMsg('Could not connect to the live browser stream. Is the browser worker running?');
       }
@@ -836,7 +847,15 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           fellBack = true;
           startSse();
         } else if (hadFrameRef.current) {
-          onStalled();
+          // R1 S03 M3: the WS died mid-stream — fall back to SSE polling
+          // instead of freezing on a stale frame until manual Restart.
+          // The stalled overlay stays as the last resort if SSE fails too.
+          if (!fellBack) {
+            fellBack = true;
+            startSse();
+          } else {
+            onStalled();
+          }
         }
       };
       socket.onclose = () => {
@@ -845,7 +864,13 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           fellBack = true;
           startSse();
         } else if (hadFrameRef.current) {
-          onStalled();
+          // R1 S03 M3: same mid-stream fallback as onerror above.
+          if (!fellBack) {
+            fellBack = true;
+            startSse();
+          } else {
+            onStalled();
+          }
         }
       };
     };
@@ -1072,14 +1097,18 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     setBusy(true);
     try {
       // Pause the worker session so the agent cannot act on it while the
-      // user drives. If the worker does not support pause yet, the agent
-      // turn is still stopped below — that is the part that must not fail.
+      // user drives. R1 S03 M2: a failed pause must NOT claim taken-over
+      // state — the worker-side `paused` flag is the only thing that
+      // stops a *later* agent turn from racing the user's clicks, so
+      // claiming "You are driving" after a failed pause would let the
+      // agent drive the same page. Surface the failure with a retry.
       await postLive('action', { sessionId: activeTabId, action: 'pause' });
     } catch (err) {
-      console.warn('Live browser pause failed (agent turn is still stopped):', err);
-    } finally {
       setBusy(false);
+      showNotice(`Could not pause the agent — ${err instanceof Error ? err.message : 'pause failed'}. Tap Take over to retry.`);
+      return;
     }
+    setBusy(false);
     setTakenOverById((prev) => ({ ...prev, [activeTabId]: true }));
     onTakeOver();
   };
@@ -1088,12 +1117,17 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     if (!activeTabId) return;
     setBusy(true);
     try {
+      // R1 S03 M2 (mirror image): a failed resume must NOT clear
+      // taken-over state — the worker stays paused, so the agent's next
+      // actions would all fail 409 while the UI claimed it was driving.
+      // Keep driving and surface the failure with a retry.
       await postLive('action', { sessionId: activeTabId, action: 'resume' });
     } catch (err) {
-      console.warn('Live browser resume failed:', err);
-    } finally {
       setBusy(false);
+      showNotice(`Could not hand the browser back — ${err instanceof Error ? err.message : 'resume failed'}. Tap Give back to retry.`);
+      return;
     }
+    setBusy(false);
     setTakenOverById((prev) => ({ ...prev, [activeTabId]: false }));
   };
 
@@ -1825,9 +1859,12 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       </div>
       )}
 
-      {/* Toolbar: URL bar + takeover controls (for the active tab). Hidden in view mode. */}
+      {/* Toolbar: URL bar + takeover controls (for the active tab). Hidden in view mode.
+          R1 S05 M6: a single horizontally scrollable row below sm — the old
+          flex-wrap row grew to 3–4 rows at 360px and squeezed the screencast.
+          The URL input keeps a smaller min-width so the row still fits. */}
       {!isViewMode && (
-      <div className="flex items-center gap-2 px-3 py-2 border-b border-slate-800 flex-shrink-0 flex-wrap">
+      <div className="flex items-center gap-1.5 sm:gap-2 px-2 sm:px-3 py-2 border-b border-slate-800 flex-shrink-0 flex-nowrap overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         <Globe className="w-4 h-4 text-slate-400 flex-shrink-0" />
         {/* Phase 2: back / forward / reload — icon-only (no labels), and
             back/forward disabled at the history bounds. The URL bar
@@ -2020,7 +2057,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           onChange={(e) => { setUrlInput(e.target.value); }}
           onKeyDown={(e) => { if (handlePanelShortcut(e)) return; if (e.key === 'Enter') void handleGo(); }}
           spellCheck={false}
-          className="flex-1 min-w-[160px] bg-[#131722] border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-400"
+          className="flex-1 min-w-[120px] bg-[#131722] border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-400"
         />
         <button
           onClick={() => void handleGo()}
