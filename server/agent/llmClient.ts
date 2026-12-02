@@ -638,7 +638,7 @@ export function routeTurnModel(prompt: string, configuredDefault: string, taskOv
  * "why" question (mode task 'chat') does NOT get 'high' on the cheap
  * model. Without an override the text classification is used, as before.
  * 'planning' is the TaskKind spelling of classifyTask's 'reasoning'. */
-export function turnReasoningEffort(prompt: string, taskOverride?: TaskKind): PlanningEffort | undefined {
+export function turnReasoningEffort(prompt: string, taskOverride?: TaskKind | 'reasoning'): PlanningEffort | undefined {
   if ((process.env.FREE_LLM_API_ROUTING || '').toLowerCase() === 'off') return undefined;
   const task = taskOverride ?? classifyTask(prompt);
   return task === 'reasoning' || task === 'planning' ? 'high' : undefined;
