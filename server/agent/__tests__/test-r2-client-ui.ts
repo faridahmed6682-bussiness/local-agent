@@ -157,7 +157,7 @@ check('S05 L-B: offline indicator + GitHub toast sit above the bottom chrome', (
 
 // --- S05 L-C: install-guide modal closes on backdrop click ---
 check('S05 L-C: install-guide modal closes on backdrop click', () => {
-  assertPresent(PWA, '<div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm overflow-y-auto" onClick={() => { setShowGuideModal(false); }}>', 'guide backdrop click');
+  assertPresent(PWA, '<div className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm overflow-y-auto" onClick={() => { setShowGuideModal(false); }}>', 'guide backdrop click');
 });
 
 // --- S03 L4: stale download shows an honest error, never a JSON blob ---
