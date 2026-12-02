@@ -49,35 +49,35 @@ const skills = CODING_SKILLS_REGISTRY.length;
 const tools = serverTools.length;
 const core = CORE_TOOL_NAMES.size;
 
-await check('live counts are sane', () => {
-  assert.ok(skills >= 600, `expected 600+ skills, got ${skills}`);
-  assert.ok(tools >= 100, `expected 100+ serverTools, got ${tools}`);
-  assert.ok(core >= 90, `expected 90+ core tools, got ${core}`);
+check('live counts are sane', () => {
+  assert.ok(skills >= 600, `expected 600+ skills, got ${String(skills)}`);
+  assert.ok(tools >= 100, `expected 100+ serverTools, got ${String(tools)}`);
+  assert.ok(core >= 90, `expected 90+ core tools, got ${String(core)}`);
 });
 
-await check('README states the live skill count', () => {
-  assert.ok(readme.includes(`${skills} skills`), `README must say "${skills} skills"`);
+check('README states the live skill count', () => {
+  assert.ok(readme.includes(`${String(skills)} skills`), `README must say "${String(skills)} skills"`);
 });
 
-await check('README states the live tool counts', () => {
-  assert.ok(readme.includes(`${tools} tools`), `README must say "${tools} tools"`);
-  assert.ok(readme.includes(`${core} in the model-facing`), `README must say "${core} in the model-facing allow-list"`);
+check('README states the live tool counts', () => {
+  assert.ok(readme.includes(`${String(tools)} tools`), `README must say "${String(tools)} tools"`);
+  assert.ok(readme.includes(`${String(core)} in the model-facing`), `README must say "${String(core)} in the model-facing allow-list"`);
 });
 
-await check('README carries no stale counts (negative control)', () => {
+check('README carries no stale counts (negative control)', () => {
   for (const stale of ['34 skills', '98 tools', '81 in the model-facing', '25 specialized skills', '25 Coding Skills']) {
     assert.ok(!readme.includes(stale), `README must not still say "${stale}"`);
   }
   assert.ok(!String(metadata.description).includes('25 specialized skills'), 'metadata.json must not still say 25 skills');
 });
 
-await check('metadata.json states the live skill count', () => {
-  assert.ok(String(metadata.description).includes(`${skills} specialized skills`), `metadata.json description must say "${skills} specialized skills"`);
-  const caps = metadata.majorCapabilities as unknown;
-  assert.ok(Array.isArray(caps) && caps.some((c) => typeof c === 'string' && c.startsWith(`${skills} Coding Skills`)), 'metadata.json capabilities must carry the live skill count');
+check('metadata.json states the live skill count', () => {
+  assert.ok(String(metadata.description).includes(`${String(skills)} specialized skills`), `metadata.json description must say "${String(skills)} specialized skills"`);
+  const caps = metadata.majorCapabilities;
+  assert.ok(Array.isArray(caps) && caps.some((c) => typeof c === 'string' && c.startsWith(`${String(skills)} Coding Skills`)), 'metadata.json capabilities must carry the live skill count');
 });
 
-await check('README §6 names the pinned seed order', () => {
+check('README §6 names the pinned seed order', () => {
   assert.ok(readme.includes(CHEAP_SEED[0]), `README §6 must name the cheap head ${CHEAP_SEED[0]}`);
   assert.ok(readme.includes(CODING_SEED[0]), `README §6 must name the coding head ${CODING_SEED[0]}`);
   assert.ok(readme.includes('gemini-3.8-flash'), 'README §6 must name gemini-3.8-flash (coding seed #2)');
@@ -85,21 +85,21 @@ await check('README §6 names the pinned seed order', () => {
   assert.ok(readme.includes('llmClient.ts'), 'README §6 must point at llmClient.ts as the seed source of truth');
 });
 
-await check('README Render start matches render.yaml (M93)', () => {
+check('README Render start matches render.yaml (M93)', () => {
   assert.ok(renderYaml.includes('startCommand: node dist-server/server.js'), 'render.yaml must start with node dist-server/server.js');
   assert.ok(readme.includes('Start: `node dist-server/server.js`'), 'README Render steps must say Start: node dist-server/server.js');
   assert.ok(readme.toLowerCase().includes('must match `render.yaml`'), 'README must say the start command must match render.yaml');
 });
 
-await check('README §16 is re-dated, not the stale 2026-11-27 snapshot (L111)', () => {
+check('README §16 is re-dated, not the stale 2026-11-27 snapshot (L111)', () => {
   assert.ok(readme.includes('## 16. Verified vs NOT verified (2026-12-02'), '§16 must be dated 2026-12-02');
   assert.ok(!readme.includes('## 16. Verified vs NOT verified (2026-11-27'), '§16 must not still carry the 2026-11-27 date');
   assert.ok(readme.includes('npm test'), '§16 must point at npm test as the living verification record');
 });
 
 if (failures.length > 0) {
-  console.error(`readme-counts: ${failures.length}/${checks} checks failed:`);
+  console.error(`readme-counts: ${String(failures.length)}/${String(checks)} checks failed:`);
   for (const f of failures) console.error(`  - ${f}`);
   process.exit(1);
 }
-console.log(`readme-counts: all ${checks} checks passed (skills=${skills} tools=${tools} core=${core})`);
+console.log(`readme-counts: all ${String(checks)} checks passed (skills=${String(skills)} tools=${String(tools)} core=${String(core)})`);
