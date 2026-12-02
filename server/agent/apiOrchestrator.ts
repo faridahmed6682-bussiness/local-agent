@@ -2097,18 +2097,31 @@ export function isActionOrBuildPrompt(promptText: string): boolean {
 // an English signal word too (the English build verb, mirroring Bengali
 // বানাও) — without it "build a game" has a weak noun and no signal, so
 // the R2 F-11 expectation broke. "create"/"make" stay OUT: "create a
-// store API" must stay backend-only.
+// store API" must stay backend-only. R4 H-1: "build" as a full signal
+// re-opened the backend misroute ("build a game API" routed frontend),
+// so it is now only a WEAK signal — it counts when the prompt names no
+// backend noun, and a backend noun (api/endpoint/backend/database/
+// server/…) beats it. A real front-end signal (page/design/html/…)
+// still wins over a backend mention ("build a shop page with an API").
 const FRONTEND_STRONG_RE =
   /(\b(website|web\s*site|landing|dashboard|portfolio|web\s*app|webpage|web\s*page|ui|user\s*interface)\b|ওয়েবসাইট|ড্যাশবোর্ড)/i;
 const FRONTEND_WEAK_RE = /\b(store|shop|game)\b|গেম/i;
 const FRONTEND_SIGNAL_RE =
-  /\b(website|web\s*site|web\s*app|webpage|web\s*page|page|ui|user\s*interface|design|html|css|landing|responsive|frontend|front-end|component|layout|style|theme|screen|mobile|build)\b/i;
+  /\b(website|web\s*site|web\s*app|webpage|web\s*page|page|ui|user\s*interface|design|html|css|landing|responsive|frontend|front-end|component|layout|style|theme|screen|mobile)\b/i;
 const FRONTEND_SIGNAL_BN_RE = /(পেজ|পেইজ|ডিজাইন|ওয়েবসাইট|সাইট|বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর)/;
 const FRONTEND_WEAK_BN_RE = /দোকান/;
+// R4 H-1: the weak "build" signal and the backend nouns that beat it.
+const FRONTEND_BUILD_VERB_RE = /\bbuild\b/i;
+const BACKEND_SIGNAL_RE = /\b(api|endpoint|backend|database|server|rest|graphql)\b/i;
 export function isFrontendBuildPrompt(promptText: string): boolean {
   const text = promptText || '';
   if (FRONTEND_STRONG_RE.test(text)) return true;
-  if ((FRONTEND_WEAK_RE.test(text) || FRONTEND_WEAK_BN_RE.test(text)) && (FRONTEND_SIGNAL_RE.test(text) || FRONTEND_SIGNAL_BN_RE.test(text))) return true;
+  if (!(FRONTEND_WEAK_RE.test(text) || FRONTEND_WEAK_BN_RE.test(text))) return false;
+  // A real front-end signal wins over a backend mention.
+  if (FRONTEND_SIGNAL_RE.test(text) || FRONTEND_SIGNAL_BN_RE.test(text)) return true;
+  // "build" alone is only a weak signal: it counts when no backend
+  // noun is present ("build a game"), and loses to one ("build a game API").
+  if (FRONTEND_BUILD_VERB_RE.test(text) && !BACKEND_SIGNAL_RE.test(text)) return true;
   return false;
 }
 
