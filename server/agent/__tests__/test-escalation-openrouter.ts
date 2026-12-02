@@ -39,7 +39,6 @@ delete process.env.RENDER_EXTERNAL_URL;
 delete process.env.SITE_URL;
 delete process.env.PUBLIC_URL;
 
-const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../..');
 const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'wba-esc-openrouter-'));
 await fs.promises.mkdir(path.join(tmpDir, 'projects'), { recursive: true });
 process.chdir(tmpDir);
@@ -180,10 +179,10 @@ function assertNoHydrogen(bodies: Array<Record<string, unknown>>, label: string)
 }
 
 // --- 1. escalation target ---------------------------------------------------
-check('firstCheapOpenRouterFreeModel() is gemma-4-31b-it:free (seeded catalog)', () => {
+await check('firstCheapOpenRouterFreeModel() is gemma-4-31b-it:free (seeded catalog)', () => {
   assert.strictEqual(firstCheapOpenRouterFreeModel(), GEMMA_FREE);
 });
-check('firstCheapOpenRouterFreeModel() is gemma on cold boot (empty catalog)', () => {
+await check('firstCheapOpenRouterFreeModel() is gemma on cold boot (empty catalog)', () => {
   setCatalogIdsForTests(null);
   try {
     assert.strictEqual(firstCheapOpenRouterFreeModel(), GEMMA_FREE);
@@ -191,7 +190,7 @@ check('firstCheapOpenRouterFreeModel() is gemma on cold boot (empty catalog)', (
     setCatalogIdsForTests([...new Set([...CHEAP_SEED, ...CODING_SEED, ...PLANNING_SEED])]);
   }
 });
-check('cheap chain starts with Flash-Lite, OpenRouter free sits after Groq', () => {
+await check('cheap chain starts with Flash-Lite, OpenRouter free sits after Groq', () => {
   const chain = cheapChain();
   assert.strictEqual(chain[0], 'gemini-3.5-flash-lite');
   assert.ok(chain.indexOf(GEMMA_FREE) > chain.indexOf('openai/gpt-oss-20b'), 'gemma comes after gpt-oss-20b');
@@ -226,23 +225,25 @@ await check('groq key: 3 failed tool calls -> EscalateToOpenRouterError(gemma), 
   assert.strictEqual(text, null);
   assert.ok(isEscalateToOpenRouterError(error), `expected EscalateToOpenRouterError, got ${String(error)}`);
   assert.ok(error instanceof EscalateToOpenRouterError);
-  assert.strictEqual((error as EscalateToOpenRouterError).model, GEMMA_FREE);
+  if (error instanceof EscalateToOpenRouterError) {
+    assert.strictEqual(error.model, GEMMA_FREE);
+  }
   assert.strictEqual(bodies.length, 3, `loop must stop after the 3rd failing round, got ${String(bodies.length)}`);
   assertNoHydrogen(bodies, 'groq');
 });
 
 // --- 5. marker identification ------------------------------------------------
-check('isEscalateToOpenRouterError rejects plain errors', () => {
+await check('isEscalateToOpenRouterError rejects plain errors', () => {
   assert.strictEqual(isEscalateToOpenRouterError(new Error('boom')), false);
   assert.strictEqual(isEscalateToOpenRouterError(null), false);
   assert.strictEqual(isEscalateToOpenRouterError(new EscalateToOpenRouterError(GEMMA_FREE)), true);
 });
 
 // --- 6. Hydrogen uses that must NOT move --------------------------------------
-check('coding chain still starts with Hydrogen', () => {
+await check('coding chain still starts with Hydrogen', () => {
   assert.strictEqual(codingChain()[0], HYDROGEN);
 });
-check('planning chain still starts with Hydrogen', () => {
+await check('planning chain still starts with Hydrogen', () => {
   assert.strictEqual(planningChain()[0], HYDROGEN);
 });
 
