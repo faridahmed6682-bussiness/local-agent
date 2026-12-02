@@ -26,6 +26,8 @@ import {
   noteModelAttempt,
   modelChainStatus,
   listCatalogIds,
+  catalogStatus,
+  resolveUncataloguedModelKey,
   parseRetryAfter,
   isModelExcluded,
   type TaskKind,
@@ -170,25 +172,43 @@ function saveUsageSoon(): void {
   saveTimer.unref();
 }
 
-/** R3 MEMORY M2: normalise a model id before it becomes a usage key.
+/** R4 S04 F-08: the known-model Set is cached and rebuilt only when
+ * the catalog refreshes (catalogStatus().fetchedAt changes) — the old
+ * code rebuilt it from listCatalogIds() on every recordUsage call, a
+ * few hundred strings allocated and discarded per served reply. */
+let cachedKnownModels: { fetchedAt: number | null; set: Set<string> } | null = null;
+function liveKnownModels(): Set<string> {
+  const at = catalogStatus().fetchedAt;
+  if (cachedKnownModels && cachedKnownModels.fetchedAt === at) return cachedKnownModels.set;
+  const set = new Set(listCatalogIds());
+  cachedKnownModels = { fetchedAt: at, set };
+  return set;
+}
+/** Test-only: the known-model Set recordUsage would use right now
+ * (override when set, else the cached live-catalog Set). Lets a test
+ * assert the F-08 cache reuses one Set instance across calls. */
+export function routerKnownModelsSetForTests(): Set<string> {
+  return knownModelsOverride ?? liveKnownModels();
+}
+
+/** R4 S04 M-2: normalise a model id before it becomes a usage key.
  * The router's chain models are catalog ids; `auto:*` pseudo-models are
- * legitimate router input; anything else is a client-supplied string
- * that was never validated — it is recorded under one shared 'unknown'
- * bucket instead of growing the map (and router-usage.json) by one
- * entry per distinct string. `known` is the live catalog set, or the
- * test override when set. */
+ * legitimate router input. An uncatalogued id keeps its OWN key while
+ * fewer than MODEL_USAGE_MAX_UNCATALOGUED distinct uncatalogued ids are
+ * tracked, so the owner can still see which model burned quota in the
+ * router usage report; past that bound it collapses into the shared
+ * 'unknown' bucket (the R3 M2 behaviour). The scheme is
+ * resolveUncataloguedModelKey from modelChain — shared with the
+ * modelChain usage map, so the two maps agree. `known` is the live
+ * catalog set, or the test override when set. */
 function normaliseUsageModel(model: string, known: Set<string>): string {
-  if (!model) return 'unknown';
-  if (model.startsWith('auto:')) return model;
-  if (known.has(model)) return model;
-  return 'unknown';
+  return resolveUncataloguedModelKey(model, (id) => known.has(id), usageByModel.keys());
 }
 
 function recordUsage(model: string, promptTokens: number, completionTokens: number, keyPrefix?: string): void {
-  // R3 MEMORY M2: validate against the live catalog (rebuilt from
-  // listCatalogIds on each new model — a few hundred ids, once per
-  // previously-unseen model) and cap both maps.
-  const known = knownModelsOverride ?? new Set(listCatalogIds());
+  // R3 MEMORY M2 / R4 F-08: validate against the live catalog (cached
+  // Set, rebuilt only when the catalog refreshes) and cap both maps.
+  const known = knownModelsOverride ?? liveKnownModels();
   const key = normaliseUsageModel(model, known);
   const cur = usageByModel.get(key) || { requests: 0, promptTokens: 0, completionTokens: 0 };
   cur.requests++;

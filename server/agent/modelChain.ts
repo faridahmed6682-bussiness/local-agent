@@ -303,6 +303,69 @@ const catalog = new Map<string, DiscoveredModel>();
 let catalogFetchedAt: number | null = null;
 let catalogSources: string[] = [];
 const usage = new Map<string, ModelUsage>();
+
+/** R4 MEMORY F-01 / S04 M-2: the model-usage map is bounded. A distinct
+ * entry used to be created per distinct client-supplied model string,
+ * forever (a 404 parked it dead forever, invisible to the UI). The map
+ * holds at most 500 entries (oldest-first eviction) and at most 100
+ * distinct UNCATALOGUED ids keep their own key — a new-but-legit model
+ * or a typo stays visible in the usage report instead of vanishing
+ * into one shared bucket, while a junk-id flood collapses into the
+ * single 'unknown' bucket past that bound. The same scheme (via
+ * resolveUncataloguedModelKey) is used by the router's usage map, so
+ * the two maps can never disagree about which ids are visible. */
+export const MODEL_USAGE_MAX_ENTRIES = 500;
+export const MODEL_USAGE_MAX_UNCATALOGUED = 100;
+export const MODEL_USAGE_UNKNOWN_BUCKET = 'unknown';
+
+/** Map an arbitrary model id to the usage-map key it is tracked under:
+ * catalog ids and `auto:*` pseudo-models keep their own key; an
+ * uncatalogued id keeps its own key while fewer than
+ * MODEL_USAGE_MAX_UNCATALOGUED distinct uncatalogued ids are already
+ * tracked (and while it is already tracked), and collapses into the
+ * shared 'unknown' bucket beyond that. `isKnown` is the catalog
+ * predicate (catalog.has in modelChain, a Set lookup in the router);
+ * `existingKeys` is the map's current keys. Pure — no map is mutated. */
+export function resolveUncataloguedModelKey(
+  id: string,
+  isKnown: (candidate: string) => boolean,
+  existingKeys: Iterable<string>,
+): string {
+  if (!id) return MODEL_USAGE_UNKNOWN_BUCKET;
+  if (id.startsWith('auto:')) return id;
+  if (isKnown(id)) return id;
+  if (id === MODEL_USAGE_UNKNOWN_BUCKET) return MODEL_USAGE_UNKNOWN_BUCKET;
+  let uncatalogued = 0;
+  for (const k of existingKeys) {
+    if (k === id) return id; // already tracked under its own key
+    if (k !== MODEL_USAGE_UNKNOWN_BUCKET && !k.startsWith('auto:') && !isKnown(k)) uncatalogued++;
+  }
+  return uncatalogued < MODEL_USAGE_MAX_UNCATALOGUED ? id : MODEL_USAGE_UNKNOWN_BUCKET;
+}
+
+/** Test-only: replace the catalog with the given ids (source 'test'),
+ * or null to drop the test entries again. Production never calls this. */
+export function setCatalogIdsForTests(ids: string[] | null): void {
+  for (const [id, entry] of [...catalog]) {
+    if (entry.source === 'test') catalog.delete(id);
+  }
+  if (ids) {
+    for (const id of ids) catalog.set(id, { id, providers: ['test'], source: 'test' });
+  }
+}
+
+/** Test-only: how many entries the model-usage map currently holds. */
+export function modelChainUsageCountForTests(): number {
+  return usage.size;
+}
+
+/** Test-only: snapshot of the usage map's keys + the unknown bucket's day count. */
+export function modelChainUsageSnapshotForTests(): { models: string[]; unknownDayCount: number } {
+  return {
+    models: [...usage.keys()],
+    unknownDayCount: usage.get(MODEL_USAGE_UNKNOWN_BUCKET)?.dayCount ?? 0,
+  };
+}
 let openRouterPoolDay = { dayKey: '', count: 0 };
 
 function todayKey(): string {
@@ -310,11 +373,22 @@ function todayKey(): string {
 }
 
 function getUsage(id: string): ModelUsage {
-  const u = usage.get(id);
+  // R4 F-01: the key is bounded — an uncatalogued client-supplied id
+  // keeps its own entry only within the shared uncatalogued budget,
+  // otherwise it lands in the 'unknown' bucket (see
+  // resolveUncataloguedModelKey). The map itself is capped at
+  // MODEL_USAGE_MAX_ENTRIES with oldest-first eviction, so a junk-id
+  // flood can never grow it without bound.
+  const key = resolveUncataloguedModelKey(id, (candidate) => catalog.has(candidate), usage.keys());
+  const u = usage.get(key);
   const day = todayKey();
   if (!u || u.dayKey !== day) {
     const fresh: ModelUsage = { dayKey: day, dayCount: 0, minuteStamps: [], cooldownUntil: 0, dead: false };
-    usage.set(id, fresh);
+    if (!usage.has(key) && usage.size >= MODEL_USAGE_MAX_ENTRIES) {
+      const oldest = usage.keys().next().value;
+      if (oldest !== undefined && oldest !== key) usage.delete(oldest);
+    }
+    usage.set(key, fresh);
     return fresh;
   }
   return u;
