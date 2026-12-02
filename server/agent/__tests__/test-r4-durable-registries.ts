@@ -87,12 +87,13 @@ function makeFakeMirror<T>() {
     mirror: null as unknown as import('../cloudMirror.ts').CloudMirror<T>,
   };
   fake.mirror = {
-    load: async () => (fake.store
+    load: () => Promise.resolve(fake.store
       ? { updatedAtMs: fake.store.updatedAtMs, data: JSON.parse(JSON.stringify(fake.store.data)) as T }
       : null),
-    save: async (data: T, updatedAtMs: number) => {
+    save: (data: T, updatedAtMs: number) => {
       fake.store = { updatedAtMs, data: JSON.parse(JSON.stringify(data)) as T };
       fake.saves += 1;
+      return Promise.resolve();
     },
   };
   return fake;
@@ -453,9 +454,7 @@ await check('M5: re-adoption with a dead worker keeps every record (unknown neve
   setLiveSessionOwnerForTests('sess-x', PAIRING_OWNER);
   setLiveSessionOwnerForTests('sess-y', PAIRING_OWNER);
   await flushLiveSessionOwnersToCloud();
-  globalThis.fetch = async () => {
-    throw new Error('worker unreachable');
-  };
+  globalThis.fetch = () => Promise.reject(new Error('worker unreachable'));
   const result = await readoptLiveSessions();
   assert.deepStrictEqual(result, { kept: 2, dropped: 0 }, 'a worker outage must keep every record');
   assert.strictEqual(canAccessLiveSession('sess-x', PAIRING_OWNER), true);
@@ -506,11 +505,11 @@ await check('H2: malformed Firestore payloads validate to null (never crash, fil
   assert.strictEqual(validateCookieStoreClaims({ google: { owner: 'x' }, site: { owner: 'y', claimedAt: 5 } })?.site?.owner, 'y');
   assert.strictEqual(validateCookieStoreClaims({ google: null, site: null })?.google, null);
   assert.strictEqual(validateCookieStoreClaims('nope'), null);
-  assert.strictEqual(validateSessionOwners({ s1: { owner: 'a', createdAt: 1 } })?.s1?.owner, 'a');
+  assert.strictEqual(validateSessionOwners({ s1: { owner: 'a', createdAt: 1 } })?.s1.owner, 'a');
   assert.strictEqual(validateSessionOwners({ s1: { owner: 7 } }), null);
-  assert.strictEqual(validatePairingRegistry({ p1: { createdAt: 1, lastSeenAt: 2, isOwner: true } })?.p1?.isOwner, true);
+  assert.strictEqual(validatePairingRegistry({ p1: { createdAt: 1, lastSeenAt: 2, isOwner: true } })?.p1.isOwner, true);
   assert.strictEqual(validatePairingRegistry({ p1: { lastSeenAt: 2 } }), null);
-  assert.strictEqual(validateLiveSessionOwners({ t1: { owner: 'a', createdAtMs: 9 } })?.t1?.createdAtMs, 9);
+  assert.strictEqual(validateLiveSessionOwners({ t1: { owner: 'a', createdAtMs: 9 } })?.t1.createdAtMs, 9);
   assert.strictEqual(validateLiveSessionOwners({ t1: { owner: '' } }), null);
 });
 
