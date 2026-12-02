@@ -15,6 +15,8 @@
 // Every handler catches its own errors and answers 500 with a plain error
 // message (no secrets, no stack traces). Handlers never throw.
 import type { Express, Request, Response } from 'express';
+import { resolvePairingId } from '../auth.ts';
+import { ownerKeyForPairing } from './sessionOwnership.ts';
 import {
   MAX_NAME_CHARS,
   MAX_TEXT_CHARS,
@@ -33,10 +35,12 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 export function registerPersonaRoutes(app: Express): void {
-  app.get('/api/persona', (_req: Request, res: Response) => {
+  app.get('/api/persona', (req: Request, res: Response) => {
     void (async () => {
       try {
-        const { snapshot, source } = await loadPersonaWithSource();
+        // S18-M1 (R1): persona is per pairing — a second pairing reads
+        // its own persona file, never the owner's.
+        const { snapshot, source } = await loadPersonaWithSource(ownerKeyForPairing(resolvePairingId(req)));
         res.json({ snapshot, source });
       } catch (e) {
         res.status(500).json({ error: errorMessage(e) });
@@ -89,10 +93,10 @@ export function registerPersonaRoutes(app: Express): void {
           }
         }
 
-        const snapshot = await savePersona(patch);
+        const snapshot = await savePersona(patch, ownerKeyForPairing(resolvePairingId(req)));
         // Re-read to report the effective source after the save: 'cloud'
         // when the Firestore mirror holds the newer copy, else 'local'.
-        const { source } = await loadPersonaWithSource();
+        const { source } = await loadPersonaWithSource(ownerKeyForPairing(resolvePairingId(req)));
         res.json({ snapshot, source });
       } catch (e) {
         res.status(500).json({ error: errorMessage(e) });
