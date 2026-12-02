@@ -240,7 +240,7 @@ export async function getCheckpoint(sessionId: string): Promise<Checkpoint | nul
 
 /** Key for one history save — unique per session + time. */
 export function checkpointHistoryKey(sessionId: string, savedAt: number): string {
-  return `${sessionId}::${savedAt}`;
+  return `${sessionId}::${String(savedAt)}`;
 }
 
 /** Short label for a history entry: the last user message, truncated to
