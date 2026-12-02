@@ -494,7 +494,12 @@ export function getOAuthCallbackUrl(reqOrigin: string, reqHost?: string): string
 // so a server restart between /oauth/start and /oauth/callback does not
 // invalidate the state. Expired entries are pruned on every call.
 const STATES_FILE = path.join(DATA_DIR, 'github-oauth-states.json');
-const oauthStates = new Map<string, number>();
+/** R2 S01 M-6: an OAuth state is bound to the pairing that started the
+ * flow, so the callback stores the token in THAT pairing's slot even
+ * when it arrives without a pairing cookie. pairingId null = the flow
+ * was started by the legacy owner (no pairing cookie). */
+interface OAuthStateRecord { expiry: number; pairingId: string | null; }
+const oauthStates = new Map<string, OAuthStateRecord>();
 let oauthStatesLoadPromise: Promise<void> | null = null;
 
 async function loadOAuthStates(): Promise<void> {
@@ -506,7 +511,21 @@ async function loadOAuthStates(): Promise<void> {
         if (parsed && typeof parsed === 'object') {
           const now = Date.now();
           for (const [s, exp] of Object.entries(parsed)) {
-            if (typeof exp === 'number' && exp > now) oauthStates.set(s, exp);
+            // New format: { expiry, pairingId }. Old format (pre-R2): a
+            // bare expiry number — loads as legacy-bound (pairingId null),
+            // so a flow started just before the deploy still completes
+            // into the legacy slot it started from.
+            if (typeof exp === 'number' && exp > now) {
+              oauthStates.set(s, { expiry: exp, pairingId: null });
+            } else if (exp && typeof exp === 'object' && !Array.isArray(exp)) {
+              const rec = exp as Record<string, unknown>;
+              if (typeof rec.expiry === 'number' && rec.expiry > now) {
+                oauthStates.set(s, {
+                  expiry: rec.expiry,
+                  pairingId: typeof rec.pairingId === 'string' ? rec.pairingId : null,
+                });
+              }
+            }
           }
         }
       } catch {
@@ -520,18 +539,18 @@ async function loadOAuthStates(): Promise<void> {
 
 function pruneOAuthStates(): void {
   const now = Date.now();
-  for (const [s, exp] of oauthStates) {
-    if (exp <= now) oauthStates.delete(s);
+  for (const [s, rec] of oauthStates) {
+    if (rec.expiry <= now) oauthStates.delete(s);
   }
 }
 
 async function persistOAuthStates(): Promise<void> {
   try {
     await fs.mkdir(DATA_DIR, { recursive: true });
-    const obj: Record<string, number> = {};
+    const obj: Record<string, OAuthStateRecord> = {};
     const now = Date.now();
-    for (const [s, exp] of oauthStates) {
-      if (exp > now) obj[s] = exp;
+    for (const [s, rec] of oauthStates) {
+      if (rec.expiry > now) obj[s] = rec;
     }
     const tmp = `${STATES_FILE}.tmp-${String(process.pid)}`;
     await fs.writeFile(tmp, JSON.stringify(obj), 'utf-8');
@@ -541,11 +560,11 @@ async function persistOAuthStates(): Promise<void> {
   }
 }
 
-export async function newOAuthState(): Promise<string> {
+export async function newOAuthState(pairingId?: string | null): Promise<string> {
   await loadOAuthStates();
   pruneOAuthStates();
   const state = crypto.randomBytes(24).toString('hex');
-  oauthStates.set(state, Date.now() + 10 * 60 * 1000);
+  oauthStates.set(state, { expiry: Date.now() + 10 * 60 * 1000, pairingId: pairingId ?? null });
   await persistOAuthStates();
   return state;
 }
@@ -553,10 +572,28 @@ export async function newOAuthState(): Promise<string> {
 export async function consumeOAuthState(state: string): Promise<boolean> {
   await loadOAuthStates();
   pruneOAuthStates();
-  const expiry = oauthStates.get(state);
+  const rec = oauthStates.get(state);
   oauthStates.delete(state);
   await persistOAuthStates();
-  return Boolean(expiry && expiry > Date.now());
+  return Boolean(rec && rec.expiry > Date.now());
+}
+
+/** Consume a state and return the pairing it was bound to (null = the
+ * legacy owner started the flow). `{ ok: false }` when the state is
+ * unknown, expired, or already consumed — the callback must refuse
+ * those outright instead of falling back to the pairing cookie (R2
+ * S01 M-6: the cookie fallback is what let a replayed state land its
+ * token in the legacy slot). */
+export async function consumeOAuthStateOwner(
+  state: string,
+): Promise<{ ok: true; pairingId: string | null } | { ok: false }> {
+  await loadOAuthStates();
+  pruneOAuthStates();
+  const rec = oauthStates.get(state);
+  oauthStates.delete(state);
+  await persistOAuthStates();
+  if (!rec || rec.expiry <= Date.now()) return { ok: false };
+  return { ok: true, pairingId: rec.pairingId };
 }
 
 export function buildAuthorizeUrl(callbackUrl: string, state: string): string {
