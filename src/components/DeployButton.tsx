@@ -172,7 +172,17 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
         setError('The previous deploy is no longer tracked by the server (it may have restarted) — you can deploy again.');
         return;
       }
-      if (!r.ok) return;
+      if (!r.ok) {
+        // R4-F9: the tick and the post-start fetch already stop polling
+        // with an explanation on any non-OK (L-R2-4) — resumeJobPoll
+        // only handled 404 and silently kept the stale non-terminal
+        // job on a 500, leaving Deploy disabled until a page reload.
+        // Mirror the tick: clear the job and say the status could not
+        // be read, so the user can deploy again.
+        setJob(null);
+        setError('Deploy status could not be read (the server may have restarted) — press Deploy again.');
+        return;
+      }
       const j = (await r.json()) as DeployJob;
       setJob(j);
       rememberLiveUrl(j.liveUrl);
@@ -300,7 +310,7 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
               {loading && <Loader2 className="w-4 h-4 animate-spin" />} Deploy now
             </button>
             {status && !status.githubConnected && (
-              <p className="text-xs text-amber-300 mt-2">Connect GitHub first (header button) or set GITHUB_TOKEN — then one click deploys.</p>
+              <p className="text-xs text-amber-300 mt-2">Connect GitHub first (header button) — then one click deploys.</p>
             )}
 
             {job && (

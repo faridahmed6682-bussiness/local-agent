@@ -307,14 +307,19 @@ async function writeTokenToFirestore(file: StoredTokenFile, pairingId: string | 
   });
 }
 
-/** Delete the encrypted token from Firestore. Best-effort, never throws. */
-async function deleteTokenFromFirestore(pairingId: string | null): Promise<void> {
+/** Delete the encrypted token from Firestore. Returns false when the
+ * cloud delete failed (the caller must NOT delete the local file copy
+ * then — see deleteStoredGitHubToken). True when there is no cloud
+ * handle or the delete succeeded. */
+async function deleteTokenFromFirestore(pairingId: string | null): Promise<boolean> {
   const handle = getCloudHandle();
-  if (!handle) return;
+  if (!handle) return true;
   try {
     await tokenDocRef(handle.db, handle.uid, pairingId).delete();
+    return true;
   } catch (err) {
     console.error('[github-auth] Failed to delete GitHub token from Firestore:', err);
+    return false;
   }
 }
 
@@ -442,14 +447,22 @@ export async function readStoredGitHubToken(pairingId?: string | null): Promise<
   }
 }
 
-export async function deleteStoredGitHubToken(pairingId?: string | null): Promise<void> {
+/** R4-F3: delete the stored token. Returns true when the token is
+ * gone from every store, false when the Firestore delete failed — in
+ * that case the local file copy is KEPT (not deleted) and the caller
+ * must report the failure instead of claiming success: the next
+ * Firestore-first read would otherwise resurrect the "deleted" token
+ * while the user was told Disconnect worked. */
+export async function deleteStoredGitHubToken(pairingId?: string | null): Promise<boolean> {
   const pairing = normalizePairingId(pairingId ?? null);
-  await deleteTokenFromFirestore(pairing);
+  const cloudOk = await deleteTokenFromFirestore(pairing);
+  if (!cloudOk) return false;
   try {
     await fs.unlink(tokenFileFor(pairing));
   } catch {
     // already gone
   }
+  return true;
 }
 
 /** Preferred token: the one-click connected token first, GITHUB_TOKEN env as fallback. */
@@ -541,7 +554,11 @@ export function getOAuthCallbackUrl(reqOrigin: string, reqHost?: string): string
   if (renderUrl) return `${renderUrl}/api/github/oauth/callback`;
   const host = (reqHost || '').trim();
   if (host) {
-    const isLocal = host.startsWith('localhost') || host.startsWith('127.0.0.1');
+    // R4-F6: exact match on the bare host (port stripped) — the old
+    // prefix check let `localhost.evil.com` / `127.0.0.1.evil.com`
+    // count as local and steered the callback URL to an attacker host.
+    const bareHost = host.split(':')[0].toLowerCase();
+    const isLocal = bareHost === 'localhost' || bareHost === '127.0.0.1';
     if (!isLocal) {
       throw new Error('GitHub OAuth is not configured: set APP_URL (or RENDER_EXTERNAL_URL) to this site\'s public URL so the OAuth callback URL is fixed instead of trusting the request Host header.');
     }
