@@ -180,10 +180,10 @@ await check('H41: compile catches a real type error in the session project', asy
   assert.ok(outText.includes('bad.ts') || outText.includes('not assignable'), JSON.stringify(r));
   await fs.rm(path.join(proj, 'bad.ts'));
 });
-await check('H41: lint with no lint script says so honestly', async () => {
+await check('H41: lint with no TypeScript says so honestly (R3 C-2: lint_applet no longer runs the project lint script)', async () => {
   const r = await tool('lint_applet', {});
   assert.equal(r.success, true, JSON.stringify(r));
-  assert.ok(String(r.message).includes('no lint script'), JSON.stringify(r));
+  assert.ok(String(r.message).includes('No TypeScript'), JSON.stringify(r));
 });
 
 // --- H46: sandbox runs with a scrubbed env ----------------------------------

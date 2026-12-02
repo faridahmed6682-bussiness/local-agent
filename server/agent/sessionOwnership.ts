@@ -251,6 +251,110 @@ export function filterOwnedSessionIds(
   return out;
 }
 
+/** R3 S01 M-1 (2026-12-02): true when the workspace-relative `rel` path
+ * lives under a session project the `ownerKey` may see. Repo-source paths
+ * (src/, server/, …) are shared working area and always visible; a
+ * projects/<session>/ path is visible only to that session's owner. The
+ * legacy owner sees everything. */
+export function isGitPathVisibleToOwner(rel: string, ownerKey: string): boolean {
+  if (ownerKey === LEGACY_OWNER) return true;
+  const m = (rel || '').replace(/\\/g, '/').match(/^projects\/([^/]+)(?:\/|$)/);
+  if (!m) return true;
+  return (getSessionOwner(m[1]) ?? LEGACY_OWNER) === ownerKey;
+}
+
+/** R3 S01 M-1: filter `git status -s` output to the caller's own paths.
+ * `git status` is repo-wide, so an unfiltered call enumerates every other
+ * pairing's session ids (from `?? projects/<session>/…` lines) and their
+ * changed files. Lines under a foreign session project are dropped;
+ * repo-source lines and the caller's own session lines are kept. The
+ * legacy owner sees the full output. */
+export function filterGitStatusForOwner(status: string, ownerKey: string): string {
+  if (ownerKey === LEGACY_OWNER) return status;
+  const kept: string[] = [];
+  for (const line of (status || '').split('\n')) {
+    if (!line.trim()) continue;
+    // Porcelain format: `XY <path>` or `XY <orig> -> <new>` for renames.
+    const body = line.length > 3 ? line.slice(3) : line;
+    const arrow = body.indexOf(' -> ');
+    const paths = arrow >= 0 ? [body.slice(0, arrow), body.slice(arrow + 4)] : [body];
+    if (paths.some((p) => !isGitPathVisibleToOwner(p.trim().replace(/^"|"$/g, ''), ownerKey))) continue;
+    // Fallback: the caller may have trimmed the whole output first, which
+    // corrupts the first line's `XY ` prefix (slice(3) then eats a path
+    // character) — so also drop any line that MENTIONS a foreign session
+    // path anywhere (rename targets, quoted paths, trimmed first lines).
+    const mention = /^(?:.*[\s"'])?projects\/([^/\s"']+)/.exec(line);
+    if (mention && (getSessionOwner(mention[1]) ?? LEGACY_OWNER) !== ownerKey) continue;
+    kept.push(line);
+  }
+  return kept.join('\n');
+}
+
+/** R3 S01 M-1: filter `git diff` output to the caller's own paths. An
+ * unfiltered diff returns the full content diff of every tracked file
+ * changed repo-wide, including another pairing's committed project files.
+ * The output is split into per-file sections on `diff --git` / `diff
+ * --cc` headers and sections for foreign session projects are dropped;
+ * sections whose header cannot be parsed are dropped too (fail closed).
+ * The legacy owner sees the full output. */
+export function filterGitDiffForOwner(diff: string, ownerKey: string): string {
+  if (ownerKey === LEGACY_OWNER) return diff;
+  const text = diff || '';
+  const headerRe = /^diff --(?:git|cc) /;
+  const lines = text.split('\n');
+  const kept: string[] = [];
+  let section: string[] = [];
+  let sectionPath: string | null = null;
+  let sectionKnown = false;
+  const flush = (): void => {
+    if (section.length === 0) return;
+    if (sectionKnown && sectionPath !== null && isGitPathVisibleToOwner(sectionPath, ownerKey)) {
+      kept.push(...section);
+    }
+    section = [];
+    sectionPath = null;
+    sectionKnown = false;
+  };
+  for (const line of lines) {
+    if (headerRe.test(line)) {
+      flush();
+      sectionKnown = true;
+      sectionPath = gitDiffSectionPath(line);
+    }
+    section.push(line);
+  }
+  flush();
+  return kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/** Workspace-relative path of one `git diff` section header, or null when
+ * the header does not parse (caller drops the section). Handles
+ * `diff --git a/<path> b/<path>` (a/ or b/ may be /dev/null) and
+ * `diff --cc <path>`, with git's C-style quoting of paths with spaces. */
+function gitDiffSectionPath(header: string): string | null {
+  const unquote = (s: string): string => {
+    const t = s.trim();
+    if (t.length >= 2 && t.startsWith('"') && t.endsWith('"')) {
+      try { return JSON.parse(t) as string; } catch { return t.slice(1, -1); }
+    }
+    return t;
+  };
+  const git = header.match(/^diff --git\s+(\S+)\s+(\S+)\s*$/);
+  if (git) {
+    const a = unquote(git[1]);
+    const b = unquote(git[2]);
+    const pick = b !== 'b/dev/null' && b !== '/dev/null' ? b : a;
+    const stripped = pick.replace(/^[ab]\//, '');
+    return stripped === 'dev/null' || stripped === '' ? null : stripped;
+  }
+  const cc = header.match(/^diff --cc\s+(\S+)\s*$/);
+  if (cc) {
+    const p = unquote(cc[1]);
+    return p === '' ? null : p;
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // (Live browser sessions: see the header note — browserWorker.ts owns
 // the live map. Nothing below this line used to live here; the dead
