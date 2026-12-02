@@ -9,7 +9,7 @@ import net from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { deployHtmlFile } from "./websiteDeployer.ts";
 import { countExactOccurrences } from "./aiderEditFormat.ts";
-import { getSkillByName, listAllSkillsSummary, CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
+import { getSkillByName, suggestSkills, listAllSkillsSummary, CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import { nexusTools, executeNexusTool, NEXUS_TOOL_NAMES } from "./nexusTools.ts";
 import { runAstGrepSearch, runAstGrepRewrite, renameSymbol, moveTsFile } from "./preciseEdit.ts";
 import { searchWeb, formatSearchResults, MAX_SEARCH_QUERY_CHARS } from "./webSearch.ts";
@@ -3627,6 +3627,49 @@ export async function checkPreviewPage(
   };
 }
 
+// A20 (M56): inline the SKILL.md a registry stub points at, so
+// read_skill returns the real procedure in one call instead of a stub
+// the model might act on alone. The pointer is a repo-relative path
+// (server/agent/skills/<name>/SKILL.md) inside the instructions text;
+// only paths under server/agent/skills/ are read, and the inlined text
+// is capped at 32 KiB (a SKILL.md is normally a few KiB). When the
+// pointer is missing or unreadable, the stub gains an explicit STOP
+// first line instead — never silently return a stub as the whole skill.
+export const SKILL_FULL_TEXT_MAX_CHARS = 32 * 1024;
+
+export async function inlineSkillFullText(skill: {
+  name: string;
+  category: string;
+  description: string;
+  triggers: string[];
+  instructions: string;
+}): Promise<typeof skill & { fullTextIncluded: boolean; fullTextSource?: string }> {
+  const m = skill.instructions.match(/server\/agent\/skills\/[A-Za-z0-9_./-]+\/SKILL\.md/);
+  if (!m) return { ...skill, fullTextIncluded: false };
+  const rel = m[0];
+  const abs = path.resolve(process.cwd(), rel);
+  const allowedRoot = path.resolve(process.cwd(), 'server', 'agent', 'skills');
+  if (!abs.startsWith(allowedRoot + path.sep)) return { ...skill, fullTextIncluded: false };
+  try {
+    const raw = await fs.readFile(abs, 'utf-8');
+    const text = raw.length > SKILL_FULL_TEXT_MAX_CHARS
+      ? raw.slice(0, SKILL_FULL_TEXT_MAX_CHARS) + '\n\n[…truncated at 32 KiB — read the rest with view_file.]'
+      : raw;
+    return {
+      ...skill,
+      instructions: `${skill.instructions}\n\n--- Full skill text (inlined server-side from ${rel}) ---\n${text}`,
+      fullTextIncluded: true,
+      fullTextSource: rel,
+    };
+  } catch {
+    return {
+      ...skill,
+      instructions: `STOP — the full text of this skill (${rel}) could not be read; do not act on this stub alone. Call view_file on the SKILL.md path first.\n${skill.instructions}`,
+      fullTextIncluded: false,
+    };
+  }
+}
+
 export async function executeServerTool(
   name: string,
   args: unknown,
@@ -3634,6 +3677,7 @@ export async function executeServerTool(
   execCtx?: ToolExecutionContext
 ): Promise<unknown> {
   // Tool args arrive from the model as untyped JSON — narrow once here;
+  // every use below reads a typed field off `toolArgs`.
   // every use below reads a typed field off `toolArgs`.
   const toolArgs: Record<string, unknown> = isRecord(args) ? args : {};
   if (onAction) {
@@ -4056,12 +4100,22 @@ export async function executeServerTool(
         }
         const skill = getSkillByName(skillName);
         if (!skill) {
+          // A20 (H25): getSkillByName is exact-match only now — an
+          // inexact name returns an error listing close matches instead
+          // of silently returning the wrong skill.
+          const close = suggestSkills(skillName);
           return {
-            error: `Skill "${skillName}" not found.`,
+            error: `Skill "${skillName}" not found.${close.length ? ` Did you mean: ${close.join(', ')}?` : ''} Use one of the exact names from the skill list.`,
+            closeMatches: close,
             availableSkills: listAllSkillsSummary().map(s => s.name),
           };
         }
-        return skill;
+        // A20 (M56): ~600 of the 646 registry entries are short stubs
+        // whose real procedure lives in the referenced SKILL.md — the
+        // model used to get only the stub and might act on it alone.
+        // Inline the referenced SKILL.md content server-side (capped)
+        // so read_skill returns the real procedure in one call.
+        return await inlineSkillFullText(skill);
       }
 
       case 'analyze_project': {
@@ -4896,10 +4950,14 @@ export async function executeServerTool(
           }
         }
         const seed = encodeURIComponent(prompt.slice(0, 50));
-        return { 
+        // A20 (L63): the Picsum fallback is a STOCK photo, not a
+        // generated asset — label it honestly instead of reporting
+        // "generated successfully" for a random photo.
+        return {
           imageUrl: `https://picsum.photos/seed/${seed}/1200/800`,
           prompt,
-          description: "High-resolution graphic asset generated successfully"
+          description: "Stock photo fallback — image generation unavailable, so a random stock photo was used instead of a generated image.",
+          fallback: 'stock-photo',
         };
       }
 

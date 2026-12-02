@@ -295,6 +295,7 @@ export const CODING_SKILLS_REGISTRY: SkillDefinition[] = [
    - claw_status: Session, loaded skills, background tasks, and memory status inspector.
    - claw_acp: Agent Client Protocol capability and session handshake manager.
    - claw_prompt: Structured task execution harness with configurable agent parameters.
+   NOTE: claw_doctor, claw_status, claw_acp and claw_prompt are not in the native tool list — call them via the text-JSON fallback, not as native tool calls.
 3. Local OpenAI-Compatible & Custom Provider Setup:
    - Works seamlessly with Google Gemini, OpenRouter, Groq, Cerebras, Mistral, and local OpenAI-compatible endpoints.`
   },
@@ -320,6 +321,7 @@ export const CODING_SKILLS_REGISTRY: SkillDefinition[] = [
     instructions: `# OmX (oh-my-codex) Structured Execution Skill
 1. Protocol Transformation:
    - Call 'omx_protocol' to translate human instructions into a 3-phase execution blueprint:
+     NOTE: omx_protocol is not in the native tool list — call it via the text-JSON fallback, not as a native tool call.
      * Phase 1: Problem Decomposition & Invariants Definition.
      * Phase 2: Parallel / Staged Workstream Execution Plan.
      * Phase 3: Persistent Verification Loop (tsc --noEmit, npm run build, runtime sandbox).
@@ -7740,7 +7742,8 @@ export const CODING_SKILLS_REGISTRY: SkillDefinition[] = [
 3. CART (localStorage, key shop-cart-<slug>-v1, items {id, name, price, qty}): add / setQty / remove / clear, subtotal + count. A refresh must NOT empty the cart — load from localStorage on every page. Orders save to localStorage history (key shop-orders-<slug>-v1) and the latest order to shop-last-order-<slug>-v1.
 4. COD ORDER FORM (checkout.html): fields name, BD phone, address, area (Dhaka / outside Dhaka), payment radio COD / bKash / Nagad. Validate before placing: name non-empty, phone matches 01XXXXXXXXX (11 digits, starts with 01), address non-empty, area selected. bKash/Nagad show the owner's number + transaction-ID field ONLY when selected, and the transaction ID is required then. Delivery charge: subtotal >= 1000 is free; Dhaka 60; outside Dhaka 120.
 5. WHATSAPP ORDER: on placing an order, build the message — order id ORD-YYYYMMDD-XXXX, item lines (name x qty = amount), subtotal, delivery, total, customer name, phone, address, area, payment method (+ transaction ID when bKash/Nagad). Open https://wa.me/<whatsappNumber>?text=<encoded message>. If whatsappNumber is empty, show the setup note and do NOT open a link. After placing, go to order-success.html which reads the latest order from localStorage.
-6. SEO PACK ON EVERY PAGE: <title>, meta description, og:title + og:description + og:type. Exactly one <h1> per page. Every <img> has alt text. 360px mobile-first, no horizontal overflow. No placeholder text, no lorem text, no fake products — every control actually works.`
+6. SEO PACK ON EVERY PAGE: <title>, meta description, og:title + og:description + og:type. Exactly one <h1> per page. Every <img> has alt text. 360px mobile-first, no horizontal overflow. No placeholder text, no lorem text, no fake products — every control actually works.
+7. PRODUCT IMAGES (mirrors bd-media-frontend rules 2–3): use real product photos only — the owner's own photos, or Unsplash photos with a real URL (images.unsplash.com/photo-<id>?auto=format&fit=crop&w=<w>&h=<h>&q=80). NEVER invent a photo URL and NEVER use a broken/placeholder image. Every product <img> has real Bengali alt text, srcset with 400w / 800w / 1200w of the same crop + sizes, width + height matching the real crop, and loading="lazy" decoding="async" (except the hero/first image, which may use loading="eager"). No image asset over 500 KB.`
   },
   {
     name: 'bd-blog-frontend',
@@ -7805,14 +7808,95 @@ Motion Brew (https://motion-brew.com) is a FREE library of 100 animated React co
   },
 ];
 
+// A20 (M57): dedupe each skill's triggers array at load — several
+// generated entries repeat their first trigger, which double-scored
+// them in matchSkillsForPrompt (+4 instead of +2). The registry is the
+// single place this is fixed, so every caller benefits.
+for (const skill of CODING_SKILLS_REGISTRY) {
+  skill.triggers = [...new Set(skill.triggers.map((t) => t.trim()).filter(Boolean))];
+}
+
+/** Escape a literal for use inside a RegExp. */
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Cached word-boundary RegExps, keyed by lowercased needle —
+// matchSkillsForPrompt runs ~10k trigger checks per prompt, so the
+// patterns are compiled once, not per call. */
+const wordBoundaryRegexCache = new Map<string, RegExp>();
+
+/** A20 (M57/M58): word-boundary matching. The old code used
+ * text.includes(trigger), so a 2-char trigger like 'ai' matched
+ * 'said' / 'email' / 'again' and 'ui' matched 'build' / 'guide', and
+ * a hyphen-split name part like 'design' fired on any prompt
+ * containing "design". A trigger / name part now counts only as a
+ * whole word (or whole phrase), bounded by non-letter/non-digit
+ * characters — Unicode-aware, so Bengali triggers work too. */
+export function matchesWordBoundary(text: string, needle: string): boolean {
+  const n = (needle || '').toLowerCase().trim();
+  if (!n) return false;
+  let re = wordBoundaryRegexCache.get(n);
+  if (!re) {
+    re = new RegExp(`(^|[^\\p{L}\\p{N}])${escapeRegExp(n)}([^\\p{L}\\p{N}]|$)`, 'u');
+    wordBoundaryRegexCache.set(n, re);
+  }
+  return re.test(text);
+}
+
+/** Small Levenshtein distance (insert/delete/substitute = 1) for
+ * close-match suggestions. Names are short; the O(n·m) table is fine. */
+function editDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  let prev = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    const cur = [i];
+    for (let j = 1; j <= n; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    prev = cur;
+  }
+  return prev[n];
+}
+
 export function getSkillByName(name: string): SkillDefinition | undefined {
   const normalized = (name || '').trim().toLowerCase();
   // L10: empty name must not match everything — ''.includes('') is true
   // for every skill name, so find() would return the first skill.
   if (!normalized) return undefined;
-  return CODING_SKILLS_REGISTRY.find(
-    s => s.name.toLowerCase() === normalized || s.name.toLowerCase().includes(normalized)
-  );
+  // A20 (H25): EXACT match only. The old code also returned the FIRST
+  // registry entry whose name merely CONTAINED the query, so
+  // read_skill('frontend') silently returned 'frontend-design' instead
+  // of 'frontend-developer', and read_skill('test') returned 'testing'
+  // ahead of 'test-driven-development'. An inexact name now resolves
+  // to nothing — the caller lists close matches (suggestSkills) instead
+  // of following the wrong skill's instructions.
+  return CODING_SKILLS_REGISTRY.find((s) => s.name.toLowerCase() === normalized);
+}
+
+/** Close matches for a name with no exact hit: exact-prefix matches
+ * first, then edit-distance candidates (distance ≤ 3), best first.
+ * The read_skill executor returns these in its error so the model can
+ * retry with the right name instead of silently getting the wrong skill. */
+export function suggestSkills(name: string, limit = 5): string[] {
+  const normalized = (name || '').trim().toLowerCase();
+  if (!normalized) return [];
+  const scored: Array<{ name: string; rank: number; dist: number }> = [];
+  for (const s of CODING_SKILLS_REGISTRY) {
+    const lower = s.name.toLowerCase();
+    if (lower === normalized) continue;
+    if (lower.startsWith(normalized)) {
+      scored.push({ name: s.name, rank: 0, dist: lower.length - normalized.length });
+    } else {
+      const dist = editDistance(normalized, lower);
+      if (dist <= 3) scored.push({ name: s.name, rank: 1, dist });
+    }
+  }
+  scored.sort((a, b) => a.rank - b.rank || a.dist - b.dist || a.name.localeCompare(b.name));
+  return scored.slice(0, Math.max(1, limit)).map((s) => s.name);
 }
 
 export function listAllSkillsSummary(): Array<{ name: string; category: string; description: string; triggers: string[] }> {
@@ -7826,10 +7910,14 @@ export function listAllSkillsSummary(): Array<{ name: string; category: string; 
 
 /**
  * Match skills against a user request using each skill's `triggers` field.
- * Case-insensitive substring matching on the prompt, plus a bonus when the
- * skill name itself (or a hyphen-split part of it) appears in the prompt.
- * Returns up to `maxSkills` skills, best match first. The full instruction
- * text of every skill is kept intact in the registry — this only selects.
+ * A20 (M57/M58): triggers and hyphen-split name parts match on WORD
+ * BOUNDARIES only (matchesWordBoundary) — the old substring matching
+ * let 2-char triggers ('ai', 'ui') fire on almost any English prompt
+ * and let a name part ('design') fire on any prompt containing it.
+ * Triggers are deduped at load (see above), so a repeated trigger can
+ * no longer double-score a skill. Returns up to `maxSkills` skills,
+ * best match first. The full instruction text of every skill is kept
+ * intact in the registry — this only selects.
  */
 export function matchSkillsForPrompt(prompt: string, maxSkills: number = 3): SkillDefinition[] {
   const text = (prompt || '').toLowerCase();
@@ -7838,12 +7926,12 @@ export function matchSkillsForPrompt(prompt: string, maxSkills: number = 3): Ski
     let score = 0;
     for (const trigger of skill.triggers) {
       const t = trigger.toLowerCase().trim();
-      if (t && text.includes(t)) score += t.length >= 6 ? 2 : 1;
+      if (t && matchesWordBoundary(text, t)) score += t.length >= 6 ? 2 : 1;
     }
     const name = skill.name.toLowerCase();
-    if (text.includes(name)) score += 3;
+    if (matchesWordBoundary(text, name)) score += 3;
     for (const part of name.split('-')) {
-      if (part.length >= 4 && text.includes(part)) score += 1;
+      if (part.length >= 4 && matchesWordBoundary(text, part)) score += 1;
     }
     return { skill, score };
   }).filter(({ score }) => score > 0);
