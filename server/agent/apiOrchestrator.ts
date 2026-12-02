@@ -255,6 +255,9 @@ function addCappedFlag(set: Set<string>, key: string): void {
 
 export function cancelTurn(sessionId: string): void {
   if (sessionId) addCappedFlag(cancelledTurns, sessionId);
+  // A20-M20: wake a turn parked on ask_question — a Stop must end the
+  // wait at once, not after the 120 s question timeout.
+  cancelPendingQuestions(sessionId, undefined);
 }
 
 export function isTurnCancelled(sessionId?: string): boolean {
@@ -276,6 +279,8 @@ const cancelledJobTurns = new Set<string>();
 
 export function cancelJobTurn(jobId: string): void {
   if (jobId) addCappedFlag(cancelledJobTurns, jobId);
+  // A20-M20: wake a job turn parked on ask_question (see cancelTurn).
+  cancelPendingQuestions(undefined, jobId);
 }
 
 export function isJobTurnCancelled(jobId?: string): boolean {
@@ -1905,6 +1910,14 @@ async function executeToolWithLiveEvents(
   sendEvent: SseSendEvent,
   execCtx: ToolExecutionContext
 ): Promise<Record<string, unknown>> {
+  // A20-M20: the turn abort signal reaches tool execution — a tool
+  // call that starts after Stop returns a cancelled result instead of
+  // running (the batch loops also check before each call; this is the
+  // choke point for every other caller). Long in-flight calls keep
+  // their own isCancelled checks (browse_job poll, parallel build).
+  if (execCtx.isCancelled?.()) {
+    return { error: 'Turn stopped — you took over the browser.' };
+  }
   const argsObj = isRecord(callArgs) ? callArgs : {};
   // Phase 5 — per-task drive budget (browserTaskBudget.ts): a
   // browser-work task that spent its actions or its time stops cleanly
@@ -2138,6 +2151,11 @@ interface PendingQuestionEntry {
   /** Owner key of the pairing whose turn asked the question (S01 M-4,
    * R1): the answer route 403s any other pairing. */
   ownerKey: string;
+  /** A20-M20: the turn that asked — so cancelTurn/cancelJobTurn can
+   * wake exactly this turn's question without touching another
+   * pairing's pending question. */
+  sessionId?: string;
+  jobId?: string;
 }
 
 const pendingQuestionResolvers = new Map<string, PendingQuestionEntry>();
@@ -2163,6 +2181,30 @@ export function resolvePendingQuestion(
     notes: payload?.notes || '',
   });
   return true;
+}
+
+/** A20-M20: resolve every pending ask_question that belongs to the
+ * cancelled turn, so a turn parked on a question ends at once instead
+ * of hanging up to the 120 s timeout. Scoped by session/job — another
+ * pairing's question is never resolved by this turn's cancel. */
+function cancelPendingQuestions(sessionId?: string, jobId?: string): void {
+  for (const [questionId, entry] of [...pendingQuestionResolvers.entries()]) {
+    if ((sessionId && entry.sessionId === sessionId) || (jobId && entry.jobId === jobId)) {
+      clearTimeout(entry.timer);
+      pendingQuestionResolvers.delete(questionId);
+      entry.resolve({ answers: {}, skipped: true, notes: 'Turn stopped.' });
+    }
+  }
+}
+
+/** A20-M23: is there a question still waiting for an answer from this
+ * pairing's turn? The intent gate uses it as real mid-task state
+ * (a bare "ok" after the agent asked a question continues the build). */
+export function hasPendingQuestionForOwner(ownerKey: string): boolean {
+  for (const entry of pendingQuestionResolvers.values()) {
+    if (entry.ownerKey === ownerKey) return true;
+  }
+  return false;
 }
 
 function extractAndStripTextToolCalls(rawText: string): {
@@ -6474,7 +6516,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
                   resolve({ answers: {}, skipped: true, notes: 'Timed out waiting for response.' });
                 }
               }, 120000);
-              pendingQuestionResolvers.set(questionId, { resolve, timer, ownerKey: ownerKeyForPairing(req.pairingId ?? null) });
+              pendingQuestionResolvers.set(questionId, { resolve, timer, ownerKey: ownerKeyForPairing(req.pairingId ?? null), sessionId, jobId: req.jobId });
               res.once('close', () => {
                 if (pendingQuestionResolvers.delete(questionId)) {
                   clearTimeout(timer);
