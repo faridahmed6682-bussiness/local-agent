@@ -41,6 +41,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { chatOnce, cheapChain, codingChain } from './llmClient.ts';
+import { planSliceForPart } from './planFile.ts';
 import { listRouterKeys, type RouterKey, type RouterProvider } from '../router/keys.ts';
 import { keyFingerprint, leaseKey, releaseKey } from './keyState.ts';
 import { executeServerTool, type ToolExecutionContext } from './geminiService.ts';
@@ -667,6 +668,14 @@ export async function runParallelCoders(opts: {
   sendEvent?: (data: Record<string, unknown>) => void;
   isCancelled?: () => boolean;
   coderFn?: CoderFn;
+  /**
+   * Slice 8c (PLAN-AS-A-FILE): the full planner text. When present, each
+   * coder receives only its slice (planSliceForPart: shared architecture
+   * + its own part entry and files — never the full plan, never another
+   * part's files, never history). When absent (standalone use / tests),
+   * `architecture` is used as-is, exactly as before.
+   */
+  planText?: string;
   /** Lease holder for this run's coder keys — the holder the leases are
    * taken under at key-assignment time. Threaded from the assignment site
    * (tryRunParallelBuild); defaults to parallelBuildLeaseHolder(sessionId).
@@ -728,11 +737,18 @@ export async function runParallelCoders(opts: {
       });
     });
 
+    // Slice 8c: per-part architecture — the slice, not the full plan.
+    // Computed once here so the first attempt and the retry use the same
+    // slice for a part.
+    const partArchitectures = parts.map((part) =>
+      opts.planText ? planSliceForPart(opts.planText, part).architecture : opts.architecture,
+    );
+
     // Launch ALL workers together — this is the parallelism (not serial rounds).
     const settled = await Promise.allSettled(
       parts.map(async (part, i) => {
         const s = Date.now();
-        const userPrompt = coderUserPrompt(opts.task, opts.architecture, i, n, part);
+        const userPrompt = coderUserPrompt(opts.task, partArchitectures[i], i, n, part);
         const { text, model, usage } = await coderFn({
           system: CODER_SYSTEM,
           user: userPrompt,
@@ -1021,7 +1037,7 @@ export async function runParallelCoders(opts: {
           const hint = lastTextByPart[i] !== null
             ? diagnoseCoderOutput(lastTextByPart[i] ?? '', parts[i].files).hint
             : 'coder call failed';
-          const userPrompt = coderRetryPrompt(opts.task, opts.architecture, i, n, parts[i], hint);
+          const userPrompt = coderRetryPrompt(opts.task, partArchitectures[i], i, n, parts[i], hint);
           const { text, model, usage } = await coderFn({
             system: CODER_SYSTEM,
             user: userPrompt,
@@ -1199,6 +1215,7 @@ export async function tryRunParallelBuild(opts: {
   const result = await runParallelCoders({
     task: opts.task,
     architecture: opts.architecture || opts.planText.slice(0, 3000),
+    planText: opts.planText,
     parts: useParts,
     keys,
     sessionId: opts.sessionId,

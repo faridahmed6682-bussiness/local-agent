@@ -18,6 +18,7 @@ import { fetchAllowlisted, isSsrfRefusal, isPrivateOrReservedIp } from "./ssrfFe
 import { recordLesson } from "./lessons.ts";
 import { createJob } from "./jobs.ts";
 import { chatOnce, cheapChain } from "./llmClient.ts";
+import { persistPlanFiles } from "./planFile.ts";
 import { loadStore, saveStoreSoon, newId } from "./nexusStore.ts";
 import { addLlmStep, costTierOfModel, estimateTokens, type TurnUsage } from "./usage.ts";
 import { getServerAuthToken } from "../auth.ts";
@@ -2284,6 +2285,17 @@ export async function runOmoCoordinate(
         cachedTokens: usage?.cached_tokens,
         estimated: !usage, note: 'OmO planner (cheap chain)',
       });
+    }
+    // Slice 8c (PLAN-AS-A-FILE): persist PLAN.md + tasks.md in the
+    // session dir, so the plan file — not chat history — is the handoff
+    // to the coders. Best-effort: a persist failure never fails the turn.
+    // Sanity issues warn only; the reviewer + verify gates stay the
+    // enforcement for a bad plan.
+    if (planText && execCtx?.sessionId) {
+      const persisted = await persistPlanFiles(execCtx.sessionId, task, planText);
+      if (persisted && !persisted.sanity.ok) {
+        console.warn(`[OmO] plan sanity issues: ${persisted.sanity.issues.join('; ')}`);
+      }
     }
   } catch (e) {
     console.warn('OmO cheap planner call failed — falling back to static plan:', e);
