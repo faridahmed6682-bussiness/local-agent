@@ -43,8 +43,22 @@ const EXPLAIN_RE =
 const EXPLAIN_BN_RE =
   /(ব্যাখ্যা|বুঝিয়ে|বুঝিয়ে|কীভাবে কাজ করে|কিভাবে কাজ করে|কী জিনিস|কি জিনিস)/;
 
+// R1 F-01 (HIGH): BUILD_CHANGE_RE repeated the H34 unbounded-verb bug —
+// "explain what a list/test is" routed to the full 16-round agent loop
+// (proven live), and "account"/"credit"/"research"/"already" lost the
+// free local casual answer to a substring match. Two fixes, mirroring
+// TASK_VERBS: (1) English verbs are \b word-bounded, Bengali stays
+// substring (JS \b is ASCII-only); (2) the gate lists ONLY true
+// build/change verbs — the agent's workspace actions. Pure-topic /
+// general-knowledge verbs (search, find, look up, open, show, list, read,
+// count, compare, run, test, design) are NOT in this list: in an explain
+// question they are the TOPIC ("explain what a list/test/design is",
+// "explain how to read a book"), not work to do, so they must not block
+// the casual short-circuit. A bare "design a logo for me" (no explain)
+// still reaches TASK_VERBS and stays a task; "explain how to test my
+// code" still stays a task via OWN_CODE_RE.
 const BUILD_CHANGE_RE =
-  /(build|make|create|fix|repair|debug|deploy|publish|write|edit|change|update|add|remove|delete|generate|design|improve|refactor|move|rename|copy|convert|clone|import|export|push|install|upload|download|run|test|implement|modify|upgrade|compile|search|find|look\s*up|open|show|list|read|count|compare|বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর|ঠিক\s*করো|ঠিক\s*কর|খুঁজে|খোঁজো|দেখাও|দেখান|তালিকা|খোলো|খুলো|চালাও|চালু|ডিপ্লয়|আপলোড|ডাউনলোড|যোগ\s*করো|মুছে|সরাও|পরিবর্তন|লিখো|এডিট)/i;
+  /(\b(build|make|create|fix|repair|debug|deploy|publish|write|edit|change|update|add|remove|delete|generate|improve|refactor|move|rename|copy|convert|clone|import|export|push|install|upload|download|implement|modify|upgrade|compile)\b|বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর|ঠিক\s*করো|ঠিক\s*কর|খুঁজে|খোঁজো|দেখাও|দেখান|তালিকা|খোলো|খুলো|চালাও|চালু|ডিপ্লয়|আপলোড|ডাউনলোড|যোগ\s*করো|মুছে|সরাও|পরিবর্তন|লিখো|এডিট)/i;
 
 // Asking about the user's own code/files ("explain this code", "explain my
 // file") stays a task; asking what a thing is ("explain what a function
