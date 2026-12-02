@@ -432,11 +432,38 @@ await check('S02 H1: normalizeRepoRef unifies URL/SSH/bare forms', () => {
       listFetch([{ id: 'srv-dev', name: 'my-shop', type: 'static_site', repo: 'https://github.com/alice/my-shop', branch: 'dev' }]));
     assert.equal(r, null);
   });
-  await check('S02 H1: a listed service with NO repo falls back to name-only (legacy tolerance)', async () => {
-    const r = await findRenderServiceByName('k', 'my-shop', { repoUrl: 'https://github.com/alice/my-shop', branch: 'main' },
-      listFetch([{ id: 'srv-legacy', name: 'my-shop', type: 'static_site' }]));
-    assert.equal(r?.id, 'srv-legacy');
-  });
+  {
+    // L-R2-3 (R3): a listed service with NO repo field is verified with
+    // GET /v1/services/{id} before re-attaching — it no longer matches
+    // by name alone (that was the R1 H1 failure mode, previously kept as
+    // "legacy tolerance"). A GET that cannot confirm the repo is a miss.
+    const verifyFetch = (byId: Record<string, unknown>): typeof fetch => ((input: unknown) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url === 'https://api.render.com/v1/services?limit=100') {
+        return Promise.resolve(new Response(JSON.stringify([{ service: { id: 'srv-legacy', name: 'my-shop', type: 'static_site' } }]), { status: 200 }));
+      }
+      const m = url.match(/^https:\/\/api\.render\.com\/v1\/services\/([^/]+)$/);
+      if (m && byId[m[1]]) {
+        return Promise.resolve(new Response(JSON.stringify({ service: byId[m[1]] }), { status: 200 }));
+      }
+      return Promise.resolve(new Response(JSON.stringify({ message: 'not found' }), { status: 404 }));
+    }) as typeof fetch;
+    await check('L-R2-3: a listed service with NO repo re-attaches when GET confirms the repo', async () => {
+      const r = await findRenderServiceByName('k', 'my-shop', { repoUrl: 'https://github.com/alice/my-shop', branch: 'main' },
+        verifyFetch({ 'srv-legacy': { id: 'srv-legacy', name: 'my-shop', type: 'static_site', repo: 'https://github.com/alice/my-shop', branch: 'main' } }));
+      assert.equal(r?.id, 'srv-legacy');
+    });
+    await check('L-R2-3: a listed service with NO repo does NOT re-attach when GET shows a different repo', async () => {
+      const r = await findRenderServiceByName('k', 'my-shop', { repoUrl: 'https://github.com/alice/my-shop', branch: 'main' },
+        verifyFetch({ 'srv-legacy': { id: 'srv-legacy', name: 'my-shop', type: 'static_site', repo: 'https://github.com/bob/my-shop', branch: 'main' } }));
+      assert.equal(r, null);
+    });
+    await check('L-R2-3: a listed service with NO repo does NOT re-attach when GET cannot confirm any repo', async () => {
+      const r = await findRenderServiceByName('k', 'my-shop', { repoUrl: 'https://github.com/alice/my-shop', branch: 'main' },
+        verifyFetch({ 'srv-legacy': { id: 'srv-legacy', name: 'my-shop', type: 'static_site' } }));
+      assert.equal(r, null);
+    });
+  }
 }
 
 // ---------------------------------------------------------------- (g) S02 M2

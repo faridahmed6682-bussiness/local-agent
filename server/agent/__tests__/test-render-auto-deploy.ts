@@ -417,16 +417,24 @@ try {
     );
   });
 
-  await check('getOwnerId: RENDER_OWNER_ID env still wins without calling /owners', async () => {
-    setEnv('RENDER_OWNER_ID', 'own-env-1');
-    let called = false;
-    const spyFetch = (): Promise<Response> => {
-      called = true;
-      return Promise.resolve(jsonResponse(200, []));
-    };
-    const id = await getOwnerId(TEST_API_KEY, spyFetch);
-    assert.strictEqual(id, 'own-env-1');
-    assert.strictEqual(called, false, '/owners must not be called when the env var is set');
+  await check('getOwnerId: RENDER_OWNER_ID env is verified against /owners (R3-L3)', async () => {
+    // A user-type id in the list is accepted — but /owners IS called now
+    // to verify it (the old code returned the env value unchecked, so a
+    // team id silently defeated the user-workspace guard).
+    setEnv('RENDER_OWNER_ID', 'own-1');
+    const ownersBefore = renderCalls.filter((c) => c.url === 'https://api.render.com/v1/owners').length;
+    const id = await getOwnerId(TEST_API_KEY, globalThis.fetch);
+    assert.strictEqual(id, 'own-1');
+    assert.ok(
+      renderCalls.filter((c) => c.url === 'https://api.render.com/v1/owners').length > ownersBefore,
+      '/owners must be called to verify the env id (R3-L3)',
+    );
+    // A team id is refused.
+    setEnv('RENDER_OWNER_ID', 'tea-9');
+    await assert.rejects(() => getOwnerId(TEST_API_KEY, globalThis.fetch), /not a user workspace/);
+    // An id that is not in the list at all is refused too.
+    setEnv('RENDER_OWNER_ID', 'own-unknown');
+    await assert.rejects(() => getOwnerId(TEST_API_KEY, globalThis.fetch), /was not found/);
     setEnv('RENDER_OWNER_ID', undefined);
   });
 

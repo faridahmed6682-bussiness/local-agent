@@ -381,7 +381,10 @@ function createCalls(): RecordedCall[] {
 await check('M-R2-3: deriveRenderServiceNames qualifies with the owner, branch suffix as before', () => {
   assert.deepEqual(deriveRenderServiceNames('alice', 'my-shop', 'main'), { name: 'alice-my-shop', legacyName: 'my-shop' });
   assert.deepEqual(deriveRenderServiceNames('alice', 'my-shop', 'dev'), { name: 'alice-my-shop-dev', legacyName: 'my-shop-dev' });
-  assert.deepEqual(deriveRenderServiceNames('Alice_Org', 'My Shop!', 'main'), { name: 'Alice-Org-My-Shop-', legacyName: 'My-Shop-' });
+  // R3-L2: names are lowercased — `Alice_Org` / `My Shop!` derive the
+  // same name as `alice_org` / `my shop!`, so a re-attach cannot miss
+  // on owner/repo case alone.
+  assert.deepEqual(deriveRenderServiceNames('Alice_Org', 'My Shop!', 'main'), { name: 'alice-org-my-shop-', legacyName: 'my-shop-' });
   assert.deepEqual(deriveRenderServiceNames('', 'my-shop', 'main'), { name: 'my-shop', legacyName: 'my-shop' });
 });
 
