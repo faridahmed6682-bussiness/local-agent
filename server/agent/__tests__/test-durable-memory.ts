@@ -139,7 +139,16 @@ async function main(): Promise<void> {
     await dm.upsertCloudMessage('c1', { id: 'm1', text: 'hi', role: 'USER', createdAtMs: 1 });
   });
   await checkAsync('syncDown() resolves with all-zero counts', async () => {
-    assert.deepEqual(await dm.syncDown(), { conversations: 0, messages: 0, facts: 0, skipped: 0 });
+    // H37: the zero result also reports zero local-only messages
+    // preserved / dropped by the union merge.
+    assert.deepEqual(await dm.syncDown(), {
+      conversations: 0,
+      messages: 0,
+      facts: 0,
+      skipped: 0,
+      messagesPreserved: 0,
+      messagesDropped: 0,
+    });
   });
   await checkAsync('syncUp() resolves with all-zero counts', async () => {
     assert.deepEqual(await dm.syncUp(), { conversations: 0, messages: 0, facts: 0 });
