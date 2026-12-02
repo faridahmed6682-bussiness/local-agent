@@ -243,9 +243,10 @@ export async function checkRenderService(
  * R2-H11: list Render services (GET /v1/services) so a deploy can
  * re-attach to a service created by an earlier deploy whose record was
  * lost (create-before-store orphan, data/ wiped on a redeploy). The list
- * response is an array of { service: {...} } records (some SDKs surface
- * the service object directly — both shapes are accepted). Only the
- * fields the caller needs are kept.
+ * response is a top-level array of { cursor, service } pairs (Render's
+ * pagination doc: the cursor is a sibling of the service, not a member
+ * of it; some SDKs surface the service object directly — both shapes
+ * are accepted). Only the fields the caller needs are kept.
  */
 export interface RenderListedService {
   id: string;
@@ -294,7 +295,19 @@ export async function listRenderServices(
         branch: stringField(service, 'branch'),
       });
     }
-    const next = isRecord(body) ? stringField(body, 'cursor') : undefined;
+    // R2 S02 M-R2-1: the R1 L1 fix read the next-page cursor from
+    // `body.cursor`, but Render's list responses are a TOP-LEVEL ARRAY
+    // of { cursor, service } pairs — the cursor is a per-item SIBLING
+    // of the service, never a member of the body — so it was always
+    // undefined and pagination never advanced past page 1. Take the
+    // cursor from the LAST item of the page (Render's pagination doc:
+    // the next page uses "the cursor of the last resource returned in
+    // the previous response"). The `body.cursor` read survives only
+    // for the hypothetical { items, cursor } record shape.
+    const lastItem = items.length > 0 ? items[items.length - 1] : undefined;
+    const next =
+      stringField(lastItem, 'cursor') ??
+      (!Array.isArray(body) && isRecord(body) ? stringField(body, 'cursor') : undefined);
     if (!next) break;
     cursor = next;
   }
@@ -306,7 +319,10 @@ export async function listRenderServices(
  * and `alice/shop` all mean the same repo. Case-insensitive; a
  * trailing `.git` or `/` is ignored. */
 export function normalizeRepoRef(value: string): string {
-  const v = value.trim().toLowerCase().replace(/\.git$/, '').replace(/\/+$/, '');
+  // R2 S02 L-R2-1: strip trailing slashes BEFORE '.git' — the old
+  // order left 'https://github.com/alice/shop.git/' as 'alice/shop.git'
+  // (a re-attach mismatch for the same repo).
+  const v = value.trim().toLowerCase().replace(/\/+$/, '').replace(/\.git$/, '');
   const ssh = v.match(/^git@[^:]+:(.+)$/);
   if (ssh) return ssh[1];
   const url = v.match(/^https?:\/\/[^/]+\/(.+)$/);
@@ -322,15 +338,21 @@ export function normalizeRepoRef(value: string): string {
  * static_site + the linked repo (normalised: scheme/host, trailing
  * .git and case are ignored) + the branch when the caller provides
  * one and the listed service carries one. Anything else (list failure,
- * no match) returns null and the caller creates a fresh service. */
+ * no match) returns null and the caller creates a fresh service.
+ *
+ * `name` may be a list of candidate names, tried in order with a
+ * SINGLE list fetch: the caller passes the current (owner-qualified)
+ * name first and the legacy unqualified name second (R2 S02 M-R2-3),
+ * so services created before owner-qualification still re-attach. */
 export async function findRenderServiceByName(
   apiKey: string,
-  name: string,
+  name: string | string[],
   optsOrFetch?: RenderFetch | { repoUrl?: string; branch?: string },
   fetchFnArg?: RenderFetch,
 ): Promise<{ id: string; url?: string } | null> {
   const opts = typeof optsOrFetch === 'function' ? undefined : optsOrFetch;
   const fetchFn = typeof optsOrFetch === 'function' ? optsOrFetch : (fetchFnArg ?? globalThis.fetch);
+  const names = Array.isArray(name) ? name : [name];
   let services: RenderListedService[];
   try {
     services = await listRenderServices(apiKey, fetchFn);
@@ -339,17 +361,20 @@ export async function findRenderServiceByName(
   }
   const wantedRepo = opts?.repoUrl ? normalizeRepoRef(opts.repoUrl) : undefined;
   const wantedBranch = opts?.branch;
-  const match = services.find((s) => {
-    if (s.name !== name) return false;
-    if (s.type !== undefined && s.type !== 'static_site') return false;
-    // R1 S02 H1: a listed service that carries a repo for a DIFFERENT
-    // repo is never matched — the caller creates fresh instead. A
-    // listed service with NO repo field (older API responses / stubs)
-    // falls back to name-only matching; that residual is documented,
-    // not hidden.
-    if (wantedRepo && s.repo && normalizeRepoRef(s.repo) !== wantedRepo) return false;
-    if (wantedBranch && s.branch && s.branch !== wantedBranch) return false;
-    return true;
-  });
-  return match ? { id: match.id, url: match.url } : null;
+  for (const candidate of names) {
+    const match = services.find((s) => {
+      if (s.name !== candidate) return false;
+      if (s.type !== undefined && s.type !== 'static_site') return false;
+      // R1 S02 H1: a listed service that carries a repo for a DIFFERENT
+      // repo is never matched — the caller creates fresh instead. A
+      // listed service with NO repo field (older API responses / stubs)
+      // falls back to name-only matching; that residual is documented,
+      // not hidden.
+      if (wantedRepo && s.repo && normalizeRepoRef(s.repo) !== wantedRepo) return false;
+      if (wantedBranch && s.branch && s.branch !== wantedBranch) return false;
+      return true;
+    });
+    if (match) return { id: match.id, url: match.url };
+  }
+  return null;
 }
