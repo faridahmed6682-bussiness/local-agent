@@ -318,6 +318,34 @@ async function deleteTokenFromFirestore(pairingId: string | null): Promise<void>
   }
 }
 
+/** Read the `x-oauth-scopes` header off an Octokit response (a plain
+ * object or a Headers instance), case-insensitively. Null when the
+ * header is absent or empty. */
+function oauthScopesFromHeaders(headers: unknown): string[] | null {
+  if (!headers || typeof headers !== 'object') return null;
+  let raw: unknown;
+  if (typeof (headers as Headers).get === 'function') {
+    raw = (headers as Headers).get('x-oauth-scopes');
+  } else {
+    for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
+      if (k.toLowerCase() === 'x-oauth-scopes') { raw = v; break; }
+    }
+  }
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  return raw.split(',').map((s) => s.trim()).filter(Boolean);
+}
+
+/** L-R2-9: does this token carry the `repo` scope the push needs?
+ * true (has it), false (provably lacks it), null (cannot tell —
+ * fine-grained PATs and installation tokens do not expose scopes
+ * through this header, so they are accepted here and fail loudly at
+ * push time if they really lack access). */
+function tokenRepoScope(headers: unknown): boolean | null {
+  const scopes = oauthScopesFromHeaders(headers);
+  if (scopes === null) return null;
+  return scopes.includes('repo');
+}
+
 // ---------------------------------------------------------------------------
 // Store / read / delete
 // ---------------------------------------------------------------------------
@@ -329,7 +357,15 @@ export async function storeGitHubToken(
 ): Promise<GitHubConnectionMeta> {
   const pairing = normalizePairingId(pairingId ?? null);
   const octokit = new Octokit({ auth: token });
-  const { data: user } = await octokit.rest.users.getAuthenticated();
+  const userRes = await octokit.rest.users.getAuthenticated();
+  const user = userRes.data;
+  // L-R2-9: validate the `repo` scope at connect time, not mid-deploy.
+  // A token with read-only / wrong scopes used to store as "connected"
+  // and only fail later as a push error. The OAuth flow always requests
+  // `scope: 'repo'`, so this bites the PAT path.
+  if (tokenRepoScope(userRes.headers) === false) {
+    throw new Error('This GitHub token does not have the `repo` scope — pushing needs it. Reconnect with a token that has repo scope (a PAT needs the repo checkbox ticked).');
+  }
   const meta: GitHubConnectionMeta = {
     source,
     login: user.login,
@@ -420,6 +456,12 @@ export async function deleteStoredGitHubToken(pairingId?: string | null): Promis
 export async function getGitHubToken(pairingId?: string | null): Promise<{ token: string; source: GitHubTokenSource } | null> {
   const stored = await readStoredGitHubToken(pairingId ?? null);
   if (stored) return { token: stored.token, source: stored.meta.source };
+  // L-R2-10: the GITHUB_TOKEN env var is the LEGACY owner's fallback
+  // only — a pairing with no stored token used to silently push with the
+  // owner's env token, and /api/github/status reported that pairing as
+  // connected under the owner's login. Per-pairing isolation holds only
+  // when a pairing's token is its own.
+  if (normalizePairingId(pairingId ?? null) !== null) return null;
   const envToken = process.env.GITHUB_TOKEN;
   if (envToken) return { token: envToken, source: 'env' };
   return null;
@@ -444,11 +486,22 @@ export async function getGitHubConnection(pairingId?: string | null): Promise<
   if (lastTokenReadError) {
     return { connected: false, error: lastTokenReadError };
   }
+  // L-R2-10: the env fallback is legacy-only (see getGitHubToken) — a
+  // pairing with no stored token is not connected, even when the owner
+  // has GITHUB_TOKEN set.
+  if (normalizePairingId(pairingId ?? null) !== null) return { connected: false };
   const envToken = process.env.GITHUB_TOKEN;
   if (envToken) {
     try {
       const octokit = new Octokit({ auth: envToken });
-      const { data: user } = await octokit.rest.users.getAuthenticated();
+      const userRes = await octokit.rest.users.getAuthenticated();
+      const user = userRes.data;
+      // L-R2-9 (env path): an env token without `repo` scope is not a
+      // usable connection for deploys — say so instead of reporting
+      // connected and failing at push time.
+      if (tokenRepoScope(userRes.headers) === false) {
+        return { connected: false, error: 'The GITHUB_TOKEN env token does not have the `repo` scope — deploys need it. Replace it with a token that has repo scope.' };
+      }
       return { connected: true, source: 'env', login: user.login, avatarUrl: user.avatar_url };
     } catch {
       return { connected: false };
@@ -473,6 +526,13 @@ export function isOAuthConfigured(): boolean {
  * the three. The Host header is used ONLY to build this absolute URL,
  * never for anything else. Localhost hosts get http://, anything else
  * gets https://.
+ *
+ * L-R2-12: with no APP_URL / RENDER_EXTERNAL_URL configured, a REMOTE
+ * Host header is NOT trusted — a spoofed Host steers the post-OAuth
+ * redirect (with the `?github=connected|error=` marker) to an attacker
+ * host. The OAuth start is refused with a configuration error instead.
+ * Localhost stays usable for local development, and a missing host
+ * still falls back to Origin / a relative URL (same-origin, unsteerable).
  */
 export function getOAuthCallbackUrl(reqOrigin: string, reqHost?: string): string {
   const appUrl = (process.env.APP_URL || '').replace(/\/$/, '');
@@ -481,8 +541,11 @@ export function getOAuthCallbackUrl(reqOrigin: string, reqHost?: string): string
   if (renderUrl) return `${renderUrl}/api/github/oauth/callback`;
   const host = (reqHost || '').trim();
   if (host) {
-    const scheme = host.startsWith('localhost') || host.startsWith('127.0.0.1') ? 'http' : 'https';
-    return `${scheme}://${host}/api/github/oauth/callback`;
+    const isLocal = host.startsWith('localhost') || host.startsWith('127.0.0.1');
+    if (!isLocal) {
+      throw new Error('GitHub OAuth is not configured: set APP_URL (or RENDER_EXTERNAL_URL) to this site\'s public URL so the OAuth callback URL is fixed instead of trusting the request Host header.');
+    }
+    return `http://${host}/api/github/oauth/callback`;
   }
   const origin = (reqOrigin || '').replace(/\/$/, '');
   if (/^https?:\/\//i.test(origin)) return `${origin}/api/github/oauth/callback`;
@@ -544,20 +607,32 @@ function pruneOAuthStates(): void {
   }
 }
 
+/** Serialises persistOAuthStates calls (L-R2-11): two concurrent
+ * persists used to share one pid-only temp path, so interleaved writes
+ * could leave a torn github-oauth-states.json and the next load started
+ * empty (a user mid-OAuth got `invalid_state` and had to re-click
+ * Connect). Each persist now writes its own unique temp file, and
+ * persists run one at a time so the last write always holds the full
+ * current map — no torn file, no lost state. */
+let persistOAuthStatesQueue: Promise<void> = Promise.resolve();
 async function persistOAuthStates(): Promise<void> {
-  try {
-    await fs.mkdir(DATA_DIR, { recursive: true });
-    const obj: Record<string, OAuthStateRecord> = {};
-    const now = Date.now();
-    for (const [s, rec] of oauthStates) {
-      if (rec.expiry > now) obj[s] = rec;
+  const run = persistOAuthStatesQueue.then(async () => {
+    try {
+      await fs.mkdir(DATA_DIR, { recursive: true });
+      const obj: Record<string, OAuthStateRecord> = {};
+      const now = Date.now();
+      for (const [s, rec] of oauthStates) {
+        if (rec.expiry > now) obj[s] = rec;
+      }
+      const tmp = `${STATES_FILE}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
+      await fs.writeFile(tmp, JSON.stringify(obj), 'utf-8');
+      await fs.rename(tmp, STATES_FILE);
+    } catch (e) {
+      console.error('[github-auth] Failed to persist OAuth states:', e);
     }
-    const tmp = `${STATES_FILE}.tmp-${String(process.pid)}`;
-    await fs.writeFile(tmp, JSON.stringify(obj), 'utf-8');
-    await fs.rename(tmp, STATES_FILE);
-  } catch (e) {
-    console.error('[github-auth] Failed to persist OAuth states:', e);
-  }
+  });
+  persistOAuthStatesQueue = run.catch(() => undefined);
+  await run;
 }
 
 export async function newOAuthState(pairingId?: string | null): Promise<string> {

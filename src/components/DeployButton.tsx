@@ -138,6 +138,17 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
     const tick = async () => {
       try {
         const r = await fetch(`/api/deploy/${jobId}`);
+        // L-R2-4: the steady-state tick never checked r.ok — if the
+        // server restarted mid-poll, the 404 body
+        // ({ error: 'Deploy job not found.' }) parsed as JSON, j.stage
+        // was undefined (never terminal), and the 2 s interval ran
+        // forever with the modal stuck on a blank stage. Stop polling
+        // and say so, like resumeJobPoll already does on reopen.
+        if (!r.ok) {
+          if (timer.current) clearInterval(timer.current);
+          setError('Deploy status was lost (the server may have restarted) — press Deploy again.');
+          return;
+        }
         const j = (await r.json()) as DeployJob;
         setJob(j);
         rememberLiveUrl(j.liveUrl);
@@ -183,7 +194,11 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
       });
       const data = (await res.json()) as DeployStartResponse;
       if (!res.ok) throw new Error(data.error || 'Deploy failed to start');
+      // L-R2-4: the post-start fetch had the same unchecked shape as the
+      // tick — a non-OK status here used to parse an error body as a job
+      // and leave the modal on a blank stage.
       const r = await fetch(`/api/deploy/${data.jobId}`);
+      if (!r.ok) throw new Error('Deploy started but its status could not be read — press Deploy again to check.');
       const j = (await r.json()) as DeployJob;
       setJob(j);
       rememberLiveUrl(j.liveUrl);

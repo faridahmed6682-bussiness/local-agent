@@ -84,12 +84,15 @@ async function renderRequest(
 
 /**
  * Workspace (owner) id for the API key: GET /v1/owners, first user owner.
- * Falls back to RENDER_OWNER_ID env var — callers that already know the
- * owner id can set it and skip this call.
+ * RENDER_OWNER_ID may pin the workspace — but it is VERIFIED against
+ * /owners (R3-L3): the old code returned the env value unchecked, so a
+ * team workspace id (tea-…) or a stale id from another account silently
+ * defeated the user-workspace guard below and deployed into that
+ * workspace. An env id that is not a `user`-type owner in this key's
+ * list now fails loudly instead.
  */
 export async function getOwnerId(apiKey: string, fetchFn: RenderFetch = globalThis.fetch): Promise<string> {
   const envOwner = (process.env.RENDER_OWNER_ID || '').trim();
-  if (envOwner) return envOwner;
   const body = await renderRequest(apiKey, '/owners', { method: 'GET' }, fetchFn);
   // Real shape (Render OpenAPI / Pulumi SDK): GET /v1/owners returns a
   // TOP-LEVEL ARRAY of { owner: { id, type, ... }, cursor } — there is no
@@ -105,6 +108,17 @@ export async function getOwnerId(apiKey: string, fetchFn: RenderFetch = globalTh
   const owners = items
     .map((item) => (isRecord(item) ? item.owner : undefined))
     .filter((o): o is Record<string, unknown> => isRecord(o));
+  if (envOwner) {
+    // R3-L3: verify the pinned id instead of returning it unchecked.
+    const pinned = owners.find((o) => stringField(o, 'id') === envOwner);
+    if (!pinned) {
+      throw new Error(`RENDER_OWNER_ID "${envOwner}" was not found among the workspaces for this Render API key — check the id or unset it to use the user workspace.`);
+    }
+    if (stringField(pinned, 'type') !== 'user') {
+      throw new Error(`RENDER_OWNER_ID "${envOwner}" is a ${stringField(pinned, 'type') || 'non-user'} workspace, not a user workspace — deploys must go to a user workspace. Unset it or set it to a user workspace id.`);
+    }
+    return envOwner;
+  }
   const userOwner = owners.find((o) => stringField(o, 'type') === 'user');
   const id = userOwner ? stringField(userOwner, 'id') : undefined;
   if (id) return id;
@@ -216,7 +230,7 @@ export async function checkRenderService(
   apiKey: string,
   serviceId: string,
   fetchFn: RenderFetch = globalThis.fetch,
-): Promise<{ state: 'exists' | 'missing' | 'unknown'; service?: RenderService; name?: string }> {
+): Promise<{ state: 'exists' | 'missing' | 'unknown'; service?: RenderService; name?: string; repo?: string; branch?: string }> {
   let res: Response;
   try {
     res = await fetchFn(`${RENDER_API_BASE}/services/${encodeURIComponent(serviceId)}`, {
@@ -236,6 +250,11 @@ export async function checkRenderService(
     state: 'exists',
     service: { id: stringField(service, 'id') || serviceId, url: stringField(details, 'url') },
     name: stringField(service, 'name'),
+    // L-R2-2: the reuse path must be able to re-validate the stored
+    // record against the service's actual repo/branch — a poisoned
+    // record used to be trusted on existence alone.
+    repo: stringField(service, 'repo'),
+    branch: stringField(service, 'branch'),
   };
 }
 
@@ -362,19 +381,31 @@ export async function findRenderServiceByName(
   const wantedRepo = opts?.repoUrl ? normalizeRepoRef(opts.repoUrl) : undefined;
   const wantedBranch = opts?.branch;
   for (const candidate of names) {
-    const match = services.find((s) => {
-      if (s.name !== candidate) return false;
-      if (s.type !== undefined && s.type !== 'static_site') return false;
+    for (const s of services) {
+      // R3-L2: Render service names are matched case-insensitively —
+      // repo identity is case-insensitive while the old exact compare
+      // missed a re-attach on owner/repo case alone.
+      if ((s.name ?? '').toLowerCase() !== candidate.toLowerCase()) continue;
+      if (s.type !== undefined && s.type !== 'static_site') continue;
       // R1 S02 H1: a listed service that carries a repo for a DIFFERENT
-      // repo is never matched — the caller creates fresh instead. A
-      // listed service with NO repo field (older API responses / stubs)
-      // falls back to name-only matching; that residual is documented,
-      // not hidden.
-      if (wantedRepo && s.repo && normalizeRepoRef(s.repo) !== wantedRepo) return false;
-      if (wantedBranch && s.branch && s.branch !== wantedBranch) return false;
-      return true;
-    });
-    if (match) return { id: match.id, url: match.url };
+      // repo is never matched — the caller creates fresh instead.
+      if (wantedRepo && s.repo && normalizeRepoRef(s.repo) !== wantedRepo) continue;
+      if (wantedBranch && s.branch && s.branch !== wantedBranch) continue;
+      // L-R2-3: a listed service with NO repo field must NOT fall back
+      // to name-only matching (that was the R1 H1 failure mode, kept as
+      // "legacy tolerance"). When the wanted repo is known, verify the
+      // candidate with GET /v1/services/{id} first and re-attach only
+      // when the check confirms the repo (and branch, when it reports
+      // one). A check that cannot confirm the repo is a miss, not a
+      // match — the caller creates fresh instead.
+      if (wantedRepo && !s.repo) {
+        const check = await checkRenderService(apiKey, s.id, fetchFn);
+        if (check.state !== 'exists') continue;
+        if (!check.repo || normalizeRepoRef(check.repo) !== wantedRepo) continue;
+        if (wantedBranch && check.branch && check.branch !== wantedBranch) continue;
+      }
+      return { id: s.id, url: s.url };
+    }
   }
   return null;
 }

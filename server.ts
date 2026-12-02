@@ -2778,7 +2778,14 @@ service cloud.firestore {
 
   // ---- GitHub one-click connect (OAuth App or PAT fallback) ------------
   app.get('/api/github/oauth/config', (req, res) => {
-    res.json({ configured: isOAuthConfigured(), callbackUrl: getOAuthCallbackUrl(req.headers.origin || '', req.headers.host) });
+    // L-R2-12: getOAuthCallbackUrl throws when no APP_URL /
+    // RENDER_EXTERNAL_URL is set and the Host is remote — surface that
+    // as a configuration error instead of crashing the handler.
+    try {
+      res.json({ configured: isOAuthConfigured(), callbackUrl: getOAuthCallbackUrl(req.headers.origin || '', req.headers.host) });
+    } catch (err: unknown) {
+      res.status(500).json({ error: errMsg(err) });
+    }
   });
   app.get('/api/github/oauth/start', toAsyncHandler(async (req, res) => {
     if (!isOAuthConfigured()) return res.status(400).json({ error: 'GitHub OAuth App is not configured (GITHUB_OAUTH_CLIENT_ID / GITHUB_OAUTH_CLIENT_SECRET). Use the PAT fallback instead.' });
