@@ -90,7 +90,7 @@ export function resolveTrapTarget(
 }
 
 // Stack of currently open modals, bottom → top. Only the topmost entry
-// may act on Escape (R3 S05 F6).
+// may act on Escape (R3 S05 F6) or trap Tab (R4 S05 M1).
 interface OpenModalEntry {
   close: () => void;
 }
@@ -137,7 +137,13 @@ export function useModalKeyboard(
     const onKeyDown = (e: KeyboardEvent) => {
       // R3 S05 F1: focus trap — Tab / Shift+Tab cycles within the dialog
       // instead of escaping into the page behind the backdrop.
+      // R4 S05 M1: the R3 S05 F6 topmost-only guard was Escape-only, so
+      // every stacked modal's Tab listener ran, bottom-first — a Tab
+      // press inside the top dialog jumped to its first element instead
+      // of advancing. Only the topmost modal traps Tab now, mirroring
+      // the Escape branch below.
       if (e.key === 'Tab') {
+        if (openModals[openModals.length - 1] !== entry) return;
         const dlg = dialogRef.current;
         if (!dlg) return;
         const focusables = collectFocusable(dlg);

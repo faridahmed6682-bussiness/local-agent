@@ -1449,6 +1449,10 @@ export default function App() {
         <SecretsModal
           isOpen={showSecretsModal}
           onClose={() => { setShowSecretsModal(false); }}
+          // R4 S05 L3: coding/general branch — the App header (and its
+          // Settings button) is not mounted here, so the More button
+          // goes first: the first fallback must be a mounted element.
+          fallbackFocusSelector={['[aria-label="More actions"]', '[aria-label="Settings (সেটিংস: এপিআই সিক্রেটস ও গিটহাব)"]']}
           onKeysUpdated={() => {
             const keys = getLocalKeys();
             setActiveKeysCount(keys.filter(k => k.isActive).length);
@@ -2457,6 +2461,9 @@ export default function App() {
       <SecretsModal
         isOpen={showSecretsModal}
         onClose={() => { setShowSecretsModal(false); }}
+        // R4 S05 L3: fallback image/search branch — the header Settings
+        // button IS mounted here, so it stays first (the default order).
+        fallbackFocusSelector={['[aria-label="Settings (সেটিংস: এপিআই সিক্রেটস ও গিটহাব)"]', '[aria-label="More actions"]']}
         onKeysUpdated={() => {
           const keys = getLocalKeys();
           setActiveKeysCount(keys.filter(k => k.isActive).length);

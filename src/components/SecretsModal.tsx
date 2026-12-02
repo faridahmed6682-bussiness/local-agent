@@ -35,6 +35,14 @@ interface SecretsModalProps {
   isOpen: boolean;
   onClose: () => void;
   onKeysUpdated?: () => void;
+  /** R4 S05 L3: focus-return fallback order, per mode. The hook tries
+   * these in order and takes the first that resolves to a laid-out
+   * element, so the FIRST entry must be a mounted element in the
+   * mode Secrets was opened from. Default (fallback image/search
+   * mode): the header Settings button, then the phone More button.
+   * The coding/general branch passes More-first, because the App
+   * header (and its Settings button) is not mounted there. */
+  fallbackFocusSelector?: string | string[];
 }
 
 // ---- Unknown-JSON narrowing helpers --------------------------------------
@@ -177,7 +185,7 @@ async function postTestKey(payload: Record<string, unknown>): Promise<{ res: Res
   return doPost();
 }
 
-export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onKeysUpdated }) => {
+export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onKeysUpdated, fallbackFocusSelector }) => {
   const [keys, setKeys] = useState<KeyConfig[]>([]);
   const [newKeyName, setNewKeyName] = useState('');
   const [newApiKey, setNewApiKey] = useState('');
@@ -310,8 +318,14 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   // (that row button unmounts with Settings in the same commit), else
   // the phone More button when opened from the CoderView key-pool
   // button, which lives inside the More menu below sm.
+  // R4 S05 L3: the order is per-mode (see the prop comment) — the
+  // Settings button is only mounted in the fallback image/search
+  // branch, so in coding/general mode it must NOT be first: the hook
+  // would waste its first lookup on an element that can never resolve
+  // there. The caller passes the order for its branch; the default
+  // below is the fallback-branch order.
   const { dialogRef } = useModalKeyboard(isOpen, onClose, {
-    fallbackFocusSelector: [
+    fallbackFocusSelector: fallbackFocusSelector ?? [
       '[aria-label="Settings (সেটিংস: এপিআই সিক্রেটস ও গিটহাব)"]',
       '[aria-label="More actions"]',
     ],
@@ -477,8 +491,8 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in">
-      <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={-1} className="w-full max-w-2xl bg-[#0b1329] border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+    <div className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in" onClick={onClose}>
+      <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={-1} onClick={(e) => { e.stopPropagation(); }} className="w-full max-w-2xl bg-[#0b1329] border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
