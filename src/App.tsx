@@ -304,6 +304,18 @@ export default function App() {
   const [liveCallMode, setLiveCallMode] = useState(false);
   const [liveCallActive, setLiveCallActive] = useState(false);
   const liveCallControlRef = useRef<{ end: () => void } | null>(null);
+  // R1 S05 L3 — PWA update feedback: the service worker auto-updates
+  // silently (registerSW autoUpdate lives in main.tsx), so when a new
+  // worker takes control offer a reload instead of saying nothing.
+  const [swUpdateAvailable, setSwUpdateAvailable] = useState(false);
+  useEffect(() => {
+    // Only when a worker already controls the page (i.e. not the first
+    // install) — a controllerchange then means a NEW version arrived.
+    if (!('serviceWorker' in navigator) || !navigator.serviceWorker.controller) return;
+    const onControllerChange = () => { setSwUpdateAvailable(true); };
+    navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
+    return () => { navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange); };
+  }, []);
   const [dashboardOpen, setDashboardOpen] = useState(false);
   // Mini live-browser panel in the Image/Search fallback view (bug 9):
   // LiveBrowserPanel only lived in CoderView, so a live session opened
@@ -1366,6 +1378,17 @@ export default function App() {
           onActiveLiveBrowserTabChange={setActiveLiveBrowserTabId}
           onStopTurn={stopCurrentTurn}
           isBackgroundJobRunning={runningJob !== null}
+          // R1 S05 H2 — live voice call in the main (General/Coding) UI:
+          // same state/callbacks as the fallback view's VoiceCall mount
+          // below; only one mounts at a time, by mode.
+          liveCallMode={liveCallMode}
+          onLiveCallModeChange={setLiveCallMode}
+          liveCallActive={liveCallActive}
+          onLiveCallActiveChange={setLiveCallActive}
+          liveCallControlRef={liveCallControlRef}
+          onLiveCallUserTurn={(text) => { appendVoiceTurn('user', text); }}
+          onLiveCallAssistantTurn={(text) => { appendVoiceTurn('model', text); }}
+          liveCallDisabled={cooldown > 0}
           // Step 12 (P1): the preview iframe renders currentSessionHtml via
           // srcDoc, so a disk-only save would never show in preview — sync
           // the in-memory copy when the edited artifact is an index.html
@@ -1447,17 +1470,29 @@ export default function App() {
 
         {dashboardModal}
 
+        {/* R1 S05 L3 — a new service-worker version arrived: offer a
+            reload instead of silently swapping the app underneath. */}
+        {swUpdateAvailable && (
+          <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[90] flex items-center gap-3 px-4 py-2.5 bg-indigo-600 text-white text-xs font-semibold rounded-2xl shadow-2xl max-w-[calc(100vw-32px)]">
+            <span>নতুন ভার্সন এসেছে — রিলোড করলে আপডেট হবে।</span>
+            <button onClick={() => window.location.reload()} className="px-2.5 py-1 bg-white text-indigo-700 rounded-lg font-bold flex-shrink-0 cursor-pointer" aria-label="Reload to update the app">Reload</button>
+            <button onClick={() => { setSwUpdateAvailable(false); }} className="text-white/80 hover:text-white font-bold flex-shrink-0 cursor-pointer" aria-label="Dismiss update notice">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
         <OfflineIndicator />
       </>
     );
   }
 
   return (
-    <div className="flex h-screen bg-[#020617] text-slate-200 font-sans overflow-hidden">
-      {/* Main Chat Area */}
+    <div className="relative flex h-screen bg-[#020617] text-slate-200 font-sans overflow-hidden">
+      {/* Main Chat Area — R1 S05 L4: below sm the preview is a full-width
+          overlay (see below), so the chat never squeezes to ~180px. */}
       <div className={cn(
         "flex flex-col flex-1 transition-all duration-500",
-        showCodePreview ? "w-1/2" : "w-full"
+        showCodePreview ? "w-full sm:w-1/2" : "w-full"
       )}>
         {/* Header */}
         <header className="h-16 border-b border-slate-800 flex items-center justify-between px-4 sm:px-6 bg-[#020617]/90 backdrop-blur-md sticky top-0 z-40">
@@ -1979,7 +2014,7 @@ export default function App() {
                   activeMode === 'image' ? "ছবির বিস্তারিত ডেসক্রিপশন লিখুন..." :
                   "ওয়েব বা ডকস সার্চ করতে লিখুন..."
                 }
-                className="flex-1 bg-transparent px-4 py-4 focus:outline-none text-slate-200 placeholder:text-slate-500"
+                className="flex-1 min-w-0 bg-transparent px-4 py-4 focus:outline-none text-slate-200 placeholder:text-slate-500"
               />
               
               {attachedImage && (
@@ -2109,10 +2144,11 @@ export default function App() {
             animate={{ x: 0 }}
             exit={{ x: '100%' }}
             transition={{ type: 'spring', damping: 25, stiffness: 200 }}
-            className="w-1/2 border-l border-slate-800 bg-slate-950 flex flex-col z-20 shadow-2xl"
+            className="w-full sm:w-1/2 max-sm:absolute max-sm:inset-y-0 max-sm:right-0 border-l border-slate-800 bg-slate-950 flex flex-col z-20 shadow-2xl"
           >
-            {/* Live Preview Header */}
-            <div className="h-16 border-b border-slate-800 flex items-center justify-between px-4 sm:px-6 bg-slate-900/80 backdrop-blur-md flex-shrink-0">
+            {/* Live Preview Header — R1 S05 L4: scrolls horizontally on
+                narrow screens instead of clipping its controls. */}
+            <div className="h-16 border-b border-slate-800 flex items-center justify-between px-4 sm:px-6 bg-slate-900/80 backdrop-blur-md flex-shrink-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
               <div className="flex items-center gap-2.5 overflow-hidden mr-2">
                 <Globe className="w-4 h-4 text-indigo-400 flex-shrink-0" />
                 <div className="flex items-center gap-2 truncate">
@@ -2288,9 +2324,11 @@ export default function App() {
               </div>
             </div>
 
-            {/* Preview Frame Body */}
+            {/* Preview Frame Body — R1 S05 H1: same safe-centring fix as
+                CoderView (m-auto + max-w-full caps the 391px frame to the
+                container instead of clipping its left edge at 360px). */}
             <div className={cn(
-              "flex-1 overflow-auto flex items-center justify-center transition-all",
+              "flex-1 overflow-auto flex transition-all",
               previewTab === 'code' ? "bg-[#0d1117] p-4" : previewDevice === 'mobile' ? "bg-slate-900/60 p-6" : "bg-white"
             )}>
               {previewTab === 'code' ? (
@@ -2318,7 +2356,7 @@ export default function App() {
                   </pre>
                 </div>
               ) : previewDevice === 'mobile' ? (
-                <div className="w-[375px] h-[720px] rounded-[38px] border-[8px] border-slate-700 bg-white shadow-2xl flex flex-col overflow-hidden relative">
+                <div className="w-[375px] max-w-full m-auto h-[720px] rounded-[38px] border-[8px] border-slate-700 bg-white shadow-2xl flex flex-col overflow-hidden relative shrink-0">
                   {/* Phone Speaker Notch */}
                   <div className="absolute top-0 left-1/2 -translate-x-1/2 w-32 h-5 bg-slate-700 rounded-b-xl z-30 flex items-center justify-center">
                     <div className="w-12 h-1 bg-slate-600 rounded-full" />
@@ -2438,6 +2476,17 @@ export default function App() {
           see the definition above the early return. */}
       {dashboardModal}
 
+      {/* R1 S05 L3 — a new service-worker version arrived: offer a
+            reload instead of silently swapping the app underneath. */}
+        {swUpdateAvailable && (
+          <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[90] flex items-center gap-3 px-4 py-2.5 bg-indigo-600 text-white text-xs font-semibold rounded-2xl shadow-2xl max-w-[calc(100vw-32px)]">
+            <span>নতুন ভার্সন এসেছে — রিলোড করলে আপডেট হবে।</span>
+            <button onClick={() => window.location.reload()} className="px-2.5 py-1 bg-white text-indigo-700 rounded-lg font-bold flex-shrink-0 cursor-pointer" aria-label="Reload to update the app">Reload</button>
+            <button onClick={() => { setSwUpdateAvailable(false); }} className="text-white/80 hover:text-white font-bold flex-shrink-0 cursor-pointer" aria-label="Dismiss update notice">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
       <OfflineIndicator />
     </div>
   );
