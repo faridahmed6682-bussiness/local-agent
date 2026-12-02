@@ -24,6 +24,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { getSessionOwner } from './sessionOwnership.ts';
+import { logBuildTokenBreakdown } from './buildTokenBreakdown.ts';
 
 export type CostTier = 0 | 1 | 2;
 
@@ -61,6 +62,12 @@ export interface UsageStep {
   requests: number;
   promptTokens: number;
   completionTokens: number;
+  /** Input tokens the provider served from its implicit prompt cache
+   * (Gemini usageMetadata.cachedContentTokenCount / OpenAI
+   * prompt_tokens_details.cached_tokens). Provider-reported only — never
+   * estimated; absent / 0 when the provider reported none. Slice 1
+   * (MEASURE FIRST): the per-build breakdown's cached column. */
+  cachedTokens?: number;
   /** True when the token numbers are estimates, not provider-reported usage. */
   estimated: boolean;
   note?: string;
@@ -96,6 +103,9 @@ export interface UsageTotals {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  /** Input tokens served from the provider's implicit prompt cache, summed
+   * over the turn's steps (provider-reported only, never estimated). */
+  cachedTokens: number;
   estimated: boolean;
   toolCalls: number;
   toolCacheHits: number;
@@ -111,6 +121,10 @@ export interface UsageTotals {
    * Completion prefers it). Optional: totals built before this field
    * existed (older tests, disk rows) fall back to summing steps. */
   byAgentPc?: Record<AgentName, { promptTokens: number; completionTokens: number }>;
+  /** Slice 1: cached tokens per agent, same provenance as byAgentPc
+   * (computed from the full step list at totals time). Optional: totals
+   * built before this field existed fall back to summing steps. */
+  byAgentCached?: Record<AgentName, number>;
   steps: UsageStep[];
   /** R3 MEMORY M4: how many middle steps were dropped by the retention
    * trim (0 / absent when nothing was dropped). The aggregates above
@@ -136,6 +150,7 @@ export function usageTotals(u: TurnUsage): UsageTotals {
   let requests = 0;
   let promptTokens = 0;
   let completionTokens = 0;
+  let cachedTokens = 0;
   let estimated = false;
   const byAgentPc: Record<AgentName, { promptTokens: number; completionTokens: number }> = {
     planner: { promptTokens: 0, completionTokens: 0 },
@@ -146,10 +161,20 @@ export function usageTotals(u: TurnUsage): UsageTotals {
     main: { promptTokens: 0, completionTokens: 0 },
     vision: { promptTokens: 0, completionTokens: 0 },
   };
+  const byAgentCached: Record<AgentName, number> = {
+    planner: 0,
+    coder: 0,
+    reviewer: 0,
+    tester: 0,
+    'parallel-coder': 0,
+    main: 0,
+    vision: 0,
+  };
   for (const s of u.steps) {
     requests += s.requests;
     promptTokens += s.promptTokens;
     completionTokens += s.completionTokens;
+    cachedTokens += s.cachedTokens ?? 0;
     if (s.estimated) estimated = true;
     byTier[s.tier].requests += s.requests;
     byTier[s.tier].tokens += s.promptTokens + s.completionTokens;
@@ -164,12 +189,16 @@ export function usageTotals(u: TurnUsage): UsageTotals {
     const pc = s.agent in byAgentPc ? byAgentPc[s.agent] : byAgentPc.main;
     pc.promptTokens += s.promptTokens;
     pc.completionTokens += s.completionTokens;
+    // Slice 1: cached tokens per agent, same provenance as byAgentPc.
+    const ca = s.agent in byAgentCached ? s.agent : 'main';
+    byAgentCached[ca] += s.cachedTokens ?? 0;
   }
   return {
     requests,
     promptTokens,
     completionTokens,
     totalTokens: promptTokens + completionTokens,
+    cachedTokens,
     estimated,
     toolCalls: u.toolCalls,
     toolCacheHits: u.toolCacheHits,
@@ -177,6 +206,7 @@ export function usageTotals(u: TurnUsage): UsageTotals {
     byTier,
     byAgent,
     byAgentPc,
+    byAgentCached,
     steps: u.steps,
   };
 }
@@ -250,6 +280,11 @@ export function usageRetainedStepCountForTests(): number {
 
 export function recordTurnUsage(sessionId: string, totals: UsageTotals, startedAt?: number): void {
   if (!sessionId) return;
+  // Slice 1 (MEASURE FIRST): one observable per-build token breakdown
+  // line per finished turn (planner/coder/reviewer/tester/verify,
+  // input vs output vs cached) — the log line is the breakdown's
+  // primary surface; the stored record below is the second.
+  logBuildTokenBreakdown(sessionId, totals);
   if (!sessionTurns.has(sessionId) && sessionTurns.size >= USAGE_MAX_SESSIONS) {
     let oldestId: string | null = null;
     let oldestAt = Infinity;
@@ -389,6 +424,8 @@ export interface PersistedTurnUsage {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  /** Slice 1: cached input tokens for the turn (provider-reported only). */
+  cachedTokens?: number;
   estimated: boolean;
   toolCalls: number;
   directServed: boolean;
@@ -397,6 +434,8 @@ export interface PersistedTurnUsage {
    * this instead of re-summing `steps`, so trimming steps loses no
    * numbers. Rows written before this field fall back to summing steps. */
   byAgent?: Record<AgentName, { requests: number; tokens: number }>;
+  /** Slice 1: cached tokens per agent, same provenance as byAgent. */
+  byAgentCached?: Record<AgentName, number>;
   /** R3 MEMORY M4: steps dropped by the retention trim (see usageTotals). */
   stepsDropped?: number;
   steps: Array<{
@@ -407,6 +446,8 @@ export interface PersistedTurnUsage {
     requests: number;
     promptTokens: number;
     completionTokens: number;
+    /** Slice 1: cached input tokens for this step (provider-reported). */
+    cachedTokens?: number;
     estimated: boolean;
     note?: string;
   }>;
@@ -505,10 +546,12 @@ export async function persistTurnUsage(sessionId: string, totals: UsageTotals, s
     promptTokens: retained.promptTokens,
     completionTokens: retained.completionTokens,
     totalTokens: retained.totalTokens,
+    cachedTokens: retained.cachedTokens,
     estimated: retained.estimated,
     toolCalls: retained.toolCalls,
     directServed: retained.directServed,
     byAgent: retained.byAgent,
+    byAgentCached: retained.byAgentCached,
     stepsDropped: retained.stepsDropped,
     steps: retained.steps.map((s) => ({
       agent: s.agent,
@@ -518,6 +561,7 @@ export async function persistTurnUsage(sessionId: string, totals: UsageTotals, s
       requests: s.requests,
       promptTokens: s.promptTokens,
       completionTokens: s.completionTokens,
+      cachedTokens: s.cachedTokens,
       estimated: s.estimated,
       note: s.note,
     })),
@@ -544,6 +588,8 @@ export async function agentUsageSummary(ownerKey?: string): Promise<{
   turnCount: number;
   totalRequests: number;
   totalTokens: number;
+  /** Slice 1: cached input tokens summed over the visible turns. */
+  totalCachedTokens: number;
   byAgent: Record<AgentName, { requests: number; tokens: number }>;
   costUsd: 0;
 }> {
@@ -562,9 +608,11 @@ export async function agentUsageSummary(ownerKey?: string): Promise<{
   };
   let totalRequests = 0;
   let totalTokens = 0;
+  let totalCachedTokens = 0;
   for (const t of visible) {
     totalRequests += t.requests;
     totalTokens += t.totalTokens;
+    totalCachedTokens += t.cachedTokens ?? 0;
     // R3 MEMORY M4: rows written after the retention trim carry their
     // per-agent aggregates — read those (the trimmed steps no longer
     // sum to the same totals). Rows written before carry no byAgent and
@@ -587,6 +635,7 @@ export async function agentUsageSummary(ownerKey?: string): Promise<{
     turnCount: visible.length,
     totalRequests,
     totalTokens,
+    totalCachedTokens,
     byAgent,
     costUsd: 0, // free tiers only — cost is always $0
   };

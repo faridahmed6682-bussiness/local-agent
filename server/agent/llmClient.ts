@@ -85,16 +85,27 @@ function extractContent(body: unknown): string {
   return '';
 }
 
-/** Provider-reported usage when present with numeric token counts. */
-function extractUsage(body: unknown): { prompt_tokens: number; completion_tokens: number; total_tokens: number } | undefined {
+/** Provider-reported usage when present with numeric token counts.
+ * Slice 1 (MEASURE FIRST): also captures provider-reported CACHED input
+ * tokens — OpenAI shape `usage.prompt_tokens_details.cached_tokens`
+ * (OpenRouter/Groq) or Gemini native shape
+ * `usageMetadata.cachedContentTokenCount` when the router passes it
+ * through. Absent when the provider reports none — never estimated. */
+function extractUsage(body: unknown): { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } | undefined {
   if (!isRecord(body)) return undefined;
   const u = body.usage;
   if (!isRecord(u)) return undefined;
   if (typeof u.prompt_tokens !== 'number' || typeof u.completion_tokens !== 'number') return undefined;
+  const details = isRecord(u.prompt_tokens_details) ? u.prompt_tokens_details : null;
+  const cachedFromDetails = details && typeof details.cached_tokens === 'number' ? details.cached_tokens : undefined;
+  const meta = isRecord(body.usageMetadata) ? body.usageMetadata : (isRecord(body.usage_metadata) ? body.usage_metadata : null);
+  const cachedFromMeta = meta && typeof meta.cachedContentTokenCount === 'number' ? meta.cachedContentTokenCount : undefined;
+  const cached = cachedFromDetails ?? cachedFromMeta;
   return {
     prompt_tokens: u.prompt_tokens,
     completion_tokens: u.completion_tokens,
     total_tokens: typeof u.total_tokens === 'number' ? u.total_tokens : u.prompt_tokens + u.completion_tokens,
+    ...(cached !== undefined ? { cached_tokens: cached } : {}),
   };
 }
 
@@ -293,7 +304,7 @@ export interface ChatOnceOptions {
 }
 
 /** Single non-streaming chat completion; tries each model in the chain in order. */
-export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } }> {
+export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } }> {
   const baseUrl = (process.env.FREE_LLM_API_URL || '').replace(/\/$/, '');
   const apiKey = process.env.FREE_LLM_API_KEY || '';
   // MERGE: no external FreeLLMAPI URL/key -> the embedded in-process router

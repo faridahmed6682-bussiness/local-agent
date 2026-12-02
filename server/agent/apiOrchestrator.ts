@@ -1886,7 +1886,7 @@ async function executeToolWithLiveEvents(
           // entirely (no ledger step). Provider-reported when present;
           // otherwise the image-token estimate, labelled as such.
           if (view.text && execCtx.usageLedger) {
-            addLlmStep(execCtx.usageLedger, { kind: 'vision', agent: 'vision', model: view.model, tier: costTierOfModel(view.model), promptTokens: view.usage?.prompt_tokens ?? 1000, completionTokens: view.usage?.completion_tokens ?? estimateTokens(view.text), estimated: !view.usage, note: 'live view after browser action' });
+            addLlmStep(execCtx.usageLedger, { kind: 'vision', agent: 'vision', model: view.model, tier: costTierOfModel(view.model), promptTokens: view.usage?.prompt_tokens ?? 1000, completionTokens: view.usage?.completion_tokens ?? estimateTokens(view.text), cachedTokens: view.usage?.cached_tokens, estimated: !view.usage, note: 'live view after browser action' });
           }
         }
       } catch { /* no view this round — drive on from the tool result */ }
@@ -2778,7 +2778,7 @@ export async function runVisualQA(
       }
       const qa = await visualQACheck(b64, `${label} live preview of ${targetUrl}`);
       if (execCtx.usageLedger) {
-        addLlmStep(execCtx.usageLedger, { kind: 'vision', agent: 'vision', model: qa.model, tier: costTierOfModel(qa.model), promptTokens: qa.usage?.prompt_tokens ?? 1000, completionTokens: qa.usage?.completion_tokens ?? estimateTokens(qa.findings), estimated: !qa.usage, note: `visual QA (${label}) after verify_live_preview` });
+        addLlmStep(execCtx.usageLedger, { kind: 'vision', agent: 'vision', model: qa.model, tier: costTierOfModel(qa.model), promptTokens: qa.usage?.prompt_tokens ?? 1000, completionTokens: qa.usage?.completion_tokens ?? estimateTokens(qa.findings), cachedTokens: qa.usage?.cached_tokens, estimated: !qa.usage, note: `visual QA (${label}) after verify_live_preview` });
       }
       return { passed: qa.passed, findings: qa.findings };
     };
@@ -3012,7 +3012,11 @@ export async function runReviewerPass(
       const ru = isRecord(json) && isRecord(json.usage) ? json.usage : undefined;
       const pTok = ru ? numField(ru, 'prompt_tokens') : undefined;
       const cTok = ru ? numField(ru, 'completion_tokens') : undefined;
-      addLlmStep(usageLedger, { kind: 'review', agent: 'reviewer', model, tier: costTierOfModel(model), promptTokens: pTok ?? estimateTokens(reviewBrief), completionTokens: cTok ?? estimateTokens(text), estimated: !ru, note: 'reviewer pass' });
+      // Slice 1: provider-reported cached input tokens, when the provider
+      // reports them (OpenAI prompt_tokens_details.cached_tokens).
+      const details = ru && isRecord(ru.prompt_tokens_details) ? ru.prompt_tokens_details : undefined;
+      const cachedTok = details ? numField(details, 'cached_tokens') : undefined;
+      addLlmStep(usageLedger, { kind: 'review', agent: 'reviewer', model, tier: costTierOfModel(model), promptTokens: pTok ?? estimateTokens(reviewBrief), completionTokens: cTok ?? estimateTokens(text), cachedTokens: cachedTok, estimated: !ru, note: 'reviewer pass' });
     }
     if (!text) return { approved: false, skipped: true, findings: 'reviewer returned no text' };
     // H50 (round-2): a clean pass is exactly "APPROVED" and nothing else.
@@ -3055,7 +3059,9 @@ export async function runGeminiReviewerPass(
       const meta = res.usageMetadata;
       const pTok = typeof meta?.promptTokenCount === 'number' ? meta.promptTokenCount : undefined;
       const cTok = typeof meta?.candidatesTokenCount === 'number' ? meta.candidatesTokenCount : undefined;
-      addLlmStep(usageLedger, { kind: 'review', agent: 'reviewer', model, tier: costTierOfModel(model), promptTokens: pTok ?? estimateTokens(reviewBrief), completionTokens: cTok ?? estimateTokens(text), estimated: pTok === undefined, note: 'reviewer pass' });
+      // Slice 1: provider-reported cached input tokens (implicit cache).
+      const cachedTok = typeof meta?.cachedContentTokenCount === 'number' ? meta.cachedContentTokenCount : undefined;
+      addLlmStep(usageLedger, { kind: 'review', agent: 'reviewer', model, tier: costTierOfModel(model), promptTokens: pTok ?? estimateTokens(reviewBrief), completionTokens: cTok ?? estimateTokens(text), cachedTokens: cachedTok, estimated: pTok === undefined, note: 'reviewer pass' });
     }
     if (!text) return { approved: false, skipped: true, findings: 'reviewer returned no text' };
     // H50: a clean pass is exactly "APPROVED" and nothing else.
@@ -3620,7 +3626,10 @@ The server will execute it immediately and send back the result so you can conti
     let roundText = '';
     // STEP 15 (b): provider-reported usage for this round, when the final
     // SSE chunk carries it (see parseSseUsageChunk). Null = estimate path.
-    let streamUsage: { promptTokens: number; completionTokens: number } | null = null;
+    // Slice 1: cachedTokens is the provider-reported implicit-cache read
+    // for the round (prompt_tokens_details.cached_tokens /
+    // cachedContentTokenCount), when the provider reports it.
+    let streamUsage: { promptTokens: number; completionTokens: number; cachedTokens?: number } | null = null;
     let streamError: { message: string; status: number } | null = null;
     const toolCallsMap = new Map<number, { id: string; type: 'function'; function: { name: string; arguments: string } }>();
 
@@ -3806,7 +3815,7 @@ The server will execute it immediately and send back the result so you can conti
       roundUsageRecorded = true;
       const toolsSentThisRound = sendToolsThisRound;
       if (streamUsage) {
-        addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, provider: trackedKey?.provider, keyName: trackedKey?.name, tier: costTierOfModel(targetModel), promptTokens: streamUsage.promptTokens, completionTokens: streamUsage.completionTokens, estimated: false, note: 'provider-reported stream usage' });
+        addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, provider: trackedKey?.provider, keyName: trackedKey?.name, tier: costTierOfModel(targetModel), promptTokens: streamUsage.promptTokens, completionTokens: streamUsage.completionTokens, cachedTokens: streamUsage.cachedTokens, estimated: false, note: 'provider-reported stream usage' });
       } else {
         const toolCallTokens = estimateTokens(JSON.stringify(nativeCalls)) + estimateTokens(JSON.stringify(textParsedCalls));
         addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, provider: trackedKey?.provider, keyName: trackedKey?.name, tier: costTierOfModel(targetModel), promptTokens: estimateTokens(JSON.stringify(openAiMessages).slice(-20000)) + (toolsSentThisRound ? toolsSchemaTokens : 0), completionTokens: estimateTokens(roundText) + toolCallTokens, estimated: true, note: toolsSentThisRound ? `estimate, incl. ~${String(toolsSchemaTokens)} tool-schema tokens` : 'estimate (no usage reported by provider)' });
@@ -4227,6 +4236,10 @@ export async function runGeminiAgentLoop(
   // wins, so a usageMetadata repeated across chunks is never double-counted.
   let geminiPromptTokens = 0;
   let geminiCompletionTokens = 0;
+  // Slice 1: cached input tokens — MAX across rounds, like prompt tokens
+  // (the cached prefix is part of each round's prompt; summing would
+  // count the same cached read once per round).
+  let geminiCachedTokens = 0;
   // R3 F-06: rounds with NO usageMetadata used to vanish from the
   // ledger — a turn where only round 1 reported usage recorded ~one
   // round's tokens as if they were the whole turn. Silent rounds now
@@ -4339,6 +4352,9 @@ export async function runGeminiAgentLoop(
     // round — folded into the turn totals after the chunk loop).
     let roundPromptTokens = 0;
     let roundCompletionTokens = 0;
+    // Slice 1: this round's provider-reported cached input tokens
+    // (usageMetadata.cachedContentTokenCount — the implicit-cache read).
+    let roundCachedTokens = 0;
     // R3 F-06: whether THIS round carried provider usage at all.
     let roundReported = false;
 
@@ -4378,6 +4394,10 @@ export async function runGeminiAgentLoop(
         roundReported = true;
         roundPromptTokens = usageMeta.promptTokenCount;
         roundCompletionTokens = typeof usageMeta.candidatesTokenCount === 'number' ? usageMeta.candidatesTokenCount : 0;
+        // Slice 1: implicit-cache read for this round (0 when the provider
+        // reports none — Gemini implicit caching needs a >=2,048/4,096-token
+        // prompt, so small turns legitimately read 0 cached tokens).
+        roundCachedTokens = typeof usageMeta.cachedContentTokenCount === 'number' ? usageMeta.cachedContentTokenCount : 0;
       }
       if (chunk.text) {
         roundText += chunk.text;
@@ -4401,6 +4421,8 @@ export async function runGeminiAgentLoop(
       geminiReportedRounds++;
       geminiPromptTokens = Math.max(geminiPromptTokens, roundPromptTokens);
       geminiCompletionTokens += roundCompletionTokens;
+      // Slice 1: cached tokens fold like prompt tokens (MAX across rounds).
+      geminiCachedTokens = Math.max(geminiCachedTokens, roundCachedTokens);
     } else {
       geminiEstimatedRounds++;
       geminiEstimatedPromptTokens +=
@@ -4722,7 +4744,7 @@ export async function runGeminiAgentLoop(
     // reported totals (see the fold above).
     const anyEstimated = geminiEstimatedRounds > 0;
     if (geminiPromptTokens > 0 || geminiCompletionTokens > 0 || geminiEstimatedPromptTokens > 0 || geminiEstimatedCompletionTokens > 0) {
-      addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, tier: costTierOfModel(targetModel), promptTokens: geminiPromptTokens + geminiEstimatedPromptTokens, completionTokens: geminiCompletionTokens + geminiEstimatedCompletionTokens, estimated: anyEstimated, note: anyEstimated ? `direct Gemini loop (aggregate, mixed: ${String(geminiReportedRounds)} round(s) provider-reported, ${String(geminiEstimatedRounds)} round(s) estimated; prompt=max reported + sum estimated, completion=sum)` : 'direct Gemini loop (aggregate, provider-reported; prompt=max across rounds, completion=sum across rounds)' });
+      addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, tier: costTierOfModel(targetModel), promptTokens: geminiPromptTokens + geminiEstimatedPromptTokens, completionTokens: geminiCompletionTokens + geminiEstimatedCompletionTokens, cachedTokens: geminiCachedTokens, estimated: anyEstimated, note: anyEstimated ? `direct Gemini loop (aggregate, mixed: ${String(geminiReportedRounds)} round(s) provider-reported, ${String(geminiEstimatedRounds)} round(s) estimated; prompt=max reported + sum estimated, completion=sum)` : 'direct Gemini loop (aggregate, provider-reported; prompt=max across rounds, completion=sum across rounds)' });
     } else {
       addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, tier: costTierOfModel(targetModel), promptTokens: estimateTokens(JSON.stringify(history).slice(-20000) + lastMessage) + (allowTools ? schemaTokens : 0), completionTokens: estimateTokens(committedText), estimated: true, note: `direct Gemini loop (aggregate estimate, incl. ~${String(schemaTokens)} tool-schema tokens)` });
     }
@@ -5098,7 +5120,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
           const view = await describeLiveView(b64, browserWork.action);
           if (view.text) {
             lastMessage += `\n\n[LIVE VIEW — what is visible in the browser right now:\n${view.text.slice(0, 1200)}]`;
-            addLlmStep(usageLedger, { kind: 'vision', agent: 'vision', model: view.model, tier: costTierOfModel(view.model), promptTokens: view.usage?.prompt_tokens ?? 1000, completionTokens: view.usage?.completion_tokens ?? estimateTokens(view.text), estimated: !view.usage, note: 'live view on browser open' });
+            addLlmStep(usageLedger, { kind: 'vision', agent: 'vision', model: view.model, tier: costTierOfModel(view.model), promptTokens: view.usage?.prompt_tokens ?? 1000, completionTokens: view.usage?.completion_tokens ?? estimateTokens(view.text), cachedTokens: view.usage?.cached_tokens, estimated: !view.usage, note: 'live view on browser open' });
           }
         }
       } catch { /* no initial view — the model drives from tool results */ }
@@ -5236,7 +5258,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
         res.end();
         return;
       }
-      addLlmStep(usageLedger, { kind: 'llm', agent: 'main', model, tier: costTierOfModel(model), promptTokens: usage?.prompt_tokens ?? estimateTokens(initialLastMessage), completionTokens: usage?.completion_tokens ?? estimateTokens(text), estimated: !usage });
+      addLlmStep(usageLedger, { kind: 'llm', agent: 'main', model, tier: costTierOfModel(model), promptTokens: usage?.prompt_tokens ?? estimateTokens(initialLastMessage), completionTokens: usage?.completion_tokens ?? estimateTokens(text), cachedTokens: usage?.cached_tokens, estimated: !usage });
       sendEvent({ type: 'text', text });
       finalAssistantText = text;
       sendEvent({ type: 'done', fullText: text, model, direct: false, apiCalls: 1 });

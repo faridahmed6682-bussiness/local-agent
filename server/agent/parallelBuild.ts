@@ -342,7 +342,7 @@ export type CoderFn = (opts: {
   leaseHolder?: string;
   maxTokens: number;
   timeoutMs: number;
-}) => Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } }>;
+}) => Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } }>;
 
 const defaultCoderFn: CoderFn = (opts) =>
   chatOnce({
@@ -757,6 +757,9 @@ export async function runParallelCoders(opts: {
           kind: 'llm', agent: 'parallel-coder', model: v.model, tier: costTierOfModel(v.model),
           promptTokens: u?.prompt_tokens ?? estimateTokens(v.userPrompt),
           completionTokens: u?.completion_tokens ?? estimateTokens(v.text),
+          // Slice 1: provider-reported cached input tokens, when the
+          // provider reported them (never estimated).
+          cachedTokens: u?.cached_tokens,
           estimated: !u, note: `parallel coder ${String(i + 1)}/${String(n)} — ${parts[i].title}`,
           // Phase 7: the pool key id pinned for this coder — the ledger
           // shows which key each coder's tokens were spent on.
@@ -1030,6 +1033,8 @@ export async function runParallelCoders(opts: {
             kind: 'llm', agent: 'parallel-coder', model: v.model, tier: costTierOfModel(v.model),
             promptTokens: u?.prompt_tokens ?? estimateTokens(v.userPrompt),
             completionTokens: u?.completion_tokens ?? estimateTokens(v.text),
+            // Slice 1: provider-reported cached input tokens, when reported.
+            cachedTokens: u?.cached_tokens,
             estimated: !u, note: `parallel coder ${String(i + 1)}/${String(n)} — ${parts[i].title} (retry)`,
             keyName: spareKeys[p]?.id ?? 'unpinned',
           });

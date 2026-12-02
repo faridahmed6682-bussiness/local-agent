@@ -286,6 +286,7 @@ await check('F6 usage for 500 sessions stays within the session cap', (): void =
     promptTokens: 10,
     completionTokens: 5,
     totalTokens: 15,
+    cachedTokens: 0,
     estimated: false,
     toolCalls: 0,
     toolCacheHits: 0,

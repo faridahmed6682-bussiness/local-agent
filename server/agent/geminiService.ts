@@ -2273,6 +2273,8 @@ export async function runOmoCoordinate(
         kind: 'plan', agent: 'planner', model, tier: costTierOfModel(model),
         promptTokens: usage?.prompt_tokens ?? estimateTokens(plannerUser),
         completionTokens: usage?.completion_tokens ?? estimateTokens(planText),
+        // Slice 1: provider-reported cached input tokens, when reported.
+        cachedTokens: usage?.cached_tokens,
         estimated: !usage, note: 'OmO planner (cheap chain)',
       });
     }
