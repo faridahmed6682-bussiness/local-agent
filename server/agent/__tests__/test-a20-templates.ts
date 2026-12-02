@@ -37,8 +37,8 @@ process.chdir(tmpDir);
 const { deployHtmlFile, generateSiteSeoFiles, generateBlogRssFeed, refreshBlogRssForSessionDir, autoDeployWebsiteFromText } = await import('../websiteDeployer.js');
 const { STATIC_TEMPLATES } = await import('../../../src/lib/templates.ts');
 const { SHOP_JS, SHOP_FILES } = await import('../../../src/lib/shopTemplate.ts');
-const { BLOG_JS, BLOG_POSTS_JSON } = await import('../../../src/lib/blogTemplate.ts');
-const { BUSINESS_JS } = await import('../../../src/lib/businessTemplate.ts');
+const { BLOG_JS, BLOG_POSTS_JSON, BLOG_FILES } = await import('../../../src/lib/blogTemplate.ts');
+const { BUSINESS_JS, BUSINESS_FILES } = await import('../../../src/lib/businessTemplate.ts');
 const { SECTION_LIBRARY } = await import('../../../src/lib/mediaTemplate.ts');
 
 const baseUrl = 'https://example.com';
@@ -81,6 +81,13 @@ const event = template('event');
 assert.ok(!event.html.includes('মেহেদী ❤️ ফাতেমা'), 'L74: no invented partner names');
 assert.ok(!event.html.includes('১২ ডিসেম্বর ২০২৬'), 'L74: no invented wedding date');
 assert.ok(event.html.includes('(বিয়ের তারিখ বসান)'), 'L74: date is a fill-in slot');
+const soon = template('coming-soon');
+assert.ok(soon.html.includes('var target=null;'), 'L2 (R1): coming-soon countdown is a null placeholder, not a hardcoded date');
+assert.ok(!soon.html.includes('var target=new Date'), 'L2 (R1): no hardcoded launch date drives the countdown');
+const news = template('news');
+assert.ok(!news.html.includes('পুরো লেখা পড়ুন'), 'L3 (R1): news has no circular read-full-article link');
+assert.ok(!news.html.includes('পড়ুন →'), 'L3 (R1): news has no read links to nowhere');
+assert.ok(!news.html.includes('পড়তে সময় লাগবে'), 'L3 (R1): news has no invented reading times');
 const linkInBio = template('link-in-bio');
 assert.ok(!linkInBio.html.includes('facebook.com/mehedihasan'), 'L74: no unverified handle');
 assert.ok(!linkInBio.html.includes('hello@example.com'), 'L74: no dead example.com email');
@@ -440,6 +447,117 @@ function docStub(elements: Map<string, FakeEl>, meta: Map<string, string>): Reco
   const cta = (SECTION_LIBRARY as Array<{ id: string; html: string }>).find((s) => s.id === 'cta');
   assert.ok(cta && !cta.html.includes('<a '), 'M65: CTA has no fake destination link');
   console.log('(f) M61/M64/L71/L76/M65 deployer + library: OK');
+}
+
+// ---------------------------------------------------------------- (g) R1 M4: private pages carry noindex; public pages do not
+{
+  const NOINDEX = '<meta name="robots" content="noindex">';
+  const PRIVATE = new Set(['admin.html', 'editor.html', 'cart.html', 'checkout.html', 'order-success.html', 'booking.html', 'booking-success.html', 'search.html']);
+  const allFiles = [
+    ...(SHOP_FILES as Array<{ path: string; html: string }>),
+    ...(BUSINESS_FILES as Array<{ path: string; html: string }>),
+    ...(BLOG_FILES as Array<{ path: string; html: string }>),
+  ];
+  let privateCount = 0;
+  for (const f of allFiles.filter((x) => x.path.endsWith('.html'))) {
+    if (PRIVATE.has(f.path)) {
+      assert.ok(f.html.includes(NOINDEX), `M4: ${f.path} carries noindex`);
+      privateCount++;
+    } else {
+      assert.ok(!f.html.includes(NOINDEX), `M4: public ${f.path} has no noindex`);
+    }
+  }
+  assert.equal(privateCount, 8, 'M4: all 8 private pages carry noindex');
+  console.log('(g) R1 M4 noindex on private pages: OK');
+}
+
+// ---------------------------------------------------------------- (h) R1 M6: starter forms persist + validate + offer a send link
+{
+  const scriptOf = (html: string): string => {
+    const m = html.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(m, 'starter template has an inline script');
+    return m[1];
+  };
+  const fakeEvent = { preventDefault: () => {}, target: { reset: () => {} } };
+  const runStarter = (id: string): { store: Map<string, string>; elements: Map<string, FakeEl>; sb: Record<string, unknown> } => {
+    const store = new Map<string, string>();
+    const elements = new Map<string, FakeEl>();
+    const sb: Record<string, unknown> = {
+      localStorage: lsStub(store),
+      document: docStub(elements, new Map()),
+      setInterval: () => 0,
+      console,
+    };
+    vm.createContext(sb);
+    vm.runInContext(scriptOf(template(id).html), sb);
+    return { store, elements, sb };
+  };
+  const setVal = (elements: Map<string, FakeEl>, id: string, value: string): void => {
+    const el = elements.get(id) || fakeEl();
+    el.value = value;
+    elements.set(id, el);
+  };
+  const elText = (elements: Map<string, FakeEl>, id: string): string => elements.get(id)?.textContent || '';
+  const elHtml = (elements: Map<string, FakeEl>, id: string): string => elements.get(id)?.innerHTML || '';
+  const elStyle = (elements: Map<string, FakeEl>, id: string): string => elements.get(id)?.style.display || '';
+
+  // Salon: a bad phone is rejected and nothing is saved; a good phone persists + shows the send area.
+  {
+    const { store, elements, sb } = runStarter('salon');
+    setVal(elements, 'salonName', 'ফাতেমা খাতুন');
+    setVal(elements, 'salonPhone', '12345');
+    setVal(elements, 'salonService', 'ফেসিয়াল — ৳৮০০');
+    setVal(elements, 'salonDate', '2027-01-04');
+    (sb as { bookNow: (e: unknown) => boolean }).bookNow(fakeEvent);
+    assert.ok(elText(elements, 'bookError').includes('সঠিক মোবাইল নম্বর'), 'M6: salon rejects a bad phone');
+    assert.equal(store.get('salon-bookings-v1'), undefined, 'M6: rejected salon booking is not saved');
+    assert.equal(elStyle(elements, 'done'), '', 'M6: rejected salon booking shows no confirmation');
+    setVal(elements, 'salonPhone', '01712345678');
+    (sb as { bookNow: (e: unknown) => boolean }).bookNow(fakeEvent);
+    const saved = JSON.parse(store.get('salon-bookings-v1') || '[]') as Array<{ phone: string }>;
+    assert.equal(saved.length, 1, 'M6: salon booking persists to localStorage');
+    assert.equal(saved[0].phone, '01712345678', 'M6: saved salon booking keeps the phone');
+    assert.equal(elStyle(elements, 'done'), 'block', 'M6: salon shows the confirmation after saving');
+    assert.ok(elHtml(elements, 'bookSend').includes('এই ডিভাইসে সংরক্ষিত'), 'M6: salon explains the on-device save (no owner number set)');
+  }
+  // Tuition: same shape — bad phone rejected, good phone persisted.
+  {
+    const { store, elements, sb } = runStarter('tuition');
+    setVal(elements, 'tuitionName', 'রহিম');
+    setVal(elements, 'tuitionClass', '৯ম শ্রেণি');
+    setVal(elements, 'tuitionPhone', '01812');
+    (sb as { admitNow: (e: unknown) => boolean }).admitNow(fakeEvent);
+    assert.ok(elText(elements, 'admitError').includes('সঠিক মোবাইল নম্বর'), 'M6: tuition rejects a bad phone');
+    assert.equal(store.get('tuition-admissions-v1'), undefined, 'M6: rejected admission is not saved');
+    setVal(elements, 'tuitionPhone', '01812345678');
+    (sb as { admitNow: (e: unknown) => boolean }).admitNow(fakeEvent);
+    const saved = JSON.parse(store.get('tuition-admissions-v1') || '[]') as Array<{ phone: string }>;
+    assert.equal(saved.length, 1, 'M6: admission persists to localStorage');
+    assert.ok(elHtml(elements, 'admitSend').includes('এই ডিভাইসে সংরক্ষিত'), 'M6: tuition explains the on-device save');
+  }
+  // Event RSVP: persists without a phone field.
+  {
+    const { store, elements, sb } = runStarter('event');
+    setVal(elements, 'rsvpName', 'করিম');
+    setVal(elements, 'rsvpGuests', '২ জন');
+    (sb as { rsvpNow: (e: unknown) => boolean }).rsvpNow(fakeEvent);
+    const saved = JSON.parse(store.get('event-rsvps-v1') || '[]') as Array<{ name: string; guests: string }>;
+    assert.equal(saved.length, 1, 'M6: RSVP persists to localStorage');
+    assert.equal(saved[0].name, 'করিম', 'M6: saved RSVP keeps the name');
+    assert.ok(elHtml(elements, 'rsvpSend').includes('এই ডিভাইসে সংরক্ষিত'), 'M6: RSVP explains the on-device save');
+  }
+  // Coming-soon: the notify-me email persists; the null target shows a dash.
+  {
+    const { store, elements, sb } = runStarter('coming-soon');
+    assert.equal(elText(elements, 'd'), '—', 'L2 (R1): null launch target shows a dash, not 00:00:00:00');
+    setVal(elements, 'notifyEmail', 'buyer@example.com');
+    (sb as { notifyMe: (e: unknown) => boolean }).notifyMe(fakeEvent);
+    const saved = JSON.parse(store.get('coming-soon-notify-v1') || '[]') as Array<{ email: string }>;
+    assert.equal(saved.length, 1, 'M6: notify-me email persists to localStorage');
+    assert.equal(saved[0].email, 'buyer@example.com', 'M6: saved notify-me keeps the email');
+    assert.ok(elHtml(elements, 'notifySend').includes('এই ডিভাইসে সংরক্ষিত'), 'M6: notify-me explains the on-device save');
+  }
+  console.log('(h) R1 M6 starter forms persist + L2 null countdown: OK');
 }
 
 console.log('test-a20-templates: ALL PASS');

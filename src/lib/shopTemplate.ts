@@ -461,7 +461,7 @@ footer{background:#064e3b;color:#a7f3d0;text-align:center;padding:22px;font-size
 @media (max-width:640px){.hero h1{font-size:26px}.grid{grid-template-columns:repeat(auto-fill,minmax(160px,1fr))}.nav{padding:10px 14px}}
 `;
 
-const SHOP_HEAD = (title: string, desc: string): string => `<!DOCTYPE html>
+const SHOP_HEAD = (title: string, desc: string, noindex = false): string => `<!DOCTYPE html>
 <html lang="bn">
 <head>
 <meta charset="UTF-8">
@@ -469,6 +469,7 @@ const SHOP_HEAD = (title: string, desc: string): string => `<!DOCTYPE html>
 <meta name="theme-color" content="#059669">
 <title>${title}</title>
 <meta name="description" content="${desc}">
+${noindex ? '<meta name="robots" content="noindex">' : ''}
 <meta property="og:title" content="${title}">
 <meta property="og:description" content="${desc}">
 <meta property="og:type" content="website">
@@ -531,7 +532,7 @@ document.addEventListener('DOMContentLoaded', function () { Shop.renderProducts(
 </script>
 ` + SHOP_FOOTER;
 
-export const SHOP_CART_HTML = SHOP_HEAD('আপনার কার্ট — মুনসি স্টোর', 'মুনসি স্টোরের কার্ট: পণ্যের পরিমাণ বদলান, মোট দেখুন, অর্ডার করুন।') + SHOP_HEADER('cart') + `<div class="wrap">
+export const SHOP_CART_HTML = SHOP_HEAD('আপনার কার্ট — মুনসি স্টোর', 'মুনসি স্টোরের কার্ট: পণ্যের পরিমাণ বদলান, মোট দেখুন, অর্ডার করুন।', true) + SHOP_HEADER('cart') + `<div class="wrap">
 <h1>আপনার কার্ট</h1>
 <p class="sub">কার্ট ব্রাউজারে সংরক্ষিত থাকে — পেজ রিফ্রেশ দিলেও পণ্য হারাবে না।</p>
 <div class="box"><h2>🛒 কার্টের পণ্য</h2><div id="cartItems">কার্ট এখনো খালি — পছন্দের পণ্য যোগ করুন।</div><div class="total" id="cartTotal"></div></div>
@@ -541,7 +542,7 @@ export const SHOP_CART_HTML = SHOP_HEAD('আপনার কার্ট — ম
 <script>document.addEventListener('DOMContentLoaded', function () { Shop.renderCartPage(); });</script>
 ` + SHOP_FOOTER;
 
-export const SHOP_CHECKOUT_HTML = SHOP_HEAD('অর্ডার করুন — মুনসি স্টোর', 'মুনসি স্টোরে ক্যাশ অন ডেলিভারি অর্ডার করুন: নাম, ফোন, ঠিকানা দিন — বিকাশ/নগদেও পেমেন্ট করা যায়।') + SHOP_HEADER('cart') + `<div class="wrap">
+export const SHOP_CHECKOUT_HTML = SHOP_HEAD('অর্ডার করুন — মুনসি স্টোর', 'মুনসি স্টোরে ক্যাশ অন ডেলিভারি অর্ডার করুন: নাম, ফোন, ঠিকানা দিন — বিকাশ/নগদেও পেমেন্ট করা যায়।', true) + SHOP_HEADER('cart') + `<div class="wrap">
 <h1>অর্ডার করুন</h1>
 <p class="sub">ক্যাশ অন ডেলিভারি — পণ্য হাতে পেয়ে টাকা দিন।</p>
 <div class="box"><h2>অর্ডারের বিবরণ</h2><div id="orderSummary"></div></div>
@@ -609,7 +610,7 @@ function placeOrder(ev) {
 </script>
 ` + SHOP_FOOTER;
 
-export const SHOP_ORDER_SUCCESS_HTML = SHOP_HEAD('অর্ডার সম্পন্ন হয়েছে — মুনসি স্টোর', 'আপনার অর্ডারটি সম্পন্ন হয়েছে। অর্ডার আইডি ও বিবরণ এখানে দেখুন।') + SHOP_HEADER('cart') + `<div class="wrap">
+export const SHOP_ORDER_SUCCESS_HTML = SHOP_HEAD('অর্ডার সম্পন্ন হয়েছে — মুনসি স্টোর', 'আপনার অর্ডারটি সম্পন্ন হয়েছে। অর্ডার আইডি ও বিবরণ এখানে দেখুন।', true) + SHOP_HEADER('cart') + `<div class="wrap">
 <h1>অর্ডার সম্পন্ন হয়েছে</h1>
 <p class="sub">ধন্যবাদ! আপনার অর্ডারটি সংরক্ষিত হয়েছে।</p>
 <div class="box"><h2>অর্ডারের বিবরণ</h2><div id="orderDetail"></div></div>

@@ -749,20 +749,26 @@ export async function deployHtmlFile(
     const precacheBlock = precacheUrls.map((u) => `  '${u}',`).join('\n');
 
     // A20 M70: the cache name depends on CONTENT, not on write time —
-    // the page set plus the size/mtime of every .js/.css asset in the
+    // the page set plus the hash of every .js/.css asset in the
     // session dir. An edited shared asset (shop.js/shop.css) or
     // sub-page content change now produces a new cache name, and the
     // SW is rewritten on every deploy (below), so the installed SW
     // can never keep serving a stale asset indefinitely.
+    // R1 M1: sw.js itself is EXCLUDED — this deploy rewrites it, so
+    // its mtime changed on every deploy and the "identical deploys
+    // keep the same cache name" guarantee was false. Assets are
+    // hashed by CONTENT (not size+mtime), so a rewrite with identical
+    // bytes keeps the same cache name too.
     let assetFingerprint = '';
     try {
       const assetEntries = await fs.readdir(targetDir, { withFileTypes: true });
       const fingerprints: string[] = [];
       for (const entry of assetEntries) {
         if (!entry.isFile() || !/\.(js|css)$/i.test(entry.name)) continue;
+        if (entry.name.toLowerCase() === 'sw.js') continue;
         try {
-          const stat = await fs.stat(path.join(targetDir, entry.name));
-          fingerprints.push(`${entry.name}:${String(stat.size)}:${String(stat.mtimeMs)}`);
+          const content = await fs.readFile(path.join(targetDir, entry.name));
+          fingerprints.push(`${entry.name}:${createHash('sha256').update(content).digest('hex')}`);
         } catch { /* asset vanished mid-deploy — skip it */ }
       }
       assetFingerprint = fingerprints.sort().join('\n');

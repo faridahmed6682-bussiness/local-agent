@@ -63,6 +63,12 @@ assert.deepEqual(
   SEED_POSTS.map((p) => p.slug),
   'posts.json slugs match the TS seed list',
 );
+// R1 M3: seed posts carry no invented sales figures — no % and no "doubled".
+const seedText = (SEED_POSTS as Array<{ title: string; excerpt: string; body: string }>)
+  .map((p) => `${p.title}\n${p.excerpt}\n${p.body}`)
+  .join('\n');
+assert.ok(!seedText.includes('%'), 'M3 (R1): seed posts contain no % figures');
+assert.ok(!seedText.includes('দ্বিগুণ') && !seedText.includes('দ্বিগুন'), 'M3 (R1): seed posts claim no doubled sales');
 const skill = getSkillByName('bd-blog-frontend');
 assert.ok(skill && skill.name === 'bd-blog-frontend', 'bd-blog-frontend skill resolves');
 const matched = matchSkillsForPrompt('আমার ব্লগ বানাও');

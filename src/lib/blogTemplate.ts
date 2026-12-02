@@ -38,7 +38,7 @@ export const SEED_POSTS: BlogSeedPost[] = [
     date: '2026-11-25',
     emoji: '🛒',
     excerpt: 'দোকানের পাশাপাশি অনলাইনে বিক্রি শুরু করাটা ছিল আমার জীবনের সেরা সিদ্ধান্তগুলোর একটি।',
-    body: 'দোকানের পাশাপাশি অনলাইনে বিক্রি শুরু করাটা ছিল আমার জীবনের সেরা সিদ্ধান্তগুলোর একটি। প্রথমে ভয় লাগছিল — কে কিনবে? ডেলিভারি কীভাবে হবে? কিন্তু ফেসবুক পেজ আর হোয়াটসঅ্যাপে অর্ডার নেওয়া শুরু করতেই বুঝলাম, গ্রাহকরা আসলে অনলাইনেই কিনতে চায়। আজ আমার মাসিক বিক্রির ৪০% আসে অনলাইন থেকে।',
+    body: 'দোকানের পাশাপাশি অনলাইনে বিক্রি শুরু করাটা ছিল আমার জীবনের সেরা সিদ্ধান্তগুলোর একটি। প্রথমে ভয় লাগছিল — কে কিনবে? ডেলিভারি কীভাবে হবে? কিন্তু ফেসবুক পেজ আর হোয়াটসঅ্যাপে অর্ডার নেওয়া শুরু করতেই বুঝলাম, গ্রাহকরা আসলে অনলাইনেই কিনতে চায়। অনলাইন থেকে এখন নিয়মিত অর্ডার আসে।',
   },
   {
     id: 'p2',
@@ -78,7 +78,7 @@ export const SEED_POSTS: BlogSeedPost[] = [
     date: '2026-11-05',
     emoji: '📱',
     excerpt: 'নিয়মিত ছবি পোস্ট, গ্রাহকের রিভিউ শেয়ার, লাইভে পণ্য দেখানো, দ্রুত মেসেজের উত্তর আর সৎ দাম।',
-    body: 'নিয়মিত ছবি পোস্ট, গ্রাহকের রিভিউ শেয়ার, লাইভে পণ্য দেখানো, দ্রুত মেসেজের উত্তর আর সৎ দাম — এই পাঁচটি কাজই আমার পেজের বিক্রি দ্বিগুণ করেছে। বিজ্ঞাপনে টাকা খরচের আগে এগুলো চেষ্টা করে দেখুন।',
+    body: 'নিয়মিত ছবি পোস্ট, গ্রাহকের রিভিউ শেয়ার, লাইভে পণ্য দেখানো, দ্রুত মেসেজের উত্তর আর সৎ দাম — এই পাঁচটি কাজেই আমার পেজের বিক্রি বেড়েছে। বিজ্ঞাপনে টাকা খরচের আগে এগুলো চেষ্টা করে দেখুন।',
   },
   {
     id: 'p6',
@@ -596,7 +596,7 @@ footer a{color:#7c3aed;font-weight:700}
 @media (max-width:640px){.hero h1{font-size:26px}.posts{grid-template-columns:repeat(auto-fit,minmax(160px,1fr))}.nav{padding:10px 14px}.article{padding:20px}}
 `;
 
-const BLOG_HEAD = (title: string, desc: string): string => `<!DOCTYPE html>
+const BLOG_HEAD = (title: string, desc: string, noindex = false): string => `<!DOCTYPE html>
 <html lang="bn">
 <head>
 <meta charset="UTF-8">
@@ -604,6 +604,7 @@ const BLOG_HEAD = (title: string, desc: string): string => `<!DOCTYPE html>
 <meta name="theme-color" content="#6d28d9">
 <title>${title}</title>
 <meta name="description" content="${desc}">
+${noindex ? '<meta name="robots" content="noindex">' : ''}
 <meta property="og:title" content="${title}">
 <meta property="og:description" content="${desc}">
 <meta property="og:type" content="website">
@@ -703,7 +704,7 @@ function submitComment(ev) {
 </script>
 ` + BLOG_FOOTER;
 
-export const BLOG_SEARCH_HTML = BLOG_HEAD('খুঁজুন — মেহেদীর ডায়েরি', 'মেহেদীর ডায়েরিতে লেখা খুঁজুন — শিরোনাম, লেখা বা ক্যাটাগরি দিয়ে।') + BLOG_HEADER('search') + `<div class="wrap">
+export const BLOG_SEARCH_HTML = BLOG_HEAD('খুঁজুন — মেহেদীর ডায়েরি', 'মেহেদীর ডায়েরিতে লেখা খুঁজুন — শিরোনাম, লেখা বা ক্যাটাগরি দিয়ে।', true) + BLOG_HEADER('search') + `<div class="wrap">
 <h1 data-i18n="search">খুঁজুন</h1>
 <p class="sub">শিরোনাম, লেখা বা ক্যাটাগরি দিয়ে খুঁজুন।</p>
 <div class="search-row"><input type="text" id="searchInput" data-i18n-ph="searchPlaceholder" aria-label="লেখা খুঁজুন"><button onclick="goSearchPage()" data-i18n="searchButton">খুঁজুন</button></div>
@@ -725,7 +726,7 @@ document.addEventListener('DOMContentLoaded', function () {
 </script>
 ` + BLOG_FOOTER;
 
-export const BLOG_EDITOR_HTML = BLOG_HEAD('লেখা সম্পাদনা — মেহেদীর ডায়েরি', 'মেহেদীর ডায়েরিতে নতুন লেখা যোগ করুন, পুরনো লেখা বদলান বা মুছুন — সব এই ডিভাইসেই সংরক্ষিত হয়।') + BLOG_HEADER('editor') + `<div class="wrap">
+export const BLOG_EDITOR_HTML = BLOG_HEAD('লেখা সম্পাদনা — মেহেদীর ডায়েরি', 'মেহেদীর ডায়েরিতে নতুন লেখা যোগ করুন, পুরনো লেখা বদলান বা মুছুন — সব এই ডিভাইসেই সংরক্ষিত হয়।', true) + BLOG_HEADER('editor') + `<div class="wrap">
 <h1 data-i18n="editPost">লেখা সম্পাদনা করুন</h1>
 <p class="sub">নতুন লেখা যোগ করুন বা পুরনো লেখা বদলান — সব এই ডিভাইসেই সংরক্ষিত হয়।</p>
 <div class="setup" data-i18n="rssNote">নতুন লেখা RSS ফিডে দেখাতে বিল্ডারে posts.json সহ লেখাগুলো আবার প্রকাশ করুন।</div>
