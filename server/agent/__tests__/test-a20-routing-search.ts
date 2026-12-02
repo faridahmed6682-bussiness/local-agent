@@ -188,7 +188,7 @@ async function driveGeminiLoop(opts: {
   };
   const fakeClient = Object.assign(new GoogleGenAI({ apiKey: 'fake-key-for-a20' }), {
     chats: { create: () => fakeChat },
-    models: { generateContent: async () => ({ text: '' }) },
+    models: { generateContent: () => Promise.resolve({ text: '' }) },
   });
   const ledger = newTurnUsage('a20-gemini');
   try {
@@ -382,14 +382,14 @@ const realFetchForVision = globalThis.fetch;
 globalThis.fetch = (async (input: unknown, init?: RequestInit): Promise<Response> => {
   const url = input instanceof Request ? input.url : String(input);
   if (url.startsWith('http://llm.test/chat/completions')) {
-    const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+    const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as Record<string, unknown>;
     llmBodies.push(body);
     return new Response(JSON.stringify({ choices: [{ message: { content: 'A red shop page with a big heading.' } }] }), {
       status: 200, headers: { 'Content-Type': 'application/json' },
     });
   }
-  return realFetchForVision(input as never, init as never);
-}) as typeof fetch;
+  return realFetchForVision(input as never, init);
+});
 
 await check('M16: casual image Q&A uses the browser vision chain (3.8-flash first, no Hydrogen)', async () => {
   llmBodies = [];
@@ -398,18 +398,18 @@ await check('M16: casual image Q&A uses the browser vision chain (3.8-flash firs
   assert.strictEqual(model, 'gemini-3.8-flash');
   assert.ok(!/hydrogen/i.test(model), 'casual vision must never use Hydrogen');
   const sent = llmBodies[0];
-  assert.strictEqual(sent?.model, 'gemini-3.8-flash');
-  const messages = sent?.messages as Array<Record<string, unknown>>;
-  assert.ok(typeof messages?.[0]?.content === 'string' && (messages[0].content as string).includes('answering a question about an image'));
+  assert.strictEqual(sent.model, 'gemini-3.8-flash');
+  const messages = sent.messages as Array<Record<string, unknown>>;
+  assert.ok(typeof messages[0]?.content === 'string' && (messages[0].content).includes('answering a question about an image'));
 });
 await check('M16: build brief still uses the planning chain (Hydrogen first)', async () => {
   llmBodies = [];
   const { model } = await describeImage('Zm9v', 'image/jpeg', { forBuild: true });
   assert.strictEqual(model, HYDROGEN);
   const sent = llmBodies[0];
-  assert.strictEqual(sent?.model, HYDROGEN);
-  const messages = sent?.messages as Array<Record<string, unknown>>;
-  assert.ok(typeof messages?.[0]?.content === 'string' && (messages[0].content as string).includes('website builder'));
+  assert.strictEqual(sent.model, HYDROGEN);
+  const messages = sent.messages as Array<Record<string, unknown>>;
+  assert.ok(typeof messages[0]?.content === 'string' && (messages[0].content).includes('website builder'));
 });
 await check('M16: browserVisionChain itself never contains Hydrogen', () => {
   assert.ok(!browserVisionChain().some((m) => /hydrogen/i.test(m)));
@@ -603,7 +603,7 @@ globalThis.fetch = (async (input: unknown, init?: RequestInit): Promise<Response
     ]));
   }
   return Promise.resolve(jsonResponse(404, { error: `unexpected URL in test stub: ${url}` }));
-}) as typeof fetch;
+});
 
 function setMode(mode: SearchMode): void {
   searchMode = mode;
@@ -667,8 +667,8 @@ await check('H22: search_web returns a Sources footer and the do-not-invent inst
 await check('H22: search_web on zero results says so honestly and never invents', async () => {
   setMode('all-empty');
   const res = await executeServerTool('search_web', { query: 'gold price today' }, undefined, { sessionId: 'a20' }) as Record<string, unknown>;
-  assert.ok(typeof res.message === 'string' && (res.message as string).includes('No web results found'));
-  assert.ok((res.message as string).includes('do not invent'));
+  assert.ok(typeof res.message === 'string' && (res.message).includes('No web results found'));
+  assert.ok((res.message).includes('do not invent'));
 });
 
 // H23 — stale fallback is flagged and noted.
