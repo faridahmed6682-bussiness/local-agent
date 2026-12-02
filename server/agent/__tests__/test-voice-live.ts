@@ -36,6 +36,7 @@ import {
   activeVoiceLiveCount,
   closeAllVoiceLiveSessions,
   VOICE_LIVE_MODELS,
+  VOICE_TRANSCRIBE_LIVE_MODELS,
   type LiveConnectCallbacks,
   type LiveConnectFn,
   type LiveKeyStore,
@@ -269,6 +270,28 @@ async function main(): Promise<void> {
   await initServerAuth();
 
   const keys = ['key-A-111111', 'key-B-222222'];
+
+  // 0. Free Live model list: gemini-4-live first (new primary, verified
+  //    FREE on the API free tier, released 2 Dec 2026), 3.1 Flash Live
+  //    Preview last as the fallback; exactly four models, no duplicates.
+  check('VOICE_LIVE_MODELS order is 4-live first, 3.1-flash-live last', () => {
+    assert.deepStrictEqual([...VOICE_LIVE_MODELS], [
+      'gemini-4-live',
+      'gemini-3.8-live',
+      'gemini-3.8-live-extended-thinking',
+      'gemini-3.1-flash-live-preview',
+    ]);
+    assert.strictEqual(new Set(VOICE_LIVE_MODELS).size, VOICE_LIVE_MODELS.length);
+  });
+  check('VOICE_LIVE_MODELS first model is the fallback-free primary', () => {
+    assert.strictEqual(VOICE_LIVE_MODELS[0], 'gemini-4-live');
+    assert.strictEqual(VOICE_LIVE_MODELS.at(-1), 'gemini-3.1-flash-live-preview');
+  });
+  // 0b. Live transcription list: the 3.5 transcribe-live model only —
+  //     Groq Whisper stays the /api/voice/transcribe default.
+  check('VOICE_TRANSCRIBE_LIVE_MODELS lists only gemini-3.5-transcribe-live', () => {
+    assert.deepStrictEqual([...VOICE_TRANSCRIBE_LIVE_MODELS], ['gemini-3.5-transcribe-live']);
+  });
 
   // 1. Watchdog fires: Live connect never resolves -> setup-timeout error,
   //    fallback to push-to-talk, lease released, nothing recorded.

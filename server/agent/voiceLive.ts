@@ -115,10 +115,28 @@ import { isPairingRevoked, isOwnerPairing } from './pairingRegistry.ts';
 import { resolvePairingId } from '../auth.ts';
 
 export const VOICE_LIVE_PATH = '/api/voice/live';
-/** Free Live models only, in try order (design doc). No paid model anywhere. */
+/** Free Live models only, in try order (design doc). No paid model anywhere.
+ * gemini-4-live is the new primary — verified FREE on the API free tier
+ * (Google pricing page, released 2 Dec 2026). User's AI Studio
+ * rate-limits table (his account, no billing, 2026-12-03): the whole
+ * Live family is Unlimited RPM/RPD; TPM 65K for all four models below
+ * (gemini-4-live, gemini-3.8-live, gemini-3.8-live-extended-thinking,
+ * gemini-3.1-flash-live-preview). 3.1 Flash Live Preview stays LAST as
+ * the fallback. */
 export const VOICE_LIVE_MODELS: readonly string[] = [
+  'gemini-4-live',
   'gemini-3.8-live',
   'gemini-3.8-live-extended-thinking',
+  'gemini-3.1-flash-live-preview',
+];
+/** Live transcription model (also a Live API / WebSocket model, NOT a
+ * generateContent model). Available for a future live transcription
+ * session; the existing /api/voice/transcribe keeps using Groq Whisper
+ * as its default — this list never replaces it. User's AI Studio
+ * rate-limits table (his account, no billing, 2026-12-03): Unlimited
+ * RPM/RPD, TPM 20K — same as the Live Translate models. */
+export const VOICE_TRANSCRIBE_LIVE_MODELS: readonly string[] = [
+  'gemini-3.5-transcribe-live',
 ];
 /** V1 (app fix): setup must complete in 20 s or the call fails over to
  * push-to-talk instead of hanging on "connecting" forever. */
