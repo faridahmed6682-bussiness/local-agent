@@ -413,7 +413,7 @@ function docStub(elements: Map<string, FakeEl>, meta: Map<string, string>): Reco
   fs.mkdirSync(sessionDir4, { recursive: true });
   for (let i = 1; i <= 25; i++) {
     const name = i === 1 ? 'index.html' : `page-${String(i).padStart(2, '0')}.html`;
-    await deployHtmlFile(`<!DOCTYPE html><html><head><title>Page ${i}</title></head><body>PAGE ${i}</body></html>`, sessionId4, name, { baseUrl });
+    await deployHtmlFile(`<!DOCTYPE html><html><head><title>Page ${String(i)}</title></head><body>PAGE ${String(i)}</body></html>`, sessionId4, name, { baseUrl });
   }
   const sw4 = fs.readFileSync(path.join(sessionDir4, 'sw.js'), 'utf-8');
   assert.ok(sw4.includes("'./page-21.html'"), 'L71(c): page 21 is precached (cap raised past 20)');
@@ -434,7 +434,7 @@ function docStub(elements: Map<string, FakeEl>, meta: Map<string, string>): Reco
   // M65: section buttons promise no missing destination.
   const pricing = (SECTION_LIBRARY as Array<{ id: string; html: string }>).find((s) => s.id === 'pricing');
   assert.ok(pricing && !pricing.html.includes('<a '), 'M65: pricing has no fake book-now links');
-  assert.ok(pricing && pricing.html.includes('বুক করুন'), 'M65: pricing still shows the book label as text');
+  assert.ok(pricing.html.includes('বুক করুন'), 'M65: pricing still shows the book label as text');
   const hero = (SECTION_LIBRARY as Array<{ id: string; html: string }>).find((s) => s.id === 'hero');
   assert.ok(hero && (hero.html.match(/<a /g) || []).length === 1, 'M65: hero keeps only the real shop link');
   const cta = (SECTION_LIBRARY as Array<{ id: string; html: string }>).find((s) => s.id === 'cta');
