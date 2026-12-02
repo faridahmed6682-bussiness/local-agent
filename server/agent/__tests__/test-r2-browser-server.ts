@@ -37,6 +37,7 @@ import type { AddressInfo } from 'node:net';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { tmpdir } from 'node:os';
 import WebSocket, { WebSocketServer } from 'ws';
 import { initServerAuth } from '../../auth.ts';
 
@@ -87,7 +88,9 @@ const {
   claimCookieStoreOwner,
   releaseCookieStoreOwner,
   getCookieStoreOwnerForTests,
-  resetCookieStoreOwnerForTests,
+  resetCookieStoreOwnersForTests,
+  setCookieStoreOwnersFileForTests,
+  sealCookieStoreIfOccupied,
   isWorkerSessionGoneError,
   startLiveSession,
   adoptLiveSession,
@@ -104,6 +107,10 @@ const {
 } = await import('../liveScreencastProxy.ts');
 
 await initServerAuth();
+
+// R3: cookie claims persist to disk — point the registry at a temp file
+// so these tests never touch the real data/cookie-store-owners.json.
+setCookieStoreOwnersFileForTests(path.join(tmpdir(), `r2-cookie-owners-${String(process.pid)}.json`));
 
 // ---------------------------------------------------------------------------
 // Fetch stub (worker health / live status / start / popups + free model)
@@ -203,48 +210,53 @@ function resetStub(): void {
 // S03 M2 — cookie-store owner allow-list
 // ---------------------------------------------------------------------------
 await check('M2: legacy always allowed (read/import/delete)', () => {
-  resetCookieStoreOwnerForTests();
-  assert.strictEqual(canAccessCookieStore('legacy'), true);
-  assert.strictEqual(canAccessCookieStore('legacy', { forImport: true }), true);
-  assert.strictEqual(canAccessCookieStore('legacy', { forImport: false }), true);
+  resetCookieStoreOwnersForTests();
+  assert.strictEqual(canAccessCookieStore('google', 'legacy'), true);
+  assert.strictEqual(canAccessCookieStore('google', 'legacy', { forImport: true }), true);
+  assert.strictEqual(canAccessCookieStore('google', 'legacy', { forImport: false }), true);
 });
 
 await check('M2: unclaimed store — a pairing may import but not read/delete', () => {
-  resetCookieStoreOwnerForTests();
-  assert.strictEqual(canAccessCookieStore('pair-a'), false, 'read of an unclaimed store must be refused (it may hold pre-fix owner cookies)');
-  assert.strictEqual(canAccessCookieStore('pair-a', { forImport: false }), false);
-  assert.strictEqual(canAccessCookieStore('pair-a', { forImport: true }), true, 'import into an unclaimed store must be allowed — the import claims it');
+  resetCookieStoreOwnersForTests();
+  assert.strictEqual(canAccessCookieStore('google', 'pair-a'), false, 'read of an unclaimed store must be refused (it may hold pre-fix owner cookies)');
+  assert.strictEqual(canAccessCookieStore('google', 'pair-a', { forImport: false }), false);
+  assert.strictEqual(canAccessCookieStore('google', 'pair-a', { forImport: true }), true, 'import into an unclaimed store must be allowed — the import claims it');
 });
 
 await check('M2: first importer owns the store; any other pairing gets 403; legacy still passes', () => {
-  resetCookieStoreOwnerForTests();
-  claimCookieStoreOwner('pair-a');
-  assert.strictEqual(getCookieStoreOwnerForTests(), 'pair-a');
-  assert.strictEqual(canAccessCookieStore('pair-a'), true, 'the owning pairing may read');
-  assert.strictEqual(canAccessCookieStore('pair-a', { forImport: true }), true, 'the owning pairing may import again');
-  assert.strictEqual(canAccessCookieStore('pair-b'), false, 'a foreign pairing must be refused');
-  assert.strictEqual(canAccessCookieStore('pair-b', { forImport: true }), false, 'a foreign pairing must not import over the owner\'s cookies');
-  assert.strictEqual(canAccessCookieStore('legacy'), true, 'legacy can always read/delete');
+  resetCookieStoreOwnersForTests();
+  claimCookieStoreOwner('google', 'pair-a');
+  assert.strictEqual(getCookieStoreOwnerForTests('google'), 'pair-a');
+  assert.strictEqual(canAccessCookieStore('google', 'pair-a'), true, 'the owning pairing may read');
+  assert.strictEqual(canAccessCookieStore('google', 'pair-a', { forImport: true }), true, 'the owning pairing may import again');
+  assert.strictEqual(canAccessCookieStore('google', 'pair-b'), false, 'a foreign pairing must be refused');
+  assert.strictEqual(canAccessCookieStore('google', 'pair-b', { forImport: true }), false, 'a foreign pairing must not import over the owner\'s cookies');
+  assert.strictEqual(canAccessCookieStore('google', 'legacy'), true, 'legacy can always read/delete');
   // The claim is first-wins: a later claim does not steal the store.
-  claimCookieStoreOwner('pair-b');
-  assert.strictEqual(getCookieStoreOwnerForTests(), 'pair-a', 'a second claim must not steal ownership');
+  claimCookieStoreOwner('google', 'pair-b');
+  assert.strictEqual(getCookieStoreOwnerForTests('google'), 'pair-a', 'a second claim must not steal ownership');
 });
 
 await check('M2: deleting the store releases the claim — the next importer owns it', () => {
-  resetCookieStoreOwnerForTests();
-  claimCookieStoreOwner('pair-a');
-  releaseCookieStoreOwner();
-  assert.strictEqual(getCookieStoreOwnerForTests(), null);
-  assert.strictEqual(canAccessCookieStore('pair-b', { forImport: true }), true, 'after release, another pairing may import');
-  claimCookieStoreOwner('pair-b');
-  assert.strictEqual(getCookieStoreOwnerForTests(), 'pair-b');
-  resetCookieStoreOwnerForTests();
+  resetCookieStoreOwnersForTests();
+  claimCookieStoreOwner('google', 'pair-a');
+  releaseCookieStoreOwner('google');
+  assert.strictEqual(getCookieStoreOwnerForTests('google'), null);
+  assert.strictEqual(canAccessCookieStore('google', 'pair-b', { forImport: true }), true, 'after release, another pairing may import');
+  claimCookieStoreOwner('google', 'pair-b');
+  assert.strictEqual(getCookieStoreOwnerForTests('google'), 'pair-b');
+  resetCookieStoreOwnersForTests();
 });
 
-await check('M2: legacy imports never claim the store', () => {
-  resetCookieStoreOwnerForTests();
-  claimCookieStoreOwner('legacy');
-  assert.strictEqual(getCookieStoreOwnerForTests(), null, 'legacy needs no record — it always passes');
+await check('M2: a legacy import records legacy ownership (R3: a second pairing must not claim a store legacy just imported into)', () => {
+  resetCookieStoreOwnersForTests();
+  releaseCookieStoreOwner('google');
+  claimCookieStoreOwner('google', 'legacy');
+  assert.strictEqual(getCookieStoreOwnerForTests('google'), 'legacy', 'a legacy import records the legacy owner');
+  assert.strictEqual(canAccessCookieStore('google', 'legacy'), true, 'legacy always passes');
+  assert.strictEqual(canAccessCookieStore('google', 'pair-a', { forImport: true }), false, 'a pairing must not import into a legacy-owned store');
+  releaseCookieStoreOwner('google');
+  resetCookieStoreOwnersForTests();
 });
 
 // ---------------------------------------------------------------------------
@@ -254,7 +266,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(HERE, '..', '..', '..');
 const serverSrc = readFileSync(path.join(repoRoot, 'server.ts'), 'utf8');
 
-await check('M2 static: all six cookie routes still call the guard (2-arg calls)', () => {
+await check('M2 static: all six cookie routes still call the guard (per-store calls)', () => {
   for (const route of [
     "app.get('/api/browser/live/google-cookies'",
     "app.post('/api/browser/live/google-cookies'",
@@ -265,8 +277,10 @@ await check('M2 static: all six cookie routes still call the guard (2-arg calls)
   ]) {
     assert.ok(serverSrc.includes(route), `missing route: ${route}`);
   }
-  const calls = serverSrc.match(/forbidNonLegacyCookieStore\(req, res\)/g) || [];
+  const calls = serverSrc.match(/forbidNonLegacyCookieStore\(req, res, '(google|site)'\)/g) || [];
   assert.strictEqual(calls.length, 6, `expected 6 guard calls, got ${String(calls.length)}`);
+  assert.ok(serverSrc.includes("forbidNonLegacyCookieStore(req, res, 'google')"), 'google routes must guard the google store');
+  assert.ok(serverSrc.includes("forbidNonLegacyCookieStore(req, res, 'site')"), 'site routes must guard the site store');
 });
 
 await check('M2 static: the guard consults the owner allow-list and names the owning browser in the 403', () => {
@@ -290,11 +304,16 @@ await check('M2 static: the guard consults the owner allow-list and names the ow
     const s = serverSrc.indexOf(start);
     const e = serverSrc.indexOf(end, s + start.length);
     assert.ok(s >= 0 && e > s, `cannot slice the ${start} handler`);
-    assert.ok(serverSrc.slice(s, e).includes('forbidNonLegacyCookieStore(req, res)'), `${start} must call the guard first`);
+    assert.ok(/forbidNonLegacyCookieStore\(req, res, '(google|site)'\)/.test(serverSrc.slice(s, e)), `${start} must call the guard first`);
   }
-  // Claim on import, release on delete — in both stores.
-  assert.strictEqual((serverSrc.match(/claimCookieStoreOwner\(ownerKeyForPairing\(resolvePairingId\(req\)\)\)/g) || []).length, 2, 'both POST handlers must claim the store after a successful import');
-  assert.strictEqual((serverSrc.match(/releaseCookieStoreOwner\(\)/g) || []).length, 2, 'both DELETE handlers must release the claim');
+  // Claim on import, release on delete — in both stores, per store.
+  assert.strictEqual((serverSrc.match(/claimCookieStoreOwner\('(google|site)', owner\)/g) || []).length, 2, 'both POST handlers must claim their own store after a successful import');
+  assert.strictEqual((serverSrc.match(/releaseCookieStoreOwner\('(google|site)'\)/g) || []).length, 2, 'both DELETE handlers must release only their own store claim');
+  // R3 S03-L6: claim-before-import — both POST handlers try-claim
+  // before touching the worker and roll back on a failed import.
+  assert.strictEqual((serverSrc.match(/tryClaimCookieStoreOwner\('(google|site)', owner\)/g) || []).length, 2, 'both POST handlers must claim before the import');
+  // R3 S03-H1: every handler seals an occupied-but-unclaimed store first.
+  assert.strictEqual((serverSrc.match(/sealCookieStoreIfOccupied\('(google|site)', get(Google|Site)CookiesStatus\)/g) || []).length, 6, 'all six cookie handlers must seal the store before the guard');
 });
 
 // ---------------------------------------------------------------------------

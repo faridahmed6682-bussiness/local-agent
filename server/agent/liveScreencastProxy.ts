@@ -130,6 +130,44 @@ export function attachLiveScreencast(
   const workerOpenTimeoutMs = options.workerOpenTimeoutMs ?? 10000;
   const startKeepAlive = options.startKeepAlive ?? startLiveKeepAlive;
 
+  // R3 S03-L5: ONE keep-alive per live session, shared by every proxy
+  // socket watching it. Each socket used to start its own
+  // startLiveKeepAlive (one frame fetch per 5 min each), so two windows
+  // on the same tab doubled the traffic and the frame fan-out. The
+  // first socket starts it; the last socket's close stops it
+  // (refcounted — a socket that closes while another still watches
+  // keeps the shared keep-alive running). Ownership is enforced at
+  // upgrade, so one session has exactly one owner here.
+  const sessionKeepAlives = new Map<string, { stop: () => void; refs: number }>();
+  const acquireSessionKeepAlive = (sessionId: string): (() => void) => {
+    const existing = sessionKeepAlives.get(sessionId);
+    if (existing) {
+      existing.refs += 1;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        existing.refs -= 1;
+        if (existing.refs <= 0) {
+          sessionKeepAlives.delete(sessionId);
+          existing.stop();
+        }
+      };
+    }
+    const entry = { stop: startKeepAlive(sessionId, keepAliveIntervalMs), refs: 1 };
+    sessionKeepAlives.set(sessionId, entry);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      entry.refs -= 1;
+      if (entry.refs <= 0) {
+        sessionKeepAlives.delete(sessionId);
+        entry.stop();
+      }
+    };
+  };
+
   httpServer.on('upgrade', (req, socket, head) => {
     let pathname = '';
     let sessionId = '';
@@ -221,7 +259,7 @@ export function attachLiveScreencast(
       workerWs.on('open', () => {
         workerOpen = true;
         clearTimeout(openTimer);
-        stopKeepAlive = startKeepAlive(sessionId, keepAliveIntervalMs);
+        stopKeepAlive = acquireSessionKeepAlive(sessionId);
       });
       workerWs.on('message', (data) => {
         const text = wsDataToString(data);

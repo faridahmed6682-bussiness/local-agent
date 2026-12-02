@@ -1618,7 +1618,7 @@ function mapToolToActionStep(toolName: string, args: unknown): { kind: ActionSte
 // browserTaskBudget.ts (40 browser actions / 10 minutes per browser-work
 // task — the old flat 12-action turn cap is gone, Phase 5) and 12 live
 // views per turn; frames over ~150 KB are skipped (tokens).
-const BROWSER_DRIVE_TOOLS = new Set(['browser_goto', 'browser_click', 'browser_type', 'browser_press_key', 'browser_back', 'browser_forward', 'browser_reload', 'browser_hover', 'browser_find', 'browser_copy_text', 'browser_reader', 'browser_translate', 'browser_viewport']);
+const BROWSER_DRIVE_TOOLS = new Set(['browser_goto', 'browser_click', 'browser_type', 'browser_press_key', 'browser_back', 'browser_forward', 'browser_reload', 'browser_hover', 'browser_find', 'browser_copy_text', 'browser_reader', 'browser_translate', 'browser_viewport', 'browser_screenshot']);
 const LIVE_VIEW_MAX_PER_TURN = BROWSER_TASK_LIVE_VIEW_MAX;
 const LIVE_VIEW_MAX_FRAME_BYTES = 150 * 1024;
 

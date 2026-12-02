@@ -12,7 +12,7 @@ import path from 'path';
 import { Octokit } from 'octokit';
 import AdmZip from 'adm-zip';
 import { pushFilesToGitHub, resolveGitHubToken, sanitizeRepoPath } from './githubPush.ts';
-import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, isPoolFullError, liveFindText, livePageText, getLiveSessionCookies, adoptLiveSession, livePermissionLabel, liveReaderText, liveSetViewport, MOBILE_VIEWPORT, DESKTOP_VIEWPORT } from './browserWorker.ts';
+import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, isPoolFullError, isWorkerPausedError, canAccessLiveSession, liveFindText, livePageText, getLiveSessionCookies, adoptLiveSession, livePermissionLabel, liveReaderText, liveSetViewport, MOBILE_VIEWPORT, DESKTOP_VIEWPORT } from './browserWorker.ts';
 import { translateLivePage, normalizeTranslateLang, TRANSLATE_TARGET_LANGS } from './liveTranslate.ts';
 import { searchWeb, formatSearchResults } from './webSearch.ts';
 import { chatOnce, codingChain } from './llmClient.ts';
@@ -2013,6 +2013,13 @@ async function execBrowseResume(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
   let cookies: Array<{ name: string; value: string; domain?: string }> = [];
   let harvestedFrom = '';
   if (sessionId) {
+    // R3 S03-M2: harvest only from a session this pairing owns — a
+    // model-supplied session id must never hand a foreign pairing's
+    // signed-in cookies to this job. The default (the turn's own live
+    // tab) passes the check, as does any tab the turn opened.
+    if (!canAccessLiveSession(sessionId, ownerKeyForPairing(execCtx?.pairingId ?? null))) {
+      return { error: 'This live browser session belongs to another browser.' };
+    }
     try {
       cookies = await getLiveSessionCookies(sessionId);
       harvestedFrom = sessionId;
@@ -2092,6 +2099,16 @@ function resolveLiveTab(execCtx: LiveExecCtx | undefined, tabArg: unknown): { ta
  * the user to close a tab in the Browser tab first. */
 const POOL_FULL_ERROR = 'The live browser already has 4 tabs open — close a tab in the Browser tab first, then try again.';
 
+/** R3 S03-L2 — a worker 409 while the user drives is a typed pause,
+ * not a generic failure: the model must stop and wait for the user to
+ * give the browser back, not retry the action. Returns the message to
+ * report, or null when the error is not a pause. */
+function livePausedError(err: unknown): string | null {
+  return isWorkerPausedError(err)
+    ? 'Paused while you drive — the user has taken over the live browser. Stop and wait for the user to give the browser back; do not retry the action.'
+    : null;
+}
+
 async function execBrowserGoto(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const url = toolString(args.url, '').trim();
   if (!url) return { error: 'browser_goto needs a url.' };
@@ -2123,7 +2140,7 @@ async function execBrowserGoto(args: ToolArgs, execCtx?: LiveExecCtx): Promise<T
     return { success: true, message: `Opened ${url} in the live browser (tab ${String(tabs.length)} of ${String(tabs.length)}, session ${session.id}). The user can watch it in the Browser tab — narrate what you do there.`, liveSessionId: session.id, liveSessionUrl: url, liveTab: tabs.length, liveTabCount: tabs.length };
   } catch (err: unknown) {
     if (isPoolFullError(err)) return { error: POOL_FULL_ERROR };
-    return { error: errMsg(err) };
+    return { error: livePausedError(err) ?? errMsg(err) };
   }
 }
 
@@ -2149,7 +2166,7 @@ async function execBrowserClick(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
     const suffix = notes.length > 0 ? ` ${notes.join(' ')}` : '';
     return { success: true, message: `Clicked (${String(x)}, ${String(y)}) in live browser tab ${String(liveTabNumber(execCtx, tab))}.${suffix}`, liveSessionId: id };
   } catch (err: unknown) {
-    return { error: errMsg(err) };
+    return { error: livePausedError(err) ?? errMsg(err) };
   }
 }
 
@@ -2174,7 +2191,7 @@ async function execBrowserType(args: ToolArgs, execCtx?: LiveExecCtx): Promise<T
     const suffix = notes.length > 0 ? ` ${notes.join(' ')}` : '';
     return { success: true, message: `Typed ${String(text.length)} chars in live browser tab ${String(liveTabNumber(execCtx, tab))}.${suffix}`, liveSessionId: id };
   } catch (err: unknown) {
-    return { error: errMsg(err) };
+    return { error: livePausedError(err) ?? errMsg(err) };
   }
 }
 
@@ -2190,7 +2207,7 @@ async function execBrowserPressKey(args: ToolArgs, execCtx?: LiveExecCtx): Promi
     const suffix = notes.length > 0 ? ` ${notes.join(' ')}` : '';
     return { success: true, message: `Pressed ${key} in live browser tab ${String(liveTabNumber(execCtx, tab))}.${suffix}`, liveSessionId: id };
   } catch (err: unknown) {
-    return { error: errMsg(err) };
+    return { error: livePausedError(err) ?? errMsg(err) };
   }
 }
 
@@ -2203,7 +2220,7 @@ async function execBrowserScreenshot(args: ToolArgs, execCtx?: LiveExecCtx): Pro
     const size = frame.width && frame.height ? ` (${String(frame.width)}x${String(frame.height)})` : '';
     return { success: true, message: `Captured the current frame of live browser tab ${String(liveTabNumber(execCtx, tab))}${size} — it is visible in the Browser tab.`, liveSessionId: id };
   } catch (err: unknown) {
-    return { error: errMsg(err) };
+    return { error: livePausedError(err) ?? errMsg(err) };
   }
 }
 
@@ -2319,7 +2336,7 @@ async function execBrowserNavigate(
     }
     return out;
   } catch (err: unknown) {
-    return { error: errMsg(err) };
+    return { error: livePausedError(err) ?? errMsg(err) };
   }
 }
 
@@ -2356,7 +2373,7 @@ async function execBrowserHover(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
     const suffix = notes.length > 0 ? ` ${notes.join(' ')}` : '';
     return { success: true, message: `Hovered (${String(x)}, ${String(y)}) in live browser tab ${String(liveTabNumber(execCtx, tab))}.${suffix}`, liveSessionId: id };
   } catch (err: unknown) {
-    return { error: errMsg(err) };
+    return { error: livePausedError(err) ?? errMsg(err) };
   }
 }
 
@@ -2377,7 +2394,7 @@ async function execBrowserFind(args: ToolArgs, execCtx?: LiveExecCtx): Promise<T
     }
     return { success: true, message: `"${query}" — match ${String(found.index + 1)} of ${String(found.count)} on live browser tab ${String(n)}, highlighted + scrolled into view.`, liveSessionId: id };
   } catch (err: unknown) {
-    return { error: errMsg(err) };
+    return { error: livePausedError(err) ?? errMsg(err) };
   }
 }
 
@@ -2394,7 +2411,7 @@ async function execBrowserCopyText(args: ToolArgs, execCtx?: LiveExecCtx): Promi
     const note = page.truncated ? ` (page text continues past ${String(page.length)} chars — this is the first ${String(shown.length)})` : '';
     return { success: true, message: `Visible text of live browser tab ${String(n)}${note}:\n${shown}`, liveSessionId: id };
   } catch (err: unknown) {
-    return { error: errMsg(err) };
+    return { error: livePausedError(err) ?? errMsg(err) };
   }
 }
 
@@ -2416,7 +2433,7 @@ async function execBrowserReader(args: ToolArgs, execCtx?: LiveExecCtx): Promise
     const title = reader.title ? `${reader.title}\n` : '';
     return { success: true, message: `Article on live browser tab ${String(n)}${note}:\n${title}${shown}`, liveSessionId: id };
   } catch (err: unknown) {
-    return { error: errMsg(err) };
+    return { error: livePausedError(err) ?? errMsg(err) };
   }
 }
 
@@ -2438,7 +2455,7 @@ async function execBrowserTranslate(args: ToolArgs, execCtx?: LiveExecCtx): Prom
       : '';
     return { success: true, message: `Live browser tab ${String(n)} translated into ${targetName}${note}:\n${shown}`, liveSessionId: id };
   } catch (err: unknown) {
-    return { error: errMsg(err) };
+    return { error: livePausedError(err) ?? errMsg(err) };
   }
 }
 
@@ -2472,7 +2489,7 @@ async function execBrowserViewport(args: ToolArgs, execCtx?: LiveExecCtx): Promi
     const n = liveTabNumber(execCtx, tab);
     return { success: true, message: `Live browser tab ${String(n)} is now ${String(applied.width)}x${String(applied.height)} (layout width only — the worker is still a desktop Chromium, no touch / mobile user agent).`, liveSessionId: id };
   } catch (err: unknown) {
-    return { error: errMsg(err) };
+    return { error: livePausedError(err) ?? errMsg(err) };
   }
 }
 
