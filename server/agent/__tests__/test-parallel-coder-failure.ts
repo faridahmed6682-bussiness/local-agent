@@ -479,6 +479,29 @@ const OTHER_PARTS = [
   }
 }
 
+// 7. M95: paired variant of scenario 1 — the same fenced first attempt,
+// but with a non-legacy pairingId. The ownership guard must not change
+// the outcome: same 4 files, same content, under projects/<session>/.
+// (Scenarios 1–4 ran legacy-only; if the guard were removed, nothing
+// in those files would notice — this paired run exercises the guard path.)
+{
+  const { calls, result } = await runScenario(
+    'run: paired variant of scenario 1 — fenced first attempt, non-legacy pairing, same outcome',
+    (partIndex) => strictFor(CODER_PARTS[partIndex].files),
+    { pairingId: 'test-pairing-nonlegacy', sessionId: 'test-session-paired-s1' },
+  );
+  assert.strictEqual(calls.length, 2);
+  assert.deepStrictEqual(calls[0].chain, codingChain());
+  assert.deepStrictEqual(calls[1].chain, codingChain());
+  assert.strictEqual(result.ran, true);
+  assert.strictEqual(result.writtenFiles.length, 4);
+  assert.strictEqual(result.failedFiles.length, 0);
+  assert.strictEqual(result.parts[0].status, 'done');
+  assert.strictEqual(result.parts[0].retried, undefined);
+  assert.strictEqual(fs.readFileSync('projects/test-session-paired-s1/src/components/Navbar.tsx', 'utf-8'), NAV2);
+  assert.ok(!fs.existsSync('src/components/Navbar.tsx'), 'no repo-root write may happen');
+}
+
 // --- (e) enforced fallback: nudge + user-facing error ----------------------
 const FAILURE = {
   failedFiles: ['src/components/Navbar.tsx', 'src/components/Hero.tsx'],

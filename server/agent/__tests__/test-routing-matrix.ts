@@ -159,6 +159,16 @@ try {
     const result = await executeServerTool('restart_dev_server', {}, undefined, { sessionId: 'test-session' }) as Record<string, unknown>;
     assert.strictEqual(result.success, false, 'a failed preview fetch must not report success');
   });
+
+  // M95: paired variant — same outcome with a non-legacy pairingId, so
+  // the ownership guard path is exercised, not just the legacy one.
+  await check('restart_dev_server succeeds with a non-legacy pairingId', async () => {
+    globalThis.fetch = () => Promise.resolve(new Response('<html><title>t</title></html>', { status: 200 }));
+    const result = await executeServerTool('restart_dev_server', {}, undefined, { sessionId: 'test-session-paired', pairingId: 'test-pairing-nonlegacy' }) as Record<string, unknown>;
+    assert.strictEqual(result.success, true);
+    assert.strictEqual(result.httpStatus, 200);
+    assert.ok(typeof result.bytes === 'number' && result.bytes > 0, 'must report the fetched byte size');
+  });
 } finally {
   globalThis.fetch = realFetch;
 }
@@ -166,6 +176,13 @@ try {
 // --- D. move guards. -------------------------------------------------------
 await check('move refuses a secret file', async () => {
   const result = await executeServerTool('move', { SourcePath: '.env', DestinationPath: 'projects/moved-env' }) as Record<string, unknown>;
+  assert.ok(typeof result.error === 'string' && result.error.includes('secret'), `expected a secret refusal, got ${JSON.stringify(result)}`);
+});
+
+// M95: paired variant — the secret guard must refuse with a non-legacy
+// pairingId too, exactly like the legacy call above.
+await check('move refuses a secret file with a non-legacy pairingId', async () => {
+  const result = await executeServerTool('move', { SourcePath: '.env', DestinationPath: 'projects/moved-env' }, undefined, { sessionId: 'test-session', pairingId: 'test-pairing-nonlegacy' }) as Record<string, unknown>;
   assert.ok(typeof result.error === 'string' && result.error.includes('secret'), `expected a secret refusal, got ${JSON.stringify(result)}`);
 });
 

@@ -44,6 +44,15 @@ const { executeServerTool } = await import('../geminiService.ts');
 async function callTool(name: string, args: Record<string, unknown>): Promise<unknown> {
   return executeServerTool(name, args, () => {}, { sessionId: 'session_test' });
 }
+// M95: the same call with a non-legacy pairingId — the ownership guard
+// path must produce the same outcome as the legacy calls above. The
+// session id stays 'session_test' here only for paths OUTSIDE projects/
+// (no session claim involved); session-scoped paths use a fresh id in
+// the move/delete_dir checks below, since 'session_test' is already
+// claimed by the legacy owner in this process.
+async function callToolPaired(name: string, args: Record<string, unknown>): Promise<unknown> {
+  return executeServerTool(name, args, () => {}, { sessionId: 'session_test', pairingId: 'test-pairing-nonlegacy' });
+}
 function errText(r: unknown): string {
   return !!r && typeof r === 'object' && typeof (r as Record<string, unknown>).error === 'string'
     ? (r as Record<string, string>).error
@@ -109,6 +118,20 @@ await check('view_file absolute path OUTSIDE cwd is refused (no leak)', async ()
 await check('view_file relative traversal outside cwd is refused', async () => {
   const r = await callTool('view_file', { AbsolutePath: '../../etc/passwd' });
   assert.ok(errText(r).includes('Access denied'), `expected Access denied, got ${asString(r)}`);
+});
+
+await check('M95 paired: view_file absolute in-cwd path reads with a non-legacy pairingId', async () => {
+  const abs = path.join(tmp, 'src', 'index.html');
+  const r = await callToolPaired('view_file', { AbsolutePath: abs });
+  assert.equal(errText(r), '', `expected no error, got ${asString(r)}`);
+  assert.ok(asString(r).includes('tea shop marker'), `expected file content, got ${asString(r)}`);
+});
+
+await check('M95 paired: view_file absolute OUTSIDE cwd is refused with a non-legacy pairingId (no leak)', async () => {
+  const r = await callToolPaired('view_file', { AbsolutePath: outsideFile });
+  const e = errText(r);
+  assert.ok(e.includes('Access denied'), `expected Access denied, got ${asString(r)}`);
+  assert.ok(!asString(r).includes('outside-marker-must-never-leak'), 'outside content must never leak');
 });
 
 await check('read_multiple_files absolute outside cwd is refused per file', async () => {

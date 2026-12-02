@@ -34,6 +34,15 @@ await fs.mkdir(path.join(TMP_DIR, 'data'), { recursive: true });
 process.chdir(TMP_DIR);
 
 const { executeServerTool } = await import('../geminiService.ts');
+const { ensureSessionAccess } = await import('../sessionOwnership.ts');
+
+// M95 paired fixture: claim 'session_paired' for the non-legacy pairing
+// BEFORE creating its directory — a session with pre-existing data but
+// no record is legacy-owned (getSessionOwner), so the claim must come
+// first, mirroring production where a chat claims its session id before
+// any file exists under it.
+assert.ok(ensureSessionAccess('session_paired', 'test-pairing-nonlegacy'), 'paired session claim must succeed');
+await fs.mkdir(path.join(TMP_DIR, 'projects', 'session_paired', 'sub'), { recursive: true });
 
 const failures: string[] = [];
 let checks = 0;
@@ -62,6 +71,18 @@ async function deleteDir(dirPath: string, force?: boolean): Promise<ToolResult> 
   const args: Record<string, unknown> = { DirectoryPath: dirPath };
   if (force !== undefined) args.Force = force;
   return (await executeServerTool('delete_dir', args)) as ToolResult;
+}
+
+// M95: the same call with a non-legacy pairingId — the ownership guard
+// path must produce the same outcome as the legacy (no-execCtx) calls
+// above. Without this, removing the guard would leave this file green.
+async function deleteDirPaired(dirPath: string, force?: boolean): Promise<ToolResult> {
+  const args: Record<string, unknown> = { DirectoryPath: dirPath };
+  if (force !== undefined) args.Force = force;
+  return (await executeServerTool('delete_dir', args, undefined, {
+    sessionId: 'session_paired',
+    pairingId: 'test-pairing-nonlegacy',
+  })) as ToolResult;
 }
 
 try {
@@ -134,6 +155,18 @@ try {
     const r = await deleteDir('projects/session_keep', true);
     assert.ok(!r.error, `expected success, got ${JSON.stringify(r)}`);
     assert.strictEqual(await exists(path.join(TMP_DIR, 'projects', 'session_keep')), false);
+  });
+
+  await check('M95 paired: "src" is still refused with a non-legacy pairingId', async () => {
+    const r = await deleteDirPaired('src');
+    assert.ok(r.error, `expected an error, got ${JSON.stringify(r)}`);
+    assert.ok(await exists(path.join(TMP_DIR, 'src')), 'src/ must survive');
+  });
+
+  await check('M95 paired: empty subdirectory succeeds with a non-legacy pairingId', async () => {
+    const r = await deleteDirPaired('projects/session_paired/sub');
+    assert.ok(!r.error, `expected success, got ${JSON.stringify(r)}`);
+    assert.strictEqual(await exists(path.join(TMP_DIR, 'projects', 'session_paired', 'sub')), false);
   });
 } finally {
   process.chdir(ORIGINAL_CWD);
