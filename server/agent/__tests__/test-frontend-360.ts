@@ -87,7 +87,7 @@ check('C2: width budget fits at 360px (negative control: old budget fails)', () 
   // (wrapper px-2 16 + button 44) = 240px; available 360 - 2x12 = 336px.
   const fixedPx = 92 + 44 + 44 + 60;
   assert.strictEqual(fixedPx, 240);
-  assert.ok(fits(fixedPx, 336, 48), `new budget must fit: fixed ${fixedPx} + min input 48 > 336`);
+  assert.ok(fits(fixedPx, 336, 48), `new budget must fit: fixed ${String(fixedPx)} + min input 48 > 336`);
   // Negative control — the pre-fix numbers from the report: fixed ~350px
   // vs 312px available (p-6 wrapper). The same predicate must reject them.
   assert.ok(!fits(350, 312, 48), 'negative control: old budget 350 vs 312 must NOT fit');
@@ -96,7 +96,7 @@ check('C2: width budget fits at 360px (negative control: old budget fails)', () 
 // --- H29: CoderView chat input row ---------------------------------------
 check('H29: every model option has a short label', () => {
   const shortLabels = [...coderSrc.matchAll(/shortLabel: '([^']+)'/g)].map((m) => m[1]);
-  assert.ok(shortLabels.length >= 6, `expected >= 6 shortLabels, got ${shortLabels.length}`);
+  assert.ok(shortLabels.length >= 6, `expected >= 6 shortLabels, got ${String(shortLabels.length)}`);
   for (const label of shortLabels) {
     assert.ok(label.length <= 10, `short label ${JSON.stringify(label)} must be short (<=10 chars)`);
   }
@@ -119,7 +119,7 @@ check('H29: VoiceCall button is 40px below sm, 44px at sm+ (live-call residual)'
 });
 check('H29: Persona / Multi-Agent buttons are px-1.5 below sm', () => {
   const hits = coderSrc.split('flex items-center gap-1.5 px-1.5 sm:px-2.5 py-1 rounded-full').length - 1;
-  assert.ok(hits >= 2, `expected Persona + Multi-Agent px-1.5 buttons, got ${hits}`);
+  assert.ok(hits >= 2, `expected Persona + Multi-Agent px-1.5 buttons, got ${String(hits)}`);
 });
 check('H29: width budget fits at 360px (negative control: old budget fails)', () => {
   // Available 360 - 2x16 (px-4) - 2x8 (card p-2) = 312px.
@@ -128,13 +128,13 @@ check('H29: width budget fits at 360px (negative control: old budget fails)', ()
   // gap 6 + chevron 14) + Mic 32 + Phone 32 + Send 40 + 3x4 gaps = 204.
   const fixedPx = 96 + 204;
   assert.strictEqual(fixedPx, 300);
-  assert.ok(fits(fixedPx, 312, 0), `new budget must fit: fixed ${fixedPx} > 312`);
+  assert.ok(fits(fixedPx, 312, 0), `new budget must fit: fixed ${String(fixedPx)} > 312`);
   // Live-call mode, longest short label ("3.8 Flash"): the Mic 32px is
   // replaced by the VoiceCall button (40px below sm) — the residual the
   // first H29 commit left ~8px over. 96 + 212 = 308 vs 312: fits.
   const liveCallPx = 96 + (88 + 40 + 32 + 40 + 12);
   assert.strictEqual(liveCallPx, 308);
-  assert.ok(fits(liveCallPx, 312, 0), `live-call worst case must fit: fixed ${liveCallPx} > 312`);
+  assert.ok(fits(liveCallPx, 312, 0), `live-call worst case must fit: fixed ${String(liveCallPx)} > 312`);
   // Default model: label "Default" ~42px -> right 190, total 286.
   assert.ok(fits(96 + (32 + 42 + 32 + 32 + 40 + 12), 312, 0), 'default-model budget must fit with slack');
   // Negative control — pre-fix: left ~124 + right ~270-290 = ~395-415
@@ -166,7 +166,7 @@ check('H30: session-path budget fits at 360px (arithmetic)', () => {
   // vs 328px available (360 - 2x16 p-4). The full path can never push
   // the buttons out because the span truncates and the group is shrink-0.
   const fixedPx = 72 + 62 + 66 + 8;
-  assert.ok(fixedPx <= 328, `H30 budget must fit: ${fixedPx} > 328`);
+  assert.ok(fixedPx <= 328, `H30 budget must fit: ${String(fixedPx)} > 328`);
   // Negative control — the untruncated 60-char path + buttons (~580px)
   // vs 328px must fail the same check.
   assert.ok(432 + 68 + 72 + 8 > 328, 'negative control: untruncated path must NOT fit');
@@ -218,16 +218,16 @@ check('L79: mini-panel header buttons are p-1.5', () => {
   const section = browserSrc.slice(start, end);
   assert.ok(!section.includes('className="p-1 text-slate-400'), 'no p-1 mini header button may remain');
   const hits = section.split('className="p-1.5 text-slate-400').length - 1;
-  assert.ok(hits >= 6, `expected 6 p-1.5 mini header buttons, got ${hits}`);
+  assert.ok(hits >= 6, `expected 6 p-1.5 mini header buttons, got ${String(hits)}`);
 });
 check('L79: CoderView Send is w-10 h-10', () => {
   mustContain(coderSrc, '"w-10 h-10 rounded-full flex items-center justify-center transition-all"', 'CoderView Send');
 });
 
 if (failures.length > 0) {
-  console.error(`\ntest-frontend-360: ${failures.length} of ${checks} checks FAILED`);
+  console.error(`\ntest-frontend-360: ${String(failures.length)} of ${String(checks)} checks FAILED`);
   for (const f of failures) console.error(`  - ${f}`);
   process.exit(1);
 }
-console.log(`test-frontend-360: ALL ${checks} checks passed (C2, H29, H30, M69, L77, L78, L79 + negative controls)`);
+console.log(`test-frontend-360: ALL ${String(checks)} checks passed (C2, H29, H30, M69, L77, L78, L79 + negative controls)`);
 process.exit(0);
