@@ -23,7 +23,7 @@
 //     most-recent first, capped at 10, corrupt store reads as empty.
 //   Tool definitions + CORE_TOOL_NAMES — browser_reader /
 //     browser_translate / browser_viewport exist, each with a `tab`
-//     param; CORE is 100, serverTools 118.
+//     param; CORE is 96, serverTools 114.
 //   executeNexusTool reader/translate/viewport — reader names the
 //     article, translate returns Bengali by default, viewport reports
 //     the new size; bad preset / no tabs are clear errors.
@@ -326,12 +326,14 @@ await check('nexusTools: browser_reader/translate/viewport exist, each with a ta
   assert.ok(viewportProps && 'preset' in viewportProps, 'browser_viewport must accept a preset');
 });
 
-await check('CORE_TOOL_NAMES: contains the three polish tools; size is 100', () => {
+await check('CORE_TOOL_NAMES: contains the three polish tools; size is 96', () => {
   for (const name of ['browser_reader', 'browser_translate', 'browser_viewport']) {
     assert.ok(CORE_TOOL_NAMES.has(name), `CORE_TOOL_NAMES must include ${name}`);
   }
-  assert.strictEqual(CORE_TOOL_NAMES.size, 100, `CORE_TOOL_NAMES must be 100, got ${String(CORE_TOOL_NAMES.size)}`);
-  assert.strictEqual(serverTools.length, 118, `serverTools must be 118, got ${String(serverTools.length)}`);
+  assert.strictEqual(CORE_TOOL_NAMES.size, 96, `CORE_TOOL_NAMES must be 96 (was 100), got ${String(CORE_TOOL_NAMES.size)}`);
+  // R1: the free-models merge (1f0f604) ships 114 server tools — the
+  // old 118-pin predates it (same 4 tools as the CORE 100→96 drift).
+  assert.strictEqual(serverTools.length, 114, `serverTools must be 114 (was 118), got ${String(serverTools.length)}`);
 });
 
 // ---------------------------------------------------------------------------
@@ -426,7 +428,10 @@ await check('server.ts: Phase 6 routes exist (reader, translate, pdf, viewport, 
     ["app.post('/api/browser/live/translate'", "app.get('/api/browser/live/pdf'"],
     ["app.get('/api/browser/live/pdf'", "app.post('/api/browser/live/viewport'"],
     ["app.post('/api/browser/live/viewport'", "app.post('/api/browser/live/adblock'"],
-    ["app.post('/api/browser/live/adblock'", '// SSE screencast relay'],
+    // R1 M2: end at the NEXT route (the SSE stream), not at its
+    // comment — the old end marker let the slice span the stream
+    // handler, so the check passed when ANY route in that span had it.
+    ["app.post('/api/browser/live/adblock'", "app.get('/api/browser/live/stream'"],
   ];
   for (const [start, end] of guards) {
     const from = src.indexOf(start);

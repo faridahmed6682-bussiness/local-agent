@@ -229,7 +229,7 @@ await check('browse_resume: gains an optional sessionId param; CORE is 100 (Phas
   assert.ok(Array.isArray(tool.parameters?.required) && tool.parameters.required.includes('jobId'), 'jobId must stay required');
   assert.ok(!tool.parameters.required.includes('sessionId'), 'sessionId must stay optional');
   assert.ok(typeof tool.description === 'string' && /harvest/i.test(tool.description), 'the description must say it harvests the tab\'s cookies');
-  assert.strictEqual(CORE_TOOL_NAMES.size, 100, `CORE_TOOL_NAMES must be 100 (three tools added in Phase 6), got ${String(CORE_TOOL_NAMES.size)}`);
+  assert.strictEqual(CORE_TOOL_NAMES.size, 96, `CORE_TOOL_NAMES must be 96 (was 100 — the free-models merge ships 96), got ${String(CORE_TOOL_NAMES.size)}`);
 });
 
 // ---------------------------------------------------------------------------
@@ -311,7 +311,10 @@ await check('server.ts: per-session cookie proxy + site-cookies routes exist, S1
   // server.ts and assert the owner check sits inside it.
   const guards: [string, string][] = [
     ["app.get('/api/browser/live/:sessionId/cookies'", "app.post('/api/browser/live/:sessionId/cookies'"],
-    ["app.post('/api/browser/live/:sessionId/cookies'", '// SSE screencast relay'],
+    // R1 M2: end at the NEXT route (popups), not at the SSE comment —
+    // the old end marker let the slice span the popups / permissions /
+    // polish / stream handlers.
+    ["app.post('/api/browser/live/:sessionId/cookies'", "app.get('/api/browser/live/popups'"],
   ];
   for (const [start, end] of guards) {
     const from = src.indexOf(start);

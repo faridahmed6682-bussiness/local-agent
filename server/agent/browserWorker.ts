@@ -8,6 +8,7 @@ import fs from 'fs';
 import path from 'path';
 import { getServerAuthToken, SERVER_AUTH_COOKIE } from "../auth.ts";
 import { isOwnerPairing } from './pairingRegistry.ts';
+import { isOwnerKey } from './sessionOwnership.ts';
 import type { CloudMirror } from './cloudMirror.ts';
 export interface WorkerConfig {
   primaryUrl: string;
@@ -134,10 +135,71 @@ async function workerFetch(
   }
 }
 
-/** Server-side cap on live-download / PDF bytes (A20 H20): a very
- * large download or huge PDF used to buffer whole in the site process
- * on a 512 MB Render instance — OOM/crash, killing every pairing's
- * tabs. 50 MB, same order as the audit's 50–100 MB suggestion. */
+/** R1 H2 — a worker error that may succeed on the other worker: a
+ * transport failure (no HTTP status — connection refused, timeout,
+ * DNS) or a 5xx. A 4xx means the worker answered and the request
+ * itself was wrong or gone — retrying it on the secondary repeats
+ * the same answer, and a 404 there would misread as session-gone. */
+export function isRetryableWorkerError(err: unknown): boolean {
+  const status = errorStatus(err);
+  if (typeof status !== 'number') return true;
+  return status >= 500;
+}
+
+export interface WorkerFetchOutcome { body: unknown; baseUrl: string; }
+
+/** R1 H2 — primary→secondary failover for JSON worker calls. Tries
+ * the primary first; on a retryable failure (transport or 5xx) with
+ * a secondary configured, tries the secondary once. The returned
+ * `baseUrl` tells the caller which worker answered (startLiveSession
+ * records it per session, so later calls go straight there). When
+ * the secondary answers 404 while the primary never answered, the
+ * PRIMARY error is rethrown — the secondary simply holds no such
+ * session, and its 404 must not misread as session-gone for a live
+ * tab. Non-retryable (4xx) primary errors are never retried. */
+export async function workerFetchWithFallback(
+  cfg: WorkerConfig,
+  path: string,
+  opts: RequestInit = {},
+  timeoutMs = 30000,
+): Promise<WorkerFetchOutcome> {
+  try {
+    const body = await workerFetch(cfg, cfg.primaryUrl, path, opts, timeoutMs);
+    return { body, baseUrl: cfg.primaryUrl };
+  } catch (primaryErr: unknown) {
+    if (!cfg.secondaryUrl || !isRetryableWorkerError(primaryErr)) throw primaryErr;
+    try {
+      const body = await workerFetch(cfg, cfg.secondaryUrl, path, opts, timeoutMs);
+      return { body, baseUrl: cfg.secondaryUrl };
+    } catch (secondaryErr: unknown) {
+      if (errorStatus(secondaryErr) === 404) throw primaryErr;
+      throw secondaryErr;
+    }
+  }
+}
+
+/** R1 H2 — the binary twin of workerFetchWithFallback (live frames,
+ * downloads): same primary→secondary rule, same 404 discipline. */
+export async function workerFetchBinaryWithFallback(
+  cfg: WorkerConfig,
+  path: string,
+  timeoutMs = 15000,
+  maxBytes?: number,
+): Promise<{ bytes: Buffer; baseUrl: string }> {
+  try {
+    const bytes = await workerFetchBinary(cfg, cfg.primaryUrl, path, timeoutMs, maxBytes);
+    return { bytes, baseUrl: cfg.primaryUrl };
+  } catch (primaryErr: unknown) {
+    if (!cfg.secondaryUrl || !isRetryableWorkerError(primaryErr)) throw primaryErr;
+    try {
+      const bytes = await workerFetchBinary(cfg, cfg.secondaryUrl, path, timeoutMs, maxBytes);
+      return { bytes, baseUrl: cfg.secondaryUrl };
+    } catch (secondaryErr: unknown) {
+      if (errorStatus(secondaryErr) === 404) throw primaryErr;
+      throw secondaryErr;
+    }
+  }
+}
 export const MAX_LIVE_DOWNLOAD_BYTES = 50 * 1024 * 1024;
 export const MAX_LIVE_PDF_BYTES = 50 * 1024 * 1024;
 
@@ -277,20 +339,32 @@ function workerErrorBody(err: unknown): unknown {
  * answers prose ('live session not found', owned by the worker's
  * live-session handlers); if the worker ever rewords it, the regex
  * silently degrades to a generic 502, so the worker should pin the
- * code. */
+ * code.
+ *
+ * R1 L4: the structured `session_gone` code counts on ANY 4xx/5xx,
+ * not only 404 — a worker that reports a dead session as 410/503
+ * (restart, pool eviction) must still map to Restore, not to the
+ * wake-retry loop. The prose/exact-text fallbacks stay 404-only: a
+ * 410/503 prose body must never match by regex alone. */
 export function isWorkerSessionGoneError(err: unknown): boolean {
-  if (errorStatus(err) !== 404) return false;
+  const status = errorStatus(err);
+  if (typeof status !== 'number' || status < 400 || status > 599) return false;
   const body = workerErrorBody(err);
   if (isRecord(body)) {
     const code = strField(body, 'code') || strField(body, 'errorCode');
     if (code === 'session_gone') return true;
     const field = strField(body, 'error');
     if (field === 'session_gone') return true;
+    // A structured non-404 without the machine code is not a dead
+    // session, even when its text names one — only the code carries
+    // across statuses (see above).
+    if (status !== 404) return false;
     if (field && /^live session not found$|^session not found$/i.test(field.trim())) return true;
     // A structured 404 naming a different problem is not a dead
     // session — do not let the prose fallback below reclassify it.
     if (field) return false;
   }
+  if (status !== 404) return false;
   return /live session not found|session not found/i.test(errorMessage(err));
 }
 
@@ -510,12 +584,15 @@ export async function resumeBrowseJob(jobId: string, cookies: Array<{ name: stri
   return true;
 }
 
-/** GET /health — wake/keep-alive ping. */
+/** GET /health — wake/keep-alive ping. R1 H2: either worker
+ * answering counts — a dead primary must not read as "no worker"
+ * while the secondary is up (startLiveSession then creates the
+ * session there). */
 export async function pingWorker(): Promise<boolean> {
   const cfg = getWorkerConfig();
   if (!cfg) return false;
   try {
-    await workerFetch(cfg, cfg.primaryUrl, '/health', {}, 10000);
+    await workerFetchWithFallback(cfg, '/health', {}, 10000);
     return true;
   } catch {
     return false;
@@ -604,7 +681,14 @@ export interface LiveSessionInfo {
 const LIVE_OWNER_TTL_MS = 60 * 60 * 1000;
 const LIVE_CAP_LEGACY = 4;
 const LIVE_CAP_OTHER = 2;
-const liveSessionOwners = new Map<string, { owner: string; createdAtMs: number }>();
+/** R1 H2 — which worker a live session runs on. A session created
+ * on the secondary (primary down at create time) is recorded here
+ * with its owner, so every later call goes straight to that worker
+ * instead of 404ing on the primary (same idea as resumeBrowseJob's
+ * per-job workerUrl). Absent = the primary (every pre-fix record,
+ * and the common case). */
+interface LiveSessionOwnerRecord { owner: string; createdAtMs: number; workerUrl?: string }
+const liveSessionOwners = new Map<string, LiveSessionOwnerRecord>();
 
 /** Durable live-session owners (R4 S03-M5): the map used to be
  * process-local, so a site restart orphaned every live tab — the
@@ -622,7 +706,7 @@ const liveSessionOwners = new Map<string, { owner: string; createdAtMs: number }
  * access; a record for a session that died while the site was down
  * fails the worker call with sessionGone (the panel already shows
  * Restore for that), never with a misleading 403. */
-export type LiveSessionOwnersSnapshot = Record<string, { owner: string; createdAtMs: number }>;
+export type LiveSessionOwnersSnapshot = Record<string, LiveSessionOwnerRecord>;
 
 let liveSessionOwnersFileOverride: string | null = null;
 /** Test-only override for the live-session owners file. Production
@@ -664,7 +748,11 @@ export function setLiveSessionOwnersMirrorForTests(mirror: CloudMirror<LiveSessi
 /** Snapshot of the map for the cloud mirror / file. */
 function liveOwnersSnapshot(): LiveSessionOwnersSnapshot {
   const out: LiveSessionOwnersSnapshot = {};
-  for (const [id, rec] of liveSessionOwners) out[id] = { owner: rec.owner, createdAtMs: rec.createdAtMs };
+  for (const [id, rec] of liveSessionOwners) {
+    out[id] = rec.workerUrl
+      ? { owner: rec.owner, createdAtMs: rec.createdAtMs, workerUrl: rec.workerUrl }
+      : { owner: rec.owner, createdAtMs: rec.createdAtMs };
+  }
   return out;
 }
 
@@ -689,6 +777,9 @@ function readLiveOwnersFileSnapshot(): { owners: LiveSessionOwnersSnapshot; mtim
             createdAtMs: typeof (rec as Record<string, unknown>).createdAtMs === 'number'
               ? (rec as Record<string, unknown>).createdAtMs as number
               : 0,
+            ...(typeof (rec as Record<string, unknown>).workerUrl === 'string'
+              ? { workerUrl: (rec as Record<string, unknown>).workerUrl as string }
+              : {}),
           };
         }
       }
@@ -872,15 +963,72 @@ export function canAccessLiveSession(sessionId: string, ownerKey: string): boole
   return rec.owner === ownerKey;
 }
 
+/** R1 H2 — the worker a live session runs on, or undefined when the
+ * session predates per-session routing (it was created on the
+ * primary, like every pre-fix session). */
+export function getLiveSessionWorkerUrl(sessionId: string): string | undefined {
+  pruneLiveSessionOwners();
+  return liveSessionOwners.get(sessionId)?.workerUrl;
+}
+
+/** The base URL to call for one live session: its recorded worker
+ * when it was created on the secondary, else the primary. */
+export function workerBaseForLiveSession(cfg: WorkerConfig, sessionId: string): string {
+  return getLiveSessionWorkerUrl(sessionId) || cfg.primaryUrl;
+}
+
+/** R1 H2 — JSON fetch for one live session. A session with a recorded
+ * worker goes straight there (no fallback — it lives on that worker,
+ * and a retry elsewhere would 404). A session with no recorded worker
+ * goes to the primary, with a secondary fallback for READS only
+ * (`allowFallback`): a write the primary applied before failing must
+ * never run twice, and a session the secondary never saw would 404
+ * there anyway. */
+async function liveSessionJsonFetch(
+  cfg: WorkerConfig,
+  sessionId: string,
+  path: string,
+  opts: RequestInit = {},
+  timeoutMs = 30000,
+  allowFallback = false,
+): Promise<unknown> {
+  const recorded = getLiveSessionWorkerUrl(sessionId);
+  if (recorded) return workerFetch(cfg, recorded, path, opts, timeoutMs);
+  if (!allowFallback) return workerFetch(cfg, cfg.primaryUrl, path, opts, timeoutMs);
+  return (await workerFetchWithFallback(cfg, path, opts, timeoutMs)).body;
+}
+
+/** R1 H2 — the binary twin of liveSessionJsonFetch (frames,
+ * downloads): a recorded worker is called directly; otherwise the
+ * primary with a secondary fallback (reads only — both callers are
+ * GETs). */
+async function liveSessionBinaryFetch(
+  cfg: WorkerConfig,
+  sessionId: string,
+  path: string,
+  timeoutMs = 15000,
+  maxBytes?: number,
+): Promise<Buffer> {
+  const recorded = getLiveSessionWorkerUrl(sessionId);
+  if (recorded) return workerFetchBinary(cfg, recorded, path, timeoutMs, maxBytes);
+  return (await workerFetchBinaryWithFallback(cfg, path, timeoutMs, maxBytes)).bytes;
+}
+
 /** Test hooks (S18): seed / reset the live-session owner map.
  * `createdAtMs` is test-only (R3 S03-L7: seed an aged record to prove
  * a live probe refreshes it instead of letting it expire). Seeding
  * persists through the file + cloud write-through, like a real start;
  * resetting clears the map AND removes the persisted file, so a
- * simulated redeploy starts from the cloud record alone. */
-export function setLiveSessionOwnerForTests(sessionId: string, owner: string, createdAtMs?: number): void {
+ * simulated redeploy starts from the cloud record alone. `workerUrl`
+ * seeds the R1 H2 per-session worker (a session created on the
+ * secondary); absent means the primary. */
+export function setLiveSessionOwnerForTests(sessionId: string, owner: string, createdAtMs?: number, workerUrl?: string): void {
   ensureLiveOwnersLoaded();
-  liveSessionOwners.set(sessionId, { owner, createdAtMs: createdAtMs ?? Date.now() });
+  liveSessionOwners.set(sessionId, {
+    owner,
+    createdAtMs: createdAtMs ?? Date.now(),
+    ...(workerUrl ? { workerUrl } : {}),
+  });
   saveLiveSessionOwners();
 }
 export function resetLiveSessionOwnersForTests(): void {
@@ -1017,6 +1165,17 @@ export async function startLiveSession(
     }
   }
   const cfg = getWorkerConfig();
+  // R1 L2: the tab cap is record-based — check it BEFORE waking the
+  // worker (up to 90 s). A caller already at cap gets the 429 at once
+  // instead of waiting out a cold start. Trade-off (accepted): a
+  // recorded-but-dead session still holds its slot until the
+  // post-wake probe drops it or the user closes it — so an at-cap
+  // caller with a dead tab is refused fast and must close that tab
+  // first (the panel's Restore already closes the known-dead session
+  // before retrying, so a single-tab restore still works).
+  if (ownedLiveSessionCount(owner) >= cap) {
+    throw new Error(`Live browser tab limit reached (${String(cap)} open tabs for this browser) — close a tab first.`);
+  }
   if (cfg) {
     // S03-M1 (R2): wake BEFORE the cap probe. The probe used to run
     // first, against a Render Free worker asleep after 15 min idle —
@@ -1036,16 +1195,19 @@ export async function startLiveSession(
   }
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   // The worker is already awake (woken above) — start the session.
+  // R1 H2: the create falls back to the secondary when the primary
+  // is down; the session is then recorded on the worker that made it.
   let body: unknown;
+  let createdOn = cfg.primaryUrl;
   try {
-    body = await workerFetch(cfg, cfg.primaryUrl, '/api/live/start', {
+    ({ body, baseUrl: createdOn } = await workerFetchWithFallback(cfg, '/api/live/start', {
       method: 'POST',
       body: JSON.stringify({
         ...(url ? { url } : {}),
         ...(opts?.width ? { width: opts.width } : {}),
         ...(opts?.height ? { height: opts.height } : {}),
       }),
-    }, 30000);
+    }, 30000));
   } catch (err: unknown) {
     // Pool full: a 5th tab has no context — the caller turns this into
     // the "close a tab first" message for the user/agent.
@@ -1053,7 +1215,11 @@ export async function startLiveSession(
   }
   const id = strField(body, 'sessionId') || strField(body, 'id') || '';
   if (!id) throw new Error('Browser worker did not return a live session id.');
-  liveSessionOwners.set(id, { owner, createdAtMs: Date.now() });
+  liveSessionOwners.set(id, {
+    owner,
+    createdAtMs: Date.now(),
+    ...(createdOn !== cfg.primaryUrl ? { workerUrl: createdOn } : {}),
+  });
   // R4 S03-M5: persist the owner record (file + durable home) so a
   // site restart re-adopts this tab instead of orphaning it. The
   // cloud write is awaited (bounded) — the tab id is not returned
@@ -1146,20 +1312,135 @@ export async function liveAction(
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('liveAction needs a session id.');
-  return workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/action`, {
+  return liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/action`, {
     method: 'POST',
     body: JSON.stringify({ action, ...(payload || {}) }),
   }, 30000);
 }
 
+/** R1 M5 — allowlist for POST /api/browser/live/input. Same pattern
+ * as validateLiveAction: only the event shapes the panel and the
+ * agent tools actually send are allowed, each with its fields
+ * validated and unknown fields stripped — and the result is already
+ * in the worker's input shape (the translation liveInput used to do
+ * inline). Anything else used to be forwarded verbatim to the worker
+ * (`out = ev`), so a paired caller could push arbitrary worker-input
+ * payloads through an owner-checked route. Returns the cleaned
+ * worker-shape event, or an error message to answer 400 with. */
+export const LIVE_INPUT_ALLOWLIST: Record<string, string[] | undefined> = {
+  click: ['x', 'y', 'button', 'clickCount'],
+  scroll: ['x', 'y', 'deltaX', 'deltaY'],
+  key: ['key', 'kind'],
+  type: ['text'],
+  move: ['x', 'y'],
+  // Worker-shape passthrough: the worker already speaks
+  // {type:'mouse', kind, ...} — only its known fields pass.
+  mouse: ['kind', 'x', 'y', 'button', 'deltaX', 'deltaY', 'clickCount'],
+};
+
+/** Mouse kinds the worker's input handler understands (the same
+ * three the panel/agent normalisation produces). */
+const LIVE_INPUT_MOUSE_KINDS = new Set(['click', 'wheel', 'move']);
+
+export function validateLiveInput(
+  event: Record<string, unknown>,
+): { event: Record<string, unknown> } | { error: string } {
+  const type = event.type;
+  if (typeof type !== 'string' || !type) return { error: 'input event type is required' };
+  const allowed = LIVE_INPUT_ALLOWLIST[type];
+  if (!allowed) return { error: `Unknown live browser input event type: ${type}` };
+  const isFiniteNumber = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+  const isNonEmptyString = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0;
+  // Per-type field shape — a missing/invalid field is the caller's
+  // 400, never a worker round-trip with a nonsense payload.
+  switch (type) {
+    case 'click':
+      if (!isFiniteNumber(event.x) || !isFiniteNumber(event.y)) return { error: 'click requires x and y (numbers)' };
+      if (event.button !== undefined && typeof event.button !== 'string') return { error: 'click button must be a string' };
+      if (event.clickCount !== undefined && (!Number.isInteger(event.clickCount) || (event.clickCount as number) < 1)) return { error: 'click clickCount must be a positive integer' };
+      break;
+    case 'scroll':
+      if (event.x !== undefined && !isFiniteNumber(event.x)) return { error: 'scroll x must be a number' };
+      if (event.y !== undefined && !isFiniteNumber(event.y)) return { error: 'scroll y must be a number' };
+      if (event.deltaX !== undefined && !isFiniteNumber(event.deltaX)) return { error: 'scroll deltaX must be a number' };
+      if (event.deltaY !== undefined && !isFiniteNumber(event.deltaY)) return { error: 'scroll deltaY must be a number' };
+      break;
+    case 'key':
+      if (!isNonEmptyString(event.key)) return { error: 'key requires key (a non-empty string)' };
+      if (event.kind !== undefined && typeof event.kind !== 'string') return { error: 'key kind must be a string' };
+      break;
+    case 'type':
+      if (typeof event.text !== 'string') return { error: 'type requires text (a string)' };
+      break;
+    case 'move':
+      if (!isFiniteNumber(event.x) || !isFiniteNumber(event.y)) return { error: 'move requires x and y (numbers)' };
+      break;
+    case 'mouse': {
+      const kind = event.kind;
+      if (typeof kind !== 'string' || !LIVE_INPUT_MOUSE_KINDS.has(kind)) return { error: 'mouse requires kind ("click", "wheel" or "move")' };
+      for (const key of ['x', 'y', 'deltaX', 'deltaY'] as const) {
+        if (event[key] !== undefined && !isFiniteNumber(event[key])) return { error: `mouse ${key} must be a number` };
+      }
+      if (event.button !== undefined && typeof event.button !== 'string') return { error: 'mouse button must be a string' };
+      if (event.clickCount !== undefined && (!Number.isInteger(event.clickCount) || (event.clickCount as number) < 1)) return { error: 'mouse clickCount must be a positive integer' };
+      break;
+    }
+    default:
+      break;
+  }
+  // Cleaned worker-shape event: only the allowlisted fields, in the
+  // translation liveInput used to do inline (click/scroll/move become
+  // mouse events; key/type keep their worker shape). Unknown fields
+  // are dropped, never forwarded.
+  const cleaned: Record<string, unknown> = {};
+  if (type === 'click') {
+    cleaned.type = 'mouse';
+    cleaned.kind = 'click';
+    cleaned.x = event.x;
+    cleaned.y = event.y;
+    cleaned.button = event.button || 'left';
+    if (event.clickCount) cleaned.clickCount = event.clickCount;
+  } else if (type === 'scroll') {
+    // R-LOW-4: a scroll point of x=0 is a valid left-edge point —
+    // only fall back to the viewport centre when the value is not a
+    // finite number.
+    cleaned.type = 'mouse';
+    cleaned.kind = 'wheel';
+    cleaned.x = isFiniteNumber(event.x) ? event.x : 683;
+    cleaned.y = isFiniteNumber(event.y) ? event.y : 384;
+    cleaned.deltaX = isFiniteNumber(event.deltaX) ? event.deltaX : 0;
+    cleaned.deltaY = isFiniteNumber(event.deltaY) ? event.deltaY : 0;
+  } else if (type === 'key') {
+    cleaned.type = 'key';
+    cleaned.key = event.key;
+    if (event.kind) cleaned.kind = event.kind;
+  } else if (type === 'type') {
+    cleaned.type = 'type';
+    cleaned.text = event.text || '';
+  } else if (type === 'move') {
+    cleaned.type = 'mouse';
+    cleaned.kind = 'move';
+    cleaned.x = event.x;
+    cleaned.y = event.y;
+  } else {
+    // 'mouse' — already in worker shape; keep only its known fields.
+    for (const key of allowed) {
+      if (event[key] !== undefined) cleaned[key] = event[key];
+    }
+    cleaned.type = 'mouse';
+  }
+  return { event: cleaned };
+}
+
 /** POST /api/live/:id/input — pointer/keyboard/type events for a live page.
- * Translates the Browser tab's event shapes to the worker's input shapes:
+ * The event is validated + normalised by validateLiveInput first
+ * (unknown types are the caller's 400, never a worker round-trip):
  *   click  {x,y,button}        -> {type:'mouse', kind:'click', x, y, button}
  *   scroll {x?,y?,deltaX,deltaY} -> {type:'mouse', kind:'wheel', x, y, deltaX, deltaY}
  *   key    {key, kind?}        -> {type:'key', key, kind}
  *   type   {text}              -> {type:'type', text} (keyboard.type on the
  *                                   focused element; worker input supports it)
- *   mouse  {...}               -> passed through as-is.
+ *   mouse  {...}               -> only its known fields, as-is.
  * Scroll without a point defaults to the viewport centre (683, 384). */
 export async function liveInput(
   sessionId: string,
@@ -1168,27 +1449,11 @@ export async function liveInput(
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('liveInput needs a session id.');
-  const ev = event;
-  let out: Record<string, unknown>;
-  if (ev.type === 'click') {
-    out = { type: 'mouse', kind: 'click', x: Number(ev.x) || 0, y: Number(ev.y) || 0, button: ev.button || 'left', ...(ev.clickCount ? { clickCount: ev.clickCount } : {}) };
-  } else if (ev.type === 'scroll') {
-    // R-LOW-4: `Number(ev.x) || 683` treated x=0 (a valid left-edge
-    // point) as missing and jumped to the centre. Only fall back when the
-    // value is not a finite number.
-    out = { type: 'mouse', kind: 'wheel', x: Number.isFinite(Number(ev.x)) ? Number(ev.x) : 683, y: Number.isFinite(Number(ev.y)) ? Number(ev.y) : 384, deltaX: Number(ev.deltaX) || 0, deltaY: Number(ev.deltaY) || 0 };
-  } else if (ev.type === 'key') {
-    out = { type: 'key', key: ev.key, ...(ev.kind ? { kind: ev.kind } : {}) };
-  } else if (ev.type === 'type') {
-    out = { type: 'type', text: ev.text || '' };
-  } else if (ev.type === 'move') {
-    out = { type: 'mouse', kind: 'move', x: Number(ev.x) || 0, y: Number(ev.y) || 0 };
-  } else {
-    out = ev; // 'mouse'/'key' already in worker shape — pass through.
-  }
-  return workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/input`, {
+  const validated = validateLiveInput(event);
+  if ('error' in validated) throw new Error(validated.error);
+  return liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/input`, {
     method: 'POST',
-    body: JSON.stringify(out),
+    body: JSON.stringify(validated.event),
   }, 30000);
 }
 
@@ -1198,7 +1463,7 @@ export async function closeLiveSession(sessionId: string): Promise<boolean> {
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('closeLiveSession needs a session id.');
   try {
-    await workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/close`, {
+    await liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/close`, {
       method: 'POST',
       body: JSON.stringify({}),
     }, 30000);
@@ -1223,7 +1488,7 @@ export async function setLiveSessionPaused(sessionId: string, paused: boolean): 
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('setLiveSessionPaused needs a session id.');
-  return workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/pause`, {
+  return liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/pause`, {
     method: 'POST',
     body: JSON.stringify({ paused }),
   }, 30000);
@@ -1236,7 +1501,7 @@ export async function getLiveFrame(sessionId: string): Promise<{ image: string; 
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('getLiveFrame needs a session id.');
-  const buf = await workerFetchBinary(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/frame`, 15000);
+  const buf = await liveSessionBinaryFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/frame`, 15000);
   if (!buf.length) throw new Error('Browser worker returned no live frame.');
   return { image: `data:image/jpeg;base64,${buf.toString('base64')}` };
 }
@@ -1258,7 +1523,7 @@ export async function getLiveHistory(sessionId: string): Promise<LiveHistory> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('getLiveHistory needs a session id.');
-  const body = await workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/history`, {}, 15000);
+  const body = await liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/history`, {}, 15000, true);
   return {
     sessionId: strField(body, 'sessionId') || sessionId,
     url: strField(body, 'url'),
@@ -1393,7 +1658,7 @@ export async function uploadLiveFile(sessionId: string, file: LiveUploadInput): 
   if (!file.base64) throw new Error('upload needs base64 file data.');
   const approxBytes = Math.floor((file.base64.length * 3) / 4);
   if (approxBytes > MAX_LIVE_UPLOAD_BYTES) throw new Error('File is too large — live-tab uploads are capped at 500 KB.');
-  const body = await workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/upload`, {
+  const body = await liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/upload`, {
     method: 'POST',
     body: JSON.stringify({ fileName: file.fileName, mimeType: file.mimeType || 'application/octet-stream', base64: file.base64, ...(file.selector ? { selector: file.selector } : {}) }),
   }, 60000);
@@ -1411,7 +1676,7 @@ export async function listLiveDownloads(sessionId: string): Promise<LiveDownload
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('listLiveDownloads needs a session id.');
-  const body = await workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/downloads`, {}, 15000);
+  const body = await liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/downloads`, {}, 15000, true);
   const list: unknown[] = isRecord(body) && Array.isArray(body.downloads) ? body.downloads : [];
   return list
     .filter((d: unknown): d is Record<string, unknown> => isRecord(d))
@@ -1442,7 +1707,7 @@ export async function getLiveDownload(sessionId: string, downloadId: string): Pr
   if (found.size > MAX_LIVE_DOWNLOAD_BYTES) {
     throw httpError(`Live browser download exceeds the ${String(Math.round(MAX_LIVE_DOWNLOAD_BYTES / 1024 / 1024))} MB cap`, 413);
   }
-  const buf = await workerFetchBinary(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/downloads/${encodeURIComponent(downloadId)}`, 60000, MAX_LIVE_DOWNLOAD_BYTES);
+  const buf = await liveSessionBinaryFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/downloads/${encodeURIComponent(downloadId)}`, 60000, MAX_LIVE_DOWNLOAD_BYTES);
   return { bytes: buf, fileName: found.fileName, mimeType: found.mimeType };
 }
 
@@ -1514,7 +1779,7 @@ export async function getLiveSessionCookies(sessionId: string): Promise<LiveSess
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('getLiveSessionCookies needs a session id.');
-  const body = await workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/cookies`, {}, 15000);
+  const body = await liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/cookies`, {}, 15000, true);
   const raw: unknown[] = isRecord(body) && Array.isArray(body.cookies) ? body.cookies : [];
   return raw.map(normalizeLiveCookie).filter((c): c is LiveSessionCookie => c !== null);
 }
@@ -1533,7 +1798,7 @@ export async function setLiveSessionCookies(
   // entries are refused here too, not silently skipped by the worker.
   const shapeError = validateLiveSessionCookies(cookies);
   if (shapeError) throw new Error(shapeError);
-  const body = await workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/cookies`, {
+  const body = await liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/cookies`, {
     method: 'POST',
     body: JSON.stringify({ cookies }),
   }, 30000);
@@ -1581,7 +1846,7 @@ export async function listLivePopups(sessionId: string): Promise<LivePopup[]> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('listLivePopups needs a session id.');
-  const body = await workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/popups`, {}, 15000);
+  const body = await liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/popups`, {}, 15000, true);
   const list: unknown[] = isRecord(body) && Array.isArray(body.popups) ? body.popups : [];
   return list
     .filter((p: unknown): p is Record<string, unknown> => isRecord(p))
@@ -1599,7 +1864,7 @@ export async function listLivePermissions(sessionId: string): Promise<LivePermis
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('listLivePermissions needs a session id.');
-  const body = await workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/permissions`, {}, 15000);
+  const body = await liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/permissions`, {}, 15000, true);
   const list: unknown[] = isRecord(body) && Array.isArray(body.permissions) ? body.permissions : [];
   return list
     .filter((p: unknown): p is Record<string, unknown> => isRecord(p))
@@ -1622,7 +1887,7 @@ export async function decideLivePermission(
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('decideLivePermission needs a session id.');
   if (!requestId) throw new Error('decideLivePermission needs a request id.');
-  const body = await workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/permissions`, {
+  const body = await liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/permissions`, {
     method: 'POST',
     body: JSON.stringify({ requestId, allow }),
   }, 30000);
@@ -1641,7 +1906,7 @@ export async function getLiveSessionStatus(sessionId: string, timeoutMs = 15000)
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('getLiveSessionStatus needs a session id.');
-  const body = await workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}`, {}, timeoutMs);
+  const body = await liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}`, {}, timeoutMs, true);
   return { id: strField(body, 'sessionId') || sessionId, url: strField(body, 'url') };
 }
 
@@ -1691,8 +1956,20 @@ export async function adoptLiveSession(
   if (!popups.some((p) => p.sessionId === sessionId)) {
     throw new Error('This popup does not belong to that live browser session.');
   }
-  const status = await getLiveSessionStatus(sessionId);
-  liveSessionOwners.set(sessionId, { owner, createdAtMs: Date.now() });
+  // R1 H2: the popup lives on the opener's worker — probe it there
+  // (routed by the opener id), not on the primary: a secondary
+  // opener's popup 404s on the primary and adoption would fail for
+  // a live tab. The adopted record inherits the opener's worker.
+  const adoptCfg = getWorkerConfig();
+  if (!adoptCfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  const popupBody = await liveSessionJsonFetch(adoptCfg, openerSessionId, `/api/live/${encodeURIComponent(sessionId)}`, {}, 15000, true);
+  const status = { id: strField(popupBody, 'sessionId') || sessionId, url: strField(popupBody, 'url') };
+  const openerWorkerUrl = getLiveSessionWorkerUrl(openerSessionId);
+  liveSessionOwners.set(sessionId, {
+    owner,
+    createdAtMs: Date.now(),
+    ...(openerWorkerUrl ? { workerUrl: openerWorkerUrl } : {}),
+  });
   // R4 S03-M5: persist the adopted owner record (see startLiveSession).
   saveLiveSessionOwners();
   await flushLiveSessionOwnersToCloud();
@@ -1750,10 +2027,22 @@ export interface GoogleCookiesStatus {
 // its own import. The site-side allow-list below is the fix for this
 // round (a worker-side per-pairing store is the proper fix, but the
 // worker repo is out of scope here):
-//   * legacy (no pairing cookie) may always read / import / delete;
+//   * legacy (no pairing cookie) may NOT touch a store at all through
+//     the HTTP routes — forbidNonLegacyCookieStore 403s every
+//     cookie-less caller with OWNER_PAIRING_REQUIRED before the
+//     handler body (R3 S01 C-1 / R4 S03-M4); 'legacy' matches only a
+//     store recorded as owned by 'legacy' (pre-R4 legacy-owned stores
+//     keep working via equality), like any other owner key.
 //   * the pairing that FIRST imports into an unclaimed store owns it —
-//     only that pairing (and legacy) may then read / import / delete;
-//   * any other pairing gets 403 with an honest message;
+//     but only an OWNER pairing (or legacy) may first-claim (R1 M4):
+//     a non-owner first import is refused, so a second pairing can
+//     never claim an empty store and overwrite the owner's sign-in.
+//     A non-owner browser that must import is adopted as an owner
+//     pairing first (Settings → Paired browsers on an owner browser),
+//     or the owner imports from an owner browser.
+//   * only that pairing (and legacy, on a legacy-owned store) may then
+//     read / import / delete; any other pairing gets 403 with an
+//     honest message;
 //   * deleting the store releases the claim, so the next importer owns it.
 //
 // R4 S03-H1/H2 — the R3 claim was persisted to
@@ -1800,14 +2089,18 @@ export interface GoogleCookiesStatus {
 // another owner key here: it matches only a store recorded as owned
 // by 'legacy' (pre-R4 legacy-owned stores keep working via equality).
 // LIMITATION (documented, not fixable site-side): the store is one
-// global bucket, so a non-owner pairing CAN claim an empty store first
-// and its import then replaces whatever the owner stored. The real
-// fix is per-pairing worker stores.
+// global bucket, so the owner's cookies still apply to every new live
+// session the worker opens, whichever pairing opened it. First-claim
+// is owner-only since R1 M4, so a non-owner pairing can no longer
+// claim an empty store and replace the owner's sign-in — but the
+// bucket itself is still shared. The real fix is per-pairing worker
+// stores.
 export type CookieStoreKind = 'google' | 'site';
 
 /** Sentinel owner for a store that holds cookies but has no recorded
  * claim (see the migration rule above): owned by someone unknown, so
- * nobody but legacy may touch it until legacy reclaims or clears it. */
+ * nobody but an owner pairing may touch it (reclaim by importing as
+ * an owner pairing) until the owner clears it. */
 export const UNKNOWN_COOKIE_STORE_OWNER = 'unknown';
 
 interface CookieStoreClaim {
@@ -2019,37 +2312,44 @@ export function getCookieStoreOwner(store: CookieStoreKind): string | null {
 /** True when this owner may touch ONE cookie store: the owning
  * pairing always; an OWNER pairing may also touch a store sealed as
  * 'unknown' (reclaim — see claimCookieStoreOwner); anyone else only
- * when importing into a store nobody has claimed yet (the import then
- * claims it — see claimCookieStoreOwner). A non-legacy read/delete of
- * an unclaimed store is refused: it may still hold the owner's pre-fix
- * cookies. A store sealed as 'unknown' admits nobody but an owner
- * pairing. R4: the old blanket `ownerKey === 'legacy'` pass is gone —
- * no HTTP request ever reaches this function with 'legacy' (the cookie
- * routes 403 cookie-less callers first), so it was dead code that
- * promised route behaviour the routes never offered; 'legacy' now
- * matches only a store recorded as owned by 'legacy', like any other
- * owner key. */
+ * when importing into a store nobody has claimed yet — and only when
+ * the caller is itself an owner key (R1 M4: first-claim is
+ * owner-only, so a non-owner pairing can never claim an empty store
+ * first and overwrite the owner's sign-in; the owner adopts the
+ * browser, or imports from an owner browser, instead). A non-legacy
+ * read/delete of an unclaimed store is refused: it may still hold the
+ * owner's pre-fix cookies. A store sealed as 'unknown' admits nobody
+ * but an owner pairing. R4: the old blanket `ownerKey === 'legacy'`
+ * pass is gone — no HTTP request ever reaches this function with
+ * 'legacy' (the cookie routes 403 cookie-less callers first), so it
+ * was dead code that promised route behaviour the routes never
+ * offered; 'legacy' now matches only a store recorded as owned by
+ * 'legacy', like any other owner key. */
 export function canAccessCookieStore(store: CookieStoreKind, ownerKey: string, opts?: { forImport?: boolean }): boolean {
   const owner = getCookieStoreOwner(store);
-  if (owner === null) return opts?.forImport === true;
+  if (owner === null) return opts?.forImport === true && isOwnerKey(ownerKey);
   if (owner === ownerKey) return true;
   if (owner === UNKNOWN_COOKIE_STORE_OWNER) return isOwnerPairing(ownerKey);
   return false;
 }
 
-/** Record the first importer as the store's owner. No-op when the
- * store is already claimed by a real pairing. An OWNER pairing's
- * import reclaims a store sealed as 'unknown' (R4 S03-H1 backstop:
- * the owner's own browser re-importing after a site update, instead
- * of having to delete first; the owner pairing is authenticated by
- * the server token at pair time, so reclaim is no weaker than the
- * owner delete that was already allowed). A non-owner pairing never
- * overwrites a claim. Call only after a successful import (or before
- * it, via tryClaimCookieStoreOwner — see L6). */
+/** Record the first importer as the store's owner — first-claim is
+ * owner-only (R1 M4): a non-owner caller's claim of an unclaimed
+ * store is a no-op, so a non-owner first import can never overwrite
+ * the owner's sign-in. No-op when the store is already claimed by a
+ * real pairing. An OWNER pairing's import reclaims a store sealed as
+ * 'unknown' (R4 S03-H1 backstop: the owner's own browser re-importing
+ * after a site update, instead of having to delete first; the owner
+ * pairing is authenticated by the server token at pair time, so
+ * reclaim is no weaker than the owner delete that was already
+ * allowed). A non-owner pairing never overwrites a claim. Call only
+ * after a successful import (or before it, via
+ * tryClaimCookieStoreOwner — see L6). */
 export function claimCookieStoreOwner(store: CookieStoreKind, ownerKey: string): void {
   const claims = loadCookieStoreClaims();
   const current = claims[store]?.owner ?? null;
   if (current === null) {
+    if (!isOwnerKey(ownerKey)) return;
     claims[store] = { owner: ownerKey, claimedAt: Date.now() };
     saveCookieStoreClaims();
     return;
@@ -2064,15 +2364,17 @@ export function claimCookieStoreOwner(store: CookieStoreKind, ownerKey: string):
  * S03-L6): first claim wins, persisted at once, so two concurrent
  * first imports cannot both pass the gate and then disagree about
  * whose cookies survived. Returns true when the caller now owns the
- * store (it was unclaimed, already theirs, or — for an OWNER pairing
- * — sealed as unknown, which the owner reclaims); false when another
- * pairing owns it — the caller must 403 WITHOUT importing. The caller
- * releases the claim again (see releaseCookieStoreOwner) when the
- * import it claimed for fails. */
+ * store (it was unclaimed and the caller is an owner key — R1 M4, a
+ * non-owner can never first-claim — already theirs, or — for an OWNER
+ * pairing — sealed as unknown, which the owner reclaims); false when
+ * another pairing owns it — the caller must 403 WITHOUT importing.
+ * The caller releases the claim again (see releaseCookieStoreOwner)
+ * when the import it claimed for fails. */
 export function tryClaimCookieStoreOwner(store: CookieStoreKind, ownerKey: string): boolean {
   const claims = loadCookieStoreClaims();
   const current = claims[store]?.owner ?? null;
   if (current === null) {
+    if (!isOwnerKey(ownerKey)) return false;
     claims[store] = { owner: ownerKey, claimedAt: Date.now() };
     saveCookieStoreClaims();
     return true;

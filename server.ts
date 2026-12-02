@@ -72,7 +72,7 @@ import {
   type OrchestratedChatRequest,
   type OrchestratedChatResponse,
 } from './server/agent/apiOrchestrator.ts';
-import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, clientSafeErrorMessage } from './server/agent/browserWorker.ts';
+import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, clientSafeErrorMessage } from './server/agent/browserWorker.ts';
 import { initDurableRegistries } from './server/agent/durableRegistries.ts';
 import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTranslate.ts';
 import { registerLiveTabs } from './server/agent/liveKeepAlive.ts';
@@ -1084,6 +1084,17 @@ async function startServer() {
   // --- Live browser tab (Muse-like): proxy to the browser worker's live
   // sessions. The worker key never leaves the server — the frontend only
   // ever sees session ids and frames. ------------------------------------
+  // R1 L6 — lightweight worker status for the Browser tab / operator:
+  // is the worker configured, and is it reachable right now (one
+  // /health ping, either worker — see pingWorker)? No session data, no
+  // secrets. Owner-scoped: the operator's browser only.
+  app.get('/api/browser/live/status', toAsyncHandler(async (req, res) => {
+    if (!isOwnerRequest(req)) {
+      return res.status(403).json({ success: false, error: 'Worker status belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
+    }
+    res.json({ success: true, configured: isWorkerConfigured(), reachable: await pingWorker() });
+  }));
+
   app.post('/api/browser/live/start', toAsyncHandler(async (req, res) => {
     try {
       const body = bodyRecord(req);
@@ -1170,6 +1181,13 @@ async function startServer() {
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
         return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
       }
+      // R1 M5: allowlist + per-type field shape — unknown event types
+      // and malformed payloads are 400 here, never forwarded to the
+      // worker (same pattern as validateLiveAction on /action).
+      const validatedInput = validateLiveInput(event);
+      if ('error' in validatedInput) {
+        return res.status(400).json({ success: false, error: validatedInput.error });
+      }
       await liveInput(sessionId, event);
       res.json({ success: true });
     } catch (err: unknown) {
@@ -1210,7 +1228,11 @@ async function startServer() {
         return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
       }
       const frame = await getLiveFrame(sessionId);
-      res.json({ success: true, image: frame.image, width: frame.width, height: frame.height });
+      // R1 L5: the worker frame endpoint returns raw JPEG bytes, so it
+      // carries no dimensions — the route no longer promises width /
+      // height it never fills (the WS screencast path still carries
+      // them, and the panel guards on their presence).
+      res.json({ success: true, image: frame.image });
     } catch (err: unknown) {
       if (isWorkerSessionGoneError(err)) {
         res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
@@ -1781,13 +1803,6 @@ async function startServer() {
       res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
       return;
     }
-    // A20 L46: one SSE stream per (pairing, session) — a second
-    // stream for the same tab is 429 instead of doubling frame-fetch
-    // load on the shared worker pool. Released on stream close.
-    if (!acquireLiveStreamSlot(streamOwner, sessionId, 'sse')) {
-      res.status(429).json({ success: false, error: 'This live tab already has a stream open in another window.' });
-      return;
-    }
     // Render Free worker sleeps after 15 min idle: wait for it to wake
     // (up to 60 s) before the first frame attempt, so a cold start shows
     // "waking up" in the Browser tab instead of an instant stream error.
@@ -1803,6 +1818,16 @@ async function startServer() {
     // Client left while the worker was waking: don't start a stream on
     // a dead response.
     if (res.destroyed || streamState.closed) return;
+    // R1 L3: the stream slot is taken AFTER the wake wait, not before
+    // — holding it during the 60 s wake 429'd a second window for a
+    // stream that had no frames flowing yet. One SSE stream per
+    // (pairing, session) still applies once frames flow; a second
+    // stream for the same tab is 429 instead of doubling frame-fetch
+    // load on the shared worker pool. Released on stream close.
+    if (!acquireLiveStreamSlot(streamOwner, sessionId, 'sse')) {
+      res.status(429).json({ success: false, error: 'This live tab already has a stream open in another window.' });
+      return;
+    }
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
@@ -1819,7 +1844,9 @@ async function startServer() {
         const frame = await getLiveFrame(sessionId);
         state.failures = 0;
         if (isClosed()) return;
-        res.write(`data: ${JSON.stringify({ type: 'frame', image: frame.image, width: frame.width, height: frame.height })}\n\n`);
+        // R1 L5: no width/height — the frame fetch returns raw JPEG
+        // bytes with no dimensions (see the /frame route).
+        res.write(`data: ${JSON.stringify({ type: 'frame', image: frame.image })}\n\n`);
       } catch (err: unknown) {
         if (isClosed()) return;
         state.failures++;
@@ -1867,9 +1894,11 @@ async function startServer() {
   // owner's own second browser (paired after Feature B) got 403 on its
   // own import. Now the owner passes (a recorded owner pairing), and
   // a paired browser passes when it owns the store (first importer —
-  // see canAccessCookieStore in browserWorker.ts) or is importing
-  // into a store nobody has claimed yet. Any other pairing gets an
-  // honest 403. R3 S01 C-1: a request with NO pairing cookie is never
+  // see canAccessCookieStore in browserWorker.ts) or is an owner
+  // pairing importing into a store nobody has claimed yet (R1 M4:
+  // first-claim is owner-only — a non-owner first import is refused,
+  // so a second pairing can never claim an empty store). Any other
+  // pairing gets an honest 403. R3 S01 C-1: a request with NO pairing cookie is never
   // the owner — the old "legacy always passes" rule let any paired
   // caller import its own cookies into the owner's tabs (or delete
   // the owner's stored sign-in) by dropping the cookie. A cookie-less

@@ -1680,6 +1680,15 @@ function mapToolToActionStep(toolName: string, args: unknown): { kind: ActionSte
 // task — the old flat 12-action turn cap is gone, Phase 5) and 12 live
 // views per turn; frames over ~150 KB are skipped (tokens).
 const BROWSER_DRIVE_TOOLS = new Set(['browser_goto', 'browser_click', 'browser_type', 'browser_press_key', 'browser_back', 'browser_forward', 'browser_reload', 'browser_hover', 'browser_find', 'browser_copy_text', 'browser_reader', 'browser_translate', 'browser_viewport', 'browser_screenshot']);
+// R1 H1 — the job tools run the same long browser work through the
+// worker's job poll (up to 10 min per browse_job call) but were never
+// in the gated set, so a browse_job could spend the whole task budget
+// while the budget reported actions left. They are gated on the same
+// budget: the time leg counts the poll's wall clock, and each call
+// counts as one drive step. browse_vision is deliberately NOT gated:
+// a single-shot read (page text, else one ≤120 KB screenshot + one
+// vision call) that cannot poll or drive a page.
+const BROWSER_JOB_TOOLS = new Set(['browse_job', 'browse_task', 'browse_resume']);
 const LIVE_VIEW_MAX_PER_TURN = BROWSER_TASK_LIVE_VIEW_MAX;
 const LIVE_VIEW_MAX_FRAME_BYTES = 150 * 1024;
 
@@ -1695,7 +1704,14 @@ async function executeToolWithLiveEvents(
   // and reports what it did and what is left, instead of looping
   // forever on an uncooperative page. The user re-prompts to continue
   // it with a fresh budget; Stop / Take over still ends it at once.
-  if (BROWSER_DRIVE_TOOLS.has(callName) && execCtx.browserWork) {
+  // R1 H1: the gate covers the job tools too (browse_job/task/resume),
+  // and the budget starts lazily — a turn whose opening message did
+  // not match resolveBrowserWork gets its budget the first time a
+  // browser tool is actually used, so job/drive work can never run
+  // outside any budget.
+  const isBudgetedBrowserCall = BROWSER_DRIVE_TOOLS.has(callName) || BROWSER_JOB_TOOLS.has(callName);
+  if (isBudgetedBrowserCall) {
+    if (!execCtx.browserTaskBudget) execCtx.browserTaskBudget = newBrowserTaskBudget();
     const budgetState = checkBrowserTaskBudget(execCtx.browserDriveSteps || 0, execCtx.browserTaskBudget);
     if (!budgetState.allowed) {
       return { error: formatBrowserTaskBudgetSpent(budgetState, execCtx.browserTaskBudget) };
@@ -1772,12 +1788,20 @@ async function executeToolWithLiveEvents(
     }
   }
 
+  // R1 M3 — every gated drive/job attempt spends a budget step,
+  // success or failure: a failed action still cost a model round and
+  // a worker round-trip, and the "n/40 browser actions" progress must
+  // count it. (The live view below still needs a success — a failed
+  // action shows no trustworthy page state to describe.)
+  if (isBudgetedBrowserCall) {
+    execCtx.browserDriveSteps = (execCtx.browserDriveSteps || 0) + 1;
+  }
+
   // VISION-IN-THE-LOOP: after a successful driving action, describe what
   // the page looks like NOW and attach it FIRST to the tool result
   // (truncateToolOutput keeps the head, so it survives the cut). A failed
   // view never fails the turn — the tool result stands alone.
   if (BROWSER_DRIVE_TOOLS.has(callName) && execCtx.browserWork && !toolResult.error && toolResult.success !== false) {
-    execCtx.browserDriveSteps = (execCtx.browserDriveSteps || 0) + 1;
     if ((execCtx.liveViewCount || 0) < LIVE_VIEW_MAX_PER_TURN && execCtx.liveSessionId) {
       try {
         const frame = await getLiveFrame(execCtx.liveSessionId);
@@ -1801,10 +1825,11 @@ async function executeToolWithLiveEvents(
   const durationSec = Math.max(0.1, Number(((Date.now() - startTime) / 1000).toFixed(1)));
   const hasError = Boolean(toolResult.error || toolResult.success === false);
   const errorSummary = strField(toolResult, 'error') || strField(toolResult, 'message') || mapped.detail;
-  // Phase 5 — live progress for a long browser task: a successful
-  // drive step shows where the task stands against its budget
-  // ("14/40 browser actions") in the chat step detail.
-  const doneDetail = BROWSER_DRIVE_TOOLS.has(callName) && execCtx.browserWork && !hasError
+  // Phase 5 — live progress for a long browser task: a gated drive/job
+  // step shows where the task stands against its budget
+  // ("14/40 browser actions") in the chat step detail — success or
+  // failure, since the step was spent either way (R1 M3).
+  const doneDetail = isBudgetedBrowserCall
     ? `${mapped.detail} · ${browserTaskProgressText(execCtx.browserDriveSteps || 0, execCtx.browserTaskBudget)}`
     : mapped.detail;
 

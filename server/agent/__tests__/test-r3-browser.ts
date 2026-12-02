@@ -122,6 +122,7 @@ const {
 } = await import('../browserWorker.ts');
 const {
   registerPairing,
+  adoptOwnerPairing,
   setPairingRegistryFileForTests,
 } = await import('../pairingRegistry.ts');
 const {
@@ -225,9 +226,10 @@ await check('H1: a cookie-less unclaimed store stays claimable (genuinely unclai
   resetCookieStoreOwnersForTests();
   await sealCookieStoreIfOccupied('google', () => Promise.resolve({ stored: false }));
   assert.strictEqual(getCookieStoreOwnerForTests('google'), null, 'an empty store must stay unclaimed');
-  assert.strictEqual(canAccessCookieStore('google', 'pair-b', { forImport: true }), true, 'the first importer may still claim an empty store');
-  claimCookieStoreOwner('google', 'pair-b');
-  assert.strictEqual(getCookieStoreOwnerForTests('google'), 'pair-b');
+  assert.strictEqual(canAccessCookieStore('google', 'pair-b', { forImport: true }), false, 'a non-owner may not claim an empty store (R1 M4: first-claim is owner-only)');
+  assert.strictEqual(canAccessCookieStore('google', 'pair-a', { forImport: true }), true, 'the owner pairing may claim an empty store');
+  claimCookieStoreOwner('google', 'pair-a');
+  assert.strictEqual(getCookieStoreOwnerForTests('google'), 'pair-a');
   resetCookieStoreOwnersForTests();
 });
 
@@ -235,7 +237,8 @@ await check('H1: a failed seal probe leaves the store unclaimed (no false 403)',
   resetCookieStoreOwnersForTests();
   await sealCookieStoreIfOccupied('google', () => Promise.reject(new Error('worker down')));
   assert.strictEqual(getCookieStoreOwnerForTests('google'), null, 'a worker failure must not seal the store');
-  assert.strictEqual(canAccessCookieStore('google', 'pair-b', { forImport: true }), true, 'the import gate must not 403 on a failed probe');
+  assert.strictEqual(canAccessCookieStore('google', 'pair-b', { forImport: true }), false, 'a non-owner still may not claim (R1 M4)');
+  assert.strictEqual(canAccessCookieStore('google', 'pair-a', { forImport: true }), true, 'the import gate must not 403 an owner on a failed probe');
   resetCookieStoreOwnersForTests();
 });
 
@@ -250,7 +253,8 @@ await check('M1: deleting the site store releases ONLY the site claim', () => {
   assert.strictEqual(getCookieStoreOwnerForTests('google'), 'pair-a', 'the Google claim must survive a site-store delete');
   assert.strictEqual(getCookieStoreOwnerForTests('site'), null, 'the site claim must be released');
   assert.strictEqual(canAccessCookieStore('google', 'pair-b', { forImport: true }), false, 'a non-owner still cannot import Google cookies');
-  assert.strictEqual(canAccessCookieStore('site', 'pair-b', { forImport: true }), true, 'the site store is claimable again');
+  assert.strictEqual(canAccessCookieStore('site', 'pair-b', { forImport: true }), false, 'a non-owner still may not claim the released site store (R1 M4)');
+  assert.strictEqual(canAccessCookieStore('site', 'pair-a', { forImport: true }), true, 'the site store is claimable again — by an owner pairing');
   releaseCookieStoreOwner('google');
   assert.strictEqual(getCookieStoreOwnerForTests('google'), null, 'releasing Google afterwards must work');
   resetCookieStoreOwnersForTests();
@@ -259,6 +263,12 @@ await check('M1: deleting the site store releases ONLY the site claim', () => {
 await check('M1: the two stores are owned independently', () => {
   resetCookieStoreOwnersForTests();
   claimCookieStoreOwner('google', 'pair-a');
+  // R1 M4: first-claim is owner-only — pair-b must be an owner pairing
+  // before it can claim the site store. (No later check in this file
+  // relies on pair-b being a non-owner: the L6 checks below claim
+  // with pair-a first, so pair-b still loses there.)
+  registerPairing('pair-b');
+  adoptOwnerPairing('pair-b');
   assert.strictEqual(canAccessCookieStore('site', 'pair-b', { forImport: true }), true, 'pair-b may claim the still-unclaimed site store');
   claimCookieStoreOwner('site', 'pair-b');
   assert.strictEqual(getCookieStoreOwnerForTests('google'), 'pair-a');
@@ -295,6 +305,12 @@ await check('L6 static: both POST handlers seal, then try-claim, before the work
     assert.ok(fn.indexOf('tryClaimCookieStoreOwner') < fn.indexOf(importFn), `${start} must claim BEFORE ${importFn}`);
     assert.ok(fn.includes('releaseCookieStoreOwner'), `${start} must roll the claim back when the import fails`);
   }
+});
+
+await check('L7 static: the stale cookie-store comment is gone; the rule says owner-only first-claim', () => {
+  assert.ok(!workerSrc.includes('legacy (no pairing cookie) may always read / import / delete'), 'the stale legacy blanket-pass line must be gone');
+  assert.ok(!workerSrc.includes('a non-owner pairing CAN claim an empty store first'), 'the stale first-claim limitation line must be gone');
+  assert.ok(workerSrc.includes('only an OWNER pairing (or legacy) may first-claim (R1 M4)'), 'the comment must state the owner-only first-claim rule');
 });
 
 await check('M1 static: each DELETE releases only its own store', () => {
