@@ -26,6 +26,9 @@ await fs.mkdir(path.join(tmp, 'projects', 'session_test'), { recursive: true });
 // the model reads <tmp>/src/index.html by its absolute path.
 await fs.writeFile(path.join(tmp, 'src', 'index.html'), '<!DOCTYPE html>\n<html><body>tea shop marker</body></html>\n', 'utf-8');
 await fs.writeFile(path.join(tmp, 'projects', 'session_test', 'app.txt'), 'session app marker\n', 'utf-8');
+// M96 fixtures: a file to move, and an empty session dir to delete.
+await fs.writeFile(path.join(tmp, 'src', 'move-me.txt'), 'move me\n', 'utf-8');
+await fs.mkdir(path.join(tmp, 'projects', 'session_test', 'old-dir'), { recursive: true });
 // A file OUTSIDE the workspace whose content must never leak out.
 const outsideFile = path.join(outsideDir, 'secret.txt');
 await fs.writeFile(outsideFile, 'outside-marker-must-never-leak\n', 'utf-8');
@@ -212,6 +215,51 @@ await check('find_by_name absolute in-cwd dir still searches', async () => {
   const r = await callTool('find_by_name', { Pattern: 'index.html', SearchDirectory: path.join(tmp, 'src') });
   assert.equal(errText(r), '', `expected no error, got ${asString(r)}`);
   assert.ok(((r as { files?: string[] }).files ?? []).some((f) => f.endsWith('src/index.html')), `expected src/index.html, got ${asString(r)}`);
+});
+
+// --- M96: move (both ends) + delete_dir absolute-path coverage -------------
+await check('move absolute source OUTSIDE cwd is refused (file stays put)', async () => {
+  const r = await callTool('move', { SourcePath: outsideFile, DestinationPath: path.join(tmp, 'src', 'moved-secret.txt') });
+  assert.ok(errText(r).includes('Access denied'), `expected Access denied, got ${asString(r)}`);
+  assert.equal(await fs.readFile(outsideFile, 'utf-8'), 'outside-marker-must-never-leak\n', 'outside source must survive');
+  assert.ok(!(await fs.stat(path.join(tmp, 'src', 'moved-secret.txt')).catch(() => null)), 'destination must not be created');
+});
+
+await check('move absolute destination OUTSIDE cwd is refused (source stays put)', async () => {
+  const src = path.join(tmp, 'src', 'move-me.txt');
+  const dest = path.join(outsideDir, 'moved.txt');
+  const r = await callTool('move', { SourcePath: src, DestinationPath: dest });
+  assert.ok(errText(r).includes('Access denied'), `expected Access denied, got ${asString(r)}`);
+  assert.equal(await fs.readFile(src, 'utf-8'), 'move me\n', 'in-cwd source must survive');
+  assert.ok(!(await fs.stat(dest).catch(() => null)), 'outside destination must not be created');
+});
+
+await check('move absolute in-cwd source to absolute in-cwd dest succeeds', async () => {
+  const src = path.join(tmp, 'src', 'move-me.txt');
+  const dest = path.join(tmp, 'src', 'moved.txt');
+  const r = await callTool('move', { SourcePath: src, DestinationPath: dest });
+  assert.equal(errText(r), '', `expected no error, got ${asString(r)}`);
+  assert.equal(await fs.readFile(dest, 'utf-8'), 'move me\n', 'moved content must arrive intact');
+  assert.ok(!(await fs.stat(src).catch(() => null)), 'source must be gone after the move');
+});
+
+await check('delete_dir absolute OUTSIDE cwd is refused', async () => {
+  const r = await callTool('delete_dir', { DirectoryPath: outsideDir });
+  assert.ok(errText(r).includes('Access denied'), `expected Access denied, got ${asString(r)}`);
+  assert.ok(await fs.stat(outsideDir).then(() => true).catch(() => false), 'outside dir must survive');
+});
+
+await check('delete_dir absolute inside cwd but outside projects/ is refused', async () => {
+  const r = await callTool('delete_dir', { DirectoryPath: path.join(tmp, 'src') });
+  assert.ok(errText(r).includes('Protected'), `expected a Protected refusal, got ${asString(r)}`);
+  assert.ok(await fs.stat(path.join(tmp, 'src', 'index.html')).then(() => true).catch(() => false), 'src/ must survive');
+});
+
+await check('delete_dir absolute inside own session succeeds', async () => {
+  const dir = path.join(tmp, 'projects', 'session_test', 'old-dir');
+  const r = await callTool('delete_dir', { DirectoryPath: dir });
+  assert.equal(errText(r), '', `expected no error, got ${asString(r)}`);
+  assert.ok(!(await fs.stat(dir).catch(() => null)), 'session dir must be gone');
 });
 
 // --- Analyze-phase death guard (loop-level) -------------------------------
