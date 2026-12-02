@@ -449,14 +449,17 @@ var Biz = (function () {
     if (typeof document === 'undefined') return null;
     return document.getElementById(id);
   }
+  function bnDigits(n) {
+    return String(n).replace(/\\d/g, function (d) { return '০১২৩৪৫৬৭৮৯'[Number(d)]; });
+  }
   function hourLabel(h) {
     var hh = parseInt(h, 10) || 0;
     if (hh === 0) return 'রাত ১২টা';
-    if (hh < 12) return 'সকাল ' + hh + 'টা';
+    if (hh < 12) return 'সকাল ' + bnDigits(hh) + 'টা';
     if (hh === 12) return 'দুপুর ১২টা';
-    if (hh <= 15) return 'দুপুর ' + (hh - 12) + 'টা';
-    if (hh <= 18) return 'বিকেল ' + (hh - 12) + 'টা';
-    return 'রাত ' + (hh - 12) + 'টা';
+    if (hh <= 15) return 'দুপুর ' + bnDigits(hh - 12) + 'টা';
+    if (hh <= 18) return 'বিকেল ' + bnDigits(hh - 12) + 'টা';
+    return 'রাত ' + bnDigits(hh - 12) + 'টা';
   }
   var WEEKDAYS_BN = ['রবিবার', 'সোমবার', 'মঙ্গলবার', 'বুধবার', 'বৃহস্পতিবার', 'শুক্রবার', 'শনিবার'];
   var WEEKDAYS_BN_SHORT = ['রবি', 'সোম', 'মঙ্গল', 'বুধ', 'বৃহস্পতি', 'শুক্র', 'শনি'];

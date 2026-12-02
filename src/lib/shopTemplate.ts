@@ -320,14 +320,15 @@ var Shop = (function () {
   }
   function renderDeliveryInfo() {
     if (typeof document === 'undefined') return;
+    var bn = function (n) { return String(n).replace(/\\d/g, function (d) { return '০১২৩৪৫৬৭৮৯'[Number(d)]; }); };
     var note = el('deliveryNote');
-    if (note) note.textContent = 'ডেলিভারি চার্জ: ঢাকায় ৳' + SHOP_CONFIG.deliveryDhaka + ', ঢাকার বাইরে ৳' + SHOP_CONFIG.deliveryOutside + ' • ৳' + SHOP_CONFIG.freeDeliveryOver.toLocaleString('en-US') + '+ অর্ডারে ফ্রি ডেলিভারি';
+    if (note) note.textContent = 'ডেলিভারি চার্জ: ঢাকায় ৳' + bn(SHOP_CONFIG.deliveryDhaka) + ', ঢাকার বাইরে ৳' + bn(SHOP_CONFIG.deliveryOutside) + ' • ৳' + bn(SHOP_CONFIG.freeDeliveryOver.toLocaleString('en-US')) + '+ অর্ডারে ফ্রি ডেলিভারি';
     var dhakaOpt = el('areaDhaka');
-    if (dhakaOpt) dhakaOpt.textContent = 'ঢাকার ভেতরে (৳' + SHOP_CONFIG.deliveryDhaka + ')';
+    if (dhakaOpt) dhakaOpt.textContent = 'ঢাকার ভেতরে (৳' + bn(SHOP_CONFIG.deliveryDhaka) + ')';
     var outsideOpt = el('areaOutside');
-    if (outsideOpt) outsideOpt.textContent = 'ঢাকার বাইরে (৳' + SHOP_CONFIG.deliveryOutside + ')';
+    if (outsideOpt) outsideOpt.textContent = 'ঢাকার বাইরে (৳' + bn(SHOP_CONFIG.deliveryOutside) + ')';
     var freeNote = el('freeDeliveryNote');
-    if (freeNote) freeNote.textContent = '৳' + SHOP_CONFIG.freeDeliveryOver.toLocaleString('en-US') + '+ অর্ডারে ডেলিভারি ফ্রি।';
+    if (freeNote) freeNote.textContent = '৳' + bn(SHOP_CONFIG.freeDeliveryOver.toLocaleString('en-US')) + '+ অর্ডারে ডেলিভারি ফ্রি।';
   }
   function renderContact() {
     if (typeof document === 'undefined') return;

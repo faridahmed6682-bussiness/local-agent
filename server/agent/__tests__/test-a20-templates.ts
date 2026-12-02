@@ -1,0 +1,445 @@
+/**
+ * Audit-20 templates cluster tests (Phase 2 fixes):
+ *  H26 invented testimonial/CV numbers, H27 sitemap/robots denylist,
+ *  H28 duration-aware booking slots, M59 shop cart XSS shape,
+ *  M60 blog no-posts message, M61 impossible blog dates, M62 config
+ *  -rendered prices/hours, M64 RSS refresh on posts.json write,
+ *  M65 section-library buttons, M66 invented mosque/tuition facts,
+ *  M67 hashed admin passcode + lockout, M68 empty-cart orders,
+ *  L65 unique ids, L66 cart qty/price, L67 case-insensitive search,
+ *  L68 WhatsApp note on the success page, L69 per-post title/meta,
+ *  L70 orphaned comments + name cap, L71 deployer PWA/SEO edges,
+ *  L72 map/mailto validation, L73 salon price parity, L74 event
+ *  placeholders, L76 multi-document auto-deploy.
+ *  M63 is CONTESTED (manifest on sub-pages) and is NOT fixed here.
+ *
+ * Repo style: standalone `npx tsx server/agent/__tests__/test-a20-templates.ts`,
+ * node:assert, temp cwd, stubbed global fetch. Run from the repo root.
+ */
+import assert from 'node:assert';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import vm from 'node:vm';
+
+process.env.SERVER_AUTH_TOKEN = 'test-token';
+process.env.GITHUB_TOKEN = 'test-token';
+process.env.RENDER_API_KEY = 'test-token';
+process.env.NODE_ENV = 'test';
+delete process.env.RENDER_EXTERNAL_URL;
+delete process.env.SITE_URL;
+delete process.env.PUBLIC_URL;
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'a20-templates-'));
+fs.mkdirSync(path.join(tmpDir, 'projects'), { recursive: true });
+process.chdir(tmpDir);
+
+const { deployHtmlFile, generateSiteSeoFiles, generateBlogRssFeed, refreshBlogRssForSessionDir, autoDeployWebsiteFromText } = await import('../websiteDeployer.js');
+const { STATIC_TEMPLATES } = await import('../../../src/lib/templates.ts');
+const { SHOP_JS, SHOP_FILES } = await import('../../../src/lib/shopTemplate.ts');
+const { BLOG_JS, BLOG_POSTS_JSON } = await import('../../../src/lib/blogTemplate.ts');
+const { BUSINESS_JS } = await import('../../../src/lib/businessTemplate.ts');
+const { SECTION_LIBRARY } = await import('../../../src/lib/mediaTemplate.ts');
+
+const baseUrl = 'https://example.com';
+function isoOf(d: Date): string {
+  return String(d.getFullYear()) + '-' + ('0' + String(d.getMonth() + 1)).slice(-2) + '-' + ('0' + String(d.getDate())).slice(-2);
+}
+function nextOpenDay(offset = 1): string {
+  const d = new Date();
+  d.setDate(d.getDate() + offset);
+  while (d.getDay() === 5) d.setDate(d.getDate() + 1);
+  return isoOf(d);
+}
+const template = (id: string): { html: string } => {
+  const t = (STATIC_TEMPLATES as Array<{ id: string; html: string }>).find((x) => x.id === id);
+  assert.ok(t, `template ${id} exists`);
+  return t;
+};
+
+// ---------------------------------------------------------------- (a) invented content
+const portfolio = template('portfolio');
+assert.ok(!portfolio.html.includes('Rahim Uddin'), 'H26: no invented testimonial name');
+assert.ok(!portfolio.html.includes('sales doubled'), 'H26: no invented sales claim');
+assert.ok(portfolio.html.includes('Real client words go here'), 'H26: honest-empty testimonial pattern');
+const cv = template('cv');
+assert.ok(!cv.html.includes('40%'), 'H26: CV has no unverifiable revenue number');
+assert.ok(!cv.html.includes('10+ websites'), 'H26: CV has no unverifiable site count');
+assert.ok(!cv.html.includes('hello@example.com'), 'L74: CV has no dead example.com email');
+assert.ok(!cv.html.includes('facebook.com/mehedihasan'), 'L74: CV has no unverified handle');
+const salon = template('salon');
+assert.ok(salon.html.includes('৳১,২০০'), 'L73: salon hair colour is the canonical 1200');
+assert.ok(!salon.html.includes('হেয়ার কালার — ৳১,৫০০'), 'L73: salon no longer charges 1500');
+const mosque = template('mosque');
+assert.ok(mosque.html.includes('উদাহরণ সময়সূচি'), 'M66: prayer timetable labelled as an example');
+assert.ok(!mosque.html.includes('৳৮৫,৪০০'), 'M66: no invented donation total');
+const tuition = template('tuition');
+assert.ok(!tuition.html.includes('৪৫০+'), 'M66: no invented student count');
+assert.ok(!tuition.html.includes('৯৮%'), 'M66: no invented pass rate');
+assert.ok(!tuition.html.includes('রফিকুল ইসলাম'), 'M66: no invented teacher name');
+const event = template('event');
+assert.ok(!event.html.includes('মেহেদী ❤️ ফাতেমা'), 'L74: no invented partner names');
+assert.ok(!event.html.includes('১২ ডিসেম্বর ২০২৬'), 'L74: no invented wedding date');
+assert.ok(event.html.includes('(বিয়ের তারিখ বসান)'), 'L74: date is a fill-in slot');
+const linkInBio = template('link-in-bio');
+assert.ok(!linkInBio.html.includes('facebook.com/mehedihasan'), 'L74: no unverified handle');
+assert.ok(!linkInBio.html.includes('hello@example.com'), 'L74: no dead example.com email');
+console.log('(a) invented content removed: OK');
+
+// ---------------------------------------------------------------- fake DOM for vm
+interface FakeEl {
+  innerHTML: string;
+  textContent: string;
+  style: Record<string, string>;
+  value: string;
+  querySelectorAll: (sel: string) => FakeEl[];
+  addEventListener: () => void;
+  getAttribute: (n: string) => string | null;
+  setAttribute: (n: string, v: string) => void;
+}
+function fakeEl(): FakeEl {
+  return {
+    innerHTML: '', textContent: '', style: {}, value: '',
+    querySelectorAll: () => [], addEventListener: () => {},
+    getAttribute: () => null, setAttribute: () => {},
+  };
+}
+function lsStub(store: Map<string, string>): { getItem: (k: string) => string | null; setItem: (k: string, v: string) => void; removeItem: (k: string) => void } {
+  return {
+    getItem: (k: string) => { const v = store.get(k); return v === undefined ? null : v; },
+    setItem: (k: string, v: string) => { store.set(k, v); },
+    removeItem: (k: string) => { store.delete(k); },
+  };
+}
+function docStub(elements: Map<string, FakeEl>, meta: Map<string, string>): Record<string, unknown> {
+  return {
+    title: '',
+    querySelectorAll: () => [],
+    querySelector: (sel: string) => {
+      const el = fakeEl();
+      el.setAttribute = (n: string, v: string) => { if (n === 'content') meta.set(sel, v); };
+      return el;
+    },
+    getElementById: (id: string) => {
+      let el = elements.get(id);
+      if (!el) { el = fakeEl(); elements.set(id, el); }
+      return el;
+    },
+    addEventListener: () => {},
+  };
+}
+
+// ---------------------------------------------------------------- (b) H27 sitemap/robots
+{
+  const sessionId = 'sess-a20-shop';
+  const sessionDir = path.join(tmpDir, 'projects', sessionId);
+  fs.mkdirSync(sessionDir, { recursive: true });
+  for (const f of (SHOP_FILES as Array<{ path: string; html: string }>).filter((x) => x.path.endsWith('.html'))) {
+    const res = await deployHtmlFile(f.html, sessionId, f.path, { baseUrl });
+    assert.ok(res.success, `deploy ${f.path}`);
+  }
+  const sitemap = fs.readFileSync(path.join(sessionDir, 'sitemap.xml'), 'utf-8');
+  assert.ok(sitemap.includes(`<loc>https://example.com/projects/${sessionId}/</loc>`), 'H27: sitemap lists index as the session root');
+  for (const page of ['products.html', 'contact.html']) {
+    assert.ok(sitemap.includes(page), `H27: sitemap lists public ${page}`);
+  }
+  for (const page of ['cart.html', 'checkout.html', 'order-success.html']) {
+    assert.ok(!sitemap.includes(page), `H27: sitemap must NOT list ${page}`);
+  }
+  const robots = fs.readFileSync(path.join(sessionDir, 'robots.txt'), 'utf-8');
+  for (const page of ['cart.html', 'checkout.html', 'order-success.html', 'admin.html', 'editor.html', 'booking.html', 'booking-success.html', 'search.html']) {
+    assert.ok(robots.includes(`Disallow: /${page}`), `H27: robots disallows ${page}`);
+  }
+  console.log('(b) H27 sitemap/robots denylist: OK');
+}
+
+// ---------------------------------------------------------------- (c) business: H28/M67/L65/L72/M62
+{
+  const store = new Map<string, string>();
+  const elements = new Map<string, FakeEl>();
+  const randomQueue: number[] = [];
+  const sandbox: Record<string, unknown> = {
+    localStorage: lsStub(store),
+    document: docStub(elements, new Map()),
+    window: { localStorage: lsStub(store) },
+    Math: { floor: Math.floor, ceil: Math.ceil, random: () => (randomQueue.length ? (randomQueue.shift() as number) : 0.5), pow: Math.pow },
+    URL,
+    console,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(BUSINESS_JS, sandbox);
+  type BizApi = {
+    config: { closeHour: number; email: string };
+    slotsFor: (date: string, serviceId?: string) => string[];
+    slotEndTime: (slot: string, durationMin: number) => string;
+    validateBooking: (f: Record<string, unknown>) => string[];
+    addBooking: (f: Record<string, unknown>) => { ok: boolean; errors?: string[]; booking?: { id: string; date: string; slot: string } };
+    getLastBooking: () => { id: string } | null;
+    renderBookingDetail: (boxId: string) => void;
+    renderHours: () => void;
+    isAdminSetup: () => boolean;
+    setAdminPasscode: (c: string) => { ok: boolean; errors?: string[] };
+    checkAdminPasscode: (c: string) => boolean;
+    isAdminLocked: () => boolean;
+    isAllowedMapUrl: (u: string) => boolean;
+    enquiryMailto: (e: { subject: string; name: string; phone: string; message: string }) => string;
+  };
+  const Biz = (sandbox as { Biz?: BizApi }).Biz;
+  assert.ok(Biz, 'Biz global exposed');
+  const day = nextOpenDay(1);
+  // H28: bridal (180 min) must end by 20:00; haircut (45 min) may start at 19:00.
+  assert.deepEqual(Biz.slotsFor(day, 'bridal'), ['10:00', '11:00', '12:00', '13:00', '14:00', '15:00', '16:00', '17:00'], 'H28: bridal slots end by closing');
+  assert.equal(Biz.slotsFor(day, 'haircut').length, 10, 'H28: haircut keeps the 19:00 slot');
+  assert.equal(Biz.slotsFor(day).length, 10, 'H28: no-service call keeps legacy hours');
+  assert.equal(Biz.slotEndTime('19:00', 180), '22:00', 'H28: slot end time');
+  assert.ok(Biz.validateBooking({ serviceId: 'bridal', date: day, slot: '19:00', name: 'x', phone: '01712345678' }).length > 0, 'H28: 19:00 bridal rejected');
+  const bk = Biz.addBooking({ serviceId: 'bridal', date: day, slot: '17:00', name: 'ফরিদ', phone: '01712345678' });
+  assert.equal(bk.ok, true, 'H28: 17:00 bridal books (ends 20:00)');
+  Biz.renderBookingDetail('bookingDetail');
+  assert.ok((elements.get('bookingDetail')?.innerHTML || '').includes('17:00 – 20:00'), 'H28: booking detail shows the end time');
+  // M67: hashed passcode + lockout.
+  assert.equal(Biz.isAdminSetup(), false, 'M67: admin not set up at first');
+  assert.equal(Biz.setAdminPasscode('1234').ok, true, 'M67: passcode accepted');
+  const rawStored = JSON.parse(store.get('biz-admin-pass-ruposhi-salon-v1') as string) as string;
+  assert.ok(rawStored.startsWith('sha256:'), 'M67: passcode stored as a hash, not plaintext');
+  assert.ok(!rawStored.includes('1234'), 'M67: plaintext passcode not in storage');
+  assert.equal(Biz.checkAdminPasscode('1234'), true, 'M67: correct passcode accepted');
+  for (let i = 0; i < 5; i++) assert.equal(Biz.checkAdminPasscode('9999'), false, 'M67: wrong passcode rejected');
+  assert.equal(Biz.isAdminLocked(), true, 'M67: locked after 5 failures');
+  assert.equal(Biz.checkAdminPasscode('1234'), false, 'M67: correct passcode refused while locked');
+  // L65: colliding id is skipped (Math.random stub: 0 -> collides, 0.5 -> free).
+  store.delete('biz-admin-fail-ruposhi-salon-v1');
+  const ymd = isoOf(new Date()).replace(/-/g, '');
+  store.set('biz-bookings-ruposhi-salon-v1', JSON.stringify([{ id: `BK-${ymd}-1000`, date: day, slot: '10:00', status: 'new' }]));
+  randomQueue.push(0, 0.5);
+  const bk2 = Biz.addBooking({ serviceId: 'haircut', date: day, slot: '11:00', name: 'অন্য', phone: '01812345678' });
+  assert.equal(bk2.ok, true, 'L65: booking saved despite a colliding id existing');
+  assert.notEqual(bk2.booking?.id, `BK-${ymd}-1000`, 'L65: colliding booking id skipped');
+  // L72: non-embed Maps URL rejected; embed accepted; mailto validated.
+  assert.equal(Biz.isAllowedMapUrl('https://maps.google.com/maps?q=rangpur'), false, 'L72: plain maps.google.com link rejected');
+  assert.equal(Biz.isAllowedMapUrl('https://maps.google.com/maps?q=rangpur&output=embed'), true, 'L72: output=embed accepted');
+  assert.equal(Biz.isAllowedMapUrl('https://maps.google.com/maps/embed?pb=x'), true, 'L72: maps embed accepted');
+  Biz.config.email = 'not-an-email';
+  assert.equal(Biz.enquiryMailto({ subject: 's', name: 'n', phone: '', message: 'm' }), '', 'L72: invalid owner email gives no mailto');
+  Biz.config.email = 'owner@example.com';
+  assert.ok(Biz.enquiryMailto({ subject: 's', name: 'n', phone: '', message: 'm' }).startsWith('mailto:owner@example.com'), 'L72: valid email gives a mailto');
+  // M62: hours render from the config.
+  Biz.config.closeHour = 18;
+  Biz.renderHours();
+  assert.equal(elements.get('hoursOpenTime')?.textContent, 'সকাল ১০টা — বিকেল ৬টা', 'M62: hours follow closeHour 18');
+  assert.equal(elements.get('hoursClosedDay')?.textContent, 'শুক্রবার', 'M62: closed day from config');
+  console.log('(c) H28/M67/L65/L72/M62 business: OK');
+}
+
+// ---------------------------------------------------------------- (d) shop: M59/M68/L65/L66/L67/L68/M62
+{
+  const store = new Map<string, string>();
+  const elements = new Map<string, FakeEl>();
+  const randomQueue: number[] = [];
+  const sandbox: Record<string, unknown> = {
+    localStorage: lsStub(store),
+    document: docStub(elements, new Map()),
+    window: { localStorage: lsStub(store) },
+    Math: { floor: Math.floor, ceil: Math.ceil, random: () => (randomQueue.length ? (randomQueue.shift() as number) : 0.5), pow: Math.pow },
+    console,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(SHOP_JS, sandbox);
+  type ShopApi = {
+    config: { deliveryDhaka: number; freeDeliveryOver: number; whatsappNumber: string };
+    products: Array<{ id: string; name: string; price: number }>;
+    addToCart: (id: string, qty?: number) => unknown;
+    setQty: (id: string, qty: number) => unknown;
+    cartItems: () => Array<{ id: string; price: number; qty: number }>;
+    cartCount: () => number;
+    cartSubtotal: () => number;
+    validateOrder: (f: Record<string, unknown>) => string[];
+    buildOrder: (f: Record<string, unknown>) => { id: string; subtotal: number };
+    saveOrder: (o: unknown) => unknown;
+    getLastOrder: () => { id: string } | null;
+    renderProducts: (gridId: string, opts: Record<string, unknown>) => void;
+    renderCartPage: () => void;
+    renderDeliveryInfo: () => void;
+    initOrderSuccess: () => void;
+  };
+  const Shop = (sandbox as { Shop?: ShopApi }).Shop;
+  assert.ok(Shop, 'Shop global exposed');
+  const goodForm = { name: 'ফরিদ', phone: '01712345678', address: 'রংপুর সদর', area: 'dhaka', payment: 'cod', txnId: '' };
+  // M68: empty cart is rejected by validateOrder and by buildOrder.
+  assert.ok(Shop.validateOrder(goodForm).some((e) => e.includes('কার্ট খালি')), 'M68: validateOrder rejects an empty cart');
+  assert.throws(() => Shop.buildOrder(goodForm), /কার্ট খালি/, 'M68: buildOrder throws on an empty cart');
+  // L66: qty clamping + re-pricing from PRODUCTS.
+  Shop.addToCart('guard-12', -3);
+  assert.equal(Shop.cartCount(), 1, 'L66: negative qty clamps to 1');
+  Shop.addToCart('guard-12', 2.7);
+  assert.equal(Shop.cartCount(), 3, 'L66: fractional qty floors to 2');
+  Shop.setQty('guard-12', 1.9);
+  assert.equal(Shop.cartCount(), 1, 'L66: setQty floors fractional qty');
+  Shop.products[0].price = 999;
+  assert.equal(Shop.cartSubtotal(), 999, 'L66: cart re-prices from PRODUCTS');
+  Shop.products[0].price = 240;
+  // L65: colliding order id is skipped.
+  const ymd = isoOf(new Date()).replace(/-/g, '');
+  store.set('shop-orders-munsi-store-v1', JSON.stringify([{ id: `ORD-${ymd}-1000` }]));
+  randomQueue.push(0, 0.5);
+  const order = Shop.buildOrder(goodForm);
+  assert.notEqual(order.id, `ORD-${ymd}-1000`, 'L65: colliding order id skipped');
+  // L67: case-insensitive search (Latin test product added for the check).
+  Shop.products.push({ id: 'test-latin', name: 'Test Razor', price: 1 });
+  Shop.renderProducts('grid', { q: 'test razor', cat: 'all', sort: '' });
+  assert.ok((elements.get('grid')?.innerHTML || '').includes('Test Razor'), 'L67: lowercase query finds the product');
+  Shop.renderProducts('grid', { q: 'TEST RAZOR', cat: 'all', sort: '' });
+  assert.ok((elements.get('grid')?.innerHTML || '').includes('Test Razor'), 'L67: uppercase query finds the product');
+  // M59: no inline onclick anywhere in rendered shop HTML; ids ride data-shop-id.
+  const gridHtml = elements.get('grid')?.innerHTML || '';
+  assert.ok(!gridHtml.includes('onclick'), 'M59: product cards have no inline onclick');
+  assert.ok(gridHtml.includes('data-shop-id="test-latin"'), 'M59: card button carries data-shop-id');
+  store.set('shop-cart-munsi-store-v1', JSON.stringify({ "x');alert(1);//": { id: "x');alert(1);//", name: 'Evil', price: 1, qty: 1 } }));
+  Shop.renderCartPage();
+  const cartHtml = elements.get('cartItems')?.innerHTML || '';
+  assert.ok(!cartHtml.includes('onclick'), 'M59: cart rows have no inline onclick');
+  assert.ok(!cartHtml.includes("x');alert(1);//"), 'M59: tampered cart id never lands raw in HTML');
+  assert.ok(cartHtml.includes('data-shop-id="x&#39;);alert(1);//"'), 'M59: tampered id is entity-escaped in data-shop-id');
+  // M62: delivery line renders from the config.
+  Shop.config.deliveryDhaka = 70;
+  Shop.config.freeDeliveryOver = 2000;
+  Shop.renderDeliveryInfo();
+  assert.ok((elements.get('deliveryNote')?.textContent || '').includes('৳৭০'), 'M62: delivery note follows deliveryDhaka');
+  assert.ok((elements.get('deliveryNote')?.textContent || '').includes('২,০০০'), 'M62: delivery note follows freeDeliveryOver');
+  // L68: success page carries the WhatsApp-not-set note.
+  store.set('shop-cart-munsi-store-v1', JSON.stringify({}));
+  Shop.addToCart('guard-12', 1);
+  const order2 = Shop.buildOrder(goodForm);
+  Shop.saveOrder(order2);
+  Shop.initOrderSuccess();
+  assert.ok((elements.get('orderDetail')?.innerHTML || '').includes('WhatsApp নম্বর এখনো বসানো হয়নি'), 'L68: success page carries the WhatsApp note');
+  console.log('(d) M59/M68/L65/L66/L67/L68/M62 shop: OK');
+}
+
+// ---------------------------------------------------------------- (e) blog: M60/M61/L69/L70
+{
+  const store = new Map<string, string>();
+  const elements = new Map<string, FakeEl>();
+  const meta = new Map<string, string>();
+  const sandbox: Record<string, unknown> = {
+    localStorage: lsStub(store),
+    document: docStub(elements, meta),
+    window: { localStorage: lsStub(store) },
+    console,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(BLOG_JS, sandbox);
+  type BlogApi = {
+    getPosts: () => Array<{ slug: string; title: string }>;
+    getPost: (slug: string) => { slug: string; title: string; excerpt: string; body: string } | null;
+    validatePost: (p: Record<string, unknown>) => string[];
+    deletePost: (slug: string) => unknown;
+    getComments: (slug: string) => Array<{ name: string }>;
+    addComment: (slug: string, name: string, text: string) => { ok: boolean; errors?: string[] };
+    renderPostList: (listId: string, opts: Record<string, unknown>) => void;
+    renderPostDetail: (slug: string) => void;
+  };
+  const Blog = (sandbox as { Blog?: BlogApi }).Blog;
+  assert.ok(Blog, 'Blog global exposed');
+  // M61: impossible dates rejected, real dates accepted.
+  assert.ok(Blog.validatePost({ title: 't', body: 'b', cat: 'life', date: '2026-02-30' }).length > 0, 'M61: 2026-02-30 rejected');
+  assert.ok(Blog.validatePost({ title: 't', body: 'b', cat: 'life', date: '2026-13-40' }).length > 0, 'M61: 2026-13-40 rejected');
+  assert.deepEqual(Blog.validatePost({ title: 't', body: 'b', cat: 'life', date: '2026-02-28' }), [], 'M61: 2026-02-28 accepted');
+  // L70: name cap + orphaned comments deleted with the post.
+  const slug = 'choto-dokan-online-shop';
+  assert.equal(Blog.addComment(slug, 'x'.repeat(51), 'hi').ok, false, 'L70: 51-char name rejected');
+  assert.equal(Blog.addComment(slug, 'ফরিদ', 'সুন্দর লেখা').ok, true, 'L70: comment saved');
+  assert.equal(Blog.getComments(slug).length, 1, 'L70: one comment stored');
+  Blog.deletePost(slug);
+  assert.equal(Blog.getComments(slug).length, 0, 'L70: comments deleted with the post');
+  // L69: per-post title + meta.
+  const other = Blog.getPost('coding-na-jene-website');
+  assert.ok(other, 'seed post exists');
+  Blog.renderPostDetail('coding-na-jene-website');
+  const doc = sandbox.document as { title: string };
+  assert.ok(doc.title.startsWith('কোডিং না জেনেও নিজের ওয়েবসাইট বানালাম'), 'L69: document.title is the post title');
+  assert.ok((meta.get('meta[name="description"]') || '').length > 0, 'L69: meta description set from the post');
+  // M60: zero posts says "no posts", never "no comments yet".
+  for (const p of Blog.getPosts()) Blog.deletePost(p.slug);
+  Blog.renderPostList('postsGrid', { q: '', cat: 'all' });
+  const listHtml = elements.get('postsGrid')?.innerHTML || '';
+  assert.ok(listHtml.includes('এখনো কোনো লেখা নেই'), 'M60: empty list says no posts yet');
+  assert.ok(!listHtml.includes('মন্তব্য'), 'M60: empty list never mentions comments');
+  console.log('(e) M60/M61/L69/L70 blog: OK');
+}
+
+// ---------------------------------------------------------------- (f) deployer: M61/M64/L71/L76 + M65
+{
+  // M61 (server side): an impossible post date falls back to today in RSS.
+  const sessionId = 'sess-a20-rss';
+  const sessionDir = path.join(tmpDir, 'projects', sessionId);
+  fs.mkdirSync(sessionDir, { recursive: true });
+  const badDatePosts = JSON.parse(BLOG_POSTS_JSON) as Array<Record<string, unknown>>;
+  badDatePosts[0].date = '2026-02-30';
+  fs.writeFileSync(path.join(sessionDir, 'posts.json'), JSON.stringify(badDatePosts), 'utf-8');
+  const rssRes = await generateBlogRssFeed(sessionDir, baseUrl);
+  assert.deepEqual(rssRes, { written: true, items: 6 }, 'M61: RSS still generates with a bad date');
+  const rss = fs.readFileSync(path.join(sessionDir, 'rss.xml'), 'utf-8');
+  assert.ok(!rss.includes('Mon, 02 Mar 2026'), 'M61: impossible date never rolls over into pubDate');
+  // M64: feed refreshes when posts.json itself is written.
+  const sessionId2 = 'sess-a20-rss2';
+  const sessionDir2 = path.join(tmpDir, 'projects', sessionId2);
+  fs.mkdirSync(sessionDir2, { recursive: true });
+  await deployHtmlFile('<!DOCTYPE html><html><head><title>Blog</title></head><body>HOME</body></html>', sessionId2, 'index.html', { baseUrl });
+  assert.ok(!fs.existsSync(path.join(sessionDir2, 'rss.xml')), 'M64: no feed before posts.json exists');
+  fs.writeFileSync(path.join(sessionDir2, 'posts.json'), BLOG_POSTS_JSON, 'utf-8');
+  assert.ok(!fs.existsSync(path.join(sessionDir2, 'rss.xml')), 'M64 negative: writing posts.json alone does not refresh the feed');
+  const refreshRes = await refreshBlogRssForSessionDir(sessionDir2, baseUrl);
+  assert.deepEqual(refreshRes, { written: true, items: 6 }, 'M64: refresh regenerates the feed');
+  const rss2 = fs.readFileSync(path.join(sessionDir2, 'rss.xml'), 'utf-8');
+  assert.ok(rss2.includes(`https://example.com/projects/${sessionId2}/post.html?slug=`), 'M64: refreshed feed has absolute links');
+  // L71(a+b): content-first theme-color + hyphen kept in the manifest title.
+  const sessionId3 = 'sess-a20-pwa';
+  const sessionDir3 = path.join(tmpDir, 'projects', sessionId3);
+  fs.mkdirSync(sessionDir3, { recursive: true });
+  await deployHtmlFile('<!DOCTYPE html><html><head><meta content="#123456" name="theme-color"><title>My Shop - Home</title></head><body>HOME</body></html>', sessionId3, 'index.html', { baseUrl });
+  const manifest = JSON.parse(fs.readFileSync(path.join(sessionDir3, 'manifest.webmanifest'), 'utf-8')) as { theme_color: string; name: string };
+  assert.equal(manifest.theme_color, '#123456', 'L71(a): content-first theme-color is read');
+  assert.equal(manifest.name, 'My Shop - Home', 'L71(b): hyphen is kept in the manifest name');
+  // L71(d): identical deploys keep the same cache name.
+  const sw1 = fs.readFileSync(path.join(sessionDir3, 'sw.js'), 'utf-8');
+  await deployHtmlFile('<!DOCTYPE html><html><head><meta content="#123456" name="theme-color"><title>My Shop - Home</title></head><body>HOME</body></html>', sessionId3, 'index.html', { baseUrl });
+  const sw2 = fs.readFileSync(path.join(sessionDir3, 'sw.js'), 'utf-8');
+  const cacheName = (sw: string): string => (sw.match(/const CACHE_NAME = '([^']+)'/) || [])[1] || '';
+  assert.ok(cacheName(sw1).length > 0 && cacheName(sw1) === cacheName(sw2), 'L71(d): cache name is stable across identical deploys');
+  // L71(c+e): 25 pages all precached; lastmod is the file mtime.
+  const sessionId4 = 'sess-a20-precache';
+  const sessionDir4 = path.join(tmpDir, 'projects', sessionId4);
+  fs.mkdirSync(sessionDir4, { recursive: true });
+  for (let i = 1; i <= 25; i++) {
+    const name = i === 1 ? 'index.html' : `page-${String(i).padStart(2, '0')}.html`;
+    await deployHtmlFile(`<!DOCTYPE html><html><head><title>Page ${i}</title></head><body>PAGE ${i}</body></html>`, sessionId4, name, { baseUrl });
+  }
+  const sw4 = fs.readFileSync(path.join(sessionDir4, 'sw.js'), 'utf-8');
+  assert.ok(sw4.includes("'./page-21.html'"), 'L71(c): page 21 is precached (cap raised past 20)');
+  fs.utimesSync(path.join(sessionDir4, 'page-02.html'), new Date('2020-01-02T00:00:00Z'), new Date('2020-01-02T00:00:00Z'));
+  await generateSiteSeoFiles(sessionDir4, baseUrl);
+  const sitemap4 = fs.readFileSync(path.join(sessionDir4, 'sitemap.xml'), 'utf-8');
+  assert.ok(sitemap4.includes('<lastmod>2020-01-02</lastmod>'), 'L71(e): lastmod is the file mtime');
+  // L76: two documents in one text deploy both pages.
+  const sessionId5 = 'sess-a20-multi';
+  const multi = await autoDeployWebsiteFromText(
+    '```html\n<!DOCTYPE html><html><head><title>First Page</title></head><body>FIRST</body></html>\n```\n```html\n<!DOCTYPE html><html><head><title>Second Page</title></head><body>SECOND</body></html>\n```',
+    sessionId5,
+  );
+  assert.equal(multi.success, true, 'L76: multi-document text deploys');
+  assert.ok(fs.existsSync(path.join(tmpDir, 'projects', sessionId5, 'index.html')), 'L76: first document is index.html');
+  assert.ok(fs.existsSync(path.join(tmpDir, 'projects', sessionId5, 'second-page.html')), 'L76: second document is deployed as its own page');
+  assert.ok(fs.readFileSync(path.join(tmpDir, 'projects', sessionId5, 'second-page.html'), 'utf-8').includes('SECOND'), 'L76: second page holds the second document');
+  // M65: section buttons promise no missing destination.
+  const pricing = (SECTION_LIBRARY as Array<{ id: string; html: string }>).find((s) => s.id === 'pricing');
+  assert.ok(pricing && !pricing.html.includes('<a '), 'M65: pricing has no fake book-now links');
+  assert.ok(pricing && pricing.html.includes('বুক করুন'), 'M65: pricing still shows the book label as text');
+  const hero = (SECTION_LIBRARY as Array<{ id: string; html: string }>).find((s) => s.id === 'hero');
+  assert.ok(hero && (hero.html.match(/<a /g) || []).length === 1, 'M65: hero keeps only the real shop link');
+  const cta = (SECTION_LIBRARY as Array<{ id: string; html: string }>).find((s) => s.id === 'cta');
+  assert.ok(cta && !cta.html.includes('<a '), 'M65: CTA has no fake destination link');
+  console.log('(f) M61/M64/L71/L76/M65 deployer + library: OK');
+}
+
+console.log('test-a20-templates: ALL PASS');

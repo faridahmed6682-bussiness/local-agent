@@ -31,7 +31,7 @@ import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsReg
 import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
 import { getGitHubConnection, getGitHubToken, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, readStoredGitHubToken, getGitHubTokenReadError, deleteStoredGitHubToken, revokeOAuthToken } from './server/agent/githubAuth.ts';
 import { startDeploy, getDeployJob, deployStatus } from './server/agent/deployService.ts';
-import { deployHtmlFile } from './server/agent/websiteDeployer.ts';
+import { deployHtmlFile, refreshBlogRssForSessionDir } from './server/agent/websiteDeployer.ts';
 import { initModelChain, refreshCatalog, getChainForTask, catalogStatus, modelChainStatus, type TaskKind } from './server/agent/modelChain.ts';
 import { wireNexusScheduler } from './server/agent/nexusTools.ts';
 import { readUserMemory, appendUserMemory, setUserMemory, USER_MEMORY_MAX_BYTES, loadChat, listChats, listProjects, cloneProject, streamBackup } from './server/agent/memory.ts';
@@ -2435,6 +2435,17 @@ async function startServer() {
       // this endpoint previews exactly like a model-built site. A deploy
       // failure never fails the write itself.
       const normalized = filePath.replace(/\\/g, '/').replace(/^\/+/, '');
+      // M64: writing posts.json regenerates rss.xml from it right away —
+      // the feed no longer waits for some page to be re-deployed after
+      // posts.json lands. Best-effort: never fails the write itself.
+      if (normalized.startsWith('projects/') && normalized.endsWith('posts.json')) {
+        try {
+          const sessionDir = path.dirname(absolutePath);
+          await refreshBlogRssForSessionDir(sessionDir);
+        } catch (err: unknown) {
+          console.warn('file-write RSS refresh note:', errMsg(err));
+        }
+      }
       if (normalized.startsWith('projects/') && normalized.endsWith('.html')) {
         try {
           // Multi-page (shop phase): the target filename goes through so

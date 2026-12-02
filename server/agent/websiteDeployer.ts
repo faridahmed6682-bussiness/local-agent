@@ -394,7 +394,7 @@ When the user asks for a shop / store / দোকান / online shop (or a feat
 When the user asks for a blog / ব্লগ / diary / লেখা site (or a feature of one), build a COMPLETE multi-page blog, never a single page:
 - Pages (one file each, via write_to_file with TargetFile projects/<sessionId>/<page>.html): index.html (home + latest posts + search box), blog.html (all posts + category filter + search), post.html (single post via ?slug= + comments), search.html (results via ?q=), editor.html (owner post editor), about.html (author). Shared blog.js (posts + comments + search + language) and blog.css (shared styles) — every page links them with ./blog.js and ./blog.css.
 - ALWAYS call read_skill('bd-blog-frontend') before the first write for a blog build — it carries the full blog spec (pages, BLOG_CONFIG, post schema, search, i18n dictionary, comments, RSS/posts.json, SEO pack). Also read_skill('frontend-design') for the production checklist.
-- Write posts.json FIRST (before the pages) with the same seed posts as blog.js — the two copies must always match. The server generates rss.xml from posts.json at deploy time ONLY when a public base URL is set (BLOG_CONFIG.baseUrl) — but the blog template ALSO ships its own rss.xml (relative links, resolved against the feed URL via xml:base), so the pages' RSS <link> IS live even with no base URL; when a base URL exists the generated absolute-link feed overwrites the shipped one. Every page links it (<link rel="alternate" type="application/rss+xml">). When posts change, rewrite posts.json AND re-deploy any .html page so the feed refreshes.
+- Write posts.json FIRST (before the pages) with the same seed posts as blog.js — the two copies must always match. The server generates rss.xml from posts.json at deploy time ONLY when a public base URL is set (BLOG_CONFIG.baseUrl) — but the blog template ALSO ships its own rss.xml (relative links, resolved against the feed URL via xml:base), so the pages' RSS <link> IS live even with no base URL; when a base URL exists the generated absolute-link feed overwrites the shipped one. Every page links it (<link rel="alternate" type="application/rss+xml">). When posts change, rewrite posts.json — the file-write path regenerates rss.xml from it (refreshBlogRssForSessionDir), so no HTML re-deploy is needed for the feed; a posts.json written by a bare tool call still needs any .html page re-deployed afterwards.
 - Posts + comments live in localStorage on the visitor's device (keys blog-posts-<slug>-v1, blog-comments-<slug>-v1) — a refresh must NOT lose them. Slugs come from the title, must stay unique and STABLE on edit. Search is client-side: an empty query returns no results (show the "type a word" prompt). BN/EN toggle on every page header (STRINGS dictionary, persisted choice, default Bengali). Comments say plainly on the page that they live on this device only.
 - BLOG_CONFIG lives in blog.js: slug, blogName, description, baseUrl (public site address for RSS links — EMPTY by default), defaultLang. NEVER hardcode or invent a phone/payment number, and NEVER ship a fake number.
 - SEO pack on EVERY page: title, meta description, og:title + og:description + og:type, RSS link. Exactly one <h1> per page. Every <img> has alt text. 360px mobile-first, no horizontal overflow. No placeholders, no lorem text, no fake content — every control actually works.
@@ -468,7 +468,7 @@ export async function deployHtmlFile(
     // Extract title and theme color for PWA Manifest
     const titleMatch = htmlContent.match(/<title>([^<]+)<\/title>/i);
     const rawTitle = titleMatch ? titleMatch[1].trim() : 'Nexus Web App';
-    const appTitle = rawTitle.replace(/[|•-].*$/, '').trim() || 'Nexus App';
+    const appTitle = rawTitle.replace(/[|•].*$/, '').trim() || 'Nexus App';
     const appShortName = appTitle.slice(0, 14).trim() || 'NexusApp';
 
     // Multi-page: sanitize the target page name to a flat basename inside
@@ -479,8 +479,14 @@ export async function deployHtmlFile(
       : 'index.html';
     const isIndexPage = safeFileName === 'index.html';
 
-    const themeColorMatch = htmlContent.match(/<meta\s+name=["']theme-color["']\s+content=["']([^"']+)["']/i);
-    const themeColor = themeColorMatch ? themeColorMatch[1] : '#4f46e5';
+    // L71(a): find the theme-color meta tag by attribute, not by
+    // attribute order — <meta content="..." name="theme-color"> counts.
+    let themeColor = '#4f46e5';
+    for (const tag of htmlContent.match(/<meta\s[^>]*>/gi) || []) {
+      if (!/name=["']theme-color["']/i.test(tag)) continue;
+      const contentMatch = tag.match(/content=["']([^"']+)["']/i);
+      if (contentMatch) { themeColor = contentMatch[1]; break; }
+    }
 
     // Enrich HTML with PWA meta tags & Service Worker if missing
     let enrichedHtml = htmlContent;
@@ -718,9 +724,12 @@ export async function deployHtmlFile(
       const entries = await fs.readdir(targetDir, { withFileTypes: true });
       listedPages = entries.filter((e) => e.isFile() && e.name.toLowerCase().endsWith('.html')).map((e) => e.name);
     } catch { /* dir just created — nothing listed yet */ }
+    // L71(c): precache covers up to 100 pages (was 20 — page 21+ worked
+    // online but silently never offline). Pages past the cap still work
+    // online via the network-first document handler below.
     const precachePages = Array.from(new Set([...listedPages, safeFileName]))
       .sort((a, b) => (a === 'index.html' ? -1 : b === 'index.html' ? 1 : a.localeCompare(b)))
-      .slice(0, 20);
+      .slice(0, 100);
     const precacheUrls = ['./', ...precachePages.map((f) => `./${f}`), './manifest.webmanifest'];
     const precacheBlock = precacheUrls.map((u) => `  '${u}',`).join('\n');
 
@@ -758,9 +767,14 @@ export async function deployHtmlFile(
       ]
     }, null, 2);
 
+    // L71(d): the cache name is a hash of the precached page list, not
+    // Date.now() — an unchanged site keeps its cache across deploys
+    // instead of busting everything on every deploy.
+    const cacheHash = Array.from(precacheUrls.join('|')).reduce((h, ch) => ((h * 31 + ch.charCodeAt(0)) | 0), 7);
+    const cacheName = 'nexus-pwa-' + (cacheHash >>> 0).toString(16);
     // Create resilient Service Worker script
     const swContent = `// Nexus PWA Service Worker (Auto-generated by Nexus AI)
-const CACHE_NAME = 'nexus-pwa-${String(Date.now())}';
+const CACHE_NAME = '${cacheName}';
 const PRECACHE_URLS = [
 ${precacheBlock}
 ];
@@ -881,10 +895,27 @@ export function extractPrecacheUrls(swContent: string): string[] | null {
 }
 
 /**
+ * Private/transactional pages that must never be advertised to search
+ * engines: the admin gate, the on-device editor, cart/checkout and the
+ * success/booking/search pages are dead ends for a crawler. H27.
+ */
+export const SEO_PRIVATE_PAGES = [
+  'admin.html',
+  'editor.html',
+  'cart.html',
+  'checkout.html',
+  'order-success.html',
+  'booking.html',
+  'booking-success.html',
+  'search.html',
+];
+
+/**
  * Writes sitemap.xml + robots.txt for a built site (shop phase,
- * 2026-12-02). Lists every .html page in the session dir (index first).
- * Skipped entirely when no public base URL is known — never write a
- * sitemap with invalid URLs. Exported for tests.
+ * 2026-12-02). Lists the PUBLIC .html pages in the session dir (index
+ * first); SEO_PRIVATE_PAGES are excluded from the sitemap and
+ * Disallow-ed in robots.txt. Skipped entirely when no public base URL
+ * is known — never write a sitemap with invalid URLs. Exported for tests.
  */
 /**
  * R1 S04 F-05: the public path prefix for a session dir. The built
@@ -926,17 +957,44 @@ export async function generateSiteSeoFiles(
   } catch {
     return { written: false, pages: 0 };
   }
+  pages = pages.filter((p) => !SEO_PRIVATE_PAGES.includes(p.toLowerCase()));
   pages.sort((a, b) => (a === 'index.html' ? -1 : b === 'index.html' ? 1 : a.localeCompare(b)));
   const today = new Date().toISOString().slice(0, 10);
+  // L71(e): lastmod is each file's own modification time, not today.
+  const lastmods = new Map<string, string>();
+  for (const p of pages) {
+    try {
+      const mtime = (await fs.stat(path.join(sessionDir, p))).mtime;
+      lastmods.set(p, mtime.toISOString().slice(0, 10));
+    } catch { lastmods.set(p, today); }
+  }
   const urls = pages.map((p) => {
     const loc = p === 'index.html' ? `${siteBase}/` : `${siteBase}/${encodeURIComponent(p)}`;
-    return `  <url><loc>${loc}</loc><lastmod>${today}</lastmod></url>`;
+    return `  <url><loc>${loc}</loc><lastmod>${lastmods.get(p) || today}</lastmod></url>`;
   });
   const sitemap = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.join('\n')}\n</urlset>\n`;
-  const robots = `User-agent: *\nAllow: /\nSitemap: ${siteBase}/sitemap.xml\n`;
+  const disallow = SEO_PRIVATE_PAGES.map((p) => `Disallow: /${p}`).join('\n');
+  const robots = `User-agent: *\nAllow: /\n${disallow}\nSitemap: ${siteBase}/sitemap.xml\n`;
   await fs.writeFile(path.join(sessionDir, 'sitemap.xml'), sitemap, 'utf-8');
   await fs.writeFile(path.join(sessionDir, 'robots.txt'), robots, 'utf-8');
   return { written: true, pages: pages.length };
+}
+
+/**
+ * M64: refresh rss.xml from the posts.json already on disk in a session
+ * dir (base URL from the argument, else the site env vars — the same
+ * sources deployHtmlFile uses). Call this whenever posts.json is
+ * written, not only on HTML deploys: a blog deploy used to stay on the
+ * stale relative feed until some page happened to be re-deployed after
+ * posts.json landed.
+ */
+export async function refreshBlogRssForSessionDir(
+  sessionDir: string,
+  baseUrl?: string
+): Promise<{ written: boolean; items: number }> {
+  const base = (baseUrl || process.env.RENDER_EXTERNAL_URL || process.env.SITE_URL || process.env.PUBLIC_URL || '').trim();
+  if (!base) return { written: false, items: 0 };
+  return generateBlogRssFeed(sessionDir, base);
 }
 
 export interface BlogRssPost {
@@ -1005,10 +1063,15 @@ export async function generateBlogRssFeed(
     const descContent = descMatch ? (descMatch[0].match(/content=["']([^"']*)["']/i)?.[1] || '') : '';
     if (descContent.trim()) siteDesc = descContent.trim();
   } catch { /* index not written yet — defaults stand */ }
+  const isRealDate = (d: string): boolean => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return false;
+    const parsed = new Date(`${d}T00:00:00Z`);
+    return !isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === d;
+  };
   const items = posts.map((p) => {
     const link = `${siteBase}/post.html?slug=${encodeURIComponent(p.slug)}`;
     const pubDate =
-      p.date && /^\d{4}-\d{2}-\d{2}$/.test(p.date)
+      p.date && isRealDate(p.date)
         ? new Date(`${p.date}T00:00:00Z`).toUTCString()
         : new Date().toUTCString();
     const desc = p.excerpt || p.body || '';
@@ -1056,7 +1119,41 @@ export async function autoDeployWebsiteFromText(
       return { success: false };
     }
 
-    return await deployHtmlFile(htmlContent, sessionId);
+    // L76: the text may hold several complete documents (a multi-page
+    // site pasted as text). Deploy the first as index.html and the rest
+    // as extra pages named from their <title> (page-2, page-3, ... when
+    // a title is missing) instead of silently dropping all but one.
+    const docs: string[] = [];
+    const seen = new Set<string>();
+    const collectDoc = (doc: string | undefined): void => {
+      if (!doc) return;
+      const trimmed = doc.trim();
+      if (trimmed.length < 50) return;
+      // Dedup on whitespace-normalised text: the ```html, DOCTYPE and
+      // <html> matchers can all find the same document with different
+      // surrounding whitespace.
+      const key = trimmed.replace(/\s+/g, ' ');
+      if (seen.has(key)) return;
+      seen.add(key);
+      docs.push(trimmed);
+    };
+    for (const m of text.matchAll(/```(?:html|htm)\s*([\s\S]*?)```/gi)) collectDoc(m[1]);
+    for (const m of text.matchAll(/(<!DOCTYPE\s+html[\s\S]*?<\/html>)/gi)) collectDoc(m[1]);
+    for (const m of text.matchAll(/(<html[\s\S]*?<\/html>)/gi)) collectDoc('<!DOCTYPE html>\n' + m[1]);
+    if (!docs.length) docs.push(htmlContent);
+    const first = await deployHtmlFile(docs[0], sessionId);
+    if (!first.success) return first;
+    let extra = 0;
+    for (let i = 1; i < docs.length; i++) {
+      const titleMatch = docs[i].match(/<title>([^<]+)<\/title>/i);
+      const slug = titleMatch
+        ? titleMatch[1].trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || `page-${i + 1}`
+        : `page-${i + 1}`;
+      const res = await deployHtmlFile(docs[i], sessionId, `${slug}.html`);
+      if (res.success) extra++;
+    }
+    if (extra > 0) console.warn(`autoDeployWebsiteFromText: deployed ${docs.length} documents (${extra} extra pages) for session ${sessionId || 'default'}`);
+    return first;
   } catch (err) {
     console.warn("Failed to auto-deploy website from text:", err);
     return { success: false };

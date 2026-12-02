@@ -97,8 +97,16 @@ assert.ok(rss.includes('<pubDate>Wed, 25 Nov 2026'), 'RSS pubDate is RFC-822');
 const sitemap = fs.readFileSync(path.join(sessionDir, 'sitemap.xml'), 'utf-8');
 // R1 S04 F-05: index.html is listed as the SESSION-scoped root URL, not the site root.
 assert.ok(sitemap.includes('<loc>https://example.com/projects/sess-blog-test/</loc>'), 'sitemap lists index as session root');
-for (const page of ['blog.html', 'post.html', 'search.html', 'editor.html', 'about.html']) {
+for (const page of ['blog.html', 'post.html', 'about.html']) {
   assert.ok(sitemap.includes(`<loc>https://example.com/projects/sess-blog-test/${page}</loc>`), `sitemap lists ${page} under the session`);
+}
+// H27 (A20): editor + search are private/transactional — not in the sitemap.
+for (const page of ['search.html', 'editor.html']) {
+  assert.ok(!sitemap.includes(`<loc>https://example.com/projects/sess-blog-test/${page}</loc>`), `sitemap must NOT list ${page}`);
+}
+const robots = fs.readFileSync(path.join(sessionDir, 'robots.txt'), 'utf-8');
+for (const page of ['search.html', 'editor.html']) {
+  assert.ok(robots.includes(`Disallow: /${page}`), `robots.txt disallows ${page}`);
 }
 assert.ok(fs.existsSync(path.join(sessionDir, 'robots.txt')), 'robots.txt written');
 // Negative: malicious title is escaped, never raw markup in the feed.

@@ -80,8 +80,16 @@ for (const f of bizFiles.filter((x) => x.path.endsWith('.html'))) {
 const sitemap = fs.readFileSync(path.join(sessionDir, 'sitemap.xml'), 'utf-8');
 // R1 S04 F-05: index.html is listed as the SESSION-scoped root URL, not the site root.
 assert.ok(sitemap.includes('<loc>https://example.com/projects/sess-biz-test/</loc>'), 'sitemap lists index as session root');
-for (const page of ['booking.html', 'booking-success.html', 'contact.html', 'admin.html']) {
+for (const page of ['contact.html']) {
   assert.ok(sitemap.includes(`<loc>https://example.com/projects/sess-biz-test/${page}</loc>`), `sitemap lists ${page} under the session`);
+}
+// H27 (A20): private/transactional pages stay out of the sitemap…
+for (const page of ['booking.html', 'booking-success.html', 'admin.html']) {
+  assert.ok(!sitemap.includes(`<loc>https://example.com/projects/sess-biz-test/${page}</loc>`), `sitemap must NOT list ${page}`);
+}
+const robots = fs.readFileSync(path.join(sessionDir, 'robots.txt'), 'utf-8');
+for (const page of ['booking.html', 'booking-success.html', 'admin.html']) {
+  assert.ok(robots.includes(`Disallow: /${page}`), `robots.txt disallows ${page}`);
 }
 assert.ok(fs.existsSync(path.join(sessionDir, 'robots.txt')), 'robots.txt written');
 // Negative: no baseUrl -> no sitemap.
