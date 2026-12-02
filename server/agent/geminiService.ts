@@ -13,7 +13,7 @@ import { nexusTools, executeNexusTool, NEXUS_TOOL_NAMES } from "./nexusTools.ts"
 import { searchWeb } from "./webSearch.ts";
 import { addFirebaseToProject, deployFirebaseHosting } from "./firebaseConnect.ts";
 import { readUserMemory, appendUserMemory } from "./memory.ts";
-import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, newSessionId, LEGACY_OWNER, filterGitStatusForOwner, filterGitDiffForOwner } from "./sessionOwnership.ts";
+import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, newSessionId, LEGACY_OWNER, isOwnerKey, filterGitStatusForOwner, filterGitDiffForOwner } from "./sessionOwnership.ts";
 import { fetchAllowlisted, isSsrfRefusal, isPrivateOrReservedIp } from "./ssrfFetch.ts";
 import { recordLesson } from "./lessons.ts";
 import { createJob } from "./jobs.ts";
@@ -477,7 +477,7 @@ const listDirTool: FunctionDeclaration = {
 
 const runCommandTool: FunctionDeclaration = {
   name: "run_command",
-  description: "PROPOSE and execute a command on the project system (bash shell). Supports WaitMsBeforeAsync and IsDaemon for background tasks (e.g. git clone, tests, npm builds, inspections). Never use cd.",
+  description: "PROPOSE and execute a command on the project system (bash shell). Supports WaitMsBeforeAsync and IsDaemon for background tasks (e.g. git clone, tests, npm builds, inspections). Never use cd. Owner browser only: a second paired browser is refused this tool — use the file tools, git_status / git_diff, and the install tools instead.",
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -604,7 +604,7 @@ const detectSecretsTool: FunctionDeclaration = {
 
 const codeExecutionSandboxTool: FunctionDeclaration = {
   name: "code_execution_sandbox",
-  description: "Run Python, JavaScript, TypeScript, or Bash code snippets in a temporary directory with API keys removed from the environment, to test algorithms, verify syntax, or reproduce bugs. This is an isolated temp dir, NOT a security sandbox (no network/filesystem isolation) — do not run untrusted code.",
+  description: "Run Python, JavaScript, TypeScript, or Bash code snippets in a temporary directory with API keys removed from the environment, to test algorithms, verify syntax, or reproduce bugs. This is an isolated temp dir, NOT a security sandbox (no network/filesystem isolation) — do not run untrusted code. Owner browser only: a second paired browser is refused this tool.",
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -932,7 +932,7 @@ const fileEditTool: FunctionDeclaration = {
 
 const bashTool: FunctionDeclaration = {
   name: "bash",
-  description: "Execute a bash command in the project terminal (alias for run_command).",
+  description: "Execute a bash command in the project terminal (alias for run_command). Owner browser only.",
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -1029,7 +1029,7 @@ const removeOAuthTool: FunctionDeclaration = {
 
 const cloudSqlExecuteSqlTool: FunctionDeclaration = {
   name: "cloudsql_execute_sql",
-  description: "Executes SQL query (DQL/DML) on the local/Cloud SQL PostgreSQL database instance to seed data, verify tables, or query records.",
+  description: "Executes SQL query (DQL/DML) on the local/Cloud SQL PostgreSQL database instance to seed data, verify tables, or query records. Owner browser only: a second paired browser is refused this tool.",
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -1041,7 +1041,7 @@ const cloudSqlExecuteSqlTool: FunctionDeclaration = {
 
 const cloudSqlUpdateSchemaTool: FunctionDeclaration = {
   name: "cloudsql_update_schema",
-  description: "Updates and validates database schema defined in src/db/schema.ts using Drizzle ORM.",
+  description: "Updates and validates database schema defined in src/db/schema.ts using Drizzle ORM. Owner browser only.",
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -1353,9 +1353,16 @@ export const CORE_TOOL_NAMES: Set<string> = new Set([
 ]);
 
 /** STEP 4 (P0): the declarations a loop may offer the model natively —
- * the 96 core tools. Pass the result, never raw serverTools, to any chat. */
-export function filterCoreTools(declarations: FunctionDeclaration[]): FunctionDeclaration[] {
-  return declarations.filter((fn) => fn.name && CORE_TOOL_NAMES.has(fn.name));
+ * the 96 core tools. Pass the result, never raw serverTools, to any chat.
+ * R4 S01 F1/F2/F3: when a pairing id is supplied and it is NOT an owner
+ * pairing, the owner-only tools (run_command, code_execution_sandbox,
+ * cloudsql_execute_sql) are withheld from the declarations as well as
+ * refused at the executor — the model cannot even see a tool it may not
+ * call. A null/undefined pairing (legacy owner slot) keeps the full set,
+ * as before. */
+export function filterCoreTools(declarations: FunctionDeclaration[], pairingId?: string | null): FunctionDeclaration[] {
+  const owner = pairingId == null || isOwnerKey(ownerKeyForPairing(pairingId));
+  return declarations.filter((fn) => fn.name && CORE_TOOL_NAMES.has(fn.name) && (owner || !OWNER_ONLY_CORE_TOOLS.has(fn.name)));
 }
 
 
@@ -1566,7 +1573,7 @@ function inlinePayloadRefusal(payload: string, interpreter: string): string | nu
     return `inline code for ${interpreter} is passed through a shell variable or substitution, so it cannot be scanned — pass the code literally`;
   }
   for (const d of INLINE_PAYLOAD_DANGEROUS) {
-    if (d.re.test(payload)) return `${d.why} is not allowed in run_command — run it as a file inside your project instead, or use the file tools`;
+    if (d.re.test(payload)) return `${d.why} is not allowed in run_command — use the file tools instead`;
   }
   return null;
 }
@@ -1774,19 +1781,24 @@ function blockedCommandReason(cmd: string, baseDir: string, ownerKey?: string): 
   // them the same way. ownerKey defaults to legacy when the caller did
   // not thread one (same default as the rest of the tool).
   //
-  // DESIGN NOTE (R3 S01 H-1): run_command is still a shell as the server
-  // user, not a sandbox — there is no uid/filesystem-namespace isolation
-  // on this host (and none on Render Free either), so a full sandbox is
-  // out of reach here. What this guard closes: literal-path escapes
-  // (R2), inline-code payloads that compute paths (node -e / python -c,
-  // above), nested shells outright, git plumbing that reads other
-  // projects' history, and loopback/metadata fetches. What REMAINS
+  // DESIGN NOTE (R3 S01 H-1, superseded for non-owners by the R4 owner
+  // gate — see the run_command case): run_command is still a shell as
+  // the server user, not a sandbox — there is no uid/filesystem-namespace
+  // isolation on this host (and none on Render Free either), so a full
+  // sandbox is out of reach here. What this guard closes: literal-path
+  // escapes (R2), inline-code payloads that compute paths (node -e /
+  // python -c, above), nested shells outright, git plumbing that reads
+  // other projects' history, and loopback/metadata fetches. What REMAINS
   // evadable, by design and documented: (1) `npm run <script>` /
   // `node <file-in-project>` / `npx <allowlisted binary>` execute code
-  // the pairing wrote into its OWN project — the task keeps those as
-  // legitimate build commands, so a pairing's own project script runs as
-  // the server user and could itself read outside files; that is the
-  // same trust level as run_command itself, not an escape from it.
+  // the pairing wrote into its OWN project — the R4 owner gate now
+  // confines that to owner turns only (a non-owner turn is refused
+  // before this scan runs), so a second pairing can no longer use its
+  // own project file as the execution vehicle (R4 S01 F2, proved with
+  // `node read.mjs` returning a canary). For owner turns the residual
+  // stands: the owner's own project script runs as the server user and
+  // could itself read outside files; that is the same trust level as
+  // run_command itself, not an escape from it.
   // (2) A public hostname that resolves to a private IP passes the sync
   // URL check (no DNS lookup in the guard). (3) A command that smuggles
   // a path through an encoding the guard does not decode (e.g. base64
@@ -2485,7 +2497,7 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false): { 
  * .secrets.json / data/router-keys.json / .env and exfiltrate every API
  * key in chat). Matched against the workspace-relative path; the basename
  * rule also covers copies in subdirectories. */
-const SECRET_FILE_NAMES = new Set(['.secrets.json', '.env', '.env.local', '.env.production', '.nexus_sticky_key.json', '.server-auth-token']);
+const SECRET_FILE_NAMES = new Set(['.secrets.json', '.env', '.env.local', '.env.production', '.nexus_sticky_key.json', '.server-auth-token', '.nexus_local.db', 'google-services.json']);
 const SECRET_REL_PATHS = new Set(['data/router-keys.json', 'data/session-owners.json', 'data/jobs.json', 'data/agent-usage.json', 'data/firebase-config.enc.json', 'data/firebase-enc-key', 'data/github-oauth-states.json', 'data/deploy-services.json', 'data/nexus-store.json', 'data/key-state.json', 'data/persona.json']);
 // R1 S06 F-01: bounded walk — true when any file under dirAbs is a
 // secret by isSecretRelativePath (basename rule, so a moved copy of
@@ -2561,6 +2573,33 @@ export function isSecretRelativePath(relative: string): boolean {
 /** Owner key for this turn (execCtx.pairingId, or 'legacy'). */
 export function modelToolOwnerKey(execCtx?: ToolExecutionContext): string {
   return ownerKeyForPairing(execCtx?.pairingId ?? null);
+}
+
+/** R4 S01 F1/F2/F3 (2026-12-02): model tools that execute arbitrary code
+ * or touch shared server state are owner-only — the same boundary as the
+ * owner-only HTTP routes (bash / sandbox / execute-sql). A non-owner
+ * pairing's turn runs with the server user's full filesystem in reach
+ * through any of these (proved in R4: sandbox returned a canary file,
+ * run_command ran a file the pairing itself wrote, cloudsql read/wiped
+ * the shared DB), so the blocklist/scan approach cannot be the boundary:
+ * code the pairing wrote into its own project is executable by design.
+ * Non-owner turns keep the safe scoped tools (file writes inside their
+ * own project, git_status/git_diff scoped, npm install via the install
+ * tools, verify_live_preview) and get a clear refusal for these three.
+ * The legacy owner slot (no pairing cookie — the owner's pre-Feature-B
+ * browser and Bearer-only clients) and recorded owner pairings keep
+ * them. Exported for tests + the orchestrator's declaration filter. */
+export const OWNER_ONLY_CORE_TOOLS: ReadonlySet<string> = new Set([
+  'code_execution_sandbox',
+  'run_command',
+  'cloudsql_execute_sql',
+]);
+
+/** Refusal string when this turn may not use an owner-only model tool,
+ * or null when it may. */
+export function modelToolOwnerRefusal(execCtx?: ToolExecutionContext): string | null {
+  if (isOwnerKey(modelToolOwnerKey(execCtx))) return null;
+  return 'available only to the owner browser — a second paired browser runs the safe scoped tools only (file writes inside its own project, git_status / git_diff, the install tools).';
 }
 
 /** True when this turn may READ `relative` (workspace-relative path):
@@ -2687,8 +2726,16 @@ function isPathInside(dir: string, target: string): boolean {
  * preview URL must present the server token — otherwise every build
  * fails verification with a 401. The header is attached ONLY for this
  * server's own URLs (127.0.0.1/localhost, or the public origin from
- * execCtx.origin / env) — never for an arbitrary model-supplied URL. */
-function selfFetchHeaders(url: string, execCtx?: ToolExecutionContext): Record<string, string> {
+ * execCtx.origin / env) — never for an arbitrary model-supplied URL.
+ * R4 S01 F4: `modelSupplied` MUST be true for any URL the model chose
+ * (webFetch) — attaching the token there let a second pairing's agent
+ * fetch the site's own /api/* as the legacy owner and read the owner's
+ * data with no pairing cookie. A model fetch of the site's own API
+ * carries no credentials now, so /api/* answers 401; server-constructed
+ * self-fetches (verify_live_preview, restart_dev_server) keep the
+ * token. Exported for tests. */
+export function selfFetchHeaders(url: string, execCtx?: ToolExecutionContext, modelSupplied: boolean = false): Record<string, string> {
+  if (modelSupplied) return {};
   const token = getServerAuthToken();
   if (!token) return {};
   let host = '';
@@ -2710,6 +2757,78 @@ function selfFetchHeaders(url: string, execCtx?: ToolExecutionContext): Record<s
     }
   }
   return {};
+}
+
+/** R4 S01 F5: the fetch checkPreviewPage uses. The old code called raw
+ * `fetch` on a model-supplied URL — no SSRF allowlist at all (R3 M-3
+ * put every other server fetch behind fetchAllowlisted, this one never
+ * got it), so `http://169.254.169.254/…` or a loopback `/api/…` was
+ * fetched directly with the server token attached. Non-loopback URLs go
+ * through fetchAllowlisted (DNS + redirect re-validation, auth stripped
+ * on cross-origin hops). Loopback/localhost URLs are the preview's own
+ * fetches (the dispatch validates them to /projects/* paths first) and
+ * fetchAllowlisted refuses loopback wholesale, so they use raw fetch —
+ * the phase tests' mocked `localhost:8787` preview server exercises
+ * exactly this path. Residual, documented: a loopback URL on a
+ * non-server port is still fetched, but only ever for a /projects/*
+ * path and only structured check fields (status/title/asset statuses)
+ * are returned, never the body — a blind oracle, not a data dump. */
+async function fetchPreviewUrl(url: string, init?: RequestInit): Promise<Response> {
+  let host = '';
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return fetchAllowlisted(url, init);
+  }
+  if (host === '127.0.0.1' || host === 'localhost' || host === '::1') {
+    return fetch(url, init);
+  }
+  return fetchAllowlisted(url, init);
+}
+
+/** R4 S01 F5: what verify_live_preview may target. The old dispatch
+ * passed a model-supplied absolute URL verbatim to checkPreviewPage,
+ * which fetched it raw — `http://169.254.169.254/…` or a loopback
+ * `/api/…` were fetched with the server token attached. Only the
+ * session's own preview pages are legitimate targets: a relative path
+ * must live under /projects/, and an absolute URL must be loopback /
+ * localhost or the site's own origin, again under /projects/. Anything
+ * else is refused before any fetch happens. Exported for tests. */
+export function verifyPreviewTargetRefusal(rawTarget: string, execCtx?: ToolExecutionContext): string | null {
+  const target = (rawTarget || '').trim();
+  if (!target) return 'verify_live_preview needs a targetUrl under /projects/.';
+  if (target.startsWith('http://') || target.startsWith('https://')) {
+    let u: URL;
+    try {
+      u = new URL(target);
+    } catch {
+      return `verify_live_preview target ${target} is not a valid URL.`;
+    }
+    const host = u.hostname.toLowerCase();
+    const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+    let isOwnOrigin = false;
+    if (!isLoopback) {
+      const origins = [execCtx?.origin, process.env.RENDER_EXTERNAL_URL, process.env.SITE_URL, process.env.PUBLIC_URL];
+      for (const origin of origins) {
+        if (!origin) continue;
+        try {
+          if (new URL(origin).hostname.toLowerCase() === host) { isOwnOrigin = true; break; }
+        } catch { /* bad origin env — ignore */ }
+      }
+    }
+    if (!isLoopback && !isOwnOrigin) {
+      return `verify_live_preview only verifies this site's own preview pages — ${target} is not the site's own origin.`;
+    }
+    if (!u.pathname.startsWith('/projects/')) {
+      return `verify_live_preview only verifies preview pages under /projects/ — ${target} is outside it.`;
+    }
+    return null;
+  }
+  const relPath = target.startsWith('/') ? target : `/${target}`;
+  if (!relPath.startsWith('/projects/')) {
+    return `verify_live_preview only verifies preview pages under /projects/ — ${target} is outside it.`;
+  }
+  return null;
 }
 
 /**
@@ -3100,7 +3219,7 @@ export async function checkPreviewPage(
   checkAssets: boolean,
   execCtx?: ToolExecutionContext
 ): Promise<PreviewPageCheck> {
-  const pageRes = await fetch(pageUrl, { headers: selfFetchHeaders(pageUrl, execCtx), signal: AbortSignal.timeout(5000) });
+  const pageRes = await fetchPreviewUrl(pageUrl, { headers: selfFetchHeaders(pageUrl, execCtx), signal: AbortSignal.timeout(5000) });
   const html = await pageRes.text();
   const placeholderMarkers = scanForPlaceholderMarkers(html);
   const titleMatch = html.match(/<title>([\s\S]*?)<\/title>/i);
@@ -3197,7 +3316,7 @@ export async function checkPreviewPage(
       if (assetIdx >= 30) {
         try {
           const resolved = new URL(assetRef, baseUrlObj).toString();
-          const aRes = await fetch(resolved, { method: 'HEAD', headers: selfFetchHeaders(resolved, execCtx), signal: AbortSignal.timeout(3000) });
+          const aRes = await fetchPreviewUrl(resolved, { method: 'HEAD', headers: selfFetchHeaders(resolved, execCtx), signal: AbortSignal.timeout(3000) });
           assetsChecked.push({ url: assetRef, status: aRes.status, bytes: 0 });
           if (!aRes.ok) brokenAssets.push({ url: assetRef, status: aRes.status });
           else assetsWithUnknownBytes.push(assetRef);
@@ -3209,7 +3328,7 @@ export async function checkPreviewPage(
       }
       try {
         const resolved = new URL(assetRef, baseUrlObj).toString();
-        const aRes = await fetch(resolved, { method: 'GET', headers: selfFetchHeaders(resolved, execCtx), signal: AbortSignal.timeout(3000) });
+        const aRes = await fetchPreviewUrl(resolved, { method: 'GET', headers: selfFetchHeaders(resolved, execCtx), signal: AbortSignal.timeout(3000) });
         // Byte size for the Phase 5 performance budget: content-length
         // when the server sends it (local static serving always does);
         // .js bodies are read anyway, so measure them exactly.
@@ -3789,6 +3908,14 @@ export async function executeServerTool(
 
       case 'run_command':
       case 'bash': {
+        // R4 S01 F2 (CRITICAL): owner-only. The blocklist below cannot
+        // confine code the pairing itself wrote into its own project —
+        // `node read.mjs` in the caller's own project ran as the server
+        // user and read outside files. Non-owner turns get a clear
+        // refusal; their safe scoped tools (file writes in their own
+        // project, git_status/git_diff, the install tools) are untouched.
+        const ownerRefusal = modelToolOwnerRefusal(execCtx);
+        if (ownerRefusal) return { error: `Command refused: run_command is ${ownerRefusal}` };
         const cmd = strField(toolArgs, 'CommandLine') || strField(toolArgs, 'command');
         if (!cmd) return { error: "CommandLine is required" };
         // H45 (round-2): the shell was unrestricted — `bash -c` with the
@@ -4430,6 +4557,13 @@ export async function executeServerTool(
           ? `/projects/${execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
           : '/projects/index.html';
         const rawTarget = ((typeof toolArgs.targetUrl === 'string' && toolArgs.targetUrl) || defaultPath).trim();
+        // R4 S01 F5: refuse non-preview targets before any fetch — an
+        // absolute URL to another host, or any path outside /projects/,
+        // never reaches checkPreviewPage.
+        const targetRefusal = verifyPreviewTargetRefusal(rawTarget, execCtx);
+        if (targetRefusal) {
+          return { ok: false, url: rawTarget, error: targetRefusal };
+        }
         const normalizedPath = rawTarget.startsWith('http://') || rawTarget.startsWith('https://')
           ? rawTarget
           : `http://127.0.0.1:${String(port)}${rawTarget.startsWith('/') ? rawTarget : `/${rawTarget}`}`;
@@ -4509,11 +4643,11 @@ export async function executeServerTool(
         if (!targetUrl) return { error: "URL is required" };
         // R2 S01 L-3 + R3 S01 M-3: SSRF allowlist, redirect-safe — the
         // initial URL and every redirect target are re-validated, so a
-        // public URL may not 302 to a private/loopback host. (The
-        // direct fetch attaches the server token for loopback hosts
-        // via selfFetchHeaders, so an unfettered webFetch of
-        // http://127.0.0.1:<port>/api/… used to read the owner's data
-        // through the server's own API as the legacy owner.)
+        // public URL may not 302 to a private/loopback host. R4 S01 F4:
+        // the direct fetch below carries NO server token (modelSupplied)
+        // — it used to attach it for the site's own host, so an
+        // unfettered webFetch of https://<site>/api/… read the owner's
+        // data through the server's own API as the legacy owner.
         // fetchAllowlisted refuses before either fetch below.
         try {
           const jinaUrl = `https://r.jina.ai/${targetUrl}`;
@@ -4533,7 +4667,11 @@ export async function executeServerTool(
         } catch { /* Jina failed — try a direct fetch */ }
 
         try {
-          const res = await fetchAllowlisted(targetUrl, { headers: selfFetchHeaders(targetUrl, execCtx), signal: AbortSignal.timeout(8000) });
+          // R4 S01 F4: the direct fetch is model-supplied, so it never
+          // carries the server token (selfFetchHeaders(..., true)) —
+          // the token used to let a second pairing fetch the site's own
+          // /api/* as the legacy owner. Without it /api/* answers 401.
+          const res = await fetchAllowlisted(targetUrl, { headers: selfFetchHeaders(targetUrl, execCtx, true), signal: AbortSignal.timeout(8000) });
           const rawHtml = await res.text();
           const cleaned = rawHtml
             .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
@@ -4547,6 +4685,12 @@ export async function executeServerTool(
       }
 
       case 'code_execution_sandbox': {
+        // R4 S01 F1 (CRITICAL): owner-only, like the HTTP /api/tools/
+        // sandbox route. The "sandbox" is a real child process as the
+        // server user with full filesystem access — any pairing's turn
+        // could read the server token, .secrets.json and router keys.
+        const ownerRefusal = modelToolOwnerRefusal(execCtx);
+        if (ownerRefusal) return { error: `code_execution_sandbox is ${ownerRefusal}` };
         const toolArgs = args as Record<string, unknown>;
         return await runCodeInSandbox(
           typeof toolArgs.Language === 'string' && toolArgs.Language ? toolArgs.Language : 'javascript',
@@ -4769,6 +4913,15 @@ export async function executeServerTool(
       }
 
       case 'cloudsql_execute_sql': {
+        // R4 S01 F3 (HIGH): owner-only, like the HTTP execute-sql route
+        // (R3 L-6 closed only the HTTP door). Any pairing's turn could
+        // SELECT/DELETE/DROP TABLE in the single shared .nexus_local.db.
+        // Per-pairing DB scoping was assessed and NOT split out: the
+        // owner slot (legacy + adopted owner pairings) is one user, so
+        // owners share the file by design; non-owners are refused
+        // outright, so no cross-pairing access remains through this tool.
+        const ownerRefusal = modelToolOwnerRefusal(execCtx);
+        if (ownerRefusal) return { error: `cloudsql_execute_sql is ${ownerRefusal}` };
         const toolArgs = args as Record<string, unknown>;
         const query = (typeof toolArgs.sql_statement === 'string' ? toolArgs.sql_statement : '').trim();
         if (!query) return { error: "sql_statement is required" };
@@ -4843,8 +4996,20 @@ export async function executeServerTool(
       }
 
       case 'cloudsql_update_schema': {
+        // R4 S06 F-02: owner-only (same class as F3 — the tool writes a
+        // model-controlled repo-root path), plus the repo-source write
+        // rule every other file-write executor applies (R3-F01). The
+        // old code wrote the fixed drizzle boilerplate to any
+        // model-chosen path whenever the target did not exist yet.
+        const ownerRefusal = modelToolOwnerRefusal(execCtx);
+        if (ownerRefusal) return { error: `cloudsql_update_schema is ${ownerRefusal}` };
         const toolArgs = args as Record<string, unknown>;
-        const schemaPath = path.resolve(process.cwd(), (typeof toolArgs.schemaPath === 'string' && toolArgs.schemaPath) || 'src/db/schema.ts');
+        const schemaRel = (typeof toolArgs.schemaPath === 'string' && toolArgs.schemaPath) || 'src/db/schema.ts';
+        const schemaPath = path.resolve(process.cwd(), schemaRel);
+        if (!isPathInside(process.cwd(), schemaPath)) return { error: 'Access denied — schemaPath must stay inside the workspace.' };
+        const schemaRelative = path.relative(process.cwd(), schemaPath).replace(/\\/g, '/');
+        if (isSecretRelativePath(schemaRelative)) return { error: 'Access denied — secret files cannot be written as a schema.' };
+        if (modelRepoSourceWriteDenied(schemaRelative, execCtx)) return { error: 'Access denied — only the owner browser may write files outside projects/.' };
         try {
           await fs.access(schemaPath);
           return { success: true, schemaPath, message: "Schema verified in src/db/schema.ts" };
@@ -4927,7 +5092,11 @@ export async function executeServerTool(
         const error = (typeof toolArgs.Error === 'string' ? toolArgs.Error : '').trim();
         const fix = (typeof toolArgs.Fix === 'string' ? toolArgs.Fix : '').trim();
         if (!error || !fix) return { error: "Both Error and Fix are required." };
-        await recordLesson(error, fix, typeof toolArgs.Context === 'string' ? toolArgs.Context : '');
+        // R4 S06 F-04: per-pairing lessons — a second pairing's lesson
+        // used to land in the shared data/lessons.md and get injected
+        // into the owner's turns. Now it lands in the caller's own
+        // lessons file only (see lessons.ts).
+        await recordLesson(error, fix, typeof toolArgs.Context === 'string' ? toolArgs.Context : '', ownerKeyForPairing(execCtx?.pairingId ?? null));
         return { success: true, message: "Lesson recorded." };
       }
 
