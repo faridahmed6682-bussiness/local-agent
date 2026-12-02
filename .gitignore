@@ -16,6 +16,9 @@ coverage/
 # Nexus store (goals/reminders/watches), user memory + chat history.
 # Render free has ephemeral disk — back up via GET /api/backup.
 data/
+# R4 S06 F-05 (merge): shared OAuth scope config at the repo root —
+# local runtime state, never commit it.
+.oauth-config.json
 
 dev-dist/
 # R3 S01 L-1 (carried): the shared local SQLite demo store is a

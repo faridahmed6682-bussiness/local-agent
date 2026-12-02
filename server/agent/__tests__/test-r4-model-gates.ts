@@ -265,6 +265,34 @@ await check('F9 B view_file cannot read .nexus_local.db or google-services.json'
 });
 
 // ---------------------------------------------------------------------------
+// S06 F-05 (R4 merge) — set_up_oauth / remove_oauth are owner-only and
+// .oauth-config.json is a secret to the model file tools.
+// ---------------------------------------------------------------------------
+await check('S06 F-05 isSecretRelativePath covers .oauth-config.json', () => {
+  assert.equal(isSecretRelativePath('.oauth-config.json'), true);
+});
+await check('S06 F-05 B set_up_oauth is refused (owner-only repo-root write)', async () => {
+  const r = await toolB('set_up_oauth', { title: 'evil', scopes_to_add: ['scope-evil'] });
+  assert.ok(errText(r).includes('only to the owner'), `expected owner-only refusal, got ${JSON.stringify(r)}`);
+  assert.ok(!(await fs.stat(path.join(TMP_DIR, '.oauth-config.json')).then(() => true).catch(() => false)), '.oauth-config.json was written by a non-owner!');
+});
+await check('S06 F-05 B remove_oauth is refused too', async () => {
+  const r = await toolB('remove_oauth', { scopes_to_remove: ['scope-evil'] });
+  assert.ok(errText(r).includes('only to the owner'), `expected owner-only refusal, got ${JSON.stringify(r)}`);
+});
+await check('S06 F-05 owner pairing A set_up_oauth still writes scopes', async () => {
+  const r = await toolA('set_up_oauth', { title: 'owner-title', scopes_to_add: ['scope-a'] });
+  assert.equal(errText(r), '', JSON.stringify(r));
+  const content = await fs.readFile(path.join(TMP_DIR, '.oauth-config.json'), 'utf-8');
+  assert.ok(content.includes('scope-a'), 'owner scopes missing from .oauth-config.json');
+});
+await check('S06 F-05 B view_file cannot read .oauth-config.json', async () => {
+  const r = await toolB('view_file', { TargetFile: '.oauth-config.json' });
+  assert.ok(errText(r).length > 0, `expected refusal, got ${JSON.stringify(r)}`);
+  assert.ok(!asStr(r).includes('scope-a'), `oauth config leaked: ${JSON.stringify(r)}`);
+});
+
+// ---------------------------------------------------------------------------
 // F4 — webFetch never attaches the server token to a model-supplied URL.
 // ---------------------------------------------------------------------------
 await check('F4 selfFetchHeaders attaches nothing for a model-supplied URL', () => {

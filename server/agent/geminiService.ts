@@ -1298,7 +1298,7 @@ export const CORE_TOOL_NAMES: Set<string> = new Set([
   'read_memory',
   'save_lesson',
   'queue_job',
-  // Nexus tools (56) — every one has a working implementation in
+  // Nexus tools (57) — every one has a working implementation in
   // server/nexusTools.ts and is delegated in geminiService.executeServerTool.
   'github_push',
   'github_create_repo',
@@ -2560,7 +2560,7 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false): { 
  * key in chat). Matched against the workspace-relative path; the basename
  * rule also covers copies in subdirectories. */
 const SECRET_FILE_NAMES = new Set(['.secrets.json', '.env', '.env.local', '.env.production', '.nexus_sticky_key.json', '.server-auth-token', '.nexus_local.db', 'google-services.json']);
-const SECRET_REL_PATHS = new Set(['data/router-keys.json', 'data/session-owners.json', 'data/jobs.json', 'data/agent-usage.json', 'data/firebase-config.enc.json', 'data/firebase-enc-key', 'data/github-oauth-states.json', 'data/deploy-services.json', 'data/nexus-store.json', 'data/key-state.json', 'data/persona.json']);
+const SECRET_REL_PATHS = new Set(['data/router-keys.json', 'data/session-owners.json', 'data/jobs.json', 'data/agent-usage.json', 'data/firebase-config.enc.json', 'data/firebase-enc-key', 'data/github-oauth-states.json', 'data/deploy-services.json', 'data/nexus-store.json', 'data/key-state.json', 'data/persona.json', '.oauth-config.json']);
 // R1 S06 F-01: bounded walk — true when any file under dirAbs is a
 // secret by isSecretRelativePath (basename rule, so a moved copy of
 // .env / router-keys.json is caught wherever it sits). The walk is
@@ -3562,7 +3562,7 @@ export async function executeServerTool(
   }
 
   try {
-    // Nexus tools (56) are delegated to their own dispatcher — every one has
+    // Nexus tools (57) are delegated to their own dispatcher — every one has
     // a working implementation in server/nexusTools.ts. This must run before
     // the switch below: the switch's `default:` case would otherwise return
     // a fake "Tool executed" for a name it does not know.
@@ -4406,7 +4406,7 @@ export async function executeServerTool(
         const safeDest = resolveSafePath(dest);
         if (!isPathInside(process.cwd(), safeSrc.abs) || !isPathInside(process.cwd(), safeDest.abs)) return { error: "Access denied" };
         if (safeSrc.isSecret || safeDest.isSecret) return { error: "Access denied — secret files cannot be moved." };
-        if (safeSrc.isProtected || safeDest.isProtected) return { error: "Protected file: cannot move server.ts / vite.config.ts / tsconfig.json." };
+        if (safeSrc.isProtected || safeDest.isProtected) return { error: `Protected file: cannot move ${safeSrc.isProtected ? safeSrc.relative : safeDest.relative}.` };
         // R3 S06 F01: repo source outside projects/ is owner-only at both
         // ends (a move is a destructive write at the source and a write at
         // the destination) — same rule as the HTTP file-move route.
@@ -4978,6 +4978,10 @@ export async function executeServerTool(
 
 
       case 'set_up_oauth': {
+        // R4 S06 F-05 (merge): owner-only — a second pairing must not
+        // mutate the shared OAuth scope config at the repo root.
+        const ownerRefusal = modelToolOwnerRefusal(execCtx);
+        if (ownerRefusal) return { error: `set_up_oauth is ${ownerRefusal}` };
         const toolArgs = args as Record<string, unknown>;
         const oauthPath = path.resolve(process.cwd(), '.oauth-config.json');
         let current: Record<string, unknown> = { scopes: [] };
@@ -4995,6 +4999,9 @@ export async function executeServerTool(
       }
 
       case 'remove_oauth': {
+        // R4 S06 F-05 (merge): owner-only, same as set_up_oauth above.
+        const ownerRefusal = modelToolOwnerRefusal(execCtx);
+        if (ownerRefusal) return { error: `remove_oauth is ${ownerRefusal}` };
         const toolArgs = args as Record<string, unknown>;
         const oauthPath = path.resolve(process.cwd(), '.oauth-config.json');
         let current: Record<string, unknown> = { scopes: [] };

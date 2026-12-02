@@ -350,7 +350,7 @@ Phase 4: Dual Verification Loop
 - If errors occur, diagnose with \`debug_error_analysis\` or sandbox test, fix them surgically, and re-verify (max 2 repair rounds).
 
 Phase 5: Runtime & Dev Server Validation
-- Call \`restart_dev_server\` when server.ts, configuration, or dependencies change.
+- Call \`restart_dev_server\` to re-fetch the session preview after edits; \`server.ts\`/config/dependency changes need a redeploy from \`main\`, not a restart (this deployment has NO dev-server process to restart).
 - Call \`verify_live_preview\` after deploying or updating \`${sessionPreviewTarget}\` to verify HTTP 200 status, HTML/JS syntax, and asset integrity.
 
 Phase 6: Scannable Structured Reporting
@@ -988,6 +988,11 @@ export async function generateBlogRssFeed(
     return { written: false, items: 0 };
   }
   if (!posts.length) return { written: false, items: 0 };
+  // R4 S06 F-11: dedupe by slug, first wins — a model-written posts.json
+  // with a duplicated slug would otherwise ship duplicate <guid>s (feed
+  // readers treat them as one item). The shipped template feed is
+  // unaffected (its slugs are already unique).
+  posts = [...new Map(posts.map((p) => [p.slug, p])).values()];
   // Site title/description from index.html when it is already written.
   let siteTitle = 'Blog';
   let siteDesc = '';

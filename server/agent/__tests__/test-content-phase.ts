@@ -113,6 +113,15 @@ assert.ok(!evilRss.includes('<script>alert(1)</script>'), 'malicious title is no
 assert.ok(evilRss.includes('&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;quoted&quot;'), 'malicious title is XML-escaped');
 assert.ok(evilRss.includes('a &lt; b &amp; c &gt; d'), 'excerpt is XML-escaped');
 assert.equal(escapeXmlText(`a & b < c > d "e" 'f'`), 'a &amp; b &lt; c &gt; d &quot;e&quot; &apos;f&apos;', 'escapeXmlText covers all five entities');
+// R4 S06 F-11: a duplicated slug emits one guid, first wins.
+const dupPosts = JSON.parse(BLOG_POSTS_JSON) as Array<Record<string, unknown>>;
+dupPosts.push({ ...dupPosts[0], title: 'Duplicate of first' });
+fs.writeFileSync(path.join(sessionDir, 'posts.json'), JSON.stringify(dupPosts), 'utf-8');
+const dupRes = await generateBlogRssFeed(sessionDir, baseUrl);
+assert.deepEqual(dupRes, { written: true, items: 6 }, 'RSS dedupes a duplicated slug (first wins)');
+const dupRss = fs.readFileSync(rssPath, 'utf-8');
+const firstSlug = String((dupPosts[0] as Record<string, unknown>).slug);
+assert.strictEqual(dupRss.split(`slug=${firstSlug}`).length - 1, 1, 'duplicated slug appears in exactly one guid');
 // Negative: no posts.json -> no rss.xml (fresh session).
 const emptySession = 'sess-blog-empty';
 const emptyDir = path.join(tmpDir, 'projects', emptySession);
