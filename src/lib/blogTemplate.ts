@@ -93,6 +93,31 @@ export const SEED_POSTS: BlogSeedPost[] = [
 ];
 
 export const BLOG_POSTS_JSON = JSON.stringify(SEED_POSTS, null, 2) + '\n';
+// R1 S06 F-02: every blog page links ./rss.xml in <head>, but no
+// rss.xml was ever shipped — every blog page 404'd on it in
+// checkAllPages. This generated copy ships with the template (the
+// deploy step overwrites it with absolute links when a public base
+// URL exists); with no base URL these relative links are what ships,
+// so the link never 404s.
+const escapeBlogXml = (t: string): string =>
+  t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+export const BLOG_RSS_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>মেহেদীর ডায়েরি — গল্প, ব্যবসা ও জীবন</title>
+    <link>./index.html</link>
+    <description>মেহেদীর ডায়েরি: রংপুরের এক ছোট ব্যবসায়ীর গল্প, ব্যবসা আর জীবনের কথা — বাংলায় ও ইংরেজিতে।</description>
+${SEED_POSTS.map((p) => `    <item>
+      <title>${escapeBlogXml(p.title)}</title>
+      <link>./post.html?slug=${encodeURIComponent(p.slug)}</link>
+      <guid>./post.html?slug=${encodeURIComponent(p.slug)}</guid>
+      <description>${escapeBlogXml(p.excerpt)}</description>
+      <pubDate>${new Date(`${p.date}T00:00:00Z`).toUTCString()}</pubDate>
+    </item>`).join('\n')}
+  </channel>
+</rss>
+`;
+
 
 export const BLOG_JS = `/* মেহেদীর ডায়েরি — শেয়ার্ড ব্লগ স্ক্রিপ্ট (blog.js)
    ব্লগ সেটআপ: নিচের BLOG_CONFIG-এ আপনার ব্লগের নাম ও বিবরণ বসান।
@@ -554,7 +579,6 @@ const BLOG_HEAD = (title: string, desc: string): string => `<!DOCTYPE html>
 <meta property="og:type" content="website">
 <link rel="alternate" type="application/rss+xml" title="মেহেদীর ডায়েরি — RSS" href="./rss.xml">
 <link rel="stylesheet" href="./blog.css">
-<script src="./blog.js"></script>
 </head>
 `;
 
@@ -563,6 +587,7 @@ const BLOG_HEADER = (on: string): string => `<body>
 `;
 
 const BLOG_FOOTER = `<footer><div>© ২০২৬ মেহেদীর ডায়েরি • রংপুর</div><div style="margin-top:6px"><a href="./rss.xml">RSS ফিড</a> • <a href="./about.html" data-i18n="aboutTitle">লেখক সম্পর্কে</a></div></footer>
+<script src="./blog.js"></script>
 </body>
 </html>`;
 
@@ -579,7 +604,7 @@ function goSearch() {
   window.location.href = './search.html?q=' + encodeURIComponent(q);
 }
 document.getElementById('homeSearch').addEventListener('keydown', function (e) { if (e.key === 'Enter') goSearch(); });
-Blog.renderFeatured('featuredGrid');
+document.addEventListener('DOMContentLoaded', function () { Blog.renderFeatured('featuredGrid'); });
 </script>
 ` + BLOG_FOOTER;
 
@@ -608,7 +633,7 @@ function applyListFilters() {
   var q = document.getElementById('listSearch').value;
   Blog.renderPostList('postsGrid', { q: q, cat: currentListCat });
 }
-Blog.renderPostList('postsGrid', { q: '', cat: 'all' });
+document.addEventListener('DOMContentLoaded', function () { Blog.renderPostList('postsGrid', { q: '', cat: 'all' }); });
 </script>
 ` + BLOG_FOOTER;
 
@@ -628,8 +653,11 @@ export const BLOG_POST_HTML = BLOG_HEAD('লেখা — মেহেদীর 
 <p style="text-align:center;margin-top:16px"><a href="./blog.html" data-i18n="backToBlog">← সব লেখায় ফিরুন</a></p>
 </div>
 <script>
-var currentSlug = Blog.queryParam('slug');
-Blog.renderPostDetail(currentSlug);
+var currentSlug = '';
+document.addEventListener('DOMContentLoaded', function () { 
+  currentSlug = Blog.queryParam('slug');
+  Blog.renderPostDetail(currentSlug);
+ });
 function submitComment(ev) {
   ev.preventDefault();
   var name = document.getElementById('commentName').value;
@@ -658,12 +686,12 @@ function goSearchPage() {
   window.location.href = './search.html?q=' + encodeURIComponent(q);
 }
 document.getElementById('searchInput').addEventListener('keydown', function (e) { if (e.key === 'Enter') goSearchPage(); });
-(function () {
+document.addEventListener('DOMContentLoaded', function () { 
   var q = Blog.queryParam('q');
   var input = document.getElementById('searchInput');
   if (input) input.value = q || '';
   Blog.renderSearchResults(q);
-})();
+ });
 </script>
 ` + BLOG_FOOTER;
 
@@ -698,7 +726,7 @@ export const BLOG_EDITOR_HTML = BLOG_HEAD('লেখা সম্পাদনা
 <p class="note" id="editorNote"></p>
 </div>
 <script>
-Blog.renderEditorList();
+document.addEventListener('DOMContentLoaded', function () { Blog.renderEditorList(); });
 function editPost(slug) {
   var p = Blog.getPost(slug);
   if (!p) return;
@@ -765,6 +793,7 @@ export const BLOG_FILES: Array<{ path: string; html: string }> = [
   { path: 'blog.js', html: BLOG_JS },
   { path: 'blog.css', html: BLOG_CSS },
   { path: 'posts.json', html: BLOG_POSTS_JSON },
+  { path: 'rss.xml', html: BLOG_RSS_XML },
   { path: 'blog.html', html: BLOG_LIST_HTML },
   { path: 'post.html', html: BLOG_POST_HTML },
   { path: 'search.html', html: BLOG_SEARCH_HTML },

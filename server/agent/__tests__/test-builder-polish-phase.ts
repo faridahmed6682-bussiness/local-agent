@@ -4,9 +4,10 @@
  *      HTML docs, carry no fake phone, no placeholder markers, no
  *      lorem/TODO; older starters are untouched.
  *  (b) starters pass verify as-is — checkSeoOfHtml / checkA11yOfHtml /
- *      checkPerfOfHtml all empty on both; negative controls (no
- *      description fails SEO, img without alt fails SEO, unlabeled
- *      input fails a11y, oversized image fails perf).
+ *      checkPerfOfHtml all empty on EVERY starter's every shipped
+ *      .html page; negative controls (no description fails SEO, img
+ *      without alt fails SEO, unlabeled input fails a11y, oversized
+ *      image fails perf).
  *  (c) checkpoint history pure helpers — key shape, label from the last
  *      user message (40-char truncate, fallback, model/empty skipped),
  *      prune newest-first capped at 10 without mutating the input.
@@ -95,10 +96,19 @@ for (const tpl of STATIC_TEMPLATES) {
 }
 
 // ---------------------------------------------------------------- (b)
-for (const [name, tpl] of [['news', news], ['gym', gym]] as const) {
-  assert.deepEqual(checkSeoOfHtml(tpl.html), [], `${name} must pass SEO as-is`);
-  assert.deepEqual(checkA11yOfHtml(tpl.html), [], `${name} must pass a11y as-is`);
-  assert.deepEqual(checkPerfOfHtml(tpl.html, []).issues, [], `${name} must pass perf as-is`);
+// R1 S06 F-03: EVERY shipped starter passes verify as-is — not just
+// news/gym (the 10 legacy single-page starters used to fail SEO, and
+// salon/tuition/event/coming-soon also failed a11y). Multi-page
+// starters check every shipped .html page; non-HTML files are not
+// pages and are skipped.
+for (const tpl of STATIC_TEMPLATES) {
+  const pages = (tpl.files ?? [{ path: 'index.html', html: tpl.html }]).filter((f) => f.path.endsWith('.html'));
+  assert.ok(pages.length >= 1, `${tpl.id} must ship at least one .html page`);
+  for (const page of pages) {
+    assert.deepEqual(checkSeoOfHtml(page.html), [], `${tpl.id}/${page.path} must pass SEO as-is`);
+    assert.deepEqual(checkA11yOfHtml(page.html), [], `${tpl.id}/${page.path} must pass a11y as-is`);
+    assert.deepEqual(checkPerfOfHtml(page.html, []).issues, [], `${tpl.id}/${page.path} must pass perf as-is`);
+  }
 }
 // Negative controls — the checks really catch the problems.
 const noDescription = '<!DOCTYPE html><html lang="bn"><head><title>T</title></head><body><h1>T</h1><p>x</p></body></html>';

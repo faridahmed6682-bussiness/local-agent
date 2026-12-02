@@ -64,6 +64,10 @@ export const STATIC_TEMPLATES: StaticTemplate[] = [
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#4f46e5">
 <title>সহজ বাজার — মানসম্মত পণ্য, সেরা দামে</title>
+<meta name="description" content="হিরো, সুবিধা, মূল্য ও যোগাযোগ — যেকোনো ছোট ব্যবসার জন্য।">
+<meta property="og:title" content="সহজ বাজার — মানসম্মত পণ্য, সেরা দামে">
+<meta property="og:description" content="হিরো, সুবিধা, মূল্য ও যোগাযোগ — যেকোনো ছোট ব্যবসার জন্য।">
+<meta property="og:type" content="website">
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 body{font-family:'Hind Siliguri','Noto Sans Bengali',system-ui,sans-serif;color:#0f172a;background:#f8fafc;line-height:1.7}
@@ -145,6 +149,10 @@ footer{background:#0f172a;color:#94a3b8;text-align:center;padding:28px;font-size
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#0f172a">
 <title>Mehedi Hasan — Creative Designer &amp; Developer</title>
+<meta name="description" content="কাজের নমুনা, দক্ষতা ও যোগাযোগ — ফ্রিল্যান্সার ও ডিজাইনারদের জন্য।">
+<meta property="og:title" content="Mehedi Hasan — Creative Designer &amp; Developer">
+<meta property="og:description" content="কাজের নমুনা, দক্ষতা ও যোগাযোগ — ফ্রিল্যান্সার ও ডিজাইনারদের জন্য।">
+<meta property="og:type" content="website">
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 body{font-family:system-ui,-apple-system,'Segoe UI',sans-serif;background:#0f172a;color:#e2e8f0;line-height:1.7}
@@ -235,6 +243,10 @@ footer{text-align:center;color:#64748b;padding:28px;font-size:13px}
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#b45309">
 <title>স্বাদ ঘর — রেস্তোরাঁ ও মেনু</title>
+<meta name="description" content="বাংলা মেনু, ক্যাটাগরি ফিল্টার ও অর্ডার — রেস্তোরাঁর জন্য।">
+<meta property="og:title" content="স্বাদ ঘর — রেস্তোরাঁ ও মেনু">
+<meta property="og:description" content="বাংলা মেনু, ক্যাটাগরি ফিল্টার ও অর্ডার — রেস্তোরাঁর জন্য।">
+<meta property="og:type" content="website">
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 body{font-family:'Hind Siliguri','Noto Sans Bengali',system-ui,sans-serif;background:#fffbeb;color:#292524;line-height:1.6}
@@ -328,6 +340,10 @@ render(dishes);
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#be185d">
 <title>রূপসী বিউটি পার্লার — সেলুন ও বিউটি সার্ভিস</title>
+<meta name="description" content="সার্ভিসের তালিকা, মূল্য ও বুকিং ফর্ম — পার্লারের জন্য।">
+<meta property="og:title" content="রূপসী বিউটি পার্লার — সেলুন ও বিউটি সার্ভিস">
+<meta property="og:description" content="সার্ভিসের তালিকা, মূল্য ও বুকিং ফর্ম — পার্লারের জন্য।">
+<meta property="og:type" content="website">
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 body{font-family:'Hind Siliguri','Noto Sans Bengali',system-ui,sans-serif;background:#fff1f2;color:#1f2937;line-height:1.7}
@@ -377,10 +393,10 @@ footer{background:#881337;color:#fbcfe8;text-align:center;padding:22px;font-size
 <div class="gallery"><div>💇‍♀️</div><div>💅</div><div>👰</div><div>✨</div></div>
 <div class="book" id="book"><h2>অ্যাপয়েন্টমেন্ট বুক করুন</h2>
 <form onsubmit="return bookNow(event)">
-<label>আপনার নাম</label><input required placeholder="যেমন: ফাতেমা খাতুন">
-<label>ফোন নম্বর</label><input required placeholder="01XXXXXXXXX">
-<label>সার্ভিস বেছে নিন</label><select><option>হেয়ার কাট ও স্টাইলিং — ৳৩০০</option><option>মেনিকিউর ও পেডিকিউর — ৳৪০০</option><option>ফেসিয়াল — ৳৮০০</option><option>ব্রাইডাল মেকআপ — ৳৫,০০০</option><option>হেয়ার কালার — ৳১,৫০০</option><option>হেয়ার স্পা — ৳৭০০</option></select>
-<label>পছন্দের তারিখ</label><input type="date" required>
+<label for="salonName">আপনার নাম</label><input id="salonName" required placeholder="যেমন: ফাতেমা খাতুন">
+<label for="salonPhone">ফোন নম্বর</label><input id="salonPhone" required placeholder="01XXXXXXXXX">
+<label for="salonService">সার্ভিস বেছে নিন</label><select id="salonService"><option>হেয়ার কাট ও স্টাইলিং — ৳৩০০</option><option>মেনিকিউর ও পেডিকিউর — ৳৪০০</option><option>ফেসিয়াল — ৳৮০০</option><option>ব্রাইডাল মেকআপ — ৳৫,০০০</option><option>হেয়ার কালার — ৳১,৫০০</option><option>হেয়ার স্পা — ৳৭০০</option></select>
+<label for="salonDate">পছন্দের তারিখ</label><input id="salonDate" type="date" required>
 <button type="submit">বুকিং নিশ্চিত করুন</button>
 </form><div id="done">✅ ধন্যবাদ! আপনার বুকিংটি পেয়েছি — শীঘ্রই ফোনে নিশ্চিত করা হবে।</div></div>
 <p class="hours">🕙 খোলা থাকে: প্রতিদিন সকাল ১০টা — রাত ৮টা (শুক্রবার বন্ধ)<br>📍 জাহাজ কোম্পানি মোড়, রংপুর</p>
@@ -407,6 +423,10 @@ function bookNow(e){e.preventDefault();document.getElementById('done').style.dis
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#1d4ed8">
 <title>আলো কোচিং সেন্টার — ভর্তি চলছে</title>
+<meta name="description" content="বিষয়, ফি ও ভর্তি ফর্ম — কোচিং সেন্টারের জন্য।">
+<meta property="og:title" content="আলো কোচিং সেন্টার — ভর্তি চলছে">
+<meta property="og:description" content="বিষয়, ফি ও ভর্তি ফর্ম — কোচিং সেন্টারের জন্য।">
+<meta property="og:type" content="website">
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 body{font-family:'Hind Siliguri','Noto Sans Bengali',system-ui,sans-serif;background:#eff6ff;color:#0f172a;line-height:1.7}
@@ -475,9 +495,9 @@ footer{background:#1e3a8a;color:#bfdbfe;text-align:center;padding:22px;font-size
 </div>
 <div class="form" id="admit"><h2>ভর্তির ফর্ম</h2>
 <form onsubmit="return admitNow(event)">
-<label>শিক্ষার্থীর নাম</label><input required placeholder="শিক্ষার্থীর পুরো নাম">
-<label>শ্রেণি</label><select><option>৬ষ্ঠ শ্রেণি</option><option>৭ম শ্রেণি</option><option>৮ম শ্রেণি</option><option>৯ম শ্রেণি</option><option>১০ম শ্রেণি</option><option>একাদশ শ্রেণি</option><option>দ্বাদশ শ্রেণি</option></select>
-<label>অভিভাবকের ফোন</label><input required placeholder="01XXXXXXXXX">
+<label for="tuitionName">শিক্ষার্থীর নাম</label><input id="tuitionName" required placeholder="শিক্ষার্থীর পুরো নাম">
+<label for="tuitionClass">শ্রেণি</label><select id="tuitionClass"><option>৬ষ্ঠ শ্রেণি</option><option>৭ম শ্রেণি</option><option>৮ম শ্রেণি</option><option>৯ম শ্রেণি</option><option>১০ম শ্রেণি</option><option>একাদশ শ্রেণি</option><option>দ্বাদশ শ্রেণি</option></select>
+<label for="tuitionPhone">অভিভাবকের ফোন</label><input id="tuitionPhone" required placeholder="01XXXXXXXXX">
 <button type="submit">ভর্তির আবেদন জমা দিন</button>
 </form><div id="done">✅ ধন্যবাদ! আপনার আবেদনটি পেয়েছি — ভর্তির বিষয়ে শীঘ্রই ফোন করা হবে।</div></div>
 </div>
@@ -503,6 +523,10 @@ function admitNow(e){e.preventDefault();document.getElementById('done').style.di
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#0f766e">
 <title>জামে মসজিদ — নামাজের সময় ও নোটিশ</title>
+<meta name="description" content="নামাজের সময়, নোটিশ ও দান — মসজিদের ওয়েবসাইট।">
+<meta property="og:title" content="জামে মসজিদ — নামাজের সময় ও নোটিশ">
+<meta property="og:description" content="নামাজের সময়, নোটিশ ও দান — মসজিদের ওয়েবসাইট।">
+<meta property="og:type" content="website">
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 body{font-family:'Hind Siliguri','Noto Sans Bengali',system-ui,sans-serif;background:#f0fdfa;color:#134e4a;line-height:1.7}
@@ -570,6 +594,10 @@ footer{background:#134e4a;color:#99f6e4;text-align:center;padding:22px;font-size
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#1e293b">
 <title>Mehedi Hasan — CV / Resume</title>
+<meta name="description" content="পরিষ্কার, প্রিন্ট-বান্ধব সিভি — চাকরির আবেদনের জন্য।">
+<meta property="og:title" content="Mehedi Hasan — CV / Resume">
+<meta property="og:description" content="পরিষ্কার, প্রিন্ট-বান্ধব সিভি — চাকরির আবেদনের জন্য।">
+<meta property="og:type" content="website">
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 body{font-family:Georgia,'Times New Roman',serif;color:#1e293b;background:#f1f5f9;line-height:1.6}
@@ -635,6 +663,10 @@ p{font-size:14px}
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#be185d">
 <title>মেহেদী ❤️ ফাতেমা — বিয়ের আমন্ত্রণ</title>
+<meta name="description" content="কাউন্টডাউন, অনুষ্ঠানসূচি ও RSVP — বিয়ের আমন্ত্রণপত্র।">
+<meta property="og:title" content="মেহেদী ❤️ ফাতেমা — বিয়ের আমন্ত্রণ">
+<meta property="og:description" content="কাউন্টডাউন, অনুষ্ঠানসূচি ও RSVP — বিয়ের আমন্ত্রণপত্র।">
+<meta property="og:type" content="website">
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 body{font-family:'Hind Siliguri','Noto Sans Bengali',system-ui,sans-serif;background:#fff1f2;color:#4c0519;line-height:1.7;text-align:center}
@@ -688,8 +720,8 @@ footer{padding:26px;color:#9f1239;font-size:14px}
 <div class="card"><h2>📍 ভেন্যু</h2><p class="venue"><b>রংপুর কমিউনিটি সেন্টার</b><br>জাহাজ কোম্পানি মোড়, রংপুর<br>পার্কিংয়ের ব্যবস্থা আছে</p></div>
 <div class="card"><h2>✅ উপস্থিতি জানান (RSVP)</h2>
 <form onsubmit="return rsvpNow(event)">
-<label>আপনার নাম</label><input required placeholder="আপনার নাম">
-<label>কতজন আসবেন?</label><select><option>১ জন</option><option>২ জন</option><option>৩ জন</option><option>৪+ জন</option></select>
+<label for="rsvpName">আপনার নাম</label><input id="rsvpName" required placeholder="আপনার নাম">
+<label for="rsvpGuests">কতজন আসবেন?</label><select id="rsvpGuests"><option>১ জন</option><option>২ জন</option><option>৩ জন</option><option>৪+ জন</option></select>
 <button type="submit">উপস্থিতি নিশ্চিত করুন</button>
 </form><div id="done">❤️ ধন্যবাদ! আপনার উপস্থিতির অপেক্ষায় থাকব।</div></div>
 </div>
@@ -936,6 +968,10 @@ footer{background:#1a2e05;color:#a3e635;text-align:center;padding:26px;font-size
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#0e7490">
 <title>মেহেদী হাসান — সব লিংক এক জায়গায়</title>
+<meta name="description" content="সব সোশ্যাল লিংক এক পেজে — বায়ো লিংকের জন্য।">
+<meta property="og:title" content="মেহেদী হাসান — সব লিংক এক জায়গায়">
+<meta property="og:description" content="সব সোশ্যাল লিংক এক পেজে — বায়ো লিংকের জন্য।">
+<meta property="og:type" content="website">
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 body{font-family:'Hind Siliguri','Noto Sans Bengali',system-ui,sans-serif;background:linear-gradient(180deg,#164e63,#0e7490 45%,#155e75);min-height:100vh;color:#fff;text-align:center;padding:40px 18px}
@@ -986,6 +1022,10 @@ footer{opacity:.7;font-size:12px;margin-top:28px}
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#0f172a">
 <title>শীঘ্রই আসছে — সহজ বাজার</title>
+<meta name="description" content="কাউন্টডাউন ও নোটিফাই ফর্ম — লঞ্চের আগের পেজ।">
+<meta property="og:title" content="শীঘ্রই আসছে — সহজ বাজার">
+<meta property="og:description" content="কাউন্টডাউন ও নোটিফাই ফর্ম — লঞ্চের আগের পেজ।">
+<meta property="og:type" content="website">
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 body{font-family:'Hind Siliguri','Noto Sans Bengali',system-ui,sans-serif;background:#0f172a;color:#e2e8f0;min-height:100vh;display:flex;align-items:center;justify-content:center;text-align:center;padding:32px 18px}
@@ -1020,7 +1060,7 @@ footer{margin-top:28px;color:#64748b;font-size:13px}
 <div><b id="s">--</b><span>সেকেন্ড</span></div>
 </div>
 <form onsubmit="return notifyMe(event)">
-<input type="email" required placeholder="আপনার ইমেইল ঠিকানা">
+<input type="email" required placeholder="আপনার ইমেইল ঠিকানা" aria-label="আপনার ইমেইল ঠিকানা">
 <button type="submit">জানিয়ে দিন 🔔</button>
 </form>
 <div id="done">✅ ধন্যবাদ! লঞ্চের দিন আপনাকেই প্রথম জানানো হবে।</div>

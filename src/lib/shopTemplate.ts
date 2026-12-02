@@ -411,7 +411,6 @@ const SHOP_HEAD = (title: string, desc: string): string => `<!DOCTYPE html>
 <meta property="og:description" content="${desc}">
 <meta property="og:type" content="website">
 <link rel="stylesheet" href="./shop.css">
-<script src="./shop.js"></script>
 </head>
 `;
 
@@ -420,6 +419,7 @@ const SHOP_HEADER = (on: string): string => `<body>
 `;
 
 const SHOP_FOOTER = `<footer><div id="footerContact">© ২০২৬ মুনসি স্টোর • রংপুর</div></footer>
+<script src="./shop.js"></script>
 </body>
 </html>`;
 
@@ -430,7 +430,7 @@ export const SHOP_INDEX_HTML = SHOP_HEAD('মুনসি স্টোর — �
 <p class="note">ডেলিভারি চার্জ: ঢাকায় ৳৬০, ঢাকার বাইরে ৳১২০ • ৳১,০০০+ অর্ডারে ফ্রি ডেলিভারি</p>
 <p style="text-align:center;margin-top:16px"><a class="btn" href="./products.html" style="display:inline-block;width:auto">সব পণ্য দেখুন</a></p>
 </div>
-<script>Shop.renderFeatured('featuredGrid');</script>
+<script>document.addEventListener('DOMContentLoaded', function () { Shop.renderFeatured('featuredGrid'); });</script>
 ` + SHOP_FOOTER;
 
 export const SHOP_PRODUCTS_HTML = SHOP_HEAD('সব পণ্য — মুনসি স্টোর', 'মুনসি স্টোরের সব পণ্য: রেজার, ক্রোশে ব্যাগ, টুথব্রাশ। সার্চ, ফিল্টার ও দাম অনুযায়ী সাজান।') + SHOP_HEADER('products') + `<div class="wrap">
@@ -465,7 +465,7 @@ function applyFilters() {
   var sort = document.getElementById('sortSel').value;
   Shop.renderProducts('grid', { q: q, cat: currentCat, sort: sort });
 }
-Shop.renderProducts('grid', { q: '', cat: 'all', sort: '' });
+document.addEventListener('DOMContentLoaded', function () { Shop.renderProducts('grid', { q: '', cat: 'all', sort: '' }); });
 </script>
 ` + SHOP_FOOTER;
 
@@ -476,7 +476,7 @@ export const SHOP_CART_HTML = SHOP_HEAD('আপনার কার্ট — ম
 <a class="btn" id="goCheckoutBtn" href="./checkout.html">অর্ডার করুন</a>
 <p style="text-align:center;margin-top:12px"><a href="./products.html">← আরও পণ্য দেখুন</a></p>
 </div>
-<script>Shop.renderCartPage();</script>
+<script>document.addEventListener('DOMContentLoaded', function () { Shop.renderCartPage(); });</script>
 ` + SHOP_FOOTER;
 
 export const SHOP_CHECKOUT_HTML = SHOP_HEAD('অর্ডার করুন — মুনসি স্টোর', 'মুনসি স্টোরে ক্যাশ অন ডেলিভারি অর্ডার করুন: নাম, ফোন, ঠিকানা দিন — বিকাশ/নগদেও পেমেন্ট করা যায়।') + SHOP_HEADER('cart') + `<div class="wrap">
@@ -509,8 +509,8 @@ export const SHOP_CHECKOUT_HTML = SHOP_HEAD('অর্ডার করুন —
 <p class="note" id="waNote" style="display:none">দোকানের WhatsApp নম্বর এখনো বসানো হয়নি — অর্ডারটি সংরক্ষিত হয়েছে, দোকানদার ফোনে যোগাযোগ করবেন।</p>
 </div>
 <script>
-Shop.renderPaymentOptions();
-Shop.renderOrderSummary();
+document.addEventListener('DOMContentLoaded', function () { Shop.renderPaymentOptions();
+Shop.renderOrderSummary(); });
 document.getElementById('payOptions').addEventListener('change', function () {
   var sel = document.querySelector('input[name="payment"]:checked');
   var wrap = document.getElementById('txnWrap');
@@ -553,7 +553,7 @@ export const SHOP_ORDER_SUCCESS_HTML = SHOP_HEAD('অর্ডার সম্�
 <div class="box"><h2>অর্ডারের বিবরণ</h2><div id="orderDetail"></div></div>
 <a class="btn" href="./index.html">আরও কিনুন</a>
 </div>
-<script>Shop.initOrderSuccess();</script>
+<script>document.addEventListener('DOMContentLoaded', function () { Shop.initOrderSuccess(); });</script>
 ` + SHOP_FOOTER;
 
 export const SHOP_CONTACT_HTML = SHOP_HEAD('যোগাযোগ — মুনসি স্টোর', 'মুনসি স্টোরের সাথে যোগাযোগ করুন: হোয়াটসঅ্যাপে মেসেজ করুন বা ফোন করুন।') + SHOP_HEADER('contact') + `<div class="wrap">
