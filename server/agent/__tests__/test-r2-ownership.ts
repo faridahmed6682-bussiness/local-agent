@@ -93,7 +93,7 @@ const { routerKeyStatus, listRouterKeys, isRouterKeyVisibleTo } = await import('
 const { newOAuthState, consumeOAuthState, consumeOAuthStateOwner } = await import('../githubAuth.ts');
 
 type ToolOut = Record<string, unknown> | string;
-async function toolAs(pairing: string, sessionId: string, name: string, args: Record<string, unknown>): Promise<ToolOut> {
+async function toolAs(pairing: string | null, sessionId: string, name: string, args: Record<string, unknown>): Promise<ToolOut> {
   const out: unknown = await executeServerTool(name, args, () => {}, { sessionId, pairingId: pairing });
   if (typeof out === 'string') return out;
   if (!out || typeof out !== 'object') throw new Error(`${name} returned non-object`);
@@ -101,6 +101,9 @@ async function toolAs(pairing: string, sessionId: string, name: string, args: Re
 }
 const toolA = (name: string, args: Record<string, unknown>): Promise<ToolOut> => toolAs(PAIRING_A, 'session_a', name, args);
 const toolB = (name: string, args: Record<string, unknown>): Promise<ToolOut> => toolAs(PAIRING_B, 'session_b', name, args);
+// R4 S01 F2: run_command is owner-only now, so the run_command positive
+// controls run as the legacy owner (pairing null), not as B.
+const toolLegacy = (name: string, args: Record<string, unknown>): Promise<ToolOut> => toolAs(null, 'session_b', name, args);
 function errText(r: ToolOut): string {
   return typeof r === 'object' && typeof r.error === 'string' ? r.error : '';
 }
@@ -251,11 +254,13 @@ await check('H-1 run_command from the workspace root cannot read data/ or foreig
   const foreign = await executeServerTool('run_command', { CommandLine: 'cat projects/session_a/index.html' }, () => {}, { pairingId: PAIRING_B });
   assert.ok(typeof foreign === 'object' && typeof (foreign as Record<string, unknown>).error === 'string' && ((foreign as Record<string, unknown>).error as string).includes('Command refused'), `expected refusal, got ${JSON.stringify(foreign)}`);
 });
-await check('H-1 run_command still runs harmless commands in the own project (positive control)', async () => {
-  const echo = await toolB('run_command', { CommandLine: 'echo hello-r2' });
+await check('H-1 run_command still runs harmless commands for the owner (R4: owner-only — B is refused, see test-r4-model-gates)', async () => {
+  const echo = await toolLegacy('run_command', { CommandLine: 'echo hello-r2' });
   assert.ok(asStr(echo).includes('hello-r2'), `echo should work, got ${JSON.stringify(echo)}`);
-  const own = await toolB('run_command', { CommandLine: 'cat index.html' });
-  assert.ok(asStr(own).includes(MARKER_B), `B should read its own project file, got ${JSON.stringify(own)}`);
+  const own = await toolLegacy('run_command', { CommandLine: 'cat index.html' });
+  assert.ok(asStr(own).includes(MARKER_B), `owner should read the project file, got ${JSON.stringify(own)}`);
+  const refused = await toolB('run_command', { CommandLine: 'echo hello-r2' });
+  assert.ok(errText(refused).includes('Command refused'), `B must be refused run_command, got ${JSON.stringify(refused)}`);
 });
 
 // ---------------------------------------------------------------------------
@@ -282,26 +287,28 @@ await check('H-5 runDebugErrorAnalysis with no owner keeps the old behaviour (in
 // M-5 — background tasks are pairing-scoped (model manage_task + direct API).
 // ---------------------------------------------------------------------------
 const daemonIds: string[] = [];
-await check('M-5 B cannot list, status, or kill A daemon task; A can manage its own', async () => {
-  const started = await toolA('run_command', { CommandLine: 'sleep 20', IsDaemon: true });
+await check('M-5 B cannot list, status, or kill the owner daemon task; the owner can manage its own', async () => {
+  // R4 S01 F2: the daemon is spawned by the legacy owner (run_command
+  // is owner-only now); B must still not see or touch it.
+  const started = await toolLegacy('run_command', { CommandLine: 'sleep 20', IsDaemon: true });
   const taskId = typeof started === 'object' && typeof (started).taskId === 'string'
     ? (started).taskId : '';
   assert.ok(taskId.startsWith('task_'), `expected a daemon taskId, got ${JSON.stringify(started)}`);
   daemonIds.push(taskId);
   const bList = await toolB('manage_task', { Action: 'list' });
   const bTasks = (typeof bList === 'object' && Array.isArray((bList).tasks) ? (bList).tasks : []) as Array<Record<string, unknown>>;
-  assert.ok(!bTasks.some((t) => t.id === taskId), `B must not see A's task, got ${JSON.stringify(bTasks)}`);
+  assert.ok(!bTasks.some((t) => t.id === taskId), `B must not see the owner task, got ${JSON.stringify(bTasks)}`);
   const bStatus = await toolB('manage_task', { Action: 'status', TaskId: taskId });
   assert.ok(errText(bStatus).includes('not found'), `B status must read as not found, got ${JSON.stringify(bStatus)}`);
   const bKill = await toolB('manage_task', { Action: 'kill', TaskId: taskId });
   assert.ok(errText(bKill).includes('not found'), `B kill must read as not found, got ${JSON.stringify(bKill)}`);
-  const aStatus = await toolA('manage_task', { Action: 'status', TaskId: taskId });
-  assert.ok(typeof aStatus === 'object' && (aStatus).id === taskId, `A must see its own task, got ${JSON.stringify(aStatus)}`);
-  const aList = listBackgroundTasks(PAIRING_A);
-  assert.ok(aList.some((t) => t.id === taskId), 'direct listBackgroundTasks(A) must include the task');
+  const aStatus = await toolLegacy('manage_task', { Action: 'status', TaskId: taskId });
+  assert.ok(typeof aStatus === 'object' && (aStatus).id === taskId, `owner must see its own task, got ${JSON.stringify(aStatus)}`);
+  const aList = listBackgroundTasks('legacy');
+  assert.ok(aList.some((t) => t.id === taskId), 'direct listBackgroundTasks(legacy) must include the task');
   assert.ok(!listBackgroundTasks(PAIRING_B).some((t) => t.id === taskId), 'direct listBackgroundTasks(B) must not include the task');
-  const aKill = manageBackgroundTask('kill', taskId, undefined, PAIRING_A);
-  assert.strictEqual((aKill as Record<string, unknown>).success, true, `A kill must succeed, got ${JSON.stringify(aKill)}`);
+  const aKill = manageBackgroundTask('kill', taskId, undefined, 'legacy');
+  assert.strictEqual((aKill as Record<string, unknown>).success, true, `owner kill must succeed, got ${JSON.stringify(aKill)}`);
 });
 
 // ---------------------------------------------------------------------------

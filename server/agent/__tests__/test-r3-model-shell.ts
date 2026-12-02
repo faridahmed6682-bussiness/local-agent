@@ -31,8 +31,10 @@
 // FAILS on the pre-fix behaviour and passes only with the fix. The
 // positive controls prove legitimate use still works: B can install into
 // its OWN session project (with --ignore-scripts), lint its own project
-// (via the fixed tsc type-check), run benign inline code, run scoped git
-// commands, and the legacy owner keeps full repo-source access.
+// (via the fixed tsc type-check), and the legacy owner keeps full
+// repo-source access. R4 S01 F2 made run_command owner-only, so the
+// benign-inline-code / scoped-git positive controls now run as the OWNER
+// (B is refused outright — proved in test-r4-model-gates).
 //
 // Run: npx tsx server/agent/__tests__/test-r3-model-shell.ts
 // Exit 0 on pass, non-zero on failure.
@@ -79,11 +81,16 @@ setSessionOwnersFileForTests(path.join(TMP_DIR, 'data', 'session-owners.json'));
 claimSession('session_a', PAIRING_A);
 claimSession('session_b', PAIRING_B);
 claimSession('session_c', PAIRING_C);
+// R4 S01 F2: the scoped-git positive controls run as the legacy owner,
+// so they need a legacy-owned session dir (a legacy turn in B's dir
+// trips the path scan on the '.' token — the dir belongs to B).
+claimSession('session_legacy', 'legacy');
 
 await fs.mkdir(path.join(TMP_DIR, 'data', 'chats'), { recursive: true });
 await fs.mkdir(path.join(TMP_DIR, 'projects', 'session_a'), { recursive: true });
 await fs.mkdir(path.join(TMP_DIR, 'projects', 'session_b'), { recursive: true });
 await fs.mkdir(path.join(TMP_DIR, 'projects', 'session_c'), { recursive: true });
+await fs.mkdir(path.join(TMP_DIR, 'projects', 'session_legacy'), { recursive: true });
 await fs.mkdir(path.join(TMP_DIR, 'src'), { recursive: true });
 await fs.writeFile(path.join(TMP_DIR, 'projects', 'session_a', 'index.html'), `<html><body>${MARKER_A}</body></html>`, 'utf-8');
 await fs.writeFile(path.join(TMP_DIR, 'projects', 'session_a', 'notes.txt'), `notes ${MARKER_A}\n`, 'utf-8');
@@ -156,6 +163,10 @@ const toolA = (name: string, args: Record<string, unknown>): Promise<ToolOut> =>
 const toolB = (name: string, args: Record<string, unknown>): Promise<ToolOut> => toolAs(PAIRING_B, 'session_b', name, args);
 const toolC = (name: string, args: Record<string, unknown>): Promise<ToolOut> => toolAs(PAIRING_C, 'session_c', name, args);
 const toolLegacy = (name: string, args: Record<string, unknown>): Promise<ToolOut> => toolAs(null, 'session_a', name, args);
+// R4 S01 F2: run_command is owner-only — the positive controls below run
+// as the legacy owner in the same session dir B/C used to use; the
+// negative controls stay as B (the gate refuses before the old scans).
+const toolLegacyIn = (sessionId: string, name: string, args: Record<string, unknown>): Promise<ToolOut> => toolAs(null, sessionId, name, args);
 function errText(r: ToolOut): string {
   return typeof r === 'object' && typeof r.error === 'string' ? r.error : '';
 }
@@ -257,22 +268,22 @@ await check('H-1 nested bash -c is refused', async () => {
   assert.ok(errText(r).includes('refused'), `expected refusal, got ${JSON.stringify(r)}`);
 });
 await check('H-1 benign node -e still runs (env stays scrubbed)', async () => {
-  const r = await toolB('run_command', { CommandLine: `node -e "console.log(process.env.R3_TEST_KEY ? 'LEAKED' : 'clean')"` });
+  const r = await toolLegacyIn('session_b', 'run_command', { CommandLine: `node -e "console.log(process.env.R3_TEST_KEY ? 'LEAKED' : 'clean')"` });
   assert.equal(errText(r), '', JSON.stringify(r));
   assert.ok(String((r as Record<string, unknown>).stdout).includes('clean'), `child saw the secret: ${JSON.stringify(r)}`);
 });
 await check('H-1 benign python3 -c still runs', async () => {
-  const r = await toolB('run_command', { CommandLine: `python3 -c "print(2+2)"` });
+  const r = await toolLegacyIn('session_b', 'run_command', { CommandLine: `python3 -c "print(2+2)"` });
   assert.equal(errText(r), '', JSON.stringify(r));
   assert.ok(String((r as Record<string, unknown>).stdout).trim() === '4', JSON.stringify(r));
 });
 await check('H-1 node <file-in-project> still runs', async () => {
-  const r = await toolB('run_command', { CommandLine: 'node hello.js' });
+  const r = await toolLegacyIn('session_b', 'run_command', { CommandLine: 'node hello.js' });
   assert.equal(errText(r), '', JSON.stringify(r));
   assert.ok(String((r as Record<string, unknown>).stdout).includes('hello-from-file'), JSON.stringify(r));
 });
 await check('H-1 npm run build still runs (own project script)', async () => {
-  const r = await toolC('run_command', { CommandLine: 'npm run build' });
+  const r = await toolLegacyIn('session_c', 'run_command', { CommandLine: 'npm run build' });
   assert.equal(errText(r), '', JSON.stringify(r));
   assert.ok(String((r as Record<string, unknown>).stdout).includes('built-ok'), JSON.stringify(r));
 });
@@ -306,17 +317,17 @@ await check('H-1 bare git diff is refused (repo-wide)', async () => {
   assert.ok(errText(r).includes('refused'), `expected refusal, got ${JSON.stringify(r)}`);
 });
 await check('H-1 git status scoped with -- . still runs', async () => {
-  const r = await toolB('run_command', { CommandLine: 'git status -- .' });
+  const r = await toolLegacyIn('session_legacy', 'run_command', { CommandLine: 'git status -- .' });
   assert.ok(!errText(r).includes('refused'), `scoped git status was refused: ${JSON.stringify(r)}`);
 });
 await check('H-1 git diff scoped with -- . still runs', async () => {
-  const r = await toolB('run_command', { CommandLine: 'git diff HEAD -- .' });
+  const r = await toolLegacyIn('session_legacy', 'run_command', { CommandLine: 'git diff HEAD -- .' });
   assert.ok(!errText(r).includes('refused'), `scoped git diff was refused: ${JSON.stringify(r)}`);
 });
 await check('H-1 git checkout of a branch is refused; checkout -- . still runs', async () => {
   const r = await toolB('run_command', { CommandLine: 'git checkout main' });
   assert.ok(errText(r).includes('refused'), `expected refusal, got ${JSON.stringify(r)}`);
-  const r2 = await toolB('run_command', { CommandLine: 'git checkout -- .' });
+  const r2 = await toolLegacyIn('session_legacy', 'run_command', { CommandLine: 'git checkout -- .' });
   assert.ok(!errText(r2).includes('refused'), `scoped git checkout was refused: ${JSON.stringify(r2)}`);
 });
 await check('H-1 git add -A without a pathspec is refused', async () => {
@@ -340,7 +351,7 @@ await check('H-1 curl --resolve to loopback is refused', async () => {
   assert.ok(errText(r).includes('refused'), `expected refusal, got ${JSON.stringify(r)}`);
 });
 await check('H-1 curl to a public URL is not refused by the guard', async () => {
-  const r = await toolB('run_command', { CommandLine: 'curl -s --max-time 10 https://example.com/' });
+  const r = await toolLegacyIn('session_b', 'run_command', { CommandLine: 'curl -s --max-time 10 https://example.com/' });
   assert.ok(!errText(r).includes('refused'), `public curl was refused: ${JSON.stringify(r)}`);
 });
 await check('H-1 nc to loopback is refused', async () => {
@@ -354,7 +365,7 @@ await check('H-1 npm install via run_command is refused (use the install tools)'
 await check('H-1 npx of an arbitrary package is refused; npx --version still runs', async () => {
   const r = await toolB('run_command', { CommandLine: 'npx cowsay hi' });
   assert.ok(errText(r).includes('refused'), `expected refusal, got ${JSON.stringify(r)}`);
-  const r2 = await toolB('run_command', { CommandLine: 'npx --version' });
+  const r2 = await toolLegacyIn('session_b', 'run_command', { CommandLine: 'npx --version' });
   assert.equal(errText(r2), '', JSON.stringify(r2));
 });
 
