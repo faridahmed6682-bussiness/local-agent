@@ -2012,9 +2012,21 @@ function getSafeStreamableText(rawText: string): string {
 // compile and their Bengali forms).
 const ACTION_EXTRA_VERBS = /(ফিচার|যুক্ত|এ্যাড|অ্যাড|দেখো|চেক\s*কর|সার্চ|ফিক্স|\bimplement\b|\bmodify\b|\binspect\b|\bcompile\b|\bfeature\b)/i;
 
+// R2 F-11: pure prose turns are not implementation turns — "write a
+// poem / story / email / letter / essay" needs no plan, no team and
+// no frontend-design gate, even though TASK_VERBS contains "write".
+// The exemption only applies when the turn names no workspace/code
+// artifact (file/site/code/page/app/...) — "write a blog post and
+// publish it on my site" is still a build turn.
+const PROSE_WRITE_RE =
+  /\bwrite\b[^.?!]{0,80}?\b(a\s+|an\s+|the\s+)?(poem|poetry|story|email|letter|essay|note|message|blog\s+post|article|speech|song|lyrics)\b/i;
+const WORKSPACE_ARTIFACT_RE =
+  /\b(file|files|site|website|web\s*site|web\s*app|app|page|code|component|repo|project|shop|store|dashboard|landing|game|database|api|endpoint|button|form|layout|html|css|javascript|typescript|react|firebase|github|preview|pwa|script|function|folder|branch|package)\b|বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর|ঠিক\s*করো|ঠিক\s*কর|পরিবর্তন|লিখো|এডিট|সাইট|অ্যাপ|কোড|ওয়েবসাইট|দোকান|গেম|ড্যাশবোর্ড/i;
+
 // Exported for the round-2 verify/planner proof (test-r2-verify-planner.ts).
 export function isActionOrBuildPrompt(promptText: string): boolean {
   const text = promptText || '';
+  if (PROSE_WRITE_RE.test(text) && !WORKSPACE_ARTIFACT_RE.test(text)) return false;
   return TASK_VERBS.test(text) || ACTION_EXTRA_VERBS.test(text);
 }
 
@@ -2024,9 +2036,29 @@ export function isActionOrBuildPrompt(promptText: string): boolean {
 // UI) — the plan-first guard enforces it for these prompts. English
 // keywords are \b-bounded; Bengali stays substring (JS \b is
 // ASCII-only), mirroring TASK_VERBS.
+// R2 F-11 + S06 R2-F04: the bare keyword test over-triggered on
+// backend-only turns that merely mention a shop/store/game ("add a
+// shop API endpoint" was held to a frontend-design read). The
+// strong front-end words (website/landing/dashboard/portfolio/game/
+// UI/…) still match on their own; the weak words (store/shop) now
+// need a front-end signal in the same prompt (page, UI, design, html,
+// css, …) and no backend-only signal (API, endpoint, database, …).
+// Bengali matches are unchanged (no backend-signal vocabulary to
+// split on there).
+const FRONTEND_STRONG_RE =
+  /(\b(website|web\s*site|landing|dashboard|portfolio|game|web\s*app|webpage|web\s*page|ui|user\s*interface)\b|ওয়েবসাইট|গেম|ড্যাশবোর্ড)/i;
+const FRONTEND_WEAK_RE = /\b(store|shop)\b/i;
+const FRONTEND_SIGNAL_RE =
+  /\b(website|web\s*site|web\s*app|webpage|web\s*page|page|ui|user\s*interface|design|html|css|landing|responsive|frontend|front-end|component|layout|style|theme|screen|mobile)\b/i;
+const BACKEND_ONLY_RE =
+  /\b(api|endpoint|database|sql|server|backend|back-end|route|routes|webhook|query|migration|schema|auth|jwt|oauth)\b/i;
 export function isFrontendBuildPrompt(promptText: string): boolean {
   const text = promptText || '';
-  return /(\b(website|web\s*site|landing|dashboard|store|shop|portfolio|game|web\s*app|ui|user\s*interface)\b|ওয়েবসাইট|দোকান|গেম|ড্যাশবোর্ড)/i.test(text);
+  if (FRONTEND_STRONG_RE.test(text)) return true;
+  if (FRONTEND_WEAK_RE.test(text) && FRONTEND_SIGNAL_RE.test(text) && !BACKEND_ONLY_RE.test(text)) return true;
+  // Bengali দোকান (shop) on its own: no English backend vocabulary to
+  // split on, so it stays a front-end signal as before.
+  return /দোকান/.test(text);
 }
 
 // R1 F-05: the skill name a read_skill call asked for, from the tool
@@ -2975,7 +3007,16 @@ export async function streamOpenAICompatible(
   // round extends the budget by one round (bounded by
   // MAX_REPAIR_ROUNDS), so a last-round verification failure can be
   // repaired instead of delivered broken with a note.
+  // R2 F-02: the extension is +2, not +1 — the round after a final-
+  // round repair is the new final round and sends NO tools (STEP 15
+  // (c)), so a +1 extension handed the model a repair prompt it could
+  // not act on (except via uninstructed text-embedded tool calls).
+  // +2 gives one tool round to do the repair plus the summary round.
   let maxRounds = allowTools ? Math.max(1, (browserWorkMode ? BROWSER_TASK_MAX_ROUNDS : 16) - (checkpoint?.roundsCompleted ?? 0)) : 1;
+  // R2 F-01: whether this provider accepts stream_options.include_usage.
+  // Cleared on the first rejection naming it — the estimate path in
+  // recordRoundUsage then meters the round instead (see below).
+  let streamOptionsSupported = true;
   for (let round = 0; round < maxRounds; round++) {
     if (checkpoint) checkpoint.roundsCompleted++;
     // Take over / Stop: never issue another tool call after the user stopped the turn.
@@ -3001,6 +3042,15 @@ export async function streamOpenAICompatible(
         model: useModel,
         messages: openAiMessages,
         stream: true,
+        // R2 F-01 (R1 F-02 half-fix): ask the provider to send the usage
+        // chunk on the stream — OpenAI-shape providers only send it when
+        // stream_options.include_usage is requested (router
+        // parseSseUsageChunk), and without it the ledger's estimate
+        // fallback never ran for tool-call rounds either (see
+        // recordRoundUsage). A provider that rejects the option is
+        // handled below: the flag is cleared and the request retried
+        // without it, so the turn never dies on this field.
+        ...(streamOptionsSupported ? { stream_options: { include_usage: true } } : {}),
         // STEP 10 (P1): cap per-round output — see AGENT_LOOP_MAX_OUTPUT_TOKENS.
         max_tokens: AGENT_LOOP_MAX_OUTPUT_TOKENS,
       };
@@ -3047,7 +3097,30 @@ export async function streamOpenAICompatible(
         msg.includes("not a valid model ID") ||
         msg.includes("not a valid model");
 
-      if (isToolsUnsupported) {
+      if (streamOptionsSupported && /stream_options|include_usage/i.test(msg)) {
+        // R2 F-01: this provider rejects stream_options — it is NOT a
+        // "tools unsupported" error (that check below matches "support"
+        // and would wrongly disable tools, then retry WITH the option
+        // still set and fail again). Drop the option for the rest of
+        // the turn and retry the same round; the ledger's estimate path
+        // then meters the round. Only a rejection that names the field
+        // takes this branch — a bare 400 cannot be attributed to it.
+        streamOptionsSupported = false;
+        sendEvent({
+          type: 'action',
+          action: `⚡ ${targetModel} does not accept stream usage reporting — continuing with estimated usage.`,
+        });
+        res = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${apiKey}`,
+            'Content-Type': 'application/json',
+            ...headers
+          },
+          signal: turnAbort.signal,
+          body: buildPayload(targetModel, sendToolsThisRound)
+        });
+      } else if (isToolsUnsupported) {
         toolsEnabled = false;
         const sysContent = typeof openAiMessages[0]?.content === 'string' ? openAiMessages[0].content : '';
         openAiMessages[0] = {
@@ -3338,20 +3411,69 @@ The server will execute it immediately and send back the result so you can conti
     // twice). This is a once-per-round closure, declared BEFORE the
     // tool-call branches: both of them `continue` before the terminal
     // text round, so recording only there dropped every tool-call
-    // round's tokens from the per-agent Usage tab. Tool-call rounds
-    // record here too — even with empty roundText, when the provider
-    // reported usage for the round.
+    // round's tokens from the per-agent Usage tab.
+    // R2 F-01 (R1 F-02 half-fix): the old guard
+    // `if (!roundText && !streamUsage) return` dropped exactly the
+    // rounds that need the estimate — a tool-call-only round has empty
+    // roundText, and without stream_options.include_usage the provider
+    // sends no usage chunk, so NOTHING was recorded. Every call site
+    // below is a real model round, so the step is now recorded
+    // unconditionally: provider usage when present, otherwise an
+    // estimate that also counts the tool-call JSON as completion
+    // tokens (a tool-call round's output is the calls, not text).
     let roundUsageRecorded = false;
     const recordRoundUsage = (): void => {
       if (roundUsageRecorded || !usageLedger) return;
-      if (!roundText && !streamUsage) return;
       roundUsageRecorded = true;
       const toolsSentThisRound = sendToolsThisRound;
       if (streamUsage) {
         addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, provider: trackedKey?.provider, keyName: trackedKey?.name, tier: costTierOfModel(targetModel), promptTokens: streamUsage.promptTokens, completionTokens: streamUsage.completionTokens, estimated: false, note: 'provider-reported stream usage' });
       } else {
-        addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, provider: trackedKey?.provider, keyName: trackedKey?.name, tier: costTierOfModel(targetModel), promptTokens: estimateTokens(JSON.stringify(openAiMessages).slice(-20000)) + (toolsSentThisRound ? toolsSchemaTokens : 0), completionTokens: estimateTokens(roundText), estimated: true, note: toolsSentThisRound ? `estimate, incl. ~${String(toolsSchemaTokens)} tool-schema tokens` : 'estimate (no usage reported by provider)' });
+        const toolCallTokens = estimateTokens(JSON.stringify(nativeCalls)) + estimateTokens(JSON.stringify(textParsedCalls));
+        addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, provider: trackedKey?.provider, keyName: trackedKey?.name, tier: costTierOfModel(targetModel), promptTokens: estimateTokens(JSON.stringify(openAiMessages).slice(-20000)) + (toolsSentThisRound ? toolsSchemaTokens : 0), completionTokens: estimateTokens(roundText) + toolCallTokens, estimated: true, note: toolsSentThisRound ? `estimate, incl. ~${String(toolsSchemaTokens)} tool-schema tokens` : 'estimate (no usage reported by provider)' });
       }
+    };
+
+    // R2 F-02 (R1 F-10 half-fix): a tool-call round `continue`s before
+    // the verify hook below, so the model spending its LAST round
+    // writing files was never verified in-loop — the post-loop final
+    // check found the breakage and the build was delivered broken
+    // with a note, even with repair rounds unspent. Verify on the
+    // final tool-call round too, in both tool-call branches: a
+    // failure queues a repair round here (same prompt as the in-loop
+    // hook, +2 rounds so the repair round actually offers tools); a
+    // pass marks verification done so the post-loop check skips.
+    // No-op on any other round, when nothing was written, when the
+    // build is already verified, or when the repair budget is spent.
+    const verifyFinalToolRound = async (): Promise<void> => {
+      if (round !== maxRounds - 1 || !didMutateFiles || verificationDone || repairRounds >= MAX_REPAIR_ROUNDS) return;
+      const previewTarget = systemOptions.sessionId
+        ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
+        : '/projects/index.html';
+      if (teamEnabled) sendEvent({ type: 'agent_status', agent: 'tester', status: 'working' });
+      const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
+      if (teamEnabled) sendEvent({ type: 'agent_status', agent: 'tester', status: verification.ok ? 'done' : 'failed' });
+      if (verification.ok) {
+        verificationDone = true;
+        if (teamEnabled && !teamTesterDone) {
+          teamTesterDone = true;
+          sendEvent({ type: 'agent_status', agent: 'tester', status: 'done' });
+        }
+        // Learning from mistakes: a repair round fixed a real failure.
+        if (lastFailureForLesson && repairRounds > 0) {
+          recordLesson(lastFailureForLesson, 'Fixed in a verify-then-fix repair round — the repaired files now pass the live-preview check.', rawUserPrompt).catch(() => {});
+          lastFailureForLesson = '';
+        }
+        return;
+      }
+      lastVerificationBrief = verification.brief;
+      lastFailureForLesson = verification.brief;
+      verificationFailedThisTurn = true;
+      repairRounds++;
+      maxRounds += 2; // R2 F-02: one tool round for the repair + the summary round
+      openAiMessages.push({ role: 'assistant', content: roundText || 'Verifying build.' });
+      openAiMessages.push({ role: 'user', content: `[BUILD VERIFICATION FAILED — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.` });
+      sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
     };
 
     if (nativeCalls.length > 0) {
@@ -3399,6 +3521,7 @@ The server will execute it immediately and send back the result so you can conti
           content: truncateToolOutput(toolResult),
         });
       }
+      await verifyFinalToolRound(); // R2 F-02: last-round writes are verified here, not only post-loop
       recordRoundUsage(); // R1 F-02: meter tool-call rounds before the continue
       syncCheckpoint(); // STEP 15 (a): tool results persist for the next key
       continue;
@@ -3435,6 +3558,7 @@ The server will execute it immediately and send back the result so you can conti
           ? `[TOOL EXECUTION RESULTS]:\n${JSON.stringify(resultSummaries)}\n\nContinue immediately in the live browser using the browser_* tools (browser_click / browser_type / browser_press_key, or browse_vision to read the page). Do NOT write any files and do NOT call omo_coordinate.`
           : `[TOOL EXECUTION RESULTS]:\n${JSON.stringify(resultSummaries)}\n\nContinue immediately: implement all requested features directly in workspace files using write_to_file or replace_file_content (never output tool_calls JSON or full code in chat), then verify and summarize.`,
       });
+      await verifyFinalToolRound(); // R2 F-02: last-round writes are verified here, not only post-loop
       recordRoundUsage(); // R1 F-02: meter tool-call rounds before the continue
       syncCheckpoint(); // STEP 15 (a): tool results persist for the next key
       continue;
@@ -3462,7 +3586,12 @@ The server will execute it immediately and send back the result so you can conti
         : ((requiresImplementation && !didMutateFiles && (calledAnyTool || looksLikeUnfinishedNarration(roundText))) ||
           looksLikeUnfinishedNarration(roundText)));
 
-    if (shouldNudge) {
+    // R2 F-02: a nudge on the FINAL round is pointless — the loop exits
+    // right after it, so the pushed nudge is never answered and the
+    // verify hook below never runs; the post-loop check would then find
+    // the breakage with no repair round left to spend. On the final
+    // round fall through to the verify hook instead.
+    if (shouldNudge && round < maxRounds - 1) {
       continuationNudges++;
       openAiMessages.push({
         role: 'assistant',
@@ -3499,10 +3628,15 @@ The server will execute it immediately and send back the result so you can conti
           // second pair of eyes even if the diff is small.
           verificationFailedThisTurn = true;
           repairRounds++;
-          // R1 F-10: a repair queued on the final round gets a round to
+          // R1 F-10: a repair queued on the final round gets rounds to
           // run in — otherwise the repair prompt is pushed and the loop
           // exits, delivering the broken build with only a note.
-          if (round === maxRounds - 1) maxRounds++;
+          // R2 F-02: +2, not +1 — the round after a final-round repair
+          // is the new final round and sends NO tools (STEP 15 (c)),
+          // so +1 handed the model a repair prompt it could not act
+          // on. +2 gives one tool round for the repair plus the
+          // summary round.
+          if (round === maxRounds - 1) maxRounds += 2;
           openAiMessages.push({ role: 'assistant', content: roundText || 'Verifying build.' });
           openAiMessages.push({ role: 'user', content: `[BUILD VERIFICATION FAILED — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.` });
           sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
@@ -3549,8 +3683,9 @@ The server will execute it immediately and send back the result so you can conti
           } else if (!review.approved) {
             lastFailureForLesson = `Reviewer: ${review.findings.slice(0, 300)}`;
             repairRounds++;
-            // R1 F-10: see the verification-failure extension above.
-            if (round === maxRounds - 1) maxRounds++;
+            // R1 F-10: see the verification-failure extension above
+            // (R2 F-02: +2 so the repair round actually offers tools).
+            if (round === maxRounds - 1) maxRounds += 2;
             openAiMessages.push({ role: 'assistant', content: roundText || 'Reviewing build.' });
             openAiMessages.push({ role: 'user', content: `[REVIEWER PASS — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n${review.findings}\nFix every issue above in the workspace files with the file tools, then stop.` });
             sendEvent({ type: 'action', action: `🔍 Reviewer found issues — repair round ${String(repairRounds)}...` });
@@ -3564,6 +3699,16 @@ The server will execute it immediately and send back the result so you can conti
   }
 
   // Final check when rounds ran out before the hook above could run.
+  // R2 F-02: repairs are now queued IN the loop — the verify hook on
+  // text rounds, verifyFinalToolRound on final tool-call rounds, and
+  // the final-round nudge falling through to the hook — so reaching
+  // here with repairRounds < MAX_REPAIR_ROUNDS means the loop exited
+  // abnormally (Stop, or an empty-response break), where spending
+  // another model round would be wrong: there is no round machinery
+  // left outside the loop to run it in. The turn therefore reports
+  // honestly instead of delivering a known-broken build silently —
+  // and the note states the TRUE repair count (the old text always
+  // claimed all MAX_REPAIR_ROUNDS ran, even when zero did).
   if (didMutateFiles && !verificationDone) {
     const previewTarget = systemOptions.sessionId
       ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
@@ -3576,7 +3721,7 @@ The server will execute it immediately and send back the result so you can conti
     }
   }
   if (didMutateFiles && !verificationDone && lastVerificationBrief) {
-    committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(MAX_REPAIR_ROUNDS)} repair rounds — ${lastVerificationBrief}]`;
+    committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} repair rounds — ${lastVerificationBrief}]`;
   }
 
   // FIX (2026-11-27): an empty model reply used to be returned as success,
@@ -3820,6 +3965,30 @@ export async function runGeminiAgentLoop(
     sendEvent({ type: 'text', text: committedText });
     syncCheckpoint(); // STEP 15 (a): text produced so far persists
 
+    // R2 F-02: the OpenAI loop's verifyFinalToolRound, mirrored for
+    // Gemini — a tool-call round `continue`s before the verify hook,
+    // so a last-round write was never verified in-loop. Returns the
+    // repair brief to send with the tool results (or null when no
+    // repair is due); the caller appends it so the tool results are
+    // never lost — nextPayload IS the results in this loop.
+    const verifyFinalToolRound = async (): Promise<string | null> => {
+      if (round !== maxRounds - 1 || !didMutateFiles || verificationDone || repairRounds >= MAX_REPAIR_ROUNDS) return null;
+      const previewTarget = systemOptions.sessionId
+        ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
+        : '/projects/index.html';
+      const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
+      if (verification.ok) {
+        verificationDone = true;
+        return null;
+      }
+      lastVerificationBrief = verification.brief;
+      verificationFailedThisTurn = true;
+      repairRounds++;
+      maxRounds += 2; // R2 F-02: one tool round for the repair + the summary round
+      sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
+      return `[BUILD VERIFICATION FAILED — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.`;
+    };
+
     if (functionCalls.length > 0) {
       calledAnyTool = true;
       // H35 (round-2): the old pre-scan marked planCompleted for the whole
@@ -3854,9 +4023,14 @@ export async function runGeminiAgentLoop(
           // R1 F-03: only successful writes grow the diff — the reviewer
           // gate's "large diff" signal (mirrors the OpenAI loop's noteToolCall).
           if (!toolResult.error && toolResult.success !== false) mutatedChars += writtenCharsForToolCall(call.name, callArgs);
+          // R2 F-04: only WRITES join mutatedFiles. The old unconditional
+          // add counted every read-only call (view_file/fileRead carry
+          // filePath/AbsolutePath and return cleanPath), inflating the
+          // reviewer's LARGE_DIFF_FILES gate and the checkpoint/handoff
+          // "files written" lists with files merely read.
+          const fp = toolResult.cleanPath ?? callArgs.TargetFile ?? callArgs.filePath ?? callArgs.path;
+          if (typeof fp === 'string' && fp) mutatedFiles.add(fp);
         }
-        const fp = toolResult.cleanPath ?? callArgs.TargetFile ?? callArgs.filePath ?? callArgs.path;
-        if (typeof fp === 'string' && fp) mutatedFiles.add(fp);
         // Parallel build: files the background coders wrote (attached to
         // the omo_coordinate result as modifiedFiles) count as mutations
         // for the checkpoint, so verify / reviewer see the merged result.
@@ -3875,7 +4049,11 @@ export async function runGeminiAgentLoop(
         validResponses.push({ functionResponse: okFr });
       }
       if (validResponses.length === 0) break;
-      nextPayload = validResponses;
+      // R2 F-02: a repair brief rides WITH the tool results (a text
+      // part after the functionResponse parts) — overwriting nextPayload
+      // would drop results the model still needs.
+      const repairBrief = await verifyFinalToolRound();
+      nextPayload = repairBrief ? [...validResponses, { text: repairBrief }] : validResponses;
       geminiHasProgress = true;
       if (checkpoint) checkpoint.geminiLastToolResults = JSON.stringify(validResponses).slice(0, 1000);
       syncCheckpoint(); // STEP 15 (a): progress persists for the next key
@@ -3906,9 +4084,12 @@ export async function runGeminiAgentLoop(
           // R1 F-03: only successful writes grow the diff (see the
           // functionCalls branch above).
           if (!toolResult.error && toolResult.success !== false) mutatedChars += writtenCharsForToolCall(tc.name, tc.args);
+          // R2 F-04: only WRITES join mutatedFiles (see the
+          // functionCalls branch above) — read-only calls must not
+          // inflate the reviewer large-diff gate.
+          const fp = toolResult.cleanPath ?? tc.args.TargetFile ?? tc.args.filePath ?? tc.args.path;
+          if (typeof fp === 'string' && fp) mutatedFiles.add(fp);
         }
-        const fp = toolResult.cleanPath ?? tc.args.TargetFile ?? tc.args.filePath ?? tc.args.path;
-        if (typeof fp === 'string' && fp) mutatedFiles.add(fp);
         // Parallel build: see the functionCalls branch above.
         const pbFiles = toolResult.modifiedFiles;
         if (Array.isArray(pbFiles) && pbFiles.length) {
@@ -3921,9 +4102,10 @@ export async function runGeminiAgentLoop(
         }
         results.push({ tool: tc.name, result: truncateToolOutput(toolResult) });
       }
+      const repairBrief = await verifyFinalToolRound(); // R2 F-02: last-round writes are verified here, not only post-loop
       nextPayload = browserWorkMode
         ? `[TOOL EXECUTION RESULTS]:\n${JSON.stringify(results)}\n\nContinue immediately in the live browser using the browser_* tools (browser_click / browser_type / browser_press_key). Do NOT write any files and do NOT call omo_coordinate.`
-        : `[TOOL EXECUTION RESULTS]:\n${JSON.stringify(results)}\n\nContinue immediately using real function calls (write_to_file / replace_file_content) to write all requested code into workspace files. Do NOT output tool_calls JSON in chat.`;
+        : `[TOOL EXECUTION RESULTS]:\n${JSON.stringify(results)}\n\nContinue immediately using real function calls (write_to_file / replace_file_content) to write all requested code into workspace files. Do NOT output tool_calls JSON in chat.${repairBrief ? `\n\n${repairBrief}` : ''}`;
       geminiHasProgress = true;
       if (checkpoint) checkpoint.geminiLastToolResults = JSON.stringify(results).slice(0, 1000);
       syncCheckpoint(); // STEP 15 (a): progress persists for the next key
@@ -3939,7 +4121,11 @@ export async function runGeminiAgentLoop(
         : ((requiresImplementation && !didMutateFiles && (calledAnyTool || looksLikeUnfinishedNarration(roundText))) ||
           looksLikeUnfinishedNarration(roundText)));
 
-    if (shouldNudge) {
+    // R2 F-02: a nudge on the FINAL round is pointless — the loop exits
+    // right after it, so the pushed nudge is never answered and the
+    // verify hook below never runs. On the final round fall through
+    // to the verify hook instead (mirrors the OpenAI loop).
+    if (shouldNudge && round < maxRounds - 1) {
       continuationNudges++;
       nextPayload = browserWorkMode
         ? `Do NOT stop or narrate next steps. Continue working in the live browser — use browser_click / browser_type / browser_press_key to do the next step there (or browse_vision to read the page). Do NOT write any files and do NOT call omo_coordinate.`
@@ -3970,7 +4156,10 @@ export async function runGeminiAgentLoop(
           repairRounds++;
           // R1 F-10: a repair queued on the final round gets a round to
           // run in (see the OpenAI loop).
-          if (round === maxRounds - 1) maxRounds++;
+          // R2 F-02: +2, not +1 — the round after a final-round repair
+          // is the new final round and offers NO tools, so +1 handed
+          // the model a repair prompt it could not act on.
+          if (round === maxRounds - 1) maxRounds += 2;
           nextPayload = `[BUILD VERIFICATION FAILED — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.`;
           sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
           continue;
@@ -4004,8 +4193,9 @@ export async function runGeminiAgentLoop(
             sendEvent({ type: 'action', action: `⏭️ Reviewer unavailable (${review.findings}) — delivering without a reviewer pass.` });
           } else if (!review.approved) {
             repairRounds++;
-            // R1 F-10: see the verification-failure extension above.
-            if (round === maxRounds - 1) maxRounds++;
+            // R1 F-10: see the verification-failure extension above
+            // (R2 F-02: +2 so the repair round actually offers tools).
+            if (round === maxRounds - 1) maxRounds += 2;
             nextPayload = `[REVIEWER PASS — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n${review.findings}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.`;
             sendEvent({ type: 'action', action: `🔍 Reviewer found issues — repair round ${String(repairRounds)}...` });
             continue;
@@ -4020,6 +4210,11 @@ export async function runGeminiAgentLoop(
   // Final check when rounds ran out before the hook above could run
   // (mirrors streamOpenAICompatible): one last verification so a broken
   // build is never silently presented as done.
+  // R2 F-02: repairs are queued IN the loop now (see the OpenAI loop's
+  // note) — reaching here with unspent repair rounds means the loop
+  // exited abnormally (Stop / empty-response break), where another
+  // model round would be wrong. The note states the TRUE repair
+  // count, not the maximum.
   if (didMutateFiles && !verificationDone) {
     const previewTarget = systemOptions.sessionId
       ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
@@ -4032,7 +4227,7 @@ export async function runGeminiAgentLoop(
     }
   }
   if (didMutateFiles && !verificationDone && lastVerificationBrief) {
-    committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(MAX_REPAIR_ROUNDS)} repair rounds — ${lastVerificationBrief}]`;
+    committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} repair rounds — ${lastVerificationBrief}]`;
   }
 
   // Usage ledger (aggregate for the direct-Gemini loop). STEP 15 (b):

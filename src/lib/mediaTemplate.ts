@@ -452,9 +452,9 @@ export const SECTION_LIBRARY: SectionDef[] = [
   {
     id: 'footer',
     name: 'ফুটার (Footer)',
-    description: 'সাইটের শেষ সেকশন: নেভিগেশন, ঠিকানা ও সময়। ফোন নম্বর খালি রাখা হয়েছে — দোকানের মালিকের আসল নম্বর ছাড়া কোনো নম্বর বসাবেন না।',
+    description: 'সাইটের শেষ সেকশন: নেভিগেশন, ঠিকানা ও সময়। ফোন নম্বর খালি রাখা হয়েছে — দোকানের মালিকের আসল নম্বর ছাড়া কোনো নম্বর বসাবেন না। নেভিগেশনে শুধু হোম আছে — দোকান/সম্পর্কে লিংক যোগ করতে হলে সাইটের আসল পেজের লিংক বসান (সব কম্পোজিশনে একমাত্র নিশ্চিত পেজ index.html; অন্য পেজের লিংক বসালে সেই পেজ আছে কি না যাচাই করুন, ভাঙা লিংক রাখবেন না)।',
     html: `<footer class="border-t py-10 px-6 text-center text-slate-600">
-<nav aria-label="ফুটার মেনু" class="flex gap-4 justify-center flex-wrap"><a href="./index.html">হোম</a><a href="./index.html">দোকান</a><a href="./index.html">সম্পর্কে</a></nav>
+<nav aria-label="ফুটার মেনু" class="flex gap-4 justify-center flex-wrap"><a href="./index.html">হোম</a></nav>
 <p class="mt-4">রংপুর — প্রতিদিন সকাল ১০টা থেকে রাত ৮টা (শুক্রবার বন্ধ)</p>
 <p class="mt-1">© মেহেদীর দোকান</p>
 </footer>`,

@@ -43,27 +43,51 @@ const EXPLAIN_RE =
 const EXPLAIN_BN_RE =
   /(ব্যাখ্যা|বুঝিয়ে|বুঝিয়ে|কীভাবে কাজ করে|কিভাবে কাজ করে|কী জিনিস|কি জিনিস)/;
 
-// R1 F-01 (HIGH): BUILD_CHANGE_RE repeated the H34 unbounded-verb bug —
-// "explain what a list/test is" routed to the full 16-round agent loop
-// (proven live), and "account"/"credit"/"research"/"already" lost the
-// free local casual answer to a substring match. Two fixes, mirroring
-// TASK_VERBS: (1) English verbs are \b word-bounded, Bengali stays
-// substring (JS \b is ASCII-only); (2) the gate lists ONLY true
-// build/change verbs — the agent's workspace actions. Pure-topic /
-// general-knowledge verbs (search, find, look up, open, show, list, read,
-// count, compare, run, test, design) are NOT in this list: in an explain
-// question they are the TOPIC ("explain what a list/test/design is",
-// "explain how to read a book"), not work to do, so they must not block
-// the casual short-circuit. A bare "design a logo for me" (no explain)
-// still reaches TASK_VERBS and stays a task; "explain how to test my
-// code" still stays a task via OWN_CODE_RE.
-const BUILD_CHANGE_RE =
-  /(\b(build|make|create|fix|repair|debug|deploy|publish|write|edit|change|update|add|remove|delete|generate|improve|refactor|move|rename|copy|convert|clone|import|export|push|install|upload|download|implement|modify|upgrade|compile)\b|বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর|ঠিক\s*করো|ঠিক\s*কর|খুঁজে|খোঁজো|দেখাও|দেখান|তালিকা|খোলো|খুলো|চালাও|চালু|ডিপ্লয়|আপলোড|ডাউনলোড|যোগ\s*করো|মুছে|সরাও|পরিবর্তন|লিখো|এডিট)/i;
+// R1 F-01 (HIGH): the old BUILD_CHANGE_RE repeated the H34
+// unbounded-verb bug — "explain what a list/test is" routed to the
+// full 16-round agent loop (proven live), and "account"/"credit"/
+// "research"/"already" lost the free local casual answer to a
+// substring match. Two fixes, mirroring TASK_VERBS: (1) English verbs
+// are \b word-bounded, Bengali stays substring (JS \b is ASCII-only);
+// (2) the gate lists ONLY true build/change verbs — the agent's
+// workspace actions. Pure-topic / general-knowledge verbs (search,
+// find, look up, open, show, list, read, count, compare, run, test,
+// design) are NOT in this list: in an explain question they are the
+// TOPIC ("explain what a list/test/design is", "explain how to read a
+// book"), not work to do, so they must not block the casual
+// short-circuit. A bare "design a logo for me" (no explain) still
+// reaches TASK_VERBS and stays a task; "explain how to test my code"
+// still stays a task via OWN_CODE_RE.
+// R2 F-03: the verb list itself is gone — a bare kept verb ("copy" /
+// "move" / "update" / "add" / "build") is ALSO a topic noun, so the
+// list cannot distinguish "explain what X is" from "do X". The
+// English verb + work-object shape now lives in
+// EXPLAIN_WORK_OBJECT_RE below and the Bengali imperatives in
+// BUILD_CHANGE_BN_RE; the explain short-circuit consults those
+// instead of a bare verb list.
 
 // Asking about the user's own code/files ("explain this code", "explain my
 // file") stays a task; asking what a thing is ("explain what a function
 // is") does not — "a function" is a topic, not their code.
 const OWN_CODE_RE = /\b(this|my|that|the)\s+(code|file|script|function|component|repo)\b/i;
+
+// R2 F-03: in an explain question a BUILD_CHANGE verb is usually the
+// TOPIC ("explain what a copy / move / update / add / build is"), not
+// work — the R1 fix dropped the pure-topic verbs, but the kept verbs
+// are ordinary nouns too, so any of them still burned the full
+// 16-round loop (proven live). The explain short-circuit therefore no
+// longer lets a bare BUILD_CHANGE match block casual: it blocks only
+// when the verb acts on the user's own code (OWN_CODE_RE), on a
+// concrete work object ("explain how to build a website", "explain
+// how to copy a file" — the verb + article + object shape), or is a
+// Bengali imperative (the Bengali verbs in BUILD_CHANGE_BN_RE are
+// imperative forms, so a match there still means work). A bare topic
+// noun ("what a copy is", "the difference between copy and move",
+// "what does copy mean") returns casual.
+const EXPLAIN_WORK_OBJECT_RE =
+  /\b(build|make|create|fix|repair|debug|deploy|publish|write|edit|change|update|add|remove|delete|generate|improve|refactor|move|rename|copy|convert|clone|import|export|push|install|upload|download|implement|modify|upgrade|compile)\b\s+(a\s+|an\s+|the\s+|my\s+|this\s+|that\s+|these\s+|those\s+)?(website|web\s*site|web\s*app|app|page|site|code|file|script|function|component|repo|project|feature|bug|shop|store|dashboard|landing|game|database|api|endpoint|button|form|layout|post|blog|image|folder|branch|package|library|server|domain|menu|section|header|footer|cart|checkout|theme|style|css|html)s?\b/i;
+const BUILD_CHANGE_BN_RE =
+  /(বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর|ঠিক\s*করো|ঠিক\s*কর|খুঁজে|খোঁজো|দেখাও|দেখান|তালিকা|খোলো|খুলো|চালাও|চালু|ডিপ্লয়|আপলোড|ডাউনলোড|যোগ\s*করো|মুছে|সরাও|পরিবর্তন|লিখো|এডিট)/;
 
 const GREETING_RE =
   /^(hi+|hello+|hey+|helo+|yo+|hola|salam|assalamu\s*alaikum|nomoshkar|namaste|good\s*(morning|afternoon|evening|night)|thanks?|thank\s*you|thx|ok|okay|bye|goodbye|হাই|হ্যালো|হেলো|সালাম|আসসালামু\s*আলাইকুম|নমস্কার|কেমন\s*আছো|কেমন\s*আছেন|কি\s*খবর|কী\s*খবর|ভালো\s*আছো|ধন্যবাদ|শুভ\s*(সকাল|দুপুর|সন্ধ্যা|রাত্রি)|ঠিক\s*আছে|ওকে)$/i;
@@ -137,10 +161,13 @@ export function classifyIntentLocal(prompt: string, history: HistoryTurn[] = [])
   if (CURRENT_RE.test(trimmed) && !isGreetingPhrase) return 'task';
   // STEP 7 (P1/F4): pure explanation questions get one direct cheap-model
   // answer (casual path) — no tools, no agent loop. Checked BEFORE the
-  // task-verb test, but only when no build/change verb and no request about
-  // the user's own code/files is present, so "explain how to build a
-  // website" / "explain and fix this code" still stay tasks.
-  if ((EXPLAIN_RE.test(trimmed) || EXPLAIN_BN_RE.test(trimmed)) && !BUILD_CHANGE_RE.test(trimmed) && !OWN_CODE_RE.test(trimmed)) return 'casual';
+  // task-verb test, but only when the question is not about the user's
+  // own code/files and no build/change verb acts on a work object, so
+  // "explain how to build a website" / "explain and fix this code"
+  // still stay tasks. R2 F-03: a bare BUILD_CHANGE verb no longer
+  // blocks casual — it is the topic ("explain what a copy is"), not
+  // work (see EXPLAIN_WORK_OBJECT_RE).
+  if ((EXPLAIN_RE.test(trimmed) || EXPLAIN_BN_RE.test(trimmed)) && !OWN_CODE_RE.test(trimmed) && !EXPLAIN_WORK_OBJECT_RE.test(trimmed) && !BUILD_CHANGE_BN_RE.test(trimmed)) return 'casual';
   if (TASK_VERBS.test(trimmed)) return 'task';
 
   // H33 (round-2): "ok" / "ঠিক আছে" / "ওকে" mid-build was answered as
