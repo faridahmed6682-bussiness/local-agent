@@ -205,12 +205,31 @@ export function sanitizeDeployServiceKeyPart(value: string): string {
   return (value || '').replace(/[^a-zA-Z0-9_-]/g, '_');
 }
 
+/** Render service name for a deploy (R2 S02 M-R2-3): owner-qualified
+ * (`<owner>-<repo>`, branch suffix as before), because Render service
+ * names must be unique per workspace and the old repo-only name made
+ * `alice/shop` and `bob/shop` collide — the second deploy 409d after
+ * the push, with "rename the repo" as the only recovery.
+ * `legacyName` is the old repo-only name: re-attach tries the qualified
+ * name first and the legacy name second, so services created before
+ * this change still re-attach. Already-stored serviceIds are unaffected
+ * — records are keyed by (pairing, repo, branch), never by the service
+ * name, so renaming what a NEW service is called cannot break a stored
+ * record's lookup. */
+export function deriveRenderServiceNames(owner: string, repoName: string, branch: string): { name: string; legacyName: string } {
+  const clean = (v: string) => v.replace(/[^a-zA-Z0-9-]/g, '-');
+  const repoPart = clean(repoName);
+  const branchPart = branch === 'main' ? '' : `-${clean(branch)}`;
+  const legacyName = `${repoPart}${branchPart}`;
+  const ownerPart = clean(owner);
+  return { name: ownerPart ? `${ownerPart}-${legacyName}` : legacyName, legacyName };
+}
+
 /** Doc key for a (pairing, repo, branch) record (S18-H6): the pairing
  * segment comes first, so two pairings deploying the same repo get
  * different records — one can never trigger the other's stored Render
  * service. Records written before pairing segments existed use the old
- * key (no pairing segment) and belong to the legacy owner. */
-export function deployServiceDocKey(repo: string, branch: string, pairingId?: string | null): string {
+ * key (no pairing segment) and belong to the legacy owner. */export function deployServiceDocKey(repo: string, branch: string, pairingId?: string | null): string {
   // R1 S02 M2: "owner/repo/extra" must be rejected, not silently
   // truncated to "owner/repo" (the old split('/', 2) did exactly that).
   if (repo.split('/').length > 2) throw new Error(`Invalid repository name: "${repo}" — use owner/repo.`);
@@ -320,7 +339,11 @@ export async function getDeployServiceRecord(repo: string, branch: string, pairi
           if (isDeployServiceRecord(data)) return data;
         }
       }
-      return null;
+      // R2 S02 M-R2-2: a successful Firestore read that finds NO doc
+      // must NOT return null yet — the record may live only in the
+      // local file (written there during a Firestore outage by the
+      // store fallback, exactly the R1 M1 scenario). Fall through to
+      // the file read below instead.
     } catch (err) {
       // R1 S02 M1: reads must fall back to the local file exactly like
       // writes do — a transient Firestore failure used to return null
@@ -329,12 +352,32 @@ export async function getDeployServiceRecord(repo: string, branch: string, pairi
     }
   }
   const records = await readDeployServicesFile();
-  if (key in records && recordVisibleTo(records[key], pairingId)) return records[key];
+  if (key in records && recordVisibleTo(records[key], pairingId)) {
+    await restoreFileRecordToFirestore(handle, records[key]);
+    return records[key];
+  }
   if ((pairingId ?? null) === null) {
     const legacyKey = legacyDeployServiceDocKey(repo, branch);
-    if (legacyKey in records) return records[legacyKey];
+    if (legacyKey in records) {
+      await restoreFileRecordToFirestore(handle, records[legacyKey]);
+      return records[legacyKey];
+    }
   }
   return null;
+}
+
+/** Best-effort reconvergence (R2 S02 M-R2-2): a record found only in
+ * the local file is written back to Firestore so the two stores agree
+ * again and the next read finds it there. A failed write is swallowed
+ * — the file record is the answer either way, and a read must never
+ * fail because the reconvergence write did. */
+async function restoreFileRecordToFirestore(handle: CloudHandle | null, record: DeployServiceRecord): Promise<void> {
+  if (!handle) return;
+  try {
+    await deployServiceDocRef(handle.db, handle.uid, deployServiceDocKey(record.repo, record.branch, record.pairingId ?? null)).set({ ...record });
+  } catch {
+    // The file stays the source of truth; the next read retries.
+  }
 }
 
 /** True when a stored record may be shown to this caller: the record's
@@ -407,7 +450,10 @@ export async function findDeployServiceRecordForRepo(repo: string, pairingId?: s
         const data: unknown = doc.data();
         if (isDeployServiceRecord(data) && data.repo === wanted && recordVisibleTo(data, pairingId)) return data;
       }
-      return null;
+      // R2 S02 M-R2-2: same hole as getDeployServiceRecord above — a
+      // Firestore scan that finds no match must NOT return null yet;
+      // the record may live only in the local file. Fall through to
+      // the file scan below.
     } catch (err) {
       // R1 S02 M1: same file fallback as getDeployServiceRecord above.
       console.error('[deploy] Failed to list deploy service records from Firestore; falling back to local file:', err);
@@ -415,7 +461,10 @@ export async function findDeployServiceRecordForRepo(repo: string, pairingId?: s
   }
   const records = await readDeployServicesFile();
   for (const record of Object.values(records)) {
-    if (record.repo === wanted && recordVisibleTo(record, pairingId)) return record;
+    if (record.repo === wanted && recordVisibleTo(record, pairingId)) {
+      await restoreFileRecordToFirestore(handle, record);
+      return record;
+    }
   }
   return null;
 }
@@ -588,10 +637,13 @@ export function startDeploy(opts: {
         let serviceId: string | null = record ? record.serviceId : null;
         let deployId: string | undefined;
         let serviceUrl: string | undefined = record?.serviceUrl;
-        const serviceName =
-          branch === 'main'
-            ? repoName.replace(/[^a-zA-Z0-9-]/g, '-')
-            : `${repoName.replace(/[^a-zA-Z0-9-]/g, '-')}-${branch.replace(/[^a-zA-Z0-9-]/g, '-')}`;
+        // R2 S02 M-R2-3: the service name is owner-qualified
+        // (`<owner>-<repo>`) so two owners deploying a same-named repo
+        // never collide on Render. The owner comes from the PUSHED repo
+        // URL (the connected account for a bare repo name), never the
+        // raw dialog input.
+        const [serviceOwner] = repoFull.split('/');
+        const { name: serviceName, legacyName } = deriveRenderServiceNames(serviceOwner || '', repoName, branch);
         if (serviceId) {
           // R2-H10: verify the stored service still exists before
           // reusing it — a service deleted on the dashboard used to be
@@ -614,7 +666,10 @@ export function startDeploy(opts: {
           // by a redeploy). Creating again would leave a duplicate.
           // R1 S02 H1: pass the pushed repo URL + branch — re-attach
           // matches by name + repo + branch, never by name alone.
-          const reattached = await findRenderServiceByName(apiKey, serviceName, { repoUrl: push.repoUrl, branch });
+          // R2 S02 M-R2-3: try the qualified name first, then the
+          // legacy repo-only name, so services created before
+          // owner-qualification still re-attach.
+          const reattached = await findRenderServiceByName(apiKey, [serviceName, legacyName], { repoUrl: push.repoUrl, branch });
           if (reattached) {
             serviceId = reattached.id;
             serviceUrl = reattached.url || serviceUrl;
