@@ -12,7 +12,9 @@
 //
 //   H2  spawning daemons past the running cap is refused (no new child
 //       process appears) and a daemon that never finishes is killed by
-//       the runtime TTL; the OS child count stays at the cap.
+//       the runtime TTL; the OS child count stays at the cap. R4 F-05:
+//       the per-pairing share (4) binds before the global cap (8), and
+//       a second pairing still fills the remaining global slots.
 //   H3  200 concurrent recordTurnUsage calls lose no rows on disk and
 //       emit no ENOENT.
 //   M1  the streaming ZIP writer round-trips through AdmZip (CRC-checked)
@@ -101,15 +103,17 @@ const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms
  * running slot for the next section's cap test). */
 async function killAllDaemons(
   manageBackgroundTask: (action: 'list' | 'status' | 'kill' | 'send_input', taskId?: string, input?: string, ownerKey?: string) => unknown,
-  listBackgroundTasks: () => Array<{ id: string; status: string }>,
-  runningBackgroundTaskCount: () => number,
+  listBackgroundTasks: (ownerKey?: string) => Array<{ id: string; status: string }>,
+  runningBackgroundTaskCount: (ownerKey?: string) => number,
   pruneFinishedBackgroundTasks: (now?: number) => number,
   ttlMs: number,
+  ownerKey?: string,
 ): Promise<void> {
-  for (const t of listBackgroundTasks()) {
-    if (t.status === 'running') manageBackgroundTask('kill', t.id);
+  const owner = ownerKey ?? 'legacy';
+  for (const t of listBackgroundTasks(owner)) {
+    if (t.status === 'running') manageBackgroundTask('kill', t.id, undefined, owner);
   }
-  await waitFor(() => runningBackgroundTaskCount() === 0, 15000, 'daemons to die');
+  await waitFor(() => runningBackgroundTaskCount(owner) === 0, 15000, 'daemons to die');
   pruneFinishedBackgroundTasks(Date.now() + ttlMs + 1000);
 }
 
@@ -124,30 +128,41 @@ const {
   runningBackgroundTaskCount,
   setBackgroundTaskTimeoutsForTests,
   BACKGROUND_TASK_MAX_RUNNING,
+  BACKGROUND_TASK_MAX_RUNNING_PER_PAIRING,
   BACKGROUND_TASK_MAX_TASKS,
   BACKGROUND_TASK_TTL_MS,
 } = await import('../geminiService.ts');
 
-async function spawnDaemon(cmd: string): Promise<Record<string, unknown>> {
-  return (await executeServerTool('run_command', { CommandLine: cmd, IsDaemon: true })) as Record<string, unknown>;
+async function spawnDaemon(cmd: string, pairingId?: string): Promise<Record<string, unknown>> {
+  return (await executeServerTool('run_command', { CommandLine: cmd, IsDaemon: true }, undefined, pairingId ? { pairingId } : undefined)) as Record<string, unknown>;
 }
 
-await check('H2 spawning past the running cap is refused and spawns no child', async () => {
+await check('H2 spawning past the running cap is refused and spawns no child (R4 F-05: per-pairing share)', async () => {
   try {
-    const accepted: string[] = [];
-    const refused: unknown[] = [];
-    for (let i = 0; i < BACKGROUND_TASK_MAX_RUNNING + 4; i++) {
+    // R4 F-05: one pairing holds at most BACKGROUND_TASK_MAX_RUNNING_PER_PAIRING
+    // slots — the legacy pairing is refused past 4 even though the global
+    // cap (8) is not reached, and the refusal names the per-browser limit.
+    const acceptedLegacy: string[] = [];
+    const refusedLegacy: unknown[] = [];
+    for (let i = 0; i < BACKGROUND_TASK_MAX_RUNNING_PER_PAIRING + 1; i++) {
       const res = await spawnDaemon('sleep 120');
-      if (res.status === 'running_in_background') accepted.push(String(res.taskId));
-      else refused.push(res);
+      if (res.status === 'running_in_background') acceptedLegacy.push(String(res.taskId));
+      else refusedLegacy.push(res);
     }
-    assert.strictEqual(accepted.length, BACKGROUND_TASK_MAX_RUNNING, `expected ${String(BACKGROUND_TASK_MAX_RUNNING)} accepted, got ${String(accepted.length)}`);
-    assert.strictEqual(refused.length, 4, `expected 4 refusals, got ${String(refused.length)}`);
-    for (const r of refused) {
+    assert.strictEqual(acceptedLegacy.length, BACKGROUND_TASK_MAX_RUNNING_PER_PAIRING, `expected ${String(BACKGROUND_TASK_MAX_RUNNING_PER_PAIRING)} accepted, got ${String(acceptedLegacy.length)}`);
+    assert.strictEqual(refusedLegacy.length, 1, `expected 1 refusal, got ${String(refusedLegacy.length)}`);
+    for (const r of refusedLegacy) {
       const errText = (r as { error?: unknown }).error;
-      assert.ok(typeof errText === 'string' && errText.includes('Too many background tasks'),
-        `refusal must name the cap, got: ${JSON.stringify(r)}`);
+      assert.ok(typeof errText === 'string' && errText.includes('Too many background tasks') && errText.includes('per browser'),
+        `refusal must name the per-browser cap, got: ${JSON.stringify(r)}`);
     }
+    // A second pairing is not starved: it fills the remaining global slots.
+    const acceptedB: string[] = [];
+    for (let i = 0; i < BACKGROUND_TASK_MAX_RUNNING_PER_PAIRING; i++) {
+      const res = await spawnDaemon('sleep 120', 'r3-pair-b');
+      if (res.status === 'running_in_background') acceptedB.push(String(res.taskId));
+    }
+    assert.strictEqual(acceptedB.length, BACKGROUND_TASK_MAX_RUNNING_PER_PAIRING, `pairing B should spawn ${String(BACKGROUND_TASK_MAX_RUNNING_PER_PAIRING)}, got ${String(acceptedB.length)}`);
     assert.strictEqual(runningBackgroundTaskCount(), BACKGROUND_TASK_MAX_RUNNING, 'running count exceeds the cap');
     assert.ok(listBackgroundTasks().length <= BACKGROUND_TASK_MAX_TASKS, 'task map exceeds the record cap');
     // OS-level proof: the test process must have exactly the cap's worth
@@ -161,6 +176,7 @@ await check('H2 spawning past the running cap is refused and spawns no child', a
     // Always clean up — a failed assertion above must not leave 8
     // `sleep 120` daemons holding running slots for the next section.
     await killAllDaemons(manageBackgroundTask, listBackgroundTasks, runningBackgroundTaskCount, pruneFinishedBackgroundTasks, BACKGROUND_TASK_TTL_MS);
+    await killAllDaemons(manageBackgroundTask, listBackgroundTasks, runningBackgroundTaskCount, pruneFinishedBackgroundTasks, BACKGROUND_TASK_TTL_MS, 'r3-pair-b');
   }
   assert.strictEqual(runningBackgroundTaskCount(), 0, 'daemons still running after cleanup kill');
 });

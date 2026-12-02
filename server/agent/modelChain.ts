@@ -303,6 +303,11 @@ const catalog = new Map<string, DiscoveredModel>();
 let catalogFetchedAt: number | null = null;
 let catalogSources: string[] = [];
 const usage = new Map<string, ModelUsage>();
+/** R4 F-01/M-2: ids admitted to the usage map while uncatalogued
+ * (at most MODEL_USAGE_MAX_UNCATALOGUED) — the visibility budget.
+ * A key is dropped when its map entry is evicted or the id enters
+ * the catalog (see resolveUncataloguedModelKey). */
+const uncataloguedUsageKeys = new Set<string>();
 
 /** R4 MEMORY F-01 / S04 M-2: the model-usage map is bounded. A distinct
  * entry used to be created per distinct client-supplied model string,
@@ -322,25 +327,39 @@ export const MODEL_USAGE_UNKNOWN_BUCKET = 'unknown';
  * catalog ids and `auto:*` pseudo-models keep their own key; an
  * uncatalogued id keeps its own key while fewer than
  * MODEL_USAGE_MAX_UNCATALOGUED distinct uncatalogued ids are already
- * tracked (and while it is already tracked), and collapses into the
- * shared 'unknown' bucket beyond that. `isKnown` is the catalog
- * predicate (catalog.has in modelChain, a Set lookup in the router);
- * `existingKeys` is the map's current keys. Pure — no map is mutated. */
+ * admitted (tracked in `admittedUncatalogued`, one set per map), and
+ * collapses into the shared 'unknown' bucket beyond that. Only ids
+ * admitted WHILE uncatalogued consume the budget — an entry that was
+ * once in the catalog but has since been pruned from it does not, so
+ * catalog turnover can never hide a new uncatalogued model. An id that
+ * enters the catalog drops out of the admitted set. `admit=false`
+ * (peek reads) never admits a new id. Callers must delete a key from
+ * the admitted set when its map entry is evicted. */
 export function resolveUncataloguedModelKey(
   id: string,
   isKnown: (candidate: string) => boolean,
-  existingKeys: Iterable<string>,
+  admittedUncatalogued: Set<string>,
+  admit = true,
 ): string {
   if (!id) return MODEL_USAGE_UNKNOWN_BUCKET;
   if (id.startsWith('auto:')) return id;
-  if (isKnown(id)) return id;
-  if (id === MODEL_USAGE_UNKNOWN_BUCKET) return MODEL_USAGE_UNKNOWN_BUCKET;
-  let uncatalogued = 0;
-  for (const k of existingKeys) {
-    if (k === id) return id; // already tracked under its own key
-    if (k !== MODEL_USAGE_UNKNOWN_BUCKET && !k.startsWith('auto:') && !isKnown(k)) uncatalogued++;
+  if (isKnown(id)) {
+    admittedUncatalogued.delete(id);
+    return id;
   }
-  return uncatalogued < MODEL_USAGE_MAX_UNCATALOGUED ? id : MODEL_USAGE_UNKNOWN_BUCKET;
+  if (id === MODEL_USAGE_UNKNOWN_BUCKET) return MODEL_USAGE_UNKNOWN_BUCKET;
+  if (admittedUncatalogued.has(id)) return id;
+  if (!admit) return MODEL_USAGE_UNKNOWN_BUCKET;
+  // Drop admissions for ids that have since entered the catalog, so a
+  // stale admission never holds budget (cheap: the set holds <=100 ids).
+  for (const k of [...admittedUncatalogued]) {
+    if (isKnown(k)) admittedUncatalogued.delete(k);
+  }
+  if (admittedUncatalogued.size < MODEL_USAGE_MAX_UNCATALOGUED) {
+    admittedUncatalogued.add(id);
+    return id;
+  }
+  return MODEL_USAGE_UNKNOWN_BUCKET;
 }
 
 /** Test-only: replace the catalog with the given ids (source 'test'),
@@ -382,7 +401,7 @@ function getUsage(id: string): ModelUsage {
   // uncatalogued (junk) entries, then the 'unknown' bucket, and only
   // as a last resort a catalog entry — a junk flood must never push
   // live models (and their 404 parks / cooldowns) out of the map.
-  const key = resolveUncataloguedModelKey(id, (candidate) => catalog.has(candidate), usage.keys());
+  const key = resolveUncataloguedModelKey(id, (candidate) => catalog.has(candidate), uncataloguedUsageKeys);
   const u = usage.get(key);
   const day = todayKey();
   if (!u || u.dayKey !== day) {
@@ -401,7 +420,10 @@ function getUsage(id: string): ModelUsage {
         const oldest = usage.keys().next().value;
         if (oldest !== undefined && oldest !== key) victim = oldest;
       }
-      if (victim !== undefined) usage.delete(victim);
+      if (victim !== undefined) {
+        usage.delete(victim);
+        uncataloguedUsageKeys.delete(victim);
+      }
     }
     usage.set(key, fresh);
     return fresh;
@@ -416,7 +438,7 @@ function getUsage(id: string): ModelUsage {
  * model's 404 park) before reading it. A missing entry reads as a
  * fresh, healthy record without being stored. */
 function peekUsage(id: string): ModelUsage {
-  const key = resolveUncataloguedModelKey(id, (candidate) => catalog.has(candidate), usage.keys());
+  const key = resolveUncataloguedModelKey(id, (candidate) => catalog.has(candidate), uncataloguedUsageKeys, false);
   return usage.get(key) ?? { dayKey: todayKey(), dayCount: 0, minuteStamps: [], cooldownUntil: 0, dead: false };
 }
 
