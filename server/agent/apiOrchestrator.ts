@@ -5,7 +5,7 @@ import { serverTools, executeServerTool, isRecord, strField, CORE_TOOL_NAMES, fi
 import { matchSkillsForPrompt } from "./skillsRegistry.ts";
 import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage, type SystemInstructionOptions } from "./websiteDeployer.ts";
 import { routeTurnModel, turnReasoningEffort, classifyTask, pickPlanningEffort, planningChain, cheapChain, codingChain, chatOnce, chatChain, type PlanningEffort } from "./llmClient.ts";
-import { getRouterApiKey, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE } from "../router/keys.ts";
+import { getRouterApiKey, isRouterKeyVisibleTo, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE } from "../router/keys.ts";
 import { decideIntent, getCasualSystem, TASK_VERBS, isMidTaskConfirmation } from "./intentGate.ts";
 import { loadPerChatMemory, buildPerChatMemoryBlock, recordChatTurn } from "./perChatMemory.ts";
 import { buildBasePrompt, loadPersona } from "./persona.ts";
@@ -875,8 +875,12 @@ export async function rehydrateKeyStats(keys: KeyConfig[]): Promise<void> {
 // .secrets.json behind for the next load to discard.
 async function writeSecretsAtomic(toSave: KeyConfig[]): Promise<void> {
   const tmp = `${SECRETS_FILE}.tmp-${String(process.pid)}`;
-  await fs.writeFile(tmp, JSON.stringify(toSave, null, 2), 'utf-8');
+  // R2 S01 L-1: .secrets.json holds plaintext API keys — write it 0600
+  // (and tighten a pre-existing 0644 file), like the GitHub token file
+  // and the server token file.
+  await fs.writeFile(tmp, JSON.stringify(toSave, null, 2), { encoding: 'utf-8', mode: 0o600 });
   await fs.rename(tmp, SECRETS_FILE);
+  await fs.chmod(SECRETS_FILE, 0o600).catch(() => {});
 }
 
 // D5: saves are serialised through one in-process promise chain — two
@@ -4308,7 +4312,9 @@ export async function handleOrchestratedChat(
         // rebuild. The live_browser event tells the frontend to switch to
         // the Browser tab (same event the agent loop emits for browser_*
         // tools). The reply is a short confirmation in the user's language.
-        const browserExecCtx: ToolExecutionContext = { sessionId };
+        // R2 S01 H-1: thread the pairing — a direct browser open is still
+        // a turn for this caller, and its tools must enforce ownership.
+        const browserExecCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? null };
         const browserResult: unknown = await executeServerTool('browser_goto', direct.args, (a) => { sendEvent({ type: 'action', action: a }); }, browserExecCtx);
         const isBn = /[\u0980-\u09FF]/.test(initialLastMessage);
         const targetUrl = strField(direct.args, 'url') || '';
@@ -4325,13 +4331,15 @@ export async function handleOrchestratedChat(
             : `✅ Opened in the Browser tab: ${targetUrl}`;
         }
       } else {
-        const cached = await getCachedToolResult(direct.tool, direct.args);
+        const cached = await getCachedToolResult(direct.tool, direct.args, ownerKeyForPairing(req.pairingId ?? null));
         if (cached.hit) {
           servedFromCache = true;
           resultText = formatDirectResult(direct.tool, cached.result);
         } else {
-          const result = await executeServerTool(direct.tool, direct.args, (a) => { sendEvent({ type: 'action', action: a }); }, { sessionId });
-          await setCachedToolResult(direct.tool, direct.args, result);
+          // R2 S01 H-1: thread the pairing — a direct tool call runs for
+          // this caller, so its file tools must enforce ownership.
+          const result = await executeServerTool(direct.tool, direct.args, (a) => { sendEvent({ type: 'action', action: a }); }, { sessionId, pairingId: req.pairingId ?? null });
+          await setCachedToolResult(direct.tool, direct.args, result, ownerKeyForPairing(req.pairingId ?? null));
           resultText = formatDirectResult(direct.tool, result);
         }
       }
@@ -4735,7 +4743,19 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   }
 
   // Merge user keys with any server-persisted secrets
-  const diskSecrets = await loadSecrets();
+  // R2 S01 M-7: a chat turn draws ONLY from the caller's own secrets-pool
+  // keys + the server-wide env keys (same visibility rule as GET
+  // /api/secrets). Before this, a second pairing's turns burned the
+  // owner's keys and quota — and could park them with 429s. Keys the
+  // client sent with the request (userKeys) are the caller's own by
+  // construction and are merged unfiltered below. Env keys stay shared
+  // by design (the operator's env lists); the /v1 router pool has no
+  // pairing dimension (shared ROUTER_API_KEY auth) and stays shared —
+  // see listRouterKeys' ownerKey option.
+  const turnOwnerKey = ownerKeyForPairing(req.pairingId ?? null);
+  const diskSecrets = (await loadSecrets()).filter((k) =>
+    isRouterKeyVisibleTo({ id: k.id, source: 'secrets', addedBy: k.addedBy ?? null }, turnOwnerKey),
+  );
   const allKeysMap = new Map<string, KeyConfig>();
   for (const k of diskSecrets) {
     k.model = normalizeModelName(k.provider, k.model);
