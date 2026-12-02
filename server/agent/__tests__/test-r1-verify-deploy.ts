@@ -133,11 +133,11 @@ const sseTextRound = [
 {
   const origFetch = globalThis.fetch;
   let calls = 0;
-  (globalThis as { fetch: typeof fetch }).fetch = (async () =>
-    new Response(calls++ === 0 ? sseToolRound : sseTextRound, {
+  (globalThis as { fetch: typeof fetch }).fetch = (() =>
+    Promise.resolve(new Response(calls++ === 0 ? sseToolRound : sseTextRound, {
       status: 200,
       headers: { 'Content-Type': 'text/event-stream' },
-    })) as typeof fetch;
+    })));
   const ledger = newTurnUsage('r1-f02');
   try {
     const text = await streamOpenAICompatible(
@@ -183,6 +183,7 @@ const sseTextRound = [
   const stubClient = (text: string | null, throws = false): unknown => ({
     models: {
       generateContent: async () => {
+        await Promise.resolve();
         if (throws) throw new Error('network down');
         return { text, usageMetadata: { promptTokenCount: 40, candidatesTokenCount: 6 } };
       },
@@ -275,6 +276,7 @@ async function driveGeminiLoop(reviewText: string): Promise<{ chatRounds: number
     chats: { create: () => fakeChat },
     models: {
       generateContent: async () => {
+        await Promise.resolve();
         reviewCalls++;
         return { text: reviewText, usageMetadata: { promptTokenCount: 40, candidatesTokenCount: 6 } };
       },
@@ -283,7 +285,7 @@ async function driveGeminiLoop(reviewText: string): Promise<{ chatRounds: number
   const ledger = newTurnUsage('r1-gemini');
   try {
     const text = await runGeminiAgentLoop(
-      fakeClient as never,
+      fakeClient,
       'fake-model-r1',
       'general',
       { sessionId: GEMINI_SESSION, isFirstBuildOfSession: true },
@@ -305,13 +307,13 @@ async function driveGeminiLoop(reviewText: string): Promise<{ chatRounds: number
 await check('F-03: Gemini loop runs the reviewer on a first build (findings -> repair round)', async () => {
   const { chatRounds, reviewCalls, text } = await driveGeminiLoop('The hero heading is missing.');
   assert.equal(reviewCalls, 1, 'reviewer pass ran once');
-  assert.equal(chatRounds, 4, `plan + write + text + repair round, got ${chatRounds}`);
+  assert.equal(chatRounds, 4, `plan + write + text + repair round, got ${String(chatRounds)}`);
   assert.ok(text.includes('Fixed the hero heading.'), 'repair round text kept');
 });
 await check('F-03: Gemini loop reviewer APPROVED ends the turn (no repair round)', async () => {
   const { chatRounds, reviewCalls, text } = await driveGeminiLoop('APPROVED');
   assert.equal(reviewCalls, 1, 'reviewer pass ran once');
-  assert.equal(chatRounds, 3, `plan + write + text, no repair round, got ${chatRounds}`);
+  assert.equal(chatRounds, 3, `plan + write + text, no repair round, got ${String(chatRounds)}`);
   assert.ok(text.includes('The page is built.'), text.slice(0, 200));
 });
 await check('F-03: Gemini loop reviewer pass is metered in the ledger', async () => {
@@ -396,7 +398,7 @@ await check('F-03: Gemini loop reviewer pass is metered in the ledger', async ()
       }) as VerifyRes;
       await check(`S06 F-02: real ${name} template files pass checkAllPages as-is`, () => {
         assert.equal(res.ok, true, `verify failed: ${JSON.stringify(res.pages)}`);
-        assert.ok(res.pages.length >= 4, `expected >= 4 pages, got ${res.pages.length}`);
+        assert.ok(res.pages.length >= 4, `expected >= 4 pages, got ${String(res.pages.length)}`);
         assert.ok(res.pages.every((p) => p.ok), 'every page ok');
       });
     } finally {
@@ -413,8 +415,8 @@ await check('S02 H1: normalizeRepoRef unifies URL/SSH/bare forms', () => {
   assert.equal(normalizeRepoRef('alice/shop'), 'alice/shop');
 });
 {
-  const listFetch = (services: unknown[]) => (async () =>
-    new Response(JSON.stringify(services.map((s) => ({ service: s }))), { status: 200 })) as typeof fetch;
+  const listFetch = (services: unknown[]): typeof fetch => (() =>
+    Promise.resolve(new Response(JSON.stringify(services.map((s) => ({ service: s }))), { status: 200 })));
   await check('S02 H1: same-name service from ANOTHER repo is NOT re-attached', async () => {
     const r = await findRenderServiceByName('k', 'my-shop', { repoUrl: 'https://github.com/alice/my-shop', branch: 'main' },
       listFetch([{ id: 'srv-other', name: 'my-shop', type: 'static_site', repo: 'https://github.com/bob/my-shop', branch: 'main' }]));
@@ -450,7 +452,7 @@ await check('S02 M2: startDeploy rejects owner/repo/extra as an error job', asyn
     await new Promise((r) => setTimeout(r, 50));
     done = getDeployJob(job.id);
   }
-  assert.equal(done?.stage, 'error', `stage: ${done?.stage}`);
+  assert.equal(done?.stage, 'error', `stage: ${String(done?.stage)}`);
   assert.ok((done?.error || '').includes('Invalid repository name'), done?.error);
 });
 
@@ -480,8 +482,8 @@ await check('F-05: isFrontendBuildPrompt / skillNameFromArgs helpers', () => {
     '',
   ].join('\n');
   let calls = 0;
-  (globalThis as { fetch: typeof fetch }).fetch = (async () =>
-    new Response(calls++ === 0 ? sseWrite : sseDone, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })) as typeof fetch;
+  (globalThis as { fetch: typeof fetch }).fetch = (() =>
+    Promise.resolve(new Response(calls++ === 0 ? sseWrite : sseDone, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })));
   events.length = 0;
   try {
     await streamOpenAICompatible(
@@ -491,7 +493,7 @@ await check('F-05: isFrontendBuildPrompt / skillNameFromArgs helpers', () => {
       undefined, true, undefined, newTurnUsage('r1-f05'), newTurnCheckpoint(),
     );
     await check('F-05: front-end write before read_skill(frontend-design) is refused', () => {
-      assert.ok(events.some((e) => typeof e === 'object' && e !== null && String((e as { action?: string }).action || '').includes('Plan-first')),
+      assert.ok(events.some((e) => typeof e === 'object' && e !== null && ((e as { action?: string }).action || '').includes('Plan-first')),
         `no Plan-first event in ${JSON.stringify(events).slice(0, 500)}`);
       assert.ok(!fs.existsSync(path.join(tmpDir, 'projects', 'r1-f05', 'index.html')), 'blocked write created no file');
     });
@@ -540,7 +542,7 @@ await check('F-05: isFrontendBuildPrompt / skillNameFromArgs helpers', () => {
 }
 
 if (failures.length > 0) {
-  console.log(`test-r1-verify-deploy: ${failures.length} FAILURE(S)`);
+  console.log(`test-r1-verify-deploy: ${String(failures.length)} FAILURE(S)`);
   for (const f of failures) console.log(`  - ${f}`);
   process.exit(1);
 }

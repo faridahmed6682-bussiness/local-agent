@@ -2921,7 +2921,7 @@ export async function streamOpenAICompatible(
   if (teamEnabled) {
     sendEvent({ type: 'agent_status', agent: 'planner', status: 'working' });
   }
-  let planCompleted = false;
+  let planCompleted: boolean = false;
   let verificationDone = false;
   let reviewed = false;
   // STEP 8 (P1): sticky for the turn — set the first time verification
@@ -2938,12 +2938,17 @@ export async function streamOpenAICompatible(
   // R1 F-05: record a plan step AND which skill was read (a real,
   // non-empty read_skill result only — a 'list' or an error counts for
   // neither). Called after every tool execution in both loops.
-  const notePlanTool = (toolName: string, args: Record<string, unknown>, toolResult: Record<string, unknown>): void => {
-    if (PLAN_TOOLS.has(toolName) && isRealPlanResult(toolName, toolResult)) planCompleted = true;
+  const notePlanTool = (toolName: string, args: Record<string, unknown>, toolResult: Record<string, unknown>): boolean => {
+    // Returns whether this call completed the plan; the call sites
+    // assign planCompleted in the loop body so the type checker can see
+    // the assignment (an assignment only inside this closure narrows
+    // planCompleted to false at the team-status check, a false positive).
+    const completedPlan = PLAN_TOOLS.has(toolName) && isRealPlanResult(toolName, toolResult);
     if (toolName === 'read_skill' && isRealPlanResult(toolName, toolResult)) {
       const skillName = skillNameFromArgs(args);
       if (skillName) skillsRead.add(skillName);
     }
+    return completedPlan;
   };
   // R1 F-05: why the first write is still blocked, or null when the
   // gate passes. The old gate accepted ANY plan tool, so a build that
@@ -3377,7 +3382,7 @@ The server will execute it immediately and send back the result so you can conti
         const toolResult = await executeToolWithLiveEvents(toolName, parsedArgs, sendEvent, execCtx);
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
-        notePlanTool(toolName, parsedArgs, toolResult);
+        if (notePlanTool(toolName, parsedArgs, toolResult)) planCompleted = true;
         if (FILE_WRITE_TOOL_NAMES.has(toolName)) {
           didMutateFiles = true;
           verificationDone = false;
@@ -3411,7 +3416,7 @@ The server will execute it immediately and send back the result so you can conti
         const toolResult = await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
-        notePlanTool(tc.name, tc.args, toolResult);
+        if (notePlanTool(tc.name, tc.args, toolResult)) planCompleted = true;
         if (FILE_WRITE_TOOL_NAMES.has(tc.name)) {
           didMutateFiles = true;
           verificationDone = false;
@@ -3660,7 +3665,7 @@ export async function runGeminiAgentLoop(
   // H3: plan-first + verify-then-fix state, mirroring streamOpenAICompatible.
   // planCompleted tracks whether a plan step ran this turn; verificationDone
   // / repairRounds / lastVerificationBrief drive the repair loop below.
-  let planCompleted = false;
+  let planCompleted: boolean = false;
   let verificationDone = false;
   let repairRounds = 0;
   let lastVerificationBrief = '';
@@ -3676,12 +3681,17 @@ export async function runGeminiAgentLoop(
   // loop's notePlanTool / planBlockReason — same shape here).
   const skillsRead = new Set<string>();
   const frontendBuild = isFrontendBuildPrompt(rawUserPrompt);
-  const notePlanTool = (toolName: string, args: Record<string, unknown>, toolResult: Record<string, unknown>): void => {
-    if (PLAN_TOOLS.has(toolName) && isRealPlanResult(toolName, toolResult)) planCompleted = true;
+  const notePlanTool = (toolName: string, args: Record<string, unknown>, toolResult: Record<string, unknown>): boolean => {
+    // Returns whether this call completed the plan; the call sites
+    // assign planCompleted in the loop body so the type checker can see
+    // the assignment (an assignment only inside this closure narrows
+    // planCompleted to false at the team-status check, a false positive).
+    const completedPlan = PLAN_TOOLS.has(toolName) && isRealPlanResult(toolName, toolResult);
     if (toolName === 'read_skill' && isRealPlanResult(toolName, toolResult)) {
       const skillName = skillNameFromArgs(args);
       if (skillName) skillsRead.add(skillName);
     }
+    return completedPlan;
   };
   const planBlockReason = (): string | null => {
     if (!requiresImplementation) return null;
@@ -3832,7 +3842,7 @@ export async function runGeminiAgentLoop(
         const toolResult = await executeToolWithLiveEvents(call.name, callArgs, sendEvent, execCtx);
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
-        notePlanTool(call.name, callArgs, toolResult);
+        if (notePlanTool(call.name, callArgs, toolResult)) planCompleted = true;
         if (FILE_WRITE_TOOL_NAMES.has(call.name)) {
           didMutateFiles = true;
           verificationDone = false;
@@ -3884,7 +3894,7 @@ export async function runGeminiAgentLoop(
         const toolResult = await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
-        notePlanTool(tc.name, tc.args, toolResult);
+        if (notePlanTool(tc.name, tc.args, toolResult)) planCompleted = true;
         if (FILE_WRITE_TOOL_NAMES.has(tc.name)) {
           didMutateFiles = true;
           verificationDone = false;

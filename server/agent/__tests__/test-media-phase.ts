@@ -139,7 +139,7 @@ for (const s of SECTION_LIBRARY as Array<{ id: string; html: string }>) {
 }
 // R1 S06 F-09: library hours match the business template — closing is
 // 8 PM (19:00 is the last bookable slot start, not closing time).
-assert.ok(faq && faq.html.includes('রাত ৮টা'), 'FAQ hours say closing is 8 PM');
+assert.ok(faq.html.includes('রাত ৮টা'), 'FAQ hours say closing is 8 PM');
 const footer = (SECTION_LIBRARY as Array<{ id: string; html: string }>).find((s) => s.id === 'footer');
 assert.ok(footer && footer.html.includes('রাত ৮টা'), 'footer hours say closing is 8 PM');
 assert.ok(!SECTION_LIBRARY.some((s: { html: string }) => s.html.includes('সন্ধ্যা ৭টা')), 'no library section still says 7 PM');

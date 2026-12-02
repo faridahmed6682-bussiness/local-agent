@@ -306,7 +306,7 @@ export async function listRenderServices(
  * and `alice/shop` all mean the same repo. Case-insensitive; a
  * trailing `.git` or `/` is ignored. */
 export function normalizeRepoRef(value: string): string {
-  let v = value.trim().toLowerCase().replace(/\.git$/, '').replace(/\/+$/, '');
+  const v = value.trim().toLowerCase().replace(/\.git$/, '').replace(/\/+$/, '');
   const ssh = v.match(/^git@[^:]+:(.+)$/);
   if (ssh) return ssh[1];
   const url = v.match(/^https?:\/\/[^/]+\/(.+)$/);
