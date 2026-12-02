@@ -25,7 +25,7 @@ import assert from 'node:assert';
 import express from 'express';
 import { createServer as createHttpServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { speakText, handleVoiceSpeak, TtsUpstreamError } from '../voiceTts.ts';
+import { speakText, handleVoiceSpeak, TtsUpstreamError, TTS_VOICES, TTS_PRIMARY_MODEL, TTS_FALLBACK_MODEL } from '../voiceTts.ts';
 import { getKeyState, resetKeyStateCacheForTests } from '../keyState.ts';
 
 const failures: string[] = [];
@@ -123,7 +123,7 @@ async function main(): Promise<void> {
         fetchImpl: stubFetch,
       });
       assert.strictEqual(result.audioBase64, FAKE_AUDIO_B64);
-      assert.strictEqual(result.model, 'gemini-2.5-flash-preview-tts');
+      assert.strictEqual(result.model, 'gemini-3.8-flash-tts');
       assert.strictEqual(result.sampleRateHz, 24000);
       assert.strictEqual(calledUrls.length, 2);
       assert.ok(calledUrls[0].includes('key=tts-key-a1'), 'first attempt uses key 1');
@@ -165,10 +165,10 @@ async function main(): Promise<void> {
         keys: [fakeKey('tts-key-d1'), fakeKey('tts-key-d2')],
         fetchImpl: stubFetch,
       });
-      assert.strictEqual(result.model, 'gemini-2.5-pro-preview-tts');
+      assert.strictEqual(result.model, 'gemini-3.8-flash-lite-tts');
       assert.strictEqual(calledUrls.length, 3);
-      assert.ok(calledUrls[0].includes('gemini-2.5-flash-preview-tts'));
-      assert.ok(calledUrls[2].includes('gemini-2.5-pro-preview-tts'));
+      assert.ok(calledUrls[0].includes('gemini-3.8-flash-tts'));
+      assert.ok(calledUrls[2].includes('gemini-3.8-flash-lite-tts'));
     });
 
     // 4. All keys 429 on both models -> 429 after four attempts.
@@ -192,6 +192,71 @@ async function main(): Promise<void> {
       assert.ok(caught instanceof TtsUpstreamError, 'throws TtsUpstreamError');
       assert.strictEqual(caught.status, 429);
       assert.strictEqual(calledUrls.length, 4);
+    });
+
+    // 4b. C4: 404 on the primary model skips the remaining keys on that
+    // model (model-level failure) and the fallback model still succeeds —
+    // exactly 2 upstream calls, second key on the primary never tried.
+    await check('404 on primary model skips remaining keys, fallback succeeds', async () => {
+      scripted = [
+        geminiErrorResponse(404, 'Model not found.'),
+        geminiAudioResponse(FAKE_AUDIO_B64),
+      ];
+      calledUrls.length = 0;
+      const result = await speakText('হ্যালো', {
+        keys: [fakeKey('tts-key-g1'), fakeKey('tts-key-g2')],
+        fetchImpl: stubFetch,
+      });
+      assert.strictEqual(result.audioBase64, FAKE_AUDIO_B64);
+      assert.strictEqual(result.model, 'gemini-3.8-flash-lite-tts');
+      assert.strictEqual(calledUrls.length, 2);
+      assert.ok(calledUrls[0].includes('gemini-3.8-flash-tts'));
+      assert.ok(calledUrls[0].includes('key=tts-key-g1'));
+      assert.ok(calledUrls[1].includes('gemini-3.8-flash-lite-tts'));
+      assert.ok(!calledUrls.some((u) => u.includes('key=tts-key-g2')), 'second key must never be tried on the retired model');
+    });
+
+    // 4c. C4: 404 on BOTH models -> distinct "voice model retired" error,
+    // one attempt per model (not one per key per model).
+    await check('404 on both models throws a distinct retired-model error', async () => {
+      scripted = [
+        geminiErrorResponse(404, 'Model not found.'),
+        geminiErrorResponse(404, 'Model not found.'),
+      ];
+      calledUrls.length = 0;
+      let caught: unknown = null;
+      try {
+        await speakText('হ্যালো', {
+          keys: [fakeKey('tts-key-h1'), fakeKey('tts-key-h2')],
+          fetchImpl: stubFetch,
+        });
+      } catch (err: unknown) {
+        caught = err;
+      }
+      assert.ok(caught instanceof TtsUpstreamError, 'throws TtsUpstreamError');
+      assert.strictEqual(caught.status, 502);
+      assert.ok(/retired/i.test(caught.message), `error must say the model is retired, got: ${caught.message}`);
+      assert.strictEqual(calledUrls.length, 2, 'one attempt per model, not per key');
+    });
+
+    // 4d. C4/L88: the voice allowlist holds all 30 prebuilt voices —
+    // Zephyr, Orus and Achernar were missing before this fix.
+    await check('voice allowlist holds all 30 prebuilt voices incl. Zephyr, Orus, Achernar', async () => {
+      assert.strictEqual(TTS_VOICES.size, 30, `expected 30 voices, got ${String(TTS_VOICES.size)}`);
+      for (const name of ['Zephyr', 'Orus', 'Achernar', 'Kore']) {
+        assert.ok(TTS_VOICES.has(name), `allowlist must include ${name}`);
+      }
+      assert.strictEqual(TTS_PRIMARY_MODEL, 'gemini-3.8-flash-tts');
+      assert.strictEqual(TTS_FALLBACK_MODEL, 'gemini-3.8-flash-lite-tts');
+      scripted = [geminiAudioResponse(FAKE_AUDIO_B64)];
+      calledUrls.length = 0;
+      const result = await speakText('হ্যালো', {
+        keys: [fakeKey('tts-key-i1')],
+        voice: 'Zephyr',
+        fetchImpl: stubFetch,
+      });
+      assert.strictEqual(result.voice, 'Zephyr');
+      assert.strictEqual(calledUrls.length, 1);
     });
 
     // 5. One successful call makes exactly one upstream request.

@@ -23,19 +23,23 @@ import { listProviderKeys, parseRetryAfter } from './modelChain.ts';
 import { isKeyUsable, recordKeyFailure, recordKeySuccess, disableKey, INVALID_KEY_MESSAGE } from './keyState.ts';
 import { recordChatTurn } from './perChatMemory.ts';
 
-/** Free-tier Gemini TTS models — flash first, pro as the fallback. */
-export const TTS_PRIMARY_MODEL = 'gemini-2.5-flash-preview-tts';
-export const TTS_FALLBACK_MODEL = 'gemini-2.5-pro-preview-tts';
+/** Free-tier Gemini TTS models — flash first, flash-lite as the fallback.
+ * C4 (2026-12-02): the 2.5 preview TTS models shut down 18 Dec 2026 —
+ * both are retired, so the 3.8 GA models are the only ones configured. */
+export const TTS_PRIMARY_MODEL = 'gemini-3.8-flash-tts';
+export const TTS_FALLBACK_MODEL = 'gemini-3.8-flash-lite-tts';
 export const TTS_MODELS: readonly string[] = [TTS_PRIMARY_MODEL, TTS_FALLBACK_MODEL];
 
-/** Prebuilt Gemini voices the client may request (default: Kore). */
+/** Prebuilt Gemini voices the client may request (default: Kore).
+ * All 30 prebuilt voices (Google TTS docs, verified 2026-12-02) — the
+ * allowlist previously missed Zephyr, Orus and Achernar (C4/L88). */
 export const TTS_DEFAULT_VOICE = 'Kore';
 export const TTS_VOICES: ReadonlySet<string> = new Set([
   'Kore', 'Puck', 'Charon', 'Fenrir', 'Aoede', 'Leda', 'Callirrhoe',
   'Autonoe', 'Enceladus', 'Iapetus', 'Umbriel', 'Algieba', 'Despina',
   'Erinome', 'Algenib', 'Rasalgethi', 'Laomedeia', 'Alnilam', 'Schedar',
   'Gacrux', 'Pulcherrima', 'Achird', 'Zubenelgenubi', 'Vindemiatrix',
-  'Sadachbia', 'Sadaltager', 'Sulafat',
+  'Sadachbia', 'Sadaltager', 'Sulafat', 'Zephyr', 'Orus', 'Achernar',
 ]);
 
 export const MAX_TTS_CHARS = 5000;
@@ -174,7 +178,11 @@ async function generateTtsAudio(
  * when every key fails on the first. On 401/429/5xx the key is accounted
  * in keyState before the next key is tried; 4xx other than 401/429 is a
  * bad request, not a bad key, so it is not recorded — the attempt just
- * moves on. Exactly one audio result is returned per call.
+ * moves on. HTTP 404 is a MODEL-level failure (the model is retired or
+ * removed): no key will succeed on that model, so the remaining keys on
+ * it are skipped and the caller gets a distinct "voice model retired"
+ * error instead of a misleading key-failure message. Exactly one audio
+ * result is returned per call.
  */
 export async function speakText(text: string, opts: SpeakOptions = {}): Promise<TtsResult> {
   const clean = (text || '').trim();
@@ -206,6 +214,7 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
   }
 
   let lastError: TtsUpstreamError | null = null;
+  const retiredModels: string[] = [];
   for (const model of TTS_MODELS) {
     for (const key of keys) {
       try {
@@ -218,6 +227,13 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
           continue;
         }
         lastError = err;
+        // C4: HTTP 404 is a model-level failure (retired model) — no key
+        // will succeed on this model, so skip the remaining keys on it
+        // and move to the next model instead of burning the whole pool.
+        if (err.status === 404) {
+          retiredModels.push(model);
+          break;
+        }
         // 401/429/5xx: the key (or Google) is at fault — park it, try next.
         if (err.status === 401 || err.status === 429 || err.status >= 500) {
           await recordKeyFailure('gemini', key, {
@@ -237,6 +253,14 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
     }
   }
   if (lastError && lastError.status === 429) throw lastError;
+  // C4: distinct "voice model retired" error — a 404 means the model is
+  // gone, not that the keys are bad; say so instead of blaming the keys.
+  if (retiredModels.length > 0) {
+    throw new TtsUpstreamError(
+      502,
+      `Gemini TTS voice model retired (HTTP 404): ${retiredModels.join(', ')} — the configured voice model is no longer available; update TTS_MODELS in server/agent/voiceTts.ts.`,
+    );
+  }
   throw new TtsUpstreamError(
     502,
     lastError?.message || 'Gemini TTS failed on every configured key.',
