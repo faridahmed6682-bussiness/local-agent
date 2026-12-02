@@ -14,7 +14,7 @@ import { nexusTools, executeNexusTool, NEXUS_TOOL_NAMES } from "./nexusTools.ts"
 import { searchWeb } from "./webSearch.ts";
 import { addFirebaseToProject, deployFirebaseHosting } from "./firebaseConnect.ts";
 import { readUserMemory, appendUserMemory } from "./memory.ts";
-import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess } from "./sessionOwnership.ts";
+import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, LEGACY_OWNER, filterGitStatusForOwner, filterGitDiffForOwner } from "./sessionOwnership.ts";
 import { recordLesson } from "./lessons.ts";
 import { createJob } from "./jobs.ts";
 import { chatOnce, cheapChain } from "./llmClient.ts";
@@ -443,7 +443,7 @@ const manageTaskTool: FunctionDeclaration = {
 
 const installAppletPackageTool: FunctionDeclaration = {
   name: "install_applet_package",
-  description: "Install npm packages to the project. Adds packages to package.json and installs them. Call BEFORE importing new packages.",
+  description: "Install npm packages to the project (with --ignore-scripts: package lifecycle scripts never execute). Adds packages to the session project's package.json and installs them there. Call BEFORE importing new packages.",
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -460,7 +460,7 @@ const installAppletPackageTool: FunctionDeclaration = {
 
 const installAppletDependenciesTool: FunctionDeclaration = {
   name: "install_applet_dependencies",
-  description: "Install all dependencies from package.json via npm install. Use after cloning a repository or modifying package.json. Optional path: a project directory relative to the workspace (default '.' = the agent service itself).",
+  description: "Install all dependencies from package.json via npm install (with --ignore-scripts: package lifecycle scripts never execute). Use after cloning a repository or modifying package.json. Optional path: a directory inside your own session project (default '.' = the session project itself); paths outside your session project are refused.",
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -708,7 +708,7 @@ const compileAppletTool: FunctionDeclaration = {
 
 const lintAppletTool: FunctionDeclaration = {
   name: "lint_applet",
-  description: "Validates the current session project for syntax errors, missing imports, and fatal issues (the project lint script when it has one). Reports honestly when the project has no lint script.",
+  description: "Validates the current session project for syntax errors, missing imports, and fatal issues via a fixed TypeScript type-check (tsc --noEmit) — the project's own lint script is never executed. Reports honestly when the project has no TypeScript.",
   parameters: { type: Type.OBJECT, properties: {} },
 };
 
@@ -1318,7 +1318,7 @@ export function scrubbedChildEnv(): Record<string, string | undefined> {
 const RUN_COMMAND_BLOCKED: Array<{ re: RegExp; why: string }> = [
   { re: /\brm\b[^|;&]*(\s-[a-z]*r|--recursive)/i, why: 'recursive delete (rm -r / rm -rf) is not allowed — delete files with the delete_file tool' },
   { re: /\bsudo\b/i, why: 'sudo is not allowed' },
-  { re: /\|\s*(sh|bash|zsh|dash)\b/i, why: 'piping output into a shell is not allowed' },
+  { re: /\|\s*(sh|bash|zsh|dash|node|nodejs|python[0-9]?|perl|ruby|php)\b/i, why: 'piping output into a shell or interpreter is not allowed' },
   { re: /\b(curl|wget)\b[^|;&]*\|\s*(sh|bash)\b/i, why: 'piping a download into a shell is not allowed' },
   { re: /\beval\b/i, why: 'eval is not allowed' },
   { re: /\bprintenv\b/i, why: 'printing the environment would leak server secrets' },
@@ -1327,12 +1327,375 @@ const RUN_COMMAND_BLOCKED: Array<{ re: RegExp; why: string }> = [
   { re: /(^|[\s"'])\.env\b/i, why: 'reading .env files is not allowed' },
   { re: /\.pem\b/i, why: 'reading private keys is not allowed' },
   { re: /\.ssh\//i, why: 'reading SSH keys is not allowed' },
+  { re: /\b(nc|ncat|netcat|socat)\b/i, why: 'raw socket tools (nc / socat) are not allowed in run_command' },
+  // R3 S01 H-1: a bare package-manager install runs the installed
+  // packages' lifecycle scripts as the server user — the same hole the
+  // install tools close with --ignore-scripts. Use
+  // install_applet_package / install_applet_dependencies instead (they
+  // install into the caller's own session project, with --ignore-scripts).
+  // `npm run <script>` stays allowed: it is the documented build flow
+  // (see the residual note on blockedCommandReason).
+  { re: /\bnpm\s+(install|i|ci)\b/i, why: 'npm install runs package lifecycle scripts as the server user — install packages with the install_applet_package / install_applet_dependencies tools instead (they use --ignore-scripts)' },
+  { re: /\b(yarn\s+(add|install)|pnpm\s+(add|install|dlx)|bun\s+(add|install))\b/i, why: 'yarn / pnpm / bun installs run package lifecycle scripts as the server user — install packages with the install_applet_package / install_applet_dependencies tools instead (they use --ignore-scripts)' },
 ];
+
+/** R3 S01 H-1: split a command into shell words, honouring single/double
+ * quotes (best effort — a backslash-escaped quote can confuse it, which
+ * fails toward refusal, never toward escape). Used only by the guard
+ * scans below, never to execute anything. */
+function shellWordSpans(s: string): Array<{ word: string; start: number; end: number }> {
+  const out: Array<{ word: string; start: number; end: number }> = [];
+  let i = 0;
+  while (i < s.length) {
+    while (i < s.length && (s[i] === ' ' || s[i] === '\t')) i++;
+    if (i >= s.length) break;
+    const start = i;
+    let cur = '';
+    let quote: string | null = null;
+    while (i < s.length) {
+      const ch = s[i];
+      if (quote) {
+        if (ch === quote) { quote = null; i++; }
+        else { cur += ch; i++; }
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+        i++;
+      } else if (ch === ' ' || ch === '\t') {
+        break;
+      } else {
+        cur += ch;
+        i++;
+      }
+    }
+    out.push({ word: cur, start, end: i });
+  }
+  return out;
+}
+
+function shellWords(s: string): string[] {
+  return shellWordSpans(s).map((w) => w.word);
+}
+
+/** R3 S01 H-1: index of the next unquoted shell operator (| ; & or a
+ * newline) at or after `from`, or the string length. Lets the guard
+ * examine one pipeline segment at a time without quoted operators
+ * (`node -e "a;b"`) splitting the segment early. */
+function indexOfNextShellOperator(s: string, from: number): number {
+  let quote: string | null = null;
+  for (let i = from; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '|' || ch === ';' || ch === '&' || ch === '\n') {
+      return i;
+    }
+  }
+  return s.length;
+}
+
+interface InlinePayload {
+  kind: 'code' | 'shell';
+  payload: string;
+  interpreter: string;
+}
+
+/** R3 S01 H-1: find inline-code invocations in one command string and
+ * return their code payloads: `node -e "<code>"`, `python3 -c "<code>"`,
+ * `perl/ruby/bun -e`, `php -r`, `deno eval`, and nested `sh/bash -c
+ * "<shell>"`. A payload passed via a variable (`node -e "$CODE"`) or
+ * command substitution is returned as the literal `$…` word so the
+ * caller refuses it (its content cannot be scanned). */
+function extractInlinePayloads(cmd: string): InlinePayload[] {
+  const found: InlinePayload[] = [];
+  // [interpreter regex, inline-code flags, payload kind, attached-code
+  // flag regex (node -e"code", php -r"code", …)]
+  const specs: Array<{ re: RegExp; flags: string[]; kind: 'code' | 'shell'; attachedRe?: RegExp }> = [
+    { re: /\bnode(?:js)?\b/g, flags: ['-e', '--eval', '-p', '--print'], kind: 'code', attachedRe: /^-[a-z]*[ep](.*)$/ },
+    { re: /\bpython[0-9]?\b/g, flags: ['-c'], kind: 'code', attachedRe: /^-[a-z]*c(.*)$/ },
+    { re: /\b(?:perl|ruby|bun)\b/g, flags: ['-e'], kind: 'code', attachedRe: /^-[a-z]*e(.*)$/ },
+    { re: /\bphp\b/g, flags: ['-r'], kind: 'code', attachedRe: /^-[a-z]*r(.*)$/ },
+    { re: /\bdeno\b/g, flags: ['eval'], kind: 'code' },
+    { re: /\b(?:sh|bash|zsh|dash)\b/g, flags: ['-c'], kind: 'shell' },
+  ];
+  for (const spec of specs) {
+    spec.re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = spec.re.exec(cmd)) !== null) {
+      const tailStart = m.index + m[0].length;
+      const tailEnd = indexOfNextShellOperator(cmd, tailStart);
+      const tail = cmd.slice(tailStart, tailEnd);
+      const spans = shellWordSpans(tail);
+      for (let i = 0; i < spans.length; i++) {
+        const w = spans[i].word;
+        if (w === '--eval' || w.startsWith('--eval=')) {
+          found.push({ kind: spec.kind, payload: w.startsWith('--eval=') ? w.slice('--eval='.length) : (spans.at(i + 1)?.word ?? ''), interpreter: m[0] });
+          break;
+        }
+        if (spec.flags.includes(w)) {
+          if (spec.kind === 'shell') {
+            // A nested shell's payload is the WHOLE rest of the segment
+            // (sh -c 'cat ../../x'), not one word — take the raw tail
+            // after the flag, with one layer of surrounding quotes off.
+            const rest = tail.slice(spans.at(i + 1)?.start ?? tail.length).trim();
+            const unquoted = rest.length >= 2 && ((rest.startsWith('"') && rest.endsWith('"')) || (rest.startsWith("'") && rest.endsWith("'")))
+              ? rest.slice(1, -1)
+              : rest;
+            found.push({ kind: 'shell', payload: unquoted, interpreter: m[0] });
+          } else {
+            found.push({ kind: spec.kind, payload: spans.at(i + 1)?.word ?? '', interpreter: m[0] });
+          }
+          break;
+        }
+        if (spec.attachedRe) {
+          const am = spec.attachedRe.exec(w);
+          if (am) {
+            const rest = am[1] || '';
+            found.push({ kind: spec.kind, payload: rest !== '' ? rest : (spans.at(i + 1)?.word ?? ''), interpreter: m[0] });
+            break;
+          }
+        }
+        // A non-flag word is the script path (node script.js) — no inline
+        // code follows it in this segment.
+        if (!w.startsWith('-')) break;
+      }
+    }
+  }
+  return found;
+}
+
+/** R3 S01 H-1: dangerous shapes inside an inline-code payload (node -e /
+ * python -c / …). The old path-token scan could not see these at all: the
+ * proven bypass computed its path at runtime
+ * (`require('path').join(process.cwd()…,'SECRET.txt')` — no literal `/`,
+ * `..` or `$` token ever appears). So the scan is shape-based, not
+ * path-based: any payload that loads a module, touches the filesystem,
+ * computes a path, spawns a process or reaches the network is refused.
+ * Benign payloads (arithmetic, console.log, printing a scrubbed env var)
+ * still run — the R2 env-scrub and daemon tests rely on that. */
+const INLINE_PAYLOAD_DANGEROUS: Array<{ re: RegExp; why: string }> = [
+  { re: /\b(require|import)\s*\(/, why: 'loading a module (require/import) inside inline code' },
+  { re: /\bimport\s+[\w${}*,\s]+?\s+from\s*['"](?:node:)?(?:fs|fs\/promises|path|child_process|os|http|https|net|dgram|tls|dns|worker_threads)['"]/, why: 'importing a filesystem/process/network module inside inline code' },
+  { re: /\b(readFileSync|readFile|writeFileSync|writeFile|appendFileSync|appendFile|createReadStream|createWriteStream|readdirSync|readdir|openSync|existsSync|statSync|realpathSync|copyFileSync|renameSync|unlinkSync|mkdirSync|rmdirSync|rmSync|watchFile)\b/, why: 'filesystem access inside inline code' },
+  { re: /\bfs\s*\.\s*[a-zA-Z]/, why: 'filesystem access (fs.*) inside inline code' },
+  { re: /\b(open|__import__|getattr|compile)\s*\(/, why: 'dynamic file/code loading (open/__import__/getattr) inside inline code' },
+  { re: /\b(import\s+(os|sys|subprocess|pathlib|socket|urllib|requests|shutil|glob|io|path)|from\s+(os|pathlib|subprocess|socket|urllib)\b)/, why: 'importing a filesystem/process/network module inside inline code' },
+  { re: /\b(os|sys|subprocess|pathlib|socket|urllib|requests|shutil|glob)\s*\./, why: 'filesystem/process/network module use inside inline code' },
+  { re: /\bPath\s*\(/, why: 'path construction (Path(...)) inside inline code' },
+  { re: /process\.(cwd|chdir|dlopen|binding)\s*\(/, why: 'process path computation inside inline code' },
+  { re: /__(dirname|filename)\b/, why: 'path computation (__dirname/__filename) inside inline code' },
+  { re: /\b(child_process|execSync|execFileSync|spawnSync|spawn|execFile|fork)\b/, why: 'spawning a process inside inline code' },
+  { re: /\bfetch\s*\(/, why: 'network fetch inside inline code' },
+  { re: /\b(http|https|net|tls|dgram)\s*\.\s*[a-zA-Z]/, why: 'network access inside inline code' },
+  { re: /\b(file_get_contents|file_put_contents|fopen|readfile|shell_exec|passthru|proc_open|curl_init|glob)\s*\(/, why: 'filesystem/process access inside inline code' },
+  { re: /\b(include|require)(_once)?\b/, why: 'file inclusion (include/require) inside inline code' },
+  { re: /\b(File|Dir|IO)\s*\./, why: 'filesystem access (File/Dir/IO) inside inline code' },
+  { re: /\b(system|exec|popen)\s*\(/, why: 'spawning a process inside inline code' },
+  { re: /\beval\s*\(/, why: 'eval inside inline code' },
+  { re: /\bFunction\s*\(/, why: 'Function() code construction inside inline code' },
+  { re: /\bvm\s*\./, why: 'vm module use inside inline code' },
+];
+
+function inlinePayloadRefusal(payload: string, interpreter: string): string | null {
+  if (!payload) return null;
+  if (payload.includes('$') || payload.includes('`')) {
+    return `inline code for ${interpreter} is passed through a shell variable or substitution, so it cannot be scanned — pass the code literally`;
+  }
+  for (const d of INLINE_PAYLOAD_DANGEROUS) {
+    if (d.re.test(payload)) return `${d.why} is not allowed in run_command — run it as a file inside your project instead, or use the file tools`;
+  }
+  return null;
+}
+
+/** R3 S01 H-1: loopback / private / metadata fetches through run_command.
+ * The R2 SSRF allowlist covers the HTTP fetch routes and model webFetch,
+ * but a bare `curl http://127.0.0.1:<port>/…` or `curl
+ * http://169.254.169.254/…` in run_command has no path token and no blocked
+ * shape, so it sailed through. Any URL token whose host is loopback,
+ * link-local or private is refused, plus curl/wget with a bare
+ * loopback/private host, and curl/wget flags that redirect the connection
+ * (--resolve / --connect-to / proxy). Residual (documented): a public
+ * hostname that RESOLVES to a private IP passes this sync check — the
+ * guard does no DNS lookup, so DNS rebinding is not covered here. */
+function loopbackUrlRefusal(cmd: string): string | null {
+  const urlRe = /(?:https?|ftp|ssh|git):\/\/[^\s'"<>|;&]+/gi;
+  let m: RegExpExecArray | null;
+  while ((m = urlRe.exec(cmd)) !== null) {
+    let u: URL;
+    try { u = new URL(m[0]); } catch { continue; }
+    const host = (u.hostname || '').toLowerCase();
+    if (!host) continue;
+    if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
+      return `fetching loopback/local URLs (${host}) is not allowed in run_command`;
+    }
+    if (net.isIP(host) && isPrivateOrReservedIp(host)) {
+      return `fetching private/loopback/metadata URLs (${host}) is not allowed in run_command`;
+    }
+  }
+  // scp-style `user@host:path` (git clone git@127.0.0.1:repo) has no ://.
+  const atHostRe = /@(\[[^\]]+\]|localhost|[0-9]{1,3}(?:\.[0-9]{1,3}){3})\b/g;
+  let ah: RegExpExecArray | null;
+  while ((ah = atHostRe.exec(cmd)) !== null) {
+    const host = ah[1].replace(/^\[|\]$/g, '');
+    if (host === 'localhost' || (net.isIP(host) && isPrivateOrReservedIp(host))) {
+      return `fetching private/loopback hosts (${host}) is not allowed in run_command`;
+    }
+  }
+  // curl / wget segments: bare loopback/private hosts (curl accepts
+  // `curl 127.0.0.1:3000/x` with no scheme) and connection-redirect flags.
+  const fetchRe = /\b(curl|wget)\b/g;
+  let f: RegExpExecArray | null;
+  while ((f = fetchRe.exec(cmd)) !== null) {
+    const segEnd = indexOfNextShellOperator(cmd, f.index + f[0].length);
+    const words = shellWords(cmd.slice(f.index + f[0].length, segEnd));
+    for (const w of words) {
+      if (w === '--resolve' || w === '--connect-to' || w === '-x' || w === '--proxy' || w.startsWith('--proxy-')) {
+        return `curl/wget flag ${w} can redirect the connection to a private host and is not allowed in run_command`;
+      }
+      if (w.startsWith('-')) continue;
+      const host = w.split(':')[0].replace(/^\[|\]$/g, '').toLowerCase();
+      if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
+        return `fetching loopback/local URLs (${host}) is not allowed in run_command`;
+      }
+      if (net.isIP(host) && isPrivateOrReservedIp(host)) {
+        return `fetching private/loopback/metadata URLs (${host}) is not allowed in run_command`;
+      }
+    }
+  }
+  return null;
+}
+
+/** R3 S01 H-1: git plumbing through run_command. `git log -p` / `git show
+ * HEAD:projects/<other>/…` carry no filesystem-path token the scan
+ * understands, so a turn could dump every other pairing's committed
+ * project content. History-reading plumbing is refused outright; `git
+ * status` / `git diff` are repo-wide even from inside the session dir, so
+ * a bare call is refused and the caller must scope it with `-- <path>` or
+ * use the git_status / git_diff tools (which filter to the caller's own
+ * paths, R3 S01 M-1); branch switching, repo-wide staging and `--hard`
+ * resets are refused the same way. */
+const GIT_HISTORY_SUBCOMMANDS = new Set([
+  'log', 'show', 'blame', 'cat-file', 'ls-tree', 'ls-files', 'archive',
+  'grep', 'rev-list', 'diff-tree', 'whatchanged', 'reflog', 'fsck',
+  'stash', 'shortlog', 'notes',
+]);
+
+function gitCommandRefusal(cmd: string): string | null {
+  const gitRe = /\bgit\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = gitRe.exec(cmd)) !== null) {
+    const segEnd = indexOfNextShellOperator(cmd, m.index + m[0].length);
+    // Strip leading git flags (git -C <dir> status, git --git-dir=<d> log)
+    // so the subcommand is found even when flags precede it.
+    const words = shellWords(cmd.slice(m.index + m[0].length, segEnd));
+    let i = 0;
+    while (i < words.length && words[i].startsWith('-')) {
+      const w = words[i];
+      if (w === '-C' || w === '--git-dir' || w === '--work-tree' || w === '--namespace') i += 2;
+      else i += 1;
+    }
+    if (i >= words.length) continue;
+    const sub = words[i].toLowerCase();
+    const seg = words.slice(i + 1).join(' ');
+    if (sub === 'clean') {
+      return 'git clean deletes files — use the delete_file / delete_dir tools instead';
+    }
+    if (GIT_HISTORY_SUBCOMMANDS.has(sub)) {
+      return `git ${sub} reads repository history/content outside your project and is not allowed in run_command — use the git_status / git_diff tools for your own project`;
+    }
+    if (sub === 'status' || sub === 'diff') {
+      if (!/(^|\s)--\s+\S/.test(` ${seg}`)) {
+        return `git ${sub} without a pathspec shows the whole repository — scope it with \`-- <path inside your project>\` (e.g. \`git ${sub} -- .\`) or use the git_${sub} tool, which is already scoped to your project`;
+      }
+    }
+    if (sub === 'checkout' || sub === 'switch' || sub === 'restore') {
+      const dashDash = ` ${seg}`.search(/(^|\s)--(\s|$)/);
+      const before = dashDash >= 0 ? ` ${seg}`.slice(0, dashDash) : ` ${seg}`;
+      const nonFlag = shellWords(before).filter((w) => !w.startsWith('-'));
+      if (nonFlag.length > 0) {
+        return `git ${sub} with a branch/revision argument (${nonFlag[0]}) is not allowed in run_command — restore files inside your project with \`git ${sub} -- <path>\``;
+      }
+    }
+    if (sub === 'add') {
+      if (/(^|\s)(-[a-zA-Z]*[Au]|--all|--update)\b/.test(` ${seg}`) && !/(^|\s)--\s+\S/.test(` ${seg}`)) {
+        return 'git add -A/-u stages the whole repository — scope it with `-- <path inside your project>`';
+      }
+    }
+    if (sub === 'commit') {
+      if (/(^|\s)-[a-zA-Z]*a[a-zA-Z]*(\s|$)/.test(` ${seg}`) || /(^|\s)--all(\s|$)/.test(` ${seg}`)) {
+        return 'git commit -a stages every modified file in the repository — stage your own project files with git add first';
+      }
+    }
+    if (sub === 'reset' && /(^|\s)--hard\b/.test(` ${seg}`)) {
+      return 'git reset --hard discards changes across the whole repository and is not allowed in run_command';
+    }
+    // rev:path specs (HEAD:projects/<other>/…), revision ranges
+    // (HEAD~1..HEAD) and parent-path tokens (..) anywhere in a git
+    // segment can reach outside the caller's project.
+    for (const tok of words.slice(i + 1)) {
+      if (tok.includes('://')) continue;
+      if (/^[^\s:]+:[^\s:]+$/.test(tok)) {
+        return `git rev:path specs (${tok}) can read other projects' committed files and are not allowed in run_command`;
+      }
+      if (tok.includes('..') || tok.includes('@{')) {
+        return `git revision ranges / parent paths (${tok}) can reach outside your project and are not allowed in run_command`;
+      }
+    }
+  }
+  return null;
+}
+
+/** R3 S01 H-1: `npx <package>` downloads and runs a registry package as
+ * the server user. Only the well-known local dev binaries below may be
+ * invoked through npx (tsc / vite are the documented build flow); any
+ * other package, and the flags that fetch a named package (-p/--package,
+ * -y/--yes), are refused. Residual: when the binary is not installed
+ * locally, npx fetches it from the registry — registry code execution is
+ * confined to these six well-known packages. */
+const NPX_ALLOWED_BINARIES = new Set(['tsc', 'vite', 'eslint', 'prettier', 'tsx', 'vitest']);
+
+function npxRefusal(cmd: string): string | null {
+  const re = /\b(npx|npm\s+exec)\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(cmd)) !== null) {
+    const segEnd = indexOfNextShellOperator(cmd, m.index + m[0].length);
+    const words = shellWords(cmd.slice(m.index + m[0].length, segEnd));
+    if (words.some((w) => w === '-p' || w === '--package' || w === '-y' || w === '--yes' || w === '-c' || w === '--call')) {
+      return 'npx -p/-y runs an arbitrary registry package as the server user — run the binary from the project instead';
+    }
+    const first = words.find((w) => !w.startsWith('-'));
+    if (!first) continue;
+    const bin = first.split('/').pop() ?? first;
+    if (!NPX_ALLOWED_BINARIES.has(bin)) {
+      return `npx ${first} would download and run a registry package as the server user — use the project's own binaries or the install tools instead`;
+    }
+  }
+  return null;
+}
 
 function blockedCommandReason(cmd: string, baseDir: string, ownerKey?: string): string | null {
   for (const b of RUN_COMMAND_BLOCKED) {
     if (b.re.test(cmd)) return b.why;
   }
+  // R3 S01 H-1: inline-code vectors (node -e / python -c / sh -c …) —
+  // the payload is scanned, not just the outer command. A nested shell
+  // (sh -c / bash -c) is refused outright: run_command already runs the
+  // command in a shell, so the wrapper is never needed, and refusing it
+  // removes a whole class of quote-parsing evasions from the guard.
+  for (const p of extractInlinePayloads(cmd)) {
+    if (p.kind === 'shell') {
+      return `nested shells (${p.interpreter} -c) are not allowed in run_command — run_command already runs the command in a shell, so drop the wrapper`;
+    }
+    const bad = inlinePayloadRefusal(p.payload, p.interpreter);
+    if (bad) return bad;
+  }
+  const loopback = loopbackUrlRefusal(cmd);
+  if (loopback) return loopback;
+  const git = gitCommandRefusal(cmd);
+  if (git) return git;
+  const npx = npxRefusal(cmd);
+  if (npx) return npx;
   // Redirects (>, >>) must stay inside the confined dir — a redirect to
   // an absolute path outside it could overwrite server files.
   const redir = cmd.match(/(?:^|[|;&\s])(?:\d*)>>?\s*("([^"]+)"|'([^']+)'|(\S+))/);
@@ -1347,6 +1710,25 @@ function blockedCommandReason(cmd: string, baseDir: string, ownerKey?: string): 
   // cp projects/<foreign>/…, cd ..) escape the cwd confinement — scan
   // them the same way. ownerKey defaults to legacy when the caller did
   // not thread one (same default as the rest of the tool).
+  //
+  // DESIGN NOTE (R3 S01 H-1): run_command is still a shell as the server
+  // user, not a sandbox — there is no uid/filesystem-namespace isolation
+  // on this host (and none on Render Free either), so a full sandbox is
+  // out of reach here. What this guard closes: literal-path escapes
+  // (R2), inline-code payloads that compute paths (node -e / python -c,
+  // above), nested shells outright, git plumbing that reads other
+  // projects' history, and loopback/metadata fetches. What REMAINS
+  // evadable, by design and documented: (1) `npm run <script>` /
+  // `node <file-in-project>` / `npx <allowlisted binary>` execute code
+  // the pairing wrote into its OWN project — the task keeps those as
+  // legitimate build commands, so a pairing's own project script runs as
+  // the server user and could itself read outside files; that is the
+  // same trust level as run_command itself, not an escape from it.
+  // (2) A public hostname that resolves to a private IP passes the sync
+  // URL check (no DNS lookup in the guard). (3) A command that smuggles
+  // a path through an encoding the guard does not decode (e.g. base64
+  // into a file that is then executed — the file write is confined to
+  // the project, the execution is the pairing's own code, same as (1)).
   return commandPathRefusal(cmd, baseDir, ownerKey ?? 'legacy');
 }
 
@@ -1361,6 +1743,31 @@ async function sessionProjectDir(sessionId: string | undefined): Promise<string 
   } catch {
     return null;
   }
+}
+
+/** R3 S01 C-2 (2026-12-02): the install tools' working dir — the caller's
+ * OWN session project dir, nothing else. The old install_applet_package
+ * ran `npm install` at the repo root and install_applet_dependencies took
+ * any workspace dir with no ownership check, so a turn could install (and
+ * execute lifecycle scripts) in another pairing's project or the server
+ * repo itself. A genuinely new session id is first-use-claimed for the
+ * caller here, like the file-write path; a session owned by another
+ * pairing is refused. Returns `{ error }` when there is no usable session
+ * (no session id, unsafe id, or foreign session). Exported for tests. */
+export async function ownedSessionProjectDir(execCtx?: ToolExecutionContext): Promise<{ dir: string } | { error: string }> {
+  const sessionId = execCtx?.sessionId;
+  if (!sessionId || !/^[A-Za-z0-9_-]+$/.test(sessionId)) {
+    return { error: 'Installing packages needs a session project — this turn has no session id, so there is no project to install into.' };
+  }
+  if (!ensureSessionAccess(sessionId, execCtx.pairingId ?? null)) {
+    return { error: 'Access denied — this project belongs to another browser.' };
+  }
+  const dir = path.join(process.cwd(), 'projects', sessionId);
+  if (!isPathInside(path.join(process.cwd(), 'projects'), dir)) {
+    return { error: 'Access denied — invalid session project.' };
+  }
+  await fs.mkdir(dir, { recursive: true });
+  return { dir };
 }
 
 /** Files with one of the extensions under a directory (node_modules/
@@ -1965,7 +2372,13 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false): { 
 
   const abs = path.resolve(process.cwd(), cleaned);
   const relative = path.relative(process.cwd(), abs);
-  const isProtected = ['server.ts', 'vite.config.ts', 'tsconfig.json'].includes(relative);
+  // R3 S01 L-3: package.json / package-lock.json join the protected list
+  // (parity with isForbiddenToolWritePath on the HTTP routes) — no pairing
+  // may rewrite the server's own dependency manifest through the file
+  // tools; npm itself is the only writer of the manifest, via the install
+  // tools. Previously only server.ts / vite.config.ts / tsconfig.json were
+  // protected here, and replace_file_content did not check the list at all.
+  const isProtected = ['server.ts', 'vite.config.ts', 'tsconfig.json', 'package.json', 'package-lock.json'].includes(relative);
 
   return { abs, relative, isProtected, isSecret: isSecretRelativePath(relative) };
 }
@@ -2064,6 +2477,24 @@ export function modelPathWriteDenied(relative: string, execCtx?: ToolExecutionCo
   const m = rel.match(/^projects\/([^/]+)(?:\/|$)/);
   if (!m) return false;
   return !ensureSessionAccess(m[1], execCtx?.pairingId ?? null);
+}
+
+/** R3 S06 F01 / S01 L-3 (2026-12-02): the model-side mirror of
+ * `repoSourceWriteDenied` (server.ts) — the HTTP file routes refuse
+ * non-legacy writes outside projects/, but the model tools never applied
+ * it, so any pairing's agent turn could write/delete repo source
+ * (server/agent/*.ts, src/*, package.json) through write_to_file /
+ * replace_file_content / delete_file / move while the same write through
+ * HTTP was refused. The legacy owner keeps full access (the agent's own
+ * working area); a second pairing may only write inside projects/ (its
+ * own session, via modelPathWriteDenied above). data/ is not this guard's
+ * job — the secret deny-list refuses it for everyone first. Exported for
+ * tests. */
+export function modelRepoSourceWriteDenied(relative: string, execCtx?: ToolExecutionContext): boolean {
+  if (modelToolOwnerKey(execCtx) === LEGACY_OWNER) return false;
+  const rel = (relative || '').replace(/\\/g, '/');
+  if (rel === 'data' || rel.startsWith('data/')) return false;
+  return !rel.startsWith('projects/');
 }
 
 /** R2 S01 H-1 (run_command): cwd confinement does not constrain paths
@@ -2869,8 +3300,13 @@ export async function executeServerTool(
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         if (isSecret) return { error: `Access denied — secret file ${relative} cannot be overwritten.` };
         if (isProtected) {
-          return { error: `Protected file: writing to system root file ${relative} is prohibited. Write inside 'projects/' or 'src/'.` };
+          return { error: `Protected file: writing to system root file ${relative} is prohibited. Write inside 'projects/'.` };
         }
+        // R3 S06 F01: repo source outside projects/ is owner-only — a
+        // second pairing's agent may not write server/agent/*.ts, src/* or
+        // the manifest through tools (same rule as the HTTP file-write
+        // route; see modelRepoSourceWriteDenied).
+        if (modelRepoSourceWriteDenied(relative, execCtx)) return { error: "Access denied — only the owner browser may write files outside projects/." };
         // R2 S01 H-1: ownership — a pairing may not write another pairing's
         // project (same rule as the HTTP file-write route; a genuinely new
         // session id is first-use-claimed for the caller here).
@@ -2928,9 +3364,19 @@ export async function executeServerTool(
           return { error: "Missing required arguments: TargetFile, TargetContent, and ReplacementContent" };
         }
 
-        const { abs, relative, isSecret } = resolveSafePath(rawTarget, false);
+        const { abs, relative, isProtected, isSecret } = resolveSafePath(rawTarget, false);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         if (isSecret) return { error: `Access denied — secret file ${relative} cannot be edited.` };
+        // R3 S01 L-3: replace never checked the protected list — a pairing
+        // could edit server.ts / package.json through replace while write
+        // refused them. Now refused, like write_to_file (and the HTTP
+        // file-edit route).
+        if (isProtected) {
+          return { error: `Protected file: editing system root file ${relative} is prohibited. Edit inside 'projects/'.` };
+        }
+        // R3 S06 F01: repo source outside projects/ is owner-only (same
+        // rule as the HTTP file-edit route; see modelRepoSourceWriteDenied).
+        if (modelRepoSourceWriteDenied(relative, execCtx)) return { error: "Access denied — only the owner browser may edit files outside projects/." };
         // R2 S01 H-1: ownership (same rule as the HTTP file-edit route).
         if (modelPathWriteDenied(relative, execCtx)) return { error: "Access denied — this project belongs to another browser." };
 
@@ -2993,9 +3439,17 @@ export async function executeServerTool(
           return { error: "TargetFile and ReplacementChunks array are required" };
         }
 
-        const { abs, relative, isSecret } = resolveSafePath(rawTarget, false);
+        const { abs, relative, isProtected, isSecret } = resolveSafePath(rawTarget, false);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         if (isSecret) return { error: `Access denied — secret file ${relative} cannot be edited.` };
+        // R3 S01 L-3: multi-replace never checked the protected list either
+        // (same gap as replace_file_content above).
+        if (isProtected) {
+          return { error: `Protected file: editing system root file ${relative} is prohibited. Edit inside 'projects/'.` };
+        }
+        // R3 S06 F01: repo source outside projects/ is owner-only (same
+        // rule as the HTTP file-edit route; see modelRepoSourceWriteDenied).
+        if (modelRepoSourceWriteDenied(relative, execCtx)) return { error: "Access denied — only the owner browser may edit files outside projects/." };
         // R2 S01 H-1: ownership (same rule as the HTTP file-edit route).
         if (modelPathWriteDenied(relative, execCtx)) return { error: "Access denied — this project belongs to another browser." };
 
@@ -3320,10 +3774,34 @@ export async function executeServerTool(
         const bad = packages.find((p) => typeof p !== 'string' || !/^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*(@[a-z0-9-._~]+)?$/.test(p));
         if (bad !== undefined) return { error: `Invalid package name: ${(typeof bad === 'string' ? bad : JSON.stringify(bad) || 'invalid').slice(0, 80)}` };
         const stringPackages = packages.filter((p): p is string => typeof p === 'string');
-        const argv = ['install', ...(toolArgs.IsDevDependency || toolArgs.isDev ? ['-D'] : []), ...stringPackages];
+        // R3 S01 C-2: this used to run `npm install` at the REPO ROOT with
+        // no --ignore-scripts and no owner check — the installed package's
+        // preinstall/install/postinstall scripts ran as the server user
+        // and the install rewrote the server's own package.json, for any
+        // pairing's turn (the HTTP install-package route got owner-only +
+        // --ignore-scripts in R2; the model path never mirrored it).
+        // Installs now run ONLY inside the caller's own session project
+        // dir (ownedSessionProjectDir above) and ALWAYS pass
+        // --ignore-scripts, mirroring the HTTP route's defence in depth:
+        // even the owner's install never silently executes a package's
+        // lifecycle scripts as the server user. A package that genuinely
+        // needs its install scripts can be installed by the owner via the
+        // owner-only bash tool instead.
+        // NOTE (deliberate, not an oversight): this is NOT owner-gated the
+        // way the HTTP route is. The deployer's documented flow is
+        // `install_applet_package` BEFORE importing any new npm package
+        // into the session project — owner-gating it would break every
+        // non-legacy pairing's build that needs a new package, while the
+        // gate itself is bypassable the same way the HTTP one is (R3 S01
+        // C-1: the owner slot is cookie-absence). Scoping + --ignore-scripts
+        // closes both proven limbs (no script execution, no repo-root or
+        // cross-pairing install) without breaking the builder flow.
+        const owned = await ownedSessionProjectDir(execCtx);
+        if ('error' in owned) return { error: owned.error };
+        const argv = ['install', '--ignore-scripts', '--no-audit', '--no-fund', ...(toolArgs.IsDevDependency || toolArgs.isDev ? ['-D'] : []), ...stringPackages];
 
         try {
-          const { stdout } = await execFilePromise('npm', argv, { cwd: process.cwd(), timeout: 120000 });
+          const { stdout } = await execFilePromise('npm', argv, { cwd: owned.dir, timeout: 120000 });
           return {
             success: true,
             packages: stringPackages,
@@ -3342,20 +3820,38 @@ export async function executeServerTool(
         // own directory. A cloned/imported project needs its OWN install.
         const toolArgs = args as Record<string, unknown>;
         const rawDir = typeof (toolArgs.path || toolArgs.Path) === 'string' ? String(toolArgs.path || toolArgs.Path) : '.';
-        // MEDIUM bug: resolveSafePath never throws, so the try/catch below
-        // never fired — ANY absolute path (e.g. '/etc') was accepted and
-        // `npm install` ran there. Confine the install dir to the workspace.
+        // R3 S01 C-2: the old confinement was workspace-wide only — any
+        // workspace dir, no ownership check, plain `npm install` (scripts
+        // executed as the server user). A turn could install (and run
+        // scripts) in another pairing's project or the repo root. The
+        // install dir must now be the caller's own session project dir (or
+        // a subdirectory of it, e.g. a cloned repo inside the project);
+        // '.' means the session project itself. Both attempts pass
+        // --ignore-scripts (same defence in depth as install_applet_package
+        // and the HTTP install-package route) and run via argv arrays, not
+        // a shell string.
+        const owned = await ownedSessionProjectDir(execCtx);
+        if ('error' in owned) return { error: owned.error };
         const { abs } = resolveSafePath(rawDir);
-        if (!isPathInside(process.cwd(), abs)) {
-          return { error: `install_applet_dependencies: path '${rawDir}' is outside the workspace.` };
+        const installDir = rawDir === '.' || rawDir === '' ? owned.dir : abs;
+        if (!isPathInside(owned.dir, installDir)) {
+          return { error: `install_applet_dependencies: path '${rawDir}' is outside your session project.` };
         }
-        const installDir = abs;
+        const relInstall = path.relative(process.cwd(), installDir).replace(/\\/g, '/');
+        if (modelPathWriteDenied(relInstall, execCtx)) {
+          return { error: 'Access denied — this project belongs to another browser.' };
+        }
         try {
-          const { stdout } = await execPromise('npm install', { cwd: installDir, timeout: 120000 });
+          await fs.stat(installDir);
+        } catch {
+          return { error: `install_applet_dependencies: directory '${rawDir}' does not exist.` };
+        }
+        try {
+          const { stdout } = await execFilePromise('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: installDir, timeout: 120000 });
           return { success: true, message: `Installed all package.json dependencies via npm install (${installDir}).`, stdout: stdout.trim() };
         } catch {
           try {
-            const { stdout } = await execPromise('npm install --legacy-peer-deps', { cwd: installDir, timeout: 120000 });
+            const { stdout } = await execFilePromise('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps'], { cwd: installDir, timeout: 120000 });
             return { success: true, message: `Installed dependencies with --legacy-peer-deps (${installDir}).`, stdout: stdout.trim() };
           } catch (legacyErr: unknown) {
             const message = legacyErr instanceof Error ? legacyErr.message : String(legacyErr);
@@ -3396,21 +3892,27 @@ export async function executeServerTool(
       }
 
       case 'lint_applet': {
-        // H41 (round-2): this used to run `npm run lint` at the server's
-        // own repo root — it linted the site, never the user's project.
-        // It now runs the session project's own lint script, and reports
-        // honestly when the project has none.
+        // R3 S01 C-2: this used to run `npm run lint` — the session
+        // project's OWN lint script from its package.json, as the server
+        // user, for any pairing's turn. package.json was writable by the
+        // pairing through write_to_file, so the executed command was
+        // attacker-controlled (proven live: a lint script writing a marker
+        // file executed). The HTTP lint-project route got the fixed
+        // `npx tsc --noEmit` in R2; the model path never mirrored it.
+        // lint_applet now runs the same fixed type-check as compile_applet
+        // (the repo's own tsc binary, --noEmit, over the session project's
+        // .ts/.tsx files) and never reads or executes the project's lint
+        // script at all. A project with no TypeScript reports honestly,
+        // like compile_applet.
         const lintDir = await sessionProjectDir(execCtx?.sessionId);
         if (!lintDir) return { success: false, message: 'No session project to lint — this turn has no session id or no project dir yet.' };
-        let pkg: unknown = null;
-        try { pkg = JSON.parse(await fs.readFile(path.join(lintDir, 'package.json'), 'utf-8')) as unknown; } catch { /* no package.json */ }
-        const scripts = isRecord(pkg) && isRecord(pkg.scripts) ? pkg.scripts : null;
-        if (!scripts || typeof scripts.lint !== 'string') {
-          return { success: true, message: 'This session project has no lint script (package.json has no "lint") — nothing to lint.', output: '' };
-        }
+        let tsFiles: string[] = [];
+        try { tsFiles = await listFilesWithExtension(lintDir, ['.ts', '.tsx']); } catch { /* fall through */ }
+        if (tsFiles.length === 0) return { success: true, message: 'No TypeScript files in this session project — nothing to lint.', output: '' };
+        const tscBin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'node_modules', '.bin', 'tsc');
         try {
-          const { stdout } = await execPromise('npm run lint', { cwd: lintDir, timeout: 30000, env: scrubbedChildEnv() });
-          return { success: true, message: "Linting completed successfully", output: stdout.trim() };
+          const { stdout } = await execFilePromise(tscBin, ['--noEmit', ...tsFiles], { cwd: lintDir, timeout: 30000, env: scrubbedChildEnv() });
+          return { success: true, message: 'Linting completed successfully (type-check via tsc --noEmit; the project\'s own lint script is never executed)', output: stdout.trim() };
         } catch (lintErr: unknown) {
           const stdout = lintErr instanceof Error && 'stdout' in lintErr && typeof lintErr.stdout === 'string' ? lintErr.stdout : '';
           const stderr = lintErr instanceof Error && 'stderr' in lintErr && typeof lintErr.stderr === 'string' ? lintErr.stderr : '';
@@ -3459,6 +3961,9 @@ export async function executeServerTool(
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         if (isSecret) return { error: `Access denied — secret file ${relative} cannot be deleted.` };
         if (isProtected) return { error: `Protected file: cannot delete ${relative}` };
+        // R3 S06 F01: repo source outside projects/ is owner-only (same
+        // rule as the HTTP file-delete route; see modelRepoSourceWriteDenied).
+        if (modelRepoSourceWriteDenied(relative, execCtx)) return { error: "Access denied — only the owner browser may delete files outside projects/." };
         // R2 S01 H-1: ownership — a pairing may not delete another
         // pairing's project file.
         if (modelPathWriteDenied(relative, execCtx)) return { error: "Access denied — this project belongs to another browser." };
@@ -3522,6 +4027,12 @@ export async function executeServerTool(
         if (!isPathInside(process.cwd(), safeSrc.abs) || !isPathInside(process.cwd(), safeDest.abs)) return { error: "Access denied" };
         if (safeSrc.isSecret || safeDest.isSecret) return { error: "Access denied — secret files cannot be moved." };
         if (safeSrc.isProtected || safeDest.isProtected) return { error: "Protected file: cannot move server.ts / vite.config.ts / tsconfig.json." };
+        // R3 S06 F01: repo source outside projects/ is owner-only at both
+        // ends (a move is a destructive write at the source and a write at
+        // the destination) — same rule as the HTTP file-move route.
+        if (modelRepoSourceWriteDenied(safeSrc.relative, execCtx) || modelRepoSourceWriteDenied(safeDest.relative, execCtx)) {
+          return { error: "Access denied — only the owner browser may move files outside projects/." };
+        }
         // R2 S01 H-1: ownership — neither end may be another pairing's
         // project (a move is a destructive write at the source and a
         // write at the destination).
@@ -3573,7 +4084,13 @@ export async function executeServerTool(
         try {
           const { stdout: branch } = await execPromise('git branch --show-current || echo "main"', { cwd: process.cwd() });
           const { stdout: status } = await execPromise('git status -s || echo ""', { cwd: process.cwd() });
-          return { branch: branch.trim(), status: status.trim() || 'Working directory clean.' };
+          // R3 S01 M-1: git status is repo-wide — filter to the caller's own
+          // paths so a turn never learns another pairing's session ids or
+          // changed files (the legacy owner sees the full output).
+          // Filter the RAW output: trimming first would corrupt the first
+          // line's `XY ` porcelain prefix (see filterGitStatusForOwner).
+          const scoped = filterGitStatusForOwner(status, modelToolOwnerKey(execCtx)).trim();
+          return { branch: branch.trim(), status: scoped || 'Working directory clean.' };
         } catch (err: unknown) {
           return { error: err instanceof Error ? err.message : String(err) };
         }
@@ -3582,7 +4099,11 @@ export async function executeServerTool(
       case 'git_diff': {
         try {
           const { stdout } = await execPromise('git diff || echo ""', { cwd: process.cwd() });
-          return { diff: stdout.trim().slice(0, 12000) || 'No uncommitted changes detected.' };
+          // R3 S01 M-1: git diff is repo-wide — drop file sections that
+          // belong to another pairing's session project (same rule as the
+          // HTTP git-diff route; the legacy owner sees the full diff).
+          const scoped = filterGitDiffForOwner(stdout, modelToolOwnerKey(execCtx)).trim();
+          return { diff: scoped.slice(0, 12000) || 'No uncommitted changes detected.' };
         } catch (err: unknown) {
           return { error: err instanceof Error ? err.message : String(err) };
         }

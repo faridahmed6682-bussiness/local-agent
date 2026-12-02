@@ -44,7 +44,7 @@ import { registerPerChatMemoryRoutes } from './server/agent/perChatMemoryRoutes.
 import { registerHandoffRoutes } from './server/agent/handoffRoutes.ts';
 import { createVersion, listVersions, restoreVersion } from './server/agent/versions.ts';
 import { readLessons } from './server/agent/lessons.ts';
-import { ensureSessionAccess, ownerKeyForPairing, getSessionOwner, LEGACY_OWNER } from './server/agent/sessionOwnership.ts';
+import { ensureSessionAccess, ownerKeyForPairing, getSessionOwner, LEGACY_OWNER, filterGitStatusForOwner, filterGitDiffForOwner } from './server/agent/sessionOwnership.ts';
 import { createJob, listJobs, getJob, cancelJob, startJobWorker, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion } from './server/agent/usage.ts';
@@ -3404,11 +3404,17 @@ service cloud.firestore {
   });
 
   // Git Status
-  app.post('/api/tools/git-status', toAsyncHandler(async (_req, res) => {
+  app.post('/api/tools/git-status', toAsyncHandler(async (req, res) => {
     try {
       const { stdout: branch } = await execPromise('git branch --show-current || echo "main"', { cwd: process.cwd() });
       const { stdout: status } = await execPromise('git status -s || echo ""', { cwd: process.cwd() });
-      res.json({ branch: branch.trim(), status: status.trim() || 'Working directory clean.' });
+      // R3 S01 M-1: git status is repo-wide — filter to the caller's own
+      // paths so a pairing never learns another pairing's session ids or
+      // changed files (the legacy owner sees the full output).
+      // Filter the RAW output: trimming first would corrupt the first
+      // line's `XY ` porcelain prefix (see filterGitStatusForOwner).
+      const scoped = filterGitStatusForOwner(status, ownerKeyForPairing(resolvePairingId(req))).trim();
+      res.json({ branch: branch.trim(), status: scoped || 'Working directory clean.' });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });
     }
@@ -3430,10 +3436,14 @@ service cloud.firestore {
   }));
 
   // Git Diff
-  app.post('/api/tools/git-diff', toAsyncHandler(async (_req, res) => {
+  app.post('/api/tools/git-diff', toAsyncHandler(async (req, res) => {
     try {
       const { stdout } = await execPromise('git diff || echo ""', { cwd: process.cwd() });
-      res.json({ diff: stdout.trim() || 'No uncommitted changes detected.' });
+      // R3 S01 M-1: git diff is repo-wide — drop file sections that belong
+      // to another pairing's session project (the legacy owner sees the
+      // full diff).
+      const scoped = filterGitDiffForOwner(stdout, ownerKeyForPairing(resolvePairingId(req))).trim();
+      res.json({ diff: scoped || 'No uncommitted changes detected.' });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });
     }
