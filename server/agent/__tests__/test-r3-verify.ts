@@ -88,17 +88,17 @@ const PAGE = (extra: string) =>
   `<!DOCTYPE html><html lang="en"><head><title>T</title><meta name="description" content="d"><meta property="og:title" content="T"></head><body><h1>T</h1><p>Hi.</p>${extra}</body></html>`;
 async function withMockFetch<T>(fn: () => Promise<T>): Promise<T> {
   const prevFetch = globalThis.fetch;
-  (globalThis as unknown as { fetch: typeof fetch }).fetch = (async (url: unknown, opts?: { method?: string }) => {
+  (globalThis as unknown as { fetch: typeof fetch }).fetch = (url: unknown, opts?: { method?: string }) => {
     const u = String(url);
-    if (opts?.method === 'HEAD') return new Response(null, { status: 200 });
-    if (u.endsWith('/app.js')) return new Response('function (');
-    if (u.endsWith('/good.js')) return new Response('console.log("ok");');
+    if (opts?.method === 'HEAD') return Promise.resolve(new Response(null, { status: 200 }));
+    if (u.endsWith('/app.js')) return Promise.resolve(new Response('function ('));
+    if (u.endsWith('/good.js')) return Promise.resolve(new Response('console.log("ok");'));
     if (/\/i\d+\.png$/.test(u)) {
-      if (u.endsWith('/i19.png')) return new Response('not found', { status: 404 });
-      return new Response('x'.repeat(100));
+      if (u.endsWith('/i19.png')) return Promise.resolve(new Response('not found', { status: 404 }));
+      return Promise.resolve(new Response('x'.repeat(100)));
     }
-    return new Response(PAGE('<script src="./app.js"></script>'));
-  }) as typeof fetch;
+    return Promise.resolve(new Response(PAGE('<script src="./app.js"></script>')));
+  };
   try {
     return await fn();
   } finally {
@@ -115,11 +115,11 @@ await check('F-02: single page + broken external .js fails verification', async 
 });
 await check('F-02: single page + valid external .js still verifies ok', async () => {
   const prevFetch = globalThis.fetch;
-  (globalThis as unknown as { fetch: typeof fetch }).fetch = (async (url: unknown) => {
+  (globalThis as unknown as { fetch: typeof fetch }).fetch = (url: unknown) => {
     const u = String(url);
-    if (u.endsWith('/good.js')) return new Response('console.log("ok");');
-    return new Response(PAGE('<script src="./good.js"></script>'));
-  }) as typeof fetch;
+    if (u.endsWith('/good.js')) return Promise.resolve(new Response('console.log("ok");'));
+    return Promise.resolve(new Response(PAGE('<script src="./good.js"></script>')));
+  };
   try {
     const r = await checkPreviewPage('http://127.0.0.1:3000/projects/x/index.html', '/projects/x/index.html', true);
     assert.equal(r.ok, true, JSON.stringify(r));
@@ -130,7 +130,7 @@ await check('F-02: single page + valid external .js still verifies ok', async ()
 });
 await check('F-02: broken INLINE script still fails (no regression)', async () => {
   const prevFetch = globalThis.fetch;
-  (globalThis as unknown as { fetch: typeof fetch }).fetch = (() => Promise.resolve(new Response(PAGE('<script>function (</script>')))) as typeof fetch;
+  (globalThis as unknown as { fetch: typeof fetch }).fetch = () => Promise.resolve(new Response(PAGE('<script>function (</script>')));
   try {
     const r = await checkPreviewPage('http://127.0.0.1:3000/projects/x/index.html', '/projects/x/index.html', false);
     assert.equal(r.ok, false, 'inline syntax error must still fail');
@@ -221,12 +221,12 @@ await check('F-07: missing dir is clean, secret/budget/unreadable dirs refuse', 
 await check('F-08: 20 images with no content-length are all checked and measured', async () => {
   const imgs = Array.from({ length: 20 }, (_, i) => `<img src="./i${String(i)}.png" alt="x" width="10" height="10" loading="lazy">`).join('');
   const prevFetch = globalThis.fetch;
-  (globalThis as unknown as { fetch: typeof fetch }).fetch = (async (url: unknown, opts?: { method?: string }) => {
+  (globalThis as unknown as { fetch: typeof fetch }).fetch = (url: unknown, opts?: { method?: string }) => {
     const u = String(url);
-    if (opts?.method === 'HEAD') return new Response(null, { status: 200 });
-    if (/\/i\d+\.png$/.test(u)) return new Response('x'.repeat(100));
-    return new Response(PAGE(imgs));
-  }) as typeof fetch;
+    if (opts?.method === 'HEAD') return Promise.resolve(new Response(null, { status: 200 }));
+    if (/\/i\d+\.png$/.test(u)) return Promise.resolve(new Response('x'.repeat(100)));
+    return Promise.resolve(new Response(PAGE(imgs)));
+  };
   try {
     const r = await checkPreviewPage('http://127.0.0.1:3000/projects/x/index.html', '/projects/x/index.html', true);
     assert.equal(r.assetsCheckedCount, 20, `all 20 assets must be checked, got ${String(r.assetsCheckedCount)}`);
@@ -240,12 +240,12 @@ await check('F-08: 20 images with no content-length are all checked and measured
 await check('F-08: assets past the GET cap are HEAD-checked (status, not silently passed)', async () => {
   const imgs = Array.from({ length: 35 }, (_, i) => `<img src="./i${String(i)}.png" alt="x" width="10" height="10" loading="lazy">`).join('');
   const prevFetch = globalThis.fetch;
-  (globalThis as unknown as { fetch: typeof fetch }).fetch = (async (url: unknown, opts?: { method?: string }) => {
+  (globalThis as unknown as { fetch: typeof fetch }).fetch = (url: unknown, opts?: { method?: string }) => {
     const u = String(url);
-    if (opts?.method === 'HEAD') return new Response(null, { status: 200 });
-    if (/\/i\d+\.png$/.test(u)) return new Response('x'.repeat(100));
-    return new Response(PAGE(imgs));
-  }) as typeof fetch;
+    if (opts?.method === 'HEAD') return Promise.resolve(new Response(null, { status: 200 }));
+    if (/\/i\d+\.png$/.test(u)) return Promise.resolve(new Response('x'.repeat(100)));
+    return Promise.resolve(new Response(PAGE(imgs)));
+  };
   try {
     const r = await checkPreviewPage('http://127.0.0.1:3000/projects/x/index.html', '/projects/x/index.html', true);
     assert.equal(r.assetsCheckedCount, 35, `all 35 assets must be checked, got ${String(r.assetsCheckedCount)}`);
@@ -258,13 +258,13 @@ await check('F-08: assets past the GET cap are HEAD-checked (status, not silentl
 await check('F-08: a broken 20th asset (past the old 15 cap) is caught', async () => {
   const imgs = Array.from({ length: 20 }, (_, i) => `<img src="./i${String(i)}.png" alt="x" width="10" height="10" loading="lazy">`).join('');
   const prevFetch = globalThis.fetch;
-  (globalThis as unknown as { fetch: typeof fetch }).fetch = (async (url: unknown, opts?: { method?: string }) => {
+  (globalThis as unknown as { fetch: typeof fetch }).fetch = (url: unknown, opts?: { method?: string }) => {
     const u = String(url);
-    if (opts?.method === 'HEAD') return new Response(null, { status: 200 });
-    if (u.endsWith('/i19.png')) return new Response('not found', { status: 404 });
-    if (/\/i\d+\.png$/.test(u)) return new Response('x'.repeat(100));
-    return new Response(PAGE(imgs));
-  }) as typeof fetch;
+    if (opts?.method === 'HEAD') return Promise.resolve(new Response(null, { status: 200 }));
+    if (u.endsWith('/i19.png')) return Promise.resolve(new Response('not found', { status: 404 }));
+    if (/\/i\d+\.png$/.test(u)) return Promise.resolve(new Response('x'.repeat(100)));
+    return Promise.resolve(new Response(PAGE(imgs)));
+  };
   try {
     const r = await checkPreviewPage('http://127.0.0.1:3000/projects/x/index.html', '/projects/x/index.html', true);
     assert.equal(r.ok, false, 'broken 20th asset must fail the page');

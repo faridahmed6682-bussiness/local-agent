@@ -2714,7 +2714,7 @@ export async function checkPreviewPage(
     const baseUrlObj = new URL(pageUrl);
     const assetList = Array.from(assetMatches);
     for (let assetIdx = 0; assetIdx < assetList.length; assetIdx++) {
-      const assetRef = assetList[assetIdx] as string;
+      const assetRef = assetList[assetIdx];
       // Past the GET cap: HEAD only — the status is still checked, so
       // a broken 31st image/font no longer passes silently; only its
       // bytes stay unknown.
