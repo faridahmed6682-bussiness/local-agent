@@ -431,8 +431,15 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
 /** Classify a user prompt into a routing profile: 'coding' | 'reasoning' | 'chat'. */
 export function classifyTask(prompt: string): 'coding' | 'reasoning' | 'chat' {
   const p = (prompt || '').toLowerCase();
+  // Whole-word matching ONLY (fix 2026-12-02, classify-word-boundaries):
+  // bare substrings false-positived on ordinary prose — "credit" contains
+  // "edit", "updated" contains "update", "changes" contains "change",
+  // "added" contains "add", "capital" contains "api", "important"
+  // contains "import" — so a translation request pasting an email
+  // classified as 'coding' and burned Hydrogen. Every alternative is
+  // wrapped in \b...\b; "web site"/"web app" also accept a hyphen.
   const codingRe =
-    /(build|make|create|website|web ?site|web ?app|\bapp\b|\bpage\b|landing|shop|store|dashboard|portfolio|game|code|coding|fix|bug|error|debug|deploy|html|css|javascript|typescript|react|component|function|api|database|firebase|button|form|layout|design|clone|import|repo|github|preview|edit|change|update|add|remove|style|responsive|pwa|install)/;
+    /(\bbuild\b|\bmake\b|\bcreate\b|\bwebsite\b|\bweb[ -]?site\b|\bweb[ -]?app\b|\bapp\b|\bpage\b|\blanding\b|\bshop\b|\bstore\b|\bdashboard\b|\bportfolio\b|\bgame\b|\bcode\b|\bcoding\b|\bfix\b|\bbug\b|\berror\b|\bdebug\b|\bdeploy\b|\bhtml\b|\bcss\b|\bjavascript\b|\btypescript\b|\breact\b|\bcomponent\b|\bfunction\b|\bapi\b|\bdatabase\b|\bfirebase\b|\bbutton\b|\bform\b|\blayout\b|\bdesign\b|\bclone\b|\bimport\b|\brepo\b|\bgithub\b|\bpreview\b|\bedit\b|\bchange\b|\bupdate\b|\badd\b|\bremove\b|\bstyle\b|\bresponsive\b|\bpwa\b|\binstall\b)/;
   const reasoningRe =
     /(why|compare|versus|vs\.?|analyse|analyze|reason|think|plan|decide|which is better|pros and cons|trade-?off|proof|calculate|math|research|strategy|should i|what if|evaluate|review my)/;
   // NOTE (STEP 7, P1/F4): "explain" is deliberately NOT here. Pure

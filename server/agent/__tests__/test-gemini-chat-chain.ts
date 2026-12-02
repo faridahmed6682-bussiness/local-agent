@@ -201,24 +201,30 @@ check('orchestratorTurnTask: build prompt is coding', () => {
   );
 });
 
-// 15. DOCUMENTED GAP — follow-up, NOT fixed by this change (parent to
-//     decide): classifyTask (llmClient.ts:434-435) matches coding
-//     keywords as bare substrings, so a translation request whose pasted
-//     email contains "credit" (→ "edit"), "updated" (→ "update"),
-//     "changes" (→ "change") or "added" (→ "add") classifies as
-//     'coding' — and a coding turn still starts with Hydrogen. This
-//     check pins the CURRENT behaviour; if the classifier is tightened
-//     (word boundaries) or the Gemini coding loop is aligned with
-//     routeTurnModel (cheap-first tool loop), update this check to
-//     expect 'chat'.
-check('DOCUMENTED GAP: email-translation prompt with "credit" classifies as coding today', () => {
+// 15. FIXED (2026-12-02, classify-word-boundaries): classifyTask used
+//     to match coding keywords as bare substrings, so a translation
+//     request whose pasted email contained "credit" (→ "edit"),
+//     "updated" (→ "update"), "changes" (→ "change") or "added" (→
+//     "add") classified as 'coding' — and a coding turn still starts
+//     with Hydrogen. The matcher now requires whole words (\b...\b),
+//     so these wordings are 'chat' and route to the cheap chain.
+//     test-classify-word-boundaries.ts pins both sides + edge cases.
+check('FIXED: email-translation prompt with "credit" classifies as chat', () => {
   assert.strictEqual(
     orchestratorTurnTask('Translate this into Bengali: You have received $10 in credits on your OpenRouter account. বাংলায় বলো'),
-    'coding',
+    'chat',
   );
   assert.strictEqual(
     orchestratorTurnTask('Translate this email into Bengali: We have updated our terms of service. বাংলায় বলো'),
-    'coding',
+    'chat',
+  );
+  assert.strictEqual(
+    orchestratorTurnTask('Translate into Bengali: We made changes to our pricing. বাংলায় বলো'),
+    'chat',
+  );
+  assert.strictEqual(
+    orchestratorTurnTask('Translate into Bengali: We added new features to your account. বাংলায় বলো'),
+    'chat',
   );
 });
 
