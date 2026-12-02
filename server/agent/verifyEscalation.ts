@@ -1,14 +1,23 @@
 // Verify-gated escalation, formalised (coding-power slice 8d, report
-// Part 2 #7).
+// Part 2 #7) and WIRED IN (R1 H1): both agent loops in apiOrchestrator.ts
+// thread a verifyFailures counter through their verify hooks, call
+// escalationDecision, log with escalationLogLine, and apply the
+// coder switch where the loop supports it.
 //
-// The rule: tester and reviewer stay cheap always; the coder escalates to
-// Hydrogen ONLY if verify fails twice:
-//   cheap -> cheap retry with the failing-test output only -> Hydrogen.
+// The rule: tester and reviewer stay cheap always; the coder escalates
+// to the OpenRouter :free model ONLY if verify fails twice:
+//   cheap -> cheap retry with the failing-test output only -> OpenRouter :free.
+// (R1 C1: the escalation target is the OpenRouter :free model, NEVER
+// Hydrogen — 2026-12-02, user: "ওপেনরাউটার করে দাও হাইড্রোজেন বাদ দিয়ে".
+// The module's original "escalate to Hydrogen" step was retargeted, not
+// just renamed: the OpenRouter :free model is the cheap chain's last
+// verified fallback, and the switch is the same one the tool-failure
+// guard uses.)
 // What the code already did (formalised here, not rewritten):
 //   - Both agent loops already ran their repair rounds on the cheap loop
 //     model, at most MAX_REPAIR_ROUNDS = 2 rounds, with a repair prompt
 //     carrying the failing-test output only. That IS the first two steps.
-//   - What was missing was the third step (Hydrogen) and any single
+//   - What was missing was the third step (escalation) and any single
 //     place saying so — the rule lived as four duplicated inline strings
 //     in apiOrchestrator.ts. This module is that single place: the
 //     decision, the (failing-output-only) repair prompt, and the log line.
@@ -23,30 +32,34 @@
 //     escalation is decided, logged and named in the final note, and the
 //     switch itself is CARRIED (it needs a loop restructure). The OpenAI
 //     loop DOES switch in place (its switchModel), but only when the
-//     current key's provider can serve a Gemini model id (the FreeLLMAPI
-//     router fans out to Gemini); otherwise the escalation is parked with
-//     a log line, exactly like the parked OpenRouter escalation.
+//     current key's provider can serve an OpenRouter id (OpenRouter /
+//     FreeLLMAPI); otherwise the escalation is parked with a log line
+//     and named in the final note, exactly like the parked tool-failure
+//     escalation (EscalateToOpenRouterError, apiOrchestrator.ts).
 //   - The reviewer stays cheap always: after an escalation the reviewer
 //     pass is explicitly given the cheap chain head, never the escalated
-//     model. The tester (verifyBuiltSite) is deterministic code and never
-//     calls a model at all.
+//     model (reviewerCheapModel, apiOrchestrator.ts). The tester
+//     (verifyBuiltSite) is deterministic code and never calls a model at
+//     all — except visual QA, whose vision calls are metered under
+//     `vision`, never under the reviewer.
 // Pure module: no imports, no I/O — trivially unit-testable.
 
 export const MAX_VERIFY_CHEAP_RETRIES = 2;
 
-export type EscalationStep = 'cheap-retry' | 'escalate-hydrogen' | 'give-up';
+export type EscalationStep = 'cheap-retry' | 'escalate-openrouter' | 'give-up';
 
 export interface EscalationDecision {
   step: EscalationStep;
   /** Which chain the coder attempt runs on after this decision. */
-  coderChain: 'cheap' | 'coding';
+  coderChain: 'cheap' | 'openrouter';
   reason: string;
 }
 
 /**
  * The escalation decision for a verify failure count (consecutive verify
  * failures this turn). 1st failure: cheap retry. 2nd failure: escalate
- * the coder to Hydrogen. Beyond that: give up and report honestly.
+ * the coder to the OpenRouter :free model. Beyond that: give up and
+ * report honestly.
  */
 export function escalationDecision(verifyFailures: number): EscalationDecision {
   if (verifyFailures <= 1) {
@@ -58,14 +71,14 @@ export function escalationDecision(verifyFailures: number): EscalationDecision {
   }
   if (verifyFailures === 2) {
     return {
-      step: 'escalate-hydrogen',
-      coderChain: 'coding',
-      reason: 'verify failed twice — coder escalates to Hydrogen',
+      step: 'escalate-openrouter',
+      coderChain: 'openrouter',
+      reason: 'verify failed twice — coder escalates to the OpenRouter :free model',
     };
   }
   return {
     step: 'give-up',
-    coderChain: 'coding',
+    coderChain: 'openrouter',
     reason: 'verify failed more than twice — no further repair rounds; report honestly',
   };
 }

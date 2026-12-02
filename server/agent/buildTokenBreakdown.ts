@@ -44,7 +44,10 @@ export interface AgentTokenBreakdown {
 export interface BuildTokenBreakdown {
   byAgent: Record<AgentName, AgentTokenBreakdown>;
   /** The deterministic verify step (verifyBuiltSite: tsc/lint/preview
-   * checks + visual QA) — pure code, zero model calls, zero tokens. */
+   * checks) — pure code, zero model calls, zero tokens. Visual QA's
+   * vision calls are NOT part of this step: they are metered under
+   * `vision` in byAgent, so a turn with visual QA still shows tokens
+   * there while `verify` stays zero. */
   verify: AgentTokenBreakdown & { note: string };
   totals: {
     requests: number;
@@ -103,7 +106,7 @@ export function buildTokenBreakdown(totals: UsageTotals): BuildTokenBreakdown {
     byAgent,
     verify: {
       ...zeroAgent(),
-      note: 'verifyBuiltSite is deterministic code (tsc/lint/preview/visual QA) — zero model calls, zero tokens',
+      note: 'verifyBuiltSite deterministic checks (tsc/lint/preview) — zero model calls, zero tokens; visual QA vision calls are counted under `vision`, not here',
     },
     totals: {
       requests: totals.requests,

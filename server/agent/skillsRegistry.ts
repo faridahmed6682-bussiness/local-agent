@@ -4948,16 +4948,12 @@ export const CODING_SKILLS_REGISTRY: SkillDefinition[] = [
   {
     name: 'open-code-review-delegate',
     category: 'code-review',
-    description: 'Second-reviewer delegation with Alibaba Open Code Review: OCR picks the files and rules, the site agent judges them with its own free models.',
+    description: 'NOT AVAILABLE on this site: Alibaba Open Code Review delegation was removed — use the built-in code-review skill and reviewer pass instead.',
     triggers: ['open code review', 'open-code-review', 'ocr delegation', 'ocr delegate', 'delegate review', 'delegation mode', 'alibaba code review'],
-    instructions: `# Open Code Review — delegation mode (second reviewer)
-1. WHAT IT IS: Alibaba Open Code Review (https://github.com/alibaba/open-code-review, Apache-2.0, Go CLI \`ocr\`) in DELEGATION mode. OCR's deterministic pipeline does file selection, bundling, and rule matching (\`ocr delegate preview\` then \`ocr delegate rule <files...>\`); the site's own agent does the review judgement with its existing FREE models (Gemini / OpenRouter free). No separate LLM configuration or API key is needed in OCR, and no paid endpoint is ever used.
-2. SECOND REVIEWER, NEVER A REPLACEMENT: OCR trades recall for precision by design, and it is NOT a SAST scanner. The existing reviewer pass still runs; OCR delegation only adds its selected files + resolved rules to the review brief so the reviewer pays extra attention there. Keep the separate security scan (security-audit skill) — OCR does not replace it.
-3. WHEN IT RUNS: the server appends OCR's selection to the reviewer-pass brief automatically when the \`ocr\` CLI is installed. You do not call the CLI yourself in a normal build turn. If you are asked to run a delegation review explicitly, run \`ocr delegate preview\` in the session project directory, then \`ocr delegate rule\` on the files it selected, then review those files yourself against the resolved rules and report findings as file + line + what is wrong.
-4. VERSION FLOOR: refuse any \`ocr\` binary older than 1.11.1 (the September 2026 advisory — rule files could pull host files into the prompt — was fixed in 1.11.1). Check with \`ocr --version\`. The server enforces this floor; if you run it by hand, enforce it too.
-5. ABSENT CLI: when \`ocr\` is not installed, delegation is SKIPPED with a logged reason — never install anything, never fail the build, never block delivery. The normal reviewer pass is the whole review then. Install command for a host that wants it: \`npm i -g @alibaba-group/open-code-review\`.
-6. Identify the project by its repo URL (https://github.com/alibaba/open-code-review) and Apache-2.0 licence — there are unrelated projects with similar names; this integration uses only Alibaba's.
-7. NEVER ASSERT A TOKEN-RATIO CLAIM: do not say OCR uses a fraction of the tokens of another reviewer — that vendor figure is unverified. Say only that deterministic file selection + rule matching keeps the review focused.`
+    instructions: `# Open Code Review — delegation mode (NOT AVAILABLE)
+1. NOT AVAILABLE (R1 H4): OCR delegation review is NOT wired on this site — the server never appends OCR's selection to the reviewer-pass brief, there is no ocr CLI integration, and no \`ocr\` tool exists. Do not call \`ocr\`, do not tell the user a delegation review ran, and do not claim the server runs one automatically. This skill entry stays in the registry only so a model that discovers it gets this honest answer instead of instructions for a missing feature.
+2. WHAT TO DO INSTEAD: use the built-in reviewer pass (code-review skill + the reviewer's own read tools). For a second opinion on a diff, read the changed files with view_file / git_diff and review them against the same rules yourself.
+3. WHY IT WAS REMOVED: OCR delegation needs a git checkout (Git >= 2.41); session builds live in projects/<session>/, which are not git checkouts, so delegation could never run for the builds this site actually makes.`
   },
   {
     name: 'agent-browser',

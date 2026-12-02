@@ -7,10 +7,11 @@
 //     deleted, only the per-call declaration cost removed).
 //     C6 (2026-12-02): the counts are SINGLE-SOURCED — the proof asserts
 //     the invariant filterCoreTools(serverTools) == CORE_TOOL_NAMES and
-//     derives every other count from CORE_TOOL_NAMES.size (96 at the
-//     time of writing, 114 serverTools). No count is hardcoded here AND
-//     in test-routing-matrix.ts: that test pins 96 only because the
-//     matrix TEXT says "96 core tools"; the proof pins the invariant.
+//     derives every other count from CORE_TOOL_NAMES.size (100 since the
+//     R1 H4 re-registration of the four precise-edit tools, 118
+//     serverTools). No count is hardcoded here AND
+//     in test-routing-matrix.ts: that test pins 100 because the
+//     matrix TEXT says "100 core tools"; the proof pins the invariant.
 //  2. Tool-schema token size before vs after, on both paths
 //     (estimateTokens, ~1 token / 4 chars).
 //  3. Behavioural: driving runGeminiAgentLoop with a fake Gemini client,
@@ -129,10 +130,16 @@ const fakeChat = {
     // loop reads, computed from candidates[0].content.parts.
     const chunk = new GenerateContentResponse();
     if (i < 15) {
+      // R1 M1: the path varies per round ON PURPOSE. The loop-detection
+      // tracker (createLoopTracker) stops a model repeating an identical
+      // batch — 15 identical calls would stop this proof's 16-round run
+      // at the tracker threshold. This proof's purpose is the per-round
+      // tool-count invariant, not stuck-loop behaviour, so each round
+      // asks for a different (still nonexistent) file.
       chunk.candidates = [{
         content: {
           role: 'model',
-          parts: [{ functionCall: { name: 'view_file', args: { AbsolutePath: '/nonexistent-proof-file-xyz.html' } } }],
+          parts: [{ functionCall: { name: 'view_file', args: { AbsolutePath: `/nonexistent-proof-file-xyz-${String(i)}.html` } } }],
         },
       }];
     } else {

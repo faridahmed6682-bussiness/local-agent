@@ -26,20 +26,39 @@
 import fs from 'fs/promises';
 import path from 'path';
 
-const PROTECTED_FILES = new Set(['server.ts', 'vite.config.ts', 'tsconfig.json']);
+/**
+ * Files a plan may never name (R1 L13: the ONE shared set — parallelBuild.ts
+ * imports this instead of keeping its own copy, so the two normalisers
+ * can never diverge again: a plan naming projects/package.json is
+ * flagged here exactly as the parallel build refuses it there).
+ */
+export const PROTECTED_FILES = new Set(['server.ts', 'vite.config.ts', 'tsconfig.json', 'package.json', 'package-lock.json']);
+
+/**
+ * Site-asset extensions a bare plan file may carry (R1 L13: shared with
+ * parallelBuild.ts, same single-source rule as PROTECTED_FILES).
+ */
+export const SITE_ASSET_EXTENSIONS = new Set([
+  'html', 'css', 'js', 'ts', 'tsx', 'jsx', 'json', 'svg', 'xml', 'webmanifest', 'md',
+]);
 
 /** Normalise a planner-mentioned path to a safe workspace-relative file,
- * or null (same rule as parallelBuild.normalizePlanFile — duplicated
- * here deliberately to avoid the import cycle). */
+ * or null (same rule as parallelBuild.normalizePlanFile — the protected
+ * check is on the BASENAME, so `projects/package.json` is refused just
+ * like a bare `package.json`; bare site-asset files stay BARE so
+ * sessionFileTarget can place them under projects/<session>/ instead of
+ * the old session-less `projects/<file>` rewrite). */
 export function normalizePlanFile(raw: string): string | null {
-  let f = (raw || '').trim().replace(/^['"`]+|['"`]+$/g, '').replace(/^[/\\]+/, '');
+  const f = (raw || '').trim().replace(/^['"`]+|['"`]+$/g, '').replace(/^[/\\]+/, '');
   if (!f || f.includes('..')) return null;
-  if (PROTECTED_FILES.has(f)) return null;
-  if (f === 'index.html' || (f.endsWith('.html') && !f.startsWith('projects/') && !f.startsWith('src/'))) {
-    f = `projects/${f}`;
+  const base = (f.split('/').pop() || '').toLowerCase();
+  if (PROTECTED_FILES.has(base)) return null;
+  if (f.startsWith('projects/') || f.startsWith('src/')) return f;
+  if (!f.includes('/')) {
+    const ext = base.includes('.') ? (base.split('.').pop() || '') : '';
+    if (ext && SITE_ASSET_EXTENSIONS.has(ext)) return f;
   }
-  if (!(f.startsWith('projects/') || f.startsWith('src/'))) return null;
-  return f;
+  return null;
 }
 
 /** Every file path the plan names (normalised, deduped, in plan order). */
@@ -177,34 +196,37 @@ export function buildPlanFiles(task: string, planText: string): PlanFiles {
 }
 
 export interface PlanSlice {
-  /** Shared design contract (ARCHITECTURE section, capped) + this part's
-   * title — other parts' entries and the full file list are NOT in it.
-   * The file list itself is added by coderUserPrompt's YOUR PART section,
-   * so it is not repeated here. */
+  /** Shared design contract (ARCHITECTURE section, capped). Byte-identical
+   * across parts of one plan (R1 M7): the per-part title lives ONLY in
+   * coderUserPrompt's volatile tail, never in this shared slice, so the
+   * provider's implicit cache can reuse the prefix. The file list itself
+   * is added by coderUserPrompt's YOUR PART section, so it is not
+   * repeated here. */
   architecture: string;
 }
 
 /**
  * The slice one parallel coder receives: the shared architecture section
- * (design contract, capped at 1500 chars) + its own part title. Never
- * the full plan, never another part's files, never history. The file list
- * is added by coderUserPrompt's YOUR PART section, so it is not repeated
- * here. Falls back to the whole plan (capped) when the plan has no
- * parseable PARTS section — the caller (tryRunParallelBuild) only fans
- * out when parts parsed, so the fallback is a safety net, not the normal
- * path.
+ * (design contract, capped at 1500 chars). Never the full plan, never
+ * another part's files, never history, and — R1 M7 — never the part's
+ * own title: the slice is byte-identical across parts (the title is
+ * appended once by coderUserPrompt's YOUR PART section). Falls back to
+ * the whole plan (capped) when the plan has no parseable PARTS section
+ * — the caller (tryRunParallelBuild) only fans out when parts parsed, so
+ * the fallback is a safety net, not the normal path.
+ *
+ * R1 M7: the `part` parameter is gone — the old signature took the part
+ * so it could append `YOUR PART: <title>` to the architecture, which
+ * broke the byte-identity claim and duplicated the title (coderUserPrompt
+ * prints it again). The slice takes the plan text only.
  */
-export function planSliceForPart(planText: string, part: { title: string; files: string[] }): PlanSlice {
+export function planSliceForPart(planText: string): PlanSlice {
   const text = planText || '';
   const fileOpsIdx = text.search(/^FILE OPERATIONS:/im);
   const archRaw = (fileOpsIdx >= 0 ? text.slice(0, fileOpsIdx) : text)
     .replace(/^ARCHITECTURE:\s*/i, '')
     .trim();
-  const architecture = [
-    archRaw.slice(0, 1500) || '(no architecture spec — use sensible defaults matching the task)',
-    '',
-    `YOUR PART: ${part.title}`,
-  ].join('\n');
+  const architecture = archRaw.slice(0, 1500) || '(no architecture spec — use sensible defaults matching the task)';
   return { architecture };
 }
 

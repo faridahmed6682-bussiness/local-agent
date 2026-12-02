@@ -1,28 +1,36 @@
 // Thin harness + cache-stable prompt ordering (coding-power slice 8a,
 // report Part 2 #1 + #2).
 //
+// REFERENCE ONLY (R1 M7): no production call site wires
+// filterToolsForRole / assembleCacheStablePrompt in — and none must be
+// added to the main loop. The loop deliberately keeps its single stable
+// 96-tool set (STEP 4: 114 -> 96, already landed): a per-round tool-set
+// change IS a prefix invalidation (it would kill the implicit-cache hit
+// the second half of this slice is buying), and the report's own rule is
+// "never reorder tools between turns". The role sets below are the
+// reference for genuinely separate role calls, and the helpers are
+// unit-tested (test-r1-coders-fixes.ts) so a future per-role call site
+// can use them directly. Do NOT "wire this in" to the main loop without
+// re-reading this paragraph.
+//
 // AUDIT (2026-12-03, against the live code — not assumed):
 //  - Planner (runOmoCoordinate, geminiService.ts): a single chatOnce call
-//    with NO tool definitions at the API level already — but its system
-//    prompt named ~10 tools in prose (pure overhead for a planning turn).
-//    Thinned to a prose-only prompt (OMO_PLANNER_SYSTEM, geminiService.ts).
+//    with NO tool definitions at the API level already — and its system
+//    prompt is planning-only prose (R1 L3 thinned the tool-assignment
+//    prose out of OMO_PLANNER_SYSTEM).
 //  - Reviewer (runReviewerPass / runGeminiReviewerPass): tool-free single
 //    calls already — read-only by construction (zero tools ⊆ read-only).
 //  - Tester (verifyBuiltSite): pure deterministic code, zero model calls.
 //  - Parallel coder (parallelBuild.ts): single-shot chatOnce, zero tools;
 //    its shared prefix (task + architecture) is now built by one helper
 //    (coderPromptSharedPrefix) so every part of one build shares
-//    byte-identical prefix bytes.
+//    byte-identical prefix bytes (R1 M7: planSliceForPart no longer
+//    appends the per-part title to the shared architecture).
 //  - Main loop (both loops in apiOrchestrator.ts): ONE agent does planning
 //    + coding + browsing + review in a single tool loop, so it cannot take
-//    a per-role tool subset — and it MUST NOT: the report's own rule is
-//    "never reorder tools between turns", and a per-round tool-set change
-//    IS a prefix invalidation (it would kill the implicit-cache hit the
-//    second half of this slice is buying). The loop therefore keeps its
-//    single stable 96-core-tool set (STEP 4: 114 -> 96, already landed),
-//    offered in the same order every round. The role sets below are the
-//    reference for the genuinely separate role calls, and the filter is
-//    unit-tested so a future per-role call site can use it directly.
+//    a per-role tool subset — and it MUST NOT (see REFERENCE ONLY above).
+//    The loop therefore keeps its single stable 96-core-tool set,
+//    offered in the same order every round.
 //
 // Cache-stable ordering: every model call is assembled as
 //   [stable system prompt][stable tool schemas][repo map / plan file]

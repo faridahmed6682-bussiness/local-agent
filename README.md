@@ -5,7 +5,7 @@
 one-click deploy. Free-only — Gemini / Groq / OpenRouter free tiers, $0, no card.
 
 > **সৎ দাবি (honest claim):** this system is stronger than a single Pro plan **at building
-> work** — many providers, many good models, quotas that stack, plus 114 tools, 646 skills,
+> work** — many providers, many good models, quotas that stack, plus 118 tools, 649 skills,
 > plan-first, verify-then-fix loops, memory and a multi-agent team. Raw single-model
 > frontier capability (paid Gemini Pro / Argon) is still above any single free model —
 > the win is at **system level**, not raw model level. See "Why it beats Pro" below.
@@ -128,7 +128,7 @@ optional external override (`FREE_LLM_API_URL` + `FREE_LLM_API_KEY`).
 
 ## 4. What the agent has — tools & skills (verified live)
 
-- **646 skills** (Nexus-hi registry + 5 new: `code-review`, `testing`,
+- **649 skills** (Nexus-hi registry + 5 new: `code-review`, `testing`,
   `security-audit`, `accessibility`, `performance-optimization`, plus the
   three skill-import batches that grew the registry to 646 — most entries
   are short stubs whose full text lives in their `SKILL.md`, inlined
@@ -137,11 +137,12 @@ optional external override (`FREE_LLM_API_URL` + `FREE_LLM_API_KEY`).
   registry, never a hardcoded copy that drifts);
   the agent loop auto-triggers skills from the `triggers` field (top 3
   matches pre-loaded with full instruction text intact).
-- **114 tools** registered in the agent loop, **96 in the model-facing
+- **118 tools** registered in the agent loop, **100 in the model-facing
   allow-list** (the rest are legacy aliases, setup helpers or coordination
   protocols the model does not call — e.g. `fileRead`/`fileWrite` are aliases
   of `view_file`/`write_to_file`; `bash` is an alias of `run_command`):
   - 53 Nexus-hi tools (file tools, compile/lint, preview, sandbox, Firebase, …)
+  - 4 precise-edit tools (`ast_grep_search`, `ast_grep_rewrite`, `rename_symbol`, `move_file` — restored R1 H4; dropped by the ab2519f refactor, re-registered)
   - 41 Nexus tools (GitHub, search, RAG, Desh, browser worker, Google APIs, …)
   - 4 memory/lesson/job tools (`save_memory`, `read_memory`, `save_lesson`, `queue_job`)
   - 11 more Nexus-hi tools the model could not call before (hardening,
@@ -332,7 +333,7 @@ planning with 1M context.
 Pro = one provider, one frontier model, one limit — when it hits, work stops
 or throttles. This system = three providers (Gemini + Groq + OpenRouter), many
 good models, quotas that stack (10 Gemini projects + Groq + OpenRouter), plus
-114 tools, 646 skills, plan-first, verify-then-fix loops, memory — at $0.
+118 tools, 649 skills, plan-first, verify-then-fix loops, memory — at $0.
 **Honest limit:** raw single-model frontier capability (paid Argon/Pro) is
 still above any single free model. The win is system-level: more total daily
 work, no single point of failure, and the agent loop.
@@ -586,7 +587,7 @@ The model itself is stateless — memory comes from the system:
 
 **Verified:**
 - `npx tsc --noEmit` — 0 errors. `npm run build` — OK (PWA precache 17 entries).
-- Server boots (`node dist-server/server.js` — plain Node, not tsx); `/api/health` OK; `/api/skills` → **646 skills / 114 tools** (96 in the model-facing allow-list).
+- Server boots (`node dist-server/server.js` — plain Node, not tsx); `/api/health` OK; `/api/skills` → **649 skills / 118 tools** (100 in the model-facing allow-list).
 - Live discovery: catalog refreshes from OpenRouter (11 free models); with
   Gemini keys configured the coding chain starts with `gemini-4-hydrogen`
   (catalog 23 = 11 OpenRouter + 12 configured); 10/10 dummy Gemini keys live
