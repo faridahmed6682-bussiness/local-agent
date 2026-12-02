@@ -25,6 +25,7 @@ import {
   Timer,
   Calendar,
   Image,
+  Dumbbell,
   type LucideIcon,
 } from 'lucide-react';
 import { SHOP_FILES, SHOP_INDEX_HTML } from './shopTemplate';
@@ -741,6 +742,184 @@ function rsvpNow(e){e.preventDefault();document.getElementById('done').style.dis
     color: 'from-sky-500/20 to-indigo-500/20 border-sky-500/30 text-sky-300',
     html: GALLERY_INDEX_HTML,
     files: GALLERY_FILES,
+  },
+  {
+    id: 'news',
+    title: 'সংবাদ / ম্যাগাজিন সাইট',
+    kind: 'News',
+    badge: 'টেমপ্লেট • ফ্রি',
+    description: 'ক্যাটাগরি, ফিচার্ড লেখা ও আর্টিকেল গ্রিড — স্থানীয় সংবাদ বা ম্যাগাজিনের জন্য।',
+    icon: Newspaper,
+    color: 'from-rose-500/20 to-red-500/20 border-rose-500/30 text-rose-300',
+    html: `<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#be123c">
+<meta name="description" content="রংপুর বার্তা — স্বাস্থ্য, ব্যবসা, খাবার, প্রযুক্তি ও শিক্ষা নিয়ে সহজ বাংলায় লেখা।">
+<meta property="og:title" content="রংপুর বার্তা — সহজ বাংলায় খবর ও লেখা">
+<meta property="og:description" content="স্বাস্থ্য, ব্যবসা, খাবার, প্রযুক্তি ও শিক্ষা নিয়ে সহজ বাংলায় লেখা।">
+<title>রংপুর বার্তা — সহজ বাংলায় খবর ও লেখা</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:'Hind Siliguri','Noto Sans Bengali',system-ui,sans-serif;color:#1e293b;background:#fff7ed;line-height:1.7}
+a{text-decoration:none;color:inherit}
+.wrap{max-width:1020px;margin:0 auto;padding:0 20px}
+.masthead{background:#be123c;color:#fff;text-align:center;padding:26px 16px 20px}
+.masthead .date{font-size:13px;opacity:.85}
+.masthead h1{font-size:34px;line-height:1.2;margin:6px 0 4px}
+.masthead p{opacity:.9;font-size:14px}
+nav{background:#881337;color:#fff}
+nav .wrap{display:flex;gap:4px;overflow-x:auto;padding:0 12px}
+nav a{padding:11px 14px;font-size:14px;font-weight:700;white-space:nowrap}
+nav a:hover{background:#9f1239}
+.featured{display:grid;grid-template-columns:1.4fr 1fr;gap:20px;padding:28px 0 8px}
+.featured .lead{background:#fff;border:1px solid #fed7aa;border-radius:16px;padding:26px}
+.featured .lead .tag,.tag{display:inline-block;background:#be123c;color:#fff;font-size:11px;font-weight:700;padding:3px 10px;border-radius:999px}
+.featured .lead h2{font-size:26px;line-height:1.35;margin:12px 0 8px;color:#0f172a}
+.featured .lead p{color:#475569;font-size:15px}
+.featured .lead a,.card a{display:inline-block;margin-top:12px;color:#be123c;font-weight:800;font-size:14px}
+.featured .side{display:flex;flex-direction:column;gap:14px}
+.featured .side article{background:#fff;border:1px solid #fed7aa;border-radius:14px;padding:18px}
+.featured .side h3{font-size:16px;line-height:1.4;margin-top:8px;color:#0f172a}
+.featured .side p{color:#64748b;font-size:13px;margin-top:4px}
+section{padding:28px 0}
+section h2{font-size:22px;color:#0f172a;margin-bottom:16px;border-bottom:3px solid #be123c;padding-bottom:8px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}
+.card{background:#fff;border:1px solid #fed7aa;border-radius:14px;padding:20px}
+.card h3{font-size:17px;line-height:1.45;margin:10px 0 6px;color:#0f172a}
+.card p{color:#475569;font-size:14px}
+.card .meta{font-size:12px;color:#94a3b8;margin-top:10px}
+footer{background:#0f172a;color:#94a3b8;text-align:center;padding:26px;font-size:13px}
+@media(max-width:640px){.featured{grid-template-columns:1fr}.masthead h1{font-size:26px}.featured .lead h2{font-size:21px}}
+</style>
+</head>
+<body>
+<div class="masthead"><div class="wrap"><div class="date">রংপুর • বাংলাদেশ</div><h1>রংপুর বার্তা</h1><p>সহজ বাংলায় খবর ও লেখা — স্বাস্থ্য, ব্যবসা, খাবার, প্রযুক্তি ও শিক্ষা</p></div></div>
+<nav><div class="wrap"><a href="#featured">প্রধান</a><a href="#health">স্বাস্থ্য</a><a href="#business">ব্যবসা</a><a href="#food">খাবার</a><a href="#tech">প্রযুক্তি</a><a href="#edu">শিক্ষা</a></div></nav>
+<div class="wrap">
+<div class="featured" id="featured">
+<article class="lead"><span class="tag">স্বাস্থ্য</span><h2>শীতে সুস্থ থাকার ৫টি সহজ উপায়</h2><p>শীত এলেই সর্দি-কাশি বাড়ে। গরম পানি পান, হালকা গরম কাপড়, নিয়মিত হাঁটা, ভিটামিন সি-সমৃদ্ধ খাবার আর পর্যাপ্ত ঘুম — এই পাঁচটি অভ্যাসেই শীতটা অনেক সহজ হয়ে যায়।</p><a href="#health">পুরো লেখা পড়ুন →</a></article>
+<div class="side">
+<article><span class="tag">ব্যবসা</span><h3>ছোট ব্যবসায় ডিজিটাল পেমেন্ট: শুরুটা যেভাবে করবেন</h3><p>বিকাশ-নগদে পেমেন্ট নেওয়া এখন দোকানের জন্য প্রায় জরুরি।</p></article>
+<article><span class="tag">খাবার</span><h3>রংপুরের ঐতিহ্যবাহী খাবার: শোলকা আর ডিমের ঝোল</h3><p>শীতের সকালে গরম ভাতের সাথে শোলকার ঝোল — রংপুরের ঘরে ঘরে চেনা স্বাদ।</p></article>
+</div>
+</div>
+<section id="health"><h2>স্বাস্থ্য</h2><div class="grid">
+<div class="card"><span class="tag">স্বাস্থ্য</span><h3>শীতে সুস্থ থাকার ৫টি সহজ উপায়</h3><p>গরম পানি, হালকা গরম কাপড়, নিয়মিত হাঁটা, ভিটামিন সি আর পর্যাপ্ত ঘুম।</p><div class="meta">পড়তে সময় লাগবে ৩ মিনিট</div><a href="#featured">পড়ুন →</a></div>
+<div class="card"><span class="tag">স্বাস্থ্য</span><h3>প্রতিদিন ৩০ মিনিট হাঁটলে শরীরে যা বদলায়</h3><p>হাঁটা সবচেয়ে সহজ ব্যায়াম — হার্ট ভালো থাকে, ঘুম ভালো হয়, মনও হালকা থাকে।</p><div class="meta">পড়তে সময় লাগবে ২ মিনিট</div><a href="#featured">পড়ুন →</a></div>
+</div></section>
+<section id="business"><h2>ব্যবসা</h2><div class="grid">
+<div class="card"><span class="tag">ব্যবসা</span><h3>ছোট ব্যবসায় ডিজিটাল পেমেন্ট: শুরুটা যেভাবে করবেন</h3><p>বিকাশ-নগদে পেমেন্ট নেওয়া এখন দোকানের জন্য প্রায় জরুরি — শুরু করুন একটিই নম্বর দিয়ে।</p><div class="meta">পড়তে সময় লাগবে ৪ মিনিট</div><a href="#featured">পড়ুন →</a></div>
+<div class="card"><span class="tag">ব্যবসা</span><h3>দোকানের হিসাব খাতা থেকে ফোনে — সহজ পদ্ধতি</h3><p>প্রতিদিনের বিক্রি আর খরচ ফোনে লিখে রাখলে মাস শেষে হিসাব মেলানো অনেক সহজ হয়।</p><div class="meta">পড়তে সময় লাগবে ৩ মিনিট</div><a href="#featured">পড়ুন →</a></div>
+</div></section>
+<section id="food"><h2>খাবার</h2><div class="grid">
+<div class="card"><span class="tag">খাবার</span><h3>রংপুরের ঐতিহ্যবাহী খাবার: শোলকা আর ডিমের ঝোল</h3><p>শীতের সকালে গরম ভাতের সাথে শোলকার ঝোল — রংপুরের ঘরে ঘরে চেনা স্বাদ।</p><div class="meta">পড়তে সময় লাগবে ২ মিনিট</div><a href="#featured">পড়ুন →</a></div>
+</div></section>
+<section id="tech"><h2>প্রযুক্তি</h2><div class="grid">
+<div class="card"><span class="tag">প্রযুক্তি</span><h3>স্মার্টফোনের ব্যাটারি বেশিক্ষণ ধরে রাখার উপায়</h3><p>স্ক্রিনের উজ্জ্বলতা কমান, অপ্রয়োজনীয় অ্যাপ বন্ধ রাখুন, ব্যাটারি সেভার চালু করুন।</p><div class="meta">পড়তে সময় লাগবে ২ মিনিট</div><a href="#featured">পড়ুন →</a></div>
+</div></section>
+<section id="edu"><h2>শিক্ষা</h2><div class="grid">
+<div class="card"><span class="tag">শিক্ষা</span><h3>বই পড়ার অভ্যাস গড়ার ৭টি উপায়</h3><p>প্রতিদিন মাত্র ১০ পাতা দিয়ে শুরু করুন — ছোট শুরুই টেকসই অভ্যাস গড়ে।</p><div class="meta">পড়তে সময় লাগবে ৩ মিনিট</div><a href="#featured">পড়ুন →</a></div>
+</div></section>
+</div>
+<footer>© ২০২৬ রংপুর বার্তা • রংপুর, বাংলাদেশ</footer>
+</body>
+</html>`,
+  },
+  {
+    id: 'gym',
+    title: 'জিম / ফিটনেস ক্লাব',
+    kind: 'Gym',
+    badge: 'টেমপ্লেট • ফ্রি',
+    description: 'ক্লাসের সময়সূচি, মেম্বারশিপ প্ল্যান ও সুবিধা — জিম বা ফিটনেস ক্লাবের জন্য।',
+    icon: Dumbbell,
+    color: 'from-lime-500/20 to-green-500/20 border-lime-500/30 text-lime-300',
+    html: `<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#3f6212">
+<meta name="description" content="পাওয়ার ফিটনেস ক্লাব, রংপুর — ক্লাসের সময়সূচি, মেম্বারশিপ প্ল্যান ও সুবিধা। ভর্তির জন্য সরাসরি ক্লাবে আসুন।">
+<meta property="og:title" content="পাওয়ার ফিটনেস ক্লাব — রংপুর">
+<meta property="og:description" content="ক্লাসের সময়সূচি, মেম্বারশিপ প্ল্যান ও সুবিধা। ভর্তির জন্য সরাসরি ক্লাবে আসুন।">
+<title>পাওয়ার ফিটনেস ক্লাব — রংপুর</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:'Hind Siliguri','Noto Sans Bengali',system-ui,sans-serif;color:#1a2e05;background:#f7fee7;line-height:1.7}
+a{text-decoration:none;color:inherit}
+.wrap{max-width:1020px;margin:0 auto;padding:0 20px}
+header{background:#365314;color:#fff}
+.nav{display:flex;align-items:center;justify-content:space-between;padding:16px 20px;max-width:1020px;margin:0 auto}
+.logo{font-size:21px;font-weight:800}
+.nav a.btn{background:#84cc16;color:#1a2e05;padding:9px 18px;border-radius:999px;font-weight:800;font-size:14px}
+.hero{background:linear-gradient(135deg,#365314,#65a30d);color:#fff;padding:64px 0;text-align:center}
+.hero h1{font-size:36px;line-height:1.25;margin-bottom:10px}
+.hero p{opacity:.92;max-width:540px;margin:0 auto 22px}
+.hero a{display:inline-block;background:#fff;color:#365314;padding:12px 28px;border-radius:999px;font-weight:800}
+section{padding:52px 0}
+h2{text-align:center;font-size:26px;margin-bottom:8px;color:#1a2e05}
+.sub{text-align:center;color:#4d7c0f;margin-bottom:30px}
+table{width:100%;border-collapse:collapse;background:#fff;border-radius:14px;overflow:hidden}
+th,td{padding:12px 14px;text-align:left;font-size:14px;border-bottom:1px solid #d9f99d}
+th{background:#365314;color:#fff}
+tr:last-child td{border-bottom:none}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px}
+.card{background:#fff;border:1px solid #d9f99d;border-radius:16px;padding:24px}
+.card h3{font-size:18px;margin-bottom:6px;color:#1a2e05}
+.card p{color:#4d7c0f;font-size:14px}
+.plans{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px}
+.plan{background:#fff;border:2px solid #d9f99d;border-radius:16px;padding:26px;text-align:center}
+.plan.hot{border-color:#65a30d;box-shadow:0 10px 26px rgba(101,163,13,.18)}
+.plan .amt{font-size:32px;font-weight:800;color:#3f6212}
+.plan ul{list-style:none;margin:14px 0;color:#365314;font-size:14px}
+.plan li{padding:4px 0}
+.hours{background:#365314;color:#fff;border-radius:20px;padding:36px 24px;text-align:center}
+.hours h2{color:#fff}
+.hours p{opacity:.9}
+footer{background:#1a2e05;color:#a3e635;text-align:center;padding:26px;font-size:13px}
+@media(max-width:640px){.hero h1{font-size:27px}th,td{padding:9px 8px;font-size:13px}}
+</style>
+</head>
+<body>
+<header><div class="nav"><div class="logo">💪 পাওয়ার ফিটনেস ক্লাব</div><a class="btn" href="#plans">ভর্তি হোন</a></div></header>
+<div class="hero"><div class="wrap">
+<h1>সুস্থ শরীর, ফুরফুরে মন —<br>আজ থেকেই শুরু করুন</h1>
+<p>রংপুরের নিজের জিমে প্রশিক্ষকের তত্ত্বাবধানে ব্যায়াম করুন — ওজন কমানো, পেশি গড়া বা শুধু ফিট থাকা, যেকোনো লক্ষ্যেই আমরা পাশে আছি।</p>
+<a href="#plans">মেম্বারশিপ দেখুন</a>
+</div></div>
+<section><div class="wrap">
+<h2>সাপ্তাহিক ক্লাসের সময়সূচি</h2><p class="sub">শনি থেকে বৃহস্পতিবার — শুক্রবার ক্লাব বন্ধ থাকে</p>
+<table>
+<tr><th>দিন</th><th>সকাল</th><th>বিকেল</th><th>সন্ধ্যা</th></tr>
+<tr><td>শনি – বুধ</td><td>কার্ডিও • ৭টা – ৮টা</td><td>ওজন প্রশিক্ষণ • ৪টা – ৫টা</td><td>যোগা • ৭টা – ৮টা</td></tr>
+<tr><td>বৃহস্পতিবার</td><td>কার্ডিও • ৭টা – ৮টা</td><td>ওজন প্রশিক্ষণ • ৪টা – ৫টা</td><td>জুম্বা • ৭টা – ৮টা</td></tr>
+</table>
+</div></section>
+<section style="background:#fff"><div class="wrap">
+<h2>আমাদের সুবিধা</h2><p class="sub">শুধু মেশিন নয় — পুরো একটা ফিটনেস পরিবেশ</p>
+<div class="cards">
+<div class="card"><h3>🏋️ আধুনিক যন্ত্রপাতি</h3><p>ট্রেডমিল, ডাম্বেল, ওজন মেশিন — সব নিয়মিত রক্ষণাবেক্ষণ করা হয়।</p></div>
+<div class="card"><h3>🧑‍🏫 সার্টিফায়েড প্রশিক্ষক</h3><p>প্রতিটি সদস্যের জন্য আলাদা ব্যায়াম পরিকল্পনা ও তত্ত্বাবধান।</p></div>
+<div class="card"><h3>🥗 খাদ্য পরামর্শ</h3><p>লক্ষ্য অনুযায়ী সহজ খাদ্য তালিকা — বাড়তি খরচ ছাড়াই।</p></div>
+<div class="card"><h3>🚿 লকার ও শাওয়ার</h3><p>ব্যক্তিগত লকার, শাওয়ার ও পানির ব্যবস্থা সব সদস্যের জন্য।</p></div>
+</div></div></section>
+<section id="plans"><div class="wrap">
+<h2>মেম্বারশিপ প্ল্যান</h2><p class="sub">আপনার লক্ষ্য অনুযায়ী বেছে নিন</p>
+<div class="plans">
+<div class="plan"><h3>বেসিক</h3><div class="amt">৳৮০০<span style="font-size:15px">/মাস</span></div><ul><li>জিমের সব যন্ত্রপাতি</li><li>সকালের ব্যাচ</li><li>লকার সুবিধা</li></ul></div>
+<div class="plan hot"><h3>স্ট্যান্ডার্ড ⭐</h3><div class="amt">৳১,৫০০<span style="font-size:15px">/মাস</span></div><ul><li>সব ব্যাচ + সব ক্লাস</li><li>প্রশিক্ষকের পরিকল্পনা</li><li>খাদ্য পরামর্শ</li></ul></div>
+<div class="plan"><h3>প্রিমিয়াম</h3><div class="amt">৳২,৫০০<span style="font-size:15px">/মাস</span></div><ul><li>সব সুবিধা + ব্যক্তিগত প্রশিক্ষক</li><li>শাওয়ার ও প্রিমিয়াম লকার</li><li>মাসিক ফিটনেস রিপোর্ট</li></ul></div>
+</div></div></section>
+<section><div class="wrap"><div class="hours">
+<h2>ক্লাবের সময়</h2>
+<p>শনি – বৃহস্পতিবার: সকাল ৬টা – রাত ১০টা<br>শুক্রবার: বন্ধ<br>ঠিকানা: রংপুর শহর, বাংলাদেশ • ভর্তির জন্য সরাসরি ক্লাবে আসুন</p>
+</div></div></section>
+<footer>© ২০২৬ পাওয়ার ফিটনেস ক্লাব • রংপুর, বাংলাদেশ</footer>
+</body>
+</html>`,
   },
   {
     id: 'link-in-bio',
