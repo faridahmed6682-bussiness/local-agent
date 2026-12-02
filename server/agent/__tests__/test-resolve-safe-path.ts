@@ -297,6 +297,11 @@ await check('delete_dir absolute inside own session succeeds', async () => {
   // throw — the turn escalates instead of ending silently, never to
   // Hydrogen.
   await check('loop guard: 3 failed reads on a non-OpenRouter key escalate to OpenRouter (never Hydrogen)', async () => {
+    // A20 M17: escalation needs a VERIFIED :free model — seed the catalog
+    // so the guard has a target (cold boot with an empty catalog skips
+    // escalation; see the M17 cold-boot check below).
+    const { setCatalogIdsForTests } = await import('../modelChain.ts');
+    setCatalogIdsForTests(['google/gemma-4-31b-it:free']);
     const origFetch = globalThis.fetch;
     let calls = 0;
     (globalThis as { fetch: typeof fetch }).fetch = (() => {
@@ -329,6 +334,7 @@ await check('delete_dir absolute inside own session succeeds', async () => {
       assert.strictEqual(e.model, 'google/gemma-4-31b-it:free');
       assert.ok(!/hydrogen/i.test(e.message), `escalation must never name Hydrogen, got ${e.message}`);
     } finally {
+      setCatalogIdsForTests(null);
       globalThis.fetch = origFetch;
     }
   });
@@ -337,6 +343,10 @@ await check('delete_dir absolute inside own session succeeds', async () => {
   // place (no rotation, no throw), the loop runs on, and the post-loop
   // guard still ends the turn with the honest failure naming view_file.
   await check('loop guard: on an OpenRouter key the escalation switches in place and repeated failed reads still end with an honest error', async () => {
+    // A20 M17: same seeding as the check above — the in-place switch
+    // needs a verified :free model in the cheap chain.
+    const { setCatalogIdsForTests } = await import('../modelChain.ts');
+    setCatalogIdsForTests(['google/gemma-4-31b-it:free']);
     const origFetch = globalThis.fetch;
     let calls = 0;
     const models: string[] = [];
@@ -375,6 +385,48 @@ await check('delete_dir absolute inside own session succeeds', async () => {
       assert.ok(models.length >= 4, `expected the loop to run on past 3 failures, got ${String(models.length)} rounds`);
       assert.ok(models.includes('google/gemma-4-31b-it:free'), `expected an in-place switch to gemma, got ${models.join(', ')}`);
       for (const m of models) assert.ok(!/hydrogen/i.test(m), `no request may name Hydrogen, got model=${m}`);
+      assert.ok(text.includes('Build failed before writing any files'), `expected the honest failure, got ${text.slice(0, 500)}`);
+      assert.ok(text.includes('view_file'), `expected the failed tool named, got ${text.slice(0, 500)}`);
+    } finally {
+      setCatalogIdsForTests(null);
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  // A20 M17 (cold boot): with an EMPTY catalog there is no verified
+  // :free model, so the guard must skip escalation entirely — no throw,
+  // no in-place switch — and the turn ends with the honest failure
+  // naming view_file instead of escalating to an unverified hardcoded id.
+  await check('loop guard: cold boot (no verified :free model) skips escalation and ends with the honest failure', async () => {
+    const { setCatalogIdsForTests } = await import('../modelChain.ts');
+    setCatalogIdsForTests(null);
+    const origFetch = globalThis.fetch;
+    let calls = 0;
+    (globalThis as { fetch: typeof fetch }).fetch = (() => {
+      const n = calls++;
+      const body = n < 4 ? sseTool(`call_loop_cold_${String(n)}`) : sseText(n < 6 ? 'I could not read the file.' : 'Giving up.');
+      return Promise.resolve(new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
+    });
+    try {
+      const text = await streamOpenAICompatible(
+        'https://fake-endpoint-r1/v1/chat/completions',
+        'fake-key',
+        'auto:fast',
+        {},
+        [{ role: 'user', content: buildPrompt }],
+        'general',
+        () => {},
+        { sessionId: 'session_test' },
+        { sessionId: 'session_test' },
+        buildPrompt,
+        buildPrompt,
+        undefined,
+        true,
+        undefined,
+        newTurnUsage('resolve-safe-path-loop-cold'),
+        newTurnCheckpoint(),
+      );
+      assert.ok(!/hydrogen/i.test(text), `no Hydrogen may be named, got ${text.slice(0, 500)}`);
       assert.ok(text.includes('Build failed before writing any files'), `expected the honest failure, got ${text.slice(0, 500)}`);
       assert.ok(text.includes('view_file'), `expected the failed tool named, got ${text.slice(0, 500)}`);
     } finally {
