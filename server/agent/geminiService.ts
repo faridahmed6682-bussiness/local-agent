@@ -3134,6 +3134,54 @@ export function stripNonRenderedHtml(html: string): string {
  * title was fine). */
 export const TITLE_RE = /<title\b[^>]*>([\s\S]*?)<\/title>/i;
 
+/** Strip JS line/block comments, preserving string literals (so `//`
+ * inside 'https://…' survives). Used by the placeholder scan for raw-JS
+ * input — comments are never rendered, so a "never a fake map" code
+ * comment must not flag as fake content. */
+function stripJsComments(code: string): string {
+  let out = '';
+  let i = 0;
+  const n = code.length;
+  while (i < n) {
+    const ch = code[i] || '';
+    const next = code[i + 1] || '';
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const quote = ch;
+      out += ch;
+      i++;
+      while (i < n) {
+        const c = code[i] || '';
+        out += c;
+        if (c === '\\') {
+          if (i + 1 < n) { out += code[i + 1] || ''; i += 2; continue; }
+        }
+        if (c === quote) { i++; break; }
+        i++;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      out += ' ';
+      i += 2;
+      while (i < n && code[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      out += ' ';
+      i += 2;
+      while (i < n && !(code[i] === '*' && code[i + 1] === '/')) {
+        if (code[i] === '\n') out += '\n';
+        i++;
+      }
+      if (i < n) i += 2;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
 /**
  * Placeholder / fake-content scan for verify_live_preview. Deterministic:
  * scans the fetched page HTML (including inline scripts) for markers that
@@ -3149,12 +3197,28 @@ export const TITLE_RE = /<title\b[^>]*>([\s\S]*?)<\/title>/i;
  * `$0.00` prices, and rendered `undefined` / `NaN` / `[object Object]`
  * (visible text only — those three are ordinary JS tokens inside code,
  * so pass `{ includeRendered: false }` when scanning a fetched .js body).
+ * Raw-JS input (a .js body or template file — no <html>/<body>/<script>
+ * structure) is never checked for rendered markers: `typeof x !==
+ * 'undefined'` is language, not shipped content. The `fake` marker
+ * alone ignores JS comments — a "never a fake map" code comment
+ * describes what the code avoids — while TODO/FIXME in a .js comment
+ * still flag (unfinished work).
  * Exported for the front-end-setup test (test-frontend-setup.ts).
  */
 export function scanForPlaceholderMarkers(html: string, opts?: { includeRendered?: boolean }): string[] {
   const withoutComments = (html || '').replace(/<!--[\s\S]*?-->/g, ' ');
   const includeRendered = opts?.includeRendered !== false;
-  const markers: Array<{ label: string; re: RegExp; rendered?: boolean }> = [
+  const looksLikeHtml = /<(!doctype|html|head|body|script)\b/i.test(withoutComments);
+  // Haystack with JS comments stripped, used only by the `fake` marker:
+  // a comment saying "never a fake map" describes what the code
+  // AVOIDS, not shipped fake content — while TODO/FIXME deliberately
+  // still count inside comments (unfinished work). For HTML input,
+  // comments are stripped inside <script> blocks only; for raw-JS
+  // input (a .js body or template file), the whole input.
+  const scannedNoJsComments = looksLikeHtml
+    ? withoutComments.replace(/(<script\b[^>]*>)([\s\S]*?)(<\/script>)/gi, (_m: string, open: string, code: string, close: string) => open + stripJsComments(code) + close)
+    : stripJsComments(withoutComments);
+  const markers: Array<{ label: string; re: RegExp; rendered?: boolean; ignoreJsComments?: boolean }> = [
     // (?!…) keeps a legit "TODO LIST" heading from flagging as a TODO.
     { label: 'TODO', re: /\bTODO\b(?!\s+LIST\b)/ },
     { label: 'FIXME', re: /\bFIXME\b/ },
@@ -3170,7 +3234,7 @@ export function scanForPlaceholderMarkers(html: string, opts?: { includeRendered
     { label: 'mock data', re: /mock data/i },
     { label: 'example text', re: /example text/i },
     { label: 'example data', re: /example data/i },
-    { label: 'fake', re: /\bfake\b/i },
+    { label: 'fake', re: /\bfake\b/i, ignoreJsComments: true },
     { label: 'demo content', re: /demo content/i },
     { label: 'your text here', re: /your text here/i },
     { label: 'add your …', re: /add your (…|\.\.\.)/i },
@@ -3182,10 +3246,10 @@ export function scanForPlaceholderMarkers(html: string, opts?: { includeRendered
     { label: 'NaN', re: /\bNaN\b/, rendered: true },
     { label: '[object Object]', re: /\[object Object\]/, rendered: true },
   ];
-  const visibleText = includeRendered ? extractVisibleText(withoutComments) : '';
+  const visibleText = includeRendered && looksLikeHtml ? extractVisibleText(withoutComments) : '';
   const found: string[] = [];
   for (const m of markers) {
-    const haystack = m.rendered ? visibleText : withoutComments;
+    const haystack = m.rendered ? visibleText : m.ignoreJsComments ? scannedNoJsComments : withoutComments;
     if (m.re.test(haystack) && !found.includes(m.label)) found.push(m.label);
   }
   return found;
@@ -3386,32 +3450,106 @@ function findDeclaredBodyColor(html: string, prop: 'color' | 'background'): stri
 }
 
 /** M36 (20-agent audit): every text/background colour pair this check can
- * actually evaluate — the body's declared colours, plus each element
- * with an inline style="color/…": its own colour against its own (or
- * the body's) background. Colours set by classes, CSS variables or
- * stylesheets are invisible here, so those pairs are absent — and
- * a11yContrastNote() says so instead of implying a pass. */
+ * actually evaluate. The body's declared colours (inline style, a
+ * <style> body{} rule, or legacy attributes), plus each element with an
+ * inline style="color/…": its own colour against its EFFECTIVE
+ * background — its own inline background, else the nearest ancestor's
+ * (inline style or a <style> .class rule), else the body's. An element
+ * whose background cannot be resolved that way is SKIPPED, never judged
+ * against the body background: a white heading inside a dark
+ * `.cta-band{background:#0f172a}` section is fine, and judging it
+ * against a light body background would be a false failure.
+ * Colours set by Tailwind classes or CSS variables are invisible here,
+ * so those pairs are absent — and a11yContrastNote() says so instead
+ * of implying a pass. */
 function contrastPairs(html: string): Array<{ fg: string; bg: string; what: string }> {
   const pairs: Array<{ fg: string; bg: string; what: string }> = [];
   const bodyFg = findDeclaredBodyColor(html, 'color');
   const bodyBg = findDeclaredBodyColor(html, 'background');
   if (bodyFg && bodyBg) pairs.push({ fg: bodyFg, bg: bodyBg, what: 'body text' });
-  const tagRe = /<([a-z][a-z0-9]*)\b[^>]*\bstyle\s*=\s*["']([^"']*)["'][^>]*>/gi;
-  let m: RegExpExecArray | null;
-  while ((m = tagRe.exec(html)) !== null) {
-    const tagName = (m[1] || 'element').toLowerCase();
-    if (tagName === 'body') continue; // covered by the body pair above
-    const style = m[2] || '';
-    const fg = extractColorDecl(style, 'color') || bodyFg;
-    const bg = extractColorDecl(style, 'background') || bodyBg;
-    if (!fg || !bg) continue;
-    const fullTag = m[0] || '';
-    const id = fullTag.match(/\bid\s*=\s*["']([^"']+)["']/i)?.[1];
-    const cls = fullTag.match(/\bclass\s*=\s*["']([^"']+)["']/i)?.[1]?.split(/\s+/)[0];
-    const what = `<${tagName}${id ? `#${id}` : cls ? `.${cls}` : ''}> text`;
-    if (!pairs.some((p) => p.fg === fg && p.bg === bg && p.what === what)) {
-      pairs.push({ fg, bg, what });
+
+  // Simple .class rules from <style> blocks, in source order (later
+  // rules win, as in CSS). Compound selectors like `.hero .cta2{…}`
+  // register under their last class — an approximation, good enough
+  // for resolving an ancestor's background.
+  const classRules: Array<{ cls: string; fg: string | null; bg: string | null }> = [];
+  const styleBlocks = html.match(/<style\b[^>]*>([\s\S]*?)<\/style>/gi) || [];
+  for (const block of styleBlocks) {
+    const inner = block.replace(/^<style\b[^>]*>/i, '').replace(/<\/style>$/i, '');
+    const ruleRe = /\.([A-Za-z0-9_-]+)\s*\{([^}]*)\}/g;
+    let r: RegExpExecArray | null;
+    while ((r = ruleRe.exec(inner)) !== null) {
+      classRules.push({
+        cls: r[1] || '',
+        fg: extractColorDecl(r[2] || '', 'color'),
+        bg: extractColorDecl(r[2] || '', 'background'),
+      });
     }
+  }
+  const classColor = (classes: string[], prop: 'color' | 'background'): string | null => {
+    let found: string | null = null;
+    for (const rule of classRules) {
+      if (!classes.includes(rule.cls)) continue;
+      const v = prop === 'color' ? rule.fg : rule.bg;
+      if (v) found = v; // later rule wins
+    }
+    return found;
+  };
+
+  // Walk the tags, tracking each open element's resolved colours
+  // (own declaration, else inherited from its parent). Script/style
+  // contents are blanked first so a '<div>' inside a JS string cannot
+  // fake an open element.
+  const walkable = html
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '<script></script>')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '<style></style>');
+  const VOID = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
+  const bodyTag = walkable.match(/<body\b[^>]*>/i);
+  const bodyAttrs = bodyTag ? bodyTag[0] : '';
+  const bodyStyle = bodyAttrs.match(/\bstyle\s*=\s*["']([^"']*)["']/i)?.[1] || '';
+  const bodyClasses = bodyAttrs.match(/\bclass\s*=\s*["']([^"']*)["']/i)?.[1]?.split(/\s+/).filter(Boolean) || [];
+  const seed: { tag: string; fg: string | null; bg: string | null } = {
+    tag: 'body',
+    fg: extractColorDecl(bodyStyle, 'color') || classColor(bodyClasses, 'color') || bodyFg,
+    bg: extractColorDecl(bodyStyle, 'background') || classColor(bodyClasses, 'background') || bodyBg,
+  };
+  const stack: Array<{ tag: string; fg: string | null; bg: string | null }> = [seed];
+  const tagRe = /<(\/?)([a-z][a-z0-9]*)\b([^>]*)>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = tagRe.exec(walkable)) !== null) {
+    const closing = m[1] === '/';
+    const tagName = (m[2] || '').toLowerCase();
+    const attrs = m[3] || '';
+    if (closing) {
+      for (let i = stack.length - 1; i > 0; i--) {
+        if (stack[i] && stack[i].tag === tagName) { stack.length = i; break; }
+      }
+      continue;
+    }
+    if (tagName === 'script' || tagName === 'style' || tagName === 'html' || tagName === 'head') continue;
+    const style = attrs.match(/\bstyle\s*=\s*["']([^"']*)["']/i)?.[1] || '';
+    const classes = attrs.match(/\bclass\s*=\s*["']([^"']*)["']/i)?.[1]?.split(/\s+/).filter(Boolean) || [];
+    const parent = stack[stack.length - 1] || seed;
+    const ownFg = extractColorDecl(style, 'color') || classColor(classes, 'color');
+    const ownBg = extractColorDecl(style, 'background') || classColor(classes, 'background');
+    const frame = {
+      tag: tagName,
+      fg: ownFg || parent.fg,
+      bg: ownBg || parent.bg,
+    };
+    if (tagName !== 'body' && !VOID.has(tagName)) {
+      const inlineFg = extractColorDecl(style, 'color');
+      if (inlineFg && frame.fg && frame.bg) {
+        const id = attrs.match(/\bid\s*=\s*["']([^"']+)["']/i)?.[1];
+        const cls = classes[0];
+        const what = `<${tagName}${id ? `#${id}` : cls ? `.${cls}` : ''}> text`;
+        if (!pairs.some((p) => p.fg === frame.fg && p.bg === frame.bg && p.what === what)) {
+          pairs.push({ fg: frame.fg, bg: frame.bg, what });
+        }
+      }
+    }
+    const selfClosing = /\/\s*$/.test(attrs);
+    if (!VOID.has(tagName) && !selfClosing) stack.push(frame);
   }
   return pairs;
 }
