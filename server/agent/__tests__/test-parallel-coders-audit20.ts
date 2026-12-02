@@ -591,4 +591,26 @@ async function runScenario(name: string, script: (partIndex: number, callNo: num
   console.log('ok - run C1: main-agent write_to_file re-roots bare paths');
 }
 
+// C1 guard: a protected basename must NEVER be re-routed under
+// projects/<session>/ — that would defeat the isProtected refusal
+// (write_to_file('package.json') must stay refused).
+{
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'parallel-coders-a20-protected-'));
+  process.chdir(tmpDir);
+  const sessionId = 'a20-c1-protected';
+  for (const target of ['package.json', 'tsconfig.json', 'package-lock.json']) {
+    const resRaw = await executeServerTool(
+      'write_to_file',
+      { TargetFile: target, CodeContent: '{}' },
+      () => undefined,
+      { sessionId },
+    );
+    const res = resRaw as Record<string, unknown>;
+    assert.ok(typeof res['error'] === 'string' && res['error'].includes('Protected'), `${target} must be refused as protected, got: ${JSON.stringify(res)}`);
+    assert.ok(!fs.existsSync(`projects/${sessionId}/${target}`), `${target} must not land in the session dir`);
+  }
+  checks++;
+  console.log('ok - run C1: protected basenames are never re-routed under projects/<session>/');
+}
+
 console.log(`\n${String(checks)} checks passed — test-parallel-coders-audit20`);

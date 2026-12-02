@@ -2663,15 +2663,22 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false, ses
     // (the session-less path the old planner rule manufactured) is
     // re-rooted into this session the same way. Without a session id
     // the legacy projects/<file> fallback stands.
+    // Protected basenames are NEVER re-routed: moving `package.json` /
+    // `tsconfig.json` under projects/ would silently defeat the
+    // isProtected check below (it matches the bare relative name).
     if (isWebsiteTarget) {
       const safe = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
       const sessionPrefix = safe ? `projects/${safe}` : 'projects';
-      if (cleaned === 'index.html' || (cleaned.endsWith('.html') && !cleaned.startsWith('projects/') && !cleaned.startsWith('src/'))) {
-        cleaned = path.join(sessionPrefix, cleaned);
-      } else if (/^projects\/[^/]+$/.test(cleaned)) {
-        cleaned = path.join(sessionPrefix, cleaned.slice('projects/'.length));
-      } else if (!cleaned.includes('/') && /\.(js|css|json|svg|xml|webmanifest|md)$/i.test(cleaned)) {
-        cleaned = path.join(sessionPrefix, cleaned);
+      const base = (cleaned.split('/').pop() || '').toLowerCase();
+      const isProtectedBase = ['server.ts', 'vite.config.ts', 'tsconfig.json', 'package.json', 'package-lock.json'].includes(base);
+      if (!isProtectedBase) {
+        if (cleaned === 'index.html' || (cleaned.endsWith('.html') && !cleaned.startsWith('projects/') && !cleaned.startsWith('src/'))) {
+          cleaned = path.join(sessionPrefix, cleaned);
+        } else if (/^projects\/[^/]+$/.test(cleaned)) {
+          cleaned = path.join(sessionPrefix, cleaned.slice('projects/'.length));
+        } else if (!cleaned.includes('/') && /\.(js|css|json|svg|xml|webmanifest|md)$/i.test(cleaned)) {
+          cleaned = path.join(sessionPrefix, cleaned);
+        }
       }
     }
 

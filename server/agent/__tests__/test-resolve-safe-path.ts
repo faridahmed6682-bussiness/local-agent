@@ -157,19 +157,20 @@ await check('write_to_file absolute in-cwd path writes as-is (no projects/ re-ro
   assert.ok(!(await fs.stat(path.join(tmp, 'projects', 'custom.html')).catch(() => null)), 'must NOT land under projects/');
 });
 
-await check('write_to_file relative bare index.html still routes to projects/', async () => {
+await check('write_to_file relative bare index.html routes to projects/<session>/ (C1)', async () => {
   const html = '<!DOCTYPE html>\n<html><head><title>T</title></head><body>routed</body></html>\n';
   const r = await callTool('write_to_file', { TargetFile: 'index.html', CodeContent: html });
   assert.equal(errText(r), '', `expected no error, got ${asString(r)}`);
-  assert.equal((r as Record<string, unknown>).path, '/projects/index.html', `expected /projects/index.html, got ${asString(r)}`);
-  assert.ok(await fs.readFile(path.join(tmp, 'projects', 'index.html'), 'utf-8').then((c) => c.includes('routed')).catch(() => false), 'routed file must exist under projects/');
+  assert.equal((r as Record<string, unknown>).path, '/projects/session_test/index.html', `expected /projects/session_test/index.html, got ${asString(r)}`);
+  assert.ok(await fs.readFile(path.join(tmp, 'projects', 'session_test', 'index.html'), 'utf-8').then((c) => c.includes('routed')).catch(() => false), 'routed file must exist under projects/<session>/');
+  assert.ok(!(await fs.stat(path.join(tmp, 'projects', 'index.html')).catch(() => null)), 'must NOT land in the global projects/ dir');
 });
 
-await check('write_to_file relative page.html still routes to projects/', async () => {
+await check('write_to_file relative page.html routes to projects/<session>/ (C1)', async () => {
   const html = '<!DOCTYPE html>\n<html><head><title>P</title></head><body>page</body></html>\n';
   const r = await callTool('write_to_file', { TargetFile: 'page.html', CodeContent: html });
   assert.equal(errText(r), '', `expected no error, got ${asString(r)}`);
-  assert.equal((r as Record<string, unknown>).path, '/projects/page.html', `expected /projects/page.html, got ${asString(r)}`);
+  assert.equal((r as Record<string, unknown>).path, '/projects/session_test/page.html', `expected /projects/session_test/page.html, got ${asString(r)}`);
 });
 
 await check('replace_file_content absolute in-cwd path edits the file', async () => {
