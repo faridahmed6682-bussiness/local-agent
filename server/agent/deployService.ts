@@ -595,6 +595,10 @@ export function deployRecordMatchesRepo(recordRepo: string, wanted: string): boo
 export async function findDeployServiceRecordForRepo(repo: string, pairingId?: string | null): Promise<DeployServiceRecord | null> {
   const wanted = repo.trim();
   const handle = getDeployServicesCloudHandle();
+  // R4-F8: an exact match in EITHER store beats a suffix match in the
+  // other — a Firestore suffix hit must not shadow a file-only exact
+  // record. Firestore-first ordering is otherwise preserved.
+  let firestoreMatch: DeployServiceRecord | null = null;
   if (handle) {
     try {
       const snap = await handle.db
@@ -607,8 +611,8 @@ export async function findDeployServiceRecordForRepo(repo: string, pairingId?: s
         const data: unknown = doc.data();
         if (isDeployServiceRecord(data) && recordVisibleTo(data, pairingId)) records.push(data);
       }
-      const match = pickRepoRecord(records, wanted);
-      if (match) return match;
+      firestoreMatch = pickRepoRecord(records, wanted);
+      if (firestoreMatch && isExactRepoMatch(firestoreMatch, wanted)) return firestoreMatch;
       // R2 S02 M-R2-2: same hole as getDeployServiceRecord above — a
       // Firestore scan that finds no match must NOT return null yet;
       // the record may live only in the local file. Fall through to
@@ -620,12 +624,24 @@ export async function findDeployServiceRecordForRepo(repo: string, pairingId?: s
   }
   const records = await readDeployServicesFile();
   const visible = Object.values(records).filter((record) => recordVisibleTo(record, pairingId));
-  const match = pickRepoRecord(visible, wanted);
-  if (match) {
-    await restoreFileRecordToFirestore(handle, match);
-    return match;
+  const fileExact = visible.find((record) => isExactRepoMatch(record, wanted));
+  if (fileExact) {
+    await restoreFileRecordToFirestore(handle, fileExact);
+    return fileExact;
+  }
+  if (firestoreMatch) return firestoreMatch;
+  const fileMatch = pickRepoRecord(visible, wanted);
+  if (fileMatch) {
+    await restoreFileRecordToFirestore(handle, fileMatch);
+    return fileMatch;
   }
   return null;
+}
+
+/** True when the record's repo is exactly the wanted repo (owner-qualified,
+ * case-insensitive) — as opposed to a bare-name suffix match. */
+function isExactRepoMatch(record: DeployServiceRecord, wanted: string): boolean {
+  return record.repo.trim().toLowerCase() === wanted.trim().toLowerCase();
 }
 
 /** R4-F8: prefer an exact (owner-qualified, case-insensitive) repo

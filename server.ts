@@ -2584,8 +2584,8 @@ async function startServer() {
       // cheap local decrypt attempt; it populates the error state.)
       //
       // R4-F1: resolve through getGitHubToken, never with an inline
-      // `process.env.GITHUB_TOKEN` fallback — the env token is the
-      // LEGACY owner's only (L-R2-10), and the old fallback reported a
+      // env-var fallback — the GITHUB_TOKEN env token is the LEGACY
+      // owner's only (L-R2-10), and the old fallback reported a
       // second pairing with no stored token as connected under the
       // owner's login. getGitHubToken performs the stored-token read
       // (populating the D15 error state) and applies the legacy-only
