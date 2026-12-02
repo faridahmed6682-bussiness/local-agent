@@ -3067,6 +3067,16 @@ export async function streamOpenAICompatible(
   // for bad tool choices. 3 consecutive tool failures, or the same tool+args
   // 3 times, escalates the turn to Hydrogen (Tier 2) once.
   let consecutiveToolFailures = 0;
+  // Analyze-phase death watch (2026-12-02 live re-proof): the turn died
+  // before omo_coordinate — 5 failed view_file calls (absolute-path
+  // doubling), zero files, no error to the user. The parallel-coder
+  // guard below never fires there because the coders never ran. Track
+  // whether the turn's LAST tool call failed and how many failed in
+  // total, so the post-loop guard can report the death honestly instead
+  // of ending silently. A single failed probe followed by a question
+  // must NOT trip it (threshold >= 2 failed calls).
+  let failedToolCalls = 0;
+  let lastToolFailed: { name: string; error: string } | null = null;
   const toolCallCounts = new Map<string, number>();
   // (mutatedFiles is declared above, from the checkpoint — shared so a
   // resumed turn keeps the written-files list.)
@@ -3116,6 +3126,18 @@ export async function streamOpenAICompatible(
     toolCallCounts.set(key, (toolCallCounts.get(key) || 0) + 1);
     const failed = Boolean(toolResult.error || toolResult.success === false);
     consecutiveToolFailures = failed ? consecutiveToolFailures + 1 : 0;
+    // Analyze-phase death watch (see above): only the LAST call's outcome
+    // counts — a failure followed by a successful call means the turn
+    // recovered, and the post-loop guard must stay quiet.
+    if (failed) {
+      failedToolCalls++;
+      lastToolFailed = {
+        name: toolName,
+        error: typeof toolResult.error === 'string' ? toolResult.error : 'tool call failed',
+      };
+    } else {
+      lastToolFailed = null;
+    }
     // R4 M-1 + L-2: one shared mutation rule (see toolCallMutation) —
     // deletes/moves join mutatedFiles too, and a shell command that
     // changed files joins even when it exited non-zero. A refused or
@@ -3969,6 +3991,20 @@ The server will execute it immediately and send back the result so you can conti
   // below returns a short note instead of throwing).
   if (!didMutateFiles && execCtx.parallelBuildFailure && !isTurnCancelledFor(execCtx)) {
     committedText += formatParallelBuildFailureError(execCtx.parallelBuildFailure);
+  } else if (
+    !didMutateFiles && requiresImplementation && calledAnyTool &&
+    lastToolFailed && failedToolCalls >= 2 && !isTurnCancelledFor(execCtx)
+  ) {
+    // Analyze-phase death (2026-12-02 live re-proof): the turn died
+    // BEFORE omo_coordinate — repeated failed tool calls (5x view_file
+    // on the doubled absolute path), zero files, and the parallel-coder
+    // guard above never fires because the coders never ran. The 2-nudge
+    // cap + text-round break ends such a turn with no error at all
+    // (Preview: "no project built yet"). Report the last failed call
+    // honestly so the user sees a failure, not silence. A single failed
+    // probe followed by a question does not trip this (>= 2 failures,
+    // and the last call must have failed).
+    committedText += `\n\n[⚠️ Build failed before writing any files — the last tool call (${lastToolFailed.name}) failed: ${lastToolFailed.error.slice(0, 300)} Please try the prompt again — or tell me and I will build it step by step.]`;
   }
 
   // FIX (2026-11-27): an empty model reply used to be returned as success,

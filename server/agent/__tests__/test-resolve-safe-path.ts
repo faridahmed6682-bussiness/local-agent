@@ -190,6 +190,102 @@ await check('find_by_name absolute in-cwd dir still searches', async () => {
   assert.ok(((r as { files?: string[] }).files ?? []).some((f) => f.endsWith('src/index.html')), `expected src/index.html, got ${asString(r)}`);
 });
 
+// --- Analyze-phase death guard (loop-level) -------------------------------
+// The turn in the live re-proof died BEFORE omo_coordinate: repeated
+// failed view_file calls, zero files, no error to the user (Preview:
+// "no project built yet"). The parallel-coder guard never fires there
+// because the coders never ran. Drive streamOpenAICompatible with a
+// stubbed endpoint (same harness as test-r1-verify-deploy.ts): the model
+// keeps calling view_file on a missing absolute path, then gives up in
+// text. The turn must end with an honest failure naming the tool —
+// not silence.
+{
+  const { streamOpenAICompatible, newTurnCheckpoint } = await import('../apiOrchestrator.ts');
+  const { newTurnUsage } = await import('../usage.ts');
+  const buildPrompt = 'Build a small complete landing page for a tea shop in Rangpur with a hero, a menu section, a contact section, and a working mobile layout';
+  const missingAbs = path.join(tmp, 'src', 'missing.html');
+  const sseTool = (id: string): string => [
+    `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"${id}","type":"function","function":{"name":"view_file","arguments":"{\\"AbsolutePath\\":\\"${missingAbs.replace(/\\/g, '\\\\')}\\"}"}}]}}]}`,
+    'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":20}}',
+    'data: [DONE]',
+    '',
+  ].join('\n');
+  const sseText = (content: string): string => [
+    `data: {"choices":[{"delta":{"content":${JSON.stringify(content)}}}]}`,
+    'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":200,"completion_tokens":10}}',
+    'data: [DONE]',
+    '',
+  ].join('\n');
+
+  await check('loop guard: repeated failed reads end the turn with an honest error', async () => {
+    const origFetch = globalThis.fetch;
+    let calls = 0;
+    (globalThis as { fetch: typeof fetch }).fetch = (() => {
+      const n = calls++;
+      const body = n < 4 ? sseTool(`call_loop_${String(n)}`) : sseText(n < 6 ? 'I could not read the file.' : 'Giving up.');
+      return Promise.resolve(new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
+    });
+    try {
+      const text = await streamOpenAICompatible(
+        'https://fake-endpoint-r1/v1/chat/completions',
+        'fake-key',
+        'auto:fast',
+        {},
+        [{ role: 'user', content: buildPrompt }],
+        'general',
+        () => {},
+        { sessionId: 'session_test' },
+        { sessionId: 'session_test' },
+        buildPrompt,
+        buildPrompt,
+        undefined,
+        true,
+        undefined,
+        newTurnUsage('resolve-safe-path-loop'),
+        newTurnCheckpoint(),
+      );
+      assert.ok(text.includes('Build failed before writing any files'), `expected the honest failure, got ${text.slice(0, 500)}`);
+      assert.ok(text.includes('view_file'), `expected the failed tool named, got ${text.slice(0, 500)}`);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  await check('loop guard: ONE failed probe followed by a question does NOT trip it', async () => {
+    const origFetch = globalThis.fetch;
+    let calls = 0;
+    (globalThis as { fetch: typeof fetch }).fetch = (() => {
+      const n = calls++;
+      const body = n === 0 ? sseTool('call_loop_once') : sseText('Which file do you mean?');
+      return Promise.resolve(new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
+    });
+    try {
+      const text = await streamOpenAICompatible(
+        'https://fake-endpoint-r1/v1/chat/completions',
+        'fake-key',
+        'auto:fast',
+        {},
+        [{ role: 'user', content: buildPrompt }],
+        'general',
+        () => {},
+        { sessionId: 'session_test' },
+        { sessionId: 'session_test' },
+        buildPrompt,
+        buildPrompt,
+        undefined,
+        true,
+        undefined,
+        newTurnUsage('resolve-safe-path-loop-once'),
+        newTurnCheckpoint(),
+      );
+      assert.ok(!text.includes('Build failed before writing any files'), `single failure must not trip the guard, got ${text.slice(0, 500)}`);
+      assert.ok(text.includes('Which file do you mean?'), `expected the question to survive, got ${text.slice(0, 500)}`);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+}
+
 // --- Cleanup ------------------------------------------------------------------
 await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
 await fs.rm(outsideDir, { recursive: true, force: true }).catch(() => {});
