@@ -328,8 +328,8 @@ await check('H42: summary byAgent/byAgentPc cover all 30 steps, not just the 10 
   const row = summary.turns.find((t) => t.sessionId === 'session-h42');
   assert.ok(row, 'turn row must exist');
   assert.strictEqual(row.steps.length, 10, 'only 10 steps are retained');
-  assert.strictEqual(row.byAgent.coder.tokens, 30 * 150);
-  assert.strictEqual(row.byAgentPc.coder.promptTokens, 30 * 100);
+  assert.strictEqual(row.byAgent?.coder.tokens, 30 * 150);
+  assert.strictEqual(row.byAgentPc?.coder.promptTokens, 30 * 100);
   assert.strictEqual(row.stepsDropped, 20);
 });
 
