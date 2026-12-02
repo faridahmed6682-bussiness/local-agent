@@ -382,6 +382,19 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   }, []);
   useEffect(() => { updateToolbarScrollCue(); }, [updateToolbarScrollCue, activeTab, tabs.length, addressHistory.length, downloads.length, takenOver]);
 
+  // R3 S05 F5: rotating the phone (or split-screen) changes scrollWidth
+  // vs clientWidth without any scroll event, so the cue went stale —
+  // shown when the row now fits, or missing when it now overflows.
+  // Re-check on viewport resize / orientation change too.
+  useEffect(() => {
+    window.addEventListener('resize', updateToolbarScrollCue);
+    window.addEventListener('orientationchange', updateToolbarScrollCue);
+    return () => {
+      window.removeEventListener('resize', updateToolbarScrollCue);
+      window.removeEventListener('orientationchange', updateToolbarScrollCue);
+    };
+  }, [updateToolbarScrollCue]);
+
   // Phase 3 — one-line transient feedback (upload result, copy
   // failure). Auto-clears after 5 s; the timer is reset per notice.
   const showNotice = useCallback((msg: string): void => {
