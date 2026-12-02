@@ -104,7 +104,17 @@ export interface UsageTotals {
   /** Tokens/requests per agent — every agent listed, zero-filled (tester
    * stays 0: it makes no model calls, by construction). */
   byAgent: Record<AgentName, { requests: number; tokens: number }>;
+  /** R3 MEMORY M4: per-agent prompt/completion split, computed from the
+   * FULL step list at totals time. Retained steps are trimmed (see
+   * USAGE_MAX_RETAINED_STEPS), so a later reader cannot recompute this
+   * split from `steps` — it reads this field instead (byAgentPrompt-
+   * Completion prefers it). */
+  byAgentPc: Record<AgentName, { promptTokens: number; completionTokens: number }>;
   steps: UsageStep[];
+  /** R3 MEMORY M4: how many middle steps were dropped by the retention
+   * trim (0 / absent when nothing was dropped). The aggregates above
+   * still cover the dropped steps exactly. */
+  stepsDropped?: number;
 }
 
 export function usageTotals(u: TurnUsage): UsageTotals {
@@ -126,6 +136,15 @@ export function usageTotals(u: TurnUsage): UsageTotals {
   let promptTokens = 0;
   let completionTokens = 0;
   let estimated = false;
+  const byAgentPc: Record<AgentName, { promptTokens: number; completionTokens: number }> = {
+    planner: { promptTokens: 0, completionTokens: 0 },
+    coder: { promptTokens: 0, completionTokens: 0 },
+    reviewer: { promptTokens: 0, completionTokens: 0 },
+    tester: { promptTokens: 0, completionTokens: 0 },
+    'parallel-coder': { promptTokens: 0, completionTokens: 0 },
+    main: { promptTokens: 0, completionTokens: 0 },
+    vision: { promptTokens: 0, completionTokens: 0 },
+  };
   for (const s of u.steps) {
     requests += s.requests;
     promptTokens += s.promptTokens;
@@ -138,6 +157,12 @@ export function usageTotals(u: TurnUsage): UsageTotals {
     const a = s.agent in byAgent ? byAgent[s.agent] : byAgent.main;
     a.requests += s.requests;
     a.tokens += s.promptTokens + s.completionTokens;
+    // R3 MEMORY M4: keep the prompt/completion split alongside the
+    // aggregates — retained steps are trimmed, so this cannot be
+    // recomputed from `steps` later.
+    const pc = s.agent in byAgentPc ? byAgentPc[s.agent] : byAgentPc.main;
+    pc.promptTokens += s.promptTokens;
+    pc.completionTokens += s.completionTokens;
   }
   return {
     requests,
@@ -150,7 +175,34 @@ export function usageTotals(u: TurnUsage): UsageTotals {
     directServed: u.directServed,
     byTier,
     byAgent,
+    byAgentPc,
     steps: u.steps,
+  };
+}
+
+/** R3 MEMORY M4: bound on the steps retained per turn in the long-lived
+ * ledgers. A 16-round coding turn carries ~30 steps; the counts were
+ * capped (200 sessions × 20 turns) but each retained totals kept its
+ * whole step array — worst case 200 × 20 × 30 steps × ~300 B ≈ 36 MB
+ * retained, twice over (in-memory list + persisted rows). Keep the first
+ * 2 steps (plan / first call) and the last 8 (the most recent work) and
+ * drop the middle, recording how many were dropped. Aggregates (byTier /
+ * byAgent / byAgentPc) are computed from the full list before trimming,
+ * so no number is lost — only per-step detail. Worst case after the trim:
+ * 200 sessions × (1 live turn × 10 steps) + persisted 200 × 10 steps,
+ * ≈ 1.2 MB. */
+export const USAGE_MAX_RETAINED_STEPS = 10;
+
+/** Return a copy of `totals` with `steps` trimmed to the retention
+ * bound (first 2 + last 8) and `stepsDropped` set. The caller's object
+ * is never mutated — its full step list stays intact for the caller. */
+export function trimStepsForRetention(totals: UsageTotals): UsageTotals {
+  if (totals.steps.length <= USAGE_MAX_RETAINED_STEPS) return totals;
+  const dropped = totals.steps.length - USAGE_MAX_RETAINED_STEPS;
+  return {
+    ...totals,
+    steps: [...totals.steps.slice(0, 2), ...totals.steps.slice(-(USAGE_MAX_RETAINED_STEPS - 2))],
+    stepsDropped: dropped,
   };
 }
 
@@ -198,13 +250,26 @@ export function recordTurnUsage(sessionId: string, totals: UsageTotals, startedA
     }
   }
   const list = sessionTurns.get(sessionId) || [];
-  list.push(totals);
+  // R3 MEMORY M4: only the newest turn in a session keeps step detail —
+  // older turns keep their aggregates (byTier/byAgent/byAgentPc) and drop
+  // their steps. A session's 20 retained turns used to hold 20 × ~30
+  // steps; now they hold 1 × 10.
+  for (const older of list) {
+    if (older.steps.length > 0) {
+      older.stepsDropped = (older.stepsDropped ?? 0) + older.steps.length;
+      older.steps = [];
+    }
+  }
+  // R3 MEMORY M4: trim the incoming turn's steps to the retention bound
+  // (aggregates already cover the dropped steps exactly).
+  const retained = trimStepsForRetention(totals);
+  list.push(retained);
   if (list.length > 20) list.splice(0, list.length - 20);
   sessionTurns.set(sessionId, list);
   lastTurnStartedAt.set(sessionId, startedAt || Date.now());
   // Persist to disk for the Dashboard Usage tab (per-agent history).
   // Fire-and-forget: a save failure is logged, never fails the turn.
-  persistTurnUsage(sessionId, totals, startedAt).catch((e: unknown) => { console.error('[agent-usage] Failed to persist turn usage:', e); });
+  persistTurnUsage(sessionId, retained, startedAt).catch((e: unknown) => { console.error('[agent-usage] Failed to persist turn usage:', e); });
 }
 
 /** The most recent finished turn for a session, with its start time —
@@ -224,6 +289,16 @@ export function lastTurnUsage(sessionId: string): { totals: UsageTotals; started
  * shape stored on a finished Job. Zero-filled for every agent, so the
  * tester (zero model calls by construction) shows 0, never a fake number. */
 export function byAgentPromptCompletion(totals: UsageTotals): Record<AgentName, { promptTokens: number; completionTokens: number }> {
+  // R3 MEMORY M4: retained totals have trimmed steps, so the split is
+  // read from byAgentPc (computed from the full step list at totals
+  // time). Totals built before that field existed fall back to summing
+  // whatever steps survive. A copy is returned — the caller must never
+  // mutate the stored totals.
+  if (totals.byAgentPc) {
+    const out = {} as Record<AgentName, { promptTokens: number; completionTokens: number }>;
+    for (const a of AGENT_NAMES) out[a] = { ...totals.byAgentPc[a] };
+    return out;
+  }
   const byAgent: Record<AgentName, { promptTokens: number; completionTokens: number }> = {
     planner: { promptTokens: 0, completionTokens: 0 },
     coder: { promptTokens: 0, completionTokens: 0 },
@@ -304,6 +379,13 @@ export interface PersistedTurnUsage {
   estimated: boolean;
   toolCalls: number;
   directServed: boolean;
+  /** R3 MEMORY M4: per-agent request/token aggregates, computed from the
+   * full step list before the retention trim. agentUsageSummary reads
+   * this instead of re-summing `steps`, so trimming steps loses no
+   * numbers. Rows written before this field fall back to summing steps. */
+  byAgent?: Record<AgentName, { requests: number; tokens: number }>;
+  /** R3 MEMORY M4: steps dropped by the retention trim (see usageTotals). */
+  stepsDropped?: number;
   steps: Array<{
     agent: AgentName;
     kind: UsageStep['kind'];
@@ -361,9 +443,27 @@ async function doLoadPersistedTurns(): Promise<void> {
   persistedLoaded = true;
 }
 
+// R3 MEMORY H3: saves are serialised through ONE promise chain (the
+// saveSecretsQueue / directTools cacheSaveChain pattern) AND each save
+// gets a unique tmp filename. The old code fired every save
+// fire-and-forget with one pid-named tmp file: two concurrent saves
+// shared the tmp file, so save A could rename it away while save B was
+// still writing — B's rename threw ENOENT and B's turn never reached
+// disk (reproduced twice in the R2 suite's own run). The chain makes
+// write+rename atomic with respect to other saves, and a unique tmp
+// name makes clobbering impossible even if two saves ever overlapped.
+let saveQueue: Promise<void> = Promise.resolve();
+
+/** Test-only awaiter: resolves when every persist enqueued so far has
+ * been written to disk. Lets a test assert on the file's contents
+ * without racing the fire-and-forget saves from recordTurnUsage. */
+export function flushPersistedUsage(): Promise<void> {
+  return saveQueue;
+}
+
 async function savePersistedTurns(): Promise<void> {
   await fs.mkdir(DATA_DIR, { recursive: true });
-  const tmp = `${AGENT_USAGE_FILE}.tmp-${String(process.pid)}`;
+  const tmp = `${AGENT_USAGE_FILE}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
   await fs.writeFile(tmp, JSON.stringify(persistedTurns, null, 2), 'utf-8');
   await fs.rename(tmp, AGENT_USAGE_FILE);
 }
@@ -372,20 +472,26 @@ async function savePersistedTurns(): Promise<void> {
  * recordTurnUsage — a save failure is logged, never fails the turn). */
 export async function persistTurnUsage(sessionId: string, totals: UsageTotals, startedAt?: number): Promise<void> {
   await loadPersistedTurns();
+  // R3 MEMORY M4: trim defensively (recordTurnUsage already trims, but
+  // direct callers may pass a full step list) and persist the aggregates
+  // so the summary stays exact after the trim.
+  const retained = trimStepsForRetention(totals);
   const now = Date.now();
   persistedTurns.push({
     sessionId,
     owner: getSessionOwner(sessionId) ?? 'legacy',
     startedAt: startedAt || now,
     endedAt: now,
-    requests: totals.requests,
-    promptTokens: totals.promptTokens,
-    completionTokens: totals.completionTokens,
-    totalTokens: totals.totalTokens,
-    estimated: totals.estimated,
-    toolCalls: totals.toolCalls,
-    directServed: totals.directServed,
-    steps: totals.steps.map((s) => ({
+    requests: retained.requests,
+    promptTokens: retained.promptTokens,
+    completionTokens: retained.completionTokens,
+    totalTokens: retained.totalTokens,
+    estimated: retained.estimated,
+    toolCalls: retained.toolCalls,
+    directServed: retained.directServed,
+    byAgent: retained.byAgent,
+    stepsDropped: retained.stepsDropped,
+    steps: retained.steps.map((s) => ({
       agent: s.agent,
       kind: s.kind,
       model: s.model,
@@ -400,7 +506,12 @@ export async function persistTurnUsage(sessionId: string, totals: UsageTotals, s
   if (persistedTurns.length > AGENT_USAGE_MAX_TURNS) {
     persistedTurns.splice(0, persistedTurns.length - AGENT_USAGE_MAX_TURNS);
   }
-  await savePersistedTurns();
+  // Serialised save: the returned task rejects on failure (the caller
+  // logs it), but the chain itself never breaks — the next save runs
+  // normally even after a failed one.
+  const task = saveQueue.then(() => savePersistedTurns());
+  saveQueue = task.catch(() => {});
+  return task;
 }
 
 /** Everything the Dashboard Usage tab needs: per-agent totals over all
@@ -435,6 +546,17 @@ export async function agentUsageSummary(ownerKey?: string): Promise<{
   for (const t of visible) {
     totalRequests += t.requests;
     totalTokens += t.totalTokens;
+    // R3 MEMORY M4: rows written after the retention trim carry their
+    // per-agent aggregates — read those (the trimmed steps no longer
+    // sum to the same totals). Rows written before carry no byAgent and
+    // fall back to summing their full step lists.
+    if (t.byAgent) {
+      for (const a of AGENT_NAMES) {
+        byAgent[a].requests += t.byAgent[a]?.requests || 0;
+        byAgent[a].tokens += t.byAgent[a]?.tokens || 0;
+      }
+      continue;
+    }
     for (const s of t.steps) {
       const a = s.agent in byAgent ? byAgent[s.agent] : byAgent.main;
       a.requests += s.requests || 0;
