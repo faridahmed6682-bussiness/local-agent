@@ -3354,7 +3354,7 @@ export async function streamOpenAICompatible(
   // that read mandatory for front-end builds.
   const planBlockReason = (): string | null => {
     if (!requiresImplementation) return null;
-    if (!planCompleted) return 'PLAN-FIRST: no plan step has run yet. Before writing any code, call omo_coordinate with the task (Architect → Executor → Reviewer) and read_skill for each relevant skill. For front-end builds (website, landing page, dashboard, store, portfolio, game, or any UI), read_skill(\'frontend-design\') is required — plus read_skill(\'frontend-developer\') for React apps. Only call ask_question if the request is genuinely ambiguous — otherwise plan with sensible defaults and proceed.';
+    if (!planCompleted) return 'PLAN-FIRST: no plan step has run yet. Before writing any code, call omo_coordinate with the task (Architect → Executor → Reviewer) and read_skill for each relevant skill. For front-end builds (website, landing page, dashboard, store, portfolio, game, or any UI), read_skill(\'frontend-design\') is required — plus read_skill(\'frontend-developer\') for React apps, plus read_skill(\'motion-brew-components\') when the React build needs animation (use its real components). Only call ask_question if the request is genuinely ambiguous — otherwise plan with sensible defaults and proceed.';
     if (frontendBuild && !skillsRead.has('frontend-design')) return 'PLAN-FIRST: a plan step ran, but this is a front-end build and read_skill(\'frontend-design\') has not been called yet — it is mandatory before the first write (anti-AI-slop, real state, responsive). Call read_skill with SkillName \'frontend-design\' first, then write.';
     return null;
   };
@@ -4281,7 +4281,7 @@ export async function runGeminiAgentLoop(
   };
   const planBlockReason = (): string | null => {
     if (!requiresImplementation) return null;
-    if (!planCompleted) return 'PLAN-FIRST: no plan step has run yet. Before writing any code, call omo_coordinate with the task (Architect → Executor → Reviewer) and read_skill for each relevant skill. For front-end builds (website, landing page, dashboard, store, portfolio, game, or any UI), read_skill(\'frontend-design\') is required — plus read_skill(\'frontend-developer\') for React apps. Only call ask_question if the request is genuinely ambiguous — otherwise plan with sensible defaults and proceed.';
+    if (!planCompleted) return 'PLAN-FIRST: no plan step has run yet. Before writing any code, call omo_coordinate with the task (Architect → Executor → Reviewer) and read_skill for each relevant skill. For front-end builds (website, landing page, dashboard, store, portfolio, game, or any UI), read_skill(\'frontend-design\') is required — plus read_skill(\'frontend-developer\') for React apps, plus read_skill(\'motion-brew-components\') when the React build needs animation (use its real components). Only call ask_question if the request is genuinely ambiguous — otherwise plan with sensible defaults and proceed.';
     if (frontendBuild && !skillsRead.has('frontend-design')) return 'PLAN-FIRST: a plan step ran, but this is a front-end build and read_skill(\'frontend-design\') has not been called yet — it is mandatory before the first write (anti-AI-slop, real state, responsive). Call read_skill with SkillName \'frontend-design\' first, then write.';
     return null;
   };
