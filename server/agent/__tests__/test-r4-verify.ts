@@ -135,7 +135,7 @@ await check('L-1: checkPreviewPage surfaces the 5 HEAD-only assets as a perf iss
   (globalThis as unknown as { fetch: typeof fetch }).fetch = (url: unknown, opts?: { method?: string }) => {
     const u = String(url);
     if (opts?.method === 'HEAD') return Promise.resolve(new Response(null, { status: 200 }));
-    if (/\/i\d+\.png$/.test(u)) return Promise.resolve(new Response('x'.repeat(100)));
+    if (/\/i\d+\.png$/.test(u)) return Promise.resolve(new Response('x'.repeat(100), { status: 200, headers: { 'content-type': 'image/png' } }));
     return Promise.resolve(new Response(PAGE(imgs)));
   };
   try {

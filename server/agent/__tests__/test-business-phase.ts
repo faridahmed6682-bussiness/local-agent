@@ -112,7 +112,9 @@ const fetchStub = (url: string | URL): Promise<Response> => {
   const rel = u.pathname.replace(/^\/projects\/sess-biz-test\//, '');
   const file = path.join(sessionDir, rel);
   if (rel !== u.pathname && fs.existsSync(file) && fs.statSync(file).isFile()) {
-    return Promise.resolve(new Response(fs.readFileSync(file), { status: 200, headers: { 'content-type': rel.endsWith('.html') ? 'text/html' : 'text/plain' } }));
+    // H18: realistic content-types (real static serving sends these).
+    const ct = rel.endsWith('.html') ? 'text/html' : rel.endsWith('.js') ? 'text/javascript' : rel.endsWith('.css') ? 'text/css' : /\.(png|jpe?g)$/i.test(rel) ? 'image/png' : 'text/plain';
+    return Promise.resolve(new Response(fs.readFileSync(file), { status: 200, headers: { 'content-type': ct } }));
   }
   return Promise.resolve(new Response('Not found', { status: 404 }));
 };

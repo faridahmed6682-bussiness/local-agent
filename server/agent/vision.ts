@@ -154,7 +154,7 @@ const VISUAL_QA_DEFECT_RE = /\b(clipped|clip|overlap(?:s|ping|ped)?|broken|cut o
 export function parseVisualQAVerdict(raw: string): { passed: boolean; findings: string } {
   const text = (raw || '').trim();
   if (!text) return { passed: false, findings: 'empty verdict' };
-  const passMatch = text.match(/^(pass(?:ed)?|no (?:issues|defects|problems))\b[:\s,.\-]*/i);
+  const passMatch = text.match(/^(pass(?:ed)?|no (?:issues|defects|problems))\b[:\s,.-]*/i);
   if (passMatch) {
     const rest = text.slice(passMatch[0].length).trim();
     if (!rest) return { passed: true, findings: '' };

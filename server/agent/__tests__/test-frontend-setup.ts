@@ -155,8 +155,11 @@ console.log('placeholder scan:');
 await check('clean page passes', () => {
   assert.deepEqual(scanForPlaceholderMarkers('<!doctype html><html><body><h1>Real shop</h1><p>Fresh bread daily.</p></body></html>'), []);
 });
-await check('TODO comment fails', () => {
-  assert.ok(scanForPlaceholderMarkers('<!-- TODO: add pricing here -->').includes('TODO'));
+await check('TODO comment does NOT fail (M35: comments stripped before scanning)', () => {
+  assert.deepEqual(scanForPlaceholderMarkers('<!-- TODO: add pricing here -->'), []);
+});
+await check('visible TODO still fails', () => {
+  assert.ok(scanForPlaceholderMarkers('<p>TODO: add pricing here</p>').includes('TODO'));
 });
 await check('lorem ipsum fails', () => {
   assert.ok(scanForPlaceholderMarkers('<p>Lorem ipsum dolor sit amet.</p>').includes('lorem ipsum'));

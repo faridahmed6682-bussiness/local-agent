@@ -100,7 +100,8 @@ try {
     globalThis.fetch = makeFetchStub({ screenshot: 'ok', visionText: 'PASS', visionCalls: calls });
     const { events, sendEvent } = collectEvents();
     const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof' });
-    assert.deepEqual(r, { ran: false, passed: true, brief: '' });
+    // H48 (round-2): a skip is an honest non-pass, never passed:true.
+    assert.deepEqual(r, { ran: false, passed: false, brief: 'visual QA skipped: no public URL for the preview (no request origin and no RENDER_EXTERNAL_URL/SITE_URL/PUBLIC_URL)', skippedReasons: ['no public URL for the preview (no request origin and no RENDER_EXTERNAL_URL/SITE_URL/PUBLIC_URL)'] });
     assert.equal(calls.n, 0, 'vision must not be called when there is no public URL');
     assert.equal(events.length, 0);
   });
@@ -111,7 +112,8 @@ try {
     globalThis.fetch = makeFetchStub({ screenshot: 'ok', visionText: 'PASS', visionCalls: calls });
     const { events, sendEvent } = collectEvents();
     const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof', origin: 'https://site.test' });
-    assert.deepEqual(r, { ran: false, passed: true, brief: '' });
+    // M41: both passes fail independently and both reasons are recorded.
+    assert.deepEqual(r, { ran: false, passed: false, brief: 'visual QA skipped: desktop screenshot unavailable; mobile 360px screenshot unavailable', skippedReasons: ['desktop screenshot unavailable', 'mobile 360px screenshot unavailable'] });
     assert.equal(calls.n, 0, 'vision must not be called when the worker is down/unconfigured');
     assert.equal(events.length, 0);
   });
@@ -147,7 +149,9 @@ try {
     globalThis.fetch = makeFetchStub({ screenshot: 'ok', visionText: 'PASS', visionCalls: calls });
     const { events, sendEvent } = collectEvents();
     const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof', origin: 'https://site.test' });
-    assert.deepEqual(r, { ran: true, passed: true, brief: '' });
+    // M41: the stub returns a desktop-wide shot (1280px) for the mobile
+    // pass, so mobile is skipped — recorded, not silently dropped.
+    assert.deepEqual(r, { ran: true, passed: true, brief: '', skippedReasons: ['mobile 360px screenshot unavailable'] });
     assert.equal(calls.n, 1);
     assert.equal(events.length, 0);
   });
@@ -158,7 +162,8 @@ try {
     globalThis.fetch = makeFetchStub({ screenshot: 'fail', visionText: 'PASS', visionCalls: calls });
     const { events, sendEvent } = collectEvents();
     const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof', origin: 'https://site.test' });
-    assert.deepEqual(r, { ran: false, passed: true, brief: '' });
+    // M41: both passes fail (each retried once) and both reasons are recorded.
+    assert.deepEqual(r, { ran: false, passed: false, brief: 'visual QA skipped: desktop screenshot unavailable; mobile 360px screenshot unavailable', skippedReasons: ['desktop screenshot unavailable', 'mobile 360px screenshot unavailable'] });
     assert.equal(calls.n, 0, 'vision must not be called when the screenshot fails');
     assert.equal(events.length, 0);
   });

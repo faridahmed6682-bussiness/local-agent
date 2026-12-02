@@ -91,11 +91,13 @@ async function withMockFetch<T>(fn: () => Promise<T>): Promise<T> {
   (globalThis as unknown as { fetch: typeof fetch }).fetch = (url: unknown, opts?: { method?: string }) => {
     const u = String(url);
     if (opts?.method === 'HEAD') return Promise.resolve(new Response(null, { status: 200 }));
-    if (u.endsWith('/app.js')) return Promise.resolve(new Response('function ('));
-    if (u.endsWith('/good.js')) return Promise.resolve(new Response('console.log("ok");'));
+    // H18: stubs mirror real static serving — a .js served as text/plain
+    // would now (correctly) fail the content-type check.
+    if (u.endsWith('/app.js')) return Promise.resolve(new Response('function (', { status: 200, headers: { 'content-type': 'text/javascript' } }));
+    if (u.endsWith('/good.js')) return Promise.resolve(new Response('console.log("ok");', { status: 200, headers: { 'content-type': 'text/javascript' } }));
     if (/\/i\d+\.png$/.test(u)) {
       if (u.endsWith('/i19.png')) return Promise.resolve(new Response('not found', { status: 404 }));
-      return Promise.resolve(new Response('x'.repeat(100)));
+      return Promise.resolve(new Response('x'.repeat(100), { status: 200, headers: { 'content-type': 'image/png' } }));
     }
     return Promise.resolve(new Response(PAGE('<script src="./app.js"></script>')));
   };
@@ -224,7 +226,7 @@ await check('F-08: 20 images with no content-length are all checked and measured
   (globalThis as unknown as { fetch: typeof fetch }).fetch = (url: unknown, opts?: { method?: string }) => {
     const u = String(url);
     if (opts?.method === 'HEAD') return Promise.resolve(new Response(null, { status: 200 }));
-    if (/\/i\d+\.png$/.test(u)) return Promise.resolve(new Response('x'.repeat(100)));
+    if (/\/i\d+\.png$/.test(u)) return Promise.resolve(new Response('x'.repeat(100), { status: 200, headers: { 'content-type': 'image/png' } }));
     return Promise.resolve(new Response(PAGE(imgs)));
   };
   try {
@@ -243,7 +245,7 @@ await check('F-08: assets past the GET cap are HEAD-checked (status, not silentl
   (globalThis as unknown as { fetch: typeof fetch }).fetch = (url: unknown, opts?: { method?: string }) => {
     const u = String(url);
     if (opts?.method === 'HEAD') return Promise.resolve(new Response(null, { status: 200 }));
-    if (/\/i\d+\.png$/.test(u)) return Promise.resolve(new Response('x'.repeat(100)));
+    if (/\/i\d+\.png$/.test(u)) return Promise.resolve(new Response('x'.repeat(100), { status: 200, headers: { 'content-type': 'image/png' } }));
     return Promise.resolve(new Response(PAGE(imgs)));
   };
   try {
@@ -262,7 +264,7 @@ await check('F-08: a broken 20th asset (past the old 15 cap) is caught', async (
     const u = String(url);
     if (opts?.method === 'HEAD') return Promise.resolve(new Response(null, { status: 200 }));
     if (u.endsWith('/i19.png')) return Promise.resolve(new Response('not found', { status: 404 }));
-    if (/\/i\d+\.png$/.test(u)) return Promise.resolve(new Response('x'.repeat(100)));
+    if (/\/i\d+\.png$/.test(u)) return Promise.resolve(new Response('x'.repeat(100), { status: 200, headers: { 'content-type': 'image/png' } }));
     return Promise.resolve(new Response(PAGE(imgs)));
   };
   try {
