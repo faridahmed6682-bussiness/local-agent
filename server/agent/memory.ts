@@ -20,7 +20,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { claimSession, filterOwnedSessionIds, ownerKeyForPairing } from './sessionOwnership.ts';
-import { StreamingZipWriter, ZIP_ENTRY_MAX_BYTES } from './streamZip.ts';
+import { StreamingZipWriter, ZIP_ENTRY_MAX_BYTES, ZIP_MAX_ENTRIES } from './streamZip.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const MEMORY_FILE = path.join(DATA_DIR, 'memory.md');
@@ -554,7 +554,7 @@ async function addProjectDirToZip(
       await addProjectDirToZip(zip, fp, zp, skipped);
     } else if (e.isFile()) {
       const res = await zip.addFile(zp, fp);
-      if (res === 'skipped-too-large') skipped.push(zp);
+      if (res === 'skipped-too-large' || res === 'skipped-too-many') skipped.push(zp);
     }
   }
 }
@@ -589,7 +589,7 @@ export async function streamBackup(out: NodeJS.WritableStream, ownerKey?: string
       if (!f.endsWith('.json')) continue;
       if (owned && !owned.has(f.slice(0, -'.json'.length))) continue;
       const res = await zip.addFile(`chats/${f}`, path.join(CHATS_DIR, f));
-      if (res === 'skipped-too-large') skipped.push(`chats/${f}`);
+      if (res === 'skipped-too-large' || res === 'skipped-too-many') skipped.push(`chats/${f}`);
     }
   } catch { /* no chats yet */ }
   const projects = await listProjects(ownerKey);
@@ -600,7 +600,10 @@ export async function streamBackup(out: NodeJS.WritableStream, ownerKey?: string
     await zip.addBuffer(
       '_skipped-large-files.txt',
       Buffer.from(
-        `These files were over the ${String(ZIP_ENTRY_MAX_BYTES / 1024 / 1024)} MB per-file limit and were left out of this backup:\n${skipped.join('\n')}\n`,
+        StreamingZipWriter.skippedListText(
+          `These files were over the ${String(ZIP_ENTRY_MAX_BYTES / 1024 / 1024)} MB per-file limit, or past the ${String(ZIP_MAX_ENTRIES)}-entry archive cap, and were left out of this backup:`,
+          skipped,
+        ),
         'utf-8',
       ),
     );

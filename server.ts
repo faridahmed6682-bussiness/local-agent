@@ -34,8 +34,8 @@ import { startDeploy, getDeployJob, deployStatus } from './server/agent/deploySe
 import { deployHtmlFile } from './server/agent/websiteDeployer.ts';
 import { initModelChain, refreshCatalog, getChainForTask, catalogStatus, modelChainStatus, type TaskKind } from './server/agent/modelChain.ts';
 import { wireNexusScheduler } from './server/agent/nexusTools.ts';
-import { readUserMemory, appendUserMemory, setUserMemory, loadChat, listChats, listProjects, cloneProject, streamBackup } from './server/agent/memory.ts';
-import { StreamingZipWriter, ZIP_ENTRY_MAX_BYTES } from './server/agent/streamZip.ts';
+import { readUserMemory, appendUserMemory, setUserMemory, USER_MEMORY_MAX_BYTES, loadChat, listChats, listProjects, cloneProject, streamBackup } from './server/agent/memory.ts';
+import { StreamingZipWriter, ZIP_ENTRY_MAX_BYTES, ZIP_MAX_ENTRIES } from './server/agent/streamZip.ts';
 import { registerPersonaRoutes } from './server/agent/personaRoutes.ts';
 import { registerMemoryRoutes } from './server/agent/memoryRoutes.ts';
 import { registerPerChatMemoryRoutes } from './server/agent/perChatMemoryRoutes.ts';
@@ -2147,7 +2147,7 @@ async function startServer() {
             await addFilesToZip(fullPath, relativePath, false);
           } else {
             const result = await zip.addFile(relativePath, fullPath);
-            if (result === 'skipped-too-large') skipped.push(relativePath);
+            if (result === 'skipped-too-large' || result === 'skipped-too-many') skipped.push(relativePath);
           }
         }
       };
@@ -2159,7 +2159,10 @@ async function startServer() {
         await zip.addBuffer(
           '_skipped-large-files.txt',
           Buffer.from(
-            `These files were over the ${String(ZIP_ENTRY_MAX_BYTES / 1024 / 1024)} MB per-file limit and were left out of this download:\n${skipped.join('\n')}\n`,
+            StreamingZipWriter.skippedListText(
+              `These files were over the ${String(ZIP_ENTRY_MAX_BYTES / 1024 / 1024)} MB per-file limit, or past the ${String(ZIP_MAX_ENTRIES)}-entry archive cap, and were left out of this download:`,
+              skipped,
+            ),
             'utf-8',
           ),
         );
@@ -2239,7 +2242,7 @@ async function startServer() {
             await addFilesToZip(fullPath, relativePath);
           } else {
             const result = await zip.addFile(relativePath, fullPath);
-            if (result === 'skipped-too-large') skipped.push(relativePath);
+            if (result === 'skipped-too-large' || result === 'skipped-too-many') skipped.push(relativePath);
           }
         }
       };
@@ -2252,7 +2255,10 @@ async function startServer() {
         await zip.addBuffer(
           '_skipped-large-files.txt',
           Buffer.from(
-            `These files were over the ${String(ZIP_ENTRY_MAX_BYTES / 1024 / 1024)} MB per-file limit and were left out of this download:\n${skipped.join('\n')}\n`,
+            StreamingZipWriter.skippedListText(
+              `These files were over the ${String(ZIP_ENTRY_MAX_BYTES / 1024 / 1024)} MB per-file limit, or past the ${String(ZIP_MAX_ENTRIES)}-entry archive cap, and were left out of this download:`,
+              skipped,
+            ),
             'utf-8',
           ),
         );
