@@ -109,4 +109,18 @@ exactly once at close), `test-voice-live.ts` §4 (server save), `test-r1-client-
 - Two background-suite failures are NOT voice: `scripts/explain-routing-proof.mts`
   (classifier routes "explain how to update the homepage" to `casual`, expects
   `task`) and `scripts/failover-p6c-proof.mts` (parallel-build retry writes 4
-  files, expects 1) — neither imports any voice file.
+  files, expects 1) — neither imports any voice file. (Full suite: 95 PASS /
+  8 FAIL; the other 6 failures are the stale r1-client-ui pin — fixed and
+  re-verified 27/27 — plus parallel-build, reviewer-gate, skill-list
+  (registry 642 vs 646), tool-schema (105 vs 114) and visual-qa proofs, none
+  of which import voice code.)
+- H35 has TWO layers that must both hold (memory cluster 42360cc + this
+  branch): (1) the voice handler binds the conversationId to the caller's
+  pairing before recording (a foreign id is dropped); (2) recordChatTurn
+  itself refuses a foreign conversation, defaulting a missing owner to
+  'legacy'. This branch forwards the session owner at both voice call
+  sites (live close + TTS handler) so a paired owner's turn is not
+  silently refused as 'legacy' — proven by voice-live §4b (paired owner
+  records with the pairing key) and voice-tts §10. saveChatTurn (the
+  durable chat file) is NOT ownership-gated, so the chat-visible half of
+  behaviour 7 never depended on either layer.
