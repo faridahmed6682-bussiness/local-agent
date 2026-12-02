@@ -1,5 +1,12 @@
 // Tool & Skill Routing Matrix (user-supplied 2026-12-02, integrated into
 // getNexusSystemInstruction) + the free missing-tool fixes that came with it:
+// A20 (H24): the matrix lives in server/agent/websiteDeployer.ts
+// (getNexusSystemInstruction), NOT in geminiService.ts — the audit
+// premise that it lived in geminiService.ts was wrong, and the matrix
+// was unverified until located. Check A below pins that location: the
+// matrix text must exist in websiteDeployer.ts source, so a future move
+// without updating this test fails loudly instead of silently
+// un-verifying the routing contract.
 //   - restart_dev_server was a FAKE unconditional success — it now really
 //     re-fetches the session preview over HTTP and fails honestly when the
 //     preview does not serve.
@@ -72,6 +79,15 @@ const matrixEnd = instruction.indexOf('# THE 6-PHASE AUTONOMOUS ENGINEERING PIPE
 assert.ok(matrixStart >= 0, 'routing matrix section must exist');
 assert.ok(matrixEnd > matrixStart, 'routing matrix must sit before the 6-phase pipeline');
 const matrix = instruction.slice(matrixStart, matrixEnd);
+
+// --- A0 (H24). The matrix lives in websiteDeployer.ts. -------------------
+await check('matrix source lives in websiteDeployer.ts (H24)', async () => {
+  const src = await fs.readFile(path.resolve(process.cwd(), 'server/agent/websiteDeployer.ts'), 'utf-8');
+  assert.ok(src.includes('export function getNexusSystemInstruction'), 'websiteDeployer.ts must export getNexusSystemInstruction');
+  assert.ok(src.includes('# TOOL & SKILL ROUTING MATRIX'), 'websiteDeployer.ts source must contain the routing matrix text');
+  const geminiSrc = await fs.readFile(path.resolve(process.cwd(), 'server/agent/geminiService.ts'), 'utf-8');
+  assert.ok(!geminiSrc.includes('# TOOL & SKILL ROUTING MATRIX'), 'geminiService.ts must NOT carry its own copy of the matrix (one source of truth)');
+});
 
 // --- A. Reconciled wordings present, unreconciled wording absent. --------
 await check('matrix section headers exist', () => {

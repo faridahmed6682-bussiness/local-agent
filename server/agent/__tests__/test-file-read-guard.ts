@@ -53,8 +53,11 @@ const ALLOWED = [
   'src/App.tsx',
   'package.json',
   'server/agent/geminiService.ts',
-  // data/ files that hold no key material stay readable (the S18
-  // pairing-ownership question is a separate wave, not this guard).
+  // A20 (L112): this deny-list is ONE layer only — 'data/memory.md'
+  // is not forbidden here, but per-pairing readability is enforced
+  // separately by isToolPathReadableByOwner (legacy memory is
+  // legacy-only: test-r1-filetools-isolation.ts C-1). "Stay readable"
+  // holds only for the legacy owner, never for any pairing.
   'data/memory.md',
 ];
 
