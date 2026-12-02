@@ -25,7 +25,7 @@ import assert from 'node:assert';
 import express from 'express';
 import { createServer as createHttpServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { speakText, handleVoiceSpeak, TtsUpstreamError, TTS_VOICES, TTS_PRIMARY_MODEL, TTS_FALLBACK_MODEL, type TtsKeyStore } from '../voiceTts.ts';
+import { speakText, handleVoiceSpeak, TtsUpstreamError, TTS_VOICES, TTS_PRIMARY_MODEL, TTS_FALLBACK_MODEL, TTS_MODELS, type TtsKeyStore } from '../voiceTts.ts';
 import { getKeyState, resetKeyStateCacheForTests } from '../keyState.ts';
 
 const failures: string[] = [];
@@ -257,6 +257,23 @@ async function main(): Promise<void> {
       });
       assert.strictEqual(result.voice, 'Zephyr');
       assert.strictEqual(calledUrls.length, 1);
+    });
+
+    // 4e. Free-models-live audit: the TTS chain is EXACTLY the two 3.8
+    //     GA ids, in order — and neither retired preview TTS id appears
+    //     anywhere in it (both shut down 18 Dec 2026).
+    await check('TTS chain is exactly the two 3.8 ids, no retired TTS id', async () => {
+      // Pure-constant assertions, but the check helper takes an async fn.
+      await Promise.resolve();
+      assert.deepStrictEqual([...TTS_MODELS], [
+        'gemini-3.8-flash-tts',
+        'gemini-3.8-flash-lite-tts',
+      ]);
+      assert.strictEqual(TTS_PRIMARY_MODEL, 'gemini-3.8-flash-tts');
+      assert.strictEqual(TTS_FALLBACK_MODEL, 'gemini-3.8-flash-lite-tts');
+      for (const retired of ['gemini-3.1-flash-tts-preview', 'gemini-2.5-flash-preview-tts']) {
+        assert.ok(!TTS_MODELS.includes(retired), `retired TTS id must not appear: ${retired}`);
+      }
     });
 
     // 5. One successful call makes exactly one upstream request.

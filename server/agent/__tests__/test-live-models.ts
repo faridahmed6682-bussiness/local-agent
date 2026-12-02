@@ -1,0 +1,136 @@
+// Free Live models — translate / transcribe lists + text-chain guard.
+//
+// Run: npx tsx server/agent/__tests__/test-live-models.ts
+// Exit 0 on pass, non-zero on failure.
+//
+// Pins the Live API model lists added by the free-models-live slice
+// (no live keys, no network — pure constants + cold-boot chain getters):
+//   - LIVE_TRANSLATE_MODELS order: gemini-4-live-translate first,
+//     gemini-3.5-live-translate-preview second; liveTranslateModels()
+//     returns a copy in the same order
+//   - VOICE_TRANSCRIBE_LIVE_MODELS lists only gemini-3.5-transcribe-live
+//   - NO Live API model id appears in any text chain: the seed chains
+//     (CODING / PLANNING / CHAT / CHEAP) and the cold-boot getters
+//     (cheapChain / chatChain / codingChain / planningChain) contain
+//     none of the Live / Live Translate / Live Transcribe ids, and the
+//     TTS chain contains none either. Live API models speak only over a
+//     WebSocket (BidiGenerateContent) — a generateContent / chatOnce call
+//     on one would fail — so they must never be routable into a text
+//     chain, including the translate path's cheapChain().
+
+import assert from 'node:assert';
+
+// Cold boot, like test-gemini-chat-chain.ts: no keys, no env chain
+// overrides, so the chain getters fall back to seeds / auto: floors and
+// never touch the network or a live catalog.
+process.env.GEMINI_API_KEYS = '';
+process.env.GROQ_API_KEYS = '';
+process.env.OPENROUTER_API_KEYS = '';
+process.env.FREE_LLM_API_MODEL_CHAT = '';
+process.env.FREE_LLM_API_MODEL_CHEAP = '';
+process.env.FREE_LLM_API_MODEL_CODING = '';
+process.env.FREE_LLM_API_MODEL_PLANNING = '';
+process.env.GITHUB_TOKEN = '';
+process.env.RENDER_API_KEY = '';
+process.env.FIREBASE_SERVICE_ACCOUNT_JSON = '';
+process.env.AGENT_FIRESTORE_UID = '';
+
+const { LIVE_TRANSLATE_MODELS, liveTranslateModels } = await import('../liveTranslate.ts');
+const { VOICE_LIVE_MODELS, VOICE_TRANSCRIBE_LIVE_MODELS } = await import('../voiceLive.ts');
+const { TTS_MODELS } = await import('../voiceTts.ts');
+const {
+  CODING_SEED,
+  PLANNING_SEED,
+  CHAT_SEED,
+  CHEAP_SEED,
+  cheapChain,
+  chatChain,
+  codingChain,
+  planningChain,
+} = await import('../llmClient.ts');
+
+const failures: string[] = [];
+let checks = 0;
+
+function check(name: string, fn: () => void): void {
+  checks += 1;
+  try {
+    fn();
+  } catch (err) {
+    failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** Every model id that may only be spoken to over the Live API. */
+const LIVE_API_MODEL_IDS: readonly string[] = [
+  ...VOICE_LIVE_MODELS,
+  ...LIVE_TRANSLATE_MODELS,
+  ...VOICE_TRANSCRIBE_LIVE_MODELS,
+];
+
+function assertNoLiveModels(chain: readonly string[], label: string): void {
+  for (const id of LIVE_API_MODEL_IDS) {
+    assert.ok(!chain.includes(id), `${label} must not contain Live API model ${id}`);
+  }
+}
+
+// 1. Live Translate list: 4 first, 3.5 preview second; no duplicates.
+check('LIVE_TRANSLATE_MODELS order is 4-live-translate first', () => {
+  assert.deepStrictEqual([...LIVE_TRANSLATE_MODELS], [
+    'gemini-4-live-translate',
+    'gemini-3.5-live-translate-preview',
+  ]);
+  assert.strictEqual(new Set(LIVE_TRANSLATE_MODELS).size, LIVE_TRANSLATE_MODELS.length);
+});
+
+// 2. The accessor returns the same list, as a copy (mutating the
+//    returned array must not corrupt the exported constant).
+check('liveTranslateModels() returns a copy in the same order', () => {
+  const models = liveTranslateModels();
+  assert.deepStrictEqual(models, [...LIVE_TRANSLATE_MODELS]);
+  models.push('gemini-4-live-translate');
+  assert.strictEqual(LIVE_TRANSLATE_MODELS.length, 2);
+});
+
+// 3. Live transcription list: the 3.5 transcribe-live model only.
+check('VOICE_TRANSCRIBE_LIVE_MODELS lists only gemini-3.5-transcribe-live', () => {
+  assert.deepStrictEqual([...VOICE_TRANSCRIBE_LIVE_MODELS], ['gemini-3.5-transcribe-live']);
+});
+
+// 4. No Live API model id in any text-chain SEED.
+check('no Live API model id in any text-chain seed', () => {
+  assertNoLiveModels(CODING_SEED, 'CODING_SEED');
+  assertNoLiveModels(PLANNING_SEED, 'PLANNING_SEED');
+  assertNoLiveModels(CHAT_SEED, 'CHAT_SEED');
+  assertNoLiveModels(CHEAP_SEED, 'CHEAP_SEED');
+});
+
+// 5. No Live API model id in any cold-boot text chain getter — this is
+//    the chain the translate path's cheapChain() actually returns, so a
+//    Live Translate id here would mean translateText could call a Live
+//    model via chatOnce (which cannot work).
+check('no Live API model id in any cold-boot text chain', () => {
+  assertNoLiveModels(cheapChain(), 'cheapChain()');
+  assertNoLiveModels(chatChain(), 'chatChain()');
+  assertNoLiveModels(codingChain(), 'codingChain()');
+  assertNoLiveModels(planningChain(), 'planningChain()');
+});
+
+// 6. The TTS chain is a generateContent chain too — no Live API id in it.
+check('no Live API model id in the TTS chain', () => {
+  assertNoLiveModels(TTS_MODELS, 'TTS_MODELS');
+});
+
+// 7. The three Live lists are disjoint — a model id belongs to exactly
+//    one Live surface, so a future session can never pick the wrong one.
+check('Live, Live Translate and Live Transcribe lists are disjoint', () => {
+  const all = [...VOICE_LIVE_MODELS, ...LIVE_TRANSLATE_MODELS, ...VOICE_TRANSCRIBE_LIVE_MODELS];
+  assert.strictEqual(new Set(all).size, all.length, 'a Live model id appears in two lists');
+});
+
+console.log(`\nlive-models: ${String(checks - failures.length)}/${String(checks)} checks passed`);
+if (failures.length > 0) {
+  console.log('failures:');
+  for (const f of failures) console.log(`  - ${f}`);
+  process.exitCode = 1;
+}

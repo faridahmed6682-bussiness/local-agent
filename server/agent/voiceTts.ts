@@ -28,7 +28,9 @@ import { ownerKeyForPairing } from './sessionOwnership.ts';
 
 /** Free-tier Gemini TTS models — flash first, flash-lite as the fallback.
  * C4 (2026-12-02): the 2.5 preview TTS models shut down 18 Dec 2026 —
- * both are retired, so the 3.8 GA models are the only ones configured. */
+ * both are retired, so the 3.8 GA models are the only ones configured.
+ * User's AI Studio rate-limits table (his account, no billing,
+ * 2026-12-03): BOTH models are 3 RPM / 10K TPM / 10 RPD. */
 export const TTS_PRIMARY_MODEL = 'gemini-3.8-flash-tts';
 export const TTS_FALLBACK_MODEL = 'gemini-3.8-flash-lite-tts';
 export const TTS_MODELS: readonly string[] = [TTS_PRIMARY_MODEL, TTS_FALLBACK_MODEL];

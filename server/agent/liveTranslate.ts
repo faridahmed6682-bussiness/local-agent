@@ -35,6 +35,30 @@ export const TRANSLATE_TARGET_LANGS: Record<string, string> = {
 /** The default translate target — the user's language. */
 export const DEFAULT_TRANSLATE_LANG = 'bn';
 
+/** Free Live Translate models, in try order — gemini-4-live-translate
+ * first (verified FREE on the API free tier, Google pricing page,
+ * released 2 Dec 2026). User's AI Studio rate-limits table (his
+ * account, no billing, 2026-12-03): Unlimited RPM/RPD, TPM 20K for
+ * both models below (gemini-4-live-translate,
+ * gemini-3.5-live-translate-preview).
+ *
+ * These are Live API (WebSocket BidiGenerateContent) models, NOT
+ * generateContent models: they CANNOT be called via chatOnce /
+ * cheapChain or any text chain — the text translate path below keeps
+ * using chatOnce + cheapChain. This list is for a FUTURE real-time
+ * translation session (a live session like voiceLive.ts opens, picking
+ * its model from here); nothing calls it yet. */
+export const LIVE_TRANSLATE_MODELS: readonly string[] = [
+  'gemini-4-live-translate',
+  'gemini-3.5-live-translate-preview',
+];
+
+/** Copy of LIVE_TRANSLATE_MODELS for a future live translation session
+ * to pick its model from (same shape as the voice module's accessors). */
+export function liveTranslateModels(): string[] {
+  return [...LIVE_TRANSLATE_MODELS];
+}
+
 /** A translate target the model understands: a supported code, else
  * the Bengali default. Lower-cased, so 'BN' / 'Bn' still work. */
 export function normalizeTranslateLang(code: unknown): string {
