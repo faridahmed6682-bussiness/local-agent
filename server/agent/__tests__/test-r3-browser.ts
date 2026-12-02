@@ -138,13 +138,13 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 const realFetch = globalThis.fetch;
-globalThis.fetch = (async (input: unknown, init?: unknown) => {
-  const url = String(input);
+globalThis.fetch = async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+  const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
   if (url.includes('/health')) return jsonResponse({ ok: true });
   if (url.includes('/api/live/aged-1')) return jsonResponse({ id: 'aged-1', url: 'https://example.com' });
   if (url.includes('/api/live/start')) return jsonResponse({ sessionId: 'new-1', url: 'https://example.com' });
-  return realFetch(input as never, init as never);
-}) as typeof fetch;
+  return realFetch(input, init);
+};
 
 // ---------------------------------------------------------------------------
 // Source slices (static checks)
@@ -161,13 +161,13 @@ const proxySrc = readFileSync(path.join(repoRoot, 'server', 'agent', 'liveScreen
 // ---------------------------------------------------------------------------
 // S03 H1 — the persisted claim survives a restart
 // ---------------------------------------------------------------------------
-await check('H1: the claim survives a simulated restart (cache dropped, file intact)', async () => {
+await check('H1: the claim survives a simulated restart (cache dropped, file intact)', () => {
   resetCookieStoreOwnersForTests();
   claimCookieStoreOwner('google', 'pair-a');
   assert.strictEqual(getCookieStoreOwnerForTests('google'), 'pair-a');
   // The claim is on disk, not just in memory.
   assert.ok(existsSync(CLAIMS_FILE), 'the claims file must exist after a claim');
-  const onDisk = JSON.parse(readFileSync(CLAIMS_FILE, 'utf-8')) as Record<string, { owner?: unknown }>;
+  const onDisk = JSON.parse(readFileSync(CLAIMS_FILE, 'utf-8')) as Record<string, { owner?: unknown } | undefined>;
   assert.strictEqual(onDisk.google?.owner, 'pair-a', 'the persisted claim must name the owner');
   // Simulated Render sleep/wake: drop the in-memory cache only.
   dropCookieStoreOwnersCacheForTests();
@@ -182,7 +182,7 @@ await check('H1: the claim survives a simulated restart (cache dropped, file int
 await check('H1: a store holding cookies with no recorded claim is sealed as unknown — the next importer cannot steal it', async () => {
   resetCookieStoreOwnersForTests();
   assert.strictEqual(getCookieStoreOwner('google'), null, 'precondition: no claim recorded');
-  await sealCookieStoreIfOccupied('google', async () => ({ stored: true }));
+  await sealCookieStoreIfOccupied('google', () => Promise.resolve({ stored: true }));
   assert.strictEqual(getCookieStoreOwnerForTests('google'), UNKNOWN_COOKIE_STORE_OWNER, 'an occupied-but-unclaimed store must seal as unknown');
   // Negative controls: no non-legacy pairing may touch it now.
   assert.strictEqual(canAccessCookieStore('google', 'pair-b', { forImport: true }), false, 'a non-owner must NOT import into a sealed store');
@@ -195,7 +195,7 @@ await check('H1: a store holding cookies with no recorded claim is sealed as unk
 
 await check('H1: a legacy import reclaims an unknown-sealed store as legacy-owned', async () => {
   resetCookieStoreOwnersForTests();
-  await sealCookieStoreIfOccupied('site', async () => ({ stored: true }));
+  await sealCookieStoreIfOccupied('site', () => Promise.resolve({ stored: true }));
   assert.strictEqual(getCookieStoreOwnerForTests('site'), UNKNOWN_COOKIE_STORE_OWNER);
   claimCookieStoreOwner('site', 'legacy');
   assert.strictEqual(getCookieStoreOwnerForTests('site'), 'legacy', 'a legacy import reclaims the sealed store');
@@ -205,7 +205,7 @@ await check('H1: a legacy import reclaims an unknown-sealed store as legacy-owne
 
 await check('H1: a cookie-less unclaimed store stays claimable (genuinely unclaimed)', async () => {
   resetCookieStoreOwnersForTests();
-  await sealCookieStoreIfOccupied('google', async () => ({ stored: false }));
+  await sealCookieStoreIfOccupied('google', () => Promise.resolve({ stored: false }));
   assert.strictEqual(getCookieStoreOwnerForTests('google'), null, 'an empty store must stay unclaimed');
   assert.strictEqual(canAccessCookieStore('google', 'pair-b', { forImport: true }), true, 'the first importer may still claim an empty store');
   claimCookieStoreOwner('google', 'pair-b');
@@ -215,7 +215,7 @@ await check('H1: a cookie-less unclaimed store stays claimable (genuinely unclai
 
 await check('H1: a failed seal probe leaves the store unclaimed (no false 403)', async () => {
   resetCookieStoreOwnersForTests();
-  await sealCookieStoreIfOccupied('google', async () => { throw new Error('worker down'); });
+  await sealCookieStoreIfOccupied('google', () => Promise.reject(new Error('worker down')));
   assert.strictEqual(getCookieStoreOwnerForTests('google'), null, 'a worker failure must not seal the store');
   assert.strictEqual(canAccessCookieStore('google', 'pair-b', { forImport: true }), true, 'the import gate must not 403 on a failed probe');
   resetCookieStoreOwnersForTests();
@@ -515,7 +515,7 @@ await check('L5: two proxy sockets on one session start ONE shared keep-alive; i
     }
     closeAllLiveScreencasts();
     await new Promise<void>((resolve) => {
-      server.close(() => resolve());
+      server.close(() => { resolve(); });
     });
     wss.close();
   }
