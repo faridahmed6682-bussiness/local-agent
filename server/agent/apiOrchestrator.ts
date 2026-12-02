@@ -42,6 +42,7 @@ import {
   keyFingerprint,
   listKeyStates,
   projectUnitKey,
+  pruneKeyStates,
   setProjectId as persistSetProjectId,
   INVALID_KEY_MESSAGE,
 } from "./keyState.ts";
@@ -758,6 +759,18 @@ export async function buildEnvOpenRouterKeys(): Promise<KeyConfig[]> {
   return out;
 }
 
+// R3 MEMORY L5: last time the key-state prune ran (process-local).
+// The 30-day horizon needs at most a daily sweep; loadSecrets runs far
+// more often than that, so the throttle keeps the prune off the hot path.
+let lastKeyStatePruneAt = 0;
+const KEY_STATE_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+function pruneKeyStatesSoon(): void {
+  const now = Date.now();
+  if (now - lastKeyStatePruneAt < KEY_STATE_PRUNE_INTERVAL_MS) return;
+  lastKeyStatePruneAt = now;
+  void pruneKeyStates().catch((e: unknown) => { console.error('[key-state] Failed to prune stale key states:', e); });
+}
+
 // Load stored secrets from disk if exists
 export async function loadSecrets(): Promise<KeyConfig[]> {
   let parsed: KeyConfig[] = [];
@@ -818,6 +831,13 @@ export async function loadSecrets(): Promise<KeyConfig[]> {
     withoutEnv.some((k) => (k.apiKey || '').trim() && k.apiKey !== getRouterApiKey());
   const head = [...(envKey && hasRealProviderKey ? [envKey] : []), ...envGeminiKeys, ...envGroqKeys, ...envOpenRouterKeys];
   const all = head.length ? [...head, ...withoutEnv] : withoutEnv;
+  // R3 MEMORY L5: pruneKeyStates existed with zero callers — disabled /
+  // removed keys' state entries lingered in the key-state map forever
+  // (bounded by keys ever added, so a leak in shape only). Run it here,
+  // throttled to once a day: loadSecrets runs once per turn plus the
+  // 401/auto-heal paths, and a 30-day horizon needs no more than a daily
+  // sweep. Fire-and-forget — a prune failure never breaks key loading.
+  pruneKeyStatesSoon();
   // Phase 2: rehydrate persisted key parks into keyStatsMap — a key parked
   // until midnight Pacific stays parked after a restart. Runs on every
   // loadSecrets (once per turn + the 401/auto-heal paths); it only applies

@@ -105,11 +105,31 @@ export interface ParallelBuildResult {
 // execCtx flag is the fast path inside one loop invocation.
 // ---------------------------------------------------------------------------
 const parallelBuildRanSessions = new Set<string>();
+/** R3 MEMORY L8: the set had no cap — one string per session that ever
+ * ran a parallel build, cleared only when that session's next turn
+ * starts, so a session whose turn crashes before clearing leaves its
+ * entry forever. 500 entries is far past any live session count on a
+ * single Render instance; oldest first, so the guard stays correct
+ * for every session that is actually still alive. */
+export const PARALLEL_BUILD_MAX_SESSIONS = 500;
+
+/** Test-only: how many sessions the guard currently tracks. */
+export function parallelBuildRanSessionCount(): number {
+  return parallelBuildRanSessions.size;
+}
+
 export function hasParallelBuildRun(sessionId?: string): boolean {
   return !!sessionId && parallelBuildRanSessions.has(sessionId);
 }
 export function markParallelBuildDone(sessionId?: string): void {
   if (sessionId) parallelBuildRanSessions.add(sessionId);
+  // R3 MEMORY L8: bound the set — evict the oldest session when over
+  // the cap (Set iteration order is insertion order).
+  while (parallelBuildRanSessions.size > PARALLEL_BUILD_MAX_SESSIONS) {
+    const oldest = parallelBuildRanSessions.values().next().value;
+    if (oldest === undefined) break;
+    parallelBuildRanSessions.delete(oldest);
+  }
 }
 export function clearParallelBuildForSession(sessionId?: string): void {
   if (sessionId) parallelBuildRanSessions.delete(sessionId);
