@@ -69,7 +69,7 @@ import {
   type OrchestratedChatRequest,
   type OrchestratedChatResponse,
 } from './server/agent/apiOrchestrator.ts';
-import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isDownloadNotFoundError, canAccessLiveSession, waitForWorkerReady, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES } from './server/agent/browserWorker.ts';
+import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, releaseCookieStoreOwner, waitForWorkerReady, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES } from './server/agent/browserWorker.ts';
 import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTranslate.ts';
 import { registerLiveTabs } from './server/agent/liveKeepAlive.ts';
 import { searchWeb } from './server/agent/webSearch.ts';
@@ -1548,14 +1548,22 @@ async function startServer() {
   const googleCookiesPending = 'The browser worker does not support cookie import yet — its deploy is still pending. Try again after the worker redeploys.';
   // S03-H1 / S01 H-3 (R1): the cookie stores are global on the worker —
   // the worker applies them to EVERY new live session before navigation.
-  // Only the legacy owner may read/import/clear them: a second pairing
+  // Only the store's owner may read/import/clear them: a second pairing
   // must never import its own cookies into the owner's tabs or delete
   // the owner's stored sign-in. (Per-pairing worker stores do not
-  // exist yet — this legacy-only gate is the fix until they do.)
+  // exist yet — this site-side allow-list is the fix until they do.)
+  // S03-M2 (R2): the R1 gate was legacy-only, which over-blocked — the
+  // owner's own second browser (paired after Feature B) got 403 on its
+  // own import. Now legacy always passes, and a paired browser passes
+  // when it owns the store (first importer — see canAccessCookieStore
+  // in browserWorker.ts) or is importing into a store nobody has
+  // claimed yet. Any other pairing gets an honest 403.
   const forbidNonLegacyCookieStore = (req: Request, res: Response): boolean => {
     if (ownerKeyForPairing(resolvePairingId(req)) !== 'legacy') {
-      res.status(403).json({ success: false, error: 'Stored sign-in cookies belong to the owner.' });
-      return true;
+      if (!canAccessCookieStore(ownerKeyForPairing(resolvePairingId(req)), { forImport: req.method === 'POST' })) {
+        res.status(403).json({ success: false, error: 'Stored sign-in cookies belong to the owner. Only the browser that first imported them — or the owner\'s original browser — can read or change them.' });
+        return true;
+      }
     }
     return false;
   };
@@ -1582,6 +1590,9 @@ async function startServer() {
         return res.status(400).json({ success: false, error: 'That file is too large to be a cookies.txt export.' });
       }
       const status = await importGoogleCookies(cookiesText);
+      // S03-M2 (R2): a successful import into an unclaimed store claims
+      // it for this pairing.
+      claimCookieStoreOwner(ownerKeyForPairing(resolvePairingId(req)));
       res.json({ success: true, stored: status.stored, domains: status.domains, count: status.count });
     } catch (err: unknown) {
       if (errNum(err, 'status') === 404) return res.status(502).json({ success: false, error: googleCookiesPending });
@@ -1593,6 +1604,9 @@ async function startServer() {
     try {
       if (forbidNonLegacyCookieStore(req, res)) return;
       await clearGoogleCookies();
+      // S03-M2 (R2): the store is empty again — release the claim so
+      // the next importer owns it.
+      releaseCookieStoreOwner();
       res.json({ success: true, stored: false, domains: [], count: 0 });
     } catch (err: unknown) {
       if (errNum(err, 'status') === 404) return res.status(502).json({ success: false, error: googleCookiesPending });
@@ -1632,6 +1646,9 @@ async function startServer() {
         return res.status(400).json({ success: false, error: 'That file is too large to be a cookies.txt export.' });
       }
       const status = await importSiteCookies(cookiesText);
+      // S03-M2 (R2): a successful import into an unclaimed store claims
+      // it for this pairing.
+      claimCookieStoreOwner(ownerKeyForPairing(resolvePairingId(req)));
       res.json({ success: true, stored: status.stored, domains: status.domains, count: status.count });
     } catch (err: unknown) {
       if (errNum(err, 'status') === 404) return res.status(502).json({ success: false, error: siteCookiesPending });
@@ -1643,6 +1660,9 @@ async function startServer() {
     try {
       if (forbidNonLegacyCookieStore(req, res)) return;
       await clearSiteCookies();
+      // S03-M2 (R2): the store is empty again — release the claim so
+      // the next importer owns it.
+      releaseCookieStoreOwner();
       res.json({ success: true, stored: false, domains: [], count: 0 });
     } catch (err: unknown) {
       if (errNum(err, 'status') === 404) return res.status(502).json({ success: false, error: siteCookiesPending });
