@@ -213,6 +213,11 @@ var Blog = (function () {
     if (!p.body || !String(p.body).trim()) errors.push('লেখার মূল অংশ দিন');
     if (!p.cat || !String(p.cat).trim()) errors.push('ক্যাটাগরি বাছুন');
     if (p.date && !/^\\d{4}-\\d{2}-\\d{2}$/.test(String(p.date))) errors.push('তারিখ সঠিক নয়');
+    else if (p.date) {
+      var ds = String(p.date);
+      var dd = new Date(ds + 'T00:00:00Z');
+      if (isNaN(dd.getTime()) || dd.toISOString().slice(0, 10) !== ds) errors.push('তারিখ সঠিক নয় — এমন কোনো দিন নেই');
+    }
     return errors;
   }
   function addPost(p) {
@@ -261,6 +266,11 @@ var Blog = (function () {
   function deletePost(slug) {
     var posts = getPosts().filter(function (p) { return p.slug !== slug; });
     savePosts(posts);
+    var all = readStore(commentsKey());
+    if (all && typeof all === 'object' && all[slug] !== undefined) {
+      delete all[slug];
+      writeStore(commentsKey(), all);
+    }
     return posts;
   }
   function searchPosts(q, cat) {
@@ -290,6 +300,7 @@ var Blog = (function () {
     var errors = [];
     if (!getPost(slug)) errors.push('লেখাটি পাওয়া যায়নি');
     if (!name || !String(name).trim()) errors.push('আপনার নাম দিন');
+    if (name && String(name).trim().length > 50) errors.push('নাম ৫০ অক্ষরের মধ্যে রাখুন');
     if (!text || !String(text).trim()) errors.push('মন্তব্য লিখুন');
     if (text && String(text).length > 500) errors.push('মন্তব্য ৫০০ অক্ষরের মধ্যে রাখুন');
     if (errors.length) return { ok: false, errors: errors };
@@ -317,7 +328,7 @@ var Blog = (function () {
       home: 'হোম', allPosts: 'সব লেখা', search: 'খুঁজুন', editor: 'সম্পাদনা',
       searchPlaceholder: 'লেখা খুঁজুন…', searchButton: 'খুঁজুন',
       searchPrompt: 'খোঁজার শব্দ লিখুন — শিরোনাম, লেখা বা ক্যাটাগরি দিয়ে খোঁজা যায়।',
-      searchResultsFor: 'খোঁজের ফলাফল', noResults: 'এই খোঁজে কোনো লেখা পাওয়া যায়নি। অন্য শব্দ দিয়ে চেষ্টা করুন।',
+      searchResultsFor: 'খোঁজের ফলাফল', noResults: 'এই খোঁজে কোনো লেখা পাওয়া যায়নি। অন্য শব্দ দিয়ে চেষ্টা করুন।', noPosts: 'এখনো কোনো লেখা নেই।',
       readMore: 'পুরো লেখা পড়ুন →', categories: 'ক্যাটাগরি', allCats: 'সব লেখা',
       business: 'ব্যবসা', life: 'জীবন', tech: 'প্রযুক্তি',
       latestPosts: 'সাম্প্রতিক লেখা', aboutTeaser: 'লেখক সম্পর্কে',
@@ -337,7 +348,7 @@ var Blog = (function () {
       home: 'Home', allPosts: 'All posts', search: 'Search', editor: 'Editor',
       searchPlaceholder: 'Search posts…', searchButton: 'Search',
       searchPrompt: 'Type a word to search — by title, text or category.',
-      searchResultsFor: 'Results for', noResults: 'No posts found for this search. Try another word.',
+      searchResultsFor: 'Results for', noResults: 'No posts found for this search. Try another word.', noPosts: 'No posts yet.',
       readMore: 'Read the full post →', categories: 'Categories', allCats: 'All posts',
       business: 'Business', life: 'Life', tech: 'Technology',
       latestPosts: 'Latest posts', aboutTeaser: 'About the author',
@@ -405,7 +416,7 @@ var Blog = (function () {
     var q = (opts && opts.q !== undefined) ? opts.q : '';
     var posts = q ? searchPosts(q, cat) : listPosts(cat);
     if (!posts.length) {
-      g.innerHTML = '<p class="note">' + esc(q ? t('noResults') : t('noCommentsYet')) + '</p>';
+      g.innerHTML = '<p class="note">' + esc(q ? t('noResults') : t('noPosts')) + '</p>';
       return;
     }
     var html = '';
@@ -419,6 +430,11 @@ var Blog = (function () {
     var html = '';
     posts.forEach(function (p) { html += postCardHtml(p); });
     g.innerHTML = html;
+  }
+  function setMeta(attr, value, content) {
+    if (typeof document === 'undefined' || !document.querySelector) return;
+    var m = document.querySelector('meta[' + attr + '="' + value + '"]');
+    if (m && m.setAttribute) m.setAttribute('content', content);
   }
   function renderPostDetail(slug) {
     var titleEl = el('postTitle');
@@ -435,6 +451,10 @@ var Blog = (function () {
       return;
     }
     titleEl.textContent = post.title;
+    if (typeof document !== 'undefined' && document.title !== undefined) document.title = post.title + ' — ' + BLOG_CONFIG.blogName;
+    setMeta('name', 'description', post.excerpt || post.body.slice(0, 160));
+    setMeta('property', 'og:title', post.title + ' — ' + BLOG_CONFIG.blogName);
+    setMeta('property', 'og:description', post.excerpt || post.body.slice(0, 160));
     if (metaEl) metaEl.textContent = catLabel(post.cat) + ' • ' + post.date;
     if (bodyEl) bodyEl.innerHTML = '<p>' + esc(post.body) + '</p>';
     if (box) box.style.display = '';
