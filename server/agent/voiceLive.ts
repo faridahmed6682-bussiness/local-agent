@@ -80,6 +80,8 @@ import {
 } from './keyState.ts';
 import { saveChatTurn } from './memory.ts';
 import { recordChatTurn } from './perChatMemory.ts';
+import { ensureSessionAccess, ownerKeyForPairing } from './sessionOwnership.ts';
+import { resolvePairingId } from '../auth.ts';
 
 export const VOICE_LIVE_PATH = '/api/voice/live';
 /** Free Live models only, in try order (design doc). No paid model anywhere. */
@@ -92,6 +94,44 @@ export const VOICE_LIVE_MODELS: readonly string[] = [
 export const VOICE_LIVE_SETUP_WATCHDOG_MS = 20_000;
 /** Render Free cap: same as the browser-worker tab cap. */
 export const VOICE_LIVE_MAX_SESSIONS = 4;
+/** Per-pairing share of the live-call cap (S18-M3, R1): one second
+ * pairing holding all 4 sessions used to lock the owner out — the
+ * same starvation shape H8 fixed for browser tabs. */
+export const VOICE_LIVE_MAX_SESSIONS_OTHER = 2;
+
+/** Live-call cap for one owner key (4 for the legacy owner, 2 else). */
+export function voiceLiveCapFor(ownerKey: string): number {
+  return ownerKey === 'legacy' ? VOICE_LIVE_MAX_SESSIONS : VOICE_LIVE_MAX_SESSIONS_OTHER;
+}
+
+/** The conversation a call records into when the client names none:
+ * the shared 'default' for the legacy owner, an owner-scoped id for
+ * every other pairing — a second pairing must never land in the
+ * owner's shared conversation. */
+export function voiceDefaultConversationId(ownerKey: string): string {
+  const owner = ownerKey || 'legacy';
+  return owner === 'legacy' ? 'default' : `voice-${owner}`;
+}
+
+/**
+ * Bind a client-supplied conversationId to the caller's pairing
+ * (S18-M3, R1): the id must belong to the caller (first use claims it,
+ * like the chat route). Returns the id to record into, or null when
+ * the id belongs to another pairing — including the shared 'default',
+ * which is legacy-only even when it has never been claimed. A null
+ * result must never fall through to the shared conversation.
+ */
+export function bindVoiceConversationId(
+  requested: string | undefined,
+  ownerKey: string,
+): string | null {
+  const owner = ownerKeyForPairing(ownerKey);
+  if (!requested || !requested.trim()) return voiceDefaultConversationId(owner);
+  const id = requested.trim().slice(0, 128);
+  if (id === 'default' && owner !== 'legacy') return null;
+  if (!ensureSessionAccess(id, owner)) return null;
+  return id;
+}
 export const VOICE_LIVE_INPUT_SAMPLE_RATE = 16000;
 export const VOICE_LIVE_OUTPUT_SAMPLE_RATE = 24000;
 /** Backoff between full key/model rounds, inside the watchdog budget. */
@@ -357,23 +397,30 @@ export class VoiceLiveSession {
   private setupWaiter: ((result: { ok: boolean; status?: number; message?: string }) => void) | null = null;
   private ready = false;
   private conversationId = 'default';
+  private readonly ownerKey: string;
   private userLines: string[] = [];
   private assistantLines: string[] = [];
   private pendingUser = '';
   private pendingAssistant = '';
 
-  constructor(socket: WebSocket, options: VoiceLiveOptions = {}, conversationId?: string) {
+  constructor(socket: WebSocket, options: VoiceLiveOptions = {}, conversationId?: string, ownerKey?: string) {
     this.socket = socket;
     this.deps = resolveDeps(options);
     this.id = `live-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     this.holder = `voice-live:${this.id}`;
-    if (conversationId && conversationId.trim()) {
-      this.conversationId = conversationId.trim().slice(0, 128);
-    }
+    this.ownerKey = ownerKeyForPairing(ownerKey);
+    // S18-M3: a foreign conversationId never lands here — an unusable
+    // id falls back to the caller's own default conversation.
+    this.conversationId = bindVoiceConversationId(conversationId, this.ownerKey)
+      ?? voiceDefaultConversationId(this.ownerKey);
   }
 
   getState(): VoiceLiveState {
     return this.state;
+  }
+
+  getOwnerKey(): string {
+    return this.ownerKey;
   }
 
   getConversationId(): string {
@@ -635,7 +682,15 @@ export class VoiceLiveSession {
     switch (msg.type) {
       case 'config': {
         if (typeof msg.conversationId === 'string' && msg.conversationId.trim()) {
-          this.conversationId = msg.conversationId.trim().slice(0, 128);
+          // S18-M3: a mid-call conversation switch into another
+          // pairing's chat is refused — the call keeps recording into
+          // its own conversation and the client is told why.
+          const bound = bindVoiceConversationId(msg.conversationId, this.ownerKey);
+          if (bound === null) {
+            this.sendToBrowser({ type: 'error', code: 'forbidden-conversation', message: 'That voice conversation belongs to another browser.' });
+          } else {
+            this.conversationId = bound;
+          }
         }
         break;
       }
@@ -838,12 +893,20 @@ export function attachVoiceLive(
       rejectUpgrade(socket, 401, 'Unauthorized', 'Server lock: pair this browser first.');
       return;
     }
-    if (liveSessions.size >= deps.maxSessions) {
+    // S18-M3 (R1): the 4-call cap is per pairing, not global — a
+    // second pairing holds at most 2 calls and can never lock the
+    // owner out. Bearer/?token= clients carry no pairing cookie, so
+    // they count as the legacy owner.
+    const ownerKey = ownerKeyForPairing(resolvePairingId(req));
+    const ownSessions = [...liveSessions].filter((s) => s.getOwnerKey() === ownerKey).length;
+    // The configured global cap still binds (tests set it low); the
+    // per-pairing cap binds tighter for non-legacy pairings.
+    if (ownSessions >= Math.min(deps.maxSessions, voiceLiveCapFor(ownerKey))) {
       rejectUpgrade(socket, 503, 'Service Unavailable', 'Too many live voice sessions — close one and retry.');
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
-      const session = new VoiceLiveSession(ws, options, conversationId);
+      const session = new VoiceLiveSession(ws, options, conversationId, ownerKey);
       liveSessions.add(session);
       ws.on('message', (data) => {
         session.handleBrowserMessage(data);
