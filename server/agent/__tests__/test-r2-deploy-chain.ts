@@ -292,6 +292,13 @@ globalThis.fetch = (input: unknown, init?: RequestInit): Promise<Response> => {
 
   if (url.startsWith('https://api.render.com/v1/')) {
     renderCalls.push({ method, url, body });
+    // R3-L3: getOwnerId verifies RENDER_OWNER_ID against /owners now —
+    // the stub must answer it (user owner own-1, matching the env var).
+    if (url === 'https://api.render.com/v1/owners' && method === 'GET') {
+      return Promise.resolve(jsonResponse(200, [
+        { owner: { id: 'own-1', type: 'user', name: 'test' }, cursor: 'c1' },
+      ]));
+    }
     if (url === 'https://api.render.com/v1/services?limit=100' && method === 'GET') {
       return Promise.resolve(jsonResponse(200, []));
     }
@@ -381,7 +388,10 @@ function createCalls(): RecordedCall[] {
 await check('M-R2-3: deriveRenderServiceNames qualifies with the owner, branch suffix as before', () => {
   assert.deepEqual(deriveRenderServiceNames('alice', 'my-shop', 'main'), { name: 'alice-my-shop', legacyName: 'my-shop' });
   assert.deepEqual(deriveRenderServiceNames('alice', 'my-shop', 'dev'), { name: 'alice-my-shop-dev', legacyName: 'my-shop-dev' });
-  assert.deepEqual(deriveRenderServiceNames('Alice_Org', 'My Shop!', 'main'), { name: 'Alice-Org-My-Shop-', legacyName: 'My-Shop-' });
+  // R3-L2: names are lowercased — `Alice_Org` / `My Shop!` derive the
+  // same name as `alice_org` / `my shop!`, so a re-attach cannot miss
+  // on owner/repo case alone.
+  assert.deepEqual(deriveRenderServiceNames('Alice_Org', 'My Shop!', 'main'), { name: 'alice-org-my-shop-', legacyName: 'my-shop-' });
   assert.deepEqual(deriveRenderServiceNames('', 'my-shop', 'main'), { name: 'my-shop', legacyName: 'my-shop' });
 });
 

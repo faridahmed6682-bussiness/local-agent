@@ -111,7 +111,7 @@ const renderBehaviour = {
   /** GET /v1/services/<id>: 'missing' (404) or a url to return. */
   serviceById: new Map<string, string>(),
   /** GET /v1/services?limit=100: the list to return. */
-  serviceList: [] as Array<{ id: string; name?: string; type?: string; url?: string }>,
+  serviceList: [] as Array<{ id: string; name?: string; type?: string; url?: string; repo?: string; branch?: string }>,
   /** POST /v1/services: id of the created service. */
   createId: 'srv-new',
   /** POST /v1/services: url of the created service. */
@@ -137,6 +137,13 @@ globalThis.fetch = (input: unknown, init?: RequestInit): Promise<Response> => {
 
   if (url.startsWith('https://api.render.com/v1/')) {
     renderCalls.push({ method, url, body });
+    // R3-L3: getOwnerId verifies RENDER_OWNER_ID against /owners now —
+    // the stub must answer it (user owner own-1, matching the env var).
+    if (url === 'https://api.render.com/v1/owners' && method === 'GET') {
+      return Promise.resolve(jsonResponse(200, [
+        { owner: { id: 'own-1', type: 'user', name: 'test' }, cursor: 'c1' },
+      ]));
+    }
     if (url === 'https://api.render.com/v1/services?limit=100' && method === 'GET') {
       return Promise.resolve(jsonResponse(200, renderBehaviour.serviceList.map((s) => ({ service: s }))));
     }
@@ -419,8 +426,11 @@ await check('H10: stored service that 404s is dropped and re-created', async () 
 await check('H11: orphan service re-attached by name, no duplicate create', async () => {
   await fullDeployCase();
   // No stored record — but Render already has the service under its name.
+  // L-R2-3: the list item carries its repo (as Render's real list items
+  // do) — a no-repo item is verified via GET first and this stub's GET
+  // carries no repo, so a repo-less orphan would no longer re-attach.
   renderBehaviour.serviceList = [
-    { id: 'srv-orphan', name: 'my-shop', type: 'static_site', url: 'https://my-shop.onrender.com' },
+    { id: 'srv-orphan', name: 'my-shop', type: 'static_site', url: 'https://my-shop.onrender.com', repo: 'https://github.com/test-user/my-shop', branch: 'main' },
   ];
   renderBehaviour.serviceById.set('srv-orphan', 'https://my-shop.onrender.com');
   const createsBefore = renderCalls.filter((c) => c.url === 'https://api.render.com/v1/services' && c.method === 'POST').length;

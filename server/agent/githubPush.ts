@@ -61,6 +61,40 @@ function errorStatus(err: unknown): number | undefined {
   return undefined;
 }
 
+/** Read a `Retry-After` delay (seconds) off a thrown value, when the
+ * API sent one. Octokit errors carry it on `response.headers` (plain
+ * object or Headers instance); a few paths surface `headers` directly. */
+function retryAfterSeconds(err: unknown): number | undefined {
+  const readHeaders = (headers: unknown): string | undefined => {
+    if (!headers || typeof headers !== 'object') return undefined;
+    if (typeof (headers as Headers).get === 'function') {
+      const v = (headers as Headers).get('retry-after');
+      return typeof v === 'string' ? v : undefined;
+    }
+    for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
+      if (k.toLowerCase() === 'retry-after' && typeof v === 'string') return v;
+    }
+    return undefined;
+  };
+  if (typeof err !== 'object' || err === null) return undefined;
+  const rec = err as Record<string, unknown>;
+  const raw = readHeaders(rec.response && typeof rec.response === 'object'
+    ? (rec.response as Record<string, unknown>).headers
+    : undefined) ?? readHeaders(rec.headers);
+  if (raw === undefined) return undefined;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : undefined;
+}
+
+/** True when an error is a rate-limit refusal (GitHub secondary rate
+ * limits come back as 403 WITH a Retry-After header and/or a "rate
+ * limit" message — a plain 403 for insufficient scope has neither). */
+function isRateLimitError(err: unknown): boolean {
+  if (retryAfterSeconds(err) !== undefined) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /rate limit/i.test(msg);
+}
+
 async function apiCall<T>(fn: () => Promise<T>, attempts = 3): Promise<T> {
   let lastErr: unknown;
   for (let i = 0; i < attempts; i++) {
@@ -69,8 +103,23 @@ async function apiCall<T>(fn: () => Promise<T>, attempts = 3): Promise<T> {
     } catch (err) {
       lastErr = err;
       const status = errorStatus(err);
-      if (status === 429 || status === 403) {
-        await new Promise((r) => setTimeout(r, 1000 * (i + 1)));
+      // L-R2-6: retry what is transient — 429 and 5xx, honouring
+      // Retry-After when the API sends one (capped at 30 s so a long
+      // server-side backoff cannot stall a deploy indefinitely). A
+      // plain 403 (insufficient scope) is NOT transient — retrying it
+      // three times only delayed every forbidden call; it is retried
+      // only when it is actually a rate limit (Retry-After header or
+      // "rate limit" in the message).
+      const retryable =
+        status === 429 ||
+        (status !== undefined && status >= 500 && status < 600) ||
+        (status === 403 && isRateLimitError(err));
+      if (retryable && i < attempts - 1) {
+        const retryAfter = retryAfterSeconds(err);
+        const delayMs = retryAfter !== undefined
+          ? Math.min(retryAfter, 30) * 1000
+          : 1000 * (i + 1);
+        await new Promise((r) => setTimeout(r, delayMs));
         continue;
       }
       throw err;
@@ -155,8 +204,13 @@ export async function ensureRepo(
     } catch (createErr) {
       const createStatus = errorStatus(createErr);
       if (createStatus === 403 || createStatus === 404) {
+        // L-R2-5: word this neutrally — a 403 here is at least as likely
+        // to be a PAT/OAuth token without `repo` scope as a GitHub App
+        // installation token, and 404 has no established "installation
+        // token" cause at all. The old wording sent PAT users to
+        // reconnect with another PAT and hit the same 403.
         throw new Error(
-          'GitHub App installation tokens cannot create repos — use a PAT with repo scope (connect GitHub with a PAT, or set GITHUB_TOKEN).',
+          `GitHub refused repo creation (HTTP ${String(createStatus)}) — the connected token cannot create repos here. Use a PAT with repo scope (connect GitHub with a PAT, or set GITHUB_TOKEN), or push to an existing repo instead.`,
         );
       }
       throw createErr;
@@ -300,8 +354,18 @@ export async function pushFilesToGitHub(opts: {
     }
   } catch (err) {
     if (errorStatus(err) === 422) {
+      // L-R2-7: the two ref calls fail for different reasons — a 422 on
+      // updateRef means the branch moved (non-fast-forward), a 422 on
+      // createRef means the new branch could not be created (invalid
+      // branch name, or the repo disallows it). The old code reported
+      // both as "the branch moved", which is false for createRef.
+      if (branchExists) {
+        throw new Error(
+          `Push rejected: the ${branch} branch moved since the push started (non-fast-forward). Pull the latest changes and push again.`,
+        );
+      }
       throw new Error(
-        `Push rejected: the ${branch} branch moved since the push started (non-fast-forward). Pull the latest changes and push again.`,
+        `Push rejected: GitHub could not create the ${branch} branch (HTTP 422) — check the branch name is valid and the repo allows new branches.`,
       );
     }
     throw err;

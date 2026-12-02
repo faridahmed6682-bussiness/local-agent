@@ -16,7 +16,7 @@ import type { Firestore } from 'firebase-admin/firestore';
 import { pushFilesToGitHub, collectProjectDir } from './githubPush.ts';
 import { getGitHubToken } from './githubAuth.ts';
 import { getCloudUid, getFirestoreDb } from './durableMemory.ts';
-import { createStaticSite, triggerServiceDeploy, checkRenderService, findRenderServiceByName } from './renderApi.ts';
+import { createStaticSite, triggerServiceDeploy, checkRenderService, findRenderServiceByName, normalizeRepoRef } from './renderApi.ts';
 
 export type DeployStage =
   | 'building'
@@ -128,30 +128,74 @@ async function triggerRenderHook(hookUrl: string): Promise<{ deployId?: string }
   return { deployId: stringField(deploy, 'id') || stringField(body, 'id') || undefined };
 }
 
-export async function pollRenderDeploy(serviceId: string, deployId: string, apiKey: string): Promise<'live' | 'failed' | 'timeout' | 'canceled'> {
+export interface PollRenderDeployResult {
+  outcome: 'live' | 'failed' | 'timeout' | 'canceled';
+  /** Why the poll ended in `failed` (persistent HTTP errors). */
+  detail?: string;
+}
+
+/** Poll a Render deploy to a terminal status (5-minute deadline).
+ * L-R2-13: a deploy that no longer exists (deleted / cancelled on the
+ * dashboard, or a wrong deploy id) used to poll the full 5 minutes on a
+ * persistent non-OK response and then report "may still go live" — which
+ * is false, it will never go live. Consecutive non-OK responses now end
+ * the poll early as `failed` (3 in a row for 404, 6 for anything else,
+ * counting network errors too), with a detail saying so. `pollIntervalMs`
+ * is the delay between polls (10 s in production; tests pass a small
+ * value so the failure paths run in milliseconds). */
+export async function pollRenderDeploy(
+  serviceId: string,
+  deployId: string,
+  apiKey: string,
+  pollIntervalMs = 10_000,
+): Promise<PollRenderDeployResult> {
   const deadline = Date.now() + 5 * 60 * 1000;
+  let consecutiveFailures = 0;
   while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 10000));
+    await new Promise((r) => setTimeout(r, pollIntervalMs));
     try {
       const res = await fetch(`https://api.render.com/v1/services/${serviceId}/deploys/${deployId}`, {
         headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
         signal: AbortSignal.timeout(30_000),
       });
-      if (!res.ok) continue;
+      if (!res.ok) {
+        consecutiveFailures += 1;
+        const limit = res.status === 404 ? 3 : 6;
+        if (consecutiveFailures >= limit) {
+          return {
+            outcome: 'failed',
+            detail: res.status === 404
+              ? `Render deploy ${deployId} no longer exists on Render (HTTP 404 on ${String(consecutiveFailures)} consecutive polls) — it was deleted or canceled on the dashboard; check the dashboard.`
+              : `Render kept returning HTTP ${String(res.status)} while polling deploy ${deployId} (${String(consecutiveFailures)} consecutive failures) — the deploy status could not be read; check the dashboard.`,
+          };
+        }
+        continue;
+      }
+      consecutiveFailures = 0;
       const body: unknown = await res.json();
       const deploy = isRecord(body) ? body.deploy : undefined;
       const status = stringField(deploy, 'status') || stringField(body, 'status') || '';
-      if (status === 'live') return 'live';
+      if (status === 'live') return { outcome: 'live' };
       // R1 S02 L2: 'canceled' is a distinct outcome (a user canceled
       // the deploy — not a build failure), and 'pre_deploy_failed'
       // used to poll for the full 5 minutes before timing out.
-      if (status === 'canceled') return 'canceled';
-      if (['build_failed', 'update_failed', 'deactivated', 'pre_deploy_failed'].includes(status)) return 'failed';
+      if (status === 'canceled') return { outcome: 'canceled' };
+      if (['build_failed', 'update_failed', 'deactivated', 'pre_deploy_failed'].includes(status)) {
+        return { outcome: 'failed', detail: `Render reported the deploy status ${status}.` };
+      }
     } catch {
-      // keep polling
+      // A failed fetch counts toward the consecutive-failure limit too —
+      // an unreachable Render API is not a deploy that is still running.
+      consecutiveFailures += 1;
+      if (consecutiveFailures >= 6) {
+        return {
+          outcome: 'failed',
+          detail: `Could not reach the Render API while polling deploy ${deployId} (${String(consecutiveFailures)} consecutive failures) — the deploy status could not be read; check the dashboard.`,
+        };
+      }
     }
   }
-  return 'timeout';
+  return { outcome: 'timeout' };
 }
 
 export async function fetchRenderServiceUrl(serviceId: string, apiKey: string): Promise<string | null> {
@@ -217,12 +261,32 @@ export function sanitizeDeployServiceKeyPart(value: string): string {
  * name, so renaming what a NEW service is called cannot break a stored
  * record's lookup. */
 export function deriveRenderServiceNames(owner: string, repoName: string, branch: string): { name: string; legacyName: string } {
-  const clean = (v: string) => v.replace(/[^a-zA-Z0-9-]/g, '-');
+  // R3-L2: service names are lowercased — repo identity is
+  // case-insensitive, so `Alice/My-Shop` and `alice/my-shop` must derive
+  // the same Render service name or a re-attach misses on case alone.
+  const clean = (v: string) => v.toLowerCase().replace(/[^a-z0-9-]/g, '-');
   const repoPart = clean(repoName);
   const branchPart = branch === 'main' ? '' : `-${clean(branch)}`;
   const legacyName = `${repoPart}${branchPart}`;
   const ownerPart = clean(owner);
   return { name: ownerPart ? `${ownerPart}-${legacyName}` : legacyName, legacyName };
+}
+
+/** L-R2-7: owner/repo parts use the same validation as the legacy
+ * /api/github/sync route (server.ts): letters, digits, `_`, `.`, `-`
+ * only. Branch names may contain `/` (feature/x) but never whitespace,
+ * `..`, a leading/trailing slash, `//`, or git-ref-forbidden characters
+ * (`~ ^ : ? * [ \`). */
+export function isValidRepoPart(value: string): boolean {
+  return /^[A-Za-z0-9_.-]+$/.test(value);
+}
+
+export function isValidBranchName(value: string): boolean {
+  if (!value || /[\s]/.test(value)) return false;
+  if (value.includes('..') || value.includes('//')) return false;
+  if (value.startsWith('/') || value.endsWith('/') || value.endsWith('.') || value.endsWith('.lock')) return false;
+  if (/[~^:?*[\\]/.test(value)) return false;
+  return true;
 }
 
 /** Doc key for a (pairing, repo, branch) record (S18-H6): the pairing
@@ -317,6 +381,25 @@ async function writeDeployServicesFile(records: Record<string, DeployServiceReco
   await fs.rename(tmp, DEPLOY_SERVICES_FILE);
 }
 
+/** R3-L1: drop keys from the local file, best-effort (never throws). A
+ * record lands in data/deploy-services.json exactly when a Firestore
+ * write fails (the store fallback) — from then on the file copy must be
+ * cleaned whenever Firestore holds the truth again, or the M-R2-2
+ * fallback re-stores it on the next read and undoes a delete. */
+async function removeDeployServiceKeysFromFile(keys: string[]): Promise<void> {
+  try {
+    const records = await readDeployServicesFile();
+    const unwanted = new Set(keys);
+    const next: Record<string, DeployServiceRecord> = {};
+    for (const [k, v] of Object.entries(records)) {
+      if (!unwanted.has(k)) next[k] = v;
+    }
+    if (Object.keys(next).length !== Object.keys(records).length) await writeDeployServicesFile(next);
+  } catch {
+    // Best-effort only: a file failure must never break the Firestore path.
+  }
+}
+
 /** The stored record for (pairing, repo, branch) — or null. A record
  * without a pairingId belongs to the legacy owner and is only ever
  * returned to a legacy caller. Legacy callers also fall back to the
@@ -390,10 +473,15 @@ function recordVisibleTo(record: DeployServiceRecord, pairingId?: string | null)
 
 export async function storeDeployServiceRecord(record: DeployServiceRecord): Promise<void> {
   const key = deployServiceDocKey(record.repo, record.branch, record.pairingId ?? null);
+  const legacyKey = (record.pairingId ?? null) === null ? legacyDeployServiceDocKey(record.repo, record.branch) : null;
   const handle = getDeployServicesCloudHandle();
   if (handle) {
     try {
       await deployServiceDocRef(handle.db, handle.uid, key).set({ ...record });
+      // R3-L1: one source of truth — drop any stale local copy of this
+      // record (written there during a Firestore outage) so the M-R2-2
+      // fallback can never resurrect an outdated copy.
+      await removeDeployServiceKeysFromFile(legacyKey ? [key, legacyKey] : [key]);
       return;
     } catch (err) {
       console.error('[deploy] Failed to persist deploy service record to Firestore; falling back to local file:', err);
@@ -417,6 +505,10 @@ export async function deleteDeployServiceRecord(repo: string, branch: string, pa
     try {
       await deployServiceDocRef(handle.db, handle.uid, key).delete();
       if (legacyKey) await deployServiceDocRef(handle.db, handle.uid, legacyKey).delete();
+      // R3-L1: the local file copy must go too — otherwise the M-R2-2
+      // fallback re-stores it on the next read and the delete does not
+      // stick (a poisoned file record could then never be deleted).
+      await removeDeployServiceKeysFromFile(legacyKey ? [key, legacyKey] : [key]);
       return;
     } catch (err) {
       console.error('[deploy] Failed to delete deploy service record from Firestore; falling back to local file:', err);
@@ -430,6 +522,18 @@ export async function deleteDeployServiceRecord(repo: string, branch: string, pa
     next[k] = v;
   }
   if (changed) await writeDeployServicesFile(next);
+}
+
+/** L-R2-8: a stored record's `repo` is always the full `owner/repo`
+ * from the push, but the Deploy dialog also accepts a bare repo name
+ * (`my-shop` — the input placeholder says so) and `deployStatus` passes
+ * it verbatim. Match the bare name as a suffix too, case-insensitively,
+ * so the status lookup finds the record either way. */
+export function deployRecordMatchesRepo(recordRepo: string, wanted: string): boolean {
+  const w = wanted.trim().toLowerCase();
+  if (!w) return false;
+  const r = recordRepo.trim().toLowerCase();
+  return r === w || r.endsWith(`/${w}`);
 }
 
 /** Find any stored record for a repo, regardless of branch (used by
@@ -448,7 +552,7 @@ export async function findDeployServiceRecordForRepo(repo: string, pairingId?: s
         .get();
       for (const doc of snap.docs) {
         const data: unknown = doc.data();
-        if (isDeployServiceRecord(data) && data.repo === wanted && recordVisibleTo(data, pairingId)) return data;
+        if (isDeployServiceRecord(data) && deployRecordMatchesRepo(data.repo, wanted) && recordVisibleTo(data, pairingId)) return data;
       }
       // R2 S02 M-R2-2: same hole as getDeployServiceRecord above — a
       // Firestore scan that finds no match must NOT return null yet;
@@ -461,7 +565,7 @@ export async function findDeployServiceRecordForRepo(repo: string, pairingId?: s
   }
   const records = await readDeployServicesFile();
   for (const record of Object.values(records)) {
-    if (record.repo === wanted && recordVisibleTo(record, pairingId)) {
+    if (deployRecordMatchesRepo(record.repo, wanted) && recordVisibleTo(record, pairingId)) {
       await restoreFileRecordToFirestore(handle, record);
       return record;
     }
@@ -583,6 +687,13 @@ export function startDeploy(opts: {
       const repoName = (repoPart || ownerPart).trim();
       if (!repoName || /[\s]/.test(repoName)) throw new Error(`Invalid repo name: "${repoInput}". Use owner/repo or a plain repo name.`);
       const branch = opts.branch || 'main';
+      // L-R2-7: validate the owner, repo and branch parts the same way
+      // the legacy /api/github/sync route does — `alice bob/shop` or a
+      // branch like `my branch` / `..` used to sail through and fail
+      // later as a bare GitHub 404/422 with a misleading message.
+      if (ownerPart && !isValidRepoPart(ownerPart)) throw new Error(`Invalid repository owner: "${ownerPart}" — use letters, digits, "-", "_" or "." only.`);
+      if (!isValidRepoPart(repoName)) throw new Error(`Invalid repo name: "${repoInput}". Use owner/repo or a plain repo name.`);
+      if (!isValidBranchName(branch)) throw new Error(`Invalid branch name: "${branch}" — use letters, digits, "-", "_" or "." or "/" only, with no spaces or "..".`);
 
       // S18-H6: a deploy always deploys the caller's own session project.
       // The old fallback to the shared projects/ root (when the session
@@ -649,11 +760,13 @@ export function startDeploy(opts: {
         let serviceUrl: string | undefined = record?.serviceUrl;
         // R2 S02 M-R2-3: the service name is owner-qualified
         // (`<owner>-<repo>`) so two owners deploying a same-named repo
-        // never collide on Render. The owner comes from the PUSHED repo
-        // URL (the connected account for a bare repo name), never the
-        // raw dialog input.
-        const [serviceOwner] = repoFull.split('/');
-        const { name: serviceName, legacyName } = deriveRenderServiceNames(serviceOwner || '', repoName, branch);
+        // never collide on Render. Owner AND repo name come from the
+        // PUSHED repo URL (the connected account for a bare repo name),
+        // never the raw dialog input — R3-L2: the dialog input's case
+        // (`Alice/My-Shop`) used to leak into the derived name while
+        // the owner came from the canonical URL.
+        const [serviceOwner, canonicalRepoName] = repoFull.split('/');
+        const { name: serviceName, legacyName } = deriveRenderServiceNames(serviceOwner || '', canonicalRepoName || repoName, branch);
         if (serviceId) {
           // R2-H10: verify the stored service still exists before
           // reusing it — a service deleted on the dashboard used to be
@@ -664,7 +777,23 @@ export function startDeploy(opts: {
             serviceId = null;
             serviceUrl = undefined;
           } else if (check.state === 'exists') {
-            serviceUrl = check.service?.url || serviceUrl;
+            // L-R2-2: re-validate the stored record against the
+            // service's actual repo/branch — a poisoned record (wrong
+            // serviceId) was trusted on existence alone and re-triggered
+            // the wrong service on every deploy. A mismatch is treated
+            // like `missing`: drop the record and re-attach / re-create
+            // below, never silently deploy the wrong service. A check
+            // that reports no repo/branch cannot confirm anything, so
+            // it is NOT a mismatch — reuse as before.
+            const repoMismatch = check.repo !== undefined && normalizeRepoRef(check.repo) !== normalizeRepoRef(repoFull);
+            const branchMismatch = check.branch !== undefined && check.branch !== branch;
+            if (repoMismatch || branchMismatch) {
+              await deleteDeployServiceRecord(repoFull, branch, opts.pairingId ?? null);
+              serviceId = null;
+              serviceUrl = undefined;
+            } else {
+              serviceUrl = check.service?.url || serviceUrl;
+            }
           }
           // 'unknown' (API error / timeout): reuse as-is — the trigger
           // call below fails loudly if the service is really gone.
@@ -732,14 +861,16 @@ export function startDeploy(opts: {
           });
           return;
         }
-        const outcome = await pollRenderDeploy(serviceId, deployId, apiKey);
+        const { outcome, detail } = await pollRenderDeploy(serviceId, deployId, apiKey);
         if (outcome === 'live') {
           const url = serviceUrl || (await fetchRenderServiceUrl(serviceId, apiKey)) || envLiveUrl || undefined;
           update({ stage: 'live', message: 'Deployed — the site is live.', liveUrl: url });
         } else if (outcome === 'canceled') {
           update({ stage: 'error', message: 'Render deploy was canceled — see the Render dashboard.', error: 'Render reported the deploy as canceled.' });
         } else if (outcome === 'failed') {
-          update({ stage: 'error', message: 'Render deploy failed — see the Render dashboard logs.', error: 'Render reported build_failed / update_failed / pre_deploy_failed. Open the dashboard link for the build log.' });
+          // L-R2-13: `failed` now also covers a deploy that disappeared
+          // from Render mid-poll (repeated 404s) — the detail says which.
+          update({ stage: 'error', message: 'Render deploy failed — see the Render dashboard logs.', error: detail || 'Render reported build_failed / update_failed / pre_deploy_failed. Open the dashboard link for the build log.' });
         } else {
           update({
             stage: 'triggered',

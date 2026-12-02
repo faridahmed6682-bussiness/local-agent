@@ -229,10 +229,12 @@ async function main(): Promise<void> {
         'http://localhost:3000/api/github/oauth/callback',
       );
     });
-    check('remote host gets https for the callback URL', () => {
-      assert.strictEqual(
-        getOAuthCallbackUrl('', 'site.onrender.com'),
-        'https://site.onrender.com/api/github/oauth/callback',
+    check('remote host without APP_URL / RENDER_EXTERNAL_URL is refused (L-R2-12)', () => {
+      // A spoofed Host header used to steer the post-OAuth redirect to
+      // an attacker host; the OAuth start is refused instead.
+      assert.throws(
+        () => getOAuthCallbackUrl('', 'site.onrender.com'),
+        /APP_URL/,
       );
     });
     check('no host or origin gives a relative callback URL', () => {
