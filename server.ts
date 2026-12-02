@@ -2859,7 +2859,9 @@ service cloud.firestore {
     if (result === 'forbidden') return res.status(403).json({ error: 'This key was added by another browser.' });
     res.json({ success: true });
   }));
-  app.get('/api/router/status', toAsyncHandler(async (_req, res) => { res.json(await routerStatus()); }));
+  // R2 S01 M-2: the key list inside the status payload is filtered by
+  // pairing (usage stays global — see the /api/router/keys note).
+  app.get('/api/router/status', toAsyncHandler(async (req, res) => { res.json(await routerStatus(ownerKeyForPairing(resolvePairingId(req)))); }));
   app.get('/api/router/usage', toAsyncHandler(async (_req, res) => { res.json(await routerUsageSummary()); }));
 
   // ---- Per-agent usage (Feature 1): tokens per agent + per-turn history --
