@@ -33,10 +33,10 @@ import {
   initializeApp,
   type App,
 } from 'firebase-admin';
-import { getFirestore, type Firestore } from 'firebase-admin/firestore';
+import { getFirestore, type Firestore, type QueryDocumentSnapshot, type QuerySnapshot } from 'firebase-admin/firestore';
 import fs from 'fs/promises';
 import path from 'path';
-import { getSessionOwner } from './sessionOwnership.ts';
+import { claimSession, getSessionOwner, ownerMatches } from './sessionOwnership.ts';
 
 // ---------------------------------------------------------------------------
 // Shapes (verbatim app shapes — docs/CHAT_AGENT_SITE.md)
@@ -103,6 +103,14 @@ export interface SyncDownResult {
   messages: number;
   facts: number;
   skipped: number;
+  /** Local-only messages kept by the union merge (H37): turns that were
+   * never synced up and would have been discarded by the old wholesale
+   * replace. */
+  messagesPreserved: number;
+  /** Local-only messages dropped by the 500-message cap during the merge
+   * (oldest first). 0 in the normal case — the merge keeps everything
+   * until the cap bites. */
+  messagesDropped: number;
 }
 
 export interface SyncUpResult {
@@ -119,6 +127,11 @@ export interface SyncUpResult {
  * when cloud.updatedAtMs > local.updatedAtMs; equal keeps the local row;
  * rows present on only one side are kept. Local order first, then
  * cloud-only rows in cloud order.
+ *
+ * TIE RULE (shared with perChatMemory.loadPerChatMemory, L97): on an
+ * exact updatedAtMs tie the LOCAL row wins. Both LWW implementations
+ * use "strictly newer replaces, tie keeps local" so a tie can never
+ * flip a row depending on which module merged it.
  */
 export function mergeByUpdatedAtMs<T extends { id: string; updatedAtMs: number }>(
   local: T[],
@@ -173,6 +186,22 @@ function uidFromEnv(): string | null {
   return uid || null;
 }
 
+interface DurableCloudHandle {
+  db: Firestore;
+  uid: string;
+}
+
+/**
+ * Test-only cloud override (same pattern as githubAuth.setCloudHandleForTests):
+ * when set, the Firestore read/writes below use this handle instead of the
+ * env-gated Admin SDK, so sync tests run against an in-memory fake with no
+ * credentials and no network. Production never sets it.
+ */
+let cloudOverride: DurableCloudHandle | null = null;
+export function setDurableMemoryCloudHandleForTests(handle: DurableCloudHandle | null): void {
+  cloudOverride = handle;
+}
+
 /** Attempt Admin SDK init once. Returns true only when cloud is usable. */
 function ensureInit(): boolean {
   if (initAttempted) return cloudAvailable;
@@ -216,6 +245,7 @@ function ensureInit(): boolean {
 
 export function isCloudEnabled(): boolean {
   try {
+    if (cloudOverride) return true;
     return ensureInit();
   } catch {
     return false;
@@ -223,6 +253,7 @@ export function isCloudEnabled(): boolean {
 }
 
 function getDb(): Firestore | null {
+  if (cloudOverride) return cloudOverride.db;
   try {
     if (!ensureInit() || !adminApp) return null;
     return getFirestore(adminApp);
@@ -238,6 +269,7 @@ export function getFirestoreDb(): Firestore | null {
 }
 
 function getUid(): string | null {
+  if (cloudOverride) return cloudOverride.uid;
   if (!ensureInit()) return null;
   return cachedUid;
 }
@@ -309,12 +341,20 @@ export function parseMemoryFacts(text: string): string[] {
   return out;
 }
 
-async function readLocalMemoryFacts(): Promise<{ facts: string[]; mtimeMs: number }> {
+/** Per-pairing memory file (mirrors memory.ts memoryFileFor): the
+ * owner's data/memory.md, anyone else's data/memory-<pairing>.md. */
+function memoryFileForOwner(owner: string): string {
+  if (!owner || owner === 'legacy') return MEMORY_FILE;
+  const safe = owner.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'other';
+  return path.join(DATA_DIR, `memory-${safe}.md`);
+}
+
+async function readMemoryFactsFile(file: string): Promise<{ facts: string[]; mtimeMs: number }> {
   try {
-    const raw = await fs.readFile(MEMORY_FILE, 'utf-8');
+    const raw = await fs.readFile(file, 'utf-8');
     let mtimeMs = Date.now();
     try {
-      mtimeMs = (await fs.stat(MEMORY_FILE)).mtimeMs;
+      mtimeMs = (await fs.stat(file)).mtimeMs;
     } catch { /* keep now */ }
     return { facts: parseMemoryFacts(raw), mtimeMs };
   } catch {
@@ -326,24 +366,18 @@ async function readLocalMemoryFacts(): Promise<{ facts: string[]; mtimeMs: numbe
  * data/memory.md for legacy, data/memory-<pairing>.md otherwise. The
  * file format is the same `- fact` lines in both. */
 async function readOwnerMemoryFacts(owner: string): Promise<string[]> {
-  if (owner === 'legacy') return (await readLocalMemoryFacts()).facts;
-  try {
-    const raw = await fs.readFile(path.join(DATA_DIR, `memory-${owner}.md`), 'utf-8');
-    return parseMemoryFacts(raw);
-  } catch {
-    return [];
-  }
+  return (await readMemoryFactsFile(memoryFileForOwner(owner))).facts;
 }
 
-async function appendLocalMemoryFacts(texts: string[]): Promise<number> {
+async function appendLocalMemoryFacts(texts: string[], owner = 'legacy'): Promise<number> {
   if (texts.length === 0) return 0;
   try {
     await fs.mkdir(DATA_DIR, { recursive: true });
-    const current = await readLocalMemoryFacts();
+    const current = await readMemoryFactsFile(memoryFileForOwner(owner));
     const have = new Set(current.facts);
     const fresh = texts.map((t) => t.trim()).filter((t) => t && !have.has(t));
     if (fresh.length === 0) return 0;
-    await fs.appendFile(MEMORY_FILE, fresh.map((t) => `- ${t}\n`).join(''), 'utf-8');
+    await fs.appendFile(memoryFileForOwner(owner), fresh.map((t) => `- ${t}\n`).join(''), 'utf-8');
     return fresh.length;
   } catch {
     return 0;
@@ -546,6 +580,29 @@ export async function readIdentityDoc(): Promise<IdentityDoc | null> {
 }
 
 /**
+ * Raw identity doc data, un-normalised (M79): callers that must tell an
+ * ABSENT field from an explicitly BLANK one need the raw shape —
+ * toIdentityDoc normalises a missing string field to '', which would
+ * resurrect a deliberately cleared persona field from the stale local
+ * value. Null when cloud is disabled / no doc / read fails. Never throws.
+ */
+export async function readIdentityDocRaw(): Promise<Record<string, unknown> | null> {
+  try {
+    const db = getDb();
+    const uid = getUid();
+    if (!db || !uid) return null;
+    const snap = await identityRef(db, uid).get();
+    if (!snap.exists) return null;
+    const data = snap.data() ?? {};
+    return data && typeof data === 'object' && !Array.isArray(data)
+      ? (data as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Merge-write the identity doc, only when patch.updatedAtMs is strictly
  * newer than the cloud doc's updatedAtMs (last-writer-wins per the design
  * doc). userFacts are capped to the newest 200 by updatedAtMs, summaries
@@ -596,19 +653,41 @@ function toFact(id: string, data: Record<string, unknown>): Fact {
 /** All cloud facts visible to this pairing (S18-H3). Facts written
  * before pairing stamps existed have no pairing — they belong to the
  * owner ('legacy'). A non-legacy pairing sees only facts stamped with
- * its own pairing id. */
-export async function listFacts(ownerKey?: string): Promise<Fact[]> {
+ * its own pairing id.
+ *
+ * L93: the facts collection is paginated (500/page, ordered by
+ * updatedAtMs) instead of silently truncating at the first 500 — the
+ * old `.limit(500)` dropped every fact past 500 with no log or count.
+ * listFactsPaged also reports the total so callers can surface it. */
+export async function listFactsPaged(ownerKey?: string): Promise<{ facts: Fact[]; total: number }> {
   try {
     const db = getDb();
     const uid = getUid();
-    if (!db || !uid) return [];
-    const snap = await factsRef(db, uid).limit(500).get();
-    const all = snap.docs.map((d) => toFact(d.id, d.data()));
+    if (!db || !uid) return { facts: [], total: 0 };
     const owner = ownerKey || 'legacy';
-    return all.filter((f) => (f.pairing || 'legacy') === owner);
+    const all: Fact[] = [];
+    // Paginate with startAfter on the last doc snapshot of each page.
+    let lastDoc: QueryDocumentSnapshot | null = null;
+    for (;;) {
+      const query = factsRef(db, uid).orderBy('updatedAtMs').limit(500);
+      const page: QuerySnapshot = lastDoc
+        ? await query.startAfter(lastDoc).get()
+        : await query.get();
+      const docs = page.docs;
+      if (docs.length === 0) break;
+      for (const d of docs) all.push(toFact(d.id, d.data()));
+      if (docs.length < 500) break;
+      lastDoc = docs[docs.length - 1];
+    }
+    const visible = all.filter((f) => (f.pairing || 'legacy') === owner);
+    return { facts: visible, total: visible.length };
   } catch {
-    return [];
+    return { facts: [], total: 0 };
   }
+}
+
+export async function listFacts(ownerKey?: string): Promise<Fact[]> {
+  return (await listFactsPaged(ownerKey)).facts;
 }
 
 export async function upsertFact(fact: Fact): Promise<void> {
@@ -737,15 +816,58 @@ export async function upsertCloudMessage(conversationId: string, msg: CloudMessa
 // Sync
 // ---------------------------------------------------------------------------
 /**
+ * Merge a cloud conversation's messages into the local copy by derived
+ * id (H37): the union of local + cloud messages, sorted by timestamp,
+ * capped at the 500 newest. Local-only turns are PRESERVED, never
+ * discarded by a wholesale replace — the old code replaced the local
+ * message list with the cloud's whenever the cloud row was newer, so
+ * site turns written since the last sync were permanently lost (the
+ * route runs down-then-up). Returns how many local-only messages were
+ * kept vs dropped by the cap, so a sync result can report the loss
+ * instead of hiding it.
+ */
+function mergeLocalAndCloudMessages(
+  local: LocalChatMessage[],
+  cloud: CloudMessage[],
+): { messages: LocalChatMessage[]; preserved: number; dropped: number; cloudKept: number } {
+  // Union by id: a cloud message is keyed by its cloud id, a local one
+  // by its derived id (localMessageToCloudId) — the two match exactly
+  // for a message that was synced up from this site, so a re-download
+  // never duplicates it. App-originated cloud messages keep their own
+  // ids and can never collide with a local derived id.
+  const cloudIds = new Set(cloud.map((m) => m.id));
+  const localOnly = local.filter((m) => !cloudIds.has(localMessageToCloudId(m)));
+  const cloudLocal = cloud.map(cloudToLocalMessage);
+  const merged = new Map<string, LocalChatMessage>();
+  cloud.forEach((cm, i) => {
+    merged.set(cm.id, cloudLocal[i]);
+  });
+  for (const lm of localOnly) merged.set(localMessageToCloudId(lm), lm);
+  const sorted = [...merged.values()].sort((a, b) => a.at - b.at);
+  const kept = sorted.slice(-500);
+  // Local-only turns are the same object references in `kept` when they
+  // survive the cap, so identity counts preserved exactly.
+  const preserved = localOnly.filter((m) => kept.includes(m)).length;
+  const cloudKept = cloudLocal.filter((m) => kept.includes(m)).length;
+  return { messages: kept, preserved, dropped: localOnly.length - preserved, cloudKept };
+}
+
+/**
  * Pull cloud rows into the local mirror. A cloud conversation is written
  * locally only when it is missing locally or strictly newer than the
- * local copy (updatedAtMs wins); otherwise it counts as skipped. Cloud
- * facts missing from memory.md are appended. Messages are immutable, so a
- * newer cloud conversation replaces the local message list wholesale.
- * All-zero counts when cloud is disabled. Never throws.
+ * local copy (updatedAtMs wins; a tie keeps the local row — the shared
+ * LWW tie rule, L97); otherwise it counts as skipped. Cloud facts
+ * missing from the caller's memory file are appended. Messages are
+ * immutable and merged by id (union, sorted, capped at 500 newest) —
+ * local-only turns survive a newer cloud row (H37). A cloud
+ * conversation imported as a new local file is claimed for the caller
+ * first (L97), and a cloud row colliding with a second pairing's local
+ * session is skipped, never overwritten. All-zero counts when cloud is
+ * disabled. Never throws.
  */
-export async function syncDown(): Promise<SyncDownResult> {
-  const zero: SyncDownResult = { conversations: 0, messages: 0, facts: 0, skipped: 0 };
+export async function syncDown(ownerKey = 'legacy'): Promise<SyncDownResult> {
+  const owner = ownerKey || 'legacy';
+  const zero: SyncDownResult = { conversations: 0, messages: 0, facts: 0, skipped: 0, messagesPreserved: 0, messagesDropped: 0 };
   try {
     const db = getDb();
     const uid = getUid();
@@ -753,20 +875,51 @@ export async function syncDown(): Promise<SyncDownResult> {
     const out: SyncDownResult = { ...zero };
 
     // Facts first — cheap, independent of conversations.
-    const cloudFacts = await listFacts();
-    const localFacts = await readLocalMemoryFacts();
-    const have = new Set(localFacts.facts);
+    const cloudFacts = await listFacts(owner);
+    const localFacts = await readOwnerMemoryFacts(owner);
+    const have = new Set(localFacts);
     const fresh = cloudFacts.map((f) => f.text.trim()).filter((t) => t && !have.has(t));
-    out.facts = await appendLocalMemoryFacts(fresh);
+    out.facts = await appendLocalMemoryFacts(fresh, owner);
 
     // Conversations + messages.
     const cloudConvs = await listCloudConversations();
     for (const conv of cloudConvs) {
       const local = await readLocalChat(conv.id);
-      if (local && local.updatedAt >= conv.updatedAtMs) {
-        out.skipped++;
+      if (local) {
+        // Never overwrite another pairing's local session, even when
+        // the cloud row is newer (L97): a colliding id is skipped.
+        const localOwner = getSessionOwner(conv.id);
+        if (localOwner !== null && !ownerMatches(localOwner, owner)) {
+          out.skipped++;
+          continue;
+        }
+        if (local.updatedAt >= conv.updatedAtMs) {
+          out.skipped++;
+          continue;
+        }
+        const cloudMessages = await getCloudMessages(conv.id);
+        const merged = mergeLocalAndCloudMessages(local.messages, cloudMessages);
+        const chat: LocalChat = {
+          id: conv.id,
+          title: conv.title || 'Untitled chat',
+          createdAt: conv.createdAtMs,
+          updatedAt: conv.updatedAtMs,
+          messages: merged.messages,
+        };
+        try {
+          await writeLocalChat(chat);
+          out.conversations++;
+          out.messages += merged.cloudKept;
+          out.messagesPreserved += merged.preserved;
+          out.messagesDropped += merged.dropped;
+        } catch {
+          out.skipped++;
+        }
         continue;
       }
+      // New local file: claim it for the caller before writing, so the
+      // import is owned instead of landing as unclaimed/legacy data.
+      claimSession(conv.id, owner);
       const cloudMessages = await getCloudMessages(conv.id);
       const kept = cloudMessages.slice(-500);
       const chat: LocalChat = {
@@ -796,10 +949,26 @@ export async function syncDown(): Promise<SyncDownResult> {
  * when it is missing in the cloud or strictly newer than the cloud row;
  * local messages whose derived id is absent from the cloud are upserted
  * (messages are immutable). Local memory.md lines missing from the cloud
- * are upserted as facts. All-zero counts when cloud is disabled. Never
- * throws.
+ * are upserted as facts.
+ *
+ * H36 (defence in depth — the route already rejects non-owners, but
+ * this function must never be the leak): only the CALLER's own chats
+ * are uploaded — a local chat is synced only when its session owner
+ * matches the caller's owner key (legacy-owned chats match the legacy
+ * owner and any owner pairing, exactly like getStatus). A second
+ * pairing's chats never reach the owner's Firestore, even if an
+ * internal caller forgets the route gate. Facts come from the caller's
+ * own memory file only (readOwnerMemoryFacts), never from another
+ * pairing's file.
+ *
+ * L95: a fact whose text already exists in the cloud is skipped, not
+ * re-upserted — the old code stamped every fact with the whole file's
+ * mtime on every run, so any memory.md rewrite re-bumped every fact's
+ * updatedAtMs and churned the cloud as if all facts had changed.
+ * All-zero counts when cloud is disabled. Never throws.
  */
-export async function syncUp(): Promise<SyncUpResult> {
+export async function syncUp(ownerKey = 'legacy'): Promise<SyncUpResult> {
+  const owner = ownerKey || 'legacy';
   const zero: SyncUpResult = { conversations: 0, messages: 0, facts: 0 };
   try {
     const db = getDb();
@@ -807,26 +976,29 @@ export async function syncUp(): Promise<SyncUpResult> {
     if (!db || !uid) return zero;
     const out: SyncUpResult = { ...zero };
 
-    // Facts.
-    const localFacts = await readLocalMemoryFacts();
-    const cloudFacts = await listFacts();
+    // Facts (caller's own file only).
+    const localFacts = await readMemoryFactsFile(memoryFileForOwner(owner));
+    const cloudFacts = await listFacts(owner);
     const cloudById = new Map(cloudFacts.map((f) => [f.id, f]));
     const cloudByText = new Map(cloudFacts.map((f) => [f.text, f]));
     for (const text of localFacts.facts) {
       const id = factIdForText(text);
       const existing = cloudById.get(id) || cloudByText.get(text);
-      if (existing && existing.updatedAtMs >= localFacts.mtimeMs) continue;
+      // Same text already in the cloud — nothing changed, no bump (L95).
+      if (existing) continue;
       await upsertFact({
         id,
         text,
-        createdAtMs: existing?.createdAtMs || localFacts.mtimeMs,
-        updatedAtMs: Math.max(localFacts.mtimeMs, existing?.updatedAtMs || 0),
+        createdAtMs: localFacts.mtimeMs,
+        updatedAtMs: localFacts.mtimeMs,
       });
       out.facts++;
     }
 
-    // Conversations + messages.
-    const localChats = await listLocalChats();
+    // Conversations + messages (caller's own chats only — H36).
+    const localChats = (await listLocalChats()).filter(
+      (c) => ownerMatches(getSessionOwner(c.id) ?? 'legacy', owner),
+    );
     const cloudConvs = await listCloudConversations();
     const cloudByConvId = new Map(cloudConvs.map((c) => [c.id, c]));
     for (const chat of localChats) {
