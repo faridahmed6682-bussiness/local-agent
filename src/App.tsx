@@ -1283,7 +1283,17 @@ export default function App() {
   // C-MED-9: apply a restored checkpoint (from CoderView) — messages,
   // HTML, modified files and action steps — and persist it to the
   // session so a reload keeps the restored state.
-  const handleRestoreCheckpoint = (cp: Checkpoint) => {
+  // A20 H32: the restore ALSO writes the restored HTML back to disk
+  // (POST /api/tools/file-write, the endpoint the Artifacts editor
+  // already uses) BEFORE the caller toasts "restored" — the in-app
+  // preview renders currentSessionHtml via srcDoc, but the share/QR
+  // link serves /projects/<sessionId>/index.html from disk, so without
+  // this write the shared link kept serving the pre-restore build.
+  // Only the entry page is restored: a checkpoint stores no content
+  // for the other modified files (modifiedFiles is a name list only),
+  // so those stay as they are on disk. Returns whether the disk write
+  // happened, so the toast can say so honestly.
+  const handleRestoreCheckpoint = async (cp: Checkpoint): Promise<{ written: boolean; reason?: string }> => {
     const cpMessages = toChatMessages(cp.messages);
     setMessages(cpMessages);
     setCurrentSessionHtml(cp.currentSessionHtml || null);
@@ -1301,6 +1311,27 @@ export default function App() {
           }).catch(() => {});
         }
       }).catch(() => {});
+    }
+    if (cp.currentSessionHtml === null || cp.currentSessionHtml === undefined) {
+      return { written: false, reason: 'no-html' };
+    }
+    if (!cp.id) {
+      return { written: false, reason: 'no-session' };
+    }
+    try {
+      const res = await fetch('/api/tools/file-write', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          filePath: `projects/${cp.id}/index.html`,
+          content: cp.currentSessionHtml,
+          sessionId: cp.id,
+        }),
+      });
+      if (!res.ok) return { written: false, reason: 'write-failed' };
+      return { written: true };
+    } catch {
+      return { written: false, reason: 'write-failed' };
     }
   };
 

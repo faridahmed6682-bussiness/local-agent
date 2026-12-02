@@ -238,9 +238,19 @@ export async function getCheckpoint(sessionId: string): Promise<Checkpoint | nul
 /** Pure helpers for checkpoint history (Phase 6, H2) — no IndexedDB, so
  * they are unit-tested in node like the rest of the server test suite. */
 
+/** Monotonic per-session clock for history keys (A20 L81): two
+ * checkpoints saved in the same millisecond used to collide on the
+ * same key and silently lose one history entry. The key's timestamp
+ * is bumped past the last key minted for that session, so keys stay
+ * unique even within one millisecond (and stay time-ordered). */
+const lastCheckpointKeyMs = new Map<string, number>();
+
 /** Key for one history save — unique per session + time. */
 export function checkpointHistoryKey(sessionId: string, savedAt: number): string {
-  return `${sessionId}::${String(savedAt)}`;
+  const last = lastCheckpointKeyMs.get(sessionId) ?? 0;
+  const ms = Math.max(savedAt, last + 1);
+  lastCheckpointKeyMs.set(sessionId, ms);
+  return `${sessionId}::${String(ms)}`;
 }
 
 /** Short label for a history entry: the last user message, truncated to
@@ -285,10 +295,17 @@ export async function saveCheckpointHistoryEntry(entry: CheckpointHistoryEntry):
         for (const old of allRequest.result) {
           if (!keep.has(old.key)) store.delete(old.key);
         }
-        resolve();
+        // A20 L86: do NOT resolve here — the deletes above are only
+        // queued, and a tab close / crash in this window could leave
+        // more than 10 rows. Resolve on transaction.oncomplete, when
+        // the deletes have actually committed.
       };
-      allRequest.onerror = () => { resolve(); };
+      // A failed prune read leaves the transaction to complete with
+      // just the put — oncomplete below still resolves.
+      allRequest.onerror = () => { /* prune skipped; the put still lands */ };
     };
+    transaction.oncomplete = () => { resolve(); };
+    transaction.onerror = () => { reject(transaction.error ?? new Error('IndexedDB request failed')); };
   });
 }
 

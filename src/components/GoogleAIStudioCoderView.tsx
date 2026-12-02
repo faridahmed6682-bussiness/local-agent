@@ -261,7 +261,7 @@ interface GoogleAIStudioCoderViewProps {
   // Restore a saved checkpoint (C-MED-9): the parent owns messages /
   // currentSessionHtml / modifiedFiles / actionSteps, so it applies the
   // snapshot; this view only loads it from IndexedDB and hands it over.
-  onRestoreCheckpoint?: (checkpoint: Checkpoint) => void;
+  onRestoreCheckpoint?: (checkpoint: Checkpoint) => Promise<{ written: boolean; reason?: string }> | void;
   // Live Browser tab: the live tabs open in the panel (max 4 — the worker
   // pool cap). Empty = no session yet. The active id is the visible tab.
   liveBrowserTabs?: Array<{ id: string; url?: string }>;
@@ -559,6 +559,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   // client-side from that exact URL (qrcode package, no service).
   const [shareOpen, setShareOpen] = useState(false);
   const [shareQrUrl, setShareQrUrl] = useState<string | null>(null);
+  // A20 L82: a failed QR render used to look identical to "QR
+  // generating…" forever (shareQrUrl stays null either way).
+  const [shareQrError, setShareQrError] = useState(false);
   const [shareCopied, setShareCopied] = useState(false);
   const shareUrl = noProjectYet
     ? null
@@ -566,12 +569,14 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   useEffect(() => {
     if (!shareOpen || !shareUrl) {
       setShareQrUrl(null);
+      setShareQrError(false);
       return;
     }
     let cancelled = false;
+    setShareQrError(false);
     QRCode.toDataURL(shareUrl, { width: 200, margin: 1, color: { dark: '#0f172a', light: '#ffffff' } })
       .then((url) => { if (!cancelled) setShareQrUrl(url); })
-      .catch(() => { if (!cancelled) setShareQrUrl(null); });
+      .catch(() => { if (!cancelled) { setShareQrUrl(null); setShareQrError(true); } });
     return () => { cancelled = true; };
   }, [shareOpen, shareUrl]);
 
@@ -935,14 +940,24 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     setTimeout(() => { setCheckpointToast(null); }, 3000);
   };
 
+  // A20 H32: the toast waits for the disk write — onRestoreCheckpoint
+  // returns whether the restored HTML was written back to
+  // projects/<session>/index.html. Only the entry page is restored
+  // (a checkpoint stores no content for the other modified files).
+  const historyRestoreToast = (result: { written: boolean; reason?: string } | void): string => {
+    if (result && result.written) return '✓ চেকপয়েন্ট ফেরানো হয়েছে';
+    if (result && result.reason === 'no-html') return '✓ চেকপয়েন্ট ফেরানো হয়েছে — সংরক্ষিত HTML নেই, তাই ডিস্কে কিছু লেখা হয়নি (শুধু প্রিভিউ)';
+    return '⚠ চেকপয়েন্ট ফেরানো হয়েছে, কিন্তু ডিস্কে লেখা যায়নি — শেয়ার লিংকে পুরনো সংস্করণ দেখাবে';
+  };
+
   // Phase 6 (H2): restore / delete one history entry. Restore reuses
   // the exact same onRestoreCheckpoint path as the single checkpoint.
-  const handleRestoreHistoryEntry = (entry: CheckpointHistoryEntry) => {
+  const handleRestoreHistoryEntry = async (entry: CheckpointHistoryEntry) => {
     if (!currentSessionId || !onRestoreCheckpoint) return;
     // The entry carries everything a Checkpoint needs except `id`
     // (it has sessionId + key instead) — mint the Checkpoint shape.
-    onRestoreCheckpoint({ ...entry, id: entry.sessionId });
-    setCheckpointToast('✓ চেকপয়েন্ট ফেরানো হয়েছে');
+    const result = await onRestoreCheckpoint({ ...entry, id: entry.sessionId });
+    setCheckpointToast(historyRestoreToast(result));
     setTimeout(() => { setCheckpointToast(null); }, 3000);
   };
 
@@ -960,8 +975,12 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         setTimeout(() => { setCheckpointToast(null); }, 3000);
         return;
       }
-      onRestoreCheckpoint(cp);
-      setCheckpointToast("✓ Checkpoint restored");
+      // A20 H32: toast only after the disk write — see
+      // historyRestoreToast above for the same rule.
+      const result = await onRestoreCheckpoint(cp);
+      if (result && result.written) setCheckpointToast("✓ Checkpoint restored");
+      else if (result && result.reason === 'no-html') setCheckpointToast("✓ Checkpoint restored (preview only — no saved HTML, nothing written to disk)");
+      else setCheckpointToast("⚠ Checkpoint restored in preview, but the disk write failed — the share link still shows the older build");
       setTimeout(() => { setCheckpointToast(null); }, 3000);
     } catch {
       setCheckpointToast("⚠ Checkpoint could not be restored (storage unavailable)");
@@ -1903,10 +1922,14 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 <span className="hidden sm:inline text-xs font-medium text-slate-400 truncate max-w-[150px]">
                   {currentSessionTitle}
                 </span>
+                {/* A20 L85: the badge used to show before any project
+                    existed, over the "no project yet" empty state. */}
+                {!noProjectYet && (
                 <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
                   PWA Ready
                 </span>
+                )}
               </div>
 
               <div className="flex items-center gap-1.5">
@@ -2057,6 +2080,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                           alt={`প্রিভিউ লিংকের QR কোড: ${shareUrl}`}
                           className="mx-auto my-3 h-44 w-44 rounded-lg bg-white p-2"
                         />
+                      ) : shareQrError ? (
+                        <p className="my-3 text-center text-xs text-amber-300">QR তৈরি হয়নি — লিংক কপি করুন</p>
                       ) : (
                         <p className="my-3 text-center text-xs text-slate-500">QR কোড তৈরি হচ্ছে…</p>
                       )}

@@ -20,8 +20,33 @@ export function buildPreviewShareUrl(
   if (!trimmed || trimmed === '/projects/index.html') {
     return `${base}/projects/${sessionId}/index.html`;
   }
-  // Already absolute (e.g. a deployed Render URL) — use as-is.
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  // A20 M71: a non-http(s) preview URL (blob:, data:, javascript:,
+  // …) is not shareable — it used to fall through to `${base}${path}`
+  // and become a garbage link (`https://<origin>/blob:https://…`)
+  // with a QR code for it. Treat like the no-session case.
+  const scheme = /^[a-z][a-z0-9+.-]*:/i.exec(trimmed);
+  if (scheme && !/^https?:$/i.test(scheme[0])) return null;
+  // A20 M72: strip the query string (at least the `?t=` cache-buster)
+  // from /projects/ URLs, so shared links / QR codes are canonical
+  // instead of changing on every turn. The iframe keeps its own
+  // cache-busted previewUrl — only the shared URL is canonicalised.
+  const stripProjectsQuery = (url: string): string => {
+    try {
+      const parsed = new URL(url);
+      if (parsed.pathname.startsWith('/projects/')) {
+        parsed.search = '';
+        return parsed.toString();
+      }
+      return url;
+    } catch {
+      // Relative path: strip the query when it is a /projects/ path.
+      const [pathPart] = url.split('?');
+      return pathPart.startsWith('/projects/') ? pathPart : url;
+    }
+  };
+  // Already absolute (e.g. a deployed Render URL) — use as-is, except
+  // a /projects/ URL loses its query (see above).
+  if (/^https?:\/\//i.test(trimmed)) return stripProjectsQuery(trimmed);
   const path = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
-  return `${base}${path}`;
+  return stripProjectsQuery(`${base}${path}`);
 }
