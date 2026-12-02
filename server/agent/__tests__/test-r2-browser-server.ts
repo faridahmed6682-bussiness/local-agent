@@ -11,10 +11,14 @@
 // test-browser-phase1.ts).
 //
 // Cases:
-//   M2 — cookie-store owner allow-list: legacy always allowed; a
-//     paired browser may import into an unclaimed store and then owns
-//     it; any other pairing gets 403; the claim is first-wins and is
-//     released when the store is deleted. Static: all six
+//   M2 — cookie-store owner allow-list: a paired browser may import
+//     into an unclaimed store and then owns it; any other pairing gets
+//     403; the claim is first-wins and is released when the store is
+//     deleted. R4 S03-M4: the old "legacy always allowed" blanket pass
+//     is removed — no HTTP request ever reaches the allow-list with
+//     ownerKey 'legacy' (the routes 403 cookie-less callers first),
+//     so 'legacy' now matches only a store recorded as owned by
+//     'legacy', like any other owner key. Static: all six
 //     /api/browser/live/*-cookies routes still call the guard, the
 //     guard consults the allow-list, POST claims, DELETE releases.
 //   M1 — cap probe: a transient (502) probe keeps the record and its
@@ -94,6 +98,7 @@ const {
   startLiveSession,
   adoptLiveSession,
   setLiveSessionOwnerForTests,
+  setLiveSessionOwnersFileForTests,
   resetLiveSessionOwnersForTests,
   getLiveSessionOwner,
   canAccessLiveSession,
@@ -110,6 +115,8 @@ await initServerAuth();
 // R3: cookie claims persist to disk — point the registry at a temp file
 // so these tests never touch the real data/cookie-store-owners.json.
 setCookieStoreOwnersFileForTests(path.join(tmpdir(), `r2-cookie-owners-${String(process.pid)}.json`));
+// R4 S03-M5: live-session owners persist too — same temp-file treatment.
+setLiveSessionOwnersFileForTests(path.join(tmpdir(), `r2-live-owners-${String(process.pid)}.json`));
 
 // ---------------------------------------------------------------------------
 // Fetch stub (worker health / live status / start / popups + free model)
@@ -208,11 +215,13 @@ function resetStub(): void {
 // ---------------------------------------------------------------------------
 // S03 M2 — cookie-store owner allow-list
 // ---------------------------------------------------------------------------
-await check('M2: legacy always allowed (read/import/delete)', () => {
+await check('M2: legacy (cookie-less) no longer blanket-passes (R4 S03-M4)', () => {
   resetCookieStoreOwnersForTests();
-  assert.strictEqual(canAccessCookieStore('google', 'legacy'), true);
-  assert.strictEqual(canAccessCookieStore('google', 'legacy', { forImport: true }), true);
-  assert.strictEqual(canAccessCookieStore('google', 'legacy', { forImport: false }), true);
+  // Unclaimed store: a cookie-less caller may only import (the import
+  // claims it) — read/delete are refused, exactly like any pairing.
+  assert.strictEqual(canAccessCookieStore('google', 'legacy'), false, 'legacy must NOT read an unclaimed store');
+  assert.strictEqual(canAccessCookieStore('google', 'legacy', { forImport: true }), true, 'legacy may still import into an unclaimed store (first claim wins)');
+  assert.strictEqual(canAccessCookieStore('google', 'legacy', { forImport: false }), false);
 });
 
 await check('M2: unclaimed store — a pairing may import but not read/delete', () => {
@@ -222,7 +231,7 @@ await check('M2: unclaimed store — a pairing may import but not read/delete', 
   assert.strictEqual(canAccessCookieStore('google', 'pair-a', { forImport: true }), true, 'import into an unclaimed store must be allowed — the import claims it');
 });
 
-await check('M2: first importer owns the store; any other pairing gets 403; legacy still passes', () => {
+await check('M2: first importer owns the store; any other pairing gets 403; legacy is refused too', () => {
   resetCookieStoreOwnersForTests();
   claimCookieStoreOwner('google', 'pair-a');
   assert.strictEqual(getCookieStoreOwnerForTests('google'), 'pair-a');
@@ -230,7 +239,7 @@ await check('M2: first importer owns the store; any other pairing gets 403; lega
   assert.strictEqual(canAccessCookieStore('google', 'pair-a', { forImport: true }), true, 'the owning pairing may import again');
   assert.strictEqual(canAccessCookieStore('google', 'pair-b'), false, 'a foreign pairing must be refused');
   assert.strictEqual(canAccessCookieStore('google', 'pair-b', { forImport: true }), false, 'a foreign pairing must not import over the owner\'s cookies');
-  assert.strictEqual(canAccessCookieStore('google', 'legacy'), true, 'legacy can always read/delete');
+  assert.strictEqual(canAccessCookieStore('google', 'legacy'), false, 'a cookie-less caller must be refused on a pairing-owned store (R4 S03-M4: the routes 403 it before this function)');
   // The claim is first-wins: a later claim does not steal the store.
   claimCookieStoreOwner('google', 'pair-b');
   assert.strictEqual(getCookieStoreOwnerForTests('google'), 'pair-a', 'a second claim must not steal ownership');
@@ -252,7 +261,7 @@ await check('M2: a legacy import records legacy ownership (R3: a second pairing 
   releaseCookieStoreOwner('google');
   claimCookieStoreOwner('google', 'legacy');
   assert.strictEqual(getCookieStoreOwnerForTests('google'), 'legacy', 'a legacy import records the legacy owner');
-  assert.strictEqual(canAccessCookieStore('google', 'legacy'), true, 'legacy always passes');
+  assert.strictEqual(canAccessCookieStore('google', 'legacy'), true, 'legacy matches its own recorded claim (equality — not a blanket pass, R4 S03-M4)');
   assert.strictEqual(canAccessCookieStore('google', 'pair-a', { forImport: true }), false, 'a pairing must not import into a legacy-owned store');
   releaseCookieStoreOwner('google');
   resetCookieStoreOwnersForTests();
@@ -288,7 +297,14 @@ await check('M2 static: the guard consults the owner allow-list and names the ow
   const guard = serverSrc.slice(from, serverSrc.indexOf('app.get(\'/api/browser/live/google-cookies\'', from));
   assert.ok(guard.includes('canAccessCookieStore'), 'the guard must consult the cookie-store allow-list');
   assert.ok(guard.includes("forImport: req.method === 'POST'"), 'an import into an unclaimed store must be allowed through the guard');
-  assert.ok(guard.includes('Only the browser that first imported them'), 'the 403 must say which browser can import');
+  // R4 S03: the 403 distinguishes an unknown-sealed store (says what
+  // happened + what to do) from a foreign-owned store (says which
+  // browser can import). Both messages live in named constants just
+  // above the guard; the guard selects between them.
+  assert.ok(serverSrc.includes('Only the browser that first imported them'), 'the foreign-store 403 must say which browser can import');
+  assert.ok(serverSrc.includes('no longer knows which browser imported them'), 'the sealed-store 403 must say the owner record was lost');
+  assert.ok(guard.includes('sealedStoreMessage'), 'the guard must use the sealed-store message');
+  assert.ok(guard.includes('foreignStoreMessage'), 'the guard must use the foreign-store message');
   // Per-route sliced checks: every handler still refuses through the
   // guard before touching the worker (standing S18 lesson).
   const handlers: Array<[string, string]> = [
@@ -311,8 +327,12 @@ await check('M2 static: the guard consults the owner allow-list and names the ow
   // R3 S03-L6: claim-before-import — both POST handlers try-claim
   // before touching the worker and roll back on a failed import.
   assert.strictEqual((serverSrc.match(/tryClaimCookieStoreOwner\('(google|site)', owner\)/g) || []).length, 2, 'both POST handlers must claim before the import');
-  // R3 S03-H1: every handler seals an occupied-but-unclaimed store first.
-  assert.strictEqual((serverSrc.match(/sealCookieStoreIfOccupied\('(google|site)', get(Google|Site)CookiesStatus\)/g) || []).length, 6, 'all six cookie handlers must seal the store before the guard');
+  // R4 S03-M3: ONLY the mutating handlers seal (POST/DELETE × 2 stores
+  // = 4) — a status GET never seals, so merely opening the cookie
+  // panel cannot seal a store out from under its first importer. The
+  // two GET handlers load the durable record (ensure) instead.
+  assert.strictEqual((serverSrc.match(/sealCookieStoreIfOccupied\('(google|site)', get(Google|Site)CookiesStatus\)/g) || []).length, 4, 'only the four POST/DELETE cookie handlers must seal the store before the guard');
+  assert.strictEqual((serverSrc.match(/await ensureCookieStoreClaimsReady\(\);/g) || []).length, 6, 'all six cookie handlers must load the durable record before the gate');
 });
 
 // ---------------------------------------------------------------------------

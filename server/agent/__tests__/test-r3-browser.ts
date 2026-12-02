@@ -18,14 +18,16 @@
 //     sealed as owned-by-unknown (negative control: the next importer
 //     cannot claim it); a cookie-less unclaimed store stays claimable;
 //     a failed seal probe leaves the store unclaimed (no false 403);
-//     a legacy import reclaims an unknown-sealed store.
+//     an OWNER pairing's import reclaims an unknown-sealed store (R4
+//     S03-M4: the old legacy-reclaim path was dead through the routes
+//     and is removed; a cookie-less caller never reclaims).
 //   M1 — deleting the site store releases only the site claim (the
 //     Google claim survives); the two stores are owned independently.
 //   L6 — tryClaim is first-wins; the POST handlers claim before the
 //     worker import (static order check).
 //   L2 — isWorkerPausedError is structural-first (409 + paused code /
 //     text counts; a structured 409 naming something else does not;
-//     a 502 never counts); the 11 pause-gated routes answer the typed
+//     a 502 never counts); the 13 pause-gated routes answer the typed
 //     409; the panel no longer regex-tests worker text for "paused";
 //     the agent drive tools report the typed pause.
 //   L3 — browser_screenshot is in BROWSER_DRIVE_TOOLS.
@@ -113,10 +115,15 @@ const {
   setLiveSessionCookies,
   startLiveSession,
   setLiveSessionOwnerForTests,
+  setLiveSessionOwnersFileForTests,
   resetLiveSessionOwnersForTests,
   getLiveSessionOwner,
   canAccessLiveSession,
 } = await import('../browserWorker.ts');
+const {
+  registerPairing,
+  setPairingRegistryFileForTests,
+} = await import('../pairingRegistry.ts');
 const {
   attachLiveScreencast,
   closeAllLiveScreencasts,
@@ -129,6 +136,13 @@ await initServerAuth();
 // these tests never touch the real data/cookie-store-owners.json.
 const CLAIMS_FILE = path.join(tmpdir(), `r3-cookie-owners-${String(process.pid)}.json`);
 setCookieStoreOwnersFileForTests(CLAIMS_FILE);
+// R4 S03-M5: live-session owners persist too — same temp-file treatment.
+setLiveSessionOwnersFileForTests(path.join(tmpdir(), `r3-live-owners-${String(process.pid)}.json`));
+// R4 S03-M4: owner-pairing reclaim needs a recorded owner pairing —
+// point the pairing registry at a temp file and register pair-a first
+// (first-pair-wins claims ownership).
+setPairingRegistryFileForTests(path.join(tmpdir(), `r3-pairings-${String(process.pid)}.json`));
+registerPairing('pair-a');
 
 // ---------------------------------------------------------------------------
 // Fetch stub (worker health / live status / start)
@@ -175,7 +189,7 @@ await check('H1: the claim survives a simulated restart (cache dropped, file int
   assert.strictEqual(canAccessCookieStore('google', 'pair-a'), true, 'the owner keeps access after a restart');
   assert.strictEqual(canAccessCookieStore('google', 'pair-b', { forImport: true }), false, 'a non-owner still cannot import after a restart');
   assert.strictEqual(canAccessCookieStore('google', 'pair-b'), false, 'a non-owner still cannot read after a restart');
-  assert.strictEqual(canAccessCookieStore('google', 'legacy'), true, 'legacy still passes after a restart');
+  assert.strictEqual(canAccessCookieStore('google', 'legacy'), false, 'a cookie-less caller is refused on a pairing-owned store (R4 S03-M4: no blanket legacy pass)');
   resetCookieStoreOwnersForTests();
 });
 
@@ -184,22 +198,26 @@ await check('H1: a store holding cookies with no recorded claim is sealed as unk
   assert.strictEqual(getCookieStoreOwner('google'), null, 'precondition: no claim recorded');
   await sealCookieStoreIfOccupied('google', () => Promise.resolve({ stored: true }));
   assert.strictEqual(getCookieStoreOwnerForTests('google'), UNKNOWN_COOKIE_STORE_OWNER, 'an occupied-but-unclaimed store must seal as unknown');
-  // Negative controls: no non-legacy pairing may touch it now.
+  // Negative controls: no non-owner pairing may touch it now — but an
+  // OWNER pairing may reclaim it by importing (R4 S03-M4), and a
+  // cookie-less caller may not.
   assert.strictEqual(canAccessCookieStore('google', 'pair-b', { forImport: true }), false, 'a non-owner must NOT import into a sealed store');
   assert.strictEqual(canAccessCookieStore('google', 'pair-b'), false, 'a non-owner must NOT read a sealed store');
   assert.strictEqual(tryClaimCookieStoreOwner('google', 'pair-b'), false, 'a non-owner must NOT claim a sealed store');
   assert.strictEqual(getCookieStoreOwnerForTests('google'), UNKNOWN_COOKIE_STORE_OWNER, 'the failed claim must not overwrite the seal');
-  assert.strictEqual(canAccessCookieStore('google', 'legacy'), true, 'legacy (the owner) may still use a sealed store');
+  assert.strictEqual(canAccessCookieStore('google', 'legacy'), false, 'a cookie-less caller must NOT use a sealed store (R4 S03-M4: the legacy-reclaim path is removed)');
+  assert.strictEqual(tryClaimCookieStoreOwner('google', 'legacy'), false, 'a cookie-less caller must NOT reclaim a sealed store');
+  assert.strictEqual(canAccessCookieStore('google', 'pair-a', { forImport: true }), true, 'the owner pairing may reclaim a sealed store by importing');
   resetCookieStoreOwnersForTests();
 });
 
-await check('H1: a legacy import reclaims an unknown-sealed store as legacy-owned', async () => {
+await check('H1: an owner-pairing import reclaims an unknown-sealed store as owner-owned', async () => {
   resetCookieStoreOwnersForTests();
   await sealCookieStoreIfOccupied('site', () => Promise.resolve({ stored: true }));
   assert.strictEqual(getCookieStoreOwnerForTests('site'), UNKNOWN_COOKIE_STORE_OWNER);
-  claimCookieStoreOwner('site', 'legacy');
-  assert.strictEqual(getCookieStoreOwnerForTests('site'), 'legacy', 'a legacy import reclaims the sealed store');
-  assert.strictEqual(canAccessCookieStore('site', 'pair-a', { forImport: true }), false, 'a pairing must not import into a legacy-owned store');
+  assert.strictEqual(tryClaimCookieStoreOwner('site', 'pair-a'), true, 'the owner pairing reclaims the sealed store');
+  assert.strictEqual(getCookieStoreOwnerForTests('site'), 'pair-a', 'the reclaim records the owner pairing');
+  assert.strictEqual(canAccessCookieStore('site', 'pair-b', { forImport: true }), false, 'a pairing must not import into an owner-reclaimed store');
   resetCookieStoreOwnersForTests();
 });
 
@@ -313,9 +331,9 @@ await check('L2: isWorkerPausedError is structural-first (409 + paused code/text
   assert.strictEqual(isWorkerPausedError(new Error('paused')), false, 'a bare error with no status must never count');
 });
 
-await check('L2 static: the 11 pause-gated routes answer the typed 409; the panel and tools branch on the flag', () => {
+await check('L2 static: the 13 pause-gated routes answer the typed 409; the panel and tools branch on the flag', () => {
   const calls = serverSrc.match(/if \(pausedResponse\(res, err\)\) return;/g) || [];
-  assert.strictEqual(calls.length, 11, `expected 11 pausedResponse calls in the live routes, got ${String(calls.length)}`);
+  assert.strictEqual(calls.length, 13, `expected 13 pausedResponse calls in the live routes, got ${String(calls.length)}`);
   assert.ok(!panelSrc.includes('/paused/i'), 'the panel must no longer regex-test worker text for "paused"');
   assert.ok(panelSrc.includes('isPausedError(err)'), 'the panel must branch on the typed postLive pause flag');
   assert.ok(panelSrc.includes('isPausedJson(json)'), 'the panel must branch on the typed JSON pause flag');
