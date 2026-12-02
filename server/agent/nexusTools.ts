@@ -21,7 +21,7 @@ import { verifyLive } from './modelChain.ts';
 import { loadStore, saveStoreSoon, enforceVectorStoreCap, enforceNexusStoreCaps, newId, startNexusScheduler, onReminder, onWatchHit, type VectorEntry, type WatchEntry } from './nexusStore.ts';
 import * as googleApis from './googleApis.ts';
 import { startDeploy } from './deployService.ts';
-import { ownerKeyForPairing, getSessionOwner, isOwnerKey } from './sessionOwnership.ts';
+import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, isOwnerKey } from './sessionOwnership.ts';
 import { getJob } from './jobs.ts';
 import { parseBoltActions, BoltActionRunner, normalizeBoltAction } from './boltActions.ts';
 
@@ -808,7 +808,7 @@ export const nexusTools: FunctionDeclaration[] = [
     description: 'Run a bolt.diy-style action artifact against the current project: parses <boltArtifact><boltAction type="file|shell|start|build|supabase">…</boltAction></boltArtifact> text and executes the actions in order. file writes into projects/<session>/ (200 KB cap, no .git/node_modules, no escape); start resolves the Live Preview URL; build checks the entry point. shell is NOT executed (no sandbox on this host — refused with the reason) and supabase has no target here (this site uses Firebase). Use it to apply a model-produced artifact in one call instead of one write_to_file call per file.',
     parameters: { type: Type.OBJECT, properties: {
       artifact: S('The full <boltArtifact title="…">…</boltArtifact> text, with one <boltAction> per action. file actions need filePath="…" and the file content as the tag body.'),
-      sessionId: S('Session project to apply to; omit for the current session.'),
+      sessionId: S('Session project to apply to; omit for the current session. Must be this chat\'s own session — another chat\'s session is refused.'),
     }, required: ['artifact'] },
   },
   {
@@ -1447,13 +1447,24 @@ async function execBuildPage(args: ToolArgs): Promise<ToolResult> {
   }
 }
 
-async function execBoltActions(args: ToolArgs, execCtx?: { sessionId?: string }): Promise<ToolResult> {
+async function execBoltActions(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const artifact = toolString(args.artifact, '').trim();
   if (!artifact) return { error: 'bolt_actions needs the <boltArtifact>…</boltArtifact> text.' };
   if (artifact.length > 500 * 1024) return { error: 'Artifact too large (500 KB cap).' };
-  const sessionId = typeof args.sessionId === 'string' && args.sessionId
-    ? args.sessionId
-    : execCtx?.sessionId;
+  // R4 S06 F-01: the model applies the artifact only to the project of
+  // the session it is working in — the S18-H6 deploy_site pattern. A
+  // sessionId from another pairing's chat is refused, and the effective
+  // session must be one the caller owns (a turn with no session may not
+  // name a foreign session outright).
+  const requestedSession = typeof args.sessionId === 'string' && args.sessionId ? args.sessionId : undefined;
+  const turnSession = execCtx?.sessionId;
+  if (requestedSession && turnSession && requestedSession !== turnSession) {
+    return { error: 'bolt_actions can only apply to this chat\'s own project.' };
+  }
+  const sessionId = requestedSession || turnSession;
+  if (sessionId && !ensureSessionAccess(sessionId, execCtx?.pairingId ?? null)) {
+    return { error: 'Access denied — this project belongs to another browser.' };
+  }
   const parsed = parseBoltActions(artifact);
   const actions = parsed.flatMap((a) => a.actions);
   if (actions.length === 0) {
