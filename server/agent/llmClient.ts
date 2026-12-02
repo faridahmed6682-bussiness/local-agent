@@ -431,6 +431,22 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
 /** Classify a user prompt into a routing profile: 'coding' | 'reasoning' | 'chat'. */
 export function classifyTask(prompt: string): 'coding' | 'reasoning' | 'chat' {
   const p = (prompt || '').toLowerCase();
+  // Translation override FIRST (fix 2026-12-02, follow-up): the user's
+  // instruction is usually the trailing "বাংলায় বলো" while the PASTED
+  // content (an email, a doc) may contain STANDALONE coding words —
+  // the live case had "add a response_format" and "app.", so word
+  // boundaries alone still classified it as 'coding'. A translation
+  // request is 'chat' regardless of the pasted content's words.
+  // EXCEPTION — code porting: "translate this Python code to
+  // JavaScript" asks to CHANGE the code (port it), not merely translate
+  // its text, so it stays coding. Bare "বাংলায়"/"বাংলা" is deliberately
+  // NOT a cue: mixed-language build prompts ("বাংলায় একটা landing
+  // page বানাও") must stay coding, so only translation phrases count.
+  const codePortRe =
+    /\btranslat\w*\b[^.]{0,80}\bcode\b[^.]{0,80}\b(?:to|into)\b\s*(javascript|typescript|python|java|rust|php|ruby|kotlin|swift|golang|dart|scala|c)\b/;
+  const translationRe =
+    /(বাংলায় বলো|বাংলায় অনুবাদ|বাংলায় লেখো|অনুবাদ|translate|translation|in bengali|in english|to bengali|to english|into bengali|into english)/;
+  if (!codePortRe.test(p) && translationRe.test(p)) return 'chat';
   // Whole-word matching ONLY (fix 2026-12-02, classify-word-boundaries):
   // bare substrings false-positived on ordinary prose — "credit" contains
   // "edit", "updated" contains "update", "changes" contains "change",

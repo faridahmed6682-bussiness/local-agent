@@ -1,4 +1,8 @@
-// classifyTask whole-word matching (2026-12-02, classify-word-boundaries):
+// classifyTask whole-word matching + translation override (2026-12-02,
+// classify-word-boundaries): word boundaries alone did NOT fix the live
+// case (pasted email has standalone "add"/"app"), so a translation
+// override runs FIRST; code porting stays coding; bare "বাংলায়" is
+// deliberately NOT a cue (mixed-language build prompts stay coding).
 // the coding-keyword regex matched BARE SUBSTRINGS, so ordinary prose
 // false-positived as 'coding' — "credit" contains "edit", "updated"
 // contains "update", "changes" contains "change", "added" contains
@@ -110,6 +114,51 @@ check('live case routeTurnModel returns the cheap chain head, not Hydrogen', () 
   );
   assert.strictEqual(first, cheapChain()[0]);
   assert.notStrictEqual(first, 'gemini-4-hydrogen');
+});
+
+// --- 6. Translation override: the user's EXACT live message -------------
+// Word boundaries alone did NOT fix it: the pasted email contains
+// standalone "add" ("add a response_format") and "app" ("app."). The
+// trailing "বাংলায় বলো" is the real instruction; translation wins.
+const EXACT_LIVE =
+  'app. To start, add a response_format with strict: true to your next request. → See models that support it openrouter.ai·Discord·X·Docs 169 Madison Avenue, New York, NY 10016 Manage preferences|Unsubscribe বাংলায় বলো';
+check('user exact live message classifies as chat', () => {
+  assert.strictEqual(classifyTask(EXACT_LIVE), 'chat');
+  assert.strictEqual(orchestratorTurnTask(EXACT_LIVE), 'chat');
+  assert.notStrictEqual(routeTurnModel(EXACT_LIVE, 'gemini-4-hydrogen'), 'gemini-4-hydrogen');
+});
+
+const TRANSLATION_CHAT: string[] = [
+  'translate this email to Bengali',
+  'বাংলায় বলো',
+  'এটা অনুবাদ করো',
+  'translate this into English',
+  'translate this code into Bengali',
+  'Translate this app description to Bengali, it talks about our new update',
+];
+for (const prompt of TRANSLATION_CHAT) {
+  check(`translation wording is chat: "${prompt.slice(0, 48)}"`, () => {
+    assert.strictEqual(classifyTask(prompt), 'chat');
+  });
+}
+
+// --- 7. Code porting stays coding (asks to CHANGE the code) -------------
+const PORTING_CODING: string[] = [
+  'translate this Python code to JavaScript',
+  'translate this code into Python',
+  'translate this code to C',
+  'translate this code to TypeScript and fix the bugs',
+];
+for (const prompt of PORTING_CODING) {
+  check(`code porting stays coding: "${prompt}"`, () => {
+    assert.strictEqual(classifyTask(prompt), 'coding');
+    assert.strictEqual(orchestratorTurnTask(prompt), 'coding');
+  });
+}
+
+// --- 8. Bare "বাংলায়" is NOT a translation cue (mixed build stays coding)
+check('mixed Bengali build prompt stays coding', () => {
+  assert.strictEqual(classifyTask('বাংলায় একটা landing page বানাও'), 'coding');
 });
 
 if (failures.length) {
