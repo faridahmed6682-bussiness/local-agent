@@ -1812,14 +1812,14 @@ async function executeToolWithLiveEvents(
 // serverTools, not just the 96 core tools. It gates the TEXT-JSON fallback
 // (extractAndStripTextToolCalls), where the model may name a tool the
 // declarations did not offer — the OpenAI path already behaved this way,
-// and the 17 non-core tools keep working executors. Only the native
+// and the 18 non-core tools keep working executors. Only the native
 // declarations sent per call are trimmed (filterCoreTools).
 const KNOWN_TOOL_NAMES = new Set(
   serverTools.map((t) => t.name).filter((n): n is string => Boolean(n))
 );
 
 // STEP 4 (P0): the OpenAI path's tool set is the shared CORE_TOOL_NAMES
-// (geminiService.ts) — the Gemini path now sends exactly the same 86.
+// (geminiService.ts) — the Gemini path now sends exactly the same 96.
 const OPENAI_CORE_TOOL_NAMES = CORE_TOOL_NAMES;
 
 interface PendingQuestionEntry {
