@@ -134,7 +134,6 @@ const intentGateSrc = readFileSync(path.join(repoRoot, 'server', 'agent', 'inten
 const durableSrc = readFileSync(path.join(repoRoot, 'server', 'agent', 'durableMemory.ts'), 'utf8');
 
 // ---------------------------------------------------------------------------
-<<<<<<< HEAD
 // S03 H1 / S01 H-3 — the six cookie-store routes are owner-or-claim
 // guarded (R3 S01 C-1: the owner pairing passes; a non-owner pairing
 // may only import into an unclaimed store; a cookie-less caller must
