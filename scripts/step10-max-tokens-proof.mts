@@ -118,10 +118,14 @@ const fakeChat = {
     // loop reads, computed from candidates[0].content.parts.
     const chunk = new GenerateContentResponse();
     if (i < 15) {
+      // Qwen loop detection (agentLoop.ts): three byte-identical tool
+      // batches in a row stop the loop as stuck — so the stub varies
+      // the path per round, like a real model probing different files.
+      // The test's intent is the 16-round cap behaviour, not repetition.
       chunk.candidates = [{
         content: {
           role: 'model',
-          parts: [{ functionCall: { name: 'view_file', args: { AbsolutePath: '/nonexistent-proof-file-xyz.html' } } }],
+          parts: [{ functionCall: { name: 'view_file', args: { AbsolutePath: `/nonexistent-proof-file-xyz-${String(i)}.html` } } }],
         },
       }];
     } else {

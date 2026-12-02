@@ -262,9 +262,9 @@ console.log(`(a) checkpoint resume: 429 after round 2 (plan, file written, text 
 const fetchBodies: Array<Record<string, unknown>> = [];
 const origFetch = globalThis.fetch;
 let fetchCalls = 0;
-const sseToolRound = (usagePrompt: number): string => [
+const sseToolRound = (usagePrompt: number, roundIdx: number): string => [
   'data: {"choices":[{"delta":{"content":"Working on it."}}]}',
-  `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_x","type":"function","function":{"name":"view_file","arguments":"{\\"AbsolutePath\\":\\"/nonexistent-proof-file-xyz.html\\"}"}}]}}]}`,
+  `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_x","type":"function","function":{"name":"view_file","arguments":"{\\"AbsolutePath\\":\\"/nonexistent-proof-file-xyz-${String(roundIdx)}.html\\"}"}}]}}]}`,
   `data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":${String(usagePrompt)},"completion_tokens":10}}`,
   'data: [DONE]',
   '',
@@ -280,7 +280,7 @@ globalThis.fetch = (...args: Parameters<typeof fetch>): Promise<Response> => {
   const init = args[1];
   const i = fetchCalls++;
   fetchBodies.push(parseJsonObject(typeof init?.body === 'string' ? init.body : '{}'));
-  const body = i < 15 ? sseToolRound(100 + i) : sseTextRound(200);
+  const body = i < 15 ? sseToolRound(100 + i, i) : sseTextRound(200);
   return Promise.resolve(new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
 };
 const oaLedger = newTurnUsage('proof-session');
