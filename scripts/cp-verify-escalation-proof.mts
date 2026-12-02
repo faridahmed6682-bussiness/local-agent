@@ -1,0 +1,86 @@
+// Slice 8d (VERIFY-GATED ESCALATION, FORMALISED) proof — stubs ONLY,
+// no real API keys, no network.
+// Run: npx tsx scripts/cp-verify-escalation-proof.mts
+// Proves:
+//  1. The decision rule: 1st verify failure -> cheap retry on the cheap
+//     chain; 2nd failure -> escalate the coder to Hydrogen (coding
+//     chain); 3rd+ -> give up and report honestly.
+//  2. The repair prompt carries ONLY the failing-test output (the
+//     verification brief) plus the round marker — never re-sent history
+//     or the plan — in both the cheap and the escalated variant.
+//  3. The escalated variant is marked ESCALATED and only fires on the
+//     2nd failure (repair round 2/2).
+//  4. MAX_VERIFY_CHEAP_RETRIES is 2 (the loops alias MAX_REPAIR_ROUNDS
+//     to it, so the rule and the loop budget cannot drift apart).
+//  5. The escalation log line names session, failure count, step and chain.
+// What this proof does NOT cover (stated plainly): the live model switch
+// itself — the OpenAI loop switches in place only for FreeLLMAPI-router
+// keys (the only keys there that can serve a Gemini id), the Gemini loop
+// carries the switch (no mid-turn switch exists there), and the reviewer
+// staying cheap after an escalation lives in the loop code, not in this
+// pure module. Those need a live build turn to observe.
+import assert from 'node:assert';
+
+const {
+  MAX_VERIFY_CHEAP_RETRIES,
+  escalationDecision,
+  verifyRepairPrompt,
+  escalationLogLine,
+} = await import('../server/agent/verifyEscalation.ts');
+
+// --- 1. The decision rule -----------------------------------------------------
+assert.equal(MAX_VERIFY_CHEAP_RETRIES, 2, 'two cheap repair rounds, then escalation');
+assert.deepEqual(
+  escalationDecision(1),
+  { step: 'cheap-retry', coderChain: 'cheap', reason: 'first verify failure — cheap retry with the failing-test output only' },
+  '1st failure: cheap retry',
+);
+assert.deepEqual(
+  escalationDecision(0),
+  { step: 'cheap-retry', coderChain: 'cheap', reason: 'first verify failure — cheap retry with the failing-test output only' },
+  '0 failures: cheap retry (defensive)',
+);
+assert.deepEqual(
+  escalationDecision(2),
+  { step: 'escalate-hydrogen', coderChain: 'coding', reason: 'verify failed twice — coder escalates to Hydrogen' },
+  '2nd failure: escalate to Hydrogen',
+);
+const giveUp = escalationDecision(3);
+assert.equal(giveUp.step, 'give-up', '3rd failure: give up');
+assert.equal(giveUp.coderChain, 'coding', 'give-up keeps the coding chain named (no more rounds to run)');
+assert.match(giveUp.reason, /report honestly/, 'give-up reason says so');
+
+// --- 2. Repair prompt: failing-test output ONLY --------------------------------
+const brief = 'broken asset: /projects/x/app.js (HTTP 404)\ninline script #0 JS syntax error: Unexpected token';
+const cheap = verifyRepairPrompt(brief, 1, 2, false);
+assert.equal(
+  cheap,
+  '[BUILD VERIFICATION FAILED — repair round 1/2]:\n- broken asset: /projects/x/app.js (HTTP 404)\ninline script #0 JS syntax error: Unexpected token\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.',
+  'cheap repair prompt is exactly marker + brief + fix instruction',
+);
+assert.ok(!cheap.includes('ESCALATED'), 'cheap variant is not marked escalated');
+assert.ok(!cheap.includes('PLAN.md') && !cheap.includes('ARCHITECTURE'), 'prompt carries no plan/history — brief only');
+
+// --- 3. Escalated variant -------------------------------------------------------
+const escalated = verifyRepairPrompt(brief, 2, 2, true);
+assert.ok(escalated.includes('repair round 2/2 — ESCALATED REPAIR (verify failed twice)'), 'escalated marker on round 2');
+assert.ok(escalated.includes(brief), 'escalated prompt still carries the failing output only');
+assert.ok(escalated.endsWith('Do not narrate the fix, just do it.'), 'escalated prompt ends with the same fix instruction');
+
+// --- 4. Decision + prompt agree --------------------------------------------------
+for (const failures of [1, 2]) {
+  const d = escalationDecision(failures);
+  const p = verifyRepairPrompt(brief, failures, MAX_VERIFY_CHEAP_RETRIES, d.step === 'escalate-hydrogen');
+  assert.equal(p.includes('ESCALATED'), failures === 2, `failures=${String(failures)} escalates the prompt iff the decision says so`);
+}
+
+// --- 5. Log line ------------------------------------------------------------------
+const line = escalationLogLine('session-esc-1', 2, escalationDecision(2));
+assert.equal(
+  line,
+  '[verify-escalation] session=session-esc-1 verifyFailures=2 step=escalate-hydrogen coderChain=coding — verify failed twice — coder escalates to Hydrogen',
+  'log line names session, count, step and chain',
+);
+assert.match(escalationLogLine(undefined, 1, escalationDecision(1)), /session=unknown/, 'missing session reads unknown, never crashes');
+
+console.log('cp-verify-escalation-proof: all checks passed (5 groups, stubs only — the live switch/park behaviour needs a real build turn to observe).');

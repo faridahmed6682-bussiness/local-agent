@@ -1,0 +1,95 @@
+// Verify-gated escalation, formalised (coding-power slice 8d, report
+// Part 2 #7).
+//
+// The rule: tester and reviewer stay cheap always; the coder escalates to
+// Hydrogen ONLY if verify fails twice:
+//   cheap -> cheap retry with the failing-test output only -> Hydrogen.
+// What the code already did (formalised here, not rewritten):
+//   - Both agent loops already ran their repair rounds on the cheap loop
+//     model, at most MAX_REPAIR_ROUNDS = 2 rounds, with a repair prompt
+//     carrying the failing-test output only. That IS the first two steps.
+//   - What was missing was the third step (Hydrogen) and any single
+//     place saying so — the rule lived as four duplicated inline strings
+//     in apiOrchestrator.ts. This module is that single place: the
+//     decision, the (failing-output-only) repair prompt, and the log line.
+// What is deliberately NOT changed:
+//   - Parallel coders keep Hydrogen-first + one cheap retry (the live
+//     fix of 2026-12-02 for cheap coders writing nothing). That chain is
+//     a first-attempt quality choice, not a verify-gated escalation, and
+//     inverting it would regress that fix. This rule governs the
+//     verify-driven repair loop only.
+//   - The Gemini loop has no mid-turn model switch (its chat object is
+//     created once per key attempt with a fixed model) — there the
+//     escalation is decided, logged and named in the final note, and the
+//     switch itself is CARRIED (it needs a loop restructure). The OpenAI
+//     loop DOES switch in place (its switchModel), but only when the
+//     current key's provider can serve a Gemini model id (the FreeLLMAPI
+//     router fans out to Gemini); otherwise the escalation is parked with
+//     a log line, exactly like the parked OpenRouter escalation.
+//   - The reviewer stays cheap always: after an escalation the reviewer
+//     pass is explicitly given the cheap chain head, never the escalated
+//     model. The tester (verifyBuiltSite) is deterministic code and never
+//     calls a model at all.
+// Pure module: no imports, no I/O — trivially unit-testable.
+
+export const MAX_VERIFY_CHEAP_RETRIES = 2;
+
+export type EscalationStep = 'cheap-retry' | 'escalate-hydrogen' | 'give-up';
+
+export interface EscalationDecision {
+  step: EscalationStep;
+  /** Which chain the coder attempt runs on after this decision. */
+  coderChain: 'cheap' | 'coding';
+  reason: string;
+}
+
+/**
+ * The escalation decision for a verify failure count (consecutive verify
+ * failures this turn). 1st failure: cheap retry. 2nd failure: escalate
+ * the coder to Hydrogen. Beyond that: give up and report honestly.
+ */
+export function escalationDecision(verifyFailures: number): EscalationDecision {
+  if (verifyFailures <= 1) {
+    return {
+      step: 'cheap-retry',
+      coderChain: 'cheap',
+      reason: 'first verify failure — cheap retry with the failing-test output only',
+    };
+  }
+  if (verifyFailures === 2) {
+    return {
+      step: 'escalate-hydrogen',
+      coderChain: 'coding',
+      reason: 'verify failed twice — coder escalates to Hydrogen',
+    };
+  }
+  return {
+    step: 'give-up',
+    coderChain: 'coding',
+    reason: 'verify failed more than twice — no further repair rounds; report honestly',
+  };
+}
+
+/**
+ * The repair prompt for a verify failure. It carries ONLY the failing-test
+ * output (the verification brief) plus the round marker — never re-sent
+ * history, never the full plan. The escalated variant (2nd failure) says
+ * so in the marker; it does not claim a model switch (the caller owns
+ * the switch / parking and announces it separately).
+ */
+export function verifyRepairPrompt(
+  brief: string,
+  repairRound: number,
+  maxRounds: number,
+  escalated: boolean,
+): string {
+  const marker = escalated
+    ? `[BUILD VERIFICATION FAILED — repair round ${String(repairRound)}/${String(maxRounds)} — ESCALATED REPAIR (verify failed twice)]`
+    : `[BUILD VERIFICATION FAILED — repair round ${String(repairRound)}/${String(maxRounds)}]`;
+  return `${marker}:\n- ${brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.`;
+}
+
+/** One log line naming the escalation decision for a turn. */
+export function escalationLogLine(sessionId: string | undefined, verifyFailures: number, decision: EscalationDecision): string {
+  return `[verify-escalation] session=${sessionId ?? 'unknown'} verifyFailures=${String(verifyFailures)} step=${decision.step} coderChain=${decision.coderChain} — ${decision.reason}`;
+}

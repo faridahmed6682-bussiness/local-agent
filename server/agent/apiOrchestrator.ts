@@ -5,7 +5,8 @@ import path from "path";
 import { serverTools, executeServerTool, isRecord, strField, CORE_TOOL_NAMES, filterCoreTools, type ToolExecutionContext } from "./geminiService.ts";
 import { matchSkillsForPrompt } from "./skillsRegistry.ts";
 import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage, type SystemInstructionOptions } from "./websiteDeployer.ts";
-import { routeTurnModel, turnReasoningEffort, classifyTask, modeTurnTask, pickPlanningEffort, planningChain, cheapChain, chatOnce, chatChain, firstCheapOpenRouterFreeModel, type PlanningEffort } from "./llmClient.ts";
+import { routeTurnModel, turnReasoningEffort, classifyTask, modeTurnTask, pickPlanningEffort, planningChain, codingChain, cheapChain, chatOnce, chatChain, firstCheapOpenRouterFreeModel, type PlanningEffort } from "./llmClient.ts";
+import { MAX_VERIFY_CHEAP_RETRIES, escalationDecision, escalationLogLine, verifyRepairPrompt, type EscalationDecision } from "./verifyEscalation.ts";
 import { getRouterApiKey, isRouterKeyVisibleTo, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE } from "../router/keys.ts";
 import { decideIntent, getCasualSystem, TASK_VERBS, isMidTaskConfirmation } from "./intentGate.ts";
 import { loadPerChatMemory, buildPerChatMemoryBlock, recordChatTurn } from "./perChatMemory.ts";
@@ -2517,7 +2518,7 @@ const TOOL_RESULT_MAX_CHARS = Number.isFinite(_toolResultMaxChars) && _toolResul
 const _loopMaxOut = Number(process.env.AGENT_LOOP_MAX_OUTPUT_TOKENS || 8192);
 const AGENT_LOOP_MAX_OUTPUT_TOKENS = Number.isFinite(_loopMaxOut) && _loopMaxOut > 0 ? Math.floor(_loopMaxOut) : 8192;
 // Max repair rounds shared by the verify-then-fix loop and the reviewer pass.
-const MAX_REPAIR_ROUNDS = 2;
+const MAX_REPAIR_ROUNDS = MAX_VERIFY_CHEAP_RETRIES; // Slice 8d: the verify-gated escalation rule owns this number (verifyEscalation.ts).
 
 // STEP 8 (P1) — conditional reviewer. The reviewer pass costs 1 extra model
 // call + a ~2,000-token brief, so it runs ONLY when the build warrants a
@@ -3187,6 +3188,10 @@ export async function streamOpenAICompatible(
   // small while a full-page write counts in full.
   let mutatedChars = 0;
   let escalatedToOpenRouter = false;
+  // Slice 8d: true once this turn's coder was escalated to Hydrogen after
+  // a second verify failure — the reviewer pass below must then use the
+  // cheap chain head, never the escalated model (reviewer stays cheap).
+  let escalatedToHydrogen = false;
   // Parked cross-provider escalation: set by noteToolCall when the guard
   // fires on a key whose provider cannot serve an OpenRouter model id.
   // Thrown (as EscalateToOpenRouterError) at the end of the tool branch —
@@ -3333,6 +3338,29 @@ export async function streamOpenAICompatible(
   let verificationFailedThisTurn = false;
   let repairRounds = 0;
   let lastVerificationBrief = '';
+  // Slice 8d (verify-gated escalation): apply the escalation decision
+  // after a verify failure — repairRounds is already incremented by the
+  // caller. 1st failure: cheap retry, nothing to do here. 2nd failure:
+  // switch the loop model in place to the coding-chain Hydrogen head —
+  // but ONLY when this key's provider can serve a Gemini model id (the
+  // FreeLLMAPI router fans out to Gemini); any other provider parks the
+  // escalation with a log line + action event, exactly like the parked
+  // OpenRouter escalation (no new error plumbing, no outer-loop change).
+  // The reviewer stays cheap: escalatedToHydrogen flips the reviewer
+  // pass below to the cheap chain head.
+  const applyVerifyEscalation = (): EscalationDecision => {
+    const decision = escalationDecision(repairRounds);
+    if (decision.step !== 'escalate-hydrogen') return decision;
+    const hydrogenHead = codingChain().find((m) => /hydrogen/i.test(m));
+    if (trackedKey?.provider === 'freellmapi' && hydrogenHead && targetModel !== hydrogenHead) {
+      switchModel(hydrogenHead, 'verify failed twice — escalating coder to Hydrogen');
+      escalatedToHydrogen = true;
+    } else {
+      console.log(`${escalationLogLine(systemOptions.sessionId, repairRounds, decision)} — parked: this key's provider (${trackedKey?.provider ?? 'unknown'}) cannot serve a Gemini model id in this loop; the next fix attempt should use the coding chain`);
+      sendEvent({ type: 'action', action: '🔧 Verification failed twice — coder escalation to Hydrogen is due (this key cannot serve it here; the next fix attempt should use the coding model).' });
+    }
+    return decision;
+  };
   // R1 F-05: skills actually read this turn (successful read_skill
   // results only) + whether this is a front-end build, for the
   // plan-first gate's frontend-design enforcement below.
@@ -3860,7 +3888,11 @@ The server will execute it immediately and send back the result so you can conti
       repairRounds++;
       maxRounds += 2; // R2 F-02: one tool round for the repair + the summary round
       openAiMessages.push({ role: 'assistant', content: roundText || 'Verifying build.' });
-      openAiMessages.push({ role: 'user', content: `[BUILD VERIFICATION FAILED — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.` });
+      // Slice 8d: the repair prompt carries the failing-test output only;
+      // on the 2nd failure the escalation decision switches the loop model
+      // to Hydrogen when this key can serve it (else parked, logged).
+      const escDecision = applyVerifyEscalation();
+      openAiMessages.push({ role: 'user', content: verifyRepairPrompt(verification.brief, repairRounds, MAX_REPAIR_ROUNDS, escDecision.step === 'escalate-hydrogen') });
       sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
     };
 
@@ -4037,7 +4069,11 @@ The server will execute it immediately and send back the result so you can conti
           // summary round.
           if (round === maxRounds - 1) maxRounds += 2;
           openAiMessages.push({ role: 'assistant', content: roundText || 'Verifying build.' });
-          openAiMessages.push({ role: 'user', content: `[BUILD VERIFICATION FAILED — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.` });
+          // Slice 8d: failing-test output only; on the 2nd failure the
+          // escalation decision switches the loop model to Hydrogen when
+          // this key can serve it (else parked, logged).
+          const escDecision = applyVerifyEscalation();
+          openAiMessages.push({ role: 'user', content: verifyRepairPrompt(verification.brief, repairRounds, MAX_REPAIR_ROUNDS, escDecision.step === 'escalate-hydrogen') });
           sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
           continue;
         }
@@ -4072,7 +4108,13 @@ The server will execute it immediately and send back the result so you can conti
         } else {
           if (teamEnabled) sendEvent({ type: 'agent_status', agent: 'reviewer', status: 'working' });
           const brief = await buildReviewBrief(systemOptions.sessionId, rawUserPrompt);
-          const review = await runReviewerPass(endpoint, apiKey, targetModel, headers, brief, usageLedger);
+          // Slice 8d: the reviewer stays cheap ALWAYS — after a Hydrogen
+          // escalation the reviewer pass runs on the cheap chain head,
+          // never on the escalated model (the turn's endpoint is the
+          // FreeLLMAPI router in the escalated case, which serves the
+          // bare Gemini cheap id).
+          const reviewerModel = escalatedToHydrogen ? (cheapChain()[0] ?? targetModel) : targetModel;
+          const review = await runReviewerPass(endpoint, apiKey, reviewerModel, headers, brief, usageLedger);
           if (teamEnabled) sendEvent({ type: 'agent_status', agent: 'reviewer', status: review.approved ? 'done' : 'failed' });
           // H50: the reviewer itself being unreachable is not a finding —
           // starting a repair round with an empty findings list would send
@@ -4120,7 +4162,16 @@ The server will execute it immediately and send back the result so you can conti
     }
   }
   if (didMutateFiles && !verificationDone && lastVerificationBrief) {
-    committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} repair rounds — ${lastVerificationBrief}]`;
+    // Slice 8d: name the escalation outcome in the failure note — the
+    // Hydrogen-escalated repair also failed, or the escalation is due on
+    // the next fix attempt (parked: this key could not serve it here).
+    const finalDecision = escalationDecision(repairRounds);
+    const escalationNote = escalatedToHydrogen
+      ? ' (including the Hydrogen-escalated repair)'
+      : finalDecision.step === 'escalate-hydrogen'
+        ? ' — coder escalation to Hydrogen is due on the next fix attempt'
+        : '';
+    committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} repair rounds${escalationNote} — ${lastVerificationBrief}]`;
   }
 
   // Enforced fallback (2026-12-02 live failure): a turn that wrote zero
@@ -4463,8 +4514,19 @@ export async function runGeminiAgentLoop(
       verificationFailedThisTurn = true;
       repairRounds++;
       maxRounds += 2; // R2 F-02: one tool round for the repair + the summary round
+      // Slice 8d: the repair prompt carries the failing-test output only.
+      // This loop cannot switch models mid-turn (its chat object is fixed
+      // per key attempt), so on the 2nd failure the escalation is decided
+      // + logged + named in the final note — the switch itself is CARRIED
+      // (it needs a loop restructure), never faked by relabelling a cheap
+      // repair as Hydrogen.
+      const geminiEscDecision = escalationDecision(repairRounds);
+      if (geminiEscDecision.step === 'escalate-hydrogen') {
+        console.log(`${escalationLogLine(systemOptions.sessionId, repairRounds, geminiEscDecision)} — carried: this loop cannot switch models mid-turn; the next fix attempt should use the coding chain`);
+        sendEvent({ type: 'action', action: '🔧 Verification failed twice — coder escalation to Hydrogen is due on the next fix attempt.' });
+      }
       sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
-      return `[BUILD VERIFICATION FAILED — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.`;
+      return verifyRepairPrompt(verification.brief, repairRounds, MAX_REPAIR_ROUNDS, geminiEscDecision.step === 'escalate-hydrogen');
     };
 
     if (functionCalls.length > 0) {
@@ -4648,7 +4710,15 @@ export async function runGeminiAgentLoop(
           // is the new final round and offers NO tools, so +1 handed
           // the model a repair prompt it could not act on.
           if (round === maxRounds - 1) maxRounds += 2;
-          nextPayload = `[BUILD VERIFICATION FAILED — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.`;
+          // Slice 8d: failing-test output only; on the 2nd failure the
+          // escalation is decided + logged (no mid-turn switch in this
+          // loop — see verifyFinalToolRound above).
+          const geminiEscDecision = escalationDecision(repairRounds);
+          if (geminiEscDecision.step === 'escalate-hydrogen') {
+            console.log(`${escalationLogLine(systemOptions.sessionId, repairRounds, geminiEscDecision)} — carried: this loop cannot switch models mid-turn; the next fix attempt should use the coding chain`);
+            sendEvent({ type: 'action', action: '🔧 Verification failed twice — coder escalation to Hydrogen is due on the next fix attempt.' });
+          }
+          nextPayload = verifyRepairPrompt(verification.brief, repairRounds, MAX_REPAIR_ROUNDS, geminiEscDecision.step === 'escalate-hydrogen');
           sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
           continue;
         }
@@ -4715,7 +4785,14 @@ export async function runGeminiAgentLoop(
     }
   }
   if (didMutateFiles && !verificationDone && lastVerificationBrief) {
-    committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} repair rounds — ${lastVerificationBrief}]`;
+    // Slice 8d: name the escalation outcome — this loop cannot switch
+    // models mid-turn, so after two failures the escalation is DUE on
+    // the next fix attempt (the switch itself is carried, not faked).
+    const finalDecision = escalationDecision(repairRounds);
+    const escalationNote = finalDecision.step === 'escalate-hydrogen'
+      ? ' — coder escalation to Hydrogen is due on the next fix attempt'
+      : '';
+    committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} repair rounds${escalationNote} — ${lastVerificationBrief}]`;
   }
 
   // Enforced fallback (2026-12-02 live failure): a turn that wrote zero
