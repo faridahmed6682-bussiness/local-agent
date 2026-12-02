@@ -28,6 +28,20 @@ import { deflateRawSync } from 'node:zlib';
  * download had no per-file cap at all before this. */
 export const ZIP_ENTRY_MAX_BYTES = 5 * 1024 * 1024;
 
+/** R4 MEMORY F-07: the archive is capped by ENTRY COUNT as well as by
+ * per-file size. The central directory holds ~100 B per file with no
+ * cap before this, and the callers' `skipped[]` path lists grew with
+ * it — a workspace with 100k files held ~10 MB of central directory +
+ * readdir arrays for the whole download. 20k entries is far past any
+ * built project (tens to low hundreds of files); past it, further
+ * files are reported as skipped (same `_skipped-large-files.txt`
+ * mechanism as oversized files) instead of being added. */
+export const ZIP_MAX_ENTRIES = 20_000;
+/** The `_skipped-large-files.txt` entry itself is capped at this many
+ * paths — past it the list is truncated with a note, so the entry
+ * buffer (built whole by the caller) stays small. */
+export const ZIP_MAX_SKIPPED_LISTED = 1000;
+
 const CRC_TABLE: Uint32Array = (() => {
   const table = new Uint32Array(256);
   for (let n = 0; n < 256; n++) {
@@ -91,10 +105,37 @@ export class StreamingZipWriter {
     if (!this.out.write(chunk)) await once(this.out, 'drain');
   }
 
+  /** How many entries the archive holds so far (for the count cap). */
+  get entryCount(): number {
+    return this.central.length;
+  }
+
+  /** True when the archive has hit the entry-count cap. */
+  get isFull(): boolean {
+    return this.central.length >= ZIP_MAX_ENTRIES;
+  }
+
+  /** Render a bounded `_skipped-large-files.txt` body for a skipped-path
+   * list: at most ZIP_MAX_SKIPPED_LISTED paths, then a truncation note. */
+  static skippedListText(header: string, skipped: string[]): string {
+    const listed = skipped.slice(0, ZIP_MAX_SKIPPED_LISTED);
+    const extra = skipped.length - listed.length;
+    return `${header}\n${listed.join('\n')}\n${extra > 0 ? `…and ${String(extra)} more skipped files (list truncated at ${String(ZIP_MAX_SKIPPED_LISTED)}).\n` : ''}`;
+  }
+
   /** Add one in-memory entry. Deflate is used unless it does not shrink
-   * the data (tiny files), in which case the entry is stored raw. */
+   * the data (tiny files), in which case the entry is stored raw.
+   * R4 F-07: a payload over ZIP_ENTRY_MAX_BYTES is rejected instead of
+   * being buffered whole — every in-memory caller (memory.md ≤ 512 KB,
+   * the bounded skipped list) is far under it. */
   async addBuffer(name: string, data: Buffer, mtime: Date = new Date()): Promise<void> {
     if (this.finished) throw new Error('StreamingZipWriter: cannot add after finish()');
+    if (data.length > ZIP_ENTRY_MAX_BYTES) {
+      throw new Error(`StreamingZipWriter: entry "${name}" is ${String(data.length)} bytes, over the ${String(ZIP_ENTRY_MAX_BYTES)}-byte per-entry cap`);
+    }
+    if (this.central.length >= ZIP_MAX_ENTRIES) {
+      throw new Error(`StreamingZipWriter: archive already holds ${String(ZIP_MAX_ENTRIES)} entries (entry cap)`);
+    }
     const nameBuf = Buffer.from(name, 'utf-8');
     const crc = zipCrc32(data);
     let method = 8;
@@ -127,8 +168,13 @@ export class StreamingZipWriter {
 
   /** Add one file from disk. Files over ZIP_ENTRY_MAX_BYTES are skipped
    * (the caller lists them in the archive) instead of being read into
-   * memory; missing/non-file paths are skipped the same way. */
-  async addFile(name: string, filePath: string): Promise<'added' | 'skipped-too-large' | 'skipped-missing'> {
+   * memory; missing/non-file paths are skipped the same way. Past the
+   * entry-count cap the file is reported as 'skipped-too-many' — the
+   * caller lists it in `_skipped-large-files.txt` like an oversized file. */
+  async addFile(name: string, filePath: string): Promise<'added' | 'skipped-too-large' | 'skipped-missing' | 'skipped-too-many'> {
+    // Reserve the final slot for the caller's `_skipped-large-files.txt`
+    // entry, so the list of what was left out can always be added.
+    if (this.central.length >= ZIP_MAX_ENTRIES - 1) return 'skipped-too-many';
     let st: import('fs').Stats;
     try {
       st = await fs.stat(filePath);
