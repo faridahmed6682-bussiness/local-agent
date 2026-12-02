@@ -170,11 +170,26 @@ export function isModelExcluded(id: string): boolean {
   return EXCLUDED_MODEL_PATTERNS.some((re) => re.test(id));
 }
 
-function providerOf(id: string): string {
-  if (id.startsWith('google/') || id.startsWith('gemini') || /^gemini-/.test(id)) return 'gemini';
-  if (id.startsWith('openrouter/')) return 'openrouter';
-  if (id.startsWith('groq/') || /groq/i.test(id)) return 'groq';
-  if (id.includes('/')) return id.split('/')[0].toLowerCase();
+// R1 F-07 (S20-H1): the provider is derived from the live catalog
+// entry's stored providers[] — the registry/key metadata the router
+// already has — never guessed from the model-id string alone. String
+// parsing misclassified real ids (google/gemma-4-31b-it:free is
+// OpenRouter, not Gemini; openai/gpt-oss-120b and qwen/qwen3.8-27b are
+// Groq, not OpenAI/Qwen; bare gemma-3-27b-it is Gemini, not
+// FreeLLMAPI), which gave them wrong daily/RPM caps and emptied
+// provider-filtered chains (no catalog id ever starts with
+// 'openrouter/'). Fallbacks, in order: catalog providers[0]; a
+// ':free' suffix (OpenRouter free); the known Groq-served slash ids;
+// bare gemini-/gemma- ids (Gemini); a 'groq' marker in the id; then
+// the vendor prefix before '/' (or 'freellmapi' for bare ids).
+export function providerOf(id: string): string {
+  const entry = catalog.get(id);
+  if (entry && entry.providers.length > 0) return entry.providers[0] as string;
+  if (id.endsWith(':free')) return 'openrouter';
+  if (id === 'openai/gpt-oss-120b' || id === 'openai/gpt-oss-20b' || id === 'qwen/qwen3.8-27b') return 'groq';
+  if (id.startsWith('gemini') || id.startsWith('gemma-')) return 'gemini';
+  if (/groq/i.test(id)) return 'groq';
+  if (id.includes('/')) return id.split('/')[0]?.toLowerCase() || 'freellmapi';
   return 'freellmapi';
 }
 
@@ -238,20 +253,26 @@ export function limitLabel(kind: RateLimitKind, retryInSec?: number): string {
 function dailyCap(id: string): number {
   // Gemini: NO assumed cap — limits are per-project, unpublished for
   // Hydrogen, and observed via 429s (see recordModelFailure).
-  if (/gemini/i.test(id)) return Infinity;
+  // Caps follow the PROVIDER (R1 F-07), not the id string: a
+  // 'google/gemma-4-31b-it:free' id is OpenRouter (50/day), and
+  // 'openai/gpt-oss-120b' is Groq (1,000/day) — string tests on the id
+  // gave both the wrong budget.
+  const provider = providerOf(id);
+  if (provider === 'gemini') return Infinity;
   // Groq free (checked 27 Nov 2026): 1,000 RPD per chat model
   // (gpt-oss-120b/20b, qwen3.8-27b). The old 14,400 figure belonged to
   // llama-3.1-8b-instant, whose free access ended 16 Aug 2026. Groq caps
   // are PER ORGANIZATION — extra Groq keys in one org do NOT multiply quota
   // (unlike Gemini project keys). Limits are observed via 429s regardless.
-  if (/groq/i.test(id)) return 1000;
+  if (provider === 'groq') return 1000;
   return 50;
 }
 
 function rpmCap(id: string): number {
   // Gemini: NO assumed RPM cap — observed via 429s, not guessed.
-  if (/gemini/i.test(id)) return Infinity;
-  if (/groq/i.test(id)) return 30;
+  const provider = providerOf(id);
+  if (provider === 'gemini') return Infinity;
+  if (provider === 'groq') return 30;
   return 20; // OpenRouter free shared 20 RPM
 }
 
