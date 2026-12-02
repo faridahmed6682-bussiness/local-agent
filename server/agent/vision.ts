@@ -140,6 +140,34 @@ const VISUAL_QA_SYSTEM = `You are a visual QA reviewer for a freshly built websi
 
 Start your reply with exactly PASS if there are no defects. Otherwise start with exactly ISSUES: followed by one short bullet per defect (what is wrong + where on the page, e.g. "hero heading overlaps the nav button"). Keep it under ~200 words. Do NOT invent defects, do NOT comment on taste or style, and do NOT ask for features that are not visible. If the screenshot is blank, still loading, or unreadable, start with ISSUES: and say so in one line.`;
 
+/** H19 (20-agent audit): tolerant parse of a visual-QA verdict. The model
+ * is instructed to start with exactly `PASS` or `ISSUES:`, but real
+ * replies vary — `PASSED`, `No defects found`, `Pass:` — and a `PASS`
+ * prefix with a caveat (`PASS, but the footer text is clipped`) used to
+ * pass outright with the caveat discarded. Accepts
+ * /^(pass(ed)?|no (issues|defects|problems))\b/i as a pass; substantive
+ * text after a PASS prefix is kept as findings and FAILS the verdict
+ * when it names a defect (clipped / overlapping / broken / …).
+ * Exported for tests. */
+const VISUAL_QA_DEFECT_RE = /\b(clipped|clip|overlap(?:s|ping|ped)?|broken|cut off|cutoff|unreadable|misalign\w*|overflow\w*|defect\w*|issue\w*|problem\w*|blank|missing|cropped|scroll\w*|hidden|truncated|distorted|garbled|not visible|invisible)\b/i;
+
+export function parseVisualQAVerdict(raw: string): { passed: boolean; findings: string } {
+  const text = (raw || '').trim();
+  if (!text) return { passed: false, findings: 'empty verdict' };
+  const passMatch = text.match(/^(pass(?:ed)?|no (?:issues|defects|problems))\b[:\s,.\-]*/i);
+  if (passMatch) {
+    const rest = text.slice(passMatch[0].length).trim();
+    if (!rest) return { passed: true, findings: '' };
+    // Substantive text after a PASS prefix: fail when it names a
+    // defect ("PASS, but the footer text is clipped"), otherwise a
+    // clean pass with a harmless caveat.
+    if (VISUAL_QA_DEFECT_RE.test(rest)) return { passed: false, findings: rest };
+    return { passed: true, findings: '' };
+  }
+  const findings = text.replace(/^ISSUES:\s*/i, '').trim() || text;
+  return { passed: false, findings };
+}
+
 /** Visual-QA verdict for a screenshot of the built site. Same browser
  * vision chain as browse_vision / describeLiveView. Throws when no model answers
  * (incl. an empty reply) — callers treat that as "no QA this round" and
@@ -157,9 +185,8 @@ export async function visualQACheck(imageBase64: string, task: string): Promise<
   });
   const raw = (text || '').trim();
   if (!raw) throw new Error('Vision model returned an empty visual-QA verdict.');
-  if (/^PASS\b/i.test(raw)) return { passed: true, findings: '', model, usage };
-  const findings = raw.replace(/^ISSUES:\s*/i, '').trim() || raw;
-  return { passed: false, findings, model, usage };
+  const verdict = parseVisualQAVerdict(raw);
+  return { passed: verdict.passed, findings: verdict.findings, model, usage };
 }
 
 // STEP 17 (P2/F6): does this message ask about the uploaded image itself?
