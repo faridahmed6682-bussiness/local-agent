@@ -252,26 +252,26 @@ function makeOaStub(sessionId: string, script: string[]) {
   const sessionDir = path.join(tmpDir, 'projects', sessionId);
   let modelRounds = 0;
   const bodies: Array<Record<string, unknown>> = [];
-  const stub = async (url: string | URL, init?: RequestInit): Promise<Response> => {
+  const stub = (url: string | URL, init?: RequestInit): Promise<Response> => {
     const u = new URL(String(url));
     if (u.pathname === '/icon.svg') {
-      return new Response('<svg xmlns="http://www.w3.org/2000/svg"></svg>', { status: 200, headers: { 'content-type': 'image/svg+xml' } });
+      return Promise.resolve(new Response('<svg xmlns="http://www.w3.org/2000/svg"></svg>', { status: 200, headers: { 'content-type': 'image/svg+xml' } }));
     }
     if (u.pathname.startsWith(`/projects/${sessionId}/`)) {
       const rel = u.pathname.replace(`/projects/${sessionId}/`, '');
       const file = path.join(sessionDir, rel);
       if (fs.existsSync(file) && fs.statSync(file).isFile()) {
-        return new Response(fs.readFileSync(file), { status: 200, headers: { 'content-type': 'text/html' } });
+        return Promise.resolve(new Response(fs.readFileSync(file), { status: 200, headers: { 'content-type': 'text/html' } }));
       }
-      return new Response('Not found', { status: 404 });
+      return Promise.resolve(new Response('Not found', { status: 404 }));
     }
     const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as Record<string, unknown>;
     bodies.push(body);
     if (body.stream === true) {
       const sse = script[Math.min(modelRounds++, script.length - 1)];
-      return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      return Promise.resolve(new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
     }
-    return new Response(JSON.stringify({ choices: [{ message: { content: 'APPROVED' } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    return Promise.resolve(new Response(JSON.stringify({ choices: [{ message: { content: 'APPROVED' } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
   };
   return { stub: stub as typeof fetch, getModelRounds: () => modelRounds, bodies };
 }
@@ -576,7 +576,7 @@ async function driveOaLoop(sessionId: string, script: string[]): Promise<{ text:
     await check('F-04: read-only calls do not pollute mutatedFiles', () => {
       assert.ok(text.includes('Done.'), text.slice(0, 200));
       assert.deepEqual(
-        [...(checkpoint.mutatedFiles ?? [])].sort(),
+        [...checkpoint.mutatedFiles].sort(),
         [`projects/${sessionId}/index.html`],
         `mutatedFiles must list only the written file, got ${JSON.stringify(checkpoint.mutatedFiles)}`,
       );

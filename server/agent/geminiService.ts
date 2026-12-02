@@ -6,7 +6,6 @@ import path from "path";
 import { fileURLToPath } from "url";
 import vm from "node:vm";
 import { DatabaseSync } from "node:sqlite";
-import type { Response } from "express";
 import { deployHtmlFile } from "./websiteDeployer.ts";
 import { getSkillByName, listAllSkillsSummary, CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import { nexusTools, executeNexusTool, NEXUS_TOOL_NAMES } from "./nexusTools.ts";
