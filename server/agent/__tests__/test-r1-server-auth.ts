@@ -134,7 +134,10 @@ const intentGateSrc = readFileSync(path.join(repoRoot, 'server', 'agent', 'inten
 const durableSrc = readFileSync(path.join(repoRoot, 'server', 'agent', 'durableMemory.ts'), 'utf8');
 
 // ---------------------------------------------------------------------------
-// S03 H1 / S01 H-3 — the six cookie-store routes are legacy-only.
+// S03 H1 / S01 H-3 — the six cookie-store routes carry the owner guard.
+// (R1: legacy-only. R2: the owner's paired browsers pass when they own
+// the store. R3: the guard is per store — google/site each get their
+// own persisted claim — so the call takes the store as a third arg.)
 // ---------------------------------------------------------------------------
 await check('cookie stores: all six routes carry the legacy-only guard', () => {
   for (const route of [
@@ -148,7 +151,8 @@ await check('cookie stores: all six routes carry the legacy-only guard', () => {
     assert.ok(serverSrc.includes(route), `missing route ${route}`);
   }
   // One guard call per route handler (six), plus the helper definition.
-  const calls = serverSrc.match(/forbidNonLegacyCookieStore\(req, res\)/g) || [];
+  // R3: per-store calls — forbidNonLegacyCookieStore(req, res, 'google' | 'site').
+  const calls = serverSrc.match(/forbidNonLegacyCookieStore\(req, res, '(google|site)'\)/g) || [];
   assert.strictEqual(calls.length, 6, `expected 6 guard calls, got ${String(calls.length)}`);
   assert.ok(
     serverSrc.includes("if (ownerKeyForPairing(resolvePairingId(req)) !== 'legacy')"),
