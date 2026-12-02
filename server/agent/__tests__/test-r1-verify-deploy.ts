@@ -30,12 +30,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { GoogleGenAI, GenerateContentResponse } from '@google/genai';
 
-process.env.SERVER_AUTH_TOKEN=<redacted>
+process.env.SERVER_AUTH_TOKEN = '';
 process.env.GEMINI_API_KEYS = '';
 process.env.GROQ_API_KEYS = '';
 process.env.OPENROUTER_API_KEYS = '';
-process.env.GITHUB_TOKEN=<redacted>
-process.env.RENDER_API_KEY=<redacted>
+process.env.GITHUB_TOKEN = '';
+process.env.RENDER_API_KEY = '';
 process.env.FIREBASE_SERVICE_ACCOUNT_JSON = '';
 process.env.AGENT_FIRESTORE_UID = '';
 process.env.BROWSER_WORKER_URL = '';
