@@ -17,8 +17,10 @@
 //       emit no ENOENT.
 //   M1  the streaming ZIP writer round-trips through AdmZip (CRC-checked)
 //       and skips >5 MB files; streamBackup streams the same shape.
-//   M2  1,000 distinct fake router model ids collapse into one 'unknown'
-//       bucket and 600 known ids stay within the 500-entry cap.
+//   M2  1,000 distinct fake router model ids keep the first 100 visible
+//       and collapse the rest into one 'unknown' bucket (R4 S04 M-2
+//       supersedes the R3 all-in-one-bucket expectation), and 600 known
+//       ids stay within the 500-entry cap.
 //   M3  500 voice turns of 100 KB each keep at most 200 x 8 KB per side
 //       and the newest turn survives; a never-completing turn's pending
 //       text stops at 16 KB.
@@ -376,7 +378,7 @@ await check('M2 600 known model ids stay within the 500-entry cap, newest surviv
   }
 });
 
-await check('M2 1,000 distinct fake model ids collapse into one unknown bucket', () => {
+await check('M2 1,000 distinct fake model ids keep the first 100 visible, rest collapse into unknown (R4 S04 M-2)', () => {
   setRouterKnownModelsForTests(['model-a', 'model-b']);
   try {
     recordRouterUsageForTests('model-a', 10, 5);
@@ -384,8 +386,14 @@ await check('M2 1,000 distinct fake model ids collapse into one unknown bucket',
     recordRouterUsageForTests('model-a', 10, 5);
     for (let i = 0; i < 1000; i++) recordRouterUsageForTests(`fake-model-${String(i)}`, 10, 5);
     const snap = routerUsageSnapshotForTests();
-    assert.strictEqual(snap.unknownRequests, 1000, `expected 1000 unknown requests, got ${String(snap.unknownRequests)}`);
-    assert.ok(!snap.models.some((m) => m.startsWith('fake-model-')), 'a fake model id became its own map key');
+    // R4 M-2 supersedes the R3 expectation (all fakes in one bucket):
+    // the first MODEL_USAGE_MAX_UNCATALOGUED distinct uncatalogued ids
+    // keep their own keys so the owner can see which model burned
+    // quota; only past that bound do ids collapse into 'unknown'.
+    assert.strictEqual(snap.unknownRequests, 900, `expected 900 unknown requests, got ${String(snap.unknownRequests)}`);
+    assert.ok(snap.models.includes('fake-model-0'), 'the first fake model id must keep its own key');
+    assert.ok(snap.models.includes('fake-model-99'), 'the 100th fake model id must keep its own key');
+    assert.ok(!snap.models.includes('fake-model-100'), 'the 101st fake model id must collapse into unknown');
     assert.ok(snap.models.includes('model-a'), 'a known model must keep its own key');
     assert.ok(routerUsageModelCountForTests() <= ROUTER_USAGE_MAX_MODELS, 'map exceeded the cap after unknown bucketing');
   } finally {
