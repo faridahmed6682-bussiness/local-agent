@@ -21,8 +21,9 @@
 import type { Request, Response } from 'express';
 import { resolvePairingId } from '../auth.ts';
 import { listProviderKeys, parseRetryAfter } from './modelChain.ts';
-import { isKeyUsable, recordKeyFailure, recordKeySuccess, disableKey, INVALID_KEY_MESSAGE } from './keyState.ts';
+import { isKeyUsable, recordKeyFailure, recordKeySuccess, disableKey, INVALID_KEY_MESSAGE, leaseKey, releaseKey } from './keyState.ts';
 import { recordChatTurn } from './perChatMemory.ts';
+import { bindVoiceConversationId } from './voiceLive.ts';
 import { ownerKeyForPairing } from './sessionOwnership.ts';
 
 /** Free-tier Gemini TTS models — flash first, flash-lite as the fallback.
@@ -46,7 +47,28 @@ export const TTS_VOICES: ReadonlySet<string> = new Set([
 
 export const MAX_TTS_CHARS = 5000;
 const TTS_TIMEOUT_MS = 60000;
+/** Audit A20 M76: overall failover deadline across the whole models ×
+ * keys loop — without it, several stalled 60 s attempts stack up to
+ * minutes of silence before the 502. */
+export const TTS_OVERALL_TIMEOUT_MS = 30_000;
+/** Audit A20 M75: a TTS attempt leases its key for 2 min (covers the
+ * 60 s per-attempt timeout) and releases it right after — TTS used to
+ * ignore leasing entirely, so a TTS burst could 429 the key a live call
+ * was holding. */
+export const TTS_LEASE_TTL_MS = 2 * 60 * 1000;
 const DEFAULT_SAMPLE_RATE_HZ = 24000;
+
+/** Key-lease seam for TTS (audit A20 M75) — the live path's keyStore
+ * lease, reused here so TTS and live calls never share a key. */
+export interface TtsKeyStore {
+  lease(apiKey: string, holder: string): Promise<boolean>;
+  release(apiKey: string, holder: string): Promise<void>;
+}
+
+export const defaultTtsKeyStore: TtsKeyStore = {
+  lease: (key, holder) => leaseKey('gemini', key, holder, TTS_LEASE_TTL_MS),
+  release: (key, holder) => releaseKey('gemini', key, holder),
+};
 
 export interface TtsResult {
   audioBase64: string;
@@ -74,6 +96,10 @@ export interface SpeakOptions {
   keys?: string[];
   /** Test seam: fetch implementation (defaults to global fetch). */
   fetchImpl?: typeof fetch;
+  /** Test seam: key-lease store (defaults to the live keyStore lease). */
+  keyStore?: TtsKeyStore;
+  /** Test seam: overall failover deadline in ms (defaults to 30 s). */
+  overallTimeoutMs?: number;
 }
 
 // ---- Unknown-value narrowing helpers (repo style: no `any`) -------------
@@ -131,6 +157,9 @@ async function generateTtsAudio(
   text: string,
   voice: string,
   fetchImpl: typeof fetch,
+  /** Audit A20 M76: the loop-wide deadline signal — aborts a stalled
+   * attempt when the overall budget is spent, not just the 60 s cap. */
+  deadlineSignal?: AbortSignal,
 ): Promise<TtsResult> {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
   let res: Awaited<ReturnType<typeof fetch>>;
@@ -147,7 +176,9 @@ async function generateTtsAudio(
           },
         },
       }),
-      signal: AbortSignal.timeout(TTS_TIMEOUT_MS),
+      signal: deadlineSignal
+        ? AbortSignal.any([AbortSignal.timeout(TTS_TIMEOUT_MS), deadlineSignal])
+        : AbortSignal.timeout(TTS_TIMEOUT_MS),
     });
   } catch (err: unknown) {
     throw new TtsUpstreamError(
@@ -217,10 +248,23 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
 
   let lastError: TtsUpstreamError | null = null;
   const retiredModels: string[] = [];
-  for (const model of TTS_MODELS) {
+  // Audit A20 M76: one deadline for the whole failover loop.
+  const deadline = Date.now() + (opts.overallTimeoutMs ?? TTS_OVERALL_TIMEOUT_MS);
+  const deadlineSignal = AbortSignal.timeout(opts.overallTimeoutMs ?? TTS_OVERALL_TIMEOUT_MS);
+  // Audit A20 M75: one holder per call; each attempt leases its key and
+  // releases it right after, so TTS never shares a key with a live call.
+  const holder = `tts-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const keyStore = opts.keyStore ?? defaultTtsKeyStore;
+  outer: for (const model of TTS_MODELS) {
     for (const key of keys) {
+      // Audit A20 M76: never start a new attempt past the deadline.
+      if (Date.now() >= deadline) break outer;
+      // Audit A20 M75: a key leased by another holder (e.g. a live call)
+      // is skipped, not shared.
+      const leased = await keyStore.lease(key, holder).catch(() => false);
+      if (!leased) continue;
       try {
-        const result = await generateTtsAudio(model, key, spoken, voice, fetchImpl);
+        const result = await generateTtsAudio(model, key, spoken, voice, fetchImpl, deadlineSignal);
         await recordKeySuccess('gemini', key).catch(() => undefined);
         return result;
       } catch (err: unknown) {
@@ -251,8 +295,13 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
           }
         }
         // Other 4xx: bad request, not a bad key — move on unrecorded.
+      } finally {
+        await keyStore.release(key, holder).catch(() => undefined);
       }
     }
+  }
+  if (Date.now() >= deadline && !lastError) {
+    throw new TtsUpstreamError(502, 'Gemini TTS timed out (30 s failover deadline).');
   }
   if (lastError && lastError.status === 429) throw lastError;
   // C4: distinct "voice model retired" error — a 404 means the model is
@@ -278,8 +327,35 @@ function asOptionalString(body: Record<string, unknown>, field: string): string 
  * POST /api/voice/speak handler. Auth comes from the /api
  * requireServerAuth mount in server.ts (this module adds none of its
  * own). Never returns key material — only audio bytes + metadata.
+ *
+ * Audit A20 H35: the conversationId is bound to the caller's pairing
+ * exactly like the live path (bindVoiceConversationId) BEFORE any
+ * recordChatTurn — a foreign id is dropped/ignored, never recorded
+ * into. The /api route in server.ts already 403s a foreign id; this
+ * handler-level bind is defence in depth (the handler must stay safe
+ * even if it is ever mounted without that gate).
  */
-export async function handleVoiceSpeak(req: Request, res: Response): Promise<void> {
+export interface VoiceSpeakHandlerDeps {
+  /** Test seam: the caller's owner key (defaults to the pairing on the
+   * request — legacy when there is none). */
+  ownerKey?: string;
+  /** Test seam: per-chat-memory recorder (defaults to recordChatTurn).
+   * Audit A20 H35: the handler passes the caller's owner key as the 3rd
+   * argument so the merge branch's recordChatTurn accepts the turn for a
+   * paired owner (no owner defaults to 'legacy' and is silently refused
+   * for a paired owner's conversation — memory cluster, 42360cc). */
+  recordTurn?: (
+    conversationId: string,
+    turn: { userText: string; assistantText: string },
+    ownerKey?: string,
+  ) => Promise<unknown>;
+}
+
+export async function handleVoiceSpeak(
+  req: Request,
+  res: Response,
+  deps: VoiceSpeakHandlerDeps = {},
+): Promise<void> {
   try {
     const body: unknown = req.body;
     if (!isRecord(body)) {
@@ -305,18 +381,21 @@ export async function handleVoiceSpeak(req: Request, res: Response): Promise<voi
     // no-work voice turn records nothing there unless a summary refresh
     // fires — this second call is what makes the voice turn land in the
     // chat's memory even then. No tools/files are passed, so no work
-    // entry is ever duplicated. M80: the caller's owner key is passed
-    // through, so a foreign conversationId records nothing instead of
-    // writing into another pairing's memory.
+    // entry is ever duplicated.
+    // Audit A20 H35: bind the id to the caller's pairing first — a
+    // foreign id is dropped, never recorded into another pairing's chat.
     if (conversationId && userText) {
-      void recordChatTurn(
-        conversationId,
-        {
+      const ownerKey = deps.ownerKey ?? ownerKeyForPairing(resolvePairingId(req));
+      const bound = bindVoiceConversationId(conversationId, ownerKey);
+      if (bound) {
+        const record = deps.recordTurn ??
+          ((id: string, turn: { userText: string; assistantText: string }, owner?: string) =>
+            recordChatTurn(id, turn, { ownerKey: owner }));
+        void record(bound, {
           userText,
           assistantText: text,
-        },
-        { ownerKey: ownerKeyForPairing(resolvePairingId(req)) },
-      ).catch(() => undefined);
+        }, ownerKey).catch(() => undefined);
+      }
     }
     res.json({
       audio: result.audioBase64,

@@ -21,6 +21,10 @@ export interface SpeakOptions {
 let currentSource: AudioBufferSourceNode | null = null;
 let currentAbort: AbortController | null = null;
 let speaking = false;
+/** Audit A20 M76: overall client-side timeout for the speak fetch — the
+ * server caps its failover at 30 s, so the client must not wait longer
+ * than that for a reply that will never come. */
+export const TTS_FETCH_TIMEOUT_MS = 30_000;
 /** Generation counter: a stale speak's finally must never clear the
  * speaking flag of a newer speak that already started. */
 let speakSeq = 0;
@@ -135,7 +139,9 @@ export async function speakReply(text: string, opts: SpeakOptions = {}): Promise
         ...(opts.conversationId ? { conversationId: opts.conversationId } : {}),
         ...(opts.userText ? { userText: opts.userText } : {}),
       }),
-      signal: abort.signal,
+      // Audit A20 M76: stopSpeaking's abort + the 30 s overall timeout —
+      // whichever fires first ends the fetch.
+      signal: AbortSignal.any([abort.signal, AbortSignal.timeout(TTS_FETCH_TIMEOUT_MS)]),
     });
     const data: unknown = await res.json().catch(() => null);
     if (!res.ok) {
