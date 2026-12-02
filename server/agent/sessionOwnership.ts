@@ -17,9 +17,13 @@
 //   first stranger who guesses the id. A session with no record and no
 //   stored data is unclaimed: first use claims it.
 //
-// Live browser sessions are ephemeral — their owners live in a
-// process-local map (no disk file), with a per-pairing tab cap so one
-// pairing cannot hold all 4 worker contexts (H8).
+// Live browser sessions are ephemeral — their owners live in the
+// process-local map in server/agent/browserWorker.ts (liveSessionOwners
+// + canAccessLiveSession), NOT here: the parallel map that used to live
+// in this file (recordLiveSessionOwner / checkLiveSessionAccess / …)
+// had zero callers and was removed in R2 (S03 L1) so a future fix cannot
+// be wired to the wrong registry. This module owns chat/project session
+// ownership only.
 
 import fs from 'fs';
 import path from 'path';
@@ -204,52 +208,9 @@ export function filterOwnedSessionIds(
 }
 
 // ---------------------------------------------------------------------------
-// Live browser sessions (H8) — process-local owners, no disk file.
+// (Live browser sessions: see the header note — browserWorker.ts owns
+// the live map. Nothing below this line used to live here; the dead
+// recordLiveSessionOwner / liveSessionOwner / checkLiveSessionAccess /
+// liveSessionCountFor / liveSessionCapFor / releaseLiveSession functions
+// and LIVE_SESSIONS_* caps were deleted in R2, S03 L1.)
 // ---------------------------------------------------------------------------
-
-const liveOwners = new Map<string, string>();
-
-/** Max live tabs one non-legacy pairing may hold (worker pool is 4
- * total — one pairing holding all 4 used to lock the owner out). */
-export const LIVE_SESSIONS_PER_PAIRING = 2;
-/** Max live tabs for the legacy/owner pairing (the whole worker pool). */
-export const LIVE_SESSIONS_LEGACY = 4;
-
-export function liveSessionCapFor(ownerKey: string): number {
-  return ownerKey === LEGACY_OWNER ? LIVE_SESSIONS_LEGACY : LIVE_SESSIONS_PER_PAIRING;
-}
-
-export function recordLiveSessionOwner(sessionId: string, ownerKey: string): void {
-  if (sessionId) liveOwners.set(sessionId, ownerKey);
-}
-
-export function liveSessionOwner(sessionId: string): string | null {
-  return liveOwners.get(sessionId) || null;
-}
-
-export function liveSessionCountFor(ownerKey: string): number {
-  let n = 0;
-  for (const owner of liveOwners.values()) {
-    if (owner === ownerKey) n++;
-  }
-  return n;
-}
-
-export function releaseLiveSession(sessionId: string): void {
-  liveOwners.delete(sessionId);
-}
-
-/**
- * True when the caller may drive/watch/close this live session: the
- * session is recorded for them, or it is unrecorded (started before
- * ownership tracking — legacy-only, like pre-existing chat data).
- */
-export function checkLiveSessionAccess(
-  sessionId: string,
-  pairingId: string | null | undefined,
-): boolean {
-  const caller = ownerKeyForPairing(pairingId);
-  const owner = liveSessionOwner(sessionId);
-  if (owner === null) return caller === LEGACY_OWNER;
-  return owner === caller;
-}
