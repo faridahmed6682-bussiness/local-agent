@@ -1,0 +1,26 @@
+// Durable-registry cloud mirror — Round 4 final audit, slice 03
+// (S03 H1/H2: the cookie-store claim, session-owners registry and
+// pairing registry all lived in ephemeral data/ and were wiped on
+// every Render redeploy).
+//
+// A registry's durable home is one Firestore document; its data/
+// file stays as the offline fallback and local mirror. The mirror
+// interface is deliberately tiny and transport-agnostic so tests can
+// inject an in-memory fake (no Firestore, no network) and production
+// wires the real Firestore mirror in durableRegistries.ts.
+//
+// Merge rule (enforced by every registry's hydrate step, not here):
+// the cloud document wins when it is at least as new as the file
+// (updatedAtMs >= file mtime); the file wins ONLY when it is strictly
+// newer — i.e. it holds a write the cloud has not seen yet (a failed
+// cloud save) — and is then pushed UP to the cloud at once. A stale
+// file never silently overrides a Firestore record.
+export interface CloudMirror<T> {
+  /** The cloud record, or null when no record exists / the cloud is
+   * unavailable / the stored shape fails validation. Never throws. */
+  load(): Promise<{ updatedAtMs: number; data: T } | null>;
+  /** Persist a snapshot with its write time. Never throws (a failed
+   * write resolves — the file still holds the snapshot and the next
+   * hydrate adopts it up). */
+  save(data: T, updatedAtMs: number): Promise<void>;
+}
