@@ -1,5 +1,12 @@
 # Fully-auto deploy + multi-user GitHub — design
 
+> STATUS (2026-12-02, M97): HISTORICAL DESIGN RECORD. Features A + B are
+> merged and live; this doc describes the design they were built from, not
+> a living runbook. The runnable test suite is the single command
+> `npm test` (scripts/run-all-tests.mts — every `test-*.ts` + `*-proof.mts`,
+> per-file pass/fail, non-zero exit on failure). Do not follow the Rules
+> below as a workflow — they predate the suite command.
+
 User order 2026-12-01 21:58 ("দুটোই করো"): after one connect, one click + a repo
 name does everything incl. repo creation; repo can differ per chat/project;
 someone else can also connect and use the same system. Branch
@@ -143,10 +150,16 @@ startDeploy(opts: { sessionId?: string; repo: string; branch?: string;
 
 ## Rules for both slices
 
+> HISTORICAL (M97, 2026-12-02): the suite run below used to have no
+> runnable definition — each worker ran an ad-hoc subset, which is how a
+> stale proof (C6) and untested modules (H43/H44) survived a "run the
+> full suite" workflow. The suite is now the single command `npm test`
+> (scripts/run-all-tests.mts); run that and report its count.
+
 - `npm install` first in the slice worktree (stale node_modules fabricates
   tsc errors). `npx tsc --noEmit` exit 0; `npm run build` clean; staged
-  files grep for literal `<redacted>` = 0. Run the full suite, report the
-  count. Commit early and often (daemon restarts kill uncommitted work).
+  files grep for literal `<redacted>` = 0. Run the full suite with
+  `npm test`, report the count. Commit early and often (daemon restarts kill uncommitted work).
 - Never log or return a token value, the Render API key, or a hook URL.
   Never put a secret in a test fixture that could be real.
 - Push the slice branch to origin when done; do NOT merge to main (the
