@@ -671,13 +671,16 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     setSelectedModel?.(modelId);
     setShowModelDropdown(false);
   };
+  // H29: shortLabel is the below-sm button label — the full label wraps
+  // mid-phrase at 360px ("Default (Key" / "Model)"), so the button shows
+  // only the short form there; the dropdown rows keep the full label.
   const MODEL_OPTIONS = [
-    { id: 'Default', label: 'Default (Key Model)', desc: 'Uses each API key’s chosen model' },
-    { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', desc: 'Free tier · ultra-fast & light' },
-    { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', desc: 'Fast coding & UI builds' },
-    { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite', desc: 'Free tier · ≈500 RPD/project' },
-    { id: 'gemini-3.1-pro', label: 'Gemini 3.1 Pro', desc: 'Complex multi-file architecture' },
-    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', desc: 'Flagship deep reasoning' },
+    { id: 'Default', label: 'Default (Key Model)', shortLabel: 'Default', desc: 'Uses each API key’s chosen model' },
+    { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', shortLabel: '3.5 Lite', desc: 'Free tier · ultra-fast & light' },
+    { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', shortLabel: '3.8 Flash', desc: 'Fast coding & UI builds' },
+    { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite', shortLabel: '3.1 Lite', desc: 'Free tier · ≈500 RPD/project' },
+    { id: 'gemini-3.1-pro', label: 'Gemini 3.1 Pro', shortLabel: '3.1 Pro', desc: 'Complex multi-file architecture' },
+    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', shortLabel: 'Hydrogen', desc: 'Flagship deep reasoning' },
   ];
   const PERSONA_OPTIONS = [
     { id: '', label: 'Default Senior Engineer' },
@@ -1607,7 +1610,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
             {/* Input Card Container matching screenshot */}
             <div className="px-4 py-3 bg-[#131314] flex-shrink-0">
-              <div className="max-w-2xl xl:max-w-4xl mx-auto bg-[#1e2024] border border-slate-700/60 rounded-3xl p-3 shadow-2xl flex flex-col gap-2">
+              {/* H29: the card is the dropdown's anchor (relative) — the
+                  old button-anchored dropdown fit by only ~6px at 360px. */}
+              <div className="max-w-2xl xl:max-w-4xl mx-auto bg-[#1e2024] border border-slate-700/60 rounded-3xl p-2.5 sm:p-3 shadow-2xl flex flex-col gap-2 relative">
                 <textarea
                   ref={chatInputRef}
                   value={input}
@@ -1647,7 +1652,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                           setShowModelDropdown(false);
                         }}
                         className={cn(
-                          "flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-colors cursor-pointer",
+                          // H29: icon-only below sm (label already hidden) —
+                          // px-1.5 keeps the left group inside 304px at 360px.
+                          "flex items-center gap-1.5 px-1.5 sm:px-2.5 py-1 rounded-full text-xs font-medium border transition-colors cursor-pointer",
                           hasActiveSystemConfig
                             ? "bg-indigo-500/20 border-indigo-500/40 text-indigo-300"
                             : "bg-[#27282d] hover:bg-[#2f3137] border-slate-700/80 text-slate-300"
@@ -1727,7 +1734,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                         type="button"
                         onClick={() => { setMultiAgent(!multiAgent); onToggleTeamPanel?.(); }}
                         className={cn(
-                          "flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-colors cursor-pointer",
+                          // H29: icon-only below sm — px-1.5 like Persona.
+                          "flex items-center gap-1.5 px-1.5 sm:px-2.5 py-1 rounded-full text-xs font-medium border transition-colors cursor-pointer",
                           multiAgent
                             ? "bg-violet-500/20 border-violet-500/40 text-violet-300"
                             : "bg-[#27282d] hover:bg-[#2f3137] border-slate-700/80 text-slate-400"
@@ -1741,17 +1749,27 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2">
-                    {/* Center: Multi-Model Selector dropdown */}
-                    <div className="relative">
+                  {/* H29: gap-1 below sm — 6px saved toward the 304px budget. */}
+                  <div className="flex items-center gap-1 sm:gap-2">
+                    {/* Center: Multi-Model Selector dropdown — anchored to
+                        the input CARD (relative), not the button, so its
+                        right-0 edge is the card's edge and the 240px menu
+                        always fits at 360px. */}
+                    <div>
                       <button
                         onClick={() => {
                           setShowModelDropdown(!showModelDropdown);
                           setShowPersonaPopover(false);
                         }}
-                        className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#27282d] hover:bg-[#2f3137] text-slate-200 text-xs font-medium border border-slate-700/80 transition-colors cursor-pointer"
+                        // H29: px-2 below sm + short label — the full
+                        // "Default (Key Model)" label is ~150px; "Default" is ~42px.
+                        className="flex items-center gap-1.5 px-2 sm:px-3 py-1 rounded-full bg-[#27282d] hover:bg-[#2f3137] text-slate-200 text-xs font-medium border border-slate-700/80 transition-colors cursor-pointer"
                       >
-                        <span>{MODEL_OPTIONS.find(m => m.id === effectiveModel)?.label || effectiveModel}</span>
+                        {/* H29: short label capped at 56px below sm so the
+                            row budget closes for every model, whatever the
+                            font metrics — full label stays in the dropdown. */}
+                        <span className="sm:hidden truncate max-w-[56px]">{MODEL_OPTIONS.find(m => m.id === effectiveModel)?.shortLabel || effectiveModel}</span>
+                        <span className="hidden sm:inline">{MODEL_OPTIONS.find(m => m.id === effectiveModel)?.label || effectiveModel}</span>
                         <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
                       </button>
 
@@ -1764,7 +1782,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                             aria-label="Close model menu"
                             onClick={() => { setShowModelDropdown(false); }}
                           />
-                          <div className="absolute bottom-full mb-2 right-0 bg-[#1c1d22] border border-slate-700 rounded-xl p-1.5 shadow-2xl z-50 min-w-[240px]">
+                          <div className="absolute bottom-full mb-2 right-0 bg-[#1c1d22] border border-slate-700 rounded-xl p-1.5 shadow-2xl z-50 min-w-[240px] max-w-[calc(100vw-32px)]">
                             {MODEL_OPTIONS.map((m) => (
                               <button
                                 key={m.id}
@@ -1834,7 +1852,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                       onClick={() => { handleSend(); }}
                       disabled={(!isBusy && !liveCallActive && !input.trim()) || cooldown > 0}
                       className={cn(
-                        "w-8 h-8 rounded-full flex items-center justify-center transition-all",
+                        // L79: 40px touch target below sm too (was 32px).
+                        "w-10 h-10 rounded-full flex items-center justify-center transition-all",
                         cooldown > 0
                           ? "bg-slate-800 text-slate-400 cursor-not-allowed"
                           : isBusy || liveCallActive
