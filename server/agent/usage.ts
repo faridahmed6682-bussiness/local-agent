@@ -23,6 +23,7 @@
 
 import fs from 'fs/promises';
 import path from 'path';
+import { getSessionOwner } from './sessionOwnership.ts';
 
 export type CostTier = 0 | 1 | 2;
 
@@ -265,6 +266,10 @@ export const AGENT_USAGE_MAX_TURNS = 200;
 
 export interface PersistedTurnUsage {
   sessionId: string;
+  /** Owner key stamped at persist time (S04 F-06 / S01 M-2, R1): the
+   * pairing that owned the session when the turn ran. Rows written
+   * before stamping have no owner and count as legacy-owned. */
+  owner?: string;
   startedAt: number;
   endedAt: number;
   requests: number;
@@ -345,6 +350,7 @@ export async function persistTurnUsage(sessionId: string, totals: UsageTotals, s
   const now = Date.now();
   persistedTurns.push({
     sessionId,
+    owner: getSessionOwner(sessionId) ?? 'legacy',
     startedAt: startedAt || now,
     endedAt: now,
     requests: totals.requests,
@@ -373,8 +379,12 @@ export async function persistTurnUsage(sessionId: string, totals: UsageTotals, s
 }
 
 /** Everything the Dashboard Usage tab needs: per-agent totals over all
- * stored turns + the per-turn rows (newest first). */
-export async function agentUsageSummary(): Promise<{
+ * stored turns + the per-turn rows (newest first).
+ * S04 F-06 (R1): when an owner key is given, only that pairing's turns
+ * are returned — the old call returned every session's predictable
+ * session_<timestamp> ids to any paired browser. Rows without a stamp
+ * predate stamping and belong to the legacy owner. */
+export async function agentUsageSummary(ownerKey?: string): Promise<{
   turns: PersistedTurnUsage[];
   turnCount: number;
   totalRequests: number;
@@ -383,6 +393,9 @@ export async function agentUsageSummary(): Promise<{
   costUsd: 0;
 }> {
   await loadPersistedTurns();
+  const visible = ownerKey === undefined
+    ? persistedTurns
+    : persistedTurns.filter((t) => (t.owner ?? 'legacy') === ownerKey);
   const byAgent: Record<AgentName, { requests: number; tokens: number }> = {
     planner: { requests: 0, tokens: 0 },
     coder: { requests: 0, tokens: 0 },
@@ -394,7 +407,7 @@ export async function agentUsageSummary(): Promise<{
   };
   let totalRequests = 0;
   let totalTokens = 0;
-  for (const t of persistedTurns) {
+  for (const t of visible) {
     totalRequests += t.requests;
     totalTokens += t.totalTokens;
     for (const s of t.steps) {
@@ -404,8 +417,8 @@ export async function agentUsageSummary(): Promise<{
     }
   }
   return {
-    turns: [...persistedTurns].reverse(),
-    turnCount: persistedTurns.length,
+    turns: [...visible].reverse(),
+    turnCount: visible.length,
     totalRequests,
     totalTokens,
     byAgent,

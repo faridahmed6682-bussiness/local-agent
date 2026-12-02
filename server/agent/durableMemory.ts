@@ -469,17 +469,22 @@ export async function getStatus(ownerKey?: string): Promise<MemoryStatus> {
       // cloud conversations belong to the owner and are only counted
       // for legacy.
       const visibleFacts = await listFacts(owner);
+      // S18-L1 (R1): the owner's Firestore uid is an exact
+      // cross-pairing identifier — it is returned only to the legacy
+      // owner, like the handoff-status fix. A second pairing gets
+      // uidLinked:false / uid:null (its own counts are already the only
+      // counts it sees).
       return {
         mode: 'cloud',
         configured: true,
-        uidLinked: true,
-        uid: cloudUid,
+        uidLinked: owner === 'legacy',
+        uid: owner === 'legacy' ? cloudUid : null,
         counts: { facts: visibleFacts.length, conversations: owner === 'legacy' ? convsSnap.size : 0 },
         lastSyncAtMs,
       };
     } catch {
       // Cloud enabled but unreachable — report local counts, stay usable.
-      return { ...fallback, configured: true, uidLinked: true, uid: cloudUid };
+      return { ...fallback, configured: true, uidLinked: owner === 'legacy', uid: owner === 'legacy' ? cloudUid : null };
     }
   } catch {
     return fallback;
