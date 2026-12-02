@@ -8,10 +8,13 @@
 // routeTurnModel (cheap chain first for non-reasoning turns); the Gemini
 // branch never did. Now, for turnTask === 'chat' with no explicit user
 // pick and routing on, the chain starts with the cheap Gemini models
-// (Flash-Lite first) and Hydrogen sits LAST as a fallback. Coding /
-// planning turns keep Hydrogen first, unchanged; an explicit user pick
-// is always honored; FREE_LLM_API_ROUTING=off preserves the old
-// behaviour (primary first).
+// (Flash-Lite first) and Hydrogen sits LAST as a fallback. A20 H5
+// extends cheap-first to 'coding' turns too (coordinator decision
+// 2026-12-02): the tool loop starts cheap on Gemini exactly as on
+// OpenRouter/Groq; Hydrogen stays for the planning invoker, debugging,
+// review passes, and the parallel coders. Planning turns keep Hydrogen
+// first, unchanged; an explicit user pick is always honored;
+// FREE_LLM_API_ROUTING=off preserves the old behaviour (primary first).
 //
 // orderGeminiChain is the exported pure ordering function; the tests
 // drive it directly with deterministic fixtures (live chain as the real
@@ -83,16 +86,20 @@ check('chat turn cold boot is still cheap-first, Hydrogen last', () => {
   ]);
 });
 
-// 3. Coding turn: Hydrogen first, unchanged (the 16:35 decision —
-//    tool loop cheap applies to the OpenRouter branch; the Gemini
-//    coding loop keeps its Hydrogen-first order per the brief).
-check('coding turn still starts with Hydrogen', () => {
+// 3. Coding turn: cheap first now (A20 H5, coordinator decision
+// 2026-12-02 — the tool loop starts cheap on Gemini exactly as on
+// OpenRouter/Groq; Hydrogen stays for the planning invoker, debugging,
+// review passes, and the parallel coders). Planning keeps Hydrogen
+// first; an explicit pick / routing-off still honours the primary.
+check('coding turn starts cheap, Hydrogen last (A20 H5)', () => {
   const chain = orderGeminiChain({
     turnTask: 'coding', primary: 'gemini-4-hydrogen', explicitPrimary: false,
     live: LIVE_CHAT, cheapGemini: CHEAP_GEMINI, failed: NONE, routingOff: false,
   });
-  assert.strictEqual(chain[0], 'gemini-4-hydrogen');
-  assert.deepStrictEqual(chain, LIVE_CHAT);
+  assert.strictEqual(chain[0], 'gemini-3.5-flash-lite');
+  assert.strictEqual(chain[1], 'gemini-3.1-flash-lite');
+  assert.strictEqual(chain.at(-1), 'gemini-4-hydrogen');
+  assert.strictEqual(chain.filter((m) => m === 'gemini-4-hydrogen').length, 1);
 });
 
 // 4. Planning turn: Hydrogen first, unchanged.
@@ -193,7 +200,8 @@ check('orchestratorTurnTask: plain question is chat', () => {
   assert.strictEqual(orchestratorTurnTask('What is 2+2?'), 'chat');
 });
 
-// 14. A build prompt classifies as 'coding' (so it keeps Hydrogen first).
+// 14. A build prompt classifies as 'coding' (so its Gemini chain is
+// cheap-first with Hydrogen last, per A20 H5).
 check('orchestratorTurnTask: build prompt is coding', () => {
   assert.strictEqual(
     orchestratorTurnTask('Build a small complete landing page for a tea shop in Rangpur'),

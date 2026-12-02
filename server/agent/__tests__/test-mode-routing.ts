@@ -9,7 +9,8 @@
 //   'chat' too — the mode is the budget.
 // - 'coding': 'coding' always, even a casual question.
 // - 'search' / 'image': 'chat' always (image generation is a tool;
-//   describeImage keeps the planning chain — neither is touched here).
+//   describeImage keeps the planning chain for build turns and uses
+//   the cheap browser vision chain for casual image Q&A — A20 M16).
 // - unknown / missing mode: text classification as before.
 // The mode-derived task feeds BOTH the Gemini branch (orderGeminiChain)
 // and the OpenRouter/Groq branch (routeTurnModel taskOverride), and the
@@ -108,13 +109,20 @@ check('general + translation email -> cheap first, Hydrogen last', () => {
   assert.strictEqual(chain[0], 'gemini-3.5-flash-lite');
   assert.strictEqual(chain.at(-1), 'gemini-4-hydrogen');
 });
-check('general + build request -> Hydrogen first', () => {
+// A20 H5 (coordinator decision, 2026-12-02): the tool loop starts
+// CHEAP on Gemini exactly as on OpenRouter/Groq — a build request is
+// still 'coding' (modeTurnTask above), but its Gemini chain is now
+// cheap-first with Hydrogen last. Hydrogen stays for the planning
+// invoker, debugging, review passes, and the parallel coders.
+check('general + build request -> cheap first, Hydrogen last (A20 H5)', () => {
   const chain = geminiChainFor(modeTurnTask('general', 'build a tea shop landing page'));
-  assert.strictEqual(chain[0], 'gemini-4-hydrogen');
+  assert.strictEqual(chain[0], 'gemini-3.5-flash-lite');
+  assert.strictEqual(chain.at(-1), 'gemini-4-hydrogen');
 });
-check('coding mode + casual question -> Hydrogen first', () => {
+check('coding mode + casual question -> cheap first, Hydrogen last (A20 H5)', () => {
   const chain = geminiChainFor(modeTurnTask('coding', 'What is 2+2?'));
-  assert.strictEqual(chain[0], 'gemini-4-hydrogen');
+  assert.strictEqual(chain[0], 'gemini-3.5-flash-lite');
+  assert.strictEqual(chain.at(-1), 'gemini-4-hydrogen');
 });
 check('search mode -> cheap first', () => {
   const chain = geminiChainFor(modeTurnTask('search', 'what is the weather today'));

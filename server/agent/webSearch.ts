@@ -71,6 +71,12 @@ const SNIPPET_MAX = 300;
  * this budget, and the Wikipedia retry is skipped once it is nearly
  * spent. */
 export const SEARCH_BUDGET_MS = 20000;
+/** Minimum time left in the budget to start a leg (A20 M50): a leg
+ * started with ~1 ms remaining cannot usefully complete — it would
+ * either race-timeout or (against a stub/instant responder) return
+ * results after the budget was already spent. Legs are skipped once
+ * the budget is nearly spent, not merely once it hits zero. */
+const MIN_LEG_REMAINING_MS = 100;
 /** Identical-query cache TTL (A20 M53): a repeated question inside a
  * minute reuses the last outcome instead of re-running all legs. */
 const SEARCH_CACHE_TTL_MS = 60000;
@@ -471,7 +477,7 @@ export async function searchWeb(query: string, opts: SearchWebOptions = {}): Pro
     return flagged;
   };
 
-  if (remainingMs() > 0) {
+  if (remainingMs() >= MIN_LEG_REMAINING_MS) {
     try {
       const workerResults = await searchWorker(q, Math.min(raceMs, remainingMs()));
       const kept = dedupeResults(relevantResults(workerResults, q));
@@ -479,7 +485,7 @@ export async function searchWeb(query: string, opts: SearchWebOptions = {}): Pro
     } catch { /* worker leg failed — fall through */ }
   }
 
-  if (remainingMs() > 0) {
+  if (remainingMs() >= MIN_LEG_REMAINING_MS) {
     try {
       const searxngResults = await searchSearxng(q, deadlineMs);
       const kept = dedupeResults(relevantResults(searxngResults, q));
@@ -487,7 +493,7 @@ export async function searchWeb(query: string, opts: SearchWebOptions = {}): Pro
     } catch { /* SearXNG failed — fall through */ }
   }
 
-  if (remainingMs() > 0) {
+  if (remainingMs() >= MIN_LEG_REMAINING_MS) {
     try {
       const ddgResults = await searchDuckDuckGo(q, deadlineMs);
       const kept = dedupeResults(relevantResults(ddgResults, q));
@@ -495,7 +501,7 @@ export async function searchWeb(query: string, opts: SearchWebOptions = {}): Pro
     } catch { /* DDG failed — fall through */ }
   }
 
-  if (remainingMs() > 0) {
+  if (remainingMs() >= MIN_LEG_REMAINING_MS) {
     try {
       const wikiResults = await searchWikipedia(q, deadlineMs);
       const kept = dedupeResults(relevantResults(wikiResults, q));

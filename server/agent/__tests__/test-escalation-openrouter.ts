@@ -12,7 +12,9 @@
 //   after the tool result is recorded; the outer key loop catches it and
 //   rotates to an OpenRouter key with the parked model. An OpenRouter id
 //   sent to those endpoints would 404 and the escalation would be lost.
-// - runGeminiAgentLoop has NO equivalent guard (verified) — nothing there.
+// - runGeminiAgentLoop now mirrors the guard (A20 H6 — see
+//   test-a20-routing-search.ts); this file still drives the
+//   OpenAI-compatible loop only.
 // Every check is a NEGATIVE CONTROL — it FAILS on the pre-fix behaviour
 // (any request body naming Hydrogen) and passes only with the fix.
 //
@@ -182,10 +184,10 @@ function assertNoHydrogen(bodies: Array<Record<string, unknown>>, label: string)
 await check('firstCheapOpenRouterFreeModel() is gemma-4-31b-it:free (seeded catalog)', () => {
   assert.strictEqual(firstCheapOpenRouterFreeModel(), GEMMA_FREE);
 });
-await check('firstCheapOpenRouterFreeModel() is gemma on cold boot (empty catalog)', () => {
+await check('firstCheapOpenRouterFreeModel() is null on cold boot (empty catalog) — A20 M17: no unverified hardcoded fallback', () => {
   setCatalogIdsForTests(null);
   try {
-    assert.strictEqual(firstCheapOpenRouterFreeModel(), GEMMA_FREE);
+    assert.strictEqual(firstCheapOpenRouterFreeModel(), null);
   } finally {
     setCatalogIdsForTests([...new Set([...CHEAP_SEED, ...CODING_SEED, ...PLANNING_SEED])]);
   }
