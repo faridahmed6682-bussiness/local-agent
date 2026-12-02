@@ -145,6 +145,10 @@ assert.ok(footer && footer.html.includes('রাত ৮টা'), 'footer hours s
 assert.ok(!SECTION_LIBRARY.some((s: { html: string }) => s.html.includes('সন্ধ্যা ৭টা')), 'no library section still says 7 PM');
 const video = (SECTION_LIBRARY as Array<{ id: string; html: string }>).find((s) => s.id === 'video');
 assert.ok(video && video.html.includes('data-video-id=""'), 'video facade ships with an EMPTY video ID');
+// R1 L7: the description must match the rendered honest-empty state.
+const videoDesc = (video as { description?: string }).description || '';
+assert.ok(!videoDesc.includes('কিছু দেখাবে না'), 'L7 (R1): video description no longer claims the section shows nothing');
+assert.ok(videoDesc.includes('ভিডিও ID এখনো দেওয়া হয়নি'), 'L7 (R1): video description matches the honest-empty note');
 assert.deepEqual(scanForPlaceholderMarkers(THEME_TOGGLE_SNIPPET.js), [], 'theme toggle snippet has no placeholder markers');
 assert.deepEqual(scanForPlaceholderMarkers(VIDEO_FACADE_JS), [], 'video facade JS has no placeholder markers');
 console.log('(a) gallery template wiring + skill + section library: OK');

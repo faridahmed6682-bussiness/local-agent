@@ -192,20 +192,34 @@ var Biz = (function () {
     if (isNaN(d.getTime())) return true;
     return d.getDay() === BIZ_CONFIG.closedWeekday;
   }
+  function slotToMin(slot) {
+    var parts = String(slot || '').split(':');
+    return (parseInt(parts[0], 10) || 0) * 60 + (parseInt(parts[1], 10) || 0);
+  }
   function slotEndTime(slot, durationMin) {
     var parts = String(slot || '').split(':');
     var start = (parseInt(parts[0], 10) || 0) * 60 + (parseInt(parts[1], 10) || 0);
     var end = start + (parseInt(durationMin, 10) || 0);
     return ('0' + Math.floor(end / 60)).slice(-2) + ':' + ('0' + (end % 60)).slice(-2);
   }
+  // R1 H1: a booking occupies the interval [slot, slot + duration) —
+  // a 90-min service at 10:00 runs through 11:30, so 11:00 is NOT a
+  // free start for any service. A stored booking's duration comes
+  // from its service; an unknown service falls back to 60 min (the
+  // old one-slot behaviour).
+  function bookingInterval(b) {
+    var svc = b.serviceId ? serviceById(b.serviceId) : null;
+    var start = slotToMin(b.slot);
+    return { start: start, end: start + (svc ? svc.durationMin : 60) };
+  }
   function slotsFor(dateStr, serviceId) {
     if (!dateStr || !/^\\d{4}-\\d{2}-\\d{2}$/.test(String(dateStr))) return [];
     if (isClosedDay(dateStr)) return [];
-    var taken = {};
-    getBookings().forEach(function (b) {
-      if (b.date === dateStr && b.status !== 'cancelled') taken[b.slot] = true;
-    });
     var svc = serviceId ? serviceById(serviceId) : null;
+    // Without a service the candidate has no duration: a slot is
+    // blocked only when it starts inside another booking's interval
+    // (isSlotTaken with no duration does exactly that point check).
+    var dur = svc ? svc.durationMin : undefined;
     var slots = [];
     for (var h = BIZ_CONFIG.openHour; h < BIZ_CONFIG.closeHour; h++) {
       // H28: a slot is only offered when the service ENDS by closing
@@ -213,13 +227,21 @@ var Biz = (function () {
       // service the full hours are listed, as before.
       if (svc && h + Math.ceil(svc.durationMin / 60) > BIZ_CONFIG.closeHour) continue;
       var slot = ('0' + h).slice(-2) + ':00';
-      if (!taken[slot]) slots.push(slot);
+      if (!isSlotTaken(dateStr, slot, undefined, dur)) slots.push(slot);
     }
     return slots;
   }
-  function isSlotTaken(dateStr, slot, exceptId) {
+  function isSlotTaken(dateStr, slot, exceptId, durationMin) {
+    var start = slotToMin(slot);
+    var dur = parseInt(durationMin, 10) || 0;
     return getBookings().some(function (b) {
-      return b.date === dateStr && b.slot === slot && b.status !== 'cancelled' && b.id !== exceptId;
+      if (b.date !== dateStr || b.status === 'cancelled' || b.id === exceptId) return false;
+      var iv = bookingInterval(b);
+      // No duration: the candidate is a point — taken when it starts
+      // inside another booking. With one: the intervals must not
+      // intersect ([start, start+dur) vs [b.start, b.end)).
+      if (!dur) return start >= iv.start && start < iv.end;
+      return start < iv.end && iv.start < start + dur;
     });
   }
   function validateBooking(f) {
@@ -291,7 +313,10 @@ var Biz = (function () {
     else if (String(date) < todayIso()) errors.push('আগের তারিখে বুকিং করা যায় না');
     else if (isClosedDay(date)) errors.push('ওই দিন বন্ধ থাকে — অন্য দিন বাছুন');
     else if (!slot) errors.push('সময় বাছুন');
-    else if (!(String(date) === booking.date && String(slot) === booking.slot) && isSlotTaken(date, slot, id)) errors.push('ওই সময়ে স্লট খালি নেই — অন্য সময় বাছুন');
+    // R1 H1: the reschedule must not overlap any OTHER booking's
+    // interval — the booking's own service duration decides how far
+    // past the new slot it runs (isSlotTaken's duration check).
+    else if (!(String(date) === booking.date && String(slot) === booking.slot) && isSlotTaken(date, slot, id, serviceById(booking.serviceId) ? serviceById(booking.serviceId).durationMin : undefined)) errors.push('ওই সময়ে স্লট খালি নেই — অন্য সময় বাছুন');
     else if (serviceById(booking.serviceId) && (parseInt(String(slot).split(':')[0], 10) || 0) + Math.ceil(serviceById(booking.serviceId).durationMin / 60) > BIZ_CONFIG.closeHour) errors.push('ওই সেবা ওই সময়ে শুরু করলে বন্ধের পর শেষ হবে — আরও আগের সময় বাছুন');
     if (errors.length) return { ok: false, errors: errors };
     var list = getBookings();
@@ -375,10 +400,21 @@ var Biz = (function () {
     var v = readStore(adminPassKey());
     return typeof v === 'string' && v.length >= 4;
   }
+  // R1 L5: the stored passcode hash is salted (sha256:<salt>:<hash>) —
+  // two owners choosing the same passcode no longer store the same
+  // value. Legacy unsalted 'sha256:<hash>' values still verify, and
+  // are upgraded to the salted form on the next successful login.
+  function newAdminSalt() {
+    var chars = 'abcdef0123456789';
+    var salt = '';
+    for (var i = 0; i < 16; i++) salt += chars[Math.floor(Math.random() * 16)];
+    return salt;
+  }
   function setAdminPasscode(code) {
     var c = String(code || '');
     if (c.length < 4) return { ok: false, errors: ['পাসকোড কমপক্ষে ৪ অক্ষরের হতে হবে'] };
-    writeStore(adminPassKey(), 'sha256:' + sha256Hex(c));
+    var salt = newAdminSalt();
+    writeStore(adminPassKey(), 'sha256:' + salt + ':' + sha256Hex(salt + ':' + c));
     writeStore(adminFailKey(), { count: 0, lockedUntil: 0 });
     return { ok: true };
   }
@@ -388,11 +424,25 @@ var Biz = (function () {
     var c = String(code || '');
     var ok = false;
     if (typeof stored === 'string' && stored.indexOf('sha256:') === 0) {
-      ok = stored === 'sha256:' + sha256Hex(c);
+      var parts = stored.split(':');
+      if (parts.length === 3 && parts[1]) {
+        // Salted form: sha256:<salt>:<hash>.
+        ok = stored === 'sha256:' + parts[1] + ':' + sha256Hex(parts[1] + ':' + c);
+      } else {
+        // Legacy unsalted form: sha256:<hash> — verify, then upgrade.
+        ok = stored === 'sha256:' + sha256Hex(c);
+        if (ok) {
+          var upSalt = newAdminSalt();
+          writeStore(adminPassKey(), 'sha256:' + upSalt + ':' + sha256Hex(upSalt + ':' + c));
+        }
+      }
     } else {
       // Legacy plaintext value (pre-hash builds): accept once, re-hash.
       ok = stored === c;
-      if (ok) writeStore(adminPassKey(), 'sha256:' + sha256Hex(c));
+      if (ok) {
+        var ptSalt = newAdminSalt();
+        writeStore(adminPassKey(), 'sha256:' + ptSalt + ':' + sha256Hex(ptSalt + ':' + c));
+      }
     }
     if (ok) { writeStore(adminFailKey(), { count: 0, lockedUntil: 0 }); return true; }
     var f = readAdminFails();
@@ -432,7 +482,12 @@ var Biz = (function () {
     var links = shareLinks(url, title);
     if (typeof navigator !== 'undefined' && navigator && navigator.share) {
       try {
-        navigator.share({ title: title, text: text, url: url });
+        // R1 L6: navigator.share() returns a promise — a dismissed
+        // share sheet rejects it, which the try/catch cannot see (it
+        // only catches a synchronous throw). Swallow the rejection;
+        // the share already happened or the user cancelled it.
+        var sharePromise = navigator.share({ title: title, text: text, url: url });
+        if (sharePromise && typeof sharePromise.catch === 'function') sharePromise.catch(function () {});
         return { method: 'webshare', links: links };
       } catch (e) { /* fall through to clipboard */ }
     }
@@ -696,7 +751,7 @@ footer{background:#134e4a;color:#99f6e4;text-align:center;padding:22px;font-size
 @media (max-width:640px){.hero h1{font-size:26px}.grid{grid-template-columns:repeat(auto-fill,minmax(160px,1fr))}.nav{padding:10px 14px}}
 `;
 
-const BIZ_HEAD = (title: string, desc: string): string => `<!DOCTYPE html>
+const BIZ_HEAD = (title: string, desc: string, noindex = false): string => `<!DOCTYPE html>
 <html lang="bn">
 <head>
 <meta charset="UTF-8">
@@ -704,6 +759,7 @@ const BIZ_HEAD = (title: string, desc: string): string => `<!DOCTYPE html>
 <meta name="theme-color" content="#0f766e">
 <title>${title}</title>
 <meta name="description" content="${desc}">
+${noindex ? '<meta name="robots" content="noindex">' : ''}
 <meta property="og:title" content="${title}">
 <meta property="og:description" content="${desc}">
 <meta property="og:type" content="website">
@@ -744,7 +800,7 @@ Biz.renderMap('mapBox'); });
 </script>
 ` + BIZ_FOOTER;
 
-export const BIZ_BOOKING_HTML = BIZ_HEAD('বুকিং করুন — রূপসী বিউটি পার্লার', 'রূপসী বিউটি পার্লারে সেবা বুক করুন: সেবা, তারিখ ও সময় বাছুন — বুকিং এই ডিভাইসেই সংরক্ষিত হয়।') + BIZ_HEADER('booking') + `<div class="wrap">
+export const BIZ_BOOKING_HTML = BIZ_HEAD('বুকিং করুন — রূপসী বিউটি পার্লার', 'রূপসী বিউটি পার্লারে সেবা বুক করুন: সেবা, তারিখ ও সময় বাছুন — বুকিং এই ডিভাইসেই সংরক্ষিত হয়।', true) + BIZ_HEADER('booking') + `<div class="wrap">
 <h1>বুকিং করুন</h1>
 <p class="sub">সেবা, তারিখ ও সময় বাছুন — বুকিং এই ডিভাইসেই সংরক্ষিত হয়, দোকান থেকে ফোনে নিশ্চিত করা হবে।</p>
 <form id="bookingForm" onsubmit="return submitBooking(event)">
@@ -823,7 +879,7 @@ function submitBooking(ev) {
 </script>
 ` + BIZ_FOOTER;
 
-export const BIZ_BOOKING_SUCCESS_HTML = BIZ_HEAD('বুকিং সম্পন্ন হয়েছে — রূপসী বিউটি পার্লার', 'আপনার বুকিংটি সম্পন্ন হয়েছে। বুকিং আইডি ও বিবরণ এখানে দেখুন।') + BIZ_HEADER('booking') + `<div class="wrap">
+export const BIZ_BOOKING_SUCCESS_HTML = BIZ_HEAD('বুকিং সম্পন্ন হয়েছে — রূপসী বিউটি পার্লার', 'আপনার বুকিংটি সম্পন্ন হয়েছে। বুকিং আইডি ও বিবরণ এখানে দেখুন।', true) + BIZ_HEADER('booking') + `<div class="wrap">
 <h1>বুকিং সম্পন্ন হয়েছে</h1>
 <p class="sub">ধন্যবাদ! আপনার বুকিংটি সংরক্ষিত হয়েছে।</p>
 <div class="box"><h2>বুকিংয়ের বিবরণ</h2><div id="bookingDetail"></div></div>
@@ -924,7 +980,7 @@ function submitEnquiry(ev) {
 </script>
 ` + BIZ_FOOTER;
 
-export const BIZ_ADMIN_HTML = BIZ_HEAD('অ্যাডমিন — রূপসী বিউটি পার্লার', 'রূপসী বিউটি পার্লারের অ্যাডমিন পাতা: বুকিং ও জিজ্ঞাসা দেখুন, সম্পন্ন করুন, CSV ডাউনলোড করুন।') + BIZ_HEADER('admin') + `<div class="wrap">
+export const BIZ_ADMIN_HTML = BIZ_HEAD('অ্যাডমিন — রূপসী বিউটি পার্লার', 'রূপসী বিউটি পার্লারের অ্যাডমিন পাতা: বুকিং ও জিজ্ঞাসা দেখুন, সম্পন্ন করুন, CSV ডাউনলোড করুন।', true) + BIZ_HEADER('admin') + `<div class="wrap">
 <h1>অ্যাডমিন</h1>
 <p class="sub">বুকিং ও জিজ্ঞাসা এই ডিভাইসেই সংরক্ষিত থাকে — এই পাতা শুধু এই ডিভাইসে খোলা যায়।</p>
 <div class="box" id="passSetupBox" style="display:none"><h2>পাসকোড সেট করুন</h2>

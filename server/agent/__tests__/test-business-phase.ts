@@ -17,6 +17,7 @@
  * node:assert, temp cwd, stubbed global fetch. Run from the repo root.
  */
 import assert from 'node:assert';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -65,6 +66,9 @@ const skill = getSkillByName('bd-business-frontend');
 assert.ok(skill && skill.name === 'bd-business-frontend', 'bd-business-frontend skill resolves');
 const matched = matchSkillsForPrompt('সেলুনের বুকিং সাইট বানাও');
 assert.ok(matched.some((s: { name: string }) => s.name === 'bd-business-frontend'), 'booking prompt matches the business skill');
+// R1 L4: the skill text must name the hosts the code allowlist accepts.
+assert.ok(skill.instructions.includes('www.google.com/maps/embed'), 'L4 (R1): business skill names the www.google.com embed host');
+assert.ok(!skill.instructions.includes('(google.com/maps/embed'), 'L4 (R1): skill no longer shows a bare-google.com embed URL the code rejects');
 console.log('(a) business template wiring + skill: OK');
 
 // ---------------------------------------------------------------- (b)
@@ -199,7 +203,7 @@ type BizApi = {
   enquiryWhatsAppUrl: (e: { subject: string; name: string; phone: string; message: string }) => string;
   enquiryMailto: (e: { subject: string; name: string; phone: string; message: string }) => string;
   enquiriesToCsv: () => string;
-  slotsFor: (date: string) => string[];
+  slotsFor: (date: string, serviceId?: string) => string[];
   isSlotTaken: (date: string, slot: string, exceptId?: string) => boolean;
   validateBooking: (f: Record<string, unknown>) => string[];
   getBookings: () => Array<{ id: string; date: string; slot: string; status: string }>;
@@ -322,12 +326,41 @@ Biz.markBookingDone(bk1.booking.id);
 assert.equal(Biz.getBooking(bk1.booking.id)?.status, 'done', 'booking marked done');
 assert.ok(Biz.getLastBooking(), 'last booking stored for the confirmation page');
 assert.ok(Biz.bookingsToCsv().includes('BK-'), 'bookings CSV contains the booking id');
+// ---- R1 H1: a multi-hour service blocks the slots it runs through ----
+const h1Day = new Date();
+h1Day.setDate(h1Day.getDate() + 4);
+if (h1Day.getDay() === 5) h1Day.setDate(h1Day.getDate() + 1);
+const h1Iso = isoOf(h1Day);
+const bkLong = Biz.addBooking({ serviceId: 'hair-color', date: h1Iso, slot: '10:00', name: 'লম্বা সেবা', phone: '01712345678' });
+assert.equal(bkLong.ok, true, 'H1: 90-min hair-color books at 10:00');
+assert.equal(Biz.slotsFor(h1Iso, 'facial').includes('11:00'), false, 'H1: 11:00 not offered for facial while 10:00-11:30 is busy');
+assert.equal(Biz.slotsFor(h1Iso, 'haircut').includes('11:00'), false, 'H1: 11:00 not offered for haircut either');
+assert.equal(Biz.slotsFor(h1Iso, 'threading').includes('11:00'), false, 'H1: 11:00 not offered even for a 20-min service');
+assert.equal(Biz.slotsFor(h1Iso).includes('11:00'), false, 'H1: no-service slot list also hides 11:00');
+assert.equal(Biz.slotsFor(h1Iso, 'facial').includes('12:00'), true, 'H1: 12:00 is free again after the 90-min service ends');
+assert.equal(Biz.isSlotTaken(h1Iso, '11:00'), true, 'H1: 11:00 reads as taken');
+assert.equal(Biz.addBooking({ serviceId: 'facial', date: h1Iso, slot: '11:00', name: 'অন্য কেউ', phone: '01812345678' }).ok, false, 'H1: overlapping 11:00 booking rejected');
+const bkNoon = Biz.addBooking({ serviceId: 'facial', date: h1Iso, slot: '12:00', name: 'দুপুর', phone: '01712345678' });
+assert.equal(bkNoon.ok, true, 'H1: facial books at 12:00');
+assert.equal(Biz.rescheduleBooking(bkNoon.booking?.id as string, h1Iso, '11:00').ok, false, 'H1: reschedule into the 90-min service fails');
+assert.equal(Biz.rescheduleBooking(bkNoon.booking?.id as string, h1Iso, '12:00').ok, true, 'H1: reschedule to its own slot still works');
+// A service starting before the next booking must END before it starts.
+const h1Day2 = new Date();
+h1Day2.setDate(h1Day2.getDate() + 6);
+if (h1Day2.getDay() === 5) h1Day2.setDate(h1Day2.getDate() + 1);
+const h1Iso2 = isoOf(h1Day2);
+const bkNoon2 = Biz.addBooking({ serviceId: 'facial', date: h1Iso2, slot: '12:00', name: 'দুপুর', phone: '01712345678' });
+assert.equal(bkNoon2.ok, true, 'H1: facial books at 12:00 on the second day');
+assert.equal(Biz.addBooking({ serviceId: 'hair-color', date: h1Iso2, slot: '11:00', name: 'অন্য কেউ', phone: '01812345678' }).ok, false, 'H1: 90-min at 11:00 would run into the 12:00 booking');
+assert.equal(Biz.addBooking({ serviceId: 'haircut', date: h1Iso2, slot: '11:00', name: 'অন্য কেউ', phone: '01812345678' }).ok, true, 'H1: 45-min at 11:00 ends before 12:00, so it books');
+assert.equal(Biz.rescheduleBooking(bkNoon2.booking?.id as string, h1Iso2, '11:00').ok, false, 'H1: reschedule into the 45-min booking fails');
+assert.equal(Biz.rescheduleBooking(bkNoon2.booking?.id as string, h1Iso2, '10:00').ok, true, 'H1: reschedule to 10:00 works — it ends exactly when the 11:00 booking starts');
 // Reload round-trip for bookings too.
 vm.runInContext(BUSINESS_JS, sandbox);
 const reloadedBiz2 = (sandbox as { Biz?: BizApi }).Biz;
 assert.ok(reloadedBiz2, 'Biz API exposed after reload');
 Biz = reloadedBiz2;
-assert.equal(Biz.getBookings().length, 2, 'bookings survive a script reload');
+assert.equal(Biz.getBookings().length, 6, 'bookings survive a script reload (2 original + 4 R1 H1 bookings)');
 assert.equal(Biz.getEnquiries().length, 1, 'enquiries survive the second reload');
 
 // ---- Admin (D3) ----
@@ -338,6 +371,22 @@ assert.equal(Biz.setAdminPasscode('1234').ok, true, '4-char passcode accepted');
 assert.equal(Biz.isAdminSetup(), true, 'admin is set up after choosing a passcode');
 assert.equal(Biz.checkAdminPasscode('1234'), true, 'correct passcode accepted');
 assert.equal(Biz.checkAdminPasscode('9999'), false, 'wrong passcode rejected');
+// R1 L5: the stored hash is salted — the same passcode stores a
+// different value each time it is set, and still verifies.
+// (The stub stores JSON-stringified values, like localStorage does.)
+const passKey = 'biz-admin-pass-ruposhi-salon-v1';
+const storedOnce = JSON.parse(store.get(passKey) || 'null') as string;
+assert.ok(storedOnce && storedOnce.startsWith('sha256:'), 'passcode stored as a hash');
+assert.equal(storedOnce.split(':').length, 3, 'stored hash carries a salt');
+assert.equal(Biz.setAdminPasscode('1234').ok, true, 'passcode can be set again');
+const storedTwice = JSON.parse(store.get(passKey) || 'null') as string;
+assert.ok(storedTwice && storedTwice !== storedOnce, 'same passcode salts differently on re-set');
+assert.equal(Biz.checkAdminPasscode('1234'), true, 'salted passcode still verifies');
+assert.equal(Biz.checkAdminPasscode('9999'), false, 'wrong passcode still rejected after salting');
+// A legacy unsalted hash still verifies once, then upgrades to salted.
+store.set(passKey, JSON.stringify(`sha256:${createHash('sha256').update('1234').digest('hex')}`));
+assert.equal(Biz.checkAdminPasscode('1234'), true, 'legacy unsalted hash still verifies');
+assert.equal((JSON.parse(store.get(passKey) || 'null') as string).split(':').length, 3, 'legacy hash upgrades to salted on login');
 
 // ---- Map (D4) ----
 assert.equal(Biz.isAllowedMapUrl('https://www.openstreetmap.org/export/embed.html?bbox=1,2,3,4&layer=mapnik'), true, 'OSM embed allowed');

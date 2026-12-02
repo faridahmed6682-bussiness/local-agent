@@ -275,7 +275,9 @@ interface GoogleAIStudioCoderViewProps {
   // Restore a saved checkpoint (C-MED-9): the parent owns messages /
   // currentSessionHtml / modifiedFiles / actionSteps, so it applies the
   // snapshot; this view only loads it from IndexedDB and hands it over.
-  onRestoreCheckpoint?: (checkpoint: Checkpoint) => void;
+  // R1 M5: the parent reports whether the restored HTML actually
+  // reached disk ({written, reason}) so the toast can say so honestly.
+  onRestoreCheckpoint?: (checkpoint: Checkpoint) => Promise<{ written: boolean; reason?: string }> | undefined;
   // Live Browser tab: the live tabs open in the panel (max 4 — the worker
   // pool cap). Empty = no session yet. The active id is the visible tab.
   liveBrowserTabs?: Array<{ id: string; url?: string }>;
@@ -645,6 +647,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   // client-side from that exact URL (qrcode package, no service).
   const [shareOpen, setShareOpen] = useState(false);
   const [shareQrUrl, setShareQrUrl] = useState<string | null>(null);
+  // R1 L1: a failed QR render must say so — without this the panel
+  // showed "QR কোড তৈরি হচ্ছে…" forever after a failure.
+  const [shareQrError, setShareQrError] = useState(false);
   const [shareCopied, setShareCopied] = useState(false);
   const shareUrl = noProjectYet
     ? null
@@ -652,12 +657,13 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   useEffect(() => {
     if (!shareOpen || !shareUrl) {
       setShareQrUrl(null);
+      setShareQrError(false);
       return;
     }
     let cancelled = false;
     QRCode.toDataURL(shareUrl, { width: 200, margin: 1, color: { dark: '#0f172a', light: '#ffffff' } })
-      .then((url) => { if (!cancelled) setShareQrUrl(url); })
-      .catch(() => { if (!cancelled) setShareQrUrl(null); });
+      .then((url) => { if (!cancelled) { setShareQrUrl(url); setShareQrError(false); } })
+      .catch(() => { if (!cancelled) { setShareQrUrl(null); setShareQrError(true); } });
     return () => { cancelled = true; };
   }, [shareOpen, shareUrl]);
 
@@ -1039,14 +1045,24 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     setTimeout(() => { setCheckpointToast(null); }, 3000);
   };
 
+  // A20 H32: the restore toast must come from the disk-write result —
+  // a failed /api/tools/file-write (or a null-HTML restore) must not
+  // toast success while the share/QR link still serves the old build.
+  const historyRestoreToast = (res: { written: boolean; reason?: string } | undefined): string => {
+    if (res && res.written) return '✓ চেকপয়েন্ট ফেরানো হয়েছে';
+    if (res && res.reason === 'no-html') return '⚠ চেকপয়েন্টে HTML নেই — ডিস্কে লেখা হয়নি';
+    if (res && res.reason === 'no-session') return '⚠ চেকপয়েন্টে সেশন নেই — ডিস্কে লেখা হয়নি';
+    return '⚠ ডিস্কে লেখা যায়নি — শেয়ার লিংক পুরনো সংস্করণ দেখাবে';
+  };
+
   // Phase 6 (H2): restore / delete one history entry. Restore reuses
   // the exact same onRestoreCheckpoint path as the single checkpoint.
-  const handleRestoreHistoryEntry = (entry: CheckpointHistoryEntry) => {
+  const handleRestoreHistoryEntry = async (entry: CheckpointHistoryEntry) => {
     if (!currentSessionId || !onRestoreCheckpoint) return;
     // The entry carries everything a Checkpoint needs except `id`
     // (it has sessionId + key instead) — mint the Checkpoint shape.
-    onRestoreCheckpoint({ ...entry, id: entry.sessionId });
-    setCheckpointToast('✓ চেকপয়েন্ট ফেরানো হয়েছে');
+    const res = await onRestoreCheckpoint({ ...entry, id: entry.sessionId });
+    setCheckpointToast(historyRestoreToast(res));
     setTimeout(() => { setCheckpointToast(null); }, 3000);
   };
 
@@ -1064,8 +1080,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         setTimeout(() => { setCheckpointToast(null); }, 3000);
         return;
       }
-      onRestoreCheckpoint(cp);
-      setCheckpointToast("✓ Checkpoint restored");
+      const res = await onRestoreCheckpoint(cp);
+      setCheckpointToast(res && res.written ? '✓ Checkpoint restored' : historyRestoreToast(res));
       setTimeout(() => { setCheckpointToast(null); }, 3000);
     } catch {
       setCheckpointToast("⚠ Checkpoint could not be restored (storage unavailable)");
@@ -2050,9 +2066,12 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 <span className="hidden sm:inline text-xs font-medium text-slate-400 truncate max-w-[150px]">
                   {currentSessionTitle}
                 </span>
-                <span className="hidden md:inline text-xs font-medium text-emerald-400 whitespace-nowrap shrink-0">
-                  {isSandpackActive ? '· React Sandpack' : '· PWA Ready'}
-                </span>
+                {/* R1 L1: no project yet, no readiness claim. */}
+                {!noProjectYet && (
+                  <span className="hidden md:inline text-xs font-medium text-emerald-400 whitespace-nowrap shrink-0">
+                    {isSandpackActive ? '· React Sandpack' : '· PWA Ready'}
+                  </span>
+                )}
               </div>
 
               <div className="flex items-center gap-1.5">
@@ -2244,7 +2263,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   {shareUrl ? (
                     <>
                       <p className="truncate font-mono text-xs text-slate-300 break-all" title={shareUrl}>{shareUrl}</p>
-                      {shareQrUrl ? (
+                      {shareQrError ? (
+                        <p className="my-3 text-center text-xs text-amber-400">QR তৈরি হয়নি — লিংক কপি করুন</p>
+                      ) : shareQrUrl ? (
                         <img
                           src={shareQrUrl}
                           alt={`প্রিভিউ লিংকের QR কোড: ${shareUrl}`}
@@ -2489,7 +2510,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             checkpointHistory={checkpointHistory}
             checkpointHistoryLoading={checkpointHistoryLoading}
             onRefreshCheckpointHistory={() => { if (currentSessionId) void loadCheckpointHistory(currentSessionId); }}
-            onRestoreHistoryEntry={handleRestoreHistoryEntry}
+            onRestoreHistoryEntry={(entry) => { void handleRestoreHistoryEntry(entry); }}
             onDeleteHistoryEntry={(entry) => { void handleDeleteHistoryEntry(entry); }}
           />
         )}

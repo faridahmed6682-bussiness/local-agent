@@ -472,7 +472,7 @@ export const SECTION_LIBRARY: SectionDef[] = [
   {
     id: 'video',
     name: 'ভিডিও (Video facade)',
-    description: 'ভিডিও ফ্যাসাড: প্রথমে শুধু থাম্বনেইল ছবি দেখায় — চাপ দিলেই আসল ভিডিও লোড হয়, তাই পেজ ভারী হয় না। data-video-id খালি থাকলে এই সেকশন কিছু দেখাবে না — সাইটের আসল YouTube ভিডিও ID বসাতে হবে, বানানো ID নয়। iframe-এ title দিতে হবে (অ্যাক্সেসিবিলিটি)।',
+    description: 'ভিডিও ফ্যাসাড: প্রথমে শুধু থাম্বনেইল ছবি দেখায় — চাপ দিলেই আসল ভিডিও লোড হয়, তাই পেজ ভারী হয় না। data-video-id খালি থাকলে থাম্বনেইল আর "ভিডিও ID এখনো দেওয়া হয়নি" লেখাটি দেখাবে, চাপ দিলে কিছু হবে না — সাইটের আসল YouTube ভিডিও ID বসাতে হবে, বানানো ID নয়। iframe-এ title দিতে হবে (অ্যাক্সেসিবিলিটি)।',
     html: `<section class="py-12 px-6 max-w-3xl mx-auto" aria-labelledby="video-title">
 <h2 id="video-title" class="text-2xl font-bold text-center">ভিডিও দেখুন</h2>
 <div class="video-facade mt-6" data-video-id="">

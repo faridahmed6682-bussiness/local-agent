@@ -540,7 +540,9 @@ await check('H32 static: restore writes the HTML to disk before the toast', () =
   assert.ok(body.includes("fetch('/api/tools/file-write'"), 'restore must POST to /api/tools/file-write');
   assert.ok(body.includes('filePath: `projects/${cp.id}/index.html`'), 'restore must write the session index');
   assert.ok(body.includes('content: cp.currentSessionHtml'), 'restore must write the restored HTML');
-  assert.ok(body.includes('cp.currentSessionHtml === null'), 'a null HTML must write nothing');
+  // R1 M5: the falsy guard is the correct code (it covers null) — the
+  // old literal 'cp.currentSessionHtml === null' was test drift.
+  assert.ok(body.includes('!cp.currentSessionHtml'), 'a null/empty HTML must write nothing');
   assert.ok(body.includes('written: false'), 'the caller must learn when nothing was written');
   const viewSrc = readSrc('src/components/GoogleAIStudioCoderView.tsx');
   const restoreAt = viewSrc.indexOf('const handleRestoreHistoryEntry = ');

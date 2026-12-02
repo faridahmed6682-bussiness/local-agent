@@ -399,13 +399,15 @@ footer{background:#881337;color:#fbcfe8;text-align:center;padding:22px;font-size
 <label for="salonPhone">ফোন নম্বর</label><input id="salonPhone" required placeholder="01XXXXXXXXX">
 <label for="salonService">সার্ভিস বেছে নিন</label><select id="salonService"><option>হেয়ার কাট ও স্টাইলিং — ৳৩০০</option><option>মেনিকিউর ও পেডিকিউর — ৳৪০০</option><option>ফেসিয়াল — ৳৮০০</option><option>ব্রাইডাল মেকআপ — ৳৫,০০০</option><option>হেয়ার কালার — ৳১,২০০</option><option>হেয়ার স্পা — ৳৭০০</option></select>
 <label for="salonDate">পছন্দের তারিখ</label><input id="salonDate" type="date" required>
+<p id="bookError" style="color:#b91c1c;font-size:13px;margin-top:4px"></p>
 <button type="submit">বুকিং নিশ্চিত করুন</button>
-</form><div id="done">✅ ধন্যবাদ! আপনার বুকিংটি পেয়েছি — শীঘ্রই ফোনে নিশ্চিত করা হবে।</div></div>
+</form><div id="done">✅ ধন্যবাদ! আপনার বুকিংটি পেয়েছি — শীঘ্রই ফোনে নিশ্চিত করা হবে।</div><div id="bookSend" style="display:none;margin-top:14px"></div></div>
 <p class="hours">🕙 খোলা থাকে: প্রতিদিন সকাল ১০টা — রাত ৮টা (শুক্রবার বন্ধ)<br>📍 জাহাজ কোম্পানি মোড়, রংপুর</p>
 </div>
 <footer>© ২০২৬ রূপসী বিউটি পার্লার • রংপুর</footer>
 <script>
-function bookNow(e){e.preventDefault();document.getElementById('done').style.display='block';e.target.reset();return false;}
+var SALON_WHATSAPP=''; /* মালিকের জন্য: বুকিং WhatsApp-এ পেতে নিজের নম্বর বসান, যেমন '8801712345678' — খালি রাখলে বুকিং শুধু এই ডিভাইসে সংরক্ষিত হবে। */
+function bookNow(e){e.preventDefault();var phone=document.getElementById('salonPhone').value.trim();var err=document.getElementById('bookError');if(!/^01[3-9]\\d{8}$/.test(phone)){if(err)err.textContent='সঠিক মোবাইল নম্বর দিন (01 দিয়ে শুরু, মোট ১১ সংখ্যা)';return false;}if(err)err.textContent='';var b={name:document.getElementById('salonName').value.trim(),phone:phone,service:document.getElementById('salonService').value,date:document.getElementById('salonDate').value,createdAt:new Date().toISOString()};try{var k='salon-bookings-v1';var l=JSON.parse(localStorage.getItem(k)||'[]');if(!Array.isArray(l))l=[];l.push(b);localStorage.setItem(k,JSON.stringify(l));}catch(ex){}var send=document.getElementById('bookSend');if(send){if(SALON_WHATSAPP){var msg='আসসালামু আলাইকুম, আমি বুকিং করতে চাই।\\nনাম: '+b.name+'\\nফোন: '+b.phone+'\\nসার্ভিস: '+b.service+'\\nতারিখ: '+b.date;send.innerHTML='<a href="https://wa.me/'+SALON_WHATSAPP+'?text='+encodeURIComponent(msg)+'" target="_blank" rel="noopener" style="display:block;background:#be185d;color:#fff;text-align:center;padding:12px;border-radius:999px;font-weight:800;text-decoration:none">হোয়াটসঅ্যাপে বুকিং পাঠান</a>';}else{send.innerHTML='<p style="color:#6b7280;font-size:13px;text-align:center">বুকিংটি এই ডিভাইসে সংরক্ষিত হয়েছে — মালিকের WhatsApp নম্বর বসানো হলে এখান থেকে সরাসরি পাঠানো যাবে।</p>';}send.style.display='block';}document.getElementById('done').style.display='block';e.target.reset();return false;}
 </script>
 </body>
 </html>`,
@@ -500,12 +502,14 @@ footer{background:#1e3a8a;color:#bfdbfe;text-align:center;padding:22px;font-size
 <label for="tuitionName">শিক্ষার্থীর নাম</label><input id="tuitionName" required placeholder="শিক্ষার্থীর পুরো নাম">
 <label for="tuitionClass">শ্রেণি</label><select id="tuitionClass"><option>৬ষ্ঠ শ্রেণি</option><option>৭ম শ্রেণি</option><option>৮ম শ্রেণি</option><option>৯ম শ্রেণি</option><option>১০ম শ্রেণি</option><option>একাদশ শ্রেণি</option><option>দ্বাদশ শ্রেণি</option></select>
 <label for="tuitionPhone">অভিভাবকের ফোন</label><input id="tuitionPhone" required placeholder="01XXXXXXXXX">
+<p id="admitError" style="color:#b91c1c;font-size:13px;margin-top:4px"></p>
 <button type="submit">ভর্তির আবেদন জমা দিন</button>
-</form><div id="done">✅ ধন্যবাদ! আপনার আবেদনটি পেয়েছি — ভর্তির বিষয়ে শীঘ্রই ফোন করা হবে।</div></div>
+</form><div id="done">✅ ধন্যবাদ! আপনার আবেদনটি পেয়েছি — ভর্তির বিষয়ে শীঘ্রই ফোন করা হবে।</div><div id="admitSend" style="display:none;margin-top:14px"></div></div>
 </div>
 <footer>© ২০২৬ আলো কোচিং সেন্টার • রংপুর</footer>
 <script>
-function admitNow(e){e.preventDefault();document.getElementById('done').style.display='block';e.target.reset();return false;}
+var TUITION_WHATSAPP=''; /* মালিকের জন্য: ভর্তির আবেদন WhatsApp-এ পেতে নিজের নম্বর বসান, যেমন '8801712345678' — খালি রাখলে আবেদন শুধু এই ডিভাইসে সংরক্ষিত হবে। */
+function admitNow(e){e.preventDefault();var phone=document.getElementById('tuitionPhone').value.trim();var err=document.getElementById('admitError');if(!/^01[3-9]\\d{8}$/.test(phone)){if(err)err.textContent='সঠিক মোবাইল নম্বর দিন (01 দিয়ে শুরু, মোট ১১ সংখ্যা)';return false;}if(err)err.textContent='';var b={name:document.getElementById('tuitionName').value.trim(),cls:document.getElementById('tuitionClass').value,phone:phone,createdAt:new Date().toISOString()};try{var k='tuition-admissions-v1';var l=JSON.parse(localStorage.getItem(k)||'[]');if(!Array.isArray(l))l=[];l.push(b);localStorage.setItem(k,JSON.stringify(l));}catch(ex){}var send=document.getElementById('admitSend');if(send){if(TUITION_WHATSAPP){var msg='আসসালামু আলাইকুম, ভর্তির আবেদন করতে চাই।\\nনাম: '+b.name+'\\nশ্রেণি: '+b.cls+'\\nফোন: '+b.phone;send.innerHTML='<a href="https://wa.me/'+TUITION_WHATSAPP+'?text='+encodeURIComponent(msg)+'" target="_blank" rel="noopener" style="display:block;background:#2563eb;color:#fff;text-align:center;padding:12px;border-radius:999px;font-weight:800;text-decoration:none">হোয়াটসঅ্যাপে আবেদন পাঠান</a>';}else{send.innerHTML='<p style="color:#64748b;font-size:13px;text-align:center">আবেদনটি এই ডিভাইসে সংরক্ষিত হয়েছে — মালিকের WhatsApp নম্বর বসানো হলে এখান থেকে সরাসরি পাঠানো যাবে।</p>';}send.style.display='block';}document.getElementById('done').style.display='block';e.target.reset();return false;}
 </script>
 </body>
 </html>`,
@@ -727,7 +731,7 @@ footer{padding:26px;color:#9f1239;font-size:14px}
 <label for="rsvpName">আপনার নাম</label><input id="rsvpName" required placeholder="আপনার নাম">
 <label for="rsvpGuests">কতজন আসবেন?</label><select id="rsvpGuests"><option>১ জন</option><option>২ জন</option><option>৩ জন</option><option>৪+ জন</option></select>
 <button type="submit">উপস্থিতি নিশ্চিত করুন</button>
-</form><div id="done">❤️ ধন্যবাদ! আপনার উপস্থিতির অপেক্ষায় থাকব।</div></div>
+</form><div id="done">❤️ ধন্যবাদ! আপনার উপস্থিতির অপেক্ষায় থাকব।</div><div id="rsvpSend" style="display:none;margin-top:14px"></div></div>
 </div>
 <footer>(দুই পরিবারের নাম বসান) • রংপুর, বাংলাদেশ</footer>
 <script>
@@ -742,7 +746,8 @@ document.getElementById('m').textContent=Math.floor(diff/60000)%60;
 document.getElementById('s').textContent=Math.floor(diff/1000)%60;
 }
 tick();setInterval(tick,1000);
-function rsvpNow(e){e.preventDefault();document.getElementById('done').style.display='block';e.target.reset();return false;}
+var EVENT_WHATSAPP=''; /* আয়োজকের জন্য: RSVP WhatsApp-এ পেতে নিজের নম্বর বসান, যেমন '8801712345678' — খালি রাখলে উপস্থিতি শুধু এই ডিভাইসে সংরক্ষিত হবে। */
+function rsvpNow(e){e.preventDefault();var b={name:document.getElementById('rsvpName').value.trim(),guests:document.getElementById('rsvpGuests').value,createdAt:new Date().toISOString()};try{var k='event-rsvps-v1';var l=JSON.parse(localStorage.getItem(k)||'[]');if(!Array.isArray(l))l=[];l.push(b);localStorage.setItem(k,JSON.stringify(l));}catch(ex){}var send=document.getElementById('rsvpSend');if(send){if(EVENT_WHATSAPP){var msg='আসসালামু আলাইকুম, বিয়েতে আসছি।\\nনাম: '+b.name+'\\nআসবেন: '+b.guests;send.innerHTML='<a href="https://wa.me/'+EVENT_WHATSAPP+'?text='+encodeURIComponent(msg)+'" target="_blank" rel="noopener" style="display:block;background:#be185d;color:#fff;text-align:center;padding:12px;border-radius:999px;font-weight:800;text-decoration:none">হোয়াটসঅ্যাপে জানান</a>';}else{send.innerHTML='<p style="color:#6b7280;font-size:13px;text-align:center">উপস্থিতিটি এই ডিভাইসে সংরক্ষিত হয়েছে — আয়োজকের WhatsApp নম্বর বসানো হলে এখান থেকে সরাসরি পাঠানো যাবে।</p>';}send.style.display='block';}document.getElementById('done').style.display='block';e.target.reset();return false;}
 </script>
 </body>
 </html>`,
@@ -816,7 +821,6 @@ nav a:hover{background:#9f1239}
 .featured .lead .tag,.tag{display:inline-block;background:#be123c;color:#fff;font-size:11px;font-weight:700;padding:3px 10px;border-radius:999px}
 .featured .lead h2{font-size:26px;line-height:1.35;margin:12px 0 8px;color:#0f172a}
 .featured .lead p{color:#475569;font-size:15px}
-.featured .lead a,.card a{display:inline-block;margin-top:12px;color:#be123c;font-weight:800;font-size:14px}
 .featured .side{display:flex;flex-direction:column;gap:14px}
 .featured .side article{background:#fff;border:1px solid #fed7aa;border-radius:14px;padding:18px}
 .featured .side h3{font-size:16px;line-height:1.4;margin-top:8px;color:#0f172a}
@@ -827,7 +831,6 @@ section h2{font-size:22px;color:#0f172a;margin-bottom:16px;border-bottom:3px sol
 .card{background:#fff;border:1px solid #fed7aa;border-radius:14px;padding:20px}
 .card h3{font-size:17px;line-height:1.45;margin:10px 0 6px;color:#0f172a}
 .card p{color:#475569;font-size:14px}
-.card .meta{font-size:12px;color:#94a3b8;margin-top:10px}
 footer{background:#0f172a;color:#94a3b8;text-align:center;padding:26px;font-size:13px}
 @media(max-width:640px){.featured{grid-template-columns:1fr}.masthead h1{font-size:26px}.featured .lead h2{font-size:21px}}
 </style>
@@ -837,28 +840,28 @@ footer{background:#0f172a;color:#94a3b8;text-align:center;padding:26px;font-size
 <nav><div class="wrap"><a href="#featured">প্রধান</a><a href="#health">স্বাস্থ্য</a><a href="#business">ব্যবসা</a><a href="#food">খাবার</a><a href="#tech">প্রযুক্তি</a><a href="#edu">শিক্ষা</a></div></nav>
 <div class="wrap">
 <div class="featured" id="featured">
-<article class="lead"><span class="tag">স্বাস্থ্য</span><h2>শীতে সুস্থ থাকার ৫টি সহজ উপায়</h2><p>শীত এলেই সর্দি-কাশি বাড়ে। গরম পানি পান, হালকা গরম কাপড়, নিয়মিত হাঁটা, ভিটামিন সি-সমৃদ্ধ খাবার আর পর্যাপ্ত ঘুম — এই পাঁচটি অভ্যাসেই শীতটা অনেক সহজ হয়ে যায়।</p><a href="#health">পুরো লেখা পড়ুন →</a></article>
+<article class="lead"><span class="tag">স্বাস্থ্য</span><h2>শীতে সুস্থ থাকার ৫টি সহজ উপায়</h2><p>শীত এলেই সর্দি-কাশি বাড়ে। গরম পানি পান, হালকা গরম কাপড়, নিয়মিত হাঁটা, ভিটামিন সি-সমৃদ্ধ খাবার আর পর্যাপ্ত ঘুম — এই পাঁচটি অভ্যাসেই শীতটা অনেক সহজ হয়ে যায়।</p></article>
 <div class="side">
 <article><span class="tag">ব্যবসা</span><h3>ছোট ব্যবসায় ডিজিটাল পেমেন্ট: শুরুটা যেভাবে করবেন</h3><p>বিকাশ-নগদে পেমেন্ট নেওয়া এখন দোকানের জন্য প্রায় জরুরি।</p></article>
 <article><span class="tag">খাবার</span><h3>রংপুরের ঐতিহ্যবাহী খাবার: শোলকা আর ডিমের ঝোল</h3><p>শীতের সকালে গরম ভাতের সাথে শোলকার ঝোল — রংপুরের ঘরে ঘরে চেনা স্বাদ।</p></article>
 </div>
 </div>
 <section id="health"><h2>স্বাস্থ্য</h2><div class="grid">
-<div class="card"><span class="tag">স্বাস্থ্য</span><h3>শীতে সুস্থ থাকার ৫টি সহজ উপায়</h3><p>গরম পানি, হালকা গরম কাপড়, নিয়মিত হাঁটা, ভিটামিন সি আর পর্যাপ্ত ঘুম।</p><div class="meta">পড়তে সময় লাগবে ৩ মিনিট</div><a href="#featured">পড়ুন →</a></div>
-<div class="card"><span class="tag">স্বাস্থ্য</span><h3>প্রতিদিন ৩০ মিনিট হাঁটলে শরীরে যা বদলায়</h3><p>হাঁটা সবচেয়ে সহজ ব্যায়াম — হার্ট ভালো থাকে, ঘুম ভালো হয়, মনও হালকা থাকে।</p><div class="meta">পড়তে সময় লাগবে ২ মিনিট</div><a href="#featured">পড়ুন →</a></div>
+<div class="card"><span class="tag">স্বাস্থ্য</span><h3>শীতে সুস্থ থাকার ৫টি সহজ উপায়</h3><p>গরম পানি, হালকা গরম কাপড়, নিয়মিত হাঁটা, ভিটামিন সি আর পর্যাপ্ত ঘুম।</p></div>
+<div class="card"><span class="tag">স্বাস্থ্য</span><h3>প্রতিদিন ৩০ মিনিট হাঁটলে শরীরে যা বদলায়</h3><p>হাঁটা সবচেয়ে সহজ ব্যায়াম — হার্ট ভালো থাকে, ঘুম ভালো হয়, মনও হালকা থাকে।</p></div>
 </div></section>
 <section id="business"><h2>ব্যবসা</h2><div class="grid">
-<div class="card"><span class="tag">ব্যবসা</span><h3>ছোট ব্যবসায় ডিজিটাল পেমেন্ট: শুরুটা যেভাবে করবেন</h3><p>বিকাশ-নগদে পেমেন্ট নেওয়া এখন দোকানের জন্য প্রায় জরুরি — শুরু করুন একটিই নম্বর দিয়ে।</p><div class="meta">পড়তে সময় লাগবে ৪ মিনিট</div><a href="#featured">পড়ুন →</a></div>
-<div class="card"><span class="tag">ব্যবসা</span><h3>দোকানের হিসাব খাতা থেকে ফোনে — সহজ পদ্ধতি</h3><p>প্রতিদিনের বিক্রি আর খরচ ফোনে লিখে রাখলে মাস শেষে হিসাব মেলানো অনেক সহজ হয়।</p><div class="meta">পড়তে সময় লাগবে ৩ মিনিট</div><a href="#featured">পড়ুন →</a></div>
+<div class="card"><span class="tag">ব্যবসা</span><h3>ছোট ব্যবসায় ডিজিটাল পেমেন্ট: শুরুটা যেভাবে করবেন</h3><p>বিকাশ-নগদে পেমেন্ট নেওয়া এখন দোকানের জন্য প্রায় জরুরি — শুরু করুন একটিই নম্বর দিয়ে।</p></div>
+<div class="card"><span class="tag">ব্যবসা</span><h3>দোকানের হিসাব খাতা থেকে ফোনে — সহজ পদ্ধতি</h3><p>প্রতিদিনের বিক্রি আর খরচ ফোনে লিখে রাখলে মাস শেষে হিসাব মেলানো অনেক সহজ হয়।</p></div>
 </div></section>
 <section id="food"><h2>খাবার</h2><div class="grid">
-<div class="card"><span class="tag">খাবার</span><h3>রংপুরের ঐতিহ্যবাহী খাবার: শোলকা আর ডিমের ঝোল</h3><p>শীতের সকালে গরম ভাতের সাথে শোলকার ঝোল — রংপুরের ঘরে ঘরে চেনা স্বাদ।</p><div class="meta">পড়তে সময় লাগবে ২ মিনিট</div><a href="#featured">পড়ুন →</a></div>
+<div class="card"><span class="tag">খাবার</span><h3>রংপুরের ঐতিহ্যবাহী খাবার: শোলকা আর ডিমের ঝোল</h3><p>শীতের সকালে গরম ভাতের সাথে শোলকার ঝোল — রংপুরের ঘরে ঘরে চেনা স্বাদ।</p></div>
 </div></section>
 <section id="tech"><h2>প্রযুক্তি</h2><div class="grid">
-<div class="card"><span class="tag">প্রযুক্তি</span><h3>স্মার্টফোনের ব্যাটারি বেশিক্ষণ ধরে রাখার উপায়</h3><p>স্ক্রিনের উজ্জ্বলতা কমান, অপ্রয়োজনীয় অ্যাপ বন্ধ রাখুন, ব্যাটারি সেভার চালু করুন।</p><div class="meta">পড়তে সময় লাগবে ২ মিনিট</div><a href="#featured">পড়ুন →</a></div>
+<div class="card"><span class="tag">প্রযুক্তি</span><h3>স্মার্টফোনের ব্যাটারি বেশিক্ষণ ধরে রাখার উপায়</h3><p>স্ক্রিনের উজ্জ্বলতা কমান, অপ্রয়োজনীয় অ্যাপ বন্ধ রাখুন, ব্যাটারি সেভার চালু করুন।</p></div>
 </div></section>
 <section id="edu"><h2>শিক্ষা</h2><div class="grid">
-<div class="card"><span class="tag">শিক্ষা</span><h3>বই পড়ার অভ্যাস গড়ার ৭টি উপায়</h3><p>প্রতিদিন মাত্র ১০ পাতা দিয়ে শুরু করুন — ছোট শুরুই টেকসই অভ্যাস গড়ে।</p><div class="meta">পড়তে সময় লাগবে ৩ মিনিট</div><a href="#featured">পড়ুন →</a></div>
+<div class="card"><span class="tag">শিক্ষা</span><h3>বই পড়ার অভ্যাস গড়ার ৭টি উপায়</h3><p>প্রতিদিন মাত্র ১০ পাতা দিয়ে শুরু করুন — ছোট শুরুই টেকসই অভ্যাস গড়ে।</p></div>
 </div></section>
 </div>
 <footer>© ২০২৬ রংপুর বার্তা • রংপুর, বাংলাদেশ</footer>
@@ -1066,16 +1069,19 @@ footer{margin-top:28px;color:#64748b;font-size:13px}
 <div><b id="s">--</b><span>সেকেন্ড</span></div>
 </div>
 <form onsubmit="return notifyMe(event)">
-<input type="email" required placeholder="আপনার ইমেইল ঠিকানা" aria-label="আপনার ইমেইল ঠিকানা">
+<input type="email" id="notifyEmail" required placeholder="আপনার ইমেইল ঠিকানা" aria-label="আপনার ইমেইল ঠিকানা">
 <button type="submit">জানিয়ে দিন 🔔</button>
 </form>
 <div id="done">✅ ধন্যবাদ! লঞ্চের দিন আপনাকেই প্রথম জানানো হবে।</div>
+<div id="notifySend" style="display:none;margin:18px auto 0;max-width:460px"></div>
 <div class="social"><a href="#">ফেসবুক</a><a href="mailto:">ইমেইল</a></div><!-- নিজের আসল ফেসবুক লিংক ও ইমেইল বসান। -->
 <footer>© ২০২৬ সহজ বাজার • রংপুর, বাংলাদেশ</footer>
 </div>
 <script>
-var target=new Date('2026-12-15T10:00:00+06:00').getTime();
+var target=null; /* মালিকের জন্য: লঞ্চের তারিখ ও সময় বসান, যেমন: new Date('2026-12-15T10:00:00+06:00').getTime() — তারিখ না বসালে কাউন্টডাউন '—' দেখাবে। */
+var OWNER_EMAIL=''; /* মালিকের জন্য: নোটিফাই-মি ইমেইলগুলো পেতে নিজের ইমেইল বসান — খালি রাখলে ঠিকানা শুধু এই ডিভাইসে সংরক্ষিত হবে। */
 function tick(){
+if(target===null){document.getElementById('d').textContent='—';document.getElementById('h').textContent='—';document.getElementById('m').textContent='—';document.getElementById('s').textContent='—';return;}
 var diff=target-Date.now();
 if(diff<0){diff=0;}
 document.getElementById('d').textContent=Math.floor(diff/86400000);
@@ -1084,7 +1090,7 @@ document.getElementById('m').textContent=Math.floor(diff/60000)%60;
 document.getElementById('s').textContent=Math.floor(diff/1000)%60;
 }
 tick();setInterval(tick,1000);
-function notifyMe(e){e.preventDefault();document.getElementById('done').style.display='block';e.target.reset();return false;}
+function notifyMe(e){e.preventDefault();var email=document.getElementById('notifyEmail').value.trim();try{var k='coming-soon-notify-v1';var l=JSON.parse(localStorage.getItem(k)||'[]');if(!Array.isArray(l))l=[];l.push({email:email,createdAt:new Date().toISOString()});localStorage.setItem(k,JSON.stringify(l));}catch(ex){}var send=document.getElementById('notifySend');if(send){if(OWNER_EMAIL){send.innerHTML='<a href="mailto:'+OWNER_EMAIL+'?subject='+encodeURIComponent('লঞ্চের খবর জানতে চাই')+'&body='+encodeURIComponent('আমাকে লঞ্চের দিন জানাবেন: '+email)+'" style="display:block;background:#4f46e5;color:#fff;text-align:center;padding:12px;border-radius:999px;font-weight:800;text-decoration:none">ইমেইলে জানান</a>';}else{send.innerHTML='<p style="color:#94a3b8;font-size:13px;text-align:center">ঠিকানাটি এই ডিভাইসে সংরক্ষিত হয়েছে — মালিকের ইমেইল বসানো হলে এখান থেকে সরাসরি পাঠানো যাবে।</p>';}send.style.display='block';}document.getElementById('done').style.display='block';e.target.reset();return false;}
 </script>
 </body>
 </html>`,
