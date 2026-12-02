@@ -252,7 +252,9 @@ await check('C-2 model find_by_name lists project files but no data/ files', asy
 await check('C-2 direct file_grep never returns the planted key value', async () => {
   const r = await tool('file_grep', { query: SECRET_ONLY_KEY });
   const msg = typeof r === 'object' && typeof r.message === 'string' ? r.message : '';
-  assert.ok(!msg.includes(SECRET_ONLY_KEY), `planted key leaked via file_grep: ${msg}`);
+  // The no-match message echoes the query itself, so assert on the
+  // outcome, not on the absence of the query string: no file hit.
+  assert.ok(msg.startsWith('No matches for'), `expected no hits at all, got: ${msg}`);
   assert.ok(!msg.includes('.secrets.json'), `secret file hit via file_grep: ${msg}`);
 });
 
