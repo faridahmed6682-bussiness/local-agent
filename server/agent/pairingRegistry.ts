@@ -88,10 +88,14 @@ export function resetPairingRegistryForTests(): void {
  * mint a fresh id (server.ts clears the cookie first), never revive
  * the revoked one. */
 export function registerPairing(pairingId: string): void {
-  if (!pairingId) return;
+  if (pairingId.length === 0) return;
   const registry = loadRegistry();
-  const existing = registry[pairingId];
-  if (existing) {
+  // Index-signature reads are typed always-defined (no
+  // noUncheckedIndexedAccess), so presence is tested with
+  // hasOwnProperty — the same shape as sessionOwnership.ts — never
+  // with a truthiness check on the read value.
+  if (Object.prototype.hasOwnProperty.call(registry, pairingId)) {
+    const existing = registry[pairingId];
     if (existing.revokedAt) return;
     existing.lastSeenAt = Date.now();
   } else {
@@ -104,11 +108,16 @@ export function registerPairing(pairingId: string): void {
 /** Remove a pairing's record entirely (self unpair cleanup). A revoked
  * entry is NOT removed by this — revocation must stay recorded. */
 export function removePairing(pairingId: string): boolean {
-  if (!pairingId) return false;
+  if (pairingId.length === 0) return false;
   const registry = loadRegistry();
+  if (!Object.prototype.hasOwnProperty.call(registry, pairingId)) return false;
   const existing = registry[pairingId];
-  if (!existing || existing.revokedAt) return false;
-  delete registry[pairingId];
+  if (existing.revokedAt) return false;
+  const rest: Record<string, PairingRecord> = {};
+  for (const [k, v] of Object.entries(registry)) {
+    if (k !== pairingId) rest[k] = v;
+  }
+  registryCache = rest;
   saveRegistry();
   return true;
 }
@@ -117,10 +126,11 @@ export function removePairing(pairingId: string): boolean {
  * the /api middleware keeps refusing it. Returns false when the id
  * is unknown or already revoked. */
 export function revokePairing(pairingId: string): boolean {
-  if (!pairingId) return false;
+  if (pairingId.length === 0) return false;
   const registry = loadRegistry();
+  if (!Object.prototype.hasOwnProperty.call(registry, pairingId)) return false;
   const existing = registry[pairingId];
-  if (!existing || existing.revokedAt) return false;
+  if (existing.revokedAt) return false;
   existing.revokedAt = Date.now();
   saveRegistry();
   return true;
@@ -131,9 +141,10 @@ export function revokePairing(pairingId: string): boolean {
  * are NOT revoked: revocation is an explicit owner act, and legacy
  * browsers carry no pairing id at all. */
 export function isPairingRevoked(pairingId: string | null | undefined): boolean {
-  if (!pairingId) return false;
-  const rec = loadRegistry()[pairingId];
-  return Boolean(rec && rec.revokedAt);
+  if (typeof pairingId !== 'string' || pairingId.length === 0) return false;
+  const registry = loadRegistry();
+  if (!Object.prototype.hasOwnProperty.call(registry, pairingId)) return false;
+  return registry[pairingId].revokedAt !== undefined;
 }
 
 /** Non-revoked pairings for the owner's list (newest first). */

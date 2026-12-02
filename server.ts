@@ -47,9 +47,10 @@ import { createJob, listJobs, getJob, cancelJob, startJobWorker, type Job } from
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion } from './server/agent/usage.ts';
 import { addRouterKey, removeRouterKey, routerKeyStatus, routerKeyCounts } from './server/router/keys.ts';
-import { 
-  handleOrchestratedChat, 
+import {
+  handleOrchestratedChat,
   resolvePendingQuestion,
+  pendingQuestionOwner,
   cancelTurn,
   cancelJobTurn,
   getLastTurnFiles,
@@ -68,11 +69,12 @@ import {
   type OrchestratedChatRequest,
   type OrchestratedChatResponse,
 } from './server/agent/apiOrchestrator.ts';
-import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, canAccessLiveSession, waitForWorkerReady, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES } from './server/agent/browserWorker.ts';
+import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isDownloadNotFoundError, canAccessLiveSession, waitForWorkerReady, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES } from './server/agent/browserWorker.ts';
 import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTranslate.ts';
 import { registerLiveTabs } from './server/agent/liveKeepAlive.ts';
 import { searchWeb } from './server/agent/webSearch.ts';
-import { attachVoiceLive, closeAllVoiceLiveSessions } from './server/agent/voiceLive.ts';
+import { attachVoiceLive, closeAllVoiceLiveSessions, bindVoiceConversationId } from './server/agent/voiceLive.ts';
+import { registerPairing, removePairing, revokePairing, listPairings, isPairingRevoked } from './server/agent/pairingRegistry.ts';
 import { attachLiveScreencast } from './server/agent/liveScreencastProxy.ts';
 import { flushStoreSave } from './server/agent/nexusStore.ts';
 import { handleVoiceSpeak } from './server/agent/voiceTts.ts';
@@ -420,6 +422,25 @@ async function startServer() {
   }
   app.use('/api', requireServerAuth);
 
+  // S18-M4 (R1): a pairing revoked by the owner is refused on every
+  // /api route. /api/auth/* is exempt (a revoked browser must still be
+  // able to re-pair and get a fresh id), as is /api/health. Legacy
+  // browsers carry no pairing id and are unaffected. Note the WS
+  // upgrades (voice live, screencast) authenticate on the server token
+  // only — revocation does not close an already-open WS.
+  app.use('/api', (req, res, next) => {
+    const url = req.originalUrl || '';
+    if (url.startsWith('/api/auth/') || url === '/api/health' || url.startsWith('/api/health?')) {
+      next();
+      return;
+    }
+    if (isPairingRevoked(resolvePairingId(req))) {
+      res.status(403).json({ success: false, error: 'This browser pairing was revoked by the owner. Pair again to continue.' });
+      return;
+    }
+    next();
+  });
+
   // Pair / unpair the browser with the server lock: POST the token once,
   // the server sets the HttpOnly cookie (and the UI stores the token in
   // localStorage for the Authorization header). No auth needed here — this
@@ -430,14 +451,42 @@ async function startServer() {
       return res.status(401).json({ success: false, error: 'Wrong token.', code: SERVER_AUTH_REQUIRED_CODE });
     }
     setServerAuthCookie(res);
+    // S18-M4 (R1): a revoked pairing id must never be revived by
+    // re-pairing — clear the cookie first so a fresh id is minted.
+    if (isPairingRevoked(resolvePairingId(req))) clearPairingIdCookie(res);
     // Multi-user (Feature B): mint (or keep, on re-pair) this browser's
     // pairing id — it selects the browser's own GitHub token slot.
-    setPairingIdCookie(req, res);
+    const pairingId = setPairingIdCookie(req, res);
+    // S18-M4 (R1): record the pairing server-side so the owner can list
+    // and revoke it (best-effort — pairing must never fail on registry IO).
+    try { registerPairing(pairingId); } catch { /* registry write failed — pairing still succeeds */ }
     res.json({ success: true });
   });
-  app.post('/api/auth/unpair', (_req, res) => {
+  app.post('/api/auth/unpair', (req, res) => {
+    // S18-M4 (R1): unpair deletes the pairing's registry record — the id
+    // no longer selects its slots if the cookie is ever replayed. (Its
+    // chats/projects stay owned by the id; re-pairing mints a fresh one.)
+    try { removePairing(resolvePairingId(req) || ''); } catch { /* registry write failed — unpair still succeeds */ }
     clearServerAuthCookie(res);
     clearPairingIdCookie(res);
+    res.json({ success: true });
+  });
+  // S18-M4 (R1): pairing registry for the owner (legacy only — a second
+  // pairing must never learn or revoke other pairings' ids). Client UI
+  // is out of scope for this fix; these endpoints are the server part.
+  app.get('/api/auth/pairings', (req, res) => {
+    if (ownerKeyForPairing(resolvePairingId(req)) !== 'legacy') {
+      return res.status(403).json({ error: 'Pairing management belongs to the owner.' });
+    }
+    res.json({ pairings: listPairings() });
+  });
+  app.post('/api/auth/pairings/:id/revoke', (req, res) => {
+    if (ownerKeyForPairing(resolvePairingId(req)) !== 'legacy') {
+      return res.status(403).json({ error: 'Pairing management belongs to the owner.' });
+    }
+    const id = strVal(req.params.id);
+    if (!id) return res.status(400).json({ error: 'pairing id is required' });
+    if (!revokePairing(id)) return res.status(404).json({ error: 'Pairing not found or already revoked.' });
     res.json({ success: true });
   });
 
@@ -504,6 +553,25 @@ async function startServer() {
   // forbidden files here so neither layer can serve them.
   app.use('/projects', (req, res, next) => {
     if (isForbiddenProjectFile(req.path || '')) {
+      res.status(403).send('Access denied');
+      return;
+    }
+    next();
+  });
+  // S18-H5 / S01 H-1 (R1): the static mount used to serve ANY pairing's
+  // built site to any authenticated browser — the ownership check lived
+  // only on the list/clone/download routes. The first path segment is
+  // the session id; a pairing may only fetch its own sessions' bytes.
+  // Sessions with no record but stored data belong to the legacy owner
+  // (same rule as the download route); a bare /projects request has no
+  // segment and passes through to the fallback handler.
+  app.use('/projects', (req, res, next) => {
+    const segment = (req.path || '').split('/').filter(Boolean)[0];
+    if (!segment) {
+      next();
+      return;
+    }
+    if ((getSessionOwner(segment) ?? 'legacy') !== ownerKeyForPairing(resolvePairingId(req))) {
       res.status(403).send('Access denied');
       return;
     }
@@ -637,6 +705,13 @@ async function startServer() {
     const questionId = body.questionId;
     if (!questionId || typeof questionId !== 'string') {
       return res.status(400).json({ success: false, error: 'questionId is required' });
+    }
+    // S01 M-4 (R1): only the pairing whose turn asked the question may
+    // answer it — a foreign pairing gets 403 and the question stays
+    // pending (it is NOT consumed by the refused attempt).
+    const asker = pendingQuestionOwner(questionId);
+    if (asker !== null && asker !== ownerKeyForPairing(resolvePairingId(req))) {
+      return res.status(403).json({ success: false, error: 'This question belongs to another browser.' });
     }
     const resolved = resolvePendingQuestion(questionId, {
       answers: toStringArrayMap(body.answers),
@@ -833,9 +908,12 @@ async function startServer() {
       // S18-H8: a pairing may only keep alive its own live sessions —
       // foreign ids are dropped, never registered.
       const owner = ownerKeyForPairing(resolvePairingId(req));
-      const ownIds = ids.filter((id) => canAccessLiveSession(id, owner));
-      const count = registerLiveTabs(ownIds);
-      res.json({ success: true, keptAlive: count });
+      const ownIds = [...new Set(ids.filter((id) => canAccessLiveSession(id, owner)))];
+      registerLiveTabs(ownIds);
+      // S03-L2 (R1): keptAlive counts the caller's own tabs, not every
+      // pairing's registered sessions (registerLiveTabs returns the
+      // global registry size).
+      res.json({ success: true, keptAlive: ownIds.length });
     } catch (err: unknown) {
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to register live tab keep-alive') });
     }
@@ -980,6 +1058,12 @@ async function startServer() {
       res.setHeader('Content-Length', String(file.bytes.length));
       res.send(file.bytes);
     } catch (err: unknown) {
+      // S03-M1 (R1): a missing download id is a plain 404, never
+      // sessionGone — the session is alive, only the file is gone.
+      if (isDownloadNotFoundError(err)) {
+        res.status(404).json({ success: false, error: 'Download not found' });
+        return;
+      }
       if (isWorkerSessionGoneError(err)) {
         res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
         return;
@@ -1240,6 +1324,12 @@ async function startServer() {
       }
       let w = DESKTOP_VIEWPORT.width;
       let h = DESKTOP_VIEWPORT.height;
+      // S03-L5 (R1): a half-specified size (width without height or vice
+      // versa) used to fail silently back to desktop — it is a client
+      // error now, not a silent fallback.
+      if ((Number.isFinite(width) && !Number.isFinite(height)) || (!Number.isFinite(width) && Number.isFinite(height))) {
+        return res.status(400).json({ success: false, error: 'Pass width and height together (or use preset "mobile" / "desktop").' });
+      }
       if (Number.isFinite(width) && Number.isFinite(height)) {
         w = Math.trunc(width);
         h = Math.trunc(height);
@@ -1257,6 +1347,12 @@ async function startServer() {
     } catch (err: unknown) {
       if (isWorkerSessionGoneError(err)) {
         res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
+        return;
+      }
+      // S03-L5 (R1): an out-of-range size is the caller's error (400),
+      // not a worker failure (502).
+      if (/Viewport must be/i.test(errMsg(err))) {
+        res.status(400).json({ success: false, error: errMsg(err, 'Failed to change the live browser viewport') });
         return;
       }
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to change the live browser viewport') });
@@ -1366,8 +1462,22 @@ async function startServer() {
   // from the worker becomes a plain "deploy pending" message, not a
   // stack trace. ---------------------------------------------------------
   const googleCookiesPending = 'The browser worker does not support cookie import yet — its deploy is still pending. Try again after the worker redeploys.';
-  app.get('/api/browser/live/google-cookies', toAsyncHandler(async (_req, res) => {
+  // S03-H1 / S01 H-3 (R1): the cookie stores are global on the worker —
+  // the worker applies them to EVERY new live session before navigation.
+  // Only the legacy owner may read/import/clear them: a second pairing
+  // must never import its own cookies into the owner's tabs or delete
+  // the owner's stored sign-in. (Per-pairing worker stores do not
+  // exist yet — this legacy-only gate is the fix until they do.)
+  const forbidNonLegacyCookieStore = (req: Request, res: Response): boolean => {
+    if (ownerKeyForPairing(resolvePairingId(req)) !== 'legacy') {
+      res.status(403).json({ success: false, error: 'Stored sign-in cookies belong to the owner.' });
+      return true;
+    }
+    return false;
+  };
+  app.get('/api/browser/live/google-cookies', toAsyncHandler(async (req, res) => {
     try {
+      if (forbidNonLegacyCookieStore(req, res)) return;
       const status = await getGoogleCookiesStatus();
       res.json({ success: true, stored: status.stored, domains: status.domains, count: status.count });
     } catch (err: unknown) {
@@ -1378,6 +1488,7 @@ async function startServer() {
 
   app.post('/api/browser/live/google-cookies', toAsyncHandler(async (req, res) => {
     try {
+      if (forbidNonLegacyCookieStore(req, res)) return;
       const cookiesText = bodyRecord(req).cookiesText;
       if (!cookiesText || typeof cookiesText !== 'string' || !cookiesText.trim()) {
         return res.status(400).json({ success: false, error: 'Paste or choose a cookies.txt file first.' });
@@ -1394,8 +1505,9 @@ async function startServer() {
     }
   }));
 
-  app.delete('/api/browser/live/google-cookies', toAsyncHandler(async (_req, res) => {
+  app.delete('/api/browser/live/google-cookies', toAsyncHandler(async (req, res) => {
     try {
+      if (forbidNonLegacyCookieStore(req, res)) return;
       await clearGoogleCookies();
       res.json({ success: true, stored: false, domains: [], count: 0 });
     } catch (err: unknown) {
@@ -1413,8 +1525,9 @@ async function startServer() {
   // pending (the site-cookies routes landed in the worker after the
   // Google ones). -------------------------------------------------------
   const siteCookiesPending = 'The browser worker does not support all-sites cookie import yet — its deploy is still pending. Try again after the worker redeploys.';
-  app.get('/api/browser/live/site-cookies', toAsyncHandler(async (_req, res) => {
+  app.get('/api/browser/live/site-cookies', toAsyncHandler(async (req, res) => {
     try {
+      if (forbidNonLegacyCookieStore(req, res)) return;
       const status = await getSiteCookiesStatus();
       res.json({ success: true, stored: status.stored, domains: status.domains, count: status.count });
     } catch (err: unknown) {
@@ -1425,6 +1538,7 @@ async function startServer() {
 
   app.post('/api/browser/live/site-cookies', toAsyncHandler(async (req, res) => {
     try {
+      if (forbidNonLegacyCookieStore(req, res)) return;
       const cookiesText = bodyRecord(req).cookiesText;
       if (!cookiesText || typeof cookiesText !== 'string' || !cookiesText.trim()) {
         return res.status(400).json({ success: false, error: 'Paste or choose a cookies.txt file first.' });
@@ -1441,8 +1555,9 @@ async function startServer() {
     }
   }));
 
-  app.delete('/api/browser/live/site-cookies', toAsyncHandler(async (_req, res) => {
+  app.delete('/api/browser/live/site-cookies', toAsyncHandler(async (req, res) => {
     try {
+      if (forbidNonLegacyCookieStore(req, res)) return;
       await clearSiteCookies();
       res.json({ success: true, stored: false, domains: [], count: 0 });
     } catch (err: unknown) {
@@ -2456,7 +2571,7 @@ service cloud.firestore {
   // Persisted per-turn ledger (data/agent-usage.json). Auth-gated like the
   // other /api/* routes (requireServerAuth is mounted on /api above).
   // Cost is always $0.00 — free tiers only (Gemini + Groq + OpenRouter).
-  app.get('/api/agent-usage', toAsyncHandler(async (_req, res) => { res.json(await agentUsageSummary()); }));
+  app.get('/api/agent-usage', toAsyncHandler(async (req, res) => { res.json(await agentUsageSummary(ownerKeyForPairing(resolvePairingId(req)))); }));
 
   // ---- Memory / chats / projects / backup / lessons ------------------------
   // S18-H3: memory is per-pairing — read/write only the caller's file.
@@ -2656,6 +2771,16 @@ service cloud.firestore {
   // server/agent/voiceTts.ts); auth comes from the /api requireServerAuth
   // mount above, like /api/voice/transcribe.
   app.post('/api/voice/speak', (req, res) => {
+    // S18-M3 (R1): a voice turn records into the named conversation —
+    // a pairing may only record into its own conversations, never
+    // another pairing's chat (and never the shared legacy 'default').
+    const conversationId = bodyRecord(req).conversationId;
+    if (typeof conversationId === 'string' && conversationId.trim()) {
+      if (bindVoiceConversationId(conversationId, ownerKeyForPairing(resolvePairingId(req))) === null) {
+        res.status(403).json({ error: 'That voice conversation belongs to another browser.' });
+        return;
+      }
+    }
     void handleVoiceSpeak(req, res);
   });
 
