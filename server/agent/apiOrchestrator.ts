@@ -4309,11 +4309,6 @@ The server will execute it immediately and send back the result so you can conti
     };
 
     if (nativeDeduped.unique.length > 0) {
-      // A20-M21: a final-round tool call must not execute blind — the
-      // loop exits right after, so its result is discarded. Extend the
-      // budget (one tool round + the summary round, R2 F-02) so the
-      // call's result is actually seen by a model round.
-      if (isFinalRound) maxRounds += 2;
       calledAnyTool = true;
       openAiMessages.push({
         role: 'assistant',
@@ -4376,6 +4371,14 @@ The server will execute it immediately and send back the result so you can conti
         }
       }
       await verifyFinalToolRound(); // R2 F-02: last-round writes are verified here, not only post-loop
+      // A20-M21: a final-round tool call must not execute blind — the
+      // loop exits right after, so its result is never seen by a model
+      // round. Extend the budget (one tool round + the summary round,
+      // R2 F-02) — AFTER the verify hook, and only when the hook did
+      // not already extend it. Extending before the hook moves the
+      // final-round boundary, so the in-loop verification is skipped
+      // and the repair count shifts by one (R2 F-02 spent-budget).
+      if (round === maxRounds - 1) maxRounds += 2;
       recordRoundUsage(); // R1 F-02: meter tool-call rounds before the continue
       syncCheckpoint(); // STEP 15 (a): tool results persist for the next key
       throwPendingOpenRouterEscalation();
@@ -4383,9 +4386,6 @@ The server will execute it immediately and send back the result so you can conti
     }
 
     if (textDeduped.unique.length > 0) {
-      // A20-M21: same final-round extension as the native branch — a
-      // text-embedded call on the final round used to execute blind.
-      if (isFinalRound) maxRounds += 2;
       calledAnyTool = true;
       openAiMessages.push({
         role: 'assistant',
@@ -4430,6 +4430,14 @@ The server will execute it immediately and send back the result so you can conti
           : `[TOOL EXECUTION RESULTS]:\n${JSON.stringify(resultSummaries)}\n\nContinue immediately: implement all requested features directly in workspace files using write_to_file or replace_file_content (never output tool_calls JSON or full code in chat), then verify and summarize.`,
       });
       await verifyFinalToolRound(); // R2 F-02: last-round writes are verified here, not only post-loop
+      // A20-M21: a final-round tool call must not execute blind — the
+      // loop exits right after, so its result is never seen by a model
+      // round. Extend the budget (one tool round + the summary round,
+      // R2 F-02) — AFTER the verify hook, and only when the hook did
+      // not already extend it. Extending before the hook moves the
+      // final-round boundary, so the in-loop verification is skipped
+      // and the repair count shifts by one (R2 F-02 spent-budget).
+      if (round === maxRounds - 1) maxRounds += 2;
       recordRoundUsage(); // R1 F-02: meter tool-call rounds before the continue
       syncCheckpoint(); // STEP 15 (a): tool results persist for the next key
       throwPendingOpenRouterEscalation();
@@ -5152,10 +5160,6 @@ export async function runGeminiAgentLoop(
     };
 
     if (functionCalls.length > 0) {
-      // A20-M21: a final-round tool call must not execute blind — extend
-      // the budget (one tool round + the summary round, R2 F-02) so the
-      // call's result is actually seen by a model round.
-      if (isFinalRound) maxRounds += 2;
       calledAnyTool = true;
       // H35 (round-2): the old pre-scan marked planCompleted for the whole
       // batch when ANY call was a plan tool, and Promise.all ran the batch
@@ -5249,6 +5253,14 @@ export async function runGeminiAgentLoop(
       // part after the functionResponse parts) — overwriting nextPayload
       // would drop results the model still needs.
       const repairBrief = await verifyFinalToolRound();
+      // A20-M21: a final-round tool call must not execute blind — the
+      // loop exits right after, so its result is never seen by a model
+      // round. Extend the budget (one tool round + the summary round,
+      // R2 F-02) — AFTER the verify hook, and only when the hook did
+      // not already extend it. Extending before the hook moves the
+      // final-round boundary, so the in-loop verification is skipped
+      // and the repair count shifts by one (R2 F-02 spent-budget).
+      if (round === maxRounds - 1) maxRounds += 2;
       nextPayload = repairBrief ? [...validResponses, { text: repairBrief }] : validResponses;
       geminiHasProgress = true;
       if (checkpoint) checkpoint.geminiLastToolResults = JSON.stringify(validResponses).slice(0, 1000);
@@ -5259,9 +5271,6 @@ export async function runGeminiAgentLoop(
 
 <<<<<<< HEAD
     if (textDeduped.unique.length > 0) {
-      // A20-M21: same final-round extension as the native branch — a
-      // text-embedded call on the final round used to execute blind.
-      if (isFinalRound) maxRounds += 2;
       calledAnyTool = true;
       const results: Array<{ tool: string; result: unknown }> = [];
       for (const tc of textDeduped.unique) {
@@ -5325,6 +5334,14 @@ export async function runGeminiAgentLoop(
         }
       }
       const repairBrief = await verifyFinalToolRound(); // R2 F-02: last-round writes are verified here, not only post-loop
+      // A20-M21: a final-round tool call must not execute blind — the
+      // loop exits right after, so its result is never seen by a model
+      // round. Extend the budget (one tool round + the summary round,
+      // R2 F-02) — AFTER the verify hook, and only when the hook did
+      // not already extend it. Extending before the hook moves the
+      // final-round boundary, so the in-loop verification is skipped
+      // and the repair count shifts by one (R2 F-02 spent-budget).
+      if (round === maxRounds - 1) maxRounds += 2;
       nextPayload = browserWorkMode
         ? `[TOOL EXECUTION RESULTS]:\n${JSON.stringify(results)}\n\nContinue immediately in the live browser using the browser_* tools (browser_click / browser_type / browser_press_key). Do NOT write any files and do NOT call omo_coordinate.`
         : `[TOOL EXECUTION RESULTS]:\n${JSON.stringify(results)}\n\nContinue immediately using real function calls (write_to_file / replace_file_content) to write all requested code into workspace files. Do NOT output tool_calls JSON in chat.${repairBrief ? `\n\n${repairBrief}` : ''}`;

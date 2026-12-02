@@ -17,7 +17,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { GoogleGenAI, GenerateContentResponse, type SendMessageParameters } from '@google/genai';
-import { asRecordArray, parseJsonObject } from './proof-helpers.ts';
+import { parseJsonObject } from './proof-helpers.ts';
 
 // --- Fake keys (obviously not real) / no keys at all ------------------------
 delete process.env.GEMINI_API_KEY;
@@ -340,17 +340,21 @@ assert.strictEqual(step.completionTokens, 10, `final-round completion tokens mus
 console.log(`(c) OA loop: rounds 0-14 sent ${String(coreToolCount)} tools, final round 15 sent NO tools; (b) ledger step is real usage 200/10, estimated=false`);
 
 // --- (a) OA checkpoint resume: a second drive reuses the messages --------
-const resumeBodies: Array<Record<string, unknown>> = [];
 let resumeFetchCalls = 0;
-globalThis.fetch = (...args: Parameters<typeof fetch>): Promise<Response> => {
-  // Stub ignores the endpoint URL (args[0]): the response is always the canned text round.
-  const init = args[1];
+globalThis.fetch = (): Promise<Response> => {
+  // Stub ignores the endpoint URL: the response is always the canned text round.
   resumeFetchCalls++;
-  resumeBodies.push(parseJsonObject(typeof init?.body === 'string' ? init.body : '{}'));
   return Promise.resolve(new Response(sseTextRound(300), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
 };
+// A20-M24: the resumed drive gets ZERO further rounds — the checkpoint
+// already used the whole 16-round budget, and the old Math.max(1, 0)
+// granted a 17th round on every budget-exhausted resume. The first
+// drive already completed and committed its text, so the resume returns
+// that text with no fetch (a spent budget with no committed text
+// throws the budget-exhausted state instead).
+let oaResumedText = '';
 try {
-  await streamOpenAICompatible(
+  oaResumedText = await streamOpenAICompatible(
     'https://fake-endpoint-step15/v1/chat/completions',
     'fake-key-for-proof',
     'probe-model-step15',
@@ -376,12 +380,12 @@ try {
 // override set for any in-process importer. The reset (and the preview
 // server close) now run in a finally, whatever the assertions do.
 try {
-  assert.strictEqual(resumeFetchCalls, 1, `resumed OA turn gets a 1-round budget (16 already used), got ${String(resumeFetchCalls)} fetches`);
-  const resumeMsgs = asRecordArray(resumeBodies[0].messages);
-  assert.ok(resumeMsgs.length > 10,
-    `resumed OA turn must reuse the accumulated messages, got ${String(resumeMsgs.length)} (a restart would send 2)`);
-  assert.strictEqual(oaCheckpoint.roundsCompleted, 17, 'resumed OA turn shares the round budget (16 + 1)');
-  console.log(`(a) OA checkpoint resume: second drive reused ${String(resumeMsgs.length)} accumulated messages in 1 round (budget 16 + 1 = 17)`);
+  assert.strictEqual(resumeFetchCalls, 0, `resumed OA turn at a spent budget runs zero further rounds, got ${String(resumeFetchCalls)} fetches`);
+  assert.ok(oaResumedText.includes('Final summary text.'), `resumed OA turn must return the first drive's committed text, got: ${oaResumedText.slice(0, 200)}`);
+  assert.strictEqual(oaCheckpoint.roundsCompleted, 16, 'resumed OA turn shares the round budget (16 + 0, no 17th round)');
+  assert.ok(oaCheckpoint.openAiMessages.length > 10,
+    `resumed OA turn must keep the accumulated messages in the checkpoint, got ${String(oaCheckpoint.openAiMessages.length)}`);
+  console.log('(a) OA checkpoint resume: second drive at a spent budget returns the committed text, 0 fetches, rounds stay 16');
 } finally {
   previewServer.close();
   setRouterKnownModelsForTests(null);

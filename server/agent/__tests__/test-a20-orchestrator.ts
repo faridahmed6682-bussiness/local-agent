@@ -640,8 +640,14 @@ await check('L26: model last turn is kept in history, never sent back as the use
     { role: 'user', parts: [{ text: 'build a shop' }] },
     { role: 'model', parts: [{ text: 'Done, here is the site.' }] },
   ]);
-  assert.equal(out.lastMessage, 'Please proceed with the task.');
+  assert.equal(out.lastMessage, 'build a shop', 'newest user turn must become the sent prompt, not the model reply');
   assert.ok(out.history.some((t) => t.role === 'model' && t.parts[0].text.includes('Done, here is the site.')), 'model turn dropped from history');
+});
+await check('L26: no user turn at all falls back to the neutral prompt', () => {
+  const out = prepareGeminiHistoryAndLastMessage([
+    { role: 'model', parts: [{ text: 'Done, here is the site.' }] },
+  ]);
+  assert.equal(out.lastMessage, 'Please proceed with the task.');
 });
 await check('L26 negative: user last turn still becomes lastMessage', () => {
   const out = prepareGeminiHistoryAndLastMessage([
@@ -666,8 +672,9 @@ await check('L27 negative: a complete HTML doc still auto-deploys', async () => 
 });
 await check('L29: system prompt uses one restart_dev_server wording', () => {
   const instruction = getNexusSystemInstruction('general', { sessionId: 'a20-l29' });
-  assert.ok(!instruction.includes('NO dev-server process'), 'contradictory wording still present');
-  assert.ok(instruction.includes('restarts no process'), 'unified wording missing');
+  assert.ok(instruction.includes('NO dev-server process to restart'), 'unified wording missing');
+  assert.ok(instruction.includes('re-fetches the session preview'), 'real re-fetch behaviour missing');
+  assert.ok(!instruction.includes('it restarts no process'), 'contradictory wording still present');
 });
 await check('L30: shell-written bytes count toward the reviewer gate', async () => {
   const sessionId = 'a20-l30';

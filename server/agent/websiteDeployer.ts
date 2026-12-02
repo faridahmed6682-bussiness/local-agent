@@ -352,7 +352,7 @@ Phase 4: Dual Verification Loop
 - If errors occur, diagnose with \`debug_error_analysis\` or sandbox test, fix them surgically, and re-verify (max 2 repair rounds).
 
 Phase 5: Runtime & Dev Server Validation
-- Call \`restart_dev_server\` to re-fetch the session preview after edits; \`server.ts\`/config/dependency changes need a redeploy from \`main\`, not a restart (it restarts no process).
+- Call \`restart_dev_server\` to re-fetch the session preview after edits; \`server.ts\`/config/dependency changes need a redeploy from \`main\`, not a restart (NO dev-server process to restart).
 - Call \`verify_live_preview\` after deploying or updating \`${sessionPreviewTarget}\` to verify HTTP 200 status, HTML/JS syntax, and asset integrity.
 
 Phase 6: Scannable Structured Reporting
@@ -1317,11 +1317,18 @@ export function prepareGeminiHistoryAndLastMessage(messages: unknown[]): Sanitiz
   }
   // A20-L26: if the list ends with a MODEL turn, that model text must
   // never be sent back as the new user instruction (echo / duplicated
-  // response). Keep it in history and use the neutral fallback instead.
+  // response). The new instruction is the newest USER turn instead:
+  // pop it out of the history (it becomes the sent message) and keep
+  // the model turn in history. Only when the window holds no user turn
+  // at all does the neutral fallback apply.
   let lastMessage: string;
   if (lastTurn.role === 'model') {
     rawCleaned.push(lastTurn);
-    lastMessage = 'Please proceed with the task.';
+    let newestUser: { role: 'user' | 'model'; text: string } | undefined;
+    for (let i = rawCleaned.length - 1; i >= 0; i--) {
+      if (rawCleaned[i].role === 'user') { newestUser = rawCleaned[i]; rawCleaned.splice(i, 1); break; }
+    }
+    lastMessage = newestUser ? newestUser.text : 'Please proceed with the task.';
   } else {
     lastMessage = lastTurn.text;
   }

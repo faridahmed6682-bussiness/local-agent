@@ -33,6 +33,9 @@
 // the routes layer maps it to HTTP 503. It does NOT resolve null.
 
 import assert from 'node:assert';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 const failures: string[] = [];
 let checks = 0;
@@ -70,6 +73,13 @@ type HandoffModule = typeof import('../handoff');
 async function main(): Promise<void> {
   delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
   delete process.env.AGENT_FIRESTORE_UID;
+
+  // Isolate the local list: listCloudConversations() merges the local
+  // data/chats/ rows, and scripts/*-proof runs write sessions there
+  // (e.g. step17-proof-*), so [] only holds in a fresh data dir. chdir
+  // BEFORE importing handoff — memory.ts binds DATA_DIR to
+  // process.cwd() at import time.
+  process.chdir(fs.mkdtempSync(path.join(os.tmpdir(), 'test-handoff-')));
 
   let handoff: HandoffModule;
   try {
