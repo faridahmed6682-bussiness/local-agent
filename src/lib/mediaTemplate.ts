@@ -376,7 +376,7 @@ export interface SectionDef {
 /** Reusable front-end sections (Phase 5). The builder composes these
  * into a site instead of inventing one-off markup. Prices, hours and
  * facts below are REAL (salon prices from the business template,
- * 10:00–19:00 hours, Friday closed) — the model adapts them to the
+ * 10:00–20:00 hours, Friday closed (19:00 is the last bookable slot start, not closing) — the model adapts them to the
  * site's own business and must never invent quotes, prices or phone
  * numbers. Testimonials contain NO invented quotes: the pattern says
  * use the owner's real words or omit the section. */
@@ -389,8 +389,8 @@ export const SECTION_LIBRARY: SectionDef[] = [
 <h1 class="text-3xl md:text-4xl font-bold leading-snug">রংপুরের বিশ্বস্ত দোকান — আসল পণ্য, ন্যায্য দাম</h1>
 <p class="mt-4 text-lg text-slate-600">দৈনন্দিন প্রয়োজনীয় পণ্য, হোম ডেলিভারি আর ক্যাশ অন ডেলিভারি — অর্ডার করতে কল বা হোয়াটসঅ্যাপ করুন।</p>
 <div class="mt-6 flex gap-3 justify-center flex-wrap">
-<a href="./shop.html" class="bg-teal-700 text-white px-6 py-3 rounded-full font-bold">দোকান দেখুন</a>
-<a href="./about.html" class="border-2 border-teal-700 text-teal-700 px-6 py-3 rounded-full font-bold">আমাদের সম্পর্কে</a>
+<a href="./index.html" class="bg-teal-700 text-white px-6 py-3 rounded-full font-bold">দোকান দেখুন</a>
+<a href="./index.html" class="border-2 border-teal-700 text-teal-700 px-6 py-3 rounded-full font-bold">আমাদের সম্পর্কে</a>
 </div>
 <img src="https://images.unsplash.com/photo-1506905925346-21bda4d32df4?auto=format&amp;fit=crop&amp;w=1200&amp;h=800&amp;q=80" srcset="https://images.unsplash.com/photo-1506905925346-21bda4d32df4?auto=format&amp;fit=crop&amp;w=400&amp;h=267&amp;q=80 400w, https://images.unsplash.com/photo-1506905925346-21bda4d32df4?auto=format&amp;fit=crop&amp;w=800&amp;h=533&amp;q=80 800w, https://images.unsplash.com/photo-1506905925346-21bda4d32df4?auto=format&amp;fit=crop&amp;w=1200&amp;h=800&amp;q=80 1200w" sizes="(max-width: 600px) 400px, (max-width: 1000px) 800px, 1200px" width="1200" height="800" loading="eager" decoding="async" alt="ভোরের আলোয় মেঘের ওপরে উঁচু পাহাড়ের চূড়া" class="mt-8 w-full max-w-3xl mx-auto rounded-2xl">
 </section>`,
@@ -430,22 +430,22 @@ export const SECTION_LIBRARY: SectionDef[] = [
     html: `<section class="py-12 px-6 max-w-6xl mx-auto" aria-labelledby="pricing-title">
 <h2 id="pricing-title" class="text-2xl font-bold text-center">সেবার দাম</h2>
 <div class="mt-8 grid gap-6 md:grid-cols-3">
-<article class="border rounded-2xl p-6"><h3 class="text-lg font-bold">চুল কাটা</h3><p class="mt-2 text-3xl font-bold">৳৩০০</p><p class="mt-1 text-slate-600">৪৫ মিনিট</p><a href="./booking.html?service=haircut" class="mt-4 inline-block bg-teal-700 text-white px-5 py-2 rounded-full font-bold">বুক করুন</a></article>
-<article class="border rounded-2xl p-6"><h3 class="text-lg font-bold">ফেসিয়াল</h3><p class="mt-2 text-3xl font-bold">৳৮০০</p><p class="mt-1 text-slate-600">৬০ মিনিট</p><a href="./booking.html?service=facial" class="mt-4 inline-block bg-teal-700 text-white px-5 py-2 rounded-full font-bold">বুক করুন</a></article>
-<article class="border rounded-2xl p-6"><h3 class="text-lg font-bold">ব্রাইডাল প্যাকেজ</h3><p class="mt-2 text-3xl font-bold">৳৫০০০</p><p class="mt-1 text-slate-600">১৮০ মিনিট</p><a href="./booking.html?service=bridal" class="mt-4 inline-block bg-teal-700 text-white px-5 py-2 rounded-full font-bold">বুক করুন</a></article>
+<article class="border rounded-2xl p-6"><h3 class="text-lg font-bold">চুল কাটা</h3><p class="mt-2 text-3xl font-bold">৳৩০০</p><p class="mt-1 text-slate-600">৪৫ মিনিট</p><a href="./index.html" class="mt-4 inline-block bg-teal-700 text-white px-5 py-2 rounded-full font-bold">বুক করুন</a></article>
+<article class="border rounded-2xl p-6"><h3 class="text-lg font-bold">ফেসিয়াল</h3><p class="mt-2 text-3xl font-bold">৳৮০০</p><p class="mt-1 text-slate-600">৬০ মিনিট</p><a href="./index.html" class="mt-4 inline-block bg-teal-700 text-white px-5 py-2 rounded-full font-bold">বুক করুন</a></article>
+<article class="border rounded-2xl p-6"><h3 class="text-lg font-bold">ব্রাইডাল প্যাকেজ</h3><p class="mt-2 text-3xl font-bold">৳৫০০০</p><p class="mt-1 text-slate-600">১৮০ মিনিট</p><a href="./index.html" class="mt-4 inline-block bg-teal-700 text-white px-5 py-2 rounded-full font-bold">বুক করুন</a></article>
 </div>
 </section>`,
   },
   {
     id: 'faq',
     name: 'জিজ্ঞাসা (FAQ)',
-    description: 'details/summary দিয়ে বানানো — কোনো জাভাস্ক্রিপ্ট লাগে না, কীবোর্ড দিয়েও খোলা যায়। উত্তরগুলো দোকানের আসল নিয়ম (ডেলিভারি, ক্যাশ অন ডেলিভারি, বিকাশ/নগদ, সময় ১০টা–৭টা, শুক্রবার বন্ধ)।',
+    description: 'details/summary দিয়ে বানানো — কোনো জাভাস্ক্রিপ্ট লাগে না, কীবোর্ড দিয়েও খোলা যায়। উত্তরগুলো দোকানের আসল নিয়ম (ডেলিভারি, ক্যাশ অন ডেলিভারি, বিকাশ/নগদ, সময় ১০টা–৮টা, শুক্রবার বন্ধ)।',
     html: `<section class="py-12 px-6 max-w-3xl mx-auto" aria-labelledby="faq-title">
 <h2 id="faq-title" class="text-2xl font-bold text-center">সচরাচর জিজ্ঞাসা</h2>
 <div class="mt-6 space-y-3">
 <details class="border rounded-xl p-4"><summary class="font-bold cursor-pointer">ডেলিভারি কীভাবে হয়?</summary><p class="mt-2 text-slate-600">অর্ডার দিলে পণ্য আপনার ঠিকানায় পৌঁছে যায়। ডেলিভারির সময় পণ্য হাতে পেয়ে টাকা দিতে পারবেন (ক্যাশ অন ডেলিভারি)।</p></details>
 <details class="border rounded-xl p-4"><summary class="font-bold cursor-pointer">কীভাবে টাকা দেব?</summary><p class="mt-2 text-slate-600">ক্যাশ অন ডেলিভারি, বিকাশ বা নগদ — যেভাবে সুবিধা। অনলাইনে কার্ড পেমেন্ট এখনো চালু হয়নি।</p></details>
-<details class="border rounded-xl p-4"><summary class="font-bold cursor-pointer">দোকান কখন খোলা থাকে?</summary><p class="mt-2 text-slate-600">প্রতিদিন সকাল ১০টা থেকে সন্ধ্যা ৭টা পর্যন্ত। শুক্রবার বন্ধ থাকে।</p></details>
+<details class="border rounded-xl p-4"><summary class="font-bold cursor-pointer">দোকান কখন খোলা থাকে?</summary><p class="mt-2 text-slate-600">প্রতিদিন সকাল ১০টা থেকে রাত ৮টা পর্যন্ত। শুক্রবার বন্ধ থাকে।</p></details>
 </div>
 </section>`,
   },
@@ -454,8 +454,8 @@ export const SECTION_LIBRARY: SectionDef[] = [
     name: 'ফুটার (Footer)',
     description: 'সাইটের শেষ সেকশন: নেভিগেশন, ঠিকানা ও সময়। ফোন নম্বর খালি রাখা হয়েছে — দোকানের মালিকের আসল নম্বর ছাড়া কোনো নম্বর বসাবেন না।',
     html: `<footer class="border-t py-10 px-6 text-center text-slate-600">
-<nav aria-label="ফুটার মেনু" class="flex gap-4 justify-center flex-wrap"><a href="./index.html">হোম</a><a href="./shop.html">দোকান</a><a href="./about.html">সম্পর্কে</a></nav>
-<p class="mt-4">রংপুর — প্রতিদিন সকাল ১০টা থেকে সন্ধ্যা ৭টা (শুক্রবার বন্ধ)</p>
+<nav aria-label="ফুটার মেনু" class="flex gap-4 justify-center flex-wrap"><a href="./index.html">হোম</a><a href="./index.html">দোকান</a><a href="./index.html">সম্পর্কে</a></nav>
+<p class="mt-4">রংপুর — প্রতিদিন সকাল ১০টা থেকে রাত ৮টা (শুক্রবার বন্ধ)</p>
 <p class="mt-1">© মেহেদীর দোকান</p>
 </footer>`,
   },
@@ -466,7 +466,7 @@ export const SECTION_LIBRARY: SectionDef[] = [
     html: `<section class="py-14 px-6 text-center bg-teal-700 text-white">
 <h2 class="text-2xl font-bold">আজই অর্ডার করুন</h2>
 <p class="mt-2 opacity-90">আসল পণ্য, ন্যায্য দাম — ক্যাশ অন ডেলিভারি।</p>
-<a href="./gallery.html" class="mt-6 inline-block bg-white text-teal-800 px-6 py-3 rounded-full font-bold">ছবি দেখে পছন্দ করুন</a>
+<a href="./index.html" class="mt-6 inline-block bg-white text-teal-800 px-6 py-3 rounded-full font-bold">ছবি দেখে পছন্দ করুন</a>
 </section>`,
   },
   {
