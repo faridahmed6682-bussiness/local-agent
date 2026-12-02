@@ -92,7 +92,7 @@ export function sanityCheckPlan(planText: string): PlanSanity {
   }
   // Absolute / traversal paths WITHOUT a file extension (e.g. /etc/passwd)
   // never match the extension regex above — scan for them separately.
-  const unsafeRe = /[`'"\s(]((?:\/[A-Za-z0-9_.\-]+)+|\.\.[A-Za-z0-9_.\-/]*)/g;
+  const unsafeRe = /[`'"\s(]((?:\/[A-Za-z0-9_.-]+)+|\.\.[A-Za-z0-9_./-]*)/g;
   let um: RegExpExecArray | null;
   while ((um = unsafeRe.exec(text))) {
     if (!bad.includes(um[1])) bad.push(um[1]);

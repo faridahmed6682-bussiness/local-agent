@@ -101,12 +101,12 @@ assert.deepEqual(extractPlanFiles('no files here'), [], 'extract on plan text wi
 // --- 5. End-to-end slice handoff through tryRunParallelBuild ------------------
 const execCtx: ToolExecutionContext = { sessionId: 'cp-plan-proof', onAgentStep: () => {} };
 const seenPrompts: string[] = [];
-const stubCoder: CoderFn = async (o) => {
+const stubCoder: CoderFn = (o) => {
   seenPrompts.push(o.user);
   const files = [...o.user.matchAll(/^- (projects\/\S+)$/gm)].map((m) => m[1]);
   const text = files.map((f: string) =>
     `--- FILE: ${f} ---\n/* MARKER-${f} */\n--- END FILE ---`).join('\n');
-  return { text, model: 'stub-model' };
+  return Promise.resolve({ text, model: 'stub-model' });
 };
 const pb = await tryRunParallelBuild({
   planText: PLAN_2_PARTS,

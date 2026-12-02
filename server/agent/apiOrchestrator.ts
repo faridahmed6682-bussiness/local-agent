@@ -3188,10 +3188,14 @@ export async function streamOpenAICompatible(
   // small while a full-page write counts in full.
   let mutatedChars = 0;
   let escalatedToOpenRouter = false;
-  // Slice 8d: true once this turn's coder was escalated to Hydrogen after
+  // Slice 8d: set once this turn's coder was escalated to Hydrogen after
   // a second verify failure — the reviewer pass below must then use the
   // cheap chain head, never the escalated model (reviewer stays cheap).
-  let escalatedToHydrogen = false;
+  // A holder object, not a `let`: the flag is only ever set inside the
+  // applyVerifyEscalation closure, and TS narrows a closure-mutated
+  // `let` to its initializer at later reads (see the NOTE on
+  // failedToolCalls/lastToolFailed below) — a property read is not narrowed.
+  const hydrogenEscalation = { done: false };
   // Parked cross-provider escalation: set by noteToolCall when the guard
   // fires on a key whose provider cannot serve an OpenRouter model id.
   // Thrown (as EscalateToOpenRouterError) at the end of the tool branch —
@@ -3354,7 +3358,7 @@ export async function streamOpenAICompatible(
     const hydrogenHead = codingChain().find((m) => /hydrogen/i.test(m));
     if (trackedKey?.provider === 'freellmapi' && hydrogenHead && targetModel !== hydrogenHead) {
       switchModel(hydrogenHead, 'verify failed twice — escalating coder to Hydrogen');
-      escalatedToHydrogen = true;
+      hydrogenEscalation.done = true;
     } else {
       console.log(`${escalationLogLine(systemOptions.sessionId, repairRounds, decision)} — parked: this key's provider (${trackedKey?.provider ?? 'unknown'}) cannot serve a Gemini model id in this loop; the next fix attempt should use the coding chain`);
       sendEvent({ type: 'action', action: '🔧 Verification failed twice — coder escalation to Hydrogen is due (this key cannot serve it here; the next fix attempt should use the coding model).' });
@@ -4113,7 +4117,7 @@ The server will execute it immediately and send back the result so you can conti
           // never on the escalated model (the turn's endpoint is the
           // FreeLLMAPI router in the escalated case, which serves the
           // bare Gemini cheap id).
-          const reviewerModel = escalatedToHydrogen ? (cheapChain()[0] ?? targetModel) : targetModel;
+          const reviewerModel = hydrogenEscalation.done ? cheapChain()[0] : targetModel;
           const review = await runReviewerPass(endpoint, apiKey, reviewerModel, headers, brief, usageLedger);
           if (teamEnabled) sendEvent({ type: 'agent_status', agent: 'reviewer', status: review.approved ? 'done' : 'failed' });
           // H50: the reviewer itself being unreachable is not a finding —
@@ -4166,7 +4170,7 @@ The server will execute it immediately and send back the result so you can conti
     // Hydrogen-escalated repair also failed, or the escalation is due on
     // the next fix attempt (parked: this key could not serve it here).
     const finalDecision = escalationDecision(repairRounds);
-    const escalationNote = escalatedToHydrogen
+    const escalationNote = hydrogenEscalation.done
       ? ' (including the Hydrogen-escalated repair)'
       : finalDecision.step === 'escalate-hydrogen'
         ? ' — coder escalation to Hydrogen is due on the next fix attempt'

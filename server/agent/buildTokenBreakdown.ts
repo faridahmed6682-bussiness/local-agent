@@ -76,7 +76,7 @@ export function buildTokenBreakdown(totals: UsageTotals): BuildTokenBreakdown {
     for (const a of BREAKDOWN_AGENTS) {
       const pc = totals.byAgentPc?.[a];
       const cached = totals.byAgentCached?.[a] ?? 0;
-      byAgent[a].requests = totals.byAgent[a]?.requests ?? 0;
+      byAgent[a].requests = totals.byAgent[a].requests;
       byAgent[a].promptTokens = pc?.promptTokens ?? 0;
       byAgent[a].completionTokens = pc?.completionTokens ?? 0;
       byAgent[a].cachedTokens = cached;
@@ -85,7 +85,9 @@ export function buildTokenBreakdown(totals: UsageTotals): BuildTokenBreakdown {
     }
   } else {
     for (const s of totals.steps) {
-      const a = (s.agent in byAgent ? s.agent : 'main') as AgentName;
+      // Steps loaded from disk JSON may carry an agent name this version
+      // does not know — fall back to 'main' instead of crashing.
+      const a: AgentName = s.agent in byAgent ? s.agent : 'main';
       byAgent[a].requests += s.requests;
       byAgent[a].promptTokens += s.promptTokens;
       byAgent[a].completionTokens += s.completionTokens;
