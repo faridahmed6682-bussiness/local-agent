@@ -68,7 +68,7 @@ const {
 const { newTurnUsage } = await import('../usage.ts');
 const { checkPerfOfHtml, dirContainsSecret, executeServerTool } = await import('../geminiService.ts');
 const { providerOf } = await import('../modelChain.ts');
-const { BLOG_RSS_XML } = await import('../../../src/lib/blogTemplate.ts');
+const { BLOG_RSS_XML, SEED_POSTS } = await import('../../../src/lib/blogTemplate.ts');
 const { SECTION_LIBRARY } = await import('../../../src/lib/mediaTemplate.ts');
 const geminiServiceSrc = await fs.promises.readFile(path.join(repoRoot, 'server/agent/geminiService.ts'), 'utf-8');
 
@@ -212,8 +212,16 @@ await check('S06 F-07: dead handleServerGeminiChat is gone', () => {
 await check('S06 F-03: shipped feed has no relative item link/guid', () => {
   assert.ok(BLOG_RSS_XML.includes('xml:base="./"'), 'feed must declare xml:base so the channel link resolves');
   assert.ok(BLOG_RSS_XML.includes('<link>./index.html</link>'), 'channel link (required) is kept');
-  assert.ok(!BLOG_RSS_XML.includes('<guid>'), 'shipped feed must not carry a relative guid');
   assert.ok(!BLOG_RSS_XML.includes('./post.html'), 'shipped feed must not carry relative item links');
+});
+await check('S06 R3-F03: shipped feed items carry a stable non-URL guid', () => {
+  // One <guid isPermaLink="false">slug</guid> per seed post — the
+  // dedup key readers need, without inventing an absolute URL.
+  const guids = [...BLOG_RSS_XML.matchAll(/<guid isPermaLink="false">([^<]+)<\/guid>/g)].map((m) => m[1]);
+  assert.equal(guids.length, SEED_POSTS.length, `expected one guid per seed post, got ${String(guids.length)}`);
+  assert.equal(new Set(guids).size, guids.length, 'guids must be unique');
+  for (const p of SEED_POSTS) assert.ok(guids.includes(p.slug), `missing guid for slug ${p.slug}`);
+  assert.ok(!BLOG_RSS_XML.includes('<guid isPermaLink="true"'), 'no guid may claim to be a permalink URL');
 });
 await check('S06 F-05: footer nav has no duplicate-label links', () => {
   const footer = (SECTION_LIBRARY as Array<{ id: string; html: string; description: string }>).find((s) => s.id === 'footer');
