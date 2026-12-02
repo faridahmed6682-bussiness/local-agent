@@ -42,7 +42,7 @@ import { registerPerChatMemoryRoutes } from './server/agent/perChatMemoryRoutes.
 import { registerHandoffRoutes } from './server/agent/handoffRoutes.ts';
 import { createVersion, listVersions, restoreVersion } from './server/agent/versions.ts';
 import { readLessons } from './server/agent/lessons.ts';
-import { ensureSessionAccess, ownerKeyForPairing, getSessionOwner } from './server/agent/sessionOwnership.ts';
+import { ensureSessionAccess, ownerKeyForPairing, getSessionOwner, LEGACY_OWNER } from './server/agent/sessionOwnership.ts';
 import { createJob, listJobs, getJob, cancelJob, startJobWorker, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion } from './server/agent/usage.ts';
@@ -112,19 +112,43 @@ export function isForbiddenProjectFile(requestedFile: string): boolean {
   return false;
 }
 
+/** R1 C-1 (2026-12-02): the data/ stores the R2-C1 list missed. Every
+ * pairing-scoped store lives under data/ — chats, jobs, usage, the
+ * pairing→session registry, the OAuth states, the encrypted Firebase
+ * config + its key file, deploy records, persona. None of these is ever
+ * readable through the generic file tools; the pairing-scoped accessors
+ * (GET /api/chats, /api/memory, /api/jobs, ...) are the only way in.
+ * Matched by exact data/-relative path, so a project file that merely
+ * shares a basename stays readable. */
+const DATA_STORE_REL_PATHS = new Set([
+  'data/session-owners.json',
+  'data/jobs.json',
+  'data/agent-usage.json',
+  'data/firebase-config.enc.json',
+  'data/firebase-enc-key',
+  'data/github-oauth-states.json',
+  'data/deploy-services.json',
+  'data/nexus-store.json',
+  'data/key-state.json',
+  'data/persona.json',
+]);
+
 /** True when a /api/tools/file-read request must be refused: the path
  * holds key/token material. R2-C1 (2026-12-02): file-read checked only
  * path confinement, so any paired caller could read full API-key values
  * (.secrets.json, data/router-keys.json) and the server token itself
  * (data/.server-auth-token). Same deny-list approach as the /projects
- * fix, plus the per-pairing token files. Exported for tests. */
+ * fix, plus the per-pairing token files. R1 C-1: extended with every
+ * data/ store above (the R2 list missed all of them) and the
+ * extension-less firebase-enc-key file. Exported for tests. */
 export function isForbiddenToolFile(relativePath: string): boolean {
   const rel = (relativePath || '').replace(/\\/g, '/');
   const base = rel.split('/').pop() || '';
   if (PROJECT_SECRET_FILE_NAMES.has(base)) return true;
   if (base.endsWith('.pem') || base.endsWith('.key')) return true;
   if (rel === 'data/router-keys.json') return true;
-  if (base.startsWith('github-token') || base === 'github-enc-key') return true;
+  if (DATA_STORE_REL_PATHS.has(rel)) return true;
+  if (base.startsWith('github-token') || base === 'github-enc-key' || base === 'firebase-enc-key') return true;
   return false;
 }
 
@@ -139,6 +163,66 @@ export function isForbiddenToolWritePath(relativePath: string): boolean {
   if (isForbiddenToolFile(rel)) return true;
   if (['server.ts', 'vite.config.ts', 'tsconfig.json'].includes(rel)) return true;
   return false;
+}
+
+/** R1 C-1/C-2 (2026-12-02): ownership-aware readability for the file
+ * tools (file-read, grep, glob). True when `ownerKey` may read `rel`:
+ * - data/chats/<session>.json and .memory.json: only the session's
+ *   owner (a session with stored data but no registry record is the
+ *   legacy owner's — never a stranger's). Reads never claim: an
+ *   unclaimed id counts as legacy-owned, so a second pairing cannot
+ *   read a path into ownership by asking for it.
+ * - data/memory.md: legacy only; data/memory-<pairing>.md: that pairing only.
+ * - every other data/ path: nobody's through these tools (jobs, usage,
+ *   session-owners, tokens, Firebase config — the scoped accessors own them).
+ * - projects/<session>/...: only that session's owner.
+ * - everything else (repo source, docs): readable by any pairing, as
+ *   before — the agent needs its own code, and no pairing data lives there.
+ * Exported for tests. */
+export function isToolPathReadableByOwner(relativePath: string, ownerKey: string): boolean {
+  const rel = (relativePath || '').replace(/\\/g, '/');
+  const chatMatch = rel.match(/^data\/chats\/([^/]+)\.json$/);
+  if (chatMatch) {
+    let sessionId = chatMatch[1];
+    if (sessionId.endsWith('.memory')) sessionId = sessionId.slice(0, -'.memory'.length);
+    return (getSessionOwner(sessionId) ?? 'legacy') === ownerKey;
+  }
+  if (rel === 'data/memory.md') return ownerKey === 'legacy';
+  const memoryMatch = rel.match(/^data\/memory-([A-Za-z0-9_-]+)\.md$/);
+  if (memoryMatch) {
+    if (ownerKey === 'legacy') return false;
+    const safeOwner = ownerKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'other';
+    return memoryMatch[1] === safeOwner;
+  }
+  if (rel === 'data' || rel.startsWith('data/')) return false;
+  const projectMatch = rel.match(/^projects\/([^/]+)(?:\/|$)/);
+  if (projectMatch) {
+    return (getSessionOwner(projectMatch[1]) ?? 'legacy') === ownerKey;
+  }
+  return true;
+}
+
+/** R1 C-3 (2026-12-02): true when the caller is the legacy/owner slot
+ * (no pairing cookie, or a Bearer app client). Shell tools are
+ * owner-only: a second paired browser must never get a shell as the
+ * server user. Exported for tests. */
+export function isLegacyOwnerRequest(req: Request): boolean {
+  return ownerKeyForPairing(resolvePairingId(req)) === LEGACY_OWNER;
+}
+
+/** R1 H-2 (2026-12-02): true when a file-tool WRITE to `rel` must be
+ * refused for this caller because the path belongs to another pairing's
+ * project. Only paths under projects/<session>/ are session-owned; the
+ * repo working area (src/, server/, ...) stays shared, as before.
+ * Writes claim: a genuinely new session id is first-use-claimed for the
+ * caller, exactly like POST /api/gemini/chat — a second pairing can
+ * therefore still start its own new project, but can never touch an
+ * existing session it does not own. */
+function projectSessionWriteDenied(relativePath: string, req: Request): boolean {
+  const rel = (relativePath || '').replace(/\\/g, '/');
+  const m = rel.match(/^projects\/([^/]+)(?:\/|$)/);
+  if (!m) return false;
+  return !ensureSessionAccess(m[1], ownerKeyForPairing(resolvePairingId(req)));
 }
 
 function bodyRecord(req: Request): Record<string, unknown> {
@@ -1760,6 +1844,13 @@ async function startServer() {
       if (isForbiddenToolFile(relativePath)) {
         return res.status(403).json({ error: 'Access denied' });
       }
+      // R1 C-1: the deny-list above stops secret/key files, but every
+      // other pairing's data also lives outside it (chats, memory, jobs,
+      // usage, the ownership registry). A pairing may read only its own
+      // data — everything else goes through the scoped accessors.
+      if (!isToolPathReadableByOwner(relativePath, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ error: 'Access denied' });
+      }
 
       const content = await fs.readFile(absolutePath, 'utf-8');
       res.json({ content });
@@ -1801,6 +1892,19 @@ async function startServer() {
       const relativePath = path.relative(process.cwd(), absolutePath);
       if (relativePath === 'data' || relativePath.startsWith('data/') || isForbiddenToolWritePath(relativePath)) {
         return res.status(403).json({ error: 'Access denied' });
+      }
+      // R1 H-2: a pairing may not overwrite another pairing's project.
+      // The body sessionId is checked too when the target is a project
+      // file — the PWA deploy below writes into that session's project.
+      if (projectSessionWriteDenied(relativePath, req)) {
+        return res.status(403).json({ error: 'This project belongs to another browser.' });
+      }
+      if (
+        relativePath.replace(/\\/g, '/').startsWith('projects/') &&
+        typeof sessionId === 'string' && sessionId &&
+        !ensureSessionAccess(sessionId, ownerKeyForPairing(resolvePairingId(req)))
+      ) {
+        return res.status(403).json({ error: 'This project belongs to another browser.' });
       }
 
       await fs.mkdir(path.dirname(absolutePath), { recursive: true });
@@ -1848,6 +1952,10 @@ async function startServer() {
       if (relativePath === 'data' || relativePath.startsWith('data/') || isForbiddenToolWritePath(relativePath)) {
         return res.status(403).json({ error: 'Access denied' });
       }
+      // R1 H-2: same project-ownership rule as file-write.
+      if (projectSessionWriteDenied(relativePath, req)) {
+        return res.status(403).json({ error: 'This project belongs to another browser.' });
+      }
 
       const content = await fs.readFile(absolutePath, 'utf-8');
       if (!content.includes(oldText)) {
@@ -1871,8 +1979,12 @@ async function startServer() {
     try {
       const pattern = bodyRecord(req).pattern;
       if (!pattern || typeof pattern !== 'string') return res.status(400).json({ error: 'pattern is required' });
-      const { stdout } = await execFilePromise('find', ['.', '-name', pattern, '-not', '-path', '*/node_modules/*', '-not', '-path', '*/.git/*'], { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024 });
-      const files = stdout.split('\n').filter(f => f.trim() !== '').map(f => f.replace('./', ''));
+      const { stdout } = await execFilePromise('find', ['.', '-name', pattern, '-not', '-path', '*/node_modules/*', '-not', '-path', '*/.git/*', '-not', '-path', './data/*'], { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024 });
+      // R1 C-2: never enumerate secret/token filenames or another
+      // pairing's data — filter every hit through the same ownership +
+      // deny-list rules as file-read.
+      const owner = ownerKeyForPairing(resolvePairingId(req));
+      const files = stdout.split('\n').filter(f => f.trim() !== '').map(f => f.replace('./', '')).filter((f) => isToolPathReadableByOwner(f, owner) && !isForbiddenToolFile(f));
       res.json({ files });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });
@@ -1890,13 +2002,32 @@ async function startServer() {
       const pattern = strVal(body.pattern);
       const searchPath = strVal(body.searchPath, '.') || '.';
       if (!pattern) return res.status(400).json({ error: 'pattern is required' });
+      // R1 C-2: the search path itself must stay inside the workspace,
+      // never inside data/ (chats, tokens, jobs of every pairing), and
+      // never inside another pairing's project.
+      const searchAbs = path.resolve(process.cwd(), searchPath);
+      if (!isPathInside(process.cwd(), searchAbs)) {
+        return res.status(403).json({ error: 'Access denied' });
+      }
+      const searchRel = path.relative(process.cwd(), searchAbs).replace(/\\/g, '/');
+      const owner = ownerKeyForPairing(resolvePairingId(req));
+      if (searchRel === 'data' || searchRel.startsWith('data/') || !isToolPathReadableByOwner(searchRel === '' ? '.' : searchRel, owner)) {
+        return res.status(403).json({ error: 'Access denied' });
+      }
       try {
         const { stdout } = await execFilePromise(
           'grep',
-          ['-rnE', pattern, '--exclude-dir=node_modules', '--exclude-dir=.git', '--exclude-dir=dist', '--', searchPath],
+          ['-rnE', pattern, '--exclude-dir=node_modules', '--exclude-dir=.git', '--exclude-dir=dist', '--exclude-dir=data', '--', searchPath],
           { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024 }
         );
-        const matches = stdout.split('\n').filter(f => f.trim() !== '').map(f => f.replace(/^\.\//, '')).slice(0, 100);
+        const matches = stdout.split('\n').filter(f => f.trim() !== '').map(f => f.replace(/^\.\//, '')).slice(0, 100)
+          // R1 C-2: drop any match that landed in a secret file or in
+          // another pairing's data — a grep across '.' used to return raw
+          // key values out of .secrets.json and other pairings' chats.
+          .filter((m) => {
+            const file = m.split(':')[0];
+            return isToolPathReadableByOwner(file, owner) && !isForbiddenToolFile(file);
+          });
         res.json({ matches, files: Array.from(new Set(matches.map(m => m.split(':')[0]))) });
       } catch (err: unknown) {
         if (errNum(err, 'code') === 1) return res.json({ matches: [], files: [] });
@@ -1907,9 +2038,17 @@ async function startServer() {
     }
   }));
 
-  // Bash Execution
+  // Bash Execution — owner-only (R1 C-3).
   app.post('/api/tools/bash', toAsyncHandler(async (req, res) => {
     try {
+      // R1 C-3: an unrestricted shell as the server user nullifies every
+      // file guard and all S18 isolation (one `cat` reads any pairing's
+      // chats, keys and the server token). Shell access is owner-only —
+      // the model path (run_command) stays confined, and paired browsers
+      // get an honest refusal instead of a shell.
+      if (!isLegacyOwnerRequest(req)) {
+        return res.status(403).json({ error: 'Shell access is available only to the owner browser.' });
+      }
       const command = strVal(bodyRecord(req).command);
       if (!command) return res.status(400).json({ error: 'command is required' });
       const { stdout, stderr } = await execPromise(command, { cwd: process.cwd() });
@@ -2675,6 +2814,19 @@ service cloud.firestore {
       }
       
       const stat = await fs.stat(absolutePath);
+      // R1 H-2: recursive delete is confined to projects/ (the model
+      // delete_dir rule) — deleting src/, server/, .git or projects/
+      // itself would wipe the server or every pairing's sites at once.
+      if (stat.isDirectory()) {
+        const relSlash = relativePath.replace(/\\/g, '/');
+        if (relSlash === 'projects' || !relSlash.startsWith('projects/')) {
+          return res.status(403).json({ error: 'Directories may only be deleted inside projects/' });
+        }
+      }
+      // R1 H-2: same project-ownership rule as file-write.
+      if (projectSessionWriteDenied(relativePath, req)) {
+        return res.status(403).json({ error: 'This project belongs to another browser.' });
+      }
       if (stat.isDirectory()) {
         await fs.rm(absolutePath, { recursive: true, force: true });
       } else {
@@ -2744,6 +2896,20 @@ service cloud.firestore {
         isForbiddenToolWritePath(relSrc) || isForbiddenToolWritePath(relDest)
       ) {
         return res.status(403).json({ error: 'Access denied' });
+      }
+      // R1 H-2: moving a whole directory is confined to projects/ (the
+      // model move guard's missing half), and both ends must belong to
+      // the caller's own project when they sit under projects/.
+      let srcIsDir = false;
+      try { srcIsDir = (await fs.stat(absSrc)).isDirectory(); } catch { /* missing source: rename below reports it, as before */ }
+      if (srcIsDir) {
+        const relSrcSlash = relSrc.replace(/\\/g, '/');
+        if (relSrcSlash === 'projects' || !relSrcSlash.startsWith('projects/')) {
+          return res.status(403).json({ error: 'Directories may only be moved inside projects/' });
+        }
+      }
+      if (projectSessionWriteDenied(relSrc, req) || projectSessionWriteDenied(relDest, req)) {
+        return res.status(403).json({ error: 'This project belongs to another browser.' });
       }
 
       await fs.mkdir(path.dirname(absDest), { recursive: true });
@@ -3076,9 +3242,14 @@ service cloud.firestore {
     res.json(skill);
   });
 
-  // Code Execution Sandbox endpoint
+  // Code Execution Sandbox endpoint — owner-only (R1 C-3, same hole as
+  // /api/tools/bash in a different shape: the snippet runs as a real
+  // node/python/bash process with full filesystem access).
   app.post('/api/tools/sandbox', toAsyncHandler(async (req, res) => {
     try {
+      if (!isLegacyOwnerRequest(req)) {
+        return res.status(403).json({ error: 'Code execution is available only to the owner browser.' });
+      }
       const body = bodyRecord(req);
       const language = strVal(body.language, 'javascript') || 'javascript';
       const code = strVal(body.code);
