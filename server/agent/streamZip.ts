@@ -90,7 +90,9 @@ export class StreamingZipWriter {
     const nameBuf = Buffer.from(name, 'utf-8');
     const crc = zipCrc32(data);
     let method = 8;
-    let payload = deflateRawSync(data, { level: 6 });
+    // Typed as Buffer (not the deflate return's NonSharedBuffer): the
+    // stored-entry branch below reassigns the caller's Buffer.
+    let payload: Buffer = deflateRawSync(data, { level: 6 });
     if (payload.length >= data.length) {
       method = 0;
       payload = data;
