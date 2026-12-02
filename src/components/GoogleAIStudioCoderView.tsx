@@ -40,7 +40,9 @@ import {
   Save,
   AlertTriangle,
   X,
-  History
+  History,
+  Share2,
+  QrCode
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { cn } from '../lib/utils';
@@ -53,7 +55,19 @@ import { FirebaseConnectButton, AddFirebaseButton } from './FirebaseConnectButto
 import { ActionStep, type KeyMetadata } from '../types/secrets';
 import { TeamStatus, type AgentStatus } from './TeamStatus';
 import { LiveBrowserPanel, type LiveBrowserTabsUpdater } from './LiveBrowserPanel';
-import { getCheckpoint, saveCheckpoint, type Checkpoint } from '../lib/db';
+import {
+  getCheckpoint,
+  saveCheckpoint,
+  checkpointHistoryKey,
+  checkpointLabelFor,
+  saveCheckpointHistoryEntry,
+  listCheckpointHistory,
+  deleteCheckpointHistoryEntry,
+  type Checkpoint,
+  type CheckpointHistoryEntry,
+} from '../lib/db';
+import QRCode from 'qrcode';
+import { buildPreviewShareUrl } from '../lib/share';
 
 
 /** Chat modes shared with App.tsx (same union, defined here so this view
@@ -413,6 +427,22 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   const [versionsLoading, setVersionsLoading] = useState(false);
   const [restoringVersionId, setRestoringVersionId] = useState<string | null>(null);
   const [versionNotice, setVersionNotice] = useState<string | null>(null);
+  // Phase 6 (H2): checkpoint history — every Checkpoint save for this
+  // session, newest first, capped at 10 in db.ts. Loaded with the
+  // Artifacts tab, restored through the same onRestoreCheckpoint path
+  // as the single latest-wins checkpoint.
+  const [checkpointHistory, setCheckpointHistory] = useState<CheckpointHistoryEntry[]>([]);
+  const [checkpointHistoryLoading, setCheckpointHistoryLoading] = useState(false);
+  const loadCheckpointHistory = useCallback(async (sessionId: string) => {
+    setCheckpointHistoryLoading(true);
+    try {
+      setCheckpointHistory(await listCheckpointHistory(sessionId));
+    } catch {
+      setCheckpointHistory([]);
+    } finally {
+      setCheckpointHistoryLoading(false);
+    }
+  }, []);
   const loadVersions = useCallback(async (sessionId: string) => {
     setVersionsLoading(true);
     try {
@@ -429,11 +459,15 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   // a turn that just finished has already snapshotted on the server.
   useEffect(() => {
     if (activeCoderTab !== 'artifacts' || !currentSessionId) {
-      if (!currentSessionId) setVersions([]);
+      if (!currentSessionId) {
+        setVersions([]);
+        setCheckpointHistory([]);
+      }
       return;
     }
     void loadVersions(currentSessionId);
-  }, [activeCoderTab, currentSessionId, loadVersions]);
+    void loadCheckpointHistory(currentSessionId);
+  }, [activeCoderTab, currentSessionId, loadVersions, loadCheckpointHistory]);
   const handleRestoreVersion = async (version: ProjectVersion) => {
     if (!currentSessionId || restoringVersionId) return;
     setRestoringVersionId(version.id);
@@ -495,6 +529,55 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   // session — show a friendly Bengali empty state instead of a blank white
   // iframe (live QA 2026-11-27).
   const noProjectYet = !currentSessionHtml && modifiedFiles.length === 0;
+
+  // Phase 6 (H3): preview share + QR. shareUrl is null until a real
+  // project exists — the panel then shows the honest empty state
+  // instead of a QR code for a placeholder URL. The QR is rendered
+  // client-side from that exact URL (qrcode package, no service).
+  const [shareOpen, setShareOpen] = useState(false);
+  const [shareQrUrl, setShareQrUrl] = useState<string | null>(null);
+  const [shareCopied, setShareCopied] = useState(false);
+  const shareUrl = noProjectYet
+    ? null
+    : buildPreviewShareUrl(window.location.origin, previewUrl, currentSessionId);
+  useEffect(() => {
+    if (!shareOpen || !shareUrl) {
+      setShareQrUrl(null);
+      return;
+    }
+    let cancelled = false;
+    QRCode.toDataURL(shareUrl, { width: 200, margin: 1, color: { dark: '#0f172a', light: '#ffffff' } })
+      .then((url) => { if (!cancelled) setShareQrUrl(url); })
+      .catch(() => { if (!cancelled) setShareQrUrl(null); });
+    return () => { cancelled = true; };
+  }, [shareOpen, shareUrl]);
+
+  const handleCopyShareLink = async () => {
+    if (!shareUrl) return;
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      setShareCopied(true);
+      setTimeout(() => { setShareCopied(false); }, 2000);
+    } catch {
+      setCheckpointToast('⚠ লিংক কপি করা যায়নি — ঠিকানা বার থেকে কপি করুন');
+      setTimeout(() => { setCheckpointToast(null); }, 3000);
+    }
+  };
+
+  const handleSharePreview = async () => {
+    if (!shareUrl) return;
+    // Web Share API first (phone share sheet); a dismissed sheet or a
+    // missing API falls through to the clipboard copy below.
+    if (typeof navigator !== 'undefined' && 'share' in navigator) {
+      try {
+        await navigator.share({ title: currentSessionTitle || 'Nexus Preview', url: shareUrl });
+        return;
+      } catch {
+        // Dismissed or failed — fall through to clipboard.
+      }
+    }
+    await handleCopyShareLink();
+  };
 
   useEffect(() => {
     setPreviewErrors([]);
@@ -788,21 +871,56 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       setTimeout(() => { setCheckpointToast(null); }, 3000);
       return;
     }
+    const savedAt = Date.now();
     try {
       await saveCheckpoint({
         id: currentSessionId,
-        savedAt: Date.now(),
+        savedAt,
         messages,
         currentSessionHtml,
         modifiedFiles,
         actionSteps,
       });
+      // Phase 6 (H2): also append to the per-session history (newest
+      // first, capped at 10 in db.ts). Best-effort — the latest-wins
+      // checkpoint above already saved, so a failed history write
+      // never blocks the toast.
+      try {
+        await saveCheckpointHistoryEntry({
+          key: checkpointHistoryKey(currentSessionId, savedAt),
+          sessionId: currentSessionId,
+          savedAt,
+          label: checkpointLabelFor(messages),
+          messages,
+          currentSessionHtml,
+          modifiedFiles,
+          actionSteps,
+        });
+        void loadCheckpointHistory(currentSessionId);
+      } catch {
+        // History write failed (storage unavailable) — the checkpoint
+        // itself is saved; the history list just stays as it was.
+      }
       setHasCheckpoint(true);
       setCheckpointToast("✓ Checkpoint saved at this step");
     } catch {
       setCheckpointToast("⚠ Checkpoint could not be saved (storage unavailable)");
     }
     setTimeout(() => { setCheckpointToast(null); }, 3000);
+  };
+
+  // Phase 6 (H2): restore / delete one history entry. Restore reuses
+  // the exact same onRestoreCheckpoint path as the single checkpoint.
+  const handleRestoreHistoryEntry = (entry: CheckpointHistoryEntry) => {
+    if (!currentSessionId || !onRestoreCheckpoint) return;
+    onRestoreCheckpoint(entry);
+    setCheckpointToast('✓ চেকপয়েন্ট ফেরানো হয়েছে');
+    setTimeout(() => { setCheckpointToast(null); }, 3000);
+  };
+
+  const handleDeleteHistoryEntry = async (entry: CheckpointHistoryEntry) => {
+    await deleteCheckpointHistoryEntry(entry.key);
+    setCheckpointHistory((prev) => prev.filter((e) => e.key !== entry.key));
   };
 
   const handleRestoreCheckpoint = async () => {
@@ -1784,8 +1902,83 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 >
                   <ExternalLink className="w-4 h-4" />
                 </button>
+
+                {/* Phase 6 (H3): share + QR — icon-only at 360px. Opens
+                    the share panel below the toolbar; when there is no
+                    real preview yet the panel says so honestly. */}
+                <button
+                  onClick={() => { setShareOpen((v) => !v); }}
+                  aria-expanded={shareOpen}
+                  className={cn(
+                    "p-1.5 rounded-lg transition-colors cursor-pointer",
+                    shareOpen ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white"
+                  )}
+                  title="প্রিভিউ শেয়ার করুন / QR কোড"
+                >
+                  <Share2 className="w-4 h-4" />
+                </button>
               </div>
             </div>
+
+            {/* Phase 6 (H3): share panel — copy link, Web Share (phone
+                share sheet, clipboard fallback) and a client-side QR
+                code for the real preview URL. */}
+            {shareOpen && (
+              <div className="relative flex-shrink-0 z-30">
+                <div className="absolute right-2 top-2 w-[calc(100%-16px)] max-w-sm rounded-2xl border border-slate-700 bg-[#18191d] p-4 shadow-2xl">
+                  <div className="flex items-center justify-between mb-3">
+                    <span className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
+                      <QrCode className="w-4 h-4 text-indigo-400" />
+                      প্রিভিউ শেয়ার করুন
+                    </span>
+                    <button
+                      onClick={() => { setShareOpen(false); }}
+                      className="p-1 text-slate-400 hover:text-white rounded-lg cursor-pointer"
+                      title="বন্ধ করুন"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  {shareUrl ? (
+                    <>
+                      <p className="truncate font-mono text-xs text-slate-300 break-all" title={shareUrl}>{shareUrl}</p>
+                      {shareQrUrl ? (
+                        <img
+                          src={shareQrUrl}
+                          alt={`প্রিভিউ লিংকের QR কোড: ${shareUrl}`}
+                          className="mx-auto my-3 h-44 w-44 rounded-lg bg-white p-2"
+                        />
+                      ) : (
+                        <p className="my-3 text-center text-xs text-slate-500">QR কোড তৈরি হচ্ছে…</p>
+                      )}
+                      <div className="flex gap-2">
+                        <button
+                          onClick={() => { void handleCopyShareLink(); }}
+                          className="flex-1 px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-100 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                        >
+                          {shareCopied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                          <span>{shareCopied ? 'কপি হয়েছে ✓' : 'লিংক কপি করুন'}</span>
+                        </button>
+                        <button
+                          onClick={() => { void handleSharePreview(); }}
+                          className="flex-1 px-3 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                        >
+                          <Share2 className="w-3.5 h-3.5" />
+                          <span>শেয়ার করুন</span>
+                        </button>
+                      </div>
+                      <p className="mt-2 text-[11px] text-slate-500 leading-relaxed">
+                        ফোনের ক্যামেরা দিয়ে QR কোড স্ক্যান করলে এই প্রিভিউ খুলবে।
+                      </p>
+                    </>
+                  ) : (
+                    <p className="text-xs text-slate-400 leading-relaxed">
+                      এখনো কোনো প্রিভিউ তৈরি হয়নি — প্রথমে একটি সাইট বানান, তারপর এখান থেকে লিংক কপি বা QR কোড শেয়ার করা যাবে।
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
 
             {/* Live Preview Runtime Error Banner */}
             {previewErrors.length > 0 && (
@@ -2057,6 +2250,69 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   </div>
                 )}
               </div>
+
+              {/* Phase 6 (H2): checkpoint history — every Checkpoint save
+                  for this session, newest first, 1-click restore through
+                  the same path as the single checkpoint. Only real saves
+                  are listed; the empty state says so honestly. */}
+              <div className="border-t border-slate-800 pt-3 mt-1">
+                <div className="flex items-center justify-between px-2 mb-2">
+                  <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
+                    <Flag className="w-3.5 h-3.5 text-emerald-400" />
+                    চেকপয়েন্ট ইতিহাস
+                  </span>
+                  <button
+                    onClick={() => { if (currentSessionId) void loadCheckpointHistory(currentSessionId); }}
+                    className="text-[10px] text-slate-400 hover:text-slate-200 flex items-center gap-1 cursor-pointer"
+                    title="চেকপয়েন্ট ইতিহাস রিফ্রেশ করুন"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span>রিফ্রেশ</span>
+                  </button>
+                </div>
+                <p className="text-[10px] text-slate-500 px-2 mb-2 leading-relaxed">
+                  চ্যাটে “Checkpoint” চাপলে প্রতিটি সংরক্ষণ এখানে জমা হয় (সর্বোচ্চ ১০টি)। যেকোনোটিতে ফিরতে “ফেরান” চাপুন।
+                </p>
+                {!currentSessionId ? (
+                  <p className="text-[11px] text-slate-500 px-2">এখনো কোনো প্রজেক্ট বানানো হয়নি।</p>
+                ) : checkpointHistoryLoading && checkpointHistory.length === 0 ? (
+                  <p className="text-[11px] text-slate-500 px-2">ইতিহাস লোড হচ্ছে…</p>
+                ) : checkpointHistory.length === 0 ? (
+                  <p className="text-[11px] text-slate-500 px-2">এখনো কোনো চেকপয়েন্ট সংরক্ষিত হয়নি — চ্যাটে কাজ করে “Checkpoint” বোতাম চাপুন।</p>
+                ) : (
+                  <div className="space-y-1">
+                    {checkpointHistory.map((entry) => (
+                      <div
+                        key={entry.key}
+                        className="w-full px-2.5 py-2 rounded-xl bg-slate-800/40 border border-slate-800 flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-semibold text-slate-200 truncate" title={entry.label}>{entry.label}</div>
+                          <div className="text-[10px] text-slate-500">
+                            {new Date(entry.savedAt).toLocaleString('bn-BD', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}
+                            {' · '}{entry.messages.length} বার্তা
+                          </div>
+                        </div>
+                        <button
+                          onClick={() => { handleRestoreHistoryEntry(entry); }}
+                          className="flex-shrink-0 px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer"
+                          title="এই চেকপয়েন্টে ফিরে যান (চ্যাট, HTML, ফাইল)"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>ফেরান</span>
+                        </button>
+                        <button
+                          onClick={() => { void handleDeleteHistoryEntry(entry); }}
+                          className="flex-shrink-0 p-1.5 text-slate-500 hover:text-rose-300 rounded-lg transition-colors cursor-pointer"
+                          title="এই চেকপয়েন্ট মুছুন"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
               </div>
 
               {/* Code Inspection Column */}
@@ -2156,26 +2412,30 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         )}
       </main>
 
-      {/* Sticky Bottom Navigation Bar matching Google AI Studio screenshot */}
-      <footer className="h-14 border-t border-slate-800/80 bg-[#131314] px-4 flex items-center justify-between flex-shrink-0 z-40">
+      {/* Sticky Bottom Navigation Bar matching Google AI Studio screenshot.
+          Phase 6 (H4): at 360px the pill used to overflow and "Browser"
+          was cut at the right edge — paddings + font shrink below sm,
+          the Browser label hides to its icon only (tooltip keeps the
+          name), so the whole bar fits 360px with room to spare. */}
+      <footer className="h-14 border-t border-slate-800/80 bg-[#131314] px-2 sm:px-4 flex items-center justify-between flex-shrink-0 z-40">
         {/* Back arrow */}
         <button
           onClick={() => {
             if (activeCoderTab !== 'chat') setActiveCoderTab('chat');
             else onOpenDrawer();
           }}
-          className="p-2 text-slate-400 hover:text-white rounded-lg transition-colors cursor-pointer"
+          className="p-1.5 sm:p-2 text-slate-400 hover:text-white rounded-lg transition-colors cursor-pointer"
           title="Back"
         >
           <ArrowLeft className="w-5 h-5" />
         </button>
 
         {/* Center Pill Segmented Switcher matching screenshot: [ Chat | Preview | Artifacts ] */}
-        <div className="flex items-center bg-[#1e2024] p-1 rounded-full border border-slate-800">
+        <div className="flex items-center bg-[#1e2024] p-1 rounded-full border border-slate-800 min-w-0">
           <button
             onClick={() => { setActiveCoderTab('chat'); }}
             className={cn(
-              "px-4 py-1.5 rounded-full text-xs font-semibold transition-all cursor-pointer",
+              "px-2 sm:px-4 py-1.5 rounded-full text-[11px] sm:text-xs font-semibold transition-all cursor-pointer whitespace-nowrap",
               activeCoderTab === 'chat' 
                 ? "bg-[#2b2d33] text-white shadow-sm" 
                 : "text-slate-400 hover:text-slate-200"
@@ -2189,7 +2449,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
               setPreviewKey(k => k + 1);
             }}
             className={cn(
-              "px-4 py-1.5 rounded-full text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer",
+              "px-2 sm:px-4 py-1.5 rounded-full text-[11px] sm:text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap",
               activeCoderTab === 'preview' 
                 ? "bg-[#2b2d33] text-white shadow-sm" 
                 : "text-slate-400 hover:text-slate-200"
@@ -2205,7 +2465,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
           <button
             onClick={() => { setActiveCoderTab('artifacts'); }}
             className={cn(
-              "px-4 py-1.5 rounded-full text-xs font-semibold transition-all cursor-pointer",
+              "px-2 sm:px-4 py-1.5 rounded-full text-[11px] sm:text-xs font-semibold transition-all cursor-pointer whitespace-nowrap",
               activeCoderTab === 'artifacts' 
                 ? "bg-[#2b2d33] text-white shadow-sm" 
                 : "text-slate-400 hover:text-slate-200"
@@ -2216,14 +2476,15 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
           <button
             onClick={() => { setActiveCoderTab('browser'); }}
             className={cn(
-              "px-4 py-1.5 rounded-full text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer",
+              "px-2 sm:px-4 py-1.5 rounded-full text-[11px] sm:text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap",
               activeCoderTab === 'browser' 
                 ? "bg-[#2b2d33] text-white shadow-sm" 
                 : "text-slate-400 hover:text-slate-200"
             )}
+            title="Browser"
           >
             <Globe className="w-3.5 h-3.5" />
-            <span>Browser</span>
+            <span className="hidden sm:inline">Browser</span>
             {liveBrowserTabs.length > 0 ? (
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" title={`${String(liveBrowserTabs.length)} live browser tab(s) open`} />
             ) : null}
@@ -2233,7 +2494,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         {/* More options button (...) matching screenshot */}
         <button
           onClick={onOpenDrawer}
-          className="p-2 text-slate-400 hover:text-white rounded-lg transition-colors cursor-pointer"
+          className="p-1.5 sm:p-2 text-slate-400 hover:text-white rounded-lg transition-colors cursor-pointer"
           title="More Options"
         >
           <MoreHorizontal className="w-5 h-5" />

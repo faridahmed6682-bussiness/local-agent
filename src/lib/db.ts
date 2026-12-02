@@ -33,10 +33,31 @@ export interface Checkpoint {
   actionSteps: ActionStep[];
 }
 
+/** One saved entry in a session's checkpoint history (Phase 6, H2): the
+ * same snapshot shape as Checkpoint, plus the session it belongs to and a
+ * short human label (the last user message, truncated). The history keeps
+ * the newest entries per session; the latest-wins Checkpoint above is
+ * untouched — it stays the single restore target of the Restore button. */
+export interface CheckpointHistoryEntry {
+  /** `${sessionId}::${savedAt}` — unique per save. */
+  key: string;
+  sessionId: string;
+  savedAt: number;
+  label: string;
+  messages: StoredChatMessage[];
+  currentSessionHtml: string | null;
+  modifiedFiles: string[];
+  actionSteps: ActionStep[];
+}
+
+/** Max history entries kept per session — older saves are pruned on write. */
+export const CHECKPOINT_HISTORY_CAP = 10;
+
 const DB_NAME = 'nexus_ai_studio_db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_NAME = 'sessions';
 const CHECKPOINT_STORE = 'checkpoints';
+const CHECKPOINT_HISTORY_STORE = 'checkpointHistory';
 
 function openDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -55,6 +76,11 @@ function openDB(): Promise<IDBDatabase> {
       // v2: checkpoints — one saved snapshot per session (C-MED-9).
       if (!db.objectStoreNames.contains(CHECKPOINT_STORE)) {
         db.createObjectStore(CHECKPOINT_STORE, { keyPath: 'id' });
+      }
+      // v3: checkpoint history — every save kept, newest first (Phase 6, H2).
+      if (!db.objectStoreNames.contains(CHECKPOINT_HISTORY_STORE)) {
+        const historyStore = db.createObjectStore(CHECKPOINT_HISTORY_STORE, { keyPath: 'key' });
+        historyStore.createIndex('sessionId', 'sessionId', { unique: false });
       }
     };
 
@@ -206,6 +232,95 @@ export async function getCheckpoint(sessionId: string): Promise<Checkpoint | nul
     });
   } catch {
     return null;
+  }
+}
+
+/** Pure helpers for checkpoint history (Phase 6, H2) — no IndexedDB, so
+ * they are unit-tested in node like the rest of the server test suite. */
+
+/** Key for one history save — unique per session + time. */
+export function checkpointHistoryKey(sessionId: string, savedAt: number): string {
+  return `${sessionId}::${savedAt}`;
+}
+
+/** Short label for a history entry: the last user message, truncated to
+ * 40 chars. Falls back to a plain word when the chat has no user message
+ * yet — never an empty label, never invented content. */
+export function checkpointLabelFor(messages: StoredChatMessage[]): string {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role !== 'user') continue;
+    const text = (m.parts ?? []).map((p) => p.text ?? '').join(' ').trim();
+    if (!text) continue;
+    return text.length > 40 ? `${text.slice(0, 40)}…` : text;
+  }
+  return 'চেকপয়েন্ট';
+}
+
+/** Newest first, capped — the same rule the IndexedDB write path applies,
+ * so the list the UI shows matches what is stored. */
+export function pruneCheckpointHistory(
+  entries: CheckpointHistoryEntry[],
+  cap: number = CHECKPOINT_HISTORY_CAP,
+): CheckpointHistoryEntry[] {
+  return [...entries].sort((a, b) => b.savedAt - a.savedAt).slice(0, Math.max(0, cap));
+}
+
+/** Append one save to a session's checkpoint history (Phase 6, H2).
+ * The save itself always lands; pruning older entries past the cap is
+ * best-effort. Throws when IndexedDB itself is unavailable — callers
+ * already treat a failed checkpoint save as a toast, not a crash. */
+export async function saveCheckpointHistoryEntry(entry: CheckpointHistoryEntry): Promise<void> {
+  const db = await openDB();
+  await new Promise<void>((resolve, reject) => {
+    const transaction = db.transaction(CHECKPOINT_HISTORY_STORE, 'readwrite');
+    const store = transaction.objectStore(CHECKPOINT_HISTORY_STORE);
+    const putRequest = store.put(entry);
+    putRequest.onerror = () => { reject(putRequest.error ?? new Error('IndexedDB request failed')); };
+    putRequest.onsuccess = () => {
+      // Prune older saves for this session past the cap (best-effort).
+      const allRequest = store.index('sessionId').getAll(entry.sessionId) as IDBRequest<CheckpointHistoryEntry[]>;
+      allRequest.onsuccess = () => {
+        const keep = new Set(pruneCheckpointHistory(allRequest.result).map((e) => e.key));
+        for (const old of allRequest.result) {
+          if (!keep.has(old.key)) store.delete(old.key);
+        }
+        resolve();
+      };
+      allRequest.onerror = () => { resolve(); };
+    };
+  });
+}
+
+/** Newest-first history for one session — [] when there is none (honest
+ * empty state) or when IndexedDB is unavailable. Never throws. */
+export async function listCheckpointHistory(sessionId: string): Promise<CheckpointHistoryEntry[]> {
+  try {
+    const db = await openDB();
+    return await new Promise((resolve, reject) => {
+      const transaction = db.transaction(CHECKPOINT_HISTORY_STORE, 'readonly');
+      const request = transaction.objectStore(CHECKPOINT_HISTORY_STORE).index('sessionId').getAll(sessionId) as IDBRequest<CheckpointHistoryEntry[]>;
+      request.onsuccess = () => { resolve(pruneCheckpointHistory(request.result)); };
+      request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
+    });
+  } catch {
+    return [];
+  }
+}
+
+/** Delete one history entry. No-op when it does not exist. */
+export async function deleteCheckpointHistoryEntry(key: string): Promise<void> {
+  try {
+    const db = await openDB();
+    await new Promise<void>((resolve, reject) => {
+      const transaction = db.transaction(CHECKPOINT_HISTORY_STORE, 'readwrite');
+      const request = transaction.objectStore(CHECKPOINT_HISTORY_STORE).delete(key);
+      request.onsuccess = () => { resolve(); };
+      request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
+    });
+  } catch {
+    // Deleting a history entry is best-effort — a missing store or a
+    // failed delete never blocks the UI.
   }
 }
 
