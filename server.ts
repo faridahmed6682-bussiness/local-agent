@@ -32,7 +32,7 @@ import {
 } from './server/agent/geminiService.ts';
 import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsRegistry.ts';
 import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
-import { getGitHubConnection, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, readStoredGitHubToken, getGitHubTokenReadError, deleteStoredGitHubToken, revokeOAuthToken } from './server/agent/githubAuth.ts';
+import { getGitHubConnection, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, readStoredGitHubToken, getGitHubTokenReadError, deleteStoredGitHubToken, revokeOAuthToken } from './server/agent/githubAuth.ts';
 import { startDeploy, getDeployJob, deployStatus } from './server/agent/deployService.ts';
 import { deployHtmlFile } from './server/agent/websiteDeployer.ts';
 import { initModelChain, refreshCatalog, getChainForTask, catalogStatus, modelChainStatus, type TaskKind } from './server/agent/modelChain.ts';
@@ -113,7 +113,7 @@ export function isPrivateOrReservedIp(ip: string): boolean {
     const b = parts[1];
     if (a === 10) return true;
     if (a === 127) return true;
-    if (a === 172 && b !== undefined && b >= 16 && b <= 31) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
     if (a === 192 && b === 168) return true;
     if (a === 169 && b === 254) return true;
     if (a === 0 || a >= 224) return true; // 0/8 + multicast + 240/4

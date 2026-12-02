@@ -127,7 +127,7 @@ await check('H-1 B cannot write_to_file into A project (new file)', async () => 
 });
 await check('H-1 A can write_to_file into its own project (positive control)', async () => {
   const r = await toolA('write_to_file', { TargetFile: 'projects/session_a/own.txt', CodeContent: 'own file\n', Description: 'x' });
-  assert.strictEqual(typeof r === 'object' && (r as Record<string, unknown>).success, true, `expected success, got ${JSON.stringify(r)}`);
+  assert.strictEqual(typeof r === 'object' && (r).success, true, `expected success, got ${JSON.stringify(r)}`);
 });
 await check('H-1 B cannot replace_file_content in A project', async () => {
   const r = await toolB('replace_file_content', { TargetFile: 'projects/session_a/notes.txt', TargetContent: MARKER_A, ReplacementContent: 'pwned', Description: 'x', Instruction: 'x' });
@@ -138,14 +138,14 @@ await check('H-1 B cannot delete_file in A project; A can delete its own file', 
   const denied = await toolB('delete_file', { TargetFile: 'projects/session_a/sacrifice.txt' });
   assert.ok(errText(denied).includes('belongs to another browser'), `expected ownership refusal, got ${JSON.stringify(denied)}`);
   const allowed = await toolA('delete_file', { TargetFile: 'projects/session_a/sacrifice.txt' });
-  assert.strictEqual(typeof allowed === 'object' && (allowed as Record<string, unknown>).success, true, `expected success, got ${JSON.stringify(allowed)}`);
+  assert.strictEqual(typeof allowed === 'object' && (allowed).success, true, `expected success, got ${JSON.stringify(allowed)}`);
 });
 await check('H-1 B cannot delete_dir A project; A can delete its own empty subdir', async () => {
   const denied = await toolB('delete_dir', { DirectoryPath: 'projects/session_a', Force: true });
   assert.ok(errText(denied).includes('belongs to another browser'), `expected ownership refusal, got ${JSON.stringify(denied)}`);
   await fs.mkdir(path.join(TMP_DIR, 'projects', 'session_a', 'empty-sub'), { recursive: true });
   const allowed = await toolA('delete_dir', { DirectoryPath: 'projects/session_a/empty-sub', Force: true });
-  assert.strictEqual(typeof allowed === 'object' && (allowed as Record<string, unknown>).success, true, `expected success, got ${JSON.stringify(allowed)}`);
+  assert.strictEqual(typeof allowed === 'object' && (allowed).success, true, `expected success, got ${JSON.stringify(allowed)}`);
 });
 await check('H-1 B cannot move A file into its own project', async () => {
   const r = await toolB('move', { SourcePath: 'projects/session_a/notes.txt', DestinationPath: 'projects/session_b/stolen.txt' });
@@ -207,14 +207,14 @@ await check('H-1 model find_by_name refuses a foreign dir; B finds no A files wo
 await check('H-1 model analyze_project lists no foreign project files to B', async () => {
   const r = await toolB('analyze_project', {});
   const files = (typeof r === 'object' && Array.isArray(r.files) ? r.files : []) as string[];
-  assert.ok(!files.some((f) => String(f).includes('projects/session_a')), `foreign project file in analyze: ${JSON.stringify(files)}`);
+  assert.ok(!files.some((f) => f.includes('projects/session_a')), `foreign project file in analyze: ${JSON.stringify(files)}`);
   const denied = await toolB('analyze_project', { TargetDirectory: 'projects/session_a' });
   assert.ok(errText(denied).includes('belongs to another browser'), `expected ownership refusal, got ${JSON.stringify(denied)}`);
 });
 await check('H-1 read_multiple_files + compute_file_diff refuse foreign files per file', async () => {
   const multi = await toolB('read_multiple_files', { FilePaths: ['projects/session_a/index.html', 'src/allowed.txt'] });
   const files = (typeof multi === 'object' && Array.isArray(multi.files) ? multi.files : []) as Array<Record<string, unknown>>;
-  assert.ok(files.some((f) => typeof f.error === 'string' && (f.error as string).includes('belongs to another browser')), `foreign file must error, got ${JSON.stringify(files)}`);
+  assert.ok(files.some((f) => typeof f.error === 'string' && (f.error).includes('belongs to another browser')), `foreign file must error, got ${JSON.stringify(files)}`);
   assert.ok(!JSON.stringify(files).includes(MARKER_A), `A marker leaked via read_multiple_files: ${JSON.stringify(files)}`);
   const diff = await toolB('compute_file_diff', { TargetFile: 'projects/session_a/index.html' });
   assert.ok(errText(diff).includes('belongs to another browser'), `expected ownership refusal, got ${JSON.stringify(diff)}`);
@@ -263,13 +263,13 @@ await check('H-1 run_command still runs harmless commands in the own project (po
 // ---------------------------------------------------------------------------
 await check('H-5 model debug_error_analysis refuses a foreign targetFile', async () => {
   const r = await toolB('debug_error_analysis', { TargetFile: 'projects/session_a/index.html' });
-  const preview = typeof r === 'object' && typeof (r as Record<string, unknown>).filePreview === 'string' ? (r as Record<string, unknown>).filePreview as string : '';
+  const preview = typeof r === 'object' && typeof (r).filePreview === 'string' ? (r).filePreview : '';
   assert.ok(preview.includes('belongs to another browser'), `expected ownership refusal in preview, got ${JSON.stringify(r)}`);
   assert.ok(!preview.includes(MARKER_A), `A content leaked in preview: ${preview}`);
 });
 await check('H-5 model debug_error_analysis still previews the own file', async () => {
   const r = await toolA('debug_error_analysis', { TargetFile: 'projects/session_a/index.html' });
-  const preview = typeof r === 'object' && typeof (r as Record<string, unknown>).filePreview === 'string' ? (r as Record<string, unknown>).filePreview as string : '';
+  const preview = typeof r === 'object' && typeof (r).filePreview === 'string' ? (r).filePreview : '';
   assert.ok(preview.includes(MARKER_A), `A should see its own preview, got ${preview}`);
 });
 await check('H-5 runDebugErrorAnalysis with no owner keeps the old behaviour (internal callers)', async () => {
@@ -284,19 +284,19 @@ await check('H-5 runDebugErrorAnalysis with no owner keeps the old behaviour (in
 const daemonIds: string[] = [];
 await check('M-5 B cannot list, status, or kill A daemon task; A can manage its own', async () => {
   const started = await toolA('run_command', { CommandLine: 'sleep 20', IsDaemon: true });
-  const taskId = typeof started === 'object' && typeof (started as Record<string, unknown>).taskId === 'string'
-    ? (started as Record<string, unknown>).taskId as string : '';
+  const taskId = typeof started === 'object' && typeof (started).taskId === 'string'
+    ? (started).taskId : '';
   assert.ok(taskId.startsWith('task_'), `expected a daemon taskId, got ${JSON.stringify(started)}`);
   daemonIds.push(taskId);
   const bList = await toolB('manage_task', { Action: 'list' });
-  const bTasks = (typeof bList === 'object' && Array.isArray((bList as Record<string, unknown>).tasks) ? (bList as Record<string, unknown>).tasks : []) as Array<Record<string, unknown>>;
+  const bTasks = (typeof bList === 'object' && Array.isArray((bList).tasks) ? (bList).tasks : []) as Array<Record<string, unknown>>;
   assert.ok(!bTasks.some((t) => t.id === taskId), `B must not see A's task, got ${JSON.stringify(bTasks)}`);
   const bStatus = await toolB('manage_task', { Action: 'status', TaskId: taskId });
   assert.ok(errText(bStatus).includes('not found'), `B status must read as not found, got ${JSON.stringify(bStatus)}`);
   const bKill = await toolB('manage_task', { Action: 'kill', TaskId: taskId });
   assert.ok(errText(bKill).includes('not found'), `B kill must read as not found, got ${JSON.stringify(bKill)}`);
   const aStatus = await toolA('manage_task', { Action: 'status', TaskId: taskId });
-  assert.ok(typeof aStatus === 'object' && (aStatus as Record<string, unknown>).id === taskId, `A must see its own task, got ${JSON.stringify(aStatus)}`);
+  assert.ok(typeof aStatus === 'object' && (aStatus).id === taskId, `A must see its own task, got ${JSON.stringify(aStatus)}`);
   const aList = listBackgroundTasks(PAIRING_A);
   assert.ok(aList.some((t) => t.id === taskId), 'direct listBackgroundTasks(A) must include the task');
   assert.ok(!listBackgroundTasks(PAIRING_B).some((t) => t.id === taskId), 'direct listBackgroundTasks(B) must not include the task');
@@ -366,8 +366,7 @@ await check('M-2/M-7 isRouterKeyVisibleTo follows the GET /api/secrets rule', ()
 await check('M-6 a state bound to B consumes to B, once only; unknown states fail', async () => {
   const state = await newOAuthState(PAIRING_B);
   const first = await consumeOAuthStateOwner(state);
-  assert.strictEqual(first.ok, true, `B state must consume, got ${JSON.stringify(first)}`);
-  if (first.ok) assert.strictEqual(first.pairingId, PAIRING_B, `binding must be B, got ${String(first.pairingId)}`);
+  assert.deepStrictEqual(first, { ok: true, pairingId: PAIRING_B }, `B state must consume to B, got ${JSON.stringify(first)}`);
   const second = await consumeOAuthStateOwner(state);
   assert.strictEqual(second.ok, false, 'a consumed state must not consume twice');
   const unknown = await consumeOAuthStateOwner('no-such-state');
@@ -376,8 +375,7 @@ await check('M-6 a state bound to B consumes to B, once only; unknown states fai
 await check('M-6 a legacy-started state consumes to the legacy slot (null binding)', async () => {
   const state = await newOAuthState(null);
   const consumed = await consumeOAuthStateOwner(state);
-  assert.strictEqual(consumed.ok, true, `legacy state must consume, got ${JSON.stringify(consumed)}`);
-  if (consumed.ok) assert.strictEqual(consumed.pairingId, null, `legacy binding must be null, got ${String(consumed.pairingId)}`);
+  assert.deepStrictEqual(consumed, { ok: true, pairingId: null }, `legacy state must consume to null, got ${JSON.stringify(consumed)}`);
 });
 await check('M-6 boolean consumeOAuthState still works for existing callers', async () => {
   const state = await newOAuthState(PAIRING_A);
