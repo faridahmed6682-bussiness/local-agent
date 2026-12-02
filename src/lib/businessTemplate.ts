@@ -574,7 +574,6 @@ const BIZ_HEAD = (title: string, desc: string): string => `<!DOCTYPE html>
 <meta property="og:description" content="${desc}">
 <meta property="og:type" content="website">
 <link rel="stylesheet" href="./business.css">
-<script src="./business.js"></script>
 </head>
 `;
 
@@ -583,11 +582,12 @@ const BIZ_HEADER = (on: string): string => `<body>
 `;
 
 const BIZ_FOOTER = `<footer><div id="footerContact">© ২০২৬ রূপসী বিউটি পার্লার • রংপুর</div></footer>
+<script src="./business.js"></script>
 </body>
 </html>`;
 
 const BIZ_SHARE_BLOCK = `<div class="box"><h2>শেয়ার করুন</h2><div id="shareBox"></div></div>
-<script>Biz.renderShareButtons('shareBox');</script>`;
+<script>document.addEventListener('DOMContentLoaded', function () { Biz.renderShareButtons('shareBox'); });</script>`;
 
 export const BIZ_INDEX_HTML = BIZ_HEAD('রূপসী বিউটি পার্লার — রংপুর', 'রূপসী বিউটি পার্লার: চুল কাটা, ফেসিয়াল, মেহেদি, ব্রাইডাল প্যাকেজ — অনলাইনে বুকিং করুন, রংপুরে।') + BIZ_HEADER('home') + `<div class="hero"><h1>রূপসী বিউটি পার্লার</h1><p>চুল, ত্বক আর ব্রাইডাল — যত্নে সাজান নিজেকে। অনলাইনে বুকিং করুন।</p></div>
 <div class="wrap">
@@ -604,8 +604,8 @@ export const BIZ_INDEX_HTML = BIZ_HEAD('রূপসী বিউটি পা�
 ${BIZ_SHARE_BLOCK}
 </div>
 <script>
-Biz.renderServices('servicesGrid', 'all');
-Biz.renderMap('mapBox');
+document.addEventListener('DOMContentLoaded', function () { Biz.renderServices('servicesGrid', 'all');
+Biz.renderMap('mapBox'); });
 </script>
 ` + BIZ_FOOTER;
 
@@ -667,7 +667,7 @@ function copyPageLink() {
     window.prompt('লিংকটি কপি করুন:', url);
   }
 }
-fillServices();
+document.addEventListener('DOMContentLoaded', function () { fillServices(); });
 function submitBooking(ev) {
   ev.preventDefault();
   var form = {
@@ -697,7 +697,7 @@ export const BIZ_BOOKING_SUCCESS_HTML = BIZ_HEAD('বুকিং সম্প�
 ${BIZ_SHARE_BLOCK}
 </div>
 <script>
-Biz.renderBookingDetail('bookingDetail');
+document.addEventListener('DOMContentLoaded', function () { Biz.renderBookingDetail('bookingDetail'); });
 function copyPageLink() {
   var url = window.location.href;
   if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -751,7 +751,7 @@ export const BIZ_CONTACT_HTML = BIZ_HEAD('যোগাযোগ — রূপস
 ${BIZ_SHARE_BLOCK}
 </div>
 <script>
-Biz.renderMap('mapBox');
+document.addEventListener('DOMContentLoaded', function () { Biz.renderMap('mapBox'); });
 function copyPageLink() {
   var url = window.location.href;
   if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -822,11 +822,13 @@ function showAdmin() {
   Biz.renderBookingList('adminBookings');
   Biz.renderEnquiryList('adminEnquiries');
 }
+document.addEventListener('DOMContentLoaded', function () { 
 if (Biz.isAdminSetup()) {
   document.getElementById('passLoginBox').style.display = '';
 } else {
   document.getElementById('passSetupBox').style.display = '';
 }
+ });
 function setupPass() {
   var res = Biz.setAdminPasscode(document.getElementById('newPass').value);
   var errBox = document.getElementById('passSetupError');

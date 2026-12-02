@@ -1,6 +1,6 @@
 /**
  * Content phase 3 tests (front-end only, multi-page blog):
- *  (a) template wiring — blog entry has 9 files, no fake phone, no
+ *  (a) template wiring — blog entry has 10 files (incl. the shipped rss.xml), no fake phone, no
  *      placeholder markers, posts.json matches the seeds embedded in
  *      blog.js, skill bd-blog-frontend resolves.
  *  (b) RSS feed — deployHtmlFile with a baseUrl writes rss.xml from
@@ -49,7 +49,8 @@ const { getSkillByName, matchSkillsForPrompt } = await import('../skillsRegistry
 // ---------------------------------------------------------------- (a)
 const blog = STATIC_TEMPLATES.find((t: { id: string }) => t.id === 'blog');
 assert.ok(blog, 'blog template exists');
-assert.ok(Array.isArray(blog.files) && blog.files.length === 9, `blog has 9 files, got ${String(blog.files?.length)}`);
+assert.ok(Array.isArray(blog.files) && blog.files.length === 10, `blog has 10 files, got ${String(blog.files?.length)}`);
+assert.ok(blog.files.some((f: { path: string }) => f.path === 'rss.xml'), 'blog ships rss.xml (the <head> RSS link must never 404)');
 for (const f of blog.files as Array<{ path: string; html: string }>) {
   assert.ok(!f.html.includes('8801700000000'), `${f.path} has no hardcoded WhatsApp number`);
   assert.ok(!f.html.includes('০১৭০০-০০০০০০'), `${f.path} has no fake phone`);
