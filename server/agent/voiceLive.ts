@@ -183,7 +183,7 @@ export function voiceTurnId(sessionId: string, role: 'user' | 'model', text: str
   let hash = 5381;
   const input = `${sessionId}|${role}|${text}`;
   for (let i = 0; i < input.length; i += 1) {
-    hash = ((hash << 5) + hash + (input.charCodeAt(i) ?? 0)) | 0;
+    hash = ((hash << 5) + hash + input.charCodeAt(i)) | 0;
   }
   return `live-${sessionId}-${role}-${(hash >>> 0).toString(16)}`;
 }

@@ -263,6 +263,16 @@ export class LiveCallClient {
   /** Audit A20 M78: set when the server rejects the session as pool-full
    * before `ready` — start() then fails fast instead of wake-retrying. */
   private poolFullMessage: string | null = null;
+
+  /** Take (and clear) a recorded pool-full rejection, if any. A method —
+   * not a bare field read — so the check in start() sees the declared
+   * `string | null` type instead of the narrowed `null` from the reset
+   * at the top of start(). */
+  private takePoolFullMessage(): string | null {
+    const message = this.poolFullMessage;
+    this.poolFullMessage = null;
+    return message;
+  }
   private watchdog: ReturnType<typeof setTimeout> | null = null;
   private frameQueue: Int16Array[] = [];
   private frameQueued = 0;
@@ -329,9 +339,10 @@ export class LiveCallClient {
       // Audit A20 M78: a full pool can never succeed until someone hangs
       // up — fail fast with the server's message instead of burning the
       // wake-retry sleeps telling the user the service is waking up.
-      if (this.poolFullMessage) {
+      const poolFullMessage = this.takePoolFullMessage();
+      if (poolFullMessage) {
         this.cleanupAudio();
-        this.fail(this.poolFullMessage);
+        this.fail(poolFullMessage);
         return false;
       }
       if (attempt < this.maxAttempts) {

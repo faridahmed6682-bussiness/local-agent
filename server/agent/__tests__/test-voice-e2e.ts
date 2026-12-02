@@ -129,7 +129,7 @@ interface FakeLiveCall {
 class FakeLiveFactory {
   calls: FakeLiveCall[] = [];
 
-  connect: LiveConnectFn = async (input) => {
+  connect: LiveConnectFn = (input) => {
     const call: FakeLiveCall = { callbacks: input.callbacks, closed: false };
     this.calls.push(call);
     const handle: LiveSessionHandle = {
@@ -139,7 +139,7 @@ class FakeLiveFactory {
         call.closed = true;
       },
     };
-    return handle;
+    return Promise.resolve(handle);
   };
 }
 
