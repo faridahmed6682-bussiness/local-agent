@@ -4735,6 +4735,10 @@ export async function runGeminiAgentLoop(
   let geminiReportedRounds = 0;
   let geminiEstimatedRounds = 0;
   let geminiRoundsRun = 0;
+  // A20-M19: last tool-history summary already pushed into
+  // checkpoint.openAiMessages, so syncCheckpoint never appends the
+  // same summary twice on repeated calls within one round.
+  let lastSyncedToolSummary = '';
   const syncCheckpoint = (): void => {
     if (!checkpoint) return;
     checkpoint.committedText = committedText;
@@ -4743,14 +4747,36 @@ export async function runGeminiAgentLoop(
     checkpoint.mutatedFiles = [...mutatedFiles];
     checkpoint.geminiNextPayload = nextPayload;
     checkpoint.geminiHasProgress = geminiHasProgress;
+    // A20-H10/H17/M18: plan-first + repair/continuation budgets persist
+    // across key rotations (per-turn, not per-attempt).
+    checkpoint.planCompleted = planCompleted;
+    checkpoint.skillsRead = [...skillsRead];
+    checkpoint.repairRounds = repairRounds;
+    checkpoint.verificationDone = verificationDone;
+    checkpoint.continuationNudges = continuationNudges;
+    checkpoint.reviewed = reviewed;
+    // A20-M19: cross-provider resume — the OpenAI loop reads only
+    // checkpoint.openAiMessages, so the Gemini attempt appends a
+    // compact tool-history summary as a system message there. Without
+    // it the resumed model re-reads files and re-runs inspections it
+    // already did. Deduped: only a changed summary is appended.
+    const summary = checkpoint.geminiLastToolResults;
+    if (summary && summary !== lastSyncedToolSummary && checkpoint.openAiMessages) {
+      lastSyncedToolSummary = summary;
+      checkpoint.openAiMessages.push({
+        role: 'system',
+        content: `[GEMINI TOOL HISTORY — compact summary of tool calls/results from the Gemini attempt (truncated, do NOT redo this work): ${summary.slice(0, 1000)}]`,
+      });
+    }
   };
-  let continuationNudges = 0;
+  let continuationNudges = checkpoint?.continuationNudges ?? 0;
   // H3: plan-first + verify-then-fix state, mirroring streamOpenAICompatible.
   // planCompleted tracks whether a plan step ran this turn; verificationDone
   // / repairRounds / lastVerificationBrief drive the repair loop below.
-  let planCompleted: boolean = false;
-  let verificationDone = false;
-  let repairRounds = 0;
+  // A20-H10/H17/M18: all resume from the checkpoint, not from 0/false.
+  let planCompleted: boolean = checkpoint?.planCompleted ?? false;
+  let verificationDone = checkpoint?.verificationDone ?? false;
+  let repairRounds = checkpoint?.repairRounds ?? 0;
   let lastVerificationBrief = '';
   // Qwen Code agent-loop: duplicate calls + loop detection, mirroring
   // the OpenAI loop above (see server/agent/agentLoop.ts).
@@ -4768,13 +4794,31 @@ export async function runGeminiAgentLoop(
   // the OpenAI loop's STEP-8 state (reviewed, failed-and-fixed sticky,
   // mutatedChars for the large-diff gate) so the conditional reviewer
   // below can run here too.
-  let reviewed = false;
+  let reviewed = checkpoint?.reviewed ?? false;
   let verificationFailedThisTurn = false;
   let mutatedChars = 0;
+  // A20-H8: analyze-phase death watch, mirroring the OpenAI loop's
+  // noteToolCall guard (5061437, never mirrored here). A build turn
+  // that dies on repeated failing tool calls with zero files must
+  // report the failure, not end silently on narration text.
+  let failedToolCalls = 0;
+  let lastToolFailed: { name: string; error: string } | null = null;
+  const noteGeminiToolFailure = (toolName: string, toolResult: Record<string, unknown>): void => {
+    const failed = Boolean(toolResult.error || toolResult.success === false);
+    if (failed) {
+      failedToolCalls++;
+      lastToolFailed = {
+        name: toolName,
+        error: typeof toolResult.error === 'string' ? toolResult.error : 'tool call failed',
+      };
+    } else {
+      lastToolFailed = null;
+    }
+  };
   // R1 F-05: skills actually read this turn + front-end-build flag, for
   // the plan-first gate's frontend-design enforcement (see the OpenAI
   // loop's notePlanTool / planBlockReason — same shape here).
-  const skillsRead = new Set<string>();
+  const skillsRead = new Set<string>(checkpoint?.skillsRead ?? []);
   const frontendBuild = isFrontendBuildPrompt(rawUserPrompt);
   const notePlanTool = (toolName: string, args: Record<string, unknown>, toolResult: Record<string, unknown>): boolean => {
     // Returns whether this call completed the plan; the call sites
@@ -5017,6 +5061,8 @@ export async function runGeminiAgentLoop(
     // repair is due); the caller appends it so the tool results are
     // never lost — nextPayload IS the results in this loop.
     const verifyFinalToolRound = async (): Promise<string | null> => {
+      // A20-H9: a cancelled turn never verifies — Stop means stop.
+      if (isTurnCancelledFor(execCtx)) return null;
       if (round !== maxRounds - 1 || !didMutateFiles || verificationDone || repairRounds >= MAX_REPAIR_ROUNDS) return null;
       const previewTarget = systemOptions.sessionId
         ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
@@ -5033,6 +5079,7 @@ export async function runGeminiAgentLoop(
       lastVerificationBrief = verification.brief;
       verificationFailedThisTurn = true;
       repairRounds++;
+      syncCheckpoint(); // A20-H10/H17/M18: the spent repair round persists even if the next round 429s
       maxRounds += 2; // R2 F-02: one tool round for the repair + the summary round
       // Slice 8d: the repair prompt carries the failing-test output only.
       // This loop cannot switch models mid-turn (its chat object is fixed
@@ -5050,6 +5097,10 @@ export async function runGeminiAgentLoop(
     };
 
     if (functionCalls.length > 0) {
+      // A20-M21: a final-round tool call must not execute blind — extend
+      // the budget (one tool round + the summary round, R2 F-02) so the
+      // call's result is actually seen by a model round.
+      if (isFinalRound) maxRounds += 2;
       calledAnyTool = true;
       // H35 (round-2): the old pre-scan marked planCompleted for the whole
       // batch when ANY call was a plan tool, and Promise.all ran the batch
@@ -5059,6 +5110,9 @@ export async function runGeminiAgentLoop(
       // result (isRealPlanResult).
       const validResponses: Part[] = [];
       for (const call of functionCalls) {
+        // A20-M20: Stop ends the batch — a later call in the same batch
+        // must not run after the user stopped the turn.
+        if (isTurnCancelledFor(execCtx)) break;
         if (!call.name) continue;
         // Qwen Code agent-loop: a duplicate call (same name + args as
         // an earlier call this round) is answered from the first
@@ -5088,6 +5142,8 @@ export async function runGeminiAgentLoop(
         const toolResult = await executeToolWithLiveEvents(call.name, callArgs, sendEvent, execCtx);
         // A20 H6: tool-failure escalation guard (mirrors noteToolCall).
         noteGeminiToolCall(call.name, callArgs, toolResult);
+        // A20-H8: analyze-phase death watch (see noteGeminiToolFailure).
+        noteGeminiToolFailure(call.name, toolResult);
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
         if (notePlanTool(call.name, callArgs, toolResult)) planCompleted = true;
@@ -5103,6 +5159,8 @@ export async function runGeminiAgentLoop(
           // R1 F-03: only successful writes grow the diff — the reviewer
           // gate's "large diff" signal (mirrors the OpenAI loop's noteToolCall).
           mutatedChars += writtenCharsForToolCall(call.name, callArgs);
+          // A20-L30: shell-written files count too (see shellWrittenChars).
+          mutatedChars += shellWrittenChars(call.name, toolResult, execCtx.sessionId);
           // R2 F-04: only WRITES join mutatedFiles. The old unconditional
           // add counted every read-only call (view_file/fileRead carry
           // filePath/AbsolutePath and return cleanPath), inflating the
@@ -5144,10 +5202,16 @@ export async function runGeminiAgentLoop(
       continue;
     }
 
+<<<<<<< HEAD
     if (textDeduped.unique.length > 0) {
+      // A20-M21: same final-round extension as the native branch — a
+      // text-embedded call on the final round used to execute blind.
+      if (isFinalRound) maxRounds += 2;
       calledAnyTool = true;
       const results: Array<{ tool: string; result: unknown }> = [];
       for (const tc of textDeduped.unique) {
+        // A20-M20: Stop ends the batch (see the functionCalls branch).
+        if (isTurnCancelledFor(execCtx)) break;
         // H3: plan-first (mirror streamOpenAICompatible) — refuse the
         // write and report the refusal instead of executing it.
         // R1 F-05: the refusal names the missing step (plan and/or frontend-design).
@@ -5164,6 +5228,8 @@ export async function runGeminiAgentLoop(
         const toolResult = await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
         // A20 H6: tool-failure escalation guard (mirrors noteToolCall).
         noteGeminiToolCall(tc.name, tc.args, toolResult);
+        // A20-H8: analyze-phase death watch (see noteGeminiToolFailure).
+        noteGeminiToolFailure(tc.name, toolResult);
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
         if (notePlanTool(tc.name, tc.args, toolResult)) planCompleted = true;
@@ -5177,6 +5243,8 @@ export async function runGeminiAgentLoop(
           // R1 F-03: only successful writes grow the diff (see the
           // functionCalls branch above).
           mutatedChars += writtenCharsForToolCall(tc.name, tc.args);
+          // A20-L30: shell-written files count too (see shellWrittenChars).
+          mutatedChars += shellWrittenChars(tc.name, toolResult, execCtx.sessionId);
           // R2 F-04: only WRITES join mutatedFiles (see the
           // functionCalls branch above) — read-only calls must not
           // inflate the reviewer large-diff gate.
@@ -5254,6 +5322,7 @@ export async function runGeminiAgentLoop(
           // second pair of eyes even if the diff is small.
           verificationFailedThisTurn = true;
           repairRounds++;
+          syncCheckpoint(); // A20-H10/H17/M18: the spent repair round persists even if the next round 429s
           // R1 F-10: a repair queued on the final round gets a round to
           // run in (see the OpenAI loop).
           // R2 F-02: +2, not +1 — the round after a final-round repair
@@ -5310,6 +5379,7 @@ export async function runGeminiAgentLoop(
             // this flag the post-loop check is skipped (verificationDone
             // is still true) and the "fix" ships with no warning.
             reviewerRepairQueued = true;
+            syncCheckpoint(); // A20-H10/H17/M18: the spent repair round persists even if the next round 429s
             // R1 F-10: see the verification-failure extension above
             // (R2 F-02: +2 so the repair round actually offers tools).
             if (round === maxRounds - 1) maxRounds += 2;
@@ -5378,8 +5448,23 @@ export async function runGeminiAgentLoop(
   // files must never end silently — report the failure with the coder's
   // raw output attached. A stop is not a failure (the empty-reply check
   // below returns a short note instead of throwing).
+  // NOTE (TS CFA): failedToolCalls / lastToolFailed are only ever
+  // mutated inside noteGeminiToolFailure (a closure), so at this point
+  // TS narrows lastToolFailed to `never` — same as the OpenAI loop's
+  // noteToolCall guard. The cast restores the declared type; the
+  // runtime values are correct.
+  const lastFailed = lastToolFailed as { name: string; error: string } | null;
   if (!didMutateFiles && execCtx.parallelBuildFailure && !isTurnCancelledFor(execCtx)) {
     committedText += formatParallelBuildFailureError(execCtx.parallelBuildFailure);
+  } else if (
+    // A20-H8: analyze-phase death guard, mirroring the OpenAI loop
+    // (5061437). A build turn that died on repeated failing tool calls
+    // with zero files must report the failure, not end silently on
+    // narration text. Same conditions: >= 2 failures, last call failed.
+    !didMutateFiles && requiresImplementation && calledAnyTool &&
+    lastFailed && failedToolCalls >= 2 && !isTurnCancelledFor(execCtx)
+  ) {
+    committedText += `\n\n[⚠️ Build failed before writing any files — the last tool call (${lastFailed.name}) failed: ${lastFailed.error.slice(0, 300)} Please try the prompt again — or tell me and I will build it step by step.]`;
   }
 
   // Usage ledger (aggregate for the direct-Gemini loop). STEP 15 (b):
