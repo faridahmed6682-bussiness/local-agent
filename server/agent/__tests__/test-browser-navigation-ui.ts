@@ -135,10 +135,15 @@ check('session-gone stream error shows Restore, not wake-retry', () => {
   assertPresent(PANEL, 'try { es?.close(); } catch', 'transports closed on session-gone (no EventSource reconnect loop)');
 });
 
-// --- 360px toolbar shape: the row wraps, the URL bar shrinks ---
-check('toolbar wraps at 360px and the URL bar shrinks', () => {
-  assertPresent(PANEL, 'flex items-center gap-2 px-3 py-2 border-b border-slate-800 flex-shrink-0 flex-wrap', 'toolbar row must wrap (flex-wrap)');
-  assertPresent(PANEL, 'flex-1 min-w-[160px] bg-[#131722]', 'URL bar must shrink (flex-1, min-w 160px)');
+// --- 360px toolbar shape: ONE scrollable row, the URL bar shrinks ---
+// R1 S05 M6: the old flex-wrap row grew to 3–4 rows at 360px and squeezed
+// the screencast. The toolbar is now a single horizontally scrollable
+// row (flex-nowrap + overflow-x-auto); every button stays reachable by
+// scrolling, and the frame keeps its height.
+check('toolbar is one scrollable row at 360px and the URL bar shrinks', () => {
+  assertPresent(PANEL, 'flex-nowrap overflow-x-auto', 'toolbar row must be a single scrollable row (flex-nowrap + overflow-x-auto)');
+  assert.ok(!PANEL.includes('flex items-center gap-2 px-3 py-2 border-b border-slate-800 flex-shrink-0 flex-wrap'), 'the old wrapping toolbar row must be gone');
+  assertPresent(PANEL, 'flex-1 min-w-[120px] bg-[#131722]', 'URL bar must shrink (flex-1, min-w 120px)');
 });
 
 // ---------------------------------------------------------------------------

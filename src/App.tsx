@@ -1475,7 +1475,7 @@ export default function App() {
         {swUpdateAvailable && (
           <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[90] flex items-center gap-3 px-4 py-2.5 bg-indigo-600 text-white text-xs font-semibold rounded-2xl shadow-2xl max-w-[calc(100vw-32px)]">
             <span>নতুন ভার্সন এসেছে — রিলোড করলে আপডেট হবে।</span>
-            <button onClick={() => window.location.reload()} className="px-2.5 py-1 bg-white text-indigo-700 rounded-lg font-bold flex-shrink-0 cursor-pointer" aria-label="Reload to update the app">Reload</button>
+            <button onClick={() => { window.location.reload(); }} className="px-2.5 py-1 bg-white text-indigo-700 rounded-lg font-bold flex-shrink-0 cursor-pointer" aria-label="Reload to update the app">Reload</button>
             <button onClick={() => { setSwUpdateAvailable(false); }} className="text-white/80 hover:text-white font-bold flex-shrink-0 cursor-pointer" aria-label="Dismiss update notice">
               <X className="w-4 h-4" />
             </button>
@@ -2481,7 +2481,7 @@ export default function App() {
         {swUpdateAvailable && (
           <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[90] flex items-center gap-3 px-4 py-2.5 bg-indigo-600 text-white text-xs font-semibold rounded-2xl shadow-2xl max-w-[calc(100vw-32px)]">
             <span>নতুন ভার্সন এসেছে — রিলোড করলে আপডেট হবে।</span>
-            <button onClick={() => window.location.reload()} className="px-2.5 py-1 bg-white text-indigo-700 rounded-lg font-bold flex-shrink-0 cursor-pointer" aria-label="Reload to update the app">Reload</button>
+            <button onClick={() => { window.location.reload(); }} className="px-2.5 py-1 bg-white text-indigo-700 rounded-lg font-bold flex-shrink-0 cursor-pointer" aria-label="Reload to update the app">Reload</button>
             <button onClick={() => { setSwUpdateAvailable(false); }} className="text-white/80 hover:text-white font-bold flex-shrink-0 cursor-pointer" aria-label="Dismiss update notice">
               <X className="w-4 h-4" />
             </button>

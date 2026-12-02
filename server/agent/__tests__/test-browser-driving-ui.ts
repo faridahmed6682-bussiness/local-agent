@@ -34,13 +34,17 @@ const COOKIES = fs.readFileSync(
 );
 
 // Visible text only: drop line/block comments and title attributes
-// (tooltips show on hover/long-press, never as screen text).
+// (tooltips show on hover/long-press, never as screen text) — and
+// aria-label attributes (R1 S05 M4: accessible names for icon-only
+// buttons; like titles they are never rendered as screen text).
 function visibleText(src: string): string {
   return src
     .replace(/\/\/.*$/gm, '')
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/title="[^"]*"/g, '')
-    .replace(/title=\{[^}]*\}/g, '');
+    .replace(/title=\{[^}]*\}/g, '')
+    .replace(/aria-label="[^"]*"/g, '')
+    .replace(/aria-label=\{[^}]*\}/g, '');
 }
 
 const panelVisible = visibleText(PANEL);
