@@ -468,10 +468,16 @@ async function doLoadPersistedTurns(): Promise<void> {
 let saveQueue: Promise<void> = Promise.resolve();
 
 /** Test-only awaiter: resolves when every persist enqueued so far has
- * been written to disk. Lets a test assert on the file's contents
- * without racing the fire-and-forget saves from recordTurnUsage. */
-export function flushPersistedUsage(): Promise<void> {
-  return saveQueue;
+ * been written to disk. It awaits the load first: a persist enqueues
+ * its save only after the load resolves, so awaiting the queue alone
+ * could resolve before a just-started persist has chained its save.
+ * (Load continuations run in registration order, so every persist that
+ * started before this flush has chained its save by the time the load
+ * await returns.) Lets a test assert on the file's contents without
+ * racing the fire-and-forget saves from recordTurnUsage. */
+export async function flushPersistedUsage(): Promise<void> {
+  await loadPersistedTurns();
+  await saveQueue;
 }
 
 async function savePersistedTurns(): Promise<void> {
