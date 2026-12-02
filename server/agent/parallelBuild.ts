@@ -42,7 +42,9 @@ import fs from 'fs/promises';
 import path from 'path';
 import { chatOnce, cheapChain, codingChain } from './llmClient.ts';
 import { antigravityCoderFn } from './antigravityCoder.ts';
-import { planSliceForPart } from './planFile.ts';
+import { planSliceForPart, PROTECTED_FILES, SITE_ASSET_EXTENSIONS } from './planFile.ts';
+/** Re-exported for existing importers — the set itself lives in planFile.ts (R1 L13). */
+export { SITE_ASSET_EXTENSIONS };
 import { listRouterKeys, type RouterKey, type RouterProvider } from '../router/keys.ts';
 import { keyFingerprint, leaseKey, releaseKey } from './keyState.ts';
 import { executeServerTool, type ToolExecutionContext } from './geminiService.ts';
@@ -213,14 +215,10 @@ export function clearParallelBuildForSession(sessionId?: string): void {
 // ---------------------------------------------------------------------------
 // Plan splitting
 // ---------------------------------------------------------------------------
-const PROTECTED_FILES = new Set(['server.ts', 'vite.config.ts', 'tsconfig.json', 'package.json', 'package-lock.json']);
-
-/** Site-asset extensions a bare plan file may carry (H12/M30): HTML pages
- * plus the shared assets the shop/blog modes require (shop.js, shop.css,
- * posts.json, …) and the other static files a site ships. */
-export const SITE_ASSET_EXTENSIONS = new Set([
-  'html', 'css', 'js', 'ts', 'tsx', 'jsx', 'json', 'svg', 'xml', 'webmanifest', 'md',
-]);
+// R1 L13: PROTECTED_FILES + SITE_ASSET_EXTENSIONS are the single shared
+// sets in planFile.ts — this module imports them instead of keeping its
+// own copies, so a plan naming projects/package.json is refused here
+// exactly as planFile's sanity check flags it there.
 
 /** Session-target key for dedupe (M34): two spellings of one file
  * (`src/index.css` vs `projects/<session>/src/index.css`, bare
@@ -298,7 +296,11 @@ function balanceParts(parts: BuildPart[], count: number): BuildPart[] {
     const size = base + (i < rem ? 1 : 0);
     const files = allFiles.slice(at, at + size);
     at += size;
-    if (files.length) kept.push({ title: parts[i]?.title ?? `Part ${String(i + 1)}`, files });
+    // R1 L8: titles are regenerated from the dealt files — the old code
+    // kept positional titles, so a part titled "Part 1: index.html,
+    // products.html" could end up owning different files after the
+    // re-deal (same shape as the fallback chunking path below).
+    if (files.length) kept.push({ title: `Part ${String(i + 1)}: ${files.join(', ')}`, files });
   }
   return kept;
 }
@@ -1039,9 +1041,11 @@ export async function runParallelCoders(opts: {
 
     // Slice 8c: per-part architecture — the slice, not the full plan.
     // Computed once here so the first attempt and the retry use the same
-    // slice for a part.
-    const partArchitectures = parts.map((part) =>
-      opts.planText ? planSliceForPart(opts.planText, part).architecture : opts.architecture,
+    // slice for a part. R1 M7: the slice is the shared architecture only
+    // (byte-identical across parts); the per-part title is added by
+    // coderUserPrompt's YOUR PART tail, not by the slice.
+    const partArchitectures = parts.map(() =>
+      opts.planText ? planSliceForPart(opts.planText).architecture : opts.architecture,
     );
 
     // Launch ALL workers together — this is the parallelism (not serial rounds).
@@ -1174,7 +1178,7 @@ export async function runParallelCoders(opts: {
     // the first concrete merge error (write denial / read failure) so the
     // caller can report the real cause instead of the parser diagnosis.
     // `filesOverride` (H13 truncated retry) merges only the listed files.
-    const mergePart = async (i: number, text: string, attempt: number, durationMs: number, filesOverride?: string[]): Promise<{ wroteAny: boolean; writeError?: string; perFileErrors: Record<string, string> }> => {
+    const mergePart = async (i: number, text: string, attempt: number, durationMs: number, filesOverride?: string[]): Promise<{ wroteAny: boolean; writeError?: string; retryableError?: string; perFileErrors: Record<string, string> }> => {
       const part = parts[i];
       const files = filesOverride ?? part.files;
       const parsed = parseCoderOutput(text, part.files);
@@ -1190,15 +1194,38 @@ export async function runParallelCoders(opts: {
         aiderByFile.set(e.file, list);
       }
       let wroteAny = false;
+      // R1 M3: TWO error channels. `writeError` is a DETERMINISTIC write
+      // denial (S18 ownership / protected path / write refusal) — the
+      // same writes would be denied again, so the part is NOT retried
+      // (M26). `retryableError` is a CONTENT failure (Aider SEARCH miss
+      // / ambiguous, read failure) — a retry with the failure named in
+      // the hint can fix its SEARCH text, so the part IS retried. The
+      // old code funnelled both into writeError, which excluded the
+      // parts most likely to benefit from the one retry.
       let writeError: string | undefined;
+      let retryableError: string | undefined;
       const perFileErrors: Record<string, string> = {};
-      const recordError = (f: string, msg: string): void => {
+      const recordError = (f: string, msg: string, retryable = false): void => {
         perFileErrors[f] = msg;
-        if (!writeError) writeError = msg;
+        if (retryable) {
+          if (!retryableError) retryableError = msg;
+        } else if (!writeError) {
+          writeError = msg;
+        }
       };
       for (const f of files) {
         if (writtenSet.has(f)) continue;
         let content = parsed.get(f);
+        // R1 M3: an Aider apply overwrites the file it just patched — the
+        // write below must carry Overwrite: true for it. Without the flag
+        // the H43 exists-refusal rejects the write, so EVERY Aider edit
+        // to an existing file died at the write step even when the SEARCH
+        // text matched (the retryable split was untestable end-to-end and
+        // the Aider path was dead in production). Whole-file output keeps
+        // the refusal (a coder must not clobber an existing file by
+        // re-printing it); the executor's ownership / protected / secret
+        // guards still run for both.
+        let fromAider = false;
         if (content === undefined) {
           // H15: parseAiderEdits already resolved the path to the exact
           // allowed file (case-insensitive + basename fallback); the
@@ -1225,15 +1252,17 @@ export async function runParallelCoders(opts: {
             }
             if (readFailed && !hasCreateEdit) {
               content = undefined;
-              recordError(f, `cannot read ${f} for Aider edits`);
+              recordError(f, `cannot read ${f} for Aider edits`, true);
             } else {
               try {
                 content = applyAiderEdits(baseContent ?? '', edits);
+                fromAider = true;
               } catch (e) {
                 // M28: an apply failure (SEARCH text missing/ambiguous) is
-                // NOT a read failure — report it as what it is.
+                // NOT a read failure — report it as what it is. R1 M3:
+                // a SEARCH miss is a content failure, retry-eligible.
                 content = undefined;
-                recordError(f, `Aider edit failed for ${f}: ${e instanceof Error ? e.message : 'SEARCH text not found'}`);
+                recordError(f, `Aider edit failed for ${f}: ${e instanceof Error ? e.message : 'SEARCH text not found'}`, true);
               }
             }
           }
@@ -1245,7 +1274,7 @@ export async function runParallelCoders(opts: {
         try {
           const res = await executeServerTool(
             'write_to_file',
-            { TargetFile: sessionTargetFile(f), CodeContent: content },
+            { TargetFile: sessionTargetFile(f), CodeContent: content, ...(fromAider ? { Overwrite: true } : {}) },
             (a) => opts.sendEvent?.({ type: 'action', action: a }),
             opts.execCtx,
           );
@@ -1281,12 +1310,13 @@ export async function runParallelCoders(opts: {
         status: wroteAny ? 'done' : 'error',
         durationSec: Math.max(0.1, durationMs / 1000),
       });
-      return { wroteAny, perFileErrors, ...(writeError ? { writeError } : {}) };
+      return { wroteAny, perFileErrors, ...(writeError ? { writeError } : {}), ...(retryableError ? { retryableError } : {}) };
     };
 
     // Pass 1 — merge every coder's first attempt (coding chain).
     const wroteAnyByPart: boolean[] = [];
     const writeErrorByPart: Array<string | undefined> = [];
+    const retryableErrorByPart: Array<string | undefined> = [];
     const perFileErrorsByPart: Array<Record<string, string>> = [];
     const lastTextByPart: Array<string | null> = [];
     for (let i = 0; i < n; i++) {
@@ -1316,6 +1346,7 @@ export async function runParallelCoders(opts: {
         lastTextByPart.push(null);
         wroteAnyByPart.push(false);
         writeErrorByPart.push(undefined);
+        retryableErrorByPart.push(undefined);
         perFileErrorsByPart.push({});
         partResults.push({ ...base, failureReason: `coder call failed: ${reasonMsg.slice(0, 200)}`, rawPreview: '' });
         onAgentStep?.({
@@ -1333,6 +1364,7 @@ export async function runParallelCoders(opts: {
       const wroteAny = merged.wroteAny;
       wroteAnyByPart.push(wroteAny);
       writeErrorByPart.push(merged.writeError);
+      retryableErrorByPart.push(merged.retryableError);
       perFileErrorsByPart.push(merged.perFileErrors);
       if (!wroteAny) {
         // Server-side log: key id + model + diagnosis only — never key
@@ -1361,9 +1393,12 @@ export async function runParallelCoders(opts: {
     // is the fallback, never a silent failure) with a different key and
     // a prompt that names the failure. A part that wrote even one file
     // is not retried — the main agent finishes its missing files.
-    // M26: a part whose merge returned a writeError (deterministic write
-    // denial — S18 ownership, protected path) is NOT retried: the same
-    // writes would be denied again on the cheap chain.
+    // M26: a part whose merge returned a DETERMINISTIC writeError
+    // (S18 ownership, protected path) is NOT retried: the same writes
+    // would be denied again on the cheap chain. R1 M3: a part whose
+    // only failure is a RETRYABLE content error (Aider SEARCH miss,
+    // read failure — retryableError, no writeError) IS retried, and
+    // the retry hint names that failure so the retry can fix it.
     const failedIdx = wroteAnyByPart.map((w, i) => (w || writeErrorByPart[i] ? -1 : i)).filter((i) => i >= 0);
     if (failedIdx.length && !opts.isCancelled?.()) {
       // Element type carries `| undefined`: the spare list may be
@@ -1409,7 +1444,10 @@ export async function runParallelCoders(opts: {
             title: retryFiles.length === parts[i].files.length ? parts[i].title : `${parts[i].title} (missing: ${retryFiles.join(', ')})`,
             files: retryFiles,
           };
-          const hint = diagnosis ? diagnosis.hint : 'coder call failed';
+          // R1 M3: the retry hint names the CONTENT failure when there
+          // is one (an Aider SEARCH miss tells the retry exactly which
+          // SEARCH text to fix); otherwise the parser diagnosis.
+          const hint = retryableErrorByPart[i] ?? (diagnosis ? diagnosis.hint : 'coder call failed');
           const userPrompt = coderRetryPrompt(opts.task, partArchitectures[i], i, n, retryPart, hint);
           // Cheap-chain CHAT retry (retryCoderFn) — never a second
           // Antigravity interaction, even when the first attempt ran on
@@ -1581,12 +1619,19 @@ export function sessionFileTarget(f: string, sessionId?: string | null): string 
   }
   // C1: a bare `projects/<file>` (exactly two segments — the session-less
   // path the old planner rule manufactured) is re-rooted into THIS
-  // session, never left in the global projects/ dir. A path that already
-  // names a session dir (`projects/<session>/…`, 3+ segments) is left
-  // as-is — its second segment is a session id, not a filename.
+  // session, never left in the global projects/ dir.
   if (safe) {
     const bare = /^projects\/([^/]+)$/.exec(cleaned);
     if (bare) return `projects/${safe}/${bare[1]}`;
+    // R1 L5: a path that already names a session dir (3+ segments) is
+    // clamped at the mapping layer too — a segment that is NOT the
+    // current session id is re-rooted into THIS session, so isolation
+    // does not rest on the executor's ownership guard alone. A plan
+    // naming another session's files can no longer address them here;
+    // the ownership guard stays as the second layer for direct
+    // write_to_file calls that bypass this mapping.
+    const foreign = /^projects\/([^/]+)\/(.+)$/.exec(cleaned);
+    if (foreign && foreign[1] !== safe) return `projects/${safe}/${foreign[2]}`;
   }
   if (cleaned.startsWith('projects/')) {
     // Already session-scoped by the caller — keep it, unless the

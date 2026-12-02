@@ -32,7 +32,6 @@ const {
 } = await import('../parallelBuild.js');
 const { parseAiderEdits } = await import('../aiderEditFormat.js');
 const { executeServerTool } = await import('../geminiService.js');
-const { ensureSessionAccess } = await import('../sessionOwnership.js');
 
 let checks = 0;
 function check(name: string, fn: () => void): void {
@@ -59,8 +58,9 @@ check('C1: splitPlanIntoParts keeps bare products.html bare (no projects/ prefix
 check('C1: sessionFileTarget re-roots bare projects/<file> into the session', () => {
   assert.strictEqual(sessionFileTarget('projects/products.html', 'sess-c1'), 'projects/sess-c1/products.html');
   assert.strictEqual(sessionFileTarget('products.html', 'sess-c1'), 'projects/sess-c1/products.html');
-  // A path that already names a session dir (3+ segments) is left as-is.
-  assert.strictEqual(sessionFileTarget('projects/other/index.html', 'sess-c1'), 'projects/other/index.html');
+  // R1 L5: a foreign 3+-segment projects/<other>/… path is CLAMPED into
+  // the current session — it must never write into another session's dir.
+  assert.strictEqual(sessionFileTarget('projects/other/index.html', 'sess-c1'), 'projects/sess-c1/index.html');
   assert.strictEqual(sessionFileTarget('projects/sess-c1/index.html', 'sess-c1'), 'projects/sess-c1/index.html');
 });
 
@@ -426,19 +426,29 @@ async function runScenario(name: string, script: (partIndex: number, callNo: num
 }
 
 // M26 (run): write-denied part is NOT retried.
+// R1 L5 note: the old version of this check built its denial from a
+// foreign session path (projects/other-a20/…) so the executor's ownership
+// guard refused it. The L5 clamp now re-roots such paths into the
+// caller's own session at the mapping layer, so that construction can no
+// longer deny — the part would silently succeed in the wrong place
+// instead of failing loudly. The denial is rebuilt from a refusal that
+// survives the mapping: the part's files already exist in the session,
+// and a whole-file write without Overwrite is refused (H43) — a
+// deterministic write denial, so the part fails and is never retried.
 {
-  const OTHER = [
-    { title: 'Nav + Hero', files: ['projects/other-a20/src/components/Navbar.tsx', 'projects/other-a20/src/components/Hero.tsx'] },
-    { title: 'Menu + About', files: ['projects/other-a20/src/components/Menu.tsx', 'projects/other-a20/src/components/About.tsx'] },
-  ];
-  const { calls, result } = await runScenario('run M26: write-denied parts are not retried', (partIndex) => strictFor(OTHER[partIndex].files, {}), {
-    pairingId: 'test-pairing-nonlegacy',
-    parts: OTHER,
-    setup: () => { ensureSessionAccess('other-a20', 'someone-else'); },
+  const { calls, result } = await runScenario('run M26: write-denied parts are not retried', (partIndex) => strictFor([['index.html', 'products.html'], ['cart.html', 'checkout.html']][partIndex], {}), {
+    sessionId: 'a20-m26-denied',
+    setup: () => {
+      for (const f of ['index.html', 'products.html', 'cart.html', 'checkout.html']) {
+        fs.mkdirSync('projects/a20-m26-denied', { recursive: true });
+        fs.writeFileSync(`projects/a20-m26-denied/${f}`, '<h1>pre-existing</h1>\n', 'utf-8');
+      }
+    },
   });
   assert.strictEqual(calls.length, 2, `denied writes must not be re-run, got ${String(calls.length)} calls`);
   assert.strictEqual(result.parts[0].status, 'failed');
-  assert.ok(/belongs to another browser/i.test(result.parts[0].failureReason ?? ''));
+  assert.ok(/already exists/i.test(result.parts[0].failureReason ?? ''), `failure must name the write refusal, got: ${String(result.parts[0].failureReason)}`);
+  assert.strictEqual(result.parts[1].status, 'failed');
 }
 
 // M28 (run): first-attempt reason preserved, estimated OR, per-file reasons.

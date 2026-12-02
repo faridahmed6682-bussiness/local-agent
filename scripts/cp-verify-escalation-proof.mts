@@ -3,8 +3,9 @@
 // Run: npx tsx scripts/cp-verify-escalation-proof.mts
 // Proves:
 //  1. The decision rule: 1st verify failure -> cheap retry on the cheap
-//     chain; 2nd failure -> escalate the coder to Hydrogen (coding
-//     chain); 3rd+ -> give up and report honestly.
+//     chain; 2nd failure -> escalate the coder to the OpenRouter :free
+//     model (never Hydrogen — R1 C1, user order 2026-12-02); 3rd+ ->
+//     give up and report honestly.
 //  2. The repair prompt carries ONLY the failing-test output (the
 //     verification brief) plus the round marker — never re-sent history
 //     or the plan — in both the cheap and the escalated variant.
@@ -14,11 +15,11 @@
 //     to it, so the rule and the loop budget cannot drift apart).
 //  5. The escalation log line names session, failure count, step and chain.
 // What this proof does NOT cover (stated plainly): the live model switch
-// itself — the OpenAI loop switches in place only for FreeLLMAPI-router
-// keys (the only keys there that can serve a Gemini id), the Gemini loop
-// carries the switch (no mid-turn switch exists there), and the reviewer
-// staying cheap after an escalation lives in the loop code, not in this
-// pure module. Those need a live build turn to observe.
+// itself — the OpenAI loop switches in place only for OpenRouter /
+// FreeLLMAPI keys (the only keys there that can serve an OpenRouter id),
+// the Gemini loop carries the switch (no mid-turn switch exists there),
+// and the reviewer staying cheap after an escalation lives in the loop
+// code, not in this pure module. Those need a live build turn to observe.
 import assert from 'node:assert';
 
 const {
@@ -42,12 +43,12 @@ assert.deepEqual(
 );
 assert.deepEqual(
   escalationDecision(2),
-  { step: 'escalate-hydrogen', coderChain: 'coding', reason: 'verify failed twice — coder escalates to Hydrogen' },
-  '2nd failure: escalate to Hydrogen',
+  { step: 'escalate-openrouter', coderChain: 'openrouter', reason: 'verify failed twice — coder escalates to the OpenRouter :free model' },
+  '2nd failure: escalate to the OpenRouter :free model',
 );
 const giveUp = escalationDecision(3);
 assert.equal(giveUp.step, 'give-up', '3rd failure: give up');
-assert.equal(giveUp.coderChain, 'coding', 'give-up keeps the coding chain named (no more rounds to run)');
+assert.equal(giveUp.coderChain, 'openrouter', 'give-up keeps the openrouter chain named (no more rounds to run)');
 assert.match(giveUp.reason, /report honestly/, 'give-up reason says so');
 
 // --- 2. Repair prompt: failing-test output ONLY --------------------------------
@@ -70,7 +71,7 @@ assert.ok(escalated.endsWith('Do not narrate the fix, just do it.'), 'escalated 
 // --- 4. Decision + prompt agree --------------------------------------------------
 for (const failures of [1, 2]) {
   const d = escalationDecision(failures);
-  const p = verifyRepairPrompt(brief, failures, MAX_VERIFY_CHEAP_RETRIES, d.step === 'escalate-hydrogen');
+  const p = verifyRepairPrompt(brief, failures, MAX_VERIFY_CHEAP_RETRIES, d.step === 'escalate-openrouter');
   assert.equal(p.includes('ESCALATED'), failures === 2, `failures=${String(failures)} escalates the prompt iff the decision says so`);
 }
 
@@ -78,7 +79,7 @@ for (const failures of [1, 2]) {
 const line = escalationLogLine('session-esc-1', 2, escalationDecision(2));
 assert.equal(
   line,
-  '[verify-escalation] session=session-esc-1 verifyFailures=2 step=escalate-hydrogen coderChain=coding — verify failed twice — coder escalates to Hydrogen',
+  '[verify-escalation] session=session-esc-1 verifyFailures=2 step=escalate-openrouter coderChain=openrouter — verify failed twice — coder escalates to the OpenRouter :free model',
   'log line names session, count, step and chain',
 );
 assert.match(escalationLogLine(undefined, 1, escalationDecision(1)), /session=unknown/, 'missing session reads unknown, never crashes');

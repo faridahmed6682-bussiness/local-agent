@@ -7,8 +7,10 @@
 //  2. sanityCheckPlan passes a good plan and flags a plan with no files,
 //     an absolute path, a traversal, or a protected repo file — while a
 //     bare prose filename is NOT flagged (ambiguous, not unsafe).
-//  3. planSliceForPart gives a coder its shared architecture + its own
-//     part title only — never another part's files, never the full plan.
+//  3. planSliceForPart gives a coder its shared architecture —
+//     byte-identical across parts (R1 M7: the per-part title lives in
+//     coderUserPrompt's YOUR PART tail, never in the slice) — never
+//     another part's files, never the full plan.
 //  4. persistPlanFiles writes PLAN.md + tasks.md under
 //     projects/<session>/ (and returns null with no session id).
 //  5. End-to-end handoff: tryRunParallelBuild hands each stub coder only
@@ -80,14 +82,16 @@ const proseName = sanityCheckPlan([
 assert.equal(proseName.ok, true, 'bare prose filename is not flagged');
 
 // --- 3. Per-part slice --------------------------------------------------------
-const slice1 = planSliceForPart(PLAN_2_PARTS, { title: 'Page shell', files: ['projects/index.html', 'projects/styles.css'] });
+// R1 M7: the slice is the SHARED architecture only — byte-identical across
+// parts. The per-part title lives in coderUserPrompt's YOUR PART tail, never
+// in this slice (the old code appended it here and duplicated it).
+const slice1 = planSliceForPart(PLAN_2_PARTS);
+const slice2 = planSliceForPart(PLAN_2_PARTS);
 assert.ok(slice1.architecture.includes('warm palette'), 'slice keeps the shared design');
-assert.ok(slice1.architecture.includes('YOUR PART: Page shell'), 'slice names its own part');
+assert.deepStrictEqual(slice1, slice2, 'slices are byte-identical across parts');
+assert.ok(!slice1.architecture.includes('YOUR PART'), 'slice never carries a part title');
 assert.ok(!slice1.architecture.includes('projects/app.js'), 'slice never carries another part\'s files');
 assert.ok(!slice1.architecture.includes('FILE OPERATIONS'), 'slice never carries the full file list');
-const slice2 = planSliceForPart(PLAN_2_PARTS, { title: 'Interactivity', files: ['projects/app.js'] });
-assert.ok(slice2.architecture.includes('YOUR PART: Interactivity'), 'slice 2 names its own part');
-assert.ok(!slice2.architecture.includes('projects/index.html'), 'slice 2 never carries part 1 files');
 
 // --- 4. Persist into the session dir ------------------------------------------
 const persisted = await persistPlanFiles('cp-plan-session', 'Build a tea-shop site', PLAN_2_PARTS);
@@ -123,7 +127,7 @@ assert.ok(!p1.includes('projects/app.js'), 'part 1 prompt has none of part 2\'s 
 assert.ok(p2.includes('projects/app.js'), 'part 2 prompt has its own file');
 assert.ok(!p2.includes('projects/index.html'), 'part 2 prompt has none of part 1\'s files');
 assert.ok(!p1.includes('FILE OPERATIONS') && !p2.includes('FILE OPERATIONS'), 'no coder gets the full file list');
-assert.deepEqual([...pb.writtenFiles].sort(), ['projects/app.js', 'projects/index.html', 'projects/styles.css'], 'all files still merge');
+assert.deepEqual([...pb.writtenFiles].sort(), ['projects/cp-plan-proof/app.js', 'projects/cp-plan-proof/index.html', 'projects/cp-plan-proof/styles.css'], 'all files still merge (into the session dir — sessionFileTarget re-roots bare projects/<file> paths, so bare paths here would be a leak)');
 clearParallelBuildForSession('cp-plan-proof');
 
 // Trivial / one-file builds stay serial: no extra turn, no fan-out.

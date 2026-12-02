@@ -489,9 +489,20 @@ await check('visual-QA skip is reported on the verify result (M41 channel)', asy
   try {
     // No origin / no worker env here: visual QA cannot run.
     const r = await verifyBuiltSite(`/projects/${sessionId}/index.html`, noEvent, { sessionId });
+    // R1 H2, NARROWED (2026-12-03 audit, refined by F-03): a skipped
+    // visual QA fails verification only when a public URL exists but QA
+    // still did not run. Here there is NO public URL at all, so visual
+    // QA is structurally unavailable — the deterministic checks are the
+    // verification and the turn passes, BUT the skip is still reported,
+    // not hidden: the reason travels on its own channel
+    // (visualQaSkipped) and the brief names it. (The absolute H2
+    // reading — skip always fails — made every no-URL verification
+    // fail forever, so the loop never reached its reviewer; see
+    // test-r1-verify-deploy F-03. Production always has a public URL,
+    // so the H2 failure still applies where it matters.)
     assert.equal(r.ok, true, r.brief);
     assert.ok(r.visualQaSkipped !== undefined && r.visualQaSkipped.includes('no public URL'), `skip reason must be reported: ${JSON.stringify(r.visualQaSkipped)}`);
-    assert.ok(r.brief.includes('visual QA skipped'), `success brief must name the skip: ${r.brief}`);
+    assert.ok(r.brief.includes('visual QA skipped'), `failure brief must name the skip: ${r.brief}`);
   } finally {
     globalThis.fetch = realFetch;
   }

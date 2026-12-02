@@ -5,7 +5,7 @@ import path from "path";
 import { serverTools, executeServerTool, isRecord, strField, listSessionHtmlFiles, CORE_TOOL_NAMES, filterCoreTools, type ToolExecutionContext } from "./geminiService.ts";
 import { matchSkillsForPrompt } from "./skillsRegistry.ts";
 import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage, type SystemInstructionOptions } from "./websiteDeployer.ts";
-import { routeTurnModel, turnReasoningEffort, classifyTask, modeTurnTask, firstCheapOpenRouterFreeModel, pickPlanningEffort, planningChain, cheapChain, chatOnce, chatChain, type PlanningEffort } from "./llmClient.ts";
+import { routeTurnModel, turnReasoningEffort, classifyTask, modeTurnTask, pickPlanningEffort, planningChain, cheapChain, chatOnce, chatChain, firstCheapOpenRouterFreeModel, type PlanningEffort } from "./llmClient.ts";
 import { getRouterApiKey, isRouterKeyVisibleTo, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE } from "../router/keys.ts";
 import { decideIntent, getCasualSystem, TASK_VERBS, isMidTaskConfirmation } from "./intentGate.ts";
 import { loadPerChatMemory, buildPerChatMemoryBlock, recordChatTurn } from "./perChatMemory.ts";
@@ -20,6 +20,21 @@ import { readLessons, recordLesson } from "./lessons.ts";
 import { newTurnUsage, addLlmStep, addToolCall, usageTotals, recordTurnUsage, costTierOfModel, estimateTokens, toolsSchemaTokensEstimate, sessionUsageSummary, type TurnUsage } from "./usage.ts";
 import { parseSseUsageChunk } from "../router/index.ts";
 import { tryRunParallelBuild, clearParallelBuildForSession, sessionFileTarget, type CoderEngine } from "./parallelBuild.ts";
+import { persistPlanFiles } from "./planFile.ts";
+// R1 C1/H1/M1: tool-failure escalation (OpenRouter :free, never Hydrogen),
+// verify-gated escalation decisions, and Qwen-style loop discipline
+// (duplicate-call answers + stuck-loop detection). All three modules are
+// pure / filesystem-only — no import cycles with this orchestrator.
+import { escalationDecision, verifyRepairPrompt, escalationLogLine } from "./verifyEscalation.ts";
+import {
+  dedupeToolCalls,
+  createLoopTracker,
+  toolCallFingerprint,
+  batchFingerprint,
+  nativeToolCallIdentity,
+  loopDetectedNote,
+  LOOP_DETECTION_REPEATS,
+} from "./agentLoop.ts";
 import { describeImage, describeLiveView, visualQACheck, asksAboutImage } from "./vision.ts";
 import { getLiveFrame, getScreenshot } from "./browserWorker.ts";
 import { checkBrowserTaskBudget, formatBrowserTaskBudgetSpent, browserTaskProgressText, newBrowserTaskBudget, BROWSER_TASK_MAX_ROUNDS, BROWSER_TASK_LIVE_VIEW_MAX } from "./browserTaskBudget.ts";
@@ -1976,6 +1991,21 @@ async function executeToolWithLiveEvents(
     const planText = Array.isArray(phases)
       ? phases.map((p: unknown) => (isRecord(p) ? strField(p, 'output') || '' : '')).join('\n')
       : '';
+    // R1 M2: plan-as-a-file — persist the plan as PLAN.md + tasks.md in
+    // the session dir (the durable audit trail + reviewer checklist).
+    // Best-effort: persistPlanFiles never throws and returns null without
+    // a session, so a persist failure can never fail the turn.
+    // R1 L4: a plan with no PARTS section at all (not even "PARTS: none")
+    // usually means the planner hit its output cap and the section was
+    // truncated — log it, so the silent downgrade to file-list chunking
+    // is visible instead of silent.
+    const persistedPlan = await persistPlanFiles(execCtx.sessionId, strField(argsObj, 'task') || '', planText);
+    if (planText.trim() && !/^PARTS:/im.test(planText)) {
+      console.warn('[omo] plan has no PARTS section — the parallel build falls back to file-list chunking (planner output may have been truncated at the token cap).');
+    }
+    if (persistedPlan && !persistedPlan.sanity.ok) {
+      console.warn(`[omo] plan sanity check flagged: ${persistedPlan.sanity.issues.join('; ')}`);
+    }
     const pb = await tryRunParallelBuild({
       planText,
       task: strField(argsObj, 'task') || '',
@@ -2715,6 +2745,13 @@ const TOOL_RESULT_MAX_CHARS = Number.isFinite(_toolResultMaxChars) && _toolResul
 const _loopMaxOut = Number(process.env.AGENT_LOOP_MAX_OUTPUT_TOKENS || 8192);
 const AGENT_LOOP_MAX_OUTPUT_TOKENS = Number.isFinite(_loopMaxOut) && _loopMaxOut > 0 ? Math.floor(_loopMaxOut) : 8192;
 // Max repair rounds shared by the verify-then-fix loop and the reviewer pass.
+// R1 M5: the sharing is DELIBERATE — a repair round is a repair round,
+// whoever asked for it (a verify failure or a reviewer rejection), so one
+// budget covers both. What is counted separately is verifyFailures
+// (verifyEscalation.ts): the escalation decision keys on consecutive
+// verify failures, never on this shared repair budget. A repair round is
+// counted only when a repair brief is actually dispatched; an unanswered
+// brief (repairBriefOutstanding) is never re-counted as a new failure.
 const MAX_REPAIR_ROUNDS = 2;
 
 // STEP 8 (P1) — conditional reviewer. The reviewer pass costs 1 extra model
@@ -2963,7 +3000,16 @@ export function isUsableMobileShot(shot: { width?: number | null }, viewport?: {
 }
 
 // Exported for the visual-QA proof (scripts/visual-qa-proof.mts).
-// Exported for the visual-QA proof (scripts/visual-qa-proof.mts).
+// R1 H2 (narrowed): the public URL a visual-QA screenshot needs. Single
+// source of truth shared by runVisualQA and verifyBuiltSite — the two
+// must agree on whether a public URL exists, or H2's "skip = failure"
+// rule and the loop's reviewer flow disagree about the same turn.
+function previewPublicUrl(targetUrl: string, execCtx: ToolExecutionContext): string {
+  const base = (execCtx.origin || process.env.RENDER_EXTERNAL_URL || process.env.SITE_URL || process.env.PUBLIC_URL || '').trim().replace(/\/+$/, '');
+  if (targetUrl.startsWith('http://') || targetUrl.startsWith('https://')) return targetUrl;
+  return base ? `${base}${targetUrl.startsWith('/') ? targetUrl : `/${targetUrl}`}` : '';
+}
+
 export async function runVisualQA(
   targetUrl: string,
   sendEvent: SseSendEvent,
@@ -2980,12 +3026,7 @@ export async function runVisualQA(
     return { ran: false, passed: false, brief, skippedReasons: reasons };
   };
   try {
-    const base = (execCtx.origin || process.env.RENDER_EXTERNAL_URL || process.env.SITE_URL || process.env.PUBLIC_URL || '').trim().replace(/\/+$/, '');
-    const publicUrl = targetUrl.startsWith('http://') || targetUrl.startsWith('https://')
-      ? targetUrl
-      : base
-        ? `${base}${targetUrl.startsWith('/') ? targetUrl : `/${targetUrl}`}`
-        : '';
+    const publicUrl = previewPublicUrl(targetUrl, execCtx);
     if (!publicUrl) return skipped(['no public URL for the preview (no request origin and no RENDER_EXTERNAL_URL/SITE_URL/PUBLIC_URL)']);
     // One QA pass: screenshot + vision verdict for one viewport. Returns
     // null when the pass could not run (empty/oversize shot) — the caller
@@ -3113,6 +3154,8 @@ export function truncateFindingsAtBullet(text: string, maxChars = 4000): string 
 
 // Deterministic build verification: live-preview check of the built site.
 // Exported for the a20-verify test (test-a20-verify.ts).
+// Exported for the round-1 coders proof (test-r1-coders-fixes.ts): H2 —
+// a skipped visual QA is a verification failure, not a pass.
 export async function verifyBuiltSite(
   targetUrl: string,
   sendEvent: SseSendEvent,
@@ -3200,6 +3243,24 @@ export async function verifyBuiltSite(
       if (visual.ran && !visual.passed) {
         return { ok: false, brief: `Preview loads OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes), but VISUAL QA found issues:\n- ${visual.brief}`, visualQaSkipped };
       }
+      // R1 H2 (narrowed — F-03): a SKIPPED visual QA is a verification
+      // failure ONLY when a public URL exists but QA still did not run
+      // (worker down, empty/oversize screenshot). In production there
+      // is always a public URL, so that skip means something is wrong
+      // and the build is unverified, not confirmed good. When there is
+      // NO public URL at all (local dev, sandbox, tests), visual QA is
+      // structurally unavailable, not a build defect: the deterministic
+      // checks are the verification, the pass brief names the skip, and
+      // visualQaSkipped carries the reason as its own channel (A20
+      // M41). The absolute reading made every no-URL verification fail
+      // forever, so the loop never reached its reviewer (F-03) — and
+      // the M41 test's original ok:true expectation said the same.
+      // The failure feeds the normal repair budget; a repair round
+      // cannot fix an infra skip, so after the budget the turn reports
+      // honestly instead of claiming "Preview OK".
+      if (!visual.ran && previewPublicUrl(targetUrl, execCtx)) {
+        return { ok: false, brief: `Preview loads OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes), but VISUAL QA did not run — ${visual.brief} — so the build is unverified, not confirmed good.`, visualQaSkipped: visual.brief };
+      }
       // H19: visual QA covers the above-fold viewports only — say so,
       // and name any pass that was skipped, instead of implying full
       // visual coverage.
@@ -3218,6 +3279,9 @@ export async function verifyBuiltSite(
     // field naming the cause — say so explicitly.
     if (result.hasVisibleText === false) problems.push('the page has no visible text (empty body or a JS-rendered shell — nothing renders without JavaScript)');
     if (result.hasDocStructure === false) problems.push('missing HTML document structure (no <!doctype>/<html>/<body>)');
+    // R1 M4: an empty shell — valid document, no visible content — fails
+    // with a named reason instead of the generic "unknown reason" brief.
+    if (result.hasVisibleText === false) problems.push('the page renders no visible content (empty shell — JS may have failed to render)');
     const syntaxErrors = Array.isArray(result.syntaxErrors) ? result.syntaxErrors : [];
     for (const e of syntaxErrors) {
       if (isRecord(e)) {
@@ -3426,35 +3490,56 @@ export async function runGeminiReviewerPass(
   }
 }
 
-// Stream chat with OpenAI-compatible endpoints (OpenRouter, Groq, Cerebras, Mistral, Grok, Custom) WITH full tool-calling + text-tool fallback loop
-// Exported for the keyless proofs (scripts/step10-max-tokens-proof.mts
-// and scripts/step15-proof.mts), which drive the loop with a stubbed
-// fetch and record the request payloads — same pattern as
-// runGeminiAgentLoop below.
-/**
- * Tool-failure escalation signal (2026-12-02, user: "ওপেনরাউটার করে দাও
- * হাইড্রোজেন বাদ দিয়ে"). Thrown inside the OpenAI-compatible loop when
- * the guard fires on a key whose provider cannot serve an OpenRouter model
- * id (Groq / Cerebras / Mistral / Grok / custom endpoints only serve
- * their own models — an OpenRouter id would 404 and the turn would rotate
- * to the next key with the escalation lost). The outer key loop catches it
- * and rotates to an OpenRouter key with this model instead of failing the
- * turn. The key itself did not fail: no cooldown, no stats penalty.
- */
+// R1 C1 — Tool-failure escalation, OpenRouter only (2026-12-02, user:
+// "ওপেনরাউটার করে দাও হাইড্রোজেন বাদ দিয়ে" — OpenRouter, never Hydrogen).
+// When the cheap loop model fails 3 tool calls in a row or repeats the
+// same call 3 times, the turn continues on the cheap chain's first
+// OpenRouter :free model (google/gemma-4-31b-it:free):
+//   - OpenRouter / FreeLLMAPI-router keys switch to it IN PLACE (both
+//     endpoints serve OpenRouter ids) — see noteToolCall below.
+//   - Any other provider (Groq/Cerebras/Mistral/Grok/custom) cannot serve
+//     an OpenRouter id (it would 404), so the loop throws this error
+//     AFTER recording the tool result; the outer key loop in
+//     handleOrchestratedChat catches it and rotates to an OpenRouter key
+//     with the parked model (see the catch there).
+// The Gemini loop always throws (its chat is created once per key attempt
+// with a fixed model — no in-place switch is possible there). The message
+// deliberately matches NO retryable-error pattern (no 404/503/quota/auth
+// wording), so the Gemini model-chain catch re-throws it instead of
+// treating it as a model failure.
 export class EscalateToOpenRouterError extends Error {
-  readonly escalateToOpenRouter = true;
+  /** The OpenRouter :free model the turn should continue on. */
   readonly model: string;
   constructor(model: string) {
-    super(`escalate to OpenRouter free model ${model}`);
+    super(`Tool-failure escalation: continue the turn on OpenRouter ${model} — the cheap loop model kept failing tool calls.`);
     this.name = 'EscalateToOpenRouterError';
     this.model = model;
   }
 }
 
+/** Type guard for the escalation error (exported for tests). */
 export function isEscalateToOpenRouterError(err: unknown): err is EscalateToOpenRouterError {
   return err instanceof EscalateToOpenRouterError;
 }
 
+/**
+ * R1 M6 — the reviewer stays cheap always. Both reviewer call sites pass
+ * the loop's (possibly escalated) model today, so after an escalation the
+ * review pass would burn the escalated model's quota. The reviewer gets
+ * the cheap chain's first Gemini id instead (a Gemini id is servable by
+ * both the OpenAI-compatible endpoints and the Gemini SDK); on a cold
+ * boot, when no cheap Gemini id is verified live, it keeps the loop's
+ * model rather than guessing an unverified id.
+ */
+export function reviewerCheapModel(loopModel: string): string {
+  return cheapChain().find((m) => m.startsWith('gemini-')) ?? loopModel;
+}
+
+// Stream chat with OpenAI-compatible endpoints (OpenRouter, Groq, Cerebras, Mistral, Grok, Custom) WITH full tool-calling + text-tool fallback loop
+// Exported for the keyless proofs (scripts/step10-max-tokens-proof.mts
+// and scripts/step15-proof.mts), which drive the loop with a stubbed
+// fetch and record the request payloads — same pattern as
+// runGeminiAgentLoop below.
 export async function streamOpenAICompatible(
   endpoint: string,
   apiKey: string,
@@ -3540,6 +3625,12 @@ export async function streamOpenAICompatible(
   // 3 times, escalates the turn to an OpenRouter free model once (2026-12-02,
   // user: "ওপেনরাউটার করে দাও হাইড্রোজেন বাদ দিয়ে" — Hydrogen is never the
   // escalation target).
+  // 3 times, escalates the turn to the OpenRouter :free model once (R1 C1
+  // — never Hydrogen). On OpenRouter / FreeLLMAPI-router keys the switch
+  // happens in place; on any other provider the escalation is parked in
+  // pendingEscalation and thrown after the batch's tool results are
+  // recorded (see throwPendingEscalation below), so the outer key loop
+  // can rotate to an OpenRouter key with the parked model.
   let consecutiveToolFailures = 0;
   // Analyze-phase death watch (2026-12-02 live re-proof): the turn died
   // before omo_coordinate — 5 failed view_file calls (absolute-path
@@ -3566,15 +3657,16 @@ export async function streamOpenAICompatible(
   // after the tool result is recorded and the checkpoint synced, so the
   // next key attempt resumes with a consistent history — and the outer
   // key loop rotates to an OpenRouter key with this model.
-  let pendingOpenRouterEscalation: string | null = null;
+  /** R1 C1: parked cross-provider escalation — set by noteToolCall, thrown by throwPendingEscalation after the batch is recorded. */
+  let pendingEscalation: EscalateToOpenRouterError | null = null;
 
-  /** Throw the parked cross-provider escalation, if any. */
-  const throwPendingOpenRouterEscalation = (): void => {
-    if (!pendingOpenRouterEscalation) return;
-    const m = pendingOpenRouterEscalation;
-    pendingOpenRouterEscalation = null;
-    openAiMessages.push({ role: 'system', content: handoffNote(targetModel, 'escalated to OpenRouter free after repeated tool failures', m) });
-    throw new EscalateToOpenRouterError(m);
+  /** Throw the parked escalation, if any — called at the end of each tool batch, after the tool results + checkpoint are recorded. */
+  const throwPendingEscalation = (): void => {
+    if (!pendingEscalation) return;
+    const err = pendingEscalation;
+    pendingEscalation = null;
+    openAiMessages.push({ role: 'system', content: handoffNote(targetModel, 'escalated to OpenRouter free after repeated tool failures', err.model) });
+    throw err;
   };
 
   /** Compact handoff brief (~200-300 tokens): what was done, key files, tool
@@ -3608,12 +3700,9 @@ export async function streamOpenAICompatible(
   };
 
   /** Watch one tool call for the escalation guardrail. Call after every tool
-   * execution in this loop. Escalates to Hydrogen once when the cheap loop
-   * model fails 3 tool calls in a row or repeats the same call 3 times. */
-  /** Watch one tool call for the escalation guardrail. Call after every tool
-   * execution in this loop. Escalates to an OpenRouter free model once when
-   * the cheap loop model fails 3 tool calls in a row or repeats the same
-   * call 3 times. Hydrogen is never the target. */
+   * execution in this loop. Escalates to the OpenRouter :free model once
+   * when the cheap loop model fails 3 tool calls in a row or repeats the
+   * same call 3 times (R1 C1 — never Hydrogen). */
   const noteToolCall = (toolName: string, args: Record<string, unknown>, toolResult: Record<string, unknown>): void => {
     if (usageLedger) addToolCall(usageLedger, false);
     const key = `${toolName}:${JSON.stringify(args)}`;
@@ -3666,6 +3755,10 @@ export async function streamOpenAICompatible(
       verificationDone = false;
       reviewed = false;
     }
+    // R1 M5: a tool execution answers the outstanding repair brief — the
+    // model engaged with the repair, so the post-loop hook may re-verify
+    // (see repairBriefOutstanding below).
+    repairBriefOutstanding = false;
     if (escalatedToOpenRouter) return;
     const isCheapLoop = cheapChain().includes(targetModel) || targetModel.startsWith('auto:');
     if (!isCheapLoop) return;
@@ -3675,24 +3768,22 @@ export async function streamOpenAICompatible(
       const why = repeated
         ? `the cheap loop model repeated the same tool call 3 times (${toolName})`
         : `the cheap loop model failed ${String(consecutiveToolFailures)} tool calls in a row`;
-      const openRouterFree = firstCheapOpenRouterFreeModel();
-      if (!openRouterFree) return; // A20 M17: nothing verified — skip escalation
+      // R1 C1: the escalation target is the cheap chain's first verified
+      // OpenRouter :free model — never Hydrogen. No verified target (cold
+      // boot) means no escalation at all, never a hardcoded id (A20 M17).
+      const freeModel = firstCheapOpenRouterFreeModel();
+      if (!freeModel) return;
       if (trackedKey?.provider === 'openrouter' || trackedKey?.provider === 'freellmapi') {
-        // Both endpoints serve OpenRouter model ids: openrouter.ai
-        // directly, and the FreeLLMAPI router fans out to OpenRouter (its
-        // /v1/models advertises these ids). Switch in place — same key,
-        // same endpoint, no rotation needed.
-        sendEvent({ type: 'action', action: `⬆️ Escalating to OpenRouter free (${openRouterFree}) — ${why}.` });
-        switchModel(openRouterFree, `escalated to OpenRouter free: ${why}`);
+        // Both endpoints serve OpenRouter ids — switch in place.
+        sendEvent({ type: 'action', action: `⬆️ Escalating to OpenRouter ${freeModel} — ${why}.` });
+        switchModel(freeModel, `escalated to OpenRouter free model: ${why}`);
       } else {
-        // Groq / Cerebras / Mistral / Grok / custom endpoints only serve
-        // their own models — an OpenRouter id would 404 there and the turn
-        // would rotate to the next key with the escalation lost. Park it
-        // instead: the round loop throws EscalateToOpenRouterError below
-        // (after the tool result is recorded), and the outer key loop
-        // rotates to an OpenRouter key with this model.
-        sendEvent({ type: 'action', action: `⬆️ Escalating to OpenRouter free (${openRouterFree}) — ${why}. Rotating to an OpenRouter key...` });
-        pendingOpenRouterEscalation = openRouterFree;
+        // Any other provider cannot serve an OpenRouter id (it would
+        // 404) — park the escalation; it is thrown after this batch's
+        // tool results are recorded, and the outer key loop rotates to
+        // an OpenRouter key with the parked model.
+        sendEvent({ type: 'action', action: `⬆️ Escalating to OpenRouter ${freeModel} — ${why}. Rotating to an OpenRouter key...` });
+        pendingEscalation = new EscalateToOpenRouterError(freeModel);
       }
     }
   };
@@ -3717,6 +3808,25 @@ export async function streamOpenAICompatible(
   let verificationFailedThisTurn = false;
   let repairRounds = checkpoint?.repairRounds ?? 0;
   let lastVerificationBrief = '';
+  // R1 H1/M5: verify-gated escalation state, counted SEPARATELY from the
+  // shared repair budget (repairRounds) — the escalation decision keys on
+  // consecutive verify failures, not on repairs dispatched.
+  // repairBriefOutstanding marks a pushed-but-unanswered repair brief:
+  // while it is set, the post-loop hook must not re-verify the same
+  // unchanged files as a new failure (that burned a repair round with
+  // zero repair attempted). Any tool execution clears it (noteToolCall).
+  // verifyEscalationParked names an escalation that was decided but
+  // could not switch on this key — it is named in the final note.
+  let verifyFailures = 0;
+  let repairBriefOutstanding = false;
+  let verifyEscalationParked = ''; // '' = none parked (empty-string sentinel: a `string | null = null` here is assigned only inside applyVerifyEscalation, which the linter narrows to never at the read site)
+  // R1 M1: stuck-loop detection (Qwen's loop detection, agentLoop.ts).
+  // Two repeats above the escalation guard's threshold: the guard always
+  // gets first say on cheap models (it escalates / throws there), and an
+  // in-place escalation deserves a round on the new model plus one
+  // confirmation before the turn is declared stuck. The tracker is the
+  // backstop for Hydrogen / cold-boot turns where the guard cannot fire.
+  const loopTracker = createLoopTracker(LOOP_DETECTION_REPEATS + 2);
   // R1 F-05: skills actually read this turn (successful read_skill
   // results only) + whether this is a front-end build, for the
   // plan-first gate's frontend-design enforcement below.
@@ -4214,6 +4324,30 @@ The server will execute it immediately and send back the result so you can conti
     // pass marks verification done so the post-loop check skips.
     // No-op on any other round, when nothing was written, when the
     // build is already verified, or when the repair budget is spent.
+    // R1 H1: apply the verify-gated escalation decision for one more
+    // verify failure (verifyEscalation.ts). Returns whether this repair
+    // runs escalated. The switch applies only where the loop supports
+    // it: an OpenRouter / FreeLLMAPI key switches in place to the
+    // OpenRouter :free model; on any other key the escalation is decided,
+    // logged and parked (named in the final note), and the repair runs on
+    // the cheap model. A cold boot (no verified :free target) never
+    // escalates. Callers still dispatch the repair round themselves.
+    const applyVerifyEscalation = (): boolean => {
+      verifyFailures++;
+      const decision = escalationDecision(verifyFailures);
+      console.log(escalationLogLine(systemOptions.sessionId, verifyFailures, decision));
+      if (decision.step !== 'escalate-openrouter') return false;
+      const freeModel = firstCheapOpenRouterFreeModel();
+      if (!freeModel) return false;
+      if (trackedKey?.provider === 'openrouter' || trackedKey?.provider === 'freellmapi') {
+        sendEvent({ type: 'action', action: `⬆️ Verify failed twice — escalated repair runs on OpenRouter ${freeModel}.` });
+        switchModel(freeModel, `verify failed twice — escalated repair on OpenRouter ${freeModel}`);
+        return true;
+      }
+      verifyEscalationParked = `verify failed twice — escalated repair was decided for OpenRouter ${freeModel}, but this ${trackedKey?.provider ?? 'unknown'}-provider key cannot serve an OpenRouter id, so the repair ran on the cheap model`;
+      return true;
+    };
+
     const verifyFinalToolRound = async (): Promise<void> => {
       if (round !== maxRounds - 1 || !didMutateFiles || verificationDone || repairRounds >= MAX_REPAIR_ROUNDS) return;
       const previewTarget = systemOptions.sessionId
@@ -4238,10 +4372,14 @@ The server will execute it immediately and send back the result so you can conti
       lastVerificationBrief = verification.brief;
       lastFailureForLesson = verification.brief;
       verificationFailedThisTurn = true;
+      // R1 H1: the verify-gated escalation decision (counted on
+      // verifyFailures, not on the shared repair budget).
+      const escalated = applyVerifyEscalation();
       repairRounds++;
       maxRounds += 2; // R2 F-02: one tool round for the repair + the summary round
+      repairBriefOutstanding = true; // R1 M5: outstanding until a tool executes
       openAiMessages.push({ role: 'assistant', content: roundText || 'Verifying build.' });
-      openAiMessages.push({ role: 'user', content: `[BUILD VERIFICATION FAILED — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.` });
+      openAiMessages.push({ role: 'user', content: verifyRepairPrompt(verification.brief, repairRounds, MAX_REPAIR_ROUNDS, escalated) });
       sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
     };
 
@@ -4253,6 +4391,12 @@ The server will execute it immediately and send back the result so you can conti
         tool_calls: nativeCalls,
       });
 
+      // R1 M1: identical calls twice in one batch execute once — a
+      // duplicate is answered with the first call's result (Qwen's
+      // duplicate rule), never re-executed.
+      const nativeDupes = dedupeToolCalls(nativeCalls, (tc) => toolCallFingerprint(nativeToolCallIdentity(tc)));
+      const nativeDupeOf = new Map<object, object>(nativeDupes.duplicates.map((d) => [d.call as object, d.first as object]));
+      const nativeResults = new Map<object, string>();
       for (const tc of nativeCalls) {
         // A20-M20: Stop ends the batch — a later call in the same batch
         // must not run after the user stopped the turn.
@@ -4265,14 +4409,27 @@ The server will execute it immediately and send back the result so you can conti
           parsedArgs = {};
         }
         const toolName = tc.function.name;
+        // A duplicate of an earlier call in this batch: answer it with
+        // the first call's result instead of executing it again.
+        const dupeFirst = nativeDupeOf.get(tc);
+        if (dupeFirst) {
+          openAiMessages.push({
+            role: 'tool',
+            tool_call_id: tc.id,
+            content: nativeResults.get(dupeFirst) ?? JSON.stringify({ error: 'duplicate tool call — answered from the first call' }),
+          });
+          continue;
+        }
         // PLAN-FIRST guard: refuse the first code write until a plan step ran
         // (R1 F-05: and, for front-end builds, until frontend-design was read).
         const planBlock = planBlockReason();
         if (planBlock && FILE_WRITE_TOOL_NAMES.has(toolName)) {
+          const blocked = JSON.stringify({ error: planBlock });
+          nativeResults.set(tc, blocked);
           openAiMessages.push({
             role: 'tool',
             tool_call_id: tc.id,
-            content: JSON.stringify({ error: planBlock }),
+            content: blocked,
           });
           sendEvent({ type: 'action', action: '⛔ Plan-first: write blocked until omo_coordinate / read_skill runs.' });
           continue;
@@ -4290,10 +4447,12 @@ The server will execute it immediately and send back the result so you can conti
           reviewed = false;
         }
         noteToolCall(toolName, parsedArgs, toolResult);
+        const resultText = truncateToolOutput(toolResult);
+        nativeResults.set(tc, resultText);
         openAiMessages.push({
           role: 'tool',
           tool_call_id: tc.id,
-          content: truncateToolOutput(toolResult),
+          content: resultText,
         });
       }
       await verifyFinalToolRound(); // R2 F-02: last-round writes are verified here, not only post-loop
@@ -4307,7 +4466,18 @@ The server will execute it immediately and send back the result so you can conti
       if (round === maxRounds - 1) maxRounds += 2;
       recordRoundUsage(); // R1 F-02: meter tool-call rounds before the continue
       syncCheckpoint(); // STEP 15 (a): tool results persist for the next key
-      throwPendingOpenRouterEscalation();
+      // R1 C1: a parked cross-provider escalation throws now — the batch
+      // is fully recorded, so the outer key loop can rotate to an
+      // OpenRouter key with the parked model.
+      throwPendingEscalation();
+      // R1 M1: stuck-loop stop — the same batch again (one repeat above
+      // the escalation guard, which already had first say). The turn
+      // ends with a note instead of burning more rounds.
+      if (loopTracker.noteBatch(batchFingerprint(nativeCalls.map(nativeToolCallIdentity)))) {
+        committedText += `\n\n${loopDetectedNote(loopTracker.lastBatchToolNames(), LOOP_DETECTION_REPEATS + 2)}`;
+        sendEvent({ type: 'action', action: `⚠️ Stopped: the model repeated the same tool calls ${String(LOOP_DETECTION_REPEATS + 2)} rounds in a row.` });
+        break;
+      }
       continue;
     }
 
@@ -4318,12 +4488,27 @@ The server will execute it immediately and send back the result so you can conti
         content: roundText,
       });
       const resultSummaries: Array<{ tool: string; result: unknown }> = [];
+      // R1 M1: identical calls twice in one batch execute once — a
+      // duplicate is answered with the first call's result (see the
+      // native-calls branch above).
+      const textDupes = dedupeToolCalls(textParsedCalls, (tc) => toolCallFingerprint({ name: tc.name, args: tc.args }));
+      const textDupeOf = new Map<object, object>(textDupes.duplicates.map((d) => [d.call as object, d.first as object]));
+      const textResults = new Map<object, unknown>();
       for (const tc of textParsedCalls) {
         // A20-M20: Stop ends the batch (see the native branch above).
         if (isTurnCancelledFor(execCtx)) break;
+        // A duplicate of an earlier call in this batch: answer it with
+        // the first call's result instead of executing it again.
+        const dupeFirst = textDupeOf.get(tc);
+        if (dupeFirst) {
+          resultSummaries.push({ tool: tc.name, result: textResults.get(dupeFirst) ?? { error: 'duplicate tool call — answered from the first call' } });
+          continue;
+        }
         const planBlock = planBlockReason();
         if (planBlock && FILE_WRITE_TOOL_NAMES.has(tc.name)) {
-          resultSummaries.push({ tool: tc.name, result: { error: planBlock } });
+          const blocked = { error: planBlock };
+          textResults.set(tc, blocked);
+          resultSummaries.push({ tool: tc.name, result: blocked });
           continue;
         }
         const toolResult = await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
@@ -4338,7 +4523,9 @@ The server will execute it immediately and send back the result so you can conti
           reviewed = false;
         }
         noteToolCall(tc.name, tc.args, toolResult);
-        resultSummaries.push({ tool: tc.name, result: truncateToolOutput(toolResult) });
+        const resultText = truncateToolOutput(toolResult);
+        textResults.set(tc, resultText);
+        resultSummaries.push({ tool: tc.name, result: resultText });
       }
       openAiMessages.push({
         role: 'user',
@@ -4357,7 +4544,15 @@ The server will execute it immediately and send back the result so you can conti
       if (round === maxRounds - 1) maxRounds += 2;
       recordRoundUsage(); // R1 F-02: meter tool-call rounds before the continue
       syncCheckpoint(); // STEP 15 (a): tool results persist for the next key
-      throwPendingOpenRouterEscalation();
+      // R1 C1: a parked cross-provider escalation throws now (see the
+      // native-calls branch above).
+      throwPendingEscalation();
+      // R1 M1: stuck-loop stop (see the native-calls branch above).
+      if (loopTracker.noteBatch(batchFingerprint(textParsedCalls.map((tc) => ({ name: tc.name, args: tc.args }))))) {
+        committedText += `\n\n${loopDetectedNote(loopTracker.lastBatchToolNames(), LOOP_DETECTION_REPEATS + 2)}`;
+        sendEvent({ type: 'action', action: `⚠️ Stopped: the model repeated the same tool calls ${String(LOOP_DETECTION_REPEATS + 2)} rounds in a row.` });
+        break;
+      }
       continue;
     }
 
@@ -4410,6 +4605,12 @@ The server will execute it immediately and send back the result so you can conti
     // one reviewer pass; findings go back to the model for repair
     // (max MAX_REPAIR_ROUNDS repair rounds in total).
     if (didMutateFiles && repairRounds < MAX_REPAIR_ROUNDS) {
+      // R1 M5: the previous repair brief is still outstanding — the model
+      // answered it with text and no tool calls, so the files are
+      // unchanged. Re-verifying them here would burn another repair round
+      // with zero repair attempted; break to the final check after the
+      // loop, which verifies once and reports the true repair count.
+      if (repairBriefOutstanding) break;
       const previewTarget = systemOptions.sessionId
         ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
         : '/projects/index.html';
@@ -4424,6 +4625,9 @@ The server will execute it immediately and send back the result so you can conti
           // defect slipped through once this turn; the repair deserves a
           // second pair of eyes even if the diff is small.
           verificationFailedThisTurn = true;
+          // R1 H1: the verify-gated escalation decision (counted on
+          // verifyFailures, not on the shared repair budget).
+          const escalated = applyVerifyEscalation();
           repairRounds++;
           // R1 F-10: a repair queued on the final round gets rounds to
           // run in — otherwise the repair prompt is pushed and the loop
@@ -4434,8 +4638,9 @@ The server will execute it immediately and send back the result so you can conti
           // on. +2 gives one tool round for the repair plus the
           // summary round.
           if (round === maxRounds - 1) maxRounds += 2;
+          repairBriefOutstanding = true; // R1 M5: outstanding until a tool executes
           openAiMessages.push({ role: 'assistant', content: roundText || 'Verifying build.' });
-          openAiMessages.push({ role: 'user', content: `[BUILD VERIFICATION FAILED — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.` });
+          openAiMessages.push({ role: 'user', content: verifyRepairPrompt(verification.brief, repairRounds, MAX_REPAIR_ROUNDS, escalated) });
           sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
           continue;
         }
@@ -4470,7 +4675,9 @@ The server will execute it immediately and send back the result so you can conti
         } else {
           if (teamEnabled) sendEvent({ type: 'agent_status', agent: 'reviewer', status: 'working' });
           const brief = await buildReviewBrief(systemOptions.sessionId, rawUserPrompt);
-          const review = await runReviewerPass(endpoint, apiKey, targetModel, headers, brief, usageLedger);
+          // R1 M6: the reviewer stays cheap always — it gets the cheap
+          // chain head, never the loop's (possibly escalated) model.
+          const review = await runReviewerPass(endpoint, apiKey, reviewerCheapModel(targetModel), headers, brief, usageLedger);
           if (teamEnabled) sendEvent({ type: 'agent_status', agent: 'reviewer', status: review.approved ? 'done' : 'failed' });
           // H50: the reviewer itself being unreachable is not a finding —
           // starting a repair round with an empty findings list would send
@@ -4480,6 +4687,7 @@ The server will execute it immediately and send back the result so you can conti
           } else if (!review.approved) {
             lastFailureForLesson = `Reviewer: ${review.findings.slice(0, 300)}`;
             repairRounds++;
+            repairBriefOutstanding = true; // R1 M5: the reviewer repair brief is outstanding until a tool executes
             // R1 F-10: see the verification-failure extension above
             // (R2 F-02: +2 so the repair round actually offers tools).
             if (round === maxRounds - 1) maxRounds += 2;
@@ -4519,6 +4727,9 @@ The server will execute it immediately and send back the result so you can conti
   }
   if (didMutateFiles && !verificationDone && lastVerificationBrief) {
     committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} repair rounds — ${lastVerificationBrief}]`;
+    // R1 H1: name a parked verify escalation in the delivered note, so
+    // the turn does not silently claim a cheap repair was escalated.
+    if (verifyEscalationParked !== '') committedText += `\n\n[Note: ${verifyEscalationParked}]`;
   }
 
   // Enforced fallback (2026-12-02 live failure): a turn that wrote zero
@@ -4695,6 +4906,59 @@ export async function runGeminiAgentLoop(
   let verificationDone = checkpoint?.verificationDone ?? false;
   let repairRounds = checkpoint?.repairRounds ?? 0;
   let lastVerificationBrief = '';
+  // R1 H1/M5: verify-gated escalation state — same shape as the OpenAI
+  // loop (verifyFailures counted separately from the shared repair
+  // budget; repairBriefOutstanding marks a pushed-but-unanswered repair
+  // brief; verifyEscalationParked names a decided-but-unswitched
+  // escalation for the final note).
+  let verifyFailures = 0;
+  let repairBriefOutstanding = false;
+  let verifyEscalationParked = ''; // '' = none parked (empty-string sentinel: a `string | null = null` here is assigned only inside applyVerifyEscalation, which the linter narrows to never at the read site)
+  // R1 M1: stuck-loop detection (agentLoop.ts) — two repeats above the
+  // escalation guard's threshold: the guard always gets first say where
+  // it applies, and an in-place escalation deserves a round on the new
+  // model plus one confirmation before the turn is declared stuck. The
+  // tracker is the backstop for Hydrogen / cold-boot turns.
+  const loopTracker = createLoopTracker(LOOP_DETECTION_REPEATS + 2);
+  // R1 C1 (H6): the Gemini mirror of the OpenAI loop's noteToolCall.
+  // The Gemini chat is created once per key attempt with a fixed model,
+  // so there is NO in-place switch here: on 3 consecutive failures or 3
+  // repeats of the same call on a cheap model, park the escalation and
+  // throw EscalateToOpenRouterError after the batch is recorded; the
+  // outer key loop rotates to an OpenRouter key with the parked model.
+  // On Hydrogen the guard does not fire; on a cold boot (no verified
+  // :free target) it does not fire either.
+  let geminiConsecutiveFailures = 0;
+  const geminiToolCallCounts = new Map<string, number>();
+  let pendingGeminiEscalation: EscalateToOpenRouterError | null = null;
+  const throwPendingGeminiEscalation = (): void => {
+    if (pendingGeminiEscalation) {
+      const err = pendingGeminiEscalation;
+      pendingGeminiEscalation = null;
+      throw err;
+    }
+  };
+  const noteGeminiToolCall = (toolName: string, args: Record<string, unknown>, toolResult: Record<string, unknown>): void => {
+    const key = `${toolName}:${JSON.stringify(args)}`;
+    geminiToolCallCounts.set(key, (geminiToolCallCounts.get(key) || 0) + 1);
+    const failed = Boolean(toolResult.error || toolResult.success === false);
+    geminiConsecutiveFailures = failed ? geminiConsecutiveFailures + 1 : 0;
+    // R1 M5: a tool execution answers the outstanding repair brief.
+    repairBriefOutstanding = false;
+    if (pendingGeminiEscalation) return;
+    const isCheapLoop = cheapChain().includes(targetModel) || targetModel.startsWith('auto:');
+    if (!isCheapLoop) return;
+    const repeated = (geminiToolCallCounts.get(key) || 0) >= 3;
+    if (geminiConsecutiveFailures >= 3 || repeated) {
+      const freeModel = firstCheapOpenRouterFreeModel();
+      if (!freeModel) return;
+      const why = repeated
+        ? `the cheap loop model repeated the same tool call 3 times (${toolName})`
+        : `the cheap loop model failed ${String(geminiConsecutiveFailures)} tool calls in a row`;
+      sendEvent({ type: 'action', action: `⬆️ Escalating to OpenRouter ${freeModel} — ${why}. Rotating to an OpenRouter key...` });
+      pendingGeminiEscalation = new EscalateToOpenRouterError(freeModel);
+    }
+  };
   // R1 F-03: the Gemini loop had no reviewer pass at all — these mirror
   // the OpenAI loop's STEP-8 state (reviewed, failed-and-fixed sticky,
   // mutatedChars for the large-diff gate) so the conditional reviewer
@@ -4935,6 +5199,22 @@ export async function runGeminiAgentLoop(
     // repair brief to send with the tool results (or null when no
     // repair is due); the caller appends it so the tool results are
     // never lost — nextPayload IS the results in this loop.
+    // R1 H1: the verify-gated escalation decision for the Gemini loop.
+    // The chat is created once per key attempt with a fixed model, so the
+    // switch itself needs a loop restructure and stays parked: the
+    // escalation is decided, logged and named in the final note, and the
+    // repair runs on the cheap model (see verifyEscalation.ts).
+    const applyVerifyEscalation = (): boolean => {
+      verifyFailures++;
+      const decision = escalationDecision(verifyFailures);
+      console.log(escalationLogLine(systemOptions.sessionId, verifyFailures, decision));
+      if (decision.step !== 'escalate-openrouter') return false;
+      const freeModel = firstCheapOpenRouterFreeModel();
+      if (!freeModel) return false;
+      verifyEscalationParked = `verify failed twice — escalated repair was decided for OpenRouter ${freeModel}, but the Gemini loop cannot switch models mid-turn, so the repair ran on the cheap model`;
+      return true;
+    };
+
     const verifyFinalToolRound = async (): Promise<string | null> => {
       if (round !== maxRounds - 1 || !didMutateFiles || verificationDone || repairRounds >= MAX_REPAIR_ROUNDS) return null;
       const previewTarget = systemOptions.sessionId
@@ -4947,10 +5227,14 @@ export async function runGeminiAgentLoop(
       }
       lastVerificationBrief = verification.brief;
       verificationFailedThisTurn = true;
+      // R1 H1: the verify-gated escalation decision (counted on
+      // verifyFailures, not on the shared repair budget).
+      const escalated = applyVerifyEscalation();
       repairRounds++;
       maxRounds += 2; // R2 F-02: one tool round for the repair + the summary round
+      repairBriefOutstanding = true; // R1 M5: outstanding until a tool executes
       sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
-      return `[BUILD VERIFICATION FAILED — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.`;
+      return verifyRepairPrompt(verification.brief, repairRounds, MAX_REPAIR_ROUNDS, escalated);
     };
 
     if (functionCalls.length > 0) {
@@ -4962,11 +5246,29 @@ export async function runGeminiAgentLoop(
       // in order, and a plan step counts only on a successful, non-empty
       // result (isRealPlanResult).
       const validResponses: Part[] = [];
+      // R1 M1: identical calls twice in one batch execute once — a
+      // duplicate is answered with the first call's result (Qwen's
+      // duplicate rule), never re-executed. (Nameless calls are skipped
+      // by the loop below, so only named calls enter the dedupe.)
+      const namedCalls = functionCalls.filter((c) => Boolean(c.name));
+      const geminiDupes = dedupeToolCalls(namedCalls, (c) => toolCallFingerprint({ name: c.name ?? '', args: isRecord(c.args) ? c.args : {} }));
+      const geminiDupeOf = new Map<object, object>(geminiDupes.duplicates.map((d) => [d.call as object, d.first as object]));
+      const geminiResults = new Map<object, string>();
       for (const call of functionCalls) {
         // A20-M20: Stop ends the batch — a later call in the same batch
         // must not run after the user stopped the turn.
         if (isTurnCancelledFor(execCtx)) break;
         if (!call.name) continue;
+        // A duplicate of an earlier call in this batch: answer it with
+        // the first call's result instead of executing it again.
+        const dupeFirst = geminiDupeOf.get(call);
+        if (dupeFirst) {
+          const dupFr = new FunctionResponse();
+          dupFr.name = call.name;
+          dupFr.response = { output: geminiResults.get(dupeFirst) ?? JSON.stringify({ error: 'duplicate tool call — answered from the first call' }) };
+          validResponses.push({ functionResponse: dupFr });
+          continue;
+        }
         // PLAN-FIRST guard: refuse the first code write until a plan step ran
         // (R1 F-05: and, for front-end builds, until frontend-design was read).
         const planBlock = planBlockReason();
@@ -4974,7 +5276,9 @@ export async function runGeminiAgentLoop(
           sendEvent({ type: 'action', action: '⛔ Plan-first: write blocked until omo_coordinate / read_skill runs.' });
           const blockedFr = new FunctionResponse();
           blockedFr.name = call.name;
-          blockedFr.response = { output: JSON.stringify({ error: planBlock }) };
+          const blockedOutput = JSON.stringify({ error: planBlock });
+          blockedFr.response = { output: blockedOutput };
+          geminiResults.set(call, blockedOutput);
           validResponses.push({ functionResponse: blockedFr });
           continue;
         }
@@ -5020,9 +5324,14 @@ export async function runGeminiAgentLoop(
             if (typeof f === 'string') mutatedFiles.add(f);
           }
         }
+        // R1 C1 (H6): the tool-failure escalation guard (mirror of the
+        // OpenAI loop's noteToolCall).
+        noteGeminiToolCall(call.name, callArgs, toolResult);
         const okFr = new FunctionResponse();
         okFr.name = call.name;
-        okFr.response = { output: truncateToolOutput(toolResult) };
+        const okOutput = truncateToolOutput(toolResult);
+        okFr.response = { output: okOutput };
+        geminiResults.set(call, okOutput);
         validResponses.push({ functionResponse: okFr });
       }
       if (validResponses.length === 0) break;
@@ -5042,22 +5351,46 @@ export async function runGeminiAgentLoop(
       geminiHasProgress = true;
       if (checkpoint) checkpoint.geminiLastToolResults = JSON.stringify(validResponses).slice(0, 1000);
       syncCheckpoint(); // STEP 15 (a): progress persists for the next key
-      throwPendingGeminiEscalation(); // A20 H6: tool results recorded — escalate now
+      // R1 C1 (H6): a parked escalation throws now — the batch is fully
+      // recorded, so the outer key loop can rotate to an OpenRouter key
+      // with the parked model.
+      throwPendingGeminiEscalation();
+      // R1 M1: stuck-loop stop (see the OpenAI loop).
+      if (loopTracker.noteBatch(batchFingerprint(namedCalls.map((c) => ({ name: c.name ?? '', args: isRecord(c.args) ? c.args : {} }))))) {
+        committedText += `\n\n${loopDetectedNote(loopTracker.lastBatchToolNames(), LOOP_DETECTION_REPEATS + 2)}`;
+        sendEvent({ type: 'action', action: `⚠️ Stopped: the model repeated the same tool calls ${String(LOOP_DETECTION_REPEATS + 2)} rounds in a row.` });
+        break;
+      }
       continue;
     }
 
     if (textParsedCalls.length > 0) {
       calledAnyTool = true;
       const results: Array<{ tool: string; result: unknown }> = [];
+      // R1 M1: identical calls twice in one batch execute once — a
+      // duplicate is answered with the first call's result (see the
+      // functionCalls branch above).
+      const geminiTextDupes = dedupeToolCalls(textParsedCalls, (tc) => toolCallFingerprint({ name: tc.name, args: tc.args }));
+      const geminiTextDupeOf = new Map<object, object>(geminiTextDupes.duplicates.map((d) => [d.call as object, d.first as object]));
+      const geminiTextResults = new Map<object, unknown>();
       for (const tc of textParsedCalls) {
         // A20-M20: Stop ends the batch (see the functionCalls branch).
         if (isTurnCancelledFor(execCtx)) break;
+        // A duplicate of an earlier call in this batch: answer it with
+        // the first call's result instead of executing it again.
+        const dupeFirst = geminiTextDupeOf.get(tc);
+        if (dupeFirst) {
+          results.push({ tool: tc.name, result: geminiTextResults.get(dupeFirst) ?? { error: 'duplicate tool call — answered from the first call' } });
+          continue;
+        }
         // H3: plan-first (mirror streamOpenAICompatible) — refuse the
         // write and report the refusal instead of executing it.
         // R1 F-05: the refusal names the missing step (plan and/or frontend-design).
         const planBlock = planBlockReason();
         if (planBlock && FILE_WRITE_TOOL_NAMES.has(tc.name)) {
-          results.push({ tool: tc.name, result: { error: planBlock } });
+          const blocked = { error: planBlock };
+          geminiTextResults.set(tc, blocked);
+          results.push({ tool: tc.name, result: blocked });
           sendEvent({ type: 'action', action: '⛔ Plan-first: write blocked until omo_coordinate / read_skill runs.' });
           continue;
         }
@@ -5096,7 +5429,12 @@ export async function runGeminiAgentLoop(
             if (typeof f === 'string') mutatedFiles.add(f);
           }
         }
-        results.push({ tool: tc.name, result: truncateToolOutput(toolResult) });
+        // R1 C1 (H6): the tool-failure escalation guard (see the
+        // functionCalls branch above).
+        noteGeminiToolCall(tc.name, tc.args, toolResult);
+        const resultText = truncateToolOutput(toolResult);
+        geminiTextResults.set(tc, resultText);
+        results.push({ tool: tc.name, result: resultText });
       }
       const repairBrief = await verifyFinalToolRound(); // R2 F-02: last-round writes are verified here, not only post-loop
       // A20-M21: a final-round tool call must not execute blind — the
@@ -5113,7 +5451,15 @@ export async function runGeminiAgentLoop(
       geminiHasProgress = true;
       if (checkpoint) checkpoint.geminiLastToolResults = JSON.stringify(results).slice(0, 1000);
       syncCheckpoint(); // STEP 15 (a): progress persists for the next key
-      throwPendingGeminiEscalation(); // A20 H6: tool results recorded — escalate now
+      // R1 C1 (H6): a parked escalation throws now (see the functionCalls
+      // branch above).
+      throwPendingGeminiEscalation();
+      // R1 M1: stuck-loop stop (see the functionCalls branch above).
+      if (loopTracker.noteBatch(batchFingerprint(textParsedCalls.map((tc) => ({ name: tc.name, args: tc.args }))))) {
+        committedText += `\n\n${loopDetectedNote(loopTracker.lastBatchToolNames(), LOOP_DETECTION_REPEATS + 2)}`;
+        sendEvent({ type: 'action', action: `⚠️ Stopped: the model repeated the same tool calls ${String(LOOP_DETECTION_REPEATS + 2)} rounds in a row.` });
+        break;
+      }
       continue;
     }
 
@@ -5147,6 +5493,12 @@ export async function runGeminiAgentLoop(
     // reviewer pass at all — the reviewer gate existed only in the
     // OpenAI loop, so the majority of build turns were never reviewed.
     if (didMutateFiles && repairRounds < MAX_REPAIR_ROUNDS) {
+      // R1 M5: the previous repair brief is still outstanding — the model
+      // answered it with text and no tool calls, so the files are
+      // unchanged. Re-verifying them here would burn another repair round
+      // with zero repair attempted; break to the final check after the
+      // loop, which verifies once and reports the true repair count.
+      if (repairBriefOutstanding) break;
       const previewTarget = systemOptions.sessionId
         ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
         : '/projects/index.html';
@@ -5158,6 +5510,9 @@ export async function runGeminiAgentLoop(
           // defect slipped through once this turn; the repair deserves a
           // second pair of eyes even if the diff is small.
           verificationFailedThisTurn = true;
+          // R1 H1: the verify-gated escalation decision (counted on
+          // verifyFailures, not on the shared repair budget).
+          const escalated = applyVerifyEscalation();
           repairRounds++;
           // R1 F-10: a repair queued on the final round gets a round to
           // run in (see the OpenAI loop).
@@ -5165,7 +5520,8 @@ export async function runGeminiAgentLoop(
           // is the new final round and offers NO tools, so +1 handed
           // the model a repair prompt it could not act on.
           if (round === maxRounds - 1) maxRounds += 2;
-          nextPayload = `[BUILD VERIFICATION FAILED — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.`;
+          repairBriefOutstanding = true; // R1 M5: outstanding until a tool executes
+          nextPayload = verifyRepairPrompt(verification.brief, repairRounds, MAX_REPAIR_ROUNDS, escalated);
           sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
           continue;
         }
@@ -5190,7 +5546,9 @@ export async function runGeminiAgentLoop(
           sendEvent({ type: 'action', action: `⏭️ Reviewer skipped — small clean build (${String(mutatedChars)} chars in ${String(mutatedFiles.size)} file(s), verification passed first try).` });
         } else {
           const brief = await buildReviewBrief(systemOptions.sessionId, rawUserPrompt);
-          const review = await runGeminiReviewerPass(client, targetModel, brief, usageLedger);
+          // R1 M6: the reviewer stays cheap always — it gets the cheap
+          // chain head, never the loop's (possibly escalated) model.
+          const review = await runGeminiReviewerPass(client, reviewerCheapModel(targetModel), brief, usageLedger);
           // H50: the reviewer itself being unreachable is not a finding —
           // starting a repair round with an empty findings list would send
           // the model to "fix" nothing. Log the skip and deliver.
@@ -5198,6 +5556,7 @@ export async function runGeminiAgentLoop(
             sendEvent({ type: 'action', action: `⏭️ Reviewer unavailable (${review.findings}) — delivering without a reviewer pass.` });
           } else if (!review.approved) {
             repairRounds++;
+            repairBriefOutstanding = true; // R1 M5: the reviewer repair brief is outstanding until a tool executes
             // R1 F-10: see the verification-failure extension above
             // (R2 F-02: +2 so the repair round actually offers tools).
             if (round === maxRounds - 1) maxRounds += 2;
@@ -5233,6 +5592,9 @@ export async function runGeminiAgentLoop(
   }
   if (didMutateFiles && !verificationDone && lastVerificationBrief) {
     committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} repair rounds — ${lastVerificationBrief}]`;
+    // R1 H1: name a parked verify escalation in the delivered note, so
+    // the turn does not silently claim a cheap repair was escalated.
+    if (verifyEscalationParked !== '') committedText += `\n\n[Note: ${verifyEscalationParked}]`;
   }
 
   // Enforced fallback (2026-12-02 live failure): a turn that wrote zero
@@ -6091,12 +6453,20 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   let didMinuteRolloverRetry = false;
   let didNetworkRetry = false;
   let lastFailureMessage = '';
+  // R1 C1: a tool-failure escalation parks the OpenRouter :free model
+  // here (escalatedModel) and steers the next key selection at an
+  // OpenRouter key (effectivePreferredProvider — preferredProvider itself
+  // is a const destructure of the request). sawEscalation records that
+  // the turn ended on an escalation, so the final error can say the
+  // OpenRouter key is missing instead of blaming the provider.
   // H2 (R1): a parked tool-failure escalation — when the cheap loop
   // fires on a key whose provider cannot serve an OpenRouter model id, it
   // throws EscalateToOpenRouterError; the catch below parks the model here,
   // and the next key attempt prefers an OpenRouter key and uses this model
   // instead of routeTurnModel's head. Hydrogen is never the target.
-  let escalatedOpenRouterModel: string | null = null;
+  let escalatedModel: string | null = null;
+  let effectivePreferredProvider = preferredProvider;
+  let sawEscalation = false;
   const failedGeminiModels = new Set<string>();
   // Turn-scoped (model -> keyIds) map of pairs that already 429'd this
   // turn. A 429 rotates keys on the SAME model; only when EVERY Gemini key
@@ -6156,7 +6526,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     // A parked tool-failure escalation overrides the provider preference:
     // the next attempt must land on an OpenRouter key (selectBestKey falls
     // back to the unfiltered pool when no OpenRouter key exists).
-    const { key, reason: selectionReason } = selectBestKey(activePool, escalatedOpenRouterModel ? 'openrouter' : preferredProvider, excludedKeyIds, reqStickyKeyId);
+    const { key, reason: selectionReason } = selectBestKey(activePool, effectivePreferredProvider, excludedKeyIds, reqStickyKeyId);
 
     if (key) {
       excludedKeyIds.add(key.id);
@@ -6524,13 +6894,14 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // classification, so the mode decides the budget on every
           // provider, not just Gemini.
           const configuredModel = normalizeModelName(key.provider, key.model);
-          // key whose provider cannot serve an OpenRouter model id, so this
-          // attempt runs the parked OpenRouter free model — but only on a
-          // key that can serve it (openrouter.ai, or the FreeLLMAPI router
-          // which fans out to OpenRouter). Any other provider keeps the
-          // routed model (the escalation simply cannot land there).
-          const targetModel = escalatedOpenRouterModel && (key.provider === 'openrouter' || key.provider === 'freellmapi')
-            ? escalatedOpenRouterModel
+          // R1 C1: after a tool-failure escalation the turn resumes on the
+          // parked OpenRouter :free model (not the router's cheap head) —
+          // but only on a key that can serve it (openrouter.ai, or the
+          // FreeLLMAPI router which fans out to OpenRouter). Any other
+          // provider keeps the routed model (the escalation simply cannot
+          // land there).
+          const targetModel = escalatedModel && (key.provider === 'openrouter' || key.provider === 'freellmapi')
+            ? escalatedModel
             : routeTurnModel(initialLastMessage, configuredModel, turnTask);
           const turnEffort = turnReasoningEffort(initialLastMessage, turnTask);
           const endpoint = getOpenAICompatibleEndpoint(key.provider, key.baseUrl);
@@ -6659,30 +7030,32 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           break;
         }
       } catch (err: unknown) {
+        const errMsg = errMsgText(err, 'Unknown error');
+        const errStatus = errStatusNum(err);
+        const errCode = errCodeVal(err);
+        lastFailureMessage = errMsg;
+        // R1 C1: a tool-failure escalation is not a key failure — the key
+        // is fine, it just cannot serve an OpenRouter id. Park the model,
+        // steer the next selection at an OpenRouter key, and skip the
+        // cooldown/auth handling below (no cooldown for a healthy key).
         if (isEscalateToOpenRouterError(err)) {
-          // Tool-failure escalation to OpenRouter: the key itself did not
-          // fail — no cooldown, no stats penalty, no error classification.
-          // Park the model and rotate to an OpenRouter key on the next
-          // attempt (the key selection above prefers 'openrouter' while
-          // this is set).
-          escalatedOpenRouterModel = err.model;
+          sawEscalation = true;
+          escalatedModel = err.model;
+          effectivePreferredProvider = 'openrouter';
           addSystemLog({
             level: 'info',
             category: 'rotation',
             keyName: key.name,
             provider: key.provider,
-            message: `⬆️ Tool-failure escalation: rotating to an OpenRouter key (${err.model}).`,
+            model: err.model,
+            message: `Tool-failure escalation: rotating to an OpenRouter key on ${err.model}.`,
           });
           sendEvent({
             type: 'action',
-            action: `⬆️ Tool failures — rotating to OpenRouter free (${err.model})...`,
+            action: `⬆️ Tool failures — continuing on OpenRouter ${err.model}...`,
           });
           continue;
         }
-        const errMsg = errMsgText(err, 'Unknown error');
-        const errStatus = errStatusNum(err);
-        const errCode = errCodeVal(err);
-        lastFailureMessage = errMsg;
         const isDailyFreeLimit = /free-models-per-day/i.test(errMsg);
         const is429 = errStatus === 429 || errMsg.includes("429") || /quota|rate limit|free-models-per-day/i.test(errMsg);
         const is503 = errStatus === 503 || errStatus === 502 || /503|502|high demand|provider returned error|unavailable/i.test(errMsg);
@@ -6963,6 +7336,14 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       } catch (fbErr: unknown) {
         const fbMsg = errMsgText(fbErr);
         lastFailureMessage = fbMsg;
+        // R1 C1: the fallback Gemini loop escalated too — there is no
+        // OpenRouter key left to rotate to (the pool is exhausted), so
+        // trying more fallback models would only re-trigger the guard.
+        if (isEscalateToOpenRouterError(fbErr)) {
+          sawEscalation = true;
+          escalatedModel = fbErr.model;
+          break;
+        }
         if (/503|high demand|UNAVAILABLE/i.test(fbMsg)) sawProviderOverload = true;
         if (/429|quota|rate limit/i.test(fbMsg)) sawRateLimit = true;
         addSystemLog({
@@ -6995,6 +7376,12 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     if (/কোনো API key বসানো হয়নি|NO_PROVIDER_KEYS/i.test(lastFailureMessage)) {
       finalUserError = NO_PROVIDER_KEYS_MESSAGE;
       finalIsAuthError = true;
+    } else if (sawEscalation) {
+      // R1 C1: the cheap model kept failing tool calls and the turn was
+      // supposed to continue on OpenRouter — but no OpenRouter key was
+      // available to take over. Say that plainly instead of blaming the
+      // provider; the fix is adding an OpenRouter key.
+      finalUserError = "⚠️ সস্তা মডেল বারবার টুল কলে ব্যর্থ হচ্ছিল, তাই OpenRouter ফ্রি মডেলে যাওয়ার কথা ছিল — কিন্তু কোনো OpenRouter কী পাওয়া যায়নি। 🔑 API Keys মেনুতে একটি OpenRouter কী যুক্ত করুন।";
     } else if (sawDailyFreeLimit) {
       finalUserError = "⚠️ আপনার ফ্রি কী-গুলোর দৈনিক লিমিট শেষ হয়ে গেছে (দৈনিক কোটা পূর্ণ)। চালু রাখতে 🔑 API Keys মেনুতে নতুন একটি Gemini / Groq / OpenRouter কী যুক্ত করুন, অথবা মধ্যরাত (Pacific) পর্যন্ত অপেক্ষা করুন।";
     } else if (sawRateLimit && !sawAuthError) {

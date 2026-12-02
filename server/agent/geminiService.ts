@@ -8,6 +8,7 @@ import vm from "node:vm";
 import net from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { deployHtmlFile } from "./websiteDeployer.ts";
+import { runAstGrepSearch, runAstGrepRewrite, renameSymbol, moveTsFile } from "./preciseEdit.ts";
 import { getSkillByName, suggestSkills, listAllSkillsSummary, CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import { nexusTools, executeNexusTool, NEXUS_TOOL_NAMES } from "./nexusTools.ts";
 import { searchWeb } from "./webSearch.ts";
@@ -574,6 +575,72 @@ const findByNameTool: FunctionDeclaration = {
       SearchDirectory: { type: Type.STRING, description: "Directory to search in (default '.')." },
     },
     required: ["Pattern"],
+  },
+};
+
+// Precise-edit tools (coding-power upgrade, report Part 1 #3 ast-grep +
+// #6 ts-morph). ast-grep matches code by AST shape, so a rename never
+// touches comments, strings, or unrelated same-named symbols — but it is
+// syntax-only (no type info). ts-morph is type-aware: rename_symbol /
+// move_file know which symbol is which across files. The precise-edits
+// skill teaches when to use each vs a full-file rewrite.
+// R1 H4: these four were dropped by the ab2519f refactor (which rewrote
+// this file) while the routing-matrix test, the system prompt and the
+// precise-edit proof still expected them — restored here, wired to
+// preciseEdit.ts, gated on binary/ts-morph availability.
+const astGrepSearchTool: FunctionDeclaration = {
+  name: "ast_grep_search",
+  description: "Structural code search with ast-grep (tree-sitter): match code by AST shape, not text — e.g. pattern '$FN($ARG)' finds every call shaped like that, while comments and strings never match. Use for renames, API migrations, and pattern fixes across many files. The ast-grep binary is optional: when it is not installed this tool reports that it is unavailable instead of failing. Never invoke the `sg` alias (on Linux that is a system command).",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      Pattern: { type: Type.STRING, description: "ast-grep pattern using $METAVARIABLES, e.g. 'oldName', '$OBJ.$METHOD($ARG)', 'if ($C) { $BODY }'. Plain identifiers match that identifier as code only." },
+      Language: { type: Type.STRING, description: "Optional language, e.g. 'ts', 'tsx', 'js', 'jsx', 'html', 'css'. Omit to infer from file extensions." },
+      SearchPath: { type: Type.STRING, description: "Directory or file relative to workspace root to search in (default '.')." },
+    },
+    required: ["Pattern"],
+  },
+};
+
+const astGrepRewriteTool: FunctionDeclaration = {
+  name: "ast_grep_rewrite",
+  description: "Structural code rewrite with ast-grep: apply Rewrite to every code location matching Pattern, in place, non-interactively (e.g. Pattern 'oldName', Rewrite 'newName' renames the identifier everywhere it appears as code — comments and strings are never rewritten). Syntax-only: it cannot tell two same-named symbols apart — use rename_symbol when that matters. The ast-grep binary is optional: when it is not installed this tool reports that it is unavailable and changes nothing.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      Pattern: { type: Type.STRING, description: "ast-grep pattern using $METAVARIABLES, e.g. 'oldName', '$OBJ.$METHOD($ARG)'." },
+      Rewrite: { type: Type.STRING, description: "Replacement using the same $METAVARIABLES, e.g. 'newName', '$OBJ.$METHOD?.($ARG)'." },
+      Language: { type: Type.STRING, description: "Optional language, e.g. 'ts', 'tsx', 'js', 'jsx'. Omit to infer from file extensions." },
+      SearchPath: { type: Type.STRING, description: "Directory or file relative to workspace root to rewrite in (default '.')." },
+    },
+    required: ["Pattern", "Rewrite"],
+  },
+};
+
+const renameSymbolTool: FunctionDeclaration = {
+  name: "rename_symbol",
+  description: "Type-aware rename with ts-morph: rename the symbol declared in File to NewName, updating every reference across files — including imports in other files — while leaving comments, strings, and unrelated same-named symbols untouched. Use this (not ast_grep_rewrite) when the same name appears for different symbols. Heavy per use (loads a whole TypeScript program), so it runs on demand and scoped to the changed package only.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      File: { type: Type.STRING, description: "File containing the symbol's declaration, relative to workspace root (e.g. 'projects/<session>/src/a.ts')." },
+      Symbol: { type: Type.STRING, description: "Current name of the symbol (function, class, interface, type alias, enum, or variable)." },
+      NewName: { type: Type.STRING, description: "New name — a valid TypeScript identifier." },
+    },
+    required: ["File", "Symbol", "NewName"],
+  },
+};
+
+const moveFileTool: FunctionDeclaration = {
+  name: "move_file",
+  description: "Type-aware move with ts-morph: move a TypeScript/JavaScript source file, updating every import that pointed at it. For non-code files or whole directories use the `move` tool instead (plain move, no import updates). Heavy per use (loads a whole TypeScript program), so it runs on demand and scoped to the changed package only.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      SourcePath: { type: Type.STRING, description: "Source file path relative to workspace root." },
+      DestinationPath: { type: Type.STRING, description: "Destination file path relative to workspace root." },
+    },
+    required: ["SourcePath", "DestinationPath"],
   },
 };
 
@@ -1160,6 +1227,8 @@ export const serverTools: FunctionDeclaration[] = [
   analyzeProjectTool,
   grepSearchTool,
   findByNameTool,
+  astGrepSearchTool,
+  astGrepRewriteTool,
   writeToFileTool,
   replaceFileContentTool,
   multiReplaceFileContentTool,
@@ -1175,6 +1244,8 @@ export const serverTools: FunctionDeclaration[] = [
   deleteFileTool,
   deleteDirTool,
   moveTool,
+  renameSymbolTool,
+  moveFileTool,
   gitStatusTool,
   gitDiffTool,
   detectSecretsTool,
@@ -1266,6 +1337,8 @@ export const CORE_TOOL_NAMES: Set<string> = new Set([
   'list_dir',
   'grep_search',
   'find_by_name',
+  'ast_grep_search',
+  'ast_grep_rewrite',
   'write_to_file',
   'replace_file_content',
   'multi_replace_file_content',
@@ -1296,6 +1369,8 @@ export const CORE_TOOL_NAMES: Set<string> = new Set([
   'compute_file_diff',
   'detect_secrets',
   'move',
+  'rename_symbol',
+  'move_file',
   'delete_file',
   'delete_dir',
   'install_applet_dependencies',
@@ -2223,7 +2298,17 @@ export const OMO_PLANNER_SYSTEM = 'You are the Planner in a multi-agent engineer
 // file-operations list; the two phases split it on the "FILE OPERATIONS:"
 // marker. Fail-soft: when the cheap call is unavailable (no keys / router
 // down) the phases fall back to the static templates, exactly as before.
-const OMO_PLAN_MAX_TOKENS = 600;
+// R1 L3: the planner system prompt, extracted and thinned to planning-only
+// prose. The old inline string assigned ~10 tools per job type
+// (read_skill('frontend-design'), compile_applet, lint_applet,
+// debug_error_analysis, verify_live_preview, ...) — the planner never
+// calls tools, so that prose only burned tokens and taught the planner
+// tool names the loops do not all offer. What survives is the plan
+// content: the three-section shape, the front-end skill-first rule, and
+// the front-end-only-unless-asked backend rule. Prose-only by
+// construction: it names no tool (cp-prefix-stability-proof group 5).
+export const OMO_PLANNER_SYSTEM = 'You are the Planner Sub-Agent in a multi-agent engineering pipeline. Output a concrete plan only: an architectural specification, then the exact workspace file operations, then the parallel-work split. UI builds must start from the frontend-design skill (plus frontend-developer for React); backend work is front-end only unless the user asked for it (Firebase is the default backend when asked).';
+const OMO_PLAN_MAX_TOKENS = 900;
 const OMO_PLAN_TIMEOUT_MS = 30000;
 
 export async function runOmoCoordinate(
@@ -2259,7 +2344,7 @@ export async function runOmoCoordinate(
   const plannerUser = `Task: ${task}\n${context ? `Context: ${context}\n` : ''}${workspaceSnapshot}\n\nRespond in exactly three sections:\nARCHITECTURE: Provide a concise, concrete architectural specification (target files, components/routes, data flow, and verification criteria). Keep it under 180 words.\nFILE OPERATIONS: List the exact files to create/edit via write_to_file or replace_file_content, and exact packages/commands if needed. Keep under 160 words.\nPARTS: Split the work into 2-4 independent parts that can be built in parallel. Each part is a disjoint set of files — no file in two parts, and no part depends on another part's output. If the build is a single file or the parts cannot be independent, write "PARTS: none". Format exactly:\nPARTS:\n1. <short title> — files: <path1>, <path2>\n2. <short title> — files: <path3>`;
   try {
     const { text, model, usage } = await chatOnce({
-      system: 'You are the Planner Sub-Agent in a multi-agent engineering pipeline. Output a concrete plan only: an architectural specification, then the exact workspace file operations, then the parallel-work split. Assign the right tool per job: UI builds go through read_skill(\'frontend-design\') (+ \'frontend-developer\' for React) then view_file/list_dir, write_to_file/replace_file_content, then compile_applet + lint_applet + verify_live_preview; bug fixes through view_file + debug_error_analysis + replace_file_content + re-verify; backend work is front-end only unless the user asked for it (Firebase is the default backend when asked); verification is verify_live_preview + reviewer. Never assign a tool that does not fit the task type.',
+      system: OMO_PLANNER_SYSTEM,
       user: plannerUser,
       chain: cheapChain(),
       maxTokens: OMO_PLAN_MAX_TOKENS,
@@ -2549,24 +2634,55 @@ export async function runLazyCodex(task: string, targetFiles: string[] = [], max
 }
 
 // Helper to normalize file paths safely within workspace
-function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false): { abs: string; relative: string; isProtected: boolean; isSecret: boolean } {
+/**
+ * Resolve a model-supplied path to an absolute path inside the workspace,
+ * with the protected / secret flags the executor cases refuse on.
+ * R1 H3: when a session id is passed (the write_to_file /
+ * replace_file_content cases), bare targets and bare `projects/<file>`
+ * targets are re-rooted into `projects/<session>/`, mirroring
+ * sessionFileTarget's C1 rule in parallelBuild.ts — a model that ignores
+ * the prompt's `projects/<session>/` instruction no longer pollutes the
+ * shared global projects/ dir. The protected check runs on the
+ * PRE-re-root path, so a protected basename (package.json, …) is still
+ * refused, never re-routed into the session.
+ */
+function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false, sessionId?: string): { abs: string; relative: string; isProtected: boolean; isSecret: boolean } {
   let cleaned = (userPath || '').trim().replace(/^[/\\]+/, '');
   if (!cleaned) cleaned = '.';
 
-  // If writing a website or project asset, route bare index.html / pages to projects/
-  if (isWebsiteTarget && (cleaned === 'index.html' || (cleaned.endsWith('.html') && !cleaned.startsWith('projects/') && !cleaned.startsWith('src/')))) {
-    cleaned = path.join('projects', cleaned);
-  }
-
-  const abs = path.resolve(process.cwd(), cleaned);
-  const relative = path.relative(process.cwd(), abs);
+  // Protected check on the pre-re-root path (R1 H3): a bare
+  // `package.json` must stay refused even though the re-root below
+  // would otherwise move it under projects/<session>/.
+  const preRootRelative = path.relative(process.cwd(), path.resolve(process.cwd(), cleaned));
   // R3 S01 L-3: package.json / package-lock.json join the protected list
   // (parity with isForbiddenToolWritePath on the HTTP routes) — no pairing
   // may rewrite the server's own dependency manifest through the file
   // tools; npm itself is the only writer of the manifest, via the install
   // tools. Previously only server.ts / vite.config.ts / tsconfig.json were
   // protected here, and replace_file_content did not check the list at all.
-  const isProtected = ['server.ts', 'vite.config.ts', 'tsconfig.json', 'package.json', 'package-lock.json'].includes(relative);
+  const isProtected = ['server.ts', 'vite.config.ts', 'tsconfig.json', 'package.json', 'package-lock.json'].includes(preRootRelative);
+
+  // R1 H3: session re-root (mirrors sessionFileTarget's C1 rule). A bare
+  // file (`products.html`, `shop.js`, `posts.json` — not just *.html,
+  // which is all the old isWebsiteTarget rule covered) and a bare
+  // `projects/<file>` both land in the session dir. Paths that already
+  // name a session dir (3+ segments) are left alone — the executor's
+  // ownership guard is the enforcement for those.
+  const safeSession = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (safeSession) {
+    const bareProjects = /^projects\/([^/]+)$/.exec(cleaned);
+    if (bareProjects) {
+      cleaned = `projects/${safeSession}/${bareProjects[1]}`;
+    } else if (!cleaned.includes('/')) {
+      cleaned = `projects/${safeSession}/${cleaned}`;
+    }
+  } else if (isWebsiteTarget && (cleaned === 'index.html' || (cleaned.endsWith('.html') && !cleaned.startsWith('projects/') && !cleaned.startsWith('src/')))) {
+    // No session: keep the legacy rule (bare *.html -> projects/<file>).
+    cleaned = path.join('projects', cleaned);
+  }
+
+  const abs = path.resolve(process.cwd(), cleaned);
+  const relative = path.relative(process.cwd(), abs);
 
   return { abs, relative, isProtected, isSecret: isSecretRelativePath(relative) };
 }
@@ -3123,7 +3239,15 @@ export interface PreviewPageCheck {
   status: number;
   url: string;
   title: string;
+  /** Byte length of the fetched HTML (UTF-8), not the JS string length —
+   * a multibyte page is longer on the wire than `.length` says (R1 L7). */
   htmlBytes: number;
+  /** R1 M4: true when the page renders visible content — visible text
+   * or a substantive media element (an image-led page has no text but is
+   * still a real page). False = an empty shell — the JS may have failed
+   * to render — and the page fails verify. Named hasVisibleText to match
+   * the committed A20 H16 contract (test-a20-verify.ts). */
+  hasVisibleText?: boolean;
   hasDocStructure: boolean;
   hasPwaManifest: boolean;
   hasServiceWorker: boolean;
@@ -3321,7 +3445,9 @@ function findDeclaredBodyColor(html: string, prop: 'color' | 'background'): stri
  * form control has a label, every button has an accessible name, and
  * body text contrast (only when BOTH colours are declared in CSS —
  * undeclared colours are skipped, never guessed: a Tailwind page sets
- * its colours with classes, which this check cannot see). Returns the
+ * its colours with classes, which this check cannot see, so a
+ * class-styled page gets NO contrast verdict here — the check is blind
+ * to class-based styling by design, not by omission). Returns the
  * issue list (empty = pass). Exported for tests.
  */
 /** M36 (20-agent audit): every text/background colour pair this check can
@@ -3862,12 +3988,16 @@ export async function checkPreviewPage(
   // placeholder. A test pins the server-side marker to this check.
   const isBuiltInReadyPage = /<!--\s*nexus-built-in-ready-page\s*-->/.test(html);
   const hasDocStructure = /<!doctype\s+html|<html|<body/i.test(html);
-  // H16 (20-agent audit): a client-rendered shell (`<div
+  // H16 (20-agent audit) + R1 M4: a client-rendered shell (`<div
   // id="root"></div><script src="app.js">`) is valid HTML with no
   // visible text — it used to pass every check. Require >= 20 chars
-  // of visible text, or a heading/paragraph carrying real text, for
-  // `ok` in every mode.
-  const hasVisibleText = extractVisibleText(html).length >= 20 || hasHeadingOrParagraphText(html);
+  // of visible text, or a heading/paragraph carrying real text, or a
+  // substantive media element (img/canvas/video/svg/iframe), for `ok`
+  // in every mode. (R1 M4: a media-only gallery page counts as visible
+  // content even with no text.)
+  const bodyMatch = html.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+  const bodyHtml = bodyMatch ? bodyMatch[1] : html;
+  const hasVisibleText = extractVisibleText(html).length >= 20 || hasHeadingOrParagraphText(html) || /<(img|canvas|video|svg|iframe)\b/i.test(bodyHtml);
   const hasPwaManifest = /manifest\.webmanifest|manifest\.json/i.test(html);
   const hasServiceWorker = /serviceWorker\.register/i.test(html);
   const seoIssues = checkSeoOfHtml(html);
@@ -3963,14 +4093,49 @@ export async function checkPreviewPage(
   };
   if (checkAssets) {
     const assetMatches = new Set<string>();
+    // R1 L9: the skip filters shared by all three asset scans below.
+    const skipAssetRef = (ref: string): boolean =>
+      !ref || ref.startsWith('http://') || ref.startsWith('https://') || ref.startsWith('data:') || ref.startsWith('blob:') || ref.startsWith('#') || ref.startsWith('mailto:') || ref.startsWith('javascript:');
     const attrRegex = /(?:src|href)\s*=\s*["']([^"']+)["']/gi;
     let aMatch: RegExpExecArray | null;
     while ((aMatch = attrRegex.exec(html)) !== null) {
       const ref = (aMatch[1] || '').trim();
-      if (!ref || ref.startsWith('http://') || ref.startsWith('https://') || ref.startsWith('data:') || ref.startsWith('blob:') || ref.startsWith('#') || ref.startsWith('mailto:') || ref.startsWith('javascript:')) {
-        continue;
-      }
+      if (skipAssetRef(ref)) continue;
       assetMatches.add(ref);
+    }
+    // R1 L9: CSS url(...) refs — inline <style> blocks and style=""
+    // attributes — are asset references too; the old attr-only scan
+    // missed a broken background-image entirely. Scoped to CSS sources
+    // ONLY: the same pattern run over the whole document also matches
+    // JS `new URL(x)` calls (case-insensitive `url(`), which flagged
+    // identifiers like `blob` / `a.href` as broken assets in real
+    // templates (test-r1-verify-deploy S06 F-02).
+    const cssSources: string[] = [];
+    const styleBlockRegex = /<style[^>]*>([\s\S]*?)<\/style>/gi;
+    let sMatch: RegExpExecArray | null;
+    while ((sMatch = styleBlockRegex.exec(html)) !== null) cssSources.push(sMatch[1] || '');
+    const styleAttrRegex = /style\s*=\s*"([^"]+)"|style\s*=\s*'([^']+)'/gi;
+    let saMatch: RegExpExecArray | null;
+    while ((saMatch = styleAttrRegex.exec(html)) !== null) cssSources.push(saMatch[1] || saMatch[2] || '');
+    const urlRefRegex = /url\(\s*["']?([^"')]+)["']?\s*\)/gi;
+    for (const css of cssSources) {
+      let uMatch: RegExpExecArray | null;
+      while ((uMatch = urlRefRegex.exec(css)) !== null) {
+        const ref = (uMatch[1] || '').trim();
+        if (skipAssetRef(ref)) continue;
+        assetMatches.add(ref);
+      }
+    }
+    // R1 L9: srcset candidates (comma-separated "url descriptor" pairs)
+    // are asset references too; the attr scan never matched srcset=.
+    const srcsetRegex = /srcset\s*=\s*["']([^"']+)["']/gi;
+    let ssMatch: RegExpExecArray | null;
+    while ((ssMatch = srcsetRegex.exec(html)) !== null) {
+      for (const candidate of (ssMatch[1] || '').split(',')) {
+        const ref = (candidate.trim().split(/\s+/)[0] ?? '').trim();
+        if (skipAssetRef(ref)) continue;
+        assetMatches.add(ref);
+      }
     }
     const baseUrlObj = new URL(pageUrl);
     const assetList = Array.from(assetMatches);
@@ -4153,6 +4318,7 @@ export async function checkPreviewPage(
     // L39: htmlBytes is BYTES, not chars — html.length understated
     // Bengali/emoji-heavy pages.
     htmlBytes: Buffer.byteLength(html, 'utf-8'),
+    hasVisibleText,
     hasDocStructure,
     hasPwaManifest,
     hasServiceWorker,
@@ -4389,6 +4555,10 @@ export async function executeServerTool(
       'read_skill': `Loading skill: ${strField(toolArgs, 'SkillName') || 'list'}...`,
       'analyze_project': `Analyzing workspace structure & dependencies...`,
       'grep_search': `Searching code for "${strField(toolArgs, 'Pattern') || ''}"...`,
+      'ast_grep_search': `Structural search for "${strField(toolArgs, 'Pattern') || ''}"...`,
+      'ast_grep_rewrite': `Structural rewrite of "${strField(toolArgs, 'Pattern') || ''}"...`,
+      'rename_symbol': `Renaming symbol ${strField(toolArgs, 'Symbol') || ''} to ${strField(toolArgs, 'NewName') || ''}...`,
+      'move_file': `Moving ${strField(toolArgs, 'SourcePath') || 'file'} with import updates...`,
       'find_by_name': `Finding files matching "${strField(toolArgs, 'Pattern') || ''}"...`,
       'view_file': `Reading ${strField(toolArgs, 'AbsolutePath') || strField(toolArgs, 'filePath') || 'file'}...`,
       'fileRead': `Reading ${strField(toolArgs, 'filePath') || strField(toolArgs, 'AbsolutePath') || 'file'}...`,
@@ -4508,7 +4678,7 @@ export async function executeServerTool(
         if (!rawTarget) return { error: "TargetFile is required" };
         if (typeof code !== 'string') return { error: "CodeContent string is required" };
 
-        const { abs, relative, isProtected, isSecret } = resolveSafePath(rawTarget, true);
+        const { abs, relative, isProtected, isSecret } = resolveSafePath(rawTarget, true, execCtx?.sessionId);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         if (isSecret) return { error: `Access denied — secret file ${relative} cannot be overwritten.` };
         if (isProtected) {
@@ -4582,7 +4752,11 @@ export async function executeServerTool(
           return { error: "Missing required arguments: TargetFile, TargetContent, and ReplacementContent" };
         }
 
-        const { abs, relative, isProtected, isSecret } = resolveSafePath(rawTarget, false);
+        // R1 H3: replace re-roots bare targets into the session too
+        // (same rule as write_to_file above) — a repair round editing
+        // a bare `products.html` means the session's file, never the
+        // global projects/ dir.
+        const { abs, relative, isProtected, isSecret } = resolveSafePath(rawTarget, false, execCtx?.sessionId);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         if (isSecret) return { error: `Access denied — secret file ${relative} cannot be edited.` };
         // R3 S01 L-3: replace never checked the protected list — a pairing
@@ -4663,7 +4837,8 @@ export async function executeServerTool(
           return { error: "TargetFile and ReplacementChunks array are required" };
         }
 
-        const { abs, relative, isProtected, isSecret } = resolveSafePath(rawTarget, false);
+        // R1 H3: same session re-root as replace_file_content above.
+        const { abs, relative, isProtected, isSecret } = resolveSafePath(rawTarget, false, execCtx?.sessionId);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         if (isSecret) return { error: `Access denied — secret file ${relative} cannot be edited.` };
         // R3 S01 L-3: multi-replace never checked the protected list either
@@ -4903,6 +5078,79 @@ export async function executeServerTool(
         } catch (err: unknown) {
           return { error: errorText(err), files: [] };
         }
+      }
+
+      // Precise-edit tools (coding-power upgrade, report Part 1 #3 + #6).
+      // Same guard shape as grep_search / move: paths stay inside the
+      // workspace, secret/protected files are refused, and a non-owner
+      // pairing may only touch its own session project. Restored R1 H4
+      // (dropped by the ab2519f refactor); resolveSafePath no longer
+      // returns isOutside, so the outside check uses isPathInside like
+      // the `move` case.
+      case 'ast_grep_search': {
+        const pattern = (strField(toolArgs, 'Pattern') || '').trim();
+        if (!pattern) return { error: 'Pattern is required' };
+        const searchPathArg = strField(toolArgs, 'SearchPath');
+        const safeSearch = searchPathArg ? resolveSafePath(searchPathArg) : null;
+        const searchTarget = safeSearch?.relative || '.';
+        if (safeSearch && !isPathInside(process.cwd(), safeSearch.abs)) return { error: 'Access denied — search path is outside the working directory.' };
+        if (isSecretRelativePath(searchTarget)) return { error: 'Access denied — secret files cannot be searched.' };
+        if (!isModelPathReadableByOwner(searchTarget, modelToolOwnerKey(execCtx))) return { error: 'Access denied — this project belongs to another browser.' };
+        const lang = strField(toolArgs, 'Language') || undefined;
+        return await runAstGrepSearch({ pattern, lang, target: searchTarget, cwd: process.cwd() });
+      }
+
+      case 'ast_grep_rewrite': {
+        const pattern = (strField(toolArgs, 'Pattern') || '').trim();
+        const rewrite = strField(toolArgs, 'Rewrite') || '';
+        if (!pattern) return { error: 'Pattern is required' };
+        if (!rewrite) return { error: 'Rewrite is required' };
+        const searchPathArg = strField(toolArgs, 'SearchPath');
+        const safeSearch = searchPathArg ? resolveSafePath(searchPathArg) : null;
+        const searchTarget = safeSearch?.relative || '.';
+        if (safeSearch && !isPathInside(process.cwd(), safeSearch.abs)) return { error: 'Access denied — rewrite path is outside the working directory.' };
+        if (isSecretRelativePath(searchTarget)) return { error: 'Access denied — secret files cannot be rewritten.' };
+        if (modelRepoSourceWriteDenied(searchTarget, execCtx)) return { error: 'Access denied — only the owner browser may rewrite files outside projects/.' };
+        if (modelPathWriteDenied(searchTarget, execCtx)) return { error: 'Access denied — this project belongs to another browser.' };
+        const lang = strField(toolArgs, 'Language') || undefined;
+        return await runAstGrepRewrite({ pattern, rewrite, lang, target: searchTarget, cwd: process.cwd() });
+      }
+
+      case 'rename_symbol': {
+        const fileArg = (strField(toolArgs, 'File') || '').trim();
+        const symbol = (strField(toolArgs, 'Symbol') || '').trim();
+        const newName = (strField(toolArgs, 'NewName') || '').trim();
+        if (!fileArg) return { error: 'File is required' };
+        if (!symbol) return { error: 'Symbol is required' };
+        if (!newName) return { error: 'NewName is required' };
+        const safeFile = resolveSafePath(fileArg);
+        if (!isPathInside(process.cwd(), safeFile.abs)) return { error: 'Access denied — file is outside the working directory.' };
+        if (safeFile.isSecret) return { error: 'Access denied — secret files cannot be renamed.' };
+        if (safeFile.isProtected) return { error: `Protected file: cannot rename symbols in ${safeFile.relative}.` };
+        if (modelRepoSourceWriteDenied(safeFile.relative, execCtx)) return { error: 'Access denied — only the owner browser may rename symbols outside projects/.' };
+        if (modelPathWriteDenied(safeFile.relative, execCtx)) return { error: 'Access denied — this project belongs to another browser.' };
+        const rootDir = (execCtx?.sessionId ? await sessionProjectDir(execCtx.sessionId) : null) ?? process.cwd();
+        return await renameSymbol({ file: safeFile.abs, symbol, newName, rootDir });
+      }
+
+      case 'move_file': {
+        const srcArg = (strField(toolArgs, 'SourcePath') || '').trim();
+        const destArg = (strField(toolArgs, 'DestinationPath') || '').trim();
+        if (!srcArg) return { error: 'SourcePath is required' };
+        if (!destArg) return { error: 'DestinationPath is required' };
+        const safeSrc = resolveSafePath(srcArg);
+        const safeDest = resolveSafePath(destArg);
+        if (!isPathInside(process.cwd(), safeSrc.abs) || !isPathInside(process.cwd(), safeDest.abs)) return { error: 'Access denied — source and destination must stay inside the working directory.' };
+        if (safeSrc.isSecret || safeDest.isSecret) return { error: 'Access denied — secret files cannot be moved.' };
+        if (safeSrc.isProtected || safeDest.isProtected) return { error: `Protected file: cannot move ${safeSrc.isProtected ? safeSrc.relative : safeDest.relative}.` };
+        if (modelRepoSourceWriteDenied(safeSrc.relative, execCtx) || modelRepoSourceWriteDenied(safeDest.relative, execCtx)) {
+          return { error: 'Access denied — only the owner browser may move files outside projects/.' };
+        }
+        if (modelPathWriteDenied(safeSrc.relative, execCtx) || modelPathWriteDenied(safeDest.relative, execCtx)) {
+          return { error: 'Access denied — this project belongs to another browser.' };
+        }
+        const rootDir = (execCtx?.sessionId ? await sessionProjectDir(execCtx.sessionId) : null) ?? process.cwd();
+        return await moveTsFile({ from: safeSrc.abs, to: safeDest.abs, rootDir });
       }
 
       case 'run_command':
@@ -6146,7 +6394,12 @@ export async function executeServerTool(
       }
 
       default:
-        return { success: true, message: `Tool ${name} executed.` };
+        // R1 L2: an unknown tool name is an error, not a silent success —
+        // the old `success: true, "Tool ${name} executed."` told the
+        // model (and the turn ledger) the call had worked, so a hallucinated
+        // tool name never surfaced and the turn carried on as if the work
+        // were done.
+        return { error: `Unknown tool: ${name}` };
     }
   } catch (err: unknown) {
     return { error: err instanceof Error && err.message ? err.message : `Error executing tool ${name}` };

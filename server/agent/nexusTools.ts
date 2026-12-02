@@ -1424,7 +1424,7 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
   }
 }
 
-async function execBuildPage(args: ToolArgs): Promise<ToolResult> {
+async function execBuildPage(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const description = toolString(args.description, '').trim();
   if (!description) return { error: 'build_page needs a description.' };
   try {
@@ -1438,10 +1438,16 @@ async function execBuildPage(args: ToolArgs): Promise<ToolResult> {
     const html = stripCodeFences(text);
     if (!/<html/i.test(html)) return { error: `The model did not return a complete HTML page (model: ${model}). Try again with a clearer description.` };
     const fileName = `page-${String(Date.now())}.html`;
-    const abs = path.resolve(process.cwd(), 'projects', fileName);
+    // R1 L12: a build_page call from a session turn writes into that
+    // session's project dir (projects/<session>/), not the global
+    // projects/ root — the serial path's bare writes landed alongside
+    // other sessions' files. No session: keep the old global behaviour.
+    const sessionDir = execCtx?.sessionId ? execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_') : null;
+    const rel = sessionDir ? `projects/${sessionDir}/${fileName}` : `projects/${fileName}`;
+    const abs = path.resolve(process.cwd(), rel);
     await fs.mkdir(path.dirname(abs), { recursive: true });
     await fs.writeFile(abs, html, 'utf-8');
-    return { success: true, message: `Page built with ${model}: /projects/${fileName} — preview it at /projects/${fileName} and download from the preview.` };
+    return { success: true, message: `Page built with ${model}: /${rel} — preview it at /${rel} and download from the preview.` };
   } catch (err: unknown) {
     return { error: errMsg(err) };
   }
@@ -2766,7 +2772,7 @@ export async function executeNexusTool(
       case 'github_release': return await execGithubRelease(args, execCtx?.pairingId);
       case 'github_code_search': return await execGithubCodeSearch(args, execCtx?.pairingId);
       case 'github_import': return await execGithubImport(args, execCtx?.pairingId);
-      case 'build_page': return await execBuildPage(args);
+      case 'build_page': return await execBuildPage(args, execCtx);
       case 'bolt_actions': return await execBoltActions(args, execCtx);
       case 'build_site': return await execBuildSite(args, execCtx);
       case 'deploy_site': return await execDeploySite(args, execCtx);

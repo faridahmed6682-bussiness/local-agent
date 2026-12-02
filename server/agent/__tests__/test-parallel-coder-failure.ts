@@ -280,10 +280,13 @@ check('CHEAP_SEED: OpenRouter free models sit after Groq and before auto:fast', 
   const nemotron = CHEAP_SEED.indexOf('nvidia/nemotron-3-ultra-550b-a55b:free');
   const autoFast = CHEAP_SEED.indexOf('auto:fast');
   assert.ok(groq >= 0 && gemma > groq && nemotron > gemma && autoFast > nemotron);
-  // R1 L5: three :free models — gemma-4-31b, gemma-4-26b (added to the
-  // cheap/coding chains by 7d5b59b) and nemotron-3-ultra. The old count
-  // of 2 predates the gemma-26b addition.
-  assert.strictEqual(CHEAP_SEED.filter((m: string) => m.includes(':free')).length, 3);
+  // R1 L1: three :free models, in this exact order — the gemma-4-26b
+  // addition is deliberate (it is the second OpenRouter fallback after
+  // gemma-4-31b, before nemotron); asserting the list pins the order.
+  assert.deepStrictEqual(
+    CHEAP_SEED.filter((m: string) => m.includes(':free')),
+    ['google/gemma-4-31b-it:free', 'google/gemma-4-26b-a4b-it:free', 'nvidia/nemotron-3-ultra-550b-a55b:free'],
+  );
   assert.strictEqual(CHEAP_SEED[0], 'gemini-3.5-flash-lite');
 });
 

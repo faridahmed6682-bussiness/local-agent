@@ -177,7 +177,7 @@ export function createLoopTracker(repeats: number = LOOP_DETECTION_REPEATS): Loo
 }
 
 /** User-facing note appended to the turn when a loop is detected. */
-export function loopDetectedNote(toolNames: readonly string[]): string {
+export function loopDetectedNote(toolNames: readonly string[], repeats: number = LOOP_DETECTION_REPEATS): string {
   const names = toolNames.length > 0 ? toolNames.join(', ') : 'the same tool calls';
-  return `⚠️ Stopped: the model repeated the same tool calls (${names}) ${String(LOOP_DETECTION_REPEATS)} rounds in a row, so the loop stopped instead of burning more rounds. The work so far is kept — please rephrase the request or tell me the next step.`;
+  return `⚠️ Stopped: the model repeated the same tool calls (${names}) ${String(repeats)} rounds in a row, so the loop stopped instead of burning more rounds. The work so far is kept — please rephrase the request or tell me the next step.`;
 }
