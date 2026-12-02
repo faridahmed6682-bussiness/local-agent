@@ -134,12 +134,14 @@ const intentGateSrc = readFileSync(path.join(repoRoot, 'server', 'agent', 'inten
 const durableSrc = readFileSync(path.join(repoRoot, 'server', 'agent', 'durableMemory.ts'), 'utf8');
 
 // ---------------------------------------------------------------------------
+<<<<<<< HEAD
 // S03 H1 / S01 H-3 — the six cookie-store routes are owner-or-claim
 // guarded (R3 S01 C-1: the owner pairing passes; a non-owner pairing
 // may only import into an unclaimed store; a cookie-less caller must
 // pair first). The old rule ("legacy-only", i.e. ownerKey === 'legacy')
 // was the bypass: any paired caller became the owner by dropping the
-// cookie.
+// cookie. (R3: the guard is per store — google/site each get their
+// own persisted claim — so the call takes the store as a third arg.)
 // ---------------------------------------------------------------------------
 await check('cookie stores: all six routes carry the owner-or-claim guard', () => {
   for (const route of [
@@ -153,7 +155,8 @@ await check('cookie stores: all six routes carry the owner-or-claim guard', () =
     assert.ok(serverSrc.includes(route), `missing route ${route}`);
   }
   // One guard call per route handler (six), plus the helper definition.
-  const calls = serverSrc.match(/forbidNonLegacyCookieStore\(req, res\)/g) || [];
+  // R3: per-store calls — forbidNonLegacyCookieStore(req, res, 'google' | 'site').
+  const calls = serverSrc.match(/forbidNonLegacyCookieStore\(req, res, '(google|site)'\)/g) || [];
   assert.strictEqual(calls.length, 6, `expected 6 guard calls, got ${String(calls.length)}`);
   assert.ok(
     serverSrc.includes('if (isOwnerRequest(req)) return false;'),

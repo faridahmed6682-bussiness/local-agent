@@ -4,6 +4,8 @@
 // Auth: `x-api-key: <BROWSER_WORKER_KEY>` on every call.
 // Env: BROWSER_WORKER_URL (primary), BROWSER_WORKER_URL2 (secondary, optional),
 // BROWSER_WORKER_KEY. All functions return clean errors when unconfigured.
+import fs from 'fs';
+import path from 'path';
 import { getServerAuthToken, SERVER_AUTH_COOKIE } from "../auth.ts";
 import { isOwnerPairing } from './pairingRegistry.ts';
 export interface WorkerConfig {
@@ -219,6 +221,31 @@ export function isWorkerSessionGoneError(err: unknown): boolean {
     if (field) return false;
   }
   return /live session not found|session not found/i.test(errorMessage(err));
+}
+
+/** R3 S03-L2 — the worker's pause rejection, typed. While the user
+ * has taken over a live session the worker rejects drive actions
+ * with 409; the site used to recognise that only by the panel
+ * regex-testing the worker's error text for "paused". Same
+ * structural-first shape as isWorkerSessionGoneError: a machine code
+ * (`code` / `errorCode` / `error` === 'paused') counts; a structured
+ * 409 naming a different problem does not; only a non-JSON (prose)
+ * 409 falls back to the regex. Routes answer 409 + `{ paused: true }`
+ * for this, and the panel / agent tools branch on the flag. */
+export function isWorkerPausedError(err: unknown): boolean {
+  if (errorStatus(err) !== 409) return false;
+  const body = workerErrorBody(err);
+  if (isRecord(body)) {
+    const code = strField(body, 'code') || strField(body, 'errorCode');
+    if (code === 'paused') return true;
+    const field = strField(body, 'error');
+    if (field === 'paused') return true;
+    if (field && /paused/i.test(field)) return true;
+    // A structured 409 naming a different problem is not a pause —
+    // do not let the prose fallback below reclassify it.
+    if (field) return false;
+  }
+  return /paused/i.test(errorMessage(err));
 }
 
 /** S03-M1: the download-lookup 404 ('Download not found') is a missing
@@ -532,9 +559,11 @@ export function canAccessLiveSession(sessionId: string, ownerKey: string): boole
   return rec.owner === ownerKey;
 }
 
-/** Test hooks (S18): seed / reset the live-session owner map. */
-export function setLiveSessionOwnerForTests(sessionId: string, owner: string): void {
-  liveSessionOwners.set(sessionId, { owner, createdAtMs: Date.now() });
+/** Test hooks (S18): seed / reset the live-session owner map.
+ * `createdAtMs` is test-only (R3 S03-L7: seed an aged record to prove
+ * a live probe refreshes it instead of letting it expire). */
+export function setLiveSessionOwnerForTests(sessionId: string, owner: string, createdAtMs?: number): void {
+  liveSessionOwners.set(sessionId, { owner, createdAtMs: createdAtMs ?? Date.now() });
 }
 export function resetLiveSessionOwnersForTests(): void {
   liveSessionOwners.clear();
@@ -591,8 +620,15 @@ async function liveSessionCountFor(owner: string): Promise<number> {
     .filter(([, rec]) => rec.owner === owner)
     .sort((a, b) => a[1].createdAtMs - b[1].createdAtMs);
   let count = owned.length;
-  for (const [id] of owned) {
-    if ((await probeLiveSession(id)) !== 'gone') continue;
+  for (const [id, rec] of owned) {
+    const probe = await probeLiveSession(id);
+    // R3 S03-L7: prune on last-seen-alive, not on creation — a probe
+    // that finds the session alive refreshes the record, so a
+    // still-alive session can never strand its owner by outliving
+    // the 60-min-from-creation clock (e.g. clock skew or a worker-side
+    // lifetime change). Only a session-gone 404 drops a record.
+    if (probe === 'alive') rec.createdAtMs = Date.now();
+    if (probe !== 'gone') continue;
     liveSessionOwners.delete(id);
     count--;
   }
@@ -985,6 +1021,32 @@ function normalizeLiveCookie(c: unknown): LiveSessionCookie | null {
   return cookie;
 }
 
+/** R3 S03-L8 — per-cookie shape validation for the per-session cookie
+ * inject route (POST /api/browser/live/:sessionId/cookies). Same shape
+ * normalizeLiveCookie enforces on the way out, plus a per-value size
+ * cap: the route used to forward entries unchecked (only a 1000-count
+ * cap), so malformed entries wasted a worker round-trip and were
+ * silently skipped there. Returns the first problem as an error
+ * message, or null when every entry is injectable. */
+export const MAX_LIVE_COOKIE_VALUE_CHARS = 8192;
+
+export function validateLiveSessionCookies(cookies: unknown): string | null {
+  if (!Array.isArray(cookies)) return 'cookies (a non-empty array) is required';
+  for (let i = 0; i < cookies.length; i++) {
+    const entry: unknown = cookies[i];
+    if (!isRecord(entry)) return `Cookie ${String(i + 1)} is not an object — each cookie needs a name and a value.`;
+    const name = entry.name;
+    const value = entry.value;
+    if (typeof name !== 'string' || !name) return `Cookie ${String(i + 1)} has no name — each cookie needs a string name and value.`;
+    if (typeof value !== 'string' || !value) return `Cookie ${String(i + 1)} ("${name}") has no value — each cookie needs a string name and value.`;
+    if (value.length > MAX_LIVE_COOKIE_VALUE_CHARS) return `Cookie ${String(i + 1)} ("${name}") is too large — at most ${String(MAX_LIVE_COOKIE_VALUE_CHARS)} characters per value.`;
+    if (entry.domain !== undefined && typeof entry.domain !== 'string') return `Cookie ${String(i + 1)} ("${name}") has a non-string domain.`;
+    if (entry.path !== undefined && typeof entry.path !== 'string') return `Cookie ${String(i + 1)} ("${name}") has a non-string path.`;
+    if (entry.expires !== undefined && typeof entry.expires !== 'number') return `Cookie ${String(i + 1)} ("${name}") has a non-number expires.`;
+  }
+  return null;
+}
+
 /** GET /api/live/:id/cookies — harvest a live session's current cookies
  * (Playwright shape, so they can be handed straight back to a job
  * resume or re-injected into another session). */
@@ -1007,6 +1069,10 @@ export async function setLiveSessionCookies(
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('setLiveSessionCookies needs a session id.');
   if (!Array.isArray(cookies) || cookies.length === 0) throw new Error('setLiveSessionCookies needs at least one cookie.');
+  // R3 S03-L8: same per-entry shape check as the route — malformed
+  // entries are refused here too, not silently skipped by the worker.
+  const shapeError = validateLiveSessionCookies(cookies);
+  if (shapeError) throw new Error(shapeError);
   const body = await workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/cookies`, {
     method: 'POST',
     body: JSON.stringify({ cookies }),
@@ -1222,44 +1288,227 @@ export interface GoogleCookiesStatus {
 //     only that pairing (and legacy) may then read / import / delete;
 //   * any other pairing gets 403 with an honest message;
 //   * deleting the store releases the claim, so the next importer owns it.
+//
+// R3 S03-H1/M1/L6 — the R2 claim was one in-memory variable shared by
+// BOTH stores, so a Render sleep/wake or redeploy reset it to
+// "unclaimed" while the worker still held the owner's cookies, and a
+// non-owner could then import-replace + lock the owner out; deleting
+// the (possibly empty) site store released the Google claim too; and
+// two concurrent first imports could both pass the gate. The claim is
+// now PER STORE (google / site) and PERSISTED to
+// data/cookie-store-owners.json (atomic tmp-file + rename, same shape
+// as data/session-owners.json), loaded lazily on first use — so a
+// restart reloads the claim from disk instead of resetting to
+// "unclaimed". The in-memory copy is only a cache of that file.
+//
+// MIGRATION RULE (R3): a store that already holds cookies but has no
+// persisted claim (imported before this change, or imported while the
+// claim was in-memory-only and then lost to a restart) is sealed as
+// owned-by-'unknown' the first time any cookie route touches it (see
+// sealCookieStoreIfOccupied): no non-legacy pairing may read, import
+// into, or delete it — the next importer can NOT steal a store that
+// already holds another pairing's cookies. Only legacy (the owner's
+// original browser) may still use it, and a legacy import reclaims it
+// as legacy-owned while a legacy delete releases it. A store with no
+// cookies and no claim is genuinely unclaimed: the first importer
+// claims it, as before. The probe that seals the store is best-effort
+// — if the worker is down / unconfigured / has no cookie endpoint yet
+// (deploy pending), the store stays unclaimed and the route fails
+// later with its usual error, never with a false 403.
 // LIMITATION (documented, not fixable site-side): the store is one
 // global bucket, so a non-owner pairing CAN claim an empty store first
 // and its import then replaces whatever the owner stored; legacy can
 // always read/delete but cannot tell whose cookies they are. The real
 // fix is per-pairing worker stores.
-let cookieStoreOwner: string | null = null;
+export type CookieStoreKind = 'google' | 'site';
 
-/** True when this owner may touch the cookie stores: legacy always;
+/** Sentinel owner for a store that holds cookies but has no recorded
+ * claim (see the migration rule above): owned by someone unknown, so
+ * nobody but legacy may touch it until legacy reclaims or clears it. */
+export const UNKNOWN_COOKIE_STORE_OWNER = 'unknown';
+
+interface CookieStoreClaim {
+  owner: string;
+  claimedAt: number;
+}
+
+type CookieStoreClaims = Record<CookieStoreKind, CookieStoreClaim | null>;
+
+let cookieStoreOwnersFileOverride: string | null = null;
+/** Test-only override for the claims file (same pattern as
+ * setSessionOwnersFileForTests). Production never sets it. */
+export function setCookieStoreOwnersFileForTests(filePath: string | null): void {
+  cookieStoreOwnersFileOverride = filePath;
+  cookieStoreClaimsCache = null;
+}
+
+function cookieStoreOwnersFilePath(): string {
+  return cookieStoreOwnersFileOverride
+    || path.join(path.resolve(process.cwd(), 'data'), 'cookie-store-owners.json');
+}
+
+let cookieStoreClaimsCache: CookieStoreClaims | null = null;
+
+function loadCookieStoreClaims(): CookieStoreClaims {
+  if (cookieStoreClaimsCache) return cookieStoreClaimsCache;
+  const claims: CookieStoreClaims = { google: null, site: null };
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(cookieStoreOwnersFilePath(), 'utf-8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const store of ['google', 'site'] as const) {
+        const rec = (parsed as Record<string, unknown>)[store];
+        if (rec && typeof rec === 'object' && typeof (rec as Record<string, unknown>).owner === 'string') {
+          claims[store] = {
+            owner: (rec as Record<string, unknown>).owner as string,
+            claimedAt: typeof (rec as Record<string, unknown>).claimedAt === 'number'
+              ? (rec as Record<string, unknown>).claimedAt as number
+              : 0,
+          };
+        }
+      }
+    }
+  } catch {
+    /* no file yet / corrupt — both stores unclaimed */
+  }
+  cookieStoreClaimsCache = claims;
+  return claims;
+}
+
+function saveCookieStoreClaims(): void {
+  const snapshot = cookieStoreClaimsCache || { google: null, site: null };
+  const file = cookieStoreOwnersFilePath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp-${String(process.pid)}`;
+  fs.writeFileSync(tmp, JSON.stringify(snapshot, null, 2), 'utf-8');
+  fs.renameSync(tmp, file);
+}
+
+/** The persisted owner of one store, or null when it is unclaimed.
+ * Never throws (a registry failure reads as unclaimed — the seal step
+ * and the worker status call are the backstop, not this read). */
+export function getCookieStoreOwner(store: CookieStoreKind): string | null {
+  try {
+    return loadCookieStoreClaims()[store]?.owner ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** True when this owner may touch ONE cookie store: legacy always;
  * the owning pairing always; anyone else only when importing into a
  * store nobody has claimed yet (the import then claims it — see
  * claimCookieStoreOwner). A non-legacy read/delete of an unclaimed
- * store is refused: it may still hold the owner's pre-fix cookies. */
-export function canAccessCookieStore(ownerKey: string, opts?: { forImport?: boolean }): boolean {
+ * store is refused: it may still hold the owner's pre-fix cookies.
+ * A store sealed as 'unknown' admits nobody but legacy. */
+export function canAccessCookieStore(store: CookieStoreKind, ownerKey: string, opts?: { forImport?: boolean }): boolean {
   if (ownerKey === 'legacy') return true;
-  if (cookieStoreOwner === null) return opts?.forImport === true;
-  return cookieStoreOwner === ownerKey;
+  const owner = getCookieStoreOwner(store);
+  if (owner === null) return opts?.forImport === true;
+  return owner === ownerKey;
 }
 
-/** Record the first importer as the store's owner. No-op for legacy
- * (legacy needs no record — it always passes) and when the store is
- * already claimed. Call only after a successful import. */
-export function claimCookieStoreOwner(ownerKey: string): void {
-  if (ownerKey === 'legacy') return;
-  if (cookieStoreOwner === null) cookieStoreOwner = ownerKey;
+/** Record the first importer as the store's owner. No-op when the
+ * store is already claimed by a real pairing. A legacy import
+ * reclaims a store sealed as 'unknown' (the owner's own browser
+ * proving prior ownership — see the migration rule); legacy never
+ * overwrites a real pairing's claim. Call only after a successful
+ * import (or before it, via tryClaimCookieStoreOwner — see L6). */
+export function claimCookieStoreOwner(store: CookieStoreKind, ownerKey: string): void {
+  const claims = loadCookieStoreClaims();
+  const current = claims[store]?.owner ?? null;
+  if (current === null) {
+    claims[store] = { owner: ownerKey, claimedAt: Date.now() };
+    saveCookieStoreClaims();
+    return;
+  }
+  if (ownerKey === 'legacy' && current === UNKNOWN_COOKIE_STORE_OWNER) {
+    claims[store] = { owner: 'legacy', claimedAt: Date.now() };
+    saveCookieStoreClaims();
+  }
 }
 
-/** Release the claim when the store is deleted (it is empty again —
- * the next importer owns it). */
-export function releaseCookieStoreOwner(): void {
-  cookieStoreOwner = null;
+/** Claim the store for the caller BEFORE the worker import runs (R3
+ * S03-L6): first claim wins, persisted at once, so two concurrent
+ * first imports cannot both pass the gate and then disagree about
+ * whose cookies survived. Returns true when the caller now owns the
+ * store (it was unclaimed, already theirs, or — for legacy — sealed
+ * as unknown); false when another pairing owns it — the caller must
+ * 403 WITHOUT importing. The caller releases the claim again (see
+ * releaseCookieStoreOwner) when the import it claimed for fails. */
+export function tryClaimCookieStoreOwner(store: CookieStoreKind, ownerKey: string): boolean {
+  const claims = loadCookieStoreClaims();
+  const current = claims[store]?.owner ?? null;
+  if (current === null) {
+    claims[store] = { owner: ownerKey, claimedAt: Date.now() };
+    saveCookieStoreClaims();
+    return true;
+  }
+  if (current === ownerKey) return true;
+  if (ownerKey === 'legacy' && current === UNKNOWN_COOKIE_STORE_OWNER) {
+    claims[store] = { owner: 'legacy', claimedAt: Date.now() };
+    saveCookieStoreClaims();
+    return true;
+  }
+  return false;
 }
 
-/** Test hooks (S03-M2): read / reset the cookie-store owner. */
-export function getCookieStoreOwnerForTests(): string | null {
-  return cookieStoreOwner;
+/** Release ONE store's claim when that store is deleted (it is empty
+ * again — the next importer owns it). The other store's claim is
+ * untouched (R3 S03-M1: deleting site-cookies must not release the
+ * Google claim, or vice versa). */
+export function releaseCookieStoreOwner(store: CookieStoreKind): void {
+  const claims = loadCookieStoreClaims();
+  if (claims[store] === null) return;
+  claims[store] = null;
+  saveCookieStoreClaims();
 }
-export function resetCookieStoreOwnerForTests(): void {
-  cookieStoreOwner = null;
+
+/** R3 S03-H1 migration seal: if this store has no persisted claim,
+ * ask the worker whether it already holds cookies; if it does, seal
+ * it as owned-by-'unknown' (persisted) so the next importer cannot
+ * steal a store that already holds another pairing's cookies. A
+ * store with no cookies stays genuinely unclaimed. Best-effort: any
+ * worker failure (unconfigured, sleeping, no cookie endpoint yet)
+ * leaves the store unclaimed — the route fails later with its usual
+ * error, never with a false 403. Callers pass the store's own status
+ * fetcher so this stays testable without a live worker. */
+export async function sealCookieStoreIfOccupied(
+  store: CookieStoreKind,
+  getStatus: () => Promise<{ stored: boolean }>,
+): Promise<void> {
+  if (getCookieStoreOwner(store) !== null) return;
+  let stored = false;
+  try {
+    stored = (await getStatus()).stored;
+  } catch {
+    return;
+  }
+  if (!stored) return;
+  const claims = loadCookieStoreClaims();
+  if (claims[store] !== null) return;
+  claims[store] = { owner: UNKNOWN_COOKIE_STORE_OWNER, claimedAt: Date.now() };
+  saveCookieStoreClaims();
+}
+
+/** Test hooks (S03-M2/R3): read / reset the persisted cookie-store
+ * owners. Reset clears the in-memory cache AND removes the persisted
+ * file, so tests start from a genuinely unclaimed store. To simulate
+ * a server restart instead (claim must survive), use
+ * dropCookieStoreOwnersCacheForTests: it clears the cache only, and
+ * the next read reloads the claim from disk. */
+export function getCookieStoreOwnerForTests(store: CookieStoreKind): string | null {
+  return getCookieStoreOwner(store);
+}
+export function resetCookieStoreOwnersForTests(): void {
+  cookieStoreClaimsCache = null;
+  try {
+    fs.unlinkSync(cookieStoreOwnersFilePath());
+  } catch {
+    /* no file yet — nothing to remove */
+  }
+}
+export function dropCookieStoreOwnersCacheForTests(): void {
+  cookieStoreClaimsCache = null;
 }
 
 /** All-sites import uses the same status shape (counts/domains only,

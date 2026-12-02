@@ -69,7 +69,7 @@ import {
   type OrchestratedChatRequest,
   type OrchestratedChatResponse,
 } from './server/agent/apiOrchestrator.ts';
-import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, releaseCookieStoreOwner, waitForWorkerReady, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES } from './server/agent/browserWorker.ts';
+import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, validateLiveSessionCookies, waitForWorkerReady, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES } from './server/agent/browserWorker.ts';
 import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTranslate.ts';
 import { registerLiveTabs } from './server/agent/liveKeepAlive.ts';
 import { searchWeb } from './server/agent/webSearch.ts';
@@ -143,6 +143,7 @@ export function isForbiddenProjectFile(requestedFile: string): boolean {
  * shares a basename stays readable. */
 const DATA_STORE_REL_PATHS = new Set([
   'data/session-owners.json',
+  'data/cookie-store-owners.json',
   'data/jobs.json',
   'data/agent-usage.json',
   'data/firebase-config.enc.json',
@@ -304,6 +305,17 @@ function errNum(err: unknown, key: string): number | undefined {
   if (!isRecord(err)) return undefined;
   const v = err[key];
   return typeof v === 'number' ? v : undefined;
+}
+
+/** R3 S03-L2 — typed pause answer for the live-browser routes: a
+ * worker 409 while the user drives is a 409 + `{ paused: true }`,
+ * not a generic 502 whose message merely happens to contain
+ * "paused". Returns true when it answered, so the caller's catch can
+ * `return` right after it. */
+function pausedResponse(res: Response, err: unknown): boolean {
+  if (!isWorkerPausedError(err)) return false;
+  res.status(409).json({ success: false, paused: true, error: 'Paused while you drive — give the browser back to the agent to continue.' });
+  return true;
 }
 
 function toStringRecord(value: unknown): Record<string, string> {
@@ -1011,6 +1023,7 @@ async function startServer() {
         res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
         return;
       }
+      if (pausedResponse(res, err)) return;
       res.status(502).json({ success: false, error: errMsg(err, 'Live browser action failed') });
     }
   }));
@@ -1033,6 +1046,7 @@ async function startServer() {
         res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
         return;
       }
+      if (pausedResponse(res, err)) return;
       res.status(502).json({ success: false, error: errMsg(err, 'Live browser input failed') });
     }
   }));
@@ -1150,6 +1164,7 @@ async function startServer() {
         res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
         return;
       }
+      if (pausedResponse(res, err)) return;
       res.status(502).json({ success: false, error: errMsg(err, 'Live browser find failed') });
     }
   }));
@@ -1169,6 +1184,7 @@ async function startServer() {
         res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
         return;
       }
+      if (pausedResponse(res, err)) return;
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to clear the live browser find') });
     }
   }));
@@ -1189,6 +1205,7 @@ async function startServer() {
         res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
         return;
       }
+      if (pausedResponse(res, err)) return;
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to read live browser page text') });
     }
   }));
@@ -1222,6 +1239,7 @@ async function startServer() {
         res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
         return;
       }
+      if (pausedResponse(res, err)) return;
       res.status(502).json({ success: false, error: errMsg(err, 'Live browser upload failed') });
     }
   }));
@@ -1315,6 +1333,13 @@ async function startServer() {
       }
       if (cookies.length > 1000) {
         return res.status(400).json({ success: false, error: 'Too many cookies — at most 1000 at once.' });
+      }
+      // R3 S03-L8: per-entry shape check (string name/value, 8 KB
+      // per-value cap) — malformed entries are refused here, not
+      // forwarded to the worker to be silently skipped.
+      const shapeError = validateLiveSessionCookies(cookies);
+      if (shapeError) {
+        return res.status(400).json({ success: false, error: shapeError });
       }
       // S18-H8: injecting cookies signs the session in as someone — a
       // pairing may only inject into a live session it opened.
@@ -1457,6 +1482,7 @@ async function startServer() {
         res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
         return;
       }
+      if (pausedResponse(res, err)) return;
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to read the live browser page as an article') });
     }
   }));
@@ -1479,6 +1505,7 @@ async function startServer() {
         res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
         return;
       }
+      if (pausedResponse(res, err)) return;
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to translate the live browser page') });
     }
   }));
@@ -1511,6 +1538,7 @@ async function startServer() {
         res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
         return;
       }
+      if (pausedResponse(res, err)) return;
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to print the live browser page as PDF') });
     }
   }));
@@ -1555,6 +1583,7 @@ async function startServer() {
         res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
         return;
       }
+      if (pausedResponse(res, err)) return;
       // S03-L5 (R1): an out-of-range size is the caller's error (400),
       // not a worker failure (502).
       if (/Viewport must be/i.test(errMsg(err))) {
@@ -1584,6 +1613,7 @@ async function startServer() {
         res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
         return;
       }
+      if (pausedResponse(res, err)) return;
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to toggle live browser ad-blocking') });
     }
   }));
@@ -1686,14 +1716,28 @@ async function startServer() {
   // the owner's stored sign-in) by dropping the cookie. A cookie-less
   // browser must pair first (POST /api/auth/pair), which registers
   // its pairing id; the owner's first pair claims ownership.
-  const forbidNonLegacyCookieStore = (req: Request, res: Response): boolean => {
+  // R3 S03-H1/M1/L6: the claim is now PER STORE (google and site are
+  // independent worker buckets — deleting one releases only that
+  // store's claim) and PERSISTED to data/cookie-store-owners.json, so
+  // a restart never resets a store to "unclaimed". Every handler first
+  // seals the store (sealCookieStoreIfOccupied): a store that already
+  // holds cookies but has no recorded claim is owned-by-unknown, and
+  // no non-legacy pairing may touch it. POST claims the store BEFORE
+  // the worker import and rolls the claim back if the import fails,
+  // so two concurrent first imports cannot both pass the gate.
+  // Merged R3: per-store claims AND the owner/403 logic — the owner
+  // pairing passes, a cookie-less caller 403s with
+  // OWNER_PAIRING_REQUIRED, and any other pairing must own the store.
+  // (An unknown-sealed store can no longer be reclaimed by a direct
+  // import — the owner deletes it first, which releases the claim.)
+  const forbidNonLegacyCookieStore = (req: Request, res: Response, store: 'google' | 'site'): boolean => {
     if (isOwnerRequest(req)) return false;
     const pairingId = resolvePairingId(req);
     if (!pairingId) {
       res.status(403).json({ success: false, error: 'Pair this browser first — stored sign-in cookies need a pairing. Settings → Pair this browser.', code: OWNER_PAIRING_REQUIRED_CODE });
       return true;
     }
-    if (!canAccessCookieStore(pairingId, { forImport: req.method === 'POST' })) {
+    if (!canAccessCookieStore(store, ownerKeyForPairing(pairingId), { forImport: req.method === 'POST' })) {
       res.status(403).json({ success: false, error: 'Stored sign-in cookies belong to the owner. Only the browser that first imported them — or the owner\'s browser — can read or change them.' });
       return true;
     }
@@ -1701,7 +1745,8 @@ async function startServer() {
   };
   app.get('/api/browser/live/google-cookies', toAsyncHandler(async (req, res) => {
     try {
-      if (forbidNonLegacyCookieStore(req, res)) return;
+      await sealCookieStoreIfOccupied('google', getGoogleCookiesStatus);
+      if (forbidNonLegacyCookieStore(req, res, 'google')) return;
       const status = await getGoogleCookiesStatus();
       res.json({ success: true, stored: status.stored, domains: status.domains, count: status.count });
     } catch (err: unknown) {
@@ -1712,7 +1757,8 @@ async function startServer() {
 
   app.post('/api/browser/live/google-cookies', toAsyncHandler(async (req, res) => {
     try {
-      if (forbidNonLegacyCookieStore(req, res)) return;
+      await sealCookieStoreIfOccupied('google', getGoogleCookiesStatus);
+      if (forbidNonLegacyCookieStore(req, res, 'google')) return;
       const cookiesText = bodyRecord(req).cookiesText;
       if (!cookiesText || typeof cookiesText !== 'string' || !cookiesText.trim()) {
         return res.status(400).json({ success: false, error: 'Paste or choose a cookies.txt file first.' });
@@ -1721,10 +1767,26 @@ async function startServer() {
       if (cookiesText.length > 200_000) {
         return res.status(400).json({ success: false, error: 'That file is too large to be a cookies.txt export.' });
       }
-      const status = await importGoogleCookies(cookiesText);
-      // S03-M2 (R2): a successful import into an unclaimed store claims
-      // it for this pairing.
-      claimCookieStoreOwner(ownerKeyForPairing(resolvePairingId(req)));
+      const owner = ownerKeyForPairing(resolvePairingId(req));
+      const ownerBefore = getCookieStoreOwner('google');
+      // R3 S03-L6: claim BEFORE the import (first claim wins, persisted
+      // at once). A caller that lost the race 403s WITHOUT importing.
+      if (owner !== 'legacy' && !tryClaimCookieStoreOwner('google', owner)) {
+        return res.status(403).json({ success: false, error: 'Stored sign-in cookies belong to the owner. Only the browser that first imported them — or the owner\'s original browser — can read or change them.' });
+      }
+      let status;
+      try {
+        status = await importGoogleCookies(cookiesText);
+      } catch (err: unknown) {
+        // The import failed — roll back a claim this import just made,
+        // so a failed first import does not squat on the store.
+        if (owner !== 'legacy' && ownerBefore === null) releaseCookieStoreOwner('google');
+        throw err;
+      }
+      // A successful import claims the store (no-op when tryClaim
+      // already claimed it above); a legacy import reclaims a store
+      // sealed as unknown. See claimCookieStoreOwner.
+      claimCookieStoreOwner('google', owner);
       res.json({ success: true, stored: status.stored, domains: status.domains, count: status.count });
     } catch (err: unknown) {
       if (errNum(err, 'status') === 404) return res.status(502).json({ success: false, error: googleCookiesPending });
@@ -1734,11 +1796,12 @@ async function startServer() {
 
   app.delete('/api/browser/live/google-cookies', toAsyncHandler(async (req, res) => {
     try {
-      if (forbidNonLegacyCookieStore(req, res)) return;
+      await sealCookieStoreIfOccupied('google', getGoogleCookiesStatus);
+      if (forbidNonLegacyCookieStore(req, res, 'google')) return;
       await clearGoogleCookies();
-      // S03-M2 (R2): the store is empty again — release the claim so
-      // the next importer owns it.
-      releaseCookieStoreOwner();
+      // R3 S03-M1: deleting the Google store releases ONLY the Google
+      // claim — the site-cookies claim is untouched.
+      releaseCookieStoreOwner('google');
       res.json({ success: true, stored: false, domains: [], count: 0 });
     } catch (err: unknown) {
       if (errNum(err, 'status') === 404) return res.status(502).json({ success: false, error: googleCookiesPending });
@@ -1757,7 +1820,8 @@ async function startServer() {
   const siteCookiesPending = 'The browser worker does not support all-sites cookie import yet — its deploy is still pending. Try again after the worker redeploys.';
   app.get('/api/browser/live/site-cookies', toAsyncHandler(async (req, res) => {
     try {
-      if (forbidNonLegacyCookieStore(req, res)) return;
+      await sealCookieStoreIfOccupied('site', getSiteCookiesStatus);
+      if (forbidNonLegacyCookieStore(req, res, 'site')) return;
       const status = await getSiteCookiesStatus();
       res.json({ success: true, stored: status.stored, domains: status.domains, count: status.count });
     } catch (err: unknown) {
@@ -1768,7 +1832,8 @@ async function startServer() {
 
   app.post('/api/browser/live/site-cookies', toAsyncHandler(async (req, res) => {
     try {
-      if (forbidNonLegacyCookieStore(req, res)) return;
+      await sealCookieStoreIfOccupied('site', getSiteCookiesStatus);
+      if (forbidNonLegacyCookieStore(req, res, 'site')) return;
       const cookiesText = bodyRecord(req).cookiesText;
       if (!cookiesText || typeof cookiesText !== 'string' || !cookiesText.trim()) {
         return res.status(400).json({ success: false, error: 'Paste or choose a cookies.txt file first.' });
@@ -1777,10 +1842,26 @@ async function startServer() {
       if (cookiesText.length > 200_000) {
         return res.status(400).json({ success: false, error: 'That file is too large to be a cookies.txt export.' });
       }
-      const status = await importSiteCookies(cookiesText);
-      // S03-M2 (R2): a successful import into an unclaimed store claims
-      // it for this pairing.
-      claimCookieStoreOwner(ownerKeyForPairing(resolvePairingId(req)));
+      const owner = ownerKeyForPairing(resolvePairingId(req));
+      const ownerBefore = getCookieStoreOwner('site');
+      // R3 S03-L6: claim BEFORE the import (first claim wins, persisted
+      // at once). A caller that lost the race 403s WITHOUT importing.
+      if (owner !== 'legacy' && !tryClaimCookieStoreOwner('site', owner)) {
+        return res.status(403).json({ success: false, error: 'Stored sign-in cookies belong to the owner. Only the browser that first imported them — or the owner\'s original browser — can read or change them.' });
+      }
+      let status;
+      try {
+        status = await importSiteCookies(cookiesText);
+      } catch (err: unknown) {
+        // The import failed — roll back a claim this import just made,
+        // so a failed first import does not squat on the store.
+        if (owner !== 'legacy' && ownerBefore === null) releaseCookieStoreOwner('site');
+        throw err;
+      }
+      // A successful import claims the store (no-op when tryClaim
+      // already claimed it above); a legacy import reclaims a store
+      // sealed as unknown. See claimCookieStoreOwner.
+      claimCookieStoreOwner('site', owner);
       res.json({ success: true, stored: status.stored, domains: status.domains, count: status.count });
     } catch (err: unknown) {
       if (errNum(err, 'status') === 404) return res.status(502).json({ success: false, error: siteCookiesPending });
@@ -1790,11 +1871,12 @@ async function startServer() {
 
   app.delete('/api/browser/live/site-cookies', toAsyncHandler(async (req, res) => {
     try {
-      if (forbidNonLegacyCookieStore(req, res)) return;
+      await sealCookieStoreIfOccupied('site', getSiteCookiesStatus);
+      if (forbidNonLegacyCookieStore(req, res, 'site')) return;
       await clearSiteCookies();
-      // S03-M2 (R2): the store is empty again — release the claim so
-      // the next importer owns it.
-      releaseCookieStoreOwner();
+      // R3 S03-M1: deleting the site store releases ONLY the site
+      // claim — the Google claim is untouched.
+      releaseCookieStoreOwner('site');
       res.json({ success: true, stored: false, domains: [], count: 0 });
     } catch (err: unknown) {
       if (errNum(err, 'status') === 404) return res.status(502).json({ success: false, error: siteCookiesPending });
