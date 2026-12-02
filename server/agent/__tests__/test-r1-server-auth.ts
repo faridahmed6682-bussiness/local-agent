@@ -84,6 +84,10 @@ globalThis.fetch = (input: unknown, init?: { body?: unknown; method?: string }):
   const statusMatch = url.match(/\/api\/live\/([^/]+)$/);
   if (statusMatch && method === 'GET') {
     const id = decodeURIComponent(statusMatch[1]);
+    // R2-G2: the cap probe now uses this cheap status check (not the
+    // frame), so the stub must model the worker contract for it — a
+    // dead session 404s here just as it does on /frame above.
+    if (id.startsWith('dead-')) return Promise.resolve(jsonResponse({ ok: false, error: 'live session not found' }, 404));
     return Promise.resolve(jsonResponse({ ok: true, sessionId: id, url: 'https://a.example/page' }));
   }
   return Promise.resolve(jsonResponse({ ok: false, error: `unexpected fetch ${method} ${url}` }, 404));
