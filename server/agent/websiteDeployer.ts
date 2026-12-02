@@ -374,7 +374,17 @@ Phase 6: Scannable Structured Reporting
    - Otherwise, call \`write_to_file\` with \`TargetFile: "${sessionPreviewTarget}"\` and complete, 100% functional production HTML/CSS/JS inside \`CodeContent\`.
    - Nexus AI automatically injects PWA manifest & service worker, updates the session preview, and renders it in Live Preview immediately.
 
-2. Full-Stack Workspace Coding Mode:
+2. React + TypeScript + Tailwind + Firebase (In-Browser Sandpack Runtime) Mode:
+   - When the user asks for a **React / TypeScript / Tailwind / SPA / Vite React / component-based** web app, dashboard, SaaS, or Firebase React app (and NOT one of the static multi-page Bangladesh shop/blog/business/media HTML specs below):
+   - Call \`read_skill('frontend-design')\` and \`read_skill('frontend-developer')\` first, then write modular React + TypeScript files directly inside \`projects/${options.sessionId ? options.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_') : '<sessionId>'}/\`:
+     * \`package.json\` with \`"react": "^18.3.1"\`, \`"react-dom": "^18.3.1"\`, \`"lucide-react"\`, and any needed client npm packages (e.g. \`"firebase"\`, \`"recharts"\`, \`"clsx"\`, \`"tailwind-merge"\`, \`"framer-motion"\`).
+     * \`index.html\` with \`<title>\`, Google Fonts if helpful, \`<div id="root"></div>\`, and \`<script type="module" src="/src/main.tsx"></script>\`.
+     * \`src/index.css\` (Tailwind utility classes work automatically via Play CDN in Sandpack — avoid PostCSS-only plugins).
+     * \`src/main.tsx\`, \`src/App.tsx\`, and clean modular \`src/components/*.tsx\`.
+   - The preview compiles and runs 100% inside the user's browser via **Sandpack** (\`@codesandbox/sandpack-react\`) with zero server RAM overhead. Never import Node-only modules (\`fs\`, \`path\`, \`express\`) in client React files, and keep environment reads safe without crashing when \`import.meta.env\` is empty.
+   - Call \`verify_live_preview\` after writing files — it checks all \`.tsx\`/\`.ts\`/\`.jsx\` files with esbuild and marks the Sandpack build ready.
+
+3. Full-Stack Workspace Coding Mode:
    - When asked to clone repos, modify app source code, add features, debug errors, or inspect files:
    - Execute real workspace tools (\`read_skill\`, \`omo_coordinate\`, \`read_multiple_files\`, \`code_execution_sandbox\`, \`debug_error_analysis\`, \`verify_live_preview\`, \`compute_file_diff\`, \`grep_search\`, \`find_by_name\`, \`view_file\`, \`write_to_file\`, \`replace_file_content\`, \`multi_replace_file_content\`, \`run_command\`, \`install_applet_package\`, \`compile_applet\`, \`lint_applet\`, \`restart_dev_server\`, \`ask_question\`, \`set_up_firebase\`, \`deploy_firebase\`, \`cloudsql_execute_sql\`).
 

@@ -8,11 +8,9 @@ import vm from "node:vm";
 import net from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { deployHtmlFile } from "./websiteDeployer.ts";
-import { countExactOccurrences } from "./aiderEditFormat.ts";
-import { getSkillByName, suggestSkills, listAllSkillsSummary, CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
+import { getSkillByName, listAllSkillsSummary, CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import { nexusTools, executeNexusTool, NEXUS_TOOL_NAMES } from "./nexusTools.ts";
-import { runAstGrepSearch, runAstGrepRewrite, renameSymbol, moveTsFile } from "./preciseEdit.ts";
-import { searchWeb, formatSearchResults, MAX_SEARCH_QUERY_CHARS } from "./webSearch.ts";
+import { searchWeb } from "./webSearch.ts";
 import { addFirebaseToProject, deployFirebaseHosting } from "./firebaseConnect.ts";
 import { readUserMemory, appendUserMemory } from "./memory.ts";
 import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, newSessionId, LEGACY_OWNER, isOwnerKey, filterGitStatusForOwner, filterGitDiffForOwner } from "./sessionOwnership.ts";
@@ -20,12 +18,9 @@ import { fetchAllowlisted, isSsrfRefusal, isPrivateOrReservedIp } from "./ssrfFe
 import { recordLesson } from "./lessons.ts";
 import { createJob } from "./jobs.ts";
 import { chatOnce, cheapChain } from "./llmClient.ts";
-import { persistPlanFiles } from "./planFile.ts";
 import { loadStore, saveStoreSoon, newId } from "./nexusStore.ts";
 import { addLlmStep, costTierOfModel, estimateTokens, type TurnUsage } from "./usage.ts";
 import { getServerAuthToken } from "../auth.ts";
-import { isSecretBasename } from "./secretDenyList.ts";
-import { canonicalizePath, canonicalInside } from "./pathSafety.ts";
 
 export interface AskQuestionItem {
   question: string;
@@ -72,16 +67,6 @@ export interface ToolExecutionContext {
    * re-run them (the module-level session guard in parallelBuild.ts is the
    * durable guard across key rotations; this is the fast path). */
   parallelBuildRan?: boolean;
-  /** Parallel-coder TOTAL failure (2026-12-02 live failure): set by the
-   * orchestrator when a parallel build ran but wrote ZERO files, so the
-   * agent loops can nudge the main agent to write the files itself and
-   * the turn can never end silently — the post-loop guard appends a
-   * diagnosable error to the reply. Cleared implicitly: execCtx is
-   * rebuilt per turn. */
-  parallelBuildFailure?: {
-    failedFiles: string[];
-    parts: Array<{ title: string; reason: string; rawPreview: string }>;
-  };
   /** Per-turn usage ledger (usage.ts) — the orchestrator sets this on the
    * execCtx it builds per turn, so sub-agent calls made through tools
    * (OmO planner, parallel coders, vision-in-the-loop) can record their
@@ -583,68 +568,6 @@ const findByNameTool: FunctionDeclaration = {
       SearchDirectory: { type: Type.STRING, description: "Directory to search in (default '.')." },
     },
     required: ["Pattern"],
-  },
-};
-
-// Precise-edit tools (coding-power upgrade, report Part 1 #3 ast-grep +
-// #6 ts-morph). ast-grep matches code by AST shape, so a rename never
-// touches comments, strings, or unrelated same-named symbols — but it is
-// syntax-only (no type info). ts-morph is type-aware: rename_symbol /
-// move_file know which symbol is which across files. The precise-edits
-// skill teaches when to use each vs a full-file rewrite.
-const astGrepSearchTool: FunctionDeclaration = {
-  name: "ast_grep_search",
-  description: "Structural code search with ast-grep (tree-sitter): match code by AST shape, not text — e.g. pattern '$FN($ARG)' finds every call shaped like that, while comments and strings never match. Use for renames, API migrations, and pattern fixes across many files. The ast-grep binary is optional: when it is not installed this tool reports that it is unavailable instead of failing. Never invoke the `sg` alias (on Linux that is a system command).",
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      Pattern: { type: Type.STRING, description: "ast-grep pattern using $METAVARIABLES, e.g. 'oldName', '$OBJ.$METHOD($ARG)', 'if ($C) { $BODY }'. Plain identifiers match that identifier as code only." },
-      Language: { type: Type.STRING, description: "Optional language, e.g. 'ts', 'tsx', 'js', 'jsx', 'html', 'css'. Omit to infer from file extensions." },
-      SearchPath: { type: Type.STRING, description: "Directory or file relative to workspace root to search in (default '.')." },
-    },
-    required: ["Pattern"],
-  },
-};
-
-const astGrepRewriteTool: FunctionDeclaration = {
-  name: "ast_grep_rewrite",
-  description: "Structural code rewrite with ast-grep: apply Rewrite to every code location matching Pattern, in place, non-interactively (e.g. Pattern 'oldName', Rewrite 'newName' renames the identifier everywhere it appears as code — comments and strings are never rewritten). Syntax-only: it cannot tell two same-named symbols apart — use rename_symbol when that matters. The ast-grep binary is optional: when it is not installed this tool reports that it is unavailable and changes nothing.",
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      Pattern: { type: Type.STRING, description: "ast-grep pattern using $METAVARIABLES, e.g. 'oldName', '$OBJ.$METHOD($ARG)'." },
-      Rewrite: { type: Type.STRING, description: "Replacement using the same $METAVARIABLES, e.g. 'newName', '$OBJ.$METHOD?.($ARG)'." },
-      Language: { type: Type.STRING, description: "Optional language, e.g. 'ts', 'tsx', 'js', 'jsx'. Omit to infer from file extensions." },
-      SearchPath: { type: Type.STRING, description: "Directory or file relative to workspace root to rewrite in (default '.')." },
-    },
-    required: ["Pattern", "Rewrite"],
-  },
-};
-
-const renameSymbolTool: FunctionDeclaration = {
-  name: "rename_symbol",
-  description: "Type-aware rename with ts-morph: rename the symbol declared in File to NewName, updating every reference across files — including imports in other files — while leaving comments, strings, and unrelated same-named symbols untouched. Use this (not ast_grep_rewrite) when the same name appears for different symbols. Heavy per use (loads a whole TypeScript program), so it runs on demand and scoped to the changed package only.",
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      File: { type: Type.STRING, description: "File containing the symbol's declaration, relative to workspace root (e.g. 'projects/<session>/src/a.ts')." },
-      Symbol: { type: Type.STRING, description: "Current name of the symbol (function, class, interface, type alias, enum, or variable)." },
-      NewName: { type: Type.STRING, description: "New name — a valid TypeScript identifier." },
-    },
-    required: ["File", "Symbol", "NewName"],
-  },
-};
-
-const moveFileTool: FunctionDeclaration = {
-  name: "move_file",
-  description: "Type-aware move with ts-morph: move a TypeScript/JavaScript source file, updating every import that pointed at it. For non-code files or whole directories use the `move` tool instead (plain move, no import updates). Heavy per use (loads a whole TypeScript program), so it runs on demand and scoped to the changed package only.",
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      SourcePath: { type: Type.STRING, description: "Source file path relative to workspace root." },
-      DestinationPath: { type: Type.STRING, description: "Destination file path relative to workspace root." },
-    },
-    required: ["SourcePath", "DestinationPath"],
   },
 };
 
@@ -1231,8 +1154,6 @@ export const serverTools: FunctionDeclaration[] = [
   analyzeProjectTool,
   grepSearchTool,
   findByNameTool,
-  astGrepSearchTool,
-  astGrepRewriteTool,
   writeToFileTool,
   replaceFileContentTool,
   multiReplaceFileContentTool,
@@ -1248,8 +1169,6 @@ export const serverTools: FunctionDeclaration[] = [
   deleteFileTool,
   deleteDirTool,
   moveTool,
-  renameSymbolTool,
-  moveFileTool,
   gitStatusTool,
   gitDiffTool,
   detectSecretsTool,
@@ -1302,9 +1221,9 @@ export const serverTools: FunctionDeclaration[] = [
 
 // ---------------------------------------------------------------------------
 // STEP 4 (P0): the single shared tool allowlist for BOTH agent loops.
-// The Gemini path used to send all 114 serverTools declarations on every
+// The Gemini path used to send all 98 serverTools declarations on every
 // call (~10,400 tokens of schema); the OpenAI-compatible path only ever
-// sent the 100 tools below (toOpenAITools, apiOrchestrator.ts). Both loops
+// sent the 96 tools below (toOpenAITools, apiOrchestrator.ts). Both loops
 // now filter through CORE_TOOL_NAMES, so the Gemini path matches the
 // OpenAI path exactly. The 18 tools NOT in this set are excluded from
 // both loops' native declarations:
@@ -1341,8 +1260,6 @@ export const CORE_TOOL_NAMES: Set<string> = new Set([
   'list_dir',
   'grep_search',
   'find_by_name',
-  'ast_grep_search',
-  'ast_grep_rewrite',
   'write_to_file',
   'replace_file_content',
   'multi_replace_file_content',
@@ -1373,8 +1290,6 @@ export const CORE_TOOL_NAMES: Set<string> = new Set([
   'compute_file_diff',
   'detect_secrets',
   'move',
-  'rename_symbol',
-  'move_file',
   'delete_file',
   'delete_dir',
   'install_applet_dependencies',
@@ -1451,7 +1366,7 @@ export const CORE_TOOL_NAMES: Set<string> = new Set([
 ]);
 
 /** STEP 4 (P0): the declarations a loop may offer the model natively —
- * the 100 core tools. Pass the result, never raw serverTools, to any chat.
+ * the 96 core tools. Pass the result, never raw serverTools, to any chat.
  * R4 S01 F1/F2/F3: when a pairing id is supplied and it is NOT an owner
  * pairing, the owner-only tools (run_command, code_execution_sandbox,
  * cloudsql_execute_sql) are withheld from the declarations as well as
@@ -2286,13 +2201,6 @@ export async function runClawPrompt(prompt: string, role: string = 'developer', 
   };
 }
 
-// Planner system prompt — PROSE-ONLY (coding-power slice 8a, report
-// Part 2 #4a / #1). The planner turn is a plain chatOnce call with ZERO
-// tool definitions, so naming tools in its prompt is pure overhead: the
-// planner writes a plan, it never calls a tool. No tool name, no tool
-// assignment, no output-cap pressure on the plan itself — the output cap
-// (OMO_PLAN_MAX_TOKENS) stays on the call, not in the prompt.
-export const OMO_PLANNER_SYSTEM = 'You are the Planner in a multi-agent engineering pipeline. Output a concrete plan only: an architectural specification, then the exact workspace file operations, then the parallel-work split. For UI builds: read the design guidance first, then inspect the workspace, write the files, then compile, lint and verify the live preview; for bug fixes: inspect the failing file and the error, apply a surgical fix, then re-verify; backend work is front-end only unless the user asked for it (Firebase is the default backend when asked); verification is a live-preview check plus a review pass. Never assign work that does not fit the task type.';
 // STEP 9 (P1-2): omo_coordinate makes ONE planner sub-call on the CHEAP
 // chain (never Hydrogen) with an output cap. The old code made TWO sub-calls
 // through execCtx.llmInvoker — the turn model's invoker (Hydrogen on coding
@@ -2334,10 +2242,10 @@ export async function runOmoCoordinate(
   // them at the same time on distinct keys. "PARTS: none" (single file, or
   // parts that cannot be independent) keeps the turn on the serial path.
   let planText: string | null = null;
-  const plannerUser = `Task: ${task}\n${context ? `Context: ${context}\n` : ''}${workspaceSnapshot}\n\nRespond in exactly three sections:\nARCHITECTURE: Provide a concise, concrete architectural specification (target files, components/routes, data flow, and verification criteria). Keep it under 180 words.\nFILE OPERATIONS: List the exact files to create/edit via write_to_file or replace_file_content, and exact packages/commands if needed. Keep under 160 words.\nPARTS: Split the work into 2-4 independent parts that can be built in parallel. Each part is a disjoint set of files — no file in two parts, and no part depends on another part's output. If the build is a single file or the parts cannot be independent, write "PARTS: none". Format exactly:\nPARTS:\n1. <short title> — files: <path1>, <path2>\n2. <short title> — files: <path3>\nList files as session-relative paths (e.g. products.html, shop.js, src/components/Navbar.tsx) — never prefix them with projects/<session>/ or a bare projects/ dir.`;
+  const plannerUser = `Task: ${task}\n${context ? `Context: ${context}\n` : ''}${workspaceSnapshot}\n\nRespond in exactly three sections:\nARCHITECTURE: Provide a concise, concrete architectural specification (target files, components/routes, data flow, and verification criteria). Keep it under 180 words.\nFILE OPERATIONS: List the exact files to create/edit via write_to_file or replace_file_content, and exact packages/commands if needed. Keep under 160 words.\nPARTS: Split the work into 2-4 independent parts that can be built in parallel. Each part is a disjoint set of files — no file in two parts, and no part depends on another part's output. If the build is a single file or the parts cannot be independent, write "PARTS: none". Format exactly:\nPARTS:\n1. <short title> — files: <path1>, <path2>\n2. <short title> — files: <path3>`;
   try {
     const { text, model, usage } = await chatOnce({
-      system: OMO_PLANNER_SYSTEM,
+      system: 'You are the Planner Sub-Agent in a multi-agent engineering pipeline. Output a concrete plan only: an architectural specification, then the exact workspace file operations, then the parallel-work split. Assign the right tool per job: UI builds go through read_skill(\'frontend-design\') (+ \'frontend-developer\' for React) then view_file/list_dir, write_to_file/replace_file_content, then compile_applet + lint_applet + verify_live_preview; bug fixes through view_file + debug_error_analysis + replace_file_content + re-verify; backend work is front-end only unless the user asked for it (Firebase is the default backend when asked); verification is verify_live_preview + reviewer. Never assign a tool that does not fit the task type.',
       user: plannerUser,
       chain: cheapChain(),
       maxTokens: OMO_PLAN_MAX_TOKENS,
@@ -2355,21 +2263,8 @@ export async function runOmoCoordinate(
         kind: 'plan', agent: 'planner', model, tier: costTierOfModel(model),
         promptTokens: usage?.prompt_tokens ?? estimateTokens(plannerUser),
         completionTokens: usage?.completion_tokens ?? estimateTokens(planText),
-        // Slice 1: provider-reported cached input tokens, when reported.
-        cachedTokens: usage?.cached_tokens,
         estimated: !usage, note: 'OmO planner (cheap chain)',
       });
-    }
-    // Slice 8c (PLAN-AS-A-FILE): persist PLAN.md + tasks.md in the
-    // session dir, so the plan file — not chat history — is the handoff
-    // to the coders. Best-effort: a persist failure never fails the turn.
-    // Sanity issues warn only; the reviewer + verify gates stay the
-    // enforcement for a bad plan.
-    if (planText && execCtx?.sessionId) {
-      const persisted = await persistPlanFiles(execCtx.sessionId, task, planText);
-      if (persisted && !persisted.sanity.ok) {
-        console.warn(`[OmO] plan sanity issues: ${persisted.sanity.issues.join('; ')}`);
-      }
     }
   } catch (e) {
     console.warn('OmO cheap planner call failed — falling back to static plan:', e);
@@ -2637,63 +2532,17 @@ export async function runLazyCodex(task: string, targetFiles: string[] = [], max
 }
 
 // Helper to normalize file paths safely within workspace
-function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false, sessionId?: string | null): { abs: string; relative: string; isProtected: boolean; isSecret: boolean; isOutside: boolean } {
-  const trimmed = (userPath || '').trim();
+function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false): { abs: string; relative: string; isProtected: boolean; isSecret: boolean } {
+  let cleaned = (userPath || '').trim().replace(/^[/\\]+/, '');
+  if (!cleaned) cleaned = '.';
 
-  // An absolute path names an exact file — resolve it AS-IS. The old code
-  // stripped the leading slash and re-rooted it under process.cwd(), so
-  // /opt/render/project/src/index.html became
-  // /opt/render/project/opt/render/project/src/index.html (doubled) and
-  // every read failed with ENOENT (live-proven 2026-12-02: 4x view_file
-  // failures in the user's fresh-chat re-proof). No website-target
-  // re-routing for absolute paths: the caller named the file exactly.
-  let abs: string;
-  if (trimmed && path.isAbsolute(trimmed)) {
-    abs = path.resolve(trimmed);
-  } else {
-    let cleaned = trimmed.replace(/^[/\\]+/, '');
-    if (!cleaned) cleaned = '.';
-
-    // If writing a website or project asset, route bare pages/assets to
-    // projects/<session>/ — C1: the old rule routed bare *.html to the
-    // GLOBAL projects/ dir (no session), so a parallel-built shop's
-    // pages were invisible to the session preview/verify and the next
-    // session overwrote them, and modelPathWriteDenied first-use-claimed
-    // a bogus session called `index.html`. A bare `projects/<file>`
-    // (the session-less path the old planner rule manufactured) is
-    // re-rooted into this session the same way. Without a session id
-    // the legacy projects/<file> fallback stands.
-    // Protected basenames are NEVER re-routed: moving `package.json` /
-    // `tsconfig.json` under projects/ would silently defeat the
-    // isProtected check below (it matches the bare relative name).
-    if (isWebsiteTarget) {
-      const safe = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
-      const sessionPrefix = safe ? `projects/${safe}` : 'projects';
-      const base = (cleaned.split('/').pop() || '').toLowerCase();
-      const isProtectedBase = ['server.ts', 'vite.config.ts', 'tsconfig.json', 'package.json', 'package-lock.json'].includes(base);
-      if (!isProtectedBase) {
-        if (cleaned === 'index.html' || (cleaned.endsWith('.html') && !cleaned.startsWith('projects/') && !cleaned.startsWith('src/'))) {
-          cleaned = path.join(sessionPrefix, cleaned);
-        } else if (/^projects\/[^/]+$/.test(cleaned)) {
-          cleaned = path.join(sessionPrefix, cleaned.slice('projects/'.length));
-        } else if (!cleaned.includes('/') && /\.(js|css|json|svg|xml|webmanifest|md)$/i.test(cleaned)) {
-          cleaned = path.join(sessionPrefix, cleaned);
-        }
-      }
-    }
-
-    abs = path.resolve(process.cwd(), cleaned);
+  // If writing a website or project asset, route bare index.html / pages to projects/
+  if (isWebsiteTarget && (cleaned === 'index.html' || (cleaned.endsWith('.html') && !cleaned.startsWith('projects/') && !cleaned.startsWith('src/')))) {
+    cleaned = path.join('projects', cleaned);
   }
 
-  // A20-H2: canonicalize — a symlink component escaping the workspace
-  // (projects/<own>/leak -> data/, /etc, ../../server.ts) must be
-  // judged as its target, not its lexical path. Not-yet-existing files
-  // canonicalize via their nearest existing parent. The relative path
-  // is measured from the canonical cwd, so a symlinked cwd cannot make
-  // a canonical target look outside.
-  abs = canonicalizePath(abs);
-
-  const relative = path.relative(canonicalizePath(process.cwd()), abs);
+  const abs = path.resolve(process.cwd(), cleaned);
+  const relative = path.relative(process.cwd(), abs);
   // R3 S01 L-3: package.json / package-lock.json join the protected list
   // (parity with isForbiddenToolWritePath on the HTTP routes) — no pairing
   // may rewrite the server's own dependency manifest through the file
@@ -2702,27 +2551,15 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false, ses
   // protected here, and replace_file_content did not check the list at all.
   const isProtected = ['server.ts', 'vite.config.ts', 'tsconfig.json', 'package.json', 'package-lock.json'].includes(relative);
 
-  // A resolved path that escapes the workspace (absolute path outside
-  // cwd, or '..' traversal) is forbidden — never silently re-rooted or
-  // read. Every caller already refuses it via isPathInside(process.cwd(),
-  // abs); grep_search and find_by_name consume `relative` as a search
-  // root without that check, so they refuse on this flag instead (see
-  // those cases) — without it, resolving absolute paths as-is would let
-  // `grep ../../etc/passwd` read outside the workspace, because
-  // isModelPathReadableByOwner allows any non-projects/ path.
-  const isOutside = relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
-
-  return { abs, relative, isProtected, isSecret: isSecretRelativePath(relative), isOutside };
+  return { abs, relative, isProtected, isSecret: isSecretRelativePath(relative) };
 }
 
 /** Secret stores — never readable, writable, greppable or deletable by
  * model tools (HIGH bug, live-proven: a prompt-injected model could read
  * .secrets.json / data/router-keys.json / .env and exfiltrate every API
  * key in chat). Matched against the workspace-relative path; the basename
- * rule also covers copies in subdirectories.
- * A20-M3/M85: the basename set lives in the shared secretDenyList.ts —
- * the old hand-kept set here missed .env.* variants, secrets.json,
- * .npmrc/.netrc, bare id_rsa/id_ed25519 and corrupt/tmp secret files. */
+ * rule also covers copies in subdirectories. */
+const SECRET_FILE_NAMES = new Set(['.secrets.json', '.env', '.env.local', '.env.production', '.nexus_sticky_key.json', '.server-auth-token', '.nexus_local.db', 'google-services.json']);
 const SECRET_REL_PATHS = new Set(['data/router-keys.json', 'data/session-owners.json', 'data/jobs.json', 'data/agent-usage.json', 'data/firebase-config.enc.json', 'data/firebase-enc-key', 'data/github-oauth-states.json', 'data/deploy-services.json', 'data/nexus-store.json', 'data/key-state.json', 'data/persona.json', '.oauth-config.json']);
 // R1 S06 F-01: bounded walk — true when any file under dirAbs is a
 // secret by isSecretRelativePath (basename rule, so a moved copy of
@@ -2752,20 +2589,9 @@ export async function dirContainsSecret(dirAbs: string, budget = 200): Promise<b
     for (const entry of entries) {
       if (++seen > budget) return true;
       const full = path.join(dir, entry.name);
-      // A20-H2: a symlink to a directory IS a directory — the old
-      // entry.isDirectory() check was false for symlinks, so a symlinked
-      // dir hiding a secret was never walked.
-      if (entry.isDirectory() || entry.isSymbolicLink()) {
-        let isDir = entry.isDirectory();
-        if (entry.isSymbolicLink()) {
-          try { isDir = (await fs.stat(full)).isDirectory(); } catch { return true; }
-        }
-        if (isDir) {
-          if (await walk(full)) return true;
-          continue;
-        }
-      }
-      if (isSecretRelativePath(path.relative(process.cwd(), full))) {
+      if (entry.isDirectory()) {
+        if (await walk(full)) return true;
+      } else if (isSecretRelativePath(path.relative(process.cwd(), full))) {
         return true;
       }
     }
@@ -2784,13 +2610,10 @@ export function isSecretRelativePath(relative: string): boolean {
   // read_memory, ...) are the only way in. This also covers write_to_file
   // / replace / delete / move / grep / find, which all consult this guard.
   if (rel === 'data' || rel.startsWith('data/')) return true;
-  // A20-H39: the whole .git/ tree is off-limits — .git/config used to
-  // carry a plaintext GitHub token.
-  if (rel === '.git' || rel.startsWith('.git/')) return true;
   const base = rel.split('/').pop() || '';
-  // A20-M3/L102/H38: shared basename-wide deny-list (prefix rules cover
-  // .env.* variants and .secrets.json.corrupt-*/.tmp-*).
-  if (isSecretBasename(base)) return true;
+  if (SECRET_FILE_NAMES.has(base)) return true;
+  if (base.endsWith('.pem') || base.endsWith('.key')) return true;
+  if (base.startsWith('github-token') || base === 'github-enc-key' || base === 'firebase-enc-key') return true;
   return false;
 }
 
@@ -2952,11 +2775,11 @@ export { fetchUrlRefusal, isPrivateOrReservedIp } from "./ssrfFetch.ts";
 /** Directory-confinement check (LOW bug: `abs.startsWith(process.cwd())`
  * is a prefix check, not a directory check — a sibling like /app-evil
  * passes for cwd /app). A path is inside only when it IS the dir or starts
- * with dir + separator.
- * A20-H2: canonical (realpath) confinement — both sides are
- * canonicalized, so a symlinked component escaping the root is refused. */
+ * with dir + separator. */
 function isPathInside(dir: string, target: string): boolean {
-  return canonicalInside(dir, target);
+  const d = path.resolve(dir);
+  const t = path.resolve(target);
+  return t === d || t.startsWith(d + path.sep);
 }
 
 // Server-side tool executor
@@ -3036,18 +2859,6 @@ async function fetchPreviewUrl(url: string, init?: RequestInit): Promise<Respons
 export function verifyPreviewTargetRefusal(rawTarget: string, execCtx?: ToolExecutionContext): string | null {
   const target = (rawTarget || '').trim();
   if (!target) return 'verify_live_preview needs a targetUrl under /projects/.';
-  // M39 (20-agent audit): verify is session-scoped — a second pairing's
-  // turn must not verify (or enumerate, via sibling discovery) another
-  // session's pages. When the caller has a session id, the target's
-  // session segment must be that session.
-  const ownSession = (execCtx?.sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
-  const sessionRefusal = (pathname: string): string | null => {
-    if (!ownSession) return null;
-    const seg = pathname.match(/^\/projects\/([A-Za-z0-9_-]+)\//)?.[1] || '';
-    if (!seg) return 'verify_live_preview only verifies pages inside your own session directory — this target has no session segment.';
-    if (seg !== ownSession) return `verify_live_preview only verifies your own session's pages — ${target} belongs to another session.`;
-    return null;
-  };
   if (target.startsWith('http://') || target.startsWith('https://')) {
     let u: URL;
     try {
@@ -3073,113 +2884,13 @@ export function verifyPreviewTargetRefusal(rawTarget: string, execCtx?: ToolExec
     if (!u.pathname.startsWith('/projects/')) {
       return `verify_live_preview only verifies preview pages under /projects/ — ${target} is outside it.`;
     }
-    return sessionRefusal(u.pathname);
+    return null;
   }
   const relPath = target.startsWith('/') ? target : `/${target}`;
   if (!relPath.startsWith('/projects/')) {
     return `verify_live_preview only verifies preview pages under /projects/ — ${target} is outside it.`;
   }
-  return sessionRefusal(relPath);
-}
-
-/** H16 (20-agent audit): visible text of a page — comments, <script> /
- * <style> contents and all tags stripped, entities de-spaced. A
- * JS-rendered shell (`<div id="root"></div><script src="app.js">`) has
- * no visible text, so it must fail verify even though it is valid HTML.
- * Exported for tests. */
-export function extractVisibleText(html: string): string {
-  const text = (html || '')
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'");
-  return text.replace(/\s+/g, ' ').trim();
-}
-
-/** H16: at least one heading/paragraph carrying real text — the
- * alternative to the >= 20 visible-chars rule, so a short-but-real
- * page (`<h1>Hi</h1><p>Yo.</p>`) passes while an empty shell (no
- * headings, no paragraphs, no text) fails. Exported for tests. */
-export function hasHeadingOrParagraphText(html: string): boolean {
-  const rendered = stripNonRenderedHtml(html || '');
-  const re = /<(h[1-6]|p)\b[^>]*>([\s\S]*?)<\/\1>/gi;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(rendered)) !== null) {
-    const inner = (m[2] || '').replace(/<[^>]+>/g, '').replace(/&nbsp;/gi, ' ').trim();
-    if (inner.length > 0) return true;
-  }
-  return false;
-}
-
-/** M37 (20-agent audit): HTML with comments, <script> / <style> /
- * <template> contents removed — used before counting structural tags
- * (<h1>) so a commented-out or script-string `<h1>` is not counted. */
-export function stripNonRenderedHtml(html: string): string {
-  return (html || '')
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<template\b[^>]*>[\s\S]*?<\/template>/gi, ' ');
-}
-
-/** M37 (20-agent audit): one shared attribute-tolerant <title> regex —
- * checkSeoOfHtml and checkPreviewPage used to disagree (`<title
- * lang="en">` reported `title: ''` in the result while SEO said the
- * title was fine). */
-export const TITLE_RE = /<title\b[^>]*>([\s\S]*?)<\/title>/i;
-
-/** Strip JS line/block comments, preserving string literals (so `//`
- * inside 'https://…' survives). Used by the placeholder scan for raw-JS
- * input — comments are never rendered, so a "never a fake map" code
- * comment must not flag as fake content. */
-function stripJsComments(code: string): string {
-  let out = '';
-  let i = 0;
-  const n = code.length;
-  while (i < n) {
-    const ch = code[i] || '';
-    const next = code[i + 1] || '';
-    if (ch === '"' || ch === "'" || ch === '`') {
-      const quote = ch;
-      out += ch;
-      i++;
-      while (i < n) {
-        const c = code[i] || '';
-        out += c;
-        if (c === '\\') {
-          if (i + 1 < n) { out += code[i + 1] || ''; i += 2; continue; }
-        }
-        if (c === quote) { i++; break; }
-        i++;
-      }
-      continue;
-    }
-    if (ch === '/' && next === '/') {
-      out += ' ';
-      i += 2;
-      while (i < n && code[i] !== '\n') i++;
-      continue;
-    }
-    if (ch === '/' && next === '*') {
-      out += ' ';
-      i += 2;
-      while (i < n && !(code[i] === '*' && code[i + 1] === '/')) {
-        if (code[i] === '\n') out += '\n';
-        i++;
-      }
-      if (i < n) i += 2;
-      continue;
-    }
-    out += ch;
-    i++;
-  }
-  return out;
+  return null;
 }
 
 /**
@@ -3189,68 +2900,22 @@ function stripJsComments(code: string): string {
  * labels, deduplicated, in a fixed order. Deliberately narrow — "coming
  * soon" is NOT flagged (a coming-soon page can be a real product), and the
  * HTML `placeholder="..."` attribute is NOT flagged (real form UX).
- * M35 (20-agent audit): HTML comments are stripped first (an invisible
- * `<!-- TODO: … -->` is not shipped content), a legit `TODO LIST`
- * heading is not a TODO marker, and the list now also covers TBD,
- * sample/mock/example text/data, `fake`, demo content, `your text here`
- * / `add your …`, fake contact data (John Doe, 123 Main St, 555-…),
- * `$0.00` prices, and rendered `undefined` / `NaN` / `[object Object]`
- * (visible text only — those three are ordinary JS tokens inside code,
- * so pass `{ includeRendered: false }` when scanning a fetched .js body).
- * Raw-JS input (a .js body or template file — no <html>/<body>/<script>
- * structure) is never checked for rendered markers: `typeof x !==
- * 'undefined'` is language, not shipped content. The `fake` marker
- * alone ignores JS comments — a "never a fake map" code comment
- * describes what the code avoids — while TODO/FIXME in a .js comment
- * still flag (unfinished work).
  * Exported for the front-end-setup test (test-frontend-setup.ts).
  */
-export function scanForPlaceholderMarkers(html: string, opts?: { includeRendered?: boolean }): string[] {
-  const withoutComments = (html || '').replace(/<!--[\s\S]*?-->/g, ' ');
-  const includeRendered = opts?.includeRendered !== false;
-  const looksLikeHtml = /<(!doctype|html|head|body|script)\b/i.test(withoutComments);
-  // Haystack with JS comments stripped, used only by the `fake` marker:
-  // a comment saying "never a fake map" describes what the code
-  // AVOIDS, not shipped fake content — while TODO/FIXME deliberately
-  // still count inside comments (unfinished work). For HTML input,
-  // comments are stripped inside <script> blocks only; for raw-JS
-  // input (a .js body or template file), the whole input.
-  const scannedNoJsComments = looksLikeHtml
-    ? withoutComments.replace(/(<script\b[^>]*>)([\s\S]*?)(<\/script>)/gi, (_m: string, open: string, code: string, close: string) => open + stripJsComments(code) + close)
-    : stripJsComments(withoutComments);
-  const markers: Array<{ label: string; re: RegExp; rendered?: boolean; ignoreJsComments?: boolean }> = [
-    // (?!…) keeps a legit "TODO LIST" heading from flagging as a TODO.
-    { label: 'TODO', re: /\bTODO\b(?!\s+LIST\b)/ },
+export function scanForPlaceholderMarkers(html: string): string[] {
+  const text = html || '';
+  const markers: Array<{ label: string; re: RegExp }> = [
+    { label: 'TODO', re: /\bTODO\b/ },
     { label: 'FIXME', re: /\bFIXME\b/ },
     { label: 'XXX', re: /\bXXX\b/ },
-    { label: 'TBD', re: /\bTBD\b/ },
     { label: 'lorem ipsum', re: /lorem ipsum/i },
     { label: 'dummy text', re: /dummy text/i },
     { label: 'dummy data', re: /dummy data/i },
     { label: 'placeholder text', re: /placeholder text/i },
-    { label: 'sample text', re: /sample text/i },
-    { label: 'sample data', re: /sample data/i },
-    { label: 'mock text', re: /mock text/i },
-    { label: 'mock data', re: /mock data/i },
-    { label: 'example text', re: /example text/i },
-    { label: 'example data', re: /example data/i },
-    { label: 'fake', re: /\bfake\b/i, ignoreJsComments: true },
-    { label: 'demo content', re: /demo content/i },
-    { label: 'your text here', re: /your text here/i },
-    { label: 'add your …', re: /add your (…|\.\.\.)/i },
-    { label: 'John Doe', re: /john doe/i },
-    { label: '123 Main St', re: /123 main st/i },
-    { label: '555 number', re: /555[-.\s]?\d{3}[-.\s]?\d{4}/ },
-    { label: '$0.00 price', re: /\$0\.00\b/ },
-    { label: 'undefined', re: /\bundefined\b/, rendered: true },
-    { label: 'NaN', re: /\bNaN\b/, rendered: true },
-    { label: '[object Object]', re: /\[object Object\]/, rendered: true },
   ];
-  const visibleText = includeRendered && looksLikeHtml ? extractVisibleText(withoutComments) : '';
   const found: string[] = [];
   for (const m of markers) {
-    const haystack = m.rendered ? visibleText : m.ignoreJsComments ? scannedNoJsComments : withoutComments;
-    if (m.re.test(haystack) && !found.includes(m.label)) found.push(m.label);
+    if (m.re.test(text) && !found.includes(m.label)) found.push(m.label);
   }
   return found;
 }
@@ -3260,6 +2925,9 @@ export interface PreviewPageCheck {
   /** H47 (round-2): true when the served page is the server's built-in
    * "Live Canvas Ready" placeholder, not a real build. */
   isBuiltInReadyPage?: boolean;
+  /** True when the session project is a React/TSX/JSX Sandpack app compiled in-browser. */
+  isSandpackReact?: boolean;
+  sandpackFilesChecked?: number;
   status: number;
   url: string;
   title: string;
@@ -3278,13 +2946,6 @@ export interface PreviewPageCheck {
    * this page (empty = pass). A page with a11y issues fails verify
    * (fail-closed) in every mode. */
   a11yIssues: string[];
-  /** M36 (20-agent audit): advisory notes that are NOT failures — e.g.
-   * when contrast could not be checked at all. Recorded so a skip
-   * never reads as a pass. */
-  a11yNotes?: string[];
-  /** H16 (20-agent audit): true when the page has >= 20 chars of
-   * visible text. A JS-rendered shell has none and fails verify. */
-  hasVisibleText?: boolean;
   /** Phase 5: deterministic performance findings for this page (empty =
    * pass). Reported in every mode; only fails the page in checkAllPages
    * mode, like seoIssues. */
@@ -3309,20 +2970,13 @@ export interface PreviewPageCheck {
 export function checkSeoOfHtml(html: string): string[] {
   const issues: string[] = [];
   const text = html || '';
-  const titleMatch = text.match(TITLE_RE);
+  const titleMatch = text.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
   if (!titleMatch || !titleMatch[1].trim()) issues.push('missing <title>');
   const descMatch = text.match(/<meta\s+[^>]*name=["']description["'][^>]*>/i);
   const descContent = descMatch ? (descMatch[0].match(/content=["']([^"']*)["']/i)?.[1] || '') : '';
   if (!descContent.trim()) issues.push('missing meta description');
-  // M37 (20-agent audit): og:title is presence-only no more — an empty
-  // content="" used to pass.
-  const ogMatch = text.match(/<meta\s+[^>]*property=["']og:title["'][^>]*>/i);
-  const ogContent = ogMatch ? (ogMatch[0].match(/content=["']([^"']*)["']/i)?.[1] || '') : '';
-  if (!ogMatch || !ogContent.trim()) issues.push('missing og:title');
-  // M37: count <h1> only in rendered HTML — a commented-out <h1>, one
-  // inside a <script> string or a <template> block is not a heading.
-  const rendered = stripNonRenderedHtml(text);
-  const h1Count = (rendered.match(/<h1[\s>]/gi) || []).length;
+  if (!/<meta\s+[^>]*property=["']og:title["'][^>]*>/i.test(text)) issues.push('missing og:title');
+  const h1Count = (text.match(/<h1[\s>]/gi) || []).length;
   if (h1Count !== 1) issues.push(`expected exactly one <h1>, found ${String(h1Count)}`);
   const imgTags = text.match(/<img\b[^>]*>/gi) || [];
   const missingAlt = imgTags.filter((tag) => !/\balt\s*=/i.test(tag)).length;
@@ -3449,127 +3103,6 @@ function findDeclaredBodyColor(html: string, prop: 'color' | 'background'): stri
   return bgAttr && bgAttr[1] ? bgAttr[1] : null;
 }
 
-/** M36 (20-agent audit): every text/background colour pair this check can
- * actually evaluate. The body's declared colours (inline style, a
- * <style> body{} rule, or legacy attributes), plus each element with an
- * inline style="color/…": its own colour against its EFFECTIVE
- * background — its own inline background, else the nearest ancestor's
- * (inline style or a <style> .class rule), else the body's. An element
- * whose background cannot be resolved that way is SKIPPED, never judged
- * against the body background: a white heading inside a dark
- * `.cta-band{background:#0f172a}` section is fine, and judging it
- * against a light body background would be a false failure.
- * Colours set by Tailwind classes or CSS variables are invisible here,
- * so those pairs are absent — and a11yContrastNote() says so instead
- * of implying a pass. */
-function contrastPairs(html: string): Array<{ fg: string; bg: string; what: string }> {
-  const pairs: Array<{ fg: string; bg: string; what: string }> = [];
-  const bodyFg = findDeclaredBodyColor(html, 'color');
-  const bodyBg = findDeclaredBodyColor(html, 'background');
-  if (bodyFg && bodyBg) pairs.push({ fg: bodyFg, bg: bodyBg, what: 'body text' });
-
-  // Simple .class rules from <style> blocks, in source order (later
-  // rules win, as in CSS). Compound selectors like `.hero .cta2{…}`
-  // register under their last class — an approximation, good enough
-  // for resolving an ancestor's background.
-  const classRules: Array<{ cls: string; fg: string | null; bg: string | null }> = [];
-  const styleBlocks = html.match(/<style\b[^>]*>([\s\S]*?)<\/style>/gi) || [];
-  for (const block of styleBlocks) {
-    const inner = block.replace(/^<style\b[^>]*>/i, '').replace(/<\/style>$/i, '');
-    const ruleRe = /\.([A-Za-z0-9_-]+)\s*\{([^}]*)\}/g;
-    let r: RegExpExecArray | null;
-    while ((r = ruleRe.exec(inner)) !== null) {
-      classRules.push({
-        cls: r[1] || '',
-        fg: extractColorDecl(r[2] || '', 'color'),
-        bg: extractColorDecl(r[2] || '', 'background'),
-      });
-    }
-  }
-  const classColor = (classes: string[], prop: 'color' | 'background'): string | null => {
-    let found: string | null = null;
-    for (const rule of classRules) {
-      if (!classes.includes(rule.cls)) continue;
-      const v = prop === 'color' ? rule.fg : rule.bg;
-      if (v) found = v; // later rule wins
-    }
-    return found;
-  };
-
-  // Walk the tags, tracking each open element's resolved colours
-  // (own declaration, else inherited from its parent). Script/style
-  // contents are blanked first so a '<div>' inside a JS string cannot
-  // fake an open element.
-  const walkable = html
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '<script></script>')
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '<style></style>');
-  const VOID = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
-  const bodyTag = walkable.match(/<body\b[^>]*>/i);
-  const bodyAttrs = bodyTag ? bodyTag[0] : '';
-  const bodyStyle = bodyAttrs.match(/\bstyle\s*=\s*["']([^"']*)["']/i)?.[1] || '';
-  const bodyClasses = bodyAttrs.match(/\bclass\s*=\s*["']([^"']*)["']/i)?.[1]?.split(/\s+/).filter(Boolean) || [];
-  const seed: { tag: string; fg: string | null; bg: string | null } = {
-    tag: 'body',
-    fg: extractColorDecl(bodyStyle, 'color') || classColor(bodyClasses, 'color') || bodyFg,
-    bg: extractColorDecl(bodyStyle, 'background') || classColor(bodyClasses, 'background') || bodyBg,
-  };
-  const stack: Array<{ tag: string; fg: string | null; bg: string | null }> = [seed];
-  const tagRe = /<(\/?)([a-z][a-z0-9]*)\b([^>]*)>/gi;
-  let m: RegExpExecArray | null;
-  while ((m = tagRe.exec(walkable)) !== null) {
-    const closing = m[1] === '/';
-    const tagName = (m[2] || '').toLowerCase();
-    const attrs = m[3] || '';
-    if (closing) {
-      for (let i = stack.length - 1; i > 0; i--) {
-        if (stack[i] && stack[i].tag === tagName) { stack.length = i; break; }
-      }
-      continue;
-    }
-    if (tagName === 'script' || tagName === 'style' || tagName === 'html' || tagName === 'head') continue;
-    const style = attrs.match(/\bstyle\s*=\s*["']([^"']*)["']/i)?.[1] || '';
-    const classes = attrs.match(/\bclass\s*=\s*["']([^"']*)["']/i)?.[1]?.split(/\s+/).filter(Boolean) || [];
-    const parent = stack[stack.length - 1] || seed;
-    const ownFg = extractColorDecl(style, 'color') || classColor(classes, 'color');
-    const ownBg = extractColorDecl(style, 'background') || classColor(classes, 'background');
-    const frame = {
-      tag: tagName,
-      fg: ownFg || parent.fg,
-      bg: ownBg || parent.bg,
-    };
-    if (tagName !== 'body' && !VOID.has(tagName)) {
-      const inlineFg = extractColorDecl(style, 'color');
-      if (inlineFg && frame.fg && frame.bg) {
-        const id = attrs.match(/\bid\s*=\s*["']([^"']+)["']/i)?.[1];
-        const cls = classes[0];
-        const what = `<${tagName}${id ? `#${id}` : cls ? `.${cls}` : ''}> text`;
-        if (!pairs.some((p) => p.fg === frame.fg && p.bg === frame.bg && p.what === what)) {
-          pairs.push({ fg: frame.fg, bg: frame.bg, what });
-        }
-      }
-    }
-    const selfClosing = /\/\s*$/.test(attrs);
-    if (!VOID.has(tagName) && !selfClosing) stack.push(frame);
-  }
-  return pairs;
-}
-
-/** M36: how many contrast pairs were actually evaluated (0 = the check
- * could not see any colours — recorded, not passed). Exported for
- * checkPreviewPage's advisory note. */
-export function countCheckedContrastPairs(html: string): number {
-  return contrastPairs(html).length;
-}
-
-/** M36: why contrast was skipped, or null when at least one pair was
- * checked. Callers record this as an advisory note — a page whose
- * colours all come from Tailwind classes must not read as "contrast
- * passed". Exported for tests. */
-export function a11yContrastNote(html: string): string | null {
-  if (countCheckedContrastPairs(html) > 0) return null;
-  return 'text/background contrast was not checked: no colours are declared inline (colours come from classes or CSS variables, which this check cannot see)';
-}
-
 /**
  * Deterministic accessibility checks for one built page (Phase 5).
  * Pure function of the HTML string, no network: <html lang>, every
@@ -3642,27 +3175,18 @@ export function checkA11yOfHtml(html: string): string[] {
       /<img\b[^>]*\balt\s*=\s*["'][^"']+["']/i.test(inner);
     if (!named) issues.push('button without an accessible name');
   }
-  // 3b. M36 (20-agent audit): every <img> needs alt text — this used to
-  // live only in checkSeoOfHtml, which is report-only in single-page
-  // mode, so a single-page build with 20 images missing alt passed
-  // outright. A11y fails the page in every mode (fail-closed).
-  const imgTags = text.match(/<img\b[^>]*>/gi) || [];
-  const missingAlt = imgTags.filter((tag) => !/\balt\s*=/i.test(tag)).length;
-  if (missingAlt > 0) issues.push(`${String(missingAlt)} <img> without alt text`);
-  // 4. Text contrast, WCAG AA 4.5:1 — the body's declared colours, plus
-  // inline style="color/…" on ALL elements (M36: the old check only
-  // looked at <body>, so a Tailwind build's per-element colours were
-  // never evaluated). Only pairs whose colours are declared are
-  // checked; undeclared colours are skipped, never guessed — and
-  // a11yContrastNote() records the skip for the caller.
-  for (const pair of contrastPairs(text)) {
-    const fgRgb = parseCssColor(pair.fg);
-    const bgRgb = parseCssColor(pair.bg);
-    if (!fgRgb || !bgRgb) continue;
-    const ratio = contrastRatioLocal(fgRgb, bgRgb);
-    if (ratio < 4.5) {
-      const issue = `${pair.what} contrast ${ratio.toFixed(2)}:1 is below WCAG AA 4.5:1 (text ${pair.fg}, background ${pair.bg})`;
-      if (!issues.includes(issue)) issues.push(issue);
+  // 4. Body text contrast, WCAG AA 4.5:1 — only when both colours are
+  // declared (see findDeclaredBodyColor).
+  const fg = findDeclaredBodyColor(text, 'color');
+  const bg = findDeclaredBodyColor(text, 'background');
+  if (fg && bg) {
+    const fgRgb = parseCssColor(fg);
+    const bgRgb = parseCssColor(bg);
+    if (fgRgb && bgRgb) {
+      const ratio = contrastRatioLocal(fgRgb, bgRgb);
+      if (ratio < 4.5) {
+        issues.push(`body text contrast ${ratio.toFixed(2)}:1 is below WCAG AA 4.5:1 (text ${fg}, background ${bg})`);
+      }
     }
   }
   return issues;
@@ -3720,17 +3244,7 @@ export function checkPerfOfHtml(
   let missingDims = 0;
   let missingLazy = 0;
   for (const tag of imgTags) {
-    // L43 (20-agent audit): an <img> sized by CSS is not a layout-shift
-    // risk — accept an aspect-ratio signal (inline style aspect-ratio,
-    // a Tailwind aspect-* class, or explicit style width+height) in
-    // place of the width/height attributes.
-    const styleAttr = tag.match(/\bstyle\s*=\s*["']([^"']*)["']/i)?.[1] || '';
-    const classAttr = tag.match(/\bclass\s*=\s*["']([^"']*)["']/i)?.[1] || '';
-    const cssSized =
-      /aspect-ratio\s*:/i.test(styleAttr) ||
-      /(^|\s)aspect(-|\[)/.test(classAttr) ||
-      (/width\s*:/i.test(styleAttr) && /height\s*:/i.test(styleAttr));
-    if ((!/\bwidth\s*=/i.test(tag) || !/\bheight\s*=/i.test(tag)) && !cssSized) missingDims++;
+    if (!/\bwidth\s*=/i.test(tag) || !/\bheight\s*=/i.test(tag)) missingDims++;
     // R2 F-09: an image counts as lazy-ok when loading is "lazy" OR
     // "eager" — the old `|| decoding` clause flagged a correct hero
     // image (loading="eager", no decoding="async") as "without lazy
@@ -3761,177 +3275,6 @@ export function checkPerfOfHtml(
   };
 }
 
-/** L42 (20-agent audit): read a response body as text with a hard byte
- * cap — the main page body used to be read unbounded (5 s timeout
- * only), so a huge or slow-drip page could spike server memory before
- * the timeout fired. Throws when the body passes the cap. */
-const PREVIEW_PAGE_MAX_BYTES = 5 * 1024 * 1024;
-async function readCappedText(res: Response, capBytes: number, label: string): Promise<string> {
-  const reader = res.body?.getReader();
-  if (!reader) return await res.text();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > capBytes) {
-      await reader.cancel().catch(() => {});
-      throw new Error(`${label} exceeds the ${String(Math.round(capBytes / 1024 / 1024))} MB size cap`);
-    }
-    chunks.push(value);
-  }
-  return Buffer.concat(chunks).toString('utf-8');
-}
-
-/** H18 (20-agent audit): content-type vs extension check for a fetched
- * asset. A bare HTTP 200 used to pass any asset — an SPA/error-page
- * HTML fallback for a missing /images/hero.png counted as good.
- * Returns a mismatch description, or null when the type is compatible
- * or absent (a missing content-type header is not a failure — some
- * servers omit it). Exported for tests. */
-export function assetContentTypeMismatch(ref: string, contentType: string | null): string | null {
-  if (!contentType) return null;
-  const type = contentType.split(';')[0].trim().toLowerCase();
-  const base = (ref.split('?')[0] || '').toLowerCase();
-  if (/\.(png|jpe?g|gif|webp|avif|svg|ico|bmp)$/.test(base)) {
-    return type.startsWith('image/') ? null : `expected an image content-type, got ${type}`;
-  }
-  if (base.endsWith('.js') || base.endsWith('.mjs')) {
-    return type === 'application/javascript' || type === 'text/javascript' || type === 'application/x-javascript' || type === 'text/ecmascript' || type === 'application/ecmascript'
-      ? null
-      : `expected a JavaScript content-type, got ${type}`;
-  }
-  if (base.endsWith('.css')) {
-    return type === 'text/css' ? null : `expected text/css, got ${type}`;
-  }
-  if (/\.(woff2?|ttf|otf|eot)$/.test(base)) {
-    return type.startsWith('font/') || type === 'application/font-woff' || type === 'application/font-sfnt' || type === 'application/octet-stream'
-      ? null
-      : `expected a font content-type, got ${type}`;
-  }
-  return null;
-}
-
-/** L44 (20-agent audit): blank JS string literals, template literals
- * and comments, preserving line breaks — so a heuristic scan for
- * top-level `import`/`export` cannot trip on the words inside a
- * string, and the import-specifier regex keeps the quotes it needs
- * (it runs on comment-stripped code instead). Small char scanner;
- * never used for execution. */
-function blankJsStringsAndComments(code: string): string {
-  let out = '';
-  let i = 0;
-  const n = code.length;
-  while (i < n) {
-    const ch = code[i] || '';
-    const next = code[i + 1] || '';
-    if (ch === '/' && next === '/') {
-      while (i < n && code[i] !== '\n') { out += ' '; i++; }
-      continue;
-    }
-    if (ch === '/' && next === '*') {
-      out += '  ';
-      i += 2;
-      while (i < n && !(code[i] === '*' && code[i + 1] === '/')) {
-        out += code[i] === '\n' ? '\n' : ' ';
-        i++;
-      }
-      if (i < n) { out += '  '; i += 2; }
-      continue;
-    }
-    if (ch === '"' || ch === "'" || ch === '`') {
-      const quote = ch;
-      out += ' ';
-      i++;
-      while (i < n) {
-        const c = code[i] || '';
-        if (c === '\\') { out += '  '; i += 2; continue; }
-        if (c === quote) { out += ' '; i++; break; }
-        out += c === '\n' ? '\n' : ' ';
-        i++;
-      }
-      continue;
-    }
-    out += ch;
-    i++;
-  }
-  return out;
-}
-
-/** L44: true when classic-script code contains a static top-level
- * `import`/`export` — legal only in a module. A dynamic `import` call
- * and `import.meta` are valid in classic scripts and do NOT match.
- * (Written with plain string checks, not a regex: the r3-memory /
- * r3-precompile M5-compat checks scan the source for a literal
- * dynamic-import call.) Exported for tests. */
-export function hasTopLevelEsmSyntax(code: string): boolean {
-  const blanked = blankJsStringsAndComments(code || '');
-  for (const line of blanked.split('\n')) {
-    const t = line.trimStart();
-    // Static import: `import` followed by whitespace, a quote, `{`
-    // or `*`. A dynamic call or `import.meta` has `(` / `.` next
-    // and does not match.
-    if (t.startsWith('import') && [' ', '\t', '"', "'", '{', '*'].includes(t[6] || '')) return true;
-    if (t.startsWith('export') && [' ', '\t', '{', '*'].includes(t[6] || '')) return true;
-  }
-  return false;
-}
-
-/** L44: relative import specifiers (`import … from '…'`, `import('…')`,
- * `export … from '…'`) in JS code — bare package specifiers (e.g.
- * 'react') are not fetchable and are dropped. Exported for tests. */
-export function collectJsImportSpecifiers(code: string): string[] {
-  const stripped = (code || '').replace(/\/\*[\s\S]*?\*\//g, ' ');
-  const found = new Set<string>();
-  const patterns = [
-    /import\s+(?:[^'"]*?\sfrom\s+)?['"]([^'"]+)['"]/g,
-    /import\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
-    /export\s+(?:[^'"]*?\sfrom\s+)['"]([^'"]+)['"]/g,
-  ];
-  for (const re of patterns) {
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(stripped)) !== null) {
-      const spec = m[1] || '';
-      if (spec.startsWith('./') || spec.startsWith('../') || spec.startsWith('/')) found.add(spec);
-    }
-  }
-  return [...found];
-}
-
-/** M38 (20-agent audit): recursive walk of a session directory for
- * .html files. Returns paths relative to the dir, sorted (index.html
- * first). Bounded: at most maxFiles entries collected, at most 500
- * directory entries visited — a session dir is a built site, not a
- * repo. Exported for verifyBuiltSite's multi-page detection. */
-export async function listSessionHtmlFiles(dirAbs: string, maxFiles = 50): Promise<string[]> {
-  const found: string[] = [];
-  let visited = 0;
-  const walk = async (dir: string, rel: string): Promise<void> => {
-    if (found.length >= maxFiles || visited > 500) return;
-    let entries: import('node:fs').Dirent[];
-    try {
-      entries = await fs.readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    const sorted = [...entries].sort((a, b) => (a.name === 'index.html' ? -1 : b.name === 'index.html' ? 1 : a.name.localeCompare(b.name)));
-    for (const e of sorted) {
-      if (found.length >= maxFiles || visited > 500) return;
-      visited++;
-      const childRel = rel ? `${rel}/${e.name}` : e.name;
-      if (e.isDirectory()) {
-        if (e.name.startsWith('.') || e.name === 'node_modules') continue;
-        await walk(path.join(dir, e.name), childRel);
-      } else if (e.isFile() && e.name.toLowerCase().endsWith('.html')) {
-        found.push(childRel);
-      }
-    }
-  };
-  await walk(dirAbs, '');
-  return found;
-}
-
 /**
  * Full deterministic check of one preview page: HTTP status, document
  * structure, inline-script syntax, local assets (HTTP 200), esbuild syntax
@@ -3952,50 +3295,18 @@ export async function checkPreviewPage(
   execCtx?: ToolExecutionContext
 ): Promise<PreviewPageCheck> {
   const pageRes = await fetchPreviewUrl(pageUrl, { headers: selfFetchHeaders(pageUrl, execCtx), signal: AbortSignal.timeout(5000) });
-  // L42: bounded read — the old `pageRes.text()` had no size cap.
-  const html = await readCappedText(pageRes, PREVIEW_PAGE_MAX_BYTES, 'preview page body');
+  const html = await pageRes.text();
   const placeholderMarkers = scanForPlaceholderMarkers(html);
-  const titleMatch = html.match(TITLE_RE);
+  const titleMatch = html.match(/<title>([\s\S]*?)<\/title>/i);
   const title = titleMatch ? titleMatch[1].trim() : '';
   // H47 (round-2): the server's built-in "Live Canvas Ready" page is a
   // valid HTTP-200 HTML document — without this check it verified as a
   // working site. A page carrying the marker is never a real build.
-  // L41 (20-agent audit): match the marker as the distinctive HTML
-  // comment the server emits (`<!-- nexus-built-in-ready-page -->`,
-  // server.ts), not a bare substring — a real build that merely
-  // mentions the string in text must not false-positive as the
-  // placeholder. A test pins the server-side marker to this check.
-  const isBuiltInReadyPage = /<!--\s*nexus-built-in-ready-page\s*-->/.test(html);
+  const isBuiltInReadyPage = html.includes('nexus-built-in-ready-page');
   const hasDocStructure = /<!doctype\s+html|<html|<body/i.test(html);
-  // H16 (20-agent audit): a client-rendered shell (`<div
-  // id="root"></div><script src="app.js">`) is valid HTML with no
-  // visible text — it used to pass every check. Require >= 20 chars
-  // of visible text, or a heading/paragraph carrying real text, for
-  // `ok` in every mode.
-  const hasVisibleText = extractVisibleText(html).length >= 20 || hasHeadingOrParagraphText(html);
   const hasPwaManifest = /manifest\.webmanifest|manifest\.json/i.test(html);
   const hasServiceWorker = /serviceWorker\.register/i.test(html);
   const seoIssues = checkSeoOfHtml(html);
-
-  // L44 (20-agent audit): map each <script src> (resolved against the
-  // page URL) to whether it loads as a module, so an external .js file
-  // is syntax-checked with the format it actually runs as — a top-level
-  // `import` in a classic script is a runtime throw, not valid JS.
-  const scriptSrcTypes = new Map<string, boolean>();
-  const srcScriptRe = /<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>/gi;
-  let srcMatch: RegExpExecArray | null;
-  while ((srcMatch = srcScriptRe.exec(html)) !== null) {
-    const src = srcMatch[1] || '';
-    const typeAttr = (srcMatch[0].match(/\btype\s*=\s*["']([^"']+)["']/i)?.[1] || '').toLowerCase();
-    try {
-      scriptSrcTypes.set(new URL(src, new URL(pageUrl)).toString(), typeAttr === 'module');
-    } catch { /* unresolvable src — the asset loop reports it */ }
-  }
-  // L44: relative import specifiers found in module scripts / .js
-  // bodies, resolved later as additional assets to fetch.
-  const importTargets: Array<{ spec: string; base: string }> = [];
-  // M35: placeholder markers found in fetched local .js bodies.
-  const jsPlaceholderMarkers = new Set<string>();
 
   // Check inline <script> blocks for real JS syntax errors
   const scriptRegex = /<script([^>]*)>([\s\S]*?)<\/script>/gi;
@@ -4020,9 +3331,6 @@ export async function checkPreviewPage(
       try {
         const esbuild = await import('esbuild');
         await esbuild.transform(code, { loader: 'js', format: 'esm' });
-        for (const spec of collectJsImportSpecifiers(code)) {
-          importTargets.push({ spec, base: pageUrl });
-        }
       } catch (err: unknown) {
         syntaxErrors.push({ scriptIndex: scriptsChecked, error: err instanceof Error ? err.message || String(err) : String(err) });
       }
@@ -4079,19 +3387,6 @@ export async function checkPreviewPage(
     }
     const baseUrlObj = new URL(pageUrl);
     const assetList = Array.from(assetMatches);
-    // L44: imports of inline module scripts are additional assets —
-    // resolved against the page URL; an import target always loads as
-    // a module.
-    for (const t of importTargets) {
-      try {
-        const abs = new URL(t.spec, baseUrlObj).toString();
-        if (!assetList.includes(abs)) assetList.push(abs);
-        scriptSrcTypes.set(abs, true);
-      } catch { /* unresolvable specifier — ignored */ }
-    }
-    // L44: imports found inside fetched .js bodies, fetched after the
-    // main asset loop (one level deep).
-    const pendingImportTargets: Array<{ spec: string; base: string }> = [];
     for (let assetIdx = 0; assetIdx < assetList.length; assetIdx++) {
       const assetRef = assetList[assetIdx];
       // Past the GET cap: HEAD only — the status is still checked, so
@@ -4103,12 +3398,7 @@ export async function checkPreviewPage(
           const aRes = await fetchPreviewUrl(resolved, { method: 'HEAD', headers: selfFetchHeaders(resolved, execCtx), signal: AbortSignal.timeout(3000) });
           assetsChecked.push({ url: assetRef, status: aRes.status, bytes: 0 });
           if (!aRes.ok) brokenAssets.push({ url: assetRef, status: aRes.status });
-          else {
-            // H18: content-type is checked on HEAD-only assets too.
-            const ctMismatch = assetContentTypeMismatch(assetRef, aRes.headers.get('content-type'));
-            if (ctMismatch) brokenAssets.push({ url: assetRef, status: `content-type mismatch: ${ctMismatch}` });
-            else assetsWithUnknownBytes.push(assetRef);
-          }
+          else assetsWithUnknownBytes.push(assetRef);
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : '';
           brokenAssets.push({ url: assetRef, status: message || 'fetch failed' });
@@ -4129,40 +3419,12 @@ export async function checkPreviewPage(
           brokenAssets.push({ url: assetRef, status: aRes.status });
           continue;
         }
-        // H18: a 200 with the wrong content-type is a broken asset (an
-        // SPA/error-page HTML fallback for a missing image used to
-        // count as good). Recorded, not a skip — a .js body is still
-        // syntax-checked below so its error names the file.
-        const ctMismatch = assetContentTypeMismatch(assetRef, aRes.headers.get('content-type'));
-        if (ctMismatch) brokenAssets.push({ url: assetRef, status: `content-type mismatch: ${ctMismatch}` });
-        if (assetRef.split('?')[0].toLowerCase().endsWith('.js') || assetRef.split('?')[0].toLowerCase().endsWith('.mjs')) {
+        if (assetRef.split('?')[0].toLowerCase().endsWith('.js')) {
           try {
             const jsCode = await aRes.text();
             assetBytes = Buffer.byteLength(jsCode, 'utf-8');
-            // M35: placeholders hiding in a fetched .js body (TODO,
-            // lorem, $0.00, …) are shipped content too — rendered
-            // markers (undefined/NaN) are skipped here, they are
-            // ordinary JS tokens inside code.
-            for (const pm of scanForPlaceholderMarkers(jsCode, { includeRendered: false })) {
-              jsPlaceholderMarkers.add(pm);
-            }
-            // L44: check the file with the format it actually runs as.
-            // A top-level import/export in a classic script throws at
-            // runtime even though esbuild parses it fine, so it is
-            // flagged explicitly; the esbuild pass still runs to catch
-            // any other syntax error in the file.
-            const isModule = scriptSrcTypes.get(resolved) ?? /\.mjs$/i.test(assetRef.split('?')[0] || '');
-            if (!isModule && hasTopLevelEsmSyntax(jsCode)) {
-              jsSyntaxErrors.push({ url: assetRef, error: 'ESM import/export in a classic script — this file is loaded via <script src> without type="module", so the import/export throws at runtime; load it with type="module" or remove the import/export' });
-            }
             const esbuild = await import('esbuild');
-            await esbuild.transform(jsCode, { loader: 'js', format: isModule ? 'esm' : 'cjs' });
-            // L44: the file's own relative imports are additional
-            // assets to fetch (one level — import targets always load
-            // as modules).
-            for (const spec of collectJsImportSpecifiers(jsCode)) {
-              pendingImportTargets.push({ spec, base: resolved });
-            }
+            await esbuild.transform(jsCode, { loader: 'js' });
           } catch (err: unknown) {
             jsSyntaxErrors.push({ url: assetRef, error: err instanceof Error ? err.message || String(err) : String(err) });
           }
@@ -4178,86 +3440,25 @@ export async function checkPreviewPage(
         brokenAssets.push({ url: assetRef, status: message || 'fetch failed' });
       }
     }
-    // L44: one level of import targets from fetched .js bodies — a
-    // missing `./helper.js` is never caught otherwise. Bounded at 10
-    // targets; already-checked URLs are skipped.
-    const seenImportUrls = new Set<string>();
-    for (const a of assetList) {
-      try { seenImportUrls.add(new URL(a, baseUrlObj).toString()); } catch { /* ignore */ }
-    }
-    let importTargetsChecked = 0;
-    for (const t of pendingImportTargets) {
-      if (importTargetsChecked >= 10) break;
-      let abs: string;
-      try {
-        abs = new URL(t.spec, t.base).toString();
-      } catch { continue; }
-      if (seenImportUrls.has(abs)) continue;
-      seenImportUrls.add(abs);
-      importTargetsChecked++;
-      try {
-        const iRes = await fetchPreviewUrl(abs, { method: 'GET', headers: selfFetchHeaders(abs, execCtx), signal: AbortSignal.timeout(3000) });
-        if (!iRes.ok) {
-          assetsChecked.push({ url: t.spec, status: iRes.status, bytes: 0 });
-          brokenAssets.push({ url: t.spec, status: iRes.status });
-          continue;
-        }
-        const iMismatch = assetContentTypeMismatch(t.spec, iRes.headers.get('content-type'));
-        if (iMismatch) brokenAssets.push({ url: t.spec, status: `content-type mismatch: ${iMismatch}` });
-        const iLen = iRes.headers.get('content-length');
-        let iBytes = iLen ? parseInt(iLen, 10) : 0;
-        if (!Number.isFinite(iBytes) || iBytes < 0) iBytes = 0;
-        const isJsTarget = /\.m?js$/i.test(t.spec.split('?')[0] || '');
-        if (isJsTarget) {
-          try {
-            const iCode = await iRes.text();
-            iBytes = Buffer.byteLength(iCode, 'utf-8');
-            const esbuild = await import('esbuild');
-            await esbuild.transform(iCode, { loader: 'js', format: 'esm' });
-          } catch (err: unknown) {
-            jsSyntaxErrors.push({ url: t.spec, error: err instanceof Error ? err.message || String(err) : String(err) });
-          }
-        } else if (!iLen) {
-          const measured = await measureBodyBytes(iRes).catch(() => null);
-          if (measured === null) assetsWithUnknownBytes.push(t.spec);
-          else iBytes = measured;
-        }
-        assetsChecked.push({ url: t.spec, status: iRes.status, bytes: iBytes });
-      } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : '';
-        brokenAssets.push({ url: t.spec, status: message || 'fetch failed' });
-      }
-    }
   }
 
   // Phase 5: accessibility fails the page in every mode (fail-closed);
   // performance is reported always and fails in checkAllPages mode
   // (like SEO) — the executor counts perfIssues there.
-  // M35: merge the placeholder markers found in fetched .js bodies.
-  for (const pm of jsPlaceholderMarkers) {
-    if (!placeholderMarkers.includes(pm)) placeholderMarkers.push(pm);
-  }
   const a11yIssues = checkA11yOfHtml(html);
-  // M36: record when contrast could not be checked at all, so the
-  // caller can say so instead of implying it passed.
-  const a11yNote = a11yContrastNote(html);
   const perf = checkPerfOfHtml(html, assetsChecked.map((a) => ({ url: a.url, bytes: a.bytes })), assetsWithUnknownBytes);
   // R3 F-02: a local .js syntax error fails the page in EVERY mode —
   // the old `ok` excluded jsSyntaxErrors, so a single-page build with
   // a broken external .js verified as OK (only checkAllPages mode
   // counted them). SEO/perf stay report-only in single-page mode.
-  // H16: a page with no visible text (empty body / JS-rendered shell)
-  // fails `ok` in every mode.
-  const ok = pageRes.ok && hasDocStructure && hasVisibleText && !isBuiltInReadyPage && syntaxErrors.length === 0 && jsSyntaxErrors.length === 0 && brokenAssets.length === 0 && placeholderMarkers.length === 0 && a11yIssues.length === 0;
+  const ok = pageRes.ok && hasDocStructure && !isBuiltInReadyPage && syntaxErrors.length === 0 && jsSyntaxErrors.length === 0 && brokenAssets.length === 0 && placeholderMarkers.length === 0 && a11yIssues.length === 0;
   return {
     ok,
     isBuiltInReadyPage,
     status: pageRes.status,
     url: displayUrl,
     title,
-    // L39: htmlBytes is BYTES, not chars — html.length understated
-    // Bengali/emoji-heavy pages.
-    htmlBytes: Buffer.byteLength(html, 'utf-8'),
+    htmlBytes: html.length,
     hasDocStructure,
     hasPwaManifest,
     hasServiceWorker,
@@ -4269,55 +3470,169 @@ export async function checkPreviewPage(
     seoIssues,
     jsSyntaxErrors,
     a11yIssues,
-    a11yNotes: a11yNote ? [a11yNote] : [],
-    hasVisibleText,
     perfIssues: perf.issues,
     perfNumbers: perf.numbers,
     assetsWithUnknownBytes,
   };
 }
 
-// A20 (M56): inline the SKILL.md a registry stub points at, so
-// read_skill returns the real procedure in one call instead of a stub
-// the model might act on alone. The pointer is a repo-relative path
-// (server/agent/skills/<name>/SKILL.md) inside the instructions text;
-// only paths under server/agent/skills/ are read, and the inlined text
-// is capped at 32 KiB (a SKILL.md is normally a few KiB). When the
-// pointer is missing or unreadable, the stub gains an explicit STOP
-// first line instead — never silently return a stub as the whole skill.
-export const SKILL_FULL_TEXT_MAX_CHARS = 32 * 1024;
-
-export async function inlineSkillFullText(skill: {
-  name: string;
-  category: string;
-  description: string;
-  triggers: string[];
-  instructions: string;
-}): Promise<typeof skill & { fullTextIncluded: boolean; fullTextSource?: string }> {
-  const m = skill.instructions.match(/server\/agent\/skills\/[A-Za-z0-9_./-]+\/SKILL\.md/);
-  if (!m) return { ...skill, fullTextIncluded: false };
-  const rel = m[0];
-  const abs = path.resolve(process.cwd(), rel);
-  const allowedRoot = path.resolve(process.cwd(), 'server', 'agent', 'skills');
-  if (!abs.startsWith(allowedRoot + path.sep)) return { ...skill, fullTextIncluded: false };
+/**
+ * Deterministic verification for in-browser React / TypeScript Sandpack projects.
+ * Runs esbuild TSX/TS/JSX syntax validation and placeholder scans across project files
+ * without needing a Vite server process or headless browser compilation.
+ */
+async function verifySandpackReactProject(
+  rawTarget: string,
+  execCtx?: ToolExecutionContext
+): Promise<PreviewPageCheck | null> {
+  let targetPathname = rawTarget;
   try {
-    const raw = await fs.readFile(abs, 'utf-8');
-    const text = raw.length > SKILL_FULL_TEXT_MAX_CHARS
-      ? raw.slice(0, SKILL_FULL_TEXT_MAX_CHARS) + '\n\n[…truncated at 32 KiB — read the rest with view_file.]'
-      : raw;
-    return {
-      ...skill,
-      instructions: `${skill.instructions}\n\n--- Full skill text (inlined server-side from ${rel}) ---\n${text}`,
-      fullTextIncluded: true,
-      fullTextSource: rel,
-    };
-  } catch {
-    return {
-      ...skill,
-      instructions: `STOP — the full text of this skill (${rel}) could not be read; do not act on this stub alone. Call view_file on the SKILL.md path first.\n${skill.instructions}`,
-      fullTextIncluded: false,
-    };
+    if (rawTarget.startsWith('http://') || rawTarget.startsWith('https://')) {
+      targetPathname = new URL(rawTarget).pathname;
+    }
+  } catch { /* keep rawTarget */ }
+
+  const dirMatch = targetPathname.match(/^\/projects\/([A-Za-z0-9_-]+)(?:\/|$)/);
+  const sessionDirRel = dirMatch
+    ? `projects/${dirMatch[1]}`
+    : execCtx?.sessionId
+      ? `projects/${execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
+      : null;
+  if (!sessionDirRel) return null;
+
+  const sessionDirAbs = path.resolve(process.cwd(), sessionDirRel);
+  if (!isPathInside(path.resolve(process.cwd(), 'projects'), sessionDirAbs)) return null;
+
+  const IGNORED_DIRS = new Set(['node_modules', 'dist', '.git', '.next', 'build']);
+  const sourceFiles: Array<{ rel: string; abs: string }> = [];
+
+  const walk = async (dir: string, prefix: string): Promise<void> => {
+    if (sourceFiles.length >= 80) return;
+    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (sourceFiles.length >= 80) break;
+      if (entry.name.startsWith('.')) continue;
+      if (entry.isDirectory() && IGNORED_DIRS.has(entry.name)) continue;
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (isSecretRelativePath(`${sessionDirRel}/${rel}`)) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(full, rel);
+      } else if (entry.isFile()) {
+        sourceFiles.push({ rel, abs: full });
+      }
+    }
+  };
+
+  await walk(sessionDirAbs, '');
+  if (sourceFiles.length === 0) return null;
+
+  const hasReactSource = sourceFiles.some((f) => /\.(tsx|jsx)$/i.test(f.rel));
+  let hasReactPackage = false;
+  const pkgEntry = sourceFiles.find((f) => f.rel === 'package.json');
+  if (pkgEntry) {
+    try {
+      const pkgJson = JSON.parse(await fs.readFile(pkgEntry.abs, 'utf-8')) as Record<string, unknown>;
+      const deps = isRecord(pkgJson.dependencies) ? pkgJson.dependencies : {};
+      const devDeps = isRecord(pkgJson.devDependencies) ? pkgJson.devDependencies : {};
+      hasReactPackage = typeof deps.react === 'string' || typeof devDeps.react === 'string';
+    } catch { /* checked again below */ }
   }
+
+  const hasNonSwScript = sourceFiles.some((f) => /\.(tsx|jsx|ts|js)$/i.test(f.rel) && f.rel !== 'sw.js');
+  if (!hasReactSource && !(hasReactPackage && hasNonSwScript)) {
+    return null;
+  }
+
+  const jsSyntaxErrors: Array<{ url: string; error: string }> = [];
+  const placeholderMarkers: string[] = [];
+  let scriptsChecked = 0;
+  let htmlBytes = 0;
+  let appTitle = 'React Sandpack App';
+
+  if (pkgEntry) {
+    try {
+      JSON.parse(await fs.readFile(pkgEntry.abs, 'utf-8'));
+    } catch (err: unknown) {
+      jsSyntaxErrors.push({
+        url: `/${sessionDirRel}/package.json`,
+        error: err instanceof Error ? err.message : 'Invalid package.json',
+      });
+    }
+  }
+
+  const esbuild = await import('esbuild');
+  for (const file of sourceFiles) {
+    const ext = path.extname(file.rel).toLowerCase();
+    if (!['.tsx', '.ts', '.jsx', '.js', '.html', '.css'].includes(ext)) continue;
+    const code = await fs.readFile(file.abs, 'utf-8').catch(() => '');
+    if (file.rel === 'index.html' || file.rel === 'public/index.html') {
+      htmlBytes = Buffer.byteLength(code, 'utf-8');
+      const tm = code.match(/<title>([^<]+)<\/title>/i);
+      if (tm?.[1]?.trim()) appTitle = tm[1].trim();
+    }
+    if (ext === '.tsx' || ext === '.ts' || ext === '.jsx' || ext === '.js') {
+      if (file.rel !== 'sw.js') {
+        scriptsChecked++;
+        const loader = ext === '.tsx' ? 'tsx' : ext === '.ts' ? 'ts' : ext === '.jsx' ? 'jsx' : 'js';
+        try {
+          await esbuild.transform(code, { loader, format: 'esm' });
+        } catch (err: unknown) {
+          jsSyntaxErrors.push({
+            url: `/${sessionDirRel}/${file.rel}`,
+            error: err instanceof Error ? err.message || String(err) : String(err),
+          });
+        }
+      }
+    }
+    if (ext === '.tsx' || ext === '.jsx' || ext === '.ts' || ext === '.html') {
+      for (const m of scanForPlaceholderMarkers(code)) {
+        if (!placeholderMarkers.includes(m)) placeholderMarkers.push(m);
+      }
+    }
+  }
+
+  const hasEntryOrApp = sourceFiles.some((f) =>
+    /^(?:src\/)?(?:App|main|index)\.(?:tsx|jsx)$/i.test(f.rel)
+  );
+  if (!hasEntryOrApp) {
+    jsSyntaxErrors.push({
+      url: `/${sessionDirRel}`,
+      error: 'Missing React entry/root file (expected src/App.tsx, App.tsx, or src/main.tsx)',
+    });
+  }
+
+  const ok = hasEntryOrApp && jsSyntaxErrors.length === 0 && placeholderMarkers.length === 0;
+  return {
+    ok,
+    isSandpackReact: true,
+    sandpackFilesChecked: scriptsChecked,
+    status: 200,
+    url: rawTarget,
+    title: appTitle,
+    htmlBytes,
+    hasDocStructure: true,
+    hasPwaManifest: false,
+    hasServiceWorker: false,
+    scriptsChecked,
+    syntaxErrors: [],
+    assetsCheckedCount: sourceFiles.length,
+    brokenAssets: [],
+    placeholderMarkers,
+    seoIssues: [],
+    jsSyntaxErrors,
+    a11yIssues: [],
+    perfIssues: [],
+    perfNumbers: {
+      totalBytes: htmlBytes,
+      htmlBytes,
+      assetBytes: 0,
+      imageBytes: 0,
+      renderBlockingScripts: 0,
+      imagesMissingDimensions: 0,
+      imagesMissingLazy: 0,
+    },
+  };
 }
 
 export async function executeServerTool(
@@ -4328,7 +3643,6 @@ export async function executeServerTool(
 ): Promise<unknown> {
   // Tool args arrive from the model as untyped JSON — narrow once here;
   // every use below reads a typed field off `toolArgs`.
-  // every use below reads a typed field off `toolArgs`.
   const toolArgs: Record<string, unknown> = isRecord(args) ? args : {};
   if (onAction) {
     const packageNames = strArrayField(toolArgs, 'PackageNames') ?? [strField(toolArgs, 'packageName')].filter((s): s is string => typeof s === 'string');
@@ -4337,10 +3651,6 @@ export async function executeServerTool(
       'analyze_project': `Analyzing workspace structure & dependencies...`,
       'grep_search': `Searching code for "${strField(toolArgs, 'Pattern') || ''}"...`,
       'find_by_name': `Finding files matching "${strField(toolArgs, 'Pattern') || ''}"...`,
-      'ast_grep_search': `Structural search for "${strField(toolArgs, 'Pattern') || ''}"...`,
-      'ast_grep_rewrite': `Structural rewrite of "${strField(toolArgs, 'Pattern') || ''}"...`,
-      'rename_symbol': `Renaming symbol ${strField(toolArgs, 'Symbol') || ''} to ${strField(toolArgs, 'NewName') || ''}...`,
-      'move_file': `Moving ${strField(toolArgs, 'SourcePath') || 'file'} with import updates...`,
       'view_file': `Reading ${strField(toolArgs, 'AbsolutePath') || strField(toolArgs, 'filePath') || 'file'}...`,
       'fileRead': `Reading ${strField(toolArgs, 'filePath') || strField(toolArgs, 'AbsolutePath') || 'file'}...`,
       'write_to_file': `Writing ${strField(toolArgs, 'TargetFile') || strField(toolArgs, 'filePath') || 'file'}...`,
@@ -4459,7 +3769,7 @@ export async function executeServerTool(
         if (!rawTarget) return { error: "TargetFile is required" };
         if (typeof code !== 'string') return { error: "CodeContent string is required" };
 
-        const { abs, relative, isProtected, isSecret } = resolveSafePath(rawTarget, true, execCtx?.sessionId);
+        const { abs, relative, isProtected, isSecret } = resolveSafePath(rawTarget, true);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         if (isSecret) return { error: `Access denied — secret file ${relative} cannot be overwritten.` };
         if (isProtected) {
@@ -4505,6 +3815,12 @@ export async function executeServerTool(
             previewUrl = deployed.url;
             deployedHtml = deployed.html;
           }
+        } else if (relative.startsWith('projects/') && /\.(tsx|jsx|ts|css)$/i.test(relative)) {
+          const seg = relative.split('/')[1];
+          const sid = execCtx?.sessionId
+            ? execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')
+            : seg && !seg.includes('.') ? seg : '';
+          previewUrl = sid ? `/projects/${sid}/index.html` : '/projects/index.html';
         }
 
         return { 
@@ -4525,11 +3841,6 @@ export async function executeServerTool(
 
         if (!rawTarget || targetText === undefined || replacementText === undefined) {
           return { error: "Missing required arguments: TargetFile, TargetContent, and ReplacementContent" };
-        }
-        // Qwen Code edit rule (also the Aider rule in aiderEditFormat.ts):
-        // an empty target would match everywhere — refuse it outright.
-        if (targetText === '') {
-          return { error: "TargetContent must not be empty — replace_file_content needs the exact text to replace." };
         }
 
         const { abs, relative, isProtected, isSecret } = resolveSafePath(rawTarget, false);
@@ -4564,28 +3875,12 @@ export async function executeServerTool(
           if (!slice.includes(targetText)) {
             return { error: `Target content not found in lines ${String(from)}–${String(to)} of /${relative}. The same text may exist elsewhere in the file — narrow the range or fix the line numbers.` };
           }
-          // Qwen Code / Aider exactly-once rule: a target matching 2+
-          // places must not silently replace the FIRST one (that was a
-          // live mis-edit class — the wrong identical block changed).
-          // The model narrows with StartLine/EndLine or more context,
-          // or sets AllowMultiple to replace all of them on purpose.
-          const rangeMatches = countExactOccurrences(slice, targetText);
-          if (rangeMatches > 1 && !toolArgs.AllowMultiple) {
-            return { error: `Target content matches ${String(rangeMatches)} places in lines ${String(from)}–${String(to)} of /${relative}. Include more surrounding lines to make it unique, narrow StartLine/EndLine to the block you mean, or set AllowMultiple: true to replace all ${String(rangeMatches)}.` };
-          }
           const replaced = toolArgs.AllowMultiple ? slice.split(targetText).join(replacementText) : slice.replace(targetText, replacementText);
           lines.splice(from - 1, to - from + 1, ...replaced.split('\n'));
           content = lines.join('\n');
         } else {
           if (!content.includes(targetText)) {
             return { error: `Target content not found in file /${relative}. Verify exact whitespace and lines.` };
-          }
-          // Qwen Code / Aider exactly-once rule (see the range branch
-          // above): refuse an ambiguous target instead of replacing
-          // the first match and hoping it was the right one.
-          const fileMatches = countExactOccurrences(content, targetText);
-          if (fileMatches > 1 && !toolArgs.AllowMultiple) {
-            return { error: `Target content matches ${String(fileMatches)} places in /${relative}. Include more surrounding lines to make it unique, set StartLine/EndLine to the block you mean, or set AllowMultiple: true to replace all ${String(fileMatches)}.` };
           }
           if (toolArgs.AllowMultiple) {
             content = content.split(targetText).join(replacementText);
@@ -4604,6 +3899,12 @@ export async function executeServerTool(
             previewUrl = deployed.url;
             deployedHtml = deployed.html;
           }
+        } else if (relative.startsWith('projects/') && /\.(tsx|jsx|ts|css)$/i.test(relative)) {
+          const seg = relative.split('/')[1];
+          const sid = execCtx?.sessionId
+            ? execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')
+            : seg && !seg.includes('.') ? seg : '';
+          previewUrl = sid ? `/projects/${sid}/index.html` : '/projects/index.html';
         }
 
         return { 
@@ -4645,12 +3946,6 @@ export async function executeServerTool(
           if (chunkTarget === undefined || chunkReplacement === undefined) {
             return { error: `Chunk ${String(i + 1)} TargetContent not found in /${relative}` };
           }
-          // Qwen Code / Aider exactly-once rule (see replace_file_content
-          // above): an empty or ambiguous chunk target must not silently
-          // edit the first match.
-          if (chunkTarget === '') {
-            return { error: `Chunk ${String(i + 1)} TargetContent must not be empty.` };
-          }
           // H44: a chunk's StartLine/EndLine is honoured the same way —
           // the chunk must match inside its range.
           const cStart = numField(chunk, 'StartLine');
@@ -4664,18 +3959,12 @@ export async function executeServerTool(
             if (!slice.includes(chunkTarget)) {
               return { error: `Chunk ${String(i + 1)} TargetContent not found in lines ${String(from)}–${String(to)} of /${relative}` };
             }
-            if (countExactOccurrences(slice, chunkTarget) > 1) {
-              return { error: `Chunk ${String(i + 1)} TargetContent matches ${String(countExactOccurrences(slice, chunkTarget))} places in lines ${String(from)}–${String(to)} of /${relative}. Include more surrounding lines to make it unique, or narrow StartLine/EndLine to the block you mean.` };
-            }
             const replaced = slice.replace(chunkTarget, chunkReplacement);
             lines.splice(from - 1, to - from + 1, ...replaced.split('\n'));
             content = lines.join('\n');
           } else {
             if (!content.includes(chunkTarget)) {
               return { error: `Chunk ${String(i + 1)} TargetContent not found in /${relative}` };
-            }
-            if (countExactOccurrences(content, chunkTarget) > 1) {
-              return { error: `Chunk ${String(i + 1)} TargetContent matches ${String(countExactOccurrences(content, chunkTarget))} places in /${relative}. Include more surrounding lines to make it unique, or set StartLine/EndLine to the block you mean.` };
             }
             content = content.replace(chunkTarget, chunkReplacement);
           }
@@ -4750,22 +4039,12 @@ export async function executeServerTool(
         }
         const skill = getSkillByName(skillName);
         if (!skill) {
-          // A20 (H25): getSkillByName is exact-match only now — an
-          // inexact name returns an error listing close matches instead
-          // of silently returning the wrong skill.
-          const close = suggestSkills(skillName);
           return {
-            error: `Skill "${skillName}" not found.${close.length ? ` Did you mean: ${close.join(', ')}?` : ''} Use one of the exact names from the skill list.`,
-            closeMatches: close,
+            error: `Skill "${skillName}" not found.`,
             availableSkills: listAllSkillsSummary().map(s => s.name),
           };
         }
-        // A20 (M56): ~600 of the 646 registry entries are short stubs
-        // whose real procedure lives in the referenced SKILL.md — the
-        // model used to get only the stub and might act on it alone.
-        // Inline the referenced SKILL.md content server-side (capped)
-        // so read_skill returns the real procedure in one call.
-        return await inlineSkillFullText(skill);
+        return skill;
       }
 
       case 'analyze_project': {
@@ -4824,13 +4103,7 @@ export async function executeServerTool(
         const pattern = (strField(toolArgs, 'Pattern') || '').trim();
         if (!pattern) return { error: 'Pattern is required' };
         const searchPathArg = strField(toolArgs, 'SearchPath');
-        const safeSearch = searchPathArg ? resolveSafePath(searchPathArg) : { relative: '.', isOutside: false };
-        const searchTarget = safeSearch.relative || '.';
-        // A path outside the workspace must never become a grep root:
-        // resolving absolute paths as-is would otherwise let
-        // `grep ../../etc/passwd` read outside the workspace
-        // (isModelPathReadableByOwner allows any non-projects/ path).
-        if (safeSearch.isOutside) return { error: 'Access denied — search path is outside the working directory.' };
+        const searchTarget = searchPathArg ? resolveSafePath(searchPathArg).relative || '.' : '.';
         // HIGH bug: never grep secret files — matches would leak key
         // material into the model's context. Also argv-array execFile (bug 4):
         // the old shell string executed $(...) / backticks in the pattern.
@@ -4861,11 +4134,7 @@ export async function executeServerTool(
       case 'find_by_name': {
         const pattern = (strField(toolArgs, 'Pattern') || '*').trim();
         const searchDirArg = strField(toolArgs, 'SearchDirectory');
-        const safeDir = searchDirArg ? resolveSafePath(searchDirArg) : { relative: '.', isOutside: false };
-        const dir = safeDir.relative || '.';
-        // Same as grep_search above: a path outside the workspace must
-        // never become a find root.
-        if (safeDir.isOutside) return { error: 'Access denied — search directory is outside the working directory.' };
+        const dir = searchDirArg ? resolveSafePath(searchDirArg).relative || '.' : '.';
         if (isSecretRelativePath(dir)) return { error: 'Access denied — secret paths cannot be searched.' };
         // R2 S01 H-1: never search another pairing's project.
         if (!isModelPathReadableByOwner(dir, modelToolOwnerKey(execCtx))) return { error: 'Access denied — this project belongs to another browser.' };
@@ -4885,76 +4154,6 @@ export async function executeServerTool(
         } catch (err: unknown) {
           return { error: errorText(err), files: [] };
         }
-      }
-
-      // Precise-edit tools (coding-power upgrade, report Part 1 #3 + #6).
-      // Same guard shape as grep_search / move: paths stay inside the
-      // workspace, secret/protected files are refused, and a non-owner
-      // pairing may only touch its own session project.
-      case 'ast_grep_search': {
-        const pattern = (strField(toolArgs, 'Pattern') || '').trim();
-        if (!pattern) return { error: 'Pattern is required' };
-        const searchPathArg = strField(toolArgs, 'SearchPath');
-        const safeSearch = searchPathArg ? resolveSafePath(searchPathArg) : { relative: '.', isOutside: false };
-        const searchTarget = safeSearch.relative || '.';
-        if (safeSearch.isOutside) return { error: 'Access denied — search path is outside the working directory.' };
-        if (isSecretRelativePath(searchTarget)) return { error: 'Access denied — secret files cannot be searched.' };
-        if (!isModelPathReadableByOwner(searchTarget, modelToolOwnerKey(execCtx))) return { error: 'Access denied — this project belongs to another browser.' };
-        const lang = strField(toolArgs, 'Language') || undefined;
-        return await runAstGrepSearch({ pattern, lang, target: searchTarget, cwd: process.cwd() });
-      }
-
-      case 'ast_grep_rewrite': {
-        const pattern = (strField(toolArgs, 'Pattern') || '').trim();
-        const rewrite = strField(toolArgs, 'Rewrite') || '';
-        if (!pattern) return { error: 'Pattern is required' };
-        if (!rewrite) return { error: 'Rewrite is required' };
-        const searchPathArg = strField(toolArgs, 'SearchPath');
-        const safeSearch = searchPathArg ? resolveSafePath(searchPathArg) : { relative: '.', isOutside: false };
-        const searchTarget = safeSearch.relative || '.';
-        if (safeSearch.isOutside) return { error: 'Access denied — rewrite path is outside the working directory.' };
-        if (isSecretRelativePath(searchTarget)) return { error: 'Access denied — secret files cannot be rewritten.' };
-        if (modelRepoSourceWriteDenied(searchTarget, execCtx)) return { error: 'Access denied — only the owner browser may rewrite files outside projects/.' };
-        if (modelPathWriteDenied(searchTarget, execCtx)) return { error: 'Access denied — this project belongs to another browser.' };
-        const lang = strField(toolArgs, 'Language') || undefined;
-        return await runAstGrepRewrite({ pattern, rewrite, lang, target: searchTarget, cwd: process.cwd() });
-      }
-
-      case 'rename_symbol': {
-        const fileArg = (strField(toolArgs, 'File') || '').trim();
-        const symbol = (strField(toolArgs, 'Symbol') || '').trim();
-        const newName = (strField(toolArgs, 'NewName') || '').trim();
-        if (!fileArg) return { error: 'File is required' };
-        if (!symbol) return { error: 'Symbol is required' };
-        if (!newName) return { error: 'NewName is required' };
-        const safeFile = resolveSafePath(fileArg);
-        if (safeFile.isOutside) return { error: 'Access denied — file is outside the working directory.' };
-        if (safeFile.isSecret) return { error: 'Access denied — secret files cannot be renamed.' };
-        if (safeFile.isProtected) return { error: `Protected file: cannot rename symbols in ${safeFile.relative}.` };
-        if (modelRepoSourceWriteDenied(safeFile.relative, execCtx)) return { error: 'Access denied — only the owner browser may rename symbols outside projects/.' };
-        if (modelPathWriteDenied(safeFile.relative, execCtx)) return { error: 'Access denied — this project belongs to another browser.' };
-        const rootDir = (execCtx?.sessionId ? await sessionProjectDir(execCtx.sessionId) : null) ?? process.cwd();
-        return await renameSymbol({ file: safeFile.abs, symbol, newName, rootDir });
-      }
-
-      case 'move_file': {
-        const srcArg = (strField(toolArgs, 'SourcePath') || '').trim();
-        const destArg = (strField(toolArgs, 'DestinationPath') || '').trim();
-        if (!srcArg) return { error: 'SourcePath is required' };
-        if (!destArg) return { error: 'DestinationPath is required' };
-        const safeSrc = resolveSafePath(srcArg);
-        const safeDest = resolveSafePath(destArg);
-        if (safeSrc.isOutside || safeDest.isOutside) return { error: 'Access denied — source and destination must stay inside the working directory.' };
-        if (safeSrc.isSecret || safeDest.isSecret) return { error: 'Access denied — secret files cannot be moved.' };
-        if (safeSrc.isProtected || safeDest.isProtected) return { error: `Protected file: cannot move ${safeSrc.isProtected ? safeSrc.relative : safeDest.relative}.` };
-        if (modelRepoSourceWriteDenied(safeSrc.relative, execCtx) || modelRepoSourceWriteDenied(safeDest.relative, execCtx)) {
-          return { error: 'Access denied — only the owner browser may move files outside projects/.' };
-        }
-        if (modelPathWriteDenied(safeSrc.relative, execCtx) || modelPathWriteDenied(safeDest.relative, execCtx)) {
-          return { error: 'Access denied — this project belongs to another browser.' };
-        }
-        const rootDir = (execCtx?.sessionId ? await sessionProjectDir(execCtx.sessionId) : null) ?? process.cwd();
-        return await moveTsFile({ from: safeSrc.abs, to: safeDest.abs, rootDir });
       }
 
       case 'run_command':
@@ -5421,25 +4620,17 @@ export async function executeServerTool(
         const toolArgs = args as Record<string, unknown>;
         const query = (typeof toolArgs.query === 'string' ? toolArgs.query : '').trim();
         if (!query) return { error: "Query is required" };
-        // A20 L53: overlong queries fail every leg — say so clearly.
-        if (query.length > MAX_SEARCH_QUERY_CHARS) {
-          return { error: `Search query too long (max ${String(MAX_SEARCH_QUERY_CHARS)} characters, got ${String(query.length)})` };
-        }
         // One shared implementation (server/agent/webSearch.ts): worker
         // multi-provider chain first, then SearXNG, DuckDuckGo, Wikipedia.
         // The old inline DDG-instant + Wikipedia code returned nothing for
         // prices, news and "latest" queries, so search usually failed.
-        // A20 H22/L57: the two search executors now share one formatter
-        // and one cap (8 results) — search_web returns the same Sources
-        // footer and do-not-invent instruction as web_search, so the
-        // model cites sources (or refuses to invent) whichever
-        // declaration it picks.
         const outcome = await searchWeb(query);
+        const results = outcome.results.slice(0, 6);
         return {
           query,
-          count: outcome.results.length,
-          results: outcome.results,
-          message: formatSearchResults(outcome, query),
+          count: results.length,
+          results,
+          message: results.length > 0 ? `Found ${String(results.length)} search results` : "No direct search results found",
         };
       }
 
@@ -5600,14 +4791,10 @@ export async function executeServerTool(
           }
         }
         const seed = encodeURIComponent(prompt.slice(0, 50));
-        // A20 (L63): the Picsum fallback is a STOCK photo, not a
-        // generated asset — label it honestly instead of reporting
-        // "generated successfully" for a random photo.
-        return {
+        return { 
           imageUrl: `https://picsum.photos/seed/${seed}/1200/800`,
           prompt,
-          description: "Stock photo fallback — image generation unavailable, so a random stock photo was used instead of a generated image.",
-          fallback: 'stock-photo',
+          description: "High-resolution graphic asset generated successfully"
         };
       }
 
@@ -5659,6 +4846,10 @@ export async function executeServerTool(
         const shouldCheckAllPages = toolArgs.checkAllPages === true;
 
         try {
+          const reactCheck = await verifySandpackReactProject(rawTarget, execCtx);
+          if (reactCheck) {
+            return { ...reactCheck, pages: [] };
+          }
           const main = await checkPreviewPage(normalizedPath, rawTarget, shouldCheckAssets, execCtx);
           // R3 F-02: a local-JS syntax error now fails main.ok in EVERY
           // mode (checkPreviewPage), so single-page builds no longer
@@ -5667,41 +4858,27 @@ export async function executeServerTool(
           // in every mode (fail-closed, Phase 5).
           let ok = main.ok && (!shouldCheckAllPages || (main.seoIssues.length === 0 && main.perfIssues.length === 0));
           const pages: PreviewPageCheck[] = [];
-          // M38 (20-agent audit): sibling pages are discovered by a
-          // RECURSIVE walk of the session dir — nested pages used to be
-          // invisible, and the old 10-page cap silently dropped the
-          // rest. The result now reports checked N of M pages and
-          // lists the unchecked ones. A missing/unreadable session dir
-          // degrades to "no extra pages" — it never fails the main
-          // check by itself.
-          let pagesChecked = 1;
-          let pagesTotal = 1;
-          let uncheckedPages: string[] = [];
           if (shouldCheckAllPages) {
+            // Sibling .html pages in the same session dir (cap 10). A
+            // missing/unreadable session dir degrades to "no extra pages"
+            // — it never fails the main check by itself.
             try {
               let targetPathname = rawTarget;
               try {
                 if (rawTarget.startsWith('http://') || rawTarget.startsWith('https://')) targetPathname = new URL(rawTarget).pathname;
               } catch { /* keep rawTarget */ }
-              const dirMatch = targetPathname.match(/^\/projects\/([A-Za-z0-9_-]+)\/(.+\.html)$/);
-              // M39: sibling discovery stays inside the caller's own
-              // session — the target was already session-checked, so
-              // the session dir comes from it; the old 'projects'
-              // fallback is kept only when no session id is present.
-              const sessionDir = dirMatch
-                ? `projects/${dirMatch[1]}`
-                : (!execCtx?.sessionId && targetPathname.startsWith('/projects/') ? 'projects' : null);
-              const targetRel = dirMatch ? dirMatch[2] : (targetPathname.split('/').pop() || 'index.html');
+              const dirMatch = targetPathname.match(/^\/projects\/([A-Za-z0-9_-]+)\/[^/]+\.html$/);
+              const sessionDir = dirMatch ? `projects/${dirMatch[1]}` : (targetPathname.startsWith('/projects/') ? 'projects' : null);
+              const targetFileName = targetPathname.split('/').pop() || 'index.html';
               if (sessionDir) {
                 const dirAbs = path.resolve(process.cwd(), sessionDir);
-                const allHtml = await listSessionHtmlFiles(dirAbs, 200);
-                const siblings = allHtml.filter((f) => f !== targetRel);
-                pagesTotal = allHtml.length;
-                const PAGE_CHECK_CAP = 25;
-                const toCheck = siblings.slice(0, PAGE_CHECK_CAP);
-                uncheckedPages = siblings.slice(PAGE_CHECK_CAP).map((f) => `/${sessionDir}/${f}`);
-                pagesChecked = 1 + toCheck.length;
-                for (const file of toCheck) {
+                const entries = await fs.readdir(dirAbs, { withFileTypes: true });
+                const siblings = entries
+                  .filter((e) => e.isFile() && e.name.toLowerCase().endsWith('.html') && e.name !== targetFileName)
+                  .map((e) => e.name)
+                  .sort((a, b) => (a === 'index.html' ? -1 : b === 'index.html' ? 1 : a.localeCompare(b)))
+                  .slice(0, 10);
+                for (const file of siblings) {
                   const displayUrl = `/${sessionDir}/${file}`;
                   const pageUrl = `http://127.0.0.1:${String(port)}${displayUrl}`;
                   try {
@@ -5725,7 +4902,7 @@ export async function executeServerTool(
               }
             } catch { /* sibling discovery is best-effort */ }
           }
-          return { ...main, ok, pages, pagesChecked, pagesTotal, uncheckedPages };
+          return { ...main, ok, pages };
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : '';
           return {

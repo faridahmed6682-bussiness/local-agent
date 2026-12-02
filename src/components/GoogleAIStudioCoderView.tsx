@@ -21,7 +21,6 @@ import {
   MousePointerClick,
   Smartphone, 
   FileCode, 
-  FolderArchive,
   Menu,
   Key,
   LayoutDashboard,
@@ -36,14 +35,12 @@ import {
   Bot,
   Eye,
   Globe,
-  Pencil,
-  Save,
   AlertTriangle,
   X,
-  History,
   Share2,
   QrCode,
-  Phone
+  Phone,
+  Code2
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { cn } from '../lib/utils';
@@ -57,6 +54,8 @@ import { FirebaseConnectButton, AddFirebaseButton } from './FirebaseConnectButto
 import { ActionStep, type KeyMetadata } from '../types/secrets';
 import { TeamStatus, type AgentStatus } from './TeamStatus';
 import { LiveBrowserPanel, type LiveBrowserTabsUpdater } from './LiveBrowserPanel';
+import { SandpackPreview } from './SandpackPreview';
+import { ArtifactsExplorer } from './ArtifactsExplorer';
 import {
   getCheckpoint,
   saveCheckpoint,
@@ -113,6 +112,15 @@ interface ProjectVersion {
   label: string;
   files: number;
   sizeBytes: number;
+}
+
+interface ProjectFilesPayload {
+  exists: boolean;
+  isReactProject: boolean;
+  entry?: string;
+  dependencies: Record<string, string>;
+  files: Record<string, string>;
+  filePaths: string[];
 }
 
 // ---- Unknown-JSON narrowing helpers -------------------------------------
@@ -261,7 +269,7 @@ interface GoogleAIStudioCoderViewProps {
   // Restore a saved checkpoint (C-MED-9): the parent owns messages /
   // currentSessionHtml / modifiedFiles / actionSteps, so it applies the
   // snapshot; this view only loads it from IndexedDB and hands it over.
-  onRestoreCheckpoint?: (checkpoint: Checkpoint) => Promise<{ written: boolean; reason?: string }> | undefined;
+  onRestoreCheckpoint?: (checkpoint: Checkpoint) => void;
   // Live Browser tab: the live tabs open in the panel (max 4 — the worker
   // pool cap). Empty = no session yet. The active id is the visible tab.
   liveBrowserTabs?: Array<{ id: string; url?: string }>;
@@ -283,12 +291,9 @@ interface GoogleAIStudioCoderViewProps {
   liveCallActive?: boolean;
   onLiveCallActiveChange?: (active: boolean) => void;
   liveCallControlRef?: { current: VoiceCallControl | null };
-  onLiveCallUserTurn?: (text: string, turnId?: string) => void;
-  onLiveCallAssistantTurn?: (text: string, turnId?: string) => void;
+  onLiveCallUserTurn?: (text: string) => void;
+  onLiveCallAssistantTurn?: (text: string) => void;
   liveCallDisabled?: boolean;
-  /** Audit A20 H34: the active chat session, threaded to the live call
-   * so it records into the open chat. */
-  liveCallConversationId?: string;
   // A background job running under this session (Jobs panel / queue_job).
   // The chat turn's isLoading is false while a job runs, so the Send
   // button must show Stop for this too — otherwise the work keeps running
@@ -403,7 +408,6 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   onLiveCallUserTurn,
   onLiveCallAssistantTurn,
   liveCallDisabled = false,
-  liveCallConversationId,
 }) => {
   // Busy = a chat turn is streaming OR a background job is running under
   // this session. The Send button shows Stop for both; the streaming-only
@@ -429,10 +433,11 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   const [showModelDropdown, setShowModelDropdown] = useState(false);
   const [showPersonaPopover, setShowPersonaPopover] = useState(false);
   const [isListening, setIsListening] = useState(false);
-  const [selectedArtifact, setSelectedArtifact] = useState<string>('projects/index.html');
+  const [selectedArtifact, setSelectedArtifact] = useState<string>('metadata.json');
   const [artifactContent, setArtifactContent] = useState<string | null>(null);
-  // Step 12 (P1): editable Artifacts panel. Read-only <pre> stays the
-  // default; Edit opens a <textarea> whose Save calls the EXISTING
+  const [artifactReloadTick, setArtifactReloadTick] = useState(0);
+  // Step 12 (P1): editable Artifacts panel. Read-only code inspector stays the
+  // default; Edit opens a line-numbered editor whose Save calls the EXISTING
   // /api/tools/file-write endpoint (server.ts) — no new server code, no
   // model call — then bumps previewKey so the preview refreshes.
   const [isEditingArtifact, setIsEditingArtifact] = useState(false);
@@ -495,6 +500,66 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     void loadVersions(currentSessionId);
     void loadCheckpointHistory(currentSessionId);
   }, [activeCoderTab, currentSessionId, loadVersions, loadCheckpointHistory]);
+  const [projectFiles, setProjectFiles] = useState<ProjectFilesPayload | null>(null);
+  const [sandpackRuntimeError, setSandpackRuntimeError] = useState(false);
+  const [sandpackShowCode, setSandpackShowCode] = useState(false);
+  const [previewEngineOverride, setPreviewEngineOverride] = useState<'auto' | 'sandpack' | 'html'>('auto');
+
+  const loadProjectFiles = useCallback(async (sessionId: string) => {
+    try {
+      const res = await fetch(`/api/projects/${encodeURIComponent(sessionId)}/files`);
+      if (!res.ok) return;
+      const raw: unknown = await res.json();
+      if (!isRecord(raw)) return;
+      const filesObj: Record<string, string> = {};
+      if (isRecord(raw.files)) {
+        for (const [k, v] of Object.entries(raw.files)) {
+          if (typeof v === 'string') filesObj[k] = v;
+        }
+      }
+      const depsObj: Record<string, string> = {};
+      if (isRecord(raw.dependencies)) {
+        for (const [k, v] of Object.entries(raw.dependencies)) {
+          if (typeof v === 'string') depsObj[k] = v;
+        }
+      }
+      const filePaths = Array.isArray(raw.filePaths)
+        ? raw.filePaths.filter((p): p is string => typeof p === 'string')
+        : [];
+      setProjectFiles({
+        exists: Boolean(raw.exists),
+        isReactProject: Boolean(raw.isReactProject),
+        entry: asString(raw.entry),
+        dependencies: depsObj,
+        files: filesObj,
+        filePaths,
+      });
+    } catch {
+      /* ignore transient fetch failure */
+    }
+  }, []);
+
+  useEffect(() => {
+    setPreviewEngineOverride('auto');
+    setSandpackRuntimeError(false);
+    if (!currentSessionId) {
+      setProjectFiles(null);
+      return;
+    }
+    void loadProjectFiles(currentSessionId);
+  }, [currentSessionId, loadProjectFiles]);
+
+  useEffect(() => {
+    if (!currentSessionId) return;
+    if (activeCoderTab !== 'preview' && activeCoderTab !== 'artifacts' && !isLoading && modifiedFiles.length === 0) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      void loadProjectFiles(currentSessionId);
+    }, isLoading ? 600 : 120);
+    return () => { clearTimeout(timer); };
+  }, [currentSessionId, activeCoderTab, isLoading, modifiedFiles.length, previewKey, loadProjectFiles]);
+
   const handleRestoreVersion = async (version: ProjectVersion) => {
     if (!currentSessionId || restoringVersionId) return;
     setRestoringVersionId(version.id);
@@ -517,6 +582,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
           onArtifactSaved?.(sessionIndexPath, html);
         }
       } catch { /* preview sync is best-effort — disk restore already succeeded */ }
+      await loadProjectFiles(currentSessionId);
       setPreviewKey((k) => k + 1);
       setVersionNotice('✅ ভার্সন ফিরিয়ে আনা হয়েছে — প্রিভিউ আপডেট হচ্ছে');
       setTimeout(() => { setVersionNotice(null); }, 4000);
@@ -552,10 +618,14 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       );
     } catch { /* preview not mounted yet — iframe onLoad re-syncs */ }
   }, []);
-  // No project built yet: no generated HTML and no files modified in this
+  const isSandpackActive = Boolean(
+    projectFiles?.exists &&
+    (projectFiles.isReactProject ? previewEngineOverride !== 'html' : previewEngineOverride === 'sandpack')
+  );
+  // No project built yet: no generated HTML, no project files, and no files modified in this
   // session — show a friendly Bengali empty state instead of a blank white
   // iframe (live QA 2026-11-27).
-  const noProjectYet = !currentSessionHtml && modifiedFiles.length === 0;
+  const noProjectYet = !currentSessionHtml && modifiedFiles.length === 0 && !projectFiles?.exists;
 
   // Phase 6 (H3): preview share + QR. shareUrl is null until a real
   // project exists — the panel then shows the honest empty state
@@ -563,9 +633,6 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   // client-side from that exact URL (qrcode package, no service).
   const [shareOpen, setShareOpen] = useState(false);
   const [shareQrUrl, setShareQrUrl] = useState<string | null>(null);
-  // A20 L82: a failed QR render used to look identical to "QR
-  // generating…" forever (shareQrUrl stays null either way).
-  const [shareQrError, setShareQrError] = useState(false);
   const [shareCopied, setShareCopied] = useState(false);
   const shareUrl = noProjectYet
     ? null
@@ -573,14 +640,12 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   useEffect(() => {
     if (!shareOpen || !shareUrl) {
       setShareQrUrl(null);
-      setShareQrError(false);
       return;
     }
     let cancelled = false;
-    setShareQrError(false);
     QRCode.toDataURL(shareUrl, { width: 200, margin: 1, color: { dark: '#0f172a', light: '#ffffff' } })
       .then((url) => { if (!cancelled) setShareQrUrl(url); })
-      .catch(() => { if (!cancelled) { setShareQrUrl(null); setShareQrError(true); } });
+      .catch(() => { if (!cancelled) setShareQrUrl(null); });
     return () => { cancelled = true; };
   }, [shareOpen, shareUrl]);
 
@@ -680,16 +745,13 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     setSelectedModel?.(modelId);
     setShowModelDropdown(false);
   };
-  // H29: shortLabel is the below-sm button label — the full label wraps
-  // mid-phrase at 360px ("Default (Key" / "Model)"), so the button shows
-  // only the short form there; the dropdown rows keep the full label.
   const MODEL_OPTIONS = [
-    { id: 'Default', label: 'Default (Key Model)', shortLabel: 'Default', desc: 'Uses each API key’s chosen model' },
-    { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', shortLabel: '3.5 Lite', desc: 'Free tier · ultra-fast & light' },
-    { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', shortLabel: '3.8 Flash', desc: 'Fast coding & UI builds' },
-    { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite', shortLabel: '3.1 Lite', desc: 'Free tier · ≈500 RPD/project' },
-    { id: 'gemini-3.1-pro', label: 'Gemini 3.1 Pro', shortLabel: '3.1 Pro', desc: 'Complex multi-file architecture' },
-    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', shortLabel: 'Hydrogen', desc: 'Flagship deep reasoning' },
+    { id: 'Default', label: 'Default (Key Model)', desc: 'Uses each API key’s chosen model' },
+    { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', desc: 'Free tier · ultra-fast & light' },
+    { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', desc: 'Fast coding & UI builds' },
+    { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite', desc: 'Free tier · ≈500 RPD/project' },
+    { id: 'gemini-3.1-pro', label: 'Gemini 3.1 Pro', desc: 'Complex multi-file architecture' },
+    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', desc: 'Flagship deep reasoning' },
   ];
   const PERSONA_OPTIONS = [
     { id: '', label: 'Default Senior Engineer' },
@@ -702,16 +764,20 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   const executionTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
-  // C-HIGH-1: when a session is active, the generic projects/index.html
-  // selection follows it to the session-scoped path — the tree no longer
-  // lists the shared file, so the selection must not point at it either.
+  // Auto-select the best entry file when entering Artifacts or when a session builds files
   useEffect(() => {
-    if (currentSessionId && selectedArtifact === 'projects/index.html') {
+    if (activeCoderTab !== 'artifacts') return;
+    if (selectedArtifact !== 'metadata.json' && selectedArtifact !== 'projects/index.html') return;
+    if (currentSessionId && projectFiles?.exists) {
+      const entryRel = projectFiles.entry ? projectFiles.entry.replace(/^\//, '') : '';
+      const target = entryRel
+        ? `projects/${currentSessionId}/${entryRel}`
+        : (projectFiles.filePaths[0] ?? sessionIndexPath);
+      setSelectedArtifact(target);
+    } else if (currentSessionId && currentSessionHtml) {
       setSelectedArtifact(sessionIndexPath);
     }
-    // sessionIndexPath is derived from currentSessionId, and the guard
-    // reads selectedArtifact — all three belong in the deps.
-  }, [currentSessionId, sessionIndexPath, selectedArtifact]);
+  }, [activeCoderTab, currentSessionId, projectFiles, currentSessionHtml, sessionIndexPath, selectedArtifact]);
 
   // Whether a checkpoint exists for this session (C-MED-9 restore button).
   useEffect(() => {
@@ -728,7 +794,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
   useEffect(() => {
     if (activeCoderTab !== 'artifacts') return;
-    if (selectedArtifact.includes('index.html') && currentSessionHtml) {
+    const isSessionHtmlFile =
+      selectedArtifact === sessionIndexPath || selectedArtifact === 'projects/index.html';
+    if (isSessionHtmlFile && currentSessionHtml) {
       setArtifactContent(currentSessionHtml);
       setArtifactLoaded(true);
       return;
@@ -756,7 +824,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         setArtifactContent(`// Failed to read ${selectedArtifact}`);
         setArtifactLoaded(false);
       });
-  }, [activeCoderTab, selectedArtifact, currentSessionHtml]);
+  }, [activeCoderTab, selectedArtifact, currentSessionHtml, sessionIndexPath, artifactReloadTick]);
 
   // Step 12 (P1): switching files exits edit mode and clears the save status.
   useEffect(() => {
@@ -765,10 +833,10 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     setArtifactSaveError(null);
   }, [selectedArtifact]);
 
-  // The content shown in the read-only view (same fallback as the <pre>).
+  // The content shown in the read-only view.
   const displayedArtifactContent = artifactContent !== null
     ? artifactContent
-    : (selectedArtifact.includes('index.html')
+    : ((selectedArtifact === sessionIndexPath || selectedArtifact === 'projects/index.html')
         ? (currentSessionHtml || "<!-- Open preview to see generated HTML -->")
         : `// ${selectedArtifact}\n// Active in workspace`);
 
@@ -813,6 +881,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       // Sync the parent's in-memory copy (e.g. currentSessionHtml backing
       // the preview srcDoc) so the edited file actually shows in preview.
       onArtifactSaved?.(selectedArtifact, editedArtifactContent);
+      if (currentSessionId) {
+        void loadProjectFiles(currentSessionId);
+      }
       // Remount the preview iframe so it re-renders the saved file.
       setPreviewKey((k) => k + 1);
       setArtifactSaveStatus('saved');
@@ -944,24 +1015,14 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     setTimeout(() => { setCheckpointToast(null); }, 3000);
   };
 
-  // A20 H32: the toast waits for the disk write — onRestoreCheckpoint
-  // returns whether the restored HTML was written back to
-  // projects/<session>/index.html. Only the entry page is restored
-  // (a checkpoint stores no content for the other modified files).
-  const historyRestoreToast = (result: { written: boolean; reason?: string } | undefined): string => {
-    if (result && result.written) return '✓ চেকপয়েন্ট ফেরানো হয়েছে';
-    if (result && result.reason === 'no-html') return '✓ চেকপয়েন্ট ফেরানো হয়েছে — সংরক্ষিত HTML নেই, তাই ডিস্কে কিছু লেখা হয়নি (শুধু প্রিভিউ)';
-    return '⚠ চেকপয়েন্ট ফেরানো হয়েছে, কিন্তু ডিস্কে লেখা যায়নি — শেয়ার লিংকে পুরনো সংস্করণ দেখাবে';
-  };
-
   // Phase 6 (H2): restore / delete one history entry. Restore reuses
   // the exact same onRestoreCheckpoint path as the single checkpoint.
-  const handleRestoreHistoryEntry = async (entry: CheckpointHistoryEntry) => {
+  const handleRestoreHistoryEntry = (entry: CheckpointHistoryEntry) => {
     if (!currentSessionId || !onRestoreCheckpoint) return;
     // The entry carries everything a Checkpoint needs except `id`
     // (it has sessionId + key instead) — mint the Checkpoint shape.
-    const result = await onRestoreCheckpoint({ ...entry, id: entry.sessionId });
-    setCheckpointToast(historyRestoreToast(result));
+    onRestoreCheckpoint({ ...entry, id: entry.sessionId });
+    setCheckpointToast('✓ চেকপয়েন্ট ফেরানো হয়েছে');
     setTimeout(() => { setCheckpointToast(null); }, 3000);
   };
 
@@ -979,12 +1040,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         setTimeout(() => { setCheckpointToast(null); }, 3000);
         return;
       }
-      // A20 H32: toast only after the disk write — see
-      // historyRestoreToast above for the same rule.
-      const result = await onRestoreCheckpoint(cp);
-      if (result && result.written) setCheckpointToast("✓ Checkpoint restored");
-      else if (result && result.reason === 'no-html') setCheckpointToast("✓ Checkpoint restored (preview only — no saved HTML, nothing written to disk)");
-      else setCheckpointToast("⚠ Checkpoint restored in preview, but the disk write failed — the share link still shows the older build");
+      onRestoreCheckpoint(cp);
+      setCheckpointToast("✓ Checkpoint restored");
       setTimeout(() => { setCheckpointToast(null); }, 3000);
     } catch {
       setCheckpointToast("⚠ Checkpoint could not be restored (storage unavailable)");
@@ -993,6 +1050,10 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   };
 
   const handleDownloadZip = () => {
+    if (currentSessionId && projectFiles?.exists) {
+      window.location.href = `/api/projects/${encodeURIComponent(currentSessionId)}/download`;
+      return;
+    }
     window.location.href = '/api/project/download';
   };
 
@@ -1168,11 +1229,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             initial={{ opacity: 0, y: -20 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -20 }}
-            // L77: max-w + text-center — the longest toast (~63 chars,
-            // ~400px+) used to run past both viewport edges at 360px.
-            className="fixed top-16 left-1/2 -translate-x-1/2 max-w-[calc(100vw-32px)] text-center bg-[#1c1d22] border border-emerald-500/40 text-emerald-300 px-4 py-2 rounded-full text-xs font-semibold shadow-2xl z-50 flex items-center gap-2"
+            className="fixed top-16 left-1/2 -translate-x-1/2 bg-[#1c1d22] border border-emerald-500/40 text-emerald-300 px-4 py-2 rounded-full text-xs font-semibold shadow-2xl z-50 flex items-center gap-2"
           >
-            <Check className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+            <Check className="w-4 h-4 text-emerald-400" />
             <span>{checkpointToast}</span>
           </motion.div>
         )}
@@ -1425,7 +1484,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 const msgFiles: string[] = isLatestStreamingModel
                   ? modifiedFiles
                   : (m.modifiedFiles ?? []);
-                const hasHtmlUpdate = msgFiles.some((f) => f.endsWith('.html'));
+                const hasHtmlUpdate = msgFiles.some((f) => /\.(html|tsx|jsx|ts|js|css)$/i.test(f));
 
                 return (
                   <div key={i} className="max-w-2xl xl:max-w-4xl mx-auto w-full space-y-2">
@@ -1635,12 +1694,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
             {/* Input Card Container matching screenshot */}
             <div className="px-4 py-3 bg-[#131314] flex-shrink-0">
-              {/* H29: the card is the dropdown's anchor (relative) — the
-                  old button-anchored dropdown fit by only ~6px at 360px.
-                  p-2 below sm (was p-2.5): 4px more room for the bottom
-                  row, closing the live-call-mode residual (~8px over with
-                  the longest model label). */}
-              <div className="max-w-2xl xl:max-w-4xl mx-auto bg-[#1e2024] border border-slate-700/60 rounded-3xl p-2 sm:p-3 shadow-2xl flex flex-col gap-2 relative">
+              <div className="max-w-2xl xl:max-w-4xl mx-auto bg-[#1e2024] border border-slate-700/60 rounded-3xl p-3 shadow-2xl flex flex-col gap-2">
                 <textarea
                   ref={chatInputRef}
                   value={input}
@@ -1680,9 +1734,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                           setShowModelDropdown(false);
                         }}
                         className={cn(
-                          // H29: icon-only below sm (label already hidden) —
-                          // px-1.5 keeps the left group inside 304px at 360px.
-                          "flex items-center gap-1.5 px-1.5 sm:px-2.5 py-1 rounded-full text-xs font-medium border transition-colors cursor-pointer",
+                          "flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-colors cursor-pointer",
                           hasActiveSystemConfig
                             ? "bg-indigo-500/20 border-indigo-500/40 text-indigo-300"
                             : "bg-[#27282d] hover:bg-[#2f3137] border-slate-700/80 text-slate-300"
@@ -1762,8 +1814,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                         type="button"
                         onClick={() => { setMultiAgent(!multiAgent); onToggleTeamPanel?.(); }}
                         className={cn(
-                          // H29: icon-only below sm — px-1.5 like Persona.
-                          "flex items-center gap-1.5 px-1.5 sm:px-2.5 py-1 rounded-full text-xs font-medium border transition-colors cursor-pointer",
+                          "flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-colors cursor-pointer",
                           multiAgent
                             ? "bg-violet-500/20 border-violet-500/40 text-violet-300"
                             : "bg-[#27282d] hover:bg-[#2f3137] border-slate-700/80 text-slate-400"
@@ -1777,29 +1828,17 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     )}
                   </div>
 
-                  {/* H29: gap-1 below sm — 6px saved toward the 304px budget. */}
-                  <div className="flex items-center gap-1 sm:gap-2">
-                    {/* Center: Multi-Model Selector dropdown — anchored to
-                        the input CARD (relative), not the button, so its
-                        right-0 edge is the card's edge and the 240px menu
-                        always fits at 360px. */}
-                    <div>
+                  <div className="flex items-center gap-2">
+                    {/* Center: Multi-Model Selector dropdown */}
+                    <div className="relative">
                       <button
                         onClick={() => {
                           setShowModelDropdown(!showModelDropdown);
                           setShowPersonaPopover(false);
                         }}
-                        // H29: px-1.5 below sm + short label — the full
-                        // "Default (Key Model)" label is ~150px; "Default" is ~42px.
-                        // px-1.5 (was px-2): 4px toward closing the
-                        // live-call-mode residual with the longest label.
-                        className="flex items-center gap-1.5 px-1.5 sm:px-3 py-1 rounded-full bg-[#27282d] hover:bg-[#2f3137] text-slate-200 text-xs font-medium border border-slate-700/80 transition-colors cursor-pointer"
+                        className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#27282d] hover:bg-[#2f3137] text-slate-200 text-xs font-medium border border-slate-700/80 transition-colors cursor-pointer"
                       >
-                        {/* H29: short label capped at 56px below sm so the
-                            row budget closes for every model, whatever the
-                            font metrics — full label stays in the dropdown. */}
-                        <span className="sm:hidden truncate max-w-[56px]">{MODEL_OPTIONS.find(m => m.id === effectiveModel)?.shortLabel || effectiveModel}</span>
-                        <span className="hidden sm:inline">{MODEL_OPTIONS.find(m => m.id === effectiveModel)?.label || effectiveModel}</span>
+                        <span>{MODEL_OPTIONS.find(m => m.id === effectiveModel)?.label || effectiveModel}</span>
                         <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
                       </button>
 
@@ -1812,7 +1851,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                             aria-label="Close model menu"
                             onClick={() => { setShowModelDropdown(false); }}
                           />
-                          <div className="absolute bottom-full mb-2 right-0 bg-[#1c1d22] border border-slate-700 rounded-xl p-1.5 shadow-2xl z-50 min-w-[240px] max-w-[calc(100vw-32px)]">
+                          <div className="absolute bottom-full mb-2 right-0 bg-[#1c1d22] border border-slate-700 rounded-xl p-1.5 shadow-2xl z-50 min-w-[240px]">
                             {MODEL_OPTIONS.map((m) => (
                               <button
                                 key={m.id}
@@ -1839,9 +1878,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     {liveCallMode ? (
                       <VoiceCall
                         disabled={liveCallDisabled}
-                        conversationId={liveCallConversationId}
-                        onUserTurn={(text, turnId) => { onLiveCallUserTurn?.(text, turnId); }}
-                        onAssistantTurn={(text, turnId) => { onLiveCallAssistantTurn?.(text, turnId); }}
+                        onUserTurn={(text) => { onLiveCallUserTurn?.(text); }}
+                        onAssistantTurn={(text) => { onLiveCallAssistantTurn?.(text); }}
                         onActiveChange={(active) => { onLiveCallActiveChange?.(active); }}
                         onRequestPushToTalk={() => { onLiveCallModeChange?.(false); }}
                         controlRef={liveCallControlRef}
@@ -1883,8 +1921,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                       onClick={() => { handleSend(); }}
                       disabled={(!isBusy && !liveCallActive && !input.trim()) || cooldown > 0}
                       className={cn(
-                        // L79: 40px touch target below sm too (was 32px).
-                        "w-10 h-10 rounded-full flex items-center justify-center transition-all",
+                        "w-8 h-8 rounded-full flex items-center justify-center transition-all",
                         cooldown > 0
                           ? "bg-slate-800 text-slate-400 cursor-not-allowed"
                           : isBusy || liveCallActive
@@ -1927,17 +1964,42 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 <span className="hidden sm:inline text-xs font-medium text-slate-400 truncate max-w-[150px]">
                   {currentSessionTitle}
                 </span>
-                {/* A20 L85: the badge used to show before any project
-                    existed, over the "no project yet" empty state. */}
-                {!noProjectYet && (
-                <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                  PWA Ready
+                <span className="hidden md:inline text-xs font-medium text-emerald-400 whitespace-nowrap shrink-0">
+                  {isSandpackActive ? '· React Sandpack' : '· PWA Ready'}
                 </span>
-                )}
               </div>
 
               <div className="flex items-center gap-1.5">
+                {projectFiles?.isReactProject && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => { setSandpackShowCode((v) => !v); }}
+                      aria-pressed={sandpackShowCode}
+                      className={cn(
+                        "flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0",
+                        sandpackShowCode
+                          ? "bg-indigo-600 text-white"
+                          : "text-slate-400 hover:text-white"
+                      )}
+                      title="Toggle Sandpack Code Editor"
+                    >
+                      <Code2 className="w-4 h-4" />
+                      <span className="hidden md:inline">Code</span>
+                    </button>
+                    {currentSessionHtml && (
+                      <button
+                        type="button"
+                        onClick={() => { setPreviewEngineOverride((m) => (m === 'html' ? 'sandpack' : 'html')); }}
+                        className="px-2 py-1 rounded-lg text-[11px] font-medium bg-slate-800 hover:bg-slate-700 text-slate-300 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                        title={isSandpackActive ? 'Switch to Static HTML view' : 'Switch to React Sandpack view'}
+                      >
+                        {isSandpackActive ? 'HTML' : 'React'}
+                      </button>
+                    )}
+                  </>
+                )}
+
                 {/* Desktop / Mobile Switch */}
                 <button
                   onClick={() => { setPreviewDevice('desktop'); }}
@@ -1969,16 +2031,24 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     on, preview clicks are captured, not followed. */}
                 <button
                   onClick={() => { setAnnotationMode((v) => !v); }}
-                  disabled={noProjectYet}
+                  disabled={noProjectYet || isSandpackActive}
                   aria-pressed={annotationMode}
                   className={cn(
                     "flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-semibold transition-colors",
                     annotationMode
                       ? "bg-amber-500 text-white"
                       : "text-slate-400 hover:text-white",
-                    noProjectYet && "opacity-40 cursor-not-allowed"
+                    (noProjectYet || isSandpackActive) && "opacity-40 cursor-not-allowed"
                   )}
-                  title={noProjectYet ? "প্রথমে একটি প্রজেক্ট বানান" : annotationMode ? "অ্যানোটেট বন্ধ করুন" : "অ্যানোটেট: প্রিভিউতে ক্লিক করে এলিমেন্ট বাছুন"}
+                  title={
+                    isSandpackActive
+                      ? "অ্যানোটেট শুধু HTML প্রিভিউতে চালু থাকে"
+                      : noProjectYet
+                        ? "প্রথমে একটি প্রজেক্ট বানান"
+                        : annotationMode
+                          ? "অ্যানোটেট বন্ধ করুন"
+                          : "অ্যানোটেট: প্রিভিউতে ক্লিক করে এলিমেন্ট বাছুন"
+                  }
                 >
                   <MousePointerClick className="w-4 h-4" />
                   <span className="hidden sm:inline">অ্যানোটেট</span>
@@ -1986,7 +2056,10 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
                 {/* Reload */}
                 <button
-                  onClick={() => { setPreviewKey(k => k + 1); }}
+                  onClick={() => {
+                    if (currentSessionId) void loadProjectFiles(currentSessionId);
+                    setPreviewKey(k => k + 1);
+                  }}
                   className="p-1.5 text-slate-400 hover:text-white rounded-lg transition-colors"
                   title="Reload"
                   aria-label="Reload"
@@ -1995,7 +2068,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 </button>
 
                 {/* Copy Code */}
-                {currentSessionHtml && (
+                {currentSessionHtml && !isSandpackActive && (
                   <button
                     onClick={handleCopyCode}
                     className="p-1.5 text-slate-400 hover:text-emerald-400 rounded-lg transition-colors"
@@ -2007,12 +2080,18 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 )}
 
                 {/* Download */}
-                {currentSessionHtml && (
+                {(currentSessionHtml || isSandpackActive) && (
                   <button
-                    onClick={handleDownloadHtml}
+                    onClick={() => {
+                      if (isSandpackActive && currentSessionId) {
+                        window.location.href = `/api/projects/${encodeURIComponent(currentSessionId)}/download`;
+                      } else {
+                        handleDownloadHtml();
+                      }
+                    }}
                     className="p-1.5 text-slate-400 hover:text-emerald-400 rounded-lg transition-colors"
-                    title="Download HTML & PWA"
-                    aria-label="Download HTML & PWA"
+                    title={isSandpackActive ? "Download Project (ZIP)" : "Download HTML & PWA"}
+                    aria-label={isSandpackActive ? "Download Project (ZIP)" : "Download HTML & PWA"}
                   >
                     <Download className="w-4 h-4" />
                   </button>
@@ -2085,8 +2164,6 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                           alt={`প্রিভিউ লিংকের QR কোড: ${shareUrl}`}
                           className="mx-auto my-3 h-44 w-44 rounded-lg bg-white p-2"
                         />
-                      ) : shareQrError ? (
-                        <p className="my-3 text-center text-xs text-amber-300">QR তৈরি হয়নি — লিংক কপি করুন</p>
                       ) : (
                         <p className="my-3 text-center text-xs text-slate-500">QR কোড তৈরি হচ্ছে…</p>
                       )}
@@ -2199,6 +2276,41 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     চ্যাটে কিছু বানাতে বলুন — যেমন “আমার দোকানের একটা ওয়েবসাইট বানাও” — তারপর এখানে লাইভ প্রিভিউ দেখা যাবে।
                   </p>
                 </div>
+              ) : isSandpackActive && projectFiles ? (
+                previewDevice === 'mobile' ? (
+                  <div className="w-[375px] max-w-full m-auto h-[700px] rounded-[36px] border-[8px] border-slate-700 bg-[#131314] shadow-2xl flex flex-col overflow-hidden relative shrink-0 pt-4">
+                    <div className="absolute top-0 left-1/2 -translate-x-1/2 w-28 h-4 bg-slate-700 rounded-b-xl z-30 flex items-center justify-center">
+                      <div className="w-10 h-1 bg-slate-600 rounded-full" />
+                    </div>
+                    <SandpackPreview
+                      files={projectFiles.files}
+                      dependencies={projectFiles.dependencies}
+                      entry={projectFiles.entry}
+                      sessionKey={currentSessionId || 'default'}
+                      refreshNonce={previewKey}
+                      showCode={sandpackShowCode}
+                      onRuntimeErrorChange={setSandpackRuntimeError}
+                      onSendFixPrompt={(errSummary) => {
+                        setActiveCoderTab('chat');
+                        handleSend(`Sandpack Live Preview-তে নিচের React/TypeScript Error ধরা পড়েছে। অনুগ্রহ করে ফাইলগুলো inspect ও fix করে verify_live_preview দিয়ে যাচাই করো:\n\n\`\`\`\n${errSummary}\n\`\`\``);
+                      }}
+                    />
+                  </div>
+                ) : (
+                  <SandpackPreview
+                    files={projectFiles.files}
+                    dependencies={projectFiles.dependencies}
+                    entry={projectFiles.entry}
+                    sessionKey={currentSessionId || 'default'}
+                    refreshNonce={previewKey}
+                    showCode={sandpackShowCode}
+                    onRuntimeErrorChange={setSandpackRuntimeError}
+                    onSendFixPrompt={(errSummary) => {
+                      setActiveCoderTab('chat');
+                      handleSend(`Sandpack Live Preview-তে নিচের React/TypeScript Error ধরা পড়েছে। অনুগ্রহ করে ফাইলগুলো inspect ও fix করে verify_live_preview দিয়ে যাচাই করো:\n\n\`\`\`\n${errSummary}\n\`\`\``);
+                    }}
+                  />
+                )
               ) : previewDevice === 'mobile' ? (
                 <div className="w-[375px] max-w-full m-auto h-[700px] rounded-[36px] border-[8px] border-slate-700 bg-white shadow-2xl flex flex-col overflow-hidden relative shrink-0">
                   <div className="absolute top-0 left-1/2 -translate-x-1/2 w-28 h-4 bg-slate-700 rounded-b-xl z-30 flex items-center justify-center">
@@ -2253,316 +2365,47 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
           </div>
         )}
 
-        {/* --- TAB 3: ARTIFACTS VIEW --- */}
+        {/* --- TAB 3: ARTIFACTS VIEW (Google AI Studio File Explorer & Code Inspector) --- */}
         {activeCoderTab === 'artifacts' && (
-          <div className="flex-1 flex flex-col h-full bg-[#131314] overflow-hidden">
-            {/* Artifacts Header — M69: title is "Artifacts" below sm (the
-                full title is ~273px + a ~152px button vs 328px available
-                and wrapped to 2–4 lines inside the fixed 48px bar);
-                the ZIP button is icon-only below sm. */}
-            <div className="h-12 border-b border-slate-800 px-4 bg-[#18191d] flex items-center justify-between gap-2 flex-shrink-0">
-              <div className="flex items-center gap-2 min-w-0">
-                <FileCode className="w-4 h-4 text-sky-400 flex-shrink-0" />
-                <span className="text-xs font-bold uppercase tracking-wider text-slate-200 truncate sm:hidden">
-                  Artifacts
-                </span>
-                <span className="text-xs font-bold uppercase tracking-wider text-slate-200 truncate hidden sm:inline">
-                  Project Artifacts & Workspace Files
-                </span>
-              </div>
-              <button
-                onClick={handleDownloadZip}
-                className="inline-flex items-center gap-1.5 px-3 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-semibold transition-all shadow-sm flex-shrink-0"
-                title="Download Entire Project (ZIP)"
-                aria-label="Download Entire Project (ZIP)"
-              >
-                <FolderArchive className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Download All (ZIP)</span>
-              </button>
-            </div>
-
-            <div className="flex-1 flex flex-col md:flex-row overflow-hidden">
-              {/* File Tree Column */}
-              <div className="w-full md:w-64 border-b md:border-b-0 md:border-r border-slate-800 bg-[#17181c] p-3 overflow-y-auto space-y-1">
-                <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider px-2 block mb-2">
-                  Generated Files
-                </span>
-                {[
-                  ...modifiedFiles
-                    .filter((fp) => ![
-                      'projects/index.html',
-                      sessionIndexPath,
-                      'projects/manifest.webmanifest',
-                      'projects/sw.js',
-                      'server/skillsRegistry.ts',
-                      'server/websiteDeployer.ts',
-                      'server/apiOrchestrator.ts',
-                      'server/geminiService.ts',
-                      'server.ts',
-                    ].includes(fp))
-                    .map((fp) => ({
-                      path: fp,
-                      label: fp.split('/').pop() || fp,
-                      badge: 'Edited',
-                      desc: fp,
-                    })),
-                  // C-HIGH-1: the index.html tree entry is the
-                  // SESSION-scoped path, so opening / editing it targets
-                  // this session's site, not the shared projects/index.html.
-                  { path: sessionIndexPath, label: 'index.html', badge: 'HTML / PWA', desc: 'Main Web App' },
-                  { path: 'projects/manifest.webmanifest', label: 'manifest.webmanifest', badge: 'PWA', desc: 'App Manifest' },
-                  { path: 'projects/sw.js', label: 'sw.js', badge: 'Worker', desc: 'Offline Service Worker' },
-                  { path: 'server/skillsRegistry.ts', label: 'skillsRegistry.ts', badge: 'Skills', desc: '29 Coding Skills' },
-                  { path: 'server/websiteDeployer.ts', label: 'websiteDeployer.ts', badge: 'Deployer', desc: 'Deploy & System Prompt' },
-                  { path: 'server/apiOrchestrator.ts', label: 'apiOrchestrator.ts', badge: 'Server', desc: 'Multi-Key Engine' },
-                  { path: 'server/geminiService.ts', label: 'geminiService.ts', badge: 'Tools', desc: 'Coding Mode Toolset' },
-                  { path: 'server.ts', label: 'server.ts', badge: 'Express', desc: 'Full-Stack Server' },
-                ].map((file) => (
-                  <button
-                    key={file.path}
-                    onClick={() => { setSelectedArtifact(file.path); }}
-                    className={cn(
-                      "w-full text-left px-3 py-2 rounded-xl text-xs flex items-center justify-between transition-all",
-                      selectedArtifact === file.path 
-                        ? "bg-indigo-600/20 text-indigo-300 border border-indigo-500/30" 
-                        : "text-slate-300 hover:bg-slate-800/60"
-                    )}
-                  >
-                    <div className="truncate mr-2">
-                      <div className="font-mono font-medium truncate">{file.label}</div>
-                      <div className="text-[10px] text-slate-500">{file.desc}</div>
-                    </div>
-                    <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 font-mono flex-shrink-0">
-                      {file.badge}
-                    </span>
-                  </button>
-                ))}
-
-              {/* S1: Version checkpoints — one snapshot per build turn,
-                  newest first, 1-click restore. 360px-safe: full-width
-                  column on mobile, buttons wrap, labels truncate. */}
-              <div className="border-t border-slate-800 pt-3 mt-1">
-                <div className="flex items-center justify-between px-2 mb-2">
-                  <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
-                    <History className="w-3.5 h-3.5 text-amber-400" />
-                    ভার্সন
-                  </span>
-                  <button
-                    onClick={() => { if (currentSessionId) void loadVersions(currentSessionId); }}
-                    className="text-[10px] text-slate-400 hover:text-slate-200 flex items-center gap-1 cursor-pointer"
-                    title="ভার্সন তালিকা রিফ্রেশ করুন"
-                    aria-label="ভার্সন তালিকা রিফ্রেশ করুন"
-                  >
-                    <RefreshCw className="w-3 h-3" />
-                    <span>রিফ্রেশ</span>
-                  </button>
-                </div>
-                <p className="text-[10px] text-slate-500 px-2 mb-2 leading-relaxed">
-                  প্রতিটি টার্নের পর প্রজেক্টের একটি কপি সংরক্ষিত হয় (সর্বোচ্চ ২০টি)। যেকোনো ভার্সনে ফিরতে “ফেরান” চাপুন।
-                </p>
-                {versionNotice && (
-                  <p className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg px-2.5 py-1.5 mx-1 mb-2 break-words">
-                    {versionNotice}
-                  </p>
-                )}
-                {!currentSessionId ? (
-                  <p className="text-[11px] text-slate-500 px-2">এখনো কোনো প্রজেক্ট বানানো হয়নি।</p>
-                ) : versionsLoading && versions.length === 0 ? (
-                  <p className="text-[11px] text-slate-500 px-2">ভার্সন লোড হচ্ছে…</p>
-                ) : versions.length === 0 ? (
-                  <p className="text-[11px] text-slate-500 px-2">এখনো কোনো ভার্সন নেই — প্রথম বিল্ড শেষ হলে এখানে দেখা যাবে।</p>
-                ) : (
-                  <div className="space-y-1">
-                    {versions.map((v, idx) => (
-                      <div
-                        key={v.id}
-                        className="w-full px-2.5 py-2 rounded-xl bg-slate-800/40 border border-slate-800 flex items-center justify-between gap-2"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="text-xs font-semibold text-slate-200 truncate">
-                            ভার্সন {versions.length - idx}
-                            {idx === 0 && <span className="ml-1.5 text-[9px] px-1.5 py-0.5 rounded bg-emerald-600/20 text-emerald-300 font-bold">সর্বশেষ</span>}
-                          </div>
-                          <div className="text-[10px] text-slate-400 truncate" title={v.label}>{v.label}</div>
-                          <div className="text-[10px] text-slate-500">
-                            {new Date(v.createdAt).toLocaleString('bn-BD', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}
-                            {' · '}{v.files} ফাইল
-                          </div>
-                        </div>
-                        <button
-                          onClick={() => void handleRestoreVersion(v)}
-                          disabled={restoringVersionId !== null}
-                          className="flex-shrink-0 px-2.5 py-1.5 bg-amber-600 hover:bg-amber-500 disabled:bg-slate-700 disabled:text-slate-500 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer"
-                          title="এই ভার্সনে প্রজেক্ট ফিরিয়ে আনুন"
-                          aria-label="এই ভার্সনে প্রজেক্ট ফিরিয়ে আনুন"
-                        >
-                          <RotateCcw className="w-3 h-3" />
-                          <span>{restoringVersionId === v.id ? 'ফেরানো হচ্ছে…' : 'ফেরান'}</span>
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {/* Phase 6 (H2): checkpoint history — every Checkpoint save
-                  for this session, newest first, 1-click restore through
-                  the same path as the single checkpoint. Only real saves
-                  are listed; the empty state says so honestly. */}
-              <div className="border-t border-slate-800 pt-3 mt-1">
-                <div className="flex items-center justify-between px-2 mb-2">
-                  <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
-                    <Flag className="w-3.5 h-3.5 text-emerald-400" />
-                    চেকপয়েন্ট ইতিহাস
-                  </span>
-                  <button
-                    onClick={() => { if (currentSessionId) void loadCheckpointHistory(currentSessionId); }}
-                    className="text-[10px] text-slate-400 hover:text-slate-200 flex items-center gap-1 cursor-pointer"
-                    title="চেকপয়েন্ট ইতিহাস রিফ্রেশ করুন"
-                    aria-label="চেকপয়েন্ট ইতিহাস রিফ্রেশ করুন"
-                  >
-                    <RefreshCw className="w-3 h-3" />
-                    <span>রিফ্রেশ</span>
-                  </button>
-                </div>
-                <p className="text-[10px] text-slate-500 px-2 mb-2 leading-relaxed">
-                  চ্যাটে “Checkpoint” চাপলে প্রতিটি সংরক্ষণ এখানে জমা হয় (সর্বোচ্চ ১০টি)। যেকোনোটিতে ফিরতে “ফেরান” চাপুন।
-                </p>
-                {!currentSessionId ? (
-                  <p className="text-[11px] text-slate-500 px-2">এখনো কোনো প্রজেক্ট বানানো হয়নি।</p>
-                ) : checkpointHistoryLoading && checkpointHistory.length === 0 ? (
-                  <p className="text-[11px] text-slate-500 px-2">ইতিহাস লোড হচ্ছে…</p>
-                ) : checkpointHistory.length === 0 ? (
-                  <p className="text-[11px] text-slate-500 px-2">এখনো কোনো চেকপয়েন্ট সংরক্ষিত হয়নি — চ্যাটে কাজ করে “Checkpoint” বোতাম চাপুন।</p>
-                ) : (
-                  <div className="space-y-1">
-                    {checkpointHistory.map((entry) => (
-                      <div
-                        key={entry.key}
-                        className="w-full px-2.5 py-2 rounded-xl bg-slate-800/40 border border-slate-800 flex items-center justify-between gap-2"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="text-xs font-semibold text-slate-200 truncate" title={entry.label}>{entry.label}</div>
-                          <div className="text-[10px] text-slate-500">
-                            {new Date(entry.savedAt).toLocaleString('bn-BD', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}
-                            {' · '}{entry.messages.length} বার্তা
-                          </div>
-                        </div>
-                        <button
-                          onClick={() => { void handleRestoreHistoryEntry(entry); }}
-                          className="flex-shrink-0 px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer"
-                          title="এই চেকপয়েন্টে ফিরে যান (চ্যাট, HTML, ফাইল)"
-                          aria-label="এই চেকপয়েন্টে ফিরে যান (চ্যাট, HTML, ফাইল)"
-                        >
-                          <RotateCcw className="w-3 h-3" />
-                          <span>ফেরান</span>
-                        </button>
-                        <button
-                          onClick={() => { void handleDeleteHistoryEntry(entry); }}
-                          className="flex-shrink-0 p-1.5 text-slate-500 hover:text-rose-300 rounded-lg transition-colors cursor-pointer"
-                          title="এই চেকপয়েন্ট মুছুন"
-                          aria-label="এই চেকপয়েন্ট মুছুন"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-              </div>
-
-              {/* Code Inspection Column */}
-              <div className="flex-1 bg-[#0d1117] p-4 flex flex-col overflow-hidden">
-                {/* H30: path truncates (min-w-0) and the button group never
-                    shrinks — before, the 60-char session path (~432px)
-                    clipped Edit/Copy off the right edge at 360px. Below sm
-                    only the file name shows; the full path is in `title`
-                    and in the tree's desc line. */}
-                <div className="flex items-center justify-between gap-2 pb-3 mb-2 border-b border-slate-800 flex-shrink-0">
-                  <div className="flex items-center gap-2 text-xs font-mono text-slate-300 min-w-0">
-                    <FileCode className="w-4 h-4 text-sky-400 flex-shrink-0" />
-                    <span className="font-semibold truncate sm:hidden" title={selectedArtifact}>{selectedArtifact.split('/').pop()}</span>
-                    <span className="font-semibold truncate hidden sm:inline" title={selectedArtifact}>{selectedArtifact}</span>
-                  </div>
-                  <div className="flex items-center gap-2 flex-shrink-0">
-                    {/* Step 12 (P1): save status — saved / error, cleared on file switch or next edit */}
-                    {artifactSaveStatus === 'saved' && (
-                      <span className="text-xs text-emerald-400 flex items-center gap-1 flex-shrink-0">
-                        <Check className="w-3.5 h-3.5 flex-shrink-0" />
-                        {/* H30: text hidden below sm — the icon still signals
-                            saved; the words would push Save off-screen. */}
-                        <span className="hidden sm:inline">Saved — preview refreshed</span>
-                      </span>
-                    )}
-                    {artifactSaveStatus === 'error' && (
-                      <span className="text-xs text-rose-400 flex items-center gap-1 min-w-0" title={artifactSaveError || undefined}>
-                        <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0" />
-                        <span className="truncate max-w-[90px] sm:max-w-none">Save failed{artifactSaveError ? `: ${artifactSaveError}` : ''}</span>
-                      </span>
-                    )}
-                    {isEditingArtifact ? (
-                      <>
-                        <button
-                          onClick={() => { setIsEditingArtifact(false); }}
-                          className="px-3 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-medium transition-colors"
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          onClick={() => void handleSaveArtifact()}
-                          disabled={artifactSaveStatus === 'saving' || !artifactLoaded || editedArtifactContent === artifactContent}
-                          className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 disabled:text-slate-500 text-white rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors"
-                        >
-                          <Save className="w-3.5 h-3.5" />
-                          <span>{artifactSaveStatus === 'saving' ? 'Saving…' : 'Save'}</span>
-                        </button>
-                      </>
-                    ) : (
-                      <>
-                        {/* C-MED-5: Edit is disabled while the file is still
-                            loading or the read failed — there is no real
-                            content to edit yet. */}
-                        <button
-                          onClick={handleStartEditingArtifact}
-                          disabled={!artifactLoaded || artifactContent === 'Loading file...'}
-                          className="px-3 py-1 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed text-slate-200 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors"
-                          title={!artifactLoaded ? 'Waiting for the file to load…' : 'Edit this file'}
-                        >
-                          <Pencil className="w-3.5 h-3.5" />
-                          <span>Edit</span>
-                        </button>
-                        <button
-                          onClick={() => {
-                            const contentToCopy = artifactContent || currentSessionHtml || '';
-                            if (contentToCopy) void navigator.clipboard.writeText(contentToCopy);
-                            handleCopyCode();
-                          }}
-                          className="px-3 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors"
-                        >
-                          {copiedCode ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                          <span>{copiedCode ? 'Copied' : 'Copy'}</span>
-                        </button>
-                      </>
-                    )}
-                  </div>
-                </div>
-                {isEditingArtifact ? (
-                  <textarea
-                    value={editedArtifactContent}
-                    onChange={(e) => { setEditedArtifactContent(e.target.value); }}
-                    spellCheck={false}
-                    className="flex-1 whitespace-pre text-slate-300 font-mono text-xs leading-relaxed overflow-auto p-2 bg-[#090d16] rounded-xl border border-indigo-500/50 focus:outline-none focus:border-indigo-400 resize-none"
-                    aria-label={`Edit ${selectedArtifact}`}
-                  />
-                ) : (
-                  <pre className="flex-1 whitespace-pre-wrap break-all text-slate-300 font-mono text-xs leading-relaxed overflow-auto p-2 bg-[#090d16] rounded-xl border border-slate-800">
-                    {displayedArtifactContent}
-                  </pre>
-                )}
-              </div>
-            </div>
-          </div>
+          <ArtifactsExplorer
+            currentSessionId={currentSessionId}
+            selectedArtifact={selectedArtifact}
+            onSelectArtifact={(fp) => {
+              if (fp === selectedArtifact) {
+                setArtifactReloadTick((t) => t + 1);
+              } else {
+                setSelectedArtifact(fp);
+              }
+            }}
+            artifactContent={artifactContent}
+            artifactLoaded={artifactLoaded}
+            isEditingArtifact={isEditingArtifact}
+            onStartEditingArtifact={handleStartEditingArtifact}
+            onCancelEditingArtifact={() => { setIsEditingArtifact(false); }}
+            editedArtifactContent={editedArtifactContent}
+            onChangeEditedArtifactContent={setEditedArtifactContent}
+            onSaveArtifact={handleSaveArtifact}
+            artifactSaveStatus={artifactSaveStatus}
+            artifactSaveError={artifactSaveError}
+            copiedCode={copiedCode}
+            onCopyCode={handleCopyCode}
+            currentSessionHtml={currentSessionHtml}
+            modifiedFiles={modifiedFiles}
+            projectFilePaths={projectFiles?.filePaths ?? []}
+            isReactProject={Boolean(projectFiles?.isReactProject)}
+            onDownloadZip={handleDownloadZip}
+            versions={versions}
+            versionsLoading={versionsLoading}
+            restoringVersionId={restoringVersionId}
+            versionNotice={versionNotice}
+            onRefreshVersions={() => { if (currentSessionId) void loadVersions(currentSessionId); }}
+            onRestoreVersion={(v) => { void handleRestoreVersion(v); }}
+            checkpointHistory={checkpointHistory}
+            checkpointHistoryLoading={checkpointHistoryLoading}
+            onRefreshCheckpointHistory={() => { if (currentSessionId) void loadCheckpointHistory(currentSessionId); }}
+            onRestoreHistoryEntry={handleRestoreHistoryEntry}
+            onDeleteHistoryEntry={(entry) => { void handleDeleteHistoryEntry(entry); }}
+          />
         )}
 
         {activeCoderTab === 'browser' && (
@@ -2622,9 +2465,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             )}
           >
             <span>Preview</span>
-            {previewErrors.length > 0 ? (
+            {previewErrors.length > 0 || sandpackRuntimeError ? (
               <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" title="Runtime error detected" />
-            ) : currentSessionHtml ? (
+            ) : currentSessionHtml || projectFiles?.exists ? (
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
             ) : null}
           </button>

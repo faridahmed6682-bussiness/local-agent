@@ -1,0 +1,1166 @@
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import {
+  FileCode,
+  FileJson,
+  FileText,
+  Folder,
+  FolderOpen,
+  ChevronRight,
+  ChevronDown,
+  Search,
+  ChevronsLeft,
+  ChevronsRight,
+  FolderArchive,
+  Download,
+  Copy,
+  Check,
+  Pencil,
+  Save,
+  X,
+  AlertTriangle,
+  AlertCircle,
+  History,
+  Flag,
+  RotateCcw,
+  RefreshCw,
+  WrapText,
+  Code2,
+  Lock,
+  FileType,
+  Braces,
+} from 'lucide-react';
+import { cn } from '../lib/utils';
+import { getFileExtension, renderHighlightedLine } from '../lib/codeSyntax';
+import type { CheckpointHistoryEntry } from '../lib/db';
+
+export interface ExplorerProjectVersion {
+  id: string;
+  createdAt: number;
+  label: string;
+  files: number;
+  sizeBytes: number;
+}
+
+interface DirItem {
+  name: string;
+  type: 'directory' | 'file';
+  path: string;
+}
+
+interface ArtifactsExplorerProps {
+  currentSessionId: string | null;
+  selectedArtifact: string;
+  onSelectArtifact: (filePath: string) => void;
+  artifactContent: string | null;
+  artifactLoaded: boolean;
+  isEditingArtifact: boolean;
+  onStartEditingArtifact: () => void;
+  onCancelEditingArtifact: () => void;
+  editedArtifactContent: string;
+  onChangeEditedArtifactContent: (val: string) => void;
+  onSaveArtifact: () => Promise<void>;
+  artifactSaveStatus: 'idle' | 'saving' | 'saved' | 'error';
+  artifactSaveError: string | null;
+  copiedCode: boolean;
+  onCopyCode: () => void;
+  currentSessionHtml: string | null;
+  modifiedFiles: string[];
+  projectFilePaths: string[];
+  isReactProject: boolean;
+  onDownloadZip: () => void;
+  versions: ExplorerProjectVersion[];
+  versionsLoading: boolean;
+  restoringVersionId: string | null;
+  versionNotice: string | null;
+  onRefreshVersions: () => void;
+  onRestoreVersion: (v: ExplorerProjectVersion) => void;
+  checkpointHistory: CheckpointHistoryEntry[];
+  checkpointHistoryLoading: boolean;
+  onRefreshCheckpointHistory: () => void;
+  onRestoreHistoryEntry: (entry: CheckpointHistoryEntry) => void;
+  onDeleteHistoryEntry: (entry: CheckpointHistoryEntry) => void;
+}
+
+const HIDDEN_WORKSPACE_NAMES = new Set([
+  'node_modules',
+  '.git',
+  'dist',
+  'dist-server',
+  'data',
+  'coverage',
+  '.next',
+  '.cache',
+]);
+
+const PROTECTED_WRITE_PATHS = new Set([
+  'server.ts',
+  'vite.config.ts',
+  'tsconfig.json',
+  'package.json',
+  'package-lock.json',
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function normalizeRelPath(p: string): string {
+  return p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+}
+
+function sortDirItems(items: DirItem[]): DirItem[] {
+  return [...items]
+    .filter((item) => !HIDDEN_WORKSPACE_NAMES.has(item.name))
+    .sort((a, b) => {
+      if (a.type !== b.type) return a.type === 'directory' ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+}
+
+function FileIcon({ fileName, className }: { fileName: string; className?: string }) {
+  const ext = getFileExtension(fileName);
+  const lower = fileName.toLowerCase();
+
+  if (ext === 'json' || ext === 'webmanifest' || ext === 'jsonc') {
+    return <Braces className={cn('w-3.5 h-3.5 text-amber-400 shrink-0', className)} />;
+  }
+  if (ext === 'ts' || ext === 'tsx') {
+    return <FileCode className={cn('w-3.5 h-3.5 text-sky-400 shrink-0', className)} />;
+  }
+  if (ext === 'js' || ext === 'jsx' || ext === 'mjs' || ext === 'cjs') {
+    return <FileCode className={cn('w-3.5 h-3.5 text-yellow-400 shrink-0', className)} />;
+  }
+  if (ext === 'css' || ext === 'scss') {
+    return <FileType className={cn('w-3.5 h-3.5 text-pink-400 shrink-0', className)} />;
+  }
+  if (ext === 'html' || ext === 'htm') {
+    return <Code2 className={cn('w-3.5 h-3.5 text-orange-400 shrink-0', className)} />;
+  }
+  if (ext === 'md' || lower === 'license' || ext === 'txt' || ext === 'yaml' || ext === 'yml') {
+    return <FileText className={cn('w-3.5 h-3.5 text-slate-400 shrink-0', className)} />;
+  }
+  if (ext === 'lock') {
+    return <FileJson className={cn('w-3.5 h-3.5 text-slate-400 shrink-0', className)} />;
+  }
+  return <FileText className={cn('w-3.5 h-3.5 text-slate-400 shrink-0', className)} />;
+}
+
+export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
+  currentSessionId,
+  selectedArtifact,
+  onSelectArtifact,
+  artifactContent,
+  artifactLoaded,
+  isEditingArtifact,
+  onStartEditingArtifact,
+  onCancelEditingArtifact,
+  editedArtifactContent,
+  onChangeEditedArtifactContent,
+  onSaveArtifact,
+  artifactSaveStatus,
+  artifactSaveError,
+  copiedCode,
+  onCopyCode,
+  currentSessionHtml,
+  modifiedFiles,
+  projectFilePaths,
+  isReactProject,
+  onDownloadZip,
+  versions,
+  versionsLoading,
+  restoringVersionId,
+  versionNotice,
+  onRefreshVersions,
+  onRestoreVersion,
+  checkpointHistory,
+  checkpointHistoryLoading,
+  onRefreshCheckpointHistory,
+  onRestoreHistoryEntry,
+  onDeleteHistoryEntry,
+}) => {
+  const [subView, setSubView] = useState<'code' | 'history'>('code');
+  const [explorerOpen, setExplorerOpen] = useState(true);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [globMatches, setGlobMatches] = useState<string[] | null>(null);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [wordWrap, setWordWrap] = useState(false);
+
+  const [dirCache, setDirCache] = useState<Record<string, DirItem[] | undefined>>({});
+  const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean | undefined>>({});
+  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean | undefined>>({ '.': true });
+  const [treeError, setTreeError] = useState<string | null>(null);
+
+  const [openTabs, setOpenTabs] = useState<string[]>(() => [selectedArtifact]);
+
+  const gutterRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  const modifiedSet = useMemo(() => {
+    const s = new Set<string>();
+    for (const f of modifiedFiles) s.add(normalizeRelPath(f));
+    return s;
+  }, [modifiedFiles]);
+
+  const sessionFiles = useMemo(() => {
+    const merged = Array.from(
+      new Set([
+        ...projectFilePaths.map(normalizeRelPath),
+        ...modifiedFiles.map(normalizeRelPath),
+      ])
+    );
+    return merged.filter((fp) => fp.length > 0).sort((a, b) => a.localeCompare(b));
+  }, [projectFilePaths, modifiedFiles]);
+
+  // Keep selectedArtifact inside openTabs when changed externally
+  useEffect(() => {
+    if (!selectedArtifact) return;
+    const normalized = normalizeRelPath(selectedArtifact);
+    setOpenTabs((prev) => {
+      if (prev.includes(normalized)) return prev;
+      return [...prev.slice(-7), normalized];
+    });
+  }, [selectedArtifact]);
+
+  const fetchDir = useCallback(async (dirPath: string, force = false) => {
+    const key = dirPath === '' ? '.' : normalizeRelPath(dirPath) || '.';
+    if (!force && key in dirCache) return;
+    setLoadingDirs((prev) => ({ ...prev, [key]: true }));
+    if (key === '.') setTreeError(null);
+    try {
+      const res = await fetch('/api/tools/list-dir', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dirPath: key }),
+      });
+      const data: unknown = await res.json();
+      if (!res.ok || !isRecord(data) || !Array.isArray(data.items)) {
+        if (key === '.') setTreeError('Failed to load workspace files');
+        return;
+      }
+      const parsed: DirItem[] = [];
+      for (const rawItem of data.items) {
+        if (!isRecord(rawItem)) continue;
+        if (
+          typeof rawItem.name === 'string' &&
+          (rawItem.type === 'directory' || rawItem.type === 'file') &&
+          typeof rawItem.path === 'string'
+        ) {
+          parsed.push({
+            name: rawItem.name,
+            type: rawItem.type,
+            path: normalizeRelPath(rawItem.path),
+          });
+        }
+      }
+      setDirCache((prev) => ({ ...prev, [key]: sortDirItems(parsed) }));
+    } catch {
+      if (key === '.') setTreeError('Failed to load workspace files');
+    } finally {
+      setLoadingDirs((prev) => ({ ...prev, [key]: false }));
+    }
+  }, [dirCache]);
+
+  // Initial load of root directory
+  useEffect(() => {
+    void fetchDir('.');
+  }, [fetchDir]);
+
+  // Auto-expand active session's project folder if present
+  useEffect(() => {
+    if (!currentSessionId || sessionFiles.length === 0) return;
+    const sessionDir = `projects/${currentSessionId}`;
+    setExpandedDirs((prev) => {
+      if (prev.projects && prev[sessionDir]) return prev;
+      return { ...prev, projects: true, [sessionDir]: true };
+    });
+    void fetchDir('projects');
+    void fetchDir(sessionDir);
+  }, [currentSessionId, sessionFiles.length, fetchDir]);
+
+  // Debounced workspace file search via /api/tools/glob
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (!searchOpen || !q) {
+      setGlobMatches(null);
+      setSearchLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setSearchLoading(true);
+    const timer = setTimeout(() => {
+      const safePattern = `*${q.replace(/[*?\\]/g, '')}*`;
+      fetch('/api/tools/glob', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pattern: safePattern }),
+      })
+        .then((res) => res.json())
+        .then((data: unknown) => {
+          if (cancelled) return;
+          const files = isRecord(data) && Array.isArray(data.files)
+            ? data.files
+                .filter((f): f is string => typeof f === 'string')
+                .map(normalizeRelPath)
+                .filter((f) => {
+                  const segs = f.split('/');
+                  return !segs.some((s) => HIDDEN_WORKSPACE_NAMES.has(s));
+                })
+            : [];
+          const combined = Array.from(
+            new Set([
+              ...sessionFiles.filter((f) => f.toLowerCase().includes(q.toLowerCase())),
+              ...files,
+            ])
+          ).slice(0, 60);
+          setGlobMatches(combined);
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setGlobMatches(
+              sessionFiles.filter((f) => f.toLowerCase().includes(q.toLowerCase()))
+            );
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setSearchLoading(false);
+        });
+    }, 220);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [searchOpen, searchQuery, sessionFiles]);
+
+  const handleToggleDir = (dirPath: string) => {
+    const isExpanded = expandedDirs[dirPath] === true;
+    setExpandedDirs((prev) => ({ ...prev, [dirPath]: !isExpanded }));
+    if (!isExpanded) {
+      void fetchDir(dirPath);
+    }
+  };
+
+  const handleOpenFile = (filePath: string) => {
+    const normalized = normalizeRelPath(filePath);
+    setSubView('code');
+    onSelectArtifact(normalized);
+  };
+
+  const handleCloseTab = (e: React.MouseEvent, tabPath: string) => {
+    e.stopPropagation();
+    if (openTabs.length <= 1) return;
+    const idx = openTabs.indexOf(tabPath);
+    const nextTabs = openTabs.filter((t) => t !== tabPath);
+    setOpenTabs(nextTabs);
+    if (normalizeRelPath(selectedArtifact) === tabPath) {
+      const nextTarget = nextTabs[Math.max(0, idx - 1)] || nextTabs[0];
+      if (nextTarget) onSelectArtifact(nextTarget);
+    }
+  };
+
+  const handleRefreshAll = () => {
+    const dirsToRefresh = Object.keys(expandedDirs).filter((k) => expandedDirs[k]);
+    if (!dirsToRefresh.includes('.')) dirsToRefresh.unshift('.');
+    for (const d of dirsToRefresh) {
+      void fetchDir(d, true);
+    }
+    onSelectArtifact(selectedArtifact);
+  };
+
+  const handleDownloadCurrentFile = () => {
+    const content = artifactContent ?? currentSessionHtml ?? '';
+    if (!content) return;
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = selectedArtifact.split('/').pop() || 'file.txt';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    setExportMenuOpen(false);
+  };
+
+  const normalizedSelected = normalizeRelPath(selectedArtifact);
+  const selectedFileName = normalizedSelected.split('/').pop() || normalizedSelected;
+  const selectedExt = getFileExtension(normalizedSelected);
+  const isProtectedWritePath = PROTECTED_WRITE_PATHS.has(normalizedSelected);
+
+  const displayText =
+    artifactContent !== null
+      ? artifactContent
+      : normalizedSelected.endsWith('index.html') && currentSessionHtml
+        ? currentSessionHtml
+        : `// ${normalizedSelected}\n// Select a file from the File explorer to inspect code`;
+
+  const codeLines = useMemo(() => {
+    const split = displayText.split('\n');
+    return split.length > 0 ? split : [''];
+  }, [displayText]);
+
+  const editLinesCount = useMemo(() => {
+    const count = editedArtifactContent.split('\n').length;
+    return Math.max(1, count);
+  }, [editedArtifactContent]);
+
+  const renderTreeNodes = (dirPath: string, depth: number): React.ReactNode => {
+    const items = dirCache[dirPath];
+    const isLoading = loadingDirs[dirPath] === true;
+
+    if (isLoading && !items) {
+      return (
+        <div
+          className="py-1 text-[11px] text-slate-500 font-mono"
+          style={{ paddingLeft: `${String(depth * 14 + 24)}px` }}
+        >
+          Loading…
+        </div>
+      );
+    }
+    if (!items || items.length === 0) {
+      return depth > 0 ? (
+        <div
+          className="py-1 text-[11px] text-slate-600 italic"
+          style={{ paddingLeft: `${String(depth * 14 + 24)}px` }}
+        >
+          Empty
+        </div>
+      ) : null;
+    }
+
+    return items.map((item) => {
+      if (item.type === 'directory') {
+        const isOpen = expandedDirs[item.path] === true;
+        return (
+          <div key={item.path}>
+            <button
+              type="button"
+              onClick={() => { handleToggleDir(item.path); }}
+              className="w-full flex items-center gap-1.5 py-1.5 pr-2 text-left text-[12px] text-[#e3e3e3] hover:bg-[#23252a] rounded-md transition-colors cursor-pointer"
+              style={{ paddingLeft: `${String(depth * 14 + 8)}px` }}
+            >
+              {isOpen ? (
+                <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              )}
+              {isOpen ? (
+                <FolderOpen className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              ) : (
+                <Folder className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              )}
+              <span className="truncate font-normal">{item.name}</span>
+            </button>
+            {isOpen && <div>{renderTreeNodes(item.path, depth + 1)}</div>}
+          </div>
+        );
+      }
+
+      const isActive = normalizedSelected === item.path;
+      const isModified = modifiedSet.has(item.path);
+      return (
+        <button
+          key={item.path}
+          type="button"
+          onClick={() => { handleOpenFile(item.path); }}
+          title={item.path}
+          className={cn(
+            'w-full flex items-center justify-between gap-1.5 py-1.5 pr-2 text-left text-[12px] rounded-md transition-colors cursor-pointer',
+            isActive
+              ? 'bg-[#2c2f36] text-white font-medium'
+              : 'text-[#c4c7c5] hover:bg-[#23252a] hover:text-white'
+          )}
+          style={{ paddingLeft: `${String(depth * 14 + 20)}px` }}
+        >
+          <span className="flex items-center gap-1.5 min-w-0">
+            {isModified ? (
+              <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            ) : (
+              <FileIcon fileName={item.name} />
+            )}
+            <span className={cn('truncate', isModified && !isActive && 'text-amber-200')}>
+              {item.name}
+            </span>
+          </span>
+        </button>
+      );
+    });
+  };
+
+  return (
+    <div className="flex-1 flex flex-col h-full bg-[#18191b] overflow-hidden text-slate-200">
+      {/* Top IDE Bar matching Google AI Studio Code View */}
+      <div className="h-11 border-b border-[#2a2b30] px-3 sm:px-4 bg-[#18191b] flex items-center justify-between gap-2 flex-shrink-0">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <div className="flex items-center bg-[#111214] p-0.5 rounded-lg border border-[#2a2b30]">
+            <button
+              type="button"
+              onClick={() => { setSubView('code'); }}
+              className={cn(
+                'flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0',
+                subView === 'code'
+                  ? 'bg-[#2b2d33] text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              )}
+            >
+              <Code2 className="w-3.5 h-3.5" />
+              <span>Code</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => { setSubView('history'); }}
+              className={cn(
+                'flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0',
+                subView === 'history'
+                  ? 'bg-[#2b2d33] text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              )}
+            >
+              <History className="w-3.5 h-3.5" />
+              <span>History</span>
+              {(versions.length + checkpointHistory.length) > 0 && (
+                <span className="text-[11px] text-slate-400 tabular-nums">
+                  · {versions.length + checkpointHistory.length}
+                </span>
+              )}
+            </button>
+          </div>
+          {isReactProject && (
+            <span className="hidden md:inline text-xs text-slate-400 whitespace-nowrap truncate">
+              · React + TypeScript
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5 relative shrink-0">
+          <button
+            type="button"
+            onClick={handleRefreshAll}
+            className="p-1.5 text-slate-400 hover:text-white hover:bg-[#26282d] rounded-lg transition-colors cursor-pointer"
+            title="Refresh workspace files"
+            aria-label="Refresh workspace files"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => { setExportMenuOpen((v) => !v); }}
+            aria-expanded={exportMenuOpen}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-200 hover:bg-[#26282d] border border-[#2a2b30] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <span>Export</span>
+            <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+          </button>
+
+          {exportMenuOpen && (
+            <>
+              <button
+                type="button"
+                aria-label="Close export menu"
+                onClick={() => { setExportMenuOpen(false); }}
+                className="fixed inset-0 z-40 cursor-default"
+              />
+              <div className="absolute right-0 top-full mt-1.5 w-52 bg-[#1f2024] border border-[#32343a] rounded-xl p-1.5 shadow-2xl z-50">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExportMenuOpen(false);
+                    onDownloadZip();
+                  }}
+                  className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs text-slate-200 hover:bg-[#2c2f36] text-left cursor-pointer"
+                >
+                  <FolderArchive className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                  <span>Download All (ZIP)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadCurrentFile}
+                  className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs text-slate-200 hover:bg-[#2c2f36] text-left cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span className="truncate">Download {selectedFileName}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const contentToCopy = artifactContent ?? currentSessionHtml ?? '';
+                    if (contentToCopy) void navigator.clipboard.writeText(contentToCopy);
+                    onCopyCode();
+                    setExportMenuOpen(false);
+                  }}
+                  className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs text-slate-200 hover:bg-[#2c2f36] text-left cursor-pointer"
+                >
+                  {copiedCode ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  )}
+                  <span>{copiedCode ? 'Copied Code' : 'Copy Current File'}</span>
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Main Content Area */}
+      {subView === 'code' ? (
+        <div className="flex-1 flex min-h-0 overflow-hidden">
+          {/* Left Column: File Explorer (collapsible, works cleanly on mobile & desktop) */}
+          {explorerOpen && (
+            <aside className="w-[44%] min-w-[148px] max-w-[230px] sm:w-64 sm:max-w-none lg:w-72 border-r border-[#2a2b30] bg-[#18191b] flex flex-col min-h-0 flex-shrink-0">
+              {/* File explorer header matching screenshot */}
+              <div className="h-10 px-3 flex items-center justify-between border-b border-[#24252a] flex-shrink-0">
+                <span className="text-xs font-medium text-[#e3e3e3] truncate">
+                  File explorer
+                </span>
+                <div className="flex items-center gap-0.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchOpen((v) => {
+                        if (v) setSearchQuery('');
+                        return !v;
+                      });
+                    }}
+                    aria-pressed={searchOpen}
+                    className={cn(
+                      'p-1.5 rounded-md transition-colors cursor-pointer',
+                      searchOpen
+                        ? 'bg-[#2b2d33] text-white'
+                        : 'text-slate-400 hover:text-white hover:bg-[#24252a]'
+                    )}
+                    title="Search files"
+                    aria-label="Search files"
+                  >
+                    <Search className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setExplorerOpen(false); }}
+                    className="p-1.5 rounded-md text-slate-400 hover:text-white hover:bg-[#24252a] transition-colors cursor-pointer"
+                    title="Collapse file explorer"
+                    aria-label="Collapse file explorer"
+                  >
+                    <ChevronsLeft className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Search input */}
+              {searchOpen && (
+                <div className="p-2 border-b border-[#24252a] flex-shrink-0">
+                  <div className="flex items-center gap-1.5 bg-[#111214] border border-[#2f3137] rounded-lg px-2 py-1">
+                    <Search className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                    <input
+                      type="text"
+                      value={searchQuery}
+                      onChange={(e) => { setSearchQuery(e.target.value); }}
+                      placeholder="Filter files…"
+                      autoFocus
+                      className="w-full bg-transparent text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none min-w-0"
+                    />
+                    {searchQuery && (
+                      <button
+                        type="button"
+                        onClick={() => { setSearchQuery(''); }}
+                        className="text-slate-500 hover:text-slate-200 cursor-pointer"
+                        aria-label="Clear search"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Explorer scrollable tree */}
+              <div className="flex-1 overflow-y-auto px-1.5 py-2 space-y-0.5">
+                {searchOpen && searchQuery.trim() ? (
+                  searchLoading ? (
+                    <p className="px-2 py-2 text-xs text-slate-500">Searching…</p>
+                  ) : !globMatches || globMatches.length === 0 ? (
+                    <p className="px-2 py-2 text-xs text-slate-500">No matching files</p>
+                  ) : (
+                    globMatches.map((fp) => {
+                      const fileName = fp.split('/').pop() || fp;
+                      const isActive = normalizedSelected === fp;
+                      const isModified = modifiedSet.has(fp);
+                      return (
+                        <button
+                          key={fp}
+                          type="button"
+                          onClick={() => { handleOpenFile(fp); }}
+                          className={cn(
+                            'w-full text-left px-2 py-1.5 rounded-md transition-colors cursor-pointer',
+                            isActive
+                              ? 'bg-[#2c2f36] text-white'
+                              : 'text-[#c4c7c5] hover:bg-[#23252a]'
+                          )}
+                        >
+                          <div className="flex items-center gap-1.5 text-xs">
+                            {isModified ? (
+                              <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                            ) : (
+                              <FileIcon fileName={fileName} />
+                            )}
+                            <span className="truncate font-medium">{fileName}</span>
+                          </div>
+                          <div className="text-[10px] text-slate-500 truncate pl-5">{fp}</div>
+                        </button>
+                      );
+                    })
+                  )
+                ) : (
+                  <>
+                    {/* Active Session Generated Files Quick Jump */}
+                    {sessionFiles.length > 0 && (
+                      <div className="pb-2 mb-1.5 border-b border-[#24252a]">
+                        <div className="px-2 py-1 text-[11px] font-medium text-slate-400 flex items-center justify-between">
+                          <span className="truncate">Active build</span>
+                          <span className="text-[10px] text-slate-500 tabular-nums">
+                            {sessionFiles.length}
+                          </span>
+                        </div>
+                        {sessionFiles.slice(0, 12).map((fp) => {
+                          const fileName = fp.split('/').pop() || fp;
+                          const isActive = normalizedSelected === fp;
+                          const isModified = modifiedSet.has(fp);
+                          const shortLabel = currentSessionId && fp.startsWith(`projects/${currentSessionId}/`)
+                            ? fp.slice(`projects/${currentSessionId}/`.length)
+                            : fp;
+                          return (
+                            <button
+                              key={`session-${fp}`}
+                              type="button"
+                              onClick={() => { handleOpenFile(fp); }}
+                              title={fp}
+                              className={cn(
+                                'w-full flex items-center gap-1.5 px-2 py-1 rounded-md text-left text-[12px] transition-colors cursor-pointer',
+                                isActive
+                                  ? 'bg-[#2c2f36] text-white font-medium'
+                                  : 'text-[#c4c7c5] hover:bg-[#23252a] hover:text-white'
+                              )}
+                            >
+                              {isModified ? (
+                                <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                              ) : (
+                                <FileIcon fileName={fileName} />
+                              )}
+                              <span className="truncate">{shortLabel}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* Full Workspace File Tree */}
+                    {treeError ? (
+                      <div className="px-2 py-2 text-xs text-rose-400">{treeError}</div>
+                    ) : (
+                      renderTreeNodes('.', 0)
+                    )}
+                  </>
+                )}
+              </div>
+            </aside>
+          )}
+
+          {/* Right Column: File Tabs + Code Editor / Viewer */}
+          <section className="flex-1 min-w-0 flex flex-col bg-[#131314] overflow-hidden">
+            {/* Open File Tabs & Editor Controls */}
+            <div className="h-10 border-b border-[#24252a] bg-[#18191b] px-2 flex items-center justify-between gap-2 flex-shrink-0">
+              <div className="flex items-center gap-1 min-w-0 overflow-x-auto no-scrollbar">
+                {!explorerOpen && (
+                  <button
+                    type="button"
+                    onClick={() => { setExplorerOpen(true); }}
+                    className="p-1.5 rounded-md text-slate-400 hover:text-white hover:bg-[#24252a] transition-colors cursor-pointer shrink-0"
+                    title="Show file explorer"
+                    aria-label="Show file explorer"
+                  >
+                    <ChevronsRight className="w-4 h-4" />
+                  </button>
+                )}
+
+                {openTabs.map((tabPath) => {
+                  const tabName = tabPath.split('/').pop() || tabPath;
+                  const isActive = normalizedSelected === tabPath;
+                  return (
+                    <div
+                      key={tabPath}
+                      role="tab"
+                      aria-selected={isActive}
+                      onClick={() => { onSelectArtifact(tabPath); }}
+                      title={tabPath}
+                      className={cn(
+                        'group inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs cursor-pointer transition-colors whitespace-nowrap shrink-0',
+                        isActive
+                          ? 'bg-[#2b2d33] text-white font-medium'
+                          : 'text-slate-400 hover:text-slate-200 hover:bg-[#222428]'
+                      )}
+                    >
+                      <FileIcon fileName={tabName} />
+                      <span className="max-w-[140px] truncate">{tabName}</span>
+                      {openTabs.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={(e) => { handleCloseTab(e, tabPath); }}
+                          aria-label={`Close ${tabName}`}
+                          className="p-0.5 rounded-full text-slate-500 hover:text-white hover:bg-slate-700/60 cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Editor action controls */}
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => { setWordWrap((w) => !w); }}
+                  aria-pressed={wordWrap}
+                  className={cn(
+                    'p-1.5 rounded-md transition-colors cursor-pointer',
+                    wordWrap
+                      ? 'bg-[#2b2d33] text-white'
+                      : 'text-slate-400 hover:text-white hover:bg-[#24252a]'
+                  )}
+                  title={wordWrap ? 'Disable word wrap' : 'Enable word wrap'}
+                  aria-label="Toggle word wrap"
+                >
+                  <WrapText className="w-3.5 h-3.5" />
+                </button>
+
+                {isEditingArtifact ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={onCancelEditingArtifact}
+                      className="px-2.5 py-1 bg-[#26282d] hover:bg-[#32343b] text-slate-200 rounded-md text-xs font-medium transition-colors cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { void onSaveArtifact(); }}
+                      disabled={
+                        artifactSaveStatus === 'saving' ||
+                        !artifactLoaded ||
+                        editedArtifactContent === artifactContent
+                      }
+                      className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 disabled:text-slate-500 text-white rounded-md text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer"
+                    >
+                      <Save className="w-3 h-3" />
+                      <span>{artifactSaveStatus === 'saving' ? 'Saving…' : 'Save'}</span>
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    {isProtectedWritePath ? (
+                      <span
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] text-slate-500"
+                        title="Protected host configuration (read-only)"
+                      >
+                        <Lock className="w-3 h-3" />
+                        <span className="hidden sm:inline">Read-only</span>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={onStartEditingArtifact}
+                        disabled={!artifactLoaded || artifactContent === 'Loading file...'}
+                        className="px-2.5 py-1 bg-[#26282d] hover:bg-[#32343b] disabled:opacity-50 disabled:cursor-not-allowed text-slate-200 rounded-md text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer"
+                        title={!artifactLoaded ? 'Waiting for file to load…' : 'Edit file'}
+                      >
+                        <Pencil className="w-3 h-3" />
+                        <span className="hidden sm:inline">Edit</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const contentToCopy = artifactContent ?? currentSessionHtml ?? '';
+                        if (contentToCopy) void navigator.clipboard.writeText(contentToCopy);
+                        onCopyCode();
+                      }}
+                      className="p-1.5 bg-[#26282d] hover:bg-[#32343b] text-slate-200 rounded-md text-xs flex items-center gap-1 transition-colors cursor-pointer"
+                      title="Copy file contents"
+                      aria-label="Copy file contents"
+                    >
+                      {copiedCode ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-400" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* Subtle Path & Save Status Sub-bar */}
+            <div className="h-7 px-3 border-b border-[#202126] bg-[#151618] flex items-center justify-between gap-2 text-[11px] text-slate-400 flex-shrink-0">
+              <span className="font-mono truncate" title={normalizedSelected}>
+                {normalizedSelected.split('/').join(' / ')}
+              </span>
+              <div className="flex items-center gap-3 shrink-0">
+                {artifactSaveStatus === 'saved' && (
+                  <span className="text-emerald-400 flex items-center gap-1">
+                    <Check className="w-3 h-3" />
+                    <span>Saved</span>
+                  </span>
+                )}
+                {artifactSaveStatus === 'error' && (
+                  <span className="text-rose-400 flex items-center gap-1 truncate max-w-[180px]" title={artifactSaveError || undefined}>
+                    <AlertTriangle className="w-3 h-3 shrink-0" />
+                    <span className="truncate">{artifactSaveError || 'Save failed'}</span>
+                  </span>
+                )}
+                <span className="font-mono tabular-nums text-slate-500">
+                  {isEditingArtifact ? editLinesCount : codeLines.length} lines
+                </span>
+              </div>
+            </div>
+
+            {/* Code Canvas */}
+            {isEditingArtifact ? (
+              <div className="flex-1 flex min-h-0 overflow-hidden bg-[#18191b]">
+                <div
+                  ref={gutterRef}
+                  aria-hidden="true"
+                  className="w-10 sm:w-12 py-3 pr-2.5 text-right select-none font-mono text-xs leading-6 text-[#6e7681] bg-[#18191b] border-r border-[#24252a] overflow-hidden tabular-nums shrink-0"
+                >
+                  {Array.from({ length: editLinesCount }, (_, idx) => (
+                    <div key={idx}>{idx + 1}</div>
+                  ))}
+                </div>
+                <textarea
+                  ref={textareaRef}
+                  value={editedArtifactContent}
+                  onChange={(e) => { onChangeEditedArtifactContent(e.target.value); }}
+                  onScroll={(e) => {
+                    if (gutterRef.current) {
+                      gutterRef.current.scrollTop = e.currentTarget.scrollTop;
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Tab') {
+                      e.preventDefault();
+                      const el = e.currentTarget;
+                      const start = el.selectionStart;
+                      const end = el.selectionEnd;
+                      const next =
+                        editedArtifactContent.slice(0, start) +
+                        '  ' +
+                        editedArtifactContent.slice(end);
+                      onChangeEditedArtifactContent(next);
+                      requestAnimationFrame(() => {
+                        el.selectionStart = start + 2;
+                        el.selectionEnd = start + 2;
+                      });
+                    }
+                  }}
+                  spellCheck={false}
+                  aria-label={`Edit ${normalizedSelected}`}
+                  className={cn(
+                    'flex-1 py-3 px-3 bg-[#18191b] text-slate-200 font-mono text-xs leading-6 focus:outline-none resize-none overflow-auto',
+                    wordWrap ? 'whitespace-pre-wrap' : 'whitespace-pre'
+                  )}
+                />
+              </div>
+            ) : (
+              <div className="flex-1 overflow-auto bg-[#18191b] py-3 font-mono text-xs leading-6">
+                <div className={cn('min-w-full', wordWrap ? 'w-full' : 'w-max')}>
+                  {codeLines.map((line, idx) => {
+                    const useHighlight = idx < 2500 && line.length <= 600;
+                    return (
+                      <div
+                        key={idx}
+                        className="flex items-start px-2 hover:bg-[#1f2126]/60 transition-colors"
+                      >
+                        <span className="w-8 sm:w-11 shrink-0 select-none text-right pr-3 text-[#6e7681] tabular-nums">
+                          {idx + 1}
+                        </span>
+                        <span
+                          className={cn(
+                            'flex-1 min-w-0 pr-4',
+                            wordWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
+                          )}
+                        >
+                          {useHighlight ? renderHighlightedLine(line, selectedExt) : line}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </section>
+        </div>
+      ) : (
+        /* History View (Versions + Checkpoint History) */
+        <div className="flex-1 overflow-y-auto p-4 sm:p-6 bg-[#131314]">
+          <div className="max-w-5xl mx-auto grid grid-cols-1 lg:grid-cols-2 gap-6">
+            {/* Project Turn Versions */}
+            <div className="rounded-xl border border-[#2a2b30] bg-[#18191b] p-4 flex flex-col gap-3">
+              <div className="flex items-center justify-between pb-2 border-b border-[#24252a]">
+                <div className="flex items-center gap-2">
+                  <History className="w-4 h-4 text-amber-400" />
+                  <h3 className="text-xs font-semibold text-slate-200">ভার্সন ইতিহাস</h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={onRefreshVersions}
+                  className="text-xs text-slate-400 hover:text-white flex items-center gap-1 cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>রিফ্রেশ</span>
+                </button>
+              </div>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                প্রতিটি টার্নের পর প্রজেক্টের একটি কপি সংরক্ষিত হয় (সর্বোচ্চ ২০টি)। যেকোনো ভার্সনে ফিরতে “ফেরান” চাপুন।
+              </p>
+              {versionNotice && (
+                <p className="text-xs text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2">
+                  {versionNotice}
+                </p>
+              )}
+              {!currentSessionId ? (
+                <p className="text-xs text-slate-500">এখনো কোনো প্রজেক্ট বানানো হয়নি।</p>
+              ) : versionsLoading && versions.length === 0 ? (
+                <p className="text-xs text-slate-500">ভার্সন লোড হচ্ছে…</p>
+              ) : versions.length === 0 ? (
+                <p className="text-xs text-slate-500">
+                  এখনো কোনো ভার্সন নেই — প্রথম বিল্ড শেষ হলে এখানে দেখা যাবে।
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {versions.map((v, idx) => (
+                    <div
+                      key={v.id}
+                      className="px-3 py-2.5 rounded-lg bg-[#131314] border border-[#26282d] flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-semibold text-slate-200 truncate">
+                          ভার্সন {versions.length - idx}
+                          {idx === 0 && (
+                            <span className="ml-2 text-[11px] font-medium text-emerald-400">
+                              · সর্বশেষ
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-slate-400 truncate" title={v.label}>
+                          {v.label}
+                        </div>
+                        <div className="text-[11px] text-slate-500 tabular-nums">
+                          {new Date(v.createdAt).toLocaleString('bn-BD', {
+                            day: 'numeric',
+                            month: 'short',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                          {' · '}
+                          {v.files} ফাইল
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => { onRestoreVersion(v); }}
+                        disabled={restoringVersionId !== null}
+                        className="flex-shrink-0 px-3 py-1.5 bg-amber-600 hover:bg-amber-500 disabled:bg-slate-700 disabled:text-slate-500 text-white rounded-lg text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>{restoringVersionId === v.id ? 'ফেরানো হচ্ছে…' : 'ফেরান'}</span>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Checkpoint History */}
+            <div className="rounded-xl border border-[#2a2b30] bg-[#18191b] p-4 flex flex-col gap-3">
+              <div className="flex items-center justify-between pb-2 border-b border-[#24252a]">
+                <div className="flex items-center gap-2">
+                  <Flag className="w-4 h-4 text-emerald-400" />
+                  <h3 className="text-xs font-semibold text-slate-200">চেকপয়েন্ট ইতিহাস</h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={onRefreshCheckpointHistory}
+                  className="text-xs text-slate-400 hover:text-white flex items-center gap-1 cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>রিফ্রেশ</span>
+                </button>
+              </div>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                চ্যাটে “Checkpoint” চাপলে প্রতিটি সংরক্ষণ এখানে জমা হয় (সর্বোচ্চ ১০টি)। যেকোনোটিতে ফিরতে “ফেরান” চাপুন।
+              </p>
+              {!currentSessionId ? (
+                <p className="text-xs text-slate-500">এখনো কোনো প্রজেক্ট বানানো হয়নি।</p>
+              ) : checkpointHistoryLoading && checkpointHistory.length === 0 ? (
+                <p className="text-xs text-slate-500">ইতিহাস লোড হচ্ছে…</p>
+              ) : checkpointHistory.length === 0 ? (
+                <p className="text-xs text-slate-500">
+                  এখনো কোনো চেকপয়েন্ট সংরক্ষিত হয়নি — চ্যাটে কাজ করে “Checkpoint” বোতাম চাপুন।
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {checkpointHistory.map((entry) => (
+                    <div
+                      key={entry.key}
+                      className="px-3 py-2.5 rounded-lg bg-[#131314] border border-[#26282d] flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-semibold text-slate-200 truncate" title={entry.label}>
+                          {entry.label}
+                        </div>
+                        <div className="text-[11px] text-slate-500 tabular-nums">
+                          {new Date(entry.savedAt).toLocaleString('bn-BD', {
+                            day: 'numeric',
+                            month: 'short',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                          {' · '}
+                          {entry.messages.length} বার্তা
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => { onRestoreHistoryEntry(entry); }}
+                        className="flex-shrink-0 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>ফেরান</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { onDeleteHistoryEntry(entry); }}
+                        className="flex-shrink-0 p-1.5 text-slate-500 hover:text-rose-300 rounded-lg transition-colors cursor-pointer"
+                        title="এই চেকপয়েন্ট মুছুন"
+                        aria-label="এই চেকপয়েন্ট মুছুন"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

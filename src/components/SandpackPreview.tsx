@@ -1,0 +1,483 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  SandpackProvider,
+  SandpackLayout,
+  SandpackPreview as SandpackFrame,
+  SandpackCodeEditor,
+  SandpackFileExplorer,
+  SandpackConsole,
+  useSandpack,
+  useErrorMessage,
+} from '@codesandbox/sandpack-react';
+import { AlertTriangle, Bug, Terminal, X } from 'lucide-react';
+import { cn } from '../lib/utils';
+
+export interface SandpackPreviewProps {
+  files: Record<string, string>;
+  dependencies?: Record<string, string>;
+  entry?: string;
+  sessionKey: string;
+  refreshNonce?: number;
+  showCode?: boolean;
+  onSendFixPrompt?: (errorSummary: string) => void;
+  onRuntimeErrorChange?: (hasError: boolean) => void;
+}
+
+const ENTRY_CANDIDATES = [
+  '/src/main.tsx',
+  '/src/main.jsx',
+  '/src/index.tsx',
+  '/src/index.jsx',
+  '/index.tsx',
+  '/index.jsx',
+  '/main.tsx',
+  '/main.jsx',
+];
+
+const APP_CANDIDATES = [
+  '/src/App.tsx',
+  '/src/App.jsx',
+  '/App.tsx',
+  '/App.jsx',
+];
+
+const BUILD_ONLY_DEPS = new Set([
+  'vite',
+  '@vitejs/plugin-react',
+  '@vitejs/plugin-react-swc',
+  '@tailwindcss/vite',
+  '@tailwindcss/postcss',
+  'tailwindcss',
+  'autoprefixer',
+  'postcss',
+  'typescript',
+  'eslint',
+  'tsx',
+  'vite-plugin-pwa',
+  '@eslint/js',
+  'globals',
+  'typescript-eslint',
+]);
+
+function stripCssTailwindDirectives(css: string): string {
+  return css
+    .replace(/^\s*@import\s+["']tailwindcss["'];?\s*$/gm, '/* tailwindcss provided by Play CDN */')
+    .replace(/^\s*@tailwind\s+(?:base|components|utilities);?\s*$/gm, '');
+}
+
+function sanitizeTsForSandpack(code: string): string {
+  // Replace Vite-specific import.meta.env reads so the browser bundler does not fail on import.meta
+  return code.replace(
+    /\bimport\.meta\.env\b/g,
+    '((globalThis as { __NEXUS_ENV__?: Record<string, string | undefined> }).__NEXUS_ENV__ ?? {})'
+  );
+}
+
+function preparePublicHtml(rawHtml?: string): { html: string; hasTailwindCdn: boolean } {
+  const fallback = `<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Nexus React App</title>
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>`;
+
+  if (!rawHtml || !rawHtml.trim()) {
+    return { html: fallback, hasTailwindCdn: false };
+  }
+
+  let html = rawHtml
+    // Remove Vite module entry <script type="module" src="...main..."> so Sandpack injects its own bundle cleanly
+    .replace(/<script\b[^>]*\btype\s*=\s*["']module["'][^>]*\bsrc\s*=\s*["'][^"']*(?:main|index)\.(?:tsx|jsx|ts|js)["'][^>]*>\s*<\/script>/gi, '')
+    // Remove injected service worker registration if present inside Sandpack preview
+    .replace(/<script[^>]*>[\s\S]*?Nexus PWA Service Worker[\s\S]*?<\/script>/gi, '');
+
+  if (!/<div\s+[^>]*id\s*=\s*["']root["']/i.test(html)) {
+    if (html.includes('</body>')) {
+      html = html.replace('</body>', '  <div id="root"></div>\n</body>');
+    } else {
+      html += '\n<div id="root"></div>';
+    }
+  }
+
+  const hasTailwindCdn = /cdn\.tailwindcss\.com|@tailwindcss\/browser/i.test(html);
+  return { html, hasTailwindCdn };
+}
+
+interface PreparedSandpackConfig {
+  sandpackFiles: Record<string, { code: string; hidden?: boolean; active?: boolean }>;
+  entry: string;
+  dependencies: Record<string, string>;
+  visibleFiles: string[];
+  activeFile: string;
+  externalResources: string[];
+  signature: string;
+}
+
+function prepareSandpackConfig(
+  rawFiles: Record<string, string>,
+  rawDeps?: Record<string, string>,
+  rawEntry?: string,
+): PreparedSandpackConfig {
+  const normalized: Record<string, string> = {};
+  for (const [key, value] of Object.entries(rawFiles)) {
+    if (typeof value !== 'string') continue;
+    const withSlash = key.startsWith('/') ? key : `/${key}`;
+    normalized[withSlash] = value;
+  }
+
+  const sandpackFiles: Record<string, { code: string; hidden?: boolean; active?: boolean }> = {};
+  const userVisibleFiles: string[] = [];
+
+  for (const [filePath, code] of Object.entries(normalized)) {
+    // /index.html is adapted into /public/index.html for Sandpack's CRA-TS bundler
+    if (filePath === '/index.html' || filePath === '/package.json') continue;
+
+    let transformed = code;
+    if (/\.css$/i.test(filePath)) {
+      transformed = stripCssTailwindDirectives(code);
+    } else if (/\.(tsx|jsx|ts|js)$/i.test(filePath)) {
+      transformed = sanitizeTsForSandpack(code);
+    }
+
+    sandpackFiles[filePath] = { code: transformed };
+    if (!filePath.endsWith('.webmanifest') && filePath !== '/sw.js') {
+      userVisibleFiles.push(filePath);
+    }
+  }
+
+  // Resolve entry file
+  let entry = rawEntry && normalized[rawEntry]
+    ? rawEntry
+    : ENTRY_CANDIDATES.find((c) => c in normalized);
+
+  if (!entry) {
+    const appPath = APP_CANDIDATES.find((c) => c in normalized);
+    if (appPath) {
+      const importRel = `.${appPath.replace(/\.(tsx|jsx)$/i, '')}`;
+      const synthEntry = '/index.tsx';
+      sandpackFiles[synthEntry] = {
+        code: `import React from "react";
+import { createRoot } from "react-dom/client";
+import App from "${importRel}";
+
+const rootEl = document.getElementById("root");
+if (rootEl) {
+  createRoot(rootEl).render(
+    <React.StrictMode>
+      <App />
+    </React.StrictMode>
+  );
+}
+`,
+        hidden: true,
+      };
+      entry = synthEntry;
+    } else {
+      entry = '/index.tsx';
+      if (!('/index.tsx' in sandpackFiles)) {
+        sandpackFiles['/index.tsx'] = {
+          code: `import React from "react";
+import { createRoot } from "react-dom/client";
+
+const rootEl = document.getElementById("root");
+if (rootEl) {
+  createRoot(rootEl).render(<div className="p-6 text-slate-800">Ready</div>);
+}
+`,
+          hidden: true,
+        };
+      }
+    }
+  }
+
+  // Public HTML
+  const rawHtml = normalized['/public/index.html'] ?? normalized['/index.html'];
+  const { html, hasTailwindCdn } = preparePublicHtml(rawHtml);
+  sandpackFiles['/public/index.html'] = { code: html, hidden: !normalized['/public/index.html'] };
+
+  // Ensure clean tsconfig.json so modern JSX + relative TSX imports compile smoothly
+  if (!('/tsconfig.json' in sandpackFiles)) {
+    sandpackFiles['/tsconfig.json'] = {
+      code: JSON.stringify(
+        {
+          compilerOptions: {
+            target: 'ES2020',
+            jsx: 'react-jsx',
+            esModuleInterop: true,
+            allowJs: true,
+            moduleResolution: 'node',
+            strict: false,
+            skipLibCheck: true,
+          },
+        },
+        null,
+        2,
+      ),
+      hidden: true,
+    };
+  }
+
+  // Merge runtime dependencies
+  const dependencies: Record<string, string> = {
+    react: '^18.3.1',
+    'react-dom': '^18.3.1',
+  };
+  if (rawDeps) {
+    for (const [pkg, ver] of Object.entries(rawDeps)) {
+      if (typeof ver !== 'string' || !ver.trim()) continue;
+      if (BUILD_ONLY_DEPS.has(pkg) || pkg.startsWith('@types/')) continue;
+      dependencies[pkg] = ver;
+    }
+  }
+
+  // Include sanitized /package.json
+  sandpackFiles['/package.json'] = {
+    code: JSON.stringify(
+      {
+        name: 'nexus-react-app',
+        version: '1.0.0',
+        main: entry,
+        dependencies,
+      },
+      null,
+      2,
+    ),
+    hidden: !normalized['/package.json'],
+  };
+
+  if (normalized['/package.json'] && !userVisibleFiles.includes('/package.json')) {
+    userVisibleFiles.push('/package.json');
+  }
+
+  const preferredActive =
+    APP_CANDIDATES.find((c) => c in sandpackFiles) ??
+    (userVisibleFiles.length > 0 ? userVisibleFiles[0] : entry);
+
+  const visibleFiles = userVisibleFiles.length > 0 ? userVisibleFiles : [entry];
+  const externalResources = hasTailwindCdn ? [] : ['https://cdn.tailwindcss.com'];
+
+  const signature = Object.keys(normalized)
+    .sort()
+    .map((k) => `${k}:${String(normalized[k].length)}`)
+    .join('|');
+
+  return {
+    sandpackFiles,
+    entry,
+    dependencies,
+    visibleFiles,
+    activeFile: preferredActive,
+    externalResources,
+    signature,
+  };
+}
+
+interface SandpackInnerProps {
+  refreshNonce: number;
+  showCode: boolean;
+  onSendFixPrompt?: (errorSummary: string) => void;
+  onRuntimeErrorChange?: (hasError: boolean) => void;
+}
+
+const SandpackInner: React.FC<SandpackInnerProps> = ({
+  refreshNonce,
+  showCode,
+  onSendFixPrompt,
+  onRuntimeErrorChange,
+}) => {
+  const { sandpack, dispatch, listen } = useSandpack();
+  const bundlerError = useErrorMessage();
+  const [runtimeError, setRuntimeError] = useState<string | null>(null);
+  const [dismissedError, setDismissedError] = useState<string | null>(null);
+  const [showConsole, setShowConsole] = useState(false);
+  const lastRefreshRef = useRef(refreshNonce);
+
+  useEffect(() => {
+    if (lastRefreshRef.current !== refreshNonce) {
+      lastRefreshRef.current = refreshNonce;
+      setRuntimeError(null);
+      setDismissedError(null);
+      dispatch({ type: 'refresh' });
+    }
+  }, [refreshNonce, dispatch]);
+
+  useEffect(() => {
+    const unsubscribe = listen((msg) => {
+      if (msg.type === 'start') {
+        setRuntimeError(null);
+        setDismissedError(null);
+        return;
+      }
+      if (msg.type === 'action' && msg.action === 'show-error') {
+        const messageText =
+          typeof msg.message === 'string' && msg.message.trim()
+            ? msg.message.trim()
+            : typeof msg.title === 'string' && msg.title.trim()
+              ? msg.title.trim()
+              : null;
+        if (messageText) {
+          setRuntimeError(messageText);
+        }
+      }
+    });
+    return unsubscribe;
+  }, [listen]);
+
+  const rawError = bundlerError || runtimeError || (sandpack.error ? sandpack.error.message : null);
+  const activeError = rawError && rawError !== dismissedError ? rawError : null;
+
+  useEffect(() => {
+    onRuntimeErrorChange?.(Boolean(activeError));
+  }, [activeError, onRuntimeErrorChange]);
+
+  return (
+    <div className="flex flex-col flex-1 h-full w-full min-h-0 bg-[#131314]">
+      {activeError && (
+        <div className="bg-rose-950/90 border-b border-rose-500/40 px-3.5 py-2 flex items-center justify-between gap-3 flex-shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-rose-400 flex-shrink-0" />
+            <div className="text-xs text-rose-200 truncate">
+              <span className="font-semibold text-rose-300">Sandpack Error · </span>
+              <span className="font-mono">{activeError}</span>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 flex-shrink-0">
+            {onSendFixPrompt && (
+              <button
+                type="button"
+                onClick={() => { onSendFixPrompt(activeError); }}
+                className="px-2.5 py-1 rounded-lg bg-rose-500 hover:bg-rose-400 text-white text-[11px] font-semibold flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Bug className="w-3 h-3" />
+                <span>Fix with Nexus</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => { setDismissedError(rawError); }}
+              className="p-1 text-rose-300 hover:text-white rounded-md cursor-pointer"
+              title="Dismiss error"
+              aria-label="Dismiss error"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div
+        className={cn(
+          'flex-1 min-h-0 flex flex-col overflow-hidden',
+          '[&_.sp-wrapper]:h-full [&_.sp-wrapper]:flex [&_.sp-wrapper]:flex-col',
+          '[&_.sp-layout]:h-full [&_.sp-layout]:flex-1 [&_.sp-layout]:!border-0 [&_.sp-layout]:!rounded-none',
+          '[&_.sp-stack]:h-full [&_.sp-preview-container]:h-full [&_.sp-preview-iframe]:h-full'
+        )}
+      >
+        <SandpackLayout className="flex-1 min-h-0 h-full w-full !border-0 !rounded-none">
+          {showCode && (
+            <>
+              <SandpackFileExplorer className="hidden md:block max-w-[210px] border-r border-slate-800" />
+              <SandpackCodeEditor
+                showTabs
+                showLineNumbers
+                showInlineErrors
+                wrapContent
+                className="flex-1 min-w-0 h-full"
+              />
+            </>
+          )}
+          <SandpackFrame
+            showOpenInCodeSandbox={false}
+            showRefreshButton={false}
+            showSandpackErrorOverlay
+            className="flex-1 min-w-0 h-full bg-white"
+          />
+        </SandpackLayout>
+      </div>
+
+      {showConsole && (
+        <div className="h-44 border-t border-slate-800 bg-[#131314] flex-shrink-0 overflow-hidden [&_.sp-console]:h-full">
+          <SandpackConsole showHeader={false} showSyntaxError resetOnPreviewRestart />
+        </div>
+      )}
+
+      <div className="h-8 border-t border-slate-800/80 bg-[#18191d] px-3 flex items-center justify-between text-[11px] text-slate-400 flex-shrink-0">
+        <span className="truncate font-mono">
+          {sandpack.status === 'running'
+            ? 'In-Browser React Bundler · Ready'
+            : sandpack.status === 'timeout'
+              ? 'Bundler timed out — click Reload'
+              : 'Compiling TypeScript & React in browser…'}
+        </span>
+        <button
+          type="button"
+          onClick={() => { setShowConsole((v) => !v); }}
+          className={cn(
+            'inline-flex items-center gap-1 px-2 py-0.5 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0',
+            showConsole ? 'bg-slate-700 text-white' : 'text-slate-400 hover:text-slate-200'
+          )}
+          aria-expanded={showConsole}
+        >
+          <Terminal className="w-3 h-3" />
+          <span>Console</span>
+        </button>
+      </div>
+    </div>
+  );
+};
+
+export const SandpackPreview: React.FC<SandpackPreviewProps> = ({
+  files,
+  dependencies,
+  entry,
+  sessionKey,
+  refreshNonce = 0,
+  showCode = false,
+  onSendFixPrompt,
+  onRuntimeErrorChange,
+}) => {
+  const prepared = useMemo(
+    () => prepareSandpackConfig(files, dependencies, entry),
+    [files, dependencies, entry]
+  );
+
+  // Remount provider cleanly when session or file structure changes meaningfully
+  const providerKey = `${sessionKey}:${prepared.entry}:${String(Object.keys(prepared.sandpackFiles).length)}`;
+
+  return (
+    <div className="flex-1 flex flex-col h-full w-full min-h-0 bg-[#131314] overflow-hidden">
+      <SandpackProvider
+        key={providerKey}
+        template="react-ts"
+        theme="dark"
+        files={prepared.sandpackFiles}
+        customSetup={{
+          entry: prepared.entry,
+          dependencies: prepared.dependencies,
+        }}
+        options={{
+          visibleFiles: prepared.visibleFiles,
+          activeFile: prepared.activeFile,
+          externalResources: prepared.externalResources,
+          autorun: true,
+          autoReload: true,
+          recompileMode: 'delayed',
+          recompileDelay: 350,
+        }}
+        className="flex-1 flex flex-col h-full w-full min-h-0"
+      >
+        <SandpackInner
+          refreshNonce={refreshNonce}
+          showCode={showCode}
+          onSendFixPrompt={onSendFixPrompt}
+          onRuntimeErrorChange={onRuntimeErrorChange}
+        />
+      </SandpackProvider>
+    </div>
+  );
+};

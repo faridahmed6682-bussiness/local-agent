@@ -2415,6 +2415,168 @@ async function startServer() {
     }
   }));
 
+  // In-browser Sandpack Runtime & Multi-File Project Inspector — GET /api/projects/:id/files
+  // Returns sanitized text files under projects/<id>/ (keyed as "/src/App.tsx", etc.),
+  // plus parsed runtime dependencies and React project detection, bounded so the 512 MB
+  // Render instance stays safe. Enforces the exact same ownership, path confinement,
+  // and secret-file denial rules as /api/projects/:id/download.
+  app.get('/api/projects/:id/files', toAsyncHandler(async (req, res) => {
+    try {
+      const rawId = req.params.id || '';
+      if (!rawId || rawId.includes('/') || rawId.includes('\\') || rawId.includes('..')) {
+        return res.status(400).json({ error: 'Invalid project id.' });
+      }
+      if (!ownerMatches(getSessionOwner(rawId) ?? 'legacy', ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ error: 'This project belongs to another browser.' });
+      }
+      const projectsDir = path.resolve(process.cwd(), 'projects');
+      const projectDir = path.resolve(projectsDir, rawId);
+      if (!isPathInside(projectsDir, projectDir)) {
+        return res.status(400).json({ error: 'Invalid project id.' });
+      }
+
+      let dirStat;
+      try {
+        dirStat = await fs.stat(projectDir);
+      } catch {
+        return res.json({
+          exists: false,
+          isReactProject: false,
+          template: 'static',
+          dependencies: {},
+          files: {},
+          filePaths: [],
+        });
+      }
+      if (!dirStat.isDirectory()) {
+        return res.json({
+          exists: false,
+          isReactProject: false,
+          template: 'static',
+          dependencies: {},
+          files: {},
+          filePaths: [],
+        });
+      }
+
+      const IGNORED_DIRS = new Set(['node_modules', 'dist', '.git', '.next', 'build']);
+      const BINARY_EXTS = new Set([
+        '.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.ico',
+        '.woff', '.woff2', '.ttf', '.eot', '.otf',
+        '.mp3', '.mp4', '.wav', '.ogg', '.webm', '.zip', '.pdf',
+      ]);
+      const MAX_FILES = 80;
+      const MAX_FILE_BYTES = 256 * 1024;
+      const MAX_TOTAL_BYTES = 1.5 * 1024 * 1024;
+
+      const files: Record<string, string> = {};
+      const filePaths: string[] = [];
+      let totalBytes = 0;
+      let truncated = false;
+
+      const walk = async (dir: string, relPrefix: string): Promise<void> => {
+        if (filePaths.length >= MAX_FILES || totalBytes >= MAX_TOTAL_BYTES) {
+          truncated = true;
+          return;
+        }
+        const entries = await fs.readdir(dir, { withFileTypes: true });
+        entries.sort((a, b) => a.name.localeCompare(b.name));
+        for (const entry of entries) {
+          if (filePaths.length >= MAX_FILES || totalBytes >= MAX_TOTAL_BYTES) {
+            truncated = true;
+            break;
+          }
+          if (entry.name.startsWith('.')) continue;
+          if (entry.isDirectory() && IGNORED_DIRS.has(entry.name)) continue;
+          const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+          if (isForbiddenProjectFile(rel) || isForbiddenToolFile(rel)) continue;
+          const full = path.join(dir, entry.name);
+          if (!isPathInside(projectDir, full)) continue;
+
+          if (entry.isDirectory()) {
+            await walk(full, rel);
+          } else if (entry.isFile()) {
+            const ext = path.extname(entry.name).toLowerCase();
+            if (BINARY_EXTS.has(ext) || entry.name === 'nexus-project.zip') continue;
+            try {
+              const st = await fs.stat(full);
+              if (st.size > MAX_FILE_BYTES || totalBytes + st.size > MAX_TOTAL_BYTES) {
+                truncated = true;
+                continue;
+              }
+              const content = await fs.readFile(full, 'utf-8');
+              const sandpackKey = `/${rel}`;
+              files[sandpackKey] = content;
+              filePaths.push(`projects/${rawId}/${rel}`);
+              totalBytes += Buffer.byteLength(content, 'utf-8');
+            } catch { /* skip unreadable file */ }
+          }
+        }
+      };
+
+      await walk(projectDir, '');
+
+      const fileKeys = Object.keys(files);
+      const hasTsxOrJsx = fileKeys.some((k) => /\.(tsx|jsx)$/i.test(k));
+
+      const BUILD_ONLY_PKGS = new Set([
+        'vite', '@vitejs/plugin-react', '@vitejs/plugin-react-swc',
+        '@tailwindcss/vite', '@tailwindcss/postcss', 'tailwindcss',
+        'autoprefixer', 'postcss', 'typescript', 'eslint', 'tsx',
+        'vite-plugin-pwa', '@eslint/js', 'globals', 'typescript-eslint',
+      ]);
+
+      const dependencies: Record<string, string> = {};
+      let hasReactDep = false;
+      const pkgRaw = files['/package.json'];
+      if (pkgRaw) {
+        try {
+          const parsed: unknown = JSON.parse(pkgRaw);
+          if (isRecord(parsed)) {
+            const deps = isRecord(parsed.dependencies) ? parsed.dependencies : {};
+            const devDeps = isRecord(parsed.devDependencies) ? parsed.devDependencies : {};
+            if (typeof deps.react === 'string' || typeof devDeps.react === 'string') {
+              hasReactDep = true;
+            }
+            for (const [pkg, ver] of Object.entries(deps)) {
+              if (typeof ver !== 'string') continue;
+              if (BUILD_ONLY_PKGS.has(pkg) || pkg.startsWith('@types/')) continue;
+              dependencies[pkg] = ver;
+            }
+          }
+        } catch { /* invalid package.json — ignore */ }
+      }
+
+      const hasScriptSources = fileKeys.some((k) =>
+        /\.(tsx|jsx|ts|js)$/i.test(k) && k !== '/sw.js'
+      );
+      const isReactProject = hasTsxOrJsx || (hasReactDep && hasScriptSources);
+
+      const ENTRY_CANDIDATES = [
+        '/src/main.tsx', '/src/main.jsx',
+        '/src/index.tsx', '/src/index.jsx',
+        '/index.tsx', '/index.jsx',
+        '/main.tsx', '/main.jsx',
+        '/src/App.tsx', '/src/App.jsx',
+        '/App.tsx', '/App.jsx',
+      ];
+      const entry = ENTRY_CANDIDATES.find((c) => c in files);
+
+      res.json({
+        exists: fileKeys.length > 0,
+        isReactProject,
+        template: isReactProject ? 'react-ts' : 'static',
+        entry,
+        dependencies,
+        files,
+        filePaths,
+        truncated,
+      });
+    } catch (error: unknown) {
+      res.status(500).json({ error: errMsg(error) });
+    }
+  }));
+
   // File Read
   app.post('/api/tools/file-read', toAsyncHandler(async (req, res) => {
     try {
