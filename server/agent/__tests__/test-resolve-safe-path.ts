@@ -16,6 +16,7 @@ import assert from 'node:assert';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import type { KeyConfig } from '../apiOrchestrator.ts';
 
 const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-resolve-safe-path-'));
 const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-resolve-safe-path-outside-'));
@@ -200,7 +201,7 @@ await check('find_by_name absolute in-cwd dir still searches', async () => {
 // text. The turn must end with an honest failure naming the tool —
 // not silence.
 {
-  const { streamOpenAICompatible, newTurnCheckpoint } = await import('../apiOrchestrator.ts');
+  const { streamOpenAICompatible, newTurnCheckpoint, isEscalateToOpenRouterError } = await import('../apiOrchestrator.ts');
   const { newTurnUsage } = await import('../usage.ts');
   const buildPrompt = 'Build a small complete landing page for a tea shop in Rangpur with a hero, a menu section, a contact section, and a working mobile layout';
   const missingAbs = path.join(tmp, 'src', 'missing.html');
@@ -217,7 +218,13 @@ await check('find_by_name absolute in-cwd dir still searches', async () => {
     '',
   ].join('\n');
 
-  await check('loop guard: repeated failed reads end the turn with an honest error', async () => {
+  // (2026-12-02 escalation fix) On a non-OpenRouter key the guard no
+  // longer lets the loop run on to the honest-failure guard: after 3
+  // failed tool calls it throws EscalateToOpenRouterError and the outer
+  // key loop rotates to an OpenRouter key. The direct call surfaces the
+  // throw — the turn escalates instead of ending silently, never to
+  // Hydrogen.
+  await check('loop guard: 3 failed reads on a non-OpenRouter key escalate to OpenRouter (never Hydrogen)', async () => {
     const origFetch = globalThis.fetch;
     let calls = 0;
     (globalThis as { fetch: typeof fetch }).fetch = (() => {
@@ -226,7 +233,7 @@ await check('find_by_name absolute in-cwd dir still searches', async () => {
       return Promise.resolve(new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
     });
     try {
-      const text = await streamOpenAICompatible(
+      await streamOpenAICompatible(
         'https://fake-endpoint-r1/v1/chat/completions',
         'fake-key',
         'auto:fast',
@@ -244,6 +251,58 @@ await check('find_by_name absolute in-cwd dir still searches', async () => {
         newTurnUsage('resolve-safe-path-loop'),
         newTurnCheckpoint(),
       );
+      assert.fail('expected EscalateToOpenRouterError after 3 failed tool calls');
+    } catch (e) {
+      assert.ok(isEscalateToOpenRouterError(e), `expected EscalateToOpenRouterError, got ${e instanceof Error ? e.message : String(e)}`);
+      assert.strictEqual(e.model, 'google/gemma-4-31b-it:free');
+      assert.ok(!/hydrogen/i.test(e.message), `escalation must never name Hydrogen, got ${e.message}`);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  // Same stub, OpenRouter key: the escalation switches the model in
+  // place (no rotation, no throw), the loop runs on, and the post-loop
+  // guard still ends the turn with the honest failure naming view_file.
+  await check('loop guard: on an OpenRouter key the escalation switches in place and repeated failed reads still end with an honest error', async () => {
+    const origFetch = globalThis.fetch;
+    let calls = 0;
+    const models: string[] = [];
+    const orKey: KeyConfig = {
+      id: 'test-or-key', provider: 'openrouter', name: 'Test OpenRouter', apiKey: 'fake-key',
+      model: 'probe-model', isActive: true, rpmLimit: 15,
+    };
+    (globalThis as { fetch: typeof fetch }).fetch = ((url: string | URL, init?: RequestInit) => {
+      try {
+        const parsed = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as Record<string, unknown>;
+        if (typeof parsed.model === 'string') models.push(parsed.model);
+      } catch { /* non-JSON body: ignore */ }
+      const n = calls++;
+      const body = n < 4 ? sseTool(`call_loop_or_${String(n)}`) : sseText(n < 6 ? 'I could not read the file.' : 'Giving up.');
+      return Promise.resolve(new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
+    }) as typeof fetch;
+    try {
+      const text = await streamOpenAICompatible(
+        'https://fake-endpoint-r1/v1/chat/completions',
+        'fake-key',
+        'auto:fast',
+        {},
+        [{ role: 'user', content: buildPrompt }],
+        'general',
+        () => {},
+        { sessionId: 'session_test' },
+        { sessionId: 'session_test' },
+        buildPrompt,
+        buildPrompt,
+        orKey,
+        true,
+        undefined,
+        newTurnUsage('resolve-safe-path-loop-or'),
+        newTurnCheckpoint(),
+      );
+      assert.ok(models.length >= 4, `expected the loop to run on past 3 failures, got ${String(models.length)} rounds`);
+      assert.ok(models.includes('google/gemma-4-31b-it:free'), `expected an in-place switch to gemma, got ${models.join(', ')}`);
+      for (const m of models) assert.ok(!/hydrogen/i.test(m), `no request may name Hydrogen, got model=${m}`);
       assert.ok(text.includes('Build failed before writing any files'), `expected the honest failure, got ${text.slice(0, 500)}`);
       assert.ok(text.includes('view_file'), `expected the failed tool named, got ${text.slice(0, 500)}`);
     } finally {
