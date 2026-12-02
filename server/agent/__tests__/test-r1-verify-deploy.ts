@@ -240,6 +240,11 @@ function geminiChunk(parts: Array<Record<string, unknown>>): GenerateContentResp
 async function driveGeminiLoop(reviewText: string): Promise<{ chatRounds: number; reviewCalls: number; text: string; ledger: ReturnType<typeof newTurnUsage> }> {
   const sessionDir = path.join(tmpDir, 'projects', GEMINI_SESSION);
   await fs.promises.mkdir(sessionDir, { recursive: true });
+  // R3 merge: each drive is a fresh first build — the previous drive's
+  // index.html must go, or this drive's write fails with "already
+  // exists" and (R3 F-01, success-only mutation tracking) the turn is
+  // correctly unmutated, so no verify/reviewer ever runs.
+  await fs.promises.rm(path.join(sessionDir, 'index.html'), { force: true });
   const origFetch = globalThis.fetch;
   (globalThis as { fetch: typeof fetch }).fetch = ((url: string | URL) => {
     const u = new URL(String(url));

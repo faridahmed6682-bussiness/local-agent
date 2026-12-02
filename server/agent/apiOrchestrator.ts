@@ -2093,12 +2093,16 @@ export function isActionOrBuildPrompt(promptText: string): boolean {
 // a front-end signal too (Bengali পেজ/ডিজাইন/ওয়েবসাইট/সাইট or a
 // Bengali build verb, or an English signal word), so "দোকানে পণ্যের
 // দাম API দিয়ে আনো" (price lookup, no front-end word) is not a
-// front-end build, while "দোকান বানাও" still is.
+// front-end build, while "দোকান বানাও" still is. R3 merge: "build" is
+// an English signal word too (the English build verb, mirroring Bengali
+// বানাও) — without it "build a game" has a weak noun and no signal, so
+// the R2 F-11 expectation broke. "create"/"make" stay OUT: "create a
+// store API" must stay backend-only.
 const FRONTEND_STRONG_RE =
   /(\b(website|web\s*site|landing|dashboard|portfolio|web\s*app|webpage|web\s*page|ui|user\s*interface)\b|ওয়েবসাইট|ড্যাশবোর্ড)/i;
 const FRONTEND_WEAK_RE = /\b(store|shop|game)\b|গেম/i;
 const FRONTEND_SIGNAL_RE =
-  /\b(website|web\s*site|web\s*app|webpage|web\s*page|page|ui|user\s*interface|design|html|css|landing|responsive|frontend|front-end|component|layout|style|theme|screen|mobile)\b/i;
+  /\b(website|web\s*site|web\s*app|webpage|web\s*page|page|ui|user\s*interface|design|html|css|landing|responsive|frontend|front-end|component|layout|style|theme|screen|mobile|build)\b/i;
 const FRONTEND_SIGNAL_BN_RE = /(পেজ|পেইজ|ডিজাইন|ওয়েবসাইট|সাইট|বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর)/;
 const FRONTEND_WEAK_BN_RE = /দোকান/;
 export function isFrontendBuildPrompt(promptText: string): boolean {

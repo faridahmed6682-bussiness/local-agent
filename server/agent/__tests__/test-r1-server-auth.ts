@@ -162,7 +162,7 @@ await check('cookie stores: all six routes carry the owner-or-claim guard', () =
     'the guard must let the owner pairing through (R3 S01 C-1)',
   );
   assert.ok(
-    serverSrc.includes("if (!canAccessCookieStore(pairingId, { forImport: req.method === 'POST' }))"),
+    serverSrc.includes("if (!canAccessCookieStore(store, ownerKeyForPairing(pairingId), { forImport: req.method === 'POST' }))"),
     'the guard must refuse non-owner pairings that cannot claim the store',
   );
   assert.ok(

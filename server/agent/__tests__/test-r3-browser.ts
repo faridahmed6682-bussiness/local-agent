@@ -407,8 +407,9 @@ await check('M2 static: browse_resume checks session ownership before harvesting
   const from = toolsSrc.indexOf('async function execBrowseResume(');
   assert.ok(from >= 0, 'execBrowseResume must exist');
   const fn = toolsSrc.slice(from, toolsSrc.indexOf('async function execBrowserGoto(', from));
-  const checkAt = fn.indexOf('canAccessLiveSession(sessionId, ownerKeyForPairing');
+  const checkAt = fn.indexOf('canAccessLiveSession(sessionId, callerKey)');
   assert.ok(checkAt >= 0, 'execBrowseResume must check canAccessLiveSession');
+  assert.ok(fn.includes('const callerKey = ownerKeyForPairing(execCtx?.pairingId ?? null);'), 'the check must use the turn pairing as the caller key');
   assert.ok(checkAt < fn.indexOf('getLiveSessionCookies(sessionId)'), 'the ownership check must run BEFORE the harvest');
   assert.ok(fn.includes("This live browser session belongs to another browser."), 'a foreign session must get the standard refusal');
 });
