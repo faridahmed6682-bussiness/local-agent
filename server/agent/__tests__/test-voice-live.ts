@@ -480,8 +480,8 @@ async function main(): Promise<void> {
             (m as { final?: boolean }).final === false,
         ) as { role?: string; text?: string; turnId?: string } | undefined;
         assert.strictEqual(interim?.role, 'user');
-        assert.ok((interim?.text || '').includes('আমি একটি দোকান'));
-        assert.strictEqual(interim?.turnId, undefined, 'interim carries no dedupe key');
+        assert.ok((interim.text || '').includes('আমি একটি দোকান'));
+        assert.strictEqual(interim.turnId, undefined, 'interim carries no dedupe key');
       });
       call.callbacks.onmessage({
         // Continuation of the interim fragment above: the pending turn
