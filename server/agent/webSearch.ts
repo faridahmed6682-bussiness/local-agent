@@ -189,7 +189,7 @@ function relevantResults(results: WebSearchResult[], query: string): WebSearchRe
     return matched >= required;
   });
   if (kept.length > 0) return kept;
-  if (/[^\u0000-\u007F]/.test(query) && tokens.every((t) => tokenForms(t).length <= 1)) return results;
+  if (/\P{ASCII}/u.test(query) && tokens.every((t) => tokenForms(t).length <= 1)) return results;
   return [];
 }
 
@@ -561,7 +561,7 @@ export function formatSearchResults(outcome: WebSearchOutcome, query: string): s
     const footer = ['Sources:', ...included.map((r) => `- ${r.url}`)].join('\n');
     const first = included[0];
     const room = Math.max(0, FORMAT_BUDGET_CHARS - footer.length - header.length - (staleNote ? staleNote.length + 1 : 0) - 4);
-    const line = first ? `• ${first.title.slice(0, Math.max(0, room - first.url.length - 5))} (${first.url})` : '';
+    const line = included.length ? `• ${first.title.slice(0, Math.max(0, room - first.url.length - 5))} (${first.url})` : '';
     text = [header, ...(staleNote ? [staleNote] : []), line, footer].filter(Boolean).join('\n');
   }
   return text;

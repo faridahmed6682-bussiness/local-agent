@@ -2366,7 +2366,7 @@ async function startServer() {
       // A20-H40/M85: the shared deny-list (secretDenyList.ts) — the old
       // hand-kept set missed .env.* variants, corrupt/tmp secret files
       // and firebase.js (plaintext Firebase apiKey).
-      const isSecretEntry = (name: string, isDir: boolean): boolean => {
+      const isSecretEntry = (name: string): boolean => {
         if (ignoreList.includes(name)) return true;
         if (isArchiveExcludedBasename(name)) return true;
         return false;
@@ -2374,7 +2374,7 @@ async function startServer() {
       const addFilesToZip = async (dir: string, zipPath: string) => {
         const entries = await fs.readdir(dir, { withFileTypes: true });
         for (const entry of entries) {
-          if (isSecretEntry(entry.name, entry.isDirectory())) continue;
+          if (isSecretEntry(entry.name)) continue;
           const fullPath = path.join(dir, entry.name);
           const relativePath = path.join(zipPath, entry.name);
           if (entry.isDirectory()) {

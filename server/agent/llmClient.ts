@@ -499,7 +499,7 @@ export function classifyTask(prompt: string): 'coding' | 'reasoning' | 'chat' {
   if (!codePortRe.test(p)) {
     const translationGlobalRe = new RegExp(translationRe.source, 'g');
     for (const match of p.matchAll(translationGlobalRe)) {
-      const spanStart = match.index ?? 0;
+      const spanStart = match.index;
       const spanEnd = spanStart + match[0].length;
       const outside = `${p.slice(0, spanStart)} ${p.slice(spanEnd)}`;
       if (!translationBuildVerbRe.test(outside)) return 'chat';

@@ -1328,7 +1328,7 @@ export default function App() {
         }
       }).catch(() => {});
     }
-    if (cp.currentSessionHtml === null || cp.currentSessionHtml === undefined) {
+    if (!cp.currentSessionHtml) {
       return { written: false, reason: 'no-html' };
     }
     if (!cp.id) {

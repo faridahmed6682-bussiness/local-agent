@@ -718,7 +718,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                 <div className="mt-4">
                   <p className="text-xs font-semibold text-white mb-2">Per-key requests</p>
                   <div className="space-y-1.5">
-                    {usage.byKey!.map((k) => (
+                    {(usage.byKey ?? []).map((k) => (
                       <div key={k.keyPrefix} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs flex justify-between">
                         <span className="text-white font-mono">key {k.keyPrefix}…</span>
                         <span className="text-slate-400">{k.requests} req · last {k.lastUsedAt ? new Date(k.lastUsedAt).toLocaleString() : '—'}</span>

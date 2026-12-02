@@ -1192,12 +1192,12 @@ export async function autoDeployWebsiteFromText(
     for (let i = 1; i < docs.length; i++) {
       const titleMatch = docs[i].match(/<title>([^<]+)<\/title>/i);
       const slug = titleMatch
-        ? titleMatch[1].trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || `page-${i + 1}`
-        : `page-${i + 1}`;
+        ? titleMatch[1].trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || `page-${String(i + 1)}`
+        : `page-${String(i + 1)}`;
       const res = await deployHtmlFile(docs[i], sessionId, `${slug}.html`);
       if (res.success) extra++;
     }
-    if (extra > 0) console.warn(`autoDeployWebsiteFromText: deployed ${docs.length} documents (${extra} extra pages) for session ${sessionId || 'default'}`);
+    if (extra > 0) console.warn(`autoDeployWebsiteFromText: deployed ${String(docs.length)} documents (${String(extra)} extra pages) for session ${sessionId || 'default'}`);
     return first;
   } catch (err) {
     console.warn("Failed to auto-deploy website from text:", err);

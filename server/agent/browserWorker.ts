@@ -183,15 +183,13 @@ async function workerFetchBinary(
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (value) {
-        total += value.byteLength;
-        if (total > maxBytes) {
-          try { await reader.cancel(); } catch { /* already closed */ }
-          controller.abort();
-          throw httpError(`Live browser download exceeds the ${String(Math.round(maxBytes / 1024 / 1024))} MB cap`, 413);
-        }
-        chunks.push(value);
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch { /* already closed */ }
+        controller.abort();
+        throw httpError(`Live browser download exceeds the ${String(Math.round(maxBytes / 1024 / 1024))} MB cap`, 413);
       }
+      chunks.push(value);
     }
     return Buffer.concat(chunks.map((c) => Buffer.from(c)));
   } finally {
@@ -1076,7 +1074,7 @@ export async function startLiveSession(
  * them through the dedicated /pause endpoint, so they are not listed
  * here. Returns the cleaned payload, or an error message to answer
  * 400 with. */
-export const LIVE_ACTION_ALLOWLIST: Record<string, string[]> = {
+export const LIVE_ACTION_ALLOWLIST: Record<string, string[] | undefined> = {
   goto: ['url'],
   back: [],
   forward: [],

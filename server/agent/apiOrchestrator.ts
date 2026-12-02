@@ -432,7 +432,7 @@ export function addSystemLog(log: Omit<SystemLogEntry, 'id' | 'timestamp'>) {
       .replace(/ghp_[A-Za-z0-9]{10,}/g, '[removed]')
       .replace(/xox[baprs]-[A-Za-z0-9-]{8,}/g, '[removed]')
       .replace(/Bearer\s+\S+/gi, 'Bearer [removed]')
-      .replace(/(api[_-]?key|secret|token|password)\s*[:=]\s*['"]?[A-Za-z0-9_\-]{16,}['"]?/gi, '$1=[removed]');
+      .replace(/(api[_-]?key|secret|token|password)\s*[:=]\s*['"]?[A-Za-z0-9_-]{16,}['"]?/gi, '$1=[removed]');
   };
   const entry: SystemLogEntry = {
     id: `log_${String(Date.now())}_${Math.random().toString(36).slice(2, 7)}`,

@@ -162,7 +162,7 @@ async function loadUsage(): Promise<void> {
         }
         continue;
       }
-      if (isModelUsage(v)) usageByModel.set(k, { ...v, estimated: v.estimated ?? false });
+      if (isModelUsage(v)) usageByModel.set(k, { ...v, estimated: v.estimated });
     }
   } catch { /* no usage yet */ }
 }

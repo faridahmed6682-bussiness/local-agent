@@ -261,7 +261,7 @@ interface GoogleAIStudioCoderViewProps {
   // Restore a saved checkpoint (C-MED-9): the parent owns messages /
   // currentSessionHtml / modifiedFiles / actionSteps, so it applies the
   // snapshot; this view only loads it from IndexedDB and hands it over.
-  onRestoreCheckpoint?: (checkpoint: Checkpoint) => Promise<{ written: boolean; reason?: string }> | void;
+  onRestoreCheckpoint?: (checkpoint: Checkpoint) => Promise<{ written: boolean; reason?: string }> | undefined;
   // Live Browser tab: the live tabs open in the panel (max 4 — the worker
   // pool cap). Empty = no session yet. The active id is the visible tab.
   liveBrowserTabs?: Array<{ id: string; url?: string }>;
@@ -948,7 +948,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   // returns whether the restored HTML was written back to
   // projects/<session>/index.html. Only the entry page is restored
   // (a checkpoint stores no content for the other modified files).
-  const historyRestoreToast = (result: { written: boolean; reason?: string } | void): string => {
+  const historyRestoreToast = (result: { written: boolean; reason?: string } | undefined): string => {
     if (result && result.written) return '✓ চেকপয়েন্ট ফেরানো হয়েছে';
     if (result && result.reason === 'no-html') return '✓ চেকপয়েন্ট ফেরানো হয়েছে — সংরক্ষিত HTML নেই, তাই ডিস্কে কিছু লেখা হয়নি (শুধু প্রিভিউ)';
     return '⚠ চেকপয়েন্ট ফেরানো হয়েছে, কিন্তু ডিস্কে লেখা যায়নি — শেয়ার লিংকে পুরনো সংস্করণ দেখাবে';
@@ -2449,7 +2449,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                           </div>
                         </div>
                         <button
-                          onClick={() => { handleRestoreHistoryEntry(entry); }}
+                          onClick={() => { void handleRestoreHistoryEntry(entry); }}
                           className="flex-shrink-0 px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer"
                           title="এই চেকপয়েন্টে ফিরে যান (চ্যাট, HTML, ফাইল)"
                           aria-label="এই চেকপয়েন্টে ফিরে যান (চ্যাট, HTML, ফাইল)"
