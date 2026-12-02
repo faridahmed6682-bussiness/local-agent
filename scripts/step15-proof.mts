@@ -116,7 +116,12 @@ const checkpoint = newTurnCheckpoint();
 // verify-then-fix fetches /projects/<sessionId>/index.html as its preview
 // target, so the proof's file must be that page (a full HTML document).
 const writtenRel = 'projects/proof-session/index.html';
-const writtenHtml = '<!doctype html><html><head><title>proof</title></head><body><h1>proof</h1></body></html>';
+// The fixture must pass the server's own verify_live_preview as-is
+// (R1 S06 F-02/F-03): a real title + exactly one <h1>, a meta
+// description, og:title, and <html lang> — otherwise the resumed turn
+// burns its repair rounds on SEO/a11y findings instead of finishing
+// in one round.
+const writtenHtml = '<!doctype html><html lang="en"><head><title>proof</title><meta name="description" content="proof page"><meta property="og:title" content="proof"></head><body><h1>proof</h1></body></html>';
 
 let attempt1Rounds = 0;
 const fakeChat1 = {

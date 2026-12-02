@@ -481,11 +481,13 @@ await check('LiveBrowserPanel: reader, translate, PDF/print, ad-block, viewport,
 
 await check('LiveBrowserPanel: Phase 6 toolbar fits 360px (code + test proof)', () => {
   const src = readFileSync(path.join(repoRoot, 'src', 'components', 'LiveBrowserPanel.tsx'), 'utf8');
-  // The toolbar row wraps (flex-wrap) and the URL bar shrinks (min-w)
-  // — the six new icon buttons ride the same row, so they wrap instead
-  // of overflowing at 360px. Every new button is flex-shrink-0.
-  assert.ok(src.includes('flex-shrink-0 flex-wrap'), 'the toolbar row must wrap at 360px');
-  assert.ok(src.includes('min-w-[160px]'), 'the URL bar must keep its 360px minimum width');
+  // R1 S05 M6: the toolbar is now a single horizontally scrollable row
+  // (flex-nowrap overflow-x-auto), not a wrapping row — the old flex-wrap
+  // row grew to 3–4 rows at 360px and squeezed the screencast. The URL
+  // bar keeps a smaller 120px min-width so the row still fits. Every new
+  // button is flex-shrink-0.
+  assert.ok(src.includes('flex-shrink-0 flex-wrap'), 'the find bar row must wrap at 360px');
+  assert.ok(src.includes('min-w-[120px]'), 'the URL bar must keep its 360px minimum width (120px under the single-row toolbar)');
   for (const title of ['Reader — clean article text', 'Translate this page (Bengali)', 'Save this page as PDF', 'Print this page', 'Block ads and trackers']) {
     const at = src.indexOf(title);
     assert.ok(at >= 0, `missing toolbar button: ${title}`);
