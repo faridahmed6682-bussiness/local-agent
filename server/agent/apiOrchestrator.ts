@@ -8,7 +8,7 @@ import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHist
 import { routeTurnModel, turnReasoningEffort, classifyTask, modeTurnTask, pickPlanningEffort, planningChain, codingChain, cheapChain, chatOnce, chatChain, firstCheapOpenRouterFreeModel, type PlanningEffort } from "./llmClient.ts";
 import { MAX_VERIFY_CHEAP_RETRIES, escalationDecision, escalationLogLine, verifyRepairPrompt, type EscalationDecision } from "./verifyEscalation.ts";
 import { getRouterApiKey, isRouterKeyVisibleTo, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE } from "../router/keys.ts";
-import { decideIntent, getCasualSystem, TASK_VERBS, isMidTaskConfirmation } from "./intentGate.ts";
+import { decideIntent, getCasualSystem, TASK_VERBS, isMidTaskConfirmation, isProseWritePrompt } from "./intentGate.ts";
 import { loadPerChatMemory, buildPerChatMemoryBlock, recordChatTurn } from "./perChatMemory.ts";
 import { buildBasePrompt, loadPersona } from "./persona.ts";
 import { matchDirectCommand, resolveBrowserWork, getCachedToolResult, setCachedToolResult, applyDirectEdit } from "./directTools.ts";
@@ -2360,21 +2360,13 @@ function getSafeStreamableText(rawText: string): string {
 // compile and their Bengali forms).
 const ACTION_EXTRA_VERBS = /(ফিচার|যুক্ত|এ্যাড|অ্যাড|দেখো|চেক\s*কর|সার্চ|ফিক্স|\bimplement\b|\bmodify\b|\binspect\b|\bcompile\b|\bfeature\b)/i;
 
-// R2 F-11: pure prose turns are not implementation turns — "write a
-// poem / story / email / letter / essay" needs no plan, no team and
-// no frontend-design gate, even though TASK_VERBS contains "write".
-// The exemption only applies when the turn names no workspace/code
-// artifact (file/site/code/page/app/...) — "write a blog post and
-// publish it on my site" is still a build turn.
-const PROSE_WRITE_RE =
-  /\bwrite\b[^.?!]{0,80}?\b(a\s+|an\s+|the\s+)?(poem|poetry|story|email|letter|essay|note|message|blog\s+post|article|speech|song|lyrics)\b/i;
-const WORKSPACE_ARTIFACT_RE =
-  /\b(file|files|site|website|web\s*site|web\s*app|app|page|code|component|repo|project|shop|store|dashboard|landing|game|database|api|endpoint|button|form|layout|html|css|javascript|typescript|react|firebase|github|preview|pwa|script|function|folder|branch|package)\b|বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর|ঠিক\s*করো|ঠিক\s*কর|পরিবর্তন|লিখো|এডিট|সাইট|অ্যাপ|কোড|ওয়েবসাইট|দোকান|গেম|ড্যাশবোর্ড/i;
-
 // Exported for the round-2 verify/planner proof (test-r2-verify-planner.ts).
 export function isActionOrBuildPrompt(promptText: string): boolean {
   const text = promptText || '';
-  if (PROSE_WRITE_RE.test(text) && !WORKSPACE_ARTIFACT_RE.test(text)) return false;
+  // A20-M22: the prose exemption lives in intentGate (isProseWritePrompt)
+  // and is shared with classifyIntentLocal — one definition, not two
+  // copies that can drift apart.
+  if (isProseWritePrompt(text)) return false;
   return TASK_VERBS.test(text) || ACTION_EXTRA_VERBS.test(text);
 }
 
@@ -5941,9 +5933,12 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   const buildCacheKeyValue = isBuildTurn && !imageBase64 && !browserWork
     ? buildCacheKey(initialLastMessage, cacheModelKey, 'coding')
     : null;
+  // A20-L28: a cache hit must not overwrite a session that already has
+  // a different site — serve it only for a session with no prior build
+  // (an exact repeat in a fresh session). Otherwise rebuild below.
   if (buildCacheKeyValue && !bypassCache) {
     const hit = await getBuildCacheEntry(buildCacheKeyValue);
-    if (hit) {
+    if (hit && systemOptions.isFirstBuildOfSession) {
       // Restore the stored HTML to this session's preview file so the
       // Live Preview iframe shows the cached build.
       try {
@@ -5990,11 +5985,20 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   // mid-task. A confirmation in a mid-task session skips the pre-check
   // and reaches decideIntent, which classifies it as a task on the same
   // evidence.
-  if (isConversationalPrompt && !browserWork && isMidTaskConfirmation(initialLastMessage, history)) {
+  // A20-M23: real turn state into the intent gate — a question still
+  // waiting for this pairing's answer, or files the previous turn
+  // wrote, means a bare "ok" continues the build instead of being
+  // answered as casual chat. (The gate's text markers alone never see
+  // a tool-asked question.)
+  const midTaskState = {
+    calledAnyTool: (sessionId ? getLastTurnFiles(sessionId)?.filesChanged.length ?? 0 : 0) > 0,
+    hasPendingQuestion: hasPendingQuestionForOwner(ownerKeyForPairing(req.pairingId ?? null)),
+  };
+  if (isConversationalPrompt && !browserWork && isMidTaskConfirmation(initialLastMessage, history, midTaskState)) {
     isConversationalPrompt = false;
   }
   if (!isConversationalPrompt && !browserWork) {
-    const intent = await decideIntent(initialLastMessage, history);
+    const intent = await decideIntent(initialLastMessage, history, midTaskState);
     isConversationalPrompt = intent === 'casual';
   }
 
@@ -6331,6 +6335,10 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   // (they reset `attempts`, not the checkpoint).
   const turnCheckpoint = newTurnCheckpoint();
   let succeeded = false;
+  // A20-H9: set when a loop returns after the user stopped the turn —
+  // the turn must not deploy, snapshot, cache, or report success, and
+  // must not fall through to the studio fallback or the error block.
+  let turnCancelled = false;
   let sawDailyFreeLimit = false;
   let sawRateLimit = false;
   let sawProviderOverload = false;
@@ -6715,6 +6723,25 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               : new Error(errMsgText(geminiChainErr, 'Gemini model chain failed'));
           }
 
+          // A20-H9: the user stopped the turn — the loop already returned
+          // the stop note (never partial text as success). Skip the
+          // deploy + done-as-success path: no auto-deploy, no version,
+          // no cache. The turn ends here with a cancelled done event.
+          if (isTurnCancelledFor({ sessionId, jobId: req.jobId })) {
+            turnCancelled = true;
+            finalAssistantText = fullText.startsWith('⏹') ? fullText : '⏹ Turn stopped — you took over the browser.';
+            sendEvent({
+              type: 'done',
+              fullText: finalAssistantText,
+              cancelled: true,
+              activeKeyId: key.id,
+              keyName: key.name,
+              provider: key.provider,
+              model: usedModel,
+            });
+            break;
+          }
+
           await recordKeySuccess(key.id, key.provider, key.apiKey);
           lastUsedModel = usedModel;
           addSystemLog({
@@ -6730,7 +6757,10 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // files, the files ARE the build — chat HTML must not overwrite
           // them. Deploy the chat text only when no file was written, and
           // announce success only if it verifies.
-          if (!turnCheckpoint.didMutateFiles) {
+          // A20-H11: chat HTML deploys only on a BUILD turn — a Q&A
+          // turn whose reply contains an HTML block must not overwrite
+          // the session's real site.
+          if (isBuildTurn && !turnCheckpoint.didMutateFiles) {
             const deployed = await autoDeployWebsiteFromText(fullText, sessionId);
             if (deployed.success) {
               const previewUrl = deployed.url || "/projects/index.html";
@@ -6856,6 +6886,23 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             turnCheckpoint
           );
 
+          // A20-H9: the user stopped the turn — skip the deploy +
+          // done-as-success path (see the Gemini branch above).
+          if (isTurnCancelledFor({ sessionId, jobId: req.jobId })) {
+            turnCancelled = true;
+            finalAssistantText = fullText.startsWith('⏹') ? fullText : '⏹ Turn stopped — you took over the browser.';
+            sendEvent({
+              type: 'done',
+              fullText: finalAssistantText,
+              cancelled: true,
+              activeKeyId: key.id,
+              keyName: key.name,
+              provider: key.provider,
+              model: targetModel,
+            });
+            break;
+          }
+
           await recordKeySuccess(key.id, key.provider, key.apiKey);
           lastUsedModel = targetModel;
           addSystemLog({
@@ -6871,7 +6918,10 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // files, the files ARE the build — chat HTML must not overwrite
           // them. Deploy the chat text only when no file was written, and
           // announce success only if it verifies.
-          if (!turnCheckpoint.didMutateFiles) {
+          // A20-H11: chat HTML deploys only on a BUILD turn — a Q&A
+          // turn whose reply contains an HTML block must not overwrite
+          // the session's real site.
+          if (isBuildTurn && !turnCheckpoint.didMutateFiles) {
             const deployed = await autoDeployWebsiteFromText(fullText, sessionId);
             if (deployed.success) {
               const previewUrl = deployed.url || "/projects/index.html";
@@ -7114,8 +7164,10 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     }
   }
 
-  // Seamless Fallback: If custom keys hit errors or rate limits, auto-fallback across resilient Gemini Studio models
-  if (!succeeded && !preferOnlyCustomKeys && process.env.GEMINI_API_KEY) {
+  // Seamless Fallback: If custom keys hit errors or rate limits, auto-fallback across resilient Gemini Studio models.
+  // A20-H9: never after Stop — a cancelled turn must not resume work
+  // on the studio key.
+  if (!succeeded && !turnCancelled && !preferOnlyCustomKeys && process.env.GEMINI_API_KEY) {
     const client = new GoogleGenAI({
       apiKey: process.env.GEMINI_API_KEY,
       httpOptions: { headers: { "User-Agent": "aistudio-build" } }
@@ -7146,6 +7198,14 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           sessionId,
           // S13-H3: the fallback loop stops when this job is cancelled.
           jobId: req.jobId,
+          // A20-M25 (PROVEN): this loop ran without the turn's pairing,
+          // and filterCoreTools(null) is the legacy OWNER slot — so a
+          // second pairing's fallback turn was offered owner-only tools
+          // (run_command, code_execution_sandbox, cloudsql_execute_sql).
+          // Thread the pairing + origin exactly as buildExecCtx does.
+          pairingId: req.pairingId ?? null,
+          origin: req.origin,
+          isCancelled: () => isTurnCancelledFor({ sessionId, jobId: req.jobId }),
           llmInvoker: async (sys, usr) => {
             const subRes = await client.models.generateContent({
               model: fallbackModel,
@@ -7183,6 +7243,15 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           turnReasoningEffort(initialLastMessage, turnTask)
         );
 
+        // A20-H9: the user stopped the turn — skip the deploy +
+        // done-as-success path (see the main-loop branches above).
+        if (isTurnCancelledFor({ sessionId, jobId: req.jobId })) {
+          turnCancelled = true;
+          finalAssistantText = fullText.startsWith('⏹') ? fullText : '⏹ Turn stopped — you took over the browser.';
+          sendEvent({ type: 'done', fullText: finalAssistantText, cancelled: true, keyId: 'studio_primary', model: fallbackModel });
+          break;
+        }
+
         succeeded = true;
         lastUsedModel = fallbackModel;
         persistStickyKeyId("studio_primary");
@@ -7190,7 +7259,8 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         // H32 (round-2): see the main-loop sites above — chat HTML deploys
         // only when the turn wrote no files, and success is announced only
         // when the deployed page verifies.
-        if (!turnCheckpoint.didMutateFiles) {
+        // A20-H11: see the main-loop sites above — build turns only.
+        if (isBuildTurn && !turnCheckpoint.didMutateFiles) {
           const deployed = await autoDeployWebsiteFromText(fullText, sessionId);
           if (deployed.success) {
             const previewUrl = deployed.url || "/projects/index.html";
@@ -7225,7 +7295,8 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     }
   }
 
-  if (!succeeded) {
+  // A20-H9: a cancelled turn is not a failure — no error event.
+  if (!succeeded && !turnCancelled) {
     let finalUserError = "⚠️ প্রোভাইডার সাময়িকভাবে সাড়া দিচ্ছে না। অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।";
     let finalIsAuthError = false;
 
@@ -7323,7 +7394,11 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   // per project, and never throws — a failed snapshot must never fail
   // the turn. Only successful turns snapshot, so a failed turn cannot
   // overwrite the last good version with a broken state.
-  if (succeeded && sessionId) {
+  // A20-L25: a build whose final verification still fails is delivered
+  // with a warning note, not as a good version — skip the snapshot so
+  // the last-good version stays intact.
+  const verificationFailedNote = finalAssistantText.includes('verification still failing after');
+  if (succeeded && sessionId && !verificationFailedNote) {
     await createVersion(sessionId, initialLastMessage).catch(() => {});
   }
   const totals = usageTotals(usageLedger);

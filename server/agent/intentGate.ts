@@ -28,7 +28,27 @@ export type Intent = 'casual' | 'task' | 'unclear';
 export const TASK_VERBS =
   /(\b(build|make|create|fix|repair|debug|deploy|publish|search|find|look\s*up|write|edit|change|update|add|remove|delete|open|show|list|read|run|test|check|convert|clone|import|export|push|install|upload|download|generate|design|improve|refactor|move|rename|copy|count|compare|analyse|analyze|plan|review|website|web\s*site|web\s*app|app|page|landing|shop|store|dashboard|portfolio|game|code|coding|html|css|javascript|typescript|react|component|function|api|database|firebase|button|form|layout|repo|github|preview|responsive|pwa)\b|বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর|ঠিক\s*করো|ঠিক\s*কর|খুঁজে|খোঁজো|দেখাও|দেখান|তালিকা|খোলো|খুলো|চালাও|চালু|ডিপ্লয়|আপলোড|ডাউনলোড|যোগ\s*করো|মুছে|সরাও|পরিবর্তন|লিখো|এডিট|সাইট|অ্যাপ|কোড|ওয়েবসাইট|দোকান|গেম|ড্যাশবোর্ড)/i;
 
-// STEP 7 (P1/F4): pure explanation questions — "explain X", "what is X",
+// A20-M22: the prose-write exemption, shared with the plan-first guard
+// (apiOrchestrator isActionOrBuildPrompt imports isProseWritePrompt
+// from here, so the gate and the guard cannot drift apart again).
+// Pure prose turns are not implementation turns — "write a poem /
+// story / email / letter / essay" needs no plan, no team and no
+// frontend-design gate, even though TASK_VERBS contains "write". The
+// exemption only applies when the turn names no workspace/code
+// artifact (file/site/code/page/app/...) — "write a blog post and
+// publish it on my site" is still a build turn.
+const PROSE_WRITE_RE =
+  /\bwrite\b[^.?!]{0,80}?\b(a\s+|an\s+|the\s+)?(poem|poetry|story|email|letter|essay|note|message|blog\s+post|article|speech|song|lyrics)\b/i;
+const WORKSPACE_ARTIFACT_RE =
+  /\b(file|files|site|website|web\s*site|web\s*app|app|page|code|component|repo|project|shop|store|dashboard|landing|game|database|api|endpoint|button|form|layout|html|css|javascript|typescript|react|firebase|github|preview|pwa|script|function|folder|branch|package)\b|বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর|ঠিক\s*করো|ঠিক\s*কর|পরিবর্তন|লিখো|এডিট|সাইট|অ্যাপ|কোড|ওয়েবসাইট|দোকান|গেম|ড্যাশবোর্ড/i;
+
+/** Shared prose-write exemption (A20-M22): true when the prompt asks
+ * to write prose (poem/story/email/...) without naming a workspace
+ * artifact. Used by isActionOrBuildPrompt and classifyIntentLocal. */
+export function isProseWritePrompt(promptText: string): boolean {
+  const text = promptText || '';
+  return PROSE_WRITE_RE.test(text) && !WORKSPACE_ARTIFACT_RE.test(text);
+}
 // "how does X work" — used to hit TASK_VERBS ("explain") and go to the full
 // 16-round tool loop on Hydrogen. They now get one direct cheap-model answer
 // like the casual path. The boundary is sharp: a build/change verb, or a
@@ -95,7 +115,14 @@ const EXPLAIN_WORK_OBJECT_RE =
 // are not in this verb list.
 const EXPLAIN_WORK_OBJECT_TAIL_RE =
   /\b(build|make|create|fix|repair|change|update|edit|improve|modify|upgrade)\b[^.?!]{0,50}?\b(of|for|on)\s+(my\s+|the\s+|this\s+)?(site|page|app|website|web\s*site|design|colour|color)\b/i;
-// R3 F-03: a bare "explain how to build" with no object at all is
+// A20-M22: Bengali work-object shape for "how to build/make a site",
+// mirroring EXPLAIN_WORK_OBJECT_RE. Bengali word order varies — the
+// object can sit before the verb ("কিভাবে সাইট বানাতে হয়") or after
+// it ("কিভাবে বানাতে হয় সাইট") — so both orders match. Without this,
+// the same question built a site in English but got a one-shot text
+// answer in Bengali ("বানাতে" is not in BUILD_CHANGE_BN_RE).
+const EXPLAIN_WORK_OBJECT_BN_RE =
+  /(কিভাবে|কীভাবে|কেমন করে|কী করে|কি করে)[^.?!]{0,80}?(বানাতে|বানানো|তৈরি করতে|তৈরি করা|বানাবো|তৈরি করবো)[^.?!]{0,40}?(সাইট|ওয়েবসাইট|অ্যাপ|পেজ|ওয়েব অ্যাপ)|(কিভাবে|কীভাবে|কেমন করে|কী করে|কি করে)[^.?!]{0,80}?(সাইট|ওয়েবসাইট|অ্যাপ|পেজ|ওয়েব অ্যাপ)[^.?!]{0,40}?(বানাতে|বানানো|তৈরি করতে|তৈরি করা|বানাবো|তৈরি করবো)/;
 // ambiguous (a request to build something, or a topic question) —
 // route it to the fast-model classifier instead of the casual
 // one-shot answer. Topic nouns ("explain what a build is") do not
@@ -135,13 +162,24 @@ function historyHasToolActivity(h: HistoryTurn[]): boolean {
   return /tool_call|write_to_file|replace_file_content|\[TOOL EXECUTION RESULTS\]|ask_question|plan[:-]|ধাপ|পরিকল্পনা/i.test(t);
 }
 
+/** Real turn state the text history cannot see (A20-M23): whether the
+ * session's last turn called any tool, or a question asked via the
+ * ask_question tool is still waiting for an answer. The orchestrator
+ * passes it; tests pass it directly. */
+export interface MidTaskState {
+  calledAnyTool?: boolean;
+  hasPendingQuestion?: boolean;
+}
+
 /** H33 (round-2): a short confirmation ("ok" / "ঠিক আছে" / "yes") in a
  * session that is mid-task — tool activity in the history, or the agent's
  * last turn ending in a question — continues the build instead of being
  * answered as casual chat. Shared by classifyIntentLocal and the
- * orchestrator's casual pre-check (which has no history of its own). */
-export function isMidTaskConfirmation(prompt: string, history: HistoryTurn[]): boolean {
-  return CONFIRM_RE.test((prompt || '').trim()) && (historyHasToolActivity(history) || historyEndsWithQuestion(history));
+ * orchestrator's casual pre-check (which has no history of its own).
+ * A20-M23: real turn state (state.calledAnyTool / state.hasPendingQuestion)
+ * counts too — history text never contains a tool-asked question. */
+export function isMidTaskConfirmation(prompt: string, history: HistoryTurn[], state?: MidTaskState): boolean {
+  return CONFIRM_RE.test((prompt || '').trim()) && (state?.calledAnyTool === true || state?.hasPendingQuestion === true || historyHasToolActivity(history) || historyEndsWithQuestion(history));
 }
 
 function historyEndsWithQuestion(h: HistoryTurn[]): boolean {
@@ -207,7 +245,7 @@ export function isCurrentQuestion(prompt: string): boolean {
 }
 
 /** Local-only classification. No model call, no network. */
-export function classifyIntentLocal(prompt: string, history: HistoryTurn[] = []): Intent {
+export function classifyIntentLocal(prompt: string, history: HistoryTurn[] = [], state?: MidTaskState): Intent {
   const trimmed = (prompt || '').trim();
   if (!trimmed) return 'unclear';
   // Never casual: URLs, code fences, file paths, or a task verb anywhere.
@@ -232,19 +270,22 @@ export function classifyIntentLocal(prompt: string, history: HistoryTurn[] = [])
   // still stay tasks. R2 F-03: a bare BUILD_CHANGE verb no longer
   // blocks casual — it is the topic ("explain what a copy is"), not
   // work (see EXPLAIN_WORK_OBJECT_RE).
-  if ((EXPLAIN_RE.test(trimmed) || EXPLAIN_BN_RE.test(trimmed)) && !OWN_CODE_RE.test(trimmed) && !EXPLAIN_WORK_OBJECT_RE.test(trimmed) && !EXPLAIN_WORK_OBJECT_TAIL_RE.test(trimmed) && !BUILD_CHANGE_BN_RE.test(trimmed)) {
+  if ((EXPLAIN_RE.test(trimmed) || EXPLAIN_BN_RE.test(trimmed)) && !OWN_CODE_RE.test(trimmed) && !EXPLAIN_WORK_OBJECT_RE.test(trimmed) && !EXPLAIN_WORK_OBJECT_TAIL_RE.test(trimmed) && !EXPLAIN_WORK_OBJECT_BN_RE.test(trimmed) && !BUILD_CHANGE_BN_RE.test(trimmed)) {
     // R3 F-03: bare "explain how to build" (no object) is ambiguous,
     // not casual — let the fast-model classifier decide.
     if (EXPLAIN_BARE_BUILD_RE.test(trimmed)) return 'unclear';
     return 'casual';
   }
+  // A20-M22: pure prose writing is casual, not a 16-round agent loop —
+  // the same exemption isActionOrBuildPrompt applies (shared, not copied).
+  if (isProseWritePrompt(trimmed)) return 'casual';
   if (TASK_VERBS.test(trimmed)) return 'task';
 
   // H33 (round-2): "ok" / "ঠিক আছে" / "ওকে" mid-build was answered as
   // casual — GREETING_RE contains those words and was checked first, so
   // the confirmation never reached the CONFIRM_RE branch below. A
   // confirmation in a mid-task session continues the build.
-  if (isMidTaskConfirmation(trimmed, history)) return 'task';
+  if (isMidTaskConfirmation(trimmed, history, state)) return 'task';
 
   const clean = trimmed.toLowerCase().replace(/[!?.।,~`'"]+/g, '').trim();
   if (GREETING_RE.test(clean)) return 'casual';
@@ -257,7 +298,7 @@ export function classifyIntentLocal(prompt: string, history: HistoryTurn[] = [])
   if (wordCount <= 8 && CASUAL_QUESTION_RE.test(clean)) return 'casual';
 
   // Short confirmations continue the build when the session is mid-task.
-  if (CONFIRM_RE.test(trimmed) && (historyHasToolActivity(history) || historyEndsWithQuestion(history))) {
+  if (CONFIRM_RE.test(trimmed) && (state?.calledAnyTool === true || state?.hasPendingQuestion === true || historyHasToolActivity(history) || historyEndsWithQuestion(history))) {
     return 'task';
   }
   if (CONFIRM_RE.test(trimmed)) return 'unclear';
@@ -295,8 +336,8 @@ async function classifyWithFastModel(prompt: string): Promise<'casual' | 'task'>
 }
 
 /** Full decision: local first, fast-model call only when unclear. */
-export async function decideIntent(prompt: string, history: HistoryTurn[] = []): Promise<'casual' | 'task'> {
-  const local = classifyIntentLocal(prompt, history);
+export async function decideIntent(prompt: string, history: HistoryTurn[] = [], state?: MidTaskState): Promise<'casual' | 'task'> {
+  const local = classifyIntentLocal(prompt, history, state);
   if (local !== 'unclear') return local;
   return classifyWithFastModel(prompt);
 }

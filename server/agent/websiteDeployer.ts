@@ -352,7 +352,7 @@ Phase 4: Dual Verification Loop
 - If errors occur, diagnose with \`debug_error_analysis\` or sandbox test, fix them surgically, and re-verify (max 2 repair rounds).
 
 Phase 5: Runtime & Dev Server Validation
-- Call \`restart_dev_server\` to re-fetch the session preview after edits; \`server.ts\`/config/dependency changes need a redeploy from \`main\`, not a restart (this deployment has NO dev-server process to restart).
+- Call \`restart_dev_server\` to re-fetch the session preview after edits; \`server.ts\`/config/dependency changes need a redeploy from \`main\`, not a restart (it restarts no process).
 - Call \`verify_live_preview\` after deploying or updating \`${sessionPreviewTarget}\` to verify HTTP 200 status, HTML/JS syntax, and asset integrity.
 
 Phase 6: Scannable Structured Reporting
@@ -1157,7 +1157,10 @@ export async function autoDeployWebsiteFromText(
       }
     }
 
-    if (!htmlContent || htmlContent.length < 50) {
+    // A20-L27: a fragment with no closing tag is not a deployable page —
+    // a partial HTML snippet dumped in chat used to deploy as the
+    // session's index.html (a broken page) before verification ran.
+    if (!htmlContent || htmlContent.length < 50 || !/<\/(html|body)>/i.test(htmlContent)) {
       return { success: false };
     }
 
@@ -1312,7 +1315,16 @@ export function prepareGeminiHistoryAndLastMessage(messages: unknown[]): Sanitiz
     // above, and the window cap always keeps at least one turn).
     return { history: [], lastMessage: 'Hello! Please assist me.' };
   }
-  let lastMessage = lastTurn.text;
+  // A20-L26: if the list ends with a MODEL turn, that model text must
+  // never be sent back as the new user instruction (echo / duplicated
+  // response). Keep it in history and use the neutral fallback instead.
+  let lastMessage: string;
+  if (lastTurn.role === 'model') {
+    rawCleaned.push(lastTurn);
+    lastMessage = 'Please proceed with the task.';
+  } else {
+    lastMessage = lastTurn.text;
+  }
 
   // 3. Construct alternating history
   const history: { role: 'user' | 'model'; parts: { text: string }[] }[] = [];
