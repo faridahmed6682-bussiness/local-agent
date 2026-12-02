@@ -5039,6 +5039,10 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
         chain: chatChain(),
         maxTokens: 800,
         timeoutMs: 60000,
+        // R1 M2: the casual turn runs on the caller's own keys (+ shared
+        // env keys) — the embedded router must not burn another
+        // pairing's dashboard/secrets keys for a greeting.
+        ownerKey: ownerKeyForPairing(req.pairingId ?? null),
       });
       // FIX (2026-11-27): an empty direct answer used to be sent as `done`
       // with an empty fullText — the user saw an empty reply with no error.

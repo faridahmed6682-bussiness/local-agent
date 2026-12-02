@@ -46,6 +46,7 @@
 import fs from 'fs/promises';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'path';
+import { isOwnerPairing } from './pairingRegistry.ts';
 
 export type TaskKind = 'coding' | 'planning' | 'chat';
 export type ModelTier = 1 | 2 | 3;
@@ -653,13 +654,33 @@ export async function fetchGeminiModels(apiKey: string): Promise<string[]> {
     .filter((id) => id && !id.includes('1.0') && !id.includes('1.5'));
 }
 
+// R1 M2 — owner filter for the two JSON key stores. Mirrors
+// isRouterKeyVisibleTo in server/router/keys.ts; modelChain must not
+// import keys.ts (keys.ts imports classifyRateLimit from here), so the
+// rule lives here too — keep the two in sync. Env keys stay shared
+// (server-wide by design: the operator's env lists). A dashboard /
+// secrets-pool key is usable by the pairing that added it, and an
+// unstamped key (addedBy null — added before stamps existed) belongs
+// to the legacy owner: reachable by 'legacy' and by any owner pairing
+// (ownerMatches — an owner pairing claims the legacy slot), never by
+// a non-owner pairing. No owner threaded (server-side callers such as
+// refreshCatalog) keeps the old unfiltered pool.
+function isStoreKeyVisibleToOwner(addedBy: string | null, ownerKey: string | undefined): boolean {
+  if (ownerKey === undefined) return true;
+  if (addedBy === null || addedBy === 'legacy') return ownerKey === 'legacy' || isOwnerPairing(ownerKey);
+  return addedBy === ownerKey;
+}
+
 // Keys for a provider from EVERY store the app uses — env lists, the
 // dashboard pool (data/router-keys.json) and the synced secrets pool
 // (.secrets.json) — not env alone. modelChain must not import keys.ts
 // (keys.ts imports classifyRateLimit from here), so the two JSON stores are
 // read directly. Values are used only to call Google's model list; they are
 // never logged or persisted.
-async function readProviderKeysFromStores(provider: 'gemini' | 'groq'): Promise<string[]> {
+// R1 M2: when the caller's ownerKey is threaded, the JSON stores are
+// filtered by addedBy (env keys stay shared) — a second pairing's
+// turns can no longer burn the owner's dashboard/secrets keys.
+async function readProviderKeysFromStores(provider: 'gemini' | 'groq', ownerKey?: string): Promise<string[]> {
   const out: string[] = [];
   const add = (v: string | undefined) => {
     const clean = (v || '').trim();
@@ -677,7 +698,8 @@ async function readProviderKeysFromStores(provider: 'gemini' | 'groq'): Promise<
     const parsed: unknown = JSON.parse(raw);
     if (Array.isArray(parsed)) {
       for (const s of parsed) {
-        if (isRecord(s) && s.provider === provider && typeof s.key === 'string') add(s.key);
+        if (isRecord(s) && s.provider === provider && typeof s.key === 'string'
+          && isStoreKeyVisibleToOwner(typeof s.addedBy === 'string' ? s.addedBy : null, ownerKey)) add(s.key);
       }
     }
   } catch { /* no dashboard keys yet */ }
@@ -686,7 +708,8 @@ async function readProviderKeysFromStores(provider: 'gemini' | 'groq'): Promise<
     const parsed: unknown = JSON.parse(raw);
     if (Array.isArray(parsed)) {
       for (const s of parsed) {
-        if (isRecord(s) && s.provider === provider && s.isActive !== false && typeof s.apiKey === 'string') {
+        if (isRecord(s) && s.provider === provider && s.isActive !== false && typeof s.apiKey === 'string'
+          && isStoreKeyVisibleToOwner(typeof s.addedBy === 'string' ? s.addedBy : null, ownerKey)) {
           add(s.apiKey);
         }
       }
@@ -701,9 +724,11 @@ async function readProviderKeysFromStores(provider: 'gemini' | 'groq'): Promise<
  * Values are used only to call Google; they are never logged or sent to
  * a client. The Live proxy must use this list + keyState, never the
  * single-key client in geminiService.ts.
+ * R1 M2: pass the caller's ownerKey to scope the JSON stores to their
+ * own keys (+ shared env keys); without it the pool stays unfiltered.
  */
-export async function listProviderKeys(provider: 'gemini' | 'groq'): Promise<string[]> {
-  return readProviderKeysFromStores(provider);
+export async function listProviderKeys(provider: 'gemini' | 'groq', ownerKey?: string): Promise<string[]> {
+  return readProviderKeysFromStores(provider, ownerKey);
 }
 
 /**
@@ -711,9 +736,10 @@ export async function listProviderKeys(provider: 'gemini' | 'groq'): Promise<str
  * the voice Live proxy's key list. Same source as the chat chain, so a key
  * added in any store works for live calls too. Values are used only to call
  * Google; they are never logged, persisted, or sent to a client.
+ * R1 M2: pass the caller's ownerKey (see listProviderKeys).
  */
-export async function readGeminiKeysFromStores(): Promise<string[]> {
-  return readProviderKeysFromStores('gemini');
+export async function readGeminiKeysFromStores(ownerKey?: string): Promise<string[]> {
+  return readProviderKeysFromStores('gemini', ownerKey);
 }
 
 // Configured-provider free models.

@@ -94,6 +94,9 @@ export class TtsUpstreamError extends Error {
 
 export interface SpeakOptions {
   voice?: string;
+  /** R1 M2: the calling pairing's owner key — scopes the Gemini pool
+   * to the caller's own keys (+ shared env keys). */
+  ownerKey?: string;
   /** Test seam: key list override (defaults to the modelChain pool). */
   keys?: string[];
   /** Test seam: fetch implementation (defaults to global fetch). */
@@ -227,7 +230,7 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
   const spoken = clean.slice(0, MAX_TTS_CHARS);
   const fetchImpl = opts.fetchImpl ?? fetch;
 
-  const allKeys = opts.keys ?? (await listProviderKeys('gemini'));
+  const allKeys = opts.keys ?? (await listProviderKeys('gemini', opts.ownerKey));
   if (!allKeys.length) {
     throw new TtsUpstreamError(
       400,
@@ -385,7 +388,11 @@ export async function handleVoiceSpeak(
     // and never just the first chunk.
     const recordText = asOptionalString(body, 'recordText');
 
-    const result = await speakText(text, { voice });
+    // R1 M2: the voice turn runs on the caller's own Gemini keys (+
+    // shared env keys) — the same owner key is reused below for the
+    // per-chat memory record.
+    const ownerKey = deps.ownerKey ?? ownerKeyForPairing(resolvePairingId(req));
+    const result = await speakText(text, { voice, ownerKey });
     // Voice turn in per-chat memory (best-effort, never blocks the audio):
     // the orchestrator already records the turn itself, but a casual
     // no-work voice turn records nothing there unless a summary refresh
@@ -395,7 +402,6 @@ export async function handleVoiceSpeak(
     // Audit A20 H35: bind the id to the caller's pairing first — a
     // foreign id is dropped, never recorded into another pairing's chat.
     if (conversationId && userText) {
-      const ownerKey = deps.ownerKey ?? ownerKeyForPairing(resolvePairingId(req));
       const bound = bindVoiceConversationId(conversationId, ownerKey);
       if (bound) {
         const record = deps.recordTurn ??

@@ -12,6 +12,7 @@
 // Termux on the phone keeps running while the phone is awake
 // (termux-wake-lock). For reliable overnight builds, Termux is the better
 // host; Render is fine for short jobs while the service is awake.
+import crypto from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
 import { newSessionId } from './sessionOwnership.ts';
@@ -151,11 +152,15 @@ async function saveJobs(): Promise<void> {
 }
 
 /** Queue a job. The creating pairing is stamped on the job (S18-H9):
- * list/cancel filter by it, and the runner executes the turn with it. */
+ * list/cancel filter by it, and the runner executes the turn with it.
+ * R1 L8: the id is 128-bit random (crypto.randomUUID), not
+ * Date.now()+Math.random() (~26 bits + timestamp, sprayable within a
+ * time window) — the owner check on GET/cancel is the only thing that
+ * stood between enumerable ids and cross-pairing job reads. */
 export async function createJob(prompt: string, sessionId: string, pairingId?: string | null): Promise<Job> {
   await loadJobs();
   const job: Job = {
-    id: `job_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+    id: `job_${crypto.randomUUID().replace(/-/g, '')}`,
     prompt: (prompt || '').trim().slice(0, 2000),
     sessionId: sessionId || newSessionId(),
     pairingId: pairingId ?? null,

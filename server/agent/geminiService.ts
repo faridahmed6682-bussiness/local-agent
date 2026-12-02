@@ -2257,6 +2257,9 @@ export async function runOmoCoordinate(
       chain: cheapChain(),
       maxTokens: OMO_PLAN_MAX_TOKENS,
       timeoutMs: OMO_PLAN_TIMEOUT_MS,
+      // R1 M2: the planner runs on the calling pairing's own keys (+
+      // shared env keys), like every other turn-scoped router call.
+      ownerKey: modelToolOwnerKey(execCtx),
     });
     planText = text.trim() || null;
     if (planText) console.log(`[OmO] planner call used cheap model ${model} (max_tokens=${String(OMO_PLAN_MAX_TOKENS)})`);

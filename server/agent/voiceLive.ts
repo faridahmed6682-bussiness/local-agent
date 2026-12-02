@@ -531,6 +531,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 // Auth for the WS upgrade: paired cookie first, else one-time ?token=.
 // Browsers cannot set an Authorization header on a WebSocket handshake.
 // req.url is NEVER logged — it may contain the token.
+//
+// R1 L6 (ACCEPTED RISK — documented, not rebuilt): the ?token= fallback
+// puts the install-wide server token in the URL. The cookie path is
+// primary and is what browsers use; the query path exists only for
+// non-browser WS clients that cannot send the cookie. A ?token= URL
+// must NEVER be shared, pasted into chat/logs/tickets, bookmarked, or
+// recorded by a proxy/CDN in front of the site — anyone holding it
+// bypasses the server lock until SERVER_AUTH_TOKEN is rotated. The
+// one-time upgrade-ticket alternative was considered and deliberately
+// NOT built (carried as accepted risk): the exposure requires the URL
+// itself to leak, and the cookie already covers every browser client.
+// This auth is also reused by the screencast proxy
+// (liveScreencastProxy.ts) — the same warning applies there.
 // ---------------------------------------------------------------------------
 export function checkVoiceLiveAuth(req: {
   headers: { cookie?: string | string[] };
@@ -599,6 +612,13 @@ export class VoiceLiveSession {
     this.id = `live-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     this.holder = `voice-live:${this.id}`;
     this.ownerKey = ownerKeyForPairing(ownerKey);
+    // R1 M2: the default key list is the SESSION owner's pool — a live
+    // call must not burn another pairing's dashboard/secrets keys (the
+    // bare readGeminiKeysFromStores default is unfiltered). A caller-
+    // supplied listKeys (tests) is used as-is.
+    if (!options.listKeys) {
+      this.deps.listKeys = () => readGeminiKeysFromStores(this.ownerKey);
+    }
     // S18-M3: a foreign conversationId never lands here — an unusable
     // id falls back to the caller's own default conversation.
     this.conversationId = bindVoiceConversationId(conversationId, this.ownerKey)

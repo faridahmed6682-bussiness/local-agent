@@ -52,6 +52,15 @@ const SECRET_BASENAME_PREFIXES = [
   'router-keys.json',
   '.env', // + .local / .production / .staging / .bak / … (L102)
   'github-token', // + github-token-<pairing>.enc.json
+  // R1 L2: the auth token's corrupt/tmp siblings
+  // (data/.server-auth-token.corrupt-<ts>, created by server/auth.ts)
+  // and the SQLite store's journal siblings (.nexus_local.db-journal)
+  // were allowed through the deny-list — the two stores whose
+  // variants exist on disk. The token backup sits under data/ and
+  // node:sqlite uses rollback-journal mode (no -wal/-shm files), so
+  // this is defence-in-depth, not a live leak.
+  '.server-auth-token',
+  '.nexus_local.db',
 ];
 
 /** True when `name` (a basename, or a path whose basename is used) is a secret store. */

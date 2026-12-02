@@ -309,6 +309,13 @@ export interface ChatOnceOptions {
    */
   leaseHolder?: string;
   /**
+   * R1 M2: the calling pairing's owner key (pairing id, or 'legacy').
+   * Forwarded to the embedded router so its key selection draws only
+   * the caller's own keys (+ shared env keys). The external FreeLLMAPI
+   * path ignores it, exactly like pinKeyId/leaseHolder.
+   */
+  ownerKey?: string;
+  /**
    * FreeLLMAPI translates `reasoning_effort` into the provider's thinking
    * config (Gemini thinking_level). 'high' is the default knee; 'xhigh'
    * only for hard plans. If the router rejects the value (HTTP 400), the
@@ -358,6 +365,7 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
       pinKeyId: opts.pinKeyId,
       pinKeyFingerprint: opts.pinKeyFingerprint,
       leaseHolder: opts.leaseHolder,
+      ownerKey: opts.ownerKey,
     });
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
     const timeoutPromise = new Promise<never>((_, reject) => {
