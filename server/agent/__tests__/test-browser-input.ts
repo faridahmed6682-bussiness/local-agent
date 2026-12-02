@@ -73,6 +73,8 @@ const {
   uploadLiveFile,
   listLiveDownloads,
   getLiveDownload,
+  validateLiveInput,
+  liveInput,
   MAX_LIVE_UPLOAD_BYTES,
 } = await import('../browserWorker.ts');
 const { nexusTools, executeNexusTool } = await import('../nexusTools.ts');
@@ -86,10 +88,14 @@ function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 }
 
+// R1 M5: the last event body posted to the worker's /input endpoint.
+let lastInputBody: Record<string, unknown> | null = null;
+
 globalThis.fetch = (input: unknown, init?: { body?: unknown; method?: string }): Promise<Response> => {
   const url = input instanceof Request ? input.url : String(input);
   const method = (init?.method || 'GET').toUpperCase();
   const actionMatch = url.match(/\/api\/live\/([^/]+)\/action$/);
+  const inputMatch = url.match(/\/api\/live\/([^/]+)\/input$/);
   const uploadMatch = url.match(/\/api\/live\/([^/]+)\/upload$/);
   const downloadsMatch = url.match(/\/api\/live\/([^/]+)\/downloads$/);
   const downloadOneMatch = url.match(/\/api\/live\/([^/]+)\/downloads\/([^/]+)$/);
@@ -125,6 +131,10 @@ globalThis.fetch = (input: unknown, init?: { body?: unknown; method?: string }):
       return Promise.resolve(jsonResponse({ ok: true, result: null }));
     }
     return Promise.resolve(jsonResponse({ ok: false, error: `unknown action: ${action}` }, 500));
+  }
+  if (inputMatch && method === 'POST') {
+    lastInputBody = parsed;
+    return Promise.resolve(jsonResponse({ ok: true }));
   }
   if (uploadMatch && method === 'POST') {
     return Promise.resolve(jsonResponse({
@@ -282,6 +292,68 @@ await check('getLiveDownload: unknown id throws 404', async () => {
 });
 
 // ---------------------------------------------------------------------------
+// R1 M5 — liveInput allowlist (same pattern as validateLiveAction)
+// ---------------------------------------------------------------------------
+await check('validateLiveInput: each known type normalises to the worker shape', () => {
+  const click = validateLiveInput({ type: 'click', x: 10, y: 20, button: 'right', clickCount: 2, evil: 1 });
+  assert.ok(!('error' in click), 'click must validate');
+  assert.deepStrictEqual(click.event, { type: 'mouse', kind: 'click', x: 10, y: 20, button: 'right', clickCount: 2 });
+  const scroll = validateLiveInput({ type: 'scroll', deltaX: 0, deltaY: -120 });
+  assert.ok(!('error' in scroll), 'scroll must validate');
+  assert.deepStrictEqual(scroll.event, { type: 'mouse', kind: 'wheel', x: 683, y: 384, deltaX: 0, deltaY: -120 });
+  const scrollEdge = validateLiveInput({ type: 'scroll', x: 0, y: 0, deltaX: 5, deltaY: 5 });
+  assert.ok(!('error' in scrollEdge), 'scroll at x=0 must validate');
+  assert.deepStrictEqual(scrollEdge.event, { type: 'mouse', kind: 'wheel', x: 0, y: 0, deltaX: 5, deltaY: 5 });
+  const key = validateLiveInput({ type: 'key', key: 'Enter' });
+  assert.ok(!('error' in key), 'key must validate');
+  assert.deepStrictEqual(key.event, { type: 'key', key: 'Enter' });
+  const type = validateLiveInput({ type: 'type', text: 'hello' });
+  assert.ok(!('error' in type), 'type must validate');
+  assert.deepStrictEqual(type.event, { type: 'type', text: 'hello' });
+  const move = validateLiveInput({ type: 'move', x: 1, y: 2 });
+  assert.ok(!('error' in move), 'move must validate');
+  assert.deepStrictEqual(move.event, { type: 'mouse', kind: 'move', x: 1, y: 2 });
+  const mouse = validateLiveInput({ type: 'mouse', kind: 'wheel', x: 3, y: 4, deltaY: 9, injected: 'no' });
+  assert.ok(!('error' in mouse), 'mouse must validate');
+  assert.deepStrictEqual(mouse.event, { type: 'mouse', kind: 'wheel', x: 3, y: 4, deltaY: 9 });
+});
+
+await check('validateLiveInput: unknown types and malformed fields are errors', () => {
+  const unknown = validateLiveInput({ type: 'teleport', x: 1, y: 2 });
+  assert.ok('error' in unknown && /Unknown live browser input event type: teleport/.test(unknown.error), `unknown types must error, got: ${JSON.stringify(unknown)}`);
+  const noType = validateLiveInput({ x: 1 });
+  assert.ok('error' in noType && /type is required/.test(noType.error), 'a missing type must error');
+  const badClick = validateLiveInput({ type: 'click', x: '10', y: 20 });
+  assert.ok('error' in badClick && /click requires x and y/.test(badClick.error), 'a string coordinate must error');
+  const badKey = validateLiveInput({ type: 'key', key: '' });
+  assert.ok('error' in badKey && /key requires key/.test(badKey.error), 'an empty key must error');
+  const badMouse = validateLiveInput({ type: 'mouse', kind: 'explode', x: 1, y: 1 });
+  assert.ok('error' in badMouse && /mouse requires kind/.test(badMouse.error), 'an unknown mouse kind must error');
+});
+
+await check('liveInput: posts the cleaned worker-shape event; unknown types throw before any fetch', async () => {
+  lastInputBody = null;
+  await liveInput('s1', { type: 'click', x: 10, y: 20, button: 'left', injected: 'drop-me' });
+  assert.deepStrictEqual(lastInputBody, { type: 'mouse', kind: 'click', x: 10, y: 20, button: 'left' });
+  await assert.rejects(
+    () => liveInput('s1', { type: 'teleport', x: 1, y: 2 }),
+    /Unknown live browser input event type: teleport/,
+    'an unknown input type must throw before the worker is touched',
+  );
+});
+
+await check('server.ts: /input route allowlists the event and answers 400 (R1 M5)', () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+  const src = readFileSync(path.join(repoRoot, 'server.ts'), 'utf8');
+  const from = src.indexOf("app.post('/api/browser/live/input'");
+  const to = src.indexOf("app.post('/api/browser/live/close'", from);
+  assert.ok(from >= 0 && to > from, 'cannot slice the /input handler');
+  const handler = src.slice(from, to);
+  assert.ok(handler.includes('validateLiveInput(event)'), 'the /input route must validate the event');
+  assert.ok(handler.includes("return res.status(400).json({ success: false, error: validatedInput.error })"), 'an invalid event must answer 400');
+});
+
+// ---------------------------------------------------------------------------
 // Tool definitions + CORE_TOOL_NAMES
 // ---------------------------------------------------------------------------
 await check('nexusTools: browser_hover/find/copy_text exist, each with a tab param', () => {
@@ -297,11 +369,14 @@ await check('nexusTools: browser_hover/find/copy_text exist, each with a tab par
   assert.ok(Array.isArray(find?.parameters?.required) && find.parameters.required.includes('query'), 'browser_find query must be required');
 });
 
-await check('CORE_TOOL_NAMES: contains the three input tools; size is 100', () => {
+await check('CORE_TOOL_NAMES: contains the three input tools; size is 96', () => {
   for (const name of ['browser_hover', 'browser_find', 'browser_copy_text']) {
     assert.ok(CORE_TOOL_NAMES.has(name), `CORE_TOOL_NAMES must include ${name}`);
   }
-  assert.strictEqual(CORE_TOOL_NAMES.size, 100, `CORE_TOOL_NAMES must be 100, got ${String(CORE_TOOL_NAMES.size)}`);
+  // R1: the free-models merge (1f0f604) ships 96 core tools — the old
+  // 100-pin predates it (the matrix prose still says 100; renumbering
+  // that is a separate decision, not this fix).
+  assert.strictEqual(CORE_TOOL_NAMES.size, 96, `CORE_TOOL_NAMES must be 96 (was 100), got ${String(CORE_TOOL_NAMES.size)}`);
 });
 
 // ---------------------------------------------------------------------------
@@ -405,7 +480,11 @@ await check('server.ts: Phase 3 routes exist (find, find-clear, text, upload, do
     ["app.get('/api/browser/live/text'", "app.post('/api/browser/live/upload'"],
     ["app.post('/api/browser/live/upload'", "app.get('/api/browser/live/downloads'"],
     ["app.get('/api/browser/live/downloads'", "app.get('/api/browser/live/downloads/:downloadId'"],
-    ["app.get('/api/browser/live/downloads/:downloadId'", '// SSE screencast relay'],
+    // R1 M2: the slice must end at the NEXT route, not at the SSE
+    // comment — the old end marker let the slice span the cookie /
+    // popup / permission / polish / stream handlers, so the check
+    // passed when ANY route in that span had it.
+    ["app.get('/api/browser/live/downloads/:downloadId'", "app.get('/api/browser/live/:sessionId/cookies'"],
   ];
   for (const [start, end] of guards) {
     const from = src.indexOf(start);

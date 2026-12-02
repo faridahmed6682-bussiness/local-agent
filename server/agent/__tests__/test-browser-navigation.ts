@@ -211,11 +211,11 @@ await check('nexusTools: browser_back/forward/reload exist, each with a tab para
   }
 });
 
-await check('CORE_TOOL_NAMES: contains the three nav tools; size is 100', () => {
+await check('CORE_TOOL_NAMES: contains the three nav tools; size is 96', () => {
   for (const name of ['browser_back', 'browser_forward', 'browser_reload']) {
     assert.ok(CORE_TOOL_NAMES.has(name), `CORE_TOOL_NAMES must include ${name}`);
   }
-  assert.strictEqual(CORE_TOOL_NAMES.size, 100, `CORE_TOOL_NAMES must be 100 (was 93), got ${String(CORE_TOOL_NAMES.size)}`);
+  assert.strictEqual(CORE_TOOL_NAMES.size, 96, `CORE_TOOL_NAMES must be 96 (was 100, before that 93), got ${String(CORE_TOOL_NAMES.size)}`);
 });
 
 // ---------------------------------------------------------------------------
@@ -329,6 +329,21 @@ await check('server.ts: /history + /keepalive routes exist, sessionGone flag sen
   assert.ok(src.includes('sessionGone: true'), 'sessionGone flag missing from the live error JSONs');
   assert.ok(src.includes('getLiveHistory'), 'server.ts must use getLiveHistory');
   assert.ok(src.includes('registerLiveTabs'), 'server.ts must use registerLiveTabs');
+  // R1 M2: both routes' owner checks, each sliced tight at the NEXT
+  // route — history refuses a foreign session with 403; keepalive
+  // drops foreign ids (it never 403s, it filters).
+  const historyFrom = src.indexOf("app.get('/api/browser/live/history'");
+  const historyTo = src.indexOf("app.post('/api/browser/live/keepalive'", historyFrom);
+  assert.ok(historyFrom >= 0 && historyTo > historyFrom, 'cannot slice the /history handler');
+  const historyHandler = src.slice(historyFrom, historyTo);
+  assert.ok(historyHandler.includes('canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))'), '/history must check the session owner (S18-H8)');
+  assert.ok(historyHandler.includes('belongs to another browser'), '/history must refuse a foreign session with 403');
+  const keepaliveFrom = src.indexOf("app.post('/api/browser/live/keepalive'");
+  const keepaliveTo = src.indexOf("app.post('/api/browser/live/find'", keepaliveFrom);
+  assert.ok(keepaliveFrom >= 0 && keepaliveTo > keepaliveFrom, 'cannot slice the /keepalive handler');
+  const keepaliveHandler = src.slice(keepaliveFrom, keepaliveTo);
+  assert.ok(keepaliveHandler.includes('canAccessLiveSession(id, owner)'), '/keepalive must filter ids through the owner check (S18-H8)');
+  assert.ok(keepaliveHandler.includes('keptAlive: ownIds.length'), '/keepalive must count only the caller\u2019s own tabs');
 });
 
 // ---------------------------------------------------------------------------

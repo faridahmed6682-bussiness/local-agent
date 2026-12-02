@@ -311,6 +311,40 @@ await check('orchestrator: gates on the task budget; browser-work turns get 44 r
   assert.ok(orchestratorSrc.includes('LIVE_VIEW_MAX_PER_TURN = BROWSER_TASK_LIVE_VIEW_MAX'), 'live views must come from the task budget module');
 });
 
+await check('R1 H1: browse_job/task/resume are budget-gated; the budget starts on first browser-tool use', () => {
+  const jobMatch = orchestratorSrc.match(/const BROWSER_JOB_TOOLS = new Set\(\[([^\]]+)\]\)/);
+  assert.ok(jobMatch, 'BROWSER_JOB_TOOLS set not found in apiOrchestrator.ts');
+  for (const name of ['browse_job', 'browse_task', 'browse_resume']) {
+    assert.ok(jobMatch[1].includes(`'${name}'`), `BROWSER_JOB_TOOLS must include ${name}`);
+  }
+  assert.ok(orchestratorSrc.includes('BROWSER_DRIVE_TOOLS.has(callName) || BROWSER_JOB_TOOLS.has(callName)'), 'the drive gate must cover the job tools too');
+  assert.ok(orchestratorSrc.includes('if (!execCtx.browserTaskBudget) execCtx.browserTaskBudget = newBrowserTaskBudget();'), 'the budget must start lazily on first browser-tool use, not only when the opening message matches resolveBrowserWork');
+  // browse_vision is a single-shot read (page text, else one small
+  // screenshot + one vision call) — deliberately not gated.
+  const driveMatch = orchestratorSrc.match(/const BROWSER_DRIVE_TOOLS = new Set\(\[([^\]]+)\]\)/);
+  assert.ok(driveMatch, 'BROWSER_DRIVE_TOOLS set not found');
+  assert.ok(!driveMatch[1].includes('browse_vision'), 'browse_vision must NOT be a drive tool');
+  assert.ok(!jobMatch[1].includes('browse_vision'), 'browse_vision must NOT be a job tool either');
+});
+
+await check('R1 M3: every gated drive/job attempt spends a budget step (success or failure)', () => {
+  // The increment sits outside the success-only vision block: it runs
+  // for every budgeted call, right after the tool executes.
+  const from = orchestratorSrc.indexOf('// R1 M3 — every gated drive/job attempt spends a budget step');
+  assert.ok(from >= 0, 'the M3 increment comment must exist');
+  const block = orchestratorSrc.slice(from, from + 500);
+  assert.ok(block.includes('if (isBudgetedBrowserCall) {'), 'the increment must be gated on the budgeted call, not on success');
+  assert.ok(block.includes('execCtx.browserDriveSteps = (execCtx.browserDriveSteps || 0) + 1;'), 'the increment must count the attempt');
+  // The vision block must no longer hold the increment (it used to
+  // count successes only — the M3 bug).
+  const visionFrom = orchestratorSrc.indexOf('// VISION-IN-THE-LOOP: after a successful driving action');
+  assert.ok(visionFrom > from, 'the vision block must follow the M3 increment');
+  const visionBlock = orchestratorSrc.slice(visionFrom, visionFrom + 600);
+  assert.ok(!visionBlock.includes('browserDriveSteps ='), 'the vision block must not count steps (success-only counting is the M3 bug)');
+  // Progress text is shown for gated calls even when they fail.
+  assert.ok(orchestratorSrc.includes('const doneDetail = isBudgetedBrowserCall'), 'failed gated steps must still show budget progress');
+});
+
 await check('server.ts: four Phase 5 routes exist, each owner-checked (S18-H8, sliced)', () => {
   for (const route of [
     "app.get('/api/browser/live/popups'",
@@ -327,7 +361,10 @@ await check('server.ts: four Phase 5 routes exist, each owner-checked (S18-H8, s
     ["app.get('/api/browser/live/popups'", "app.post('/api/browser/live/popups'"],
     ["app.post('/api/browser/live/popups'", "app.get('/api/browser/live/permissions'"],
     ["app.get('/api/browser/live/permissions'", "app.post('/api/browser/live/permissions'"],
-    ["app.post('/api/browser/live/permissions'", '// SSE screencast relay'],
+    // R1 M2: end at the NEXT route (reader), not at the SSE comment —
+    // the old end marker let the slice span the polish / stream
+    // handlers, so the check passed when ANY route in that span had it.
+    ["app.post('/api/browser/live/permissions'", "app.get('/api/browser/live/reader'"],
   ];
   for (const [start, end] of guards) {
     const from = serverSrc.indexOf(start);
@@ -362,7 +399,7 @@ await check('matrix + instruction: 40 actions / 10 minutes; popups + permissions
   assert.ok(instruction.includes('A popup the page opens becomes a new live tab (never silently lost'), 'the matrix must say popups become tabs');
   assert.ok(instruction.includes('NEVER decide a permission yourself'), 'the matrix must forbid the agent deciding permissions');
   assert.ok(instruction.includes('100 core tools'), 'the matrix must still say 100 core tools');
-  assert.strictEqual(CORE_TOOL_NAMES.size, 100, `CORE_TOOL_NAMES must be 100, got ${String(CORE_TOOL_NAMES.size)}`);
+  assert.strictEqual(CORE_TOOL_NAMES.size, 96, `CORE_TOOL_NAMES must be 96 (was 100), got ${String(CORE_TOOL_NAMES.size)}`);
 });
 
 await check('/api/agent/browse is NOT added: no Phase 5 item needs it', () => {

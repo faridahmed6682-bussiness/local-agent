@@ -23,6 +23,10 @@
 import assert from 'node:assert';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
 import { initServerAuth } from '../../auth.ts';
 
@@ -68,6 +72,14 @@ process.env.SERVER_AUTH_TOKEN = TEST_SERVER_TOKEN;
 const {
   waitForWorkerReady,
   startLiveKeepAlive,
+  setLiveSessionOwnerForTests,
+  resetLiveSessionOwnersForTests,
+  setLiveSessionOwnersFileForTests,
+  workerFetchWithFallback,
+  getLiveSessionWorkerUrl,
+  startLiveSession,
+  getLiveSessionStatus,
+  pingWorker,
 } = await import('../browserWorker.ts');
 const {
   attachLiveScreencast,
@@ -335,6 +347,252 @@ await check('proxy: worker WS down -> browser socket closes (SSE fallback signal
   await waitFor(() => client.closeCode !== null, 5000, 'browser socket close');
   assert.strictEqual(client.closeCode, 1011);
   process.env.BROWSER_WORKER_URL = fakeWorker.url;
+});
+
+await check('proxy: foreign pairing upgrade -> 403 (R1 M2)', async () => {
+  // The session belongs to another pairing: a legacy (token-authed)
+  // caller must be refused before the slot or the worker is touched.
+  // The owners file goes to tmp so this never touches data/.
+  setLiveSessionOwnersFileForTests(path.join(tmpdir(), `phase1-live-owners-${String(process.pid)}.json`));
+  setLiveSessionOwnerForTests(TEST_SESSION_ID, 'pair-other');
+  let err: unknown = null;
+  try {
+    await connectClient(testServer.url, `?sessionId=${TEST_SESSION_ID}&token=${TEST_SERVER_TOKEN}`);
+  } catch (e: unknown) {
+    err = e;
+  }
+  assert.ok(err instanceof Error && /HTTP 403/.test(err.message), `expected HTTP 403, got ${String(err)}`);
+  resetLiveSessionOwnersForTests();
+});
+
+// ---------------------------------------------------------------------------
+// R1 H2 — primary→secondary failover (URL-routed fetch stub: the
+// primary refuses every connection, the secondary answers)
+// ---------------------------------------------------------------------------
+const H2_PRIMARY = 'http://primary.example.test';
+const H2_SECONDARY = 'http://secondary.example.test';
+let h2PrimaryBehaviour: 'refuse' | '404' | '500' = 'refuse';
+const h2Calls: string[] = [];
+
+function h2Json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+}
+
+function h2Fetch(input: unknown): Promise<Response> {
+  const url = input instanceof Request ? input.url : String(input);
+  h2Calls.push(url);
+  if (url.startsWith(H2_SECONDARY)) {
+    if (url.endsWith('/health')) return Promise.resolve(h2Json({ ok: true }));
+    if (url.endsWith('/api/live/start')) return Promise.resolve(h2Json({ sessionId: 'sec-1', url: 'https://a.example/page' }));
+    if (url.includes('/api/live/sec-1')) return Promise.resolve(h2Json({ sessionId: 'sec-1', url: 'https://a.example/page' }));
+    return Promise.resolve(h2Json({ ok: false, error: 'not found' }, 404));
+  }
+  if (url.startsWith(H2_PRIMARY)) {
+    if (h2PrimaryBehaviour === '404') return Promise.resolve(h2Json({ ok: false, error: 'not found' }, 404));
+    if (h2PrimaryBehaviour === '500') return Promise.resolve(h2Json({ ok: false, error: 'bad gateway' }, 500));
+    return Promise.reject(new Error('connect ECONNREFUSED'));
+  }
+  return Promise.resolve(new Response('not found (test stub)', { status: 404 }));
+}
+
+await check('H2: primary transport failure falls back to the secondary (and reports which worker answered)', async () => {
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = h2Fetch;
+  try {
+    h2PrimaryBehaviour = 'refuse';
+    h2Calls.length = 0;
+    const outcome = await workerFetchWithFallback(
+      { primaryUrl: H2_PRIMARY, secondaryUrl: H2_SECONDARY, apiKey: TEST_WORKER_KEY },
+      '/health',
+      {},
+      5000,
+    );
+    assert.strictEqual(outcome.baseUrl, H2_SECONDARY, 'the fallback must report the secondary as the answering worker');
+    assert.deepStrictEqual(outcome.body, { ok: true });
+    assert.ok(h2Calls.some((u) => u.startsWith(H2_PRIMARY)), 'the primary must be tried first');
+    assert.ok(h2Calls.some((u) => u.startsWith(H2_SECONDARY)), 'the secondary must be tried after the primary fails');
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+});
+
+await check('H2: a primary 5xx falls back; a primary 4xx never retries', async () => {
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = h2Fetch;
+  try {
+    h2PrimaryBehaviour = '500';
+    h2Calls.length = 0;
+    const outcome = await workerFetchWithFallback(
+      { primaryUrl: H2_PRIMARY, secondaryUrl: H2_SECONDARY, apiKey: TEST_WORKER_KEY },
+      '/health',
+      {},
+      5000,
+    );
+    assert.strictEqual(outcome.baseUrl, H2_SECONDARY, 'a 500 must fall back to the secondary');
+    h2PrimaryBehaviour = '404';
+    h2Calls.length = 0;
+    await assert.rejects(
+      () => workerFetchWithFallback(
+        { primaryUrl: H2_PRIMARY, secondaryUrl: H2_SECONDARY, apiKey: TEST_WORKER_KEY },
+        '/api/live/nope',
+        {},
+        5000,
+      ),
+      (err: unknown) => err instanceof Error && (err as { status?: number }).status === 404,
+      'a primary 404 must surface as-is',
+    );
+    assert.ok(!h2Calls.some((u) => u.startsWith(H2_SECONDARY)), 'a 4xx must never touch the secondary');
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+});
+
+await check('H2: a secondary 404 after a primary transport failure rethrows the primary error', async () => {
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = h2Fetch;
+  try {
+    // The secondary has no such session: its 404 is "not here", not
+    // "gone" — the caller must see the primary's failure instead.
+    h2PrimaryBehaviour = 'refuse';
+    h2Calls.length = 0;
+    let caught: unknown = null;
+    try {
+      await workerFetchWithFallback(
+        { primaryUrl: H2_PRIMARY, secondaryUrl: H2_SECONDARY, apiKey: TEST_WORKER_KEY },
+        '/api/live/ghost',
+        {},
+        5000,
+      );
+    } catch (err: unknown) {
+      caught = err;
+    }
+    assert.ok(caught instanceof Error && /ECONNREFUSED/.test(caught.message), `the primary transport error must win, got: ${String(caught)}`);
+    assert.strictEqual((caught as { status?: number }).status, undefined, 'the rethrown error must carry no HTTP status (it is not a 404)');
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+});
+
+await check('H2: pingWorker reads reachable off the secondary when the primary is down', async () => {
+  const savedFetch = globalThis.fetch;
+  const savedUrl = process.env.BROWSER_WORKER_URL || '';
+  const savedUrl2 = process.env.BROWSER_WORKER_URL2 || '';
+  globalThis.fetch = h2Fetch;
+  process.env.BROWSER_WORKER_URL = H2_PRIMARY;
+  process.env.BROWSER_WORKER_URL2 = H2_SECONDARY;
+  try {
+    h2PrimaryBehaviour = 'refuse';
+    assert.strictEqual(await pingWorker(), true, 'a healthy secondary must read as reachable');
+    process.env.BROWSER_WORKER_URL2 = '';
+    assert.strictEqual(await pingWorker(), false, 'with no secondary, a dead primary must read as unreachable');
+  } finally {
+    globalThis.fetch = savedFetch;
+    process.env.BROWSER_WORKER_URL = savedUrl;
+    if (savedUrl2) process.env.BROWSER_WORKER_URL2 = savedUrl2;
+    else delete process.env.BROWSER_WORKER_URL2;
+  }
+});
+
+await check('H2: startLiveSession creates on the secondary when the primary is down, and remembers it', async () => {
+  const savedFetch = globalThis.fetch;
+  const savedUrl = process.env.BROWSER_WORKER_URL || '';
+  const savedUrl2 = process.env.BROWSER_WORKER_URL2 || '';
+  globalThis.fetch = h2Fetch;
+  process.env.BROWSER_WORKER_URL = H2_PRIMARY;
+  process.env.BROWSER_WORKER_URL2 = H2_SECONDARY;
+  setLiveSessionOwnersFileForTests(path.join(tmpdir(), `phase1-h2-owners-${String(process.pid)}.json`));
+  resetLiveSessionOwnersForTests();
+  try {
+    h2PrimaryBehaviour = 'refuse';
+    h2Calls.length = 0;
+    const session = await startLiveSession('https://a.example/page', 'legacy');
+    assert.strictEqual(session.id, 'sec-1', 'the session must come from the secondary');
+    assert.strictEqual(getLiveSessionWorkerUrl('sec-1'), H2_SECONDARY, 'the session must be remembered on the secondary');
+    // Later calls go straight to the secondary — the primary is never
+    // asked about this session again.
+    h2Calls.length = 0;
+    const status = await getLiveSessionStatus('sec-1');
+    assert.strictEqual(status.id, 'sec-1');
+    assert.ok(h2Calls.some((u) => u === `${H2_SECONDARY}/api/live/sec-1`), 'the status check must hit the secondary');
+    assert.ok(!h2Calls.some((u) => u.startsWith(H2_PRIMARY)), 'the status check must not touch the primary');
+  } finally {
+    resetLiveSessionOwnersForTests();
+    globalThis.fetch = savedFetch;
+    process.env.BROWSER_WORKER_URL = savedUrl;
+    if (savedUrl2) process.env.BROWSER_WORKER_URL2 = savedUrl2;
+    else delete process.env.BROWSER_WORKER_URL2;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// R1 M2 / L3 / L5 / L6 — static route checks (sliced tight)
+// ---------------------------------------------------------------------------
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(HERE, '..', '..', '..');
+const serverSrc = readFileSync(path.join(repoRoot, 'server.ts'), 'utf8');
+
+await check('M2: start/action/input/close/frame routes are owner-checked (sliced at the next route)', () => {
+  // /start has no session yet: ownership-by-creation (the caller's
+  // pairing key goes into startLiveSession, which enforces the cap).
+  const guards: Array<[string, string, string, string?]> = [
+    ["app.post('/api/browser/live/start'", "app.post('/api/browser/live/action'", 'ownerKeyForPairing(resolvePairingId(req))', 'startLiveSession('],
+    ["app.post('/api/browser/live/action'", "app.post('/api/browser/live/input'", 'canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))', 'belongs to another browser'],
+    ["app.post('/api/browser/live/input'", "app.post('/api/browser/live/close'", 'canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))', 'belongs to another browser'],
+    ["app.post('/api/browser/live/close'", "app.get('/api/browser/live/frame'", 'canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))', 'belongs to another browser'],
+    ["app.get('/api/browser/live/frame'", "app.get('/api/browser/live/history'", 'canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))', 'belongs to another browser'],
+  ];
+  for (const [start, end, mustHave, alsoHave] of guards) {
+    const from = serverSrc.indexOf(start);
+    const to = serverSrc.indexOf(end, from + start.length);
+    assert.ok(from >= 0 && to > from, `cannot slice the ${start} handler`);
+    const handler = serverSrc.slice(from, to);
+    assert.ok(handler.includes(mustHave), `${start} must contain ${mustHave}`);
+    if (alsoHave) assert.ok(handler.includes(alsoHave), `${start} must contain ${alsoHave}`);
+  }
+});
+
+await check('M2: the SSE stream route is owner-checked (sliced at the next route)', () => {
+  const from = serverSrc.indexOf("app.get('/api/browser/live/stream'");
+  const to = serverSrc.indexOf("app.get('/api/browser/live/google-cookies'", from);
+  assert.ok(from >= 0 && to > from, 'cannot slice the /stream handler');
+  const handler = serverSrc.slice(from, to);
+  assert.ok(handler.includes('canAccessLiveSession(sessionId, streamOwner)'), '/stream must check the session owner (S18-H8)');
+  assert.ok(handler.includes('belongs to another browser'), '/stream must refuse a foreign session with 403');
+});
+
+await check('L6: GET /api/browser/live/status exists, is owner-scoped, and reuses pingWorker', () => {
+  const from = serverSrc.indexOf("app.get('/api/browser/live/status'");
+  assert.ok(from >= 0, 'GET /api/browser/live/status route missing');
+  const to = serverSrc.indexOf("app.post('/api/browser/live/start'", from);
+  assert.ok(to > from, 'cannot slice the /status handler');
+  const handler = serverSrc.slice(from, to);
+  assert.ok(handler.includes('isOwnerRequest(req)'), '/status must be owner-scoped');
+  assert.ok(handler.includes('OWNER_PAIRING_REQUIRED_CODE'), '/status must 403 a non-owner with the owner-pairing code');
+  assert.ok(handler.includes('isWorkerConfigured()'), '/status must report whether the worker is configured');
+  assert.ok(handler.includes('await pingWorker()'), '/status must reuse pingWorker for reachability');
+});
+
+await check('L3: the SSE stream slot is taken AFTER the wake wait', () => {
+  const from = serverSrc.indexOf("app.get('/api/browser/live/stream'");
+  const to = serverSrc.indexOf("app.get('/api/browser/live/google-cookies'", from);
+  assert.ok(from >= 0 && to > from, 'cannot slice the /stream handler');
+  const handler = serverSrc.slice(from, to);
+  const wakeAt = handler.indexOf('waitForWorkerReady(60000)');
+  const slotAt = handler.indexOf("acquireLiveStreamSlot(streamOwner, sessionId, 'sse')");
+  assert.ok(wakeAt >= 0 && slotAt >= 0, 'the stream handler must wait for the worker and take a slot');
+  assert.ok(wakeAt < slotAt, 'the slot must be taken after the wake wait, not held through it');
+});
+
+await check('L5: the frame route and the SSE frame event no longer promise width/height', () => {
+  const frameFrom = serverSrc.indexOf("app.get('/api/browser/live/frame'");
+  const frameTo = serverSrc.indexOf("app.get('/api/browser/live/history'", frameFrom);
+  assert.ok(frameFrom >= 0 && frameTo > frameFrom, 'cannot slice the /frame handler');
+  const frameHandler = serverSrc.slice(frameFrom, frameTo);
+  assert.ok(!frameHandler.includes('frame.width') && !frameHandler.includes('frame.height'), 'the /frame response must not promise dimensions the worker never returns');
+  const streamFrom = serverSrc.indexOf("app.get('/api/browser/live/stream'");
+  const streamTo = serverSrc.indexOf("app.get('/api/browser/live/google-cookies'", streamFrom);
+  const streamHandler = serverSrc.slice(streamFrom, streamTo);
+  assert.ok(!streamHandler.includes('width: frame.width') && !streamHandler.includes('height: frame.height'), 'the SSE frame event must not promise dimensions either');
 });
 
 closeAllLiveScreencasts();

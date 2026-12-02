@@ -11,11 +11,14 @@
 // test-browser-phase1.ts).
 //
 // Cases:
-//   M2 — cookie-store owner allow-list: a paired browser may import
-//     into an unclaimed store and then owns it; any other pairing gets
-//     403; the claim is first-wins and is released when the store is
-//     deleted. R4 S03-M4: the old "legacy always allowed" blanket pass
-//     is removed — no HTTP request ever reaches the allow-list with
+//   M2 — cookie-store owner allow-list: an OWNER pairing (or legacy)
+//     may import into an unclaimed store and then owns it; any other
+//     pairing gets 403; the claim is first-wins and is released when
+//     the store is deleted (R1 M4: first-claim is owner-only — a
+//     non-owner first import is refused, so a second pairing can
+//     never claim an empty store and overwrite the owner's sign-in).
+//     R4 S03-M4: the old "legacy always allowed" blanket pass is
+//     removed — no HTTP request ever reaches the allow-list with
 //     ownerKey 'legacy' (the routes 403 cookie-less callers first),
 //     so 'legacy' now matches only a store recorded as owned by
 //     'legacy', like any other owner key. Static: all six
@@ -26,9 +29,12 @@
 //     proceeds; the worker is woken BEFORE any probe (fetch order
 //     proves it) so a sleeping worker never deletes records; the
 //     probe is a cheap status GET, never a frame fetch.
-//   L4 — session-gone: structural 'session_gone' code counts; a
-//     structured 404 naming another problem does not; the prose
-//     regex survives only as a fallback for non-JSON bodies.
+//   L4 — session-gone: structural 'session_gone' code counts on any
+//     4xx/5xx; a structured 404 naming another problem does not; the
+//     prose regex survives only as a fallback for non-JSON bodies.
+//     R1 L2 — the cap is checked before the worker is woken: an
+//     at-cap caller is refused fast, with zero wake pings, while the
+//     worker is still asleep.
 //   L3 — screencast proxy: after frames flowed, a dead worker WS
 //     still closes the browser socket (1011, SSE fallback signal).
 //     Static: onWorkerGone no longer has the !hadFrame guard.
@@ -109,8 +115,19 @@ const {
   closeAllLiveScreencasts,
   LIVE_SCREENCAST_WS_PATH,
 } = await import('../liveScreencastProxy.ts');
+const {
+  registerPairing,
+  setPairingRegistryFileForTests,
+} = await import('../pairingRegistry.ts');
 
 await initServerAuth();
+
+// R1 M4: first-claim is owner-only — point the pairing registry at a
+// temp file and register pair-a first (first-pair-wins claims
+// ownership), so the M2 checks can tell an owner first-claim apart
+// from a non-owner one. pair-b is never registered: a plain pairing.
+setPairingRegistryFileForTests(path.join(tmpdir(), `r2-pairings-${String(process.pid)}.json`));
+registerPairing('pair-a');
 
 // R3: cookie claims persist to disk — point the registry at a temp file
 // so these tests never touch the real data/cookie-store-owners.json.
@@ -224,11 +241,13 @@ await check('M2: legacy (cookie-less) no longer blanket-passes (R4 S03-M4)', () 
   assert.strictEqual(canAccessCookieStore('google', 'legacy', { forImport: false }), false);
 });
 
-await check('M2: unclaimed store — a pairing may import but not read/delete', () => {
+await check('M2: unclaimed store — a non-owner may not import; an owner pairing may (R1 M4)', () => {
   resetCookieStoreOwnersForTests();
-  assert.strictEqual(canAccessCookieStore('google', 'pair-a'), false, 'read of an unclaimed store must be refused (it may hold pre-fix owner cookies)');
-  assert.strictEqual(canAccessCookieStore('google', 'pair-a', { forImport: false }), false);
-  assert.strictEqual(canAccessCookieStore('google', 'pair-a', { forImport: true }), true, 'import into an unclaimed store must be allowed — the import claims it');
+  assert.strictEqual(canAccessCookieStore('google', 'pair-b'), false, 'read of an unclaimed store must be refused (it may hold pre-fix owner cookies)');
+  assert.strictEqual(canAccessCookieStore('google', 'pair-b', { forImport: false }), false);
+  assert.strictEqual(canAccessCookieStore('google', 'pair-b', { forImport: true }), false, 'a non-owner first import must be refused — first-claim is owner-only');
+  assert.strictEqual(canAccessCookieStore('google', 'pair-a'), false, 'an owner pairing must not read an unclaimed store either');
+  assert.strictEqual(canAccessCookieStore('google', 'pair-a', { forImport: true }), true, 'an owner pairing may import into an unclaimed store — the import claims it');
 });
 
 await check('M2: first importer owns the store; any other pairing gets 403; legacy is refused too', () => {
@@ -245,14 +264,15 @@ await check('M2: first importer owns the store; any other pairing gets 403; lega
   assert.strictEqual(getCookieStoreOwnerForTests('google'), 'pair-a', 'a second claim must not steal ownership');
 });
 
-await check('M2: deleting the store releases the claim — the next importer owns it', () => {
+await check('M2: deleting the store releases the claim — the next owner importer owns it', () => {
   resetCookieStoreOwnersForTests();
   claimCookieStoreOwner('google', 'pair-a');
   releaseCookieStoreOwner('google');
   assert.strictEqual(getCookieStoreOwnerForTests('google'), null);
-  assert.strictEqual(canAccessCookieStore('google', 'pair-b', { forImport: true }), true, 'after release, another pairing may import');
-  claimCookieStoreOwner('google', 'pair-b');
-  assert.strictEqual(getCookieStoreOwnerForTests('google'), 'pair-b');
+  assert.strictEqual(canAccessCookieStore('google', 'pair-b', { forImport: true }), false, 'after release, a non-owner still may not claim (R1 M4)');
+  assert.strictEqual(canAccessCookieStore('google', 'pair-a', { forImport: true }), true, 'after release, an owner pairing may import again');
+  claimCookieStoreOwner('google', 'pair-a');
+  assert.strictEqual(getCookieStoreOwnerForTests('google'), 'pair-a');
   resetCookieStoreOwnersForTests();
 });
 
@@ -265,6 +285,24 @@ await check('M2: a legacy import records legacy ownership (R3: a second pairing 
   assert.strictEqual(canAccessCookieStore('google', 'pair-a', { forImport: true }), false, 'a pairing must not import into a legacy-owned store');
   releaseCookieStoreOwner('google');
   resetCookieStoreOwnersForTests();
+});
+
+await check('M4: a non-owner claim of an unclaimed store is a no-op', () => {
+  resetCookieStoreOwnersForTests();
+  claimCookieStoreOwner('google', 'pair-b');
+  assert.strictEqual(getCookieStoreOwnerForTests('google'), null, 'a non-owner claim must not record ownership');
+  assert.strictEqual(canAccessCookieStore('google', 'pair-b', { forImport: true }), false, 'the failed claim must not grant import access');
+  claimCookieStoreOwner('google', 'pair-a');
+  assert.strictEqual(getCookieStoreOwnerForTests('google'), 'pair-a', 'an owner claim after the refused one must still win');
+  resetCookieStoreOwnersForTests();
+});
+
+await check('L7 static: the stale cookie-store comment is gone; the rule says owner-only first-claim', () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+  const workerSrc = readFileSync(path.join(repoRoot, 'server', 'agent', 'browserWorker.ts'), 'utf8');
+  assert.ok(!workerSrc.includes('legacy (no pairing cookie) may always read / import / delete'), 'the stale legacy blanket-pass line must be gone');
+  assert.ok(!workerSrc.includes('a non-owner pairing CAN claim an empty store first'), 'the stale first-claim limitation line must be gone');
+  assert.ok(workerSrc.includes('only an OWNER pairing (or legacy) may first-claim (R1 M4)'), 'the comment must state the owner-only first-claim rule');
 });
 
 // ---------------------------------------------------------------------------
@@ -360,15 +398,19 @@ await check('M1: a transient 502 probe keeps the record and its cap slot (no fra
 await check('M1: a session-gone 404 DOES drop the record, and restore proceeds', async () => {
   resetStub();
   resetLiveSessionOwnersForTests();
+  // R1 L2: the pre-wake cap check refuses an at-cap caller before any
+  // probe, so this restore is set up one slot under the cap (3 of 4)
+  // — the probe still has dead slots to drop, which is what this
+  // check proves. A full house with dead slots now needs a close
+  // first (the panel's Restore already closes the known-dead session
+  // before retrying, so a single-tab restore still works).
   setLiveSessionOwnerForTests('alive-1', 'legacy');
   setLiveSessionOwnerForTests('dead-1', 'legacy');
   setLiveSessionOwnerForTests('dead-2', 'legacy');
-  setLiveSessionOwnerForTests('dead-3', 'legacy');
   const restored = await startLiveSession('https://a.example/restored', 'legacy');
   assert.strictEqual(restored.id, 'new-1', 'restore must open a fresh session once dead slots are released');
   assert.strictEqual(getLiveSessionOwner('dead-1'), undefined, 'a session-gone record must be dropped');
   assert.strictEqual(getLiveSessionOwner('dead-2'), undefined);
-  assert.strictEqual(getLiveSessionOwner('dead-3'), undefined);
   assert.strictEqual(getLiveSessionOwner('alive-1'), 'legacy', 'a live record must survive the probe');
   assert.strictEqual(getLiveSessionOwner('new-1'), 'legacy', 'the restored session must be registered under the opener');
   assert.strictEqual(frameCalls, 0, 'the probe must not fetch frames');
@@ -380,21 +422,17 @@ await check('M1: the worker is woken BEFORE any probe — a sleeping worker dele
   resetLiveSessionOwnersForTests();
   healthSucceedAfter = 2; // first health ping fails (asleep), second wakes it
   workerAsleep = true;
+  // R1 L2: the pre-wake cap check refuses an at-cap caller before any
+  // wake, so this check runs one slot under the cap (1 of 2) — the
+  // wake-before-probe order it proves is unchanged.
   setLiveSessionOwnerForTests('sleepy-1', 'pair-x');
-  setLiveSessionOwnerForTests('alive-1', 'pair-x');
-  let caught: unknown = null;
-  try {
-    await startLiveSession('https://a.example/page', 'pair-x');
-  } catch (err) {
-    caught = err;
-  }
-  assert.ok(caught instanceof Error && /Live browser tab limit reached/.test(caught.message), `a full cap must refuse after the wake, got: ${caught instanceof Error ? caught.message : 'no error'}`);
+  const restored = await startLiveSession('https://a.example/page', 'pair-x');
+  assert.strictEqual(restored.id, 'new-1', 'a below-cap start must open a fresh session after the wake');
   assert.ok(healthCalls >= 2, `the worker must have been woken (health calls: ${String(healthCalls)})`);
   const firstHealth = fetchLog.findIndex((l) => l.includes('/health'));
   const firstStatus = fetchLog.findIndex((l) => l.includes('/api/live/') && !l.includes('/health'));
   assert.ok(firstHealth >= 0 && firstStatus > firstHealth, 'the first probe must come after the first wake ping');
   assert.strictEqual(getLiveSessionOwner('sleepy-1'), 'pair-x', 'the sleeping-worker probe must not delete the record');
-  assert.strictEqual(getLiveSessionOwner('alive-1'), 'pair-x');
   resetLiveSessionOwnersForTests();
 });
 
@@ -430,8 +468,30 @@ await check('M1 static: startLiveSession wakes before the cap probe; adopt does 
     adoptFn.indexOf('waitForWorkerReady(30000, 5000)') < adoptFn.indexOf('liveSessionCountFor(owner)') && adoptFn.indexOf('waitForWorkerReady(30000, 5000)') >= 0,
     'adoptLiveSession must best-effort wake before probing the cap',
   );
-  assert.ok(workerSrc.includes("await getLiveSessionStatus(sessionId)"), 'the probe must use the cheap status check');
+  assert.ok(workerSrc.includes("await getLiveSessionStatus(sessionId, 5000)"), 'the probe must use the cheap status check');
   assert.ok(workerSrc.includes("return isWorkerSessionGoneError(err) ? 'gone' : 'unknown'"), 'only a session-gone 404 may drop a record');
+});
+
+await check('L2: an at-cap caller is refused BEFORE the worker is woken (no wake pings at all)', async () => {
+  resetStub();
+  resetLiveSessionOwnersForTests();
+  healthSucceedAfter = 1_000_000; // the worker never answers — a wake would take the full 90 s
+  setLiveSessionOwnerForTests('s1', 'pair-x');
+  setLiveSessionOwnerForTests('s2', 'pair-x'); // cap is 2 for a non-owner pairing
+  const started = Date.now();
+  let caught: unknown = null;
+  try {
+    await startLiveSession('https://a.example/page', 'pair-x');
+  } catch (err) {
+    caught = err;
+  }
+  const elapsed = Date.now() - started;
+  assert.ok(caught instanceof Error && /Live browser tab limit reached/.test(caught.message), `an at-cap start must be refused, got: ${String(caught)}`);
+  assert.ok(elapsed < 5000, `the refusal must be fast (no 90 s wake), took ${String(elapsed)} ms`);
+  assert.strictEqual(healthCalls, 0, 'no wake ping may be sent for an at-cap caller');
+  assert.strictEqual(getLiveSessionOwner('s1'), 'pair-x', 'the refusal must not drop the existing records');
+  assert.strictEqual(getLiveSessionOwner('s2'), 'pair-x');
+  resetLiveSessionOwnersForTests();
 });
 
 // ---------------------------------------------------------------------------
@@ -450,6 +510,26 @@ await check('L4: structural session_gone code counts; other structured 404s do n
     'a machine session_gone code must count',
   );
   assert.strictEqual(
+    isWorkerSessionGoneError(goneError('Browser worker HTTP 410: {"error":"session_gone","code":"session_gone"}', 410)),
+    true,
+    'R1 L4: a session_gone code on 410 must count too',
+  );
+  assert.strictEqual(
+    isWorkerSessionGoneError(goneError('Browser worker HTTP 503: {"code":"session_gone","detail":"tab closed"}', 503)),
+    true,
+    'R1 L4: a session_gone code on 503 must count too',
+  );
+  assert.strictEqual(
+    isWorkerSessionGoneError(goneError('Browser worker HTTP 409: {"errorCode":"session_gone"}', 409)),
+    true,
+    'R1 L4: the code may arrive under errorCode as well',
+  );
+  assert.strictEqual(
+    isWorkerSessionGoneError(goneError('Browser worker HTTP 410: {"error":"session_gone","code":"session_gone"}', 410)),
+    true,
+    'R1 L4: the code must be read from the JSON body, not only the status',
+  );
+  assert.strictEqual(
     isWorkerSessionGoneError(goneError('Browser worker HTTP 404: {"error":"live session not found"}', 404)),
     true,
     'the current worker text must still count',
@@ -457,6 +537,16 @@ await check('L4: structural session_gone code counts; other structured 404s do n
   assert.strictEqual(
     isWorkerSessionGoneError(goneError('Browser worker HTTP 404: {"error":"session not found"}', 404)),
     true,
+  );
+  assert.strictEqual(
+    isWorkerSessionGoneError(goneError('Browser worker HTTP 410: {"error":"download not found"}', 410)),
+    false,
+    'R1 L4: a structured non-404 WITHOUT the session_gone code must not count',
+  );
+  assert.strictEqual(
+    isWorkerSessionGoneError(goneError('Browser worker HTTP 502: {"error":"bad gateway"}', 502)),
+    false,
+    'a structured 502 without the code must not count',
   );
   assert.strictEqual(
     isWorkerSessionGoneError(goneError('Browser worker HTTP 404: {"error":"download not found"}', 404)),
