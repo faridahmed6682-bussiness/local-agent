@@ -34,7 +34,7 @@ import {
   type TaskKind,
 } from '../agent/modelChain.ts';
 import { listRouterKeys, recordRouterKeyFailure, recordRouterKeySuccess, routerKeyStatus, getRouterApiKey, hasAnyRouterKey, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE, type RouterProvider } from './keys.ts';
-import { keyFingerprint, fingerprintPrefix } from '../agent/keyState.ts';
+import { keyFingerprint, fingerprintPrefix, reserveDailyUse, refundDailyUse } from '../agent/keyState.ts';
 import { callProvider, type RouterChatRequest } from './providers.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -76,7 +76,10 @@ function resolveAutoModel(auto: string): string {
 // ---------------------------------------------------------------------------
 // Usage tracking (dashboard Usage tab)
 // ---------------------------------------------------------------------------
-interface ModelUsage { requests: number; promptTokens: number; completionTokens: number; }
+/** A20 (L105): whether the token numbers are provider-reported (false)
+ * or a ~1-token-per-4-chars estimate (true). The Usage tab shows "~est"
+ * for estimated rows instead of presenting estimates as exact numbers. */
+interface ModelUsage { requests: number; promptTokens: number; completionTokens: number; estimated: boolean; }
 /** Phase 7 (byKey): per-key attribution — requests served by a key plus
  * when it last served one, keyed by the key's 12-char fingerprint prefix.
  * Never a key value, never a full fingerprint. */
@@ -132,7 +135,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 function isModelUsage(value: unknown): value is ModelUsage {
   if (!isRecord(value)) return false;
-  return typeof value.requests === 'number' && typeof value.promptTokens === 'number' && typeof value.completionTokens === 'number';
+  return typeof value.requests === 'number' && typeof value.promptTokens === 'number' && typeof value.completionTokens === 'number'
+    && (value.estimated === undefined || typeof value.estimated === 'boolean');
 }
 function isKeyUsage(value: unknown): value is KeyUsage {
   if (!isRecord(value)) return false;
@@ -158,7 +162,7 @@ async function loadUsage(): Promise<void> {
         }
         continue;
       }
-      if (isModelUsage(v)) usageByModel.set(k, v);
+      if (isModelUsage(v)) usageByModel.set(k, { ...v, estimated: v.estimated ?? false });
     }
   } catch { /* no usage yet */ }
 }
@@ -210,15 +214,18 @@ function normaliseUsageModel(model: string, known: Set<string>): string {
   return resolveUncataloguedModelKey(model, (id) => known.has(id), uncataloguedUsageKeys);
 }
 
-function recordUsage(model: string, promptTokens: number, completionTokens: number, keyPrefix?: string): void {
+function recordUsage(model: string, promptTokens: number, completionTokens: number, keyPrefix?: string, estimated = false): void {
   // R3 MEMORY M2 / R4 F-08: validate against the live catalog (cached
   // Set, rebuilt only when the catalog refreshes) and cap both maps.
   const known = knownModelsOverride ?? liveKnownModels();
   const key = normaliseUsageModel(model, known);
-  const cur = usageByModel.get(key) || { requests: 0, promptTokens: 0, completionTokens: 0 };
+  const cur = usageByModel.get(key) || { requests: 0, promptTokens: 0, completionTokens: 0, estimated: false };
   cur.requests++;
   cur.promptTokens += promptTokens;
   cur.completionTokens += completionTokens;
+  // A20 (L105): once estimated, the row stays estimated — a mix of
+  // provider-reported and estimated turns must not present as exact.
+  if (estimated) cur.estimated = true;
   if (!usageByModel.has(key) && usageByModel.size >= ROUTER_USAGE_MAX_MODELS) {
     const oldest = usageByModel.keys().next().value;
     if (oldest !== undefined && oldest !== key) {
@@ -302,8 +309,10 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
   const recordOnce = (): void => {
     if (recorded) return;
     recorded = true;
-    if (usage) recordUsage(model, usage.promptTokens, usage.completionTokens, keyPrefix);
-    else recordUsage(model, estimateTokensFromChars(promptChars), estimateTokensFromChars(completionChars), keyPrefix);
+    // A20 (L105): provider-reported usage when a usage chunk arrived,
+    // otherwise a character-count estimate — flagged, never exact.
+    if (usage) recordUsage(model, usage.promptTokens, usage.completionTokens, keyPrefix, false);
+    else recordUsage(model, estimateTokensFromChars(promptChars), estimateTokensFromChars(completionChars), keyPrefix, true);
   };
   const reader = upstreamBody.getReader();
   const decoder = new TextDecoder();
@@ -360,17 +369,24 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
 }
 
 export async function routerUsageSummary(): Promise<{
-  byModel: Array<{ model: string; requests: number; promptTokens: number; completionTokens: number; totalTokens: number }>;
+  byModel: Array<{ model: string; requests: number; promptTokens: number; completionTokens: number; totalTokens: number; estimated: boolean }>;
+  /** A20 (L106): per-key attribution (12-char fingerprint prefix) —
+   * the usageByKey ledger is now returned, not just recorded. */
+  byKey: Array<{ keyPrefix: string; requests: number; lastUsedAt: number }>;
   totalRequests: number;
   totalTokens: number;
   costUsd: 0;
 }> {
   await loadUsage();
   const byModel = [...usageByModel.entries()]
-    .map(([model, u]) => ({ model, requests: u.requests, promptTokens: u.promptTokens, completionTokens: u.completionTokens, totalTokens: u.promptTokens + u.completionTokens }))
+    .map(([model, u]) => ({ model, requests: u.requests, promptTokens: u.promptTokens, completionTokens: u.completionTokens, totalTokens: u.promptTokens + u.completionTokens, estimated: u.estimated }))
     .sort((a, b) => b.totalTokens - a.totalTokens);
+  const byKey = [...usageByKey.entries()]
+    .map(([keyPrefix, u]) => ({ keyPrefix, requests: u.requests, lastUsedAt: u.lastUsedAt }))
+    .sort((a, b) => b.requests - a.requests);
   return {
     byModel,
+    byKey,
     totalRequests: byModel.reduce((n, m) => n + m.requests, 0),
     totalTokens: byModel.reduce((n, m) => n + m.totalTokens, 0),
     costUsd: 0, // free tiers only — cost is always $0
@@ -495,11 +511,21 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
       : keysForModel;
     for (const key of orderedKeys) {
       noteModelAttempt(model, key.id);
+      // A20 (L103): reserve one daily use BEFORE sending — the
+      // check-then-send race let two turns both pass at 499/500 and
+      // both send. A failed send refunds the reservation below; a
+      // success is recorded with alreadyReserved so the use is counted
+      // exactly once.
+      const reserved = await reserveDailyUse(provider, key.key);
+      if (!reserved) {
+        lastErr = new Error(`Daily budget reached for ${provider} — resets midnight Pacific.`);
+        continue;
+      }
       try {
         const res = await callProvider(provider, model, req, key.key);
         if (res.ok) {
           recordModelSuccess(model);
-          await recordRouterKeySuccess(key.id);
+          await recordRouterKeySuccess(key.id, { alreadyReserved: true });
           // Phase 7 (byKey): attribute the turn to the serving key — its
           // 12-char fingerprint prefix only, never the key value.
           const keyPrefix = fingerprintPrefix(keyFingerprint(key.key));
@@ -510,13 +536,14 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
               const u = isRecord(body) && isRecord(body.usage) ? body.usage : null;
               if (u && typeof u.prompt_tokens === 'number') {
                 const comp = typeof u.completion_tokens === 'number' ? u.completion_tokens : 0;
-                recordUsage(model, u.prompt_tokens, comp, keyPrefix);
+                recordUsage(model, u.prompt_tokens, comp, keyPrefix, false);
               } else {
                 // No usage in the body: estimate from request + reply text
                 // rather than recording (0, 0) (STEP 15 (b)).
-                recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length + JSON.stringify(req.tools ?? []).length), estimateTokensFromChars(text.length), keyPrefix);
+                // A20 (L105): estimates are flagged, never exact.
+                recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length + JSON.stringify(req.tools ?? []).length), estimateTokensFromChars(text.length), keyPrefix, true);
               }
-            } catch { recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length), estimateTokensFromChars(text.length), keyPrefix); }
+            } catch { recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length), estimateTokensFromChars(text.length), keyPrefix, true); }
             return { response: new Response(text, { status: res.status, headers: { 'Content-Type': 'application/json' } }), model, provider, keyName: key.name };
           }
           // Streaming: meter the SSE (usage chunk when the provider sends
@@ -527,6 +554,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         const retryAfter = res.headers.get('retry-after');
         recordModelFailure(model, res.status, retryAfter, errText);
         await recordRouterKeyFailure(key.id, res.status, retryAfter, errText);
+        await refundDailyUse(provider, key.key);
         lastErr = new Error(`Model ${model} failed (HTTP ${String(res.status)}): ${errText.slice(0, 200)}`);
         // Model unavailable for every key — stop burning keys on it.
         if (res.status === 404 || res.status === 400) { break; }
@@ -539,6 +567,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         const isTimeout = errName === 'AbortError' || errName === 'TimeoutError';
         recordModelFailure(model, isTimeout ? 408 : undefined, null, errMsg);
         await recordRouterKeyFailure(key.id, isTimeout ? 408 : undefined, null, errMsg);
+        await refundDailyUse(provider, key.key);
         lastErr = err instanceof Error ? err : new Error(String(err));
       }
     }

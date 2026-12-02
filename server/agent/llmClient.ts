@@ -401,6 +401,14 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
             lastErr = new Error(`Model ${model} rejected reasoning_effort=${effort}; retrying without it.`);
             continue; // retry same model without the effort flag
           }
+          // A20 (M91): a 401 is an auth failure, not a fatal error —
+          // record the model failure and move to the next model instead
+          // of aborting the whole chain (the old code threw here).
+          if (res.status === 401) {
+            recordModelFailure(model, 401, null, text);
+            lastErr = new Error(`Model ${model} rejected the API key (401); trying next in chain.`);
+            break; // next model
+          }
           if (isModelError(res.status, text)) {
             recordModelFailure(model, res.status, null, text);
             lastErr = new Error(`Model ${model} unavailable (${String(res.status)}); trying next in chain.`);

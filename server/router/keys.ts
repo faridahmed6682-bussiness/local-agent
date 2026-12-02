@@ -572,7 +572,10 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
   }
 }
 
-export async function recordRouterKeySuccess(keyId: string): Promise<void> {
+/** A20 (L103): `alreadyReserved` — the caller reserved the use with
+ * reserveDailyUse before sending, so recordKeySuccess must not count
+ * it a second time (it still bumps totalRequests and clears parks). */
+export async function recordRouterKeySuccess(keyId: string, opts: { alreadyReserved?: boolean } = {}): Promise<void> {
   await loadKeys();
   const k = keys.find((x) => x.id === keyId);
   if (!k) {
@@ -586,7 +589,7 @@ export async function recordRouterKeySuccess(keyId: string): Promise<void> {
     // Phase 2: persist through the unified store (a failed persist must
     // never break the chat path — the in-memory counters above are set).
     const s = (await readSecretsPool()).find((x) => x.id === keyId);
-    if (s) await recordKeySuccess(s.provider, s.apiKey).catch((e: unknown) => { console.error('[router-keys] Failed to persist key success state:', e); });
+    if (s) await recordKeySuccess(s.provider, s.apiKey, opts).catch((e: unknown) => { console.error('[router-keys] Failed to persist key success state:', e); });
     return;
   }
   k.uses++;
@@ -595,7 +598,7 @@ export async function recordRouterKeySuccess(keyId: string): Promise<void> {
   k.lastError = undefined;
   k.invalidKey = undefined;
   // Phase 2: persist through the unified store (see above).
-  await recordKeySuccess(k.provider, k.key).catch((e: unknown) => { console.error('[router-keys] Failed to persist key success state:', e); });
+  await recordKeySuccess(k.provider, k.key, opts).catch((e: unknown) => { console.error('[router-keys] Failed to persist key success state:', e); });
 }
 
 /** R2 S01 M-2/M-7 — key visibility by pairing (same rule as GET

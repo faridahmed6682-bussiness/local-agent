@@ -49,6 +49,7 @@ import { createJob, listJobs, getJob, cancelJob, startJobWorker, type Job } from
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion } from './server/agent/usage.ts';
 import { addRouterKey, removeRouterKey, routerKeyStatus, routerKeyCounts } from './server/router/keys.ts';
+import { recordKeySuccess } from './server/agent/keyState.ts';
 import {
   handleOrchestratedChat,
   resolvePendingQuestion,
@@ -526,13 +527,22 @@ export async function verifyNewSecretsKeys(
     } catch {
       ok = false;
     }
-    if (ok) accepted.push(k);
-    else rejected.push({ provider: k.provider, name: k.name || '', reason: UNVERIFIED_KEY_MESSAGE });
+    // A20 (L104): a successful verify IS a real provider request — it
+    // burns one request of the daily budget, so record it as a use
+    // instead of leaving it uncounted (one invisible request per key
+    // added or re-verified).
+    if (ok) {
+      await recordKeySuccess(k.provider, value).catch((e: unknown) => { console.error('[verify] Failed to record verify as a use:', e); });
+      accepted.push(k);
+    } else rejected.push({ provider: k.provider, name: k.name || '', reason: UNVERIFIED_KEY_MESSAGE });
   }
   return { accepted, rejected };
 }
 
-/** Verify a single router key before it is added to the dashboard pool. */
+/** Verify a single router key before it is added to the dashboard pool.
+ * A20 (L104): a successful verify burns one real provider request, so
+ * it is recorded as a use (recordKeySuccess) — verify-on-save used to
+ * consume daily budget invisibly. */
 export async function verifyRouterKey(
   provider: string,
   apiKey: string,
@@ -540,6 +550,9 @@ export async function verifyRouterKey(
 ): Promise<boolean> {
   try {
     const result = await verify(provider, apiKey);
+    if (result.success) {
+      await recordKeySuccess(provider, apiKey).catch((e: unknown) => { console.error('[verify] Failed to record verify as a use:', e); });
+    }
     return result.success;
   } catch {
     return false;
@@ -3305,6 +3318,11 @@ service cloud.firestore {
       return res.status(400).json({ error: 'provider must be gemini, groq or openrouter.' });
     }
     if (!key) return res.status(400).json({ error: 'key is required.' });
+    // A20 (M92): an optional Gemini project label — keys added in the
+    // Keys tab can now carry a project label, so same-project keys share
+    // one 500/day project budget instead of each being its own unit.
+    const label = normalizeProjectId(body.projectId);
+    if (!label.ok) return res.status(400).json({ error: label.reason });
     try {
       // Phase 4A: verify-on-save — a key that fails verification is
       // rejected with a plain-words error and never enters the pool.
@@ -3312,7 +3330,7 @@ service cloud.firestore {
       if (!(await verifyRouterKey(provider, clean))) {
         return res.status(400).json({ error: UNVERIFIED_KEY_MESSAGE });
       }
-      const { id } = await addRouterKey(provider, clean, undefined, ownerKeyForPairing(resolvePairingId(req)));
+      const { id } = await addRouterKey(provider, clean, label.projectId, ownerKeyForPairing(resolvePairingId(req)));
       res.json({ success: true, id });
     } catch (err: unknown) { res.status(400).json({ error: errMsg(err) }); }
   }));
