@@ -1817,9 +1817,19 @@ const OPENAI_CORE_TOOL_NAMES = CORE_TOOL_NAMES;
 interface PendingQuestionEntry {
   resolve: (val: { answers: Record<string, string[]>; skipped?: boolean; notes?: string }) => void;
   timer: NodeJS.Timeout;
+  /** Owner key of the pairing whose turn asked the question (S01 M-4,
+   * R1): the answer route 403s any other pairing. */
+  ownerKey: string;
 }
 
 const pendingQuestionResolvers = new Map<string, PendingQuestionEntry>();
+
+/** Owner key recorded for a pending question, or null when there is no
+ * such question. The answer route uses this to 403 a foreign pairing
+ * without resolving (and therefore without consuming) the question. */
+export function pendingQuestionOwner(questionId: string): string | null {
+  return pendingQuestionResolvers.get(questionId)?.ownerKey ?? null;
+}
 
 export function resolvePendingQuestion(
   questionId: string,
@@ -4718,14 +4728,17 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // S13-H3: job turns also stop when their job is cancelled.
           isCancelled: () => isTurnCancelledFor({ sessionId, jobId: req.jobId }),
           onAskQuestion: (questions) => {
-            const questionId = `q_${String(Date.now())}_${Math.random().toString(36).slice(2, 8)}`;
+            // S01 M-4 (R1): longer id (16 base36 chars, not 6) + the
+            // asking pairing stamped on the entry, so only that pairing
+            // may answer it — the route checks pendingQuestionOwner.
+            const questionId = `q_${String(Date.now())}_${Math.random().toString(36).slice(2, 10)}${Math.random().toString(36).slice(2, 10)}`;
             return new Promise((resolve) => {
               const timer = setTimeout(() => {
                 if (pendingQuestionResolvers.delete(questionId)) {
                   resolve({ answers: {}, skipped: true, notes: 'Timed out waiting for response.' });
                 }
               }, 120000);
-              pendingQuestionResolvers.set(questionId, { resolve, timer });
+              pendingQuestionResolvers.set(questionId, { resolve, timer, ownerKey: ownerKeyForPairing(req.pairingId ?? null) });
               res.once('close', () => {
                 if (pendingQuestionResolvers.delete(questionId)) {
                   clearTimeout(timer);
