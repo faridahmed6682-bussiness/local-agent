@@ -292,7 +292,7 @@ await check('M43: per-verb payload shapes are validated and unknown fields strip
   ];
   for (const [verb, body, re] of bad) {
     const out = validateLiveAction(verb, body);
-    assert.ok('error' in out && re.test(out.error), `${verb} ${JSON.stringify(body)} must fail (${re})`);
+    assert.ok('error' in out && re.test(out.error), `${verb} ${JSON.stringify(body)} must fail (${String(re)})`);
   }
   const good = validateLiveAction('goto', { url: 'https://example.com', injected: 'x', sessionId: 's1' });
   assert.ok('payload' in good, 'goto with a url must validate');
