@@ -122,6 +122,9 @@ interface SecretsPoolEntry {
   name?: string;
   model?: string;
   isActive?: boolean;
+  /** Pairing that saved this secrets-pool key (S18-H7 stamp, same as
+   * KeyConfig.addedBy) — null/undefined predates stamps (legacy owner). */
+  addedBy?: string | null;
 }
 
 async function readSecretsPool(): Promise<SecretsPoolEntry[]> {
@@ -145,6 +148,7 @@ async function readSecretsPool(): Promise<SecretsPoolEntry[]> {
         name: typeof k.name === 'string' ? k.name : undefined,
         model: typeof k.model === 'string' ? k.model : undefined,
         isActive: typeof k.isActive === 'boolean' ? k.isActive : undefined,
+        addedBy: typeof k.addedBy === 'string' ? k.addedBy : null,
       }];
     });
   } catch {
@@ -323,7 +327,12 @@ async function saveDashboardKeys(): Promise<void> {
   // LOW bug (silent write failure): the old code swallowed write errors
   // (`.catch(() => {})`), so addRouterKey reported success while the key
   // was never persisted. Let the error propagate to the caller.
-  await fs.writeFile(KEYS_FILE, JSON.stringify(stored, null, 2), 'utf-8');
+  // R2 S01 L-1: router-keys.json holds plaintext provider keys — write
+  // it 0600 (and tighten a pre-existing 0644 file), like the GitHub
+  // token file and the server token file. The mode only applies on
+  // creation, so the chmod covers files written before this fix.
+  await fs.writeFile(KEYS_FILE, JSON.stringify(stored, null, 2), { encoding: 'utf-8', mode: 0o600 });
+  await fs.chmod(KEYS_FILE, 0o600).catch(() => {});
 }
 
 /** Add a provider key from the dashboard. Returns the key id (never the value).
@@ -384,7 +393,7 @@ export async function removeRouterKey(id: string, callerOwnerKey?: string | null
  * routeChatCompletion iterates this list so every key is tried for one
  * model before the chain drops to the next model. Values are never exposed
  * outside the server; this is a server-internal accessor. */
-export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHolder?: string }): Promise<RouterKey[]> {
+export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHolder?: string; ownerKey?: string }): Promise<RouterKey[]> {
   await loadKeys();
   const now = Date.now();
   const out: RouterKey[] = [];
@@ -416,6 +425,9 @@ export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHol
       lastError: overlay.lastError,
       invalidKey: overlay.invalidKey || undefined,
       uses: overlay.uses,
+      // R2 S01 M-7: carry the S18-H7 stamp so the owner filter below (and
+      // callers that sort own-keys-first) can see who added this key.
+      addedBy: s.addedBy ?? null,
     });
   }
   // Phase 3 (updated Phase 5): pre-send daily budget — drop keys at/over
@@ -446,6 +458,11 @@ export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHol
   // also supplies the Phase 5 project label for the returned RouterKey.
   const selectable: RouterKey[] = [];
   for (const k of out) {
+    // R2 S01 M-7: when the caller threads an owner, foreign pairings'
+    // keys never enter the selectable pool — a second pairing's turns
+    // cannot burn the owner's keys/quota. Env keys stay shared (they are
+    // server-wide by design: the operator's env lists).
+    if (opts?.ownerKey !== undefined && !isRouterKeyVisibleTo(k, opts.ownerKey)) continue;
     const overBudget = k.provider === 'gemini'
       ? await isProjectOverDailyBudget(k.provider, k.key)
       : await isKeyOverDailyBudget(k.provider, k.key);
@@ -462,7 +479,11 @@ export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHol
     if (lease && lease.holder !== opts?.leaseHolder) continue;
     selectable.push(k);
   }
-  selectable.sort((a, b) => (a.cooldownUntil > now ? 1 : 0) - (b.cooldownUntil > now ? 1 : 0) || a.uses - b.uses);
+  // R2 S01 M-7: with an owner threaded, the caller's own keys sort before
+  // shared env keys, so a turn burns its own quota first (then healthy
+  // first, least-used first, as before).
+  const ownRank = (k: RouterKey): number => (opts?.ownerKey !== undefined && (k.addedBy ?? null) === opts.ownerKey ? 0 : 1);
+  selectable.sort((a, b) => ownRank(a) - ownRank(b) || (a.cooldownUntil > now ? 1 : 0) - (b.cooldownUntil > now ? 1 : 0) || a.uses - b.uses);
   return selectable;
 }
 
@@ -576,10 +597,30 @@ export async function recordRouterKeySuccess(keyId: string): Promise<void> {
   await recordKeySuccess(k.provider, k.key).catch((e: unknown) => { console.error('[router-keys] Failed to persist key success state:', e); });
 }
 
-export async function routerKeyStatus(): Promise<RouterKeyStatus[]> {
+/** R2 S01 M-2/M-7 — key visibility by pairing (same rule as GET
+ * /api/secrets): env keys are server-wide; a key stamped with the
+ * caller's pairing is theirs; unstamped / 'legacy'-stamped keys belong
+ * to the legacy owner only. Exported for tests + the orchestrator's
+ * chat-turn pool filter. */
+export function isRouterKeyVisibleTo(
+  entry: { id: string; source: 'env' | 'dashboard' | 'secrets'; addedBy?: string | null },
+  ownerKey: string,
+): boolean {
+  if (entry.source === 'env' || entry.id === 'env-freellmapi' || entry.id.startsWith('env-')) return true;
+  const addedBy = entry.addedBy ?? null;
+  if (ownerKey === 'legacy') return addedBy === null || addedBy === 'legacy';
+  return addedBy === ownerKey;
+}
+
+export async function routerKeyStatus(ownerKey?: string): Promise<RouterKeyStatus[]> {
   await loadKeys();
   const now = Date.now();
-  const list: RouterKeyStatus[] = keys.map((k) => {
+  // R2 S01 M-2: when the caller threads an owner, only that pairing's
+  // keys + the server-wide env keys are listed (no owner = unfiltered,
+  // for the readiness probe's counts).
+  const list: RouterKeyStatus[] = keys
+    .filter((k) => ownerKey === undefined || isRouterKeyVisibleTo(k, ownerKey))
+    .map((k) => {
     const retryInSec = k.cooldownUntil > now ? Math.ceil((k.cooldownUntil - now) / 1000) : 0;
     return {
       id: k.id,
@@ -599,6 +640,8 @@ export async function routerKeyStatus(): Promise<RouterKeyStatus[]> {
   // read-only here (managed in the Secrets panel, so no delete button —
   // the Dashboard only offers delete for source 'dashboard').
   for (const s of await readSecretsPool()) {
+    // R2 S01 M-2: same pairing filter as the dashboard keys above.
+    if (ownerKey !== undefined && !isRouterKeyVisibleTo({ id: s.id, source: 'secrets', addedBy: s.addedBy ?? null }, ownerKey)) continue;
     // Phase 2: overlay the persisted state (cold-start rehydrate + the
     // unified use counts), same as listRouterKeys above.
     const overlay = await persistedOverlay(s.provider, s.apiKey, {

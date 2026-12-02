@@ -437,14 +437,14 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   throw lastErr;
 }
 
-export async function routerStatus(): Promise<{
+export async function routerStatus(ownerKey?: string): Promise<{
   keys: Awaited<ReturnType<typeof routerKeyStatus>>;
   models: ReturnType<typeof modelChainStatus>;
   usage: Awaited<ReturnType<typeof routerUsageSummary>>;
   catalogTotal: number;
 }> {
   return {
-    keys: await routerKeyStatus(),
+    keys: await routerKeyStatus(ownerKey),
     models: modelChainStatus(),
     usage: await routerUsageSummary(),
     catalogTotal: listCatalogIds().length,

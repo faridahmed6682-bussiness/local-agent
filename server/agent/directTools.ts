@@ -719,8 +719,13 @@ const CACHEABLE_TOOLS = new Set([
 // are deliberately NOT in CACHEABLE_TOOLS, and matchDirectCommand marks
 // them cacheable: false too (belt and braces).
 
-function cacheKey(tool: string, args: Record<string, unknown>): string {
-  return `${tool}:${JSON.stringify(args)}`;
+function cacheKey(tool: string, args: Record<string, unknown>, ownerKey?: string): string {
+  // R2 S01 H-1: the cache key MUST include the owner — without it, a
+  // cached view_file / grep_search / list_chats result computed for
+  // pairing A was served to pairing B's identical call, bypassing the
+  // ownership check in executeServerTool entirely (the cache is consulted
+  // before the tool ever runs). Unstamped callers default to 'legacy'.
+  return `${ownerKey ?? 'legacy'}:${tool}:${JSON.stringify(args)}`;
 }
 
 async function fileFingerprint(args: Record<string, unknown>): Promise<{ mtimeMs: number; size: number } | null> {
@@ -736,10 +741,10 @@ async function fileFingerprint(args: Record<string, unknown>): Promise<{ mtimeMs
   return null;
 }
 
-export async function getCachedToolResult(tool: string, args: Record<string, unknown>): Promise<{ hit: boolean; result?: unknown }> {
+export async function getCachedToolResult(tool: string, args: Record<string, unknown>, ownerKey?: string): Promise<{ hit: boolean; result?: unknown }> {
   if (!CACHEABLE_TOOLS.has(tool)) return { hit: false };
   await loadPersistedCache();
-  const key = cacheKey(tool, args);
+  const key = cacheKey(tool, args, ownerKey);
   const entry = CACHE.get(key);
   if (!entry) { CACHE_STATS.misses++; return { hit: false }; }
   if (Date.now() - entry.at > entry.ttlMs) { CACHE.delete(key); CACHE_STATS.misses++; return { hit: false }; }
@@ -755,7 +760,7 @@ export async function getCachedToolResult(tool: string, args: Record<string, unk
   return { hit: true, result: entry.result };
 }
 
-export async function setCachedToolResult(tool: string, args: Record<string, unknown>, result: unknown): Promise<void> {
+export async function setCachedToolResult(tool: string, args: Record<string, unknown>, result: unknown, ownerKey?: string): Promise<void> {
   if (!CACHEABLE_TOOLS.has(tool)) return;
   await loadPersistedCache();
   const fp = await fileFingerprint(args);
@@ -764,7 +769,7 @@ export async function setCachedToolResult(tool: string, args: Record<string, unk
     const oldest = CACHE.keys().next().value;
     if (oldest) CACHE.delete(oldest);
   }
-  CACHE.set(cacheKey(tool, args), {
+  CACHE.set(cacheKey(tool, args, ownerKey), {
     result,
     at: Date.now(),
     ttlMs,

@@ -20,7 +20,7 @@ import { verifyLive } from './modelChain.ts';
 import { loadStore, saveStoreSoon, newId, startNexusScheduler, onReminder, onWatchHit, type VectorEntry, type WatchEntry } from './nexusStore.ts';
 import * as googleApis from './googleApis.ts';
 import { startDeploy } from './deployService.ts';
-import { ownerKeyForPairing } from './sessionOwnership.ts';
+import { ownerKeyForPairing, getSessionOwner } from './sessionOwnership.ts';
 import { parseBoltActions, BoltActionRunner, normalizeBoltAction } from './boltActions.ts';
 
 // ---------------------------------------------------------------------------
@@ -245,13 +245,27 @@ function chunkText(text: string, maxLen = 800): string[] {
 const SKIP_RAG_EXT = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'mp3', 'mp4', 'apk', 'zip']);
 const SKIP_RAG_DIRS = new Set(['node_modules', 'dist', '.git', 'data']);
 
-async function collectRagPassages(): Promise<Passage[]> {
+/** R2 S01 H-1: nexus file tools (file_grep, local_rag) walk the workspace
+ * — a file under projects/<session>/ is readable only by that session's
+ * owner (unclaimed = legacy, same rule as the HTTP file-read route and
+ * geminiService's isModelPathReadableByOwner). Repo files outside
+ * projects/ stay readable (shared working area); data/ is already
+ * skipped by the callers. */
+function isNexusPathReadableByOwner(rel: string, ownerKey: string): boolean {
+  const r = (rel || '').replace(/\\/g, '/');
+  const m = r.match(/^projects\/([^/]+)(?:\/|$)/);
+  if (m) return (getSessionOwner(m[1]) ?? 'legacy') === ownerKey;
+  return true;
+}
+
+async function collectRagPassages(execCtx?: LiveExecCtx): Promise<Passage[]> {
   const passages: Passage[] = [];
   const store = await loadStore();
   for (const g of store.goals) {
     passages.push({ id: `goal:${g.title}`, source: 'goals', text: `${g.title} — progress ${String(g.progress)}%` });
   }
   // Workspace files: newest 20 by mtime, ≤200 KB, text only.
+  const ragOwner = ownerKeyForPairing(execCtx?.pairingId ?? null);
   const files: Array<{ abs: string; rel: string; mtime: number }> = [];
   async function walk(dir: string, rel: string) {
     let entries: Dirent[] = [];
@@ -260,6 +274,10 @@ async function collectRagPassages(): Promise<Passage[]> {
       if (SKIP_RAG_DIRS.has(e.name)) continue;
       const abs = path.join(dir, e.name);
       const r = rel ? `${rel}/${e.name}` : e.name;
+      // R2 S01 H-1: never index (or descend into) another pairing's
+      // session project — its content would leak into this turn's model
+      // context through the ranked passages.
+      if (!isNexusPathReadableByOwner(r, ragOwner)) continue;
       if (e.isDirectory()) await walk(abs, r);
       else if (e.isFile()) {
         const ext = e.name.split('.').pop()?.toLowerCase() || '';
@@ -1619,7 +1637,7 @@ async function execGenerateImage(args: ToolArgs): Promise<ToolResult> {
   }
 }
 
-async function execFileGrep(args: ToolArgs): Promise<ToolResult> {
+async function execFileGrep(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const query = toolString(args.query, '').toLowerCase();
   if (!query) return { error: 'file_grep needs a query.' };
   // H2: secret-file guard shared with geminiService (grep_search there).
@@ -1630,6 +1648,8 @@ async function execFileGrep(args: ToolArgs): Promise<ToolResult> {
   // call time both modules are fully initialised, so this resolves.
   const { isSecretRelativePath } = await import('./geminiService.ts');
   const skipDirs = new Set(['node_modules', 'dist', '.git', 'data']);
+  // R2 S01 H-1: never grep another pairing's project files.
+  const grepOwner = ownerKeyForPairing(execCtx?.pairingId ?? null);
   const hits: string[] = [];
   async function walk(dir: string, rel: string) {
     if (hits.length >= 20) return;
@@ -1638,12 +1658,14 @@ async function execFileGrep(args: ToolArgs): Promise<ToolResult> {
     for (const e of entries) {
       if (hits.length >= 20) return;
       if (e.isDirectory()) {
-        if (!skipDirs.has(e.name)) await walk(path.join(dir, e.name), rel ? `${rel}/${e.name}` : e.name);
+        const dirRel = rel ? `${rel}/${e.name}` : e.name;
+        if (!skipDirs.has(e.name) && isNexusPathReadableByOwner(dirRel, grepOwner)) await walk(path.join(dir, e.name), dirRel);
       } else if (e.isFile()) {
         // H2: never grep secret files — a match would leak key material
         // into the model's context (mirrors geminiService grep_search).
         const fileRel = rel ? `${rel}/${e.name}` : e.name;
         if (isSecretRelativePath(fileRel)) continue;
+        if (!isNexusPathReadableByOwner(fileRel, grepOwner)) continue;
         const ext = e.name.split('.').pop()?.toLowerCase() || '';
         if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'ico', 'mp3', 'mp4', 'zip', 'apk'].includes(ext)) continue;
         try {
@@ -1665,10 +1687,10 @@ async function execFileGrep(args: ToolArgs): Promise<ToolResult> {
   return { success: true, message: hits.join('\n') };
 }
 
-async function execLocalRag(args: ToolArgs): Promise<ToolResult> {
+async function execLocalRag(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const query = toolString(args.query, '').trim();
   if (!query) return { error: 'local_rag needs a query.' };
-  const passages = await collectRagPassages();
+  const passages = await collectRagPassages(execCtx);
   if (!passages.length) return { success: true, message: 'EMPTY_INDEX — the local corpus is empty (no project files or goals yet).' };
   const ranked = rankRag(query, passages, Math.min(Math.max(Number(args.topK) || 5, 1), 10));
   if (!ranked.length) return { success: true, message: `NOT_FOUND — nothing in the local corpus matches "${query}".` };
@@ -1676,7 +1698,7 @@ async function execLocalRag(args: ToolArgs): Promise<ToolResult> {
   return { success: true, message: `FOUND:\n${lines.join('\n')}` };
 }
 
-async function execVectorStore(args: ToolArgs): Promise<ToolResult> {
+async function execVectorStore(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const action = toolString(args.action, '').toLowerCase();
   const store = await loadStore();
   if (action === 'add') {
@@ -1695,7 +1717,8 @@ async function execVectorStore(args: ToolArgs): Promise<ToolResult> {
     const query = toolString(args.query, '').trim();
     if (!query) return { error: 'vector_store search needs a query.' };
     // Rebuild from local_rag passages first (Nexus-ai6 behaviour).
-    const passages = await collectRagPassages();
+    // R2 S01 H-1: the rebuild is ownership-scoped (see collectRagPassages).
+    const passages = await collectRagPassages(execCtx);
     for (const [i, p] of passages.entries()) {
       const id = `rag:${String(i)}`;
       if (!store.vectorStore.some((e) => e.id === id)) {
@@ -2663,9 +2686,9 @@ export async function executeNexusTool(
       case 'web_search': return await execWebSearch(args);
       case 'read_page': return await execReadPage(args);
       case 'generate_image_pollinations': return await execGenerateImage(args);
-      case 'file_grep': return await execFileGrep(args);
-      case 'local_rag': return await execLocalRag(args);
-      case 'vector_store': return await execVectorStore(args);
+      case 'file_grep': return await execFileGrep(args, execCtx);
+      case 'local_rag': return await execLocalRag(args, execCtx);
+      case 'vector_store': return await execVectorStore(args, execCtx);
       case 'public_api_discovery': return execPublicApiDiscovery(args);
       case 'free_tier_directory': return execFreeTierDirectory(args);
       case 'desh_api': return await execDeshApi(args);

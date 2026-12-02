@@ -5,6 +5,8 @@ import fs from "fs/promises";
 import path from "path";
 import { fileURLToPath } from "url";
 import vm from "node:vm";
+import dns from "node:dns";
+import net from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import type { Response } from "express";
 import { autoDeployWebsiteFromText, deployHtmlFile, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage } from "./websiteDeployer.ts";
@@ -13,7 +15,7 @@ import { nexusTools, executeNexusTool, NEXUS_TOOL_NAMES } from "./nexusTools.ts"
 import { searchWeb } from "./webSearch.ts";
 import { addFirebaseToProject, deployFirebaseHosting } from "./firebaseConnect.ts";
 import { readUserMemory, appendUserMemory } from "./memory.ts";
-import { ownerKeyForPairing } from "./sessionOwnership.ts";
+import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess } from "./sessionOwnership.ts";
 import { recordLesson } from "./lessons.ts";
 import { createJob } from "./jobs.ts";
 import { chatOnce, cheapChain } from "./llmClient.ts";
@@ -181,31 +183,47 @@ interface BackgroundTask {
   exitCode?: number | null;
   output: string;
   process?: ChildProcess;
+  /** R2 S01 M-5: pairing that spawned the task (owner key — 'legacy'
+   * when the turn carried no pairing). Tasks spawned before this stamp
+   * existed have no value and belong to the legacy owner. */
+  ownerKey?: string;
 }
 
 const backgroundTasks = new Map<string, BackgroundTask>();
 
-export function listBackgroundTasks() {
-  return Array.from(backgroundTasks.values()).map((task) => ({
-    id: task.id,
-    command: task.command,
-    cwd: task.cwd,
-    status: task.status,
-    startedAt: task.startedAt,
-    finishedAt: task.finishedAt,
-    exitCode: task.exitCode,
-    output: task.output,
-    outputTail: task.output.slice(-2000),
-  }));
+/** True when `ownerKey` may see/touch `task` — its owner, or the legacy
+ * owner for an unstamped (pre-ownership) task. */
+function backgroundTaskVisibleTo(task: BackgroundTask, ownerKey: string): boolean {
+  return (task.ownerKey ?? 'legacy') === ownerKey;
 }
 
-export function manageBackgroundTask(action: 'list' | 'status' | 'kill' | 'send_input', taskId?: string, input?: string) {
+export function listBackgroundTasks(ownerKey?: string) {
+  const caller = ownerKey ?? 'legacy';
+  return Array.from(backgroundTasks.values())
+    .filter((task) => backgroundTaskVisibleTo(task, caller))
+    .map((task) => ({
+      id: task.id,
+      command: task.command,
+      cwd: task.cwd,
+      status: task.status,
+      startedAt: task.startedAt,
+      finishedAt: task.finishedAt,
+      exitCode: task.exitCode,
+      output: task.output,
+      outputTail: task.output.slice(-2000),
+    }));
+}
+
+export function manageBackgroundTask(action: 'list' | 'status' | 'kill' | 'send_input', taskId?: string, input?: string, ownerKey?: string) {
+  const caller = ownerKey ?? 'legacy';
   if (action === 'list') {
-    return { tasks: listBackgroundTasks() };
+    return { tasks: listBackgroundTasks(caller) };
   }
   if (!taskId) return { error: 'TaskId is required for status, kill, or send_input' };
   const task = backgroundTasks.get(taskId);
-  if (!task) return { error: `Task ${taskId} not found` };
+  // R2 S01 M-5: a foreign task reads as "not found" — never confirm it
+  // exists, and never let list leak its command/output to another pairing.
+  if (!task || !backgroundTaskVisibleTo(task, caller)) return { error: `Task ${taskId} not found` };
 
   if (action === 'status') {
     return {
@@ -1256,7 +1274,7 @@ const RUN_COMMAND_BLOCKED: Array<{ re: RegExp; why: string }> = [
   { re: /\.ssh\//i, why: 'reading SSH keys is not allowed' },
 ];
 
-function blockedCommandReason(cmd: string, baseDir: string): string | null {
+function blockedCommandReason(cmd: string, baseDir: string, ownerKey?: string): string | null {
   for (const b of RUN_COMMAND_BLOCKED) {
     if (b.re.test(cmd)) return b.why;
   }
@@ -1270,7 +1288,11 @@ function blockedCommandReason(cmd: string, baseDir: string): string | null {
       if (!isPathInside(baseDir, resolved)) return `redirect target ${target} is outside the working directory`;
     }
   }
-  return null;
+  // R2 S01 H-1: path-like tokens inside the command (cat ../../data/…,
+  // cp projects/<foreign>/…, cd ..) escape the cwd confinement — scan
+  // them the same way. ownerKey defaults to legacy when the caller did
+  // not thread one (same default as the rest of the tool).
+  return commandPathRefusal(cmd, baseDir, ownerKey ?? 'legacy');
 }
 
 /** H41 (round-2): the session's project dir (projects/<sessionId>/), or
@@ -1369,7 +1391,7 @@ export async function runCodeInSandbox(
   }
 }
 
-export async function runDebugErrorAnalysis(errorMessage?: string, targetFile?: string) {
+export async function runDebugErrorAnalysis(errorMessage?: string, targetFile?: string, ownerKey?: string) {
   let tscStatus = 'passed';
   let tscOutput = '';
   try {
@@ -1384,7 +1406,14 @@ export async function runDebugErrorAnalysis(errorMessage?: string, targetFile?: 
   if (targetFile) {
     try {
       const { abs, relative } = resolveSafePath(targetFile);
-      if (isPathInside(process.cwd(), abs) && !isSecretRelativePath(relative)) {
+      // R2 S01 H-5: when the caller threads an owner (the HTTP
+      // debug-analyze route + the model debug_error_analysis tool), a
+      // foreign project file is refused with an honest message instead
+      // of read. Without an owner (legacy internal callers) the old
+      // behaviour stands.
+      if (ownerKey !== undefined && !isModelPathReadableByOwner(relative, ownerKey)) {
+        filePreview = `Access denied — /${relative} belongs to another browser's project.`;
+      } else if (isPathInside(process.cwd(), abs) && !isSecretRelativePath(relative)) {
         const content = await fs.readFile(abs, 'utf-8');
         const lines = content.split('\n').slice(0, 120).map((l, i) => `${String(i + 1)}: ${l}`).join('\n');
         filePreview = `File /${relative} (first 120 lines):\n${lines}`;
@@ -1932,6 +1961,168 @@ export function isSecretRelativePath(relative: string): boolean {
   if (base.endsWith('.pem') || base.endsWith('.key')) return true;
   if (base.startsWith('github-token') || base === 'github-enc-key' || base === 'firebase-enc-key') return true;
   return false;
+}
+
+/** R2 S01 H-1 — model-tool ownership. The HTTP file routes gained an
+ * ownership check in R1, but executeServerTool never had one: the agent
+ * working a turn for pairing B could view/write/delete/move any other
+ * pairing's project. The turn's owner key comes from execCtx.pairingId
+ * (threaded by the orchestrator from the chat request's pairing cookie;
+ * null = legacy/owner slot). The rules mirror server.ts exactly:
+ * - reads NEVER claim: an unclaimed session id counts as legacy-owned,
+ *   so a second pairing cannot read a path into ownership by asking.
+ * - writes DO claim (first use), like the HTTP write path — a pairing
+ *   can still start its own new project, but never touch an existing
+ *   session it does not own.
+ * - the repo working area (src/, server/, docs) stays shared, as on the
+ *   HTTP routes: no pairing data lives there. data/ is denied outright
+ *   by isSecretRelativePath before these helpers ever run. */
+
+/** Owner key for this turn (execCtx.pairingId, or 'legacy'). */
+export function modelToolOwnerKey(execCtx?: ToolExecutionContext): string {
+  return ownerKeyForPairing(execCtx?.pairingId ?? null);
+}
+
+/** True when this turn may READ `relative` (workspace-relative path):
+ * projects/<session>/... only for that session's owner. Exported for
+ * tests + the nexus file tools (file_grep / local_rag). */
+export function isModelPathReadableByOwner(relative: string, ownerKey: string): boolean {
+  const rel = (relative || '').replace(/\\/g, '/');
+  const projectMatch = rel.match(/^projects\/([^/]+)(?:\/|$)/);
+  if (projectMatch) {
+    return (getSessionOwner(projectMatch[1]) ?? 'legacy') === ownerKey;
+  }
+  return true;
+}
+
+/** True when a model-tool WRITE to `relative` must be refused for this
+ * turn because the path belongs to another pairing's project. Only paths
+ * under projects/<session>/ are session-owned; writes claim a genuinely
+ * new session id for the caller (first use), like the HTTP write path. */
+export function modelPathWriteDenied(relative: string, execCtx?: ToolExecutionContext): boolean {
+  const rel = (relative || '').replace(/\\/g, '/');
+  const m = rel.match(/^projects\/([^/]+)(?:\/|$)/);
+  if (!m) return false;
+  return !ensureSessionAccess(m[1], execCtx?.pairingId ?? null);
+}
+
+/** R2 S01 H-1 (run_command): cwd confinement does not constrain paths
+ * INSIDE the command — `cat ../../data/chats/<victim>.json` from a
+ * session project dir resolved inside the workspace and matched no
+ * blocklist regex. Every path-like token in the command string is
+ * resolved the way the shell would see it and refused when it (a)
+ * escapes the confined base dir, (b) lands under data/ or is otherwise
+ * secret, or (c) lands under a projects/<session>/ the caller does not
+ * own. A bare `projects` token is refused too: it enumerates session
+ * ids (list_dir / list_projects are the scoped way to list). URL tokens
+ * (containing ://) are not paths and are skipped; a `$VAR`/backtick in
+ * a path position is refused outright (the shell would expand it past
+ * this scan). */
+function commandPathRefusal(cmd: string, baseDir: string, ownerKey: string): string | null {
+  const candidates = new Set<string>();
+  // Split on whitespace + shell operators; command substitution and
+  // quotes are stripped per word below (the literal path still shows).
+  // NOTE: `$` is deliberately NOT a split char — `$HOME/...` must stay
+  // one token so the expansion check below can refuse it (splitting on
+  // `$` would leave `HOME/...`, which resolves inside the base dir as a
+  // literal and would pass the scan while the shell expands it outside).
+  for (const raw of cmd.split(/[\s|;&<>()`]+/)) {
+    if (!raw) continue;
+    // Strip quote characters left at the edges, and a trailing comma.
+    const word = raw.replace(/^["']+|["']+$/g, '').replace(/,+$/, '');
+    if (!word) continue;
+    if (word.includes('://')) continue; // URL, not a filesystem path
+    // --flag=value: the value after '=' is the path (if any).
+    const eq = word.indexOf('=');
+    const value = eq >= 0 ? word.slice(eq + 1) : word;
+    if (value) candidates.add(value);
+  }
+  for (const token of candidates) {
+    if (!token.includes('/') && token !== '..' && token !== '.' && token !== '~' && token !== 'data') continue;
+    if (token.includes('$') || token.includes('`')) {
+      return `a path containing a shell expansion (${token}) is not allowed in run_command`;
+    }
+    if (token === '~' || token.startsWith('~/')) {
+      return `path ${token} is outside the working directory`;
+    }
+    const resolved = token.startsWith('/') ? path.resolve(token) : path.resolve(baseDir, token);
+    const rel = path.relative(process.cwd(), resolved).replace(/\\/g, '/');
+    if (rel === 'projects') {
+      return 'listing projects/ would enumerate other browsers\u2019 session ids — use the list_dir / list_projects tools instead';
+    }
+    if (isSecretRelativePath(rel)) {
+      return `path ${token} is a secret/server store and cannot be read through run_command`;
+    }
+    if (!isPathInside(baseDir, resolved)) {
+      return `path ${token} is outside the working directory`;
+    }
+    const projectMatch = rel.match(/^projects\/([^/]+)(?:\/|$)/);
+    if (projectMatch && (getSessionOwner(projectMatch[1]) ?? 'legacy') !== ownerKey) {
+      return `path ${token} belongs to another browser\u2019s project`;
+    }
+  }
+  return null;
+}
+
+/** R2 S01 L-3 — SSRF allowlist for the model webFetch tool (mirrors
+ * server.ts fetchUrlRefusal; the two cannot share an import — server.ts
+ * imports this module). Without it, a prompt-injected model could
+ * webFetch http://127.0.0.1:<port>/api/… and selfFetchHeaders would
+ * attach the server token for the loopback host, so the model read the
+ * owner's chats/keys through the server's own API with no pairing
+ * cookie (which reads as the legacy owner). Public URLs only. */
+export function isPrivateOrReservedIp(ip: string): boolean {
+  if (net.isIPv4(ip)) {
+    const parts = ip.split('.').map(Number);
+    const a = parts[0];
+    const b = parts[1];
+    if (a === 10) return true;
+    if (a === 127) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 0 || a >= 224) return true;
+    return false;
+  }
+  if (net.isIPv6(ip)) {
+    const low = ip.toLowerCase();
+    if (low === '::1' || low === '::') return true;
+    if (low.startsWith('::ffff:')) return isPrivateOrReservedIp(low.slice('::ffff:'.length));
+    if (low.startsWith('fe8') || low.startsWith('fe9') || low.startsWith('fea') || low.startsWith('feb')) return true;
+    if (low.startsWith('fc') || low.startsWith('fd')) return true;
+    return false;
+  }
+  return false;
+}
+
+export async function fetchUrlRefusal(rawUrl: string): Promise<string | null> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return 'url must be a valid absolute URL';
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return 'only http(s) URLs may be fetched';
+  const host = parsed.hostname;
+  if (!host) return 'url must have a host';
+  if (net.isIP(host)) {
+    return isPrivateOrReservedIp(host)
+      ? `refusing to fetch ${host}: private/loopback/link-local addresses may not be fetched`
+      : null;
+  }
+  let addrs: string[];
+  try {
+    addrs = (await dns.promises.lookup(host, { all: true })).map((a) => a.address);
+  } catch {
+    return `could not resolve ${host}`;
+  }
+  if (addrs.length === 0) return `could not resolve ${host}`;
+  for (const a of addrs) {
+    if (isPrivateOrReservedIp(a)) {
+      return `refusing to fetch ${host}: it resolves to a private/loopback address (${a})`;
+    }
+  }
+  return null;
 }
 
 /** Directory-confinement check (LOW bug: `abs.startsWith(process.cwd())`
@@ -2579,6 +2770,9 @@ export async function executeServerTool(
         // HIGH bug: model tools must never read secret files — a
         // prompt-injected model could otherwise exfiltrate every API key.
         if (isSecret) return { error: "Access denied — secret files cannot be read. API keys live in the Keys tab, never in files." };
+        // R2 S01 H-1: ownership — a pairing may not read another pairing's
+        // project (same rule as the HTTP file-read route).
+        if (!isModelPathReadableByOwner(relative, modelToolOwnerKey(execCtx))) return { error: "Access denied — this project belongs to another browser." };
 
         try {
           const content = await fs.readFile(abs, 'utf-8');
@@ -2609,6 +2803,10 @@ export async function executeServerTool(
         if (isProtected) {
           return { error: `Protected file: writing to system root file ${relative} is prohibited. Write inside 'projects/' or 'src/'.` };
         }
+        // R2 S01 H-1: ownership — a pairing may not write another pairing's
+        // project (same rule as the HTTP file-write route; a genuinely new
+        // session id is first-use-claimed for the caller here).
+        if (modelPathWriteDenied(relative, execCtx)) return { error: "Access denied — this project belongs to another browser." };
 
         // H43 (round-2): the Overwrite flag was declared in the schema but
         // ignored — every write silently replaced the file. Refuse when the
@@ -2665,6 +2863,8 @@ export async function executeServerTool(
         const { abs, relative, isSecret } = resolveSafePath(rawTarget, false);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         if (isSecret) return { error: `Access denied — secret file ${relative} cannot be edited.` };
+        // R2 S01 H-1: ownership (same rule as the HTTP file-edit route).
+        if (modelPathWriteDenied(relative, execCtx)) return { error: "Access denied — this project belongs to another browser." };
 
         let content = await fs.readFile(abs, 'utf-8');
         // H44 (round-2): StartLine/EndLine were declared in the schema but
@@ -2728,6 +2928,8 @@ export async function executeServerTool(
         const { abs, relative, isSecret } = resolveSafePath(rawTarget, false);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         if (isSecret) return { error: `Access denied — secret file ${relative} cannot be edited.` };
+        // R2 S01 H-1: ownership (same rule as the HTTP file-edit route).
+        if (modelPathWriteDenied(relative, execCtx)) return { error: "Access denied — this project belongs to another browser." };
 
         let content = await fs.readFile(abs, 'utf-8');
         for (let i = 0; i < chunks.length; i++) {
@@ -2792,6 +2994,19 @@ export async function executeServerTool(
         // files and other pairings' session ids. Secret files are never
         // even named in a listing (same deny-list as file-read).
         if (relative === 'data' || relative.startsWith('data/')) return { error: "Access denied" };
+        // R2 S01 H-1: projects/ is ownership-filtered like the HTTP
+        // list-dir route — listing a foreign session dir is refused, and
+        // listing projects/ itself only names the caller's own sessions
+        // (plus the shared root entries, which the HTTP route treats the
+        // same way: an unclaimed id counts as legacy-owned).
+        const listOwner = modelToolOwnerKey(execCtx);
+        const relSlash = relative.replace(/\\/g, '/');
+        if (relSlash.startsWith('projects/')) {
+          const sessionId = relSlash.split('/')[1];
+          if (sessionId && (getSessionOwner(sessionId) ?? 'legacy') !== listOwner) {
+            return { error: "Access denied — this project belongs to another browser." };
+          }
+        }
 
         const entries = await fs.readdir(abs, { withFileTypes: true });
         const items = entries
@@ -2799,6 +3014,7 @@ export async function executeServerTool(
             if (isSecretRelativePath(path.join(relative, e.name))) return false;
             if (e.name === 'google-services.json') return false;
             if (e.name.endsWith('.key')) return false;
+            if (relSlash === 'projects' && (getSessionOwner(e.name) ?? 'legacy') !== listOwner) return false;
             return true;
           })
           .map(e => ({
@@ -2827,6 +3043,15 @@ export async function executeServerTool(
       case 'analyze_project': {
         const targetDirArg = strField(toolArgs, 'TargetDirectory');
         const targetDir = targetDirArg ? resolveSafePath(targetDirArg).abs : process.cwd();
+        // R2 S01 H-5: analyze_project used to walk the whole workspace and
+        // hand the model other pairings' project files. The target dir
+        // must be readable by this turn, and the walk drops every entry
+        // under a foreign session project (same rule as view_file).
+        const analyzeOwner = modelToolOwnerKey(execCtx);
+        const targetRel = path.relative(process.cwd(), targetDir).replace(/\\/g, '/') || '.';
+        if (!isPathInside(process.cwd(), targetDir) || !isModelPathReadableByOwner(targetRel, analyzeOwner)) {
+          return { error: "Access denied — this project belongs to another browser." };
+        }
         const pkgPath = path.join(targetDir, 'package.json');
         let pkg: unknown = null;
         try {
@@ -2841,6 +3066,13 @@ export async function executeServerTool(
             if (['node_modules', '.git', 'dist', '.next'].includes(entry.name)) continue;
             const full = path.join(dir, entry.name);
             const rel = path.relative(process.cwd(), full);
+            // R2 S01 H-5: never list (or descend into) another pairing's
+            // session project — its filenames alone leak session ids.
+            // Secret paths (all of data/ + key basenames) are never listed
+            // either — a data/chats/<session>.json name alone leaks a
+            // session id.
+            if (isSecretRelativePath(rel)) continue;
+            if (!isModelPathReadableByOwner(rel, analyzeOwner)) continue;
             if (entry.isDirectory()) {
               results.push(`${rel}/`);
               results.push(...(await walk(full, depth + 1)));
@@ -2869,17 +3101,21 @@ export async function executeServerTool(
         // material into the model's context. Also argv-array execFile (bug 4):
         // the old shell string executed $(...) / backticks in the pattern.
         if (isSecretRelativePath(searchTarget)) return { error: 'Access denied — secret files cannot be searched.' };
+        // R2 S01 H-1: never grep another pairing's project.
+        if (!isModelPathReadableByOwner(searchTarget, modelToolOwnerKey(execCtx))) return { error: 'Access denied — this project belongs to another browser.' };
         try {
           const { stdout } = await execFilePromise(
             'grep',
             ['-rnE', pattern, '--exclude-dir=node_modules', '--exclude-dir=.git', '--exclude-dir=dist', '--', searchTarget],
             { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024 }
           );
+          const grepOwner = modelToolOwnerKey(execCtx);
           const matches = stdout.trim().split('\n').filter(Boolean)
             .map((m) => m.replace(/^\.\//, ''))
             // Drop any match that landed in a secret file (e.g. a grep
             // across '.' that hit .secrets.json) — never show key material.
-            .filter((m) => !isSecretRelativePath(m.split(':')[0]))
+            // R2 S01 H-1: also drop matches under a foreign session project.
+            .filter((m) => !isSecretRelativePath(m.split(':')[0]) && isModelPathReadableByOwner(m.split(':')[0], grepOwner))
             .slice(0, 80);
           return { pattern, count: matches.length, matches };
         } catch (err: unknown) {
@@ -2893,6 +3129,8 @@ export async function executeServerTool(
         const searchDirArg = strField(toolArgs, 'SearchDirectory');
         const dir = searchDirArg ? resolveSafePath(searchDirArg).relative || '.' : '.';
         if (isSecretRelativePath(dir)) return { error: 'Access denied — secret paths cannot be searched.' };
+        // R2 S01 H-1: never search another pairing's project.
+        if (!isModelPathReadableByOwner(dir, modelToolOwnerKey(execCtx))) return { error: 'Access denied — this project belongs to another browser.' };
         try {
           // argv-array execFile (bug 4): the old shell string executed
           // $(...) / backticks in the pattern.
@@ -2901,8 +3139,9 @@ export async function executeServerTool(
             [dir, '-name', pattern, '-not', '-path', '*/node_modules/*', '-not', '-path', '*/.git/*', '-not', '-path', '*/dist/*'],
             { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024 }
           );
+          const findOwner = modelToolOwnerKey(execCtx);
           const files = stdout.trim().split('\n').filter(Boolean).map(f => f.replace(/^\.\//, ''))
-            .filter((f) => !isSecretRelativePath(f))
+            .filter((f) => !isSecretRelativePath(f) && isModelPathReadableByOwner(f, findOwner))
             .slice(0, 100);
           return { pattern, count: files.length, files };
         } catch (err: unknown) {
@@ -2926,7 +3165,7 @@ export async function executeServerTool(
         }
         const cwd = cwdArg ? path.resolve(baseDir, cwdArg) : baseDir;
         if (!isPathInside(baseDir, cwd)) return { error: "Access denied — run_command Cwd must stay inside the session project." };
-        const blocked = blockedCommandReason(cmd, baseDir);
+        const blocked = blockedCommandReason(cmd, baseDir, modelToolOwnerKey(execCtx));
         if (blocked) return { error: `Command refused: ${blocked}.` };
         const waitMs = Math.min(Math.max(numField(toolArgs, 'WaitMsBeforeAsync') || 8000, 500), 15000);
 
@@ -2941,6 +3180,9 @@ export async function executeServerTool(
             startedAt: Date.now(),
             output: '',
             process: child,
+            // R2 S01 M-5: stamp the spawning pairing — manage-task only
+            // ever lists/touches the caller's own tasks.
+            ownerKey: modelToolOwnerKey(execCtx),
           };
           child.stdout.on('data', (d: unknown) => { task.output += String(d); });
           child.stderr.on('data', (d: unknown) => { task.output += String(d); });
@@ -2981,7 +3223,8 @@ export async function executeServerTool(
         if (taskAction !== 'list' && taskAction !== 'status' && taskAction !== 'kill' && taskAction !== 'send_input') {
           return { error: `Unsupported action: ${String(taskAction)}` };
         }
-        return manageBackgroundTask(taskAction, strField(toolArgs, 'TaskId'), strField(toolArgs, 'Input'));
+        // R2 S01 M-5: a turn only ever manages its own pairing's tasks.
+        return manageBackgroundTask(taskAction, strField(toolArgs, 'TaskId'), strField(toolArgs, 'Input'), modelToolOwnerKey(execCtx));
       }
 
       case 'install_applet_package': {
@@ -3135,6 +3378,9 @@ export async function executeServerTool(
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         if (isSecret) return { error: `Access denied — secret file ${relative} cannot be deleted.` };
         if (isProtected) return { error: `Protected file: cannot delete ${relative}` };
+        // R2 S01 H-1: ownership — a pairing may not delete another
+        // pairing's project file.
+        if (modelPathWriteDenied(relative, execCtx)) return { error: "Access denied — this project belongs to another browser." };
 
         await fs.unlink(abs);
         return { success: true, message: `Deleted file /${relative}` };
@@ -3160,6 +3406,9 @@ export async function executeServerTool(
         if (relSlash === 'projects' || !relSlash.startsWith('projects/')) {
           return { error: `Protected directory: delete_dir only removes directories inside projects/ (got /${relSlash})` };
         }
+        // R2 S01 H-1: ownership — a pairing may not delete another
+        // pairing's project directory.
+        if (modelPathWriteDenied(relSlash, execCtx)) return { error: "Access denied — this project belongs to another browser." };
         // The tool promises Force gates recursion: without it, a non-empty
         // directory is refused instead of silently wiped.
         const force = Boolean(toolArgs.Force);
@@ -3192,6 +3441,12 @@ export async function executeServerTool(
         if (!isPathInside(process.cwd(), safeSrc.abs) || !isPathInside(process.cwd(), safeDest.abs)) return { error: "Access denied" };
         if (safeSrc.isSecret || safeDest.isSecret) return { error: "Access denied — secret files cannot be moved." };
         if (safeSrc.isProtected || safeDest.isProtected) return { error: "Protected file: cannot move server.ts / vite.config.ts / tsconfig.json." };
+        // R2 S01 H-1: ownership — neither end may be another pairing's
+        // project (a move is a destructive write at the source and a
+        // write at the destination).
+        if (modelPathWriteDenied(safeSrc.relative, execCtx) || modelPathWriteDenied(safeDest.relative, execCtx)) {
+          return { error: "Access denied — this project belongs to another browser." };
+        }
         // R1 S06 F-01 (HIGH): directory moves were unconfined — moving
         // `data/` (or server/, src/, .git, node_modules) out into
         // projects/ moved the secret files inside it, and view_file /
@@ -3492,6 +3747,13 @@ export async function executeServerTool(
         const toolArgs = args as Record<string, unknown>;
         const targetUrl = (typeof toolArgs.url === 'string' ? toolArgs.url : '').trim();
         if (!targetUrl) return { error: "URL is required" };
+        // R2 S01 L-3: SSRF allowlist — refuse private/loopback targets
+        // BEFORE either fetch below. The direct fetch attaches the server
+        // token for loopback hosts (selfFetchHeaders), so an unfettered
+        // webFetch of http://127.0.0.1:<port>/api/… read the owner's
+        // data through the server's own API as the legacy owner.
+        const fetchRefused = await fetchUrlRefusal(targetUrl);
+        if (fetchRefused) return { url: targetUrl, error: fetchRefused, success: false };
 
         try {
           const jinaUrl = `https://r.jina.ai/${targetUrl}`;
@@ -3543,6 +3805,8 @@ export async function executeServerTool(
             const { abs, relative, isSecret } = resolveSafePath(p);
             if (!isPathInside(process.cwd(), abs)) return { path: p, error: 'Access denied' };
             if (isSecret) return { path: `/${relative}`, error: 'Access denied — secret files cannot be read.' };
+            // R2 S01 H-1: ownership — same rule as view_file.
+            if (!isModelPathReadableByOwner(relative, modelToolOwnerKey(execCtx))) return { path: `/${relative}`, error: 'Access denied — this project belongs to another browser.' };
             try {
               const content = await fs.readFile(abs, 'utf-8');
               const lines = content.split('\n');
@@ -3566,6 +3830,8 @@ export async function executeServerTool(
         const { abs, relative } = resolveSafePath(rawTarget);
         if (!isPathInside(process.cwd(), abs)) return { error: 'Access denied' };
         if (isSecretRelativePath(relative)) return { error: 'Access denied — secret files cannot be diffed.' };
+        // R2 S01 H-1: ownership — same rule as view_file.
+        if (!isModelPathReadableByOwner(relative, modelToolOwnerKey(execCtx))) return { error: 'Access denied — this project belongs to another browser.' };
 
         if (typeof toolArgs.ProposedContent === 'string') {
           const tmpDir = path.join('/tmp', `nexus_diff_${String(Date.now())}`);
@@ -3596,6 +3862,9 @@ export async function executeServerTool(
         return await runDebugErrorAnalysis(
           typeof toolArgs.ErrorMessage === 'string' ? toolArgs.ErrorMessage : undefined,
           typeof toolArgs.TargetFile === 'string' ? toolArgs.TargetFile : undefined,
+          // R2 S01 H-5: the model path gets the turn's owner — a foreign
+          // targetFile is refused inside runDebugErrorAnalysis.
+          modelToolOwnerKey(execCtx),
         );
       }
 

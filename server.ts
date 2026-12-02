@@ -1,6 +1,8 @@
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import http from 'http';
+import dns from 'node:dns';
+import net from 'node:net';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import fs from 'fs/promises';
@@ -30,7 +32,7 @@ import {
 } from './server/agent/geminiService.ts';
 import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsRegistry.ts';
 import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
-import { getGitHubConnection, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthState, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, readStoredGitHubToken, getGitHubTokenReadError, deleteStoredGitHubToken, revokeOAuthToken } from './server/agent/githubAuth.ts';
+import { getGitHubConnection, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, readStoredGitHubToken, getGitHubTokenReadError, deleteStoredGitHubToken, revokeOAuthToken } from './server/agent/githubAuth.ts';
 import { startDeploy, getDeployJob, deployStatus } from './server/agent/deployService.ts';
 import { deployHtmlFile } from './server/agent/websiteDeployer.ts';
 import { initModelChain, refreshCatalog, getChainForTask, catalogStatus, modelChainStatus, type TaskKind } from './server/agent/modelChain.ts';
@@ -92,6 +94,71 @@ function isPathInside(dir: string, target: string): boolean {
   const d = path.resolve(dir);
   const t = path.resolve(target);
   return t === d || t.startsWith(d + path.sep);
+}
+
+/** R2 S01 L-3 — SSRF allowlist for the server-side fetch routes
+ * (web-fetch / send-http-request / test-api-endpoint / send-webhook) and
+ * the model webFetch tool: the server must never fetch a private,
+ * loopback, link-local or otherwise reserved address on a paired
+ * caller's behalf (http://127.0.0.1:<port>/… would reach this same
+ * server's /api routes, and 169.254/16 is the cloud-metadata range).
+ * Hostnames are resolved first and refused when ANY answer is reserved
+ * (a name that also resolves publicly is still refused — DNS rebinding
+ * must not smuggle a private answer past the check). Returns the refusal
+ * reason, or null when the URL is fetchable. Exported for tests. */
+export function isPrivateOrReservedIp(ip: string): boolean {
+  if (net.isIPv4(ip)) {
+    const parts = ip.split('.').map(Number);
+    const a = parts[0];
+    const b = parts[1];
+    if (a === 10) return true;
+    if (a === 127) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 0 || a >= 224) return true; // 0/8 + multicast + 240/4
+    return false;
+  }
+  if (net.isIPv6(ip)) {
+    const low = ip.toLowerCase();
+    if (low === '::1' || low === '::') return true;
+    // IPv4-mapped IPv6 (::ffff:127.0.0.1) — judge the embedded IPv4.
+    if (low.startsWith('::ffff:')) return isPrivateOrReservedIp(low.slice('::ffff:'.length));
+    if (low.startsWith('fe8') || low.startsWith('fe9') || low.startsWith('fea') || low.startsWith('feb')) return true; // fe80::/10 link-local
+    if (low.startsWith('fc') || low.startsWith('fd')) return true; // fc00::/7 unique-local
+    return false;
+  }
+  return false;
+}
+
+export async function fetchUrlRefusal(rawUrl: string): Promise<string | null> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return 'url must be a valid absolute URL';
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return 'only http(s) URLs may be fetched';
+  const host = parsed.hostname;
+  if (!host) return 'url must have a host';
+  if (net.isIP(host)) {
+    return isPrivateOrReservedIp(host)
+      ? `refusing to fetch ${host}: private/loopback/link-local addresses may not be fetched`
+      : null;
+  }
+  let addrs: string[];
+  try {
+    addrs = (await dns.promises.lookup(host, { all: true })).map((a) => a.address);
+  } catch {
+    return `could not resolve ${host}`;
+  }
+  if (addrs.length === 0) return `could not resolve ${host}`;
+  for (const a of addrs) {
+    if (isPrivateOrReservedIp(a)) {
+      return `refusing to fetch ${host}: it resolves to a private/loopback address (${a})`;
+    }
+  }
+  return null;
 }
 
 /** Secret basenames the download endpoints deny (GET /api/project/download
@@ -519,11 +586,28 @@ async function startServer() {
   // authenticated by the paired cookie, only the callback stays open).
   // The token is boot-generated and printed once in the startup log; set
   // SERVER_AUTH_TOKEN for a token that survives redeploys.
+  // R2 S01 L-2: the token used to print in plaintext on EVERY boot
+  // (Render keeps logs). Print it only when it was generated fresh this
+  // boot — a pre-existing token file / env var means the owner already
+  // has it, and re-printing only widens the log exposure.
+  let serverAuthTokenFresh = false;
+  if (!process.env.SERVER_AUTH_TOKEN) {
+    try {
+      const existing = await fs.readFile(path.join(process.cwd(), 'data', '.server-auth-token'), 'utf-8');
+      serverAuthTokenFresh = existing.trim().length < 32; // corrupt/short file is regenerated below
+    } catch {
+      serverAuthTokenFresh = true; // no file yet — initServerAuth generates one
+    }
+  }
   const serverAuthToken = await initServerAuth();
   if (!process.env.SERVER_AUTH_TOKEN) {
-    console.log('[auth] Server lock ON — /api/* needs the per-install token. Paste this token once in the app lock screen (Render dashboard -> Logs shows it at every boot):');
-    console.log(`[auth] SERVER TOKEN: ${serverAuthToken}`);
-    console.log('[auth] Durable fix: set SERVER_AUTH_TOKEN to this value in Render env vars so it never changes on redeploy.');
+    if (serverAuthTokenFresh) {
+      console.log('[auth] Server lock ON — /api/* needs the per-install token. Paste this token once in the app lock screen (Render dashboard -> Logs shows it at every boot):');
+      console.log(`[auth] SERVER TOKEN: ${serverAuthToken}`);
+      console.log('[auth] Durable fix: set SERVER_AUTH_TOKEN to this value in Render env vars so it never changes on redeploy.');
+    } else {
+      console.log('[auth] Server lock ON — /api/* needs the per-install token (already stored in data/.server-auth-token; it is NOT printed again — set SERVER_AUTH_TOKEN in env vars for a token that survives redeploys).');
+    }
   } else {
     console.log('[auth] Server lock ON — /api/* needs the SERVER_AUTH_TOKEN env token.');
   }
@@ -645,8 +729,11 @@ async function startServer() {
     });
   }));
 
-  // Serve generated images statically
-  app.use('/generated', express.static(path.join(process.cwd(), 'public', 'generated')));
+  // Serve generated images statically — R2 S01 L-3: this was the only
+  // static mount without auth (unlike /projects below). Generated images
+  // are the user's builds, so the same paired-cookie/Bearer check gates
+  // them; the preview iframe is same-origin, so its cookie still works.
+  app.use('/generated', requireServerAuth, express.static(path.join(process.cwd(), 'public', 'generated')));
 
   // C1 (2026-12-02): /projects was served with NO auth — anyone with the
   // public URL could fetch a project's .env / google-services.json /
@@ -1748,9 +1835,17 @@ async function startServer() {
     }
   }));
 
-  // Secrets: Test an API key connectivity
+  // Secrets: Test an API key connectivity — R2 S01 M-3: this was a
+  // key-validity oracle for any pairing (submit any candidate key, learn
+  // live whether it is valid — and a successful test re-enables a
+  // disabled pool key). Legacy-only now: the owner can still test a new
+  // key here before saving, and every pairing's save flow (POST
+  // /api/secrets, POST /api/router/keys) already verifies new keys and
+  // reports the result — so no pairing loses the ability to check its own
+  // key, only the free-standing oracle goes away.
   app.post('/api/secrets/test-key', toAsyncHandler(async (req, res) => {
     try {
+      if (!isLegacyOwnerRequest(req)) return res.status(403).json({ success: false, error: 'Testing a key directly belongs to the owner — save the key in the Keys tab instead; saving verifies it and reports the result.' });
       const body = bodyRecord(req);
       const provider = strVal(body.provider);
       const apiKey = strVal(body.apiKey);
@@ -1767,8 +1862,12 @@ async function startServer() {
   }));
 
   // Secrets: Fetch live available models (especially :free models) for a provider
+  // R2 S01 M-3: same oracle class as test-key (an arbitrary key can be
+  // probed through it) — legacy-only, same reason and same save-flow
+  // fallback.
   app.post('/api/secrets/models', toAsyncHandler(async (req, res) => {
     try {
+      if (!isLegacyOwnerRequest(req)) return res.status(403).json({ success: false, error: 'Listing provider models with a key belongs to the owner — save the key in the Keys tab instead; saving verifies it.' });
       const body = bodyRecord(req);
       const provider = strVal(body.provider, 'openrouter') || 'openrouter';
       const apiKey = typeof body.apiKey === 'string' ? body.apiKey : undefined;
@@ -2208,6 +2307,9 @@ async function startServer() {
     try {
       const url = strVal(bodyRecord(req).url);
       if (!url) return res.status(400).json({ error: 'url is required' });
+      // R2 S01 L-3: SSRF allowlist — never fetch private/loopback hosts.
+      const fetchBlocked = await fetchUrlRefusal(url);
+      if (fetchBlocked) return res.status(400).json({ error: fetchBlocked });
       // R-MED-6: 15 s timeout + ~1 MB body cap (with a truncation note)
       // instead of an unbounded fetch + response.text().
       const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
@@ -2255,10 +2357,15 @@ async function startServer() {
     res.json({ query: query.trim(), provider: outcome.provider, results: outcome.results });
   }));
 
-  // Project Analysis
+  // Project Analysis — R2 S01 H-5: this used to walk the whole workspace
+  // and return the first 10 .html/.ts/.tsx/.css files, including other
+  // pairings' session projects. The list is now filtered through the
+  // same ownership rule as file-read (foreign session projects + secret
+  // files never appear), and only the caller's readable files are read.
   app.post('/api/tools/analyze-project', toAsyncHandler(async (req, res) => {
     try {
       const analysisType = bodyRecord(req).type;
+      const owner = ownerKeyForPairing(resolvePairingId(req));
       const getFilesRecursively = async (dir: string): Promise<string[]> => {
         const entries = await fs.readdir(dir, { withFileTypes: true });
         const files = await Promise.all(entries.map(async (entry) => {
@@ -2269,10 +2376,14 @@ async function startServer() {
         return files.flat();
       };
       const allFiles = await getFilesRecursively(process.cwd());
-      const relevantFiles = allFiles.filter(f => f.endsWith('.html') || f.endsWith('.tsx') || f.endsWith('.ts') || f.endsWith('.css'));
-      const fileContents = await Promise.all(relevantFiles.slice(0, 10).map(async (f) => ({
-        path: path.relative(process.cwd(), f),
-        content: await fs.readFile(f, 'utf-8')
+      const relevantFiles = allFiles
+        .map((f) => path.relative(process.cwd(), f))
+        .filter((rel) => (rel.endsWith('.html') || rel.endsWith('.tsx') || rel.endsWith('.ts') || rel.endsWith('.css'))
+          && !isForbiddenToolFile(rel)
+          && isToolPathReadableByOwner(rel, owner));
+      const fileContents = await Promise.all(relevantFiles.slice(0, 10).map(async (rel) => ({
+        path: rel,
+        content: await fs.readFile(path.resolve(process.cwd(), rel), 'utf-8')
       })));
       res.json({ files: fileContents, analysisType });
     } catch (error: unknown) {
@@ -2452,12 +2563,15 @@ async function startServer() {
     }
   }));
 
-  // Firebase one-click connect — paste the Firebase web config object OR a
-  // google-services.json. Validates the config, tests the connection live
-  // (Identity Toolkit probe — creates nothing), stores it ENCRYPTED.
-  // The API key is never logged, never returned, never stored in plaintext.
+  // Firebase one-click connect — R2 S01 H-3: the Firebase config is a
+  // single shared encrypted store (the owner's project), so connecting a
+  // different project or wiping it is owner-only. The same legacy-only
+  // gate applies to disconnect / setup / rules-write / deploy-hosting
+  // below; add-to-project is instead scoped by session ownership (a
+  // pairing may wire Firebase into its OWN project only).
   app.post('/api/firebase/connect', toAsyncHandler(async (req, res) => {
     try {
+      if (!isLegacyOwnerRequest(req)) return res.status(403).json({ error: 'Firebase configuration belongs to the owner.' });
       const body = bodyRecord(req);
       let config = null;
       if (body.googleServicesJson) {
@@ -2478,8 +2592,10 @@ async function startServer() {
   }));
 
   // Firebase disconnect — deletes the stored config (server-side only).
-  app.post('/api/firebase/disconnect', toAsyncHandler(async (_req, res) => {
+  // R2 S01 H-3: legacy-only (see /api/firebase/connect).
+  app.post('/api/firebase/disconnect', toAsyncHandler(async (req, res) => {
     try {
+      if (!isLegacyOwnerRequest(req)) return res.status(403).json({ error: 'Firebase configuration belongs to the owner.' });
       await deleteFirebaseConfig();
       res.json({ success: true, message: 'Firebase disconnected — the stored config was deleted.' });
     } catch (err: unknown) {
@@ -2491,8 +2607,10 @@ async function startServer() {
   // now delegates to the encrypted connect flow. With apiKey + projectId it
   // connects; with only a projectId it succeeds only when that project is
   // already connected. It NEVER writes a plaintext firebase-config.json.
+  // R2 S01 H-3: legacy-only (see /api/firebase/connect).
   app.post('/api/firebase/setup', toAsyncHandler(async (req, res) => {
     try {
+      if (!isLegacyOwnerRequest(req)) return res.status(403).json({ error: 'Firebase configuration belongs to the owner.' });
       const body = bodyRecord(req);
       const apiKey = strVal(body.apiKey);
       const authDomain = strVal(body.authDomain);
@@ -2525,10 +2643,19 @@ async function startServer() {
   // wires the SDK + Auth + Firestore into projects/<session>/, plus
   // firebase.json + .firebaserc + firestore.rules. BACKEND RULE: only call
   // this when the user asked for backend/Firebase work.
+  // R2 S01 H-3: sessionId is required and must belong to the caller —
+  // the old code wired Firebase files into ANY session's project (and
+  // with no sessionId, into the shared projects/ root).
   app.post('/api/firebase/add-to-project', toAsyncHandler(async (req, res) => {
     try {
       const rawSessionId = bodyRecord(req).sessionId;
-      const result = await addFirebaseToProject(typeof rawSessionId === 'string' ? rawSessionId : undefined);
+      if (typeof rawSessionId !== 'string' || !rawSessionId) {
+        return res.status(400).json({ error: 'sessionId is required to add Firebase to a project.' });
+      }
+      if (!ensureSessionAccess(rawSessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ error: 'This project belongs to another browser.' });
+      }
+      const result = await addFirebaseToProject(rawSessionId);
       if (!result.success) return res.status(400).json({ error: result.error || 'Failed to add Firebase to the project.' });
       res.json({ success: true, projectId: result.projectId, filesWritten: result.filesWritten, needsInstall: result.needsInstall, message: `Firebase added to the project (${result.projectId}): ${result.filesWritten.join(', ')}.` });
     } catch (err: unknown) {
@@ -2539,9 +2666,16 @@ async function startServer() {
   // Deploy the current built project to Firebase Hosting (real deploy).
   // Needs FIREBASE_TOKEN (one-time `firebase login:ci`); without it, returns
   // the exact setup steps instead of pretending to deploy.
+  // R2 S01 H-3: legacy-only — the deploy target is the owner's Firebase
+  // project. A sessionId, when given, must also belong to the caller.
   app.post('/api/firebase/deploy-hosting', toAsyncHandler(async (req, res) => {
     try {
+      if (!isLegacyOwnerRequest(req)) return res.status(403).json({ error: 'Firebase configuration belongs to the owner.' });
       const rawSessionId = bodyRecord(req).sessionId;
+      if (typeof rawSessionId === 'string' && rawSessionId
+        && !ensureSessionAccess(rawSessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ error: 'This project belongs to another browser.' });
+      }
       const result = await deployFirebaseHosting(typeof rawSessionId === 'string' ? rawSessionId : undefined);
       if (result.status === 'live') return res.json({ success: true, status: 'live', url: result.url, projectId: result.projectId });
       if (result.status === 'setup-needed') return res.json({ success: false, status: 'setup-needed', projectId: result.projectId, steps: result.steps });
@@ -2575,9 +2709,12 @@ service cloud.firestore {
     }
   }));
 
-  // Save / Deploy firestore.rules
+  // Save / Deploy firestore.rules — R2 S01 H-3: legacy-only (see
+  // /api/firebase/connect). Reading the rules stays open (GET above):
+  // it is a repo file with no key material, like the other repo sources.
   app.post('/api/firebase/rules', toAsyncHandler(async (req, res) => {
     try {
+      if (!isLegacyOwnerRequest(req)) return res.status(403).json({ error: 'Firebase configuration belongs to the owner.' });
       const rules = bodyRecord(req).rules;
       if (typeof rules !== 'string' || !rules) return res.status(400).json({ error: 'Rules content is required' });
       const rulesPath = path.resolve(process.cwd(), 'firestore.rules');
@@ -2594,7 +2731,10 @@ service cloud.firestore {
   });
   app.get('/api/github/oauth/start', toAsyncHandler(async (req, res) => {
     if (!isOAuthConfigured()) return res.status(400).json({ error: 'GitHub OAuth App is not configured (GITHUB_OAUTH_CLIENT_ID / GITHUB_OAUTH_CLIENT_SECRET). Use the PAT fallback instead.' });
-    const state = await newOAuthState();
+    // R2 S01 M-6: the state is bound to the pairing that started the flow,
+    // so the callback stores the token in THAT pairing's slot even when
+    // the callback arrives without a pairing cookie (see the callback).
+    const state = await newOAuthState(resolvePairingId(req));
     // R-HIGH-1: pass the request Host so the callback URL falls back to
     // RENDER_EXTERNAL_URL, then https://<host> — never Origin alone.
     const callbackUrl = getOAuthCallbackUrl(req.headers.origin || '', req.headers.host);
@@ -2605,14 +2745,22 @@ service cloud.firestore {
     const state = queryStr(req.query.state);
     const origin = getOAuthCallbackUrl(req.headers.origin || '', req.headers.host).replace(/\/api\/github\/oauth\/callback$/, '');
     const redirect = (params: string) => { res.redirect(`${origin}/?github=${params}`); };
-    if (!code || !state || !(await consumeOAuthState(state))) { redirect('error=invalid_state'); return; }
+    if (!code || !state) { redirect('error=invalid_state'); return; }
+    // R2 S01 M-6: the state is bound to the pairing that started the flow
+    // — the token lands in THAT pairing's slot, never the legacy one, even
+    // when the callback carries no pairing cookie (e.g. the state value
+    // was observed in the authorize URL and replayed from a fresh
+    // browser). A state with no binding (unknown, expired, or already
+    // consumed) is refused outright; the cookie is no longer consulted
+    // here at all. A null binding means the flow was started by the
+    // legacy owner (no pairing cookie) — that token correctly lands in
+    // the legacy slot.
+    const bound = await consumeOAuthStateOwner(state);
+    if (!bound.ok) { redirect('error=invalid_state'); return; }
     try {
       const callbackUrl = getOAuthCallbackUrl(req.headers.origin || '', req.headers.host);
       const token = await exchangeCodeForToken(code, callbackUrl);
-      // Multi-user (Feature B): the pairing cookie is Lax, so it IS sent
-      // on this cross-site top-level navigation from github.com — the
-      // token lands in THIS browser's slot, never the legacy one.
-      await storeGitHubToken(token, 'oauth', resolvePairingId(req));
+      await storeGitHubToken(token, 'oauth', bound.pairingId);
       redirect('connected'); return;
     } catch (err: unknown) {
       redirect('error=' + encodeURIComponent(errMsg(err, 'exchange_failed').slice(0, 120))); return;
@@ -2704,7 +2852,15 @@ service cloud.firestore {
 
   // ---- Router dashboard: provider keys, status, usage ----------------------
   // Keys tab: list (no values ever), add, remove. Env keys are read-only here.
-  app.get('/api/router/keys', toAsyncHandler(async (_req, res) => { res.json({ keys: await routerKeyStatus() }); }));
+  // R2 S01 M-2: the listing is filtered by pairing (routerKeyStatus takes
+  // the caller's owner key) — a pairing sees only its own keys + the
+  // server-wide env keys, the same rule as GET /api/secrets. Usage is
+  // NOT filtered here: routerUsageSummary aggregates by model with no
+  // owner field on the records (see server/router/index.ts) — scoping it
+  // needs a usage-schema change, out of this cluster. The per-pairing
+  // agent-usage endpoint (/api/agent-usage, already filtered in R1) is
+  // the scoped usage view.
+  app.get('/api/router/keys', toAsyncHandler(async (req, res) => { res.json({ keys: await routerKeyStatus(ownerKeyForPairing(resolvePairingId(req))) }); }));
   app.post('/api/router/keys', toAsyncHandler(async (req, res) => {
     const body = bodyRecord(req);
     const provider = strVal(body.provider);
@@ -2733,7 +2889,9 @@ service cloud.firestore {
     if (result === 'forbidden') return res.status(403).json({ error: 'This key was added by another browser.' });
     res.json({ success: true });
   }));
-  app.get('/api/router/status', toAsyncHandler(async (_req, res) => { res.json(await routerStatus()); }));
+  // R2 S01 M-2: the key list inside the status payload is filtered by
+  // pairing (usage stays global — see the /api/router/keys note).
+  app.get('/api/router/status', toAsyncHandler(async (req, res) => { res.json(await routerStatus(ownerKeyForPairing(resolvePairingId(req)))); }));
   app.get('/api/router/usage', toAsyncHandler(async (_req, res) => { res.json(await routerUsageSummary()); }));
 
   // ---- Per-agent usage (Feature 1): tokens per agent + per-turn history --
@@ -3007,12 +3165,26 @@ service cloud.firestore {
       if (relDir === 'data' || relDir.startsWith('data/')) {
         return res.status(403).json({ error: 'Access denied' });
       }
+      // R2 S01 H-4: projects/ is ownership-filtered exactly like GET
+      // /api/files/list — listing a foreign session dir is refused, and
+      // listing projects/ itself only names the caller's own sessions.
+      const listOwner = ownerKeyForPairing(resolvePairingId(req));
+      const relSlash = relDir.replace(/\\/g, '/');
+      if (relSlash.startsWith('projects/')) {
+        const sessionId = relSlash.split('/')[1];
+        if (sessionId && (getSessionOwner(sessionId) ?? 'legacy') !== listOwner) {
+          return res.status(403).json({ error: 'Access denied' });
+        }
+      }
 
       const entries = await fs.readdir(targetDir, { withFileTypes: true });
       // Same deny-list as file-read: secret files are never even named
       // in a listing.
       const items = entries
-        .filter((entry) => !isForbiddenToolFile(path.join(relDir, entry.name)))
+        .filter((entry) => {
+          if (relSlash === 'projects' && (getSessionOwner(entry.name) ?? 'legacy') !== listOwner) return false;
+          return !isForbiddenToolFile(path.join(relDir, entry.name));
+        })
         .map(entry => ({
           name: entry.name,
           type: entry.isDirectory() ? 'directory' : 'file',
@@ -3212,6 +3384,9 @@ service cloud.firestore {
       const headers = toStringRecord(reqBody.headers);
       const body = reqBody.body;
       if (!url) return res.status(400).json({ error: 'url is required' });
+      // R2 S01 L-3: SSRF allowlist — never fetch private/loopback hosts.
+      const httpBlocked = await fetchUrlRefusal(url);
+      if (httpBlocked) return res.status(400).json({ error: httpBlocked });
       // R-MED-6: 15 s timeout + ~1 MB body cap (with a truncation note).
       const response = await fetch(url, {
         method,
@@ -3238,6 +3413,9 @@ service cloud.firestore {
     try {
       const url = strVal(bodyRecord(req).url);
       if (!url) return res.status(400).json({ error: 'url is required' });
+      // R2 S01 L-3: SSRF allowlist — never fetch private/loopback hosts.
+      const endpointBlocked = await fetchUrlRefusal(url);
+      if (endpointBlocked) return res.status(400).json({ error: endpointBlocked, reachable: false });
       const start = Date.now();
       // R-MED-6: 15 s timeout instead of an unbounded fetch.
       const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
@@ -3248,15 +3426,26 @@ service cloud.firestore {
     }
   }));
 
-  // Set Environment Variable — the key used to be interpolated straight
-  // into a RegExp (`new RegExp(`^${key}=.*$`)`), so a key like `.*` matched
-  // (and overwrote) the wrong line. Validate the key shape and escape it.
+  // Set Environment Variable — R2 S01 H-2: .env is a single shared server
+  // file, so only the legacy owner may write it — and security-sensitive
+  // keys may never go through this route at all (they must be set as real
+  // env vars on the host, or in the Keys tab). The file-write/file-edit
+  // deny-list already refuses .env; this route was the bypass around it.
+  // Choice documented: legacy-only + sensitive-key blocklist (rather than
+  // removing the route) keeps the owner's agent flows that set harmless
+  // project vars (e.g. VITE_PUBLIC_*) working.
   app.post('/api/tools/set-env-variable', toAsyncHandler(async (req, res) => {
     try {
       const body = bodyRecord(req);
       const key = body.key;
       const value = body.value;
       if (!key || typeof key !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) return res.status(400).json({ error: 'key must be a valid env var name (letters, digits, underscore).' });
+      if (!isLegacyOwnerRequest(req)) return res.status(403).json({ error: 'Setting environment variables belongs to the owner.' });
+      if (/^(SERVER_AUTH_TOKEN|ROUTER_API_KEY|BROWSER_WORKER_KEY)$/i.test(key)
+        || /TOKEN|API_KEY|APIKEY|SECRET|PASSWORD|PRIVATE|ENCRYPTION/i.test(key)
+        || /^(GITHUB|FIREBASE)_/i.test(key)) {
+        return res.status(403).json({ error: `Refusing to set ${key} through this route — set sensitive keys as real environment variables (host dashboard → Environment) or in the Keys tab.` });
+      }
       // R-LOW-6: a value with a newline would inject extra lines into
       // .env (a second KEY=value line) — reject it outright.
       if (typeof value !== 'string' || /[\r\n]/.test(value)) return res.status(400).json({ error: 'value must not contain newlines.' });
@@ -3337,6 +3526,9 @@ service cloud.firestore {
       const message = strVal(reqBody.message);
       const payload = isRecord(reqBody.payload) ? reqBody.payload : {};
       if (!webhookUrl) return res.status(400).json({ error: 'webhookUrl is required' });
+      // R2 S01 L-3: SSRF allowlist — never POST to private/loopback hosts.
+      const webhookBlocked = await fetchUrlRefusal(webhookUrl);
+      if (webhookBlocked) return res.status(400).json({ error: webhookBlocked });
       const body = { content: message, text: message, ...payload };
       // R-MED-6: webhooks get the 30 s timeout (they may be slow) instead
       // of an unbounded fetch.
@@ -3446,7 +3638,11 @@ service cloud.firestore {
     }
   }));
 
-  // Debugging & Error Analysis endpoint
+  // Debugging & Error Analysis endpoint — R2 S01 H-5: the targetFile
+  // preview used to read any named file (e.g. another pairing's
+  // projects/<session>/index.html). A foreign project file is refused
+  // here with a 403 before runDebugErrorAnalysis ever sees it (which
+  // also guards the same path when the owner is threaded through).
   app.post('/api/tools/debug-analyze', toAsyncHandler(async (req, res) => {
     try {
       const body = bodyRecord(req);
@@ -3454,7 +3650,16 @@ service cloud.firestore {
       const errorLog = typeof body.errorLog === 'string' ? body.errorLog : undefined;
       const targetFile = typeof body.targetFile === 'string' ? body.targetFile : undefined;
       const filePath = typeof body.filePath === 'string' ? body.filePath : undefined;
-      const result = await runDebugErrorAnalysis(errorMessage || errorLog, targetFile || filePath);
+      const target = targetFile || filePath;
+      const owner = ownerKeyForPairing(resolvePairingId(req));
+      if (target) {
+        const abs = path.resolve(process.cwd(), target);
+        const rel = path.relative(process.cwd(), abs);
+        if (!isPathInside(process.cwd(), abs) || isForbiddenToolFile(rel) || !isToolPathReadableByOwner(rel, owner)) {
+          return res.status(403).json({ error: 'Access denied — this file belongs to another browser.' });
+        }
+      }
+      const result = await runDebugErrorAnalysis(errorMessage || errorLog, target, owner);
       res.json(result);
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });
@@ -3576,7 +3781,9 @@ service cloud.firestore {
     }
   }));
 
-  // Manage background tasks
+  // Manage background tasks — R2 S01 M-5: tasks are stamped with the
+  // spawning pairing (geminiService.ts); this route only ever lists or
+  // touches the caller's own tasks — a foreign taskId reads as "not found".
   app.post('/api/tools/manage-task', (req, res) => {
     const body = bodyRecord(req);
     const rawAction = strVal(body.action, 'list');
@@ -3584,7 +3791,7 @@ service cloud.firestore {
       rawAction === 'status' || rawAction === 'kill' || rawAction === 'send_input' ? rawAction : 'list';
     const taskId = typeof body.taskId === 'string' ? body.taskId : undefined;
     const input = typeof body.input === 'string' ? body.input : undefined;
-    res.json(manageBackgroundTask(action, taskId, input));
+    res.json(manageBackgroundTask(action, taskId, input, ownerKeyForPairing(resolvePairingId(req))));
   });
 
   // Dual verification: compile + lint
