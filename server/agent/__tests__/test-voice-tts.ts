@@ -239,7 +239,34 @@ async function main(): Promise<void> {
       assert.strictEqual(calledUrls.length, 2, 'one attempt per model, not per key');
     });
 
-    // 4d. C4/L88: the voice allowlist holds all 30 prebuilt voices —
+    // 4d. R1 voice L8: primary 404s (retired) and the fallback ends in
+    // 429 — the retired-model signal must win over the 429, not the
+    // other way round (the old order rethrew the 429 first and the
+    // retired-model diagnosis was lost).
+    await check('retired primary + fallback 429 throws the retired-model error, not 429', async () => {
+      scripted = [
+        geminiErrorResponse(404, 'Model not found.'),
+        geminiErrorResponse(429, 'Quota exceeded.'),
+        geminiErrorResponse(429, 'Quota exceeded.'),
+      ];
+      calledUrls.length = 0;
+      let caught: unknown = null;
+      try {
+        await speakText('হ্যালো', {
+          keys: [fakeKey('tts-key-r1'), fakeKey('tts-key-r2')],
+          fetchImpl: stubFetch,
+        });
+      } catch (err: unknown) {
+        caught = err;
+      }
+      assert.ok(caught instanceof TtsUpstreamError, 'throws TtsUpstreamError');
+      assert.strictEqual(caught.status, 502, 'retired wins over 429 (502, not 429)');
+      assert.ok(/retired/i.test(caught.message), `error must say the model is retired, got: ${caught.message}`);
+      assert.ok(caught.message.includes('gemini-3.8-flash-tts'), 'error must name the retired model');
+      assert.strictEqual(calledUrls.length, 3, 'one attempt on the retired primary + two on the fallback');
+    });
+
+    // 4e. C4/L88: the voice allowlist holds all 30 prebuilt voices —
     // Zephyr, Orus and Achernar were missing before this fix.
     await check('voice allowlist holds all 30 prebuilt voices incl. Zephyr, Orus, Achernar', async () => {
       assert.strictEqual(TTS_VOICES.size, 30, `expected 30 voices, got ${String(TTS_VOICES.size)}`);
@@ -582,6 +609,60 @@ async function main(): Promise<void> {
         assert.strictEqual(recorded.length, 2);
         assert.strictEqual(recorded[1]?.conversationId, 'chat-paired-tts');
         assert.strictEqual(recorded[1]?.ownerKey, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+      } finally {
+        await new Promise<void>((resolve) => {
+          server.close(() => {
+            resolve();
+          });
+        });
+      }
+    });
+
+    // 11. R1 voice L7: a chunked client reply sends recordText (the FULL
+    // reply) with the first chunk — the handler records the whole reply
+    // once, not just the spoken chunk and never once per chunk.
+    await check('handler records recordText (full reply) instead of the chunk', async () => {
+      process.env.GEMINI_API_KEYS = fakeKey('handler-key-3');
+      process.env.GEMINI_API_KEY = '';
+      const recorded: Array<{ conversationId: string; userText: string; assistantText: string }> = [];
+      const app = express();
+      app.use(express.json());
+      app.post('/api/voice/speak', (req, res) => {
+        void handleVoiceSpeak(req, res, {
+          ownerKey: 'legacy',
+          recordTurn: (conversationId, turn) => {
+            recorded.push({ conversationId, userText: turn.userText, assistantText: turn.assistantText });
+            return Promise.resolve();
+          },
+        });
+      });
+      const server = createHttpServer(app);
+      await new Promise<void>((resolve) => {
+        server.listen(0, '127.0.0.1', () => {
+          resolve();
+        });
+      });
+      try {
+        const port = (server.address() as AddressInfo).port;
+        scripted = [geminiAudioResponse(FAKE_AUDIO_B64)];
+        const res = await realFetch(`http://127.0.0.1:${String(port)}/api/voice/speak`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text: 'first chunk of a long reply',
+            conversationId: 'default',
+            userText: 'লম্বা উত্তর দাও',
+            recordText: 'first chunk of a long reply, continued in the second chunk, and finished here',
+          }),
+        });
+        assert.strictEqual(res.status, 200);
+        assert.strictEqual(recorded.length, 1, 'exactly one record per reply');
+        assert.strictEqual(
+          recorded[0]?.assistantText,
+          'first chunk of a long reply, continued in the second chunk, and finished here',
+          'the record holds the full reply, not the chunk',
+        );
+        assert.strictEqual(recorded[0]?.userText, 'লম্বা উত্তর দাও');
       } finally {
         await new Promise<void>((resolve) => {
           server.close(() => {

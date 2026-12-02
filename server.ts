@@ -3709,6 +3709,11 @@ service cloud.firestore {
   }));
 
   // ---- Voice input (Bengali-first, free Groq Whisper) -----------------------
+  // R1 voice M3: overall failover deadline across the whole Groq key
+  // list (30 s, matching the TTS overall deadline in voiceTts.ts) —
+  // without it, N keys × 60 s per-attempt timeouts stack to minutes of
+  // a stuck "transcribing" spinner.
+  const TRANSCRIBE_OVERALL_TIMEOUT_MS = 30_000;
   app.post('/api/voice/transcribe', express.raw({ type: 'audio/*', limit: '10mb' }), toAsyncHandler(async (req, res) => {
     try {
       // R-MED-3: iterate the WHOLE Groq key list — env lists plus the
@@ -3729,7 +3734,11 @@ service cloud.firestore {
       const audioBody: unknown = req.body;
       if (!(audioBody instanceof Buffer) || audioBody.length === 0) return res.status(400).json({ error: 'No audio received.' });
       let lastError: { status: number; message: string } | null = null;
+      // R1 voice M3: one deadline for the whole key loop — never start
+      // a new attempt past it, and cap each attempt at the time left.
+      const transcribeDeadline = Date.now() + TRANSCRIBE_OVERALL_TIMEOUT_MS;
       for (const groqKey of groqKeys) {
+        if (Date.now() >= transcribeDeadline) break;
         const form = new FormData();
         form.append('file', new Blob([new Uint8Array(audioBody)], { type: req.headers['content-type'] || 'audio/webm' }), 'voice.webm');
         form.append('model', 'whisper-large-v3-turbo');
@@ -3737,7 +3746,7 @@ service cloud.firestore {
         form.append('response_format', 'json');
         let r: Awaited<ReturnType<typeof fetch>>;
         try {
-          r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: `Bearer ${groqKey}` }, body: form, signal: AbortSignal.timeout(60000) });
+          r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: `Bearer ${groqKey}` }, body: form, signal: AbortSignal.timeout(Math.min(60000, Math.max(1, transcribeDeadline - Date.now()))) });
         } catch (err: unknown) {
           // Network/timeout failure — try the next key.
           lastError = { status: 502, message: errMsg(err, 'Groq Whisper request failed.') };
@@ -3757,6 +3766,11 @@ service cloud.firestore {
           continue;
         }
         return res.status(r.status).json({ error: jErr || `Groq Whisper failed (HTTP ${String(r.status)}).` });
+      }
+      // R1 voice M3: the overall deadline spent the budget — say so
+      // plainly instead of blaming the last key tried.
+      if (Date.now() >= transcribeDeadline) {
+        return res.status(502).json({ error: 'Groq Whisper timed out (30 s failover deadline).' });
       }
       return res.status(lastError?.status === 429 ? 429 : 502).json({ error: lastError?.message || 'Groq Whisper failed on every configured key.' });
     } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }

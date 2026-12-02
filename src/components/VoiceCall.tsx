@@ -169,8 +169,6 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
     clientRef.current?.setMuted(next);
   };
 
-  const interim = interimUser || interimAssistant;
-
   return (
     <div className="relative shrink-0">
       {/* Call bar: status + waveform + interim transcript + mute/End.
@@ -206,9 +204,19 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
               );
             })}
           </div>
-          {interim && (
-            <p className="mt-2 text-[11px] text-slate-400 leading-snug truncate" title={interim}>
-              {interimUser ? `You: ${interim}` : interim}
+          {/* R1 voice L2: the two interims render as separate lines with
+              matching speaker prefixes — the old single-line `interimUser
+              || interimAssistant` let a stale user interim mask a live
+              assistant interim, and the assistant interim had no prefix
+              at all. */}
+          {interimUser && (
+            <p className="mt-2 text-[11px] text-slate-400 leading-snug truncate" title={interimUser}>
+              You: {interimUser}
+            </p>
+          )}
+          {interimAssistant && (
+            <p className="mt-2 text-[11px] text-slate-400 leading-snug truncate" title={interimAssistant}>
+              Model: {interimAssistant}
             </p>
           )}
           <div className="flex items-center gap-2 mt-2.5">

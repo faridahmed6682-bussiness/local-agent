@@ -26,6 +26,9 @@
 //   - Mic denied/unavailable fails fast with a plain message, no WS attempt
 
 import assert from 'node:assert';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   LiveCallClient,
   buildLiveWsUrl,
@@ -44,6 +47,7 @@ import {
   downsampleTo16k,
   encodePcm16Base64,
 } from '../voiceAudio.ts';
+import { splitSpeechChunks, sanitizeForSpeech } from '../../components/voiceTtsPlayer.ts';
 
 const failures: string[] = [];
 let checks = 0;
@@ -155,6 +159,9 @@ class FakeAudio implements LiveCallAudio {
 
 interface Callbacks {
   states: LiveCallState[];
+  /** onState calls with their detail string (R1 voice M2 pins the
+   * pre-ready status detail here). */
+  details: Array<{ state: LiveCallState; detail?: string }>;
   userTurns: string[];
   assistantTurns: string[];
   levels: number[];
@@ -162,17 +169,17 @@ interface Callbacks {
 }
 
 function makeCallbacks(): { cb: Callbacks; handlers: {
-  onState: (s: LiveCallState) => void;
+  onState: (s: LiveCallState, detail?: string) => void;
   onUserTranscript: (t: string, f: boolean) => void;
   onAssistantTranscript: (t: string, f: boolean) => void;
   onLevel: (l: number) => void;
   onError: (m: string, f: boolean) => void;
 } } {
-  const cb: Callbacks = { states: [], userTurns: [], assistantTurns: [], levels: [], errors: [] };
+  const cb: Callbacks = { states: [], details: [], userTurns: [], assistantTurns: [], levels: [], errors: [] };
   return {
     cb,
     handlers: {
-      onState: (s: LiveCallState) => { cb.states.push(s); },
+      onState: (s: LiveCallState, detail?: string) => { cb.states.push(s); cb.details.push({ state: s, detail }); },
       onUserTranscript: (t: string, f: boolean) => { if (f) cb.userTurns.push(t); },
       onAssistantTranscript: (t: string, f: boolean) => { if (f) cb.assistantTurns.push(t); },
       onLevel: (l: number) => { cb.levels.push(l); },
@@ -497,6 +504,138 @@ async function main(): Promise<void> {
     });
   }
 
+  // 5c. R1 voice H2: a specific pre-ready server error (no-keys) survives
+  //     to the final failure — the user learns no key is configured,
+  //     instead of being told to check their connection. Retries still
+  //     happen (H2 does not fail fast); only the message is preferred.
+  {
+    const fakes: FakeSocket[] = [];
+    const audio = new FakeAudio();
+    const { cb, handlers } = makeCallbacks();
+    const client = new LiveCallClient(handlers, {
+      audio,
+      socketFactory: (): WebSocket => {
+        const fake = new FakeSocket();
+        fakes.push(fake);
+        queueMicrotask(() => {
+          fake.emitOpen();
+          fake.emitMessage({
+            type: 'error',
+            code: 'no-keys',
+            message: 'No usable Gemini key is configured for live calls.',
+            fallback: 'push-to-talk',
+          });
+        });
+        return fake as unknown as WebSocket;
+      },
+      origin: 'https://example.onrender.com',
+      maxAttempts: 2,
+      wakeDelaysMs: [5],
+      sleep: () => Promise.resolve(),
+    });
+    assert.strictEqual(await client.start(), false);
+    check('pre-ready no-keys error is retried, then reported verbatim (H2)', () => {
+      assert.strictEqual(fakes.length, 2);
+      assert.strictEqual(cb.errors.length, 1);
+      assert.strictEqual(cb.errors[0]?.message, 'No usable Gemini key is configured for live calls.');
+      assert.strictEqual(cb.errors[0]?.fallback, true);
+    });
+    check('pre-ready server error is not the generic message (H2)', () => {
+      assert.notStrictEqual(cb.errors[0]?.message, LIVE_CONNECT_FAILED_MESSAGE);
+    });
+  }
+
+  // 5d. R1 voice M2: a pre-ready `status` message surfaces via onState
+  //     with its detail — the 20 s server-side retry shows "waking up",
+  //     not a static "Connecting…".
+  {
+    const fakes: FakeSocket[] = [];
+    const audio = new FakeAudio();
+    const { cb, handlers } = makeCallbacks();
+    const client = new LiveCallClient(handlers, {
+      audio,
+      socketFactory: autoOpenFactory(fakes),
+      origin: 'https://example.onrender.com',
+      sleep: () => Promise.resolve(),
+    });
+    const started = client.start();
+    await sleep(10);
+    const socket = fakes[0];
+    socket.emitMessage({ type: 'status', message: 'Live is waking up — retrying…' });
+    check('pre-ready status surfaces via onState with its message (M2)', () => {
+      assert.ok(
+        cb.details.some((d) => d.state === 'connecting' && d.detail === 'Live is waking up — retrying…'),
+        `expected a connecting state with the status detail, got ${JSON.stringify(cb.details)}`,
+      );
+    });
+    socket.emitMessage({ type: 'ready' });
+    assert.strictEqual(await started, true);
+    check('status before ready does not stop the call starting (M2)', () => {
+      assert.strictEqual(client.currentState, 'listening');
+    });
+    client.end();
+  }
+
+  // 5e. R1 voice M1: mute survives a wake-retry re-connect. The user
+  //     mutes while the first attempt fails; the mic re-opens for the
+  //     next attempt, but no audio streams (the client kept `muted` and
+  //     re-sent the mute frame when the new socket opened).
+  {
+    const fakes: FakeSocket[] = [];
+    const audio = new FakeAudio();
+    const { handlers } = makeCallbacks();
+    // Holder object (not a bare `let`): a `let` assigned only inside the
+    // sleep closure reads back as `null` to control-flow analysis, so
+    // the copy below would narrow to `never` and `release()` would not
+    // typecheck. A property read keeps the declared union type.
+    const sleepGate: { release: (() => void) | null } = { release: null };
+    const client = new LiveCallClient(handlers, {
+      audio,
+      socketFactory: (): WebSocket => {
+        const fake = new FakeSocket();
+        fakes.push(fake);
+        queueMicrotask(() => {
+          fake.emitOpen();
+          if (fakes.length === 1) fake.emitError();
+        });
+        return fake as unknown as WebSocket;
+      },
+      origin: 'https://example.onrender.com',
+      maxAttempts: 3,
+      wakeDelaysMs: [5000, 15000],
+      sleep: () => new Promise<void>((r) => { sleepGate.release = r; }),
+    });
+    const started = client.start();
+    await sleep(10);
+    const release = sleepGate.release;
+    if (release === null) throw new Error('client never reached the wake-retry wait');
+    assert.strictEqual(fakes.length, 1);
+    client.setMuted(true);
+    assert.strictEqual(client.isMuted, true);
+    release();
+    await sleep(10);
+    assert.strictEqual(fakes.length, 2);
+    const socket2 = fakes[1];
+    check('muted is re-sent on the re-connect socket (M1)', () => {
+      const muteFrames = socket2.sent
+        .map((s) => JSON.parse(s) as { type?: string; muted?: boolean })
+        .filter((m) => m.type === 'mute');
+      assert.strictEqual(muteFrames.length, 1);
+      assert.strictEqual(muteFrames[0]?.muted, true);
+    });
+    socket2.emitMessage({ type: 'ready' });
+    assert.strictEqual(await started, true);
+    const sentBefore = socket2.sent.length;
+    audio.driveFrame(new Int16Array(1600));
+    check('no audio frames while muted after re-connect (M1)', () => {
+      assert.strictEqual(socket2.sent.length, sentBefore);
+    });
+    check('muted flag is still set after the retry (M1)', () => {
+      assert.strictEqual(client.isMuted, true);
+    });
+    client.end();
+  }
+
   // 6. Setup watchdog: socket opens but never says `ready`.
   {
     const fakes: FakeSocket[] = [];
@@ -603,6 +742,43 @@ async function main(): Promise<void> {
       assert.strictEqual(audio.playbackStopped, true);
     });
   }
+
+  // 10. R1 voice L7: long replies split into speakable chunks — nothing
+  // is silently cut mid-sentence, and the pieces reassemble exactly.
+  check('short reply is one chunk (L7)', () => {
+    assert.deepStrictEqual(splitSpeechChunks('হ্যালো, কেমন আছেন?'), ['হ্যালো, কেমন আছেন?']);
+  });
+  check('long reply splits at sentence boundaries, nothing lost (L7)', () => {
+    const sentence = 'এটি একটি লম্বা বাক্য যা বারবার বলা হচ্ছে। ';
+    const text = sentence.repeat(400);
+    const chunks = splitSpeechChunks(text);
+    assert.ok(chunks.length > 1, `expected several chunks, got ${String(chunks.length)}`);
+    assert.ok(chunks.every((c) => c.length <= 4000), 'every chunk fits one TTS request');
+    assert.strictEqual(chunks.join(' '), text.trim(), 'chunks reassemble to the full reply');
+  });
+  check('over-long single word is hard-sliced, nothing lost (L7)', () => {
+    const text = 'a'.repeat(9000);
+    const chunks = splitSpeechChunks(text);
+    assert.deepStrictEqual(chunks.map((c) => c.length), [4000, 4000, 1000]);
+    assert.strictEqual(chunks.join(''), text);
+  });
+  check('sanitizeForSpeech no longer silently truncates long replies (L7)', () => {
+    assert.strictEqual(sanitizeForSpeech('x'.repeat(9000)).length, 9000);
+  });
+
+  // 11. R1 voice L5: the token-in-URL exposure is documented at
+  // buildLiveWsUrl — `?token=` puts the durable server-lock token in
+  // the query string (Render/proxy logs), so it stays only as the
+  // fallback for browsers where the paired cookie is absent.
+  check('buildLiveWsUrl documents the token-in-URL exposure (L5)', () => {
+    const src = fs.readFileSync(
+      path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'liveCall.ts'),
+      'utf8',
+    );
+    assert.ok(src.includes('R1 voice L5'), 'liveCall.ts must carry the L5 note');
+    assert.ok(src.includes('Render/proxy access logs'), 'L5 note must name the log exposure');
+    assert.ok(src.includes('fallback for browsers where the paired cookie'), 'L5 note must say the token is fallback-only');
+  });
 
   console.log(`\nlive-call: ${String(checks - failures.length)}/${String(checks)} checks passed`);
   if (failures.length > 0) {

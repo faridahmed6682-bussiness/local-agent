@@ -27,6 +27,9 @@
 // the upgrade routing, auth check and cap are exercised end to end.
 
 import assert from 'node:assert';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import WebSocket from 'ws';
@@ -35,6 +38,8 @@ import {
   attachVoiceLive,
   activeVoiceLiveCount,
   closeAllVoiceLiveSessions,
+  appendCappedTranscript,
+  voiceTurnId,
   VOICE_LIVE_MODELS,
   VOICE_TRANSCRIBE_LIVE_MODELS,
   type LiveConnectCallbacks,
@@ -891,6 +896,166 @@ async function main(): Promise<void> {
       await tB.close();
     }
   }
+
+  // 10. R1 voice H1: the per-session turn counter distinguishes repeated
+  //     identical utterances; the hash still dedupes a replay of the
+  //     same turn (same counter, same text -> same id).
+  check('voiceTurnId counter: same text, different n -> different ids', () => {
+    const first = voiceTurnId('sess-1', 'user', 'হ্যাঁ', 1);
+    const second = voiceTurnId('sess-1', 'user', 'হ্যাঁ', 2);
+    assert.notStrictEqual(first, second);
+    assert.ok(first.startsWith('live-sess-1-user-1-'), `first id shape: ${first}`);
+    assert.ok(second.startsWith('live-sess-1-user-2-'), `second id shape: ${second}`);
+  });
+  check('voiceTurnId replay: same n + same text -> same id (still dedupes)', () => {
+    assert.strictEqual(
+      voiceTurnId('sess-1', 'user', 'হ্যাঁ', 1),
+      voiceTurnId('sess-1', 'user', 'হ্যাঁ', 1),
+    );
+  });
+  check('voiceTurnId without a counter keeps the old shape', () => {
+    assert.ok(/^live-sess-1-user-[0-9a-f]+$/.test(voiceTurnId('sess-1', 'user', 'হ্যাঁ')));
+  });
+
+  // 10b. R1 voice H1, end to end: the user says "হ্যাঁ" twice in one
+  // call — the two final transcripts carry DISTINCT turnIds, so the
+  // client shows both instead of dropping the second as a replay.
+  {
+    const store = new FakeKeyStore(keys);
+    const recorder = new FakeRecorder();
+    const factory = new FakeLiveFactory((call) => {
+      call.callbacks.onopen?.();
+    });
+    const t = await startTestServer({
+      watchdogMs: 5000,
+      retryDelaysMs: [50],
+      listKeys: () => Promise.resolve([...keys]),
+      keyStore: store,
+      connectLive: factory.connect,
+      recorder,
+    });
+    try {
+      const client = await connectClient(t.url, `?token=${TEST_TOKEN}`);
+      await waitFor(() => factory.calls.length >= 1, 5000, 'connect attempt');
+      driveSetup(factory.calls[0]);
+      await waitFor(() => client.messages.some((m) => (m as { type?: string }).type === 'ready'), 5000, 'ready');
+      const call = factory.calls[0];
+      call.callbacks.onmessage({
+        serverContent: { inputTranscription: { text: 'হ্যাঁ' }, turnComplete: true },
+      });
+      call.callbacks.onmessage({
+        serverContent: { inputTranscription: { text: 'হ্যাঁ' }, turnComplete: true },
+      });
+      await waitFor(
+        () =>
+          client.messages.filter(
+            (m) => (m as { type?: string }).type === 'transcript' && (m as { final?: boolean }).final === true,
+          ).length >= 2,
+        5000,
+        'two final transcripts',
+      );
+      check('repeated identical utterances get distinct turnIds (H1)', () => {
+        const finals = client.messages.filter(
+          (m) => (m as { type?: string }).type === 'transcript' && (m as { final?: boolean }).final === true,
+        ) as Array<{ text?: string; turnId?: string }>;
+        assert.strictEqual(finals.length, 2);
+        assert.strictEqual(finals[0].text, 'হ্যাঁ');
+        assert.strictEqual(finals[1].text, 'হ্যাঁ');
+        assert.notStrictEqual(finals[0].turnId, finals[1].turnId);
+        assert.ok(/-user-1-[0-9a-f]+$/.test(finals[0].turnId || ''), `first turn carries counter 1: ${finals[0].turnId || ''}`);
+        assert.ok(/-user-2-[0-9a-f]+$/.test(finals[1].turnId || ''), `second turn carries counter 2: ${finals[1].turnId || ''}`);
+      });
+      client.ws.close();
+      await waitFor(() => activeVoiceLiveCount() === 0, 5000, 'session count back to 0');
+    } finally {
+      await t.close();
+    }
+  }
+
+  // 11. R1 voice M1: the server honours { type: 'mute' } — audio frames
+  //     are dropped while muted and relayed again after unmute.
+  {
+    const store = new FakeKeyStore(keys);
+    const recorder = new FakeRecorder();
+    const factory = new FakeLiveFactory((call) => {
+      call.callbacks.onopen?.();
+    });
+    const t = await startTestServer({
+      watchdogMs: 5000,
+      retryDelaysMs: [50],
+      listKeys: () => Promise.resolve([...keys]),
+      keyStore: store,
+      connectLive: factory.connect,
+      recorder,
+    });
+    try {
+      const client = await connectClient(t.url, `?token=${TEST_TOKEN}`);
+      await waitFor(() => factory.calls.length >= 1, 5000, 'connect attempt');
+      driveSetup(factory.calls[0]);
+      await waitFor(() => client.messages.some((m) => (m as { type?: string }).type === 'ready'), 5000, 'ready');
+      const call = factory.calls[0];
+      const sendAudio = (): void => {
+        client.ws.send(JSON.stringify({ type: 'audio', data: Buffer.from([0, 1, 2, 3]).toString('base64') }));
+      };
+      client.ws.send(JSON.stringify({ type: 'mute', muted: true }));
+      sendAudio();
+      await new Promise((r) => setTimeout(r, 200));
+      check('audio frames are dropped while muted (M1)', () => {
+        assert.strictEqual(call.sentAudio.length, 0);
+      });
+      client.ws.send(JSON.stringify({ type: 'mute', muted: false }));
+      sendAudio();
+      await waitFor(() => call.sentAudio.length >= 1, 5000, 'audio relayed after unmute');
+      check('audio frames relay again after unmute (M1)', () => {
+        assert.strictEqual(call.sentAudio.length, 1);
+      });
+      client.ws.close();
+      await waitFor(() => activeVoiceLiveCount() === 0, 5000, 'session count back to 0');
+    } finally {
+      await t.close();
+    }
+  }
+
+  // 12. R1 voice L8: the stale "clean 503 at upgrade" comment is gone —
+  // the header now describes the pool-full pre-close error + close 1013.
+  check('voiceLive header describes the pool-full path, not a clean 503 (L8)', () => {
+    const src = fs.readFileSync(
+      path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'voiceLive.ts'),
+      'utf8',
+    );
+    assert.ok(!src.includes('clean 503 at upgrade'), 'stale 503 comment must be gone');
+    assert.ok(src.includes("code: 'pool-full'"), 'header must name the pool-full path');
+    assert.ok(src.includes('close 1013'), 'header must name close code 1013');
+  });
+
+  // 13. R1 voice L4: a cumulative fragment must not double the pending
+  //     transcript, and an exact re-send must not append twice — while a
+  //     genuine incremental continuation (and a genuine repeat, which
+  //     carries its leading space) still appends.
+  check('appendCappedTranscript: incremental fragments still append (L4)', () => {
+    assert.strictEqual(
+      appendCappedTranscript('আমি একটি দোকান ', 'বানাতে চাই'),
+      'আমি একটি দোকান বানাতে চাই',
+    );
+  });
+  check('appendCappedTranscript: cumulative fragment replaces, not doubles (L4)', () => {
+    assert.strictEqual(
+      appendCappedTranscript('আমি একটি দোকান ', 'আমি একটি দোকান বানাতে চাই'),
+      'আমি একটি দোকান বানাতে চাই',
+    );
+  });
+  check('appendCappedTranscript: exact re-send of the tail is dropped (L4)', () => {
+    assert.strictEqual(
+      appendCappedTranscript('আমি একটি দোকান বানাতে চাই', 'বানাতে চাই'),
+      'আমি একটি দোকান বানাতে চাই',
+    );
+  });
+  check('appendCappedTranscript: genuine repeat with its leading space still appends (L4)', () => {
+    assert.strictEqual(appendCappedTranscript('হ্যাঁ', ' হ্যাঁ'), 'হ্যাঁ হ্যাঁ');
+  });
+  check('appendCappedTranscript: empty addition is a no-op (L4)', () => {
+    assert.strictEqual(appendCappedTranscript('আমি', ''), 'আমি');
+  });
 
   console.log(`\nvoice-live: ${String(checks - failures.length)}/${String(checks)} checks passed`);
   if (failures.length > 0) {

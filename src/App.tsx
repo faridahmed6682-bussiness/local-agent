@@ -534,7 +534,19 @@ export default function App() {
   // turn endings can tell whether the user has already moved on.
   useEffect(() => {
     currentSessionIdRef.current = currentSessionId;
+    // R1 voice L3: a new session starts with a fresh dedupe set — turnIds
+    // embed the live session id, so no id from the old chat can collide,
+    // and the set never grows across chats.
+    seenVoiceTurnIdsRef.current.clear();
   }, [currentSessionId]);
+
+  // R1 voice L3: a finished call starts the next one with a fresh dedupe
+  // set — the next call has a new live session id, so its turnIds cannot
+  // collide with this call's, and a replay from the old call cannot be
+  // mistaken for a new turn. (Runs on mount too, clearing an empty set.)
+  useEffect(() => {
+    if (!liveCallActive) seenVoiceTurnIdsRef.current.clear();
+  }, [liveCallActive]);
 
   // Fetch the background-job list and keep the running job for the current
   // session. A job is 'running' until the server reports it done/failed,
@@ -683,6 +695,11 @@ export default function App() {
     if (!trimmed) return;
     if (turnId) {
       if (seenVoiceTurnIdsRef.current.has(turnId)) return;
+      // R1 voice L3: bound the set — a turnId embeds its live session
+      // id, so ids from an old call can never collide with a new one;
+      // clearing at 1000 entries keeps the set from growing for the
+      // whole app lifetime (a replayed old turn re-appears at most once).
+      if (seenVoiceTurnIdsRef.current.size >= 1000) seenVoiceTurnIdsRef.current.clear();
       seenVoiceTurnIdsRef.current.add(turnId);
     }
     const message: ChatMessage = { role, parts: [{ text: trimmed }], text: trimmed, isFinished: true };
@@ -1474,7 +1491,7 @@ export default function App() {
           onArtifactSaved={(filePath, content) => {
             if (filePath.endsWith('/index.html')) setCurrentSessionHtml(content);
           }}
-          onRestoreCheckpoint={handleRestoreCheckpoint}
+          onRestoreCheckpoint={(cp) => { void handleRestoreCheckpoint(cp); }}
         />
 
         <SidebarDrawer

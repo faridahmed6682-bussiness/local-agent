@@ -38,6 +38,9 @@ const GITHUB = read('components/GitHubConnectButton.tsx');
 const FIREBASE = read('components/FirebaseConnectButton.tsx');
 const PWA = read('components/PWAInstallButton.tsx');
 const VOICE = read('components/VoiceCall.tsx');
+const VOICE_INPUT = read('components/VoiceInput.tsx');
+const TTS_PLAYER = read('components/voiceTtsPlayer.ts');
+const SERVER = fs.readFileSync(path.join(HERE, '../../../server.ts'), 'utf8');
 const CSS = read('index.css');
 
 const failures: string[] = [];
@@ -206,6 +209,48 @@ check('S03 L4: permissions have their own faster poll', () => {
 // --- S05 M6: browser toolbar is one scrollable row ---
 check('S05 M6: browser toolbar is a single scrollable row', () => {
   assertPresent(PANEL, 'flex-nowrap overflow-x-auto', 'toolbar single row');
+});
+
+// --- R1 voice M3: transcribe has an overall deadline, client + server ---
+check('R1 voice M3: transcribe fetch has a 30 s timeout with a plain error', () => {
+  assertPresent(VOICE_INPUT, 'TRANSCRIBE_FETCH_TIMEOUT_MS = 30_000', 'VoiceInput timeout const');
+  assertPresent(VOICE_INPUT, 'signal: AbortSignal.timeout(TRANSCRIBE_FETCH_TIMEOUT_MS)', 'VoiceInput fetch timeout');
+  assertPresent(VOICE_INPUT, 'Transcription timed out — try again.', 'VoiceInput plain timeout error');
+});
+check('R1 voice M3: server transcribe loop has a 30 s overall deadline', () => {
+  assertPresent(SERVER, 'TRANSCRIBE_OVERALL_TIMEOUT_MS = 30_000', 'server transcribe deadline const');
+  assertPresent(SERVER, 'const transcribeDeadline = Date.now() + TRANSCRIBE_OVERALL_TIMEOUT_MS', 'server transcribe deadline');
+  assertPresent(SERVER, 'Groq Whisper timed out (30 s failover deadline).', 'server transcribe timeout error');
+});
+
+// --- R1 voice L2: both interims render separately with prefixes ---
+check('R1 voice L2: user and assistant interims render as separate prefixed lines', () => {
+  assertPresent(VOICE, 'You: {interimUser}', 'VoiceCall user interim prefix');
+  assertPresent(VOICE, 'Model: {interimAssistant}', 'VoiceCall assistant interim prefix');
+  assertAbsent(VOICE, 'const interim = interimUser || interimAssistant;', 'masking single-interim line must be gone');
+  assertAbsent(VOICE, '{interimUser ? `You: ${interim}` : interim}', 'unprefixed assistant interim must be gone');
+});
+
+// --- R1 voice L3: seenVoiceTurnIdsRef is cleared + bounded ---
+check('R1 voice L3: voice turn dedupe set is cleared on session switch / call end and bounded', () => {
+  assertPresent(APP, 'seenVoiceTurnIdsRef.current.clear()', 'dedupe set is cleared');
+  assertPresent(APP, 'if (seenVoiceTurnIdsRef.current.size >= 1000) seenVoiceTurnIdsRef.current.clear();', 'dedupe set is bounded');
+  assertPresent(APP, 'if (!liveCallActive) seenVoiceTurnIdsRef.current.clear();', 'dedupe set clears when the call ends');
+});
+
+// --- R1 voice L6: VoiceInput stops the mic on unmount ---
+check('R1 voice L6: VoiceInput has an unmount cleanup stopping the mic', () => {
+  assertPresent(VOICE_INPUT, "import React, { useState, useRef, useEffect } from 'react';", 'VoiceInput imports useEffect');
+  assertPresent(VOICE_INPUT, 'recorder?.stream.getTracks().forEach((t) => { t.stop(); });', 'VoiceInput stops recorder tracks on unmount');
+  assertPresent(VOICE_INPUT, 'recorder.onstop = null;', 'VoiceInput detaches onstop on unmount');
+});
+
+// --- R1 voice L7: long replies are spoken in chunks ---
+check('R1 voice L7: TTS player splits long replies into chunks', () => {
+  assertPresent(TTS_PLAYER, 'export function splitSpeechChunks', 'splitSpeechChunks exists');
+  assertPresent(TTS_PLAYER, 'for (const [chunkIndex, chunk] of chunks.entries())', 'speakReply iterates chunks');
+  assertPresent(TTS_PLAYER, 'recordText: spoken', 'first chunk carries the full reply for the memory record');
+  assertAbsent(TTS_PLAYER, '.slice(0, 4000);', 'silent 4000-char truncation must be gone');
 });
 
 // ---------------------------------------------------------------------------

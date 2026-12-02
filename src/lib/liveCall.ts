@@ -235,7 +235,13 @@ export function parseLiveServerMessage(data: unknown): LiveServerMessage | null 
  * token is appended ONCE at connect when one is stored (paired cookie is
  * the primary auth). Callers must never log the returned URL. Audit A20
  * H34: the active chat's conversationId rides on the URL so the call
- * records into the open chat (the server binds it to the caller). */
+ * records into the open chat (the server binds it to the caller).
+ * R1 voice L5: `?token=` puts the durable SERVER_AUTH_TOKEN in the
+ * query string, so it can land in Render/proxy access logs outside the
+ * server's control (the server itself never logs req.url on this path).
+ * It stays only as the fallback for browsers where the paired cookie
+ * is absent — prefer the cookie, and never put the token in any other
+ * URL. */
 export function buildLiveWsUrl(origin: string, token: string, conversationId?: string): string {
   const wsOrigin = origin.replace(/^http/, 'ws');
   const url = new URL(LIVE_WS_PATH, wsOrigin);
@@ -265,6 +271,11 @@ export class LiveCallClient {
   /** Audit A20 M78: set when the server rejects the session as pool-full
    * before `ready` — start() then fails fast instead of wake-retrying. */
   private poolFullMessage: string | null = null;
+  /** R1 voice H2: the last specific pre-ready error message the server
+   * sent (e.g. 'no-keys', 'keys-unavailable', 'setup-timeout') — kept
+   * the same way as poolFullMessage so start() can show the server's
+   * diagnosis instead of the generic connect-failed message. */
+  private lastPreReadyErrorMessage: string | null = null;
 
   /** Take (and clear) a recorded pool-full rejection, if any. A method —
    * not a bare field read — so the check in start() sees the declared
@@ -273,6 +284,15 @@ export class LiveCallClient {
   private takePoolFullMessage(): string | null {
     const message = this.poolFullMessage;
     this.poolFullMessage = null;
+    return message;
+  }
+
+  /** Take (and clear) the last specific pre-ready error message, if
+   * any — same take-and-clear pattern as takePoolFullMessage, so a
+   * stale message from an earlier call can never surface later. */
+  private takeLastPreReadyErrorMessage(): string | null {
+    const message = this.lastPreReadyErrorMessage;
+    this.lastPreReadyErrorMessage = null;
     return message;
   }
   private watchdog: ReturnType<typeof setTimeout> | null = null;
@@ -312,8 +332,13 @@ export class LiveCallClient {
   async start(): Promise<boolean> {
     if (this.state !== 'idle' && this.state !== 'error') return false;
     this.ended = false;
-    this.muted = false;
+    // R1 voice M1: muted is NOT reset here — VoiceCall's muted state
+    // survives a wake-retry, so a muted mic must stay muted when the
+    // mic re-opens for the next attempt (the old reset streamed audio
+    // while the UI still showed "Muted"). A fresh client starts
+    // unmuted (field default false); setMuted owns the flag.
     this.poolFullMessage = null;
+    this.lastPreReadyErrorMessage = null;
     this.setState('connecting');
 
     // Mic first: a denied/unavailable mic fails fast, before burning a
@@ -330,6 +355,9 @@ export class LiveCallClient {
       }
       const ready = await this.connectOnce();
       if (ready) {
+        // A stale pre-ready error from a failed attempt must not surface
+        // after a later attempt succeeded.
+        this.lastPreReadyErrorMessage = null;
         this.setState('listening');
         return true;
       }
@@ -367,7 +395,11 @@ export class LiveCallClient {
       }
     }
     this.cleanupAudio();
-    this.fail(LIVE_CONNECT_FAILED_MESSAGE);
+    // R1 voice H2: prefer the server's specific pre-ready diagnosis
+    // (no-keys / keys-unavailable / setup-timeout) over the generic
+    // message — the generic is kept only when no server message arrived
+    // (bare socket error / watchdog timeout).
+    this.fail(this.takeLastPreReadyErrorMessage() ?? LIVE_CONNECT_FAILED_MESSAGE);
     return false;
   }
 
@@ -450,6 +482,12 @@ export class LiveCallClient {
         if (this.conversationId) {
           this.sendMessage({ type: 'config', conversationId: this.conversationId });
         }
+        // R1 voice M1: a fresh socket (wake-retry re-connect) starts
+        // unmuted server-side — re-apply the mute the user still holds,
+        // so the server drops frames until the user unmutes.
+        if (this.muted) {
+          this.sendMessage({ type: 'mute', muted: true });
+        }
       };
       socket.onmessage = (ev: MessageEvent) => {
         const raw: unknown = ev.data;
@@ -462,11 +500,24 @@ export class LiveCallClient {
           settle(true);
           return;
         }
+        if (msg.type === 'status') {
+          // R1 voice M2: the server's pre-ready status (e.g. the 20 s
+          // failover retry notice) is surfaced like the post-ready path
+          // — the user sees "waking up" instead of a static
+          // "Connecting…" while the server retries.
+          this.callbacks.onState(this.state, msg.message);
+          return;
+        }
         if (msg.type === 'error') {
           // Server rejected the session before it opened. A full pool
           // (audit A20 M78) must fail fast — remember it for start().
           if (msg.code === 'pool-full') {
             this.poolFullMessage = msg.message || LIVE_POOL_FULL_MESSAGE;
+          } else if (msg.message) {
+            // R1 voice H2: keep the server's specific diagnosis for
+            // start()'s final failure — no-keys / keys-unavailable /
+            // setup-timeout tell the user what is actually wrong.
+            this.lastPreReadyErrorMessage = msg.message;
           }
           this.closeSocket();
           settle(false);

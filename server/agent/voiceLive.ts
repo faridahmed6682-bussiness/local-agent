@@ -18,6 +18,9 @@
 //     { type: 'config', conversationId?: string }   // first message, optional
 //     { type: 'audio', data: '<base64 PCM16 mono 16 kHz>' }
 //     { type: 'text', text: string }                // typed fallback input
+//     { type: 'mute', muted: boolean }             // R1 voice M1: server
+//       drops audio frames while muted; the client re-sends it on
+//       re-connect while still muted
 //     { type: 'end' }                              // client ends the call
 //   server -> browser (JSON):
 //     { type: 'ready' }                            // Live session is open
@@ -46,9 +49,10 @@
 // chat after reload — one copy per store, no visible duplication (the
 // UI reads IndexedDB only; the server file feeds memory/handoff).
 // Dedupe key: every final transcript carries `turnId`
-// (`live-<sessionId>-<role>-<hash of the text>`); the client skips a
-// turnId it already displayed, and the server's close-time save runs
-// once per session by construction.
+// (`live-<sessionId>-<role>-<n>-<hash of the text>`, `n` the per-session
+// turn counter — R1 voice H1); the client skips a turnId it already
+// displayed, and the server's close-time save runs once per session
+// by construction.
 //
 // Auth: WS cannot set an Authorization header, so the upgrade is accepted on
 // the paired `nexus_auth` cookie (same credential as /api/*) or a one-time
@@ -81,9 +85,12 @@
 // store; the client dedupes by turnId.
 //
 // Concurrency: one Live session per browser connection, capped at 4
-// (Render Free, 512 MB — same as the browser-worker tab cap). Extras get a
-// clean 503 at upgrade, never a crash. SIGTERM closes live sessions first
-// (server.ts calls closeAllVoiceLiveSessions() in gracefulShutdown).
+// (Render Free, 512 MB — same as the browser-worker tab cap). Extras get
+// a pre-close { type: 'error', code: 'pool-full' } over the accepted
+// upgrade, then close 1013 (audit A20 M78) — never a bare 503, which a
+// browser WebSocket cannot tell from a sleeping server. SIGTERM closes
+// live sessions first (server.ts calls closeAllVoiceLiveSessions() in
+// gracefulShutdown).
 import http from 'node:http';
 import type { Duplex } from 'node:stream';
 import {
@@ -166,13 +173,35 @@ export const VOICE_LIVE_MAX_TRANSCRIPT_LINE_CHARS = 8 * 1024;
  * letting it grow past `VOICE_LIVE_MAX_PENDING_CHARS`. Once the cap is
  * hit the turn is marked truncated and further text in the same turn is
  * dropped — a monologue that never completes cannot grow the string
- * without bound. */
+ * without bound.
+ *
+ * R1 voice L4: the fragments are ASSUMED incremental (each one the next
+ * piece of the turn), but no live call was ever run from the sandbox to
+ * confirm the Live API's streaming semantics — if it ever sends
+ * cumulative text, a plain `+=` doubles/garbles the transcript. Guard
+ * both shapes here (this covers all three append sites — modelTurn
+ * part.text, inputTranscription, outputTranscription):
+ *  - cumulative: the new fragment already contains everything so far
+ *    -> it REPLACES the pending text instead of appending to it;
+ *  - exact re-send: the fragment is already the pending tail (longer
+ *    than one char) -> drop it.
+ * A genuine repeat inside one turn still appends: a real continuation
+ * carries its leading space/punctuation, so it is never exactly the
+ * pending tail. */
 export function appendCappedTranscript(current: string, addition: string): string {
   if (!addition) return current;
   if (current.endsWith('…[turn transcript truncated]')) return current;
+  if (addition.startsWith(current)) return capTranscriptText(addition);
+  if (addition.length > 1 && current.endsWith(addition)) return current;
+  return capTranscriptText(current + addition);
+}
+
+/** Cap one pending-turn string at VOICE_LIVE_MAX_PENDING_CHARS, marking
+ * it truncated once the cap is hit (see appendCappedTranscript). */
+function capTranscriptText(text: string): string {
   const cap = VOICE_LIVE_MAX_PENDING_CHARS;
-  if (current.length + addition.length <= cap) return current + addition;
-  return `${current}${addition.slice(0, Math.max(0, cap - current.length))}\n…[turn transcript truncated]`;
+  if (text.length <= cap) return text;
+  return `${text.slice(0, cap)}\n…[turn transcript truncated]`;
 }
 
 /** R3 MEMORY M3: cap one stored transcript line at 8 KB (the same
@@ -200,17 +229,22 @@ export const VOICE_LIVE_LEASE_HEARTBEAT_MS = 5 * 60 * 1000;
 export const VOICE_LIVE_POOL_FULL_CLOSE_CODE = 1013;
 
 /** Dedupe key for one final transcript line (audit A20 M77): the session
- * id + the speaking side + a hash of the text. The client skips a turnId
- * it already displayed; the server's close-time save is once per session
- * by construction, so the same turn can never be recorded twice under
- * two ids. */
-export function voiceTurnId(sessionId: string, role: 'user' | 'model', text: string): string {
+ * id + the speaking side + a hash of the text. R1 voice H1: a per-session
+ * turn counter (`n`, monotonically increasing per final transcript)
+ * distinguishes distinct turns with identical text — without it, saying
+ * "হ্যাঁ" twice in one call shared one turnId and the client skipped the
+ * second turn. The hash stays so a REPLAY of the same turn (same `n`,
+ * same text) still dedupes. */
+export function voiceTurnId(sessionId: string, role: 'user' | 'model', text: string, turnNumber?: number): string {
   let hash = 5381;
   const input = `${sessionId}|${role}|${text}`;
   for (let i = 0; i < input.length; i += 1) {
     hash = ((hash << 5) + hash + input.charCodeAt(i)) | 0;
   }
-  return `live-${sessionId}-${role}-${(hash >>> 0).toString(16)}`;
+  const hex = (hash >>> 0).toString(16);
+  return turnNumber === undefined
+    ? `live-${sessionId}-${role}-${hex}`
+    : `live-${sessionId}-${role}-${String(turnNumber)}-${hex}`;
 }
 
 /** Live-call cap for one owner key (4 for the owner — legacy caller
@@ -550,6 +584,14 @@ export class VoiceLiveSession {
   private assistantLines: string[] = [];
   private pendingUser = '';
   private pendingAssistant = '';
+  /** R1 voice H1: per-session final-transcript counter, fed into
+   * voiceTurnId so identical repeated utterances get distinct ids. */
+  private turnSeq = 0;
+  /** R1 voice M1: set by the client's { type: 'mute' } message — audio
+   * frames are dropped while muted (defence in depth: the client also
+   * gates its mic frames, but a muted client that reconnects must not
+   * stream until it re-sends its mute state). */
+  private muted = false;
 
   constructor(socket: WebSocket, options: VoiceLiveOptions = {}, conversationId?: string, ownerKey?: string) {
     this.socket = socket;
@@ -884,15 +926,19 @@ export class VoiceLiveSession {
       if (this.userLines.length > VOICE_LIVE_MAX_TRANSCRIPT_TURNS) {
         this.userLines.splice(0, this.userLines.length - VOICE_LIVE_MAX_TRANSCRIPT_TURNS);
       }
-      // Audit A20 M77: every final transcript carries its dedupe key.
-      this.sendToBrowser({ type: 'transcript', role: 'user', text: user, final: true, turnId: voiceTurnId(this.id, 'user', user) });
+      // Audit A20 M77: every final transcript carries its dedupe key
+      // (R1 voice H1: with the per-session turn counter, so a repeated
+      // identical utterance is a new turn, not a replay).
+      this.turnSeq += 1;
+      this.sendToBrowser({ type: 'transcript', role: 'user', text: user, final: true, turnId: voiceTurnId(this.id, 'user', user, this.turnSeq) });
     }
     if (assistant) {
       this.assistantLines.push(assistant);
       if (this.assistantLines.length > VOICE_LIVE_MAX_TRANSCRIPT_TURNS) {
         this.assistantLines.splice(0, this.assistantLines.length - VOICE_LIVE_MAX_TRANSCRIPT_TURNS);
       }
-      this.sendToBrowser({ type: 'transcript', role: 'model', text: assistant, final: true, turnId: voiceTurnId(this.id, 'model', assistant) });
+      this.turnSeq += 1;
+      this.sendToBrowser({ type: 'transcript', role: 'model', text: assistant, final: true, turnId: voiceTurnId(this.id, 'model', assistant, this.turnSeq) });
     }
   }
 
@@ -924,6 +970,7 @@ export class VoiceLiveSession {
       }
       case 'audio': {
         if (this.state !== 'live' || !this.liveHandle) break; // drop pre-ready audio
+        if (this.muted) break; // R1 voice M1: muted — drop, never relay
         if (typeof msg.data !== 'string' || !msg.data) break;
         let buf: Buffer;
         try {
@@ -951,6 +998,13 @@ export class VoiceLiveSession {
         } catch {
           /* surfaces via Live callbacks */
         }
+        break;
+      }
+      case 'mute': {
+        // R1 voice M1: the client sends this on toggle AND on
+        // re-connect while still muted — the flag gates the audio case
+        // above, so a muted mic never reaches the Live session.
+        if (typeof msg.muted === 'boolean') this.muted = msg.muted;
         break;
       }
       case 'end': {
