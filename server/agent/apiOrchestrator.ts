@@ -3032,13 +3032,19 @@ export async function streamOpenAICompatible(
     return null;
   };
 
-  // STEP 15 (a): total rounds across key rotations are capped at 16 — a
-  // resumed turn continues its round budget, it does not get a fresh 16.
+  // STEP 15 (a): total rounds across key rotations are capped at 16
+  // BASE rounds plus up to 4 repair rounds (MAX_REPAIR_ROUNDS = 2
+  // repairs x +2 rounds each) — 20 total, 44 for browser-work turns
+  // (40 + 4). R3 F-05: the old comment promised "16 rounds total",
+  // which the +2 repair extensions break (a resumed turn at 15/16
+  // could reach 20). The budget itself is unchanged and bounded; only
+  // the wording was wrong. A resumed turn continues its round budget,
+  // it does not get a fresh 16.
   // Phase 5: a browser-work turn runs a long task (up to 40 drive
   // actions), so it gets the task's round budget instead — 16 rounds
   // could never spend a 40-action budget.
   // R1 F-10: `let`, not `const` — a repair round queued on the final
-  // round extends the budget by one round (bounded by
+  // round extends the budget by two rounds (bounded by
   // MAX_REPAIR_ROUNDS), so a last-round verification failure can be
   // repaired instead of delivered broken with a note.
   // R2 F-02: the extension is +2, not +1 — the round after a final-
@@ -3131,14 +3137,22 @@ export async function streamOpenAICompatible(
         msg.includes("not a valid model ID") ||
         msg.includes("not a valid model");
 
-      if (streamOptionsSupported && /stream_options|include_usage/i.test(msg)) {
+      // R3 F-09: also take this branch on a generic 400/422 parameter
+      // rejection (unknown/invalid/unsupported parameter|option) that
+      // never names the field — otherwise the turn falls through to
+      // key/model rotation and retries WITH stream_options on every
+      // new key, burning one failed attempt per key before the
+      // estimate path ever engages.
+      const isGenericParamRejection =
+        (res.status === 400 || res.status === 422) &&
+        /unknown parameter|invalid (parameter|option)|unsupported (parameter|option)|unrecognized parameter|unexpected parameter/i.test(msg);
+      if (streamOptionsSupported && (/stream_options|include_usage/i.test(msg) || isGenericParamRejection)) {
         // R2 F-01: this provider rejects stream_options — it is NOT a
         // "tools unsupported" error (that check below matches "support"
         // and would wrongly disable tools, then retry WITH the option
         // still set and fail again). Drop the option for the rest of
         // the turn and retry the same round; the ledger's estimate path
-        // then meters the round. Only a rejection that names the field
-        // takes this branch — a bare 400 cannot be attributed to it.
+        // then meters the round.
         streamOptionsSupported = false;
         sendEvent({
           type: 'action',
@@ -3840,6 +3854,17 @@ export async function runGeminiAgentLoop(
   // wins, so a usageMetadata repeated across chunks is never double-counted.
   let geminiPromptTokens = 0;
   let geminiCompletionTokens = 0;
+  // R3 F-06: rounds with NO usageMetadata used to vanish from the
+  // ledger — a turn where only round 1 reported usage recorded ~one
+  // round's tokens as if they were the whole turn. Silent rounds now
+  // get a per-round estimate (same shape as the OpenAI loop's
+  // recordRoundUsage) and the aggregate step is marked estimated
+  // whenever any round was estimated.
+  let geminiEstimatedPromptTokens = 0;
+  let geminiEstimatedCompletionTokens = 0;
+  let geminiReportedRounds = 0;
+  let geminiEstimatedRounds = 0;
+  let geminiRoundsRun = 0;
   const syncCheckpoint = (): void => {
     if (!checkpoint) return;
     checkpoint.committedText = committedText;
@@ -3893,7 +3918,9 @@ export async function runGeminiAgentLoop(
   // loop now has the same server-side plan-first guard as the OpenAI loop,
   // so a stray file write is refused even here.)
   const browserWorkMode = Boolean(systemOptions.browserWork);
-  // STEP 15 (a): total rounds across key rotations are capped at 16.
+  // STEP 15 (a): total rounds across key rotations are capped at 16
+  // BASE rounds plus up to 4 repair rounds (see the OpenAI loop's
+  // note — R3 F-05 corrected the old "16 rounds total" wording).
   // Phase 5: a browser-work turn runs a long task (up to 40 drive
   // actions), so it gets the task's round budget instead — 16 rounds
   // could never spend a 40-action budget.
@@ -3939,6 +3966,8 @@ export async function runGeminiAgentLoop(
     // round — folded into the turn totals after the chunk loop).
     let roundPromptTokens = 0;
     let roundCompletionTokens = 0;
+    // R3 F-06: whether THIS round carried provider usage at all.
+    let roundReported = false;
 
     // H4: manual async-iterator pull (not for await) so each chunk races a
     // 60 s stall timer and Stop aborts the in-flight stream at once via
@@ -3973,6 +4002,7 @@ export async function runGeminiAgentLoop(
       // within this round.
       const usageMeta = chunk.usageMetadata;
       if (usageMeta && typeof usageMeta.promptTokenCount === 'number') {
+        roundReported = true;
         roundPromptTokens = usageMeta.promptTokenCount;
         roundCompletionTokens = typeof usageMeta.candidatesTokenCount === 'number' ? usageMeta.candidatesTokenCount : 0;
       }
@@ -3989,8 +4019,22 @@ export async function runGeminiAgentLoop(
     }
     // M5: fold this round's usage into the turn totals — completion tokens
     // SUM across rounds, prompt tokens take the MAX.
-    geminiPromptTokens = Math.max(geminiPromptTokens, roundPromptTokens);
-    geminiCompletionTokens += roundCompletionTokens;
+    // R3 F-06: a silent round (no usageMetadata) is estimated, not
+    // dropped — prompt from the history sent this round + the tool
+    // schemas when tools were offered, completion from the round's
+    // text + function calls (mirrors the OpenAI loop's estimate path).
+    geminiRoundsRun++;
+    if (roundReported) {
+      geminiReportedRounds++;
+      geminiPromptTokens = Math.max(geminiPromptTokens, roundPromptTokens);
+      geminiCompletionTokens += roundCompletionTokens;
+    } else {
+      geminiEstimatedRounds++;
+      geminiEstimatedPromptTokens +=
+        estimateTokens(JSON.stringify(history).slice(-20000)) +
+        (allowTools && !isFinalRound ? toolsSchemaTokensEstimate(JSON.stringify(filterCoreTools(serverTools)).length) : 0);
+      geminiEstimatedCompletionTokens += estimateTokens(roundText) + estimateTokens(JSON.stringify(functionCalls));
+    }
     // H4: the stream phase is over — release the abort timers. A Stop
     // pressed mid-stream ends the turn here, before any tool call from
     // the half-read round is executed.
@@ -4284,12 +4328,20 @@ export async function runGeminiAgentLoop(
   // (estimated: false); otherwise an estimate that COUNTS the tool-schema
   // cost via toolsSchemaTokensEstimate (the 96 core declarations are sent
   // as input tokens on every round that offers tools).
-  if (usageLedger && committedText) {
+  // R3 F-06: the aggregate step is recorded whenever any round ran —
+  // the old `committedText` gate dropped failed-turn usage entirely
+  // (an empty-reply throw skipped it), and a turn with only some
+  // rounds reporting usage now records the silent rounds as estimates
+  // and marks the step estimated instead of overstating confidence.
+  if (usageLedger && geminiRoundsRun > 0) {
     const schemaTokens = toolsSchemaTokensEstimate(JSON.stringify(filterCoreTools(serverTools)).length);
     // M5: prompt tokens = MAX across rounds, completion tokens = SUM
     // across rounds (usageMetadata is per-request, not a turn total).
-    if (geminiPromptTokens > 0 || geminiCompletionTokens > 0) {
-      addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, tier: costTierOfModel(targetModel), promptTokens: geminiPromptTokens, completionTokens: geminiCompletionTokens, estimated: false, note: 'direct Gemini loop (aggregate, provider-reported; prompt=max across rounds, completion=sum across rounds)' });
+    // Silent rounds contribute per-round estimates on top of the
+    // reported totals (see the fold above).
+    const anyEstimated = geminiEstimatedRounds > 0;
+    if (geminiPromptTokens > 0 || geminiCompletionTokens > 0 || geminiEstimatedPromptTokens > 0 || geminiEstimatedCompletionTokens > 0) {
+      addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, tier: costTierOfModel(targetModel), promptTokens: geminiPromptTokens + geminiEstimatedPromptTokens, completionTokens: geminiCompletionTokens + geminiEstimatedCompletionTokens, estimated: anyEstimated, note: anyEstimated ? `direct Gemini loop (aggregate, mixed: ${String(geminiReportedRounds)} round(s) provider-reported, ${String(geminiEstimatedRounds)} round(s) estimated; prompt=max reported + sum estimated, completion=sum)` : 'direct Gemini loop (aggregate, provider-reported; prompt=max across rounds, completion=sum across rounds)' });
     } else {
       addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, tier: costTierOfModel(targetModel), promptTokens: estimateTokens(JSON.stringify(history).slice(-20000) + lastMessage) + (allowTools ? schemaTokens : 0), completionTokens: estimateTokens(committedText), estimated: true, note: `direct Gemini loop (aggregate estimate, incl. ~${String(schemaTokens)} tool-schema tokens)` });
     }
