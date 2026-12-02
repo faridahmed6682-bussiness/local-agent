@@ -95,13 +95,14 @@ interface DurableMemoryModule {
 
 /** Guarded dynamic import of W2's durableMemory module. Returns null when
  * the module is not there yet, cloud is not enabled, or anything fails —
- * the caller then stays in local mode. Never throws. */
+ * the caller then stays in local mode. Never throws.
+ * Literal specifier (R3 precompile): durableMemory.ts now exists, so the
+ * import is a string literal — esbuild bundles it into the plain-Node
+ * server bundle instead of leaving a runtime import plain node cannot
+ * resolve ('./durableMemory.ts' has no .js counterpart on disk). */
 async function loadDurableMemory(): Promise<DurableMemoryModule | null> {
   try {
-    // Plain `string` (NOT a literal) on purpose: tsc must not try to
-    // resolve this specifier while durableMemory.ts does not exist yet.
-    const specifier: string = './durableMemory.ts';
-    const mod = (await import(specifier)) as Partial<DurableMemoryModule>;
+    const mod = (await import('./durableMemory.ts')) as Partial<DurableMemoryModule>;
     if (typeof mod.isCloudEnabled !== 'function' || !mod.isCloudEnabled()) return null;
     if (typeof mod.readIdentityDoc !== 'function') return null;
     return mod as DurableMemoryModule;

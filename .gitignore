@@ -1,6 +1,9 @@
 node_modules/
+node_modules
 build/
 dist/
+# R3 precompile: esbuild server bundle output (rebuilt by `npm run build`).
+dist-server/
 coverage/
 .DS_Store
 *.log
