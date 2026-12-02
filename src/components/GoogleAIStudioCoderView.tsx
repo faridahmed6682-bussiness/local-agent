@@ -913,7 +913,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   // the exact same onRestoreCheckpoint path as the single checkpoint.
   const handleRestoreHistoryEntry = (entry: CheckpointHistoryEntry) => {
     if (!currentSessionId || !onRestoreCheckpoint) return;
-    onRestoreCheckpoint(entry);
+    // The entry carries everything a Checkpoint needs except `id`
+    // (it has sessionId + key instead) — mint the Checkpoint shape.
+    onRestoreCheckpoint({ ...entry, id: entry.sessionId });
     setCheckpointToast('✓ চেকপয়েন্ট ফেরানো হয়েছে');
     setTimeout(() => { setCheckpointToast(null); }, 3000);
   };
@@ -1794,12 +1796,15 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
           <div className="flex-1 flex flex-col h-full bg-slate-950 overflow-hidden">
             {/* Preview Toolbar */}
             <div className="h-12 border-b border-slate-800 px-4 bg-[#18191d] flex items-center justify-between flex-shrink-0">
-              <div className="flex items-center gap-2 truncate">
-                <span className="text-xs font-bold uppercase tracking-wider text-slate-300">
+              <div className="flex items-center gap-2 truncate min-w-0">
+                {/* Phase 6 (H4): the "Live Preview" label + session title
+                    were clipped mid-word at 360px (the icon row takes the
+                    width) — icon-led below sm, labels back at sm+. */}
+                <span className="hidden sm:inline text-xs font-bold uppercase tracking-wider text-slate-300">
                   Live Preview
                 </span>
-                <span className="text-slate-600 font-mono text-xs">•</span>
-                <span className="text-xs font-medium text-slate-400 truncate max-w-[150px]">
+                <span className="hidden sm:inline text-slate-600 font-mono text-xs">•</span>
+                <span className="hidden sm:inline text-xs font-medium text-slate-400 truncate max-w-[150px]">
                   {currentSessionTitle}
                 </span>
                 <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">

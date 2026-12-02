@@ -236,6 +236,10 @@ while (friday.getDay() !== 5) friday.setDate(friday.getDate() + 1);
 const fridayIso = isoOf(friday);
 const dayAfter = new Date();
 dayAfter.setDate(dayAfter.getDate() + 2);
+// The day after tomorrow can itself be the closed Friday (e.g. when
+// today is Wednesday) — a reschedule target must be an open day, so
+// skip Friday instead of asserting a closed day is bookable.
+if (dayAfter.getDay() === 5) dayAfter.setDate(dayAfter.getDate() + 1);
 const dayAfterIso = isoOf(dayAfter);
 
 // ---- Enquiries (D1) ----

@@ -84,7 +84,7 @@ try {
   fs.writeFileSync(path.join(sessionDir, 'shop.js'), badJs);
   const noSeoHtml = '<!DOCTYPE html><html><head></head><body><h1>One</h1><h1>Two</h1></body></html>';
   fs.writeFileSync(path.join(sessionDir, 'cart.html'), noSeoHtml);
-  const goodHtml = '<!DOCTYPE html><html><head><title>Good</title><meta name="description" content="A good page."><meta property="og:title" content="Good"></head><body><h1>Good</h1></body></html>';
+  const goodHtml = '<!DOCTYPE html><html lang="bn"><head><title>Good</title><meta name="description" content="A good page."><meta property="og:title" content="Good"></head><body><h1>Good</h1></body></html>';
   fs.writeFileSync(path.join(sessionDir, 'index.html'), goodHtml);
   const baseUrl = 'http://localhost:8787';
   const allRes = await executeServerTool(
