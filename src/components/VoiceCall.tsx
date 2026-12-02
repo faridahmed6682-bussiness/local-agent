@@ -253,7 +253,11 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
         disabled={disabled}
         title={isActive ? 'Tap to end the live call' : 'Live voice call — tap to start'}
         aria-label={isActive ? 'End the live voice call' : 'Start a live voice call'}
-        className={`p-2.5 rounded-xl transition-all flex items-center justify-center min-w-[44px] ${
+        // H29 (FRONTEND-360 residual): 40px below sm, 44px at sm+ — in
+        // live-call mode this button replaces the 32px Mic, and the extra
+        // 12px pushed the CoderView row ~8px past 360px with the longest
+        // model label. 40px still meets the L79 touch target (like Send).
+        className={`p-2 sm:p-2.5 rounded-xl transition-all flex items-center justify-center min-w-[40px] sm:min-w-[44px] ${
           callState === 'listening' ? 'bg-rose-600 hover:bg-rose-500' :
           callState === 'speaking' ? 'bg-emerald-600 hover:bg-emerald-500' :
           callState === 'connecting' || callState === 'waking' ? 'bg-amber-600 hover:bg-amber-500' :

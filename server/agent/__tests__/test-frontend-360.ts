@@ -37,6 +37,7 @@ const WORKTREE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const appSrc = readFileSync(path.join(WORKTREE, 'src', 'App.tsx'), 'utf8');
 const coderSrc = readFileSync(path.join(WORKTREE, 'src', 'components', 'GoogleAIStudioCoderView.tsx'), 'utf8');
 const voiceSrc = readFileSync(path.join(WORKTREE, 'src', 'components', 'VoiceInput.tsx'), 'utf8');
+const voiceCallSrc = readFileSync(path.join(WORKTREE, 'src', 'components', 'VoiceCall.tsx'), 'utf8');
 const browserSrc = readFileSync(path.join(WORKTREE, 'src', 'components', 'LiveBrowserPanel.tsx'), 'utf8');
 
 const failures: string[] = [];
@@ -106,30 +107,47 @@ check('H29: model button shows the short label below sm, full label at sm+', () 
   mustContain(coderSrc, '?.shortLabel || effectiveModel', 'button uses shortLabel');
 });
 check('H29: model dropdown anchored to the input card, not the button', () => {
-  mustContain(coderSrc, 'rounded-3xl p-2.5 sm:p-3 shadow-2xl flex flex-col gap-2 relative', 'input card is relative');
+  mustContain(coderSrc, 'rounded-3xl p-2 sm:p-3 shadow-2xl flex flex-col gap-2 relative', 'input card is relative');
   mustContain(coderSrc, 'absolute bottom-full mb-2 right-0 bg-[#1c1d22] border border-slate-700 rounded-xl p-1.5 shadow-2xl z-50 min-w-[240px] max-w-[calc(100vw-32px)]', 'dropdown capped to viewport');
+});
+check('H29: model button is px-1.5 below sm (live-call residual)', () => {
+  mustContain(coderSrc, 'flex items-center gap-1.5 px-1.5 sm:px-3 py-1 rounded-full bg-[#27282d]', 'model button px-1.5 below sm');
+});
+check('H29: VoiceCall button is 40px below sm, 44px at sm+ (live-call residual)', () => {
+  mustContain(voiceCallSrc, 'min-w-[40px] sm:min-w-[44px]', 'VoiceCall button 40px below sm');
+  mustContain(voiceCallSrc, 'p-2 sm:p-2.5 rounded-xl', 'VoiceCall button p-2 below sm');
 });
 check('H29: Persona / Multi-Agent buttons are px-1.5 below sm', () => {
   const hits = coderSrc.split('flex items-center gap-1.5 px-1.5 sm:px-2.5 py-1 rounded-full').length - 1;
   assert.ok(hits >= 2, `expected Persona + Multi-Agent px-1.5 buttons, got ${hits}`);
 });
 check('H29: width budget fits at 360px (negative control: old budget fails)', () => {
-  // Available 360 - 2x16 (px-4) - 2x10 (card p-2.5) = 308px.
+  // Available 360 - 2x16 (px-4) - 2x8 (card p-2) = 312px.
   // Left 96 (PlusCircle 32 + Persona 26 + Multi-Agent 26 + 2x6 gaps).
-  // Right, worst case: model button 92 (px-2 16 + capped label 56 +
-  // gap 6 + chevron 14) + Mic 32 + Phone 32 + Send 40 + 3x4 gaps = 208.
-  const fixedPx = 96 + 208;
-  assert.strictEqual(fixedPx, 304);
-  assert.ok(fits(fixedPx, 308, 0), `new budget must fit: fixed ${fixedPx} > 308`);
-  // Default model: label "Default" ~42px -> right 194, total 290.
-  assert.ok(fits(96 + (36 + 42 + 32 + 32 + 40 + 12), 308, 0), 'default-model budget must fit with slack');
+  // Right, worst case: model button 88 (px-1.5 12 + capped label 56 +
+  // gap 6 + chevron 14) + Mic 32 + Phone 32 + Send 40 + 3x4 gaps = 204.
+  const fixedPx = 96 + 204;
+  assert.strictEqual(fixedPx, 300);
+  assert.ok(fits(fixedPx, 312, 0), `new budget must fit: fixed ${fixedPx} > 312`);
+  // Live-call mode, longest short label ("3.8 Flash"): the Mic 32px is
+  // replaced by the VoiceCall button (40px below sm) — the residual the
+  // first H29 commit left ~8px over. 96 + 212 = 308 vs 312: fits.
+  const liveCallPx = 96 + (88 + 40 + 32 + 40 + 12);
+  assert.strictEqual(liveCallPx, 308);
+  assert.ok(fits(liveCallPx, 312, 0), `live-call worst case must fit: fixed ${liveCallPx} > 312`);
+  // Default model: label "Default" ~42px -> right 190, total 286.
+  assert.ok(fits(96 + (32 + 42 + 32 + 32 + 40 + 12), 312, 0), 'default-model budget must fit with slack');
   // Negative control — pre-fix: left ~124 + right ~270-290 = ~395-415
   // vs 304px available; the predicate must reject it.
   assert.ok(!fits(395, 304, 0), 'negative control: old budget 395 vs 304 must NOT fit');
+  // Negative control 2 — the live-call residual itself (pre-fix numbers:
+  // card p-2.5 -> 308 available, model px-2 -> 92, VoiceCall 44):
+  // 96 + (92 + 44 + 32 + 40 + 12) = 316 > 308 must NOT fit.
+  assert.ok(!fits(96 + (92 + 44 + 32 + 40 + 12), 308, 0), 'negative control: live-call residual 316 vs 308 must NOT fit');
 });
 check('H29: model dropdown fits the card at 360px', () => {
-  // Card inner width 308px; dropdown min-w 240px right-anchored -> 68px slack.
-  assert.ok(308 - 240 >= 0, 'dropdown 240px must fit inside the 308px card');
+  // Card inner width 312px; dropdown min-w 240px right-anchored -> 72px slack.
+  assert.ok(312 - 240 >= 0, 'dropdown 240px must fit inside the 312px card');
 });
 
 // --- H30: Artifacts code-viewer header ------------------------------------

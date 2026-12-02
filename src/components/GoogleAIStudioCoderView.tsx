@@ -1613,8 +1613,11 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             {/* Input Card Container matching screenshot */}
             <div className="px-4 py-3 bg-[#131314] flex-shrink-0">
               {/* H29: the card is the dropdown's anchor (relative) — the
-                  old button-anchored dropdown fit by only ~6px at 360px. */}
-              <div className="max-w-2xl xl:max-w-4xl mx-auto bg-[#1e2024] border border-slate-700/60 rounded-3xl p-2.5 sm:p-3 shadow-2xl flex flex-col gap-2 relative">
+                  old button-anchored dropdown fit by only ~6px at 360px.
+                  p-2 below sm (was p-2.5): 4px more room for the bottom
+                  row, closing the live-call-mode residual (~8px over with
+                  the longest model label). */}
+              <div className="max-w-2xl xl:max-w-4xl mx-auto bg-[#1e2024] border border-slate-700/60 rounded-3xl p-2 sm:p-3 shadow-2xl flex flex-col gap-2 relative">
                 <textarea
                   ref={chatInputRef}
                   value={input}
@@ -1763,9 +1766,11 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                           setShowModelDropdown(!showModelDropdown);
                           setShowPersonaPopover(false);
                         }}
-                        // H29: px-2 below sm + short label — the full
+                        // H29: px-1.5 below sm + short label — the full
                         // "Default (Key Model)" label is ~150px; "Default" is ~42px.
-                        className="flex items-center gap-1.5 px-2 sm:px-3 py-1 rounded-full bg-[#27282d] hover:bg-[#2f3137] text-slate-200 text-xs font-medium border border-slate-700/80 transition-colors cursor-pointer"
+                        // px-1.5 (was px-2): 4px toward closing the
+                        // live-call-mode residual with the longest label.
+                        className="flex items-center gap-1.5 px-1.5 sm:px-3 py-1 rounded-full bg-[#27282d] hover:bg-[#2f3137] text-slate-200 text-xs font-medium border border-slate-700/80 transition-colors cursor-pointer"
                       >
                         {/* H29: short label capped at 56px below sm so the
                             row budget closes for every model, whatever the
