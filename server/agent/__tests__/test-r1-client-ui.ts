@@ -116,7 +116,11 @@ check('S05 H2: CoderView mounts VoiceCall with the live-call props', () => {
 check('S05 H2: App passes the live-call state into CoderView', () => {
   assertPresent(APP, 'liveCallMode={liveCallMode}', 'App liveCallMode prop');
   assertPresent(APP, 'liveCallControlRef={liveCallControlRef}', 'App controlRef prop');
-  assertPresent(APP, "onLiveCallUserTurn={(text) => { appendVoiceTurn('user', text); }}", 'App voice-turn callback');
+  // Audit A20 M77: the callback carries the server's turnId dedupe key.
+  assertPresent(APP, "onLiveCallUserTurn={(text, turnId) => { appendVoiceTurn('user', text, turnId); }}", 'App voice-turn callback');
+  // Audit A20 H34: the active session id is threaded to the live call.
+  assertPresent(APP, 'liveCallConversationId={currentSessionId ?? undefined}', 'App live-call conversationId prop');
+  assertPresent(CODER, 'conversationId={liveCallConversationId}', 'CoderView threads conversationId into VoiceCall');
 });
 check('S05 H2: Send acts as Stop while a live call runs in CoderView', () => {
   assertPresent(CODER, '(!isBusy && !liveCallActive && !input.trim())', 'Send enabled during a live call');
