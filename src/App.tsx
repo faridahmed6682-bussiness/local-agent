@@ -1520,6 +1520,7 @@ export default function App() {
         <AgentPanel
           isOpen={showAgentPanel}
           onClose={() => { setShowAgentPanel(false); }}
+          conversationId={currentSessionId}
         />
 
         <SecretsModal
@@ -2548,6 +2549,7 @@ export default function App() {
       <AgentPanel
         isOpen={showAgentPanel}
         onClose={() => { setShowAgentPanel(false); }}
+        conversationId={currentSessionId}
       />
 
       <SecretsModal

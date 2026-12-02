@@ -746,12 +746,12 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     setShowModelDropdown(false);
   };
   const MODEL_OPTIONS = [
-    { id: 'Default', label: 'Default (Key Model)', desc: 'Uses each API key’s chosen model' },
-    { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', desc: 'Free tier · ultra-fast & light' },
-    { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', desc: 'Fast coding & UI builds' },
-    { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite', desc: 'Free tier · ≈500 RPD/project' },
-    { id: 'gemini-3.1-pro', label: 'Gemini 3.1 Pro', desc: 'Complex multi-file architecture' },
-    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', desc: 'Flagship deep reasoning' },
+    { id: 'Default', label: 'Default (Key Model)', short: 'Default', desc: 'Uses each API key’s chosen model' },
+    { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', short: '3.5 Lite', desc: 'Free tier · ultra-fast & light' },
+    { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', short: '3.8 Flash', desc: 'Fast coding & UI builds' },
+    { id: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash', short: '3.6 Flash', desc: 'Free tier · fast coding' },
+    { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite', short: '3.1 Lite', desc: 'Free tier · ≈500 RPD/project' },
+    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', short: 'Hydrogen', desc: 'Flagship deep reasoning' },
   ];
   const PERSONA_OPTIONS = [
     { id: '', label: 'Default Senior Engineer' },
@@ -1836,10 +1836,17 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                           setShowModelDropdown(!showModelDropdown);
                           setShowPersonaPopover(false);
                         }}
-                        className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#27282d] hover:bg-[#2f3137] text-slate-200 text-xs font-medium border border-slate-700/80 transition-colors cursor-pointer"
+                        className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#27282d] hover:bg-[#2f3137] text-slate-200 text-xs font-medium border border-slate-700/80 transition-colors cursor-pointer min-w-0 max-w-[112px] sm:max-w-none"
                       >
-                        <span>{MODEL_OPTIONS.find(m => m.id === effectiveModel)?.label || effectiveModel}</span>
-                        <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                        {/* R1 F5: at 360px the model button has ~112px of
+                            row budget (304px card − ~72px left group −
+                            120px mic/phone/send) — the full label
+                            ("Default (Key Model)" ≈169px) wraps/overflows
+                            it. Below sm the short label is shown, truncated
+                            as a guard; the full label returns at sm+. */}
+                        <span className="sm:hidden truncate">{MODEL_OPTIONS.find(m => m.id === effectiveModel)?.short || effectiveModel}</span>
+                        <span className="hidden sm:inline truncate">{MODEL_OPTIONS.find(m => m.id === effectiveModel)?.label || effectiveModel}</span>
+                        <ChevronDown className="w-3.5 h-3.5 text-slate-400 flex-shrink-0" />
                       </button>
 
                       {showModelDropdown && (
@@ -1851,7 +1858,15 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                             aria-label="Close model menu"
                             onClick={() => { setShowModelDropdown(false); }}
                           />
-                          <div className="absolute bottom-full mb-2 right-0 bg-[#1c1d22] border border-slate-700 rounded-xl p-1.5 shadow-2xl z-50 min-w-[240px]">
+                          {/* R1 F5: right-anchored to a button whose right
+                              edge sits at ≈x=212 on a 360px screen, a 240px
+                              panel starts at x=−28 — clipped off the left
+                              viewport edge. Below sm the panel is 200px
+                              wide (right edge 212 → left edge ≈12, inside
+                              the viewport); 240px returns at sm+, capped by
+                              max-w-[calc(100vw-32px)] like the Persona
+                              popover. */}
+                          <div className="absolute bottom-full mb-2 right-0 bg-[#1c1d22] border border-slate-700 rounded-xl p-1.5 shadow-2xl z-50 w-[200px] sm:w-[240px] max-w-[calc(100vw-32px)]">
                             {MODEL_OPTIONS.map((m) => (
                               <button
                                 key={m.id}

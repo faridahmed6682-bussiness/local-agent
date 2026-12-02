@@ -597,7 +597,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
       <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-2xl max-h-[85vh] flex flex-col" onClick={(e) => { e.stopPropagation(); }}>
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800">
           <h3 className="text-white font-bold">Dashboard</h3>
-          <button onClick={onClose} className="text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
+          <button onClick={onClose} aria-label="Close dashboard" className="text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
         </div>
         <div className="flex gap-1 px-5 pt-3 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
           {tabs.map((t) => (
