@@ -35,7 +35,12 @@ await fs.mkdir(path.join(tmpDir, 'data', 'chats'), { recursive: true });
 // Dynamic imports AFTER chdir, so server modules bind to the temp dir.
 const { newTurnUsage } = await import('../server/agent/usage.ts');
 const { toolsSchemaTokensEstimate, estimateTokens } = await import('../server/agent/usage.ts');
-const { parseSseUsageChunk, meterStreamUsage, routerUsageSummary, estimateTokensFromChars } = await import('../server/router/index.ts');
+const { parseSseUsageChunk, meterStreamUsage, routerUsageSummary, estimateTokensFromChars, setRouterKnownModelsForTests } = await import('../server/router/index.ts');
+// R3 merge: the memory branch's M2 normalises uncatalogued model ids to
+// the shared 'unknown' usage bucket, so the proof's fake probe models
+// must be registered as known first (the test-only override the M2
+// change itself provides for exactly this).
+setRouterKnownModelsForTests(['probe-model-step15', 'probe-model-step15-est']);
 const { runGeminiAgentLoop, streamOpenAICompatible, newTurnCheckpoint, REFERENCE_SCRAPE_MAX_CHARS } = await import('../server/agent/apiOrchestrator.ts');
 const { serverTools, filterCoreTools } = await import('../server/agent/geminiService.ts');
 
@@ -374,5 +379,6 @@ assert.strictEqual(oaCheckpoint.roundsCompleted, 17, 'resumed OA turn shares the
 console.log(`(a) OA checkpoint resume: second drive reused ${String(resumeMsgs.length)} accumulated messages in 1 round (budget 16 + 1 = 17)`);
 
 previewServer.close();
+setRouterKnownModelsForTests(null);
 
 console.log('step15 proof: PASS');
