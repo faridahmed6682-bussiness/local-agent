@@ -1,0 +1,202 @@
+// resolveSafePath absolute-path fix (2026-12-02): the old code stripped
+// the leading slash and re-rooted every path under process.cwd(), so an
+// absolute path /opt/render/project/src/index.html became
+// /opt/render/project/opt/render/project/src/index.html (doubled) and
+// view_file failed 4x with ENOENT in the user's fresh-chat re-proof.
+// Absolute paths now resolve as-is; a path escaping the workspace is
+// refused, never re-rooted or read.
+//
+// resolveSafePath is module-local, so the tests exercise it through
+// executeServerTool. The test chdirs to a temp dir (the stand-in for
+// /opt/render/project) and uses absolute paths under it — the exact live
+// shape: cwd=<tmp>, file=<tmp>/src/index.html.
+//
+// Run: npx tsx server/agent/__tests__/test-resolve-safe-path.ts (exit 0 = pass)
+import assert from 'node:assert';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
+const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-resolve-safe-path-'));
+const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-resolve-safe-path-outside-'));
+await fs.mkdir(path.join(tmp, 'src'), { recursive: true });
+await fs.mkdir(path.join(tmp, 'projects', 'session_test'), { recursive: true });
+// Fixture: the live case — cwd is <tmp> (like /opt/render/project) and
+// the model reads <tmp>/src/index.html by its absolute path.
+await fs.writeFile(path.join(tmp, 'src', 'index.html'), '<!DOCTYPE html>\n<html><body>tea shop marker</body></html>\n', 'utf-8');
+await fs.writeFile(path.join(tmp, 'projects', 'session_test', 'app.txt'), 'session app marker\n', 'utf-8');
+// A file OUTSIDE the workspace whose content must never leak out.
+const outsideFile = path.join(outsideDir, 'secret.txt');
+await fs.writeFile(outsideFile, 'outside-marker-must-never-leak\n', 'utf-8');
+process.chdir(tmp);
+
+process.env.GEMINI_API_KEYS = '';
+process.env.GROQ_API_KEYS = '';
+process.env.OPENROUTER_API_KEYS = '';
+process.env.GITHUB_TOKEN = '';
+process.env.RENDER_API_KEY = '';
+process.env.FIREBASE_SERVICE_ACCOUNT_JSON = '';
+process.env.AGENT_FIRESTORE_UID = '';
+
+const { executeServerTool } = await import('../geminiService.ts');
+
+async function callTool(name: string, args: Record<string, unknown>): Promise<unknown> {
+  return executeServerTool(name, args, () => {}, { sessionId: 'session_test' });
+}
+function errText(r: unknown): string {
+  return !!r && typeof r === 'object' && typeof (r as Record<string, unknown>).error === 'string'
+    ? (r as Record<string, string>).error
+    : '';
+}
+function asString(r: unknown): string {
+  return typeof r === 'string' ? r : JSON.stringify(r);
+}
+
+const failures: string[] = [];
+let checks = 0;
+async function check(name: string, fn: () => Promise<void>): Promise<void> {
+  checks += 1;
+  try {
+    await fn();
+    console.log(`  ok: ${name}`);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    failures.push(`${name}: ${msg}`);
+    console.log(`  FAIL: ${name}: ${msg}`);
+  }
+}
+
+// --- The exact live case ---------------------------------------------------
+await check('live case: view_file absolute in-cwd path reads the file (no doubling)', async () => {
+  const abs = path.join(tmp, 'src', 'index.html');
+  const r = await callTool('view_file', { AbsolutePath: abs });
+  assert.equal(errText(r), '', `expected no error, got ${asString(r)}`);
+  assert.ok(asString(r).includes('tea shop marker'), `expected file content, got ${asString(r)}`);
+});
+
+await check('view_file absolute in-cwd nested project file reads', async () => {
+  const abs = path.join(tmp, 'projects', 'session_test', 'app.txt');
+  const r = await callTool('view_file', { AbsolutePath: abs });
+  assert.equal(errText(r), '', `expected no error, got ${asString(r)}`);
+  assert.ok(asString(r).includes('session app marker'), `expected file content, got ${asString(r)}`);
+});
+
+await check('view_file missing absolute in-cwd file reports the CORRECT path (not doubled)', async () => {
+  const abs = path.join(tmp, 'src', 'missing.html');
+  const r = await callTool('view_file', { AbsolutePath: abs });
+  const e = errText(r);
+  assert.ok(e.includes('/src/missing.html'), `expected the true path in the error, got ${e}`);
+  // The OS error legitimately names the true absolute path once; a
+  // doubled path would name the temp dir TWICE (…/<tmp>/<tmp>/src/…).
+  assert.equal(e.split(tmp).length - 1, 1, `error must name the temp dir once, not doubled, got ${e}`);
+});
+
+await check('view_file relative path behaviour unchanged', async () => {
+  const r = await callTool('view_file', { AbsolutePath: 'src/index.html' });
+  assert.equal(errText(r), '', `expected no error, got ${asString(r)}`);
+  assert.ok(asString(r).includes('tea shop marker'), `expected file content, got ${asString(r)}`);
+});
+
+// --- Escapes are refused, never re-rooted or read --------------------------
+await check('view_file absolute path OUTSIDE cwd is refused (no leak)', async () => {
+  const r = await callTool('view_file', { AbsolutePath: outsideFile });
+  const e = errText(r);
+  assert.ok(e.includes('Access denied'), `expected Access denied, got ${asString(r)}`);
+  assert.ok(!asString(r).includes('outside-marker-must-never-leak'), 'outside content must never leak');
+});
+
+await check('view_file relative traversal outside cwd is refused', async () => {
+  const r = await callTool('view_file', { AbsolutePath: '../../etc/passwd' });
+  assert.ok(errText(r).includes('Access denied'), `expected Access denied, got ${asString(r)}`);
+});
+
+await check('read_multiple_files absolute outside cwd is refused per file', async () => {
+  const r = await callTool('read_multiple_files', { FilePaths: [outsideFile, path.join(tmp, 'src', 'index.html')] });
+  const files = (r as { files?: Array<{ path: string; error?: string; content?: string }> }).files ?? [];
+  assert.equal(files.length, 2, JSON.stringify(r));
+  assert.ok(files[0].error?.includes('Access denied'), `outside file must be refused, got ${JSON.stringify(files[0])}`);
+  assert.ok(!JSON.stringify(files[0]).includes('outside-marker-must-never-leak'), 'outside content must never leak');
+  assert.ok(files[1].content?.includes('tea shop marker'), `in-cwd file must still read, got ${JSON.stringify(files[1])}`);
+});
+
+// --- Writes: absolute as-is, relative routing unchanged ---------------------
+await check('write_to_file absolute in-cwd path writes as-is (no projects/ re-routing)', async () => {
+  const abs = path.join(tmp, 'custom.html');
+  const html = '<!DOCTYPE html>\n<html><head><title>C</title></head><body>custom</body></html>\n';
+  const r = await callTool('write_to_file', { TargetFile: abs, CodeContent: html });
+  assert.equal(errText(r), '', `expected no error, got ${asString(r)}`);
+  assert.equal((r as Record<string, unknown>).path, '/custom.html', `expected /custom.html, got ${asString(r)}`);
+  assert.equal(await fs.readFile(abs, 'utf-8'), html);
+  assert.ok(!(await fs.stat(path.join(tmp, 'projects', 'custom.html')).catch(() => null)), 'must NOT land under projects/');
+});
+
+await check('write_to_file relative bare index.html still routes to projects/', async () => {
+  const html = '<!DOCTYPE html>\n<html><head><title>T</title></head><body>routed</body></html>\n';
+  const r = await callTool('write_to_file', { TargetFile: 'index.html', CodeContent: html });
+  assert.equal(errText(r), '', `expected no error, got ${asString(r)}`);
+  assert.equal((r as Record<string, unknown>).path, '/projects/index.html', `expected /projects/index.html, got ${asString(r)}`);
+  assert.ok(await fs.readFile(path.join(tmp, 'projects', 'index.html'), 'utf-8').then((c) => c.includes('routed')).catch(() => false), 'routed file must exist under projects/');
+});
+
+await check('write_to_file relative page.html still routes to projects/', async () => {
+  const html = '<!DOCTYPE html>\n<html><head><title>P</title></head><body>page</body></html>\n';
+  const r = await callTool('write_to_file', { TargetFile: 'page.html', CodeContent: html });
+  assert.equal(errText(r), '', `expected no error, got ${asString(r)}`);
+  assert.equal((r as Record<string, unknown>).path, '/projects/page.html', `expected /projects/page.html, got ${asString(r)}`);
+});
+
+await check('replace_file_content absolute in-cwd path edits the file', async () => {
+  const abs = path.join(tmp, 'src', 'index.html');
+  const r = await callTool('replace_file_content', { TargetFile: abs, TargetContent: 'tea shop marker', ReplacementContent: 'edited marker' });
+  assert.equal(errText(r), '', `expected no error, got ${asString(r)}`);
+  assert.ok((await fs.readFile(abs, 'utf-8')).includes('edited marker'), 'file must contain the replacement');
+});
+
+await check('delete_file absolute in-cwd path deletes the file', async () => {
+  const abs = path.join(tmp, 'projects', 'session_test', 'app.txt');
+  const r = await callTool('delete_file', { TargetFile: abs });
+  assert.equal(errText(r), '', `expected no error, got ${asString(r)}`);
+  assert.ok(!(await fs.stat(abs).catch(() => null)), 'file must be gone');
+});
+
+await check('list_dir absolute in-cwd path lists the directory', async () => {
+  const r = await callTool('list_dir', { DirectoryPath: path.join(tmp, 'src') });
+  assert.equal(errText(r), '', `expected no error, got ${asString(r)}`);
+  const names = ((r as { items?: Array<{ name: string }> }).items ?? []).map((i) => i.name);
+  assert.ok(names.includes('index.html'), `expected index.html in the listing, got ${JSON.stringify(names)}`);
+});
+
+// --- Search roots: no confinement escape ------------------------------------
+await check('grep_search absolute OUTSIDE cwd is refused (never a grep root)', async () => {
+  const r = await callTool('grep_search', { Pattern: 'outside-marker', SearchPath: outsideDir });
+  assert.ok(errText(r).includes('Access denied'), `expected Access denied, got ${asString(r)}`);
+  assert.ok(!asString(r).includes('outside-marker-must-never-leak'), 'outside content must never leak');
+});
+
+await check('grep_search absolute in-cwd path still searches', async () => {
+  const r = await callTool('grep_search', { Pattern: 'edited marker', SearchPath: path.join(tmp, 'src', 'index.html') });
+  assert.equal(errText(r), '', `expected no error, got ${asString(r)}`);
+  assert.equal((r as { count?: number }).count, 1, `expected 1 match, got ${asString(r)}`);
+});
+
+await check('find_by_name absolute OUTSIDE cwd is refused (never a find root)', async () => {
+  const r = await callTool('find_by_name', { Pattern: 'secret.txt', SearchDirectory: outsideDir });
+  assert.ok(errText(r).includes('Access denied'), `expected Access denied, got ${asString(r)}`);
+});
+
+await check('find_by_name absolute in-cwd dir still searches', async () => {
+  const r = await callTool('find_by_name', { Pattern: 'index.html', SearchDirectory: path.join(tmp, 'src') });
+  assert.equal(errText(r), '', `expected no error, got ${asString(r)}`);
+  assert.ok(((r as { files?: string[] }).files ?? []).some((f) => f.endsWith('src/index.html')), `expected src/index.html, got ${asString(r)}`);
+});
+
+// --- Cleanup ------------------------------------------------------------------
+await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
+await fs.rm(outsideDir, { recursive: true, force: true }).catch(() => {});
+
+if (failures.length > 0) {
+  console.error(`resolve-safe-path: ${String(failures.length)}/${String(checks)} checks failed:`);
+  for (const f of failures) console.error(`  - ${f}`);
+  process.exit(1);
+}
+console.log(`resolve-safe-path: all ${String(checks)} checks passed`);

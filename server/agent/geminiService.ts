@@ -2542,16 +2542,31 @@ export async function runLazyCodex(task: string, targetFiles: string[] = [], max
 }
 
 // Helper to normalize file paths safely within workspace
-function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false): { abs: string; relative: string; isProtected: boolean; isSecret: boolean } {
-  let cleaned = (userPath || '').trim().replace(/^[/\\]+/, '');
-  if (!cleaned) cleaned = '.';
+function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false): { abs: string; relative: string; isProtected: boolean; isSecret: boolean; isOutside: boolean } {
+  const trimmed = (userPath || '').trim();
 
-  // If writing a website or project asset, route bare index.html / pages to projects/
-  if (isWebsiteTarget && (cleaned === 'index.html' || (cleaned.endsWith('.html') && !cleaned.startsWith('projects/') && !cleaned.startsWith('src/')))) {
-    cleaned = path.join('projects', cleaned);
+  // An absolute path names an exact file — resolve it AS-IS. The old code
+  // stripped the leading slash and re-rooted it under process.cwd(), so
+  // /opt/render/project/src/index.html became
+  // /opt/render/project/opt/render/project/src/index.html (doubled) and
+  // every read failed with ENOENT (live-proven 2026-12-02: 4x view_file
+  // failures in the user's fresh-chat re-proof). No website-target
+  // re-routing for absolute paths: the caller named the file exactly.
+  let abs: string;
+  if (trimmed && path.isAbsolute(trimmed)) {
+    abs = path.resolve(trimmed);
+  } else {
+    let cleaned = trimmed.replace(/^[/\\]+/, '');
+    if (!cleaned) cleaned = '.';
+
+    // If writing a website or project asset, route bare index.html / pages to projects/
+    if (isWebsiteTarget && (cleaned === 'index.html' || (cleaned.endsWith('.html') && !cleaned.startsWith('projects/') && !cleaned.startsWith('src/')))) {
+      cleaned = path.join('projects', cleaned);
+    }
+
+    abs = path.resolve(process.cwd(), cleaned);
   }
 
-  const abs = path.resolve(process.cwd(), cleaned);
   const relative = path.relative(process.cwd(), abs);
   // R3 S01 L-3: package.json / package-lock.json join the protected list
   // (parity with isForbiddenToolWritePath on the HTTP routes) — no pairing
@@ -2561,7 +2576,17 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false): { 
   // protected here, and replace_file_content did not check the list at all.
   const isProtected = ['server.ts', 'vite.config.ts', 'tsconfig.json', 'package.json', 'package-lock.json'].includes(relative);
 
-  return { abs, relative, isProtected, isSecret: isSecretRelativePath(relative) };
+  // A resolved path that escapes the workspace (absolute path outside
+  // cwd, or '..' traversal) is forbidden — never silently re-rooted or
+  // read. Every caller already refuses it via isPathInside(process.cwd(),
+  // abs); grep_search and find_by_name consume `relative` as a search
+  // root without that check, so they refuse on this flag instead (see
+  // those cases) — without it, resolving absolute paths as-is would let
+  // `grep ../../etc/passwd` read outside the workspace, because
+  // isModelPathReadableByOwner allows any non-projects/ path.
+  const isOutside = relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+
+  return { abs, relative, isProtected, isSecret: isSecretRelativePath(relative), isOutside };
 }
 
 /** Secret stores — never readable, writable, greppable or deletable by
@@ -3939,7 +3964,13 @@ export async function executeServerTool(
         const pattern = (strField(toolArgs, 'Pattern') || '').trim();
         if (!pattern) return { error: 'Pattern is required' };
         const searchPathArg = strField(toolArgs, 'SearchPath');
-        const searchTarget = searchPathArg ? resolveSafePath(searchPathArg).relative || '.' : '.';
+        const safeSearch = searchPathArg ? resolveSafePath(searchPathArg) : { relative: '.', isOutside: false };
+        const searchTarget = safeSearch.relative || '.';
+        // A path outside the workspace must never become a grep root:
+        // resolving absolute paths as-is would otherwise let
+        // `grep ../../etc/passwd` read outside the workspace
+        // (isModelPathReadableByOwner allows any non-projects/ path).
+        if (safeSearch.isOutside) return { error: 'Access denied — search path is outside the working directory.' };
         // HIGH bug: never grep secret files — matches would leak key
         // material into the model's context. Also argv-array execFile (bug 4):
         // the old shell string executed $(...) / backticks in the pattern.
@@ -3970,7 +4001,11 @@ export async function executeServerTool(
       case 'find_by_name': {
         const pattern = (strField(toolArgs, 'Pattern') || '*').trim();
         const searchDirArg = strField(toolArgs, 'SearchDirectory');
-        const dir = searchDirArg ? resolveSafePath(searchDirArg).relative || '.' : '.';
+        const safeDir = searchDirArg ? resolveSafePath(searchDirArg) : { relative: '.', isOutside: false };
+        const dir = safeDir.relative || '.';
+        // Same as grep_search above: a path outside the workspace must
+        // never become a find root.
+        if (safeDir.isOutside) return { error: 'Access denied — search directory is outside the working directory.' };
         if (isSecretRelativePath(dir)) return { error: 'Access denied — secret paths cannot be searched.' };
         // R2 S01 H-1: never search another pairing's project.
         if (!isModelPathReadableByOwner(dir, modelToolOwnerKey(execCtx))) return { error: 'Access denied — this project belongs to another browser.' };
