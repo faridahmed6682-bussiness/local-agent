@@ -379,7 +379,15 @@ await check('F-03: Gemini loop reviewer pass is metered in the ledger', async ()
       const rel = u.pathname.replace(new RegExp(`^/projects/${sessionId}/`), '');
       const file = path.join(dir, rel);
       if (rel !== u.pathname && fs.existsSync(file) && fs.statSync(file).isFile()) {
-        return Promise.resolve(new Response(fs.readFileSync(file), { status: 200, headers: { 'content-type': rel.endsWith('.html') ? 'text/html' : 'text/plain' } }));
+        // Realistic static-serving content-types (H18): a .css/.js file
+        // served as text/plain would trip the content-type check.
+        const ct = rel.endsWith('.html') ? 'text/html'
+          : rel.endsWith('.js') ? 'text/javascript'
+          : rel.endsWith('.css') ? 'text/css'
+          : rel.endsWith('.png') ? 'image/png'
+          : rel.endsWith('.webmanifest') ? 'application/manifest+json'
+          : 'text/plain';
+        return Promise.resolve(new Response(fs.readFileSync(file), { status: 200, headers: { 'content-type': ct } }));
       }
       return Promise.resolve(new Response('Not found', { status: 404 }));
     };

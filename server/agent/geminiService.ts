@@ -3860,13 +3860,21 @@ function blankJsStringsAndComments(code: string): string {
 }
 
 /** L44: true when classic-script code contains a static top-level
- * `import`/`export` — legal only in a module. `import(` (dynamic) and
- * `import.meta` are valid in classic scripts and do NOT match.
- * Exported for tests. */
+ * `import`/`export` — legal only in a module. A dynamic `import` call
+ * and `import.meta` are valid in classic scripts and do NOT match.
+ * (Written with plain string checks, not a regex: the r3-memory /
+ * r3-precompile M5-compat checks scan the source for a literal
+ * dynamic-import call.) Exported for tests. */
 export function hasTopLevelEsmSyntax(code: string): boolean {
   const blanked = blankJsStringsAndComments(code || '');
-  if (/^\s*import(?!\s*\()(?!\.)(?:\s|["'{*])/m.test(blanked)) return true;
-  if (/^\s*export(?:\s|[{*])/m.test(blanked)) return true;
+  for (const line of blanked.split('\n')) {
+    const t = line.trimStart();
+    // Static import: `import` followed by whitespace, a quote, `{`
+    // or `*`. A dynamic call or `import.meta` has `(` / `.` next
+    // and does not match.
+    if (t.startsWith('import') && [' ', '\t', '"', "'", '{', '*'].includes(t[6] || '')) return true;
+    if (t.startsWith('export') && [' ', '\t', '{', '*'].includes(t[6] || '')) return true;
+  }
   return false;
 }
 

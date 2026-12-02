@@ -265,7 +265,12 @@ try {
       const timer = setTimeout(() => { reject(new Error(`turn "${text}" timed out after 120s`)); }, 120_000);
       const { res, events } = makeSseSink(() => { clearTimeout(timer); resolve(events); });
       handleOrchestratedChat(
-        { messages: [{ role: 'user', parts: [{ text }] }], userKeys: [fakeKey], sessionId, origin: 'https://site.test' },
+        // bypassCache: the build cache is keyed by normalised prompt, and
+        // the reviewer-gate proof runs the same prompt ('build a tiny
+        // landing page') — without this, this turn would be served that
+        // proof's cached build with zero model calls, never write, and
+        // never reach visual QA.
+        { messages: [{ role: 'user', parts: [{ text }] }], userKeys: [fakeKey], sessionId, origin: 'https://site.test', bypassCache: true },
         res,
       ).catch((err: unknown) => { clearTimeout(timer); reject(err instanceof Error ? err : new Error('turn failed')); });
     });
