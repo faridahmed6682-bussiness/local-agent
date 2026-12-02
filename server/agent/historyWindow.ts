@@ -25,6 +25,16 @@
 // the window is always turn-aligned (never cuts a user message off from its
 // reply). The stored history on disk is NOT trimmed — reopening a chat still
 // shows the full conversation; only what the model sees is capped.
+//
+// L96 — TWO SUMMARIES, ONE CANONICAL: this module's StoredChat.summary is
+// the canonical prompt-visible rolling summary (fed to the model as the
+// summary turn — see ensureRollingSummary + summaryTurn, used by
+// handleOrchestratedChat). perChatMemory's PerChatMemory.summary is the
+// per-chat memory block's summary line; it REUSES this summary whenever
+// it already covers the same turns (perChatMemory.refreshSummary) instead
+// of rewriting the same turns into a second text. The two must never be
+// maintained as independent rewrites of the same turns — that is how they
+// drifted and duplicated context.
 import { chatOnce, cheapChain } from './llmClient.ts';
 import { loadChat, updateChatSummary } from './memory.ts';
 

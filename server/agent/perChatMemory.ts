@@ -10,6 +10,13 @@
 // by updatedAtMs, and no key/token value is ever logged. Recall loads ONLY
 // the current chat's record — there is no list-all / cross-chat read in
 // the recall path.
+//
+// L96 — TWO SUMMARIES, ONE CANONICAL: this module's PerChatMemory.summary
+// and historyWindow's StoredChat.summary both summarise the same chat.
+// StoredChat.summary is canonical (it is the summary turn the model
+// sees); this module's summary reuses it whenever it already covers the
+// same turns (refreshSummary) instead of rewriting the same turns into
+// a second text that can drift and contradict it.
 import fs from 'fs/promises';
 import path from 'path';
 import type { Firestore } from 'firebase-admin/firestore';
@@ -19,6 +26,7 @@ import {
   isCloudEnabled,
   listCloudConversations,
 } from './durableMemory.ts';
+import { ensureSessionAccess, ownerMatches } from './sessionOwnership.ts';
 import { chatOnce, cheapChain } from './llmClient.ts';
 
 // ---------------------------------------------------------------------------
@@ -39,6 +47,13 @@ export interface PerChatMemory {
   summarizedTurnCount: number;
   updatedAtMs: number;
   schemaVersion: 1;
+  /** Pairing that owns this record (M80): 'legacy' for the owner's
+   * records, or the pairing id that recorded it. Records written
+   * before this stamp existed carry no pairing and are treated as
+   * legacy-owned (same stored-data rule as sessionOwnership). A record
+   * whose stamp does not match the caller is never returned by load
+   * and never overwritten by save. */
+  pairing?: string;
 }
 
 export interface ChatTurn {
@@ -48,6 +63,14 @@ export interface ChatTurn {
   filesChanged?: string[];
   decisions?: string[];
   openItems?: string[];
+}
+
+export interface RecordChatTurnOptions {
+  totalTurns?: number;
+  summarizer?: Summarizer;
+  /** Owner key of the caller ('legacy' when omitted). The turn is
+   * recorded only when the caller may use this conversation (M80). */
+  ownerKey?: string;
 }
 
 export interface PerChatMemoryStatus {
@@ -101,6 +124,11 @@ function toPerChatMemory(conversationId: string, data: unknown): PerChatMemory |
   const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
   const strArr = (v: unknown): string[] =>
     Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+  // L92: caps are enforced on READ as well as on write. A tampered
+  // local file or an oversized cloud record (e.g. written by the app)
+  // used to flow uncapped into the model prompt until the next
+  // recordChatTurn re-capped it. Stored order is newest-first (the
+  // write path prepends), so slice(0, MAX) keeps the newest entries.
   return {
     conversationId: typeof d.conversationId === 'string' ? d.conversationId : conversationId,
     summary: str(d.summary),
@@ -108,6 +136,7 @@ function toPerChatMemory(conversationId: string, data: unknown): PerChatMemory |
       ? (d.decisions as Array<Record<string, unknown>>)
           .filter((x) => typeof x.text === 'string')
           .map((x) => ({ text: String(x.text), createdAtMs: num(x.createdAtMs) }))
+          .slice(0, MAX_DECISIONS)
       : [],
     workDone: Array.isArray(d.workDone)
       ? (d.workDone as Array<Record<string, unknown>>)
@@ -120,13 +149,66 @@ function toPerChatMemory(conversationId: string, data: unknown): PerChatMemory |
             outcome: typeof x.outcome === 'string' ? x.outcome : undefined,
             createdAtMs: num(x.createdAtMs),
           }))
+          .slice(0, MAX_WORK_DONE)
       : [],
-    openItems: strArr(d.openItems),
+    openItems: strArr(d.openItems).slice(0, MAX_OPEN_ITEMS),
     summarizedUpToMs: num(d.summarizedUpToMs),
     summarizedTurnCount: num(d.summarizedTurnCount),
     updatedAtMs: num(d.updatedAtMs),
     schemaVersion: 1,
+    pairing: typeof d.pairing === 'string' ? d.pairing : undefined,
   };
+}
+
+/**
+ * M80 — the ownership gate every load/record/save runs through. The
+ * caller key defaults to 'legacy' (pre-Feature-B owner / Bearer app
+ * clients); a session owned by another pairing is refused, failing
+ * closed (false). Unclaimed sessions are first-use-claimed for the
+ * caller, exactly like the routes do — so an internal caller that
+ * forgets the route check still cannot read or overwrite another
+ * pairing's memory. Never throws.
+ */
+function assertPerChatAccess(conversationId: string, ownerKey?: string): boolean {
+  try {
+    return ensureSessionAccess(conversationId, ownerKey || 'legacy');
+  } catch {
+    return false;
+  }
+}
+
+/** True when the caller may see a stored record: its pairing stamp (or
+ * 'legacy' when unstamped — pre-stamp records are the owner's) must
+ * match the caller under the session-ownership rule (M80). */
+function pairingAllows(record: PerChatMemory, ownerKey?: string): boolean {
+  const caller = ownerKey || 'legacy';
+  return ownerMatches(record.pairing || 'legacy', caller);
+}
+
+// ---------------------------------------------------------------------------
+// M81 — per-conversation serialisation. Two concurrent recordChatTurn
+// calls for one chat used to load the same base record, append different
+// entries, and the second save silently overwrote the first's entries
+// (the updatedAtMs guard only rejects strictly-stale saves, and both
+// saves were newer than the base). Turns for one conversation now run
+// load → modify → save one at a time, chained per conversation id. The
+// chain tail never rejects, so a failed turn cannot poison later ones.
+// ---------------------------------------------------------------------------
+const perChatQueues = new Map<string, Promise<unknown>>();
+
+function withPerChatLock<T>(conversationId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = perChatQueues.get(conversationId) ?? Promise.resolve();
+  const task = prev.then(() => fn());
+  const tail = task.then(
+    () => undefined,
+    () => undefined,
+  );
+  perChatQueues.set(conversationId, tail);
+  const cleanup = (): void => {
+    if (perChatQueues.get(conversationId) === tail) perChatQueues.delete(conversationId);
+  };
+  task.then(cleanup, cleanup);
+  return task;
 }
 
 /** Drop undefined values — Firestore rejects undefined field values. */
@@ -196,16 +278,19 @@ async function writeCloudMemory(memory: PerChatMemory): Promise<void> {
     const current = await readCloudMemory(memory.conversationId);
     // Last-writer-wins: never blind-overwrite from a stale read.
     if (current && current.updatedAtMs >= memory.updatedAtMs) return;
+    // L92: cap before set, like the read path — an oversized record
+    // must never land in the cloud uncapped either.
     const data: Record<string, unknown> = {
       conversationId: memory.conversationId,
       summary: memory.summary,
-      decisions: memory.decisions,
-      workDone: memory.workDone.map((w) => clean({ ...w })),
-      openItems: memory.openItems,
+      decisions: memory.decisions.slice(0, MAX_DECISIONS),
+      workDone: memory.workDone.slice(0, MAX_WORK_DONE).map((w) => clean({ ...w })),
+      openItems: memory.openItems.slice(0, MAX_OPEN_ITEMS),
       summarizedUpToMs: memory.summarizedUpToMs,
       summarizedTurnCount: memory.summarizedTurnCount,
       updatedAtMs: memory.updatedAtMs,
       schemaVersion: 1,
+      pairing: memory.pairing,
     };
     await ref.set(clean(data), { merge: true });
   } catch {
@@ -216,15 +301,21 @@ async function writeCloudMemory(memory: PerChatMemory): Promise<void> {
 /**
  * Save a memory record to both stores, each guarded by the updatedAtMs
  * rule (a store is written only when the incoming record is strictly
- * newer than what that store already holds). Never throws.
+ * newer than what that store already holds). M80: the caller must own
+ * the conversation — a foreign id is refused (no write anywhere) and
+ * the record is stamped with the caller's pairing before it is stored.
+ * Never throws.
  */
-export async function savePerChatMemory(memory: PerChatMemory): Promise<void> {
+export async function savePerChatMemory(memory: PerChatMemory, ownerKey?: string): Promise<void> {
   try {
-    const local = await readLocalMemory(memory.conversationId);
-    if (!local || memory.updatedAtMs > local.updatedAtMs) {
-      await writeLocalMemory(memory);
+    const owner = ownerKey || 'legacy';
+    if (!assertPerChatAccess(memory.conversationId, owner)) return;
+    const stamped: PerChatMemory = { ...memory, pairing: owner };
+    const local = await readLocalMemory(stamped.conversationId);
+    if (!local || stamped.updatedAtMs > local.updatedAtMs) {
+      await writeLocalMemory(stamped);
     }
-    await writeCloudMemory(memory);
+    await writeCloudMemory(stamped);
   } catch {
     // best-effort — never throws
   }
@@ -237,14 +328,30 @@ export async function savePerChatMemory(memory: PerChatMemory): Promise<void> {
  * Cloud first when enabled, else local. When cloud is enabled and the
  * local copy is strictly newer, the local copy wins (and is pushed up
  * best-effort). Returns null when there is no record anywhere.
+ *
+ * M80: the caller must own the conversation (failing closed — a foreign
+ * id returns null), and a stored record whose pairing stamp does not
+ * match the caller is ignored in both stores. L97: on an exact
+ * updatedAtMs tie the LOCAL record wins — the same tie rule as
+ * durableMemory.mergeByUpdatedAtMs ("strictly newer replaces, tie
+ * keeps local"), so a tie can never flip a record depending on which
+ * module merged it.
  */
-export async function loadPerChatMemory(conversationId: string): Promise<PerChatMemory | null> {
+export async function loadPerChatMemory(
+  conversationId: string,
+  ownerKey?: string,
+): Promise<PerChatMemory | null> {
   try {
     if (!conversationId) return null;
-    const [cloud, local] = await Promise.all([
+    const owner = ownerKey || 'legacy';
+    if (!assertPerChatAccess(conversationId, owner)) return null;
+    const [cloudRaw, localRaw] = await Promise.all([
       readCloudMemory(conversationId),
       readLocalMemory(conversationId),
     ]);
+    // A record stamped for another pairing is not the caller's record.
+    const cloud = cloudRaw && pairingAllows(cloudRaw, owner) ? cloudRaw : null;
+    const local = localRaw && pairingAllows(localRaw, owner) ? localRaw : null;
     if (cloud && local) {
       if (local.updatedAtMs > cloud.updatedAtMs) {
         // Local is newer — push it up (best-effort) and return it.
@@ -253,8 +360,10 @@ export async function loadPerChatMemory(conversationId: string): Promise<PerChat
       }
       if (cloud.updatedAtMs > local.updatedAtMs) {
         await writeLocalMemory(cloud).catch(() => {});
+        return cloud;
       }
-      return cloud.updatedAtMs >= local.updatedAtMs ? cloud : local;
+      // Tie — local wins (L97); nothing is overwritten either way.
+      return local;
     }
     if (cloud) {
       await writeLocalMemory(cloud).catch(() => {});
@@ -322,6 +431,33 @@ function parseLocalChatMessages(raw: string): LocalChatMessage[] | null {
   return msgs.filter((m): m is LocalChatMessage => Boolean(m) && typeof m === 'object');
 }
 
+/** L96: the StoredChat rolling summary (historyWindow.ts) for one
+ * conversation — its text, how many stored messages it covers
+ * (summaryUpTo), and the stored messages themselves. Null when the
+ * chat file is absent or unparsable. */
+async function readStoredChatSummary(
+  conversationId: string,
+): Promise<{ summary: string; summaryUpTo: number; messages: LocalChatMessage[] } | null> {
+  try {
+    const raw = await fs.readFile(
+      path.join(CHATS_DIR, `${safeConversationId(conversationId)}.json`),
+      'utf-8',
+    );
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    const obj = parsed as { summary?: unknown; summaryUpTo?: unknown };
+    const msgs = parseLocalChatMessages(raw);
+    if (!msgs) return null;
+    return {
+      summary: typeof obj.summary === 'string' ? obj.summary : '',
+      summaryUpTo: typeof obj.summaryUpTo === 'number' ? obj.summaryUpTo : 0,
+      messages: msgs,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /** Turns in the local chat file (data/chats/<id>.json), counted as
  * user+assistant message pairs. 0 when the file is absent. */
 export async function countLocalChatTurns(conversationId: string): Promise<number> {
@@ -371,6 +507,14 @@ async function defaultSummarizer(prompt: string): Promise<string> {
  * Rewrite the summary with the cheapest model when it lags. Returns the
  * (possibly updated) memory; on any model failure the old summary is kept.
  * Never throws.
+ *
+ * L96 — one summary, not two: the rolling summary in the StoredChat
+ * file (historyWindow.ts) is the canonical prompt-visible summary (fed
+ * to the model as the summary turn). This per-chat summary mirrors it
+ * whenever it already covers the same turns, instead of spending a
+ * second model call to rewrite the same turns into a second, drifting
+ * text. Only when the StoredChat summary does not cover the turns does
+ * the cheap model rewrite run.
  */
 export async function refreshSummary(
   memory: PerChatMemory,
@@ -379,6 +523,23 @@ export async function refreshSummary(
 ): Promise<PerChatMemory> {
   try {
     if (!shouldRefreshSummary(memory, totalTurns)) return memory;
+    // L96: reuse the StoredChat rolling summary when it already covers
+    // these turns — no second model call, no drift between the two.
+    const stored = await readStoredChatSummary(memory.conversationId);
+    if (stored && stored.summary.trim()) {
+      const covered = stored.messages.slice(0, Math.min(stored.summaryUpTo, stored.messages.length));
+      const coveredTurns = covered.filter((m) => m.role === 'user').length;
+      if (coveredTurns >= totalTurns && covered.length > 0) {
+        const now = Date.now();
+        return {
+          ...memory,
+          summary: stored.summary.trim(),
+          summarizedUpToMs: Math.max(covered[covered.length - 1].at || 0, memory.summarizedUpToMs),
+          summarizedTurnCount: coveredTurns,
+          updatedAtMs: Math.max(now, memory.updatedAtMs + 1),
+        };
+      }
+    }
     const turns =
       opts?.newTurnsText ??
       (await newTurnsText(memory.conversationId, memory.summarizedUpToMs));
@@ -408,16 +569,37 @@ export async function refreshSummary(
  * tools, no decisions) nothing is appended — only a due summary refresh
  * may run. Never throws; returns the resulting memory (or null when
  * nothing was recorded).
+ *
+ * M80: the caller's ownerKey (opts.ownerKey, 'legacy' when omitted)
+ * must own the conversation — a foreign id records nothing (null).
+ * M81: turns for one conversation are serialised per conversation id
+ * (load → modify → save runs one at a time), so concurrent turns can
+ * no longer silently drop each other's entries.
  */
 export async function recordChatTurn(
   conversationId: string,
   turn: ChatTurn,
-  opts?: { totalTurns?: number; summarizer?: Summarizer },
+  opts?: RecordChatTurnOptions,
 ): Promise<PerChatMemory | null> {
   try {
     if (!conversationId) return null;
+    const owner = opts?.ownerKey || 'legacy';
+    if (!assertPerChatAccess(conversationId, owner)) return null;
+    return await withPerChatLock(conversationId, () => recordChatTurnLocked(conversationId, turn, opts, owner));
+  } catch {
+    return null;
+  }
+}
+
+async function recordChatTurnLocked(
+  conversationId: string,
+  turn: ChatTurn,
+  opts: RecordChatTurnOptions | undefined,
+  owner: string,
+): Promise<PerChatMemory | null> {
+  try {
     const now = Date.now();
-    const current = (await loadPerChatMemory(conversationId)) ?? emptyMemory(conversationId);
+    const current = (await loadPerChatMemory(conversationId, owner)) ?? emptyMemory(conversationId);
     const tools = (turn.toolsUsed || []).map((t) => t.trim()).filter(Boolean);
     const files = (turn.filesChanged || []).map((f) => f.trim()).filter(Boolean);
     const decisions = (turn.decisions || []).map((d) => d.trim()).filter(Boolean);
@@ -470,7 +652,7 @@ export async function recordChatTurn(
       newTurnsText: turnsText,
     });
     if (!hasWork && refreshed === next) return null; // nothing recorded
-    await savePerChatMemory(refreshed);
+    await savePerChatMemory(refreshed, owner);
     return refreshed;
   } catch {
     return null;

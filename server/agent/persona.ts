@@ -90,6 +90,9 @@ interface IdentityDocShape {
 interface DurableMemoryModule {
   isCloudEnabled(): boolean;
   readIdentityDoc(): Promise<IdentityDocShape | null>;
+  /** Raw doc (un-normalised) when the module offers it — M79: presence
+   * of a field must be distinguishable from an explicitly blank value. */
+  readIdentityDocRaw?(): Promise<Record<string, unknown> | null>;
   writeIdentityDoc(patch: Partial<IdentityDocShape> & { updatedAtMs: number }): Promise<void>;
 }
 
@@ -286,16 +289,24 @@ function extractCloudFacts(doc: IdentityDocShape): string[] {
     .map((f) => f.text.trim()); // No per-fact truncation (see readLocalFacts).
 }
 
-/** Merge one field: the winner's value when non-blank, else the loser's. */
-function pickField(winner: string, loser: string): string {
-  return winner.trim() ? winner : loser;
+/** Merge one text field (M79): when the cloud wins, the cloud value is
+ * used VERBATIM — an empty string is an intentional clear, not a missing
+ * value. Only when the cloud field is absent (or not a string at all)
+ * does the local value survive. The old pickField fell back on blank,
+ * so clearing memoryText/characterText/identityText in the app was
+ * silently resurrected by the stale local value on the next load (and
+ * the resurrected text was then pushed back to the cloud). */
+function pickText(winner: unknown, loser: string): string {
+  return typeof winner === 'string' ? winner : loser;
 }
 
 /** Load the effective snapshot + where it effectively came from.
- * Last-writer-wins by updatedAtMs (design doc): the newer side's fields
- * win, blanks in the winner fall back to the other side. A cloud win is
- * written back to the local file so the mirror stays current. Never
- * throws — on any failure returns the local snapshot with source 'local'. */
+ * Last-writer-wins by updatedAtMs (design doc): when the cloud doc is
+ * newer its fields win VERBATIM (M79 — blank = intentionally cleared);
+ * only fields the cloud doc does not carry at all fall back to local.
+ * A cloud win is written back to the local file so the mirror stays
+ * current. Never throws — on any failure returns the local snapshot
+ * with source 'local'. */
 export async function loadPersonaWithSource(ownerKey = 'legacy'): Promise<{ snapshot: Snapshot; source: PersonaSource }> {
   const local = await readLocalPersona(ownerKey);
   // Facts are always re-read fresh from the caller's own memory file
@@ -316,9 +327,15 @@ export async function loadPersonaWithSource(ownerKey = 'legacy'): Promise<{ snap
     durable = null;
   }
   if (!durable) return { snapshot: local, source: 'local' };
-  let doc: IdentityDocShape | null = null;
+  let doc: IdentityDocShape | Record<string, unknown> | null = null;
   try {
-    doc = await durable.readIdentityDoc();
+    // Prefer the raw doc when offered: it preserves absent-vs-blank
+    // (M79). The typed doc normalises a missing field to '', which
+    // would look like an intentional clear.
+    doc =
+      typeof durable.readIdentityDocRaw === 'function'
+        ? await durable.readIdentityDocRaw()
+        : await durable.readIdentityDoc();
   } catch {
     doc = null;
   }
@@ -328,15 +345,18 @@ export async function loadPersonaWithSource(ownerKey = 'legacy'): Promise<{ snap
   const cloudWins = cloudUpdatedAtMs > local.updatedAtMs;
   if (!cloudWins) return { snapshot: local, source: 'local' };
 
-  const cloudFacts = extractCloudFacts(doc);
+  const cloudFacts = extractCloudFacts(doc as IdentityDocShape);
+  // userFacts: present (even empty) wins verbatim; absent falls back
+  // to the local facts — same M79 rule as the text fields.
   const merged: Snapshot = {
-    assistantName: pickField(cleanName(doc.assistantName ?? ''), local.assistantName),
+    assistantName:
+      typeof doc.assistantName === 'string' ? cleanName(doc.assistantName) : local.assistantName,
     personality: isPersonality(doc.personality) ? doc.personality : local.personality,
-    memoryText: pickField(typeof doc.memoryText === 'string' ? doc.memoryText : '', local.memoryText),
-    characterText: pickField(typeof doc.characterText === 'string' ? doc.characterText : '', local.characterText),
-    identityText: pickField(typeof doc.identityText === 'string' ? doc.identityText : '', local.identityText),
+    memoryText: pickText(doc.memoryText, local.memoryText),
+    characterText: pickText(doc.characterText, local.characterText),
+    identityText: pickText(doc.identityText, local.identityText),
     updatedAtMs: cloudUpdatedAtMs,
-    facts: cloudFacts.length > 0 ? cloudFacts : local.facts,
+    facts: Array.isArray((doc as IdentityDocShape).userFacts) ? cloudFacts : local.facts,
   };
   // Mirror the cloud win locally (best-effort; a failure here changes
   // nothing — the next load re-reads the cloud doc).
