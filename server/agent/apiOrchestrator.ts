@@ -1562,8 +1562,6 @@ export async function testApiKey(
     }
 
     if (['openrouter', 'groq', 'cerebras', 'mistral', 'grok', 'custom', 'freellmapi'].includes(provider)) {
-
-    if (['openrouter', 'groq', 'cerebras', 'mistral', 'grok', 'custom', 'freellmapi'].includes(provider)) {
       const targetModel = normalizeModelName(provider, model);
       const endpoint = getOpenAICompatibleEndpoint(provider, baseUrl);
       const extraHeaders: Record<string, string> = provider === 'openrouter'
