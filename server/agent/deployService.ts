@@ -678,6 +678,14 @@ export function startDeploy(opts: {
   };
   jobs.set(job.id, job);
   if (guardKey) inFlightDeploys.set(guardKey, job.id);
+  // R4 MEMORY F-09: any eviction of a job must also drop its in-flight
+  // guard entry — the old code left the guard pointing at the deleted
+  // id until a later deploy for the same project cleaned it lazily.
+  const dropGuardsForJob = (evictedId: string): void => {
+    for (const [guard, guardJobId] of [...inFlightDeploys]) {
+      if (guardJobId === evictedId) inFlightDeploys.delete(guard);
+    }
+  };
   // The 50-job cap evicts only TERMINAL jobs — the old code deleted the
   // oldest entry whatever its stage, so a long deploy's job record could
   // vanish mid-poll and the UI lost track of it. When every job is
@@ -685,7 +693,10 @@ export function startDeploy(opts: {
   if (jobs.size > 50) {
     for (const [id, j] of jobs) {
       if (jobs.size <= 50) break;
-      if (TERMINAL_DEPLOY_STAGES.has(j.stage)) jobs.delete(id);
+      if (TERMINAL_DEPLOY_STAGES.has(j.stage)) {
+        dropGuardsForJob(id);
+        jobs.delete(id);
+      }
     }
   }
   // R2 MEMORY F10: when every job is in-flight the loop above evicts
@@ -696,13 +707,7 @@ export function startDeploy(opts: {
   while (jobs.size > 50) {
     const oldest = jobs.keys().next().value;
     if (oldest === undefined || oldest === job.id) break;
-    // R4 MEMORY F-09: an evicted job's in-flight guard entry used to
-    // keep pointing at the deleted id until a later deploy for the same
-    // project cleaned it lazily. Drop the guard now, so the next deploy
-    // for that project is not blocked by a stale pointer.
-    for (const [guard, guardJobId] of [...inFlightDeploys]) {
-      if (guardJobId === oldest) inFlightDeploys.delete(guard);
-    }
+    dropGuardsForJob(oldest);
     jobs.delete(oldest);
   }
 
