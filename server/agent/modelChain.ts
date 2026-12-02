@@ -44,6 +44,7 @@
 //  - Honest degradation: the tier of the model that answers is compared with
 //    the tier the turn started at; a drop is surfaced to the UI, never hidden.
 import fs from 'fs/promises';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'path';
 
 export type TaskKind = 'coding' | 'planning' | 'chat';
@@ -271,6 +272,12 @@ export function limitLabel(kind: RateLimitKind, retryInSec?: number): string {
 function dailyCap(id: string): number {
   // Gemini: NO assumed cap — limits are per-project, unpublished for
   // Hydrogen, and observed via 429s (see recordModelFailure).
+  // A20 (M90): this is deliberately a DIFFERENT layer from the
+  // pre-send gate in keyState.ts, where Gemini has an explicit safe
+  // default of 500/day (GEMINI_DAILY_BUDGET env, default 500) that
+  // drops a key from selection BEFORE it sends. The chain stays
+  // observed-only so a gate default never silently shrinks the chain;
+  // the gate's drops are surfaced in the Keys tab (routerKeyStatus).
   // Caps follow the PROVIDER (R1 F-07), not the id string: a
   // 'google/gemma-4-31b-it:free' id is OpenRouter (50/day), and
   // 'openai/gpt-oss-120b' is Groq (1,000/day) — string tests on the id
@@ -402,6 +409,95 @@ let openRouterPoolDay = { dayKey: '', count: 0 };
 
 function todayKey(): string {
   return new Date().toISOString().slice(0, 10);
+}
+
+// ---------------------------------------------------------------------------
+// A20 (M89): the OpenRouter shared-pool (50/day) counter, PERSISTED.
+// It used to live only in memory and was incremented once per KEY
+// ATTEMPT inside the route loop — a restart reset it to 0 while
+// OpenRouter still counted the day's usage (gate passed, provider
+// 429'd), and one model tried across 8 keys burned 8 of the 50 for
+// attempts that may never have reached the provider. Now it is a
+// Pacific-day-keyed file (data/openrouter-pool-day.json, same day-bucket
+// pattern as keyState.ts) and increments once per SERVED request — on
+// success, or on any provider HTTP response (see
+// noteOpenRouterServedRequest, called from recordModelSuccess /
+// recordModelFailure) — never per attempt, never on a transport error
+// or a client-side timeout (no provider response happened).
+// ---------------------------------------------------------------------------
+const OPENROUTER_POOL_FILE = path.join(process.cwd(), 'data', 'openrouter-pool-day.json');
+
+/** Pacific-day string 'YYYY-MM-DD' in America/Los_Angeles (local copy
+ * of keyState.ts's pacificDayString — this file must not import
+ * keyState, which imports from here). */
+function pacificDayStringLocal(nowMs = Date.now()): string {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Los_Angeles',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date(nowMs));
+  const get = (t: string) => parts.find((x) => x.type === t)?.value || '';
+  return `${get('year')}-${get('month')}-${get('day')}`;
+}
+
+let openRouterPoolLoaded = false;
+
+function loadOpenRouterPoolDay(): void {
+  if (openRouterPoolLoaded) return;
+  openRouterPoolLoaded = true;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(OPENROUTER_POOL_FILE, 'utf-8'));
+    if (isRecord(parsed) && typeof parsed.day === 'string' && typeof parsed.count === 'number') {
+      openRouterPoolDay = { dayKey: parsed.day, count: parsed.count };
+    }
+  } catch { /* no pool file yet — start at 0 */ }
+}
+
+function saveOpenRouterPoolDay(): void {
+  try {
+    mkdirSync(path.dirname(OPENROUTER_POOL_FILE), { recursive: true });
+    writeFileSync(OPENROUTER_POOL_FILE, JSON.stringify({ day: openRouterPoolDay.dayKey, count: openRouterPoolDay.count }), 'utf-8');
+  } catch (e: unknown) {
+    console.error('[model-chain] Failed to persist OpenRouter pool day:', e);
+  }
+}
+
+/** Count one served OpenRouter request against the shared 50/day pool.
+ * Call only when the provider actually answered (success or an HTTP
+ * error response). A new Pacific day resets the count to 0. */
+export function noteOpenRouterServedRequest(): void {
+  loadOpenRouterPoolDay();
+  const today = pacificDayStringLocal();
+  if (openRouterPoolDay.dayKey !== today) openRouterPoolDay = { dayKey: today, count: 0 };
+  openRouterPoolDay.count++;
+  saveOpenRouterPoolDay();
+}
+
+/** Test-only: today's persisted OpenRouter pool count (0 when the
+ * stored day is not today). */
+export function openRouterPoolCountForTests(): number {
+  loadOpenRouterPoolDay();
+  return openRouterPoolDay.dayKey === pacificDayStringLocal() ? openRouterPoolDay.count : 0;
+}
+
+/** Test-only: drop the in-memory pool cache (and the count) so the
+ * next call re-reads data/openrouter-pool-day.json from disk — the
+ * proof harness uses this to simulate a restart. */
+export function resetOpenRouterPoolDayForTests(): void {
+  openRouterPoolDay = { dayKey: '', count: 0 };
+  openRouterPoolLoaded = false;
+}
+
+/** True when the persisted OpenRouter shared pool is exhausted for
+ * the current Pacific day. */
+function openRouterPoolExhausted(): boolean {
+  loadOpenRouterPoolDay();
+  return openRouterPoolDay.dayKey === pacificDayStringLocal() && openRouterPoolDay.count >= 50;
+}
+
+function isOpenRouterModel(id: string): boolean {
+  return providerOf(id) === 'openrouter' || id.endsWith(':free');
 }
 
 function getUsage(id: string): ModelUsage {
@@ -901,11 +997,10 @@ export function noteModelAttempt(model: string, keyId?: string): void {
   pruneMinuteStamps(u, now);
   u.minuteStamps.push(now);
   u.dayCount++;
-  if (providerOf(model) === 'openrouter' || model.endsWith(':free')) {
-    const day = todayKey();
-    if (openRouterPoolDay.dayKey !== day) openRouterPoolDay = { dayKey: day, count: 0 };
-    openRouterPoolDay.count++;
-  }
+  // A20 (M89): the OpenRouter pool counter is NOT bumped here — an
+  // attempt is not a served request. It moves on success / provider
+  // response (noteOpenRouterServedRequest via recordModelSuccess /
+  // recordModelFailure).
   // Per-key rotation is tracked by the orchestrator's key pool; keep keyId in signature for callers.
   if (keyId === '__never__') u.dayCount += 0;
 }
@@ -914,11 +1009,19 @@ export function recordModelSuccess(model: string): void {
   const u = getUsage(model);
   u.cooldownUntil = 0;
   u.lastError = undefined;
+  // A20 (M89): one served request against the shared OpenRouter pool.
+  if (isOpenRouterModel(model)) noteOpenRouterServedRequest();
 }
 
 export function recordModelFailure(model: string, status?: number, retryAfter?: string | null, message?: string | null): void {
   const u = getUsage(model);
   const now = Date.now();
+  // A20 (M89): a real provider HTTP response counts as one served
+  // OpenRouter request even when it is an error (429/5xx/404 — the
+  // provider received and counted it). A client-side timeout (408) or
+  // a transport failure (no status) never reached the provider, so it
+  // does not count.
+  if (isOpenRouterModel(model) && status !== undefined && status !== 408) noteOpenRouterServedRequest();
   if (status === 429) {
     const ra = parseRetryAfter(retryAfter);
     const kind = classifyRateLimit(status, message ?? u.lastError);
@@ -967,8 +1070,8 @@ function isHealthy(id: string): boolean {
   pruneMinuteStamps(u, Date.now());
   if (u.minuteStamps.length >= rpmCap(id)) return false;
   if (u.dayCount >= dailyCap(id)) return false;
-  if ((providerOf(id) === 'openrouter' || id.endsWith(':free')) && openRouterPoolDay.dayKey === todayKey() && openRouterPoolDay.count >= 50) {
-    return false; // OpenRouter free 50/day shared pool exhausted
+  if (isOpenRouterModel(id) && openRouterPoolExhausted()) {
+    return false; // OpenRouter free 50/day shared pool exhausted (persisted)
   }
   return true;
 }
