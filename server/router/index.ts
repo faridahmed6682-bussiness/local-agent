@@ -108,6 +108,10 @@ export function routerUsageModelCountForTests(): number {
 export function recordRouterUsageForTests(model: string, promptTokens: number, completionTokens: number, keyPrefix?: string): void {
   recordUsage(model, promptTokens, completionTokens, keyPrefix);
 }
+/** Test-only: how many key entries the usage map currently holds. */
+export function routerUsageKeyCountForTests(): number {
+  return usageByKey.size;
+}
 /** Test-only: snapshot of the usage map's keys + the unknown bucket. */
 export function routerUsageSnapshotForTests(): { models: string[]; unknownRequests: number } {
   return {
