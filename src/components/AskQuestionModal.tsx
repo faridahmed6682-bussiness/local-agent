@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { HelpCircle, Check, SkipForward, Send, X } from 'lucide-react';
 import { cn } from '../lib/utils';
+import { useModalKeyboard } from '../lib/useModalKeyboard';
 
 export interface AskQuestionItem {
   question: string;
@@ -44,6 +45,13 @@ export const AskQuestionModal: React.FC<AskQuestionModalProps> = ({
     }
   }, [pendingQuestion]);
 
+  // R3 S05 F2: Escape-to-close (skips with defaults) + focus trap +
+  // focus into the dialog on open + focus return on close, like the
+  // other dialogs. There is no single trigger button — the agent asks —
+  // so focus returns to whatever had focus when the question arrived
+  // (the chat input), and no fallback selector is needed.
+  const { dialogRef } = useModalKeyboard(pendingQuestion !== null, onSkip);
+
   if (!pendingQuestion) return null;
 
   const toggleOption = (qIndex: number, option: string, isMulti?: boolean) => {
@@ -77,7 +85,7 @@ export const AskQuestionModal: React.FC<AskQuestionModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-      <div className="w-full max-w-xl bg-[#18191d] border border-slate-700/80 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
+      <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={-1} className="w-full max-w-xl bg-[#18191d] border border-slate-700/80 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
         <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between bg-[#1c1d22]">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-xl bg-indigo-500/20 border border-indigo-500/30 flex items-center justify-center text-indigo-400">
@@ -90,10 +98,12 @@ export const AskQuestionModal: React.FC<AskQuestionModalProps> = ({
           </div>
           <button
             type="button"
+            data-modal-autofocus
             onClick={onSkip}
             disabled={isSubmitting}
             className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
             title="Skip with defaults"
+            aria-label="Skip with defaults"
           >
             <X className="w-4 h-4" />
           </button>

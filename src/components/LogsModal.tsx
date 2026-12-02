@@ -7,6 +7,7 @@ import {
   Key, 
   AlertTriangle 
 } from 'lucide-react';
+import { useModalKeyboard } from '../lib/useModalKeyboard';
 
 interface LogsModalProps {
   isOpen: boolean;
@@ -127,6 +128,14 @@ export const LogsModal: React.FC<LogsModalProps> = ({ isOpen, onClose, onOpenSec
     }
   }, [isOpen]);
 
+  // R3 S05 F2: Escape-to-close + focus trap + focus into the dialog on
+  // open + focus return on close, like the other dialogs. The CoderView
+  // trigger lives inside the phone More menu, so on close focus returns
+  // to the More button when the trigger is hidden by then.
+  const { dialogRef } = useModalKeyboard(isOpen, onClose, {
+    fallbackFocusSelector: '[aria-label="More actions"]',
+  });
+
   if (!isOpen) return null;
 
   const filteredLogs = logs.filter(log => {
@@ -149,7 +158,7 @@ export const LogsModal: React.FC<LogsModalProps> = ({ isOpen, onClose, onOpenSec
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in">
-      <div className="w-full max-w-2xl bg-[#0b1329] border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
+      <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={-1} className="w-full max-w-2xl bg-[#0b1329] border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
@@ -178,7 +187,9 @@ export const LogsModal: React.FC<LogsModalProps> = ({ isOpen, onClose, onOpenSec
               <Trash2 className="w-4 h-4" />
             </button>
             <button 
+              data-modal-autofocus
               onClick={onClose}
+              aria-label="Close logs"
               className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors"
             >
               <X className="w-4 h-4" />

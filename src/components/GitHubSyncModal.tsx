@@ -89,7 +89,13 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({ isOpen, onClos
   // return on close. R2 S05 M-C: scroll containment on short viewports
   // (Secrets/Dashboard pattern) — this dialog is tall enough to clip
   // its bottom actions on a 360x640 phone.
-  const { dialogRef } = useModalKeyboard(isOpen, onClose);
+  // R3 S05 F3: opened from a Settings row, which unmounts with Settings
+  // in the same commit — so on close focus returns to the header
+  // Settings button that started the chain, not to <body>.
+  // R3 S05 F4: backdrop-click close, like the four header modals.
+  const { dialogRef } = useModalKeyboard(isOpen, onClose, {
+    fallbackFocusSelector: '[aria-label="Settings (সেটিংস: এপিআই সিক্রেটস ও গিটহাব)"]',
+  });
 
   if (!isOpen) return null;
 
@@ -161,8 +167,8 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({ isOpen, onClos
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in overflow-y-auto">
-      <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={-1} className="w-full max-w-lg bg-[#0b1329] border border-slate-800 rounded-2xl shadow-2xl overflow-y-auto max-h-[90vh] my-auto flex flex-col">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in overflow-y-auto" onClick={onClose}>
+      <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={-1} onClick={(e) => { e.stopPropagation(); }} className="w-full max-w-lg bg-[#0b1329] border border-slate-800 rounded-2xl shadow-2xl overflow-y-auto max-h-[90vh] my-auto flex flex-col">
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-2.5">

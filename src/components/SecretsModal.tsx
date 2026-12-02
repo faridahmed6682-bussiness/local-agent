@@ -15,6 +15,7 @@ import {
   ShieldCheck
 } from 'lucide-react';
 import { ApiProviderId, KeyConfig } from '../types/secrets';
+import { useModalKeyboard } from '../lib/useModalKeyboard';
 import {
   PROVIDER_CATALOG,
   ModelPreset,
@@ -302,6 +303,20 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
     }
   }, [isOpen]);
 
+  // R3 S05 F2: Escape-to-close + focus trap + focus into the dialog on
+  // open + focus return on close, like the other seven dialogs.
+  // R3 S05 F3: two open paths, so two fallbacks, tried in order — the
+  // header Settings button when chained open from inside Settings
+  // (that row button unmounts with Settings in the same commit), else
+  // the phone More button when opened from the CoderView key-pool
+  // button, which lives inside the More menu below sm.
+  const { dialogRef } = useModalKeyboard(isOpen, onClose, {
+    fallbackFocusSelector: [
+      '[aria-label="Settings (সেটিংস: এপিআই সিক্রেটস ও গিটহাব)"]',
+      '[aria-label="More actions"]',
+    ],
+  });
+
   if (!isOpen) return null;
 
   const activePreset = getProviderPreset(newProvider);
@@ -463,7 +478,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in">
-      <div className="w-full max-w-2xl bg-[#0b1329] border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+      <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={-1} className="w-full max-w-2xl bg-[#0b1329] border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
@@ -478,7 +493,9 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
             </div>
           </div>
           <button
+            data-modal-autofocus
             onClick={onClose}
+            aria-label="Close API keys"
             className="w-8 h-8 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 flex items-center justify-center transition-colors cursor-pointer"
           >
             <X className="w-4 h-4" />

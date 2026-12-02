@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { DesignTools } from './DesignTools';
+import { useModalKeyboard } from '../lib/useModalKeyboard';
 
 interface ToolsModalProps {
   isOpen: boolean;
@@ -156,6 +157,12 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
     void loadSkills();
     return () => { cancelled = true; };
   }, [isOpen]);
+
+  // R3 S05 F2: Escape-to-close + focus trap + focus into the dialog on
+  // open + focus return on close, like the other dialogs. The trigger
+  // is the input-row tools button, which stays visible, so no fallback
+  // selector is needed.
+  const { dialogRef } = useModalKeyboard(isOpen, onClose);
 
   if (!isOpen) return null;
 
@@ -498,7 +505,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in">
-      <div className="w-full max-w-4xl bg-[#0b1329] border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
+      <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={-1} className="w-full max-w-4xl bg-[#0b1329] border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
@@ -513,7 +520,9 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
             </div>
           </div>
           <button 
+            data-modal-autofocus
             onClick={onClose}
+            aria-label="Close tools"
             className="w-8 h-8 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 flex items-center justify-center transition-colors"
           >
             <X className="w-4 h-4" />
