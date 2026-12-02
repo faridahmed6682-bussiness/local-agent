@@ -5,7 +5,7 @@ import path from "path";
 import { serverTools, executeServerTool, isRecord, strField, CORE_TOOL_NAMES, filterCoreTools, type ToolExecutionContext } from "./geminiService.ts";
 import { matchSkillsForPrompt } from "./skillsRegistry.ts";
 import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage, type SystemInstructionOptions } from "./websiteDeployer.ts";
-import { routeTurnModel, turnReasoningEffort, classifyTask, pickPlanningEffort, planningChain, cheapChain, codingChain, chatOnce, chatChain, type PlanningEffort } from "./llmClient.ts";
+import { routeTurnModel, turnReasoningEffort, classifyTask, modeTurnTask, pickPlanningEffort, planningChain, cheapChain, codingChain, chatOnce, chatChain, type PlanningEffort } from "./llmClient.ts";
 import { getRouterApiKey, isRouterKeyVisibleTo, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE } from "../router/keys.ts";
 import { decideIntent, getCasualSystem, TASK_VERBS, isMidTaskConfirmation } from "./intentGate.ts";
 import { loadPerChatMemory, buildPerChatMemoryBlock, recordChatTurn } from "./perChatMemory.ts";
@@ -3104,8 +3104,10 @@ export async function streamOpenAICompatible(
 
   // Quality-ordered failover state: the turn's task class, the tier it
   // started at, and whether a tier drop has already been surfaced.
-  const classified = classifyTask(rawUserPrompt);
-  const turnTask: TaskKind = classified === 'reasoning' ? 'planning' : classified;
+  // Mode-driven (2026-12-02): the chat mode decides the task, so a
+  // general-mode turn's failover stays in the cheap tier instead of
+  // falling back to Hydrogen on a text misclassification.
+  const turnTask: TaskKind = modeTurnTask(mode, rawUserPrompt);
   const startModel = targetModel;
   let degradationNoted = false;
 
@@ -5447,15 +5449,16 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   const gemini429ByModel = new Map<string, Set<string>>();
   const geminiKeyIds = new Set(activePool.filter((k) => k.provider === 'gemini').map((k) => k.id));
 
-  // The task this turn is really doing, derived from the user's own
-  // message — the same derivation the router uses (routeChatCompletion
-  // derives its task from the user messages instead of hardcoding one).
-  // The orchestrator's canonical classifier is classifyTask (llmClient):
-  // 'reasoning' maps to the 'planning' chain, exactly as
-  // streamOpenAICompatible already does above. The old code hardcoded
-  // 'coding' here, so a chat/reasoning turn was sent down the coding
-  // chain (Hydrogen first) instead of its own quality-ordered chain.
-  const turnTask = orchestratorTurnTask(initialLastMessage);
+  // The task this turn is really doing: the chat MODE decides the budget
+  // (2026-12-02, mode routing — user: "মোড দিয়ে চালাও"), with the text
+  // classifier as the fallback for callers without a mode. General mode
+  // is cheap unless the message is a genuine build request (which
+  // escalates to coding); coding mode is always coding; search/image
+  // are always chat. This feeds buildGeminiModelChain (orderGeminiChain)
+  // below and the OpenRouter/Groq branch's routeTurnModel, so no provider
+  // bypasses mode routing. The "Connected …" step reads chain[0], so it
+  // shows the model that will actually answer under mode routing too.
+  const turnTask = modeTurnTask(mode, initialLastMessage);
 
   const buildGeminiModelChain = (primary?: string | null, explicitPrimary = false) => {
     // STEP 16 (b): the primary model comes from the key's STORED model
@@ -5847,7 +5850,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // planning → strongest free reasoner; chat → fastest). The
           // configured model is the fallback when discovery has no data.
           const configuredModel = normalizeModelName(key.provider, key.model);
-          const targetModel = routeTurnModel(initialLastMessage, configuredModel);
+          const targetModel = routeTurnModel(initialLastMessage, configuredModel, turnTask);
           const turnEffort = turnReasoningEffort(initialLastMessage);
           const endpoint = getOpenAICompatibleEndpoint(key.provider, key.baseUrl);
           const extraHeaders: Record<string, string> = key.provider === 'openrouter'

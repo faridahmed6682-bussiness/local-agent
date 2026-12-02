@@ -475,6 +475,45 @@ export function chainForTask(task: 'coding' | 'reasoning' | 'chat'): string[] {
 }
 
 /**
+ * Mode-driven turn task (2026-12-02, mode routing — user: "মোড দিয়ে
+ * চালাও"). The client sends the chat mode with every turn (App.tsx
+ * passes activeMode to chatWithAI; the server parses it into
+ * OrchestratedChatRequest.mode), but routing ignored it and classified
+ * purely on the message text — so a pasted email fooled the classifier
+ * into a Hydrogen turn. The mode now decides the budget:
+ * - 'general' (General Assistant): 'chat' (cheap chain), EXCEPT a
+ *   genuine build/coding request escalates to 'coding' — i.e. when
+ *   classifyTask (after the translation fix) says 'coding'. A 'why'
+ *   question in General mode is 'chat' too: the mode is the budget,
+ *   and reasoning in General mode runs on the cheap model.
+ * - 'coding' (PWA & Web Builder): 'coding' always — even a casual
+ *   question in builder mode runs the coding chain (Hydrogen first).
+ * - 'search' (Web Explorer): 'chat' always — the answering model is
+ *   cheap; the web-search path itself is untouched.
+ * - 'image' (Image Artist): 'chat' for the driving/answering model;
+ *   image generation is a tool (FreeLLMAPI image route) and describeImage
+ *   keeps the planning chain — neither is touched here.
+ * - unknown / missing mode: text classification as before
+ *   (orchestratorTurnTask), so API callers without a mode keep the old
+ *   behaviour. An explicit user model pick still beats mode routing —
+ *   that is enforced in orderGeminiChain (explicitPrimary), not here.
+ */
+export function modeTurnTask(mode: string | undefined, prompt: string): TaskKind {
+  const classified = classifyTask(prompt);
+  switch ((mode || '').toLowerCase()) {
+    case 'general':
+      return classified === 'coding' ? 'coding' : 'chat';
+    case 'coding':
+      return 'coding';
+    case 'search':
+    case 'image':
+      return 'chat';
+    default:
+      return classified === 'reasoning' ? 'planning' : classified;
+  }
+}
+
+/**
  * Turn-level routing: the first model tried for a turn, from the task class.
  * TIERED (Hydrogen-saving): the tool loop runs on the CHEAP model (Tier 1)
  * for coding AND chat turns — Hydrogen is reserved for the plan step (via
@@ -485,11 +524,15 @@ export function chainForTask(task: 'coding' | 'reasoning' | 'chat'): string[] {
  * quota falls through to the next free model instead of failing the turn.
  * `configuredDefault` is the user's configured model (env / key pool) and is
  * used when routing is disabled via FREE_LLM_API_ROUTING=off.
+ * `taskOverride` (mode routing, 2026-12-02): the mode-derived task from
+ * modeTurnTask — when given, it replaces the text classification, so the
+ * mode decides the budget on every provider, not just Gemini. 'planning'
+ * here is the TaskKind spelling of classifyTask's 'reasoning'.
  */
-export function routeTurnModel(prompt: string, configuredDefault: string): string {
+export function routeTurnModel(prompt: string, configuredDefault: string, taskOverride?: TaskKind): string {
   if ((process.env.FREE_LLM_API_ROUTING || '').toLowerCase() === 'off') return configuredDefault;
-  const task = classifyTask(prompt);
-  if (task === 'reasoning') {
+  const task = taskOverride ?? classifyTask(prompt);
+  if (task === 'reasoning' || task === 'planning') {
     const chain = planningChain();
     return chain[0] || configuredDefault;
   }
