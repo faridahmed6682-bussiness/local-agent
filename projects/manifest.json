@@ -8,11 +8,11 @@
   "display": "standalone",
   "orientation": "portrait-primary",
   "background_color": "#020617",
-  "theme_color": "#4f46e5",
+  "theme_color": "#090d16",
   "icons": [
     {
       "src": "/icon.svg",
-      "sizes": "192x192 512x512",
+      "sizes": "any",
       "type": "image/svg+xml",
       "purpose": "any maskable"
     },
