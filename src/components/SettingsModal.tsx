@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { 
   X, 
   Settings, 
@@ -9,7 +9,17 @@ import {
   Lock
 } from 'lucide-react';
 import { useModalKeyboard } from '../lib/useModalKeyboard';
-import { getServerToken, pairServerToken } from '../lib/serverAuth';
+import { getServerToken, pairServerTokenDetailed, fetchPairings, adoptPairing, fetchOwnPairingStatus } from '../lib/serverAuth';
+import type { PairingInfo } from '../lib/serverAuth';
+
+/** Short "x minutes/hours/days ago" for a pairing's last-seen time. */
+function relativeTime(ts: number): string {
+  const diff = Date.now() - ts;
+  if (diff < 60_000) return 'just now';
+  if (diff < 3_600_000) return `${String(Math.floor(diff / 60_000))}m ago`;
+  if (diff < 86_400_000) return `${String(Math.floor(diff / 3_600_000))}h ago`;
+  return `${String(Math.floor(diff / 86_400_000))}d ago`;
+}
 
 // Lucide deprecated its brand icons (`Github` included) with no drop-in
 // replacement, so this file keeps the same mark as a local inline SVG —
@@ -57,24 +67,98 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   // not to "no pairing cookie". A browser that was never paired — or
   // whose pairing was wiped by a redeploy — gets 403 on Verify/Lint/
   // Install until it pairs once. One tap re-pairs with the stored
-  // token (no paste needed); the first pairing claims ownership, and
-  // the owner can adopt further browsers from the pairings list.
-  const [pairing, setPairing] = useState<'idle' | 'busy' | 'done' | 'failed'>('idle');
+  // token (no paste needed); the first pairing claims ownership.
+  // R4 S05 H1: pairing does NOT always grant ownership — a second
+  // browser registers as a non-owner, and the old button still said
+  // "Paired — reloading…" while Verify/Lint/Install kept 403ing. The
+  // button now reports the real outcome (see repairPairing), and the
+  // owner adopts further browsers from the Paired browsers list below
+  // (POST /api/auth/pairings/:id/adopt-owner). That also recovers the
+  // R4 S01 F7 redeploy race: after a data wipe the owner re-pairs
+  // first and re-claims, and a second browser that paired first by
+  // accident is adopted from here instead of being stuck.
+  type PairingState = 'idle' | 'busy' | 'done-owner' | 'done-nonowner' | 'failed' | 'no-token';
+  const [pairing, setPairing] = useState<PairingState>('idle');
   const repairPairing = async () => {
     if (pairing === 'busy') return;
+    const token = getServerToken();
+    if (!token.trim()) {
+      // A never-paired browser holds no token — posting '' would just
+      // 401. Say so instead of failing silently.
+      setPairing('no-token');
+      return;
+    }
     setPairing('busy');
     try {
-      const ok = await pairServerToken(getServerToken());
-      setPairing(ok ? 'done' : 'failed');
-      if (ok) window.location.reload();
+      const result = await pairServerTokenDetailed(token);
+      if (!result.ok) {
+        setPairing('failed');
+        return;
+      }
+      if (result.isOwner === true) {
+        setPairing('done-owner');
+        window.location.reload();
+        return;
+      }
+      if (result.isOwner === false) {
+        // Paired, but NOT an owner: reloading would change nothing, so
+        // say so plainly instead of promising owner access.
+        setPairing('done-nonowner');
+        return;
+      }
+      // Older server without isOwner in the pair answer: the pairings
+      // list is owner-only, so 200 means owner, 403 means paired but
+      // not an owner.
+      try {
+        await fetchPairings();
+        setPairing('done-owner');
+        window.location.reload();
+      } catch (e) {
+        setPairing(e instanceof Error && e.message === 'not-owner' ? 'done-nonowner' : 'failed');
+      }
     } catch {
       setPairing('failed');
+    }
+  };
+
+  // R4 S05 H1: the pairings list (owner-only on the server). Loaded
+  // whenever Settings opens; a paired non-owner sees the plain
+  // "not an owner yet" note instead of the list.
+  type PairingsState =
+    | { status: 'loading' }
+    | { status: 'not-owner' }
+    | { status: 'error' }
+    | { status: 'ready'; pairings: PairingInfo[] };
+  const [pairings, setPairings] = useState<PairingsState>({ status: 'loading' });
+  const [ownPairingId, setOwnPairingId] = useState('');
+  const [adoptingId, setAdoptingId] = useState<string | null>(null);
+  const loadPairings = async () => {
+    try {
+      const list = await fetchPairings();
+      setPairings({ status: 'ready', pairings: list });
+    } catch (e) {
+      setPairings({ status: e instanceof Error && e.message === 'not-owner' ? 'not-owner' : 'error' });
+    }
+  };
+  useEffect(() => {
+    if (!isOpen) return;
+    setPairings({ status: 'loading' });
+    void loadPairings();
+    void fetchOwnPairingStatus().then((s) => { setOwnPairingId(s.pairingId || ''); });
+  }, [isOpen]);
+  const adopt = async (id: string) => {
+    if (adoptingId) return;
+    setAdoptingId(id);
+    try {
+      if (await adoptPairing(id)) await loadPairings();
+    } finally {
+      setAdoptingId(null);
     }
   };
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in overflow-y-auto" onClick={onClose}>
+    <div className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in overflow-y-auto" onClick={onClose}>
       <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={-1} onClick={(e) => { e.stopPropagation(); }} className="w-full max-w-md bg-[#0b1329] border border-slate-800 rounded-2xl shadow-2xl overflow-y-auto max-h-[90vh] my-auto flex flex-col">
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
@@ -140,7 +224,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
 
           {/* Pair this browser — R3 S01 C-1/M-6: the one-tap re-pair
-              for a browser that gets 403 on owner-only actions. */}
+              for a browser that gets 403 on owner-only actions. R4 S05
+              H1: the label reports the real outcome — a second browser
+              pairs as a NON-owner, so it must never claim "Paired"
+              while owner actions still 403. */}
           <button
             onClick={() => { void repairPairing(); }}
             disabled={pairing === 'busy'}
@@ -152,15 +239,84 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
               <div>
                 <div className="font-bold text-white group-hover:text-indigo-300 transition-colors">
-                  {pairing === 'done' ? 'Paired — reloading…' : pairing === 'failed' ? 'Pairing failed — try again' : 'Pair this browser'}
+                  {pairing === 'done-owner' ? 'Paired — owner access granted. Reloading…'
+                    : pairing === 'done-nonowner' ? 'Paired — not an owner yet'
+                    : pairing === 'failed' ? 'Pairing failed — try again'
+                    : pairing === 'no-token' ? 'No server token saved'
+                    : pairing === 'busy' ? 'Pairing…'
+                    : 'Pair this browser'}
                 </div>
                 <div className="text-[11px] text-slate-400">
-                  Claim owner access for this browser (Verify, Lint, Install) — no token paste needed
+                  {pairing === 'done-nonowner'
+                    ? 'This browser is paired, but owner access (Verify, Lint, Install) needs adopting from your owner browser — see Paired browsers below.'
+                    : pairing === 'no-token'
+                    ? 'Unlock from the lock screen first (paste the server token once), then pair.'
+                    : pairing === 'failed'
+                    ? 'Could not pair — check the server is up, or ask the owner browser to adopt this browser.'
+                    : 'Register this browser with the server — no token paste needed. The first pairing claims owner access; later browsers are adopted from an owner browser.'}
                 </div>
               </div>
             </div>
             <ChevronRight className="w-4 h-4 text-slate-500 group-hover:text-slate-300 transition-transform group-hover:translate-x-0.5" />
           </button>
+
+          {/* Paired browsers — R4 S05 H1: the list the R3 comment
+              claimed existed but did not. Only the owner sees it (the
+              server 403s anyone else); each row shows a truncated id,
+              owner state and last-seen — never a token or secret. The
+              owner adopts a second browser/phone here; the adopted
+              browser gets owner access on its next request, no reload
+              needed there. */}
+          <div className="w-full p-3.5 rounded-xl bg-slate-900 border border-slate-800 text-left">
+            <div className="flex items-center justify-between">
+              <div className="font-bold text-white">Paired browsers</div>
+              {pairings.status === 'ready' && (
+                <button
+                  onClick={() => { void loadPairings(); }}
+                  className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg font-medium text-[11px] cursor-pointer"
+                >
+                  Refresh
+                </button>
+              )}
+            </div>
+            {pairings.status === 'loading' && (
+              <div className="text-[11px] text-slate-400 mt-1">Loading paired browsers…</div>
+            )}
+            {pairings.status === 'not-owner' && (
+              <div className="text-[11px] text-slate-400 mt-1">Only an owner browser can manage pairings. This browser is not an owner yet — ask the owner browser to adopt it from this list there.</div>
+            )}
+            {pairings.status === 'error' && (
+              <div className="text-[11px] text-slate-400 mt-1">Could not load paired browsers — try reopening Settings.</div>
+            )}
+            {pairings.status === 'ready' && pairings.pairings.length === 0 && (
+              <div className="text-[11px] text-slate-400 mt-1">No browsers paired yet.</div>
+            )}
+            {pairings.status === 'ready' && pairings.pairings.map((p) => (
+              <div key={p.id} className="mt-2 flex items-center justify-between gap-2">
+                <div className="text-[11px] text-slate-400 min-w-0">
+                  <span className="font-mono text-slate-200">{p.id.slice(0, 8)}</span>
+                  {p.id === ownPairingId && (
+                    <span className="ml-1.5 px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 font-semibold">This browser</span>
+                  )}
+                  <span className="block sm:inline sm:ml-1.5">last seen {relativeTime(p.lastSeenAt)}</span>
+                </div>
+                {p.isOwner ? (
+                  <span className="flex-shrink-0 px-2 py-1 rounded-lg bg-emerald-500/20 text-emerald-300 font-semibold text-[11px]">Owner</span>
+                ) : (
+                  <button
+                    onClick={() => { void adopt(p.id); }}
+                    disabled={adoptingId !== null}
+                    className="flex-shrink-0 px-2 py-1 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-lg font-semibold text-[11px] cursor-pointer"
+                  >
+                    {adoptingId === p.id ? 'Adopting…' : 'Adopt as owner'}
+                  </button>
+                )}
+              </div>
+            ))}
+            {pairings.status === 'ready' && pairings.pairings.length > 0 && (
+              <div className="text-[11px] text-slate-500 mt-2">Adopted browsers get owner access immediately — no reload needed there.</div>
+            )}
+          </div>
 
           <button
             onClick={() => { onClose(); onOpenFirebase(); }}

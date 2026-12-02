@@ -1989,6 +1989,16 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   // Fullscreen: portaled to document.body so it truly fills the viewport
   // (covers the app's bottom tab bar) regardless of any transformed
   // ancestor; Esc or the ✕/Minimize button exits.
+  // R4 S05 M2 — layering contract: the fullscreen panel sits at z-[100],
+  // BELOW every modal backdrop (z-[110]) and the ServerLock (z-[200]).
+  // An agent question (or any modal) opening during fullscreen must be
+  // visible above the panel — with the panel above the modals, the
+  // question was invisible while focus was trapped inside it, and one
+  // Escape silently skipped a question the user never saw. The panel
+  // keeps its fullscreen state underneath the modal: Escape closes the
+  // modal first (the hook's stopImmediatePropagation also blocks the
+  // panel's own window-level Escape handler), and a second Escape exits
+  // fullscreen.
   const fullPanel = (
     <div ref={panelRootRef} className={cn("flex flex-col bg-[#0b0e14]", isFullscreen ? "fixed inset-0 z-[100]" : "flex-1 min-h-0")}>
       {/* Tab strip: one chip per live tab + new-tab button (max 4). Hidden in view mode. */}
@@ -2344,7 +2354,14 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               setFindError(null);
             }}
             onKeyDown={(e) => {
-              if (e.key === 'Escape') { void handleFindClose(); return; }
+              // R4 S05 L1: stop this Escape here. With the find bar open
+              // AND a modal open (reachable only while the browser panel
+              // is fullscreen — see M2), the event would otherwise keep
+              // bubbling to the modal's document-level Escape listener
+              // and close the topmost modal too: one keypress, two
+              // closes. The modal's own Escape still works — this only
+              // blocks the find input's Escape from reaching it.
+              if (e.key === 'Escape') { e.stopPropagation(); void handleFindClose(); return; }
               if (e.key === 'Enter') {
                 e.preventDefault();
                 void handleFind(e.shiftKey ? 'prev' : 'next');

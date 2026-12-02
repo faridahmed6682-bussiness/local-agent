@@ -83,7 +83,7 @@ export const PWAInstallButton: React.FC = () => {
           other three header modals. R2 S05 M-B: Escape + focus handling
           via useModalKeyboard. */}
       {showGuideModal && createPortal(
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm overflow-y-auto" onClick={() => { setShowGuideModal(false); }}>
+        <div className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm overflow-y-auto" onClick={() => { setShowGuideModal(false); }}>
           <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={-1} className="w-full max-w-sm bg-[#0f172a] border border-slate-700 rounded-2xl p-5 shadow-2xl space-y-4 text-left max-h-[90vh] overflow-y-auto my-auto" onClick={(e) => { e.stopPropagation(); }}>
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <div className="flex items-center gap-2">

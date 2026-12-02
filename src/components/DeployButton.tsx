@@ -202,8 +202,23 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionId: sessionId || undefined, repo: repo.trim(), branch }),
       });
-      const data = (await res.json()) as DeployStartResponse;
-      if (!res.ok) throw new Error(data.error || 'Deploy failed to start');
+      // R4 S05 L4: check the status AND the content type BEFORE parsing
+      // JSON — Render's free-plan proxy answers a deploy start with an
+      // HTML wake-up/error page while the service is asleep, and
+      // res.json() on that threw a raw SyntaxError ("Unexpected token
+      // '<' … is not valid JSON") before the !res.ok check below ever
+      // ran, so the user saw parser noise instead of "server waking
+      // up — try again". The poll tick above and SecretsModal's
+      // parseJsonSafe already guard the same hazard; the start path
+      // had the hole. A non-JSON answer means the server never
+      // answered JSON — say so plainly, with a retry.
+      const deployWakingMessage = 'The server is waking up — please try again in a few seconds.';
+      const contentType = res.headers.get('content-type') || '';
+      const data = contentType.includes('application/json')
+        ? await res.json().catch(() => null) as DeployStartResponse | null
+        : null;
+      if (!res.ok) throw new Error(data?.error || deployWakingMessage);
+      if (!data || typeof data.jobId !== 'string') throw new Error(deployWakingMessage);
       // L-R2-4: the post-start fetch had the same unchecked shape as the
       // tick — a non-OK status here used to parse an error body as a job
       // and leave the modal on a blank stage.
@@ -242,7 +257,7 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
           moment Deploy was tapped. R1 S05 M3: the dialog scrolls on short
           viewports (max-h + overflow-y-auto, Secrets/Dashboard pattern). */}
       {open && createPortal(
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 overflow-y-auto" onClick={() => { setOpen(false); }}>
+        <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/70 p-4 overflow-y-auto" onClick={() => { setOpen(false); }}>
           <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={-1} className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5 max-h-[90vh] overflow-y-auto my-auto" onClick={(e) => { e.stopPropagation(); }}>
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-white font-bold flex items-center gap-2"><Rocket className="w-5 h-5 text-emerald-400" /> Deploy this project</h3>
