@@ -457,8 +457,36 @@ async function main(): Promise<void> {
       check('barge-in forwards an interrupted message', () => {
         assert.ok(client.messages.some((m) => (m as { type?: string }).type === 'interrupted'));
       });
+      // Audit A20 user bar #2: a transcription fragment WITHOUT a turn
+      // end arrives as a LIVE interim transcript (final: false) — the
+      // user sees their words as they speak, not only at turn end.
       call.callbacks.onmessage({
-        serverContent: { inputTranscription: { text: 'আমি একটি দোকান বানাতে চাই' }, turnComplete: true },
+        serverContent: { inputTranscription: { text: 'আমি একটি দোকান ' } },
+      });
+      await waitFor(
+        () =>
+          client.messages.some(
+            (m) =>
+              (m as { type?: string }).type === 'transcript' &&
+              (m as { final?: boolean }).final === false,
+          ),
+        5000,
+        'interim transcript',
+      );
+      check('interim transcript arrives live, before the turn completes', () => {
+        const interim = client.messages.find(
+          (m) =>
+            (m as { type?: string }).type === 'transcript' &&
+            (m as { final?: boolean }).final === false,
+        ) as { role?: string; text?: string; turnId?: string } | undefined;
+        assert.strictEqual(interim?.role, 'user');
+        assert.ok((interim?.text || '').includes('আমি একটি দোকান'));
+        assert.strictEqual(interim?.turnId, undefined, 'interim carries no dedupe key');
+      });
+      call.callbacks.onmessage({
+        // Continuation of the interim fragment above: the pending turn
+        // now reads 'আমি একটি দোকান বানাতে চাই' in full.
+        serverContent: { inputTranscription: { text: 'বানাতে চাই' }, turnComplete: true },
       });
       call.callbacks.onmessage({
         serverContent: { outputTranscription: { text: 'অবশ্যই, কী ধরনের দোকান?' }, turnComplete: true },
@@ -484,7 +512,7 @@ async function main(): Promise<void> {
       });
       check('final transcripts carry distinct turnId dedupe keys (M77)', () => {
         const transcripts = client.messages.filter(
-          (m) => (m as { type?: string }).type === 'transcript',
+          (m) => (m as { type?: string }).type === 'transcript' && (m as { final?: boolean }).final === true,
         ) as Array<{ role?: string; turnId?: string }>;
         assert.strictEqual(transcripts.length, 2);
         for (const t of transcripts) {

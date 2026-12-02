@@ -23,6 +23,10 @@
 //     { type: 'ready' }                            // Live session is open
 //     { type: 'audio', data: '<base64 PCM16>', mimeType, sampleRate: 24000 }
 //     { type: 'transcript', role: 'user' | 'model', text, final: true, turnId }
+//       // final transcripts carry the turnId dedupe key; the same shape
+//       // with final: false is the LIVE interim text, sent as each
+//       // transcription fragment arrives so the UI shows words AS they
+//       // are spoken (user bar #2/#3), not only at turn end.
 //     { type: 'speaking', speaking: boolean }       // model audio started / ended
 //     { type: 'interrupted' }                      // barge-in: stop playback
 //     { type: 'turn-complete' }
@@ -783,8 +787,20 @@ export class VoiceLiveSession {
       // while a turn never completed.
       if (part.text) this.pendingAssistant = appendCappedTranscript(this.pendingAssistant, part.text);
     }
-    if (sc.inputTranscription?.text) this.pendingUser = appendCappedTranscript(this.pendingUser, sc.inputTranscription.text);
-    if (sc.outputTranscription?.text) this.pendingAssistant = appendCappedTranscript(this.pendingAssistant, sc.outputTranscription.text);
+    if (sc.inputTranscription?.text) {
+      this.pendingUser = appendCappedTranscript(this.pendingUser, sc.inputTranscription.text);
+      // Audit A20 user bar #2 (live call like Muse AI): the user's words
+      // must appear in the UI AS they speak, not only when the turn
+      // completes — emit the running turn as an interim transcript. The
+      // final message (flushTurn, turnId-carrying) replaces it.
+      this.sendToBrowser({ type: 'transcript', role: 'user', text: this.pendingUser, final: false });
+    }
+    if (sc.outputTranscription?.text) {
+      this.pendingAssistant = appendCappedTranscript(this.pendingAssistant, sc.outputTranscription.text);
+      // Same live treatment for the model's reply text (bar #3): the
+      // reply appears as it is spoken, then the final replaces it.
+      this.sendToBrowser({ type: 'transcript', role: 'model', text: this.pendingAssistant, final: false });
+    }
     if (sc.interrupted) {
       // Barge-in: the client must stop playback; keep the partial turn.
       this.flushTurn();

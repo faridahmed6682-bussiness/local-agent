@@ -277,6 +277,10 @@ async function main(): Promise<void> {
     const states: LiveCallState[] = [];
     const userTurns: Array<{ text: string; turnId?: string }> = [];
     const assistantTurns: Array<{ text: string; turnId?: string }> = [];
+    // Audit A20 user bar #2: interim (final: false) transcripts must
+    // arrive live, before the turn completes.
+    const interimUser: string[] = [];
+    const interimAssistant: string[] = [];
     const errors: string[] = [];
     const socketUrls: string[] = [];
     const client = new LiveCallClient(
@@ -286,9 +290,11 @@ async function main(): Promise<void> {
         },
         onUserTranscript: (text, final, turnId) => {
           if (final) userTurns.push({ text, turnId });
+          else interimUser.push(text);
         },
         onAssistantTranscript: (text, final, turnId) => {
           if (final) assistantTurns.push({ text, turnId });
+          else interimAssistant.push(text);
         },
         onLevel: () => undefined,
         onError: (message) => {
@@ -350,6 +356,11 @@ async function main(): Promise<void> {
       },
     });
     await waitFor(() => userTurns.length >= 1 && assistantTurns.length >= 1, 5000, 'transcripts round-trip');
+    check('live interim transcripts arrive before the final turn (bar #2/#3)', () => {
+      assert.ok(interimUser.length >= 1, 'user interim arrived live');
+      assert.ok(interimUser.some((t) => t.includes('আমি একটি দোকান বানাতে চাই')));
+      assert.ok(interimAssistant.length >= 1, 'model interim arrived live');
+    });
     check('user transcript round-trips into onUserTranscript (C3)', () => {
       assert.deepStrictEqual(userTurns.map((u) => u.text), ['আমি একটি দোকান বানাতে চাই']);
       assert.ok((userTurns[0]?.turnId || '').startsWith('live-'), 'turnId dedupe key present');
