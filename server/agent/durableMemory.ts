@@ -602,7 +602,7 @@ export async function listFacts(ownerKey?: string): Promise<Fact[]> {
     const db = getDb();
     const uid = getUid();
     if (!db || !uid) return [];
-    const snap = await factsRef(db, uid).get();
+    const snap = await factsRef(db, uid).limit(500).get();
     const all = snap.docs.map((d) => toFact(d.id, d.data()));
     const owner = ownerKey || 'legacy';
     return all.filter((f) => (f.pairing || 'legacy') === owner);
