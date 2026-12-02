@@ -25,8 +25,10 @@
 // be wired to the wrong registry. This module owns chat/project session
 // ownership only.
 
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { isOwnerPairing } from './pairingRegistry.ts';
 
 /** Owner key for browsers with no pairing cookie (pre-Feature-B pairings,
  * Bearer-only app clients). This is the owner's slot. */
@@ -35,6 +37,38 @@ export const LEGACY_OWNER = 'legacy';
 /** Canonical owner key for a pairing id (null = legacy/default). */
 export function ownerKeyForPairing(pairingId: string | null | undefined): string {
   return pairingId || LEGACY_OWNER;
+}
+
+/** R3 S01 C-1/M-6 — true when `ownerKey` is the owner's slot: the
+ * legacy key itself, or a pairing recorded as an owner pairing. An
+ * owner pairing claims the legacy slot's data (see ownerMatches): the
+ * owner's pre-Feature-B sessions are legacy-owned, and a browser that
+ * re-pairs through the pair flow must keep reaching them. */
+export function isOwnerKey(ownerKey: string): boolean {
+  return ownerKey === LEGACY_OWNER || isOwnerPairing(ownerKey);
+}
+
+/** True when a caller holding `callerKey` may use a resource owned by
+ * `owner` (a recorded session owner, or 'legacy' for stored data with
+ * no record). Same key always matches; a legacy-owned resource also
+ * matches any owner pairing — but never a non-owner pairing, and
+ * never a caller with no pairing at all beyond the legacy key itself
+ * (ownerKeyForPairing(null) === 'legacy', so a cookie-less caller
+ * matches legacy-owned resources exactly as before — the owner gates,
+ * not data reads, are what R3 closes for cookie-less callers). */
+export function ownerMatches(owner: string | null, callerKey: string): boolean {
+  if (owner === null) return false;
+  if (owner === callerKey) return true;
+  return owner === LEGACY_OWNER && isOwnerPairing(callerKey);
+}
+
+/** R3 S01 M-4 (audit M-2): session ids must be unguessable. The old
+ * `session_<Date.now()>` shape was enumerable — a second pairing
+ * could spray near-future ids and first-claim-wins would hand it the
+ * owner's next chat before the owner opened it. 128-bit random, same
+ * shape as pairing ids. */
+export function newSessionId(): string {
+  return `session_${crypto.randomUUID().replace(/-/g, '')}`;
 }
 
 function safeSessionId(sessionId: string): string {
@@ -167,9 +201,13 @@ export function claimSession(sessionId: string, ownerKey: string): void {
 
 /**
  * True when the caller may use this session: the session is unclaimed
- * (it is claimed for the caller), or the caller is its owner. False when
- * another pairing owns it — the caller must get a 403. Never throws
- * (a registry failure fails closed: false). Synchronous by design.
+ * (it is claimed for the caller), or the caller is its owner — an
+ * owner pairing may also use legacy-owned sessions (R3 S01 C-1: the
+ * owner's pre-Feature-B chats stay reachable after re-pairing, and a
+ * cookie-less caller that first-claims an unclaimed id as 'legacy'
+ * cannot lock the owner out of it). False when another pairing owns
+ * it — the caller must get a 403. Never throws (a registry failure
+ * fails closed: false). Synchronous by design.
  */
 export function ensureSessionAccess(
   sessionId: string,
@@ -182,7 +220,7 @@ export function ensureSessionAccess(
       claimSession(sessionId, caller);
       return true;
     }
-    return owner === caller;
+    return ownerMatches(owner, caller);
   } catch {
     return false;
   }
@@ -201,8 +239,14 @@ export function filterOwnedSessionIds(
   const out: string[] = [];
   for (const id of sessionIds) {
     const owner = getSessionOwner(id);
-    if (owner === caller) out.push(id);
-    else if (owner === null && caller === LEGACY_OWNER) out.push(id);
+    if (owner === null) {
+      // Unclaimed: listed for the legacy caller only (first use claims
+      // it — see ensureSessionAccess). An owner pairing reaches an
+      // unclaimed id through access, not listing.
+      if (caller === LEGACY_OWNER) out.push(id);
+    } else if (ownerMatches(owner, caller)) {
+      out.push(id);
+    }
   }
   return out;
 }

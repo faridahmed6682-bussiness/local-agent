@@ -5,6 +5,7 @@
 // Env: BROWSER_WORKER_URL (primary), BROWSER_WORKER_URL2 (secondary, optional),
 // BROWSER_WORKER_KEY. All functions return clean errors when unconfigured.
 import { getServerAuthToken, SERVER_AUTH_COOKIE } from "../auth.ts";
+import { isOwnerPairing } from './pairingRegistry.ts';
 export interface WorkerConfig {
   primaryUrl: string;
   secondaryUrl: string;
@@ -608,7 +609,9 @@ export async function startLiveSession(
   // the worker pool holds 4 contexts total, so one pairing can never
   // starve the owner (or another pairing) of every tab.
   const owner = ownerKey || 'legacy';
-  const cap = owner === 'legacy' ? LIVE_CAP_LEGACY : LIVE_CAP_OTHER;
+  // R3 S01 C-1: an owner pairing gets the owner cap (4), like the
+  // legacy caller — a second pairing stays at 2.
+  const cap = owner === 'legacy' || isOwnerPairing(owner) ? LIVE_CAP_LEGACY : LIVE_CAP_OTHER;
   const cfg = getWorkerConfig();
   if (cfg) {
     // S03-M1 (R2): wake BEFORE the cap probe. The probe used to run
@@ -1135,7 +1138,9 @@ export async function adoptLiveSession(
   if (!canAccessLiveSession(openerSessionId, owner)) {
     throw new Error('This live browser session belongs to another browser.');
   }
-  const cap = owner === 'legacy' ? LIVE_CAP_LEGACY : LIVE_CAP_OTHER;
+  // R3 S01 C-1: an owner pairing gets the owner cap (4), like the
+  // legacy caller — a second pairing stays at 2.
+  const cap = owner === 'legacy' || isOwnerPairing(owner) ? LIVE_CAP_LEGACY : LIVE_CAP_OTHER;
   // S03-M1 (R2): best-effort wake before the cap probe, but only when
   // this owner actually has recorded sessions — the only case where
   // probing a cold worker could delete records. Best-effort (30 s,

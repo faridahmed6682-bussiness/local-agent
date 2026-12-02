@@ -1,8 +1,6 @@
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import http from 'http';
-import dns from 'node:dns';
-import net from 'node:net';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import fs from 'fs/promises';
@@ -12,7 +10,7 @@ import { pathToFileURL } from 'url';
 import dotenv from 'dotenv';
 import { Octokit } from 'octokit';
 import AdmZip from 'adm-zip';
-import { initServerAuth, requireServerAuth, checkServerAuthToken, setServerAuthCookie, clearServerAuthCookie, resolvePairingId, setPairingIdCookie, clearPairingIdCookie, SERVER_AUTH_REQUIRED_CODE } from './server/auth.ts';
+import { initServerAuth, requireServerAuth, checkServerAuthToken, setServerAuthCookie, clearServerAuthCookie, resolvePairingId, isOwnerRequest, setPairingIdCookie, clearPairingIdCookie, SERVER_AUTH_REQUIRED_CODE } from './server/auth.ts';
 import {
   executeServerTool,
   isRecord,
@@ -44,7 +42,7 @@ import { registerPerChatMemoryRoutes } from './server/agent/perChatMemoryRoutes.
 import { registerHandoffRoutes } from './server/agent/handoffRoutes.ts';
 import { createVersion, listVersions, restoreVersion } from './server/agent/versions.ts';
 import { readLessons } from './server/agent/lessons.ts';
-import { ensureSessionAccess, ownerKeyForPairing, getSessionOwner, LEGACY_OWNER } from './server/agent/sessionOwnership.ts';
+import { ensureSessionAccess, ownerKeyForPairing, ownerMatches, getSessionOwner, LEGACY_OWNER } from './server/agent/sessionOwnership.ts';
 import { createJob, listJobs, getJob, cancelJob, startJobWorker, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion } from './server/agent/usage.ts';
@@ -76,10 +74,16 @@ import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTr
 import { registerLiveTabs } from './server/agent/liveKeepAlive.ts';
 import { searchWeb } from './server/agent/webSearch.ts';
 import { attachVoiceLive, closeAllVoiceLiveSessions, closeVoiceLiveSessionsForOwner, bindVoiceConversationId } from './server/agent/voiceLive.ts';
-import { registerPairing, removePairing, revokePairing, listPairings, isPairingRevoked } from './server/agent/pairingRegistry.ts';
+import { registerPairing, removePairing, revokePairing, listPairings, adoptOwnerPairing, isPairingRevoked } from './server/agent/pairingRegistry.ts';
 import { attachLiveScreencast, closeLiveScreencastsForOwner } from './server/agent/liveScreencastProxy.ts';
 import { flushStoreSave } from './server/agent/nexusStore.ts';
 import { handleVoiceSpeak } from './server/agent/voiceTts.ts';
+import { fetchAllowlisted, isSsrfRefusal } from './server/agent/ssrfFetch.ts';
+
+/** Re-exported for tests (and for the model path, which used to define
+ * its own copy): the SSRF allowlist lives in ssrfFetch.ts now (R3
+ * S01 M-3 — the redirect-safe fetch lives there too). */
+export { fetchUrlRefusal } from './server/agent/ssrfFetch.ts';
 
 dotenv.config();
 
@@ -104,67 +108,15 @@ function isPathInside(dir: string, target: string): boolean {
  * server's /api routes, and 169.254/16 is the cloud-metadata range).
  * Hostnames are resolved first and refused when ANY answer is reserved
  * (a name that also resolves publicly is still refused — DNS rebinding
- * must not smuggle a private answer past the check). Returns the refusal
- * reason, or null when the URL is fetchable. Exported for tests. */
-export function isPrivateOrReservedIp(ip: string): boolean {
-  if (net.isIPv4(ip)) {
-    const parts = ip.split('.').map(Number);
-    const a = parts[0];
-    const b = parts[1];
-    if (a === 10) return true;
-    if (a === 127) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 0 || a >= 224) return true; // 0/8 + multicast + 240/4
-    return false;
-  }
-  if (net.isIPv6(ip)) {
-    const low = ip.toLowerCase();
-    if (low === '::1' || low === '::') return true;
-    // IPv4-mapped IPv6 (::ffff:127.0.0.1) — judge the embedded IPv4.
-    if (low.startsWith('::ffff:')) return isPrivateOrReservedIp(low.slice('::ffff:'.length));
-    if (low.startsWith('fe8') || low.startsWith('fe9') || low.startsWith('fea') || low.startsWith('feb')) return true; // fe80::/10 link-local
-    if (low.startsWith('fc') || low.startsWith('fd')) return true; // fc00::/7 unique-local
-    return false;
-  }
-  return false;
-}
-
-export async function fetchUrlRefusal(rawUrl: string): Promise<string | null> {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return 'url must be a valid absolute URL';
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return 'only http(s) URLs may be fetched';
-  const host = parsed.hostname;
-  if (!host) return 'url must have a host';
-  if (net.isIP(host)) {
-    return isPrivateOrReservedIp(host)
-      ? `refusing to fetch ${host}: private/loopback/link-local addresses may not be fetched`
-      : null;
-  }
-  let addrs: string[];
-  try {
-    addrs = (await dns.promises.lookup(host, { all: true })).map((a) => a.address);
-  } catch {
-    return `could not resolve ${host}`;
-  }
-  if (addrs.length === 0) return `could not resolve ${host}`;
-  for (const a of addrs) {
-    if (isPrivateOrReservedIp(a)) {
-      return `refusing to fetch ${host}: it resolves to a private/loopback address (${a})`;
-    }
-  }
-  return null;
-}
+ * must not smuggle a private answer past the check). The allowlist
+ * itself lives in server/agent/ssrfFetch.ts (R3 S01 M-3 — the
+ * redirect-safe fetch lives there too); fetchUrlRefusal is re-exported
+ * above for tests. */
 
 /** Secret basenames the download endpoints deny (GET /api/project/download
  * and /api/projects/:id/download) — a file with one of these names must
  * never be served from /projects either. Exported for tests. */
-export const PROJECT_SECRET_FILE_NAMES = new Set(['.secrets.json', '.env', '.env.local', '.env.production', '.nexus_sticky_key.json', '.server-auth-token', 'google-services.json']);
+export const PROJECT_SECRET_FILE_NAMES = new Set(['.secrets.json', '.env', '.env.local', '.env.production', '.nexus_sticky_key.json', '.server-auth-token', 'google-services.json', '.nexus_local.db']);
 
 /** True when a /projects request must never be served: any dotfile path
  * segment (`.env`, `.secrets.json`, `.git/…`), a secret basename
@@ -259,9 +211,12 @@ export function isToolPathReadableByOwner(relativePath: string, ownerKey: string
   if (chatMatch) {
     let sessionId = chatMatch[1];
     if (sessionId.endsWith('.memory')) sessionId = sessionId.slice(0, -'.memory'.length);
-    return (getSessionOwner(sessionId) ?? 'legacy') === ownerKey;
+    return ownerMatches(getSessionOwner(sessionId) ?? 'legacy', ownerKey);
   }
-  if (rel === 'data/memory.md') return ownerKey === 'legacy';
+  // R3 S01 C-1: the owner's memory file is readable by the legacy
+  // caller AND by an owner pairing (which claims the legacy slot's
+  // data) — never by a non-owner pairing.
+  if (rel === 'data/memory.md') return ownerMatches('legacy', ownerKey);
   const memoryMatch = rel.match(/^data\/memory-([A-Za-z0-9_-]+)\.md$/);
   if (memoryMatch) {
     if (ownerKey === 'legacy') return false;
@@ -271,18 +226,24 @@ export function isToolPathReadableByOwner(relativePath: string, ownerKey: string
   if (rel === 'data' || rel.startsWith('data/')) return false;
   const projectMatch = rel.match(/^projects\/([^/]+)(?:\/|$)/);
   if (projectMatch) {
-    return (getSessionOwner(projectMatch[1]) ?? 'legacy') === ownerKey;
+    return ownerMatches(getSessionOwner(projectMatch[1]) ?? 'legacy', ownerKey);
   }
   return true;
 }
 
-/** R1 C-3 (2026-12-02): true when the caller is the legacy/owner slot
- * (no pairing cookie, or a Bearer app client). Shell tools are
- * owner-only: a second paired browser must never get a shell as the
- * server user. Exported for tests. */
-export function isLegacyOwnerRequest(req: Request): boolean {
-  return ownerKeyForPairing(resolvePairingId(req)) === LEGACY_OWNER;
-}
+/** R3 S01 C-1/M-6 (2026-12-02): owner-only gates use isOwnerRequest
+ * (server/auth.ts) — true ONLY when the request carries a pairing id
+ * recorded server-side as an owner pairing. The old test was "no
+ * pairing cookie" (the "legacy owner"), so any paired caller became
+ * the owner by dropping the cookie and bypassed every owner-only gate
+ * and revocation itself. A request with no pairing cookie is never
+ * the owner; the intended path for a cookie-less browser is the pair
+ * flow (POST /api/auth/pair).
+ *
+ * OWNER_PAIRING_REQUIRED_CODE: owner-gate 403s carry this code so the
+ * UI can tell the owner browser to pair again (Settings → Pair this
+ * browser) instead of showing a dead-end error. */
+export const OWNER_PAIRING_REQUIRED_CODE = 'OWNER_PAIRING_REQUIRED';
 
 /** R1 H-2 (2026-12-02): true when a file-tool WRITE to `rel` must be
  * refused for this caller because the path belongs to another pairing's
@@ -311,7 +272,7 @@ export function projectSessionWriteDenied(relativePath: string, req: Request): b
  * above). data/ is not this guard's job — the deny-list above refuses it
  * for everyone first. Exported for tests. */
 export function repoSourceWriteDenied(relativePath: string, req: Request): boolean {
-  if (isLegacyOwnerRequest(req)) return false;
+  if (isOwnerRequest(req)) return false;
   const rel = (relativePath || '').replace(/\\/g, '/');
   if (rel === 'data' || rel.startsWith('data/')) return false;
   return !rel.startsWith('projects/');
@@ -637,9 +598,14 @@ async function startServer() {
   // S18-M4 (R1): a pairing revoked by the owner is refused on every
   // /api route. /api/auth/* is exempt (a revoked browser must still be
   // able to re-pair and get a fresh id), as is /api/health. Legacy
-  // browsers carry no pairing id and are unaffected. Note the WS
-  // upgrades (voice live, screencast) authenticate on the server token
-  // only — revocation does not close an already-open WS.
+  // browsers carry no pairing id and are unaffected. The WS upgrades
+  // (voice live, screencast) check revocation the same way (R2 L-4)
+  // and revoking closes the pairing's open voice/screencast sessions
+  // (server.ts revoke handler). Residual (R3 S01 C-1): a revoked
+  // browser that drops its pairing cookie is indistinguishable from a
+  // genuine legacy browser, so it keeps unprivileged access — but it
+  // is NOT the owner (owner gates need a recorded owner pairing), and
+  // it cannot reach any session recorded under its revoked id.
   app.use('/api', (req, res, next) => {
     const url = req.originalUrl || '';
     if (url.startsWith('/api/auth/') || url === '/api/health' || url.startsWith('/api/health?')) {
@@ -683,18 +649,21 @@ async function startServer() {
     clearPairingIdCookie(res);
     res.json({ success: true });
   });
-  // S18-M4 (R1): pairing registry for the owner (legacy only — a second
-  // pairing must never learn or revoke other pairings' ids). Client UI
-  // is out of scope for this fix; these endpoints are the server part.
+  // S18-M4 (R1): pairing registry for the owner — a second pairing
+  // must never learn or revoke other pairings' ids. R3 S01 C-1/M-6:
+  // owner-only means a recorded owner pairing, not "no pairing
+  // cookie": a cookie-less caller is never the owner, and the owner's
+  // own second browser (paired after Feature B) passes once it is an
+  // owner pairing (first-pair-wins, or adopted below).
   app.get('/api/auth/pairings', (req, res) => {
-    if (ownerKeyForPairing(resolvePairingId(req)) !== 'legacy') {
-      return res.status(403).json({ error: 'Pairing management belongs to the owner.' });
+    if (!isOwnerRequest(req)) {
+      return res.status(403).json({ error: 'Pairing management belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
     }
     res.json({ pairings: listPairings() });
   });
   app.post('/api/auth/pairings/:id/revoke', (req, res) => {
-    if (ownerKeyForPairing(resolvePairingId(req)) !== 'legacy') {
-      return res.status(403).json({ error: 'Pairing management belongs to the owner.' });
+    if (!isOwnerRequest(req)) {
+      return res.status(403).json({ error: 'Pairing management belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
     }
     const id = strVal(req.params.id);
     if (!id) return res.status(400).json({ error: 'pairing id is required' });
@@ -706,6 +675,19 @@ async function startServer() {
     closeVoiceLiveSessionsForOwner(ownerKeyForPairing(id)).catch(() => undefined);
     try { closeLiveScreencastsForOwner(ownerKeyForPairing(id)); } catch { /* revocation already recorded */ }
     res.json({ success: true });
+  });
+  // R3 S01 M-6: adopt a pairing into the owner set — the owner's own
+  // second browser/phone pairs (getting its own id) and the owner
+  // promotes it from an already-owner browser, so Verify/Lint/Install
+  // and the other owner-only routes stop 403ing it. Owner-only.
+  app.post('/api/auth/pairings/:id/adopt-owner', (req, res) => {
+    if (!isOwnerRequest(req)) {
+      return res.status(403).json({ error: 'Pairing management belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
+    }
+    const id = strVal(req.params.id);
+    if (!id) return res.status(400).json({ error: 'pairing id is required' });
+    if (!adoptOwnerPairing(id)) return res.status(404).json({ error: 'Pairing not found or already revoked.' });
+    res.json({ success: true, pairings: listPairings() });
   });
 
   // MERGE: the embedded FreeLLMAPI-compatible router on this same service
@@ -792,7 +774,10 @@ async function startServer() {
       next();
       return;
     }
-    if ((getSessionOwner(segment) ?? 'legacy') !== ownerKeyForPairing(resolvePairingId(req))) {
+    // R3 S01 C-1: an owner pairing may fetch legacy-owned sessions
+    // (its pre-Feature-B projects); any other pairing may only fetch
+    // its own.
+    if (!ownerMatches(getSessionOwner(segment) ?? 'legacy', ownerKeyForPairing(resolvePairingId(req)))) {
       res.status(403).send('Access denied');
       return;
     }
@@ -1691,16 +1676,26 @@ async function startServer() {
   // exist yet — this site-side allow-list is the fix until they do.)
   // S03-M2 (R2): the R1 gate was legacy-only, which over-blocked — the
   // owner's own second browser (paired after Feature B) got 403 on its
-  // own import. Now legacy always passes, and a paired browser passes
-  // when it owns the store (first importer — see canAccessCookieStore
-  // in browserWorker.ts) or is importing into a store nobody has
-  // claimed yet. Any other pairing gets an honest 403.
+  // own import. Now the owner passes (a recorded owner pairing), and
+  // a paired browser passes when it owns the store (first importer —
+  // see canAccessCookieStore in browserWorker.ts) or is importing
+  // into a store nobody has claimed yet. Any other pairing gets an
+  // honest 403. R3 S01 C-1: a request with NO pairing cookie is never
+  // the owner — the old "legacy always passes" rule let any paired
+  // caller import its own cookies into the owner's tabs (or delete
+  // the owner's stored sign-in) by dropping the cookie. A cookie-less
+  // browser must pair first (POST /api/auth/pair), which registers
+  // its pairing id; the owner's first pair claims ownership.
   const forbidNonLegacyCookieStore = (req: Request, res: Response): boolean => {
-    if (ownerKeyForPairing(resolvePairingId(req)) !== 'legacy') {
-      if (!canAccessCookieStore(ownerKeyForPairing(resolvePairingId(req)), { forImport: req.method === 'POST' })) {
-        res.status(403).json({ success: false, error: 'Stored sign-in cookies belong to the owner. Only the browser that first imported them — or the owner\'s original browser — can read or change them.' });
-        return true;
-      }
+    if (isOwnerRequest(req)) return false;
+    const pairingId = resolvePairingId(req);
+    if (!pairingId) {
+      res.status(403).json({ success: false, error: 'Pair this browser first — stored sign-in cookies need a pairing. Settings → Pair this browser.', code: OWNER_PAIRING_REQUIRED_CODE });
+      return true;
+    }
+    if (!canAccessCookieStore(pairingId, { forImport: req.method === 'POST' })) {
+      res.status(403).json({ success: false, error: 'Stored sign-in cookies belong to the owner. Only the browser that first imported them — or the owner\'s browser — can read or change them.' });
+      return true;
     }
     return false;
   };
@@ -1892,7 +1887,7 @@ async function startServer() {
   // key, only the free-standing oracle goes away.
   app.post('/api/secrets/test-key', toAsyncHandler(async (req, res) => {
     try {
-      if (!isLegacyOwnerRequest(req)) return res.status(403).json({ success: false, error: 'Testing a key directly belongs to the owner — save the key in the Keys tab instead; saving verifies it and reports the result.' });
+      if (!isOwnerRequest(req)) return res.status(403).json({ success: false, error: 'Testing a key directly belongs to the owner — save the key in the Keys tab instead; saving verifies it and reports the result.', code: OWNER_PAIRING_REQUIRED_CODE });
       const body = bodyRecord(req);
       const provider = strVal(body.provider);
       const apiKey = strVal(body.apiKey);
@@ -1914,7 +1909,7 @@ async function startServer() {
   // fallback.
   app.post('/api/secrets/models', toAsyncHandler(async (req, res) => {
     try {
-      if (!isLegacyOwnerRequest(req)) return res.status(403).json({ success: false, error: 'Listing provider models with a key belongs to the owner — save the key in the Keys tab instead; saving verifies it.' });
+      if (!isOwnerRequest(req)) return res.status(403).json({ success: false, error: 'Listing provider models with a key belongs to the owner — save the key in the Keys tab instead; saving verifies it.', code: OWNER_PAIRING_REQUIRED_CODE });
       const body = bodyRecord(req);
       const provider = strVal(body.provider, 'openrouter') || 'openrouter';
       const apiKey = typeof body.apiKey === 'string' ? body.apiKey : undefined;
@@ -1988,8 +1983,8 @@ async function startServer() {
   // download it. (Per-project downloads are /api/projects/:id/download.)
   app.get('/api/project/download', toAsyncHandler(async (req, res) => {
     try {
-      if (ownerKeyForPairing(resolvePairingId(req)) !== 'legacy') {
-        return res.status(403).json({ error: 'This download belongs to the owner.' });
+      if (!isOwnerRequest(req)) {
+        return res.status(403).json({ error: 'This download belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
       }
       const zip = new AdmZip();
       const ignoreList = ['node_modules', 'dist', '.git', '.next', 'nexus-project.zip'];
@@ -2053,7 +2048,7 @@ async function startServer() {
         return res.status(400).json({ error: 'Invalid project id.' });
       }
       // S18-H5: a pairing may only download its own projects.
-      if ((getSessionOwner(rawId) ?? 'legacy') !== ownerKeyForPairing(resolvePairingId(req))) {
+      if (!ownerMatches(getSessionOwner(rawId) ?? 'legacy', ownerKeyForPairing(resolvePairingId(req)))) {
         return res.status(403).json({ error: 'This project belongs to another browser.' });
       }
       const projectsDir = path.resolve(process.cwd(), 'projects');
@@ -2341,8 +2336,8 @@ async function startServer() {
       // chats, keys and the server token). Shell access is owner-only —
       // the model path (run_command) stays confined, and paired browsers
       // get an honest refusal instead of a shell.
-      if (!isLegacyOwnerRequest(req)) {
-        return res.status(403).json({ error: 'Shell access is available only to the owner browser.' });
+      if (!isOwnerRequest(req)) {
+        return res.status(403).json({ error: 'Shell access is available only to the owner browser.', code: OWNER_PAIRING_REQUIRED_CODE });
       }
       const command = strVal(bodyRecord(req).command);
       if (!command) return res.status(400).json({ error: 'command is required' });
@@ -2358,12 +2353,18 @@ async function startServer() {
     try {
       const url = strVal(bodyRecord(req).url);
       if (!url) return res.status(400).json({ error: 'url is required' });
-      // R2 S01 L-3: SSRF allowlist — never fetch private/loopback hosts.
-      const fetchBlocked = await fetchUrlRefusal(url);
-      if (fetchBlocked) return res.status(400).json({ error: fetchBlocked });
+      // R2 S01 L-3 + R3 S01 M-3: SSRF allowlist, redirect-safe — the
+      // initial URL and every redirect target are re-validated, so a
+      // public URL may not 302 to a private/loopback host.
       // R-MED-6: 15 s timeout + ~1 MB body cap (with a truncation note)
       // instead of an unbounded fetch + response.text().
-      const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      let response: globalThis.Response;
+      try {
+        response = await fetchAllowlisted(url, { signal: AbortSignal.timeout(15000) });
+      } catch (err: unknown) {
+        if (isSsrfRefusal(err)) return res.status(400).json({ error: errMsg(err) });
+        throw err;
+      }
       const raw = await response.text();
       const truncated = raw.length > FETCH_BODY_LIMIT;
       res.json({ data: truncated ? raw.slice(0, FETCH_BODY_LIMIT) : raw, truncated });
@@ -2622,7 +2623,7 @@ async function startServer() {
   // pairing may wire Firebase into its OWN project only).
   app.post('/api/firebase/connect', toAsyncHandler(async (req, res) => {
     try {
-      if (!isLegacyOwnerRequest(req)) return res.status(403).json({ error: 'Firebase configuration belongs to the owner.' });
+      if (!isOwnerRequest(req)) return res.status(403).json({ error: 'Firebase configuration belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
       const body = bodyRecord(req);
       let config = null;
       if (body.googleServicesJson) {
@@ -2646,7 +2647,7 @@ async function startServer() {
   // R2 S01 H-3: legacy-only (see /api/firebase/connect).
   app.post('/api/firebase/disconnect', toAsyncHandler(async (req, res) => {
     try {
-      if (!isLegacyOwnerRequest(req)) return res.status(403).json({ error: 'Firebase configuration belongs to the owner.' });
+      if (!isOwnerRequest(req)) return res.status(403).json({ error: 'Firebase configuration belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
       await deleteFirebaseConfig();
       res.json({ success: true, message: 'Firebase disconnected — the stored config was deleted.' });
     } catch (err: unknown) {
@@ -2661,7 +2662,7 @@ async function startServer() {
   // R2 S01 H-3: legacy-only (see /api/firebase/connect).
   app.post('/api/firebase/setup', toAsyncHandler(async (req, res) => {
     try {
-      if (!isLegacyOwnerRequest(req)) return res.status(403).json({ error: 'Firebase configuration belongs to the owner.' });
+      if (!isOwnerRequest(req)) return res.status(403).json({ error: 'Firebase configuration belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
       const body = bodyRecord(req);
       const apiKey = strVal(body.apiKey);
       const authDomain = strVal(body.authDomain);
@@ -2721,7 +2722,7 @@ async function startServer() {
   // project. A sessionId, when given, must also belong to the caller.
   app.post('/api/firebase/deploy-hosting', toAsyncHandler(async (req, res) => {
     try {
-      if (!isLegacyOwnerRequest(req)) return res.status(403).json({ error: 'Firebase configuration belongs to the owner.' });
+      if (!isOwnerRequest(req)) return res.status(403).json({ error: 'Firebase configuration belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
       const rawSessionId = bodyRecord(req).sessionId;
       if (typeof rawSessionId === 'string' && rawSessionId
         && !ensureSessionAccess(rawSessionId, ownerKeyForPairing(resolvePairingId(req)))) {
@@ -2765,7 +2766,7 @@ service cloud.firestore {
   // it is a repo file with no key material, like the other repo sources.
   app.post('/api/firebase/rules', toAsyncHandler(async (req, res) => {
     try {
-      if (!isLegacyOwnerRequest(req)) return res.status(403).json({ error: 'Firebase configuration belongs to the owner.' });
+      if (!isOwnerRequest(req)) return res.status(403).json({ error: 'Firebase configuration belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
       const rules = bodyRecord(req).rules;
       if (typeof rules !== 'string' || !rules) return res.status(400).json({ error: 'Rules content is required' });
       const rulesPath = path.resolve(process.cwd(), 'firestore.rules');
@@ -3230,7 +3231,7 @@ service cloud.firestore {
       const relSlash = relDir.replace(/\\/g, '/');
       if (relSlash.startsWith('projects/')) {
         const sessionId = relSlash.split('/')[1];
-        if (sessionId && (getSessionOwner(sessionId) ?? 'legacy') !== listOwner) {
+        if (sessionId && !ownerMatches(getSessionOwner(sessionId) ?? 'legacy', listOwner)) {
           return res.status(403).json({ error: 'Access denied' });
         }
       }
@@ -3240,7 +3241,7 @@ service cloud.firestore {
       // in a listing.
       const items = entries
         .filter((entry) => {
-          if (relSlash === 'projects' && (getSessionOwner(entry.name) ?? 'legacy') !== listOwner) return false;
+          if (relSlash === 'projects' && !ownerMatches(getSessionOwner(entry.name) ?? 'legacy', listOwner)) return false;
           return !isForbiddenToolFile(path.join(relDir, entry.name));
         })
         .map(entry => ({
@@ -3327,8 +3328,8 @@ service cloud.firestore {
       // executes a package's lifecycle scripts as the server user. A
       // package that genuinely needs its install scripts can be
       // installed by the owner via the owner-only bash tool instead.
-      if (!isLegacyOwnerRequest(req)) {
-        return res.status(403).json({ error: 'Installing packages is available only to the owner browser.' });
+      if (!isOwnerRequest(req)) {
+        return res.status(403).json({ error: 'Installing packages is available only to the owner browser.', code: OWNER_PAIRING_REQUIRED_CODE });
       }
       const body = bodyRecord(req);
       const packageName = body.packageName;
@@ -3352,8 +3353,8 @@ service cloud.firestore {
       // a planted node_modules/.bin/tsc would execute instead — owner-
       // only, like bash/sandbox (R1 C-3). The command itself is fixed
       // (no package.json script indirection).
-      if (!isLegacyOwnerRequest(req)) {
-        return res.status(403).json({ error: 'Compiling the project is available only to the owner browser.' });
+      if (!isOwnerRequest(req)) {
+        return res.status(403).json({ error: 'Compiling the project is available only to the owner browser.', code: OWNER_PAIRING_REQUIRED_CODE });
       }
       const { stdout, stderr } = await execPromise(`npx tsc --noEmit`, { cwd: process.cwd() });
       res.json({ success: true, message: 'Compilation succeeded with 0 errors.', stdout, stderr });
@@ -3378,8 +3379,8 @@ service cloud.firestore {
       // `npx tsc --noEmit` command is run directly instead of the
       // package.json script (identical to what "lint" runs today), so a
       // tampered manifest can no longer redirect it.
-      if (!isLegacyOwnerRequest(req)) {
-        return res.status(403).json({ error: 'Linting the project is available only to the owner browser.' });
+      if (!isOwnerRequest(req)) {
+        return res.status(403).json({ error: 'Linting the project is available only to the owner browser.', code: OWNER_PAIRING_REQUIRED_CODE });
       }
       const { stdout, stderr } = await execPromise(`npx tsc --noEmit`, { cwd: process.cwd() });
       res.json({ success: true, message: 'Lint passed successfully.', stdout, stderr });
@@ -3448,16 +3449,21 @@ service cloud.firestore {
       const headers = toStringRecord(reqBody.headers);
       const body = reqBody.body;
       if (!url) return res.status(400).json({ error: 'url is required' });
-      // R2 S01 L-3: SSRF allowlist — never fetch private/loopback hosts.
-      const httpBlocked = await fetchUrlRefusal(url);
-      if (httpBlocked) return res.status(400).json({ error: httpBlocked });
+      // R2 S01 L-3 + R3 S01 M-3: SSRF allowlist, redirect-safe (see
+      // web-fetch above).
       // R-MED-6: 15 s timeout + ~1 MB body cap (with a truncation note).
-      const response = await fetch(url, {
-        method,
-        headers,
-        body: body ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined,
-        signal: AbortSignal.timeout(15000),
-      });
+      let response: globalThis.Response;
+      try {
+        response = await fetchAllowlisted(url, {
+          method,
+          headers,
+          body: body ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined,
+          signal: AbortSignal.timeout(15000),
+        });
+      } catch (err: unknown) {
+        if (isSsrfRefusal(err)) return res.status(400).json({ error: errMsg(err) });
+        throw err;
+      }
       const contentType = response.headers.get('content-type') || '';
       const rawText = await response.text();
       const truncated = rawText.length > FETCH_BODY_LIMIT;
@@ -3477,12 +3483,17 @@ service cloud.firestore {
     try {
       const url = strVal(bodyRecord(req).url);
       if (!url) return res.status(400).json({ error: 'url is required' });
-      // R2 S01 L-3: SSRF allowlist — never fetch private/loopback hosts.
-      const endpointBlocked = await fetchUrlRefusal(url);
-      if (endpointBlocked) return res.status(400).json({ error: endpointBlocked, reachable: false });
+      // R2 S01 L-3 + R3 S01 M-3: SSRF allowlist, redirect-safe (see
+      // web-fetch above).
       const start = Date.now();
       // R-MED-6: 15 s timeout instead of an unbounded fetch.
-      const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      let response: globalThis.Response;
+      try {
+        response = await fetchAllowlisted(url, { signal: AbortSignal.timeout(15000) });
+      } catch (err: unknown) {
+        if (isSsrfRefusal(err)) return res.status(400).json({ error: errMsg(err), reachable: false });
+        throw err;
+      }
       const latency = Date.now() - start;
       res.json({ status: response.status, latencyMs: latency, reachable: response.ok });
     } catch (error: unknown) {
@@ -3504,7 +3515,7 @@ service cloud.firestore {
       const key = body.key;
       const value = body.value;
       if (!key || typeof key !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) return res.status(400).json({ error: 'key must be a valid env var name (letters, digits, underscore).' });
-      if (!isLegacyOwnerRequest(req)) return res.status(403).json({ error: 'Setting environment variables belongs to the owner.' });
+      if (!isOwnerRequest(req)) return res.status(403).json({ error: 'Setting environment variables belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
       if (/^(SERVER_AUTH_TOKEN|ROUTER_API_KEY|BROWSER_WORKER_KEY)$/i.test(key)
         || /TOKEN|API_KEY|APIKEY|SECRET|PASSWORD|PRIVATE|ENCRYPTION/i.test(key)
         || /^(GITHUB|FIREBASE)_/i.test(key)) {
@@ -3590,18 +3601,23 @@ service cloud.firestore {
       const message = strVal(reqBody.message);
       const payload = isRecord(reqBody.payload) ? reqBody.payload : {};
       if (!webhookUrl) return res.status(400).json({ error: 'webhookUrl is required' });
-      // R2 S01 L-3: SSRF allowlist — never POST to private/loopback hosts.
-      const webhookBlocked = await fetchUrlRefusal(webhookUrl);
-      if (webhookBlocked) return res.status(400).json({ error: webhookBlocked });
+      // R2 S01 L-3 + R3 S01 M-3: SSRF allowlist, redirect-safe — never
+      // POST to private/loopback hosts, including via a redirect.
       const body = { content: message, text: message, ...payload };
       // R-MED-6: webhooks get the 30 s timeout (they may be slow) instead
       // of an unbounded fetch.
-      const response = await fetch(webhookUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(30000),
-      });
+      let response: globalThis.Response;
+      try {
+        response = await fetchAllowlisted(webhookUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(30000),
+        });
+      } catch (err: unknown) {
+        if (isSsrfRefusal(err)) return res.status(400).json({ error: errMsg(err) });
+        throw err;
+      }
       res.json({ success: response.ok, status: response.status });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });
@@ -3611,6 +3627,12 @@ service cloud.firestore {
   // Execute Database / SQL Query (real persistent SQLite via node:sqlite)
   app.post('/api/tools/execute-sql-query', toAsyncHandler(async (req, res) => {
     try {
+      // R3 S01 L-1 (carried): .nexus_local.db is one shared, unscoped
+      // SQL store — any pairing could SELECT/wipe another's rows. Only
+      // the owner may run SQL through this route.
+      if (!isOwnerRequest(req)) {
+        return res.status(403).json({ error: 'Running SQL queries belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
+      }
       const query = strVal(bodyRecord(req).query);
       if (!query) return res.status(400).json({ error: 'SQL query is required' });
       const result: unknown = await executeServerTool('cloudsql_execute_sql', { sql_statement: query });
@@ -3691,8 +3713,8 @@ service cloud.firestore {
   // node/python/bash process with full filesystem access).
   app.post('/api/tools/sandbox', toAsyncHandler(async (req, res) => {
     try {
-      if (!isLegacyOwnerRequest(req)) {
-        return res.status(403).json({ error: 'Code execution is available only to the owner browser.' });
+      if (!isOwnerRequest(req)) {
+        return res.status(403).json({ error: 'Code execution is available only to the owner browser.', code: OWNER_PAIRING_REQUIRED_CODE });
       }
       const body = bodyRecord(req);
       const language = strVal(body.language, 'javascript') || 'javascript';
@@ -3873,8 +3895,8 @@ service cloud.firestore {
       // "build" runs today: lint, then vite build), so a tampered
       // manifest can no longer redirect them. ToolsModal's Verify button
       // calls this from the owner browser, which stays working.
-      if (!isLegacyOwnerRequest(req)) {
-        return res.status(403).json({ error: 'Verifying the build is available only to the owner browser.' });
+      if (!isOwnerRequest(req)) {
+        return res.status(403).json({ error: 'Verifying the build is available only to the owner browser.', code: OWNER_PAIRING_REQUIRED_CODE });
       }
       const { stdout: lintOut } = await execPromise('npx tsc --noEmit', { cwd: process.cwd() });
       const { stdout: buildOut } = await execPromise('npx vite build', { cwd: process.cwd() });

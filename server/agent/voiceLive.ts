@@ -83,7 +83,7 @@ import {
 import { saveChatTurn } from './memory.ts';
 import { recordChatTurn } from './perChatMemory.ts';
 import { ensureSessionAccess, ownerKeyForPairing } from './sessionOwnership.ts';
-import { isPairingRevoked } from './pairingRegistry.ts';
+import { isPairingRevoked, isOwnerPairing } from './pairingRegistry.ts';
 import { resolvePairingId } from '../auth.ts';
 
 export const VOICE_LIVE_PATH = '/api/voice/live';
@@ -108,9 +108,10 @@ export const VOICE_LIVE_MAX_TRANSCRIPT_TURNS = 200;
  * same starvation shape H8 fixed for browser tabs. */
 export const VOICE_LIVE_MAX_SESSIONS_OTHER = 2;
 
-/** Live-call cap for one owner key (4 for the legacy owner, 2 else). */
+/** Live-call cap for one owner key (4 for the owner — legacy caller
+ * or an owner pairing, R3 S01 C-1 — 2 else). */
 export function voiceLiveCapFor(ownerKey: string): number {
-  return ownerKey === 'legacy' ? VOICE_LIVE_MAX_SESSIONS : VOICE_LIVE_MAX_SESSIONS_OTHER;
+  return ownerKey === 'legacy' || isOwnerPairing(ownerKey) ? VOICE_LIVE_MAX_SESSIONS : VOICE_LIVE_MAX_SESSIONS_OTHER;
 }
 
 /** The conversation a call records into when the client names none:

@@ -14,6 +14,7 @@
 // host; Render is fine for short jobs while the service is awake.
 import fs from 'fs/promises';
 import path from 'path';
+import { newSessionId } from './sessionOwnership.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const JOBS_FILE = path.join(DATA_DIR, 'jobs.json');
@@ -156,7 +157,7 @@ export async function createJob(prompt: string, sessionId: string, pairingId?: s
   const job: Job = {
     id: `job_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
     prompt: (prompt || '').trim().slice(0, 2000),
-    sessionId: sessionId || `session_${String(Date.now())}`,
+    sessionId: sessionId || newSessionId(),
     pairingId: pairingId ?? null,
     status: 'queued',
     createdAt: Date.now(),
