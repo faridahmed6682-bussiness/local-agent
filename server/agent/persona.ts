@@ -27,6 +27,27 @@ const PERSONA_FILE = path.join(DATA_DIR, 'persona.json');
 // read directly here so this module stays independent of W2's hooks).
 const MEMORY_FILE = path.join(DATA_DIR, 'memory.md');
 
+/** S18-M1 (R1): persona was one shared file + one shared cloud doc, so
+ * any pairing could read and overwrite the assistant's identity for
+ * everyone. Persona is now per pairing, like memory (S18-H3): the
+ * legacy owner keeps data/persona.json (+ the cloud mirror); every
+ * other pairing gets its own data/persona-<pairing>.json and never
+ * touches the cloud doc. */
+export function personaFileFor(ownerKey: string): string {
+  if (!ownerKey || ownerKey === 'legacy') return PERSONA_FILE;
+  const safe = ownerKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'other';
+  return path.join(DATA_DIR, `persona-${safe}.json`);
+}
+
+/** Per-pairing durable-facts file, mirroring memoryFileFor
+ * (server/agent/memory.ts): the owner's data/memory.md, anyone else's
+ * data/memory-<pairing>.md. */
+function memoryFileForOwner(ownerKey: string): string {
+  if (!ownerKey || ownerKey === 'legacy') return MEMORY_FILE;
+  const safe = ownerKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'other';
+  return path.join(DATA_DIR, `memory-${safe}.md`);
+}
+
 export type Personality = 'warm' | 'playful' | 'concise';
 
 export const PERSONALITIES: readonly Personality[] = ['warm', 'playful', 'concise'];
@@ -210,9 +231,9 @@ function sanitiseSnapshot(raw: unknown): Snapshot {
   return base;
 }
 
-async function readLocalPersona(): Promise<Snapshot> {
+async function readLocalPersona(ownerKey = 'legacy'): Promise<Snapshot> {
   try {
-    const raw = await fs.readFile(PERSONA_FILE, 'utf-8');
+    const raw = await fs.readFile(personaFileFor(ownerKey), 'utf-8');
     return sanitiseSnapshot(JSON.parse(raw));
   } catch {
     return defaultSnapshot();
@@ -223,9 +244,9 @@ async function readLocalPersona(): Promise<Snapshot> {
  * (comment `#` lines are file instructions, not facts). This is what the
  * casual path used to inject as the first 1500 chars of memory.md — the
  * persona facts block now carries the same facts, cleaned. */
-async function readLocalFacts(): Promise<string[]> {
+async function readLocalFacts(ownerKey = 'legacy'): Promise<string[]> {
   try {
-    const text = await fs.readFile(MEMORY_FILE, 'utf-8');
+    const text = await fs.readFile(memoryFileForOwner(ownerKey), 'utf-8');
     const facts: string[] = [];
     for (const line of text.split('\n')) {
       const trimmed = line.trim();
@@ -263,14 +284,19 @@ function pickField(winner: string, loser: string): string {
  * win, blanks in the winner fall back to the other side. A cloud win is
  * written back to the local file so the mirror stays current. Never
  * throws — on any failure returns the local snapshot with source 'local'. */
-export async function loadPersonaWithSource(): Promise<{ snapshot: Snapshot; source: PersonaSource }> {
-  const local = await readLocalPersona();
-  // Facts are always re-read fresh from data/memory.md (the local source
-  // of truth): persona.json is only a cache, and facts appended later via
-  // save_memory must reach the persona without deleting the file. (The
-  // previous only-when-empty refresh left stale/truncated facts cached in
-  // persona.json forever once any save had happened.)
-  local.facts = await readLocalFacts();
+export async function loadPersonaWithSource(ownerKey = 'legacy'): Promise<{ snapshot: Snapshot; source: PersonaSource }> {
+  const local = await readLocalPersona(ownerKey);
+  // Facts are always re-read fresh from the caller's own memory file
+  // (the local source of truth): persona.json is only a cache, and facts
+  // appended later via save_memory must reach the persona without
+  // deleting the file. (The previous only-when-empty refresh left
+  // stale/truncated facts cached in persona.json forever once any save
+  // had happened.)
+  local.facts = await readLocalFacts(ownerKey);
+  // S18-M1: only the legacy owner's persona mirrors the cloud identity
+  // doc — a second pairing's persona is local-only and never reads or
+  // writes the owner's cloud doc.
+  if (ownerKey && ownerKey !== 'legacy') return { snapshot: local, source: 'local' };
   let durable: DurableMemoryModule | null = null;
   try {
     durable = await loadDurableMemory();
@@ -303,14 +329,14 @@ export async function loadPersonaWithSource(): Promise<{ snapshot: Snapshot; sou
   // Mirror the cloud win locally (best-effort; a failure here changes
   // nothing — the next load re-reads the cloud doc).
   await fs.mkdir(DATA_DIR, { recursive: true }).catch(() => {});
-  await fs.writeFile(PERSONA_FILE, JSON.stringify(merged, null, 2), 'utf-8').catch(() => {});
+  await fs.writeFile(personaFileFor(ownerKey), JSON.stringify(merged, null, 2), 'utf-8').catch(() => {});
   return { snapshot: merged, source: 'cloud' };
 }
 
 /** Load the effective persona snapshot. Never throws. */
-export async function loadPersona(): Promise<Snapshot> {
+export async function loadPersona(ownerKey = 'legacy'): Promise<Snapshot> {
   try {
-    return (await loadPersonaWithSource()).snapshot;
+    return (await loadPersonaWithSource(ownerKey)).snapshot;
   } catch {
     return defaultSnapshot();
   }
@@ -329,15 +355,17 @@ export interface PersonaPatch {
 }
 
 /** Save a persona patch: merged over the current snapshot, written to
- * data/persona.json and — when cloud is enabled — merge-written to the
- * Firestore identity doc. Only the scalar identity fields are written to
+ * the caller's persona file (data/persona.json for the legacy owner,
+ * data/persona-<pairing>.json otherwise) and — for the legacy owner
+ * only, when cloud is enabled — merge-written to the Firestore
+ * identity doc. Only the scalar identity fields are written to
  * the cloud doc (merge-write leaves the cloud `userFacts` array untouched;
  * facts are owned by data/memory.md locally and by the app/W2 sync paths
  * in the cloud). A cloud failure never fails the save: the local file is
  * the source of truth for the returned snapshot. Throws only when the
  * local write itself fails. */
-export async function savePersona(patch: PersonaPatch): Promise<Snapshot> {
-  const current = await loadPersona();
+export async function savePersona(patch: PersonaPatch, ownerKey = 'legacy'): Promise<Snapshot> {
+  const current = await loadPersona(ownerKey);
   const merged: Snapshot = {
     assistantName: patch.assistantName !== undefined ? cleanName(patch.assistantName) : current.assistantName,
     personality: patch.personality !== undefined ? patch.personality : current.personality,
@@ -348,9 +376,10 @@ export async function savePersona(patch: PersonaPatch): Promise<Snapshot> {
     facts: current.facts || [],
   };
   await fs.mkdir(DATA_DIR, { recursive: true });
-  await fs.writeFile(PERSONA_FILE, JSON.stringify(merged, null, 2), 'utf-8');
+  await fs.writeFile(personaFileFor(ownerKey), JSON.stringify(merged, null, 2), 'utf-8');
 
-  // Cloud mirror — best-effort, never throws.
+  // Cloud mirror — legacy owner only, best-effort, never throws.
+  if (ownerKey && ownerKey !== 'legacy') return merged;
   try {
     const durable = await loadDurableMemory();
     if (durable && typeof durable.writeIdentityDoc === 'function') {
