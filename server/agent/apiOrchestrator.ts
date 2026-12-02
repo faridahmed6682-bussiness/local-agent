@@ -2,7 +2,7 @@ import { GoogleGenAI, Type, ThinkingLevel, FunctionResponse, type FunctionDeclar
 import { fetchAllowlisted } from './ssrfFetch.ts';
 import fs from "fs/promises";
 import path from "path";
-import { serverTools, executeServerTool, isRecord, strField, CORE_TOOL_NAMES, filterCoreTools, type ToolExecutionContext } from "./geminiService.ts";
+import { serverTools, executeServerTool, isRecord, strField, CORE_TOOL_NAMES, filterCoreTools, listSessionHtmlFiles, type ToolExecutionContext } from "./geminiService.ts";
 import { matchSkillsForPrompt } from "./skillsRegistry.ts";
 import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage, type SystemInstructionOptions } from "./websiteDeployer.ts";
 import { routeTurnModel, turnReasoningEffort, classifyTask, modeTurnTask, pickPlanningEffort, planningChain, codingChain, cheapChain, chatOnce, chatChain, firstCheapOpenRouterFreeModel, type PlanningEffort } from "./llmClient.ts";
@@ -2841,6 +2841,17 @@ function truncateToolOutput(value: unknown): string {
     `\n…[truncated: ${String(text.length - TOOL_RESULT_MAX_CHARS)} more chars omitted — use grep_search / view_file on a narrow target instead of dumping whole files]`;
 }
 
+// L40 (20-agent audit): truncate a findings list at a bullet boundary
+// (a newline) instead of mid-bullet, with a higher cap — the old
+// 1200-char slice cut the last defect's instruction in half.
+// Exported for tests.
+export function truncateFindingsAtBullet(text: string, maxChars = 4000): string {
+  if (text.length <= maxChars) return text;
+  const cut = text.slice(0, maxChars);
+  const lastBreak = cut.lastIndexOf('\n');
+  return (lastBreak > maxChars / 2 ? cut.slice(0, lastBreak) : cut).trimEnd() + '\n…[truncated]';
+}
+
 // S4 Visual QA: screenshot the live preview via the browser worker and
 // have the cheap free vision chain judge it for visible defects (layout
 // breaks, overflow, unreadable text, misalignment). Runs ONLY after the
@@ -2854,6 +2865,10 @@ function truncateToolOutput(value: unknown): string {
 // resolveBrowserOpenUrl: request origin, then RENDER_EXTERNAL_URL /
 // SITE_URL / PUBLIC_URL. At most two QA calls per verification (desktop +
 // mobile 360px); repair rounds (max 2) bound it per turn.
+// H19 (20-agent audit): each pass screenshots ONE viewport only —
+// content below the fold is never seen. The worker screenshot API has
+// no full-page/scroll mode the site can rely on, so the above-fold-only
+// limit is stated in the brief instead of pretending full coverage.
 // S20-M1 (round-2): a mobile pass needs a shot that IS mobile-wide.
 // Exported for the round-2 verify/planner proof. A desktop pass (no
 // viewport) has no width requirement; a mobile pass requires a present
@@ -2868,15 +2883,16 @@ export async function runVisualQA(
   targetUrl: string,
   sendEvent: SseSendEvent,
   execCtx: ToolExecutionContext
-): Promise<{ ran: boolean; passed: boolean; brief: string }> {
+): Promise<{ ran: boolean; passed: boolean; brief: string; skippedReasons: string[] }> {
   // H48 (round-2): a skipped visual QA used to return passed:true with an
   // empty brief — the verify pipeline degraded to "passed" whenever the
   // screenshot or the vision call failed. A skip is now an honest
   // non-pass with the reason in the brief, so nothing downstream can
   // read it as a clean bill of health.
-  const skipped = (reason: string): { ran: boolean; passed: boolean; brief: string } => {
-    console.warn(`[visual-qa] skipped: ${reason}`);
-    return { ran: false, passed: false, brief: `visual QA skipped: ${reason}` };
+  const skipped = (reasons: string[]): { ran: boolean; passed: boolean; brief: string; skippedReasons: string[] } => {
+    const brief = `visual QA skipped: ${reasons.join('; ')}`;
+    for (const reason of reasons) console.warn(`[visual-qa] skipped: ${reason}`);
+    return { ran: false, passed: false, brief, skippedReasons: reasons };
   };
   try {
     const base = (execCtx.origin || process.env.RENDER_EXTERNAL_URL || process.env.SITE_URL || process.env.PUBLIC_URL || '').trim().replace(/\/+$/, '');
@@ -2885,78 +2901,98 @@ export async function runVisualQA(
       : base
         ? `${base}${targetUrl.startsWith('/') ? targetUrl : `/${targetUrl}`}`
         : '';
-    if (!publicUrl) return skipped('no public URL for the preview (no request origin and no RENDER_EXTERNAL_URL/SITE_URL/PUBLIC_URL)');
+    if (!publicUrl) return skipped(['no public URL for the preview (no request origin and no RENDER_EXTERNAL_URL/SITE_URL/PUBLIC_URL)']);
     // One QA pass: screenshot + vision verdict for one viewport. Returns
     // null when the pass could not run (empty/oversize shot) — the caller
     // treats that as "not run", never as a pass or a fail.
+    // M41 (20-agent audit): a failed pass is retried once — a transient
+    // worker/vision hiccup used to drop the whole pass silently.
     const onePass = async (
       label: string,
       viewport?: { width: number; height: number },
     ): Promise<{ passed: boolean; findings: string } | null> => {
-      const shot = await getScreenshot(publicUrl, undefined, viewport);
-      const b64 = shot.jpegBase64 || '';
-      const byteLen = Math.floor(b64.length * 0.75);
-      if (!b64 || byteLen > LIVE_VIEW_MAX_FRAME_BYTES) {
-        console.warn(`[visual-qa] ${label} skipped: ${!b64 ? 'worker returned an empty screenshot' : `screenshot too large for vision (${String(Math.round(byteLen / 1024))} KB > ${String(Math.round(LIVE_VIEW_MAX_FRAME_BYTES / 1024))} KB cap)`}`);
-        return null;
+      let lastReason = 'unknown error';
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const shot = await getScreenshot(publicUrl, undefined, viewport);
+          const b64 = shot.jpegBase64 || '';
+          const byteLen = Math.floor(b64.length * 0.75);
+          if (!b64 || byteLen > LIVE_VIEW_MAX_FRAME_BYTES) {
+            lastReason = !b64
+              ? `${label}: worker returned an empty screenshot`
+              : `${label}: screenshot too large for vision (${String(Math.round(byteLen / 1024))} KB > ${String(Math.round(LIVE_VIEW_MAX_FRAME_BYTES / 1024))} KB cap)`;
+            console.warn(`[visual-qa] ${label} skipped: ${lastReason}${attempt === 0 ? ' — retrying once' : ''}`);
+            continue;
+          }
+          if (viewport && !isUsableMobileShot(shot, viewport)) {
+            // S20-M1 (round-2): a mobile pass needs a shot that IS mobile-wide.
+            // The old check `(shot.width ?? 0) > 400` let an undefined width
+            // through as 0 — a shot of unknown width was vision-checked and
+            // reported as the mobile pass. Missing width skips the pass now,
+            // as does a desktop-wide shot (older worker ignoring the viewport).
+            lastReason = `${label}: worker returned a screenshot with no usable width (${String(shot.width)}), so it cannot be trusted as a mobile render`;
+            console.warn(`[visual-qa] ${label} skipped: ${lastReason}`);
+            return null;
+          }
+          const qa = await visualQACheck(b64, `${label} live preview of ${targetUrl}`);
+          if (execCtx.usageLedger) {
+            addLlmStep(execCtx.usageLedger, { kind: 'vision', agent: 'vision', model: qa.model, tier: costTierOfModel(qa.model), promptTokens: qa.usage?.prompt_tokens ?? 1000, completionTokens: qa.usage?.completion_tokens ?? estimateTokens(qa.findings), cachedTokens: qa.usage?.cached_tokens, estimated: !qa.usage, note: `visual QA (${label}) after verify_live_preview` });
+          }
+          return { passed: qa.passed, findings: qa.findings };
+        } catch (err: unknown) {
+          lastReason = `${label}: ${errMsgText(err, 'unknown error')}`;
+          console.warn(`[visual-qa] ${label} failed: ${lastReason}${attempt === 0 ? ' — retrying once' : ''}`);
+        }
       }
-      if (viewport && !isUsableMobileShot(shot, viewport)) {
-        // S20-M1 (round-2): a mobile pass needs a shot that IS mobile-wide.
-        // The old check `(shot.width ?? 0) > 400` let an undefined width
-        // through as 0 — a shot of unknown width was vision-checked and
-        // reported as the mobile pass. Missing width skips the pass now,
-        // as does a desktop-wide shot (older worker ignoring the viewport).
-        console.warn(`[visual-qa] mobile 360px skipped: worker returned a screenshot with no usable width (${String(shot.width)}), so it cannot be trusted as a mobile render`);
-        return null;
-      }
-      const qa = await visualQACheck(b64, `${label} live preview of ${targetUrl}`);
-      if (execCtx.usageLedger) {
-        addLlmStep(execCtx.usageLedger, { kind: 'vision', agent: 'vision', model: qa.model, tier: costTierOfModel(qa.model), promptTokens: qa.usage?.prompt_tokens ?? 1000, completionTokens: qa.usage?.completion_tokens ?? estimateTokens(qa.findings), cachedTokens: qa.usage?.cached_tokens, estimated: !qa.usage, note: `visual QA (${label}) after verify_live_preview` });
-      }
-      return { passed: qa.passed, findings: qa.findings };
+      console.warn(`[visual-qa] ${label} skipped after retry: ${lastReason}`);
+      return null;
     };
+    // M41: the desktop and mobile passes run INDEPENDENTLY — a failed
+    // desktop screenshot used to skip mobile too, so a mobile-only
+    // overflow shipped with the site reported as fully verified.
     const desktop = await onePass('desktop');
-    if (!desktop) return skipped('desktop screenshot unavailable');
     // Mobile 360px pass: same vision check on a phone-width render, so
     // overflow / cut-off content on small screens is caught before
     // delivery. Bounded: at most one extra vision call per verification.
-    // Degrades to "not run" when the worker cannot do a mobile viewport —
-    // the desktop result stands on its own.
-    let mobile: { passed: boolean; findings: string } | null = null;
-    try {
-      mobile = await onePass('mobile 360px', { width: 360, height: 800 });
-    } catch (err: unknown) {
-      console.warn(`[visual-qa] mobile 360px skipped: ${errMsgText(err, 'unknown error')}`);
-    }
+    const mobile = await onePass('mobile 360px', { width: 360, height: 800 });
+    const skippedReasons: string[] = [];
+    if (!desktop) skippedReasons.push('desktop screenshot unavailable');
+    if (!mobile) skippedReasons.push('mobile 360px screenshot unavailable');
+    if (!desktop && !mobile) return skipped(skippedReasons);
     const findings: string[] = [];
-    if (!desktop.passed) findings.push(desktop.findings);
+    if (desktop && !desktop.passed) findings.push(desktop.findings);
     if (mobile && !mobile.passed) findings.push(`Mobile 360px: ${mobile.findings}`);
-    if (findings.length === 0) return { ran: true, passed: true, brief: '' };
+    if (findings.length === 0) {
+      return { ran: true, passed: true, brief: '', skippedReasons };
+    }
     sendEvent({ type: 'action', action: `👁️ Visual QA found issues in the live preview — repair round next...` });
-    return { ran: true, passed: false, brief: findings.join('\n').slice(0, 1200) };
+    return { ran: true, passed: false, brief: truncateFindingsAtBullet(findings.join('\n')), skippedReasons };
   } catch (err: unknown) {
     // Worker down, no key, timeout, vision chain exhausted — degrade.
-    return skipped(errMsgText(err, 'unknown error'));
+    return skipped([errMsgText(err, 'unknown error')]);
   }
 }
 
 // Deterministic build verification: live-preview check of the built site.
-async function verifyBuiltSite(
+// Exported for the a20-verify test (test-a20-verify.ts).
+export async function verifyBuiltSite(
   targetUrl: string,
   sendEvent: SseSendEvent,
   execCtx: ToolExecutionContext
-): Promise<{ ok: boolean; brief: string }> {
+): Promise<{ ok: boolean; brief: string; visualQaSkipped?: string }> {
   try {
     // Multi-page (shop phase, 2026-12-02): when the session holds more
     // than one .html page, verify every page (checkAllPages) so a broken
     // sub-page or a missing SEO pack is caught before delivery.
+    // M38 (20-agent audit): count recursively — nested pages count as
+    // pages too.
     let multiPage = false;
     try {
       const sessionDirName = execCtx.sessionId
         ? `projects/${execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
         : 'projects';
-      const entries = await fs.readdir(path.resolve(process.cwd(), sessionDirName), { withFileTypes: true });
-      multiPage = entries.filter((e) => e.isFile() && e.name.toLowerCase().endsWith('.html')).length > 1;
+      const htmlFiles = await listSessionHtmlFiles(path.resolve(process.cwd(), sessionDirName));
+      multiPage = htmlFiles.length > 1;
     } catch { multiPage = false; }
     const result = await executeToolWithLiveEvents('verify_live_preview', { targetUrl, checkAssets: true, checkAllPages: multiPage }, sendEvent, execCtx);
     const statusVal = numField(result, 'status');
@@ -2964,6 +3000,16 @@ async function verifyBuiltSite(
     const scriptsCheckedVal = numField(result, 'scriptsChecked') ?? 0;
     const assetsCheckedVal = numField(result, 'assetsCheckedCount') ?? 0;
     const pagesVal = Array.isArray(result.pages) ? result.pages : [];
+    // M38: checked N of M pages (the executor reports the totals and
+    // lists pages past the check cap).
+    const pagesCheckedVal = numField(result, 'pagesChecked');
+    const pagesTotalVal = numField(result, 'pagesTotal');
+    const uncheckedPages = Array.isArray(result.uncheckedPages)
+      ? result.uncheckedPages.filter((u): u is string => typeof u === 'string')
+      : [];
+    const pagesNote = pagesTotalVal !== undefined && pagesTotalVal > 1
+      ? `, ${String(pagesCheckedVal ?? pagesVal.length)} of ${String(pagesTotalVal)} pages verified${uncheckedPages.length > 0 ? ` (unchecked: ${uncheckedPages.slice(0, 5).join(', ')}${uncheckedPages.length > 5 ? ', …' : ''})` : ''}`
+      : pagesVal.length > 0 ? `, ${String(pagesVal.length)} pages verified` : '';
     // Phase 5: the numbers behind the perf findings (bytes, not grades).
     const perfNumbers = isRecord(result.perfNumbers) ? result.perfNumbers : null;
     const perfTotal = perfNumbers ? numField(perfNumbers, 'totalBytes') : null;
@@ -2977,15 +3023,45 @@ async function verifyBuiltSite(
     const unknownBytesNote = unknownBytesAssets.length > 0
       ? `; note: ${String(unknownBytesAssets.length)} asset(s) have unknown byte sizes (${unknownBytesAssets.slice(0, 5).join(', ')}${unknownBytesAssets.length > 5 ? ', …' : ''}) so the page weight above understates the real total`
       : '';
+    const seoIssues = Array.isArray(result.seoIssues)
+      ? result.seoIssues.filter((m): m is string => typeof m === 'string')
+      : [];
+    const perfIssues = Array.isArray(result.perfIssues)
+      ? result.perfIssues.filter((m): m is string => typeof m === 'string')
+      : [];
+    const a11yNotes = Array.isArray(result.a11yNotes)
+      ? result.a11yNotes.filter((m): m is string => typeof m === 'string')
+      : [];
     if (result.ok) {
       // S4: deterministic checks passed — now LOOK at the page. Visual
       // findings feed the same repair rounds as a failed check: the brief
       // goes back to the model with the usual "fix every issue" prompt.
       const visual = await runVisualQA(targetUrl, sendEvent, execCtx);
+      // M41: surface a skipped (or partially skipped) visual QA so the
+      // caller can tell the USER, not only the model — the deterministic
+      // result stands, but the visual appearance was not reviewed.
+      const visualQaSkipped = visual.skippedReasons.length > 0 ? visual.skippedReasons.join('; ') : undefined;
+      // M42: in single-page mode SEO/perf issues are report-only — they
+      // used to vanish from the success brief entirely. Carry them as
+      // advisory text so a missing <title> or an over-weight page is
+      // visible, not silently "Preview OK". (In checkAllPages mode these
+      // lists are empty on the ok path — they fail the page there.)
+      const advisory: string[] = [
+        ...seoIssues.map((s) => `SEO: ${s}`),
+        ...perfIssues.map((p) => `Performance: ${p}`),
+        ...a11yNotes.map((n) => `Accessibility note: ${n}`),
+      ];
+      const advisoryNote = advisory.length > 0 ? ` Advisory — ${advisory.join('; ')}` : '';
       if (visual.ran && !visual.passed) {
-        return { ok: false, brief: `Preview loads OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes), but VISUAL QA found issues:\n- ${visual.brief}` };
+        return { ok: false, brief: `Preview loads OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes), but VISUAL QA found issues:\n- ${visual.brief}`, visualQaSkipped };
       }
-      return { ok: true, brief: `Preview OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes, ${String(scriptsCheckedVal)} inline scripts, ${String(assetsCheckedVal)} assets${pagesVal.length > 0 ? `, ${String(pagesVal.length)} pages verified` : ''}${perfTotal !== null ? `, page weight ${String(perfTotal)} bytes (${String(perfImages ?? 0)} image bytes)` : ''}${unknownBytesNote})${visual.ran ? ' — visual QA passed.' : ` — ${visual.brief}`}` };
+      // H19: visual QA covers the above-fold viewports only — say so,
+      // and name any pass that was skipped, instead of implying full
+      // visual coverage.
+      const visualNote = visual.ran
+        ? ` — visual QA passed (above-fold viewports only; below-fold content was not visually checked)${visualQaSkipped ? `; skipped: ${visualQaSkipped}` : ''}.`
+        : ` — ${visual.brief}`;
+      return { ok: true, brief: `Preview OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes, ${String(scriptsCheckedVal)} inline scripts, ${String(assetsCheckedVal)} assets${pagesNote}${perfTotal !== null ? `, page weight ${String(perfTotal)} bytes (${String(perfImages ?? 0)} image bytes)` : ''}${unknownBytesNote})${visualNote}${advisoryNote}`, visualQaSkipped };
     }
     const problems: string[] = [];
     const errStr = strField(result, 'error');
@@ -2993,6 +3069,9 @@ async function verifyBuiltSite(
     // H47: without this the brief would say "failed for an unknown reason"
     // — the marker is the only thing that failed.
     if (result.isBuiltInReadyPage === true) problems.push('the preview served the built-in "Live Canvas Ready" placeholder — no real build exists at this URL yet; write the site files first');
+    // H16: an empty body / JS-rendered shell fails ok with no other
+    // field naming the cause — say so explicitly.
+    if (result.hasVisibleText === false) problems.push('the page has no visible text (empty body or a JS-rendered shell — nothing renders without JavaScript)');
     if (result.hasDocStructure === false) problems.push('missing HTML document structure (no <!doctype>/<html>/<body>)');
     const syntaxErrors = Array.isArray(result.syntaxErrors) ? result.syntaxErrors : [];
     for (const e of syntaxErrors) {
@@ -3012,9 +3091,6 @@ async function verifyBuiltSite(
     if (placeholderMarkers.length > 0) {
       problems.push(`placeholder / fake content found in the built page: ${placeholderMarkers.join(', ')} — replace it with real, working content`);
     }
-    const seoIssues = Array.isArray(result.seoIssues)
-      ? result.seoIssues.filter((m): m is string => typeof m === 'string')
-      : [];
     for (const s of seoIssues) problems.push(`SEO: ${s}`);
     const jsSyntaxErrors = Array.isArray(result.jsSyntaxErrors) ? result.jsSyntaxErrors : [];
     for (const j of jsSyntaxErrors) {
@@ -3028,10 +3104,8 @@ async function verifyBuiltSite(
       ? result.a11yIssues.filter((m): m is string => typeof m === 'string')
       : [];
     for (const a of a11yIssues) problems.push(`Accessibility: ${a}`);
-    const perfIssues = Array.isArray(result.perfIssues)
-      ? result.perfIssues.filter((m): m is string => typeof m === 'string')
-      : [];
     for (const p of perfIssues) problems.push(`Performance: ${p}`);
+    for (const n of a11yNotes) problems.push(`Accessibility note: ${n}`);
     // Multi-page: per-page failures, so the repair round knows exactly
     // which page is broken and how.
     for (const p of pagesVal) {
@@ -3068,6 +3142,8 @@ async function verifyBuiltSite(
       problems.push(`page ${pageUrl}: ${pageIssues.length > 0 ? pageIssues.join('; ') : 'failed'}`);
     }
     if (statusVal && statusVal !== 200) problems.push(`preview HTTP ${String(statusVal)}`);
+    // M38: pages past the check cap are reported, not silently dropped.
+    if (uncheckedPages.length > 0) problems.push(`unchecked pages (past the ${String(pagesCheckedVal ?? 0)}-page check cap — verify them separately): ${uncheckedPages.join(', ')}`);
     return { ok: false, brief: problems.length > 0 ? problems.join('\n- ') : 'Live preview verification failed for an unknown reason.' };
   } catch (err: unknown) {
     return { ok: false, brief: `verification crashed: ${errMsgText(err, 'unknown error')}` };
@@ -3522,6 +3598,13 @@ export async function streamOpenAICompatible(
     }
     return decision;
   };
+  // M40 (20-agent audit): a reviewer-triggered repair round is re-verified
+  // post-loop even when verificationDone is true and the repair wrote
+  // nothing — otherwise a no-write "fix" ships with no warning.
+  let reviewerRepairQueued = false;
+  // M41 (20-agent audit): latest visual-QA skip reason, surfaced in the
+  // turn's reply text (not only in the model brief) at the end.
+  let visualQaSkippedNote = '';
   // R1 F-05: skills actually read this turn (successful read_skill
   // results only) + whether this is a front-end build, for the
   // plan-first gate's frontend-design enforcement below.
@@ -4050,6 +4133,10 @@ The server will execute it immediately and send back the result so you can conti
       if (teamEnabled) sendEvent({ type: 'agent_status', agent: 'tester', status: verification.ok ? 'done' : 'failed' });
       if (verification.ok) {
         verificationDone = true;
+        // M40: a verify that ran AFTER a reviewer repair was queued
+        // clears the forced post-loop re-verify (it already happened).
+        reviewerRepairQueued = false;
+        if (verification.visualQaSkipped) visualQaSkippedNote = verification.visualQaSkipped;
         if (teamEnabled && !teamTesterDone) {
           teamTesterDone = true;
           sendEvent({ type: 'agent_status', agent: 'tester', status: 'done' });
@@ -4276,6 +4363,10 @@ The server will execute it immediately and send back the result so you can conti
           continue;
         }
         verificationDone = true;
+        // M40: a verify that ran AFTER a reviewer repair was queued
+        // clears the forced post-loop re-verify (it already happened).
+        reviewerRepairQueued = false;
+        if (verification.visualQaSkipped) visualQaSkippedNote = verification.visualQaSkipped;
         if (teamEnabled && !teamTesterDone) {
           teamTesterDone = true;
           sendEvent({ type: 'agent_status', agent: 'tester', status: 'done' });
@@ -4322,6 +4413,11 @@ The server will execute it immediately and send back the result so you can conti
           } else if (!review.approved) {
             lastFailureForLesson = `Reviewer: ${review.findings.slice(0, 300)}`;
             repairRounds++;
+            // M40: a reviewer-triggered repair round is re-verified
+            // post-loop even if the repair writes nothing — without
+            // this flag the post-loop check is skipped (verificationDone
+            // is still true) and the "fix" ships with no warning.
+            reviewerRepairQueued = true;
             // R1 F-10: see the verification-failure extension above
             // (R2 F-02: +2 so the repair round actually offers tools).
             if (round === maxRounds - 1) maxRounds += 2;
@@ -4348,15 +4444,21 @@ The server will execute it immediately and send back the result so you can conti
   // honestly instead of delivering a known-broken build silently —
   // and the note states the TRUE repair count (the old text always
   // claimed all MAX_REPAIR_ROUNDS ran, even when zero did).
-  if (didMutateFiles && !verificationDone) {
+  // M40: when a reviewer repair round was queued, force one post-loop
+  // verifyBuiltSite regardless of verificationDone/writes — a no-write
+  // "fix" otherwise ships with no warning.
+  if (didMutateFiles && (!verificationDone || reviewerRepairQueued)) {
     const previewTarget = systemOptions.sessionId
       ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
       : '/projects/index.html';
     const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
+    if (verification.visualQaSkipped) visualQaSkippedNote = verification.visualQaSkipped;
     if (verification.ok) {
       verificationDone = true;
+      reviewerRepairQueued = false;
     } else {
       lastVerificationBrief = verification.brief;
+      verificationDone = false;
     }
   }
   if (didMutateFiles && !verificationDone && lastVerificationBrief) {
@@ -4378,6 +4480,11 @@ The server will execute it immediately and send back the result so you can conti
   // the loop broke) so the user can rephrase instead of retrying blind.
   if (loopStopReason === 'loop_detected') {
     committedText += `\n\n[${loopDetectedNote(loopDetectedTools ? loopDetectedTools.split(', ') : [])}]`;
+  }
+  // M41: a skipped visual QA is surfaced in the turn's reply text, not
+  // only in the model brief.
+  if (visualQaSkippedNote) {
+    committedText += `\n\n[Note: visual QA skipped: ${visualQaSkippedNote} — the site passed deterministic checks only; its visual appearance was not reviewed.]`;
   }
 
   // Enforced fallback (2026-12-02 live failure): a turn that wrote zero
@@ -4538,6 +4645,13 @@ export async function runGeminiAgentLoop(
   const loopTracker = createLoopTracker();
   let loopStopReason: AgentLoopStopReason | null = null;
   let loopDetectedTools = '';
+  // M40 (20-agent audit): a reviewer-triggered repair round is re-verified
+  // post-loop even when verificationDone is true and the repair wrote
+  // nothing — otherwise a no-write "fix" ships with no warning.
+  let reviewerRepairQueued = false;
+  // M41 (20-agent audit): latest visual-QA skip reason, surfaced in the
+  // turn's reply text (not only in the model brief) at the end.
+  let visualQaSkippedNote = '';
   // R1 F-03: the Gemini loop had no reviewer pass at all — these mirror
   // the OpenAI loop's STEP-8 state (reviewed, failed-and-fixed sticky,
   // mutatedChars for the large-diff gate) so the conditional reviewer
@@ -4798,6 +4912,10 @@ export async function runGeminiAgentLoop(
       const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
       if (verification.ok) {
         verificationDone = true;
+        // M40: a verify that ran AFTER a reviewer repair was queued
+        // clears the forced post-loop re-verify (it already happened).
+        reviewerRepairQueued = false;
+        if (verification.visualQaSkipped) visualQaSkippedNote = verification.visualQaSkipped;
         return null;
       }
       lastVerificationBrief = verification.brief;
@@ -5043,6 +5161,10 @@ export async function runGeminiAgentLoop(
           continue;
         }
         verificationDone = true;
+        // M40: a verify that ran AFTER a reviewer repair was queued
+        // clears the forced post-loop re-verify (it already happened).
+        reviewerRepairQueued = false;
+        if (verification.visualQaSkipped) visualQaSkippedNote = verification.visualQaSkipped;
       }
       if (!reviewed) {
         reviewed = true;
@@ -5071,6 +5193,11 @@ export async function runGeminiAgentLoop(
             sendEvent({ type: 'action', action: `⏭️ Reviewer unavailable (${review.findings}) — delivering without a reviewer pass.` });
           } else if (!review.approved) {
             repairRounds++;
+            // M40: a reviewer-triggered repair round is re-verified
+            // post-loop even if the repair writes nothing — without
+            // this flag the post-loop check is skipped (verificationDone
+            // is still true) and the "fix" ships with no warning.
+            reviewerRepairQueued = true;
             // R1 F-10: see the verification-failure extension above
             // (R2 F-02: +2 so the repair round actually offers tools).
             if (round === maxRounds - 1) maxRounds += 2;
@@ -5093,15 +5220,21 @@ export async function runGeminiAgentLoop(
   // exited abnormally (Stop / empty-response break), where another
   // model round would be wrong. The note states the TRUE repair
   // count, not the maximum.
-  if (didMutateFiles && !verificationDone) {
+  // M40: when a reviewer repair round was queued, force one post-loop
+  // verifyBuiltSite regardless of verificationDone/writes — a no-write
+  // "fix" otherwise ships with no warning.
+  if (didMutateFiles && (!verificationDone || reviewerRepairQueued)) {
     const previewTarget = systemOptions.sessionId
       ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
       : '/projects/index.html';
     const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
+    if (verification.visualQaSkipped) visualQaSkippedNote = verification.visualQaSkipped;
     if (verification.ok) {
       verificationDone = true;
+      reviewerRepairQueued = false;
     } else {
       lastVerificationBrief = verification.brief;
+      verificationDone = false;
     }
   }
   if (didMutateFiles && !verificationDone && lastVerificationBrief) {
@@ -5120,6 +5253,11 @@ export async function runGeminiAgentLoop(
   // work finished (mirrors the OpenAI loop above).
   if (loopStopReason === 'loop_detected') {
     committedText += `\n\n[${loopDetectedNote(loopDetectedTools ? loopDetectedTools.split(', ') : [])}]`;
+  }
+  // M41: a skipped visual QA is surfaced in the turn's reply text, not
+  // only in the model brief.
+  if (visualQaSkippedNote) {
+    committedText += `\n\n[Note: visual QA skipped: ${visualQaSkippedNote} — the site passed deterministic checks only; its visual appearance was not reviewed.]`;
   }
 
   // Enforced fallback (2026-12-02 live failure): a turn that wrote zero
