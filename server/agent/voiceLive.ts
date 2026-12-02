@@ -10,7 +10,10 @@
 // calling system, FIXED design (20 s setup watchdog, cancellation handlers,
 // mic-leak / lease-release on every close path) — not its bugs.
 //
-// Wire protocol (browser <-> this server; the Slice-3 client implements it):
+// Wire protocol (browser <-> this server; the client in
+// src/lib/liveCall.ts implements exactly this contract — audit A20 C3:
+// the two sides used to speak different dialects and every transcript /
+// speaking / barge-in message was dropped):
 //   browser -> server (JSON):
 //     { type: 'config', conversationId?: string }   // first message, optional
 //     { type: 'audio', data: '<base64 PCM16 mono 16 kHz>' }
@@ -19,13 +22,28 @@
 //   server -> browser (JSON):
 //     { type: 'ready' }                            // Live session is open
 //     { type: 'audio', data: '<base64 PCM16>', mimeType, sampleRate: 24000 }
-//     { type: 'transcript', role: 'user' | 'model', text, final: true }
+//     { type: 'transcript', role: 'user' | 'model', text, final: true, turnId }
+//     { type: 'speaking', speaking: boolean }       // model audio started / ended
 //     { type: 'interrupted' }                      // barge-in: stop playback
 //     { type: 'turn-complete' }
 //     { type: 'status', message }                  // e.g. wake-retry notice
 //     { type: 'error', code, message, fallback: 'push-to-talk' }
+//       // code 'pool-full' (cap reached) is sent as a pre-close message
+//       // and the socket then closes with code 1013 — the client fails
+//       // fast on it instead of burning wake-retries (audit A20 M78).
 //     { type: 'ended', reason }
 //   No message in either direction ever carries an API key or a model name.
+//
+// Recording ownership (audit A20 M77 — decided BEFORE the C3 protocol
+// fix): the SERVER owns the durable record. At session close it saves
+// the joined transcript once via saveChatTurn + recordTurn, exactly once
+// (close() is idempotent). The client appends final transcripts to the
+// visible chat for DISPLAY ONLY and never persists them — a client
+// persist would create a second copy of the same turn in a different
+// store. Dedupe key: every final transcript carries `turnId`
+// (`live-<sessionId>-<role>-<hash of the text>`); the client skips a
+// turnId it already displayed, and the server's close-time save runs
+// once per session by construction.
 //
 // Auth: WS cannot set an Authorization header, so the upgrade is accepted on
 // the paired `nexus_auth` cookie (same credential as /api/*) or a one-time
@@ -51,6 +69,9 @@
 // lost) and then recordChatTurn once (toolsUsed: ['voice-live'] so the turn
 // is actually recorded — a casual no-work turn would otherwise record
 // nothing). Both calls are best-effort and never throw into close().
+// OWNERSHIP (audit A20 M77): the server is the SOLE owner of the durable
+// record — the client appends final transcripts for display only (see the
+// wire-protocol comment above) and never persists them.
 //
 // Concurrency: one Live session per browser connection, capped at 4
 // (Render Free, 512 MB — same as the browser-worker tab cap). Extras get a
@@ -140,6 +161,32 @@ export function truncateTranscriptLine(line: string): string {
  * pairing holding all 4 sessions used to lock the owner out — the
  * same starvation shape H8 fixed for browser tabs. */
 export const VOICE_LIVE_MAX_SESSIONS_OTHER = 2;
+
+/** Audit A20 M74: the key lease (10 min) is never refreshed during a
+ * live call, so after 10 minutes another session can lease the same key
+ * mid-call. Re-lease every 5 min while live (same holder, same key —
+ * leaseKey refreshes for the holder that already holds it). */
+export const VOICE_LIVE_LEASE_HEARTBEAT_MS = 5 * 60 * 1000;
+
+/** Close code sent when the pool is full (audit A20 M78): the upgrade is
+ * accepted, a pre-close { type: 'error', code: 'pool-full' } is sent, and
+ * the socket closes with this code so the client can tell a full pool
+ * from a sleeping server and fail fast instead of wake-retrying. */
+export const VOICE_LIVE_POOL_FULL_CLOSE_CODE = 1013;
+
+/** Dedupe key for one final transcript line (audit A20 M77): the session
+ * id + the speaking side + a hash of the text. The client skips a turnId
+ * it already displayed; the server's close-time save is once per session
+ * by construction, so the same turn can never be recorded twice under
+ * two ids. */
+export function voiceTurnId(sessionId: string, role: 'user' | 'model', text: string): string {
+  let hash = 5381;
+  const input = `${sessionId}|${role}|${text}`;
+  for (let i = 0; i < input.length; i += 1) {
+    hash = ((hash << 5) + hash + (input.charCodeAt(i) ?? 0)) | 0;
+  }
+  return `live-${sessionId}-${role}-${(hash >>> 0).toString(16)}`;
+}
 
 /** Live-call cap for one owner key (4 for the owner — legacy caller
  * or an owner pairing, R3 S01 C-1 — 2 else). */
@@ -374,6 +421,9 @@ export interface VoiceLiveOptions {
   watchdogMs?: number;
   retryDelaysMs?: readonly number[];
   maxSessions?: number;
+  /** Audit A20 M74 test seam: lease re-lease interval while live
+   * (defaults to VOICE_LIVE_LEASE_HEARTBEAT_MS). */
+  leaseHeartbeatMs?: number;
   models?: readonly string[];
   listKeys?: () => Promise<string[]>;
   keyStore?: LiveKeyStore;
@@ -385,6 +435,7 @@ interface ResolvedDeps {
   watchdogMs: number;
   retryDelaysMs: readonly number[];
   maxSessions: number;
+  leaseHeartbeatMs: number;
   models: readonly string[];
   listKeys: () => Promise<string[]>;
   keyStore: LiveKeyStore;
@@ -397,6 +448,7 @@ function resolveDeps(options: VoiceLiveOptions): ResolvedDeps {
     watchdogMs: options.watchdogMs ?? VOICE_LIVE_SETUP_WATCHDOG_MS,
     retryDelaysMs: options.retryDelaysMs ?? VOICE_LIVE_RETRY_DELAYS_MS,
     maxSessions: options.maxSessions ?? VOICE_LIVE_MAX_SESSIONS,
+    leaseHeartbeatMs: options.leaseHeartbeatMs ?? VOICE_LIVE_LEASE_HEARTBEAT_MS,
     models: options.models ?? VOICE_LIVE_MODELS,
     listKeys: options.listKeys ?? readGeminiKeysFromStores,
     keyStore: options.keyStore ?? defaultLiveKeyStore,
@@ -457,6 +509,11 @@ export class VoiceLiveSession {
   private liveHandle: LiveSessionHandle | null = null;
   private leasedKey: string | null = null;
   private watchdog: NodeJS.Timeout | null = null;
+  /** Audit A20 M74: re-lease timer while live (cleared on every close). */
+  private leaseHeartbeat: NodeJS.Timeout | null = null;
+  /** Audit A20 C3: the client drives its speaking UI from this — true
+   * from the first model-audio part until turn-complete / interrupted. */
+  private speaking = false;
   private setupWaiter: ((result: { ok: boolean; status?: number; message?: string }) => void) | null = null;
   private ready = false;
   private conversationId = 'default';
@@ -539,6 +596,10 @@ export class VoiceLiveSession {
   > {
     const deadline = Date.now() + this.deps.watchdogMs;
     let round = 0;
+    /** Audit A20 L90: "no keys" must mean no keys are configured — when
+     * keys exist but every one is unusable / over budget / leased by
+     * another holder, the user is told the keys are busy, not missing. */
+    let anyKeysListed = false;
     for (;;) {
       let keys: string[] = [];
       try {
@@ -546,6 +607,7 @@ export class VoiceLiveSession {
       } catch (err) {
         console.error('[voice-live] Could not list Gemini keys:', err);
       }
+      if (keys.length > 0) anyKeysListed = true;
       let triedAny = false;
       for (const model of this.deps.models) {
         for (const key of keys) {
@@ -581,10 +643,19 @@ export class VoiceLiveSession {
         }
       }
       if (!triedAny) {
+        // Audit A20 L90: distinguish "no key configured" from "keys
+        // exist but all are busy / cooling down".
+        if (!anyKeysListed) {
+          return {
+            ok: false,
+            code: 'no-keys',
+            message: 'No usable Gemini key is configured for live calls.',
+          };
+        }
         return {
           ok: false,
-          code: 'no-keys',
-          message: 'No usable Gemini key is configured for live calls.',
+          code: 'keys-unavailable',
+          message: 'All Gemini keys are busy or cooling down — try again shortly.',
         };
       }
       // Whole round failed (transient Google failure / Render waking up):
@@ -683,6 +754,7 @@ export class VoiceLiveSession {
         if (this.leasedKey) {
           void this.deps.keyStore.recordSuccess(this.leasedKey).catch(() => undefined);
         }
+        this.startLeaseHeartbeat();
         this.sendToBrowser({ type: 'ready' });
         setupSettle({ ok: true });
       }
@@ -692,6 +764,13 @@ export class VoiceLiveSession {
     if (!sc) return;
     for (const part of sc.modelTurn?.parts ?? []) {
       if (part.inlineData?.data) {
+        // Audit A20 C3: the client never entered `speaking` because the
+        // server never sent it — emit it on the first model-audio part
+        // of a turn so the call bar / barge-in can work.
+        if (!this.speaking) {
+          this.speaking = true;
+          this.sendToBrowser({ type: 'speaking', speaking: true });
+        }
         this.sendToBrowser({
           type: 'audio',
           data: part.inlineData.data,
@@ -709,11 +788,46 @@ export class VoiceLiveSession {
     if (sc.interrupted) {
       // Barge-in: the client must stop playback; keep the partial turn.
       this.flushTurn();
+      this.setSpeaking(false);
       this.sendToBrowser({ type: 'interrupted' });
     }
     if (sc.turnComplete) {
       this.flushTurn();
+      this.setSpeaking(false);
       this.sendToBrowser({ type: 'turn-complete' });
+    }
+  }
+
+  /** Emit a speaking transition only when the state actually changes. */
+  private setSpeaking(speaking: boolean): void {
+    if (this.speaking === speaking) return;
+    this.speaking = speaking;
+    this.sendToBrowser({ type: 'speaking', speaking });
+  }
+
+  /** Audit A20 M74: re-lease the held key every few minutes while live
+   * so a long call never loses key exclusivity to another session. A
+   * failed re-lease is best-effort — the Live socket itself keeps
+   * working; only the exclusivity lapses. */
+  private startLeaseHeartbeat(): void {
+    this.stopLeaseHeartbeat();
+    const interval = setInterval(() => {
+      const key = this.leasedKey;
+      if (!key || this.isClosed()) {
+        this.stopLeaseHeartbeat();
+        return;
+      }
+      void this.deps.keyStore.lease(key, this.holder).catch(() => undefined);
+    }, this.deps.leaseHeartbeatMs);
+    // Never keep the process alive for a dead session's timer.
+    if (typeof interval.unref === 'function') interval.unref();
+    this.leaseHeartbeat = interval;
+  }
+
+  private stopLeaseHeartbeat(): void {
+    if (this.leaseHeartbeat) {
+      clearInterval(this.leaseHeartbeat);
+      this.leaseHeartbeat = null;
     }
   }
 
@@ -730,14 +844,15 @@ export class VoiceLiveSession {
       if (this.userLines.length > VOICE_LIVE_MAX_TRANSCRIPT_TURNS) {
         this.userLines.splice(0, this.userLines.length - VOICE_LIVE_MAX_TRANSCRIPT_TURNS);
       }
-      this.sendToBrowser({ type: 'transcript', role: 'user', text: user, final: true });
+      // Audit A20 M77: every final transcript carries its dedupe key.
+      this.sendToBrowser({ type: 'transcript', role: 'user', text: user, final: true, turnId: voiceTurnId(this.id, 'user', user) });
     }
     if (assistant) {
       this.assistantLines.push(assistant);
       if (this.assistantLines.length > VOICE_LIVE_MAX_TRANSCRIPT_TURNS) {
         this.assistantLines.splice(0, this.assistantLines.length - VOICE_LIVE_MAX_TRANSCRIPT_TURNS);
       }
-      this.sendToBrowser({ type: 'transcript', role: 'model', text: assistant, final: true });
+      this.sendToBrowser({ type: 'transcript', role: 'model', text: assistant, final: true, turnId: voiceTurnId(this.id, 'model', assistant) });
     }
   }
 
@@ -847,6 +962,7 @@ export class VoiceLiveSession {
     if (this.state === 'closed') return;
     this.state = 'closed';
     this.clearWatchdog();
+    this.stopLeaseHeartbeat();
     // Unblock a connect attempt still awaiting setup, so the loop exits
     // promptly instead of waiting out its timer.
     const waiter = this.setupWaiter;
@@ -987,10 +1103,32 @@ export function attachVoiceLive(
     // they count as the legacy owner.
     const ownerKey = ownerKeyForPairing(resolvePairingId(req));
     const ownSessions = [...liveSessions].filter((s) => s.getOwnerKey() === ownerKey).length;
-    // The configured global cap still binds (tests set it low); the
-    // per-pairing cap binds tighter for non-legacy pairings.
-    if (ownSessions >= Math.min(deps.maxSessions, voiceLiveCapFor(ownerKey))) {
-      rejectUpgrade(socket, 503, 'Service Unavailable', 'Too many live voice sessions — close one and retry.');
+    // Audit A20 H33: the global cap binds FIRST — the per-pairing check
+    // alone let owner (4) + a second pairing (2) hold 6 sessions on a
+    // 512 MB Render instance. Audit A20 M78: a bare HTTP 503 is
+    // indistinguishable from a sleeping server to a browser WebSocket
+    // (no status is exposed), so the upgrade is ACCEPTED and the pool
+    // is signalled over the socket instead: a pre-close error with
+    // code 'pool-full', then close 1013. The client fails fast on it
+    // instead of burning wake-retries.
+    if (liveSessions.size >= deps.maxSessions || ownSessions >= Math.min(deps.maxSessions, voiceLiveCapFor(ownerKey))) {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        try {
+          ws.send(JSON.stringify({
+            type: 'error',
+            code: 'pool-full',
+            message: 'Too many live calls — close one and retry.',
+            fallback: 'push-to-talk',
+          }));
+        } catch {
+          /* socket going away */
+        }
+        try {
+          ws.close(VOICE_LIVE_POOL_FULL_CLOSE_CODE, 'pool-full');
+        } catch {
+          /* already closed */
+        }
+      });
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
