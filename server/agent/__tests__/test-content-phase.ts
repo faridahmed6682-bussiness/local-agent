@@ -121,7 +121,10 @@ const dupRes = await generateBlogRssFeed(sessionDir, baseUrl);
 assert.deepEqual(dupRes, { written: true, items: 6 }, 'RSS dedupes a duplicated slug (first wins)');
 const dupRss = fs.readFileSync(rssPath, 'utf-8');
 const firstSlug = String(dupPosts[0].slug);
-assert.strictEqual(dupRss.split(`slug=${firstSlug}`).length - 1, 1, 'duplicated slug appears in exactly one guid');
+// Each item carries the slug in BOTH <link> and <guid>, so count the
+// closing </guid> form to prove the slug owns exactly one guid.
+assert.strictEqual(dupRss.split('<guid>').length - 1, 6, 'deduped feed has exactly 6 guids');
+assert.strictEqual(dupRss.split(`slug=${firstSlug}</guid>`).length - 1, 1, 'duplicated slug appears in exactly one guid');
 // Negative: no posts.json -> no rss.xml (fresh session).
 const emptySession = 'sess-blog-empty';
 const emptyDir = path.join(tmpDir, 'projects', emptySession);
