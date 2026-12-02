@@ -124,6 +124,8 @@ async function workerFetch(
       // plain-text response
     }
     if (!res.ok) {
+      // A20 L49: worker error detail is logged server-side only.
+      console.warn(`Browser worker HTTP ${String(res.status)} on ${path}: ${text.slice(0, 200)}`);
       throw httpError(`Browser worker HTTP ${String(res.status)}: ${text.slice(0, 200)}`, res.status);
     }
     return body;
@@ -132,12 +134,25 @@ async function workerFetch(
   }
 }
 
-/** Binary fetch for endpoints that return raw bytes (live frame JPEG). */
+/** Server-side cap on live-download / PDF bytes (A20 H20): a very
+ * large download or huge PDF used to buffer whole in the site process
+ * on a 512 MB Render instance — OOM/crash, killing every pairing's
+ * tabs. 50 MB, same order as the audit's 50–100 MB suggestion. */
+export const MAX_LIVE_DOWNLOAD_BYTES = 50 * 1024 * 1024;
+export const MAX_LIVE_PDF_BYTES = 50 * 1024 * 1024;
+
+/** Binary fetch for endpoints that return raw bytes (live frame JPEG).
+ * When `maxBytes` is set, the body is read incrementally and the fetch
+ * is aborted the moment the cap is crossed — the whole body is never
+ * buffered. Without a cap the legacy arrayBuffer path is kept (frames
+ * are small JPEGs; a stubbed fetch without a readable body still
+ * works). */
 async function workerFetchBinary(
   cfg: WorkerConfig,
   baseUrl: string,
   path: string,
   timeoutMs = 15000,
+  maxBytes?: number,
 ): Promise<Buffer> {
   const controller = new AbortController();
   const timer = setTimeout(() => { controller.abort(); }, timeoutMs);
@@ -148,12 +163,61 @@ async function workerFetchBinary(
     });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
+      // A20 L49: the worker's error text is logged server-side only —
+      // the client-facing message is a fixed string (see
+      // clientSafeErrorMessage); the body is kept on the thrown error
+      // only so the session-gone / paused classifiers can read it.
+      console.warn(`Browser worker HTTP ${String(res.status)} on ${path}: ${text.slice(0, 200)}`);
       throw httpError(`Browser worker HTTP ${String(res.status)}: ${text.slice(0, 200)}`, res.status);
     }
-    return Buffer.from(await res.arrayBuffer());
+    if (maxBytes === undefined || !res.body || typeof res.body.getReader !== 'function') {
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (maxBytes !== undefined && buf.length > maxBytes) {
+        throw httpError(`Live browser download exceeds the ${String(Math.round(maxBytes / 1024 / 1024))} MB cap`, 413);
+      }
+      return buf;
+    }
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch { /* already closed */ }
+          controller.abort();
+          throw httpError(`Live browser download exceeds the ${String(Math.round(maxBytes / 1024 / 1024))} MB cap`, 413);
+        }
+        chunks.push(value);
+      }
+    }
+    return Buffer.concat(chunks.map((c) => Buffer.from(c)));
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** A20 L49 — worker HTTP errors carry the worker's own error text in
+ * their message (needed by the session-gone / paused classifiers), but
+ * that text must never reach the client: routes return the fixed
+ * fallback instead. True only for errors thrown by workerFetch /
+ * workerFetchBinary (a numeric `.status` plus the 'Browser worker
+ * HTTP' prefix). */
+export function isWorkerHttpError(err: unknown): boolean {
+  return err instanceof Error
+    && typeof errorStatus(err) === 'number'
+    && /^Browser worker HTTP \d+:/.test(err.message);
+}
+
+/** Client-safe message for an error: the fixed fallback for worker
+ * HTTP errors (detail stays in the server log), the error's own
+ * message otherwise. */
+export function clientSafeErrorMessage(err: unknown, fallback: string): string {
+  if (isWorkerHttpError(err)) return fallback;
+  if (err instanceof Error && err.message) return err.message;
+  return fallback;
 }
 
 /** The worker pool holds 4 browser contexts total. When it is full, the
@@ -939,6 +1003,21 @@ export async function startLiveSession(
   // R3 S01 C-1: an owner pairing gets the owner cap (4), like the
   // legacy caller — a second pairing stays at 2.
   const cap = owner === 'legacy' || isOwnerPairing(owner) ? LIVE_CAP_LEGACY : LIVE_CAP_OTHER;
+  // A20 M48: validate the requested size FIRST, before any wake or
+  // probe — the same 200–2000 bounds liveSetViewport enforces. An
+  // absurd viewport (100000×100000, negative) used to reach the
+  // worker unchecked, risking allocation/render failure for a
+  // shared-pool context.
+  if (opts?.width !== undefined || opts?.height !== undefined) {
+    const w = opts.width;
+    const h = opts.height;
+    if (w === undefined || h === undefined
+      || !Number.isInteger(w) || !Number.isInteger(h)
+      || w < MIN_LIVE_VIEWPORT || w > MAX_LIVE_VIEWPORT
+      || h < MIN_LIVE_VIEWPORT || h > MAX_LIVE_VIEWPORT) {
+      throw new Error(`Viewport must be ${String(MIN_LIVE_VIEWPORT)}–${String(MAX_LIVE_VIEWPORT)} px on each side.`);
+    }
+  }
   const cfg = getWorkerConfig();
   if (cfg) {
     // S03-M1 (R2): wake BEFORE the cap probe. The probe used to run
@@ -984,6 +1063,80 @@ export async function startLiveSession(
   saveLiveSessionOwners();
   await flushLiveSessionOwnersToCloud();
   return { id, url: strField(body, 'url') || url, width: numField(body, 'width'), height: numField(body, 'height'), paused: isRecord(body) ? Boolean(body.paused) : false };
+}
+
+/** A20 M43 — allowlist for POST /api/browser/live/action. The route
+ * used to forward any verb + any fields straight to the worker
+ * (`rest = {...body}` minus sessionId/action), so a paired caller
+ * could invoke undocumented/future worker verbs with arbitrary
+ * payloads. Only the verbs the panel and the agent actually use are
+ * allowed, each with its payload shape validated and unknown fields
+ * stripped (the cleaned payload is what reaches the worker).
+ * 'pause'/'resume' are NOT worker /action verbs — the route handles
+ * them through the dedicated /pause endpoint, so they are not listed
+ * here. Returns the cleaned payload, or an error message to answer
+ * 400 with. */
+export const LIVE_ACTION_ALLOWLIST: Record<string, string[]> = {
+  goto: ['url'],
+  back: [],
+  forward: [],
+  reload: [],
+  hover: ['x', 'y', 'selector'],
+  click: ['selector', 'button'],
+  type: ['selector', 'text'],
+  evaluate: ['expression'],
+  viewport: ['width', 'height'],
+  pdf: [],
+  adblock: ['enabled'],
+};
+
+export function validateLiveAction(
+  action: string,
+  body: Record<string, unknown>,
+): { payload: Record<string, unknown> } | { error: string } {
+  const allowed = LIVE_ACTION_ALLOWLIST[action];
+  if (!allowed) return { error: `Unknown live browser action: ${action}` };
+  const isNonEmptyString = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0;
+  const isFiniteNumber = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+  switch (action) {
+    case 'goto':
+      if (!isNonEmptyString(body.url)) return { error: 'goto requires url (a non-empty string)' };
+      break;
+    case 'hover':
+      if (body.selector !== undefined && !isNonEmptyString(body.selector)) return { error: 'hover selector must be a non-empty string' };
+      if (body.selector === undefined && (!isFiniteNumber(body.x) || !isFiniteNumber(body.y))) {
+        return { error: 'hover requires x and y (numbers) or selector (a non-empty string)' };
+      }
+      break;
+    case 'click':
+      if (!isNonEmptyString(body.selector)) return { error: 'click requires selector (a non-empty string)' };
+      if (body.button !== undefined && typeof body.button !== 'string') return { error: 'click button must be a string' };
+      break;
+    case 'type':
+      if (!isNonEmptyString(body.selector)) return { error: 'type requires selector (a non-empty string)' };
+      if (typeof body.text !== 'string') return { error: 'type requires text (a string)' };
+      break;
+    case 'evaluate':
+      if (!isNonEmptyString(body.expression)) return { error: 'evaluate requires expression (a non-empty string)' };
+      break;
+    case 'viewport':
+      if (!Number.isInteger(body.width) || !Number.isInteger(body.height)
+        || (body.width as number) < MIN_LIVE_VIEWPORT || (body.width as number) > MAX_LIVE_VIEWPORT
+        || (body.height as number) < MIN_LIVE_VIEWPORT || (body.height as number) > MAX_LIVE_VIEWPORT) {
+        return { error: `Viewport must be ${String(MIN_LIVE_VIEWPORT)}–${String(MAX_LIVE_VIEWPORT)} px on each side.` };
+      }
+      break;
+    case 'adblock':
+      if (typeof body.enabled !== 'boolean') return { error: 'adblock requires enabled (boolean)' };
+      break;
+    default:
+      break;
+  }
+  const payload: Record<string, unknown> = {};
+  for (const key of allowed) {
+    if (body[key] !== undefined) payload[key] = body[key];
+  }
+  return { payload };
 }
 
 /** POST /api/live/:id/action {action, ...payload} — goto / pause / resume / etc. */
@@ -1284,7 +1437,14 @@ export async function getLiveDownload(sessionId: string, downloadId: string): Pr
   const downloads = await listLiveDownloads(sessionId);
   const found = downloads.find((d) => d.id === downloadId);
   if (!found) throw httpError('Download not found', 404);
-  const buf = await workerFetchBinary(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/downloads/${encodeURIComponent(downloadId)}`, 60000);
+  // A20 H20: enforce the cap BEFORE fetching — the list exposes the
+  // size, so a file over the cap is refused without ever pulling its
+  // bytes into server RAM. The fetch itself is capped incrementally
+  // too, in case the listed size lies.
+  if (found.size > MAX_LIVE_DOWNLOAD_BYTES) {
+    throw httpError(`Live browser download exceeds the ${String(Math.round(MAX_LIVE_DOWNLOAD_BYTES / 1024 / 1024))} MB cap`, 413);
+  }
+  const buf = await workerFetchBinary(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}/downloads/${encodeURIComponent(downloadId)}`, 60000, MAX_LIVE_DOWNLOAD_BYTES);
   return { bytes: buf, fileName: found.fileName, mimeType: found.mimeType };
 }
 
@@ -2200,8 +2360,17 @@ export async function livePagePdf(sessionId: string): Promise<LivePagePdf> {
   const result = await liveAction(sessionId, 'pdf', {});
   const base64 = isRecord(result) && typeof result.pdfBase64 === 'string' ? result.pdfBase64 : '';
   if (!base64) throw new Error('Browser worker returned no PDF for the live page.');
+  // A20 H20: reject an oversize PDF from its base64 length BEFORE
+  // decoding it into a Buffer — the decode itself was the unbounded
+  // allocation.
+  if (Math.floor((base64.length * 3) / 4) > MAX_LIVE_PDF_BYTES) {
+    throw httpError(`Live browser PDF exceeds the ${String(Math.round(MAX_LIVE_PDF_BYTES / 1024 / 1024))} MB cap`, 413);
+  }
   const bytes = Buffer.from(base64, 'base64');
   if (!bytes.length) throw new Error('Browser worker returned an empty PDF for the live page.');
+  if (bytes.length > MAX_LIVE_PDF_BYTES) {
+    throw httpError(`Live browser PDF exceeds the ${String(Math.round(MAX_LIVE_PDF_BYTES / 1024 / 1024))} MB cap`, 413);
+  }
   return { bytes, size: bytes.length, url: isRecord(result) ? strField(result, 'url') : undefined };
 }
 
