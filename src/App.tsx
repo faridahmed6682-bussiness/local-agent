@@ -1517,7 +1517,7 @@ export default function App() {
                 <h1 className="font-bold text-slate-100 tracking-tight text-sm sm:text-base leading-none">
                   Nexus AI
                 </h1>
-                <div className="flex items-center gap-1.5 mt-0.5">
+                <div className="hidden sm:flex items-center gap-1.5 mt-0.5">
                   <div className="w-1.5 h-1.5 bg-emerald-500 rounded-full animate-pulse" />
                   <span className="text-[10px] text-slate-400 font-bold uppercase tracking-widest">
                     IndexedDB Offline Ready

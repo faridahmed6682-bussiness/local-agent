@@ -190,6 +190,10 @@ check('No regression: toolbar still a single scrollable row', () => {
 check('No regression: CoderView tab bar still 360px-safe', () => {
   assertPresent(CODER, 'hidden sm:inline">Browser</span>', 'Browser label hides below sm');
 });
+check('S05 360px: fallback header badge hides below sm so the scroll row has width', () => {
+  assertPresent(APP, 'hidden sm:flex items-center gap-1.5 mt-0.5', 'IndexedDB badge hidden below sm');
+  assertAbsent(APP, '<div className="flex items-center gap-1.5 mt-0.5">', 'unconditional badge row gone');
+});
 
 // ---------------------------------------------------------------------------
 if (failures.length > 0) {
