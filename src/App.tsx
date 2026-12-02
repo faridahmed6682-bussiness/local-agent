@@ -1471,9 +1471,11 @@ export default function App() {
         {dashboardModal}
 
         {/* R1 S05 L3 — a new service-worker version arrived: offer a
-            reload instead of silently swapping the app underneath. */}
+            reload instead of silently swapping the app underneath.
+            R2 S05 L-B: anchored above the bottom tab bar (h-14 + gap)
+            instead of bottom-4, where it covered the tab bar pills. */}
         {swUpdateAvailable && (
-          <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[90] flex items-center gap-3 px-4 py-2.5 bg-indigo-600 text-white text-xs font-semibold rounded-2xl shadow-2xl max-w-[calc(100vw-32px)]">
+          <div className="fixed bottom-[4.5rem] left-1/2 -translate-x-1/2 z-[90] flex items-center gap-3 px-4 py-2.5 bg-indigo-600 text-white text-xs font-semibold rounded-2xl shadow-2xl max-w-[calc(100vw-32px)]">
             <span>নতুন ভার্সন এসেছে — রিলোড করলে আপডেট হবে।</span>
             <button onClick={() => { window.location.reload(); }} className="px-2.5 py-1 bg-white text-indigo-700 rounded-lg font-bold flex-shrink-0 cursor-pointer" aria-label="Reload to update the app">Reload</button>
             <button onClick={() => { setSwUpdateAvailable(false); }} className="text-white/80 hover:text-white font-bold flex-shrink-0 cursor-pointer" aria-label="Dismiss update notice">
@@ -2095,6 +2097,7 @@ export default function App() {
                   liveCallMode ? 'bg-emerald-600 hover:bg-emerald-500' : 'bg-slate-800 hover:bg-slate-700'
                 } disabled:opacity-50`}
                 title={liveCallMode ? 'Live call mode — tap to switch back to push-to-talk' : 'Live voice call — tap to switch to live mode'}
+                aria-label={liveCallMode ? 'Live call mode — tap to switch back to push-to-talk' : 'Live voice call — tap to switch to live mode'}
               >
                 <Phone className="w-5 h-5 text-white" />
               </button>
@@ -2109,6 +2112,7 @@ export default function App() {
                   disabled={(!isWorkRunning && !liveCallActive && !input.trim()) || cooldown > 0}
                   className="p-2.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:hover:bg-indigo-600 rounded-xl transition-all shadow-lg shadow-indigo-600/20 flex items-center justify-center min-w-[44px]"
                   title={liveCallActive ? "End live call" : isWorkRunning ? "Stop" : "Send"}
+                  aria-label={liveCallActive ? "End live call" : isWorkRunning ? "Stop" : "Send"}
                 >
                   {cooldown > 0 ? (
                     <span className="text-xs font-bold text-white">{cooldown}s</span>
@@ -2477,9 +2481,11 @@ export default function App() {
       {dashboardModal}
 
       {/* R1 S05 L3 — a new service-worker version arrived: offer a
-            reload instead of silently swapping the app underneath. */}
+            reload instead of silently swapping the app underneath.
+            R2 S05 L-B: anchored above the chat input row instead of
+            bottom-4, where it covered the input. */}
         {swUpdateAvailable && (
-          <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[90] flex items-center gap-3 px-4 py-2.5 bg-indigo-600 text-white text-xs font-semibold rounded-2xl shadow-2xl max-w-[calc(100vw-32px)]">
+          <div className="fixed bottom-24 left-1/2 -translate-x-1/2 z-[90] flex items-center gap-3 px-4 py-2.5 bg-indigo-600 text-white text-xs font-semibold rounded-2xl shadow-2xl max-w-[calc(100vw-32px)]">
             <span>নতুন ভার্সন এসেছে — রিলোড করলে আপডেট হবে।</span>
             <button onClick={() => { window.location.reload(); }} className="px-2.5 py-1 bg-white text-indigo-700 rounded-lg font-bold flex-shrink-0 cursor-pointer" aria-label="Reload to update the app">Reload</button>
             <button onClick={() => { setSwUpdateAvailable(false); }} className="text-white/80 hover:text-white font-bold flex-shrink-0 cursor-pointer" aria-label="Dismiss update notice">
