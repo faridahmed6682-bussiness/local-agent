@@ -68,7 +68,7 @@ await check('F08: empty key value is rejected, not accepted', async () => {
   const { accepted, rejected } = await verifyNewSecretsKeys(
     [testKey('blank', '   ')],
     new Set<string>(),
-    async () => { verifyCalls++; return { success: true }; },
+    () => { verifyCalls++; return Promise.resolve({ success: true, latencyMs: 0 }); },
   );
   assert.strictEqual(accepted.length, 0, 'empty value must not be accepted');
   assert.strictEqual(rejected.length, 1);
@@ -84,7 +84,7 @@ await check('F08: known value is accepted without re-verification; new bad key i
       testKey('good-new', 'new-good-key'),
     ],
     new Set<string>(['known-key-value']),
-    async (_provider: string, value: string) => { verifyCalls++; return { success: value === 'new-good-key' }; },
+    (_provider: string, value: string) => { verifyCalls++; return Promise.resolve({ success: value === 'new-good-key', latencyMs: 0 }); },
   );
   assert.deepStrictEqual(accepted.map((k) => k.name).sort(), ['existing', 'good-new']);
   assert.deepStrictEqual(rejected.map((k) => k.name), ['bad-new']);

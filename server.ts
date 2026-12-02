@@ -3667,7 +3667,7 @@ service cloud.firestore {
   // Coding Mode Skills & Tools Registry (including Function Calling schemas)
   // R2 MEMORY F8: the tools list is static — serialise it once, not on
   // every request (114 tools mapped per call, and /api/skills is polled).
-  let cachedSkillsTools: Array<{ name: string; description: string; parameters: unknown }> | null = null;
+  let cachedSkillsTools: Array<{ name: string | undefined; description: string | undefined; parameters: unknown }> | null = null;
   app.get('/api/skills', (_req, res) => {
     cachedSkillsTools ??= serverTools.map(t => ({
       name: t.name,
