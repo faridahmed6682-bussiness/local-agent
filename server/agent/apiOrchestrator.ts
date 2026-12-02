@@ -4533,7 +4533,7 @@ export async function handleOrchestratedChat(
       // it to answer (it cannot see the image). With no image the two are
       // identical, so plain casual turns are unchanged.
       const { text, model, usage } = await chatOnce({
-        system: await getCasualSystem(sessionId),
+        system: await getCasualSystem(sessionId, ownerKeyForPairing(req.pairingId ?? null)),
         user: lastMessage,
         chain: chatChain(),
         maxTokens: 800,
@@ -4615,7 +4615,7 @@ export async function handleOrchestratedChat(
   // Never throws: on failure websiteDeployer falls back to the default
   // persona (warm, "Nexus").
   try {
-    systemOptions.personaPrompt = buildBasePrompt(await loadPersona());
+    systemOptions.personaPrompt = buildBasePrompt(await loadPersona(ownerKeyForPairing(req.pairingId ?? null)));
   } catch { /* persona unavailable — default persona applies */ }
 
   // Per-chat memory (docs/PER_CHAT_MEMORY.md): recall ONLY this

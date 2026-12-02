@@ -129,13 +129,16 @@ const fakeChat1 = {
     if (i === 0) {
       // Plan-first (H3 guard): the loop refuses a file write until a plan
       // step runs, so the stub plans first like a real model would —
-      // read_skill('list') is pure (no network, no model call).
+      // read_skill('frontend-design'): a REAL skill read (H35: 'list'
+      // returns only summaries, no instructions, so it no longer counts
+      // as a plan step; and R1 F-05 requires frontend-design before the
+      // first write of a front-end build anyway).
       chunk.candidates = [{
         content: {
           role: 'model',
           parts: [
             { text: 'Planning the landing page.' },
-            { functionCall: { name: 'read_skill', args: { SkillName: 'list' } } },
+            { functionCall: { name: 'read_skill', args: { SkillName: 'frontend-design' } } },
           ],
         },
       }];
@@ -309,10 +312,18 @@ assert.strictEqual(oaCheckpoint.roundsCompleted, 16, 'OA checkpoint must count a
 assert.ok(oaCheckpoint.openAiMessages && oaCheckpoint.openAiMessages.length > 10,
   `OA checkpoint must keep the accumulated messages, got ${String(oaCheckpoint.openAiMessages?.length)}`);
 assert.ok(oaCheckpoint.calledAnyTool, 'OA checkpoint must record tool calls');
-// Ledger: only the final text round records a step (tool rounds continue
-// before the ledger) — and it must be REAL provider usage, not an estimate.
-assert.strictEqual(oaLedger.steps.length, 1, `OA ledger should hold the final-round step, got ${String(oaLedger.steps.length)}`);
-const step = oaLedger.steps[0];
+// Ledger: EVERY round records a step now (R1 F-02: tool-call rounds are
+// metered too, not just the terminal text round) — 15 tool rounds + the
+// final text round = 16 steps — and each must be REAL provider usage,
+// not an estimate.
+assert.strictEqual(oaLedger.steps.length, 16, `OA ledger should hold one step per round, got ${String(oaLedger.steps.length)}`);
+for (let r = 0; r < 15; r++) {
+  const s = oaLedger.steps[r];
+  assert.strictEqual(s.estimated, false, `round ${String(r)} ledger step must be provider-reported, not estimated`);
+  assert.strictEqual(s.promptTokens, 100 + r, `round ${String(r)} prompt tokens must be the real ${String(100 + r)}, got ${String(s.promptTokens)}`);
+  assert.strictEqual(s.completionTokens, 10, `round ${String(r)} completion tokens must be the real 10, got ${String(s.completionTokens)}`);
+}
+const step = oaLedger.steps[15];
 assert.strictEqual(step.estimated, false, 'final-round ledger step must be provider-reported, not estimated');
 assert.strictEqual(step.promptTokens, 200, `final-round prompt tokens must be the real 200, got ${String(step.promptTokens)}`);
 assert.strictEqual(step.completionTokens, 10, `final-round completion tokens must be the real 10, got ${String(step.completionTokens)}`);

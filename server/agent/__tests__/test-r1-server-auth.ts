@@ -126,6 +126,7 @@ const { getStatus } = await import('../durableMemory.ts');
 const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', '..', '..');
 const serverSrc = readFileSync(path.join(repoRoot, 'server.ts'), 'utf8');
 const orchestratorSrc = readFileSync(path.join(repoRoot, 'server', 'agent', 'apiOrchestrator.ts'), 'utf8');
+const intentGateSrc = readFileSync(path.join(repoRoot, 'server', 'agent', 'intentGate.ts'), 'utf8');
 const durableSrc = readFileSync(path.join(repoRoot, 'server', 'agent', 'durableMemory.ts'), 'utf8');
 
 // ---------------------------------------------------------------------------
@@ -365,6 +366,30 @@ await check('keep-alive + viewport: per-caller count, half size is a 400, bounds
     serverSrc.includes('/Viewport must be/i.test(errMsg(err))'),
     'an out-of-range viewport must map to 400, not 502',
   );
+});
+
+// ---------------------------------------------------------------------------
+// R1 merge — persona prompt paths are owner-threaded: a second pairing's
+// task turn and casual turn must build prompts from ITS persona, not the
+// legacy one (F2 sharded storage + routes, but these two call sites still
+// loaded loadPersona() with no owner).
+// ---------------------------------------------------------------------------
+await check('persona prompts: task + casual turns load the caller\'s persona, never bare legacy', () => {
+  assert.ok(
+    orchestratorSrc.includes('loadPersona(ownerKeyForPairing(req.pairingId ?? null))'),
+    'the task-turn persona load must pass the caller\'s owner key',
+  );
+  assert.ok(
+    orchestratorSrc.includes('getCasualSystem(sessionId, ownerKeyForPairing(req.pairingId ?? null))'),
+    'the casual-turn system prompt must pass the caller\'s owner key',
+  );
+  assert.ok(
+    intentGateSrc.includes('async function getCasualSystem(conversationId?: string, ownerKey = \'legacy\')'),
+    'getCasualSystem must accept the owner key',
+  );
+  assert.ok(intentGateSrc.includes('loadPersona(ownerKey)'), 'getCasualSystem must load the passed owner\'s persona');
+  assert.ok(!orchestratorSrc.includes('await loadPersona()'), 'no bare loadPersona() may remain in the orchestrator');
+  assert.ok(!intentGateSrc.includes('await loadPersona()'), 'no bare loadPersona() may remain in the intent gate');
 });
 
 // ---------------------------------------------------------------------------

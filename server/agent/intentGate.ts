@@ -221,9 +221,9 @@ export const CASUAL_SYSTEM = `${buildBasePrompt(defaultSnapshot())}\n\n${CASUAL_
  * enabled). The per-chat memory block for THIS conversation only is
  * appended to the per-request prompt — never to the static CASUAL_SYSTEM
  * const. Never throws — falls back to CASUAL_SYSTEM. */
-export async function getCasualSystem(conversationId?: string): Promise<string> {
+export async function getCasualSystem(conversationId?: string, ownerKey = 'legacy'): Promise<string> {
   try {
-    const snapshot = await loadPersona();
+    const snapshot = await loadPersona(ownerKey);
     const base = `${buildBasePrompt(snapshot)}\n\n${CASUAL_SUFFIX}`;
     if (!conversationId) return base;
     const block = buildPerChatMemoryBlock(await loadPerChatMemory(conversationId));
