@@ -12,8 +12,18 @@ services:
         value: production
       # D9: cap the V8 old-space heap below Render free's 512 MB limit so
       # the process OOMs less readily (headroom for RSS outside the heap).
+      # R2 MEMORY F1: 384 MB was ABOVE what the instance can hold — boot
+      # RSS alone is ~338 MB via tsx, so a 384 MB heap let V8 grow past
+      # the point where Render's cgroup kills the process (five
+      # 'exceeded its memory limit' restarts on 2026-12-01). 256 MB
+      # leaves ~250 MB for native/tsx RSS + spikes. NOTE: this value
+      # lives in render.yaml (Blueprint source of truth); if the
+      # Render dashboard start command / env vars were ever set by
+      # hand instead of from this file, update the dashboard
+      # NODE_OPTIONS to match — the dashboard value wins on a
+      # Blueprint-detached service.
       - key: NODE_OPTIONS
-        value: --max-old-space-size=384
+        value: --max-old-space-size=256
       # D3: the per-install server-lock token — set once in the Render
       # dashboard (same value the app lock screen pairs with). sync: false
       # so the value is never written back into render.yaml.
