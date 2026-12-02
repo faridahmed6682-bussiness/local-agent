@@ -21,6 +21,9 @@
  * node:assert. Run from the repo root.
  */
 import assert from 'node:assert';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 // Env is read at call time by some imported modules — set inert test values
 // before the imports (same pattern as test-shop-phase.ts).
@@ -29,8 +32,8 @@ process.env.GITHUB_TOKEN = '';
 process.env.RENDER_API_KEY = '';
 process.env.NODE_ENV = 'test';
 
-const { parseCoderOutput, diagnoseCoderOutput } = await import('../parallelBuild.js');
-const { CHEAP_SEED, cheapChain } = await import('../llmClient.js');
+const { parseCoderOutput, diagnoseCoderOutput, runParallelCoders } = await import('../parallelBuild.js');
+const { CHEAP_SEED, cheapChain, codingChain } = await import('../llmClient.js');
 const { verifyLive } = await import('../modelChain.js');
 
 const FILES = ['src/components/Navbar.tsx', 'src/components/Hero.tsx'];
@@ -276,5 +279,137 @@ check('cheapChain() always ends with auto:fast', () => {
   const chain = cheapChain();
   assert.strictEqual(chain[chain.length - 1], 'auto:fast');
 });
+
+// --- (d) runParallelCoders: coding chain first, one cheap-chain retry ------
+// Each scenario runs in a FRESH temp cwd (write_to_file refuses an existing
+// file without Overwrite, so scenarios must not share a workspace).
+const CODER_PARTS = [
+  { title: 'Nav + Hero', files: ['src/components/Navbar.tsx', 'src/components/Hero.tsx'] },
+  { title: 'Menu + About', files: ['src/components/Menu.tsx', 'src/components/About.tsx'] },
+];
+const NAV2 = "export default function Navbar() { return <nav>Cha-Bari</nav>; }";
+const HERO2 = "export default function Hero() { return <section>Welcome</section>; }";
+const MENU2 = "export default function Menu() { return <section>Menu</section>; }";
+const ABOUT2 = "export default function About() { return <section>About</section>; }";
+const strictFor = (files: string[]): string => files.map((f) => {
+  const body = f.includes('Navbar') ? NAV2 : f.includes('Hero') ? HERO2 : f.includes('Menu') ? MENU2 : ABOUT2;
+  return `--- FILE: ${f} ---\n${body}\n--- END FILE ---`;
+}).join('\n');
+const fakeKey = (id: string, provider: 'gemini' | 'groq' | 'openrouter'): { id: string; provider: 'gemini' | 'groq' | 'openrouter'; name: string; key: string; source: 'env'; cooldownUntil: number } => (
+  { id, provider, name: id, key: `fake-${id}`, source: 'env', cooldownUntil: 0 }
+);
+
+async function runScenario(name: string, script: (partIndex: number, callNo: number) => string): Promise<{ calls: Array<{ chain: string[]; pinKeyId?: string; user: string }>; result: Awaited<ReturnType<typeof runParallelCoders>> }> {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'parallel-coder-failure-'));
+  process.chdir(tmpDir);
+  const calls: Array<{ chain: string[]; pinKeyId?: string; user: string }> = [];
+  const callCounts = [0, 0];
+  const coderFn = async (o: { system: string; user: string; chain: string[]; pinKeyId?: string; maxTokens: number; timeoutMs: number }): Promise<{ text: string; model: string }> => {
+    const partIndex = o.user.includes('Nav + Hero') ? 0 : 1;
+    const callNo = ++callCounts[partIndex];
+    calls.push({ chain: [...o.chain], pinKeyId: o.pinKeyId, user: o.user });
+    return { text: script(partIndex, callNo), model: callNo === 1 ? 'test-coding-model' : 'test-cheap-model' };
+  };
+  const result = await runParallelCoders({
+    task: 'Build a small complete landing page for a tea shop in Rangpur',
+    architecture: 'Cha-Bari Rangpur, mobile-first 360px',
+    parts: CODER_PARTS,
+    keys: [fakeKey('test-key-1', 'gemini'), fakeKey('test-key-2', 'groq')],
+    spareKeys: [fakeKey('spare-key-1', 'groq'), fakeKey('spare-key-2', 'openrouter')],
+    sessionId: 'test-session',
+    execCtx: { sessionId: 'test-session' },
+    coderFn,
+  });
+  checks++;
+  console.log(`ok - ${name}`);
+  return { calls, result };
+}
+
+// 1. Fenced first-attempt output parses — first attempt runs on the CODING
+// chain, no retry needed.
+{
+  const { calls, result } = await runScenario(
+    'run: first attempt on the coding chain; fenced output parses, no retry',
+    (partIndex) => {
+      const files = CODER_PARTS[partIndex].files;
+      return files.map((f) => {
+        const body = f.includes('Navbar') ? NAV2 : f.includes('Hero') ? HERO2 : f.includes('Menu') ? MENU2 : ABOUT2;
+        return `Here is the ${f.split('/').pop()} component:\n\n\`\`\`tsx\n${body}\n\`\`\``;
+      }).join('\n\n');
+    },
+  );
+  assert.strictEqual(calls.length, 2);
+  assert.deepStrictEqual(calls[0].chain, codingChain());
+  assert.deepStrictEqual(calls[1].chain, codingChain());
+  assert.strictEqual(result.ran, true);
+  assert.strictEqual(result.writtenFiles.length, 4);
+  assert.strictEqual(result.failedFiles.length, 0);
+  assert.strictEqual(result.parts[0].status, 'done');
+  assert.strictEqual(result.parts[0].retried, undefined);
+  assert.strictEqual(fs.readFileSync('src/components/Navbar.tsx', 'utf-8'), NAV2);
+}
+
+// 2. Empty first attempt, strict retry — the retry runs on the CHEAP chain
+// with a DIFFERENT (spare) key, and the files get written.
+{
+  const { calls, result } = await runScenario(
+    'run: empty first attempt retried once on the cheap chain with a spare key',
+    (partIndex, callNo) => (callNo === 1 ? '' : strictFor(CODER_PARTS[partIndex].files)),
+  );
+  assert.strictEqual(calls.length, 4);
+  assert.deepStrictEqual(calls[0].chain, codingChain());
+  assert.deepStrictEqual(calls[2].chain, cheapChain());
+  assert.strictEqual(calls[0].pinKeyId, 'test-key-1');
+  assert.strictEqual(calls[2].pinKeyId, 'spare-key-1');
+  assert.notStrictEqual(calls[2].pinKeyId, calls[0].pinKeyId);
+  assert.ok(calls[2].user.includes('previous attempt produced no usable files'));
+  assert.ok(calls[2].user.includes('empty response'));
+  assert.strictEqual(result.writtenFiles.length, 4);
+  assert.strictEqual(result.failedFiles.length, 0);
+  assert.strictEqual(result.parts[0].status, 'done');
+  assert.strictEqual(result.parts[0].retried, true);
+  assert.strictEqual(fs.readFileSync('src/components/Menu.tsx', 'utf-8'), MENU2);
+}
+
+// 3. Unparseable output twice — zero files, but the failure is diagnosable:
+// status failed, failureReason + rawPreview populated on every part.
+{
+  const { calls, result } = await runScenario(
+    'run: unparseable output twice — zero files, failureReason + rawPreview set',
+    () => 'hello world, no files here, just prose',
+  );
+  assert.strictEqual(calls.length, 4);
+  assert.strictEqual(result.ran, true);
+  assert.strictEqual(result.writtenFiles.length, 0);
+  assert.deepStrictEqual([...result.failedFiles].sort(), [
+    'src/components/About.tsx', 'src/components/Hero.tsx',
+    'src/components/Menu.tsx', 'src/components/Navbar.tsx',
+  ]);
+  for (const p of result.parts) {
+    assert.strictEqual(p.status, 'failed');
+    assert.strictEqual(p.retried, true);
+    assert.ok(p.failureReason && p.failureReason.includes('unparseable'));
+    assert.strictEqual(p.rawPreview, 'hello world, no files here, just prose');
+  }
+}
+
+// 4. Partial success is NOT retried — the part wrote one file, so the
+// missing file is the main agent's job (one call only for that part).
+{
+  const { calls, result } = await runScenario(
+    'run: partial success is not retried',
+    (partIndex, callNo) => {
+      assert.strictEqual(callNo, 1);
+      return partIndex === 0
+        ? strictFor(['src/components/Navbar.tsx'])
+        : strictFor(CODER_PARTS[1].files);
+    },
+  );
+  assert.strictEqual(calls.length, 2);
+  assert.strictEqual(result.writtenFiles.length, 3);
+  assert.deepStrictEqual(result.failedFiles, ['src/components/Hero.tsx']);
+  assert.strictEqual(result.parts[0].status, 'done');
+  assert.strictEqual(result.parts[0].retried, undefined);
+}
 
 console.log(`\n${checks} checks passed — test-parallel-coder-failure`);
