@@ -1105,7 +1105,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       await postLive('action', { sessionId: activeTabId, action: 'pause' });
     } catch (err) {
       setBusy(false);
-      showNotice(`Could not pause the agent — ${err instanceof Error ? err.message : 'pause failed'}. Tap Take over to retry.`);
+      showNotice(`Could not pause the agent — ${err instanceof Error ? err.message : 'pause failed'}. Tap the takeover button to retry.`);
       return;
     }
     setBusy(false);
@@ -1124,7 +1124,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       await postLive('action', { sessionId: activeTabId, action: 'resume' });
     } catch (err) {
       setBusy(false);
-      showNotice(`Could not hand the browser back — ${err instanceof Error ? err.message : 'resume failed'}. Tap Give back to retry.`);
+      showNotice(`Could not hand the browser back — ${err instanceof Error ? err.message : 'resume failed'}. Tap the give-back button to retry.`);
       return;
     }
     setBusy(false);
