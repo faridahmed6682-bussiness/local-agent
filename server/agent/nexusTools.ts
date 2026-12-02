@@ -17,7 +17,7 @@ import { translateLivePage, normalizeTranslateLang, TRANSLATE_TARGET_LANGS } fro
 import { searchWeb, formatSearchResults } from './webSearch.ts';
 import { chatOnce, codingChain } from './llmClient.ts';
 import { verifyLive } from './modelChain.ts';
-import { loadStore, saveStoreSoon, enforceVectorStoreCap, newId, startNexusScheduler, onReminder, onWatchHit, type VectorEntry, type WatchEntry } from './nexusStore.ts';
+import { loadStore, saveStoreSoon, enforceVectorStoreCap, enforceNexusStoreCaps, newId, startNexusScheduler, onReminder, onWatchHit, type VectorEntry, type WatchEntry } from './nexusStore.ts';
 import * as googleApis from './googleApis.ts';
 import { startDeploy } from './deployService.ts';
 import { ownerKeyForPairing, getSessionOwner } from './sessionOwnership.ts';
@@ -2537,6 +2537,7 @@ async function execRemind(args: ToolArgs): Promise<ToolResult> {
     if ('error' in parsed) return { error: parsed.error };
     const entry = { id: newId('rem'), message: parsed.message, dueAt: parsed.dueAt.toISOString(), fired: false, createdAt: new Date().toISOString() };
     store.reminders.push(entry);
+    enforceNexusStoreCaps(store); // R3 MEMORY L9: reminders capped at 200
     saveStoreSoon();
     return { success: true, message: `Reminder set for ${parsed.dueAt.toISOString()} (Asia/Dhaka): ${parsed.message}` };
   }
@@ -2568,6 +2569,7 @@ async function execGoals(args: ToolArgs): Promise<ToolResult> {
       return { success: true, message: `Goal "${title}" already exists.` };
     }
     store.goals.push({ title, progress: 0, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+    enforceNexusStoreCaps(store); // R3 MEMORY L9: goals capped at 500
     saveStoreSoon();
     return { success: true, message: `Goal added: "${title}".` };
   }
@@ -2641,6 +2643,7 @@ async function execScheduledBrowse(args: ToolArgs): Promise<ToolResult> {
       intervalMinutes: interval, createdAt: new Date().toISOString(),
     };
     store.watches.push(watch);
+    enforceNexusStoreCaps(store); // R3 MEMORY L9: watches capped at 100
     saveStoreSoon();
     return { success: true, message: `Watch added (${watch.id}): ${kind} on ${url}, every ${String(interval)} min (minimum 15).` };
   }

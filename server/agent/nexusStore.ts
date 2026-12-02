@@ -52,6 +52,27 @@ export function enforceVectorStoreCap(store: NexusStoreShape): void {
   }
 }
 
+/** R3 MEMORY L9: goals / reminders / watches had no caps — one array
+ * entry per tool call, and the whole store is parsed at boot and
+ * rewritten on every debounced save. Each entry is ~200 B, so growth
+ * is slow, but it is unbounded in shape (unlike the vector store's
+ * 200, enforced at both push sites). Caps match the finding's
+ * suggestion; oldest first, so the newest goals/reminders/watches —
+ * the ones the user still cares about — survive. */
+export const NEXUS_MAX_GOALS = 500;
+export const NEXUS_MAX_REMINDERS = 200;
+export const NEXUS_MAX_WATCHES = 100;
+
+/** Enforce the L9 caps on a store in memory (keeps the newest
+ * entries). Callers push onto the arrays directly, so this is the
+ * single enforcement point they call right after a push — same shape
+ * as enforceVectorStoreCap. Also enforced on load and save. */
+export function enforceNexusStoreCaps(store: NexusStoreShape): void {
+  if (store.goals.length > NEXUS_MAX_GOALS) store.goals = store.goals.slice(-NEXUS_MAX_GOALS);
+  if (store.reminders.length > NEXUS_MAX_REMINDERS) store.reminders = store.reminders.slice(-NEXUS_MAX_REMINDERS);
+  if (store.watches.length > NEXUS_MAX_WATCHES) store.watches = store.watches.slice(-NEXUS_MAX_WATCHES);
+}
+
 /** D13: drop expired Desh API cache entries. Returns true when anything
  * was pruned. Runs on load and on the periodic sweep in
  * startNexusScheduler below. */
@@ -96,6 +117,7 @@ export async function loadStore(): Promise<NexusStoreShape> {
   }
   cache = { ...EMPTY, ...(parsed || {}) };
   pruneDeshCache(cache);
+  enforceNexusStoreCaps(cache);
   if (cache.vectorStore.length > MAX_VECTOR_ENTRIES) cache.vectorStore = cache.vectorStore.slice(-MAX_VECTOR_ENTRIES);
   return cache;
 }
@@ -104,6 +126,8 @@ export async function saveStore(): Promise<void> {
   if (!cache) return;
   // D13: enforce the vector-store cap at write time too (callers push
   // directly onto the array, so the cap cannot live only in loadStore).
+  // R3 MEMORY L9: same for goals/reminders/watches.
+  enforceNexusStoreCaps(cache);
   if (cache.vectorStore.length > MAX_VECTOR_ENTRIES) cache.vectorStore = cache.vectorStore.slice(-MAX_VECTOR_ENTRIES);
   await fs.mkdir(DATA_DIR, { recursive: true });
   // D6: atomic tmp+rename (jobs.ts saveJobs pattern) — a crash mid-write
