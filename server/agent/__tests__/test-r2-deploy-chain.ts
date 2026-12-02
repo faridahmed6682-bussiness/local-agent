@@ -292,6 +292,13 @@ globalThis.fetch = (input: unknown, init?: RequestInit): Promise<Response> => {
 
   if (url.startsWith('https://api.render.com/v1/')) {
     renderCalls.push({ method, url, body });
+    // R3-L3: getOwnerId verifies RENDER_OWNER_ID against /owners now —
+    // the stub must answer it (user owner own-1, matching the env var).
+    if (url === 'https://api.render.com/v1/owners' && method === 'GET') {
+      return Promise.resolve(jsonResponse(200, [
+        { owner: { id: 'own-1', type: 'user', name: 'test' }, cursor: 'c1' },
+      ]));
+    }
     if (url === 'https://api.render.com/v1/services?limit=100' && method === 'GET') {
       return Promise.resolve(jsonResponse(200, []));
     }
