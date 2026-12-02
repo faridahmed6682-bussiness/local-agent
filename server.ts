@@ -9,7 +9,6 @@ import { promisify } from 'util';
 import { pathToFileURL } from 'url';
 import dotenv from 'dotenv';
 import { Octokit } from 'octokit';
-import AdmZip from 'adm-zip';
 import { initServerAuth, requireServerAuth, checkServerAuthToken, setServerAuthCookie, clearServerAuthCookie, resolvePairingId, isOwnerRequest, setPairingIdCookie, clearPairingIdCookie, SERVER_AUTH_REQUIRED_CODE } from './server/auth.ts';
 import {
   executeServerTool,
@@ -43,7 +42,7 @@ import { registerPerChatMemoryRoutes } from './server/agent/perChatMemoryRoutes.
 import { registerHandoffRoutes } from './server/agent/handoffRoutes.ts';
 import { createVersion, listVersions, restoreVersion } from './server/agent/versions.ts';
 import { readLessons } from './server/agent/lessons.ts';
-import { ensureSessionAccess, ownerKeyForPairing, ownerMatches, getSessionOwner, LEGACY_OWNER, filterGitStatusForOwner, filterGitDiffForOwner } from './server/agent/sessionOwnership.ts';
+import { ensureSessionAccess, ownerKeyForPairing, ownerMatches, getSessionOwner, filterGitStatusForOwner, filterGitDiffForOwner } from './server/agent/sessionOwnership.ts';
 import { createJob, listJobs, getJob, cancelJob, startJobWorker, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion } from './server/agent/usage.ts';
