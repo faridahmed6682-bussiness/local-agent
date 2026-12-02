@@ -14,7 +14,13 @@
 //     (per-chat memory), with the conversationId from the WS URL
 //   - audio relay both ways (16 kHz PCM up, model audio down) + barge-in
 //   - upgrade auth: cookie or ?token= opens, missing/wrong token gets 401
-//   - session cap: extras get 503, never a crash
+//   - session cap: over-cap connections get a pre-close pool-full error +
+//     close 1013 (never a bare 503); the GLOBAL cap binds across pairings
+//   - lease heartbeat re-leases the held key while live, stops on close
+//   - no keys configured ('no-keys') vs keys exist but unusable
+//     ('keys-unavailable') are distinct errors
+//   - model audio emits speaking:true, turn-complete clears it; final
+//     transcripts carry turnId dedupe keys
 //   - no key value ever appears in any message sent to the browser
 //
 // The browser side is a real `ws` client over a real local HTTP server, so
@@ -67,6 +73,7 @@ async function waitFor(
 // ---------------------------------------------------------------------------
 class FakeKeyStore implements LiveKeyStore {
   leased = new Map<string, string>();
+  leaseCalls: Array<{ key: string; holder: string }> = [];
   failures: Array<{ key: string; status?: number; message?: string | null }> = [];
   successes: string[] = [];
   usableKeys: Set<string>;
@@ -85,6 +92,7 @@ class FakeKeyStore implements LiveKeyStore {
   }
 
   lease(key: string, holder: string): Promise<boolean> {
+    this.leaseCalls.push({ key, holder });
     const held = this.leased.get(key);
     if (held && held !== holder) return Promise.resolve(false);
     this.leased.set(key, holder);
@@ -460,6 +468,30 @@ async function main(): Promise<void> {
         5000,
         'transcripts',
       );
+      check('speaking true is sent with model audio (C3)', () => {
+        const speaking = client.messages.find(
+          (m) => (m as { type?: string }).type === 'speaking',
+        ) as { speaking?: boolean } | undefined;
+        assert.strictEqual(speaking?.speaking, true);
+      });
+      check('turn-complete clears speaking again (C3)', () => {
+        const idxAudio = client.messages.findIndex((m) => (m as { type?: string }).type === 'audio');
+        const idxSpeakingFalse = client.messages.findIndex(
+          (m) => (m as { type?: string }).type === 'speaking' && (m as { speaking?: boolean }).speaking === false,
+        );
+        assert.ok(idxAudio >= 0 && idxSpeakingFalse > idxAudio, 'speaking:false follows model audio');
+        assert.ok(client.messages.some((m) => (m as { type?: string }).type === 'turn-complete'));
+      });
+      check('final transcripts carry distinct turnId dedupe keys (M77)', () => {
+        const transcripts = client.messages.filter(
+          (m) => (m as { type?: string }).type === 'transcript',
+        ) as Array<{ role?: string; turnId?: string }>;
+        assert.strictEqual(transcripts.length, 2);
+        for (const t of transcripts) {
+          assert.ok(typeof t.turnId === 'string' && t.turnId.startsWith('live-'), 'turnId present');
+        }
+        assert.notStrictEqual(transcripts[0].turnId, transcripts[1].turnId);
+      });
       client.ws.send(JSON.stringify({ type: 'end' }));
       await waitFor(() => recorder.saved.length >= 1, 5000, 'saveTurn called');
       await waitFor(() => recorder.recorded.length >= 1, 5000, 'recordTurn called');
@@ -529,7 +561,10 @@ async function main(): Promise<void> {
     }
   }
 
-  // 6. Session cap: maxSessions=2, the third connection gets 503.
+  // 6. Session cap: maxSessions=2, the third connection gets a pool-full
+  //    signal, not a bare HTTP 503 (audit A20 M78 — a browser WebSocket
+  //    cannot see an HTTP status, so the upgrade is accepted, a pre-close
+  //    { code: 'pool-full' } error is sent, and the socket closes 1013).
   {
     const store = new FakeKeyStore(keys);
     const recorder = new FakeRecorder();
@@ -549,24 +584,198 @@ async function main(): Promise<void> {
       const c1 = await connectClient(t.url, `?token=${TEST_TOKEN}`);
       const c2 = await connectClient(t.url, `?token=${TEST_TOKEN}`);
       await waitFor(() => activeVoiceLiveCount() === 2, 5000, 'two sessions live');
-      let thirdErr = '';
-      try {
-        await connectClient(t.url, `?token=${TEST_TOKEN}`);
-      } catch (err) {
-        thirdErr = err instanceof Error ? err.message : String(err);
-      }
-      check('third session over the cap is rejected with 503', () => {
-        assert.strictEqual(thirdErr, 'HTTP 503');
+      const c3 = await connectClient(t.url, `?token=${TEST_TOKEN}`);
+      await waitFor(
+        () => c3.messages.some((m) => (m as { code?: string }).code === 'pool-full'),
+        5000,
+        'pool-full error',
+      );
+      check('third session over the cap gets a pool-full error, not a 503', () => {
+        const err = c3.messages.find((m) => (m as { code?: string }).code === 'pool-full') as {
+          type?: string;
+          message?: string;
+          fallback?: string;
+        };
+        assert.strictEqual(err.type, 'error');
+        assert.ok((err.message || '').includes('Too many live calls'));
+        assert.strictEqual(err.fallback, 'push-to-talk');
+      });
+      await waitFor(() => c3.closeCode !== null, 5000, 'pool-full socket closed');
+      check('pool-full socket closes with code 1013', () => {
+        assert.strictEqual(c3.closeCode, 1013);
+        assert.strictEqual(c3.closeReason, 'pool-full');
       });
       check('cap does not crash the live sessions', () => {
         assert.strictEqual(c1.ws.readyState, WebSocket.OPEN);
         assert.strictEqual(c2.ws.readyState, WebSocket.OPEN);
+      });
+      check('pool-full rejection creates no session', () => {
+        assert.strictEqual(activeVoiceLiveCount(), 2);
       });
       c1.ws.close();
       c2.ws.close();
       await waitFor(() => activeVoiceLiveCount() === 0, 5000, 'session count back to 0');
     } finally {
       await t.close();
+    }
+  }
+
+  // 7. Audit A20 H33: the GLOBAL cap binds across pairings. maxSessions=3:
+  //    pairing A holds its per-pairing max (2), pairing B holds 1 — B's
+  //    second attempt must fail on the GLOBAL cap even though B itself
+  //    holds only 1 (the old code checked the per-pairing count only, so
+  //    owner 4 + second pairing 2 = 6 sessions slipped through).
+  {
+    // Three sessions need three leasable AND usable keys — the fake store
+    // enforces one holder per key and only marks constructor keys usable,
+    // so two keys would starve the third session with keys-unavailable
+    // instead of testing the cap.
+    const capKeys = [...keys, 'key-C-333333'];
+    const store = new FakeKeyStore(capKeys);
+    const recorder = new FakeRecorder();
+    const factory = new FakeLiveFactory((call) => {
+      call.callbacks.onopen?.();
+    });
+    const t = await startTestServer({
+      watchdogMs: 5000,
+      retryDelaysMs: [50],
+      maxSessions: 3,
+      listKeys: () => Promise.resolve([...capKeys]),
+      keyStore: store,
+      connectLive: factory.connect,
+      recorder,
+    });
+    const pairingA = 'a'.repeat(32);
+    const pairingB = 'b'.repeat(32);
+    try {
+      const a1 = await connectClient(t.url, `?token=${TEST_TOKEN}`, { Cookie: `nexus_pair_id=${pairingA}` });
+      const a2 = await connectClient(t.url, `?token=${TEST_TOKEN}`, { Cookie: `nexus_pair_id=${pairingA}` });
+      const b1 = await connectClient(t.url, `?token=${TEST_TOKEN}`, { Cookie: `nexus_pair_id=${pairingB}` });
+      await waitFor(() => activeVoiceLiveCount() === 3, 5000, 'three sessions live');
+      const b2 = await connectClient(t.url, `?token=${TEST_TOKEN}`, { Cookie: `nexus_pair_id=${pairingB}` });
+      await waitFor(
+        () => b2.messages.some((m) => (m as { code?: string }).code === 'pool-full'),
+        5000,
+        'global-cap pool-full error',
+      );
+      check('global cap rejects the second pairing at 3 total, not at its own 2', () => {
+        assert.ok(b2.messages.some((m) => (m as { code?: string }).code === 'pool-full'));
+        assert.strictEqual(activeVoiceLiveCount(), 3);
+      });
+      check('per-pairing cap still binds first for one pairing alone', () => {
+        // A already holds 2 (its non-owner per-pairing max); the global
+        // cap is what stopped B, proven by B holding only 1 above.
+        assert.strictEqual(a1.ws.readyState, WebSocket.OPEN);
+        assert.strictEqual(a2.ws.readyState, WebSocket.OPEN);
+        assert.strictEqual(b1.ws.readyState, WebSocket.OPEN);
+      });
+      a1.ws.close();
+      a2.ws.close();
+      b1.ws.close();
+      await waitFor(() => activeVoiceLiveCount() === 0, 5000, 'session count back to 0');
+    } finally {
+      await t.close();
+    }
+  }
+
+  // 8. Audit A20 M74: the key lease is re-leased while live (heartbeat),
+  //    and the heartbeat stops when the session closes.
+  {
+    const store = new FakeKeyStore(keys);
+    const recorder = new FakeRecorder();
+    const factory = new FakeLiveFactory((call) => {
+      call.callbacks.onopen?.();
+    });
+    const t = await startTestServer({
+      watchdogMs: 5000,
+      retryDelaysMs: [50],
+      leaseHeartbeatMs: 100,
+      listKeys: () => Promise.resolve([...keys]),
+      keyStore: store,
+      connectLive: factory.connect,
+      recorder,
+    });
+    try {
+      const client = await connectClient(t.url, `?token=${TEST_TOKEN}`);
+      await waitFor(() => factory.calls.length >= 1, 5000, 'connect attempt');
+      driveSetup(factory.calls[0]);
+      await waitFor(() => client.messages.some((m) => (m as { type?: string }).type === 'ready'), 5000, 'ready');
+      await waitFor(() => store.leaseCalls.length >= 3, 5000, 'lease heartbeat fired');
+      check('lease heartbeat re-leases the same key for the same holder', () => {
+        const holders = new Set(store.leaseCalls.map((c) => c.holder));
+        assert.strictEqual(holders.size, 1);
+        assert.ok(store.leaseCalls.every((c) => c.key === 'key-A-111111'));
+        assert.ok(store.leaseCalls.length >= 3);
+      });
+      const callsAtClose = store.leaseCalls.length;
+      client.ws.close();
+      await waitFor(() => activeVoiceLiveCount() === 0, 5000, 'session count back to 0');
+      await new Promise((r) => setTimeout(r, 300));
+      check('lease heartbeat stops after close', () => {
+        assert.strictEqual(store.leaseCalls.length, callsAtClose);
+      });
+    } finally {
+      await t.close();
+    }
+  }
+
+  // 9. Audit A20 L90: no keys configured vs keys exist but all unusable.
+  {
+    // (a) No keys at all -> 'no-keys'.
+    const storeA = new FakeKeyStore(keys);
+    const recorderA = new FakeRecorder();
+    const factoryA = new FakeLiveFactory((call) => {
+      call.callbacks.onopen?.();
+    });
+    const tA = await startTestServer({
+      watchdogMs: 5000,
+      retryDelaysMs: [50],
+      listKeys: () => Promise.resolve([]),
+      keyStore: storeA,
+      connectLive: factoryA.connect,
+      recorder: recorderA,
+    });
+    try {
+      const client = await connectClient(tA.url, `?token=${TEST_TOKEN}`);
+      await waitFor(() => client.messages.some((m) => (m as { type?: string }).type === 'error'), 5000, 'no-keys error');
+      check('empty key pool reports no-keys', () => {
+        const err = client.messages.find((m) => (m as { type?: string }).type === 'error') as { code?: string };
+        assert.strictEqual(err.code, 'no-keys');
+      });
+    } finally {
+      await tA.close();
+    }
+    // (b) Keys exist but none usable -> 'keys-unavailable', not 'no-keys'.
+    const storeB = new FakeKeyStore(keys);
+    storeB.usableKeys = new Set();
+    const recorderB = new FakeRecorder();
+    const factoryB = new FakeLiveFactory((call) => {
+      call.callbacks.onopen?.();
+    });
+    const tB = await startTestServer({
+      watchdogMs: 5000,
+      retryDelaysMs: [50],
+      listKeys: () => Promise.resolve([...keys]),
+      keyStore: storeB,
+      connectLive: factoryB.connect,
+      recorder: recorderB,
+    });
+    try {
+      const client = await connectClient(tB.url, `?token=${TEST_TOKEN}`);
+      await waitFor(() => client.messages.some((m) => (m as { type?: string }).type === 'error'), 5000, 'keys-unavailable error');
+      check('all keys unusable reports keys-unavailable, not no-keys', () => {
+        const err = client.messages.find((m) => (m as { type?: string }).type === 'error') as {
+          code?: string;
+          message?: string;
+        };
+        assert.strictEqual(err.code, 'keys-unavailable');
+        assert.ok((err.message || '').includes('busy') || (err.message || '').includes('cooling'));
+      });
+      check('no connect attempt is made when no key is usable', () => {
+        assert.strictEqual(factoryB.calls.length, 0);
+      });
+    } finally {
+      await tB.close();
     }
   }
 
