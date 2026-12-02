@@ -157,13 +157,18 @@ export function isForbiddenToolFile(relativePath: string): boolean {
 /** True when a /api/tools/file-write|edit|delete|move request must be
  * refused (S18 wave, 2026-12-02): the file-read deny-list above, plus
  * the protected repo files (server.ts / vite.config.ts / tsconfig.json —
- * the agent tools refuse writes to these too). A caller must never be
- * able to overwrite, corrupt, or move away key material or the server's
- * own code. Exported for tests. */
+ * the agent tools refuse writes to these too). R2 C-1: package.json and
+ * package-lock.json join the list — no pairing may rewrite the server's
+ * own dependency manifest through the file tools (that is how the
+ * "lint"/"build" scripts executed by lint-project/verify-build got
+ * attacker-controlled). npm itself is the only writer of the manifest,
+ * via the owner-only install-package route. A caller must never be able
+ * to overwrite, corrupt, or move away key material or the server's own
+ * code. Exported for tests. */
 export function isForbiddenToolWritePath(relativePath: string): boolean {
   const rel = (relativePath || '').replace(/\\/g, '/');
   if (isForbiddenToolFile(rel)) return true;
-  if (['server.ts', 'vite.config.ts', 'tsconfig.json'].includes(rel)) return true;
+  if (['server.ts', 'vite.config.ts', 'tsconfig.json', 'package.json', 'package-lock.json'].includes(rel)) return true;
   return false;
 }
 
@@ -225,6 +230,24 @@ export function projectSessionWriteDenied(relativePath: string, req: Request): b
   const m = rel.match(/^projects\/([^/]+)(?:\/|$)/);
   if (!m) return false;
   return !ensureSessionAccess(m[1], ownerKeyForPairing(resolvePairingId(req)));
+}
+
+/** R2 C-1/L-7 (2026-12-02): true when a file-tool WRITE to `rel` must be
+ * refused because the path is repo source outside any session project
+ * dir and the caller is not the legacy owner. R1 H-2 confined
+ * directory deletes/moves and session-owned writes, but a single file
+ * anywhere in the repo (server/agent/*.ts, src/*, package.json, ...) was
+ * still overwritable by any pairing — and on a persistent host a
+ * corrupted source file breaks the next restart. The owner keeps full
+ * access (the agent's own working area); a second pairing may only
+ * write inside projects/ (its own session, via projectSessionWriteDenied
+ * above). data/ is not this guard's job — the deny-list above refuses it
+ * for everyone first. Exported for tests. */
+export function repoSourceWriteDenied(relativePath: string, req: Request): boolean {
+  if (isLegacyOwnerRequest(req)) return false;
+  const rel = (relativePath || '').replace(/\\/g, '/');
+  if (rel === 'data' || rel.startsWith('data/')) return false;
+  return !rel.startsWith('projects/');
 }
 
 function bodyRecord(req: Request): Record<string, unknown> {
@@ -2008,6 +2031,13 @@ async function startServer() {
       if (relativePath === 'data' || relativePath.startsWith('data/') || isForbiddenToolWritePath(relativePath)) {
         return res.status(403).json({ error: 'Access denied' });
       }
+      // R2 L-7: a second pairing may not write repo source outside the
+      // session project dir (server/agent/*.ts, src/*, package.json,
+      // ...). The owner keeps full access; the deny-list above already
+      // refuses package.json for everyone.
+      if (repoSourceWriteDenied(relativePath, req)) {
+        return res.status(403).json({ error: 'Only the owner browser may write files outside projects/' });
+      }
       // R1 H-2: a pairing may not overwrite another pairing's project.
       // The body sessionId is checked too when the target is a project
       // file — the PWA deploy below writes into that session's project.
@@ -3052,6 +3082,18 @@ service cloud.firestore {
   // in. The old code interpolated it straight into a shell string.
   app.post('/api/tools/install-package', toAsyncHandler(async (req, res) => {
     try {
+      // R2 C-1: an npm install runs the package's preinstall/install/
+      // postinstall scripts as the server user — one call with a
+      // crafted package was a shell for any paired caller, bypassing
+      // the R1 C-3 owner-only bash/sandbox gate. Installs are owner-only
+      // like bash/sandbox, and the install itself passes --ignore-scripts
+      // as defence in depth: even the owner's install never silently
+      // executes a package's lifecycle scripts as the server user. A
+      // package that genuinely needs its install scripts can be
+      // installed by the owner via the owner-only bash tool instead.
+      if (!isLegacyOwnerRequest(req)) {
+        return res.status(403).json({ error: 'Installing packages is available only to the owner browser.' });
+      }
       const body = bodyRecord(req);
       const packageName = body.packageName;
       const isDev = Boolean(body.isDev);
@@ -3059,7 +3101,7 @@ service cloud.firestore {
       if (!/^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*(@[a-z0-9-._~]+)?$/.test(packageName)) {
         return res.status(400).json({ error: 'Invalid package name.' });
       }
-      const argv = ['install', ...(isDev ? ['-D'] : []), packageName];
+      const argv = ['install', '--ignore-scripts', ...(isDev ? ['-D'] : []), packageName];
       const { stdout, stderr } = await execFilePromise('npm', argv, { cwd: process.cwd() });
       res.json({ success: true, message: `Installed ${packageName}`, stdout, stderr });
     } catch (error: unknown) {
@@ -3068,8 +3110,15 @@ service cloud.firestore {
   }));
 
   // Compile / Build Project
-  app.post('/api/tools/compile-project', toAsyncHandler(async (_req, res) => {
+  app.post('/api/tools/compile-project', toAsyncHandler(async (req, res) => {
     try {
+      // R2 C-1: the fixed tsc binary still runs as the server user, and
+      // a planted node_modules/.bin/tsc would execute instead — owner-
+      // only, like bash/sandbox (R1 C-3). The command itself is fixed
+      // (no package.json script indirection).
+      if (!isLegacyOwnerRequest(req)) {
+        return res.status(403).json({ error: 'Compiling the project is available only to the owner browser.' });
+      }
       const { stdout, stderr } = await execPromise(`npx tsc --noEmit`, { cwd: process.cwd() });
       res.json({ success: true, message: 'Compilation succeeded with 0 errors.', stdout, stderr });
     } catch (error: unknown) {
@@ -3084,9 +3133,19 @@ service cloud.firestore {
   }));
 
   // Lint Project
-  app.post('/api/tools/lint-project', toAsyncHandler(async (_req, res) => {
+  app.post('/api/tools/lint-project', toAsyncHandler(async (req, res) => {
     try {
-      const { stdout, stderr } = await execPromise(`npm run lint`, { cwd: process.cwd() });
+      // R2 C-1: this used to run `npm run lint`, i.e. the "lint" script
+      // from package.json — and package.json was writable by any pairing
+      // through file-write, so the executed command was attacker-
+      // controlled. Owner-only like bash/sandbox (R1 C-3), and the fixed
+      // `npx tsc --noEmit` command is run directly instead of the
+      // package.json script (identical to what "lint" runs today), so a
+      // tampered manifest can no longer redirect it.
+      if (!isLegacyOwnerRequest(req)) {
+        return res.status(403).json({ error: 'Linting the project is available only to the owner browser.' });
+      }
+      const { stdout, stderr } = await execPromise(`npx tsc --noEmit`, { cwd: process.cwd() });
       res.json({ success: true, message: 'Lint passed successfully.', stdout, stderr });
     } catch (error: unknown) {
       res.status(400).json({ 
@@ -3529,10 +3588,21 @@ service cloud.firestore {
   });
 
   // Dual verification: compile + lint
-  app.post('/api/tools/verify-build', toAsyncHandler(async (_req, res) => {
+  app.post('/api/tools/verify-build', toAsyncHandler(async (req, res) => {
     try {
+      // R2 C-1: this used to run `npm run build`, i.e. the "build" script
+      // from package.json — writable by any pairing through file-write,
+      // so the executed command was attacker-controlled. Owner-only like
+      // bash/sandbox (R1 C-3), and the two fixed commands are run
+      // directly instead of the package.json script (identical to what
+      // "build" runs today: lint, then vite build), so a tampered
+      // manifest can no longer redirect them. ToolsModal's Verify button
+      // calls this from the owner browser, which stays working.
+      if (!isLegacyOwnerRequest(req)) {
+        return res.status(403).json({ error: 'Verifying the build is available only to the owner browser.' });
+      }
       const { stdout: lintOut } = await execPromise('npx tsc --noEmit', { cwd: process.cwd() });
-      const { stdout: buildOut } = await execPromise('npm run build', { cwd: process.cwd() });
+      const { stdout: buildOut } = await execPromise('npx vite build', { cwd: process.cwd() });
       res.json({ success: true, lintOutput: lintOut.trim() || 'No TypeScript errors', buildOutput: buildOut.trim() });
     } catch (error: unknown) {
       res.status(500).json({

@@ -392,13 +392,17 @@ await check('file guards: write-path denies secrets + protected repo files', () 
   }
   // Write-denied only: the server's own code stays READABLE (the model
   // reads it) but must never be overwritten, deleted or moved away.
-  for (const p of ['server.ts', 'vite.config.ts', 'tsconfig.json']) {
+  // R2 C-1: the dependency manifest joins this list — it used to be
+  // writable through file-write, which let any pairing rewrite the
+  // "lint"/"build" scripts that lint-project/verify-build executed.
+  // npm (via the owner-only install-package route) is the only writer.
+  for (const p of ['server.ts', 'vite.config.ts', 'tsconfig.json', 'package.json', 'package-lock.json']) {
     assert.strictEqual(isForbiddenToolFile(p), false, `${p} must stay readable`);
     assert.strictEqual(isForbiddenToolWritePath(p), true, `${p} must be refused for write/edit/delete/move`);
   }
 });
 await check('file guards: ordinary project files stay writable', () => {
-  for (const p of ['projects/session_a/index.html', 'src/App.tsx', 'package.json', 'data/memory.md']) {
+  for (const p of ['projects/session_a/index.html', 'src/App.tsx', 'data/memory.md']) {
     assert.strictEqual(isForbiddenToolWritePath(p), false, `${p} must stay writable`);
   }
 });
