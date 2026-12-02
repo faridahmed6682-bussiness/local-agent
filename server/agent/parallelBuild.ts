@@ -958,8 +958,12 @@ export async function runParallelCoders(opts: {
     // is not retried — the main agent finishes its missing files.
     const failedIdx = wroteAnyByPart.map((w, i) => (w ? -1 : i)).filter((i) => i >= 0);
     if (failedIdx.length && !opts.isCancelled?.()) {
-      const spareKeys = opts.spareKeys ?? await assignSpareKeys(new Set(keys.map((k) => k.id)), failedIdx.length, leaseHolder);
-      for (const sk of spareKeys) leasedKeys.push(sk);
+      // Element type carries `| undefined`: the spare list may be
+      // shorter than failedIdx (pool short, or a test passing fewer
+      // spares), so spareKeys[p] is genuinely nullable and the retry
+      // below must handle an unpinned spare.
+      const spareKeys: Array<RouterKey | undefined> = opts.spareKeys ?? await assignSpareKeys(new Set(keys.map((k) => k.id)), failedIdx.length, leaseHolder);
+      for (const sk of spareKeys) if (sk) leasedKeys.push(sk);
       for (const i of failedIdx) {
         onAgentStep?.({
           id: stepIds[i],

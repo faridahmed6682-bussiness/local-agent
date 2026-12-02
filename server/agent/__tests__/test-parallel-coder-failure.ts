@@ -305,11 +305,11 @@ async function runScenario(name: string, script: (partIndex: number, callNo: num
   process.chdir(tmpDir);
   const calls: Array<{ chain: string[]; pinKeyId?: string; user: string }> = [];
   const callCounts = [0, 0];
-  const coderFn = async (o: { system: string; user: string; chain: string[]; pinKeyId?: string; maxTokens: number; timeoutMs: number }): Promise<{ text: string; model: string }> => {
+  const coderFn = (o: { system: string; user: string; chain: string[]; pinKeyId?: string; maxTokens: number; timeoutMs: number }): Promise<{ text: string; model: string }> => {
     const partIndex = o.user.includes('Nav + Hero') ? 0 : 1;
     const callNo = ++callCounts[partIndex];
     calls.push({ chain: [...o.chain], pinKeyId: o.pinKeyId, user: o.user });
-    return { text: script(partIndex, callNo), model: callNo === 1 ? 'test-coding-model' : 'test-cheap-model' };
+    return Promise.resolve({ text: script(partIndex, callNo), model: callNo === 1 ? 'test-coding-model' : 'test-cheap-model' });
   };
   const result = await runParallelCoders({
     task: 'Build a small complete landing page for a tea shop in Rangpur',
@@ -335,7 +335,8 @@ async function runScenario(name: string, script: (partIndex: number, callNo: num
       const files = CODER_PARTS[partIndex].files;
       return files.map((f) => {
         const body = f.includes('Navbar') ? NAV2 : f.includes('Hero') ? HERO2 : f.includes('Menu') ? MENU2 : ABOUT2;
-        return `Here is the ${f.split('/').pop()} component:\n\n\`\`\`tsx\n${body}\n\`\`\``;
+        const name = f.split('/').pop() ?? f;
+        return `Here is the ${name} component:\n\n\`\`\`tsx\n${body}\n\`\`\``;
       }).join('\n\n');
     },
   );
@@ -455,4 +456,4 @@ check('error: no raw output section when every preview is empty', () => {
   assert.ok(!err.includes("raw output"));
 });
 
-console.log(`\n${checks} checks passed — test-parallel-coder-failure`);
+console.log(`\n${String(checks)} checks passed — test-parallel-coder-failure`);
