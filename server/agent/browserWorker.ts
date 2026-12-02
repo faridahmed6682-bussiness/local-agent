@@ -1047,9 +1047,12 @@ export async function closeLiveSession(sessionId: string): Promise<boolean> {
     // S18-H8: the owner record goes away with the session either way —
     // a failed close (session already dead on the worker) must not
     // leave a stale record holding the pairing's tab cap hostage.
-    // R4 S03-M5: persist the removal, so a restart does not resurrect
-    // a closed tab's record from the durable home.
-    if (liveSessionOwners.delete(sessionId)) saveLiveSessionOwners();
+    // R4 S03-M5: persist the removal (bounded flush), so a restart
+    // does not resurrect a closed tab's record from the durable home.
+    if (liveSessionOwners.delete(sessionId)) {
+      saveLiveSessionOwners();
+      await flushLiveSessionOwnersToCloud();
+    }
   }
   return true;
 }
