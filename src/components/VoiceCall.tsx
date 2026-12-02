@@ -10,9 +10,12 @@
 //
 // Voice turns land in the chat like normal turns: final user + assistant
 // transcripts are handed to App via onUserTurn/onAssistantTurn, which
-// appends them as ChatMessages and persists them with the session — the
-// same per-chat-memory path a typed turn takes. Interim transcripts are
-// shown in the call bar only, never appended.
+// appends them as ChatMessages for DISPLAY ONLY — never persisted (audit
+// A20 M77: the SERVER owns the durable record — saveChatTurn + recordTurn
+// at close — so a client persist would record the same turn twice, once
+// per store). Interim transcripts are shown in the call bar only, never
+// appended. Each final transcript carries the server's turnId dedupe key;
+// App skips a turnId it already displayed.
 import React, { useEffect, useRef, useState } from 'react';
 import { Mic, MicOff, PhoneOff, Loader2 } from 'lucide-react';
 import { LiveCallClient, type LiveCallState } from '../lib/liveCall';
@@ -23,8 +26,14 @@ export interface VoiceCallControl {
 
 interface VoiceCallProps {
   disabled?: boolean;
-  onUserTurn: (text: string) => void;
-  onAssistantTurn: (text: string) => void;
+  /** Audit A20 H34: the active chat session — threaded to the live
+   * client so the call records into the open chat. */
+  conversationId?: string;
+  /** Final transcripts for DISPLAY ONLY (audit A20 M77) — App appends
+   * them to the visible chat without persisting; the server owns the
+   * durable record. turnId is the server's dedupe key. */
+  onUserTurn: (text: string, turnId?: string) => void;
+  onAssistantTurn: (text: string, turnId?: string) => void;
   onActiveChange?: (active: boolean) => void;
   /** Offered when live cannot start (mic denied / unreachable): App
    * switches back to the push-to-talk VoiceInput. */
@@ -46,6 +55,7 @@ function stateLabel(state: LiveCallState, detail?: string): string {
 
 export const VoiceCall: React.FC<VoiceCallProps> = ({
   disabled,
+  conversationId,
   onUserTurn,
   onAssistantTurn,
   onActiveChange,
@@ -118,18 +128,18 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
         );
         if (state === 'idle') resetCallUi();
       },
-      onUserTranscript: (text, final) => {
+      onUserTranscript: (text, final, turnId) => {
         if (final) {
           setInterimUser('');
-          if (text.trim()) onUserTurnRef.current(text);
+          if (text.trim()) onUserTurnRef.current(text, turnId);
         } else {
           setInterimUser(text);
         }
       },
-      onAssistantTranscript: (text, final) => {
+      onAssistantTranscript: (text, final, turnId) => {
         if (final) {
           setInterimAssistant('');
-          if (text.trim()) onAssistantTurnRef.current(text);
+          if (text.trim()) onAssistantTurnRef.current(text, turnId);
         } else {
           setInterimAssistant(text);
         }
@@ -141,7 +151,7 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
         clientRef.current = null;
         resetCallUi();
       },
-    });
+    }, { conversationId });
     clientRef.current = client;
     void client.start();
   };

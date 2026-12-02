@@ -283,9 +283,12 @@ interface GoogleAIStudioCoderViewProps {
   liveCallActive?: boolean;
   onLiveCallActiveChange?: (active: boolean) => void;
   liveCallControlRef?: { current: VoiceCallControl | null };
-  onLiveCallUserTurn?: (text: string) => void;
-  onLiveCallAssistantTurn?: (text: string) => void;
+  onLiveCallUserTurn?: (text: string, turnId?: string) => void;
+  onLiveCallAssistantTurn?: (text: string, turnId?: string) => void;
   liveCallDisabled?: boolean;
+  /** Audit A20 H34: the active chat session, threaded to the live call
+   * so it records into the open chat. */
+  liveCallConversationId?: string;
   // A background job running under this session (Jobs panel / queue_job).
   // The chat turn's isLoading is false while a job runs, so the Send
   // button must show Stop for this too — otherwise the work keeps running
@@ -400,6 +403,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   onLiveCallUserTurn,
   onLiveCallAssistantTurn,
   liveCallDisabled = false,
+  liveCallConversationId,
 }) => {
   // Busy = a chat turn is streaming OR a background job is running under
   // this session. The Send button shows Stop for both; the streaming-only
@@ -1835,8 +1839,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     {liveCallMode ? (
                       <VoiceCall
                         disabled={liveCallDisabled}
-                        onUserTurn={(text) => { onLiveCallUserTurn?.(text); }}
-                        onAssistantTurn={(text) => { onLiveCallAssistantTurn?.(text); }}
+                        conversationId={liveCallConversationId}
+                        onUserTurn={(text, turnId) => { onLiveCallUserTurn?.(text, turnId); }}
+                        onAssistantTurn={(text, turnId) => { onLiveCallAssistantTurn?.(text, turnId); }}
                         onActiveChange={(active) => { onLiveCallActiveChange?.(active); }}
                         onRequestPushToTalk={() => { onLiveCallModeChange?.(false); }}
                         controlRef={liveCallControlRef}
