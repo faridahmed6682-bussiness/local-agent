@@ -26,7 +26,7 @@ import { checkBrowserTaskBudget, formatBrowserTaskBudgetSpent, browserTaskProgre
 import { CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import {
   getChainForTask, nextAfterFailure, noteModelAttempt, recordModelSuccess, recordModelFailure,
-  parseRetryAfter, degradationBetween, handoffNote, isModelLive, isModelExcluded,
+  parseRetryAfter, degradationBetween, handoffNote, isModelLive, isModelExcluded, isNonGenerativeModel,
   classifyRateLimit, limitLabel, nextMidnightPacificMs, firstOpenRouterFreeModel, type TaskKind, type RateLimitKind,
 } from "./modelChain.ts";
 import {
@@ -643,11 +643,13 @@ export function shouldDropGeminiModel(hitKeyIds: Set<string>, allGeminiKeyIds: S
 // A key whose stored model is paid-only / retired (gemini-4-argon,
 // gemini-4-carbon, *-pro-preview, media models) returns null, so
 // buildGeminiModelChain falls back to the live/default list instead of
-// attempting a model that can never succeed without billing. Pure
-// function so the gate is unit-testable (scripts/step16-proof.mts).
+// attempting a model that can never succeed without billing. Non-generative
+// models (embeddings) are gated the same way — they are not
+// generateContent models and must never be prepended to a text chain.
+// Pure function so the gate is unit-testable (scripts/step16-proof.mts).
 export function gateGeminiPrimary(primary?: string | null): string | null {
   if (!primary) return null;
-  return isModelExcluded(primary) ? null : primary;
+  return isModelExcluded(primary) || isNonGenerativeModel(primary) ? null : primary;
 }
 
 // STEP 16 (c): the task class for a turn, derived from the user's own
@@ -5359,7 +5361,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     // attempting a paid model.
     const usablePrimary = gateGeminiPrimary(primary);
     if (primary && !usablePrimary) {
-      console.warn(`[orchestrator] Stored primary model ${primary} is paid-only/retired — excluded from the Gemini chain.`);
+      console.warn(`[orchestrator] Stored primary model ${primary} is paid-only/retired/non-generative — excluded from the Gemini chain.`);
     }
     const ordered = usablePrimary
       ? [usablePrimary, ...base.filter(m => m !== usablePrimary)]

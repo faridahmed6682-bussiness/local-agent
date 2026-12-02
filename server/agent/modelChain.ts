@@ -151,6 +151,17 @@ function tierFor(score: number): ModelTier {
 // gemini-3.1-flash-lite-image) — generateContent on it returns an
 // image, not text, so it must never enter a text chain. No legitimate
 // text model id contains '-image'.
+// EXCLUDED (Live-API-only): gemini-*-live* / *-native-audio* — the Live
+// API's realtime models (gemini-4-live, gemini-3.8-live,
+// gemini-3.8-live-extended-thinking, gemini-3.1-flash-live-preview,
+// gemini-4-live-translate, gemini-3.5-live-translate-preview,
+// gemini-3.5-transcribe-live, gemini-2.5-flash-native-audio). They are
+// NOT generateContent models: a text-chain call on one fails. The voice
+// Live proxy uses gemini-3.8-live* directly through the Live API
+// (voiceLive.ts VOICE_LIVE_MODELS), never via the catalog, so excluding
+// them here cannot break voice. Pattern check (2026-12-03): no
+// legitimate free text id contains '-live' or 'native-audio' (hydrogen /
+// *-flash / *-flash-lite / gemma / groq / OpenRouter :free ids).
 // Live discovery decides — this list only removes what is known-paid or
 // known-retired; everything else still needs a live catalog entry.
 // ---------------------------------------------------------------------------
@@ -169,6 +180,8 @@ const EXCLUDED_MODEL_PATTERNS: RegExp[] = [
   /imagen/i,
   /flash-image/i,
   /-image/i,
+  /-live/i,
+  /native-audio/i,
   /gemini-3\.7-flash/i,
   /gemini-3\.5-flash(?!-lite)/i,
   // Baidu / Ernie: NOT in the user's provider list (Gemini + Groq +
@@ -182,6 +195,27 @@ const EXCLUDED_MODEL_PATTERNS: RegExp[] = [
 /** True when a model id is paid-only, media-only, or retired — never chain it. */
 export function isModelExcluded(id: string): boolean {
   return EXCLUDED_MODEL_PATTERNS.some((re) => re.test(id));
+}
+
+// ---------------------------------------------------------------------------
+// NON-GENERATIVE models — in the catalog, NEVER in a text chain.
+// Embedding models (gemini-embedding-001 / gemini-embedding-2) are FREE on
+// the API (embedding-2 released 22 Apr 2026; embedding-001 retires no
+// sooner than 20 May 2028) and are registered in CONFIGURED_FREE_MODELS
+// so the registry can list them — but they are NOT generateContent models:
+// a text/coding/chat call to one fails. They are therefore NOT in
+// EXCLUDED_MODEL_PATTERNS (that list drops ids from the catalog entirely
+// at ingestion); instead getChainForTask() and verifyLive() skip them, so
+// they can be catalogued but never routed into a text chain. A future
+// semantic-search feature would call the embedContent endpoint directly,
+// never through a chain.
+// ---------------------------------------------------------------------------
+const NON_GENERATIVE_MODEL_PATTERNS: RegExp[] = [/embedding/i];
+
+/** True when a model id is a registered non-generative model (embedding)
+ * — catalogued, but never in a text/coding/chat chain. */
+export function isNonGenerativeModel(id: string): boolean {
+  return NON_GENERATIVE_MODEL_PATTERNS.some((re) => re.test(id));
 }
 
 // R1 F-07 (S20-H1): the provider is derived from the live catalog
@@ -697,6 +731,12 @@ export async function readGeminiKeysFromStores(): Promise<string[]> {
 // retired blocklist, and marked unhealthy on 429 like any other model.
 // Without a key for a provider, its models never enter the catalog —
 // the chain can only route to providers the user actually configured.
+// EMBEDDINGS: gemini-embedding-001 / gemini-embedding-2 are registered
+// here so the catalog lists them when Gemini is configured, but they are
+// NON-GENERATIVE — getChainForTask() / verifyLive() never route them
+// into a text chain (see isNonGenerativeModel). Free tier (user's own
+// AI Studio rate-limits table, his account, no billing, 2026-12-03):
+// 100 RPM / 30,000 TPM / 1,000 RPD for both embedding models.
 const CONFIGURED_FREE_MODELS: Array<{ id: string; providers: string[]; envVar: string }> = [
   { id: 'gemini-4-hydrogen', providers: ['gemini'], envVar: 'GEMINI_API_KEYS' },
   { id: 'gemini-3.8-flash', providers: ['gemini'], envVar: 'GEMINI_API_KEYS' },
@@ -705,6 +745,8 @@ const CONFIGURED_FREE_MODELS: Array<{ id: string; providers: string[]; envVar: s
   { id: 'gemini-3.1-flash-lite', providers: ['gemini'], envVar: 'GEMINI_API_KEYS' },
   { id: 'gemini-2.5-flash-lite', providers: ['gemini'], envVar: 'GEMINI_API_KEYS' },
   { id: 'gemma-3-27b-it', providers: ['gemini'], envVar: 'GEMINI_API_KEYS' },
+  { id: 'gemini-embedding-001', providers: ['gemini'], envVar: 'GEMINI_API_KEYS' },
+  { id: 'gemini-embedding-2', providers: ['gemini'], envVar: 'GEMINI_API_KEYS' },
   { id: 'openai/gpt-oss-120b', providers: ['groq'], envVar: 'GROQ_API_KEYS' },
   { id: 'openai/gpt-oss-20b', providers: ['groq'], envVar: 'GROQ_API_KEYS' },
   { id: 'qwen/qwen3.8-27b', providers: ['groq'], envVar: 'GROQ_API_KEYS' },
@@ -723,7 +765,11 @@ async function seedConfiguredProviderModels(skipGemini = false): Promise<number>
     if (isModelExcluded(m.id)) continue;
     // When the live Gemini fetch succeeded, its list is authoritative —
     // the hardcoded Gemini ids are a fallback only, so skip them here.
-    if (skipGemini && m.envVar === 'GEMINI_API_KEYS') continue;
+    // EXCEPT non-generative models (embeddings): live discovery lists
+    // only generateContent models, so it can never see them — they must
+    // always seed from this list when Gemini is configured, or the
+    // registry would lose them on every successful live refresh.
+    if (skipGemini && m.envVar === 'GEMINI_API_KEYS' && !isNonGenerativeModel(m.id)) continue;
     const configured = (m.envVar === 'GEMINI_API_KEYS' && hasGemini) || (m.envVar === 'GROQ_API_KEYS' && hasGroq);
     if (!configured) continue;
     const existing = catalog.get(m.id);
@@ -950,10 +996,10 @@ export function modelChainStatus(): ModelStatusEntry[] {
   return out;
 }
 
-/** Verify seed candidate IDs against the live catalog — unverified IDs are dropped, never assumed. */
+/** Verify seed candidate IDs against the live catalog — unverified IDs are dropped, never assumed. Non-generative models (embeddings) never verify for a text chain. */
 export function verifyLive(ids: string[]): string[] {
   if (!catalog.size) return [];
-  return ids.filter((id) => catalog.has(id) && !isModelExcluded(id));
+  return ids.filter((id) => catalog.has(id) && !isModelExcluded(id) && !isNonGenerativeModel(id));
 }
 
 export function isModelLive(id: string): boolean {
@@ -1097,6 +1143,9 @@ export function getChainForTask(task: TaskKind, providerFilter?: string, limit =
     // Paid-only / retired models never enter a chain (belt & braces — the
     // catalog filter above already drops them at ingestion).
     if (isModelExcluded(id)) continue;
+    // Non-generative models (embeddings) are catalogued but are NOT
+    // generateContent models — they must never enter a text chain.
+    if (isNonGenerativeModel(id)) continue;
     // Skip router pseudo-models and non-free OpenRouter entries in the chain;
     // the router chains are added as the floor below.
     if (id.startsWith('auto:')) continue;
