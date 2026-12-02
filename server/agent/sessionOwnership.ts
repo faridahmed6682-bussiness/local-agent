@@ -182,12 +182,13 @@ function writeOwnersFile(snapshot: SessionOwnersSnapshot): void {
  * record wins when it is at least as new as the file; a strictly
  * newer file is pushed UP to the cloud at once). Returns true when
  * the merge decision is final; false when neither side had a record
- * (retry later). Never throws. */
-export async function hydrateSessionOwnersFromCloud(): Promise<boolean> {
+ * (retry later). Never throws. Returns whether the merge settled and
+ * whether a cloud record supplied the registry. */
+export async function hydrateSessionOwnersFromCloud(): Promise<{ settled: boolean; fromCloud: boolean }> {
   const mirror = ownersMirror;
   if (!mirror) {
     loadOwners();
-    return true;
+    return { settled: true, fromCloud: false };
   }
   const file = readOwnersFileSnapshot();
   let cloud: { updatedAtMs: number; data: SessionOwnersSnapshot } | null = null;
@@ -199,7 +200,7 @@ export async function hydrateSessionOwnersFromCloud(): Promise<boolean> {
   if (cloud && (!file || cloud.updatedAtMs >= file.mtimeMs)) {
     ownersCache = cloud.data;
     writeOwnersFile(cloud.data);
-    return true;
+    return { settled: true, fromCloud: true };
   }
   if (file) {
     ownersCache = file.owners;
@@ -208,10 +209,10 @@ export async function hydrateSessionOwnersFromCloud(): Promise<boolean> {
     } catch {
       /* adopt on the next hydrate — the file still holds it */
     }
-    return true;
+    return { settled: true, fromCloud: false };
   }
   ownersCache = {};
-  return false;
+  return { settled: false, fromCloud: false };
 }
 
 /** Make sure the registry has been hydrated from the cloud (once per
@@ -228,8 +229,8 @@ export async function ensureSessionOwnersReady(): Promise<void> {
   if (Date.now() - ownersLastHydrateAttemptMs < OWNERS_HYDRATE_RETRY_MS) return;
   ownersLastHydrateAttemptMs = Date.now();
   ownersHydratePromise = hydrateSessionOwnersFromCloud()
-    .catch(() => false)
-    .then((settled) => {
+    .catch(() => ({ settled: false, fromCloud: false }))
+    .then(({ settled }) => {
       if (settled) ownersHydrated = true;
     });
   await ownersHydratePromise;

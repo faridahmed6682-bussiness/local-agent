@@ -199,7 +199,7 @@ export async function initDurableRegistries(): Promise<{ hydratedFromCloud: numb
   setLiveSessionOwnersMirror(mirrors.liveSessions);
 
   let hydratedFromCloud = 0;
-  const steps: Array<Promise<boolean>> = [
+  const steps: Array<Promise<{ settled: boolean; fromCloud: boolean }>> = [
     hydrateCookieStoreClaimsFromCloud(),
     hydrateSessionOwnersFromCloud(),
     hydratePairingRegistryFromCloud(),
@@ -210,7 +210,7 @@ export async function initDurableRegistries(): Promise<{ hydratedFromCloud: numb
     new Promise<[]>((resolve) => setTimeout(() => resolve([]), 15000)),
   ]);
   for (const r of results) {
-    if (r.status === 'fulfilled' && r.value) hydratedFromCloud++;
+    if (r.status === 'fulfilled' && r.value.fromCloud) hydratedFromCloud++;
   }
   if (mirrors.cookieClaims || mirrors.sessionOwners || mirrors.pairings || mirrors.liveSessions) {
     console.log(`[startup] Durable registries: ${String(hydratedFromCloud)}/4 hydrated from Firestore (0 = file-only / no cloud record yet).`);
