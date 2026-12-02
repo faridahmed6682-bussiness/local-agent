@@ -17,6 +17,8 @@
 //        RUNS (exactly 1 reviewer call).
 //     D. small clean build, FIRST build of session -> reviewer RUNS
 //        (exactly 1 reviewer call).
+//     E. (M40) reviewer REJECTS, model "fixes" with no write -> the
+//        forced post-loop re-verify still runs (index fetched twice).
 // Cleanup: restores the tracked projects/index.html, manifest.webmanifest
 // and sw.js that deployHtmlFile overwrites, removes the proof session
 // dirs/chats, and restores data/lessons.md.
@@ -133,7 +135,7 @@ const BROKEN_HTML =
   '<!DOCTYPE html><html><head><title>Broken</title></head><body><h1>Oops</h1>' +
   '<script>const broken = ;</script></body></html>';
 const BIG_HTML =
-  '<!DOCTYPE html><html><head><title>Big</title></head><body><h1>Big page</h1><p>' +
+  '<!DOCTYPE html><html lang="en"><head><title>Big</title></head><body><h1>Big page</h1><p>' +
   'x'.repeat(55000) + '</p></body></html>';
 console.log(`  SMALL_HTML=${String(SMALL_HTML.length)} chars, BIG_HTML=${String(BIG_HTML.length)} chars (threshold ${String(REVIEWER_LARGE_DIFF_CHARS)})`);
 assert.ok(SMALL_HTML.length < 5000, 'small fixture must stay small');
@@ -155,7 +157,10 @@ function sseResponse(body: string): Response {
 // One scripted model per scenario: streaming calls are consumed in order;
 // the non-streaming (stream === false) call is the reviewer pass. Turns run
 // sequentially, so a single shared queue per turn is enough.
-function makeFetchStub(queue: string[], reviewerCalls: { n: number }) {
+// extra.reviewerText overrides the reviewer's reply (default APPROVED);
+// extra.countIndexFetches/indexPath count local fetches of one page
+// (M40: the forced post-loop re-verify fetches the index a second time).
+function makeFetchStub(queue: string[], reviewerCalls: { n: number }, extra?: { reviewerText?: string; countIndexFetches?: { n: number }; indexPath?: string }) {
   return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = fetchInputUrl(input);
     if (url === 'https://openrouter.ai/api/v1/models') {
@@ -166,7 +171,7 @@ function makeFetchStub(queue: string[], reviewerCalls: { n: number }) {
       if (body.stream === false) {
         reviewerCalls.n++;
         return new Response(JSON.stringify({
-          choices: [{ message: { content: 'APPROVED' }, finish_reason: 'stop' }],
+          choices: [{ message: { content: extra?.reviewerText ?? 'APPROVED' }, finish_reason: 'stop' }],
           usage: { prompt_tokens: 100, completion_tokens: 1, total_tokens: 101 },
         }), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
@@ -181,14 +186,31 @@ function makeFetchStub(queue: string[], reviewerCalls: { n: number }) {
       }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
     if (url.startsWith('http://127.0.0.1:')) {
-      // verify_live_preview's local fetch: serve workspace files from disk.
+      // verify_live_preview's local fetch: serve workspace files from disk,
+      // with realistic static-serving content-types (a deployed sw.js
+      // served as text/html would trip the H18 content-type check).
       const pathname = new URL(url).pathname;
+      if (extra?.indexPath && pathname === extra.indexPath && extra.countIndexFetches) extra.countIndexFetches.n++;
       if (pathname.startsWith('/projects/')) {
-        const file = await fs.readFile(path.resolve(process.cwd(), `.${pathname}`), 'utf-8').catch(() => null);
+        const file = await fs.readFile(path.resolve(process.cwd(), `.${pathname}`)).catch(() => null);
         if (file === null) return new Response('not found', { status: 404 });
-        return new Response(file, { status: 200, headers: { 'Content-Type': 'text/html' } });
+        const ct = pathname.endsWith('.js') ? 'text/javascript'
+          : pathname.endsWith('.css') ? 'text/css'
+          : pathname.endsWith('.png') ? 'image/png'
+          : pathname.endsWith('.webmanifest') ? 'application/manifest+json'
+          : 'text/html';
+        return new Response(file, { status: 200, headers: { 'Content-Type': ct } });
       }
-      return new Response('', { status: 200 }); // /icon.svg etc: served by the dev server
+      // Site chrome (e.g. /icon.svg, injected by deployHtmlFile's PWA
+      // meta) is served from public/ in production — mirror that here
+      // so the verify's asset check sees the same 200 + image/svg+xml
+      // it would live (a bare `new Response('')` defaults to
+      // text/plain and trips the H18 content-type check).
+      if (pathname === '/icon.svg') {
+        const icon = await fs.readFile(path.resolve(process.cwd(), 'public/icon.svg')).catch(() => null);
+        if (icon !== null) return new Response(icon, { status: 200, headers: { 'Content-Type': 'image/svg+xml' } });
+      }
+      return new Response('', { status: 200 }); // other site chrome: served by the dev server
     }
     throw new Error('Unexpected fetch: ' + url);
   };
@@ -226,9 +248,15 @@ const writeCall = (sessionId: string, html: string) =>
     TargetFile: `projects/${sessionId}/index.html`,
     CodeContent: html,
     Description: 'Proof page write',
+    // H43: a write to an existing file is refused without this — the
+    // cases pre-seed index.html ("Prior build").
+    Overwrite: true,
   });
 const planCall = (sessionId: string) =>
-  sseToolCall(`call-plan-${sessionId}`, 'read_skill', { SkillName: 'list' });
+  // The plan-first gate (R1 F-05) requires a real plan step AND, for
+  // front-end builds, read_skill('frontend-design') before the first
+  // write — read_skill('list') no longer satisfies it.
+  sseToolCall(`call-plan-${sessionId}`, 'read_skill', { SkillName: 'frontend-design' });
 
 // Snapshot the tracked files deployHtmlFile overwrites (global projects/).
 const tracked = ['projects/index.html', 'projects/manifest.webmanifest', 'projects/sw.js'];
@@ -324,13 +352,40 @@ try {
     assert.equal(reviewerD.n, 1, `expected 1 reviewer call, got ${String(reviewerD.n)}`);
     assert.ok(eventsD.find((e) => e.type === 'done'), 'expected a done event');
   });
+
+  // --- Case E (M40): reviewer rejects, model "fixes" with no write -------
+  // The repair round writes nothing, so verificationDone stays true and
+  // the old post-loop check (`didMutateFiles && !verificationDone`)
+  // would never re-verify — the turn would deliver as if the findings
+  // were fixed, with zero evidence. The forced post-loop verify must
+  // still run: the index page is fetched a second time.
+  const sessionE = 'step8-proof-m40';
+  await fs.rm(path.resolve(process.cwd(), 'projects', sessionE), { recursive: true, force: true });
+  const reviewerE = { n: 0 };
+  const indexFetchesE = { n: 0 };
+  globalThis.fetch = makeFetchStub([
+    planCall(sessionE),
+    writeCall(sessionE, SMALL_HTML),
+    sseText('Done — tiny page built.'),
+    sseText('Fixed the footer as requested.'),
+  ], reviewerE, {
+    reviewerText: '- the page has no footer section; add a simple footer with a copyright line',
+    countIndexFetches: indexFetchesE,
+    indexPath: `/projects/${sessionE}/index.html`,
+  });
+  const eventsE = await runTurn(sessionE, 'build a tiny landing page');
+  ok('E (M40): reviewer rejection + no-write fix -> post-loop re-verify still runs', () => {
+    assert.equal(reviewerE.n, 1, `expected 1 reviewer call, got ${String(reviewerE.n)}`);
+    assert.equal(indexFetchesE.n, 2, `expected the index page to be verified twice (in-loop + forced post-loop), got ${String(indexFetchesE.n)}`);
+    assert.ok(eventsE.find((e) => e.type === 'done'), 'expected a done event');
+  });
 } finally {
   globalThis.fetch = realFetch;
   // Restore tracked files deployHtmlFile overwrote; remove proof artifacts.
   for (const [f, content] of snapshots) {
     if (content !== null) await fs.writeFile(path.resolve(process.cwd(), f), content, 'utf-8').catch(() => {});
   }
-  for (const s of ['step8-proof-skip', 'step8-proof-fixed', 'step8-proof-large', 'step8-proof-first', 'step8-proof-tmp']) {
+  for (const s of ['step8-proof-skip', 'step8-proof-fixed', 'step8-proof-large', 'step8-proof-first', 'step8-proof-m40', 'step8-proof-tmp']) {
     await fs.rm(path.resolve(process.cwd(), 'projects', s), { recursive: true, force: true }).catch(() => {});
     await fs.rm(path.resolve(process.cwd(), 'data', 'chats', `${s}.json`), { force: true }).catch(() => {});
   }

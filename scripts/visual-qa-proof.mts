@@ -219,8 +219,15 @@ try {
       TargetFile: `projects/${sessionE2E}/index.html`,
       CodeContent: html,
       Description: 'Proof page write',
+      // H43: a write to an existing file is refused without this — the
+      // proof pre-seeds index.html ("Prior build"), so the first write
+      // would otherwise be refused and no verify would ever run.
+      Overwrite: true,
     });
-  const planCall = () => sseToolCall('call-plan-e2e', 'read_skill', { SkillName: 'list' });
+  // The plan-first gate (R1 F-05) requires a real plan step AND, for
+  // front-end builds, read_skill('frontend-design') before the first
+  // write — read_skill('list') no longer satisfies it.
+  const planCall = () => sseToolCall('call-plan-e2e', 'read_skill', { SkillName: 'frontend-design' });
 
   // Snapshot the tracked files deployHtmlFile overwrites (global projects/).
   const tracked = ['projects/index.html', 'projects/manifest.webmanifest', 'projects/sw.js'];
@@ -331,6 +338,13 @@ try {
         const file = await fs.readFile(path.resolve(process.cwd(), `.${pathname}`), 'utf-8').catch(() => null);
         if (file === null) return new Response('not found', { status: 404 });
         return new Response(file, { status: 200, headers: { 'Content-Type': 'text/html' } });
+      }
+      // Site chrome (e.g. /icon.svg, injected by deployHtmlFile's PWA
+      // meta) is served from public/ in production — mirror that here
+      // so the verify's asset check sees the same 200 it would live.
+      if (pathname === '/icon.svg') {
+        const icon = await fs.readFile(path.resolve(process.cwd(), 'public/icon.svg'), 'utf-8').catch(() => null);
+        if (icon !== null) return new Response(icon, { status: 200, headers: { 'Content-Type': 'image/svg+xml' } });
       }
       return new Response('', { status: 200 });
     }
