@@ -4,7 +4,9 @@
 //
 // The model is Gemini (multimodal on the free tier): Hydrogen for the
 // description (Tier 2 — description quality decides the build), via the
-// planning chain. No paid vision API anywhere. The description is a structured
+// planning chain, when the image feeds a BUILD turn. A casual turn that
+// only asks about the image uses the cheap browser vision chain instead
+// (see describeImage) — casual/chat never uses Hydrogen.
 // design brief (~300 words): layout, sections, colours, typography, text
 // content, components — which the agent then builds from like any other brief.
 // The uploaded image is shown in the conversation (client) and stored with
@@ -31,16 +33,31 @@ export interface ImageBrief {
   usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number };
 }
 
-/** Describe an uploaded image as a build brief. Throws when no model answers. */
-export async function describeImage(imageBase64: string, mime = 'image/jpeg'): Promise<ImageBrief> {
-  const chain = planningChain();
+const CASUAL_IMAGE_SYSTEM = `You are answering a question about an image the user uploaded. Describe ONLY what you can see, briefly and concretely, so the answer can be given in plain words: the main subject, any readable text (quote it exactly), colours, and anything notable. Keep it under ~150 words. Do not invent text or features that are not visible. If text is unreadable, say so. Do not describe it as a website to build.`;
+
+/** Describe an uploaded image as a build brief. Throws when no model answers.
+ * A20 M16: `forBuild: false` is the casual image Q&A path — the turn asks
+ * about the image itself ("what's in this image?") and the brief does NOT
+ * feed a build, so it runs on browserVisionChain() (3.8-flash first, no
+ * Hydrogen), exactly like browse_vision / describeLiveView. The planning
+ * (Hydrogen-first) chain runs only when the brief feeds a build turn
+ * (forBuild, the default — existing callers are unchanged). */
+export async function describeImage(
+  imageBase64: string,
+  mime = 'image/jpeg',
+  opts: { forBuild?: boolean } = {},
+): Promise<ImageBrief> {
+  const forBuild = opts.forBuild !== false;
+  const chain = forBuild ? planningChain() : browserVisionChain();
   const { text, model, usage } = await chatOnce({
-    system: VISION_SYSTEM,
-    user: 'Describe this design image as a website build brief.',
+    system: forBuild ? VISION_SYSTEM : CASUAL_IMAGE_SYSTEM,
+    user: forBuild
+      ? 'Describe this design image as a website build brief.'
+      : 'Describe what is in this image, briefly and concretely.',
     imageBase64,
     imageMime: mime,
     chain,
-    maxTokens: 1200,
+    maxTokens: forBuild ? 1200 : 600,
     timeoutMs: 90000,
   });
   const brief = (text || '').trim();
@@ -75,7 +92,8 @@ export const BROWSER_VISION_SEED = ['gemini-3.8-flash', 'gemini-3.5-flash-lite',
 /** Browser vision chain for describeLiveView, browse_vision and
  * visualQACheck: the seed verified live (a dead ID is dropped) with
  * auto:smart as the floor. describeImage (build from an uploaded
- * image) is NOT browsing — it stays on planningChain(). */
+ * image) uses planningChain() only when the brief feeds a build turn;
+ * casual image Q&A uses this chain instead (see describeImage). */
 export function browserVisionChain(): string[] {
   return [...verifyLive(BROWSER_VISION_SEED), 'auto:smart'];
 }

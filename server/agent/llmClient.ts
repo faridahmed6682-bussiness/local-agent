@@ -224,14 +224,16 @@ export function cheapChain(): string[] {
  * দিয়ে"). The `:free` suffix is OpenRouter's free-tier marker; providerOf
  * reports 'openrouter' for it (or 'freellmapi' when the router's own
  * discovery listed it first — the router fans out to OpenRouter, so both
- * count). Cold-boot fallback is the first OpenRouter free entry of
- * CHEAP_SEED, google/gemma-4-31b-it:free. Hydrogen is never returned here.
+ * count). Returns null when nothing is verified (cold boot: cheapChain()
+ * is just ['auto:fast']) — callers skip escalation then instead of
+ * falling back to an unverified hardcoded id (A20 M17). Hydrogen is
+ * never returned here.
  */
-export function firstCheapOpenRouterFreeModel(): string {
+export function firstCheapOpenRouterFreeModel(): string | null {
   const hit = cheapChain().find(
     (m) => m.endsWith(':free') && (providerOf(m) === 'openrouter' || providerOf(m) === 'freellmapi'),
   );
-  return hit || 'google/gemma-4-31b-it:free';
+  return hit ?? null;
 }
 
 // Backwards-compatible names (now dynamic — call the getters for fresh chains).
@@ -470,11 +472,43 @@ export function classifyTask(prompt: string): 'coding' | 'reasoning' | 'chat' {
   // its text, so it stays coding. Bare "বাংলায়"/"বাংলা" is deliberately
   // NOT a cue: mixed-language build prompts ("বাংলায় একটা landing
   // page বানাও") must stay coding, so only translation phrases count.
+  // A20 M14: the override is NOT blanket — when the dominant intent is
+  // building ("build a shop and explain it in English", "translate the
+  // button labels and build the page"), the build wins and the turn is
+  // 'coding'. A translation phrase applies only when (a) no strong
+  // build verb sits outside that phrase's span (pasted content naming
+  // a topic — "app description", "our new update" — does not count:
+  // only action verbs do), or (b) the phrase is the trailing
+  // instruction and the clause carrying it has no build verb. Every
+  // translation phrase in the prompt is tried (a prompt can carry both
+  // a leading "translate" and a trailing "into Bengali").
   const codePortRe =
     /\btranslat\w*\b[^.]{0,80}\bcode\b[^.]{0,80}\b(?:to|into)\b\s*(javascript|typescript|python|java|rust|php|ruby|kotlin|swift|golang|dart|scala|c)\b/;
   const translationRe =
     /(বাংলায় বলো|বাংলায় অনুবাদ|বাংলায় লেখো|অনুবাদ|translate|translation|in bengali|in english|to bengali|to english|into bengali|into english)/;
-  if (!codePortRe.test(p) && translationRe.test(p)) return 'chat';
+  // Strong build ACTION verbs only (A20 M14): nouns ("app", "update",
+  // "code") are usually the pasted content's topic, not work to do,
+  // so they must not block a translation override.
+  const translationBuildVerbRe =
+    /(\b(build|make|create|fix|repair|debug|deploy|publish|write|edit|change|add|remove|delete|generate|improve|refactor|clone|import|export|push|install|upload|download|implement|modify|upgrade|compile)\b|বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর|ঠিক\s*করো|ঠিক\s*কর)/;
+  if (!codePortRe.test(p)) {
+    const translationGlobalRe = new RegExp(translationRe.source, 'g');
+    for (const match of p.matchAll(translationGlobalRe)) {
+      const spanStart = match.index ?? 0;
+      const spanEnd = spanStart + match[0].length;
+      const outside = `${p.slice(0, spanStart)} ${p.slice(spanEnd)}`;
+      if (!translationBuildVerbRe.test(outside)) return 'chat';
+      const isTrailing = /^\s*[.!?।,;:\s]*$/.test(p.slice(spanEnd));
+      if (isTrailing) {
+        // The clause carrying the phrase: text after the last sentence
+        // boundary before it (the pasted block ends at that boundary —
+        // the live case's "add a response_format" sits before it).
+        const boundaries = ['.', '!', '?', '।', '\n'].map((b) => p.lastIndexOf(b, spanStart - 1));
+        const clause = p.slice(Math.max(...boundaries) + 1);
+        if (!translationBuildVerbRe.test(clause)) return 'chat';
+      }
+    }
+  }
   // Whole-word matching ONLY (fix 2026-12-02, classify-word-boundaries):
   // bare substrings false-positived on ordinary prose — "credit" contains
   // "edit", "updated" contains "update", "changes" contains "change",
@@ -482,8 +516,12 @@ export function classifyTask(prompt: string): 'coding' | 'reasoning' | 'chat' {
   // contains "import" — so a translation request pasting an email
   // classified as 'coding' and burned Hydrogen. Every alternative is
   // wrapped in \b...\b; "web site"/"web app" also accept a hyphen.
+  // A20 M15: Bengali build words join codingRe (বানাও|তৈরি করো|ঠিক করো|
+  // সাইট|অ্যাপ|কোড|ওয়েবসাইট|দোকান|গেম|ড্যাশবোর্ড — mirroring
+  // FRONTEND_SIGNAL_BN_RE); bare বাংলায়/বাংলা stays excluded, so a
+  // bare language word never classifies a prompt as coding on its own.
   const codingRe =
-    /(\bbuild\b|\bmake\b|\bcreate\b|\bwebsite\b|\bweb[ -]?site\b|\bweb[ -]?app\b|\bapp\b|\bpage\b|\blanding\b|\bshop\b|\bstore\b|\bdashboard\b|\bportfolio\b|\bgame\b|\bcode\b|\bcoding\b|\bfix\b|\bbug\b|\berror\b|\bdebug\b|\bdeploy\b|\bhtml\b|\bcss\b|\bjavascript\b|\btypescript\b|\breact\b|\bcomponent\b|\bfunction\b|\bapi\b|\bdatabase\b|\bfirebase\b|\bbutton\b|\bform\b|\blayout\b|\bdesign\b|\bclone\b|\bimport\b|\brepo\b|\bgithub\b|\bpreview\b|\bedit\b|\bchange\b|\bupdate\b|\badd\b|\bremove\b|\bstyle\b|\bresponsive\b|\bpwa\b|\binstall\b)/;
+    /(\bbuild\b|\bmake\b|\bcreate\b|\bwebsite\b|\bweb[ -]?site\b|\bweb[ -]?app\b|\bapp\b|\bpage\b|\blanding\b|\bshop\b|\bstore\b|\bdashboard\b|\bportfolio\b|\bgame\b|\bcode\b|\bcoding\b|\bfix\b|\bbug\b|\berror\b|\bdebug\b|\bdeploy\b|\bhtml\b|\bcss\b|\bjavascript\b|\btypescript\b|\breact\b|\bcomponent\b|\bfunction\b|\bapi\b|\bdatabase\b|\bfirebase\b|\bbutton\b|\bform\b|\blayout\b|\bdesign\b|\bclone\b|\bimport\b|\brepo\b|\bgithub\b|\bpreview\b|\bedit\b|\bchange\b|\bupdate\b|\badd\b|\bremove\b|\bstyle\b|\bresponsive\b|\bpwa\b|\binstall\b|বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর|ঠিক\s*করো|ঠিক\s*কর|সাইট|অ্যাপ|কোড|ওয়েবসাইট|দোকান|গেম|ড্যাশবোর্ড)/;
   const reasoningRe =
     /(why|compare|versus|vs\.?|analyse|analyze|reason|think|plan|decide|which is better|pros and cons|trade-?off|proof|calculate|math|research|strategy|should i|what if|evaluate|review my)/;
   // NOTE (STEP 7, P1/F4): "explain" is deliberately NOT here. Pure
@@ -491,7 +529,21 @@ export function classifyTask(prompt: string): 'coding' | 'reasoning' | 'chat' {
   // gate; if one ever reaches the loop, it is 'chat' (cheap chain), not
   // 'reasoning' (Hydrogen, high effort). Coding nouns above still win
   // first, so "explain and fix this code" stays coding.
-  if (codingRe.test(p)) return 'coding';
+  // A20 M13: bare nouns alone do not make a build — a QUESTION about a
+  // noun ("what style is this website?", "what does this API do?") is
+  // 'chat', not 'coding'. A question-form prompt (leading what|why|how|
+  // which|who|when|where) whose only coding hits are bare nouns
+  // (design|style|page|preview|app|form|button|api) and which carries
+  // no build/action verb is demoted before the coding test; a verb
+  // ("what button should I add?", "how do I fix this bug?") keeps it
+  // coding.
+  if (codingRe.test(p)) {
+    const questionLeadRe = /^\s*(what|why|how|which|who|when|where)\b/i;
+    const bareNounRe = /\b(design|style|page|preview|app|form|button|api)\b/;
+    const buildVerbRe =
+      /\b(build|make|create|fix|repair|debug|deploy|write|edit|change|update|add|remove|delete|generate|improve|refactor|clone|import|code|coding|install|publish)\b/;
+    if (!(questionLeadRe.test(p) && bareNounRe.test(p) && !buildVerbRe.test(p))) return 'coding';
+  }
   if (reasoningRe.test(p)) return 'reasoning';
   return 'chat';
 }
@@ -525,9 +577,17 @@ export function chainForTask(task: 'coding' | 'reasoning' | 'chat'): string[] {
  *   (orchestratorTurnTask), so API callers without a mode keep the old
  *   behaviour. An explicit user model pick still beats mode routing —
  *   that is enforced in orderGeminiChain (explicitPrimary), not here.
+ * `routingOff` (A20 L22): FREE_LLM_API_ROUTING=off falls back to the
+ * text classification (orchestratorTurnTask's rule — reasoning maps to
+ * 'planning', everything else as classified), so "routing off
+ * preserves old behaviour" holds for the task class too, not just the
+ * first-model choice. Callers pass the env flag; the planner sub-calls
+ * (planningChain) are unaffected by the flag — off covers first-model
+ * choice and task class only.
  */
-export function modeTurnTask(mode: string | undefined, prompt: string): TaskKind {
+export function modeTurnTask(mode: string | undefined, prompt: string, routingOff = false): TaskKind {
   const classified = classifyTask(prompt);
+  if (routingOff) return classified === 'reasoning' ? 'planning' : classified;
   switch ((mode || '').toLowerCase()) {
     case 'general':
       return classified === 'coding' ? 'coding' : 'chat';
@@ -567,8 +627,14 @@ export function routeTurnModel(prompt: string, configuredDefault: string, taskOv
   return cheapChain()[0] || configuredDefault;
 }
 
-/** reasoning_effort for the turn's streaming call: 'high' for reasoning turns, unset otherwise (model default). */
-export function turnReasoningEffort(prompt: string): PlanningEffort | undefined {
+/** reasoning_effort for the turn's streaming call: 'high' for reasoning turns, unset otherwise (model default).
+ * A20 H7: the effective task decides, not the raw text — pass the
+ * handler's turnTask (mode-derived) as `taskOverride`, so a General-mode
+ * "why" question (mode task 'chat') does NOT get 'high' on the cheap
+ * model. Without an override the text classification is used, as before.
+ * 'planning' is the TaskKind spelling of classifyTask's 'reasoning'. */
+export function turnReasoningEffort(prompt: string, taskOverride?: TaskKind): PlanningEffort | undefined {
   if ((process.env.FREE_LLM_API_ROUTING || '').toLowerCase() === 'off') return undefined;
-  return classifyTask(prompt) === 'reasoning' ? 'high' : undefined;
+  const task = taskOverride ?? classifyTask(prompt);
+  return task === 'reasoning' || task === 'planning' ? 'high' : undefined;
 }

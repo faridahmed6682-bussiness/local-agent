@@ -80,8 +80,7 @@ const FAMILY_SCORES: FamilyScore[] = [
   { pattern: /gemini-3\.8-flash/i, coding: 80, planning: 75, chat: 85 },
   { pattern: /gemini-3\.6-flash/i, coding: 75, planning: 70, chat: 80 },
   { pattern: /gemini-3\.5-flash-lite|gemini-3\.1-flash-lite|gemini-2\.5-flash-lite/i, coding: 60, planning: 55, chat: 70 },
-  { pattern: /gemini-2\.5-pro/i, coding: 85, planning: 88, chat: 85 },
-  { pattern: /gemini-2\.5-flash/i, coding: 72, planning: 68, chat: 78 },
+  { pattern: /gemini-2\.5-flash(?!-lite)/i, coding: 72, planning: 68, chat: 78 },
   // Today's OpenRouter free leaders (checked 27 Nov 2026, live /v1/models):
   // Nemotron 3 family, Gemma 4, Particle-1 (agentic coding), Ling 3.2 Flash,
   // Flint, LFM-3. No R1, no Qwen3-Coder-480B, no Llama 3.3. Ernie 5.5 Flash
@@ -133,14 +132,24 @@ function tierFor(score: number): ModelTier {
 //
 // INCLUDED (free, verified live): gemini-4-hydrogen, gemini-3.8-flash,
 // gemini-3.6-flash, gemini-3.5-flash-lite, gemini-3.1-flash-lite,
-// gemini-2.5-pro / gemini-2.5-flash / gemini-2.5-flash-lite (where still
-// served), gemma models, plus the live-discovered OpenRouter :free and Groq
-// free models.
+// gemini-2.5-flash-lite (where still served), gemma models, plus the
+// live-discovered OpenRouter :free and Groq free models.
 // EXCLUDED (paid-only): gemini-4-argon, gemini-4-neon, gemini-4-carbon,
-// gemini-3.1-pro-preview (any *-pro-preview), Nano Banana image models,
+// gemini-3.1-pro-preview (any *-pro-preview), gemini-3.1-pro (no such
+// callable id — the only Pro id is gemini-3.1-pro-preview, paid-only
+// with no free tier; verified 2026-12-02), Nano Banana image models,
 // Veo video, Omni Flash, Lyria, Imagen.
 // EXCLUDED (retired): gemini-3.7-flash, gemini-3.5-flash (deprecated
-// 8 Oct 2026 — the API routes it to 3.6/3.8 Flash; the -lite stays free).
+// 8 Oct 2026 — the API routes it to 3.6/3.8 Flash; the -lite stays free),
+// gemini-2.5-pro and gemini-2.5-flash (deprecated 2 Nov 2026; from
+// 1 Dec 2026 the API routes 2.5-pro to gemini-3.8-flash and 2.5-flash
+// to gemini-3.5-flash-lite — Google Gemini API changelog, verified
+// 2026-12-02; gemini-2.5-flash-lite is NOT deprecated and stays served
+// until further notice, so it is NOT excluded).
+// EXCLUDED (image-only, A20 L23): any *-image model (e.g.
+// gemini-3.1-flash-lite-image) — generateContent on it returns an
+// image, not text, so it must never enter a text chain. No legitimate
+// text model id contains '-image'.
 // Live discovery decides — this list only removes what is known-paid or
 // known-retired; everything else still needs a live catalog entry.
 // ---------------------------------------------------------------------------
@@ -149,12 +158,16 @@ const EXCLUDED_MODEL_PATTERNS: RegExp[] = [
   /gemini-4-neon/i,
   /gemini-4-carbon/i,
   /pro-preview/i,
+  /gemini-3\.1-pro/i,
+  /gemini-2\.5-pro/i,
+  /gemini-2\.5-flash(?!-lite)/i,
   /nano-banana/i,
   /veo/i,
   /omni-flash/i,
   /lyria/i,
   /imagen/i,
   /flash-image/i,
+  /-image/i,
   /gemini-3\.7-flash/i,
   /gemini-3\.5-flash(?!-lite)/i,
   // Baidu / Ernie: NOT in the user's provider list (Gemini + Groq +
@@ -581,7 +594,8 @@ export async function readGeminiKeysFromStores(): Promise<string[]> {
 // provider's DOCUMENTED free models are added to the catalog (source:
 // 'configured'). These are the free tiers verified 2026-11-27, not guesses:
 // Gemini (free tier, per-project quotas, no billing): hydrogen, 3.8/3.6
-// flash, 3.5/3.1 flash-lite, 2.5 pro/flash/flash-lite where served, gemma.
+// flash, 3.5/3.1 flash-lite, 2.5-flash-lite where served, gemma.
+// (2.5-pro / 2.5-flash were retired 1 Dec 2026 — see EXCLUDED above.)
 // Groq (free, per-organization caps): gpt-oss-120b/20b, qwen3.8-27b.
 // They are scored by the same FAMILY_SCORES, subject to the same paid/
 // retired blocklist, and marked unhealthy on 429 like any other model.
@@ -593,8 +607,6 @@ const CONFIGURED_FREE_MODELS: Array<{ id: string; providers: string[]; envVar: s
   { id: 'gemini-3.6-flash', providers: ['gemini'], envVar: 'GEMINI_API_KEYS' },
   { id: 'gemini-3.5-flash-lite', providers: ['gemini'], envVar: 'GEMINI_API_KEYS' },
   { id: 'gemini-3.1-flash-lite', providers: ['gemini'], envVar: 'GEMINI_API_KEYS' },
-  { id: 'gemini-2.5-pro', providers: ['gemini'], envVar: 'GEMINI_API_KEYS' },
-  { id: 'gemini-2.5-flash', providers: ['gemini'], envVar: 'GEMINI_API_KEYS' },
   { id: 'gemini-2.5-flash-lite', providers: ['gemini'], envVar: 'GEMINI_API_KEYS' },
   { id: 'gemma-3-27b-it', providers: ['gemini'], envVar: 'GEMINI_API_KEYS' },
   { id: 'openai/gpt-oss-120b', providers: ['groq'], envVar: 'GROQ_API_KEYS' },

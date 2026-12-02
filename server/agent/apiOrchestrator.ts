@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type, FunctionResponse, type FunctionDeclaration, type FunctionCall, type GenerateContentConfig, type Content, type Part } from "@google/genai";
+import { GoogleGenAI, Type, ThinkingLevel, FunctionResponse, type FunctionDeclaration, type FunctionCall, type GenerateContentConfig, type Content, type Part } from "@google/genai";
 import { fetchAllowlisted } from './ssrfFetch.ts';
 import fs from "fs/promises";
 import path from "path";
@@ -38,7 +38,7 @@ import {
 } from "./agentLoop.ts";
 import {
   getChainForTask, nextAfterFailure, noteModelAttempt, recordModelSuccess, recordModelFailure,
-  parseRetryAfter, degradationBetween, handoffNote, isModelLive, isModelExcluded,
+  parseRetryAfter, degradationBetween, handoffNote, isModelLive, isModelExcluded, listCatalogIds,
   classifyRateLimit, limitLabel, nextMidnightPacificMs, firstOpenRouterFreeModel, type TaskKind, type RateLimitKind,
 } from "./modelChain.ts";
 import {
@@ -636,11 +636,25 @@ export function normalizeModelName(provider: string, model?: string): string {
   if (provider === 'gemini') {
     if (!model) return 'gemini-3.5-flash-lite';
     const lower = model.toLowerCase().trim();
-    // Re-route deprecated 2.5/2.0/1.5 models to gemini-3.5-flash-lite
+    // A20 L24 (settled from Google's Gemini API changelog, 2 Nov 2026,
+    // verified 2026-12-02): gemini-2.5-pro is DEPRECATED — from 1 Dec
+    // 2026 API requests to it route to gemini-3.8-flash; gemini-2.5-flash
+    // routes to gemini-3.5-flash-lite. gemini-2.5-flash-lite is NOT
+    // deprecated (stays served until further notice), so it is left
+    // alone. gemini-3.1-pro is not a callable id at all — the only Pro
+    // id is gemini-3.1-pro-preview, paid-only with no free tier — so a
+    // stored plain 3.1-pro is routed to gemini-3.8-flash instead of
+    // being attempted (and isModelExcluded now blocks it in chains).
+    if (lower.includes('2.5-pro') || lower === 'gemini-3.1-pro') {
+      return 'gemini-3.8-flash';
+    }
+    if (lower.includes('2.5-flash') && !lower.includes('flash-lite')) {
+      return 'gemini-3.5-flash-lite';
+    }
+    // Re-route deprecated 2.0/1.5 models to gemini-3.5-flash-lite
     if (
       lower.includes('1.5') ||
       lower.includes('2.0') ||
-      lower.includes('2.5') ||
       lower.includes('gemini-pro') ||
       lower.includes('flash-latest') ||
       lower === 'gemini-flash'
@@ -651,7 +665,6 @@ export function normalizeModelName(provider: string, model?: string): string {
       'gemini-3.5-flash-lite',
       'gemini-3.8-flash',
       'gemini-3.1-flash-lite',
-      'gemini-3.1-pro',
       'gemini-4-hydrogen',
       'gemini-4-argon',
       'gemini-4-carbon',
@@ -748,14 +761,23 @@ export function orchestratorTurnTask(prompt: string): TaskKind {
 // task); `cheapGemini` is the live-verified cheap Gemini models
 // (cheapChain(), Gemini entries only); `failed` is the set of models
 // that already 429'd on every Gemini key this turn.
-// Chat turns (casual questions, translations — anything that is NOT
-// coding/planning) run on the CHEAP chain, exactly as routeTurnModel
-// already does for the OpenRouter/Groq branch: the stored Hydrogen
-// primary is NOT prepended and Hydrogen sits LAST as a fallback that
-// should essentially never be reached. An explicit user pick is always
-// honored, and FREE_LLM_API_ROUTING=off preserves the old behaviour
-// (primary first), mirroring routeTurnModel. Coding/planning turns keep
-// the old order (primary first, then the quality-ordered live chain).
+// A20 H5 (coordinator decision, 2026-12-02, under the user's standing
+// rule "tool calling stays cheap (Flash-Lite); code writing moves to
+// Hydrogen" and the cross-provider consistency rule): the tool loop
+// starts CHEAP on Gemini exactly as on OpenRouter/Groq — cheap-first
+// now covers 'coding' turns as well as 'chat' turns. The stored
+// Hydrogen primary is NOT prepended and Hydrogen sits LAST as a
+// fallback that should essentially never be reached. Hydrogen stays
+// for the planning invoker, debugging, review passes, and the parallel
+// coders (codingChain, untouched) — the tool loop itself never burns
+// it. Planning turns keep Hydrogen first, unchanged. An explicit user
+// pick is always honored, and FREE_LLM_API_ROUTING=off preserves the
+// old behaviour (primary first), mirroring routeTurnModel. (The
+// routeTurnModel docstring in llmClient.ts already states this rule —
+// it is NOT amended; the Gemini branch now implements it.)
+// A20 L21: the appended Hydrogen (and any hardcoded default) is
+// filtered through the live catalog when the catalog is non-empty — a
+// dead/retired Hydrogen is never attempted as the last resort.
 export function orderGeminiChain(opts: {
   turnTask: TaskKind;
   primary: string | null;
@@ -772,13 +794,18 @@ export function orderGeminiChain(opts: {
     'gemini-3.5-flash-lite',
     'gemini-3.1-flash-lite',
   ];
-  const base = opts.live.length ? opts.live : defaults;
-  if (opts.turnTask === 'chat' && !opts.explicitPrimary && !opts.routingOff) {
+  // A20 L21: when the live catalog is known, only live models (or router
+  // profiles, which are not catalog ids) may be ordered — a hardcoded
+  // default naming a dead model is dropped instead of attempted.
+  const catalogKnown = listCatalogIds().length > 0;
+  const liveOnly = (m: string): boolean => !catalogKnown || m.startsWith('auto:') || isModelLive(m);
+  const base = (opts.live.length ? opts.live : defaults).filter(liveOnly);
+  if ((opts.turnTask === 'chat' || opts.turnTask === 'coding') && !opts.explicitPrimary && !opts.routingOff) {
     const cheapFirst = (opts.cheapGemini.length ? opts.cheapGemini : ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'])
-      .filter((m) => m !== 'gemini-4-hydrogen');
+      .filter((m) => m !== 'gemini-4-hydrogen' && liveOnly(m));
     const rest = base.filter((m) => !cheapFirst.includes(m) && m !== 'gemini-4-hydrogen');
     const ordered = [...cheapFirst, ...rest, 'gemini-4-hydrogen'];
-    return ordered.filter((m) => !opts.failed.has(m));
+    return ordered.filter((m) => !opts.failed.has(m) && liveOnly(m));
   }
   const ordered = opts.primary
     ? [opts.primary, ...base.filter((m) => m !== opts.primary)]
@@ -3237,7 +3264,9 @@ export async function streamOpenAICompatible(
   // Mode-driven (2026-12-02): the chat mode decides the task, so a
   // general-mode turn's failover stays in the cheap tier instead of
   // falling back to Hydrogen on a text misclassification.
-  const turnTask: TaskKind = modeTurnTask(mode, rawUserPrompt);
+  // A20 L22: routing-off falls back to the text classification
+  // (modeTurnTask's routingOff parameter).
+  const turnTask: TaskKind = modeTurnTask(mode, rawUserPrompt, (process.env.FREE_LLM_API_ROUTING || '').toLowerCase() === 'off');
   const startModel = targetModel;
   let degradationNoted = false;
 
@@ -3380,6 +3409,7 @@ export async function streamOpenAICompatible(
         ? `the cheap loop model repeated the same tool call 3 times (${toolName})`
         : `the cheap loop model failed ${String(consecutiveToolFailures)} tool calls in a row`;
       const openRouterFree = firstCheapOpenRouterFreeModel();
+      if (!openRouterFree) return; // A20 M17: nothing verified — skip escalation
       if (trackedKey?.provider === 'openrouter' || trackedKey?.provider === 'freellmapi') {
         // Both endpoints serve OpenRouter model ids: openrouter.ai
         // directly, and the FreeLLMAPI router fans out to OpenRouter (its
@@ -4370,7 +4400,15 @@ export async function runGeminiAgentLoop(
   trackedKey?: KeyConfig,
   allowTools: boolean = true,
   usageLedger?: TurnUsage,
-  checkpoint?: TurnCheckpoint
+  checkpoint?: TurnCheckpoint,
+  /**
+   * A20 H7: reasoning effort for this turn (from turnReasoningEffort
+   * with the handler's turnTask — 'high' only for reasoning/planning
+   * turns). Applied to the Gemini path as thinkingLevel 'high' so the
+   * same turn does not run high-effort on OpenRouter/Groq and default
+   * on Gemini. Undefined (chat/coding turns) leaves the model default.
+   */
+  reasoningEffort?: PlanningEffort
 ): Promise<string> {
   // Hoisted so the last-round tool-free request (below) carries the exact
   // same system instruction the chat was created with — a per-request
@@ -4482,6 +4520,53 @@ export async function runGeminiAgentLoop(
     }
     return completedPlan;
   };
+  // A20 H6: tool-failure escalation guard, mirroring the OpenAI loop's
+  // noteToolCall (6d305fb) — the Gemini loop had no equivalent, so a
+  // cheap loop model failing tool calls in a row burned rounds until
+  // maxRounds with no escalation. 3 consecutive tool failures, or the
+  // same tool+args 3 times, on a cheap-loop model parks an escalation
+  // to the first verified OpenRouter free model; the loop throws
+  // EscalateToOpenRouterError after the tool branch records its results
+  // (see throwPendingGeminiEscalation below) and the outer key loop
+  // rotates to an OpenRouter key. When nothing is verified
+  // (firstCheapOpenRouterFreeModel() === null, cold boot) there is no
+  // escalation target and the loop simply continues — never a hardcoded
+  // unverified id. Plan-blocked refusals never reach this function
+  // (they are not executed tool calls).
+  let geminiConsecutiveToolFailures = 0;
+  const geminiToolCallCounts = new Map<string, number>();
+  let geminiEscalatedToOpenRouter = false;
+  let pendingGeminiEscalation: string | null = null;
+  const noteGeminiToolCall = (toolName: string, args: Record<string, unknown>, toolResult: Record<string, unknown>): void => {
+    if (usageLedger) addToolCall(usageLedger, false);
+    const key = `${toolName}:${JSON.stringify(args)}`;
+    geminiToolCallCounts.set(key, (geminiToolCallCounts.get(key) || 0) + 1);
+    const failed = Boolean(toolResult.error || toolResult.success === false);
+    geminiConsecutiveToolFailures = failed ? geminiConsecutiveToolFailures + 1 : 0;
+    if (geminiEscalatedToOpenRouter) return;
+    const isCheapLoop = cheapChain().includes(targetModel) || targetModel.startsWith('auto:');
+    if (!isCheapLoop) return;
+    const repeated = (geminiToolCallCounts.get(key) || 0) >= 3;
+    if (geminiConsecutiveToolFailures >= 3 || repeated) {
+      geminiEscalatedToOpenRouter = true;
+      const openRouterFree = firstCheapOpenRouterFreeModel();
+      if (!openRouterFree) return; // nothing verified — skip escalation
+      const why = repeated
+        ? `the cheap loop model repeated the same tool call 3 times (${toolName})`
+        : `the cheap loop model failed ${String(geminiConsecutiveToolFailures)} tool calls in a row`;
+      sendEvent({ type: 'action', action: `⬆️ Escalating to OpenRouter free (${openRouterFree}) — ${why}. Rotating to an OpenRouter key...` });
+      pendingGeminiEscalation = openRouterFree;
+    }
+  };
+  /** Throw the parked cross-provider escalation, if any — called after
+   * the tool branch has recorded its results and synced the checkpoint,
+   * so the next key attempt resumes with a consistent history. */
+  const throwPendingGeminiEscalation = (): void => {
+    if (!pendingGeminiEscalation) return;
+    const m = pendingGeminiEscalation;
+    pendingGeminiEscalation = null;
+    throw new EscalateToOpenRouterError(m);
+  };
   const planBlockReason = (): string | null => {
     if (!requiresImplementation) return null;
     if (!planCompleted) return 'PLAN-FIRST: no plan step has run yet. Before writing any code, call omo_coordinate with the task (Architect → Executor → Reviewer) and read_skill for each relevant skill. For front-end builds (website, landing page, dashboard, store, portfolio, game, or any UI), read_skill(\'frontend-design\') is required — plus read_skill(\'frontend-developer\') for React apps, plus read_skill(\'motion-brew-components\') when the React build needs animation (use its real components). Only call ask_question if the request is genuinely ambiguous — otherwise plan with sensible defaults and proceed.';
@@ -4533,6 +4618,11 @@ export async function runGeminiAgentLoop(
       maxOutputTokens: AGENT_LOOP_MAX_OUTPUT_TOKENS,
       httpOptions: { timeout: 120_000 },
       abortSignal: turnAbort.signal,
+      // A20 H7: reasoning turns think harder on Gemini too (thinkingLevel
+      // 'high'), mirroring the reasoning_effort the OpenRouter/Groq loop
+      // sends. Only 'high' is ever passed in (turnReasoningEffort
+      // returns 'high' or undefined); chat/coding turns keep the default.
+      ...(reasoningEffort === 'high' ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } } : {}),
       ...(allowTools && !isFinalRound ? { tools: [{ functionDeclarations: coreToolsForTurn }] } : {}),
     };
     const currentResult = await chat.sendMessageStream({ message: nextPayload, config: roundConfig });
@@ -4724,6 +4814,8 @@ export async function runGeminiAgentLoop(
         }
         const callArgs = isRecord(call.args) ? call.args : {};
         const toolResult = await executeToolWithLiveEvents(call.name, callArgs, sendEvent, execCtx);
+        // A20 H6: tool-failure escalation guard (mirrors noteToolCall).
+        noteGeminiToolCall(call.name, callArgs, toolResult);
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
         if (notePlanTool(call.name, callArgs, toolResult)) planCompleted = true;
@@ -4776,6 +4868,7 @@ export async function runGeminiAgentLoop(
       geminiHasProgress = true;
       if (checkpoint) checkpoint.geminiLastToolResults = JSON.stringify(validResponses).slice(0, 1000);
       syncCheckpoint(); // STEP 15 (a): progress persists for the next key
+      throwPendingGeminiEscalation(); // A20 H6: tool results recorded — escalate now
       continue;
     }
 
@@ -4797,6 +4890,8 @@ export async function runGeminiAgentLoop(
           continue;
         }
         const toolResult = await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
+        // A20 H6: tool-failure escalation guard (mirrors noteToolCall).
+        noteGeminiToolCall(tc.name, tc.args, toolResult);
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
         if (notePlanTool(tc.name, tc.args, toolResult)) planCompleted = true;
@@ -4841,6 +4936,7 @@ export async function runGeminiAgentLoop(
       geminiHasProgress = true;
       if (checkpoint) checkpoint.geminiLastToolResults = JSON.stringify(results).slice(0, 1000);
       syncCheckpoint(); // STEP 15 (a): progress persists for the next key
+      throwPendingGeminiEscalation(); // A20 H6: tool results recorded — escalate now
       continue;
     }
 
@@ -5491,8 +5587,15 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   if (imageBase64 && (!isConversationalPrompt || asksAboutImage(initialLastMessage))) {
     try {
       sendEvent({ type: 'action', action: '🖼️ Image received — describing the design...' });
-      const { brief, model, usage: visionUsage } = await describeImage(imageBase64, imageMime || 'image/jpeg');
-      lastMessage += `\n\n[IMAGE DESIGN BRIEF — the user uploaded a design image. Build a site matching this design:\n${brief}]`;
+      // A20 M16: a casual turn asking about the image gets a cheap
+      // vision description (browserVisionChain, no Hydrogen) and the
+      // brief is a DESCRIPTION, not a build brief; a task turn keeps
+      // the planning-chain build brief.
+      const casualImageQa = isConversationalPrompt && asksAboutImage(initialLastMessage);
+      const { brief, model, usage: visionUsage } = await describeImage(imageBase64, imageMime || 'image/jpeg', { forBuild: !casualImageQa });
+      lastMessage += casualImageQa
+        ? `\n\n[IMAGE DESCRIPTION — the user uploaded an image and asked about it. What is visible:\n${brief}]`
+        : `\n\n[IMAGE DESIGN BRIEF — the user uploaded a design image. Build a site matching this design:\n${brief}]`;
       addLlmStep(usageLedger, { kind: 'vision', agent: 'vision', model, tier: costTierOfModel(model), promptTokens: visionUsage?.prompt_tokens ?? 1000, completionTokens: visionUsage?.completion_tokens ?? estimateTokens(brief), estimated: !visionUsage, note: visionUsage ? 'vision description (provider-reported)' : 'vision description (image tokens estimated)' });
     } catch (err: unknown) {
       sendEvent({ type: 'action', action: `⚠️ Could not describe the uploaded image (${errMsgText(err, 'Unknown error').slice(0, 120)}). Building from your text instead.` });
@@ -5834,7 +5937,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   // below and the OpenRouter/Groq branch's routeTurnModel, so no provider
   // bypasses mode routing. The "Connected …" step reads chain[0], so it
   // shows the model that will actually answer under mode routing too.
-  const turnTask = modeTurnTask(mode, initialLastMessage);
+  // A20 L22: routing-off falls back to the text classification
+  // (modeTurnTask's routingOff parameter).
+  const turnTask = modeTurnTask(mode, initialLastMessage, (process.env.FREE_LLM_API_ROUTING || '').toLowerCase() === 'off');
 
   const buildGeminiModelChain = (primary?: string | null, explicitPrimary = false) => {
     // STEP 16 (b): the primary model comes from the key's STORED model
@@ -5853,7 +5958,8 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     // task, healthy only; Hydrogen already scores 95 so it stays first
     // when live). The hardcoded list inside orderGeminiChain is the
     // cold-boot fallback when the catalog is empty — never the authority.
-    // Ordering itself (cheap-first for chat, primary-first otherwise)
+    // Ordering itself (cheap-first for chat AND coding — A20 H5 —,
+    // primary-first only for planning / explicit picks / routing-off)
     // lives in the exported orderGeminiChain, unit-tested in
     // test-gemini-chat-chain.ts.
     return orderGeminiChain({
@@ -6057,7 +6163,10 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
                 key,
                 allowTools,
                 usageLedger,
-                turnCheckpoint
+                turnCheckpoint,
+                // A20 H7: reasoning effort (mode-derived task) applies
+                // on the Gemini path too, as thinkingLevel.
+                turnReasoningEffort(initialLastMessage, turnTask)
               );
               geminiChainErr = null;
               break;
@@ -6094,7 +6203,10 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
                     key,
                     allowTools,
                     usageLedger,
-                    turnCheckpoint
+                    turnCheckpoint,
+                    // A20 H7: reasoning effort (mode-derived task) applies
+                    // on the Gemini path too, as thinkingLevel.
+                    turnReasoningEffort(initialLastMessage, turnTask)
                   );
                   geminiChainErr = null;
                   break;
@@ -6238,7 +6350,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           const targetModel = escalatedOpenRouterModel && (key.provider === 'openrouter' || key.provider === 'freellmapi')
             ? escalatedOpenRouterModel
             : routeTurnModel(initialLastMessage, configuredModel, turnTask);
-          const turnEffort = turnReasoningEffort(initialLastMessage);
+          const turnEffort = turnReasoningEffort(initialLastMessage, turnTask);
           const endpoint = getOpenAICompatibleEndpoint(key.provider, key.baseUrl);
           const extraHeaders: Record<string, string> = key.provider === 'openrouter'
             ? { 'HTTP-Referer': 'https://nexus-ai.local', 'X-Title': 'Nexus AI' }
@@ -6635,7 +6747,10 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           undefined,
           allowTools,
           usageLedger,
-          turnCheckpoint
+          turnCheckpoint,
+          // A20 H7: reasoning effort (mode-derived task) applies on the
+          // Gemini path too, as thinkingLevel.
+          turnReasoningEffort(initialLastMessage, turnTask)
         );
 
         succeeded = true;
