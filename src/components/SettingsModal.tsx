@@ -69,8 +69,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   // Install until it pairs once. One tap re-pairs with the stored
   // token (no paste needed); the first pairing claims ownership.
   // R4 S05 H1: pairing does NOT always grant ownership — a second
-  // browser registers as a non-owner, and the old button still said
-  // "Paired — reloading…" while Verify/Lint/Install kept 403ing. The
+  // browser registers as a non-owner, and the old button still claimed
+  // success while Verify/Lint/Install kept 403ing. The
   // button now reports the real outcome (see repairPairing), and the
   // owner adopts further browsers from the Paired browsers list below
   // (POST /api/auth/pairings/:id/adopt-owner). That also recovers the

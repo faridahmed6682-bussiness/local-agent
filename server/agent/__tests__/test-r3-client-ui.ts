@@ -203,7 +203,9 @@ check('S05 F6: hook keeps an open-modal stack and only the topmost closes on Esc
   assertPresent(HOOK, 'e.stopImmediatePropagation()', 'later document listeners blocked');
 });
 check('S05 F6 (no regression): find bar still closes on its own Escape when no modal is open', () => {
-  assertPresent(PANEL, "if (e.key === 'Escape') { void handleFindClose(); return; }", 'find input Escape handler');
+  // R4 S05 L1: the handler now also stops propagation so one Escape
+  // cannot close both the find bar and a modal open over fullscreen.
+  assertPresent(PANEL, "if (e.key === 'Escape') { e.stopPropagation(); void handleFindClose(); return; }", 'find input Escape handler');
 });
 check('S05 F6 (no regression): fullscreen Escape handler untouched', () => {
   assertPresent(PANEL, "if (e.key === 'Escape') setIsFullscreen(false)", 'fullscreen Escape');
