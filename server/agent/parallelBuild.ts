@@ -385,9 +385,9 @@ export function splitPlanIntoParts(planText: string, maxParts: number = PARALLEL
       const files = rest.slice(i, i + perPart);
       chunked.push({ title: `Part ${String(chunked.length + 1)}: ${files.join(', ')}`, files });
     }
-    if (shared.length) {
+    if (shared.length && chunked.length > 0) {
       const home = chunked.find((p) => p.files.some((f) => /(^|\/)index\.html$/i.test(f))) ?? chunked[0];
-      if (home) home.files.push(...shared);
+      home.files.push(...shared);
     }
     return chunked.slice(0, maxParts);
   }
