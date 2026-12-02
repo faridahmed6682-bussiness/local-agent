@@ -20,7 +20,7 @@
 // summary refresh may run (guarded inside recordChatTurn).
 import type { Request, Response } from 'express';
 import { listProviderKeys, parseRetryAfter } from './modelChain.ts';
-import { isKeyUsable, recordKeyFailure, recordKeySuccess } from './keyState.ts';
+import { isKeyUsable, recordKeyFailure, recordKeySuccess, disableKey, INVALID_KEY_MESSAGE } from './keyState.ts';
 import { recordChatTurn } from './perChatMemory.ts';
 
 /** Free-tier Gemini TTS models — flash first, pro as the fallback. */
@@ -225,6 +225,12 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
             retryAfter: err.retryAfter,
             message: err.message,
           }).catch(() => undefined);
+          // R2-F05: a 401 means the key itself is invalid — the chat
+          // path permanently disables such keys (router Phase 4A), so
+          // TTS must too instead of a 24 h park that retries a dead key.
+          if (err.status === 401) {
+            await disableKey('gemini', key, INVALID_KEY_MESSAGE).catch(() => undefined);
+          }
         }
         // Other 4xx: bad request, not a bad key — move on unrecorded.
       }

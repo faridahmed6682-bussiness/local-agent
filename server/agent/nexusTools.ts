@@ -258,6 +258,16 @@ function isNexusPathReadableByOwner(rel: string, ownerKey: string): boolean {
   return true;
 }
 
+/** R2 MEMORY F11: every local_rag / vector_store search re-walked
+ * projects/ and re-read the 20 newest files. Cache the passages per
+ * owner for 60 s — RAG is best-effort retrieval, so a minute of
+ * staleness is fine, and the walk + reads happen at most once a minute
+ * per owner. Keyed by cwd + owner: tests chdir between runs, and
+ * different owners see different files. */
+const RAG_PASSAGE_CACHE_TTL_MS = 60 * 1000;
+const RAG_PASSAGE_CACHE_MAX_OWNERS = 8;
+const ragPassageCache = new Map<string, { at: number; passages: Passage[] }>();
+
 async function collectRagPassages(execCtx?: LiveExecCtx): Promise<Passage[]> {
   const passages: Passage[] = [];
   const store = await loadStore();
@@ -266,6 +276,9 @@ async function collectRagPassages(execCtx?: LiveExecCtx): Promise<Passage[]> {
   }
   // Workspace files: newest 20 by mtime, ≤200 KB, text only.
   const ragOwner = ownerKeyForPairing(execCtx?.pairingId ?? null);
+  const ragCacheKey = `${process.cwd()}\0${ragOwner}`;
+  const ragCached = ragPassageCache.get(ragCacheKey);
+  if (ragCached && Date.now() - ragCached.at < RAG_PASSAGE_CACHE_TTL_MS) return ragCached.passages;
   const files: Array<{ abs: string; rel: string; mtime: number }> = [];
   async function walk(dir: string, rel: string) {
     let entries: Dirent[] = [];
@@ -309,6 +322,12 @@ async function collectRagPassages(execCtx?: LiveExecCtx): Promise<Passage[]> {
       n++;
       if (n >= 20) break;
     } catch { /* skip */ }
+  }
+  ragPassageCache.set(ragCacheKey, { at: Date.now(), passages });
+  while (ragPassageCache.size > RAG_PASSAGE_CACHE_MAX_OWNERS) {
+    const oldestKey = ragPassageCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    ragPassageCache.delete(oldestKey);
   }
   return passages;
 }

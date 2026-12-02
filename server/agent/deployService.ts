@@ -555,6 +555,16 @@ export function startDeploy(opts: {
       if (TERMINAL_DEPLOY_STAGES.has(j.stage)) jobs.delete(id);
     }
   }
+  // R2 MEMORY F10: when every job is in-flight the loop above evicts
+  // nothing and the map grows by one per deploy. Hard-cap it: evict
+  // the oldest job regardless of stage — but never the job just
+  // created (it is the newest entry, so oldest-first never hits it
+  // while the map is over the cap for any other reason).
+  while (jobs.size > 50) {
+    const oldest = jobs.keys().next().value;
+    if (oldest === undefined || oldest === job.id) break;
+    jobs.delete(oldest);
+  }
 
   const update = (patch: Partial<DeployJob>) => {
     Object.assign(job, patch, { updatedAt: new Date().toISOString() });

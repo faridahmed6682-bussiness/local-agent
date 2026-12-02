@@ -355,6 +355,15 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   useEffect(() => { activeTabIdRef.current = activeTabId; }, [activeTabId]);
   const tabsRef = useRef<LiveBrowserSession[]>([]);
   useEffect(() => { tabsRef.current = tabs; }, [tabs]);
+  // R2 G5 fetch storm: the CoderView wraps onTabsChange in an inline
+  // arrow, so its identity changes on every parent render — and
+  // fetchHistory depended on it, so the polling effect re-subscribed
+  // (and re-fetched immediately) on every render, while fetchHistory's
+  // updater always returned a new array, re-rendering the parent.
+  // Read the callback through a ref like tabsRef/activeTabIdRef, so
+  // the fetchers are stable and the poll ticks at its designed rate.
+  const onTabsChangeRef = useRef(onTabsChange);
+  useEffect(() => { onTabsChangeRef.current = onTabsChange; }, [onTabsChange]);
 
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
   const takenOver = activeTabId ? takenOverById[activeTabId] : false;
@@ -428,13 +437,24 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       const canGoBack = json?.canGoBack === true;
       const canGoForward = json?.canGoForward === true;
       const url = typeof json?.url === 'string' ? json.url : undefined;
-      onTabsChange((prev) => prev.map((t) => (t.id === tabId
-        ? { ...t, canGoBack, canGoForward, ...(url ? { url } : {}) }
-        : t)));
+      onTabsChangeRef.current((prev) => {
+        // Bail out when nothing changed: returning the same array
+        // reference lets React skip the parent re-render entirely —
+        // the old code always mapped to a new array, which re-rendered
+        // the parent on every poll and fed the fetch storm.
+        const tab = prev.find((t) => t.id === tabId);
+        if (!tab) return prev;
+        if (tab.canGoBack === canGoBack && tab.canGoForward === canGoForward && (url === undefined || tab.url === url)) {
+          return prev;
+        }
+        return prev.map((t) => (t.id === tabId
+          ? { ...t, canGoBack, canGoForward, ...(url ? { url } : {}) }
+          : t));
+      });
     } catch {
       /* history is best-effort — the buttons keep their last state */
     }
-  }, [onTabsChange]);
+  }, []);
 
   // Phase 3 — downloads for the active tab (worker hook saves page
   // downloads into a per-session temp dir). Read-only, like history —

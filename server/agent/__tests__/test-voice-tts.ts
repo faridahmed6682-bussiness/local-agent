@@ -132,8 +132,10 @@ async function main(): Promise<void> {
       assert.strictEqual(parked?.status, 'cooldown');
     });
 
-    // 2. First key 401 -> second key 200: bad key parked, not retried.
-    await check('401 on first key parks it and fails over', async () => {
+    // 2. First key 401 -> second key 200: bad key disabled, not retried.
+    // R2-F05: a 401 means the key itself is invalid — TTS permanently
+    // disables it like the chat path (router Phase 4A), not a 24 h park.
+    await check('401 on first key disables it and fails over', async () => {
       scripted = [
         geminiErrorResponse(401, 'API key not valid.'),
         geminiAudioResponse(FAKE_AUDIO_B64),
@@ -148,7 +150,7 @@ async function main(): Promise<void> {
       assert.ok(calledUrls[0].includes('key=tts-key-b1'));
       assert.ok(calledUrls[1].includes('key=tts-key-b2'));
       const parked = await getKeyState('gemini', fakeKey('tts-key-b1'));
-      assert.strictEqual(parked?.status, 'limited');
+      assert.strictEqual(parked?.status, 'disabled');
     });
 
     // 3. Primary model 500 on every key -> fallback model succeeds.

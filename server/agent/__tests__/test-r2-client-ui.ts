@@ -16,6 +16,8 @@
 // S05 L-C — install-guide modal closes on backdrop click.
 // S03 L4 — a stale download shows an honest error, never a JSON blob.
 // S02 M-R2-4 — Deploy poll resumes when the modal reopens mid-deploy.
+// R2 merge — live-panel fetch storm: fetchHistory reads onTabsChange
+// through a ref (stable fetchers) and bails out when history is unchanged.
 
 import assert from 'node:assert';
 import fs from 'node:fs';
@@ -175,6 +177,32 @@ check('S02 M-R2-4: reopening the modal resumes a running deploy poll', () => {
   assertPresent(DEPLOY, 'void resumeJobPoll(running.id);', 'resume call on reopen');
   assertPresent(DEPLOY, 'r.status === 404', 'lost-job handling');
   assertPresent(DEPLOY, 'setJob(null);', 'stale job cleared when the server lost it');
+});
+
+// --- R2 merge: live-panel fetch storm (G5 new finding) ---
+// The CoderView wraps onTabsChange in an inline arrow, so its identity
+// changed on every parent render; fetchHistory depended on it, so the
+// polling effect re-subscribed (and re-fetched immediately) on every
+// render, while the updater always returned a new array, re-rendering
+// the parent — ~10 fetches/second. Fixed: the callback is read through
+// a ref (stable fetchers) and the updater bails out when nothing changed.
+check('R2 merge: fetchHistory reads onTabsChange through a ref, not a dep', () => {
+  assertPresent(PANEL, 'onTabsChangeRef', 'onTabsChange ref');
+  assertPresent(PANEL, 'onTabsChangeRef.current = onTabsChange;', 'ref kept current');
+  assertPresent(PANEL, 'onTabsChangeRef.current((prev) => {', 'fetchHistory uses the ref');
+});
+check('R2 merge: fetchHistory updater bails out when history is unchanged', () => {
+  assertPresent(PANEL, 'if (!tab) return prev;', 'missing tab bails out');
+  assertPresent(PANEL, 'if (tab.canGoBack === canGoBack && tab.canGoForward === canGoForward', 'unchanged-values bail-out');
+});
+check('R2 merge: fetchHistory has stable (empty) deps', () => {
+  // The fetchHistory useCallback must close over refs only — an
+  // [onTabsChange] dep would re-create it on every parent render.
+  const idx = PANEL.indexOf('const fetchHistory = useCallback(');
+  assert.ok(idx >= 0, 'fetchHistory definition found');
+  const tail = PANEL.slice(idx, idx + 2200);
+  assert.ok(tail.includes('}, []);'), 'fetchHistory deps must be []');
+  assert.ok(!tail.includes('[onTabsChange]'), 'fetchHistory must not depend on onTabsChange');
 });
 
 // --- No regressions: R1 portaled modals + tab-bar fix intact ---

@@ -75,9 +75,9 @@ import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame
 import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTranslate.ts';
 import { registerLiveTabs } from './server/agent/liveKeepAlive.ts';
 import { searchWeb } from './server/agent/webSearch.ts';
-import { attachVoiceLive, closeAllVoiceLiveSessions, bindVoiceConversationId } from './server/agent/voiceLive.ts';
+import { attachVoiceLive, closeAllVoiceLiveSessions, closeVoiceLiveSessionsForOwner, bindVoiceConversationId } from './server/agent/voiceLive.ts';
 import { registerPairing, removePairing, revokePairing, listPairings, isPairingRevoked } from './server/agent/pairingRegistry.ts';
-import { attachLiveScreencast } from './server/agent/liveScreencastProxy.ts';
+import { attachLiveScreencast, closeLiveScreencastsForOwner } from './server/agent/liveScreencastProxy.ts';
 import { flushStoreSave } from './server/agent/nexusStore.ts';
 import { handleVoiceSpeak } from './server/agent/voiceTts.ts';
 
@@ -508,7 +508,14 @@ export async function verifyNewSecretsKeys(
     }
     k.projectId = label.projectId;
     const value = (k.apiKey || '').trim();
-    if (!value || knownValues.has(value)) { accepted.push(k); continue; }
+    // R2-F08: an empty value used to be ACCEPTED without verification —
+    // a blank key landed in the pool. Reject it; only a value already
+    // in the pool skips re-verification.
+    if (!value) {
+      rejected.push({ provider: k.provider, name: k.name || '', reason: 'Key value is empty.' });
+      continue;
+    }
+    if (knownValues.has(value)) { accepted.push(k); continue; }
     let ok = false;
     try {
       const result = await verify(k.provider, value, k.model, k.baseUrl);
@@ -692,6 +699,12 @@ async function startServer() {
     const id = strVal(req.params.id);
     if (!id) return res.status(400).json({ error: 'pairing id is required' });
     if (!revokePairing(id)) return res.status(404).json({ error: 'Pairing not found or already revoked.' });
+    // R2 L-4: revoking must also drop the pairing's live sessions — a
+    // revoked browser's open voice call / screencast stream would
+    // otherwise keep running after the revoke. Best-effort: the
+    // revocation itself is already recorded above.
+    closeVoiceLiveSessionsForOwner(ownerKeyForPairing(id)).catch(() => undefined);
+    try { closeLiveScreencastsForOwner(ownerKeyForPairing(id)); } catch { /* revocation already recorded */ }
     res.json({ success: true });
   });
 
@@ -2230,6 +2243,10 @@ async function startServer() {
       if (relativePath === 'data' || relativePath.startsWith('data/') || isForbiddenToolWritePath(relativePath)) {
         return res.status(403).json({ error: 'Access denied' });
       }
+      // R2 L-7: same repo-source rule as file-write.
+      if (repoSourceWriteDenied(relativePath, req)) {
+        return res.status(403).json({ error: 'Only the owner browser may write files outside projects/' });
+      }
       // R1 H-2: same project-ownership rule as file-write.
       if (projectSessionWriteDenied(relativePath, req)) {
         return res.status(403).json({ error: 'This project belongs to another browser.' });
@@ -3174,6 +3191,13 @@ service cloud.firestore {
       if (projectSessionWriteDenied(relativePath, req)) {
         return res.status(403).json({ error: 'This project belongs to another browser.' });
       }
+      // R2 L-7: same repo-source rule as file-write — a single file
+      // anywhere in the repo (server/agent/*.ts, src/*) was still
+      // deletable by any pairing; directories are already confined to
+      // projects/ above.
+      if (repoSourceWriteDenied(relativePath, req)) {
+        return res.status(403).json({ error: 'Only the owner browser may write files outside projects/' });
+      }
       if (stat.isDirectory()) {
         await fs.rm(absolutePath, { recursive: true, force: true });
       } else {
@@ -3271,6 +3295,12 @@ service cloud.firestore {
       }
       if (projectSessionWriteDenied(relSrc, req) || projectSessionWriteDenied(relDest, req)) {
         return res.status(403).json({ error: 'This project belongs to another browser.' });
+      }
+      // R2 L-7: same repo-source rule as file-write, on BOTH ends — a
+      // rename out of projects/ into repo source overwrites it, and a
+      // rename of a source file into projects/ exposes it for reading.
+      if (repoSourceWriteDenied(relSrc, req) || repoSourceWriteDenied(relDest, req)) {
+        return res.status(403).json({ error: 'Only the owner browser may write files outside projects/' });
       }
 
       await fs.mkdir(path.dirname(absDest), { recursive: true });
@@ -3635,14 +3665,18 @@ service cloud.firestore {
   }));
 
   // Coding Mode Skills & Tools Registry (including Function Calling schemas)
+  // R2 MEMORY F8: the tools list is static — serialise it once, not on
+  // every request (114 tools mapped per call, and /api/skills is polled).
+  let cachedSkillsTools: Array<{ name: string; description: string; parameters: unknown }> | null = null;
   app.get('/api/skills', (_req, res) => {
+    cachedSkillsTools ??= serverTools.map(t => ({
+      name: t.name,
+      description: t.description,
+      parameters: t.parameters || null,
+    }));
     res.json({
       skills: CODING_SKILLS_REGISTRY,
-      tools: serverTools.map(t => ({
-        name: t.name,
-        description: t.description,
-        parameters: t.parameters || null,
-      })),
+      tools: cachedSkillsTools,
     });
   });
 
@@ -3988,10 +4022,16 @@ service cloud.firestore {
   app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
     console.error('[api-error]', req.method, req.path, err);
     if (res.headersSent) { next(err); return; }
+    // R2 obs-1: body-parser errors carry their own status (413 entity
+    // too large, 400 malformed JSON) — the old code answered 500 for
+    // all of them. Honour the error's status when it is a valid HTTP
+    // error status; anything else stays 500.
+    const rawStatus = errNum(err, 'status') ?? errNum(err, 'statusCode');
+    const status = rawStatus !== undefined && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
     if (req.path.startsWith('/api')) {
-      return res.status(500).json({ error: errMsg(err, 'Internal server error') });
+      return res.status(status).json({ error: errMsg(err, 'Internal server error') });
     }
-    return res.status(500).send('Internal server error');
+    return res.status(status).send('Internal server error');
   });
 
   // Startup: live model catalog, Nexus scheduler (reminders/watches),

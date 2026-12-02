@@ -76,11 +76,14 @@ import {
   releaseKey,
   recordKeySuccess,
   recordKeyFailure,
+  disableKey,
+  INVALID_KEY_MESSAGE,
   KEY_LEASE_TTL_MS,
 } from './keyState.ts';
 import { saveChatTurn } from './memory.ts';
 import { recordChatTurn } from './perChatMemory.ts';
 import { ensureSessionAccess, ownerKeyForPairing } from './sessionOwnership.ts';
+import { isPairingRevoked } from './pairingRegistry.ts';
 import { resolvePairingId } from '../auth.ts';
 
 export const VOICE_LIVE_PATH = '/api/voice/live';
@@ -236,7 +239,14 @@ export const defaultLiveKeyStore: LiveKeyStore = {
   release: (key, holder) => releaseKey('gemini', key, holder),
   recordSuccess: (key) => recordKeySuccess('gemini', key).then(() => undefined),
   recordFailure: (key, status, message) =>
-    recordKeyFailure('gemini', key, { status, message }).then(() => undefined),
+    recordKeyFailure('gemini', key, { status, message })
+      .then(async () => {
+        // R2-F05: a 401 means the key itself is invalid — the chat path
+        // permanently disables such keys (router Phase 4A); a 24 h park
+        // here would keep retrying a dead key every day.
+        if (status === 401) await disableKey('gemini', key, INVALID_KEY_MESSAGE).catch(() => undefined);
+      })
+      .then(() => undefined),
 };
 
 export interface LiveRecorder {
@@ -850,6 +860,15 @@ export async function closeAllVoiceLiveSessions(): Promise<void> {
   await Promise.all([...liveSessions].map((s) => s.close('server-shutdown')));
 }
 
+/** R2 L-4: close only one pairing's live sessions (pairing revoke).
+ * Revoke only ever names a real pairing id, never the legacy owner,
+ * so this cannot close the owner's sessions by accident. */
+export async function closeVoiceLiveSessionsForOwner(ownerKey: string): Promise<void> {
+  const target = ownerKeyForPairing(ownerKey);
+  const mine = [...liveSessions].filter((s) => s.getOwnerKey() === target);
+  await Promise.all(mine.map((s) => s.close('pairing-revoked')));
+}
+
 function rejectUpgrade(
   socket: Duplex,
   status: number,
@@ -904,6 +923,12 @@ export function attachVoiceLive(
     if (pathname !== VOICE_LIVE_PATH) return; // not ours — Vite HMR etc.
     if (!checkVoiceLiveAuth(req)) {
       rejectUpgrade(socket, 401, 'Unauthorized', 'Server lock: pair this browser first.');
+      return;
+    }
+    // R2 L-4: a revoked pairing may not open new voice sessions (the
+    // /api middleware refuses it, but the WS upgrade path never checked).
+    if (isPairingRevoked(resolvePairingId(req))) {
+      rejectUpgrade(socket, 403, 'Forbidden', 'This browser pairing has been revoked.');
       return;
     }
     // S18-M3 (R1): the 4-call cap is per pairing, not global — a

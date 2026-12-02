@@ -143,6 +143,17 @@ async function searchSearxng(query: string): Promise<WebSearchResult[]> {
   return out;
 }
 
+/** DDG FirstURL is a plain string in RelatedTopics entries but a nested
+ * { URL } record inside grouped Topics entries — either shape yields the
+ * URL string. R2-F06: the old code only handled the record shape, so a
+ * string FirstURL in a group was dropped (and a record FirstURL passed
+ * raw to cleanResult was dropped too). */
+function firstUrlOf(value: unknown): string | undefined {
+  if (typeof value === 'string') return value;
+  if (isRecord(value) && typeof value.URL === 'string') return value.URL;
+  return undefined;
+}
+
 /** Leg 3 — DuckDuckGo instant answers (abstract + related topics). */
 async function searchDuckDuckGo(query: string): Promise<WebSearchResult[]> {
   const url = `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`;
@@ -165,13 +176,13 @@ async function searchDuckDuckGo(query: string): Promise<WebSearchResult[]> {
         for (const st of t.Topics as unknown[]) {
           if (out.length >= MAX_RESULTS) break;
           if (!isRecord(st)) continue;
-          const firstUrl = isRecord(st.FirstURL) ? st.FirstURL.URL : undefined;
+          const firstUrl = firstUrlOf(st.FirstURL);
           const hit = cleanResult(st.Text, firstUrl, st.Text);
           if (hit) out.push(hit);
         }
         continue;
       }
-      const hit = cleanResult(t.Text, t.FirstURL, t.Text);
+      const hit = cleanResult(t.Text, firstUrlOf(t.FirstURL), t.Text);
       if (hit) out.push(hit);
     }
   }

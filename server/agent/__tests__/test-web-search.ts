@@ -108,6 +108,13 @@ globalThis.fetch = (input: unknown): Promise<Response> => {
       Heading: 'Gold',
       RelatedTopics: [
         { Text: 'Gold price history', FirstURL: 'https://example.com/gold-history' },
+        // R2-F06: grouped Topics entries — one with a plain-string
+        // FirstURL, one with the nested { URL } record shape. Both
+        // must survive as results (the old code dropped both).
+        { Name: 'Gold topics', Topics: [
+          { Text: 'Gold mining history', FirstURL: 'https://example.com/gold-mining' },
+          { Text: 'Gold reserves', FirstURL: { URL: 'https://example.com/gold-reserves' } },
+        ] },
       ],
     }));
   }
@@ -173,6 +180,10 @@ try {
     assert.strictEqual(out.provider, 'duckduckgo');
     assert.ok(out.results.length >= 1);
     assert.ok(out.results[0]?.snippet.includes('chemical element'));
+    // R2-F06: nested Topics FirstURLs (string + { URL } record) survive.
+    const urls = out.results.map((r) => r.url);
+    assert.ok(urls.includes('https://example.com/gold-mining'), `nested string FirstURL missing: ${urls.join(', ')}`);
+    assert.ok(urls.includes('https://example.com/gold-reserves'), `nested record FirstURL missing: ${urls.join(', ')}`);
   });
 
   await check('DDG empty -> Wikipedia leg', async () => {

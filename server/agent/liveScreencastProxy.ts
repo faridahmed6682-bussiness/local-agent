@@ -22,6 +22,7 @@ import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
 import { checkVoiceLiveAuth } from './voiceLive.ts';
 import { resolvePairingId } from '../auth.ts';
+import { isPairingRevoked } from './pairingRegistry.ts';
 import { canAccessLiveSession, getWorkerConfig, startLiveKeepAlive } from './browserWorker.ts';
 import { ownerKeyForPairing } from './sessionOwnership.ts';
 
@@ -47,6 +48,9 @@ export function buildWorkerStreamUrl(workerUrl: string, sessionId: string, apiKe
 
 const attachedServers = new WeakSet<http.Server>();
 const activeSockets = new Set<WebSocket>();
+/** R2 L-4: owner per proxied socket, so a pairing revoke can close
+ * only that pairing's streams (activeSockets alone carries no owner). */
+const socketOwners = new Map<WebSocket, string>();
 
 /** Browser sockets currently proxied (for tests / shutdown). */
 export function activeLiveScreencastCount(): number {
@@ -64,6 +68,24 @@ export function closeAllLiveScreencasts(): void {
     }
   }
   activeSockets.clear();
+  socketOwners.clear();
+}
+
+/** R2 L-4: close only one pairing's screencast sockets (pairing
+ * revoke). The socket close handlers tear down the worker sockets and
+ * keep-alives; the owner entry is dropped eagerly so a socket whose
+ * close event never fires cannot linger in the map. */
+export function closeLiveScreencastsForOwner(ownerKey: string): void {
+  const target = ownerKeyForPairing(ownerKey);
+  for (const [ws, owner] of [...socketOwners]) {
+    if (owner !== target) continue;
+    socketOwners.delete(ws);
+    try {
+      ws.close(1008, 'Pairing revoked');
+    } catch {
+      /* already closed */
+    }
+  }
 }
 
 function rejectUpgrade(socket: Duplex, status: number, statusText: string, message: string): void {
@@ -132,6 +154,11 @@ export function attachLiveScreencast(
       rejectUpgrade(socket, 401, 'Unauthorized', 'Server lock: pair this browser first.');
       return;
     }
+    // R2 L-4: a revoked pairing may not open a new screencast stream.
+    if (isPairingRevoked(resolvePairingId(req))) {
+      rejectUpgrade(socket, 403, 'Forbidden', 'This browser pairing has been revoked.');
+      return;
+    }
     // S18-H8: the screencast stream shows the live page — a second
     // pairing must never be able to watch (or keep-alive) a session it
     // did not open. Sessions that predate ownership tracking belong to
@@ -145,8 +172,10 @@ export function attachLiveScreencast(
       rejectUpgrade(socket, 503, 'Service Unavailable', 'Browser worker is not configured.');
       return;
     }
+    const ownerKey = ownerKeyForPairing(resolvePairingId(req));
     wss.handleUpgrade(req, socket, head, (ws) => {
       activeSockets.add(ws);
+      socketOwners.set(ws, ownerKey);
       const workerUrl = buildWorkerStreamUrl(cfg.primaryUrl, sessionId, cfg.apiKey);
       const workerWs = new WebSocket(workerUrl);
       let workerOpen = false;
@@ -215,6 +244,7 @@ export function attachLiveScreencast(
       });
       ws.on('close', () => {
         activeSockets.delete(ws);
+        socketOwners.delete(ws);
         clearTimeout(openTimer);
         stopKeepAliveIfRunning();
         try {

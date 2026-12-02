@@ -194,8 +194,24 @@ function projectUsesTodayFor(unit: string): number {
 // ---------------------------------------------------------------------------
 const cancelledTurns = new Set<string>();
 
+/** R2 MEMORY F6 (second half): the flags are cleared at turn end, but a
+ * session cancelled and never re-run — or a flood of distinct ids via
+ * /api/gemini/cancel — grew these sets without bound. Cap them; the
+ * oldest flag is dropped first (a flag older than 500 distinct cancels
+ * is stale — turns clear their flag at start and end). */
+export const CANCELLED_TURNS_MAX_ENTRIES = 500;
+
+function addCappedFlag(set: Set<string>, key: string): void {
+  set.add(key);
+  while (set.size > CANCELLED_TURNS_MAX_ENTRIES) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
+}
+
 export function cancelTurn(sessionId: string): void {
-  if (sessionId) cancelledTurns.add(sessionId);
+  if (sessionId) addCappedFlag(cancelledTurns, sessionId);
 }
 
 export function isTurnCancelled(sessionId?: string): boolean {
@@ -216,7 +232,7 @@ export function clearTurnCancellation(sessionId?: string): void {
 const cancelledJobTurns = new Set<string>();
 
 export function cancelJobTurn(jobId: string): void {
-  if (jobId) cancelledJobTurns.add(jobId);
+  if (jobId) addCappedFlag(cancelledJobTurns, jobId);
 }
 
 export function isJobTurnCancelled(jobId?: string): boolean {

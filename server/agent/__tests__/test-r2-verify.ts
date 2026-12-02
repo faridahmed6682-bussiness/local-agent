@@ -60,6 +60,10 @@ const {
   newTurnCheckpoint,
   isActionOrBuildPrompt,
   isFrontendBuildPrompt,
+  cancelTurn,
+  isTurnCancelled,
+  cancelJobTurn,
+  isJobTurnCancelled,
 } = await import('../apiOrchestrator.ts');
 const { newTurnUsage } = await import('../usage.ts');
 const { checkPerfOfHtml, dirContainsSecret, executeServerTool } = await import('../geminiService.ts');
@@ -589,6 +593,20 @@ async function driveOaLoop(sessionId: string, script: string[]): Promise<{ text:
     (globalThis as { fetch: typeof fetch }).fetch = origFetch;
   }
 }
+
+// R2 MEMORY F6 (second half, merge branch): the cancellation flag sets
+// are capped — a flood of distinct session/job ids must evict the oldest
+// flag instead of growing the sets without bound.
+await check('F6: cancelledTurns/cancelledJobTurns evict the oldest flag over the cap', () => {
+  cancelTurn('r2-f6-first-session');
+  for (let i = 0; i < 600; i++) cancelTurn(`r2-f6-flood-${String(i)}`);
+  assert.strictEqual(isTurnCancelled('r2-f6-first-session'), false, 'oldest session flag must be evicted over the cap');
+  assert.strictEqual(isTurnCancelled('r2-f6-flood-599'), true, 'newest session flag must survive');
+  cancelJobTurn('r2-f6-first-job');
+  for (let i = 0; i < 600; i++) cancelJobTurn(`r2-f6-job-${String(i)}`);
+  assert.strictEqual(isJobTurnCancelled('r2-f6-first-job'), false, 'oldest job flag must be evicted over the cap');
+  assert.strictEqual(isJobTurnCancelled('r2-f6-job-599'), true, 'newest job flag must survive');
+});
 
 console.log(`test-r2-verify: ${String(total - failures.length)}/${String(total)} checks passed`);
 if (failures.length > 0) {
