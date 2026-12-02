@@ -437,8 +437,8 @@ await check('R3-L1 (no-loop fallback, M-R2-2 intact): a genuine file-only record
 // R3-L2 — case-insensitive service names, canonical repo name.
 // ---------------------------------------------------------------------------
 await check('R3-L2: deriveRenderServiceNames lowercases owner and repo', () => {
-  assert.deepEqual(deriveRenderServiceNames('Alice', 'My-Shop', 'main'), { name: 'alice-my-shop', legacyName: 'my-shop' });
-  assert.deepEqual(deriveRenderServiceNames('ALICE', 'MY-SHOP', 'dev'), { name: 'alice-my-shop-dev', legacyName: 'my-shop-dev' });
+  assert.deepEqual(deriveRenderServiceNames('Alice', 'My-Shop', 'main'), { name: 'alice-my-shop', legacyName: 'my-shop', candidates: ['alice-my-shop', 'my-shop'] });
+  assert.deepEqual(deriveRenderServiceNames('ALICE', 'MY-SHOP', 'dev'), { name: 'alice-my-shop-dev', legacyName: 'my-shop-dev', candidates: ['alice-my-shop-dev', 'my-shop-dev'] });
 });
 
 await check('R3-L2: findRenderServiceByName matches a differently-cased service name', async () => {
