@@ -1820,6 +1820,55 @@ async function sessionProjectDir(sessionId: string | undefined): Promise<string 
   }
 }
 
+/** R4 M-1: a shell command's exit code is not whether it changed files —
+ * a command that writes files and then fails (npm run build emitting
+ * dist/ then exiting 1) used to leave the turn unmarked, so verify +
+ * reviewer were skipped on a changed site. Snapshot a directory's files
+ * (relative path -> mtimeMs:size) before a run_command/bash execution
+ * and diff it afterwards; the executor reports the changed files so the
+ * loops can mark the turn mutated on real changes regardless of exit
+ * code. Bounded (5,000 files) and skips node_modules/.git; returns null
+ * when the walk cannot complete, so callers fall back to the exit-code
+ * gate instead of claiming "nothing changed". */
+const SHELL_SNAPSHOT_MAX_FILES = 5000;
+async function snapshotDirFiles(dir: string): Promise<Map<string, string> | null> {
+  const out = new Map<string, string>();
+  const walk = async (d: string, rel: string): Promise<boolean> => {
+    const entries = await fs.readdir(d, { withFileTypes: true }).catch(() => null);
+    if (!entries) return true;
+    for (const e of entries) {
+      if (out.size >= SHELL_SNAPSHOT_MAX_FILES) return false;
+      if (e.name === 'node_modules' || e.name === '.git') continue;
+      const childRel = rel ? `${rel}/${e.name}` : e.name;
+      const childAbs = path.join(d, e.name);
+      if (e.isDirectory()) {
+        if (!(await walk(childAbs, childRel))) return false;
+      } else if (e.isFile()) {
+        try {
+          const st = await fs.stat(childAbs);
+          out.set(childRel, `${String(st.mtimeMs)}:${String(st.size)}`);
+        } catch {
+          /* vanished mid-scan — ignore */
+        }
+      }
+    }
+    return true;
+  };
+  if (!(await walk(dir, ''))) return null;
+  return out;
+}
+function diffDirSnapshots(before: Map<string, string> | null, after: Map<string, string> | null): string[] | null {
+  if (!before || !after) return null;
+  const changed: string[] = [];
+  for (const [rel, sig] of after) {
+    if (before.get(rel) !== sig) changed.push(rel);
+  }
+  for (const rel of before.keys()) {
+    if (!after.has(rel)) changed.push(rel);
+  }
+  return changed.sort();
+}
+
 /** R3 S01 C-2 (2026-12-02): the install tools' working dir — the caller's
  * OWN session project dir, nothing else. The old install_applet_package
  * ran `npm install` at the repo root and install_applet_dependencies took
@@ -2905,7 +2954,7 @@ export interface PreviewPageCheck {
 export function checkSeoOfHtml(html: string): string[] {
   const issues: string[] = [];
   const text = html || '';
-  const titleMatch = text.match(/<title>([\s\S]*?)<\/title>/i);
+  const titleMatch = text.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
   if (!titleMatch || !titleMatch[1].trim()) issues.push('missing <title>');
   const descMatch = text.match(/<meta\s+[^>]*name=["']description["'][^>]*>/i);
   const descContent = descMatch ? (descMatch[0].match(/content=["']([^"']*)["']/i)?.[1] || '') : '';
@@ -3136,7 +3185,8 @@ export function checkA11yOfHtml(html: string): string[] {
  */
 export function checkPerfOfHtml(
   html: string,
-  assets: Array<{ url: string; bytes: number }>
+  assets: Array<{ url: string; bytes: number }>,
+  unknownBytesAssets: string[] = []
 ): { issues: string[]; numbers: PerfCheckNumbers } {
   const text = html || '';
   const htmlBytes = Buffer.byteLength(text, 'utf-8');
@@ -3145,6 +3195,15 @@ export function checkPerfOfHtml(
   const imageBytes = imageAssets.reduce((sum, a) => sum + (a.bytes > 0 ? a.bytes : 0), 0);
   const totalBytes = htmlBytes + assetBytes;
   const issues: string[] = [];
+  // R4 L-1: assets whose bytes could not be measured (HEAD-only past
+  // the 30-asset GET cap, or an unmeasurable body) count as 0 above,
+  // so the page weight understates the real total. Say so as a perf
+  // issue instead of passing silently — perfIssues fail the page only
+  // in checkAllPages mode, so a single-page build is told, not failed.
+  if (unknownBytesAssets.length > 0) {
+    const shown = unknownBytesAssets.slice(0, 5).join(', ');
+    issues.push(`${String(unknownBytesAssets.length)} local asset(s) have unknown byte sizes (${shown}${unknownBytesAssets.length > 5 ? ', …' : ''}) — the page weight above understates the real total; keep the page under 30 local assets or shrink the unmeasured ones`);
+  }
   if (totalBytes > 1024 * 1024) {
     issues.push(`page weight ${String(totalBytes)} bytes exceeds the 1 MB budget (HTML ${String(htmlBytes)} bytes + local assets ${String(assetBytes)} bytes)`);
   }
@@ -3244,7 +3303,11 @@ export async function checkPreviewPage(
     if (!code || /\bsrc\s*=/i.test(attrs)) continue;
     const typeMatch = attrs.match(/\btype\s*=\s*["']([^"']+)["']/i);
     const scriptType = typeMatch ? typeMatch[1].toLowerCase() : 'text/javascript';
-    if (scriptType === 'application/json' || scriptType === 'application/ld+json' || scriptType === 'importmap') {
+    // R4 L-4: only JavaScript script types are syntax-checked. Any
+    // other type (text/babel, text/plain, text/template, …) is data
+    // or another language — feeding it to vm.Script/esbuild flagged a
+    // syntax error and failed the page on a valid build.
+    if (scriptType !== 'text/javascript' && scriptType !== 'module' && scriptType !== 'application/javascript' && scriptType !== 'text/ecmascript' && scriptType !== 'application/ecmascript') {
       continue;
     }
     scriptsChecked++;
@@ -3367,7 +3430,7 @@ export async function checkPreviewPage(
   // performance is reported always and fails in checkAllPages mode
   // (like SEO) — the executor counts perfIssues there.
   const a11yIssues = checkA11yOfHtml(html);
-  const perf = checkPerfOfHtml(html, assetsChecked.map((a) => ({ url: a.url, bytes: a.bytes })));
+  const perf = checkPerfOfHtml(html, assetsChecked.map((a) => ({ url: a.url, bytes: a.bytes })), assetsWithUnknownBytes);
   // R3 F-02: a local .js syntax error fails the page in EVERY mode —
   // the old `ok` excluded jsSyntaxErrors, so a single-page build with
   // a broken external .js verified as OK (only checkAllPages mode
@@ -3934,6 +3997,18 @@ export async function executeServerTool(
         if (blocked) return { error: `Command refused: ${blocked}.` };
         const waitMs = Math.min(Math.max(numField(toolArgs, 'WaitMsBeforeAsync') || 8000, 500), 15000);
 
+        // R4 M-1: snapshot the working dir before the command runs, so
+        // the result can report real file changes regardless of exit
+        // code (a command that writes files then fails still changed
+        // the site). A null snapshot means the walk could not complete
+        // — the change fields are then omitted, never faked as empty.
+        const beforeSnapshot = await snapshotDirFiles(cwd);
+        const withShellChanges = async <T extends Record<string, unknown>>(result: T): Promise<T & { filesChanged?: boolean; changedFiles?: string[] }> => {
+          const changed = diffDirSnapshots(beforeSnapshot, await snapshotDirFiles(cwd));
+          if (changed === null) return result;
+          return { ...result, filesChanged: changed.length > 0, changedFiles: changed };
+        };
+
         if (toolArgs.IsDaemon) {
           // R3 MEMORY H2: refuse BEFORE spawning when the running cap
           // is hit — spawning first and evicting later is exactly how
@@ -4010,12 +4085,12 @@ export async function executeServerTool(
           }
           backgroundTasks.set(taskId, task);
           await new Promise(r => setTimeout(r, 800));
-          return {
+          return await withShellChanges({
             status: 'running_in_background',
             taskId,
             message: `Started daemon task ${taskId}. Use manage_task to inspect or kill it.`,
             output: task.output.slice(-1500),
-          };
+          });
         }
 
         try {
@@ -4024,14 +4099,14 @@ export async function executeServerTool(
             timeout: waitMs,
             env: scrubbedChildEnv(),
           });
-          return { stdout: stdout.trim(), stderr: stderr.trim(), exitCode: 0 };
+          return await withShellChanges({ stdout: stdout.trim(), stderr: stderr.trim(), exitCode: 0 });
         } catch (execErr: unknown) {
-          return {
+          return await withShellChanges({
             error: errorText(execErr),
             stdout: execText(execErr, 'stdout'),
             stderr: execText(execErr, 'stderr'),
             exitCode: execExitCode(execErr),
-          };
+          });
         }
       }
 

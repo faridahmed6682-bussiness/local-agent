@@ -70,13 +70,13 @@ await check('F-01: a secret write is refused with an error (the shape the gate k
 });
 await check('F-01: all four write branches + noteToolCall gate on success', () => {
   const src = orchestratorSrcReal;
-  // noteToolCall: mutatedFiles.add only inside the !failed branch.
-  assert.ok(src.includes("['write_to_file', 'fileWrite', 'replace_file_content', 'fileEdit', 'multi_replace_file_content'].includes(toolName) && !failed"), 'noteToolCall must gate mutatedFiles on !failed');
-  // OpenAI loop (native + text-parsed) and Gemini loop (functionCalls +
-  // text-parsed): didMutateFiles only on a successful write.
-  for (const name of ['toolName', 'tc.name', 'call.name']) {
-    assert.ok(src.includes(`FILE_WRITE_TOOL_NAMES.has(${name}) && !toolResult.error && toolResult.success !== false`), `write branch for ${name} must gate didMutateFiles on success`);
+  // R4 M-1/L-2: every write branch and noteToolCall now decide mutation
+  // through the one shared helper, and the helper itself gates file
+  // tools on success (a refused/failed write changed nothing).
+  for (const call of ['toolCallMutation(toolName, toolResult, parsedArgs)', 'toolCallMutation(tc.name, toolResult, tc.args)', 'toolCallMutation(call.name, toolResult, callArgs)', 'toolCallMutation(toolName, toolResult, args)']) {
+    assert.ok(src.includes(call), `missing shared mutation gate: ${call}`);
   }
+  assert.ok(src.includes('if (res.error || res.success === false) return { mutated: false, files: [] };'), 'toolCallMutation must refuse failed writes');
   // No unconditional write branch may remain: every FILE_WRITE_TOOL_NAMES
   // block that sets didMutateFiles must carry the success gate.
   const ungated = src.match(/FILE_WRITE_TOOL_NAMES\.has\(\w+(?:\.\w+)?\)\) \{\s*\n?\s*didMutateFiles = true/g);
