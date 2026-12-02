@@ -7,6 +7,7 @@
 // encrypted server-side (AES-256-GCM) — never in code, logs or chat — and
 // Disconnect actually revokes (OAuth) / deletes (PAT) it.
 import React, { useState, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { X, Loader2, AlertCircle, LogOut } from 'lucide-react';
 import { getServerToken, pairServerToken } from '../lib/serverAuth';
 
@@ -165,16 +166,19 @@ export const GitHubConnectButton: React.FC = () => {
           <span className="hidden sm:inline">@{conn.login}</span>
           <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
         </span>
-        <button onClick={() => { void disconnect(); }} disabled={loading} title="Disconnect GitHub" className="p-1.5 text-slate-400 hover:text-rose-400 rounded-lg transition-colors">
+        <button onClick={() => { void disconnect(); }} disabled={loading} title="Disconnect GitHub" aria-label="Disconnect GitHub" className="p-1.5 text-slate-400 hover:text-rose-400 rounded-lg transition-colors">
           <LogOut className="w-3.5 h-3.5" />
         </button>
         {/* C-LOW-15: the notice toast renders in the connected branch too
             (it used to be a hidden span here, so "Connected as @x" after a
-            PAT connect was never seen). Auto-dismisses via the effect. */}
-        {notice && (
+            PAT connect was never seen). Auto-dismisses via the effect.
+            R1 S05 C1: portaled — the chip lives in the phone More menu,
+            whose close hides its whole subtree. */}
+        {notice && createPortal(
           <span className="fixed bottom-4 right-4 z-50 px-3 py-2 bg-emerald-600 text-white text-xs rounded-xl shadow-lg" onClick={() => { setNotice(null); }}>
             {notice}
-          </span>
+          </span>,
+          document.body,
         )}
       </div>
     );
@@ -190,17 +194,22 @@ export const GitHubConnectButton: React.FC = () => {
         <GithubIcon className="w-3.5 h-3.5" />
         <span className="hidden sm:inline">Connect GitHub</span>
       </button>
-      {notice && (
+      {/* R1 S05 C1+M3: portaled out of the phone More dropdown (its
+          click handler hides the dropdown subtree) and scrollable on
+          short viewports. The toast below is portaled too — it used to
+          sit inside the dropdown and vanish with it. */}
+      {notice && createPortal(
         <span className="fixed bottom-4 right-4 z-50 px-3 py-2 bg-emerald-600 text-white text-xs rounded-xl shadow-lg" onClick={() => { setNotice(null); }}>
           {notice}
-        </span>
+        </span>,
+        document.body,
       )}
-      {open && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={() => { setOpen(false); }}>
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5" onClick={(e) => { e.stopPropagation(); }}>
+      {open && createPortal(
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 overflow-y-auto" onClick={() => { setOpen(false); }}>
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5 max-h-[90vh] overflow-y-auto my-auto" onClick={(e) => { e.stopPropagation(); }}>
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-white font-bold flex items-center gap-2"><GithubIcon className="w-5 h-5" /> Connect GitHub</h3>
-              <button onClick={() => { setOpen(false); }} className="text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
+              <button onClick={() => { setOpen(false); }} className="text-slate-400 hover:text-white" aria-label="Close GitHub connect dialog"><X className="w-5 h-5" /></button>
             </div>
             <p className="text-xs text-slate-400 mb-4 leading-relaxed">
               One click to connect — after that, every push is one click. The token is stored encrypted on the server, never shown anywhere.
@@ -234,7 +243,8 @@ export const GitHubConnectButton: React.FC = () => {
               One-time setup: register a free GitHub OAuth App (github.com/settings/developers → OAuth Apps, callback URL = this service URL + /api/github/oauth/callback) OR paste a PAT once. AI Studio ships Google's own OAuth App pre-registered; this agent needs that one 2-minute step.
             </p>
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </>
   );

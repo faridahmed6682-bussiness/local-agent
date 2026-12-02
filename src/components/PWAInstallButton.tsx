@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { Download, Smartphone, Share, MoreVertical, X } from 'lucide-react';
 
 interface BeforeInstallPromptEvent extends Event {
@@ -68,9 +69,14 @@ export const PWAInstallButton: React.FC = () => {
         <span className="sm:hidden">Install</span>
       </button>
 
-      {showGuideModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm">
-          <div className="w-full max-w-sm bg-[#0f172a] border border-slate-700 rounded-2xl p-5 shadow-2xl space-y-4 text-left">
+      {/* R1 S05 C1+M3: portaled out of the phone More dropdown (its click
+          handler hides the dropdown subtree — the guide modal vanished
+          the moment Install was tapped) and scrollable on short
+          viewports. The native install prompt itself is browser UI and
+          was never affected. */}
+      {showGuideModal && createPortal(
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm overflow-y-auto">
+          <div className="w-full max-w-sm bg-[#0f172a] border border-slate-700 rounded-2xl p-5 shadow-2xl space-y-4 text-left max-h-[90vh] overflow-y-auto my-auto">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <div className="flex items-center gap-2">
                 <div className="w-8 h-8 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
@@ -84,6 +90,7 @@ export const PWAInstallButton: React.FC = () => {
               <button
                 onClick={() => { setShowGuideModal(false); }}
                 className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+                aria-label="Close install guide"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -129,7 +136,8 @@ export const PWAInstallButton: React.FC = () => {
               বুঝেছি (Close)
             </button>
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </>
   );
