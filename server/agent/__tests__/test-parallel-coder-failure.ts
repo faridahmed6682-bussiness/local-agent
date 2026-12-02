@@ -235,10 +235,19 @@ check('Aider SEARCH/REPLACE fence is never assigned as a whole file', () => {
   assert.strictEqual(out.size, 0);
 });
 
-check('empty block (header + END, no content) is not a written file', () => {
+check('empty strict block IS an explicit empty file (L31: header parsed = explicit signal)', () => {
   const out = parseCoderOutput(
     `--- FILE: src/components/Navbar.tsx ---\n--- END FILE ---`,
     FILES,
+  );
+  assert.strictEqual(out.size, 1);
+  assert.strictEqual(out.get('src/components/Navbar.tsx'), '');
+});
+
+check('empty fenced block is still not a written file (L31 negative control)', () => {
+  const out = parseCoderOutput(
+    `Here is the file:\n\n\`\`\`tsx\n\`\`\``,
+    ['src/components/Navbar.tsx'],
   );
   assert.strictEqual(out.size, 0);
 });

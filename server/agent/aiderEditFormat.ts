@@ -58,7 +58,23 @@ function looksLikePath(line: string): boolean {
 }
 
 function normFile(f: string): string {
-  return f.trim().replace(/^[/\\]+/, '');
+  return f.trim().replace(/^[/\\]+/, '').replace(/\\/g, '/');
+}
+
+/** Resolve a coder-supplied Aider path against the part's allowed files
+ * (H15 — same tolerance as the whole-file parser's resolveAllowedPath):
+ * exact match case-insensitively, else a unique-basename fallback, so
+ * `./src/components/X.tsx`, `Src/Components/X.tsx` and
+ * `src\components\X.tsx` all resolve instead of being silently dropped.
+ * Returns the exact allowed path, or null. */
+function resolveAiderPath(raw: string, allowedFiles: string[]): string | null {
+  const f = normFile(raw).replace(/^\.\/+/, '');
+  if (!f) return null;
+  const lower = f.toLowerCase();
+  for (const a of allowedFiles) if (a.toLowerCase() === lower) return a;
+  const base = lower.split('/').pop() || lower;
+  const hits = allowedFiles.filter((a) => (a.toLowerCase().split('/').pop() || a.toLowerCase()) === base);
+  return hits.length === 1 ? hits[0] : null;
 }
 
 /**
@@ -68,9 +84,7 @@ function normFile(f: string): string {
  * Blocks that do not parse cleanly are skipped, never half-applied.
  */
 export function parseAiderEdits(text: string, allowedFiles?: string[]): AiderEdit[] {
-  const allowed = allowedFiles
-    ? new Set(allowedFiles.map((f) => normFile(f)))
-    : null;
+  const allowed = allowedFiles ?? null;
   const out: AiderEdit[] = [];
   if (!text) return out;
 
@@ -119,7 +133,13 @@ export function parseAiderEdits(text: string, allowedFiles?: string[]): AiderEdi
     };
     const search = seg(lines.slice(searchIdx + 1, dividerIdx));
     const replace = seg(lines.slice(dividerIdx + 1, replaceIdx));
-    if (allowed && !allowed.has(file)) continue;
+    // H15: route the path through the tolerant resolver — an exact-match
+    // filter dropped `./src/...`, wrong-case and backslash spellings.
+    if (allowed) {
+      const resolved = resolveAiderPath(file, allowed);
+      if (!resolved) continue;
+      file = resolved;
+    }
     out.push({ file, search, replace });
   }
   return out;

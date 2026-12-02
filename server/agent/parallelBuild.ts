@@ -64,8 +64,60 @@ export const PARALLEL_CODERS_MAX: number = (() => {
 
 /** Per-worker output cap — matches the per-round loop cap (STEP 10). */
 export const PARALLEL_CODER_MAX_TOKENS = 8000;
+/** Hard ceiling for the scaled per-part cap (H13) — a part never asks for
+ * more than this in one call, however many files it carries. */
+export const PARALLEL_CODER_MAX_TOKENS_CAP = 32000;
+/** Per-part output cap (H13): the flat 8000-token cap truncated any part
+ * with more than ~2 files deterministically, and the retry repeated the
+ * same cap. Scale with part size — one 8000-token budget per 2 files —
+ * capped at the ceiling above. */
+export function parallelCoderMaxTokensForPart(fileCount: number): number {
+  const n = Math.max(1, Math.floor(fileCount) || 1);
+  return Math.min(PARALLEL_CODER_MAX_TOKENS * Math.ceil(n / 2), PARALLEL_CODER_MAX_TOKENS_CAP);
+}
 /** Per-worker call timeout — inside chatOnce's 5s..120s clamp. */
 export const PARALLEL_CODER_TIMEOUT_MS = 90000;
+
+/** Architecture for one build (M31): the plan's ARCHITECTURE: section —
+ * design tokens, file specs, verification criteria — not a blind
+ * 3000-char prefix of the plan (which was usually the introduction, cut
+ * off before the design). Falls back to the plan prefix when the plan
+ * carries no ARCHITECTURE: section. */
+export function extractArchitecture(planText: string): string {
+  const text = planText || '';
+  const start = text.search(/^ARCHITECTURE:\s*/im);
+  if (start >= 0) {
+    const after = text.slice(start).replace(/^ARCHITECTURE:\s*/i, '');
+    const end = after.search(/^(?:FILE OPERATIONS|PARTS):/im);
+    const section = (end >= 0 ? after.slice(0, end) : after).trim();
+    if (section.length >= 40) return section.slice(0, 3000);
+  }
+  return text.slice(0, 3000);
+}
+
+/** One-line per-file contracts from the plan's FILE OPERATIONS: section
+ * (M31): a line that names a file usually states what that file must do
+ * (`index.html — hero + product grid, links shop.js`). Returned keyed by
+ * the plan-normalised file path; the caller appends the lines for the
+ * files actually planned. */
+export function extractFileContracts(planText: string): Map<string, string> {
+  const out = new Map<string, string>();
+  const text = planText || '';
+  const start = text.search(/^FILE OPERATIONS:/im);
+  if (start < 0) return out;
+  const after = text.slice(start).replace(/^FILE OPERATIONS:\s*/i, '');
+  const end = after.search(/^PARTS:/im);
+  const section = end >= 0 ? after.slice(0, end) : after;
+  for (const line of section.split('\n')) {
+    const tok = /([\w./\\-]+\.(?:tsx|ts|jsx|js|css|html|json|svg|xml|webmanifest|md))\b/i.exec(line);
+    if (!tok) continue;
+    const f = normalizePlanFile(tok[1]);
+    if (!f || out.has(f)) continue;
+    const contract = line.replace(tok[0], '').replace(/^[\s\-–—:•]+/, '').trim().slice(0, 160);
+    if (contract) out.set(f, contract);
+  }
+  return out;
+}
 
 export interface BuildPart {
   title: string;
@@ -93,8 +145,14 @@ export interface ParallelCoderPartResult {
   retried?: boolean;
   /** Why the part ultimately wrote nothing (diagnosis hint or call
    * error) — surfaced in the enforced-fallback error so the next
-   * failure is diagnosable from the chat UI. */
+   * failure is diagnosable from the chat UI. When both attempts ran,
+   * the first attempt's reason is preserved alongside the retry's
+   * (M28), never overwritten. */
   failureReason?: string;
+  /** Per-file reason (M28): the distinct failure per file, so a part
+   * that failed on a write denial does not hide behind one file's
+   * parser diagnosis. */
+  perFileReasons?: Record<string, string>;
   /** First ~500 chars of the coder's last raw output (empty when the
    * call itself failed) — attached to the enforced-fallback error. */
   rawPreview?: string;
@@ -153,19 +211,87 @@ export function clearParallelBuildForSession(sessionId?: string): void {
 // ---------------------------------------------------------------------------
 // Plan splitting
 // ---------------------------------------------------------------------------
-const PROTECTED_FILES = new Set(['server.ts', 'vite.config.ts', 'tsconfig.json']);
+const PROTECTED_FILES = new Set(['server.ts', 'vite.config.ts', 'tsconfig.json', 'package.json', 'package-lock.json']);
 
-/** Normalise a planner-mentioned path to a safe workspace-relative file, or null. */
+/** Site-asset extensions a bare plan file may carry (H12/M30): HTML pages
+ * plus the shared assets the shop/blog modes require (shop.js, shop.css,
+ * posts.json, …) and the other static files a site ships. */
+export const SITE_ASSET_EXTENSIONS = new Set([
+  'html', 'css', 'js', 'ts', 'tsx', 'jsx', 'json', 'svg', 'xml', 'webmanifest', 'md',
+]);
+
+/** Session-target key for dedupe (M34): two spellings of one file
+ * (`src/index.css` vs `projects/<session>/src/index.css`, bare
+ * `products.html` vs `projects/products.html`) map to the same disk
+ * target — dedupe on the target, never on the plan string. */
+function sessionTargetKey(f: string, sessionId?: string): string {
+  return sessionFileTarget(f, sessionId);
+}
+
+/** Normalise a planner-mentioned path to a safe workspace-relative file, or null.
+ * Shares normalizeCoderPath (M32) — backslashes, `./`, leading slashes and
+ * quotes are handled the same on both sides, and the `projects/`/`src/`
+ * prefix match is case-insensitive. Bare site-asset files (`products.html`,
+ * `shop.js`, `shop.css`, `posts.json`) are returned BARE (C1/H12): the old
+ * code rewrote bare `*.html` to a session-less `projects/<file>` that
+ * sessionTargetFile then passed through untouched, so pages landed in the
+ * GLOBAL projects/ dir. The bare form lets sessionTargetFile place the
+ * file under projects/<session>/ instead. */
 function normalizePlanFile(raw: string): string | null {
-  let f = (raw || '').trim().replace(/^['"`]+|['"`]+$/g, '').replace(/^[/\\]+/, '');
-  if (!f || f.includes('..')) return null;
-  if (PROTECTED_FILES.has(f)) return null;
-  // Bare website pages route to projects/ (same rule as resolveSafePath).
-  if (f === 'index.html' || (f.endsWith('.html') && !f.startsWith('projects/') && !f.startsWith('src/'))) {
-    f = `projects/${f}`;
+  const f0 = normalizeCoderPath(raw);
+  if (!f0 || f0.includes('..')) return null;
+  let f = f0;
+  const prefix = /^(projects|src)\//i.exec(f);
+  if (prefix) f = `${prefix[1].toLowerCase()}${f.slice(prefix[1].length)}`;
+  const base = (f.split('/').pop() || '').toLowerCase();
+  if (PROTECTED_FILES.has(base)) return null;
+  if (f.startsWith('projects/') || f.startsWith('src/')) return f;
+  if (!f.includes('/')) {
+    const ext = base.includes('.') ? (base.split('.').pop() || '') : '';
+    if (ext && SITE_ASSET_EXTENSIONS.has(ext)) return f;
   }
-  if (!(f.startsWith('projects/') || f.startsWith('src/'))) return null;
-  return f;
+  return null;
+}
+
+/** Split one PARTS line's file list (H14): split on commas AND semicolons
+ * AND the word `and`; strip trailing sentence punctuation (`.`, `;`, `)`)
+ * and parentheticals (`index.html (home)`) per token; reject tokens that
+ * still contain whitespace; dedupe within the part on the session target
+ * (M34). */
+function parsePartFileList(raw: string, sessionId?: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  // A "files:" label may ride along (files on the next line: `files: a, b`).
+  const list = raw.replace(/^\s*files?\s*:\s*/i, '');
+  for (let tok of list.split(/[,;]|\band\b/i)) {
+    tok = tok.trim().replace(/\s*\([^)]*\)\s*$/, '').trim();
+    tok = tok.replace(/[.,;)]+$/, '').replace(/^\(+/, '').trim();
+    tok = tok.replace(/^['"`]+|['"`]+$/g, '').trim();
+    if (!tok || /\s/.test(tok)) continue;
+    const f = normalizePlanFile(tok);
+    if (!f) continue;
+    const key = sessionTargetKey(f, sessionId);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(f);
+  }
+  return out;
+}
+
+/** Split a plan's files into at most `count` parts, keeping every file
+ * covered without ballooning one part (H13): files are dealt contiguously
+ * (mention/cohesion order preserved) instead of folding extras into the
+ * last part. */
+function balanceParts(parts: BuildPart[], count: number): BuildPart[] {
+  if (parts.length <= count) return parts;
+  const allFiles = parts.flatMap((p) => p.files);
+  const perPart = Math.ceil(allFiles.length / count);
+  const kept: BuildPart[] = [];
+  for (let i = 0; i < count; i++) {
+    const files = allFiles.slice(i * perPart, (i + 1) * perPart);
+    if (files.length) kept.push({ title: parts[i]?.title ?? `Part ${String(i + 1)}`, files });
+  }
+  return kept;
 }
 
 /**
@@ -175,7 +301,7 @@ function normalizePlanFile(raw: string): string | null {
  * Returns null when the build cannot be split (>=2 independent parts with
  * >=1 file each) — the caller then keeps the existing serial path.
  */
-export function splitPlanIntoParts(planText: string, maxParts: number = PARALLEL_CODERS_MAX): BuildPart[] | null {
+export function splitPlanIntoParts(planText: string, maxParts: number = PARALLEL_CODERS_MAX, sessionId?: string): BuildPart[] | null {
   if (!planText || !planText.trim()) return null;
   const parts: BuildPart[] = [];
 
@@ -184,14 +310,31 @@ export function splitPlanIntoParts(planText: string, maxParts: number = PARALLEL
   if (partsIdx >= 0) {
     const section = planText.slice(partsIdx);
     const lines = section.split('\n').slice(1);
-    for (const line of lines) {
+    for (let li = 0; li < lines.length; li++) {
+      const line = lines[li];
       // A new top-level section header ends the PARTS block.
       if (/^[A-Z][A-Z _-]{2,}:\s*$/.test(line)) break;
       if (/^\s*none\s*$/i.test(line)) return null; // planner: cannot be split
-      const m = line.match(/^\s*\d+[.)]\s*(.+?)\s*[—–-]\s*files:\s*(.+)$/i);
-      if (!m) continue;
-      const files = m[2].split(',').map(normalizePlanFile).filter((x): x is string => !!x);
-      if (files.length) parts.push({ title: m[1].trim().slice(0, 80), files });
+      // M29: accept the variants planners actually emit — `:` instead of
+      // the dash, an optional `files:` label, bullet markers, and the file
+      // list on the NEXT line.
+      const m = line.match(/^\s*(?:\d+[.)]|[-*•])\s*(.+?)\s*[—–\-:]\s*(?:files?\s*:)?\s*(.+)$/i);
+      if (m) {
+        const files = parsePartFileList(m[2], sessionId);
+        if (files.length) parts.push({ title: m[1].trim().slice(0, 80), files });
+        continue;
+      }
+      const titleOnly = line.match(/^\s*(?:\d+[.)]|[-*•])\s*(.+?)\s*[—–\-:]?\s*(?:files?\s*:)?\s*$/i);
+      if (titleOnly && li + 1 < lines.length && /[.](?:html|css|js|ts|tsx|jsx|json|svg|xml|webmanifest|md)\b/i.test(lines[li + 1])) {
+        const files = parsePartFileList(lines[li + 1], sessionId);
+        if (files.length) {
+          parts.push({ title: titleOnly[1].trim().slice(0, 80), files });
+          li++;
+        }
+      }
+    }
+    if (parts.length < 2) {
+      console.warn(`[parallel-build] PARTS section yielded ${String(parts.length)} part(s) — falling back to file-list chunking`);
     }
   }
 
@@ -199,40 +342,73 @@ export function splitPlanIntoParts(planText: string, maxParts: number = PARALLEL
   if (parts.length < 2) {
     const found: string[] = [];
     const seen = new Set<string>();
-    const re = /\b((?:projects\/|src\/)[A-Za-z0-9_.\-/]+\.(?:html|css|js|ts|tsx|json))\b/g;
+    const collect = (raw: string): void => {
+      const f = normalizePlanFile(raw);
+      if (!f) return;
+      const key = sessionTargetKey(f, sessionId);
+      if (seen.has(key)) return;
+      seen.add(key);
+      found.push(f);
+    };
+    // M30: widen the extension set (.svg, .xml, .webmanifest, .md, …) and
+    // also match BARE site-asset names (shop.js, posts.json) with no
+    // projects//src/ prefix.
+    const exts = [...SITE_ASSET_EXTENSIONS].join('|');
+    const prefixedRe = new RegExp(`\\b((?:projects\\/|src\\/)[A-Za-z0-9_.\\-/]+\\.(?:${exts}))\\b`, 'g');
+    const bareRe = new RegExp(`\\b([A-Za-z0-9_-]+\\.(?:${exts}))\\b`, 'g');
     let m: RegExpExecArray | null;
-    while ((m = re.exec(planText))) {
-      const f = normalizePlanFile(m[1]);
-      if (f && !seen.has(f)) { seen.add(f); found.push(f); }
+    while ((m = prefixedRe.exec(planText))) collect(m[1]);
+    // Bare names must not be the tail of a longer path (Card.tsx inside
+    // src/components/Card.tsx is the same file, not a second one).
+    while ((m = bareRe.exec(planText))) {
+      if (m.index > 0 && planText[m.index - 1] === '/') continue;
+      collect(m[1]);
     }
     if (found.length < 2) return null;
-    const perPart = Math.ceil(found.length / maxParts);
+    // M30: group by cohesion — same-directory files stay together, and
+    // shared root-level assets (shop.js, shop.css, posts.json) ride with
+    // the part holding index.html, else the first part.
+    const dirOf = (f: string): string => {
+      const i = f.lastIndexOf('/');
+      return i < 0 ? '' : f.slice(0, i);
+    };
+    const isSharedAsset = (f: string): boolean => !f.includes('/') && /\.(?:js|css|json)$/i.test(f);
+    const shared = found.filter(isSharedAsset);
+    const rest = found.filter((f) => !isSharedAsset(f));
+    rest.sort((a, b) => {
+      const d = dirOf(a).localeCompare(dirOf(b));
+      return d !== 0 ? d : a.localeCompare(b);
+    });
+    const perPart = Math.ceil(rest.length / maxParts);
     const chunked: BuildPart[] = [];
-    for (let i = 0; i < found.length; i += perPart) {
-      const files = found.slice(i, i + perPart);
+    for (let i = 0; i < rest.length; i += perPart) {
+      const files = rest.slice(i, i + perPart);
       chunked.push({ title: `Part ${String(chunked.length + 1)}: ${files.join(', ')}`, files });
+    }
+    if (shared.length) {
+      const home = chunked.find((p) => p.files.some((f) => /(^|\/)index\.html$/i.test(f))) ?? chunked[0];
+      if (home) home.files.push(...shared);
     }
     return chunked.slice(0, maxParts);
   }
 
-  // Dedupe files across parts (first part wins); drop emptied parts.
+  // Dedupe files across parts (first part wins, on the session target —
+  // M34); drop emptied parts.
   const seenFiles = new Set<string>();
   const deduped: BuildPart[] = [];
   for (const p of parts) {
     const files = p.files.filter((f) => {
-      if (seenFiles.has(f)) return false;
-      seenFiles.add(f);
+      const key = sessionTargetKey(f, sessionId);
+      if (seenFiles.has(key)) return false;
+      seenFiles.add(key);
       return true;
     });
     if (files.length) deduped.push({ title: p.title, files });
   }
   if (deduped.length < 2) return null;
-  // Cap parts: merge extras into the last part so every file stays covered.
-  if (deduped.length > maxParts) {
-    const kept = deduped.slice(0, maxParts);
-    for (const extra of deduped.slice(maxParts)) kept[maxParts - 1].files.push(...extra.files);
-    return kept;
-  }
+  // H13: cap parts by dealing files evenly across them, not by folding
+  // extras into the last part (which made one coder carry the whole shop).
+  if (deduped.length > maxParts) return balanceParts(deduped, maxParts);
   return deduped;
 }
 
@@ -419,15 +595,18 @@ export function coderUserPrompt(task: string, architecture: string, partIndex: n
 /** Retry prompt: the first attempt produced no usable files, so the
  * retry restates the strict format and names the failure (empty /
  * unparseable / truncated) — the retry is the last coder chance before
- * the main agent writes the files itself. */
+ * the main agent writes the files itself. Aligned with the system prompt
+ * (M26): fences are allowed as the fallback format there, so the retry
+ * must not ban them. */
 function coderRetryPrompt(task: string, architecture: string, partIndex: number, partCount: number, part: BuildPart, hint: string): string {
   return [
     coderUserPrompt(task, architecture, partIndex, partCount, part),
     '',
-    `Your previous attempt produced no usable files (${hint}). Output ONLY the file blocks in this exact format — no markdown fences, no prose, no explanation:`,
+    `Your previous attempt produced no usable files (${hint}). Output ONLY the file blocks in this exact format — no prose, no explanation:`,
     '--- FILE: <path> ---',
     '<complete file content>',
     '--- END FILE ---',
+    'If you cannot use that format, put each file in its own markdown code fence with the file path as the fence info string, as the system prompt allows — never mix formats in one reply.',
     'Write the complete content of each file now.',
     '',
     CODER_FORMAT_SUFFIX,
@@ -485,15 +664,16 @@ function resolveAllowedPath(raw: string, allowedFiles: string[]): string | null 
   return hits.length === 1 ? hits[0] : null;
 }
 
-/** Strip one markdown fence line from the top and bottom of a captured
+/** Strip markdown fence lines from the top and bottom of a captured
  * file body (models wrap strict blocks in ```tsx fences; the fence
- * lines are not part of the file). */
+ * lines are not part of the file). Loops (L35): a body wrapped in two
+ * fence layers loses both, not just the outer one. */
 function stripFenceLines(content: string): string {
   const ls = content.split('\n');
   while (ls.length && ls[0].trim() === '') ls.shift();
   while (ls.length && ls[ls.length - 1].trim() === '') ls.pop();
-  if (ls.length && /^```/.test(ls[0])) ls.shift();
-  if (ls.length && ls[ls.length - 1].trim() === '```') ls.pop();
+  while (ls.length && /^```/.test(ls[0])) ls.shift();
+  while (ls.length && ls[ls.length - 1].trim() === '```') ls.pop();
   return ls.join('\n');
 }
 
@@ -515,13 +695,17 @@ function basenameNoExt(p: string): string {
 
 /** Content signal: a React component names itself — `export default
  * function Menu` belongs in Menu.tsx. Only when the name matches
- * exactly one still-missing file's basename. */
+ * exactly one still-missing file's basename. Later patterns are tried
+ * when an earlier one names an already-written file (L33). */
 function resolveByExportedName(body: string, missingFiles: string[]): string | null {
   const patterns = [
     /export\s+default\s+(?:function|class)\s+([A-Za-z_$][\w$]*)/,
     /export\s+default\s+([A-Za-z_$][\w$]*)/,
-    /export\s+(?:function|const)\s+([A-Za-z_$][\w$]*)/,
+    /export\s+(?:function|const|class)\s+([A-Za-z_$][\w$]*)/,
     /const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:\([^)]*\)\s*=>|function)/,
+    /const\s+([A-Za-z_$][\w$]*)\s*=\s*[A-Za-z_$][\w$]*\s*=>/,
+    /function\s+([A-Za-z_$][\w$]*)\s*\(/,
+    /class\s+([A-Za-z_$][\w$]*)\s+extends/,
   ];
   for (const re of patterns) {
     const m = re.exec(body);
@@ -532,13 +716,28 @@ function resolveByExportedName(body: string, missingFiles: string[]): string | n
   return null;
 }
 
+/** Basenames too generic to trust a bare prose mention for (M27):
+ * "Here is the index of all pages:" must never assign a fence to
+ * index.html / index.css. */
+const GENERIC_PROSE_BASENAMES = new Set(['index', 'app', 'main', 'style', 'utils', 'home', 'page']);
+
+/** Does this prose line look like a file attribution — `File: x`, a
+ * heading, a path, or the basename next to "component/file/page" (M27)? */
+function looksLikeFileAttribution(line: string): boolean {
+  const l = line.trim();
+  return /^#{1,6}\s/.test(l) || /^file\s*:/i.test(l) || /\b(file|component|page)\b/i.test(l) || /[/\\]/.test(l);
+}
+
 /** Prose signal: the line above a fence names the file's basename
  * ("Here is the Navbar component:") and no other missing file's
- * basename appears in it. */
+ * basename appears in it. For a generic basename the line must look
+ * like a file attribution (M27) — a bare mention is not enough. */
 function resolveByProseBasename(line: string, missingFiles: string[]): string | null {
   const words = line.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
   const hits = missingFiles.filter((f) => words.includes(basenameNoExt(f).toLowerCase()));
-  return hits.length === 1 ? hits[0] : null;
+  if (hits.length !== 1) return null;
+  if (GENERIC_PROSE_BASENAMES.has(basenameNoExt(hits[0]).toLowerCase()) && !looksLikeFileAttribution(line)) return null;
+  return hits[0];
 }
 
 /**
@@ -556,10 +755,22 @@ function resolveByProseBasename(line: string, missingFiles: string[]): string | 
 export function parseCoderOutput(text: string, allowedFiles: string[]): Map<string, string> {
   const out = new Map<string, string>();
   const t = text || '';
-  const set = (file: string, content: string): boolean => {
+  // `explicit` (pass 1 only): a `--- FILE: ---` header that parsed IS an
+  // explicit empty-file signal (L31) — an intentionally empty placeholder
+  // counts as written. A fenced block with an empty body is not explicit
+  // (L31 negative control stays). A later block replaces an earlier one
+  // when it is longer (L38) — a stub must not beat the full version.
+  const set = (file: string, content: string, explicit = false): boolean => {
     const body = stripFenceLines(content);
-    if (!body.trim()) return false; // an empty block is not a written file
-    if (out.has(file)) return false;
+    if (!body.trim()) {
+      if (!explicit || out.has(file)) return false;
+      out.set(file, '');
+      return true;
+    }
+    if (out.has(file)) {
+      if (body.length > (out.get(file)?.length ?? 0)) out.set(file, body);
+      return true;
+    }
     out.set(file, body);
     return true;
   };
@@ -592,7 +803,7 @@ export function parseCoderOutput(text: string, allowedFiles: string[]): Map<stri
     }
     if (closed) {
       strictRanges.push([headerOff, i < lines.length ? lineOffsets[i] : t.length]);
-      if (file) set(file, body.join('\n'));
+      if (file) set(file, body.join('\n'), true);
     }
   }
   if (out.size === allowedFiles.length) return out;
@@ -606,30 +817,45 @@ export function parseCoderOutput(text: string, allowedFiles: string[]): Map<stri
   while ((fm = fenceRe.exec(t))) {
     fences.push({ info: (fm[1] || '').trim(), body: fm[2] || '', start: fm.index });
   }
+  // L34: an unclosed FINAL fence (truncated output) is a candidate too —
+  // the file is 95% present and must not vanish as "absent". Only when
+  // the fence count is odd (the last ``` opens a block that never closes).
+  if (((t.match(/```/g) || []).length % 2) === 1) {
+    const lastFence = t.lastIndexOf('```');
+    const tail = t.slice(lastFence);
+    const unclosed = /^```([^\n`]*)\n([\s\S]*)$/.exec(tail);
+    if (unclosed && !fences.some((f) => f.start === lastFence)) {
+      fences.push({ info: (unclosed[1] || '').trim(), body: unclosed[2] || '', start: lastFence });
+    }
+  }
   const usedFenceIdx = new Set<number>();
   for (let fi = 0; fi < fences.length; fi++) {
     const fence = fences[fi];
     if (strictRanges.some(([a, b]) => fence.start >= a && fence.start < b)) continue;
     if (AIDER_MARK_RE.test(fence.body)) continue;
     let file: string | null = resolveAllowedPath(fence.info, allowedFiles);
+    // L32: scan back up to ~3 non-empty lines for the attribution — a
+    // `File: x` line two lines above the fence (blank line + prose in
+    // between) used to be missed by the single-line lookup.
+    const beforeLines = t.slice(0, fence.start).split('\n').filter((l) => l.trim()).slice(-3).reverse();
     if (!file) {
-      // Nearest preceding non-empty line: `### src/components/X.tsx`,
-      // `**File: src/components/X.tsx**`, `File: X.tsx`, a bare path, or
-      // a prose line containing a filename token (`the index.css file`).
-      const before = t.slice(0, fence.start).split('\n').filter((l) => l.trim()).pop();
-      if (before) {
+      for (const before of beforeLines) {
         const cleaned = before.trim().replace(/^#{1,6}\s*/, '').replace(/^\*{1,2}|\*{1,2}$/g, '').replace(/^File\s*:\s*/i, '').trim();
         file = resolveAllowedPath(cleaned, allowedFiles);
-        if (!file) {
-          const tok = FILENAME_TOKEN_RE.exec(before);
-          if (tok) file = resolveAllowedPath(tok[1], allowedFiles);
+        if (file) break;
+        const tok = FILENAME_TOKEN_RE.exec(before);
+        if (tok) {
+          file = resolveAllowedPath(tok[1], allowedFiles);
+          if (file) break;
         }
       }
     }
     if (!file) file = resolveByExportedName(fence.body, missing());
     if (!file) {
-      const before = t.slice(0, fence.start).split('\n').filter((l) => l.trim()).pop();
-      if (before) file = resolveByProseBasename(before, missing());
+      for (const before of beforeLines) {
+        file = resolveByProseBasename(before, missing());
+        if (file) break;
+      }
     }
     if (file && set(file, fence.body)) usedFenceIdx.add(fi);
   }
@@ -656,7 +882,11 @@ export function diagnoseCoderOutput(text: string, allowedFiles: string[]): Coder
   const hasEnd = END_FILE_RE.test(t);
   if (hasHeader && !hasEnd) return { kind: 'truncated', hint: 'truncated output — a file block was never closed' };
   if (hasHeader) return { kind: 'unparseable', hint: 'unparseable output — file blocks present but none matched the assigned files' };
-  if (/```/.test(t)) return { kind: 'unparseable', hint: 'unparseable output — code wrapped in markdown fences with no file markers' };
+  if (/```/.test(t)) {
+    // L34: an odd fence count means the final fenced block never closed.
+    if (((t.match(/```/g) || []).length % 2) === 1) return { kind: 'truncated', hint: 'truncated output — a fenced block was never closed' };
+    return { kind: 'unparseable', hint: 'unparseable output — code wrapped in markdown fences with no file markers' };
+  }
   return { kind: 'unparseable', hint: 'unparseable output — no file blocks found' };
 }
 
@@ -783,7 +1013,9 @@ export async function runParallelCoders(opts: {
           // fingerprinted key first, then rotates on 429 as before.
           pinKeyFingerprint: keyFingerprint(keys[i].key),
           leaseHolder,
-          maxTokens: PARALLEL_CODER_MAX_TOKENS,
+          // H13: the cap scales with part size — a flat 8000 truncated
+          // any part over ~2 files deterministically.
+          maxTokens: parallelCoderMaxTokensForPart(part.files.length),
           timeoutMs: PARALLEL_CODER_TIMEOUT_MS,
         });
         return { text, model, usage, userPrompt, startedAt: s, endedAt: Date.now() };
@@ -874,6 +1106,12 @@ export async function runParallelCoders(opts: {
     // (Single rule: exported sessionFileTarget, also used by the main
     // agent's fallback nudges in apiOrchestrator.ts.)
     const sessionTargetFile = (f: string): string => sessionFileTarget(f, opts.sessionId);
+    // M33: the session's own entry point — only THIS exact target sets
+    // indexContent (the old /(^|\/)index\.html$/ suffix also matched
+    // src/index.html and projects/docs/index.html, and the preview
+    // redeploy then wrote that content as the session's index.html).
+    const safeSession = (opts.sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const sessionIndexTarget = safeSession ? `projects/${safeSession}/index.html` : 'projects/index.html';
 
     // Merge one coder's output into the workspace. A file already written
     // by an earlier attempt is skipped — write_to_file refuses an existing
@@ -881,8 +1119,10 @@ export async function runParallelCoders(opts: {
     // re-written. Returns whether at least one NEW file was written plus
     // the first concrete merge error (write denial / read failure) so the
     // caller can report the real cause instead of the parser diagnosis.
-    const mergePart = async (i: number, text: string, attempt: number, durationMs: number): Promise<{ wroteAny: boolean; writeError?: string }> => {
+    // `filesOverride` (H13 truncated retry) merges only the listed files.
+    const mergePart = async (i: number, text: string, attempt: number, durationMs: number, filesOverride?: string[]): Promise<{ wroteAny: boolean; writeError?: string; perFileErrors: Record<string, string> }> => {
       const part = parts[i];
+      const files = filesOverride ?? part.files;
       const parsed = parseCoderOutput(text, part.files);
       // Aider SEARCH/REPLACE blocks (diff-fenced): a worker may patch an
       // EXISTING file instead of rewriting it whole. Whole-file blocks win
@@ -897,12 +1137,26 @@ export async function runParallelCoders(opts: {
       }
       let wroteAny = false;
       let writeError: string | undefined;
-      for (const f of part.files) {
+      const perFileErrors: Record<string, string> = {};
+      const recordError = (f: string, msg: string): void => {
+        perFileErrors[f] = msg;
+        if (!writeError) writeError = msg;
+      };
+      for (const f of files) {
         if (writtenSet.has(f)) continue;
         let content = parsed.get(f);
         if (content === undefined) {
-          const edits = aiderByFile.get(f.replace(/^[/\\]+/, ''));
+          // H15: parseAiderEdits already resolved the path to the exact
+          // allowed file (case-insensitive + basename fallback); the
+          // stripped form is only a legacy fallback.
+          const edits = aiderByFile.get(f) ?? aiderByFile.get(f.replace(/^[/\\]+/, ''));
           if (edits?.length) {
+            // H15: "create this file" — an empty SEARCH means the file is
+            // NEW, so a view_file miss is baseContent = '', not a failure.
+            // Only a non-empty SEARCH on an unreadable file fails.
+            const hasCreateEdit = edits.some((e) => e.search === '');
+            let baseContent: string | null = null;
+            let readFailed = false;
             try {
               const viewed = await executeServerTool(
                 'view_file',
@@ -910,12 +1164,23 @@ export async function runParallelCoders(opts: {
                 (a) => opts.sendEvent?.({ type: 'action', action: a }),
                 opts.execCtx,
               );
-              const baseContent = typeof viewed === 'string' ? stripViewFileLineNumbers(viewed) : null;
-              if (baseContent === null) throw new Error(`cannot read ${f} for Aider edits`);
-              content = applyAiderEdits(baseContent, edits);
+              baseContent = typeof viewed === 'string' ? stripViewFileLineNumbers(viewed) : null;
+              if (baseContent === null) readFailed = true;
             } catch {
+              readFailed = true;
+            }
+            if (readFailed && !hasCreateEdit) {
               content = undefined;
-              if (!writeError) writeError = `cannot read ${f} for Aider edits`;
+              recordError(f, `cannot read ${f} for Aider edits`);
+            } else {
+              try {
+                content = applyAiderEdits(baseContent ?? '', edits);
+              } catch (e) {
+                // M28: an apply failure (SEARCH text missing/ambiguous) is
+                // NOT a read failure — report it as what it is.
+                content = undefined;
+                recordError(f, `Aider edit failed for ${f}: ${e instanceof Error ? e.message : 'SEARCH text not found'}`);
+              }
             }
           }
         }
@@ -933,17 +1198,15 @@ export async function runParallelCoders(opts: {
           const resObj = isRecord(res) ? res : null;
           if (resObj && (resObj.error || resObj.success === false)) {
             failedSet.add(f);
-            if (!writeError) {
-              const msg = typeof resObj.error === 'string' && resObj.error ? resObj.error : 'write failed';
-              writeError = /access denied/i.test(msg) ? `write denied: ${msg}` : `write failed: ${msg}`;
-            }
+            const msg = typeof resObj.error === 'string' && resObj.error ? resObj.error : 'write failed';
+            recordError(f, /access denied/i.test(msg) ? `write denied: ${msg}` : `write failed: ${msg}`);
           } else {
             wroteAny = true;
             writtenSet.add(f);
             failedSet.delete(f);
             const cleanPath = resObj && typeof resObj.cleanPath === 'string' && resObj.cleanPath ? resObj.cleanPath : f;
             writtenFiles.push(cleanPath);
-            if (/(^|\/)index\.html$/.test(f)) indexContent = content;
+            if (sessionTargetFile(f) === sessionIndexTarget) indexContent = content;
             if (resObj && typeof resObj.previewUrl === 'string' && resObj.previewUrl && !previewUrl) {
               previewUrl = resObj.previewUrl;
               deployedHtml = typeof resObj.deployedHtml === 'string' ? resObj.deployedHtml : undefined;
@@ -951,7 +1214,7 @@ export async function runParallelCoders(opts: {
           }
         } catch (e) {
           failedSet.add(f);
-          if (!writeError) writeError = `write failed: ${e instanceof Error ? e.message : 'write failed'}`;
+          recordError(f, `write failed: ${e instanceof Error ? e.message : 'write failed'}`);
         }
       }
       onAgentStep?.({
@@ -964,11 +1227,13 @@ export async function runParallelCoders(opts: {
         status: wroteAny ? 'done' : 'error',
         durationSec: Math.max(0.1, durationMs / 1000),
       });
-      return { wroteAny, ...(writeError ? { writeError } : {}) };
+      return { wroteAny, perFileErrors, ...(writeError ? { writeError } : {}) };
     };
 
     // Pass 1 — merge every coder's first attempt (coding chain).
     const wroteAnyByPart: boolean[] = [];
+    const writeErrorByPart: Array<string | undefined> = [];
+    const perFileErrorsByPart: Array<Record<string, string>> = [];
     const lastTextByPart: Array<string | null> = [];
     for (let i = 0; i < n; i++) {
       const part = parts[i];
@@ -996,6 +1261,8 @@ export async function runParallelCoders(opts: {
         for (const f of part.files) failedSet.add(f);
         lastTextByPart.push(null);
         wroteAnyByPart.push(false);
+        writeErrorByPart.push(undefined);
+        perFileErrorsByPart.push({});
         partResults.push({ ...base, failureReason: `coder call failed: ${reasonMsg.slice(0, 200)}`, rawPreview: '' });
         onAgentStep?.({
           id: stepIds[i],
@@ -1011,16 +1278,24 @@ export async function runParallelCoders(opts: {
       const merged = await mergePart(i, s.value.text, 1, durationMs);
       const wroteAny = merged.wroteAny;
       wroteAnyByPart.push(wroteAny);
+      writeErrorByPart.push(merged.writeError);
+      perFileErrorsByPart.push(merged.perFileErrors);
       if (!wroteAny) {
         // Server-side log: key id + model + diagnosis only — never key
         // values or the coder's full output.
         console.warn(`[parallel-build] coder ${String(i + 1)}/${String(n)} (${key.id}, ${fulfilled?.model ?? 'unknown'}) wrote nothing — ${merged.writeError ?? diagnoseCoderOutput(s.value.text, part.files).hint}`);
       }
+      // M28: join the DISTINCT per-file reasons (a write denial on one
+      // file must not hide behind another file's parser diagnosis).
+      const firstReasons = [...new Set(Object.values(merged.perFileErrors))];
       partResults.push({
         ...base,
         status: wroteAny ? 'done' : 'failed',
         ...(wroteAny ? {} : {
-          failureReason: merged.writeError ?? diagnoseCoderOutput(s.value.text, part.files).hint,
+          failureReason: firstReasons.length > 0
+            ? firstReasons.join('; ')
+            : (merged.writeError ?? diagnoseCoderOutput(s.value.text, part.files).hint),
+          ...(Object.keys(merged.perFileErrors).length > 0 ? { perFileReasons: merged.perFileErrors } : {}),
           rawPreview: s.value.text.slice(0, 500),
         }),
       });
@@ -1032,7 +1307,10 @@ export async function runParallelCoders(opts: {
     // is the fallback, never a silent failure) with a different key and
     // a prompt that names the failure. A part that wrote even one file
     // is not retried — the main agent finishes its missing files.
-    const failedIdx = wroteAnyByPart.map((w, i) => (w ? -1 : i)).filter((i) => i >= 0);
+    // M26: a part whose merge returned a writeError (deterministic write
+    // denial — S18 ownership, protected path) is NOT retried: the same
+    // writes would be denied again on the cheap chain.
+    const failedIdx = wroteAnyByPart.map((w, i) => (w || writeErrorByPart[i] ? -1 : i)).filter((i) => i >= 0);
     if (failedIdx.length && !opts.isCancelled?.()) {
       // Element type carries `| undefined`: the spare list may be
       // shorter than failedIdx (pool short, or a test passing fewer
@@ -1049,14 +1327,36 @@ export async function runParallelCoders(opts: {
           status: 'running',
         });
       }
+      // H13: on a TRUNCATED first attempt the retry asks for the MISSING
+      // files only (or one file) — re-asking for the whole part at the
+      // same cap truncates deterministically again. The retry part is
+      // the missing subset; its token cap scales to that subset.
+      const retryFilesByPart = new Map<number, string[]>();
+      // L36: retry start times — a rejected retry carries no timing, so
+      // the real duration needs its own record (not a hardcoded 0.1s).
+      const retryStartedAt: number[] = [];
       const retrySettled = await Promise.allSettled(
         failedIdx.map(async (i, p) => {
           const s = Date.now();
+          retryStartedAt[p] = s;
           const spare = spareKeys[p];
-          const hint = lastTextByPart[i] !== null
-            ? diagnoseCoderOutput(lastTextByPart[i] ?? '', parts[i].files).hint
-            : 'coder call failed';
-          const userPrompt = coderRetryPrompt(opts.task, partArchitectures[i], i, n, parts[i], hint);
+          const firstText = lastTextByPart[i];
+          const diagnosis = firstText !== null ? diagnoseCoderOutput(firstText, parts[i].files) : null;
+          const missing = parts[i].files.filter((f) => !writtenSet.has(f));
+          // Truncation is deterministic at the same cap for the whole
+          // part, so the retry asks for ONE missing file only — 8000
+          // tokens is ample for a single file, and the rest fall to the
+          // main agent exactly like a partial success.
+          const retryFiles = diagnosis?.kind === 'truncated' && missing.length > 0
+            ? missing.slice(0, 1)
+            : parts[i].files;
+          retryFilesByPart.set(i, retryFiles);
+          const retryPart: BuildPart = {
+            title: retryFiles.length === parts[i].files.length ? parts[i].title : `${parts[i].title} (missing: ${retryFiles.join(', ')})`,
+            files: retryFiles,
+          };
+          const hint = diagnosis ? diagnosis.hint : 'coder call failed';
+          const userPrompt = coderRetryPrompt(opts.task, partArchitectures[i], i, n, retryPart, hint);
           const { text, model, usage } = await coderFn({
             system: CODER_SYSTEM,
             user: userPrompt,
@@ -1064,7 +1364,7 @@ export async function runParallelCoders(opts: {
             pinKeyId: spare?.id,
             pinKeyFingerprint: spare ? keyFingerprint(spare.key) : undefined,
             leaseHolder,
-            maxTokens: PARALLEL_CODER_MAX_TOKENS,
+            maxTokens: parallelCoderMaxTokensForPart(retryFiles.length),
             timeoutMs: PARALLEL_CODER_TIMEOUT_MS,
           });
           return { text, model, usage, userPrompt, startedAt: s, endedAt: Date.now() };
@@ -1106,7 +1406,8 @@ export async function runParallelCoders(opts: {
             ...prev,
             retried: true,
             status: 'failed',
-            failureReason: `retry failed: ${reasonMsg.slice(0, 200)}`,
+            // M28: keep the first attempt's reason alongside the retry's.
+            failureReason: prev.failureReason ? `first attempt: ${prev.failureReason}; retry failed: ${reasonMsg.slice(0, 200)}` : `retry failed: ${reasonMsg.slice(0, 200)}`,
             rawPreview: lastTextByPart[i]?.slice(0, 500) ?? '',
           };
           onAgentStep?.({
@@ -1115,18 +1416,27 @@ export async function runParallelCoders(opts: {
             label: `Parallel coder ${String(i + 1)}/${String(n)} retry failed — ${parts[i].title}`,
             detail: reasonMsg.slice(0, 120),
             status: 'error',
-            durationSec: 0.1,
+            // L36: real elapsed time, not a hardcoded 0.1s.
+            durationSec: Math.max(0.1, (Date.now() - (retryStartedAt[p] ?? Date.now())) / 1000),
           });
           continue;
         }
         const v = rs.value;
         const retryDurationMs = v.endedAt - v.startedAt;
         lastTextByPart[i] = v.text;
-        const merged = await mergePart(i, v.text, 2, retryDurationMs);
+        const merged = await mergePart(i, v.text, 2, retryDurationMs, retryFilesByPart.get(i));
         const wroteAny = merged.wroteAny;
         if (!wroteAny) {
           console.warn(`[parallel-build] coder ${String(i + 1)}/${String(n)} retry (${keys[i].id}, ${v.model}) wrote nothing — ${merged.writeError ?? diagnoseCoderOutput(v.text, parts[i].files).hint}`);
         }
+        // M28: preserve the first attempt's reason alongside the retry's;
+        // slice rawPreview from the RETRY's text; estimated is true if
+        // EITHER attempt was estimated.
+        const retryReasons = [...new Set(Object.values(merged.perFileErrors))];
+        const retryReason = retryReasons.length > 0
+          ? retryReasons.join('; ')
+          : (merged.writeError ?? diagnoseCoderOutput(v.text, parts[i].files).hint);
+        const mergedReasons = { ...(prev.perFileReasons ?? {}), ...merged.perFileErrors };
         partResults[i] = {
           ...prev,
           retried: true,
@@ -1135,9 +1445,10 @@ export async function runParallelCoders(opts: {
           endedAt: v.endedAt,
           promptTokens: prev.promptTokens + (v.usage?.prompt_tokens ?? estimateTokens(v.userPrompt)),
           completionTokens: prev.completionTokens + (v.usage?.completion_tokens ?? estimateTokens(v.text)),
-          estimated: prev.estimated && !v.usage,
+          estimated: prev.estimated || !v.usage,
           status: wroteAny ? 'done' : 'failed',
-          failureReason: wroteAny ? undefined : (merged.writeError ?? diagnoseCoderOutput(v.text, parts[i].files).hint),
+          failureReason: wroteAny ? undefined : (prev.failureReason ? `first attempt: ${prev.failureReason}; retry: ${retryReason}` : retryReason),
+          ...(Object.keys(mergedReasons).length > 0 ? { perFileReasons: mergedReasons } : {}),
           rawPreview: wroteAny ? undefined : v.text.slice(0, 500),
         };
       }
@@ -1147,8 +1458,11 @@ export async function runParallelCoders(opts: {
     // the merge, not re-read from disk) so the live preview shows the
     // site's entry point. When no part wrote index.html at all, re-deploy
     // the PREVIOUS session index.html (L1 snapshot above) for the same
-    // reason. Best-effort: the files on disk are already correct.
-    const restoreContent = indexContent ?? previousIndexContent;
+    // reason. L36: only when NO part owned index.html at all — when the
+    // owning part FAILED, the preview must not silently show the old
+    // site while the result reports failed files.
+    const indexOwned = parts.some((p) => p.files.some((f) => sessionTargetFile(f) === sessionIndexTarget));
+    const restoreContent = indexContent ?? (indexOwned ? undefined : previousIndexContent);
     if (restoreContent !== undefined && !opts.isCancelled?.()) {
       try {
         const redeployed = await deployHtmlFile(restoreContent, opts.sessionId);
@@ -1198,13 +1512,24 @@ export async function runParallelCoders(opts: {
  */
 export function sessionFileTarget(f: string, sessionId?: string | null): string {
   const safe = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+<<<<<<< HEAD
   const base = safe ? `projects/${safe}` : 'projects';
-  // A20-H2: a part file of `../x` (or an absolute path, or
-  // `projects/../../x`) used to escape the session dir — normalize and
-  // clamp anything escaping back inside the session dir (basename).
+  // A20-H2: normalize first (backslashes, leading /, . and ..) and clamp
+  // anything escaping back inside the session dir (basename) — a part
+  // file of `../x` (or an absolute path, or `projects/../../x`) used to
+  // escape the session dir.
   const cleaned = path.posix.normalize((f || '').replace(/\\/g, '/').replace(/^\/+/, ''));
   if (cleaned === '.' || cleaned === '..' || cleaned.startsWith('../') || path.posix.isAbsolute(cleaned)) {
     return `${base}/${path.posix.basename(cleaned)}`;
+  }
+  // C1: a bare `projects/<file>` (exactly two segments — the session-less
+  // path the old planner rule manufactured) is re-rooted into THIS
+  // session, never left in the global projects/ dir. A path that already
+  // names a session dir (`projects/<session>/…`, 3+ segments) is left
+  // as-is — its second segment is a session id, not a filename.
+  if (safe) {
+    const bare = /^projects\/([^/]+)$/.exec(cleaned);
+    if (bare) return `projects/${safe}/${bare[1]}`;
   }
   if (cleaned.startsWith('projects/')) {
     // Already session-scoped by the caller — keep it, unless the
@@ -1230,7 +1555,7 @@ export async function tryRunParallelBuild(opts: {
   usageLedger?: TurnUsage;
 }): Promise<ParallelBuildResult | null> {
   if (!opts.planText || hasParallelBuildRun(opts.sessionId) || opts.execCtx.parallelBuildRan) return null;
-  const parts = splitPlanIntoParts(opts.planText);
+  const parts = splitPlanIntoParts(opts.planText, PARALLEL_CODERS_MAX, opts.sessionId);
   if (!parts || parts.length < 2) return null;
   // Phase 6: one holder for the whole run — assignDistinctKeys leases
   // under it, runParallelCoders releases under it in its finally.
@@ -1241,15 +1566,22 @@ export async function tryRunParallelBuild(opts: {
     await Promise.allSettled(keys.map((k) => releaseKey(k.provider, k.key, leaseHolder)));
     return null;
   }
-  // Fewer keys than parts: trim the parts, folding dropped parts' files
-  // into the last kept part so every planned file stays covered.
-  const useParts = parts.slice(0, keys.length);
-  if (parts.length > keys.length) {
-    for (const extra of parts.slice(keys.length)) useParts[useParts.length - 1].files.push(...extra.files);
-  }
+  // Fewer keys than parts: deal the files evenly across the kept parts
+  // (H13) instead of folding dropped parts into the last one.
+  const useParts = parts.length > keys.length ? balanceParts(parts, keys.length) : parts;
+  // M31: coders get the plan's design section (not a blind 3000-char
+  // prefix) plus a one-line contract per planned file when the plan
+  // states one.
+  let architecture = opts.architecture || extractArchitecture(opts.planText);
+  const contracts = extractFileContracts(opts.planText);
+  const contractLines = parts.flatMap((p) => p.files).map((f) => {
+    const c = contracts.get(f);
+    return c ? `- ${f}: ${c}` : null;
+  }).filter((x): x is string => !!x);
+  if (contractLines.length) architecture += `\n\nPer-file contracts from the plan:\n${contractLines.join('\n')}`;
   const result = await runParallelCoders({
     task: opts.task,
-    architecture: opts.architecture || opts.planText.slice(0, 3000),
+    architecture,
     planText: opts.planText,
     parts: useParts,
     keys,

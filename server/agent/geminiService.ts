@@ -2334,7 +2334,7 @@ export async function runOmoCoordinate(
   // them at the same time on distinct keys. "PARTS: none" (single file, or
   // parts that cannot be independent) keeps the turn on the serial path.
   let planText: string | null = null;
-  const plannerUser = `Task: ${task}\n${context ? `Context: ${context}\n` : ''}${workspaceSnapshot}\n\nRespond in exactly three sections:\nARCHITECTURE: Provide a concise, concrete architectural specification (target files, components/routes, data flow, and verification criteria). Keep it under 180 words.\nFILE OPERATIONS: List the exact files to create/edit via write_to_file or replace_file_content, and exact packages/commands if needed. Keep under 160 words.\nPARTS: Split the work into 2-4 independent parts that can be built in parallel. Each part is a disjoint set of files — no file in two parts, and no part depends on another part's output. If the build is a single file or the parts cannot be independent, write "PARTS: none". Format exactly:\nPARTS:\n1. <short title> — files: <path1>, <path2>\n2. <short title> — files: <path3>`;
+  const plannerUser = `Task: ${task}\n${context ? `Context: ${context}\n` : ''}${workspaceSnapshot}\n\nRespond in exactly three sections:\nARCHITECTURE: Provide a concise, concrete architectural specification (target files, components/routes, data flow, and verification criteria). Keep it under 180 words.\nFILE OPERATIONS: List the exact files to create/edit via write_to_file or replace_file_content, and exact packages/commands if needed. Keep under 160 words.\nPARTS: Split the work into 2-4 independent parts that can be built in parallel. Each part is a disjoint set of files — no file in two parts, and no part depends on another part's output. If the build is a single file or the parts cannot be independent, write "PARTS: none". Format exactly:\nPARTS:\n1. <short title> — files: <path1>, <path2>\n2. <short title> — files: <path3>\nList files as session-relative paths (e.g. products.html, shop.js, src/components/Navbar.tsx) — never prefix them with projects/<session>/ or a bare projects/ dir.`;
   try {
     const { text, model, usage } = await chatOnce({
       system: OMO_PLANNER_SYSTEM,
@@ -2637,7 +2637,7 @@ export async function runLazyCodex(task: string, targetFiles: string[] = [], max
 }
 
 // Helper to normalize file paths safely within workspace
-function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false): { abs: string; relative: string; isProtected: boolean; isSecret: boolean; isOutside: boolean } {
+function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false, sessionId?: string | null): { abs: string; relative: string; isProtected: boolean; isSecret: boolean; isOutside: boolean } {
   const trimmed = (userPath || '').trim();
 
   // An absolute path names an exact file — resolve it AS-IS. The old code
@@ -2654,9 +2654,25 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false): { 
     let cleaned = trimmed.replace(/^[/\\]+/, '');
     if (!cleaned) cleaned = '.';
 
-    // If writing a website or project asset, route bare index.html / pages to projects/
-    if (isWebsiteTarget && (cleaned === 'index.html' || (cleaned.endsWith('.html') && !cleaned.startsWith('projects/') && !cleaned.startsWith('src/')))) {
-      cleaned = path.join('projects', cleaned);
+    // If writing a website or project asset, route bare pages/assets to
+    // projects/<session>/ — C1: the old rule routed bare *.html to the
+    // GLOBAL projects/ dir (no session), so a parallel-built shop's
+    // pages were invisible to the session preview/verify and the next
+    // session overwrote them, and modelPathWriteDenied first-use-claimed
+    // a bogus session called `index.html`. A bare `projects/<file>`
+    // (the session-less path the old planner rule manufactured) is
+    // re-rooted into this session the same way. Without a session id
+    // the legacy projects/<file> fallback stands.
+    if (isWebsiteTarget) {
+      const safe = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const sessionPrefix = safe ? `projects/${safe}` : 'projects';
+      if (cleaned === 'index.html' || (cleaned.endsWith('.html') && !cleaned.startsWith('projects/') && !cleaned.startsWith('src/'))) {
+        cleaned = path.join(sessionPrefix, cleaned);
+      } else if (/^projects\/[^/]+$/.test(cleaned)) {
+        cleaned = path.join(sessionPrefix, cleaned.slice('projects/'.length));
+      } else if (!cleaned.includes('/') && /\.(js|css|json|svg|xml|webmanifest|md)$/i.test(cleaned)) {
+        cleaned = path.join(sessionPrefix, cleaned);
+      }
     }
 
     abs = path.resolve(process.cwd(), cleaned);
@@ -3809,7 +3825,7 @@ export async function executeServerTool(
         if (!rawTarget) return { error: "TargetFile is required" };
         if (typeof code !== 'string') return { error: "CodeContent string is required" };
 
-        const { abs, relative, isProtected, isSecret } = resolveSafePath(rawTarget, true);
+        const { abs, relative, isProtected, isSecret } = resolveSafePath(rawTarget, true, execCtx?.sessionId);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         if (isSecret) return { error: `Access denied — secret file ${relative} cannot be overwritten.` };
         if (isProtected) {
