@@ -1888,13 +1888,21 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false): { 
  * key in chat). Matched against the workspace-relative path; the basename
  * rule also covers copies in subdirectories. */
 const SECRET_FILE_NAMES = new Set(['.secrets.json', '.env', '.env.local', '.env.production', '.nexus_sticky_key.json', '.server-auth-token']);
-const SECRET_REL_PATHS = new Set(['data/router-keys.json']);
+const SECRET_REL_PATHS = new Set(['data/router-keys.json', 'data/session-owners.json', 'data/jobs.json', 'data/agent-usage.json', 'data/firebase-config.enc.json', 'data/firebase-enc-key', 'data/github-oauth-states.json', 'data/deploy-services.json', 'data/nexus-store.json', 'data/key-state.json', 'data/persona.json']);
 export function isSecretRelativePath(relative: string): boolean {
   const rel = (relative || '').replace(/\\/g, '/');
   if (SECRET_REL_PATHS.has(rel)) return true;
+  // R1 C-1: the whole data/ store is off-limits to model tools — chats,
+  // memory, jobs, usage and tokens of every pairing live there, and the
+  // old list missed all of them (view_file had the same gap as the HTTP
+  // file-read route). The pairing-scoped accessors (list_chats,
+  // read_memory, ...) are the only way in. This also covers write_to_file
+  // / replace / delete / move / grep / find, which all consult this guard.
+  if (rel === 'data' || rel.startsWith('data/')) return true;
   const base = rel.split('/').pop() || '';
   if (SECRET_FILE_NAMES.has(base)) return true;
-  if (base.endsWith('.pem')) return true;
+  if (base.endsWith('.pem') || base.endsWith('.key')) return true;
+  if (base.startsWith('github-token') || base === 'github-enc-key' || base === 'firebase-enc-key') return true;
   return false;
 }
 
