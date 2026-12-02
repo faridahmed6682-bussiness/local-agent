@@ -171,9 +171,24 @@ export function withPoolFullHint(err: unknown): Error {
  * restart): the worker answers 404 'live session not found' on every
  * live endpoint for that id. The Browser tab maps this to its one-tap
  * Restore affordance instead of the wake-retry loop — a dead session
- * cannot be woken back. */
+ * cannot be woken back.
+ *
+ * S03-M1 (R1): a bare status-404 check misclassifies every other
+ * worker 404 as a dead session — a missing download id (getLiveDownload
+ * throws 404 'Download not found') showed Restore for a live tab, and
+ * a worker deploy missing a route would too. Session-gone now requires
+ * the worker's session-gone text as well as the 404. */
 export function isWorkerSessionGoneError(err: unknown): boolean {
-  return errorStatus(err) === 404;
+  if (errorStatus(err) !== 404) return false;
+  return /live session not found|session not found/i.test(errorMessage(err));
+}
+
+/** S03-M1: the download-lookup 404 ('Download not found') is a missing
+ * file, never a dead session — the route answers a plain 404 for it
+ * instead of sessionGone:true. */
+export function isDownloadNotFoundError(err: unknown): boolean {
+  if (errorStatus(err) !== 404) return false;
+  return /download not found/i.test(errorMessage(err));
 }
 
 /** POST /api/browse {task, url?} — returns the worker's summary/result text. */
@@ -500,18 +515,19 @@ async function probeLiveSessionAlive(sessionId: string): Promise<boolean> {
 }
 
 /** Make room for one more live tab for this owner: drop dead (idle-
- * timed-out) owned sessions first; return the live count afterwards. */
+ * timed-out) owned sessions first; return the live count afterwards.
+ * S03-M4 (R1): the old loop probed only until the FIRST alive session,
+ * so when the oldest owned tab was alive a dead tab further down the
+ * list kept holding its cap slot and Restore answered 429. Every owned
+ * session is now probed and every dead record dropped before refusing. */
 async function liveSessionCountFor(owner: string): Promise<number> {
   pruneLiveSessionOwners();
   const owned = [...liveSessionOwners.entries()]
     .filter(([, rec]) => rec.owner === owner)
     .sort((a, b) => a[1].createdAtMs - b[1].createdAtMs);
-  const cap = owner === 'legacy' ? LIVE_CAP_LEGACY : LIVE_CAP_OTHER;
   let count = owned.length;
-  let i = 0;
-  while (count >= cap && i < owned.length) {
-    const [id] = owned[i++];
-    if (await probeLiveSessionAlive(id)) break; // oldest is alive — cap is real
+  for (const [id] of owned) {
+    if (await probeLiveSessionAlive(id)) continue;
     liveSessionOwners.delete(id);
     count--;
   }
@@ -1051,6 +1067,14 @@ export async function adoptLiveSession(
   const liveCount = await liveSessionCountFor(owner);
   if (liveCount >= cap) {
     throw new Error(`Live browser tab limit reached (${String(cap)} open tabs for this browser) — close a tab first.`);
+  }
+  // S03-L1 (R1): adopting never verified the popup belongs to the
+  // opener — knowing another pairing's live session id was enough to
+  // steal its tab (liveSessionOwners.set overwrites the victim's owner
+  // record). The popup must appear in the opener's own popup list.
+  const popups = await listLivePopups(openerSessionId);
+  if (!popups.some((p) => p.sessionId === sessionId)) {
+    throw new Error('This popup does not belong to that live browser session.');
   }
   const status = await getLiveSessionStatus(sessionId);
   liveSessionOwners.set(sessionId, { owner, createdAtMs: Date.now() });
