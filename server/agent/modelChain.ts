@@ -184,7 +184,7 @@ export function isModelExcluded(id: string): boolean {
 // the vendor prefix before '/' (or 'freellmapi' for bare ids).
 export function providerOf(id: string): string {
   const entry = catalog.get(id);
-  if (entry && entry.providers.length > 0) return entry.providers[0] as string;
+  if (entry && entry.providers.length > 0) return entry.providers[0];
   if (id.endsWith(':free')) return 'openrouter';
   if (id === 'openai/gpt-oss-120b' || id === 'openai/gpt-oss-20b' || id === 'qwen/qwen3.8-27b') return 'groq';
   if (id.startsWith('gemini') || id.startsWith('gemma-')) return 'gemini';

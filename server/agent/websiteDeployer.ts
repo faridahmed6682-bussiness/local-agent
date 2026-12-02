@@ -904,9 +904,8 @@ export function sessionPublicPathForDir(sessionDir: string, publicPath?: string)
   const parts = path.resolve(sessionDir).split(path.sep).filter(Boolean);
   const idx = parts.lastIndexOf('projects');
   if (idx === -1) return '';
-  const session = parts[idx + 1];
-  if (session === undefined) return '/projects';
-  return `/projects/${session}`;
+  if (idx === parts.length - 1) return '/projects';
+  return `/projects/${parts[idx + 1]}`;
 }
 
 export async function generateSiteSeoFiles(
