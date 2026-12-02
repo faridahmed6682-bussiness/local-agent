@@ -120,7 +120,7 @@ export async function fetchAllowlisted(
   const doFetch: FetchImpl = fetchImpl ?? fetch;
   let current = rawUrl;
   let method = (fetchInit.method || 'GET').toUpperCase();
-  let headers = new Headers(fetchInit.headers);
+  const headers = new Headers(fetchInit.headers);
   let body = fetchInit.body;
   let hops = 0;
   for (;;) {

@@ -1,13 +1,15 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { 
   X, 
   Settings, 
   Key, 
   Flame, 
   ChevronRight,
-  Cpu
+  Cpu,
+  Lock
 } from 'lucide-react';
 import { useModalKeyboard } from '../lib/useModalKeyboard';
+import { getServerToken, pairServerToken } from '../lib/serverAuth';
 
 // Lucide deprecated its brand icons (`Github` included) with no drop-in
 // replacement, so this file keeps the same mark as a local inline SVG —
@@ -51,6 +53,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   // (Secrets/Dashboard pattern) — the card used to clip with no way to
   // reach its bottom actions on a 360x640 phone.
   const { dialogRef } = useModalKeyboard(isOpen, onClose);
+  // R3 S01 C-1/M-6: owner powers belong to a recorded owner pairing,
+  // not to "no pairing cookie". A browser that was never paired — or
+  // whose pairing was wiped by a redeploy — gets 403 on Verify/Lint/
+  // Install until it pairs once. One tap re-pairs with the stored
+  // token (no paste needed); the first pairing claims ownership, and
+  // the owner can adopt further browsers from the pairings list.
+  const [pairing, setPairing] = useState<'idle' | 'busy' | 'done' | 'failed'>('idle');
+  const repairPairing = async () => {
+    if (pairing === 'busy') return;
+    setPairing('busy');
+    try {
+      const ok = await pairServerToken(getServerToken());
+      setPairing(ok ? 'done' : 'failed');
+      if (ok) window.location.reload();
+    } catch {
+      setPairing('failed');
+    }
+  };
   if (!isOpen) return null;
 
   return (
@@ -113,6 +133,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
                 <div className="text-[11px] text-slate-400">
                   Auto-commit and push code to your GitHub repo
+                </div>
+              </div>
+            </div>
+            <ChevronRight className="w-4 h-4 text-slate-500 group-hover:text-slate-300 transition-transform group-hover:translate-x-0.5" />
+          </button>
+
+          {/* Pair this browser — R3 S01 C-1/M-6: the one-tap re-pair
+              for a browser that gets 403 on owner-only actions. */}
+          <button
+            onClick={() => { void repairPairing(); }}
+            disabled={pairing === 'busy'}
+            className="w-full p-3.5 rounded-xl bg-slate-900 hover:bg-slate-800/80 border border-slate-800 hover:border-slate-700 flex items-center justify-between transition-all group text-left cursor-pointer disabled:opacity-50"
+          >
+            <div className="flex items-center gap-3">
+              <div className="w-8 h-8 rounded-lg bg-emerald-500/20 text-emerald-400 flex items-center justify-center">
+                <Lock className="w-4 h-4" />
+              </div>
+              <div>
+                <div className="font-bold text-white group-hover:text-indigo-300 transition-colors">
+                  {pairing === 'done' ? 'Paired — reloading…' : pairing === 'failed' ? 'Pairing failed — try again' : 'Pair this browser'}
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  Claim owner access for this browser (Verify, Lint, Install) — no token paste needed
                 </div>
               </div>
             </div>

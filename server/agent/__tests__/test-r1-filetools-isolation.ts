@@ -12,8 +12,10 @@
 //   C-2  grep / glob: same secret + ownership filter (grep must never
 //        return a planted key value from a secret file; glob must never
 //        list another pairing's token file).
-//   C-3  bash / sandbox: owner-only (legacy slot); a second pairing gets
-//        an honest refusal, never a shell.
+//   C-3  bash / sandbox: owner-only (recorded owner pairing, R3 S01
+//        C-1 — the old "no pairing cookie" test let any paired caller
+//        become the owner by dropping the cookie); a second pairing
+//        gets an honest refusal, never a shell.
 //   H-2  file-write/edit/delete/move: project ownership + directory
 //        delete/move confined to projects/.
 //
@@ -94,8 +96,13 @@ await fs.writeFile(path.join(TMP_DIR, 'data', 'firebase-config.enc.json'), JSON.
 await fs.writeFile(path.join(TMP_DIR, '.secrets.json'), JSON.stringify([{ id: 'k1', provider: 'gemini', apiKey: SECRET_ONLY_KEY }]), 'utf-8');
 await fs.writeFile(path.join(TMP_DIR, 'data', 'router-keys.json'), JSON.stringify([{ id: 'rk1', provider: 'gemini', key: SECRET_ONLY_KEY }]), 'utf-8');
 
-const { isForbiddenToolFile, isToolPathReadableByOwner, isLegacyOwnerRequest, projectSessionWriteDenied } =
+const { isForbiddenToolFile, isToolPathReadableByOwner, projectSessionWriteDenied } =
   await import('../../../server.ts');
+const { isOwnerRequest } = await import('../../auth.ts');
+const { registerPairing } = await import('../pairingRegistry.ts');
+// R3 S01 C-1: the owner is a recorded owner pairing, not "no cookie".
+// Pairing A pairs first, so it claims ownership (first-pair-wins).
+registerPairing(PAIRING_A);
 const { executeServerTool, isSecretRelativePath } = await import('../geminiService.ts');
 
 const failures: string[] = [];
@@ -262,13 +269,17 @@ await check('C-2 direct file_grep never returns the planted key value', async ()
 // C-3 — bash / sandbox: owner-only. A second pairing gets no shell.
 // ---------------------------------------------------------------------------
 await check('C-3 bash/sandbox gate: pairing B is refused', () => {
-  assert.strictEqual(isLegacyOwnerRequest(fakeReq(PAIRING_B)), false);
+  assert.strictEqual(isOwnerRequest(fakeReq(PAIRING_B)), false);
 });
-await check('C-3 bash/sandbox gate: pairing A is refused (only legacy is owner)', () => {
-  assert.strictEqual(isLegacyOwnerRequest(fakeReq(PAIRING_A)), false);
+await check('C-3 bash/sandbox gate: pairing A is the owner (first-pair-wins)', () => {
+  assert.strictEqual(isOwnerRequest(fakeReq(PAIRING_A)), true);
 });
-await check('C-3 bash/sandbox gate: legacy (no cookie) is allowed', () => {
-  assert.strictEqual(isLegacyOwnerRequest(fakeReq(null)), true);
+await check('C-3 bash/sandbox gate: no cookie is NEVER the owner (R3 S01 C-1)', () => {
+  assert.strictEqual(isOwnerRequest(fakeReq(null)), false);
+});
+await check('C-3 owner pairing keeps legacy-owned reads (claims the legacy slot)', () => {
+  assert.strictEqual(isToolPathReadableByOwner('data/chats/session_legacy.json', PAIRING_A), true);
+  assert.strictEqual(isToolPathReadableByOwner('data/memory.md', PAIRING_A), true);
 });
 
 // ---------------------------------------------------------------------------

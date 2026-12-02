@@ -66,6 +66,7 @@ import { GoogleAIStudioCoderView } from './components/GoogleAIStudioCoderView';
 import { getLocalKeys, restoreServerKeysFromLocal } from './lib/secretsManager';
 import { isStopRequest } from './lib/stopRequest';
 import { STATIC_TEMPLATES, type StaticTemplate } from './lib/templates';
+import { newSessionId } from './lib/sessionId';
 import { ActionStep } from './types/secrets';
 import { 
   getAllSessions, 
@@ -643,7 +644,7 @@ export default function App() {
     const message: ChatMessage = { role, parts: [{ text: trimmed }], text: trimmed, isFinished: true };
     let sessionId = currentSessionId;
     if (!sessionId) {
-      sessionId = `session_${String(Date.now())}`;
+      sessionId = newSessionId();
       const title = generateSessionTitle(trimmed);
       setCurrentSessionId(sessionId);
       currentSessionIdRef.current = sessionId;
@@ -727,7 +728,7 @@ export default function App() {
     // Determine or create session in IndexedDB
     let sessionId = currentSessionId;
     if (!sessionId) {
-      sessionId = `session_${String(Date.now())}`;
+      sessionId = newSessionId();
       const title = generateSessionTitle(textToSend);
       setCurrentSessionId(sessionId);
       setCurrentSessionTitle(title);
@@ -1040,7 +1041,7 @@ export default function App() {
 
     let sessionId = currentSessionId;
     if (!sessionId) {
-      sessionId = `session_${String(Date.now())}`;
+      sessionId = newSessionId();
       setCurrentSessionId(sessionId);
       setCurrentSessionTitle(template.title);
     }

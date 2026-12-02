@@ -16,6 +16,7 @@ import {
   Cloud
 } from 'lucide-react';
 import { getAllSessions, getSession, saveSession, deleteSession, duplicateSession, ChatSession, StoredChatMessage } from '../lib/db';
+import { newSessionId } from '../lib/sessionId';
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null;
@@ -215,7 +216,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
       }
       const src = await getSession(id);
       if (src) {
-        const copy = await duplicateSession(src, `session_${String(Date.now())}`);
+        const copy = await duplicateSession(src, newSessionId());
         loadSessions();
         onSelectSession(copy.id);
         onClose();
@@ -223,7 +224,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
     } catch {
       const src = await getSession(id);
       if (src) {
-        const copy = await duplicateSession(src, `session_${String(Date.now())}`);
+        const copy = await duplicateSession(src, newSessionId());
         loadSessions();
         onSelectSession(copy.id);
         onClose();
