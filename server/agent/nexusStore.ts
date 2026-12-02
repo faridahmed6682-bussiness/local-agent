@@ -40,6 +40,18 @@ let saveTimer: NodeJS.Timeout | null = null;
  * ingest can never grow the file without bound. */
 const MAX_VECTOR_ENTRIES = 200;
 
+/** R2 MEMORY F7: enforce the 200-entry vector-store cap IN MEMORY, at
+ * the point entries are added — the old code enforced it only on disk
+ * load and on save, so repeated searches pushed stale `rag:*` entries
+ * past the cap until the next save/restart. Callers push onto
+ * store.vectorStore directly, so this is the single enforcement point
+ * they call right after a push loop. Keeps the newest entries. */
+export function enforceVectorStoreCap(store: NexusStoreShape): void {
+  if (store.vectorStore.length > MAX_VECTOR_ENTRIES) {
+    store.vectorStore = store.vectorStore.slice(-MAX_VECTOR_ENTRIES);
+  }
+}
+
 /** D13: drop expired Desh API cache entries. Returns true when anything
  * was pruned. Runs on load and on the periodic sweep in
  * startNexusScheduler below. */

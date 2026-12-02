@@ -17,7 +17,7 @@ import { translateLivePage, normalizeTranslateLang, TRANSLATE_TARGET_LANGS } fro
 import { searchWeb, formatSearchResults } from './webSearch.ts';
 import { chatOnce, codingChain } from './llmClient.ts';
 import { verifyLive } from './modelChain.ts';
-import { loadStore, saveStoreSoon, newId, startNexusScheduler, onReminder, onWatchHit, type VectorEntry, type WatchEntry } from './nexusStore.ts';
+import { loadStore, saveStoreSoon, enforceVectorStoreCap, newId, startNexusScheduler, onReminder, onWatchHit, type VectorEntry, type WatchEntry } from './nexusStore.ts';
 import * as googleApis from './googleApis.ts';
 import { startDeploy } from './deployService.ts';
 import { ownerKeyForPairing } from './sessionOwnership.ts';
@@ -1688,6 +1688,8 @@ async function execVectorStore(args: ToolArgs): Promise<ToolResult> {
     const entry: VectorEntry = { id, text, embedding, metadata: {} };
     if (idx >= 0) store.vectorStore[idx] = entry;
     else store.vectorStore.push(entry);
+    // R2 MEMORY F7: enforce the 200 cap in memory at the push site.
+    enforceVectorStoreCap(store);
     saveStoreSoon();
     return { success: true, message: `Stored "${id}" (${idx >= 0 ? 'replaced' : 'new'}). Store size: ${String(store.vectorStore.length)}.` };
   }
@@ -1696,12 +1698,19 @@ async function execVectorStore(args: ToolArgs): Promise<ToolResult> {
     if (!query) return { error: 'vector_store search needs a query.' };
     // Rebuild from local_rag passages first (Nexus-ai6 behaviour).
     const passages = await collectRagPassages();
+    // R2 MEMORY F7: the old loop ran store.vectorStore.some() — an
+    // O(n) scan — per passage (O(n²) per search) and never re-enforced
+    // the 200 cap in memory, so stale rag:* entries accumulated until
+    // the next save/restart. One Set lookup per passage, then cap.
+    const seenIds = new Set(store.vectorStore.map((e) => e.id));
     for (const [i, p] of passages.entries()) {
       const id = `rag:${String(i)}`;
-      if (!store.vectorStore.some((e) => e.id === id)) {
+      if (!seenIds.has(id)) {
+        seenIds.add(id);
         store.vectorStore.push({ id, text: p.text, embedding: hashEmbed(p.text), metadata: { source: p.source } });
       }
     }
+    enforceVectorStoreCap(store);
     saveStoreSoon();
     if (!store.vectorStore.length) return { success: true, message: 'Vector store is empty.' };
     const hits = await vectorSearch(query, Math.min(Math.max(Number(args.topK) || 5, 1), 10));

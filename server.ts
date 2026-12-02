@@ -488,7 +488,21 @@ async function startServer() {
     }
     next();
   });
-  app.use(express.json({ limit: '50mb' }));
+
+  // R2 MEMORY F5: the file-write route is the ONE route that
+  // legitimately takes a large JSON body (a whole file's content on a
+  // hand edit — up to a few MB). It gets its own 10 MB parser,
+  // registered before the global one; body-parser skips the second
+  // parse once req._body is set.
+  app.post('/api/tools/file-write', express.json({ limit: '10mb' }));
+  // R2 MEMORY F5: the old global limit was 50 MB — one oversized
+  // body allocated a 50 MB string plus a parsed object graph (~2–3×
+  // the JSON size) transiently, ~100–150 MB against ~174 MB of
+  // headroom. 2 MB covers every other legitimate payload found:
+  // chat imageBase64 (the client downscales attachments to ≤1024 px
+  // JPEG 0.85, typically 100–400 KB, worst case ~1 MB), live-tab
+  // upload base64 (500 KB cap), cookie import text (200 KB cap).
+  app.use(express.json({ limit: '2mb' }));
 
   // SERVER LOCK (CRITICAL bug fix): every /api/* call needs the per-install
   // token (Bearer header or the paired cookie), except /api/health and the

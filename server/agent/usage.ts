@@ -170,8 +170,33 @@ const sessionTurns = new Map<string, UsageTotals[]>();
 // apart from a stale record left by an earlier turn in the same session.
 const lastTurnStartedAt = new Map<string, number>();
 
+/** R2 MEMORY F6: the per-session lists were capped at 20 turns, but
+ * the NUMBER of sessions was never capped — a session id that never
+ * returns keeps its entry forever. Bound the maps: at most 200
+ * sessions; when a new session arrives over the cap, the session
+ * whose last turn started longest ago is evicted (with its
+ * lastTurnStartedAt entry, so the two maps never drift apart). */
+export const USAGE_MAX_SESSIONS = 200;
+
+/** Session count, for tests / the Usage tab. */
+export function usageSessionCount(): number {
+  return sessionTurns.size;
+}
+
 export function recordTurnUsage(sessionId: string, totals: UsageTotals, startedAt?: number): void {
   if (!sessionId) return;
+  if (!sessionTurns.has(sessionId) && sessionTurns.size >= USAGE_MAX_SESSIONS) {
+    let oldestId: string | null = null;
+    let oldestAt = Infinity;
+    for (const [id, at] of lastTurnStartedAt) {
+      if (at < oldestAt) { oldestAt = at; oldestId = id; }
+    }
+    const victim = oldestId ?? sessionTurns.keys().next().value;
+    if (victim) {
+      sessionTurns.delete(victim);
+      lastTurnStartedAt.delete(victim);
+    }
+  }
   const list = sessionTurns.get(sessionId) || [];
   list.push(totals);
   if (list.length > 20) list.splice(0, list.length - 20);
