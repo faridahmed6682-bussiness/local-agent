@@ -76,6 +76,11 @@ export function splitTranslateChunks(text: string, maxChars = MAX_TRANSLATE_CHUN
   return chunks;
 }
 
+/** Overall translate timeout (A20 M47): up to 3 sequential chatOnce
+ * calls at 60 s each meant ~3 min with no overall bound. 90 s total;
+ * per-chunk calls are capped at the time still remaining. */
+export const MAX_TRANSLATE_OVERALL_TIMEOUT_MS = 90_000;
+
 export interface LiveTranslation {
   translatedText: string;
   targetLang: string;
@@ -86,12 +91,20 @@ export interface LiveTranslation {
   /** Chunks the model answered empty and were skipped (S03-L5, R2) —
    * the returned text is missing those passages, not garbled. */
   skippedEmptyChunks: number;
+  /** Chunks that failed outright (model error / timeout, A20 M47) —
+   * their passages are missing, but the chunks that DID translate are
+   * still returned instead of failing the whole translation. */
+  failedChunks: number;
 }
 
 /** Translate page text with the free model. Throws when the text is
  * empty or no model answers — callers surface that plainly instead
  * of returning a half-translated page. */
-export async function translateText(text: string, targetLangCode: unknown): Promise<LiveTranslation> {
+export async function translateText(
+  text: string,
+  targetLangCode: unknown,
+  opts?: { overallTimeoutMs?: number },
+): Promise<LiveTranslation> {
   const targetLang = normalizeTranslateLang(targetLangCode);
   const targetName = TRANSLATE_TARGET_LANGS[targetLang] || 'Bengali';
   const source = (text || '').trim();
@@ -102,14 +115,31 @@ export async function translateText(text: string, targetLangCode: unknown): Prom
   const chain = cheapChain();
   const out: string[] = [];
   let skippedEmptyChunks = 0;
+  let failedChunks = 0;
+  // A20 M47: overall deadline across all chunks (default ~90 s).
+  const deadlineMs = Date.now() + Math.max(1000, opts?.overallTimeoutMs ?? MAX_TRANSLATE_OVERALL_TIMEOUT_MS);
   for (const chunk of chunks) {
-    const { text: translated } = await chatOnce({
-      system: `You are a translator. Translate the following web-page text into ${targetName}. Output ONLY the translation — no introduction, no explanation, no commentary, no quotation marks around it. Keep the same line breaks and structure. Leave URLs, numbers, and proper names as they are unless they have a natural ${targetName} translation.`,
-      user: chunk,
-      chain,
-      maxTokens: 4000,
-      timeoutMs: 60000,
-    });
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      failedChunks += 1;
+      continue;
+    }
+    let translated = '';
+    try {
+      const result = await chatOnce({
+        system: `You are a translator. Translate the following web-page text into ${targetName}. Output ONLY the translation — no introduction, no explanation, no commentary, no quotation marks around it. Keep the same line breaks and structure. Leave URLs, numbers, and proper names as they are unless they have a natural ${targetName} translation.`,
+        user: chunk,
+        chain,
+        maxTokens: 4000,
+        timeoutMs: Math.min(60000, remainingMs),
+      });
+      translated = result.text;
+    } catch {
+      // A20 M47: a failed chunk no longer fails the whole translation
+      // — keep the chunks that translated and count the failed one.
+      failedChunks += 1;
+      continue;
+    }
     const piece = (translated || '').trim();
     // S03-L5 (R2): one empty chunk used to discard the whole
     // translation — skip the empty chunk and keep the rest instead.
@@ -130,6 +160,7 @@ export async function translateText(text: string, targetLangCode: unknown): Prom
     chunks: chunks.length,
     truncated,
     skippedEmptyChunks,
+    failedChunks,
   };
 }
 
