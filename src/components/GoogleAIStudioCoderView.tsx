@@ -299,8 +299,12 @@ interface GoogleAIStudioCoderViewProps {
   liveCallActive?: boolean;
   onLiveCallActiveChange?: (active: boolean) => void;
   liveCallControlRef?: { current: VoiceCallControl | null };
-  onLiveCallUserTurn?: (text: string) => void;
-  onLiveCallAssistantTurn?: (text: string) => void;
+  /** R1 voice C1: the active chat session — threaded into the VoiceCall
+      so the call records into the open chat (audit A20 H34), not the
+      shared default conversation. */
+  liveCallConversationId?: string;
+  onLiveCallUserTurn?: (text: string, turnId?: string) => void;
+  onLiveCallAssistantTurn?: (text: string, turnId?: string) => void;
   liveCallDisabled?: boolean;
   // A background job running under this session (Jobs panel / queue_job).
   // The chat turn's isLoading is false while a job runs, so the Send
@@ -415,6 +419,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   liveCallActive = false,
   onLiveCallActiveChange,
   liveCallControlRef,
+  liveCallConversationId,
   onLiveCallUserTurn,
   onLiveCallAssistantTurn,
   liveCallDisabled = false,
@@ -1980,8 +1985,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     {liveCallMode ? (
                       <VoiceCall
                         disabled={liveCallDisabled}
-                        onUserTurn={(text) => { onLiveCallUserTurn?.(text); }}
-                        onAssistantTurn={(text) => { onLiveCallAssistantTurn?.(text); }}
+                        conversationId={liveCallConversationId}
+                        onUserTurn={(text, turnId) => { onLiveCallUserTurn?.(text, turnId); }}
+                        onAssistantTurn={(text, turnId) => { onLiveCallAssistantTurn?.(text, turnId); }}
                         onActiveChange={(active) => { onLiveCallActiveChange?.(active); }}
                         onRequestPushToTalk={() => { onLiveCallModeChange?.(false); }}
                         controlRef={liveCallControlRef}

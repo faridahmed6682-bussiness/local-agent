@@ -305,7 +305,9 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
   if (Date.now() >= deadline && !lastError) {
     throw new TtsUpstreamError(502, 'Gemini TTS timed out (30 s failover deadline).');
   }
-  if (lastError && lastError.status === 429) throw lastError;
+  // R1 voice L8: the retired-model signal wins over the 429 — when the
+  // primary model 404s (retired) and the fallback ends in 429, the
+  // caller must learn the model is gone, not just that keys are limited.
   // C4: distinct "voice model retired" error — a 404 means the model is
   // gone, not that the keys are bad; say so instead of blaming the keys.
   if (retiredModels.length > 0) {
@@ -314,6 +316,7 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
       `Gemini TTS voice model retired (HTTP 404): ${retiredModels.join(', ')} — the configured voice model is no longer available; update TTS_MODELS in server/agent/voiceTts.ts.`,
     );
   }
+  if (lastError && lastError.status === 429) throw lastError;
   throw new TtsUpstreamError(
     502,
     lastError?.message || 'Gemini TTS failed on every configured key.',
@@ -376,6 +379,11 @@ export async function handleVoiceSpeak(
     }
     const conversationId = asOptionalString(body, 'conversationId');
     const userText = asOptionalString(body, 'userText');
+    // R1 voice L7: a chunked client reply sends the FULL reply text for
+    // the memory record (the spoken `text` is only one chunk) — the
+    // record stays one entry with the whole reply, never one per chunk
+    // and never just the first chunk.
+    const recordText = asOptionalString(body, 'recordText');
 
     const result = await speakText(text, { voice });
     // Voice turn in per-chat memory (best-effort, never blocks the audio):
@@ -395,7 +403,7 @@ export async function handleVoiceSpeak(
             recordChatTurn(id, turn, { ownerKey: owner }));
         void record(bound, {
           userText,
-          assistantText: text,
+          assistantText: recordText ?? text,
         }, ownerKey).catch(() => undefined);
       }
     }

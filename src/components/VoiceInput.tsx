@@ -5,9 +5,15 @@
 // through POST /api/voice/speak (see voiceTtsPlayer.ts): the mic button
 // gains a speaking state (tap to stop playback) and a mute toggle for
 // auto-played replies. STT behaviour is otherwise unchanged.
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { Mic, Loader2, Square, Volume2, VolumeX } from 'lucide-react';
 import { ensureAudioContext } from './voiceTtsPlayer';
+
+/** R1 voice M3: client-side deadline for the transcribe fetch — the
+ * server caps its Groq failover at the same 30 s, so the UI must not
+ * sit in "transcribing" longer than that for a reply that will never
+ * come. */
+export const TRANSCRIBE_FETCH_TIMEOUT_MS = 30_000;
 
 interface VoiceInputProps {
   onTranscript: (text: string) => void;
@@ -105,6 +111,23 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
     } catch { /* recorder may already be stopped */ }
   };
 
+  // R1 voice L6: unmount mid-recording must not leave the mic hot.
+  // stopAll() ends recognition/recording; the recorder's stream tracks
+  // are stopped directly (recorder.onstop also stops them, but it is
+  // detached here so an unmount never fires a post-unmount transcribe).
+  // Contrast VoiceCall.tsx, which already ends the call on unmount.
+  useEffect(() => {
+    return () => {
+      const recorder = recorderRef.current;
+      if (recorder) recorder.onstop = null;
+      stopAll();
+      try {
+        recorder?.stream.getTracks().forEach((t) => { t.stop(); });
+      } catch { /* stream already stopped */ }
+    };
+    // stopAll is stable by construction (refs + setState only).
+  }, []);
+
   const transcribeBlob = async (blob: Blob) => {
     setState('transcribing');
     try {
@@ -112,6 +135,9 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
         method: 'POST',
         headers: { 'Content-Type': blob.type || 'audio/webm' },
         body: blob,
+        // R1 voice M3: the fetch never outlives the server's 30 s
+        // failover deadline.
+        signal: AbortSignal.timeout(TRANSCRIBE_FETCH_TIMEOUT_MS),
       });
       const data: unknown = await res.json();
       if (!res.ok) throw new Error((isRecord(data) ? asString(data.error) : undefined) || 'Transcription failed');
@@ -120,7 +146,13 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
       else setError('No speech detected.');
       setState(text ? 'idle' : 'error');
     } catch (e: unknown) {
-      setError(errorMessage(e));
+      // R1 voice M3: an aborted fetch is a timeout, not a generic
+      // failure — say so plainly instead of showing the DOMException.
+      if (e instanceof Error && e.name === 'AbortError') {
+        setError('Transcription timed out — try again.');
+      } else {
+        setError(errorMessage(e));
+      }
       setState('error');
     }
   };
