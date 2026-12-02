@@ -224,6 +224,9 @@ const BOOT_TOKEN = 'r4-memory-test-token';
 const BOOT_PORT = 18200 + Math.floor(Math.random() * 700);
 
 await check('F-02 live POST /api/memory over 512 KB is rejected with 413, small POST succeeds', async () => {
+  // The server refuses to start without a built frontend in its cwd.
+  await fs.mkdir(path.join(TMP_DIR, 'dist'), { recursive: true });
+  await fs.writeFile(path.join(TMP_DIR, 'dist', 'index.html'), '<!doctype html><title>stub</title>\n', 'utf-8');
   const tsxCli = path.join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'cli.mjs');
   const child: ChildProcess = spawn(process.execPath, [tsxCli, path.join(REPO_ROOT, 'server.ts')], {
     cwd: TMP_DIR,
@@ -371,7 +374,7 @@ await check('F-05 one pairing is capped at 4 daemons while another pairing can s
   const pairB = 'r4-pair-b';
   try {
     const acceptedA: string[] = [];
-    let refusedA: unknown = null;
+    let refusedA: Record<string, unknown> | null = null;
     for (let i = 0; i < BACKGROUND_TASK_MAX_RUNNING_PER_PAIRING + 1; i++) {
       const res = (await executeServerTool(
         'run_command',

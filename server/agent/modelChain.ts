@@ -378,20 +378,46 @@ function getUsage(id: string): ModelUsage {
   // otherwise it lands in the 'unknown' bucket (see
   // resolveUncataloguedModelKey). The map itself is capped at
   // MODEL_USAGE_MAX_ENTRIES with oldest-first eviction, so a junk-id
-  // flood can never grow it without bound.
+  // flood can never grow it without bound. Eviction prefers
+  // uncatalogued (junk) entries, then the 'unknown' bucket, and only
+  // as a last resort a catalog entry — a junk flood must never push
+  // live models (and their 404 parks / cooldowns) out of the map.
   const key = resolveUncataloguedModelKey(id, (candidate) => catalog.has(candidate), usage.keys());
   const u = usage.get(key);
   const day = todayKey();
   if (!u || u.dayKey !== day) {
     const fresh: ModelUsage = { dayKey: day, dayCount: 0, minuteStamps: [], cooldownUntil: 0, dead: false };
     if (!usage.has(key) && usage.size >= MODEL_USAGE_MAX_ENTRIES) {
-      const oldest = usage.keys().next().value;
-      if (oldest !== undefined && oldest !== key) usage.delete(oldest);
+      let victim: string | undefined;
+      for (const k of usage.keys()) {
+        if (k !== key && !catalog.has(k) && k !== MODEL_USAGE_UNKNOWN_BUCKET) { victim = k; break; }
+      }
+      if (victim === undefined) {
+        for (const k of usage.keys()) {
+          if (k !== key && k === MODEL_USAGE_UNKNOWN_BUCKET) { victim = k; break; }
+        }
+      }
+      if (victim === undefined) {
+        const oldest = usage.keys().next().value;
+        if (oldest !== undefined && oldest !== key) victim = oldest;
+      }
+      if (victim !== undefined) usage.delete(victim);
     }
     usage.set(key, fresh);
     return fresh;
   }
   return u;
+}
+
+/** Non-creating read for status/health checks: modelChainStatus() and
+ * isHealthy() iterate the WHOLE catalog, and a creating read would
+ * churn the capped map — with a catalog larger than the cap, the loop
+ * would evict and recreate every entry (including a just-parked
+ * model's 404 park) before reading it. A missing entry reads as a
+ * fresh, healthy record without being stored. */
+function peekUsage(id: string): ModelUsage {
+  const key = resolveUncataloguedModelKey(id, (candidate) => catalog.has(candidate), usage.keys());
+  return usage.get(key) ?? { dayKey: todayKey(), dayCount: 0, minuteStamps: [], cooldownUntil: 0, dead: false };
 }
 
 function pruneMinuteStamps(u: ModelUsage, now: number): void {
@@ -777,7 +803,7 @@ export function modelChainStatus(): ModelStatusEntry[] {
   const now = Date.now();
   const out: ModelStatusEntry[] = [];
   for (const [id] of catalog) {
-    const u = getUsage(id);
+    const u = peekUsage(id);
     const inCooldown = u.cooldownUntil > now;
     const parked = u.dead && (!u.deadUntil || now < u.deadUntil);
     out.push({
@@ -895,7 +921,7 @@ export function markModelExhausted(model: string): void {
 }
 
 function isHealthy(id: string): boolean {
-  const u = getUsage(id);
+  const u = peekUsage(id);
   // An RPD park expires at midnight Pacific; after that the model is live again.
   if (u.dead && u.deadUntil && Date.now() >= u.deadUntil) {
     u.dead = false;
