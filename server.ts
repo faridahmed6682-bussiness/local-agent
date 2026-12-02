@@ -217,8 +217,8 @@ export function isLegacyOwnerRequest(req: Request): boolean {
  * Writes claim: a genuinely new session id is first-use-claimed for the
  * caller, exactly like POST /api/gemini/chat — a second pairing can
  * therefore still start its own new project, but can never touch an
- * existing session it does not own. */
-function projectSessionWriteDenied(relativePath: string, req: Request): boolean {
+ * existing session it does not own. Exported for tests. */
+export function projectSessionWriteDenied(relativePath: string, req: Request): boolean {
   const rel = (relativePath || '').replace(/\\/g, '/');
   const m = rel.match(/^projects\/([^/]+)(?:\/|$)/);
   if (!m) return false;
