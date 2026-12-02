@@ -1982,7 +1982,9 @@ function truncateClawHipMetadata(metadata: unknown): unknown {
   if (metadata === undefined) return undefined;
   let serialised: string;
   try {
-    serialised = JSON.stringify(metadata) ?? '';
+    const json = JSON.stringify(metadata);
+    if (typeof json !== 'string') return { _truncated: true, _reason: 'metadata is not JSON-serialisable' };
+    serialised = json;
   } catch {
     return { _truncated: true, _reason: 'metadata is not JSON-serialisable' };
   }

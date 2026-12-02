@@ -98,17 +98,21 @@ export function pruneSessionOwners(maxRecords: number = maxRecordsOverride ?? SE
   const withAge = ids
     .map((id) => ({
       id,
-      createdAt: owners[id]?.createdAt ?? 0,
+      createdAt: owners[id].createdAt,
       hasData: sessionHasStoredData(id),
     }))
     .sort((a, b) => a.createdAt - b.createdAt);
+  // Collect the doomed ids first, then rebuild the registry without
+  // them — `delete owners[key]` is banned by lint (no-dynamic-delete),
+  // and rebuilding keeps the save a single whole-file write.
+  const doomed = new Set<string>();
   let evicted = 0;
   const excess = ids.length - maxRecords;
   // Pass 1: records for sessions with no stored data left.
   for (const rec of withAge) {
     if (evicted >= excess) break;
     if (!rec.hasData) {
-      delete owners[rec.id];
+      doomed.add(rec.id);
       evicted++;
     }
   }
@@ -116,12 +120,19 @@ export function pruneSessionOwners(maxRecords: number = maxRecordsOverride ?? SE
   // re-created by first-use claim if it is ever needed again).
   for (const rec of withAge) {
     if (evicted >= excess) break;
-    if (owners[rec.id]) {
-      delete owners[rec.id];
+    if (!doomed.has(rec.id)) {
+      doomed.add(rec.id);
       evicted++;
     }
   }
-  if (evicted > 0) saveOwners();
+  if (evicted > 0) {
+    const kept: Record<string, OwnerRecord> = {};
+    for (const id of Object.keys(owners)) {
+      if (!doomed.has(id)) kept[id] = owners[id];
+    }
+    ownersCache = kept;
+    saveOwners();
+  }
   return evicted;
 }
 

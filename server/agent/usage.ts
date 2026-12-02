@@ -571,8 +571,8 @@ export async function agentUsageSummary(ownerKey?: string): Promise<{
     // fall back to summing their full step lists.
     if (t.byAgent) {
       for (const a of AGENT_NAMES) {
-        byAgent[a].requests += t.byAgent[a]?.requests || 0;
-        byAgent[a].tokens += t.byAgent[a]?.tokens || 0;
+        byAgent[a].requests += t.byAgent[a].requests || 0;
+        byAgent[a].tokens += t.byAgent[a].tokens || 0;
       }
       continue;
     }

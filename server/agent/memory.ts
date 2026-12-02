@@ -337,7 +337,8 @@ function trimChatToBudget(chat: StoredChat): { serialised: string; dropped: Chat
   const dropped: ChatMessage[] = [];
   let serialised = JSON.stringify(chat);
   while (Buffer.byteLength(serialised, 'utf-8') > CHAT_MAX_FILE_BYTES && chat.messages.length > 2) {
-    dropped.push(chat.messages.shift()!);
+    const droppedMsg = chat.messages.shift();
+    if (droppedMsg) dropped.push(droppedMsg);
     serialised = JSON.stringify(chat);
   }
   if (dropped.length > 0 && chat.summaryUpTo !== undefined) {

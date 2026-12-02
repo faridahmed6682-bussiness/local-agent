@@ -142,7 +142,8 @@ await check('H2 spawning past the running cap is refused and spawns no child', a
     assert.strictEqual(accepted.length, BACKGROUND_TASK_MAX_RUNNING, `expected ${String(BACKGROUND_TASK_MAX_RUNNING)} accepted, got ${String(accepted.length)}`);
     assert.strictEqual(refused.length, 4, `expected 4 refusals, got ${String(refused.length)}`);
     for (const r of refused) {
-      assert.ok(typeof (r as { error?: unknown }).error === 'string' && String((r as { error: string }).error).includes('Too many background tasks'),
+      const errText = (r as { error?: unknown }).error;
+      assert.ok(typeof errText === 'string' && errText.includes('Too many background tasks'),
         `refusal must name the cap, got: ${JSON.stringify(r)}`);
     }
     assert.strictEqual(runningBackgroundTaskCount(), BACKGROUND_TASK_MAX_RUNNING, 'running count exceeds the cap');
@@ -200,7 +201,7 @@ await check('L2 SIGTERM-ignoring daemon is reaped, keeps killed status, prunes a
     await waitFor(() => runningBackgroundTaskCount() === 0, 10000, 'SIGKILL escalation to reap the daemon');
     const task = listBackgroundTasks().find((x) => x.id === taskId);
     assert.ok(task, 'killed task record vanished before the TTL');
-    assert.strictEqual(task.status, 'killed', `status is ${String(task.status)}, expected killed`);
+    assert.strictEqual(task.status, 'killed', `status is ${task.status}, expected killed`);
     // Prunable after the TTL with NO further insert (the old code only
     // pruned on the next daemon insert).
     const before = listBackgroundTasks().length;
@@ -358,7 +359,7 @@ const {
   ROUTER_USAGE_MAX_KEYS,
 } = await import('../../router/index.ts');
 
-await check('M2 600 known model ids stay within the 500-entry cap, newest survive', async () => {
+await check('M2 600 known model ids stay within the 500-entry cap, newest survive', () => {
   const known = Array.from({ length: 600 }, (_v, i) => `model-${String(i)}`);
   setRouterKnownModelsForTests(known);
   try {
@@ -375,7 +376,7 @@ await check('M2 600 known model ids stay within the 500-entry cap, newest surviv
   }
 });
 
-await check('M2 1,000 distinct fake model ids collapse into one unknown bucket', async () => {
+await check('M2 1,000 distinct fake model ids collapse into one unknown bucket', () => {
   setRouterKnownModelsForTests(['model-a', 'model-b']);
   try {
     recordRouterUsageForTests('model-a', 10, 5);
@@ -392,7 +393,7 @@ await check('M2 1,000 distinct fake model ids collapse into one unknown bucket',
   }
 });
 
-await check('M2 per-key usage map stays within its cap', async () => {
+await check('M2 per-key usage map stays within its cap', () => {
   for (let i = 0; i < ROUTER_USAGE_MAX_KEYS + 100; i++) {
     recordRouterUsageForTests('model-a', 10, 5, `prefix-${String(i).padStart(4, '0')}`);
   }
@@ -487,7 +488,7 @@ function makeTotals(steps: number, agent: 'coder' | 'planner' = 'coder'): Return
   return usageTotals(turn);
 }
 
-await check('M4 a 30-step turn retains at most 10 steps with exact aggregates', async () => {
+await check('M4 a 30-step turn retains at most 10 steps with exact aggregates', () => {
   const totals = makeTotals(30);
   recordTurnUsage('m4-session', totals, Date.now());
   const stored = lastTurnUsage('m4-session');
@@ -721,7 +722,8 @@ function treeRssKb(rootPid: number): number {
   const queue = [rootPid];
   const seen = new Set<number>();
   while (queue.length > 0) {
-    const pid = queue.pop()!;
+    const pid = queue.pop();
+    if (pid === undefined) break;
     if (seen.has(pid)) continue;
     seen.add(pid);
     const row = byPid.get(pid);
@@ -753,16 +755,16 @@ await check('L1 100 /api/skills polls return identical bytes, tree RSS grows < 1
     childStderr += d.toString();
     if (childStderr.length > 20000) childStderr = childStderr.slice(-20000);
   });
-  let childDone = false;
+  const childDone = { done: false };
   child.on('exit', () => {
-    childDone = true;
+    childDone.done = true;
   });
   const base = `http://127.0.0.1:${String(BOOT_PORT)}`;
   const auth = { Authorization: `Bearer ${BOOT_TOKEN}` };
   try {
     const deadline = Date.now() + 120_000;
     for (;;) {
-      if (childDone) throw new Error(`server exited during boot. stderr tail:\n${childStderr.slice(-3000)}`);
+      if (childDone.done) throw new Error(`server exited during boot. stderr tail:\n${childStderr.slice(-3000)}`);
       try {
         const r = await fetch(`${base}/api/health`);
         if (r.ok) break;
@@ -771,7 +773,9 @@ await check('L1 100 /api/skills polls return identical bytes, tree RSS grows < 1
       await sleep(500);
     }
     await sleep(2000); // let boot settle before the baseline reading
-    const rssBeforeKb = treeRssKb(child.pid!);
+    const childPid = child.pid;
+    assert.ok(childPid !== undefined, 'server child has no pid');
+    const rssBeforeKb = treeRssKb(childPid);
     assert.ok(rssBeforeKb > 0, 'could not read server tree RSS');
     const bodies: string[] = [];
     for (let i = 0; i < 100; i++) {
@@ -782,11 +786,13 @@ await check('L1 100 /api/skills polls return identical bytes, tree RSS grows < 1
     for (let i = 1; i < bodies.length; i++) {
       assert.strictEqual(bodies[i], bodies[0], `/api/skills poll ${String(i)} differs from poll 0 — the payload is not cached`);
     }
-    const first = JSON.parse(bodies[0]!) as { skills?: unknown[]; tools?: unknown[] };
+    const firstBody = bodies.at(0);
+    assert.ok(firstBody !== undefined, 'no /api/skills response body');
+    const first = JSON.parse(firstBody) as { skills?: unknown[]; tools?: unknown[] };
     assert.ok(Array.isArray(first.skills) && first.skills.length > 600, `skills list has ${String(first.skills?.length ?? 0)} entries`);
     assert.ok(Array.isArray(first.tools) && first.tools.length > 100, `tools list has ${String(first.tools?.length ?? 0)} entries`);
     await sleep(3000); // let any lazy GC settle before the after reading
-    const rssAfterKb = treeRssKb(child.pid!);
+    const rssAfterKb = treeRssKb(childPid);
     const growthKb = rssAfterKb - rssBeforeKb;
     assert.ok(
       growthKb < 15 * 1024,
