@@ -180,7 +180,14 @@ class WsAdapter implements LiveSocket {
       this.onopen?.(ev as Event);
     });
     this.ws.on('message', (d: WebSocket.RawData) => {
-      const data = typeof d === 'string' ? d : Buffer.isBuffer(d) ? d.toString('utf-8') : Buffer.from(d).toString('utf-8');
+      const data =
+        typeof d === 'string'
+          ? d
+          : Buffer.isBuffer(d)
+            ? d.toString('utf-8')
+            : Array.isArray(d)
+              ? Buffer.concat(d).toString('utf-8')
+              : Buffer.from(d).toString('utf-8');
       this.onmessage?.({ data } as unknown as MessageEvent);
     });
     this.ws.on('error', (ev: unknown) => {
@@ -292,7 +299,9 @@ async function main(): Promise<void> {
         audio,
         socketFactory: (url: string) => {
           socketUrls.push(url);
-          return new WsAdapter(url) as unknown as WebSocket;
+          // The ws client is a real WebSocket on the wire; the DOM
+          // WebSocket type is what the client expects.
+          return new WsAdapter(url) as unknown as globalThis.WebSocket;
         },
         origin: t.url,
         conversationId: 'chat-e2e',
