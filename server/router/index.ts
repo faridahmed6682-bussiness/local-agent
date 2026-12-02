@@ -89,6 +89,10 @@ interface KeyUsage { requests: number; lastUsedAt: number; }
 export const ROUTER_USAGE_MAX_MODELS = 500;
 export const ROUTER_USAGE_MAX_KEYS = 500;
 const usageByModel = new Map<string, ModelUsage>();
+/** R4 S04 M-2: ids admitted to usageByModel while uncatalogued
+ * (at most MODEL_USAGE_MAX_UNCATALOGUED) — the visibility budget.
+ * Shared helper: resolveUncataloguedModelKey in modelChain. */
+const uncataloguedUsageKeys = new Set<string>();
 const usageByKey = new Map<string, KeyUsage>();
 let usageLoaded = false;
 
@@ -202,7 +206,7 @@ export function routerKnownModelsSetForTests(): Set<string> {
  * modelChain usage map, so the two maps agree. `known` is the live
  * catalog set, or the test override when set. */
 function normaliseUsageModel(model: string, known: Set<string>): string {
-  return resolveUncataloguedModelKey(model, (id) => known.has(id), usageByModel.keys());
+  return resolveUncataloguedModelKey(model, (id) => known.has(id), uncataloguedUsageKeys);
 }
 
 function recordUsage(model: string, promptTokens: number, completionTokens: number, keyPrefix?: string): void {
@@ -216,7 +220,10 @@ function recordUsage(model: string, promptTokens: number, completionTokens: numb
   cur.completionTokens += completionTokens;
   if (!usageByModel.has(key) && usageByModel.size >= ROUTER_USAGE_MAX_MODELS) {
     const oldest = usageByModel.keys().next().value;
-    if (oldest !== undefined && oldest !== key) usageByModel.delete(oldest);
+    if (oldest !== undefined && oldest !== key) {
+      usageByModel.delete(oldest);
+      uncataloguedUsageKeys.delete(oldest);
+    }
   }
   usageByModel.set(key, cur);
   if (keyPrefix) {
