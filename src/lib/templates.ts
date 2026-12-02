@@ -123,8 +123,8 @@ footer{background:#0f172a;color:#94a3b8;text-align:center;padding:28px;font-size
 </div></div></section>
 <section id="contact"><div class="wrap"><div class="cta-band">
 <h2 style="color:#fff">আজই অর্ডার করুন</h2>
-<p style="opacity:.85">ফোন: ০১৭০০-০০০০০০ • হোয়াটসঅ্যাপেও অর্ডার করা যায়</p>
-<a href="tel:01700000000">এখনই কল করুন</a>
+<p style="opacity:.85">ক্যাশ অন ডেলিভারি সুবিধা — পছন্দের প্যাকেজ বেছে নিন</p>
+<a href="#plans">প্যাকেজ দেখুন</a>
 </div></div></section>
 <footer>© ২০২৬ সহজ বাজার • রংপুর, বাংলাদেশ</footer>
 </body>
@@ -275,7 +275,7 @@ footer{background:#292524;color:#d6d3d1;text-align:center;padding:22px;font-size
 <button onclick="filterMenu('drink',this)">পানীয় ও মিষ্টি</button>
 </div>
 <div class="menu" id="menu"></div>
-<div class="order-box"><h2>অর্ডার করতে কল করুন</h2><p>হোম ডেলিভারি: রংপুর শহরে ৳৩০ • ৳৫০০+ অর্ডারে ফ্রি</p><a href="tel:01700000000">📞 ০১৭০০-০০০০০০</a></div>
+<div class="order-box"><h2>হোম ডেলিভারি</h2><p>রংপুর শহরে ৳৩০ • ৳৫০০+ অর্ডারে ফ্রি</p></div>
 <div class="info">
 <div>📍 <b>ঠিকানা</b><br>জাহাজ কোম্পানি মোড়, রংপুর</div>
 <div>🕙 <b>খোলা থাকে</b><br>প্রতিদিন সকাল ১০টা — রাত ১১টা</div>
@@ -383,7 +383,7 @@ footer{background:#881337;color:#fbcfe8;text-align:center;padding:22px;font-size
 <label>পছন্দের তারিখ</label><input type="date" required>
 <button type="submit">বুকিং নিশ্চিত করুন</button>
 </form><div id="done">✅ ধন্যবাদ! আপনার বুকিংটি পেয়েছি — শীঘ্রই ফোনে নিশ্চিত করা হবে।</div></div>
-<p class="hours">🕙 খোলা থাকে: প্রতিদিন সকাল ১০টা — রাত ৮টা (শুক্রবার বন্ধ)<br>📍 জাহাজ কোম্পানি মোড়, রংপুর • 📞 ০১৭০০-০০০০০০</p>
+<p class="hours">🕙 খোলা থাকে: প্রতিদিন সকাল ১০টা — রাত ৮টা (শুক্রবার বন্ধ)<br>📍 জাহাজ কোম্পানি মোড়, রংপুর</p>
 </div>
 <footer>© ২০২৬ রূপসী বিউটি পার্লার • রংপুর</footer>
 <script>
@@ -481,7 +481,7 @@ footer{background:#1e3a8a;color:#bfdbfe;text-align:center;padding:22px;font-size
 <button type="submit">ভর্তির আবেদন জমা দিন</button>
 </form><div id="done">✅ ধন্যবাদ! আপনার আবেদনটি পেয়েছি — ভর্তির বিষয়ে শীঘ্রই ফোন করা হবে।</div></div>
 </div>
-<footer>© ২০২৬ আলো কোচিং সেন্টার • রংপুর • ফোন: ০১৭০০-০০০০০০</footer>
+<footer>© ২০২৬ আলো কোচিং সেন্টার • রংপুর</footer>
 <script>
 function admitNow(e){e.preventDefault();document.getElementById('done').style.display='block';e.target.reset();return false;}
 </script>
@@ -545,11 +545,11 @@ footer{background:#134e4a;color:#99f6e4;text-align:center;padding:22px;font-size
 </table>
 <div class="grid">
 <div class="card"><h3>📖 কুরআন শিক্ষা</h3><p>শিশুদের জন্য প্রতিদিন বাদ ফজর ও বাদ আসর কুরআন শিক্ষার ক্লাস। ভর্তি সম্পূর্ণ ফ্রি।</p></div>
-<div class="card"><h3>🕌 ইমাম ও খতিব</h3><p><b>হাফেজ মাওলানা আব্দুল করিম</b><br>ফোন: ০১৭০০-০০০০০০</p></div>
+<div class="card"><h3>🕌 ইমাম ও খতিব</h3><p><b>হাফেজ মাওলানা আব্দুল করিম</b></p></div>
 <div class="card"><h3>💰 এ মাসের দান</h3><p class="big">৳৮৫,৪০০</p><p>লক্ষ্য: ৳২,০০,০০০ (নতুন ভবন)</p></div>
 <div class="card"><h3>📅 আসন্ন অনুষ্ঠান</h3><p>ইসলামিক আলোচনা সভা — আগামী শুক্রবার বাদ মাগরিব। সবার আমন্ত্রণ রইল।</p></div>
 </div>
-<div class="donate"><h2 style="color:#fff">মসজিদের উন্নয়নে দান করুন</h2><p>সদকায়ে জারিয়া — আপনার দানেই গড়ে উঠবে আল্লাহর ঘর।</p><a href="tel:01700000000">দান করতে কল করুন</a></div>
+<div class="donate"><h2 style="color:#fff">মসজিদের উন্নয়নে দান করুন</h2><p>সদকায়ে জারিয়া — আপনার দানেই গড়ে উঠবে আল্লাহর ঘর। দান করতে মসজিদ কমিটির সঙ্গে যোগাযোগ করুন।</p></div>
 </div>
 <footer>© ২০২৬ জামে মসজিদ কমিটি • রংপুর • সভাপতি: মোঃ আব্দুর রহিম</footer>
 </body>
@@ -599,7 +599,7 @@ p{font-size:14px}
 <div class="page">
 <h1>Mehedi Hasan</h1>
 <div class="role">Small Business Owner &amp; Web Developer</div>
-<div class="contact"><span>📍 Rangpur, Bangladesh</span><span>📞 01700-000000</span><span>✉️ hello@example.com</span><span>🌐 facebook.com/mehedihasan</span></div>
+<div class="contact"><span>📍 Rangpur, Bangladesh</span><span>✉️ hello@example.com</span><span>🌐 facebook.com/mehedihasan</span></div>
 <h2>Profile</h2>
 <p>Entrepreneur and self-taught web developer from Rangpur with 3+ years of experience running a retail shop and building websites for local businesses. I combine practical business sense with modern web skills — landing pages, online shops and PWA apps that work on any phone.</p>
 <h2>Experience</h2>
@@ -960,9 +960,7 @@ footer{opacity:.7;font-size:12px;margin-top:28px}
 <p class="sub">@mehedihasan • রংপুর, বাংলাদেশ</p>
 <p class="bio">ছোট ব্যবসায়ী ও ওয়েব ডেভেলপার 🛒 হাতে বানানো ক্রোশে, রেজার ও নিত্যপ্রয়োজনীয় পণ্য — অনলাইনে অর্ডার করুন 👇</p>
 <div class="links">
-<a class="shop" href="https://wa.me/8801700000000" target="_blank" rel="noopener"><span class="ic">🛒</span>মুনসি স্টোর — অনলাইনে অর্ডার করুন<span class="go">→</span></a>
 <a href="https://facebook.com/mehedihasan" target="_blank" rel="noopener"><span class="ic">📘</span>ফেসবুক পেজ<span class="go">→</span></a>
-<a href="https://wa.me/8801700000000" target="_blank" rel="noopener"><span class="ic">💬</span>হোয়াটসঅ্যাপে মেসেজ করুন<span class="go">→</span></a>
 <a href="https://youtube.com/@mehedihasan" target="_blank" rel="noopener"><span class="ic">▶️</span>ইউটিউব চ্যানেল<span class="go">→</span></a>
 <a href="https://instagram.com/mehedihasan" target="_blank" rel="noopener"><span class="ic">📸</span>ইনস্টাগ্রাম<span class="go">→</span></a>
 <a href="https://tiktok.com/@mehedihasan" target="_blank" rel="noopener"><span class="ic">🎵</span>টিকটক<span class="go">→</span></a>
@@ -1026,7 +1024,7 @@ footer{margin-top:28px;color:#64748b;font-size:13px}
 <button type="submit">জানিয়ে দিন 🔔</button>
 </form>
 <div id="done">✅ ধন্যবাদ! লঞ্চের দিন আপনাকেই প্রথম জানানো হবে।</div>
-<div class="social"><a href="https://facebook.com/mehedihasan">ফেসবুক</a><a href="https://wa.me/8801700000000">হোয়াটসঅ্যাপ</a><a href="mailto:hello@example.com">ইমেইল</a></div>
+<div class="social"><a href="https://facebook.com/mehedihasan">ফেসবুক</a><a href="mailto:hello@example.com">ইমেইল</a></div>
 <footer>© ২০২৬ সহজ বাজার • রংপুর, বাংলাদেশ</footer>
 </div>
 <script>

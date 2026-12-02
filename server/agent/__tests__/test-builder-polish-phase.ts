@@ -85,6 +85,15 @@ for (const [name, tpl] of [['news', news], ['gym', gym]] as const) {
   assert.ok(!tpl.html.includes('<input'), `${name} uses no inputs (no label risk)`);
 }
 
+// Fake-number cleanup (2026-12-02): EVERY starter ships without the fake
+// number — not just the new ones. Regression guard for the cleanup pass.
+for (const tpl of STATIC_TEMPLATES) {
+  for (const fake of FAKE_PHONE_PATTERNS) {
+    assert.ok(!tpl.html.includes(fake), `${tpl.id} must not contain fake phone ${fake}`);
+  }
+  assert.ok(!tpl.html.includes('০১৭০০-০০০০০০'), `${tpl.id} must not contain fake phone ০১৭০০-০০০০০০`);
+}
+
 // ---------------------------------------------------------------- (b)
 for (const [name, tpl] of [['news', news], ['gym', gym]] as const) {
   assert.deepEqual(checkSeoOfHtml(tpl.html), [], `${name} must pass SEO as-is`);
