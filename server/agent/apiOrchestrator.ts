@@ -2207,6 +2207,27 @@ export function hasPendingQuestionForOwner(ownerKey: string): boolean {
   return false;
 }
 
+/** Test hook (A20-M20): register a pending ask_question exactly as
+ * buildExecCtx's onAskQuestion does, so a test can prove cancelTurn /
+ * cancelJobTurn wakes it. Production code never calls this. */
+export function registerPendingQuestionForTest(
+  sessionId: string | undefined,
+  jobId: string | undefined,
+  ownerKey: string
+): { questionId: string; promise: Promise<{ answers: Record<string, string[]>; skipped?: boolean; notes?: string }> } {
+  const questionId = `q_test_${String(Date.now())}_${Math.random().toString(36).slice(2, 10)}`;
+  const promise = new Promise<{ answers: Record<string, string[]>; skipped?: boolean; notes?: string }>((resolve) => {
+    const timer = setTimeout(() => {
+      if (pendingQuestionResolvers.delete(questionId)) {
+        resolve({ answers: {}, skipped: true, notes: 'Timed out waiting for response.' });
+      }
+    }, 120000);
+    timer.unref();
+    pendingQuestionResolvers.set(questionId, { resolve, timer, ownerKey, sessionId, jobId });
+  });
+  return { questionId, promise };
+}
+
 function extractAndStripTextToolCalls(rawText: string): {
   calls: Array<{ name: string; args: Record<string, unknown> }>;
   cleanedText: string;
