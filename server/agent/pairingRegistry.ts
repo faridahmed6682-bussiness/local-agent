@@ -147,12 +147,13 @@ function writeRegistryFile(snapshot: PairingRegistrySnapshot): void {
  * record wins when it is at least as new as the file; a strictly
  * newer file is pushed UP to the cloud at once). Returns true when
  * the merge decision is final; false when neither side had a record
- * (retry later). Never throws. */
-export async function hydratePairingRegistryFromCloud(): Promise<boolean> {
+ * (retry later). Never throws. Returns whether the merge settled and
+ * whether a cloud record supplied the registry. */
+export async function hydratePairingRegistryFromCloud(): Promise<{ settled: boolean; fromCloud: boolean }> {
   const mirror = registryMirror;
   if (!mirror) {
     loadRegistry();
-    return true;
+    return { settled: true, fromCloud: false };
   }
   const file = readRegistryFileSnapshot();
   let cloud: { updatedAtMs: number; data: PairingRegistrySnapshot } | null = null;
@@ -164,7 +165,7 @@ export async function hydratePairingRegistryFromCloud(): Promise<boolean> {
   if (cloud && (!file || cloud.updatedAtMs >= file.mtimeMs)) {
     registryCache = cloud.data;
     writeRegistryFile(cloud.data);
-    return true;
+    return { settled: true, fromCloud: true };
   }
   if (file) {
     registryCache = file.registry;
@@ -173,10 +174,10 @@ export async function hydratePairingRegistryFromCloud(): Promise<boolean> {
     } catch {
       /* adopt on the next hydrate — the file still holds it */
     }
-    return true;
+    return { settled: true, fromCloud: false };
   }
   registryCache = {};
-  return false;
+  return { settled: false, fromCloud: false };
 }
 
 /** Make sure the registry has been hydrated from the cloud (once per
@@ -193,8 +194,8 @@ export async function ensurePairingRegistryReady(): Promise<void> {
   if (Date.now() - registryLastHydrateAttemptMs < REGISTRY_HYDRATE_RETRY_MS) return;
   registryLastHydrateAttemptMs = Date.now();
   registryHydratePromise = hydratePairingRegistryFromCloud()
-    .catch(() => false)
-    .then((settled) => {
+    .catch(() => ({ settled: false, fromCloud: false }))
+    .then(({ settled }) => {
       if (settled) registryHydrated = true;
     });
   await registryHydratePromise;

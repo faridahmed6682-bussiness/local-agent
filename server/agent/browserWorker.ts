@@ -680,14 +680,14 @@ function ensureLiveOwnersLoaded(): void {
 }
 
 /** Hydrate the map from the cloud mirror (same cloud-first merge rule
- * as the cookie claims). Returns true when the merge decision is
- * final (a cloud record or a file record existed); false when neither
- * existed, so the caller retries later instead of settling on empty
- * during a Firestore outage. Never throws. */
-export async function hydrateLiveSessionOwnersFromCloud(): Promise<boolean> {
+ * as the cookie claims). Returns whether the merge settled and whether
+ * a cloud record supplied the map; when neither side had a record the
+ * merge is unsettled, so the caller retries later instead of settling
+ * on empty during a Firestore outage. Never throws. */
+export async function hydrateLiveSessionOwnersFromCloud(): Promise<{ settled: boolean; fromCloud: boolean }> {
   const mirror = liveOwnersMirror;
   ensureLiveOwnersLoaded();
-  if (!mirror) return true;
+  if (!mirror) return { settled: true, fromCloud: false };
   const file = readLiveOwnersFileSnapshot();
   let cloud: { updatedAtMs: number; data: LiveSessionOwnersSnapshot } | null = null;
   try {
@@ -708,7 +708,7 @@ export async function hydrateLiveSessionOwnersFromCloud(): Promise<boolean> {
     liveSessionOwners.clear();
     for (const [id, rec] of Object.entries(owners)) liveSessionOwners.set(id, rec);
     writeLiveOwnersFile(owners);
-    return true;
+    return { settled: true, fromCloud: true };
   }
   if (file) {
     const owners = fresh(file.owners);
@@ -719,9 +719,9 @@ export async function hydrateLiveSessionOwnersFromCloud(): Promise<boolean> {
     } catch {
       /* adopt on the next hydrate — the file still holds it */
     }
-    return true;
+    return { settled: true, fromCloud: false };
   }
-  return false;
+  return { settled: false, fromCloud: false };
 }
 
 /** Make sure the map has been hydrated from the cloud (once per
@@ -739,8 +739,8 @@ export async function ensureLiveSessionOwnersReady(): Promise<void> {
   if (Date.now() - liveOwnersLastHydrateAttemptMs < LIVE_OWNERS_HYDRATE_RETRY_MS) return;
   liveOwnersLastHydrateAttemptMs = Date.now();
   liveOwnersHydratePromise = hydrateLiveSessionOwnersFromCloud()
-    .catch(() => false)
-    .then((settled) => {
+    .catch(() => ({ settled: false, fromCloud: false }))
+    .then(({ settled }) => {
       if (settled) liveOwnersHydrated = true;
     });
   await liveOwnersHydratePromise;
@@ -1724,16 +1724,16 @@ function readCookieClaimsFileSnapshot(): { claims: CookieStoreClaims; mtimeMs: n
  * record wins when it is at least as new as the file; a strictly
  * newer file is pushed UP to the cloud at once — a stale file never
  * silently overrides a Firestore record). No mirror / no record on
- * either side = file-only behaviour, unchanged. Returns true when the
- * merge decision is final (a cloud record or a file record existed —
- * the cache is authoritative); false when NEITHER existed, so the
- * caller retries later instead of settling on "unclaimed" during a
- * Firestore outage. Never throws. */
-export async function hydrateCookieStoreClaimsFromCloud(): Promise<boolean> {
+ * either side = file-only behaviour, unchanged. Returns whether the
+ * merge settled and whether a cloud record supplied the claims; when
+ * NEITHER existed the merge is unsettled, so the caller retries later
+ * instead of settling on "unclaimed" during a Firestore outage.
+ * Never throws. */
+export async function hydrateCookieStoreClaimsFromCloud(): Promise<{ settled: boolean; fromCloud: boolean }> {
   const mirror = cookieClaimsMirror;
   if (!mirror) {
     loadCookieStoreClaims();
-    return true;
+    return { settled: true, fromCloud: false };
   }
   const file = readCookieClaimsFileSnapshot();
   let cloud: { updatedAtMs: number; data: CookieStoreClaims } | null = null;
@@ -1745,7 +1745,7 @@ export async function hydrateCookieStoreClaimsFromCloud(): Promise<boolean> {
   if (cloud && (!file || cloud.updatedAtMs >= file.mtimeMs)) {
     cookieStoreClaimsCache = cloud.data;
     writeCookieStoreClaimsFile(cloud.data);
-    return true;
+    return { settled: true, fromCloud: true };
   }
   if (file) {
     cookieStoreClaimsCache = file.claims;
@@ -1754,10 +1754,10 @@ export async function hydrateCookieStoreClaimsFromCloud(): Promise<boolean> {
     } catch {
       /* adopt on the next hydrate — the file still holds it */
     }
-    return true;
+    return { settled: true, fromCloud: false };
   }
   cookieStoreClaimsCache = { google: null, site: null };
-  return false;
+  return { settled: false, fromCloud: false };
 }
 
 /** Make sure the claims have been hydrated from the cloud (once per
@@ -1776,8 +1776,8 @@ export async function ensureCookieStoreClaimsReady(): Promise<void> {
   if (Date.now() - cookieClaimsLastHydrateAttemptMs < COOKIE_CLAIMS_HYDRATE_RETRY_MS) return;
   cookieClaimsLastHydrateAttemptMs = Date.now();
   cookieClaimsHydratePromise = hydrateCookieStoreClaimsFromCloud()
-    .catch(() => false)
-    .then((settled) => {
+    .catch(() => ({ settled: false, fromCloud: false }))
+    .then(({ settled }) => {
       if (settled) cookieClaimsHydrated = true;
     });
   await cookieClaimsHydratePromise;
