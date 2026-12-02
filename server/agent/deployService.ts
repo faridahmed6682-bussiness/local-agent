@@ -47,6 +47,17 @@ export interface DeployJob {
 
 const jobs = new Map<string, DeployJob>();
 
+/** Test-only: how many deploy jobs are currently tracked. */
+export function deployJobsCountForTests(): number {
+  return jobs.size;
+}
+
+/** Test-only: the job id a guard key currently points at, if any
+ * (R4 F-09: an evicted job must leave no stale guard entry). */
+export function deployInFlightGuardForTests(guardKey: string): string | undefined {
+  return inFlightDeploys.get(guardKey);
+}
+
 export function getDeployJob(id: string): DeployJob | undefined {
   return jobs.get(id);
 }
@@ -376,9 +387,27 @@ async function readDeployServicesFile(): Promise<Record<string, DeployServiceRec
 
 async function writeDeployServicesFile(records: Record<string, DeployServiceRecord>): Promise<void> {
   await fs.mkdir(path.dirname(DEPLOY_SERVICES_FILE), { recursive: true });
+  // R4 MEMORY F-06: the file is capped — one record per distinct
+  // (pairing, repo, branch) ever deployed, ~200 B each, whole-file
+  // re-serialised on every save, with no eviction before this. Keep
+  // the 200 most recently updated; the Firestore path is the primary
+  // store and the file is only the outage fallback.
+  const capped = capDeployServiceRecords(records);
   const tmp = `${DEPLOY_SERVICES_FILE}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
-  await fs.writeFile(tmp, JSON.stringify(records, null, 2), 'utf-8');
+  await fs.writeFile(tmp, JSON.stringify(capped, null, 2), 'utf-8');
   await fs.rename(tmp, DEPLOY_SERVICES_FILE);
+}
+
+/** R4 F-06: keep the newest DEPLOY_SERVICES_MAX_RECORDS records by
+ * updatedAt (oldest evicted first). Pure — the input is not mutated. */
+export const DEPLOY_SERVICES_MAX_RECORDS = 200;
+export function capDeployServiceRecords(records: Record<string, DeployServiceRecord>): Record<string, DeployServiceRecord> {
+  const entries = Object.entries(records);
+  if (entries.length <= DEPLOY_SERVICES_MAX_RECORDS) return records;
+  const kept = entries
+    .sort((a, b) => a[1].updatedAtMs - b[1].updatedAtMs)
+    .slice(-DEPLOY_SERVICES_MAX_RECORDS);
+  return Object.fromEntries(kept);
 }
 
 /** R3-L1: drop keys from the local file, best-effort (never throws). A
@@ -667,6 +696,13 @@ export function startDeploy(opts: {
   while (jobs.size > 50) {
     const oldest = jobs.keys().next().value;
     if (oldest === undefined || oldest === job.id) break;
+    // R4 MEMORY F-09: an evicted job's in-flight guard entry used to
+    // keep pointing at the deleted id until a later deploy for the same
+    // project cleaned it lazily. Drop the guard now, so the next deploy
+    // for that project is not blocked by a stale pointer.
+    for (const [guard, guardJobId] of [...inFlightDeploys]) {
+      if (guardJobId === oldest) inFlightDeploys.delete(guard);
+    }
     jobs.delete(oldest);
   }
 
