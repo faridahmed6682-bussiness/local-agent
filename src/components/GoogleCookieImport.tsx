@@ -256,6 +256,17 @@ const CookieImportSection: React.FC<CookieImportSectionProps> = ({
             className="w-full bg-[#131722] border border-slate-700 rounded-lg px-3 py-2 text-[11px] text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-indigo-400 font-mono resize-y"
           />
 
+          {/* R4 S03-H1: deleting destroys the ONLY stored copy of the
+              sign-in — re-import needs the cookies.txt export again, so
+              the user must keep that file. The warning sits next to the
+              Clear button, where the destructive action happens. */}
+          {status?.stored && (
+            <p className="text-[11px] text-amber-400 flex items-start gap-1.5">
+              <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0 mt-px" />
+              <span>সতর্কতা: মুছে ফেললে সংরক্ষিত সাইন-ইন চিরতরে যাবে — আবার import করতে cookies.txt ফাইলটি লাগবে, তাই ফাইলটি রেখে দিন। মুছে ফেলার আগে ফাইলটি আছে কি না যাচাই করুন।</span>
+            </p>
+          )}
+
           <div className="flex items-center gap-2 flex-wrap">
             <button
               onClick={() => void handleImport()}
