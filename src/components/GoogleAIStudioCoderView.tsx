@@ -1145,8 +1145,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             initial={{ opacity: 0, y: -20 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -20 }}
-            {/* L77: max-w + text-center — the longest toast (~63 chars,
-                ~400px+) used to run past both viewport edges at 360px. */}
+            // L77: max-w + text-center — the longest toast (~63 chars,
+            // ~400px+) used to run past both viewport edges at 360px.
             className="fixed top-16 left-1/2 -translate-x-1/2 max-w-[calc(100vw-32px)] text-center bg-[#1c1d22] border border-emerald-500/40 text-emerald-300 px-4 py-2 rounded-full text-xs font-semibold shadow-2xl z-50 flex items-center gap-2"
           >
             <Check className="w-4 h-4 text-emerald-400 flex-shrink-0" />

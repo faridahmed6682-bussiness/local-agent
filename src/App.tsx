@@ -36,7 +36,8 @@ import {
   ImagePlus,
   LayoutDashboard,
   Volume2,
-  Phone
+  Phone,
+  ChevronRight
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { chatWithAI, KeyMetadata } from './lib/gemini';
@@ -323,6 +324,33 @@ export default function App() {
   // from here had no visible UI at all.
   const [fallbackMiniOpen, setFallbackMiniOpen] = useState(false);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
+  // L78: the fallback header's middle row (Settings/Logs/Preview/PWA/
+  // GitHub/Deploy/Firebase) scrolls horizontally with its scrollbar
+  // hidden — same defect R2 L-A fixed in the browser toolbar with a
+  // right-edge fade + chevron, copied here. Re-checked on scroll,
+  // resize/orientation, and whenever the row's size changes
+  // (ResizeObserver covers connect-state changes that add/remove buttons).
+  const headerScrollRef = useRef<HTMLDivElement | null>(null);
+  const [headerCanScrollRight, setHeaderCanScrollRight] = useState(false);
+  const updateHeaderScrollCue = useCallback(() => {
+    const el = headerScrollRef.current;
+    if (!el) return;
+    setHeaderCanScrollRight(el.scrollWidth > el.clientWidth + 4 && el.scrollLeft < el.scrollWidth - el.clientWidth - 4);
+  }, []);
+  useEffect(() => {
+    updateHeaderScrollCue();
+    const el = headerScrollRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => { updateHeaderScrollCue(); });
+    ro.observe(el);
+    window.addEventListener('resize', updateHeaderScrollCue);
+    window.addEventListener('orientationchange', updateHeaderScrollCue);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', updateHeaderScrollCue);
+      window.removeEventListener('orientationchange', updateHeaderScrollCue);
+    };
+  }, [updateHeaderScrollCue]);
   const [currentSessionTitle, setCurrentSessionTitle] = useState('Live Canvas');
   const [currentSessionHtml, setCurrentSessionHtml] = useState<string | null>(null);
   const [previewDevice, setPreviewDevice] = useState<'desktop' | 'mobile'>('desktop');
@@ -1550,7 +1578,10 @@ export default function App() {
               <span className="hidden sm:inline">New Chat</span>
             </button>
 
-            <div className="flex items-center gap-2 min-w-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+            {/* L78: relative wrapper so the scroll cue can sit on the row's
+                right edge without scrolling away with the buttons. */}
+            <div className="relative min-w-0 flex">
+            <div ref={headerScrollRef} onScroll={() => { updateHeaderScrollCue(); }} className="flex items-center gap-2 min-w-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             {/* Settings button */}
             <button 
               onClick={() => { setShowSettingsModal(true); }}
@@ -1594,6 +1625,12 @@ export default function App() {
             <DeployButton sessionId={currentSessionId} />
             <FirebaseConnectButton />
             <AddFirebaseButton sessionId={currentSessionId} />
+            </div>
+            {headerCanScrollRight && (
+              <div className="pointer-events-none absolute right-0 top-0 bottom-0 w-10 bg-gradient-to-l from-[#020617] via-[#020617]/80 to-transparent flex items-center justify-end pr-1" aria-hidden="true">
+                <ChevronRight className="w-4 h-4 text-slate-300" />
+              </div>
+            )}
             </div>
             <button
               onClick={() => { setDashboardOpen(true); }}

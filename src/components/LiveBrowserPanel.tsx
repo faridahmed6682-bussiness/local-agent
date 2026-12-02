@@ -1755,7 +1755,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   if (variant === 'mini') {
     return (
       <div ref={panelRootRef} className="bg-[#0b0e14] border border-slate-800 rounded-2xl overflow-hidden">
-        {/* Compact header: status + URL + takeover + expand/collapse/close */}
+        {/* Compact header: status + URL + takeover + expand/collapse/close.
+            L79: header buttons are p-1.5 (26px) — p-1 (22px) missed too
+            easily on a phone. */}
         <div className="flex items-center gap-1.5 px-2 py-1.5 border-b border-slate-800">
           <span className={cn(
             "w-1.5 h-1.5 rounded-full flex-shrink-0",
@@ -1773,7 +1775,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             <button
               onClick={() => void handleTabAction('back')}
               disabled={navBusy || !activeTab.canGoBack}
-              className="p-1 text-slate-400 hover:text-white disabled:opacity-40 rounded-md transition-colors cursor-pointer flex-shrink-0"
+              className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-md transition-colors cursor-pointer flex-shrink-0"
               title="Back"
               aria-label="Back"
             >
@@ -1784,7 +1786,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             <button
               onClick={() => void handleTabAction('forward')}
               disabled={navBusy || !activeTab.canGoForward}
-              className="p-1 text-slate-400 hover:text-white disabled:opacity-40 rounded-md transition-colors cursor-pointer flex-shrink-0"
+              className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-md transition-colors cursor-pointer flex-shrink-0"
               title="Forward"
               aria-label="Forward"
             >
@@ -1795,7 +1797,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             <button
               onClick={() => void handleTabAction('reload')}
               disabled={navBusy}
-              className="p-1 text-slate-400 hover:text-white disabled:opacity-40 rounded-md transition-colors cursor-pointer flex-shrink-0"
+              className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-md transition-colors cursor-pointer flex-shrink-0"
               title="Reload"
               aria-label="Reload"
             >
@@ -1826,7 +1828,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           )}
           <button
             onClick={() => onExpand?.()}
-            className="p-1 text-slate-400 hover:text-white rounded-md transition-colors cursor-pointer flex-shrink-0"
+            className="p-1.5 text-slate-400 hover:text-white rounded-md transition-colors cursor-pointer flex-shrink-0"
             title="Open the full Browser tab (same session)"
             aria-label="Open the full Browser tab (same session)"
           >
@@ -1834,7 +1836,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           </button>
           <button
             onClick={() => onCollapse?.()}
-            className="p-1 text-slate-400 hover:text-white rounded-md transition-colors cursor-pointer flex-shrink-0"
+            className="p-1.5 text-slate-400 hover:text-white rounded-md transition-colors cursor-pointer flex-shrink-0"
             title="Hide the mini browser — the session keeps running, chat stays as is"
             aria-label="Hide the mini browser — the session keeps running, chat stays as is"
           >
@@ -1843,7 +1845,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           {activeTab && (
             <button
               onClick={() => void handleCloseTab(activeTab.id)}
-              className="p-1 text-slate-400 hover:text-white rounded-md transition-colors cursor-pointer flex-shrink-0"
+              className="p-1.5 text-slate-400 hover:text-white rounded-md transition-colors cursor-pointer flex-shrink-0"
               title="Close live session"
               aria-label="Close live session"
             >
@@ -2019,9 +2021,11 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               <Globe className="w-3 h-3 flex-shrink-0" />
               <span className="max-w-[110px] truncate">{tabTitle(tab, i)}</span>
               {takenOverById[tab.id] && <Hand className="w-3 h-3 text-amber-400 flex-shrink-0" />}
+              {/* L79: p-1.5 — the 16px target missed and tapped the tab
+                  itself, switching to it instead of closing it. */}
               <button
                 onClick={(e) => { e.stopPropagation(); void handleCloseTab(tab.id); }}
-                className="p-0.5 text-slate-500 hover:text-white rounded transition-colors cursor-pointer"
+                className="p-1.5 text-slate-500 hover:text-white rounded transition-colors cursor-pointer"
                 title="Close this tab"
                 aria-label="Close this tab"
               >
