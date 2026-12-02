@@ -407,6 +407,18 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
 
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
   const takenOver = activeTabId ? takenOverById[activeTabId] : false;
+  // While the agent is driving, only Take over unlocks user input — the
+  // user's clicks must never race the agent's tool calls on the same
+  // page. Defined here (not below sendInput) so the navigation
+  // handlers above can read it too (A20 M44).
+  const userInputLocked = !takenOver && isAgentRunning;
+  // A20 M47: incrementing translate request id — a slower earlier
+  // response must never overwrite a newer language's text.
+  const translateReqIdRef = useRef(0);
+  // A20 L47: consecutive input failures, for one debounced notice
+  // instead of silent taps that do nothing.
+  const inputFailCountRef = useRef(0);
+  const inputFailNoticedRef = useRef(false);
 
   // R2 S05 L-A: the single-row toolbar hides ~half its controls at 360px
   // with no scroll cue (scrollbar hidden, no fade). Track whether the
@@ -694,7 +706,10 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   // The worker reports navigated:false instead of failing at a history
   // bound, and the buttons are disabled there anyway.
   const handleTabAction = useCallback(async (action: 'back' | 'forward' | 'reload'): Promise<void> => {
-    if (!activeTab || navBusy) return;
+    // A20 M44: locked while the agent drives — navigating the tab the
+    // agent is driving races its actions (the exact race Take-over
+    // exists to prevent). Restore is exempt (it never calls this).
+    if (!activeTab || navBusy || userInputLocked) return;
     const tabId = activeTab.id;
     setNavBusy(true);
     try {
@@ -713,7 +728,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     } finally {
       setNavBusy(false);
     }
-  }, [activeTab, navBusy, fetchHistory, onTabsChange]);
+  }, [activeTab, navBusy, userInputLocked, fetchHistory, onTabsChange]);
 
   // Phase 5 — open an adopted popup as a tab: registers it under the
   // opener's owner (tab cap applies — a full cap answers 429 and the
@@ -1080,18 +1095,30 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     return () => { clearInterval(t); };
   }, [status, activeTabId, fetchHistory]);
 
+  // A20 L47: a failed click/key/hover used to vanish silently
+  // (`.catch(() => {})` / console.warn only) — taps that do nothing
+  // with no cue to take over / retry. After 3 consecutive failures
+  // show one transient notice (debounced: it does not repeat until a
+  // success resets the count).
+  const noteInputFailure = useCallback(() => {
+    inputFailCountRef.current += 1;
+    if (inputFailCountRef.current >= 3 && !inputFailNoticedRef.current) {
+      inputFailNoticedRef.current = true;
+      showNotice('Live browser input failed — take over to drive, or retry.');
+    }
+  }, [showNotice]);
+
   const sendInput = useCallback(async (event: LiveInputEvent) => {
     if (!activeTabId) return;
     try {
       await postLive('input', { sessionId: activeTabId, ...event });
+      inputFailCountRef.current = 0;
+      inputFailNoticedRef.current = false;
     } catch (err) {
       console.warn('Live browser input failed:', err);
+      noteInputFailure();
     }
-  }, [activeTabId]);
-
-  // While the agent is driving, only Take over unlocks user input — the
-  // user's clicks must never race the agent's tool calls on the same page.
-  const userInputLocked = !takenOver && isAgentRunning;
+  }, [activeTabId, noteInputFailure]);
 
   // Map a pointer event on the displayed frame to page-viewport coords.
   // ROOT CAUSE of the dead buttons: the old code scaled against the
@@ -1154,7 +1181,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         const pt = pageCoordsFromEvent(e);
         if (pt) {
           void postLive('action', { sessionId: activeTabId, action: 'hover', x: pt.x, y: pt.y })
-            .catch(() => { /* hover is best-effort — a paused session rejects it */ });
+            .then(() => { inputFailCountRef.current = 0; inputFailNoticedRef.current = false; })
+            .catch(() => { noteInputFailure(); /* hover is best-effort — a paused session rejects it */ });
         }
       }
     }
@@ -1212,6 +1240,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   };
 
   const handleGo = async (urlOverride?: string) => {
+    // A20 M44: locked while the agent drives.
+    if (userInputLocked) return;
     const url = (urlOverride ?? urlInput).trim();
     if (!url) return;
     setStarting(true);
@@ -1241,6 +1271,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   };
 
   const handleNewTab = async () => {
+    // A20 M44: locked while the agent drives.
+    if (userInputLocked) return;
     // Refuse the 5th tab up front — the worker pool holds 4 contexts.
     if (tabs.length >= MAX_LIVE_TABS) {
       setErrorMsg(POOL_FULL_MSG);
@@ -1304,21 +1336,29 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   };
 
   const handleCloseTab = async (id: string) => {
+    // A20 M44: locked while the agent drives (Restore is exempt — it
+    // closes the dead tab through its own path, not this one).
+    if (userInputLocked) return;
     try {
       await postLive('close', { sessionId: id });
     } catch {
       /* closing a dead session is fine */
     }
-    const remaining = tabs.filter((t) => t.id !== id);
+    // A20 L48: the next active tab used to be computed from the stale
+    // `tabs` prop captured before the awaited close — an agent-opened
+    // tab arriving meanwhile activated the wrong tab (or none). Read
+    // the live list from tabsRef (and the live active id) instead.
+    const current = tabsRef.current;
+    const remaining = current.filter((t) => t.id !== id);
     setTakenOverById((prev) =>
       Object.fromEntries(Object.entries(prev).filter(([key]) => key !== id)),
     );
     // C-MED-8: functional upsert — the awaited close above means the
     // `tabs` prop may be stale (an agent-opened tab arrived meanwhile).
     onTabsChange((prev) => prev.filter((t) => t.id !== id));
-    if (activeTabId === id) {
+    if (activeTabIdRef.current === id) {
       // Activate the tab to the left, else the new first tab, else none.
-      const idx = tabs.findIndex((t) => t.id === id);
+      const idx = current.findIndex((t) => t.id === id);
       const nextActive = remaining.at(Math.max(0, idx - 1)) ?? null;
       onActiveTabChange(nextActive ? nextActive.id : null);
     }
@@ -1563,13 +1603,20 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   // Phase 6 — translate the page (free model, default Bengali) into
   // the same reader overlay. Changing the language re-translates.
   const handleTranslate = useCallback(async (langOverride?: string): Promise<void> => {
-    if (!activeTab) return;
+    if (!activeTab || translateBusy) return;
+    // A20 M47: tag this request — a slower earlier response must never
+    // overwrite a newer language's text, and a superseded request must
+    // not clear the busy flag of the request that replaced it. The
+    // language select is disabled while translateBusy (see the reader
+    // overlay), so a second request only starts from a fresh tap.
+    const myId = ++translateReqIdRef.current;
     const lang = langOverride ?? translateLang;
     setReaderOpen(true);
     setTranslateBusy(true);
     setReaderError(null);
     try {
       const json = await postLive('translate', { sessionId: activeTab.id, target_lang: lang });
+      if (myId !== translateReqIdRef.current) return;
       const text = typeof json.translatedText === 'string' ? json.translatedText : '';
       if (!text) {
         setReaderError('Translation came back empty.');
@@ -1578,13 +1625,14 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       setTranslatedText(text);
       if (typeof json.targetLang === 'string' && json.targetLang) setTranslateLang(json.targetLang);
     } catch (err) {
+      if (myId !== translateReqIdRef.current) return;
       const msg = err instanceof Error ? err.message : 'Translation failed.';
       if (/session is gone/i.test(msg)) setSessionGone(true);
       else setReaderError(isPausedError(err) ? 'Paused while you drive' : msg);
     } finally {
-      setTranslateBusy(false);
+      if (myId === translateReqIdRef.current) setTranslateBusy(false);
     }
-  }, [activeTab, translateLang]);
+  }, [activeTab, translateLang, translateBusy]);
 
   // Phase 6 — fetch the live page as a PDF (worker page.pdf). Shared
   // by the download + print buttons; null means "already reported".
@@ -1746,6 +1794,69 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     </div>
   ) : null;
 
+  // A20 M45: in view mode the banners above are hidden, so a blocked
+  // page waited invisibly (permission ask / adopted popup idle-swept
+  // after 10 min). Show a compact floating prompt instead — one line +
+  // Allow/Deny (or Open/Dismiss for a popup), with a +N badge when
+  // more are waiting. Rendered inside the screencast div, next to the
+  // floating cluster.
+  const viewModePrompt = isViewMode && (activePopups.length > 0 || pendingPermissions.length > 0) ? (
+    <div className="absolute top-2 left-2 z-10 flex items-center gap-1.5 bg-black/60 backdrop-blur-sm rounded-full pl-2 pr-1 py-1 max-w-[calc(100%-90px)]">
+      {pendingPermissions.length > 0 ? (
+        <>
+          <span className="min-w-0 truncate text-[11px] text-sky-200">
+            {bannerHost(pendingPermissions[0].origin)} wants your {permissionLabel(pendingPermissions[0].type).toLowerCase()}?
+          </span>
+          <button
+            onClick={() => void handleDecidePermission(pendingPermissions[0], true)}
+            disabled={permBusyId === pendingPermissions[0].id}
+            className="px-2 py-0.5 rounded-full text-[11px] bg-sky-600 text-white hover:bg-sky-500 transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40"
+          >
+            Allow
+          </button>
+          <button
+            onClick={() => void handleDecidePermission(pendingPermissions[0], false)}
+            disabled={permBusyId === pendingPermissions[0].id}
+            className="px-2 py-0.5 rounded-full text-[11px] bg-slate-700 text-slate-200 hover:bg-slate-600 transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40"
+          >
+            Deny
+          </button>
+          {pendingPermissions.length + activePopups.length > 1 && (
+            <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-slate-700 text-slate-200 flex-shrink-0">
+              +{String(pendingPermissions.length + activePopups.length - 1)}
+            </span>
+          )}
+        </>
+      ) : (
+        <>
+          <span className="min-w-0 truncate text-[11px] text-amber-200">
+            Popup: {bannerHost(activePopups[0].url) || activePopups[0].title || 'new window'}
+          </span>
+          <button
+            onClick={() => void handleOpenPopup(activePopups[0])}
+            disabled={popupBusy}
+            className="px-2 py-0.5 rounded-full text-[11px] bg-amber-600 text-white hover:bg-amber-500 transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40"
+          >
+            Open
+          </button>
+          <button
+            onClick={() => { handleDismissPopup(activePopups[0]); }}
+            className="p-0.5 text-amber-300/70 hover:text-white rounded-full transition-colors cursor-pointer flex-shrink-0"
+            title="Dismiss"
+            aria-label="Dismiss"
+          >
+            <X className="w-3 h-3" />
+          </button>
+          {activePopups.length > 1 && (
+            <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-slate-700 text-slate-200 flex-shrink-0">
+              +{String(activePopups.length - 1)}
+            </span>
+          )}
+        </>
+      )}
+    </div>
+  ) : null;
+
   // --- MINI variant: compact inline panel inside the chat view. Same
   // session, same SSE stream, same input handlers as the full tab — only
   // the layout is smaller. Only one variant is ever mounted at a time
@@ -1774,7 +1885,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           {activeTab && (
             <button
               onClick={() => void handleTabAction('back')}
-              disabled={navBusy || !activeTab.canGoBack}
+              disabled={navBusy || userInputLocked || !activeTab.canGoBack}
               className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-md transition-colors cursor-pointer flex-shrink-0"
               title="Back"
               aria-label="Back"
@@ -1785,7 +1896,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           {activeTab && (
             <button
               onClick={() => void handleTabAction('forward')}
-              disabled={navBusy || !activeTab.canGoForward}
+              disabled={navBusy || userInputLocked || !activeTab.canGoForward}
               className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-md transition-colors cursor-pointer flex-shrink-0"
               title="Forward"
               aria-label="Forward"
@@ -1796,7 +1907,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           {activeTab && (
             <button
               onClick={() => void handleTabAction('reload')}
-              disabled={navBusy}
+              disabled={navBusy || userInputLocked}
               className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-md transition-colors cursor-pointer flex-shrink-0"
               title="Reload"
               aria-label="Reload"
@@ -1845,7 +1956,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           {activeTab && (
             <button
               onClick={() => void handleCloseTab(activeTab.id)}
-              className="p-1.5 text-slate-400 hover:text-white rounded-md transition-colors cursor-pointer flex-shrink-0"
+              disabled={userInputLocked}
+              className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-md transition-colors cursor-pointer flex-shrink-0"
               title="Close live session"
               aria-label="Close live session"
             >
@@ -2025,7 +2137,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                   itself, switching to it instead of closing it. */}
               <button
                 onClick={(e) => { e.stopPropagation(); void handleCloseTab(tab.id); }}
-                className="p-1.5 text-slate-500 hover:text-white rounded transition-colors cursor-pointer"
+                disabled={userInputLocked}
+                className="p-1.5 text-slate-500 hover:text-white disabled:opacity-40 rounded transition-colors cursor-pointer"
                 title="Close this tab"
                 aria-label="Close this tab"
               >
@@ -2036,7 +2149,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         })}
         <button
           onClick={() => void handleNewTab()}
-          disabled={starting || tabs.length >= MAX_LIVE_TABS}
+          disabled={starting || userInputLocked || tabs.length >= MAX_LIVE_TABS}
           className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-lg transition-colors cursor-pointer flex-shrink-0"
           title={tabs.length >= MAX_LIVE_TABS ? POOL_FULL_MSG : 'Open a new live tab'}
           aria-label={tabs.length >= MAX_LIVE_TABS ? POOL_FULL_MSG : 'Open a new live tab'}
@@ -2063,7 +2176,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         {activeTab && (
           <button
             onClick={() => void handleTabAction('back')}
-            disabled={navBusy || !activeTab.canGoBack}
+            disabled={navBusy || userInputLocked || !activeTab.canGoBack}
             className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-lg transition-colors cursor-pointer flex-shrink-0"
             title="Back"
             aria-label="Back"
@@ -2074,7 +2187,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         {activeTab && (
           <button
             onClick={() => void handleTabAction('forward')}
-            disabled={navBusy || !activeTab.canGoForward}
+            disabled={navBusy || userInputLocked || !activeTab.canGoForward}
             className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-lg transition-colors cursor-pointer flex-shrink-0"
             title="Forward"
             aria-label="Forward"
@@ -2085,7 +2198,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         {activeTab && (
           <button
             onClick={() => void handleTabAction('reload')}
-            disabled={navBusy}
+            disabled={navBusy || userInputLocked}
             className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-lg transition-colors cursor-pointer flex-shrink-0"
             title="Reload"
             aria-label="Reload"
@@ -2168,7 +2281,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         {activeTab && (
           <button
             onClick={() => void handleTranslate()}
-            disabled={userInputLocked}
+            disabled={userInputLocked || translateBusy}
             className={cn("p-1.5 rounded-lg transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40", translatedText !== null ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white")}
             title="Translate this page (Bengali)"
             aria-label="Translate this page (Bengali)"
@@ -2254,7 +2367,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         />
         <button
           onClick={() => void handleGo()}
-          disabled={starting || !urlInput.trim()}
+          disabled={starting || userInputLocked || !urlInput.trim()}
           className="p-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg transition-colors cursor-pointer"
           title={activeTab ? 'Go' : 'Start browsing'}
           aria-label={activeTab ? 'Go' : 'Start browsing'}
@@ -2286,7 +2399,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         {activeTab && (
           <button
             onClick={() => void handleCloseTab(activeTab.id)}
-            className="p-1.5 text-slate-400 hover:text-white rounded-lg transition-colors cursor-pointer"
+            disabled={userInputLocked}
+            className="p-1.5 text-slate-400 hover:text-white disabled:opacity-40 rounded-lg transition-colors cursor-pointer"
             title="Close this live tab"
             aria-label="Close this live tab"
           >
@@ -2452,8 +2566,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             {translatedText !== null && (
               <select
                 value={translateLang}
+                disabled={translateBusy}
                 onChange={(e) => { const lang = e.target.value; setTranslateLang(lang); void handleTranslate(lang); }}
-                className="bg-[#131722] border border-slate-700 rounded px-1 py-0.5 text-[11px] text-slate-200 flex-shrink-0"
+                className="bg-[#131722] border border-slate-700 rounded px-1 py-0.5 text-[11px] text-slate-200 flex-shrink-0 disabled:opacity-50"
                 title="Translate into"
               >
                 {TRANSLATE_LANG_OPTIONS.map(([code, name]) => (
@@ -2531,7 +2646,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
                 icon-only, back/forward disabled at the history bounds. */}
             <button
               onClick={() => void handleTabAction('back')}
-              disabled={navBusy || !activeTab?.canGoBack}
+              disabled={navBusy || userInputLocked || !activeTab?.canGoBack}
               className="p-1 text-slate-300 hover:text-white rounded-full transition-colors cursor-pointer disabled:opacity-40"
               title="Back"
               aria-label="Back"
@@ -2540,7 +2655,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             </button>
             <button
               onClick={() => void handleTabAction('forward')}
-              disabled={navBusy || !activeTab?.canGoForward}
+              disabled={navBusy || userInputLocked || !activeTab?.canGoForward}
               className="p-1 text-slate-300 hover:text-white rounded-full transition-colors cursor-pointer disabled:opacity-40"
               title="Forward"
               aria-label="Forward"
@@ -2549,7 +2664,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             </button>
             <button
               onClick={() => void handleTabAction('reload')}
-              disabled={navBusy}
+              disabled={navBusy || userInputLocked}
               className="p-1 text-slate-300 hover:text-white rounded-full transition-colors cursor-pointer disabled:opacity-40"
               title="Reload"
               aria-label="Reload"
@@ -2591,6 +2706,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             </button>
           </div>
         )}
+        {/* A20 M45: permission / popup prompt in view mode (the banners
+            above are hidden there) — one line + Allow/Deny or Open. */}
+        {viewModePrompt}
         {/* View mode: floating type row (the bottom bar is hidden). */}
         {isViewMode && showViewType && activeTab && (
           <div className="absolute inset-x-2 bottom-2 z-10 flex items-center gap-1.5 bg-black/60 backdrop-blur-sm rounded-full px-2 py-1.5">
