@@ -78,9 +78,47 @@ interface ModelUsage { requests: number; promptTokens: number; completionTokens:
  * when it last served one, keyed by the key's 12-char fingerprint prefix.
  * Never a key value, never a full fingerprint. */
 interface KeyUsage { requests: number; lastUsedAt: number; }
+/** R3 MEMORY M2: both usage maps are capped — a distinct map entry (plus
+ * a persisted-file entry) used to be created per distinct client-
+ * supplied model string, forever, because the requested id was never
+ * validated against the catalog before it became a key. 500 entries is
+ * far past the live catalog (hundreds of models); the oldest
+ * first-seen entry is evicted when the cap is hit. */
+export const ROUTER_USAGE_MAX_MODELS = 500;
+export const ROUTER_USAGE_MAX_KEYS = 500;
 const usageByModel = new Map<string, ModelUsage>();
 const usageByKey = new Map<string, KeyUsage>();
 let usageLoaded = false;
+
+// Test-only override for the known-model set (the live catalog is
+// populated by refreshCatalog, which a unit test cannot drive). Same
+// pattern as setSessionOwnersFileForTests: production never calls this.
+let knownModelsOverride: Set<string> | null = null;
+/** Test-only: fix the known-model set used by recordUsage, or null to
+ * use the live catalog again. */
+export function setRouterKnownModelsForTests(ids: string[] | null): void {
+  knownModelsOverride = ids === null ? null : new Set(ids);
+}
+/** Test-only: how many model entries the usage map currently holds. */
+export function routerUsageModelCountForTests(): number {
+  return usageByModel.size;
+}
+/** Test-only: record one usage row through the real recordUsage path
+ * (normalisation + caps). Production calls recordUsage internally. */
+export function recordRouterUsageForTests(model: string, promptTokens: number, completionTokens: number, keyPrefix?: string): void {
+  recordUsage(model, promptTokens, completionTokens, keyPrefix);
+}
+/** Test-only: how many key entries the usage map currently holds. */
+export function routerUsageKeyCountForTests(): number {
+  return usageByKey.size;
+}
+/** Test-only: snapshot of the usage map's keys + the unknown bucket. */
+export function routerUsageSnapshotForTests(): { models: string[]; unknownRequests: number } {
+  return {
+    models: [...usageByModel.keys()],
+    unknownRequests: usageByModel.get('unknown')?.requests ?? 0,
+  };
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -132,16 +170,43 @@ function saveUsageSoon(): void {
   saveTimer.unref();
 }
 
+/** R3 MEMORY M2: normalise a model id before it becomes a usage key.
+ * The router's chain models are catalog ids; `auto:*` pseudo-models are
+ * legitimate router input; anything else is a client-supplied string
+ * that was never validated — it is recorded under one shared 'unknown'
+ * bucket instead of growing the map (and router-usage.json) by one
+ * entry per distinct string. `known` is the live catalog set, or the
+ * test override when set. */
+function normaliseUsageModel(model: string, known: Set<string>): string {
+  if (!model) return 'unknown';
+  if (model.startsWith('auto:')) return model;
+  if (known.has(model)) return model;
+  return 'unknown';
+}
+
 function recordUsage(model: string, promptTokens: number, completionTokens: number, keyPrefix?: string): void {
-  const cur = usageByModel.get(model) || { requests: 0, promptTokens: 0, completionTokens: 0 };
+  // R3 MEMORY M2: validate against the live catalog (rebuilt from
+  // listCatalogIds on each new model — a few hundred ids, once per
+  // previously-unseen model) and cap both maps.
+  const known = knownModelsOverride ?? new Set(listCatalogIds());
+  const key = normaliseUsageModel(model, known);
+  const cur = usageByModel.get(key) || { requests: 0, promptTokens: 0, completionTokens: 0 };
   cur.requests++;
   cur.promptTokens += promptTokens;
   cur.completionTokens += completionTokens;
-  usageByModel.set(model, cur);
+  if (!usageByModel.has(key) && usageByModel.size >= ROUTER_USAGE_MAX_MODELS) {
+    const oldest = usageByModel.keys().next().value;
+    if (oldest !== undefined && oldest !== key) usageByModel.delete(oldest);
+  }
+  usageByModel.set(key, cur);
   if (keyPrefix) {
     const keyCur = usageByKey.get(keyPrefix) || { requests: 0, lastUsedAt: 0 };
     keyCur.requests++;
     keyCur.lastUsedAt = Date.now();
+    if (!usageByKey.has(keyPrefix) && usageByKey.size >= ROUTER_USAGE_MAX_KEYS) {
+      const oldestKey = usageByKey.keys().next().value;
+      if (oldestKey !== undefined && oldestKey !== keyPrefix) usageByKey.delete(oldestKey);
+    }
     usageByKey.set(keyPrefix, keyCur);
   }
   saveUsageSoon();

@@ -35,7 +35,8 @@ import { startDeploy, getDeployJob, deployStatus } from './server/agent/deploySe
 import { deployHtmlFile } from './server/agent/websiteDeployer.ts';
 import { initModelChain, refreshCatalog, getChainForTask, catalogStatus, modelChainStatus, type TaskKind } from './server/agent/modelChain.ts';
 import { wireNexusScheduler } from './server/agent/nexusTools.ts';
-import { readUserMemory, appendUserMemory, setUserMemory, loadChat, listChats, listProjects, cloneProject, exportBackup } from './server/agent/memory.ts';
+import { readUserMemory, appendUserMemory, setUserMemory, loadChat, listChats, listProjects, cloneProject, streamBackup } from './server/agent/memory.ts';
+import { StreamingZipWriter, ZIP_ENTRY_MAX_BYTES } from './server/agent/streamZip.ts';
 import { registerPersonaRoutes } from './server/agent/personaRoutes.ts';
 import { registerMemoryRoutes } from './server/agent/memoryRoutes.ts';
 import { registerPerChatMemoryRoutes } from './server/agent/perChatMemoryRoutes.ts';
@@ -2063,12 +2064,16 @@ async function startServer() {
   // Project Download (ZIP) — the whole workspace source. S18-H5: it
   // includes every pairing's projects/, so only the legacy owner may
   // download it. (Per-project downloads are /api/projects/:id/download.)
+  // R3 MEMORY M1: streamed with StreamingZipWriter instead of AdmZip's
+  // toBuffer() — the old code held every file's Buffer plus the final
+  // archive copy (~2× the workspace, no per-file cap at all). The
+  // stream holds one file at a time (≤ 5 MB); oversized files are
+  // listed in _skipped-large-files.txt instead of being read.
   app.get('/api/project/download', toAsyncHandler(async (req, res) => {
     try {
       if (!isOwnerRequest(req)) {
         return res.status(403).json({ error: 'This download belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
       }
-      const zip = new AdmZip();
       const ignoreList = ['node_modules', 'dist', '.git', '.next', 'nexus-project.zip'];
       // CRITICAL bug fix: the ZIP used to include the secret stores
       // (.secrets.json, data/router-keys.json, .env) — anyone with the
@@ -2085,6 +2090,8 @@ async function startServer() {
         return false;
       };
 
+      const zip = new StreamingZipWriter(res);
+      const skipped: string[] = [];
       const addFilesToZip = async (dir: string, zipPath: string, isTopLevel = false) => {
         const entries = await fs.readdir(dir, { withFileTypes: true });
         for (const entry of entries) {
@@ -2096,19 +2103,35 @@ async function startServer() {
           if (entry.isDirectory()) {
             await addFilesToZip(fullPath, relativePath, false);
           } else {
-            const content = await fs.readFile(fullPath);
-            zip.addFile(relativePath, content);
+            const result = await zip.addFile(relativePath, fullPath);
+            if (result === 'skipped-too-large') skipped.push(relativePath);
           }
         }
       };
 
-      await addFilesToZip(process.cwd(), "", true);
-      const buffer = zip.toBuffer();
-      
       res.set('Content-Type', 'application/zip');
       res.set('Content-Disposition', 'attachment; filename=nexus-project.zip');
-      res.send(buffer);
+      await addFilesToZip(process.cwd(), "", true);
+      if (skipped.length > 0) {
+        await zip.addBuffer(
+          '_skipped-large-files.txt',
+          Buffer.from(
+            `These files were over the ${String(ZIP_ENTRY_MAX_BYTES / 1024 / 1024)} MB per-file limit and were left out of this download:\n${skipped.join('\n')}\n`,
+            'utf-8',
+          ),
+        );
+      }
+      await zip.finish();
+      res.end();
     } catch (error: unknown) {
+      // A streaming failure mid-body cannot become a JSON 500 — the
+      // headers (and a partial zip) are already on the wire. Destroy
+      // the socket; when the failure happens before streaming starts
+      // the normal JSON error still applies.
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
       res.status(500).json({ error: errMsg(error) });
     }
   }));
@@ -2116,7 +2139,9 @@ async function startServer() {
   // S2 (AI Studio parity): Per-project Download (ZIP) — GET /api/projects/:id/download
   // Zips ONLY projects/<id>/ — the endpoint above zips the whole repo, which
   // is the wrong scope for handing a single built site to someone (or to the
-  // Nexus app's site-build client). Exclusion logic mirrors the whole-repo
+  // Nexus app's site-build client). R3 MEMORY M1: streamed with
+  // StreamingZipWriter (one file ≤ 5 MB at a time) instead of AdmZip's
+  // toBuffer(), with the same per-file cap the whole-repo endpoint has. Exclusion logic mirrors the whole-repo
   // endpoint exactly: node_modules/dist/.git/.next skipped, secret files
   // denied by basename at ANY depth, .pem/.key denied, so a project ZIP can
   // never leak API keys. Path traversal: :id must be a plain project id —
@@ -2148,7 +2173,8 @@ async function startServer() {
         return res.status(404).json({ error: 'Project not found.' });
       }
 
-      const zip = new AdmZip();
+      const zip = new StreamingZipWriter(res);
+      const skipped: string[] = [];
       const ignoreList = ['node_modules', 'dist', '.git', '.next', 'nexus-project.zip'];
       // Same secret deny-list as /api/project/download above — keep the two
       // in sync: a project ZIP must never carry keys either.
@@ -2160,7 +2186,6 @@ async function startServer() {
         if (!isDir && name.endsWith('.key')) return true;
         return false;
       };
-
       const addFilesToZip = async (dir: string, zipPath: string) => {
         const entries = await fs.readdir(dir, { withFileTypes: true });
         for (const entry of entries) {
@@ -2170,19 +2195,34 @@ async function startServer() {
           if (entry.isDirectory()) {
             await addFilesToZip(fullPath, relativePath);
           } else {
-            const content = await fs.readFile(fullPath);
-            zip.addFile(relativePath, content);
+            const result = await zip.addFile(relativePath, fullPath);
+            if (result === 'skipped-too-large') skipped.push(relativePath);
           }
         }
       };
 
-      await addFilesToZip(projectDir, '');
-      const buffer = zip.toBuffer();
-      const safeName = rawId.replace(/[^a-zA-Z0-9_-]/g, '_');
       res.set('Content-Type', 'application/zip');
+      const safeName = rawId.replace(/[^a-zA-Z0-9_-]/g, '_');
       res.set('Content-Disposition', `attachment; filename=project-${safeName}.zip`);
-      res.send(buffer);
+      await addFilesToZip(projectDir, '');
+      if (skipped.length > 0) {
+        await zip.addBuffer(
+          '_skipped-large-files.txt',
+          Buffer.from(
+            `These files were over the ${String(ZIP_ENTRY_MAX_BYTES / 1024 / 1024)} MB per-file limit and were left out of this download:\n${skipped.join('\n')}\n`,
+            'utf-8',
+          ),
+        );
+      }
+      await zip.finish();
+      res.end();
     } catch (error: unknown) {
+      // As in /api/project/download above: a failure mid-stream cannot
+      // become a JSON 500 once headers are sent.
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
       res.status(500).json({ error: errMsg(error) });
     }
   }));
@@ -3125,11 +3165,21 @@ service cloud.firestore {
   }));
   app.get('/api/backup', toAsyncHandler(async (req, res) => {
     // S18-H5: a backup contains only the caller's own chats/projects —
-    // and no key material at all (exportBackup drops it).
-    const buf = await exportBackup(ownerKeyForPairing(resolvePairingId(req)));
+    // and no key material at all (streamBackup drops it).
+    // R3 MEMORY M1: streamed — the old code buffered the whole archive
+    // (~2× its bytes in RAM, no total cap) before sending it.
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', 'attachment; filename="website-builder-backup.zip"');
-    res.send(buf);
+    try {
+      await streamBackup(res, ownerKeyForPairing(resolvePairingId(req)));
+      res.end();
+    } catch (error: unknown) {
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      res.status(500).json({ error: errMsg(error) });
+    }
   }));
   app.get('/api/lessons', toAsyncHandler(async (_req, res) => { res.json({ lessons: await readLessons() }); }));
 
@@ -3788,17 +3838,25 @@ service cloud.firestore {
   // Coding Mode Skills & Tools Registry (including Function Calling schemas)
   // R2 MEMORY F8: the tools list is static — serialise it once, not on
   // every request (114 tools mapped per call, and /api/skills is polled).
-  let cachedSkillsTools: Array<{ name: string | undefined; description: string | undefined; parameters: unknown }> | null = null;
+  // R3 MEMORY L1: the SKILLS half was still re-serialised on every poll
+  // (646 skills, ~593 KB of JSON — live: +27 MB RSS after 30 polls).
+  // The whole payload is now serialised ONCE into a Buffer and served
+  // as-is; the registry is static for the life of the process, so the
+  // cached bytes never go stale.
+  let cachedSkillsPayload: Buffer | null = null;
   app.get('/api/skills', (_req, res) => {
-    cachedSkillsTools ??= serverTools.map(t => ({
-      name: t.name,
-      description: t.description,
-      parameters: t.parameters || null,
-    }));
-    res.json({
-      skills: CODING_SKILLS_REGISTRY,
-      tools: cachedSkillsTools,
-    });
+    cachedSkillsPayload ??= Buffer.from(
+      JSON.stringify({
+        skills: CODING_SKILLS_REGISTRY,
+        tools: serverTools.map((t) => ({
+          name: t.name,
+          description: t.description,
+          parameters: t.parameters || null,
+        })),
+      }),
+      'utf-8',
+    );
+    res.type('application/json').send(cachedSkillsPayload);
   });
 
   app.get('/api/skills/:name', (req, res) => {

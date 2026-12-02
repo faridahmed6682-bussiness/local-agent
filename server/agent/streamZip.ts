@@ -1,0 +1,185 @@
+// Streaming ZIP writer (R3 MEMORY M1).
+//
+// The backup / project-download endpoints used to build the whole archive
+// with AdmZip (`zip.toBuffer()`): every file's Buffer plus a final copy of
+// the archive, transient ≈ 2× the archived bytes in one request, with no
+// total cap — a single click could spike the process over Render Free's
+// 512 MB and get it killed mid-response.
+//
+// This writer streams instead: one file at a time is read, deflated and
+// written to the response, so peak extra memory is one file (bounded by
+// ZIP_ENTRY_MAX_BYTES) instead of the whole archive. The central directory
+// is kept in memory (46 + name bytes per file — ~100 B/file), and the
+// archive is valid ZIP (deflate, UTF-8 names) readable by any unzipper,
+// including AdmZip (the test proves the round-trip).
+//
+// No new dependency: raw deflate comes from node:zlib, CRC-32 is a small
+// table implementation below. Nothing here needs the precompile bundle to
+// do anything special — node builtins only, no dynamic imports.
+
+import { once } from 'node:events';
+import fs from 'node:fs/promises';
+import { deflateRawSync } from 'node:zlib';
+
+/** One file inside a streamed archive is at most this big — larger files
+ * are skipped (and listed in the archive's `_skipped-large-files.txt`
+ * entry) instead of blowing the per-file memory bound. Matches the
+ * 5 MB per-file cap the backup path already had; the whole-workspace
+ * download had no per-file cap at all before this. */
+export const ZIP_ENTRY_MAX_BYTES = 5 * 1024 * 1024;
+
+const CRC_TABLE: Uint32Array = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+/** Standard CRC-32 (IEEE) over a Buffer. */
+export function zipCrc32(buf: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    const byte = buf[i] ?? 0;
+    crc = (CRC_TABLE[(crc ^ byte) & 0xff] ?? 0) ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function dosDateTime(d: Date): { time: number; date: number } {
+  const time =
+    ((d.getHours() & 0x1f) << 11) | ((d.getMinutes() & 0x3f) << 5) | (Math.floor(d.getSeconds() / 2) & 0x1f);
+  const date =
+    (((d.getFullYear() - 1980) & 0x7f) << 9) | (((d.getMonth() + 1) & 0xf) << 5) | (d.getDate() & 0x1f);
+  return { time, date };
+}
+
+interface CentralEntry {
+  name: Buffer;
+  crc: number;
+  compSize: number;
+  uncompSize: number;
+  method: number;
+  time: number;
+  date: number;
+  offset: number;
+}
+
+/** Writes a ZIP archive entry-by-entry to a Writable (an Express `res`
+ * or a file stream). Callers write entries, then `finish()`; the caller
+ * owns ending the stream (for `res`, call `res.end()` after `finish()`).
+ * Sizes are known up front (each entry is a Buffer), so no data
+ * descriptors are needed. */
+export class StreamingZipWriter {
+  private offset = 0;
+  private central: CentralEntry[] = [];
+  private finished = false;
+  private readonly out: NodeJS.WritableStream;
+
+  // NOTE: no parameter properties (`constructor(private out ...)`) —
+  // they are non-erasable TypeScript: Node 24 type-stripping refuses
+  // them (`ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX`) and plain `node
+  // server.ts` will not boot. The field is assigned explicitly.
+  constructor(out: NodeJS.WritableStream) {
+    this.out = out;
+  }
+
+  private async write(chunk: Buffer): Promise<void> {
+    this.offset += chunk.length;
+    if (!this.out.write(chunk)) await once(this.out, 'drain');
+  }
+
+  /** Add one in-memory entry. Deflate is used unless it does not shrink
+   * the data (tiny files), in which case the entry is stored raw. */
+  async addBuffer(name: string, data: Buffer, mtime: Date = new Date()): Promise<void> {
+    if (this.finished) throw new Error('StreamingZipWriter: cannot add after finish()');
+    const nameBuf = Buffer.from(name, 'utf-8');
+    const crc = zipCrc32(data);
+    let method = 8;
+    // Typed as Buffer (not the deflate return's NonSharedBuffer): the
+    // stored-entry branch below reassigns the caller's Buffer.
+    let payload: Buffer = deflateRawSync(data, { level: 6 });
+    if (payload.length >= data.length) {
+      method = 0;
+      payload = data;
+    }
+    const { time, date } = dosDateTime(mtime);
+    const header = Buffer.alloc(30);
+    header.writeUInt32LE(0x04034b50, 0); // local file header signature
+    header.writeUInt16LE(20, 4); // version needed to extract
+    header.writeUInt16LE(0x0800, 6); // flags: UTF-8 filenames
+    header.writeUInt16LE(method, 8);
+    header.writeUInt16LE(time, 10);
+    header.writeUInt16LE(date, 12);
+    header.writeUInt32LE(crc, 14);
+    header.writeUInt32LE(payload.length, 18);
+    header.writeUInt32LE(data.length, 22);
+    header.writeUInt16LE(nameBuf.length, 26);
+    header.writeUInt16LE(0, 28); // extra field length
+    const localOffset = this.offset;
+    await this.write(header);
+    await this.write(nameBuf);
+    await this.write(payload);
+    this.central.push({ name: nameBuf, crc, compSize: payload.length, uncompSize: data.length, method, time, date, offset: localOffset });
+  }
+
+  /** Add one file from disk. Files over ZIP_ENTRY_MAX_BYTES are skipped
+   * (the caller lists them in the archive) instead of being read into
+   * memory; missing/non-file paths are skipped the same way. */
+  async addFile(name: string, filePath: string): Promise<'added' | 'skipped-too-large' | 'skipped-missing'> {
+    let st: import('fs').Stats;
+    try {
+      st = await fs.stat(filePath);
+    } catch {
+      return 'skipped-missing';
+    }
+    if (!st.isFile() || st.size > ZIP_ENTRY_MAX_BYTES) return 'skipped-too-large';
+    const data = await fs.readFile(filePath);
+    await this.addBuffer(name, data, st.mtime);
+    return 'added';
+  }
+
+  /** Write the central directory + end-of-central-directory record.
+   * After this the archive is complete; the caller ends the stream. */
+  async finish(): Promise<void> {
+    if (this.finished) throw new Error('StreamingZipWriter: finish() called twice');
+    this.finished = true;
+    const cdOffset = this.offset;
+    let cdSize = 0;
+    for (const e of this.central) {
+      const h = Buffer.alloc(46);
+      h.writeUInt32LE(0x02014b50, 0); // central directory signature
+      h.writeUInt16LE(20, 4); // version made by
+      h.writeUInt16LE(20, 6); // version needed to extract
+      h.writeUInt16LE(0x0800, 8); // flags: UTF-8 filenames
+      h.writeUInt16LE(e.method, 10);
+      h.writeUInt16LE(e.time, 12);
+      h.writeUInt16LE(e.date, 14);
+      h.writeUInt32LE(e.crc, 16);
+      h.writeUInt32LE(e.compSize, 20);
+      h.writeUInt32LE(e.uncompSize, 24);
+      h.writeUInt16LE(e.name.length, 28);
+      h.writeUInt16LE(0, 30); // extra field length
+      h.writeUInt16LE(0, 32); // comment length
+      h.writeUInt16LE(0, 34); // disk number
+      h.writeUInt16LE(0, 36); // internal attributes
+      h.writeUInt32LE(0, 38); // external attributes
+      h.writeUInt32LE(e.offset, 42); // local header offset
+      await this.write(h);
+      await this.write(e.name);
+      cdSize += 46 + e.name.length;
+    }
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0); // end of central directory signature
+    eocd.writeUInt16LE(0, 4); // disk number
+    eocd.writeUInt16LE(0, 6); // central directory disk
+    eocd.writeUInt16LE(this.central.length, 8); // entries on this disk
+    eocd.writeUInt16LE(this.central.length, 10); // total entries
+    eocd.writeUInt32LE(cdSize, 12);
+    eocd.writeUInt32LE(cdOffset, 16);
+    eocd.writeUInt16LE(0, 20); // comment length
+    await this.write(eocd);
+  }
+}

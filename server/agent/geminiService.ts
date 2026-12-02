@@ -199,6 +199,55 @@ export const BACKGROUND_TASK_MAX_OUTPUT_CHARS = 128 * 1024;
 export const BACKGROUND_TASK_TTL_MS = 60 * 60 * 1000; // 1 hour
 /** Hard cap on live task records (evict oldest finished first). */
 export const BACKGROUND_TASK_MAX_TASKS = 20;
+/** R3 MEMORY H2: cap on RUNNING daemons. The 20-task cap above evicts
+ * finished tasks only — a burst of running daemons grew the child
+ * process list without bound, and each daemon is a `bash -c` child whose
+ * ~5 MB RSS sits OUTSIDE the Node heap cap (measured ~3.5 MB bash +
+ * ~1.6 MB per child, R3 audit). 8 running ≈ 40 MB of child RSS: it fits
+ * in the ~137 MB of headroom a tsx boot leaves (and comfortably in the
+ * ~350 MB a plain-node boot leaves), while real agent work rarely needs
+ * more than a handful of concurrent daemons (parallel builds use ≤ 4).
+ * A spawn past the cap is REFUSED with a clear error — the agent can
+ * kill a finished/old daemon with manage_task and retry. Never silently
+ * kill a running daemon to make room: a build the user is watching must
+ * not die because a later spawn arrived. */
+export const BACKGROUND_TASK_MAX_RUNNING = 8;
+/** R3 MEMORY H2: wall-clock kill for a daemon that never finishes
+ * (a stuck `npm run dev` / `sleep` holds its running slot — and its
+ * ~5 MB — forever). 2 h is far past any legitimate build on this box;
+ * a dev server that needs to live longer is restarted by the agent.
+ * The timer fires SIGTERM, then SIGKILL after the grace below. */
+export const BACKGROUND_TASK_MAX_RUNTIME_MS = 2 * 60 * 60 * 1000;
+/** Grace between SIGTERM and SIGKILL when a daemon is terminated
+ * (runtime TTL or an explicit kill): a child that ignores SIGTERM is
+ * still reaped instead of lingering with its record forever (L2). */
+export const BACKGROUND_TASK_KILL_GRACE_MS = 10 * 1000;
+
+// Test-only overrides for the two timeouts (the production values are
+// hours/seconds — a test cannot wait them out). Same pattern as
+// setSessionOwnersFileForTests: production never calls this.
+let testRuntimeMs: number | null = null;
+let testKillGraceMs: number | null = null;
+/** Test-only: shorten the runtime TTL / kill grace. Pass nulls to restore. */
+export function setBackgroundTaskTimeoutsForTests(runtimeMs: number | null, killGraceMs: number | null): void {
+  testRuntimeMs = runtimeMs;
+  testKillGraceMs = killGraceMs;
+}
+
+function backgroundTaskRuntimeMs(): number {
+  return testRuntimeMs ?? BACKGROUND_TASK_MAX_RUNTIME_MS;
+}
+
+function backgroundTaskKillGraceMs(): number {
+  return testKillGraceMs ?? BACKGROUND_TASK_KILL_GRACE_MS;
+}
+
+/** Number of daemons currently running (for the cap check and tests). */
+export function runningBackgroundTaskCount(): number {
+  let n = 0;
+  for (const t of backgroundTasks.values()) if (t.status === 'running') n++;
+  return n;
+}
 
 const backgroundTasks = new Map<string, BackgroundTask>();
 
@@ -294,6 +343,20 @@ export function manageBackgroundTask(action: 'list' | 'status' | 'kill' | 'send_
       task.process.kill('SIGTERM');
       task.status = 'killed';
       task.finishedAt = Date.now();
+      // R3 MEMORY L2: the old code never scheduled TTL expiry here —
+      // expiry relied on the child's `close` event, so a child that
+      // ignores SIGTERM never emitted `close` and its record sat in the
+      // map until the next daemon insert's prune. Schedule expiry now,
+      // and escalate to SIGKILL after the grace so the child is reaped
+      // even when it ignores SIGTERM.
+      scheduleTaskExpiry(taskId);
+      const proc = task.process;
+      const killTimer = setTimeout(() => {
+        if (task.process === proc && task.status === 'killed') {
+          try { proc.kill('SIGKILL'); } catch { /* already dead */ }
+        }
+      }, backgroundTaskKillGraceMs());
+      killTimer.unref();
     }
     return { success: true, id: task.id, status: task.status };
   }
@@ -2306,6 +2369,39 @@ interface ClawHipEvent {
 }
 const clawHipEventBuffer: ClawHipEvent[] = [];
 
+/** R3 MEMORY L7: the buffer's 100-event count cap bounded the number of
+ * events, not their bytes — one event could carry a ~2 MB request body
+ * as message/metadata, so the buffer could theoretically retain
+ * 100 × ~2 MB. Cap each event: 4 KB of message text, 16 KB of
+ * serialised metadata (anything bigger is replaced by a small
+ * truncation marker). Worst case retained is now 100 × ~20 KB ≈ 2 MB. */
+export const CLAW_HIP_MAX_MESSAGE_CHARS = 4 * 1024;
+export const CLAW_HIP_MAX_METADATA_BYTES = 16 * 1024;
+export const CLAW_HIP_MAX_EVENTS = 100;
+
+function truncateClawHipMessage(message: string): string {
+  if (message.length <= CLAW_HIP_MAX_MESSAGE_CHARS) return message;
+  return `${message.slice(0, CLAW_HIP_MAX_MESSAGE_CHARS)}\n…[message truncated to ${String(CLAW_HIP_MAX_MESSAGE_CHARS / 1024)} KB]`;
+}
+
+function truncateClawHipMetadata(metadata: unknown): unknown {
+  if (metadata === undefined) return undefined;
+  let serialised: string;
+  try {
+    const json = JSON.stringify(metadata);
+    if (typeof json !== 'string') return { _truncated: true, _reason: 'metadata is not JSON-serialisable' };
+    serialised = json;
+  } catch {
+    return { _truncated: true, _reason: 'metadata is not JSON-serialisable' };
+  }
+  if (Buffer.byteLength(serialised, 'utf-8') <= CLAW_HIP_MAX_METADATA_BYTES) return metadata;
+  return {
+    _truncated: true,
+    _bytes: Buffer.byteLength(serialised, 'utf-8'),
+    _preview: serialised.slice(0, 1024),
+  };
+}
+
 export function routeClawHipEvent(action: string = 'list', eventType?: string, message?: string, metadata?: unknown) {
   if (action === 'clear') {
     clawHipEventBuffer.length = 0;
@@ -2316,11 +2412,12 @@ export function routeClawHipEvent(action: string = 'list', eventType?: string, m
       id: `ev_${String(Date.now())}_${Math.random().toString(36).slice(2, 6)}`,
       timestamp: Date.now(),
       eventType: eventType || 'agent_milestone',
-      message,
-      metadata: typeof metadata === 'string' ? (JSON.parse(metadata) as unknown) : metadata,
+      // R3 MEMORY L7: cap the retained bytes per event (see above).
+      message: truncateClawHipMessage(message),
+      metadata: truncateClawHipMetadata(typeof metadata === 'string' ? (JSON.parse(metadata) as unknown) : metadata),
     };
     clawHipEventBuffer.unshift(event);
-    if (clawHipEventBuffer.length > 100) clawHipEventBuffer.pop();
+    if (clawHipEventBuffer.length > CLAW_HIP_MAX_EVENTS) clawHipEventBuffer.pop();
     return { success: true, event };
   }
   return {
@@ -3710,6 +3807,15 @@ export async function executeServerTool(
         const waitMs = Math.min(Math.max(numField(toolArgs, 'WaitMsBeforeAsync') || 8000, 500), 15000);
 
         if (toolArgs.IsDaemon) {
+          // R3 MEMORY H2: refuse BEFORE spawning when the running cap
+          // is hit — spawning first and evicting later is exactly how
+          // the child list grew without bound (each daemon is ~5 MB of
+          // RSS outside the heap cap). The agent gets a clear refusal
+          // and can kill an old daemon with manage_task and retry.
+          pruneFinishedBackgroundTasks();
+          if (runningBackgroundTaskCount() >= BACKGROUND_TASK_MAX_RUNNING) {
+            return { error: `Too many background tasks are already running (${String(BACKGROUND_TASK_MAX_RUNNING)} max). Kill one with manage_task (Action: kill) or wait for one to finish, then retry.` };
+          }
           const taskId = `task_${String(Date.now())}_${Math.random().toString(36).slice(2, 6)}`;
           const child = spawn('bash', ['-c', cmd], { cwd, stdio: ['pipe', 'pipe', 'pipe'], env: scrubbedChildEnv() });
           const task: BackgroundTask = {
@@ -3727,17 +3833,47 @@ export async function executeServerTool(
           child.stdout.on('data', (d: unknown) => { appendTaskOutput(task, String(d)); });
           child.stderr.on('data', (d: unknown) => { appendTaskOutput(task, String(d)); });
           child.on('close', (code) => {
-            task.status = code === 0 ? 'completed' : 'failed';
-            task.exitCode = code;
-            task.finishedAt = Date.now();
+            // A task killed by the runtime TTL or manage_task keeps its
+            // 'killed' status — the old code overwrote it with
+            // 'failed' here (a SIGTERM/SIGKILL exit is not code 0).
+            if (task.status !== 'killed') {
+              task.status = code === 0 ? 'completed' : 'failed';
+              task.exitCode = code;
+              task.finishedAt = Date.now();
+            }
+            // R3 MEMORY L2: drop the ChildProcess once the child is
+            // dead — the old code kept it (stdio streams included) in
+            // the map until the TTL deleted the record.
+            task.process = undefined;
             // R2 MEMORY F2: a finished task is deleted after the TTL
             // instead of living in the map until process restart.
             scheduleTaskExpiry(taskId);
           });
+          // R3 MEMORY H2: wall-clock kill for a daemon that never
+          // finishes — a stuck daemon holds its running slot (and its
+          // ~5 MB) forever. SIGTERM now, SIGKILL after the grace; the
+          // `close` handler above records it as killed and drops the
+          // process. Unref'd so it never keeps the server alive.
+          const runtimeTimer = setTimeout(() => {
+            if (task.status !== 'running' || !task.process) return;
+            appendTaskOutput(task, `\n[daemon terminated: exceeded the ${String(Math.round(backgroundTaskRuntimeMs() / 60000))}-minute runtime limit]`);
+            try { task.process.kill('SIGTERM'); } catch { /* already dead */ }
+            task.status = 'killed';
+            task.finishedAt = Date.now();
+            scheduleTaskExpiry(taskId);
+            const proc = task.process;
+            const killTimer = setTimeout(() => {
+              if (task.process === proc) {
+                try { proc.kill('SIGKILL'); } catch { /* already dead */ }
+              }
+            }, backgroundTaskKillGraceMs());
+            killTimer.unref();
+          }, backgroundTaskRuntimeMs());
+          runtimeTimer.unref();
           // R2 MEMORY F2: bound the map — evict the oldest finished
           // task first so a burst of daemons cannot grow it without
-          // limit. (When every task is still running nothing is
-          // evicted; running daemons are bounded by agent behaviour.)
+          // limit. (Running daemons are now bounded by the H2 cap
+          // above, so the map can no longer grow by one per spawn.)
           pruneFinishedBackgroundTasks();
           if (backgroundTasks.size >= BACKGROUND_TASK_MAX_TASKS) {
             for (const [id, t] of backgroundTasks) {

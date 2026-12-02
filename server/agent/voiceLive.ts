@@ -103,6 +103,39 @@ export const VOICE_LIVE_MAX_SESSIONS = 4;
  * saved turn-by-turn to chat history via saveChatTurn, so trimming
  * the in-memory copy loses nothing the user can re-read. */
 export const VOICE_LIVE_MAX_TRANSCRIPT_TURNS = 200;
+/** R3 MEMORY M3: the 200-line cap bounded the COUNT, not the bytes —
+ * `pendingUser` / `pendingAssistant` are plain string concatenations
+ * flushed only on turnComplete/interrupted, so one turn that never
+ * completes (long monologue, rambling model output) grew them without
+ * bound, and each flushed line was one whole turn's text. Cap the
+ * pending turn at 16 KB (further text in the same turn is dropped,
+ * marked once) and each stored line at 8 KB, matching
+ * CHAT_MAX_MESSAGE_CHARS in memory.ts. Worst case retained per session
+ * is now 200 × 8 KB per side ≈ 1.6 MB, and the close-time join of both
+ * sides is bounded by the same 200 × 8 KB (saveChatTurn then truncates
+ * the joined text to 8 KB for storage). */
+export const VOICE_LIVE_MAX_PENDING_CHARS = 16 * 1024;
+export const VOICE_LIVE_MAX_TRANSCRIPT_LINE_CHARS = 8 * 1024;
+/** R3 MEMORY M3: append `addition` to a pending turn transcript without
+ * letting it grow past `VOICE_LIVE_MAX_PENDING_CHARS`. Once the cap is
+ * hit the turn is marked truncated and further text in the same turn is
+ * dropped — a monologue that never completes cannot grow the string
+ * without bound. */
+export function appendCappedTranscript(current: string, addition: string): string {
+  if (!addition) return current;
+  if (current.endsWith('…[turn transcript truncated]')) return current;
+  const cap = VOICE_LIVE_MAX_PENDING_CHARS;
+  if (current.length + addition.length <= cap) return current + addition;
+  return `${current}${addition.slice(0, Math.max(0, cap - current.length))}\n…[turn transcript truncated]`;
+}
+
+/** R3 MEMORY M3: cap one stored transcript line at 8 KB (the same
+ * bound memory.ts stores per message). */
+export function truncateTranscriptLine(line: string): string {
+  if (line.length <= VOICE_LIVE_MAX_TRANSCRIPT_LINE_CHARS) return line;
+  return `${line.slice(0, VOICE_LIVE_MAX_TRANSCRIPT_LINE_CHARS)}\n…[line truncated to ${String(VOICE_LIVE_MAX_TRANSCRIPT_LINE_CHARS / 1024)} KB]`;
+}
+
 /** Per-pairing share of the live-call cap (S18-M3, R1): one second
  * pairing holding all 4 sessions used to lock the owner out — the
  * same starvation shape H8 fixed for browser tabs. */
@@ -664,10 +697,13 @@ export class VoiceLiveSession {
           sampleRate: VOICE_LIVE_OUTPUT_SAMPLE_RATE,
         });
       }
-      if (part.text) this.pendingAssistant += part.text;
+      // R3 MEMORY M3: pending text is capped per turn (see
+      // appendCappedTranscript) — the old `+=` grew without bound
+      // while a turn never completed.
+      if (part.text) this.pendingAssistant = appendCappedTranscript(this.pendingAssistant, part.text);
     }
-    if (sc.inputTranscription?.text) this.pendingUser += sc.inputTranscription.text;
-    if (sc.outputTranscription?.text) this.pendingAssistant += sc.outputTranscription.text;
+    if (sc.inputTranscription?.text) this.pendingUser = appendCappedTranscript(this.pendingUser, sc.inputTranscription.text);
+    if (sc.outputTranscription?.text) this.pendingAssistant = appendCappedTranscript(this.pendingAssistant, sc.outputTranscription.text);
     if (sc.interrupted) {
       // Barge-in: the client must stop playback; keep the partial turn.
       this.flushTurn();
@@ -682,8 +718,8 @@ export class VoiceLiveSession {
   /** Move the current turn's transcripts into the session transcript and
    * forward them to the browser as final transcript messages. */
   private flushTurn(): void {
-    const user = this.pendingUser.trim();
-    const assistant = this.pendingAssistant.trim();
+    const user = truncateTranscriptLine(this.pendingUser.trim());
+    const assistant = truncateTranscriptLine(this.pendingAssistant.trim());
     this.pendingUser = '';
     this.pendingAssistant = '';
     if (user) {

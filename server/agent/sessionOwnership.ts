@@ -98,6 +98,78 @@ function ownersFilePath(): string {
 
 let ownersCache: Record<string, OwnerRecord> | null = null;
 
+/** R3 MEMORY L4: the registry had no cap, no TTL, and the whole file
+ * was re-serialised on every claim — one record per session ever
+ * claimed, ~100 B each, forever. 5000 records ≈ 500 KB of JSON, which
+ * parses in milliseconds at boot; past that the oldest records are
+ * evicted on claim (records for sessions with no stored data left go
+ * first — a session whose chat/project was deleted needs no record —
+ * then oldest overall). A pruned record is re-derivable: the session
+ * is unclaimed on next use and first-use claims it again. */
+export const SESSION_OWNERS_MAX_RECORDS = 5000;
+
+// Test-only override for the cap (a test cannot claim 5000 sessions
+// and wait out 5000 whole-file rewrites). Production never calls this.
+let maxRecordsOverride: number | null = null;
+/** Test-only: fix the registry cap, or null to restore the default. */
+export function setSessionOwnersMaxRecordsForTests(n: number | null): void {
+  maxRecordsOverride = n;
+}
+
+/** Test-only: how many records the registry currently holds. */
+export function sessionOwnerRecordCount(): number {
+  return Object.keys(loadOwners()).length;
+}
+
+/** Evict records down to `maxRecords` (default SESSION_OWNERS_MAX_
+ * RECORDS), oldest first, preferring records whose session has no
+ * stored data left. Returns how many were evicted. Called on every
+ * claim; the file is rewritten only when something was evicted. */
+export function pruneSessionOwners(maxRecords: number = maxRecordsOverride ?? SESSION_OWNERS_MAX_RECORDS): number {
+  const owners = loadOwners();
+  const ids = Object.keys(owners);
+  if (ids.length <= maxRecords) return 0;
+  const withAge = ids
+    .map((id) => ({
+      id,
+      createdAt: owners[id].createdAt,
+      hasData: sessionHasStoredData(id),
+    }))
+    .sort((a, b) => a.createdAt - b.createdAt);
+  // Collect the doomed ids first, then rebuild the registry without
+  // them — `delete owners[key]` is banned by lint (no-dynamic-delete),
+  // and rebuilding keeps the save a single whole-file write.
+  const doomed = new Set<string>();
+  let evicted = 0;
+  const excess = ids.length - maxRecords;
+  // Pass 1: records for sessions with no stored data left.
+  for (const rec of withAge) {
+    if (evicted >= excess) break;
+    if (!rec.hasData) {
+      doomed.add(rec.id);
+      evicted++;
+    }
+  }
+  // Pass 2: still over — oldest overall (a live session's record is
+  // re-created by first-use claim if it is ever needed again).
+  for (const rec of withAge) {
+    if (evicted >= excess) break;
+    if (!doomed.has(rec.id)) {
+      doomed.add(rec.id);
+      evicted++;
+    }
+  }
+  if (evicted > 0) {
+    const kept: Record<string, OwnerRecord> = {};
+    for (const id of Object.keys(owners)) {
+      if (!doomed.has(id)) kept[id] = owners[id];
+    }
+    ownersCache = kept;
+    saveOwners();
+  }
+  return evicted;
+}
+
 /** Synchronous registry load: the file is one small JSON object, and
  * the ownership check runs in synchronous route handlers (cancel,
  * handoff, status) that cannot await. Load once per process (plus
@@ -196,7 +268,10 @@ export function claimSession(sessionId: string, ownerKey: string): void {
   if (Object.prototype.hasOwnProperty.call(owners, id)) return;
   if (sessionHasStoredData(id)) return; // pre-existing data: legacy-owned
   owners[id] = { owner: ownerKey, createdAt: Date.now() };
-  saveOwners();
+  // R3 MEMORY L4: keep the registry bounded. pruneSessionOwners saves
+  // the file itself when it evicts anything, so the plain save below
+  // runs only when nothing was pruned — one whole-file write per claim.
+  if (pruneSessionOwners() === 0) saveOwners();
 }
 
 /**

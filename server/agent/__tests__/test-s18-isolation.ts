@@ -25,6 +25,7 @@ import assert from 'node:assert';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { Writable } from 'node:stream';
 import AdmZip from 'adm-zip';
 
 const PAIRING_A = 'aa'.repeat(16);
@@ -74,7 +75,7 @@ await fs.writeFile(path.join(TMP_DIR, 'data', `memory-${PAIRING_A}.md`), '# Memo
 await fs.writeFile(path.join(TMP_DIR, 'data', '.secrets.json'), JSON.stringify([{ id: 'k1', provider: 'gemini', apiKey: 'AIzaFakeSecretKeyValue0000000000000000' }]), 'utf-8');
 await fs.writeFile(path.join(TMP_DIR, 'data', 'router-keys.json'), JSON.stringify([{ id: 'rk1', provider: 'gemini', key: 'AIzaFakeRouterKeyValue000000000000000' }]), 'utf-8');
 
-const { readUserMemory, appendUserMemory, setUserMemory, listChats, listProjects, cloneProject, exportBackup } =
+const { readUserMemory, appendUserMemory, setUserMemory, listChats, listProjects, cloneProject, streamBackup } =
   await import('../memory.ts');
 const { createJob, listJobs, getJob } = await import('../jobs.ts');
 const { addRouterKey, removeRouterKey } = await import('../../router/keys.ts');
@@ -194,7 +195,18 @@ await check('H5: clone claims the copy for the cloning pairing', async () => {
   assert.strictEqual(ensureSessionAccess(cloned.sessionId, PAIRING_B), false);
 });
 await check('H5: backup(A) contains only A\'s data and no key material', async () => {
-  const buf = await exportBackup(PAIRING_A);
+  // R3 MEMORY M1: exportBackup (whole archive as a Buffer) is gone —
+  // the backup now streams. Collect the stream into a Buffer here so
+  // the same assertions run against the streamed archive.
+  const chunks: Buffer[] = [];
+  const sink = new Writable({
+    write(chunk: Buffer, _encoding: BufferEncoding, cb: (err?: Error) => void) {
+      chunks.push(Buffer.from(chunk));
+      cb();
+    },
+  });
+  await streamBackup(sink, PAIRING_A);
+  const buf = Buffer.concat(chunks);
   const zip = new AdmZip(buf);
   const names = zip.getEntries().map((e) => e.entryName);
   assert.ok(names.some((n) => n.includes('session_a')), `backup must include A's project, got: ${names.join(', ')}`);
