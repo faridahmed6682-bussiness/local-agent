@@ -371,22 +371,204 @@ function coderUserPrompt(task: string, architecture: string, partIndex: number, 
   ].join('\n');
 }
 
+/** Normalise a coder-supplied file path: strip quotes, a leading ./,
+ * leading slashes and backslashes; reject any path that escapes the
+ * project (..). Returns null for an unusable path. */
+export function normalizeCoderPath(raw: string): string | null {
+  let f = (raw || '').trim().replace(/^['"`]+|['"`]+$/g, '');
+  f = f.replace(/^\.\/+/, '').replace(/^[/\\]+/, '').replace(/\\/g, '/').trim();
+  if (!f || f.split('/').includes('..')) return null;
+  return f;
+}
+
+/** Resolve a coder-supplied path against the part's allowed files,
+ * case-insensitively (models write `Src/Components/navbar.tsx` as
+ * often as the exact case), with a unique-basename fallback
+ * (`index.css` for `src/index.css`). Returns the exact allowed path,
+ * or null — a file never lands in a part that does not own it. */
+function resolveAllowedPath(raw: string, allowedFiles: string[]): string | null {
+  const f = normalizeCoderPath(raw);
+  if (!f) return null;
+  const lower = f.toLowerCase();
+  for (const a of allowedFiles) if (a.toLowerCase() === lower) return a;
+  const base = lower.split('/').pop() || lower;
+  const hits = allowedFiles.filter((a) => (a.toLowerCase().split('/').pop() || a.toLowerCase()) === base);
+  return hits.length === 1 ? hits[0] : null;
+}
+
+/** Strip one markdown fence line from the top and bottom of a captured
+ * file body (models wrap strict blocks in ```tsx fences; the fence
+ * lines are not part of the file). */
+function stripFenceLines(content: string): string {
+  const ls = content.split('\n');
+  while (ls.length && ls[0].trim() === '') ls.shift();
+  while (ls.length && ls[ls.length - 1].trim() === '') ls.pop();
+  if (ls.length && /^```/.test(ls[0])) ls.shift();
+  if (ls.length && ls[ls.length - 1].trim() === '```') ls.pop();
+  return ls.join('\n');
+}
+
+/** A `--- FILE: <path> ---` header line, tolerant of bold markers
+ * (**--- FILE: ... ---**), extra dashes, spacing and case. */
+const FILE_HEADER_RE = /^\s*\*{0,2}\s*-{3,}\s*FILE\s*:\s*(.+?)\s*-{3,}\s*\*{0,2}\s*$/im;
+/** The matching `--- END FILE ---` line, same tolerance (incl. `---END FILE---`). */
+const END_FILE_RE = /^\s*\*{0,2}\s*-{3,}\s*END\s+FILE\s*-{3,}\s*\*{0,2}\s*$/im;
+/** Aider SEARCH/REPLACE blocks are diffs, never whole files — the merge
+ * loop applies those separately, so the fenced fallback skips them. */
+const AIDER_MARK_RE = /<{5,}\s*SEARCH|>{5,}\s*REPLACE/;
+/** A filename token inside a prose line (`the index.css file`). */
+const FILENAME_TOKEN_RE = /([\w./\\-]+\.(?:tsx|ts|jsx|js|css|html|json))\b/i;
+
+function basenameNoExt(p: string): string {
+  const base = p.split('/').pop() || p;
+  return base.replace(/\.[^.]+$/, '');
+}
+
+/** Content signal: a React component names itself — `export default
+ * function Menu` belongs in Menu.tsx. Only when the name matches
+ * exactly one still-missing file's basename. */
+function resolveByExportedName(body: string, missingFiles: string[]): string | null {
+  const patterns = [
+    /export\s+default\s+(?:function|class)\s+([A-Za-z_$][\w$]*)/,
+    /export\s+default\s+([A-Za-z_$][\w$]*)/,
+    /export\s+(?:function|const)\s+([A-Za-z_$][\w$]*)/,
+    /const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:\([^)]*\)\s*=>|function)/,
+  ];
+  for (const re of patterns) {
+    const m = re.exec(body);
+    if (!m) continue;
+    const hits = missingFiles.filter((f) => basenameNoExt(f).toLowerCase() === m[1].toLowerCase());
+    if (hits.length === 1) return hits[0];
+  }
+  return null;
+}
+
+/** Prose signal: the line above a fence names the file's basename
+ * ("Here is the Navbar component:") and no other missing file's
+ * basename appears in it. */
+function resolveByProseBasename(line: string, missingFiles: string[]): string | null {
+  const words = line.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const hits = missingFiles.filter((f) => words.includes(basenameNoExt(f).toLowerCase()));
+  return hits.length === 1 ? hits[0] : null;
+}
+
 /**
  * Parse a worker's output into { file -> content } for its assigned files
- * only. A block without its closing marker (truncated output) does not
- * match and the file is reported as failed, so the main agent finishes it.
+ * only. The strict `--- FILE: ---` format is the primary path; the
+ * tolerant fallbacks below accept the shapes cheap models actually
+ * produce — markdown-fenced blocks (path in the fence info string, a
+ * path/prose line above the fence, or the component name in the code),
+ * prose around blocks, tolerant paths (./ prefix, leading /, quotes,
+ * case, basename). A block without its closing marker (truncated output)
+ * is discarded, never merged into the next file. A block for a path
+ * outside the part is skipped, never mis-assigned. An empty block is
+ * not a written file.
  */
 export function parseCoderOutput(text: string, allowedFiles: string[]): Map<string, string> {
   const out = new Map<string, string>();
-  const allowed = new Set(allowedFiles.map((f) => f.replace(/^[/\\]+/, '')));
-  const re = /--- FILE:\s*(.+?)\s*---\s*\n([\s\S]*?)\n--- END FILE ---/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text || ''))) {
-    const f = m[1].trim().replace(/^[/\\]+/, '');
-    if (!allowed.has(f)) continue; // a worker never writes outside its part
-    if (!out.has(f)) out.set(f, m[2]);
+  const t = text || '';
+  const set = (file: string, content: string): boolean => {
+    const body = stripFenceLines(content);
+    if (!body.trim()) return false; // an empty block is not a written file
+    if (out.has(file)) return false;
+    out.set(file, body);
+    return true;
+  };
+  const missing = (): string[] => allowedFiles.filter((f) => !out.has(f));
+
+  // Pass 1 — strict `--- FILE: ---` blocks, scanned line by line so an
+  // UNCLOSED block can never swallow the next block (the old regex did:
+  // a missing END marker merged the next file's header and content into
+  // the first file). An unclosed block is discarded; scanning continues
+  // at the next header.
+  const lines = t.split('\n');
+  const lineOffsets: number[] = [];
+  let off = 0;
+  for (const l of lines) { lineOffsets.push(off); off += l.length + 1; }
+  const strictRanges: Array<[number, number]> = [];
+  let i = 0;
+  while (i < lines.length) {
+    const hm = FILE_HEADER_RE.exec(lines[i]);
+    if (!hm) { i++; continue; }
+    const file = resolveAllowedPath(hm[1], allowedFiles);
+    const headerOff = lineOffsets[i];
+    i++;
+    const body: string[] = [];
+    let closed = false;
+    while (i < lines.length) {
+      if (END_FILE_RE.test(lines[i])) { closed = true; i++; break; }
+      if (FILE_HEADER_RE.test(lines[i])) break; // unclosed — truncated, discard
+      body.push(lines[i]);
+      i++;
+    }
+    if (closed) {
+      strictRanges.push([headerOff, i < lines.length ? lineOffsets[i] : t.length]);
+      if (file) set(file, body.join('\n'));
+    }
   }
+  if (out.size === allowedFiles.length) return out;
+
+  // Pass 2 — markdown-fenced blocks. A fence inside a strict block
+  // belongs to that block's file, so it is skipped here.
+  const fenceRe = /```([^\n`]*)\n([\s\S]*?)```/g;
+  interface Fence { info: string; body: string; start: number; }
+  const fences: Fence[] = [];
+  let fm: RegExpExecArray | null;
+  while ((fm = fenceRe.exec(t))) {
+    fences.push({ info: (fm[1] || '').trim(), body: fm[2] || '', start: fm.index });
+  }
+  const usedFenceIdx = new Set<number>();
+  for (let fi = 0; fi < fences.length; fi++) {
+    const fence = fences[fi];
+    if (strictRanges.some(([a, b]) => fence.start >= a && fence.start < b)) continue;
+    if (AIDER_MARK_RE.test(fence.body)) continue;
+    let file: string | null = resolveAllowedPath(fence.info, allowedFiles);
+    if (!file) {
+      // Nearest preceding non-empty line: `### src/components/X.tsx`,
+      // `**File: src/components/X.tsx**`, `File: X.tsx`, a bare path, or
+      // a prose line containing a filename token (`the index.css file`).
+      const before = t.slice(0, fence.start).split('\n').filter((l) => l.trim()).pop();
+      if (before) {
+        const cleaned = before.trim().replace(/^#{1,6}\s*/, '').replace(/^\*{1,2}|\*{1,2}$/g, '').replace(/^File\s*:\s*/i, '').trim();
+        file = resolveAllowedPath(cleaned, allowedFiles);
+        if (!file) {
+          const tok = FILENAME_TOKEN_RE.exec(before);
+          if (tok) file = resolveAllowedPath(tok[1], allowedFiles);
+        }
+      }
+    }
+    if (!file) file = resolveByExportedName(fence.body, missing());
+    if (!file) {
+      const before = t.slice(0, fence.start).split('\n').filter((l) => l.trim()).pop();
+      if (before) file = resolveByProseBasename(before, missing());
+    }
+    if (file && set(file, fence.body)) usedFenceIdx.add(fi);
+  }
+  if (out.size === allowedFiles.length) return out;
+
+  // Pass 3 — last resort: exactly one code fence in the whole output and
+  // exactly one file still missing. Nothing else it could be. A fence
+  // already assigned in pass 2 is spent and cannot fill the last file.
+  const rest = missing();
+  const usable = fences.filter((f, idx) => !usedFenceIdx.has(idx) && !strictRanges.some(([a, b]) => f.start >= a && f.start < b) && !AIDER_MARK_RE.test(f.body) && f.body.trim());
+  if (rest.length === 1 && usable.length === 1) set(rest[0], usable[0].body);
   return out;
+}
+
+/** Why a coder's output produced no usable files — for the retry hint
+ * and the enforced-fallback error the user sees. */
+export interface CoderOutputDiagnosis { kind: 'empty' | 'unparseable' | 'truncated' | 'parsed'; hint: string; }
+export function diagnoseCoderOutput(text: string, allowedFiles: string[]): CoderOutputDiagnosis {
+  const t = text || '';
+  if (!t.trim()) return { kind: 'empty', hint: 'empty response' };
+  const parsed = parseCoderOutput(t, allowedFiles);
+  if (parsed.size > 0) return { kind: 'parsed', hint: `${String(parsed.size)} file(s) parsed` };
+  const hasHeader = FILE_HEADER_RE.test(t);
+  const hasEnd = END_FILE_RE.test(t);
+  if (hasHeader && !hasEnd) return { kind: 'truncated', hint: 'truncated output — a file block was never closed' };
+  if (hasHeader) return { kind: 'unparseable', hint: 'unparseable output — file blocks present but none matched the assigned files' };
+  if (/```/.test(t)) return { kind: 'unparseable', hint: 'unparseable output — code wrapped in markdown fences with no file markers' };
+  return { kind: 'unparseable', hint: 'unparseable output — no file blocks found' };
 }
 
 /**
