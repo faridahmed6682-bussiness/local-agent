@@ -2402,8 +2402,18 @@ const SECRET_REL_PATHS = new Set(['data/router-keys.json', 'data/session-owners.
 export async function dirContainsSecret(dirAbs: string, budget = 200): Promise<boolean> {
   let seen = 0;
   const walk = async (dir: string): Promise<boolean> => {
-    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => null);
-    if (!entries) return false;
+    // R3 F-07: a readdir failure is fail-CLOSED, like budget
+    // exhaustion — the old `return false` said "no secret" for a
+    // subtree that was never inspected. Only a clearly-absent
+    // directory (ENOENT — deleted mid-walk, or a top-level dir that
+    // never existed) reads as clean; any other error (permission,
+    // broken symlink, I/O) treats the subtree as possibly secret.
+    const entries = await fs.readdir(dir, { withFileTypes: true }).catch((err: unknown) => {
+      const code = (err as { code?: unknown } | null)?.code;
+      return code === 'ENOENT' ? null : 'unreadable';
+    });
+    if (entries === null) return false;
+    if (entries === 'unreadable') return true;
     for (const entry of entries) {
       if (++seen > budget) return true;
       const full = path.join(dir, entry.name);
@@ -2661,6 +2671,12 @@ export interface PreviewPageCheck {
   /** Phase 5: the numbers behind perfIssues (bytes and counts, never
    * vague grades). */
   perfNumbers: PerfCheckNumbers;
+  /** R3 F-08: local assets whose byte size could not be determined
+   * (HEAD-only checks past the GET cap, or a response with no
+   * content-length whose body could not be measured). Their bytes
+   * count as 0 in perfNumbers — never silently treated as known —
+   * so a caller can report the weight budget as understated. */
+  assetsWithUnknownBytes?: string[];
 }
 
 /**
@@ -2972,7 +2988,9 @@ export function checkPerfOfHtml(
  * structure, inline-script syntax, local assets (HTTP 200), esbuild syntax
  * for local .js assets, placeholder markers, SEO, accessibility and
  * performance (Phase 5). The `ok` flag covers the original single-page
- * checks plus accessibility (fail-closed); SEO + local-JS-syntax +
+ * checks plus accessibility (fail-closed) plus local-JS syntax errors
+ * (R3 F-02: a broken external .js is functional breakage, not a quality
+ * grade — it used to pass single-page verification as OK); SEO +
  * performance failures are reported in their own arrays and only fail the
  * page when the caller counts them (checkAllPages mode) — single-page
  * behaviour is unchanged for those.
@@ -3030,11 +3048,36 @@ export async function checkPreviewPage(
   }
 
   // Check local asset references: HTTP 200, plus an esbuild syntax check
-  // for local .js assets (a broken shop.js must fail the multi-page check).
+  // for local .js assets (a broken shop.js must fail the check).
   // Phase 5: byte sizes are recorded for the performance budget.
+  // R3 F-08: the old cap checked only the first 15 assets and trusted
+  // content-length for every non-JS byte count (0 when the header was
+  // absent, so an over-budget page could pass perf). Now the first 30
+  // assets get a full GET; the rest get a HEAD status check (no body);
+  // and a non-JS asset with no content-length has its body measured
+  // (bounded read, 2 MB cap — past that the page is over budget
+  // anyway). Anything still unmeasured lands in
+  // assetsWithUnknownBytes instead of silently counting as 0.
   const assetsChecked: Array<{ url: string; status: number; bytes: number }> = [];
   const brokenAssets: Array<{ url: string; status: number | string }> = [];
   const jsSyntaxErrors: Array<{ url: string; error: string }> = [];
+  const assetsWithUnknownBytes: string[] = [];
+  const measureBodyBytes = async (res: Response): Promise<number | null> => {
+    const reader = res.body?.getReader();
+    if (!reader) return null;
+    const CAP = 2 * 1024 * 1024 + 1;
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total >= CAP) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+    }
+    return total;
+  };
   if (checkAssets) {
     const assetMatches = new Set<string>();
     const attrRegex = /(?:src|href)\s*=\s*["']([^"']+)["']/gi;
@@ -3047,7 +3090,25 @@ export async function checkPreviewPage(
       assetMatches.add(ref);
     }
     const baseUrlObj = new URL(pageUrl);
-    for (const assetRef of Array.from(assetMatches).slice(0, 15)) {
+    const assetList = Array.from(assetMatches);
+    for (let assetIdx = 0; assetIdx < assetList.length; assetIdx++) {
+      const assetRef = assetList[assetIdx];
+      // Past the GET cap: HEAD only — the status is still checked, so
+      // a broken 31st image/font no longer passes silently; only its
+      // bytes stay unknown.
+      if (assetIdx >= 30) {
+        try {
+          const resolved = new URL(assetRef, baseUrlObj).toString();
+          const aRes = await fetch(resolved, { method: 'HEAD', headers: selfFetchHeaders(resolved, execCtx), signal: AbortSignal.timeout(3000) });
+          assetsChecked.push({ url: assetRef, status: aRes.status, bytes: 0 });
+          if (!aRes.ok) brokenAssets.push({ url: assetRef, status: aRes.status });
+          else assetsWithUnknownBytes.push(assetRef);
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : '';
+          brokenAssets.push({ url: assetRef, status: message || 'fetch failed' });
+        }
+        continue;
+      }
       try {
         const resolved = new URL(assetRef, baseUrlObj).toString();
         const aRes = await fetch(resolved, { method: 'GET', headers: selfFetchHeaders(resolved, execCtx), signal: AbortSignal.timeout(3000) });
@@ -3071,6 +3132,11 @@ export async function checkPreviewPage(
           } catch (err: unknown) {
             jsSyntaxErrors.push({ url: assetRef, error: err instanceof Error ? err.message || String(err) : String(err) });
           }
+        } else if (!contentLength) {
+          // No content-length: measure the body instead of trusting 0.
+          const measured = await measureBodyBytes(aRes).catch(() => null);
+          if (measured === null) assetsWithUnknownBytes.push(assetRef);
+          else assetBytes = measured;
         }
         assetsChecked.push({ url: assetRef, status: aRes.status, bytes: assetBytes });
       } catch (err: unknown) {
@@ -3085,7 +3151,11 @@ export async function checkPreviewPage(
   // (like SEO) — the executor counts perfIssues there.
   const a11yIssues = checkA11yOfHtml(html);
   const perf = checkPerfOfHtml(html, assetsChecked.map((a) => ({ url: a.url, bytes: a.bytes })));
-  const ok = pageRes.ok && hasDocStructure && !isBuiltInReadyPage && syntaxErrors.length === 0 && brokenAssets.length === 0 && placeholderMarkers.length === 0 && a11yIssues.length === 0;
+  // R3 F-02: a local .js syntax error fails the page in EVERY mode —
+  // the old `ok` excluded jsSyntaxErrors, so a single-page build with
+  // a broken external .js verified as OK (only checkAllPages mode
+  // counted them). SEO/perf stay report-only in single-page mode.
+  const ok = pageRes.ok && hasDocStructure && !isBuiltInReadyPage && syntaxErrors.length === 0 && jsSyntaxErrors.length === 0 && brokenAssets.length === 0 && placeholderMarkers.length === 0 && a11yIssues.length === 0;
   return {
     ok,
     isBuiltInReadyPage,
@@ -3106,6 +3176,7 @@ export async function checkPreviewPage(
     a11yIssues,
     perfIssues: perf.issues,
     perfNumbers: perf.numbers,
+    assetsWithUnknownBytes,
   };
 }
 
@@ -4233,10 +4304,12 @@ export async function executeServerTool(
 
         try {
           const main = await checkPreviewPage(normalizedPath, rawTarget, shouldCheckAssets, execCtx);
-          // Single-page behaviour is unchanged: SEO + local-JS-syntax +
-          // performance only fail the check in checkAllPages mode.
-          // Accessibility fails in every mode (fail-closed, Phase 5).
-          let ok = main.ok && (!shouldCheckAllPages || (main.seoIssues.length === 0 && main.jsSyntaxErrors.length === 0 && main.perfIssues.length === 0));
+          // R3 F-02: a local-JS syntax error now fails main.ok in EVERY
+          // mode (checkPreviewPage), so single-page builds no longer
+          // pass with a broken external .js. SEO + performance only
+          // fail the check in checkAllPages mode. Accessibility fails
+          // in every mode (fail-closed, Phase 5).
+          let ok = main.ok && (!shouldCheckAllPages || (main.seoIssues.length === 0 && main.perfIssues.length === 0));
           const pages: PreviewPageCheck[] = [];
           if (shouldCheckAllPages) {
             // Sibling .html pages in the same session dir (cap 10). A

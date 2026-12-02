@@ -206,6 +206,10 @@ function mapLiveServerMessage(msg: LiveServerMessage): LiveInboundMessage {
 // ---------------------------------------------------------------------------
 // Error classification — the SDK throws plain Errors whose message may
 // carry the HTTP status; props win over message sniffing.
+// R3 F-10: the message-sniff fallback used to take ANY bare 401/429/…
+// in the text — a transcript fragment merely mentioning 401
+// permanently disabled the key via disableKey below. Only a real
+// HTTP-error phrase may now yield a status from the message.
 // ---------------------------------------------------------------------------
 export function classifyLiveError(err: unknown): { status?: number; message: string } {
   const e = err as { status?: unknown; code?: unknown; message?: unknown } | null;
@@ -214,7 +218,14 @@ export function classifyLiveError(err: unknown): { status?: number; message: str
   if (typeof e?.status === 'number') status = e.status;
   else if (typeof e?.code === 'number') status = e.code;
   else {
-    const m = /\b(401|429|404|500|502|503)\b/.exec(message);
+    // R3 F-10: HTTP-error phrasing only — "status 401", "HTTP 401",
+    // "error 401", "401 Unauthorized" (or the matching reason phrase
+    // for the others). A bare 401 in free-form text (a transcript
+    // fragment, a request id, "after 401 attempts") must NOT disable
+    // the key, so it leaves status undefined here.
+    const m =
+      /(?:http(?:\s+error)?|status(?:\s+code)?|error)\b[^0-9a-z]{0,30}?(401|429|404|500|502|503)\b/i.exec(message) ??
+      /\b(401|429|404|500|502|503)\b\s*(unauthorized|too many requests|not found|internal server error|bad gateway|service unavailable)\b/i.exec(message);
     if (m) status = Number(m[1]);
   }
   return { status, message };

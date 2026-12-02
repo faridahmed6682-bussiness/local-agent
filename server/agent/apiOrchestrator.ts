@@ -2056,26 +2056,36 @@ export function isActionOrBuildPrompt(promptText: string): boolean {
 // R2 F-11 + S06 R2-F04: the bare keyword test over-triggered on
 // backend-only turns that merely mention a shop/store/game ("add a
 // shop API endpoint" was held to a frontend-design read). The
-// strong front-end words (website/landing/dashboard/portfolio/game/
-// UI/…) still match on their own; the weak words (store/shop) now
+// strong front-end words (website/landing/dashboard/portfolio/UI/…)
+// still match on their own; the weak words (store/shop/game) now
 // need a front-end signal in the same prompt (page, UI, design, html,
-// css, …) and no backend-only signal (API, endpoint, database, …).
-// Bengali matches are unchanged (no backend-signal vocabulary to
-// split on there).
+// css, …).
+// R3 F-04: the old backend veto was all-or-nothing — one backend word
+// anywhere ("build a shop page with an API") defeated a clear
+// front-end signal. The veto is gone from the weak branch: a
+// front-end signal word present in the prompt IS the strong signal,
+// so a backend mention alongside it no longer blocks the gate. A
+// weak word with NO front-end signal ("add a shop API endpoint")
+// still returns false.
+// R3 S06-F02: "game"/গেম moved from the strong set to the weak set
+// ("add a game API endpoint" no longer matches on its own), and the
+// unconditional Bengali দোকান fallback is gone — দোকান/গেম now need
+// a front-end signal too (Bengali পেজ/ডিজাইন/ওয়েবসাইট/সাইট or a
+// Bengali build verb, or an English signal word), so "দোকানে পণ্যের
+// দাম API দিয়ে আনো" (price lookup, no front-end word) is not a
+// front-end build, while "দোকান বানাও" still is.
 const FRONTEND_STRONG_RE =
-  /(\b(website|web\s*site|landing|dashboard|portfolio|game|web\s*app|webpage|web\s*page|ui|user\s*interface)\b|ওয়েবসাইট|গেম|ড্যাশবোর্ড)/i;
-const FRONTEND_WEAK_RE = /\b(store|shop)\b/i;
+  /(\b(website|web\s*site|landing|dashboard|portfolio|web\s*app|webpage|web\s*page|ui|user\s*interface)\b|ওয়েবসাইট|ড্যাশবোর্ড)/i;
+const FRONTEND_WEAK_RE = /\b(store|shop|game)\b|গেম/i;
 const FRONTEND_SIGNAL_RE =
   /\b(website|web\s*site|web\s*app|webpage|web\s*page|page|ui|user\s*interface|design|html|css|landing|responsive|frontend|front-end|component|layout|style|theme|screen|mobile)\b/i;
-const BACKEND_ONLY_RE =
-  /\b(api|endpoint|database|sql|server|backend|back-end|route|routes|webhook|query|migration|schema|auth|jwt|oauth)\b/i;
+const FRONTEND_SIGNAL_BN_RE = /(পেজ|পেইজ|ডিজাইন|ওয়েবসাইট|সাইট|বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর)/;
+const FRONTEND_WEAK_BN_RE = /দোকান/;
 export function isFrontendBuildPrompt(promptText: string): boolean {
   const text = promptText || '';
   if (FRONTEND_STRONG_RE.test(text)) return true;
-  if (FRONTEND_WEAK_RE.test(text) && FRONTEND_SIGNAL_RE.test(text) && !BACKEND_ONLY_RE.test(text)) return true;
-  // Bengali দোকান (shop) on its own: no English backend vocabulary to
-  // split on, so it stays a front-end signal as before.
-  return /দোকান/.test(text);
+  if ((FRONTEND_WEAK_RE.test(text) || FRONTEND_WEAK_BN_RE.test(text)) && (FRONTEND_SIGNAL_RE.test(text) || FRONTEND_SIGNAL_BN_RE.test(text))) return true;
+  return false;
 }
 
 // R1 F-05: the skill name a read_skill call asked for, from the tool
@@ -2927,12 +2937,18 @@ export async function streamOpenAICompatible(
     toolCallCounts.set(key, (toolCallCounts.get(key) || 0) + 1);
     const failed = Boolean(toolResult.error || toolResult.success === false);
     consecutiveToolFailures = failed ? consecutiveToolFailures + 1 : 0;
-    if (['write_to_file', 'fileWrite', 'replace_file_content', 'fileEdit', 'multi_replace_file_content'].includes(toolName)) {
+    // R3 F-01: a refused or failed write changed nothing on disk, so
+    // it must not join mutatedFiles or mark the turn mutated — the
+    // old code gated only mutatedChars on success, so a secret /
+    // ownership refusal still triggered verify-then-fix + the
+    // reviewer on an unchanged site and persisted a never-written
+    // file in the checkpoint.
+    if (['write_to_file', 'fileWrite', 'replace_file_content', 'fileEdit', 'multi_replace_file_content'].includes(toolName) && !failed) {
       const fp = toolResult.cleanPath ?? args.path ?? args.filePath ?? args.file;
       if (typeof fp === 'string' && fp) mutatedFiles.add(fp);
       // STEP 8 (P1): only successful writes grow the diff — a refused or
       // failed write changed nothing on disk.
-      if (!failed) mutatedChars += writtenCharsForToolCall(toolName, args);
+      mutatedChars += writtenCharsForToolCall(toolName, args);
     }
     // Parallel build: files the background coders wrote (attached to the
     // omo_coordinate result as modifiedFiles) count as mutations, so the
@@ -2940,7 +2956,9 @@ export async function streamOpenAICompatible(
     // today. (verificationDone / reviewed are declared just below this
     // closure — they are only read at call time, during rounds, so this is
     // safe.)
-    if (Array.isArray(toolResult.modifiedFiles) && toolResult.modifiedFiles.length) {
+    // R3 F-01: same success gate — a failed parallel build wrote
+    // nothing, so its claimed files must not mark the turn mutated.
+    if (!failed && Array.isArray(toolResult.modifiedFiles) && toolResult.modifiedFiles.length) {
       for (const f of toolResult.modifiedFiles) {
         if (typeof f === 'string') mutatedFiles.add(f);
       }
@@ -3015,13 +3033,19 @@ export async function streamOpenAICompatible(
     return null;
   };
 
-  // STEP 15 (a): total rounds across key rotations are capped at 16 — a
-  // resumed turn continues its round budget, it does not get a fresh 16.
+  // STEP 15 (a): total rounds across key rotations are capped at 16
+  // BASE rounds plus up to 4 repair rounds (MAX_REPAIR_ROUNDS = 2
+  // repairs x +2 rounds each) — 20 total, 44 for browser-work turns
+  // (40 + 4). R3 F-05: the old comment promised "16 rounds total",
+  // which the +2 repair extensions break (a resumed turn at 15/16
+  // could reach 20). The budget itself is unchanged and bounded; only
+  // the wording was wrong. A resumed turn continues its round budget,
+  // it does not get a fresh 16.
   // Phase 5: a browser-work turn runs a long task (up to 40 drive
   // actions), so it gets the task's round budget instead — 16 rounds
   // could never spend a 40-action budget.
   // R1 F-10: `let`, not `const` — a repair round queued on the final
-  // round extends the budget by one round (bounded by
+  // round extends the budget by two rounds (bounded by
   // MAX_REPAIR_ROUNDS), so a last-round verification failure can be
   // repaired instead of delivered broken with a note.
   // R2 F-02: the extension is +2, not +1 — the round after a final-
@@ -3114,14 +3138,22 @@ export async function streamOpenAICompatible(
         msg.includes("not a valid model ID") ||
         msg.includes("not a valid model");
 
-      if (streamOptionsSupported && /stream_options|include_usage/i.test(msg)) {
+      // R3 F-09: also take this branch on a generic 400/422 parameter
+      // rejection (unknown/invalid/unsupported parameter|option) that
+      // never names the field — otherwise the turn falls through to
+      // key/model rotation and retries WITH stream_options on every
+      // new key, burning one failed attempt per key before the
+      // estimate path ever engages.
+      const isGenericParamRejection =
+        (res.status === 400 || res.status === 422) &&
+        /unknown parameter|invalid (parameter|option)|unsupported (parameter|option)|unrecognized parameter|unexpected parameter/i.test(msg);
+      if (streamOptionsSupported && (/stream_options|include_usage/i.test(msg) || isGenericParamRejection)) {
         // R2 F-01: this provider rejects stream_options — it is NOT a
         // "tools unsupported" error (that check below matches "support"
         // and would wrongly disable tools, then retry WITH the option
         // still set and fail again). Drop the option for the rest of
         // the turn and retry the same round; the ledger's estimate path
-        // then meters the round. Only a rejection that names the field
-        // takes this branch — a bare 400 cannot be attributed to it.
+        // then meters the round.
         streamOptionsSupported = false;
         sendEvent({
           type: 'action',
@@ -3526,7 +3558,10 @@ The server will execute it immediately and send back the result so you can conti
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
         if (notePlanTool(toolName, parsedArgs, toolResult)) planCompleted = true;
-        if (FILE_WRITE_TOOL_NAMES.has(toolName)) {
+        // R3 F-01: only a SUCCESSFUL write marks the turn mutated —
+        // a refused/failed write changed nothing, so it must not
+        // trigger verify-then-fix + the reviewer on an unchanged site.
+        if (FILE_WRITE_TOOL_NAMES.has(toolName) && !toolResult.error && toolResult.success !== false) {
           didMutateFiles = true;
           verificationDone = false;
           reviewed = false;
@@ -3561,7 +3596,9 @@ The server will execute it immediately and send back the result so you can conti
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
         if (notePlanTool(tc.name, tc.args, toolResult)) planCompleted = true;
-        if (FILE_WRITE_TOOL_NAMES.has(tc.name)) {
+        // R3 F-01: only a SUCCESSFUL write marks the turn mutated
+        // (see the native-calls branch above).
+        if (FILE_WRITE_TOOL_NAMES.has(tc.name) && !toolResult.error && toolResult.success !== false) {
           didMutateFiles = true;
           verificationDone = false;
           reviewed = false;
@@ -3818,6 +3855,17 @@ export async function runGeminiAgentLoop(
   // wins, so a usageMetadata repeated across chunks is never double-counted.
   let geminiPromptTokens = 0;
   let geminiCompletionTokens = 0;
+  // R3 F-06: rounds with NO usageMetadata used to vanish from the
+  // ledger — a turn where only round 1 reported usage recorded ~one
+  // round's tokens as if they were the whole turn. Silent rounds now
+  // get a per-round estimate (same shape as the OpenAI loop's
+  // recordRoundUsage) and the aggregate step is marked estimated
+  // whenever any round was estimated.
+  let geminiEstimatedPromptTokens = 0;
+  let geminiEstimatedCompletionTokens = 0;
+  let geminiReportedRounds = 0;
+  let geminiEstimatedRounds = 0;
+  let geminiRoundsRun = 0;
   const syncCheckpoint = (): void => {
     if (!checkpoint) return;
     checkpoint.committedText = committedText;
@@ -3871,7 +3919,9 @@ export async function runGeminiAgentLoop(
   // loop now has the same server-side plan-first guard as the OpenAI loop,
   // so a stray file write is refused even here.)
   const browserWorkMode = Boolean(systemOptions.browserWork);
-  // STEP 15 (a): total rounds across key rotations are capped at 16.
+  // STEP 15 (a): total rounds across key rotations are capped at 16
+  // BASE rounds plus up to 4 repair rounds (see the OpenAI loop's
+  // note — R3 F-05 corrected the old "16 rounds total" wording).
   // Phase 5: a browser-work turn runs a long task (up to 40 drive
   // actions), so it gets the task's round budget instead — 16 rounds
   // could never spend a 40-action budget.
@@ -3917,6 +3967,8 @@ export async function runGeminiAgentLoop(
     // round — folded into the turn totals after the chunk loop).
     let roundPromptTokens = 0;
     let roundCompletionTokens = 0;
+    // R3 F-06: whether THIS round carried provider usage at all.
+    let roundReported = false;
 
     // H4: manual async-iterator pull (not for await) so each chunk races a
     // 60 s stall timer and Stop aborts the in-flight stream at once via
@@ -3951,6 +4003,7 @@ export async function runGeminiAgentLoop(
       // within this round.
       const usageMeta = chunk.usageMetadata;
       if (usageMeta && typeof usageMeta.promptTokenCount === 'number') {
+        roundReported = true;
         roundPromptTokens = usageMeta.promptTokenCount;
         roundCompletionTokens = typeof usageMeta.candidatesTokenCount === 'number' ? usageMeta.candidatesTokenCount : 0;
       }
@@ -3967,8 +4020,22 @@ export async function runGeminiAgentLoop(
     }
     // M5: fold this round's usage into the turn totals — completion tokens
     // SUM across rounds, prompt tokens take the MAX.
-    geminiPromptTokens = Math.max(geminiPromptTokens, roundPromptTokens);
-    geminiCompletionTokens += roundCompletionTokens;
+    // R3 F-06: a silent round (no usageMetadata) is estimated, not
+    // dropped — prompt from the history sent this round + the tool
+    // schemas when tools were offered, completion from the round's
+    // text + function calls (mirrors the OpenAI loop's estimate path).
+    geminiRoundsRun++;
+    if (roundReported) {
+      geminiReportedRounds++;
+      geminiPromptTokens = Math.max(geminiPromptTokens, roundPromptTokens);
+      geminiCompletionTokens += roundCompletionTokens;
+    } else {
+      geminiEstimatedRounds++;
+      geminiEstimatedPromptTokens +=
+        estimateTokens(JSON.stringify(history).slice(-20000)) +
+        (allowTools && !isFinalRound ? toolsSchemaTokensEstimate(JSON.stringify(filterCoreTools(serverTools)).length) : 0);
+      geminiEstimatedCompletionTokens += estimateTokens(roundText) + estimateTokens(JSON.stringify(functionCalls));
+    }
     // H4: the stream phase is over — release the abort timers. A Stop
     // pressed mid-stream ends the turn here, before any tool call from
     // the half-read round is executed.
@@ -4033,13 +4100,17 @@ export async function runGeminiAgentLoop(
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
         if (notePlanTool(call.name, callArgs, toolResult)) planCompleted = true;
-        if (FILE_WRITE_TOOL_NAMES.has(call.name)) {
+        // R3 F-01: only a SUCCESSFUL write marks the turn mutated or
+        // joins mutatedFiles — a secret/ownership-refused write changed
+        // nothing on disk (its fp would fall back to args.TargetFile
+        // and be added anyway under the old code).
+        if (FILE_WRITE_TOOL_NAMES.has(call.name) && !toolResult.error && toolResult.success !== false) {
           didMutateFiles = true;
           verificationDone = false;
           reviewed = false;
           // R1 F-03: only successful writes grow the diff — the reviewer
           // gate's "large diff" signal (mirrors the OpenAI loop's noteToolCall).
-          if (!toolResult.error && toolResult.success !== false) mutatedChars += writtenCharsForToolCall(call.name, callArgs);
+          mutatedChars += writtenCharsForToolCall(call.name, callArgs);
           // R2 F-04: only WRITES join mutatedFiles. The old unconditional
           // add counted every read-only call (view_file/fileRead carry
           // filePath/AbsolutePath and return cleanPath), inflating the
@@ -4052,7 +4123,9 @@ export async function runGeminiAgentLoop(
         // the omo_coordinate result as modifiedFiles) count as mutations
         // for the checkpoint, so verify / reviewer see the merged result.
         const pbFiles = toolResult.modifiedFiles;
-        if (Array.isArray(pbFiles) && pbFiles.length) {
+        // R3 F-01: a failed parallel build wrote nothing — its claimed
+        // files must not mark the turn mutated.
+        if (!toolResult.error && toolResult.success !== false && Array.isArray(pbFiles) && pbFiles.length) {
           didMutateFiles = true;
           verificationDone = false;
           reviewed = false;
@@ -4094,13 +4167,15 @@ export async function runGeminiAgentLoop(
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
         if (notePlanTool(tc.name, tc.args, toolResult)) planCompleted = true;
-        if (FILE_WRITE_TOOL_NAMES.has(tc.name)) {
+        // R3 F-01: only a SUCCESSFUL write marks the turn mutated
+        // (see the functionCalls branch above).
+        if (FILE_WRITE_TOOL_NAMES.has(tc.name) && !toolResult.error && toolResult.success !== false) {
           didMutateFiles = true;
           verificationDone = false;
           reviewed = false;
           // R1 F-03: only successful writes grow the diff (see the
           // functionCalls branch above).
-          if (!toolResult.error && toolResult.success !== false) mutatedChars += writtenCharsForToolCall(tc.name, tc.args);
+          mutatedChars += writtenCharsForToolCall(tc.name, tc.args);
           // R2 F-04: only WRITES join mutatedFiles (see the
           // functionCalls branch above) — read-only calls must not
           // inflate the reviewer large-diff gate.
@@ -4109,7 +4184,9 @@ export async function runGeminiAgentLoop(
         }
         // Parallel build: see the functionCalls branch above.
         const pbFiles = toolResult.modifiedFiles;
-        if (Array.isArray(pbFiles) && pbFiles.length) {
+        // R3 F-01: a failed parallel build wrote nothing — its claimed
+        // files must not mark the turn mutated.
+        if (!toolResult.error && toolResult.success !== false && Array.isArray(pbFiles) && pbFiles.length) {
           didMutateFiles = true;
           verificationDone = false;
           reviewed = false;
@@ -4252,12 +4329,20 @@ export async function runGeminiAgentLoop(
   // (estimated: false); otherwise an estimate that COUNTS the tool-schema
   // cost via toolsSchemaTokensEstimate (the 96 core declarations are sent
   // as input tokens on every round that offers tools).
-  if (usageLedger && committedText) {
+  // R3 F-06: the aggregate step is recorded whenever any round ran —
+  // the old `committedText` gate dropped failed-turn usage entirely
+  // (an empty-reply throw skipped it), and a turn with only some
+  // rounds reporting usage now records the silent rounds as estimates
+  // and marks the step estimated instead of overstating confidence.
+  if (usageLedger && geminiRoundsRun > 0) {
     const schemaTokens = toolsSchemaTokensEstimate(JSON.stringify(filterCoreTools(serverTools)).length);
     // M5: prompt tokens = MAX across rounds, completion tokens = SUM
     // across rounds (usageMetadata is per-request, not a turn total).
-    if (geminiPromptTokens > 0 || geminiCompletionTokens > 0) {
-      addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, tier: costTierOfModel(targetModel), promptTokens: geminiPromptTokens, completionTokens: geminiCompletionTokens, estimated: false, note: 'direct Gemini loop (aggregate, provider-reported; prompt=max across rounds, completion=sum across rounds)' });
+    // Silent rounds contribute per-round estimates on top of the
+    // reported totals (see the fold above).
+    const anyEstimated = geminiEstimatedRounds > 0;
+    if (geminiPromptTokens > 0 || geminiCompletionTokens > 0 || geminiEstimatedPromptTokens > 0 || geminiEstimatedCompletionTokens > 0) {
+      addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, tier: costTierOfModel(targetModel), promptTokens: geminiPromptTokens + geminiEstimatedPromptTokens, completionTokens: geminiCompletionTokens + geminiEstimatedCompletionTokens, estimated: anyEstimated, note: anyEstimated ? `direct Gemini loop (aggregate, mixed: ${String(geminiReportedRounds)} round(s) provider-reported, ${String(geminiEstimatedRounds)} round(s) estimated; prompt=max reported + sum estimated, completion=sum)` : 'direct Gemini loop (aggregate, provider-reported; prompt=max across rounds, completion=sum across rounds)' });
     } else {
       addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, tier: costTierOfModel(targetModel), promptTokens: estimateTokens(JSON.stringify(history).slice(-20000) + lastMessage) + (allowTools ? schemaTokens : 0), completionTokens: estimateTokens(committedText), estimated: true, note: `direct Gemini loop (aggregate estimate, incl. ~${String(schemaTokens)} tool-schema tokens)` });
     }

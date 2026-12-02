@@ -101,9 +101,12 @@ export const BLOG_POSTS_JSON = JSON.stringify(SEED_POSTS, null, 2) + '\n';
 // so the link never 404s.
 // R2 S06-F03: RSS 2.0 requires absolute URLs for <link>/<guid>, and
 // no absolute URL exists at template time — so the shipped feed
-// carries NO per-item <link>/<guid> at all (both are optional for an
-// item; title + description + pubDate remain) instead of invalid
-// relative ones. The channel <link> is required, so it stays relative
+// carries NO per-item <link> at all (optional for an item; title +
+// description + pubDate remain) instead of invalid relative ones.
+// R3 S06-F03: items still need a stable dedup key, so each one now
+// carries <guid isPermaLink="false">slug</guid> — valid per spec (a
+// guid need not be a URL when isPermaLink is false) and stable across
+// title edits. The channel <link> is required, so it stays relative
 // but resolves against the feed's own URL via xml:base="./" on the
 // <rss> element. When a base URL exists, generateBlogRssFeed
 // overwrites this file with absolute links.
@@ -119,6 +122,7 @@ ${SEED_POSTS.map((p) => `    <item>
       <title>${escapeBlogXml(p.title)}</title>
       <description>${escapeBlogXml(p.excerpt)}</description>
       <pubDate>${new Date(`${p.date}T00:00:00Z`).toUTCString()}</pubDate>
+      <guid isPermaLink="false">${escapeBlogXml(p.slug)}</guid>
     </item>`).join('\n')}
   </channel>
 </rss>

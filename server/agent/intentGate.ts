@@ -85,7 +85,22 @@ const OWN_CODE_RE = /\b(this|my|that|the)\s+(code|file|script|function|component
 // noun ("what a copy is", "the difference between copy and move",
 // "what does copy mean") returns casual.
 const EXPLAIN_WORK_OBJECT_RE =
-  /\b(build|make|create|fix|repair|debug|deploy|publish|write|edit|change|update|add|remove|delete|generate|improve|refactor|move|rename|copy|convert|clone|import|export|push|install|upload|download|implement|modify|upgrade|compile)\b\s+(a\s+|an\s+|the\s+|my\s+|this\s+|that\s+|these\s+|those\s+)?(website|web\s*site|web\s*app|app|page|site|code|file|script|function|component|repo|project|feature|bug|shop|store|dashboard|landing|game|database|api|endpoint|button|form|layout|post|blog|image|folder|branch|package|library|server|domain|menu|section|header|footer|cart|checkout|theme|style|css|html)s?\b/i;
+  /\b(build|make|create|fix|repair|debug|deploy|publish|write|edit|change|update|add|remove|delete|generate|improve|refactor|move|rename|copy|convert|clone|import|export|push|install|upload|download|implement|modify|upgrade|compile)\b\s+(a\s+|an\s+|the\s+|my\s+|this\s+|that\s+|these\s+|those\s+)?(website|web\s*site|web\s*app|app|page|site|code|file|script|function|component|repo|project|feature|bug|shop|store|dashboard|landing|game|database|api|endpoint|button|form|layout|post|blog|image|folder|branch|package|library|server|domain|menu|section|header|footer|cart|checkout|theme|style|css|html|design|colour|color|text|content|it)s?\b/i;
+// R3 F-03: the work object need not sit next to the verb — "change the
+// colour of my site" names the object (colour) and the site only in a
+// trailing "of my site" tail, and "build it" uses a pronoun object.
+// This tail shape still requires a build/change verb AND a site/page
+// object after a preposition, so a bare topic noun ("what a copy is",
+// "the difference between copy and move") stays casual — copy/move
+// are not in this verb list.
+const EXPLAIN_WORK_OBJECT_TAIL_RE =
+  /\b(build|make|create|fix|repair|change|update|edit|improve|modify|upgrade)\b[^.?!]{0,50}?\b(of|for|on)\s+(my\s+|the\s+|this\s+)?(site|page|app|website|web\s*site|design|colour|color)\b/i;
+// R3 F-03: a bare "explain how to build" with no object at all is
+// ambiguous (a request to build something, or a topic question) —
+// route it to the fast-model classifier instead of the casual
+// one-shot answer. Topic nouns ("explain what a build is") do not
+// match: they have no "how to" + verb shape.
+const EXPLAIN_BARE_BUILD_RE = /\bhow to\s+(build|make|create)\s*[?.!]*$/i;
 const BUILD_CHANGE_BN_RE =
   /(বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর|ঠিক\s*করো|ঠিক\s*কর|খুঁজে|খোঁজো|দেখাও|দেখান|তালিকা|খোলো|খুলো|চালাও|চালু|ডিপ্লয়|আপলোড|ডাউনলোড|যোগ\s*করো|মুছে|সরাও|পরিবর্তন|লিখো|এডিট)/;
 
@@ -167,7 +182,12 @@ export function classifyIntentLocal(prompt: string, history: HistoryTurn[] = [])
   // still stay tasks. R2 F-03: a bare BUILD_CHANGE verb no longer
   // blocks casual — it is the topic ("explain what a copy is"), not
   // work (see EXPLAIN_WORK_OBJECT_RE).
-  if ((EXPLAIN_RE.test(trimmed) || EXPLAIN_BN_RE.test(trimmed)) && !OWN_CODE_RE.test(trimmed) && !EXPLAIN_WORK_OBJECT_RE.test(trimmed) && !BUILD_CHANGE_BN_RE.test(trimmed)) return 'casual';
+  if ((EXPLAIN_RE.test(trimmed) || EXPLAIN_BN_RE.test(trimmed)) && !OWN_CODE_RE.test(trimmed) && !EXPLAIN_WORK_OBJECT_RE.test(trimmed) && !EXPLAIN_WORK_OBJECT_TAIL_RE.test(trimmed) && !BUILD_CHANGE_BN_RE.test(trimmed)) {
+    // R3 F-03: bare "explain how to build" (no object) is ambiguous,
+    // not casual — let the fast-model classifier decide.
+    if (EXPLAIN_BARE_BUILD_RE.test(trimmed)) return 'unclear';
+    return 'casual';
+  }
   if (TASK_VERBS.test(trimmed)) return 'task';
 
   // H33 (round-2): "ok" / "ঠিক আছে" / "ওকে" mid-build was answered as
