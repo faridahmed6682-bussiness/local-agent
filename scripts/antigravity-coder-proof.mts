@@ -94,12 +94,13 @@ function makeFakeStartTask(status: 'completed' | 'incomplete') {
 // --- Fake lease --------------------------------------------------------------
 const leaseCalls: Array<{ apiKey: string; holder: string }> = [];
 const releaseCalls: Array<{ apiKey: string; holder: string }> = [];
-const fakeLease = async (apiKey: string, holder: string): Promise<boolean> => {
+const fakeLease = (apiKey: string, holder: string): Promise<boolean> => {
   leaseCalls.push({ apiKey, holder });
-  return true;
+  return Promise.resolve(true);
 };
-const fakeRelease = async (apiKey: string, holder: string): Promise<void> => {
+const fakeRelease = (apiKey: string, holder: string): Promise<void> => {
   releaseCalls.push({ apiKey, holder });
+  return Promise.resolve(undefined);
 };
 
 // --- Capture console output (check (e)) --------------------------------------
@@ -114,7 +115,7 @@ console.error = (...a: unknown[]) => { captured.push(a.map(String).join(' ')); }
 // --- (a) completed task -> parseable FILE blocks ------------------------------
 const coder = antigravityCoderFn({
   startTask: makeFakeStartTask('completed'),
-  listGeminiKeys: async () => fakeKeys,
+  listGeminiKeys: () => Promise.resolve(fakeKeys),
   leaseKeyFn: fakeLease,
   releaseKeyFn: fakeRelease,
 });
@@ -131,9 +132,9 @@ const result = await coder({
 // The part prompt reaches the agent (system + user), without the key.
 assert.strictEqual(taskCalls.length, 1, 'startTask called once');
 assert.strictEqual(taskCalls[0].opts.apiKey, FAKE_KEY_A, 'pinned key A is used');
-assert.ok(String(taskCalls[0].opts.prompt).includes('build the shop page'), 'user prompt forwarded');
-assert.ok(String(taskCalls[0].opts.prompt).includes('background Coder worker'), 'system prompt forwarded');
-assert.ok(!String(taskCalls[0].opts.prompt).includes(FAKE_KEY_A), 'prompt never contains the key');
+assert.ok(taskCalls[0].opts.prompt.includes('build the shop page'), 'user prompt forwarded');
+assert.ok(taskCalls[0].opts.prompt.includes('background Coder worker'), 'system prompt forwarded');
+assert.ok(!taskCalls[0].opts.prompt.includes(FAKE_KEY_A), 'prompt never contains the key');
 assert.strictEqual(taskCalls[0].opts.budgetTokens, DEFAULT_BUDGET_TOKENS, 'budget guard passed through');
 assert.strictEqual(taskCalls[0].opts.timeoutMs, DEFAULT_TIMEOUT_MS, '90s caller cap floored at the 10-min default');
 
@@ -187,7 +188,7 @@ for (const f of [...parsed.keys()]) {
 // --- (c) incomplete -> thrown error naming the budget -------------------------
 const incompleteCoder = antigravityCoderFn({
   startTask: makeFakeStartTask('incomplete'),
-  listGeminiKeys: async () => fakeKeys,
+  listGeminiKeys: () => Promise.resolve(fakeKeys),
   leaseKeyFn: fakeLease,
   releaseKeyFn: fakeRelease,
 });

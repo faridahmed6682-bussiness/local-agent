@@ -49,7 +49,7 @@ const tarPath = path.join(await mkdtemp(path.join(tmpdir(), 'ag-proof-tar-')), '
 await execFileAsync('tar', ['-cf', tarPath, '-C', tarSrc, '.']);
 const tarBuf = await readFile(tarPath);
 const tarArrayBuffer = (): ArrayBuffer =>
-  tarBuf.buffer.slice(tarBuf.byteOffset, tarBuf.byteOffset + tarBuf.byteLength) as ArrayBuffer;
+  tarBuf.buffer.slice(tarBuf.byteOffset, tarBuf.byteOffset + tarBuf.byteLength);
 
 // --- Mock client ------------------------------------------------------------
 interface MockState {
@@ -67,30 +67,31 @@ interface MockState {
 function makeMock(state: MockState): AntigravityClientLike {
   const client = {
     interactions: {
-      create: async (params: Record<string, unknown>, options?: { timeout?: number }) => {
+      create: (params: Record<string, unknown>, options?: { timeout?: number }) => {
         state.createCalls.push({ params, options });
-        return state.createResult;
+        return Promise.resolve(state.createResult);
       },
-      get: async (id: string) => {
+      get: (id: string) => {
         state.getCalls.push(id);
         const next = state.getQueue.shift() ?? state.getFallback;
-        if (!next) throw new Error('mock get queue empty');
-        return next;
+        if (!next) return Promise.reject(new Error('mock get queue empty'));
+        return Promise.resolve(next);
       },
-      cancel: async (id: string) => {
+      cancel: (id: string) => {
         state.cancelCalls.push(id);
-        if (state.cancelThrows) throw new Error('mock cancel boom');
-        return { ...state.createResult, status: 'cancelled' };
+        if (state.cancelThrows) return Promise.reject(new Error('mock cancel boom'));
+        return Promise.resolve({ ...state.createResult, status: 'cancelled' });
       },
     },
     environments: {
-      delete: async (id: string) => {
+      delete: (id: string) => {
         state.deleteCalls.push(id);
-        if (state.deleteThrows) throw new Error('mock delete boom');
+        if (state.deleteThrows) return Promise.reject(new Error('mock delete boom'));
+        return Promise.resolve(undefined);
       },
     },
   };
-  return client as unknown as AntigravityClientLike;
+  return client;
 }
 
 function newState(partial: Partial<MockState>): MockState {
@@ -109,9 +110,9 @@ function newState(partial: Partial<MockState>): MockState {
 
 // Mock fetch: returns the real tar built above; records URL + headers.
 const fetchCalls: Array<{ url: string; headers?: Record<string, string> }> = [];
-const fetchImpl = async (url: string, init?: { headers?: Record<string, string> }) => {
+const fetchImpl = (url: string, init?: { headers?: Record<string, string> }) => {
   fetchCalls.push({ url, headers: init?.headers });
-  return { ok: true, status: 200, arrayBuffer: async () => tarArrayBuffer() };
+  return Promise.resolve({ ok: true, status: 200, arrayBuffer: () => Promise.resolve(tarArrayBuffer()) });
 };
 
 const completedInteraction = (id: string): AntigravityInteractionLike => ({
@@ -141,7 +142,9 @@ const r1 = await startAntigravityTask({
   fetchImpl,
 });
 assert.equal(s1.createCalls.length, 1, 'one create call');
-const createParams = s1.createCalls[0]!.params;
+const firstCreate = s1.createCalls[0];
+assert.ok(firstCreate, 'first create call recorded');
+const createParams = firstCreate.params;
 assert.equal(createParams.agent, 'antigravity-preview-09-2026', 'agent id pinned');
 assert.equal(createParams.agent, ANTIGRAVITY_AGENT_ID, 'agent id matches export');
 assert.equal(createParams.environment, 'remote', 'remote environment');
@@ -152,7 +155,7 @@ assert.equal(agentConfig.type, 'antigravity', 'agent_config type');
 assert.equal(agentConfig.model, 'gemini-4-hydrogen', 'Hydrogen pinned');
 assert.equal(agentConfig.model, ANTIGRAVITY_MODEL, 'model matches export');
 assert.equal(agentConfig.max_total_tokens, '5000', 'budget guard passed through');
-assert.equal(s1.createCalls[0]!.options?.timeout, 300000, 'create timeout 5 min');
+assert.equal(firstCreate.options?.timeout, 300000, 'create timeout 5 min');
 // No generation-config params may ever be sent (they 400).
 for (const banned of ['temperature', 'top_p', 'top_k', 'stop_sequences', 'max_output_tokens', 'thinking_level', 'thinking_summaries']) {
   assert.equal(banned in createParams, false, `no ${banned} in create params`);
@@ -200,8 +203,8 @@ assert.deepEqual(progress, ['in_progress', 'completed'], 'onProgress saw both po
 assert.equal(s2.getCalls.length, 2, 'polled until terminal');
 const snapCall = fetchCalls.find((c) => c.url.includes('environment-env-123'));
 assert.ok(snapCall, 'snapshot downloaded for the environment');
-assert.match(snapCall!.url, /\/v1beta\/files\/environment-env-123:download\?alt=media$/, 'snapshot URL shape');
-assert.equal(snapCall!.headers?.['x-goog-api-key'], FAKE_KEY, 'snapshot auth header sent');
+assert.match(snapCall.url, /\/v1beta\/files\/environment-env-123:download\?alt=media$/, 'snapshot URL shape');
+assert.equal(snapCall.headers?.['x-goog-api-key'], FAKE_KEY, 'snapshot auth header sent');
 assert.deepEqual(s2.deleteCalls, ['env-123'], 'environment deleted after snapshot');
 await rm(r2.snapshotDir, { recursive: true, force: true });
 

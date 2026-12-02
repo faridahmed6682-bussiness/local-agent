@@ -147,7 +147,7 @@ export async function defaultAntigravityClientFactory(
   // The SDK's typed client satisfies AntigravityClientLike structurally
   // (its environments.delete is the runtime method name in 2.32.0; the
   // legacy deleteEnvironment name does NOT exist on this client).
-  return client as unknown as AntigravityClientLike;
+  return client;
 }
 
 export type FetchLike = (
@@ -239,7 +239,7 @@ async function downloadSnapshot(opts: {
   });
   if (!res.ok) {
     throw new Error(
-      `Antigravity snapshot download failed: HTTP ${res.status} for environment ${opts.environmentId}`,
+      `Antigravity snapshot download failed: HTTP ${String(res.status)} for environment ${opts.environmentId}`,
     );
   }
   const stageDir = await mkdtemp(path.join(tmpdir(), "antigravity-tar-"));
@@ -290,9 +290,8 @@ export async function startAntigravityTask(
     );
   }
   const clientFactory = opts.clientFactory ?? defaultAntigravityClientFactory;
-  const fetchImpl =
-    opts.fetchImpl ??
-    ((globalThis.fetch as unknown) as FetchLike);
+  const fetchImpl: FetchLike =
+    opts.fetchImpl ?? globalThis.fetch;
 
   const client = await clientFactory(apiKey);
   // NOTE: the SDK types AntigravityAgentConfig.max_total_tokens as a string
@@ -359,7 +358,7 @@ export async function startAntigravityTask(
     };
   };
 
-  while (true) {
+  for (;;) {
     if (Date.now() - startedAt > timeoutMs) {
       await cancelAntigravityTask({
         apiKey,
@@ -367,7 +366,7 @@ export async function startAntigravityTask(
         clientFactory,
       });
       throw new Error(
-        `Antigravity task ${interactionId} timed out after ${timeoutMs}ms; interaction cancelled`,
+        `Antigravity task ${interactionId} timed out after ${String(timeoutMs)}ms; interaction cancelled`,
       );
     }
     const current = await client.interactions.get(interactionId);
