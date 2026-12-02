@@ -5269,7 +5269,6 @@ export async function runGeminiAgentLoop(
       continue;
     }
 
-<<<<<<< HEAD
     if (textDeduped.unique.length > 0) {
       calledAnyTool = true;
       const results: Array<{ tool: string; result: unknown }> = [];

@@ -9,7 +9,6 @@
 //     16384-char baseline measured at 34 skills was retired 2026-12-01
 //     when the registry grew to 89 — the reconstruction grows with it;
 //     batch 2 (2026-12-01) grew it further to 446;
-<<<<<<< HEAD
 //     batch 3 (2026-12-01) grew it further to 642; 646 by 2026-12-02;
 //     the coding-power upgrade (2026-12-03) grew it further past 648.)
 //     M98: the count is a FLOOR (>= 642), not an exact pin — adding

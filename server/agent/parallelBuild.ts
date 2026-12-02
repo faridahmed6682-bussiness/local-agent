@@ -1519,7 +1519,6 @@ export async function runParallelCoders(opts: {
  */
 export function sessionFileTarget(f: string, sessionId?: string | null): string {
   const safe = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
-<<<<<<< HEAD
   const base = safe ? `projects/${safe}` : 'projects';
   // A20-H2: normalize first (backslashes, leading /, . and ..) and clamp
   // anything escaping back inside the session dir (basename) — a part
