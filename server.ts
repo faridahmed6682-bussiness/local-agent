@@ -74,7 +74,7 @@ import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTr
 import { registerLiveTabs } from './server/agent/liveKeepAlive.ts';
 import { searchWeb } from './server/agent/webSearch.ts';
 import { attachVoiceLive, closeAllVoiceLiveSessions, closeVoiceLiveSessionsForOwner, bindVoiceConversationId } from './server/agent/voiceLive.ts';
-import { registerPairing, removePairing, revokePairing, listPairings, adoptOwnerPairing, isPairingRevoked } from './server/agent/pairingRegistry.ts';
+import { registerPairing, removePairing, revokePairing, listPairings, adoptOwnerPairing, isPairingRevoked, isOwnerPairing } from './server/agent/pairingRegistry.ts';
 import { attachLiveScreencast, closeLiveScreencastsForOwner } from './server/agent/liveScreencastProxy.ts';
 import { flushStoreSave } from './server/agent/nexusStore.ts';
 import { handleVoiceSpeak } from './server/agent/voiceTts.ts';
@@ -650,7 +650,21 @@ async function startServer() {
     // S18-M4 (R1): record the pairing server-side so the owner can list
     // and revoke it (best-effort — pairing must never fail on registry IO).
     try { registerPairing(pairingId); } catch { /* registry write failed — pairing still succeeds */ }
-    res.json({ success: true });
+    // R4 S05 H1: the client must know whether THIS pairing claimed owner
+    // access — the first registration claims it, a later one does not,
+    // and the old bare { success: true } let the "Pair this browser"
+    // button promise owner powers a second browser never got. isOwner is
+    // read after registration, so it reflects the first-pair-wins rule.
+    res.json({ success: true, pairingId, isOwner: isOwnerPairing(pairingId) });
+  });
+  // R4 S05 H1: this browser's own pairing id + owner state, so the UI
+  // can tell whether it is an owner and tag itself in the pairings list.
+  // Reveals only the caller's own id (already in its cookie) — never
+  // another pairing's. No auth gate: an unpaired caller simply gets
+  // pairingId null / isOwner false.
+  app.get('/api/auth/me', (req, res) => {
+    const pairingId = resolvePairingId(req);
+    res.json({ pairingId, isOwner: pairingId !== null && isOwnerPairing(pairingId) });
   });
   app.post('/api/auth/unpair', (req, res) => {
     // S18-M4 (R1): unpair deletes the pairing's registry record — the id
@@ -1738,7 +1752,13 @@ async function startServer() {
       return true;
     }
     if (!canAccessCookieStore(store, ownerKeyForPairing(pairingId), { forImport: req.method === 'POST' })) {
-      res.status(403).json({ success: false, error: 'Stored sign-in cookies belong to the owner. Only the browser that first imported them — or the owner\'s browser — can read or change them.' });
+      // R4 S05 H1: this browser IS paired, so "Pair this browser" would
+      // be a dead end -- pairing again changes nothing. The remedy is
+      // adopting this browser from an owner browser (or the owner
+      // deleting the store first, which releases its claim), so the
+      // message says that instead of sending the user back to the
+      // pair button.
+      res.status(403).json({ success: false, error: 'Stored sign-in cookies belong to the owner. Only the browser that first imported them — or the owner\'s browser — can read or change them. The owner can adopt this browser from Settings → Paired browsers on an owner browser.' });
       return true;
     }
     return false;
