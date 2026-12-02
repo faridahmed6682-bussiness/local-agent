@@ -55,13 +55,13 @@ class FakeRef {
     return new FakeRef(this.store, `${this.refPath}/${id}`);
   }
 
-  async get(): Promise<{ exists: boolean; id: string; data: () => unknown }> {
+  get(): Promise<{ exists: boolean; id: string; data: () => unknown }> {
     const data = this.store.get(this.refPath);
     const id = this.refPath.split('/').pop() || '';
-    return { exists: data !== undefined, id, data: () => data };
+    return Promise.resolve({ exists: data !== undefined, id, data: () => data });
   }
 
-  async set(data: Record<string, unknown>, opts?: { merge?: boolean }): Promise<void> {
+  set(data: Record<string, unknown>, opts?: { merge?: boolean }): Promise<void> {
     if (opts?.merge) {
       const prev = this.store.get(this.refPath);
       const base =
@@ -72,6 +72,7 @@ class FakeRef {
     } else {
       this.store.set(this.refPath, { ...data });
     }
+    return Promise.resolve();
   }
 }
 
@@ -96,7 +97,7 @@ class FakeQuery {
     return new FakeQuery(this.store, this.collPath, this.orderField, this.limitN, doc.id);
   }
 
-  async get(): Promise<{ docs: FakeDocSnap[] }> {
+  get(): Promise<{ docs: FakeDocSnap[] }> {
     let docs: FakeDocSnap[] = [];
     for (const [key, value] of this.store) {
       if (!key.startsWith(`${this.collPath}/`)) continue;
@@ -118,7 +119,7 @@ class FakeQuery {
       docs = idx >= 0 ? docs.slice(idx + 1) : [];
     }
     if (this.limitN !== null) docs = docs.slice(0, this.limitN);
-    return { docs };
+    return Promise.resolve({ docs });
   }
 }
 
@@ -166,17 +167,6 @@ function derivedCloudId(role: 'user' | 'model', text: string, at: number): strin
 
 const failures: string[] = [];
 let checks = 0;
-
-function check(name: string, fn: () => void): void {
-  checks += 1;
-  try {
-    fn();
-    console.log(`  ok: ${name}`);
-  } catch (err) {
-    failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
-    console.log(`  FAIL: ${name}`);
-  }
-}
 
 async function checkAsync(name: string, fn: () => Promise<void>): Promise<void> {
   checks += 1;
@@ -262,7 +252,7 @@ async function main(): Promise<void> {
     fs.mkdirSync(path.join(tmp, 'data'), { recursive: true });
     fs.writeFileSync(path.join(tmp, 'data', 'memory.md'), '- Owner fact one.\n', 'utf-8');
     const up = await dm.syncUp('legacy');
-    assert.ok(up.conversations >= 1, `expected >=1 conversation upserted, got ${up.conversations}`);
+    assert.ok(up.conversations >= 1, `expected >=1 conversation upserted, got ${String(up.conversations)}`);
     // Negative control: zero keys for the second pairing's conversation
     // or any of its messages exist in the cloud mock.
     assert.deepEqual(
@@ -277,7 +267,7 @@ async function main(): Promise<void> {
     const ownerMsgKeys = cloudKeysForConversation('chat-owner').filter((k) =>
       k.includes('/messages/'),
     );
-    assert.equal(ownerMsgKeys.length, 2, `expected 2 owner messages, got ${ownerMsgKeys.length}`);
+    assert.equal(ownerMsgKeys.length, 2, `expected 2 owner messages, got ${String(ownerMsgKeys.length)}`);
     const leakedText = [...fake.store.values()].some(
       (v) =>
         typeof v === 'object' &&
@@ -307,8 +297,8 @@ async function main(): Promise<void> {
       { id: 'app-msg-1', text: 'cloud only turn', role: 'ASSISTANT', createdAtMs: 1300 },
     ]);
     const down = await dm.syncDown('legacy');
-    assert.equal(down.messagesPreserved, 2, `expected 2 local-only preserved, got ${down.messagesPreserved}`);
-    assert.equal(down.messagesDropped, 0, `expected 0 dropped, got ${down.messagesDropped}`);
+    assert.equal(down.messagesPreserved, 2, `expected 2 local-only preserved, got ${String(down.messagesPreserved)}`);
+    assert.equal(down.messagesDropped, 0, `expected 0 dropped, got ${String(down.messagesDropped)}`);
     const after = readLocalChat('chat-merge');
     const texts = after.messages.map((m) => m.text);
     assert.ok(texts.includes('local only question'), 'local-only question lost');
@@ -319,7 +309,7 @@ async function main(): Promise<void> {
       1,
       'shared turn duplicated by the merge',
     );
-    assert.equal(after.messages.length, 4, `expected 4 merged messages, got ${after.messages.length}`);
+    assert.equal(after.messages.length, 4, `expected 4 merged messages, got ${String(after.messages.length)}`);
     // Sorted by timestamp.
     const ats = after.messages.map((m) => m.at);
     assert.deepEqual(ats, [...ats].sort((a, b) => a - b), 'merged messages not sorted by time');
@@ -329,17 +319,17 @@ async function main(): Promise<void> {
   await checkAsync('H37: merge cap drops oldest local-only turns and counts them', async () => {
     const localMsgs: Array<{ role: 'user' | 'model'; text: string; at: number }> = [];
     for (let i = 0; i < 600; i++) {
-      localMsgs.push({ role: i % 2 === 0 ? 'user' : 'model', text: `cap turn ${i}`, at: 1000 + i });
+      localMsgs.push({ role: i % 2 === 0 ? 'user' : 'model', text: `cap turn ${String(i)}`, at: 1000 + i });
     }
     writeLocalChat('chat-cap', 1000, localMsgs);
     seedCloudConversation('chat-cap', 2000, [
       { id: 'app-newest', text: 'cloud newest', role: 'ASSISTANT', createdAtMs: 10000 },
     ]);
     const down = await dm.syncDown('legacy');
-    assert.equal(down.messagesDropped, 101, `expected 101 dropped, got ${down.messagesDropped}`);
-    assert.equal(down.messagesPreserved, 499, `expected 499 preserved, got ${down.messagesPreserved}`);
+    assert.equal(down.messagesDropped, 101, `expected 101 dropped, got ${String(down.messagesDropped)}`);
+    assert.equal(down.messagesPreserved, 499, `expected 499 preserved, got ${String(down.messagesPreserved)}`);
     const after = readLocalChat('chat-cap');
-    assert.equal(after.messages.length, 500, `expected 500 kept, got ${after.messages.length}`);
+    assert.equal(after.messages.length, 500, `expected 500 kept, got ${String(after.messages.length)}`);
     assert.ok(after.messages.some((m) => m.text === 'cloud newest'), 'cloud message dropped');
     assert.ok(!after.messages.some((m) => m.text === 'cap turn 0'), 'oldest turn should be dropped');
   });
@@ -351,18 +341,18 @@ async function main(): Promise<void> {
       if (key.startsWith('nexus_users/test-uid/facts/')) fake.store.delete(key);
     }
     for (let i = 0; i < 1200; i++) {
-      fake.store.set(`nexus_users/test-uid/facts/fact-${i}`, {
-        text: `Paged fact ${i}`,
+      fake.store.set(`nexus_users/test-uid/facts/fact-${String(i)}`, {
+        text: `Paged fact ${String(i)}`,
         createdAtMs: i,
         updatedAtMs: i,
         pairing: 'legacy',
       });
     }
     const paged = await dm.listFactsPaged('legacy');
-    assert.equal(paged.total, 1200, `expected total 1200, got ${paged.total}`);
-    assert.equal(paged.facts.length, 1200, `expected 1200 facts, got ${paged.facts.length}`);
+    assert.equal(paged.total, 1200, `expected total 1200, got ${String(paged.total)}`);
+    assert.equal(paged.facts.length, 1200, `expected 1200 facts, got ${String(paged.facts.length)}`);
     const flat = await dm.listFacts('legacy');
-    assert.equal(flat.length, 1200, `listFacts returned ${flat.length}, expected 1200`);
+    assert.equal(flat.length, 1200, `listFacts returned ${String(flat.length)}, expected 1200`);
   });
 
   // --- L95: rewriting memory.md must not re-bump every fact's updatedAtMs.
@@ -377,7 +367,7 @@ async function main(): Promise<void> {
       'utf-8',
     );
     const first = await dm.syncUp('legacy');
-    assert.equal(first.facts, 2, `expected 2 facts upserted, got ${first.facts}`);
+    assert.equal(first.facts, 2, `expected 2 facts upserted, got ${String(first.facts)}`);
     const before = new Map<string, number>();
     for (const [key, value] of fake.store) {
       if (key.startsWith('nexus_users/test-uid/facts/')) {
@@ -392,10 +382,10 @@ async function main(): Promise<void> {
       'utf-8',
     );
     const second = await dm.syncUp('legacy');
-    assert.equal(second.facts, 0, `expected 0 facts re-upserted, got ${second.facts}`);
+    assert.equal(second.facts, 0, `expected 0 facts re-upserted, got ${String(second.facts)}`);
     for (const [key, updatedAtMs] of before) {
       const now = (fake.store.get(key) as Record<string, unknown>).updatedAtMs as number;
-      assert.equal(now, updatedAtMs, `fact ${key} updatedAtMs churned ${updatedAtMs} -> ${now}`);
+      assert.equal(now, updatedAtMs, `fact ${key} updatedAtMs churned ${String(updatedAtMs)} -> ${String(now)}`);
     }
   });
 
@@ -444,9 +434,9 @@ async function main(): Promise<void> {
       { id: 'app-ho-1', text: 'handoff cloud turn', role: 'ASSISTANT', createdAtMs: 1300 },
     ]);
     const result = await handoff.continueInSite('chat-handoff', undefined, 'legacy');
-    assert.equal(result.localMessagesPreserved, 2, `expected 2 preserved, got ${result.localMessagesPreserved}`);
-    assert.equal(result.localMessagesDropped, 0, `expected 0 dropped, got ${result.localMessagesDropped}`);
-    assert.equal(result.messageCount, 3, `expected 3 merged messages, got ${result.messageCount}`);
+    assert.equal(result.localMessagesPreserved, 2, `expected 2 preserved, got ${String(result.localMessagesPreserved)}`);
+    assert.equal(result.localMessagesDropped, 0, `expected 0 dropped, got ${String(result.localMessagesDropped)}`);
+    assert.equal(result.messageCount, 3, `expected 3 merged messages, got ${String(result.messageCount)}`);
     const after = readLocalChat('chat-handoff');
     const texts = after.messages.map((m) => m.text);
     assert.ok(texts.includes('handoff local question'), 'local-only question lost in handoff');

@@ -53,13 +53,13 @@ class FakeRef {
     return new FakeRef(this.store, `${this.refPath}/${id}`);
   }
 
-  async get(): Promise<{ exists: boolean; id: string; data: () => unknown }> {
+  get(): Promise<{ exists: boolean; id: string; data: () => unknown }> {
     const data = this.store.get(this.refPath);
     const id = this.refPath.split('/').pop() || '';
-    return { exists: data !== undefined, id, data: () => data };
+    return Promise.resolve({ exists: data !== undefined, id, data: () => data });
   }
 
-  async set(data: Record<string, unknown>, opts?: { merge?: boolean }): Promise<void> {
+  set(data: Record<string, unknown>, opts?: { merge?: boolean }): Promise<void> {
     if (opts?.merge) {
       const prev = this.store.get(this.refPath);
       const base =
@@ -70,6 +70,7 @@ class FakeRef {
     } else {
       this.store.set(this.refPath, { ...data });
     }
+    return Promise.resolve();
   }
 }
 
@@ -94,7 +95,7 @@ class FakeQuery {
     return new FakeQuery(this.store, this.collPath, this.orderField, this.limitN, doc.id);
   }
 
-  async get(): Promise<{ docs: FakeDocSnap[] }> {
+  get(): Promise<{ docs: FakeDocSnap[] }> {
     let docs: FakeDocSnap[] = [];
     for (const [key, value] of this.store) {
       if (!key.startsWith(`${this.collPath}/`)) continue;
@@ -116,7 +117,7 @@ class FakeQuery {
       docs = idx >= 0 ? docs.slice(idx + 1) : [];
     }
     if (this.limitN !== null) docs = docs.slice(0, this.limitN);
-    return { docs };
+    return Promise.resolve({ docs });
   }
 }
 
@@ -148,17 +149,6 @@ class FakeFirestore {
 
 const failures: string[] = [];
 let checks = 0;
-
-function check(name: string, fn: () => void): void {
-  checks += 1;
-  try {
-    fn();
-    console.log(`  ok: ${name}`);
-  } catch (err) {
-    failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
-    console.log(`  FAIL: ${name}`);
-  }
-}
 
 async function checkAsync(name: string, fn: () => Promise<void>): Promise<void> {
   checks += 1;
@@ -196,7 +186,7 @@ function readMemoryFile(id: string): Record<string, unknown> {
   >;
 }
 
-const stubSummarizer = async (): Promise<string> => 'Stub summary.';
+const stubSummarizer = (): Promise<string> => Promise.resolve('Stub summary.');
 
 async function main(): Promise<void> {
   // --- M79: a blank cloud field is an intentional clear, not a fallback.
@@ -399,14 +389,14 @@ async function main(): Promise<void> {
     const texts = final.decisions.map((d) => d.text);
     assert.ok(texts.includes('Decision one'), `Decision one lost in the race: ${texts.join(', ')}`);
     assert.ok(texts.includes('Decision two'), `Decision two lost in the race: ${texts.join(', ')}`);
-    assert.equal(final.workDone.length, 2, `expected 2 work entries, got ${final.workDone.length}`);
+    assert.equal(final.workDone.length, 2, `expected 2 work entries, got ${String(final.workDone.length)}`);
   });
 
   // --- L92: caps enforced on read and before the cloud write.
   await checkAsync('L92: oversized records are capped on read', async () => {
-    const decisions = Array.from({ length: 60 }, (_, i) => ({ text: `Decision ${i}`, createdAtMs: i }));
-    const workDone = Array.from({ length: 60 }, (_, i) => ({ text: `Work ${i}`, createdAtMs: i }));
-    const openItems = Array.from({ length: 25 }, (_, i) => `Open ${i}`);
+    const decisions = Array.from({ length: 60 }, (_, i) => ({ text: `Decision ${String(i)}`, createdAtMs: i }));
+    const workDone = Array.from({ length: 60 }, (_, i) => ({ text: `Work ${String(i)}`, createdAtMs: i }));
+    const openItems = Array.from({ length: 25 }, (_, i) => `Open ${String(i)}`);
     writeMemoryFile('chat-oversized', {
       conversationId: 'chat-oversized',
       summary: 'oversized',
@@ -420,16 +410,16 @@ async function main(): Promise<void> {
     });
     const loaded = await pcm.loadPerChatMemory('chat-oversized', 'legacy');
     assert.ok(loaded, 'oversized record failed to load');
-    assert.equal(loaded.decisions.length, 50, `expected 50 decisions, got ${loaded.decisions.length}`);
-    assert.equal(loaded.workDone.length, 50, `expected 50 workDone, got ${loaded.workDone.length}`);
-    assert.equal(loaded.openItems.length, 20, `expected 20 openItems, got ${loaded.openItems.length}`);
+    assert.equal(loaded.decisions.length, 50, `expected 50 decisions, got ${String(loaded.decisions.length)}`);
+    assert.equal(loaded.workDone.length, 50, `expected 50 workDone, got ${String(loaded.workDone.length)}`);
+    assert.equal(loaded.openItems.length, 20, `expected 20 openItems, got ${String(loaded.openItems.length)}`);
   });
 
   await checkAsync('L92: oversized records are capped before the cloud write', async () => {
     const memory = pcm.emptyMemory('chat-oversized-cloud');
-    memory.decisions = Array.from({ length: 60 }, (_, i) => ({ text: `D${i}`, createdAtMs: i }));
-    memory.workDone = Array.from({ length: 60 }, (_, i) => ({ text: `W${i}`, createdAtMs: i }));
-    memory.openItems = Array.from({ length: 25 }, (_, i) => `O${i}`);
+    memory.decisions = Array.from({ length: 60 }, (_, i) => ({ text: `D${String(i)}`, createdAtMs: i }));
+    memory.workDone = Array.from({ length: 60 }, (_, i) => ({ text: `W${String(i)}`, createdAtMs: i }));
+    memory.openItems = Array.from({ length: 25 }, (_, i) => `O${String(i)}`);
     memory.updatedAtMs = Date.now();
     await pcm.savePerChatMemory(memory, 'legacy');
     const cloud = fake.store.get(
@@ -477,14 +467,14 @@ async function main(): Promise<void> {
     let summarizerCalled = false;
     const memory = pcm.emptyMemory(chatId);
     const next = await pcm.refreshSummary(memory, 2, {
-      summarizer: async () => {
+      summarizer: () => {
         summarizerCalled = true;
-        return 'Fresh model summary.';
+        return Promise.resolve('Fresh model summary.');
       },
     });
     assert.equal(summarizerCalled, false, 'summarizer ran even though StoredChat covered the turns');
     assert.equal(next.summary, 'Stored rolling summary.', 'StoredChat summary was not reused');
-    assert.equal(next.summarizedTurnCount, 2, `expected 2 covered turns, got ${next.summarizedTurnCount}`);
+    assert.equal(next.summarizedTurnCount, 2, `expected 2 covered turns, got ${String(next.summarizedTurnCount)}`);
   });
 
   await checkAsync('L96: refreshSummary still calls the model when StoredChat lags', async () => {
@@ -510,9 +500,9 @@ async function main(): Promise<void> {
     let summarizerCalled = false;
     const memory = pcm.emptyMemory(chatId);
     const next = await pcm.refreshSummary(memory, 2, {
-      summarizer: async () => {
+      summarizer: () => {
         summarizerCalled = true;
-        return 'Fresh model summary.';
+        return Promise.resolve('Fresh model summary.');
       },
     });
     assert.equal(summarizerCalled, true, 'summarizer should run when StoredChat lags');
