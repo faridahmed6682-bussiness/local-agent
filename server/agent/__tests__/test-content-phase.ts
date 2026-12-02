@@ -120,7 +120,7 @@ fs.writeFileSync(path.join(sessionDir, 'posts.json'), JSON.stringify(dupPosts), 
 const dupRes = await generateBlogRssFeed(sessionDir, baseUrl);
 assert.deepEqual(dupRes, { written: true, items: 6 }, 'RSS dedupes a duplicated slug (first wins)');
 const dupRss = fs.readFileSync(rssPath, 'utf-8');
-const firstSlug = String((dupPosts[0] as Record<string, unknown>).slug);
+const firstSlug = String(dupPosts[0].slug);
 assert.strictEqual(dupRss.split(`slug=${firstSlug}`).length - 1, 1, 'duplicated slug appears in exactly one guid');
 // Negative: no posts.json -> no rss.xml (fresh session).
 const emptySession = 'sess-blog-empty';
