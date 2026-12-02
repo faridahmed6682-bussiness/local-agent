@@ -111,7 +111,7 @@ const renderBehaviour = {
   /** GET /v1/services/<id>: 'missing' (404) or a url to return. */
   serviceById: new Map<string, string>(),
   /** GET /v1/services?limit=100: the list to return. */
-  serviceList: [] as Array<{ id: string; name?: string; type?: string; url?: string }>,
+  serviceList: [] as Array<{ id: string; name?: string; type?: string; url?: string; repo?: string; branch?: string }>,
   /** POST /v1/services: id of the created service. */
   createId: 'srv-new',
   /** POST /v1/services: url of the created service. */
