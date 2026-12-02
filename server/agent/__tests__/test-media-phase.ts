@@ -126,6 +126,23 @@ const pricing = (SECTION_LIBRARY as Array<{ id: string; html: string }>).find((s
 assert.ok(pricing && pricing.html.includes('৳৩০০') && pricing.html.includes('৳৮০০') && pricing.html.includes('৳৫০০০'), 'pricing uses real salon prices');
 const faq = (SECTION_LIBRARY as Array<{ id: string; html: string }>).find((s) => s.id === 'faq');
 assert.ok(faq && (faq.html.match(/<details/g) || []).length === 3, 'FAQ has 3 details/summary items');
+// R1 S06 F-08: every href="./*.html" in a library section must resolve
+// in EVERY composition — sections are dropped into shop/blog/business/
+// gallery/single-page sites, and the only page all of them share is
+// index.html. (Negative control: the old ./shop.html / ./booking.html
+// / ./gallery.html defaults 404'd in most compositions.)
+for (const s of SECTION_LIBRARY as Array<{ id: string; html: string }>) {
+  const hrefs = [...s.html.matchAll(/href="\.\/([^"#.?]+(?:\.html)?)(?:[?#][^"]*)?"/gi)].map((m) => m[1]);
+  for (const target of hrefs) {
+    assert.equal(target, 'index.html', `section ${s.id}: link ./${target} must be ./index.html (the only page in every composition)`);
+  }
+}
+// R1 S06 F-09: library hours match the business template — closing is
+// 8 PM (19:00 is the last bookable slot start, not closing time).
+assert.ok(faq && faq.html.includes('রাত ৮টা'), 'FAQ hours say closing is 8 PM');
+const footer = (SECTION_LIBRARY as Array<{ id: string; html: string }>).find((s) => s.id === 'footer');
+assert.ok(footer && footer.html.includes('রাত ৮টা'), 'footer hours say closing is 8 PM');
+assert.ok(!SECTION_LIBRARY.some((s: { html: string }) => s.html.includes('সন্ধ্যা ৭টা')), 'no library section still says 7 PM');
 const video = (SECTION_LIBRARY as Array<{ id: string; html: string }>).find((s) => s.id === 'video');
 assert.ok(video && video.html.includes('data-video-id=""'), 'video facade ships with an EMPTY video ID');
 assert.deepEqual(scanForPlaceholderMarkers(THEME_TOGGLE_SNIPPET.js), [], 'theme toggle snippet has no placeholder markers');
