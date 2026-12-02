@@ -90,7 +90,6 @@ const {
   getCookieStoreOwnerForTests,
   resetCookieStoreOwnersForTests,
   setCookieStoreOwnersFileForTests,
-  sealCookieStoreIfOccupied,
   isWorkerSessionGoneError,
   startLiveSession,
   adoptLiveSession,

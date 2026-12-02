@@ -126,6 +126,22 @@ type LiveInputEvent =
 /** JSON body returned by the live-browser API endpoints. */
 type LiveApiResponse = Record<string, unknown>;
 
+/** An error thrown by postLive for a pause-gated route (R3 S03-L2):
+ * the server answers 409 + `{ paused: true }` while the user drives,
+ * and postLive carries the flag on the error so handlers branch on it
+ * instead of regex-testing the worker's error text for "paused". */
+type LiveApiError = Error & { paused?: boolean };
+
+/** True when a postLive error is a typed pause (R3 S03-L2). */
+function isPausedError(err: unknown): boolean {
+  return err instanceof Error && (err as LiveApiError).paused === true;
+}
+
+/** True when a live-route JSON body carries the typed pause flag. */
+function isPausedJson(json: LiveApiResponse | null): boolean {
+  return json?.paused === true;
+}
+
 async function postLive(path: string, body: Record<string, unknown>): Promise<LiveApiResponse> {
   const res = await fetch(`/api/browser/live/${path}`, {
     method: 'POST',
@@ -135,7 +151,10 @@ async function postLive(path: string, body: Record<string, unknown>): Promise<Li
   const json = (await res.json().catch(() => ({}))) as LiveApiResponse | null;
   if (!res.ok) {
     const errMsg = typeof json?.error === 'string' ? json.error : undefined;
-    throw new Error(errMsg || `Live browser ${path} failed (${String(res.status)})`);
+    const err = new Error(errMsg || `Live browser ${path} failed (${String(res.status)})`) as LiveApiError;
+    // R3 S03-L2: carry the server's typed pause flag on the error.
+    if (json?.paused === true) err.paused = true;
+    throw err;
   }
   return json ?? {};
 }
@@ -166,6 +185,27 @@ interface LivePermissionItem {
   id: string;
   type: string;
   origin: string;
+}
+
+/** R3 S03-L1 — poll bail-outs: the 30 s / 10 s pollers must return the
+ * previous array reference when nothing changed, so the parent never
+ * re-renders from a poll (the same bail-out fetchHistory already had).
+ * Compared field-by-field — a new array identity every poll used to
+ * re-render the panel at least every 10 s while mounted. */
+function sameDownloadList(a: LiveDownloadItem[], b: LiveDownloadItem[]): boolean {
+  if (a.length !== b.length) return false;
+  return a.every((d, i) => {
+    const o = b[i];
+    return d.id === o.id && d.fileName === o.fileName && d.size === o.size && d.mimeType === o.mimeType && d.savedAt === o.savedAt;
+  });
+}
+
+function samePermissionList(a: LivePermissionItem[], b: LivePermissionItem[]): boolean {
+  if (a.length !== b.length) return false;
+  return a.every((d, i) => {
+    const o = b[i];
+    return d.id === o.id && d.type === o.type && d.origin === o.origin;
+  });
 }
 
 /** Short label for a permission type (server-side livePermissionLabel
@@ -467,7 +507,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       if (!res.ok) return;
       if (tabId !== activeTabIdRef.current) return;
       const list: unknown[] = Array.isArray(json?.downloads) ? json.downloads : [];
-      setDownloads(list
+      const next: LiveDownloadItem[] = list
         .filter((d): d is Record<string, unknown> => typeof d === 'object' && d !== null)
         .map((d) => ({
           id: typeof d.id === 'string' ? d.id : '',
@@ -476,7 +516,10 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           mimeType: typeof d.mimeType === 'string' ? d.mimeType : 'application/octet-stream',
           savedAt: typeof d.savedAt === 'string' ? d.savedAt : '',
         }))
-        .filter((d) => d.id !== ''));
+        .filter((d) => d.id !== '');
+      // R3 S03-L1: bail out when nothing changed — same array
+      // reference, so the parent skips the re-render (see fetchHistory).
+      setDownloads((prev) => (sameDownloadList(prev, next) ? prev : next));
     } catch {
       /* downloads are best-effort — the list keeps its last state */
     }
@@ -553,6 +596,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
             && !dismissedPopupsRef.current[f.sessionId]
             && !prev.some((p) => p.sessionId === f.sessionId))
           .map((f) => ({ ...f, openerSessionId: tabId }));
+        // R3 S03-L1: bail out when nothing was added or dropped —
+        // returning the same reference skips the parent re-render.
+        if (added.length === 0 && kept.length === prev.length) return prev;
         return [...kept, ...added];
       });
     } catch {
@@ -571,14 +617,17 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       if (!res.ok) return;
       if (tabId !== activeTabIdRef.current) return;
       const list: unknown[] = Array.isArray(json?.permissions) ? json.permissions : [];
-      setPendingPermissions(list
+      const next: LivePermissionItem[] = list
         .filter((p): p is Record<string, unknown> => typeof p === 'object' && p !== null)
         .map((p) => ({
           id: typeof p.id === 'string' ? p.id : '',
           type: typeof p.type === 'string' ? p.type : '',
           origin: typeof p.origin === 'string' ? p.origin : '',
         }))
-        .filter((p) => p.id !== ''));
+        .filter((p) => p.id !== '');
+      // R3 S03-L1: bail out when nothing changed — same array
+      // reference, so the parent skips the re-render (see fetchHistory).
+      setPendingPermissions((prev) => (samePermissionList(prev, next) ? prev : next));
     } catch {
       /* permissions are best-effort — the list keeps its last state */
     }
@@ -597,7 +646,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     void fetchDownloads(activeTabId);
     void fetchPopups(activeTabId);
     void fetchPermissions(activeTabId);
-    const timer = setInterval(() => { void fetchHistory(activeTabId); void fetchDownloads(activeTabId); void fetchPopups(activeTabId); void fetchPermissions(activeTabId); }, HISTORY_REFRESH_MS);
+    const timer = setInterval(() => { void fetchHistory(activeTabId); void fetchDownloads(activeTabId); void fetchPopups(activeTabId); }, HISTORY_REFRESH_MS);
     const permTimer = setInterval(() => { void fetchPermissions(activeTabId); }, PERMISSIONS_REFRESH_MS);
     return () => { clearInterval(timer); clearInterval(permTimer); };
   }, [activeTabId, fetchHistory, fetchDownloads, fetchPopups, fetchPermissions]);
@@ -709,11 +758,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     const url = activeTab.url || '';
     const oldId = activeTab.id;
     setStarting(true);
-    try {
-      const json = await postLive('start', { url: url || undefined });
-      const sessionId = typeof json.sessionId === 'string' ? json.sessionId : '';
-      if (!sessionId) throw new Error('The browser worker did not return a session.');
-      const newUrl = typeof json.url === 'string' && json.url ? json.url : url;
+    const swapIn = (sessionId: string, newUrl: string): void => {
       onTabsChange((prev) => prev.map((t) => (t.id === oldId
         ? { id: sessionId, url: newUrl, canGoBack: false, canGoForward: false }
         : t)));
@@ -724,8 +769,41 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       hadFrameRef.current = false;
       lastFrameAtRef.current = 0;
       setStreamNonce((n) => n + 1);
+    };
+    try {
+      const json = await postLive('start', { url: url || undefined });
+      const sessionId = typeof json.sessionId === 'string' ? json.sessionId : '';
+      if (!sessionId) throw new Error('The browser worker did not return a session.');
+      const newUrl = typeof json.url === 'string' && json.url ? json.url : url;
+      swapIn(sessionId, newUrl);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not restore the live browser tab.');
+      const msg = err instanceof Error ? err.message : 'Could not restore the live browser tab.';
+      // R3 S03-L4: restoring at a full cap fails when the probe could
+      // not prove the dead tab gone ('unknown' — worker flaky at exactly
+      // the wrong moment), and the dead tab keeps holding its slot.
+      // The session is already proven gone by the sessionGone flag, so
+      // close it first — the close drops the owner record and frees the
+      // slot — then restore once. A close error is ignored: the record
+      // is dropped server-side either way. If the retry still fails,
+      // say plainly to close the dead tab by hand first.
+      if (/tab limit|close a tab first|pool/i.test(msg)) {
+        try {
+          try {
+            await postLive('close', { sessionId: oldId });
+          } catch {
+            /* already dead on the worker — the record is dropped either way */
+          }
+          const retry = await postLive('start', { url: url || undefined });
+          const retryId = typeof retry.sessionId === 'string' ? retry.sessionId : '';
+          if (!retryId) throw new Error('The browser worker did not return a session.');
+          const retryUrl = typeof retry.url === 'string' && retry.url ? retry.url : url;
+          swapIn(retryId, retryUrl);
+        } catch {
+          setErrorMsg('Close this dead tab first, then restore — it still holds its browser slot.');
+        }
+      } else {
+        setErrorMsg(msg);
+      }
     } finally {
       setStarting(false);
     }
@@ -845,7 +923,10 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       setErrorMsg('Stream stalled — the live picture stopped updating. Restart to reconnect.');
     };
     const startSse = (): void => {
-      if (closed) return;
+      // R3 S05-F7: never restart the stream against a dead session —
+      // the session-gone branch closes both transports, and the WS
+      // onclose / open-timer below must not resurrect the SSE stream.
+      if (closed || sessionGoneLocal) return;
       const source = new EventSource(`/api/browser/live/stream?sessionId=${encodeURIComponent(activeTabId)}`);
       es = source;
       source.onmessage = (ev) => {
@@ -913,6 +994,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         }
       };
       socket.onerror = () => {
+        // R3 S05-F7: a dead session must not fall back to SSE.
+        if (closed || sessionGoneLocal) return;
         if (!hadFrameRef.current && !fellBack) {
           fellBack = true;
           startSse();
@@ -929,7 +1012,13 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         }
       };
       socket.onclose = () => {
-        if (closed) return;
+        // R3 S05-F7: a dead session must not restart SSE against it —
+        // the explicit ws.close() in the session-gone branch fires
+        // onclose, and without this guard it resurrected the stream
+        // on the dead session (plus a possible "Stream stalled"
+        // overwrite of the session-gone message). Restore owns
+        // recovery from here.
+        if (closed || sessionGoneLocal) return;
         if (!hadFrameRef.current && !fellBack) {
           fellBack = true;
           startSse();
@@ -1317,7 +1406,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Find failed.';
       if (/session is gone/i.test(msg)) setSessionGone(true);
-      else setFindError(/paused/i.test(msg) ? 'Paused while you drive' : msg);
+      else setFindError(isPausedError(err) ? 'Paused while you drive' : msg);
     } finally {
       setFindBusy(false);
     }
@@ -1349,7 +1438,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       if (!res.ok) {
         const msg = typeof json?.error === 'string' ? json.error : 'Could not read the page text.';
         if (/session is gone/i.test(msg)) setSessionGone(true);
-        else showNotice(/paused/i.test(msg) ? 'Paused while you drive' : msg);
+        else showNotice(isPausedJson(json) ? 'Paused while you drive' : msg);
         return;
       }
       const text = typeof json?.text === 'string' ? json.text : '';
@@ -1423,7 +1512,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Upload failed.';
       if (/session is gone/i.test(msg)) setSessionGone(true);
-      else showNotice(msg);
+      else showNotice(isPausedError(err) ? 'Paused while you drive' : msg);
     }
   }, [activeTab, showNotice]);
 
@@ -1444,7 +1533,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       if (!res.ok) {
         const msg = typeof json?.error === 'string' ? json.error : 'Could not read the page as an article.';
         if (/session is gone/i.test(msg)) setSessionGone(true);
-        else setReaderError(/paused/i.test(msg) ? 'Paused while you drive' : msg);
+        else setReaderError(isPausedJson(json) ? 'Paused while you drive' : msg);
         return;
       }
       setReaderTitle(typeof json?.title === 'string' ? json.title : '');
@@ -1478,7 +1567,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Translation failed.';
       if (/session is gone/i.test(msg)) setSessionGone(true);
-      else setReaderError(/paused/i.test(msg) ? 'Paused while you drive' : msg);
+      else setReaderError(isPausedError(err) ? 'Paused while you drive' : msg);
     } finally {
       setTranslateBusy(false);
     }
@@ -1495,7 +1584,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         const json = (await res.json().catch(() => ({}))) as LiveApiResponse | null;
         const msg = typeof json?.error === 'string' ? json.error : 'Could not make a PDF of this page.';
         if (/session is gone/i.test(msg)) setSessionGone(true);
-        else showNotice(/paused/i.test(msg) ? 'Paused while you drive' : msg);
+        else showNotice(isPausedJson(json) ? 'Paused while you drive' : msg);
         return null;
       }
       return await res.blob();
@@ -1557,7 +1646,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Could not toggle ad-blocking.';
       if (/session is gone/i.test(msg)) setSessionGone(true);
-      else showNotice(/paused/i.test(msg) ? 'Paused while you drive' : msg);
+      else showNotice(isPausedError(err) ? 'Paused while you drive' : msg);
     }
   }, [activeTab, adblockById, showNotice]);
 
@@ -1578,7 +1667,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Could not change the viewport.';
       if (/session is gone/i.test(msg)) setSessionGone(true);
-      else showNotice(/paused/i.test(msg) ? 'Paused while you drive' : msg);
+      else showNotice(isPausedError(err) ? 'Paused while you drive' : msg);
     }
   }, [activeTab, viewportMobileById, showNotice, fetchHistory]);
 

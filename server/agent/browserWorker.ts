@@ -1474,7 +1474,7 @@ export async function sealCookieStoreIfOccupied(
   if (getCookieStoreOwner(store) !== null) return;
   let stored = false;
   try {
-    stored = (await getStatus()).stored === true;
+    stored = (await getStatus()).stored;
   } catch {
     return;
   }
