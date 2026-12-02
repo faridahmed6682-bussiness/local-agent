@@ -43,23 +43,47 @@ export const DAILY_LIMIT_MESSAGE = 'daily limit — resets midnight Pacific';
 // PUBLISHED REFERENCE numbers, not verified facts — treat them as safe
 // defaults, not measured limits:
 //  - Gemini 500/day: Flash-Lite's published 500 requests/day per project.
+//    A20 (M90): this 500 is ONE source of truth for the PRE-SEND gate
+//    only — an explicit safe default, configurable via the
+//    GEMINI_DAILY_BUDGET env var. The model chain itself (modelChain.ts
+//    dailyCap) stays observed-only (Infinity for Gemini: Google
+//    publishes no fixed free-tier numbers for Hydrogen, so a 429 is the
+//    signal there). The two are deliberately different layers: the gate
+//    stops a key before it burns its safe budget; the chain learns the
+//    real limit from 429s. When the gate (not the provider) drops a key,
+//    routerKeyStatus surfaces it as 'limited' with a gate label, so the
+//    Keys tab says so instead of silently showing no live key.
 //  - Groq 1,000/day: published 1,000 requests/day per model per org.
 //  - OpenRouter 50/day: published 50 free requests/day, account-wide.
 // Per-key `rpmLimit` (user-configured, `k.rpmLimit || 15`) is a DIFFERENT
 // thing — per-minute pacing — and is untouched by this check.
 //
-// HONEST LIMITATION: Groq's 1,000/day and OpenRouter's 50/day are SHARED
-// across ALL keys of that provider (org-wide / account-wide), so a per-key
-// usesToday check can only UNDER-count shared usage — two keys can each
-// show 400 uses while the org already spent 800. True shared-budget
-// accounting needs the Phase 5 project pooling; until then this check
-// stops the worst case (one key hammered past the whole budget alone)
-// and never claims to account for the shared pool.
+// A20 (M88): Groq's 1,000/day and OpenRouter's 50/day are SHARED
+// across ALL keys of that provider (org-wide / account-wide). The
+// per-key usesToday check alone under-counts by design, so this store
+// now also keeps a persisted SHARED day-counter per provider
+// (providerDayCounts, keyed `provider:<pacific-day>`, same file as the
+// per-key entries). recordKeySuccess bumps it on every success for a
+// shared-budget provider; isProviderOverDailyBudget consults it in
+// listRouterKeys / selectBestKey alongside the per-key check. Gemini
+// is NOT shared-budget — its quota is per project (see Phase 5) — so
+// no shared counter is kept for gemini.
 export const DAILY_BUDGET_BY_PROVIDER: Record<string, number> = {
-  gemini: 500,
+  gemini: geminiDailyBudget(),
   groq: 1000,
   openrouter: 50,
 };
+
+/** A20 (M90): the Gemini pre-send gate budget — an explicit safe
+ * default of 500/day, overridable with the GEMINI_DAILY_BUDGET env
+ * var (a positive integer). An invalid value falls back to 500. */
+export function geminiDailyBudget(): number {
+  const raw = (process.env.GEMINI_DAILY_BUDGET || '').trim();
+  if (!raw) return 500;
+  const n = Number(raw);
+  if (Number.isInteger(n) && n > 0) return n;
+  return 500;
+}
 
 /** Daily budget for a provider, or undefined when the provider has no
  * configured budget (no enforcement — an unknown provider is never
@@ -93,6 +117,147 @@ export async function isKeyOverDailyBudget(provider: string, apiKey: string): Pr
   } catch {
     return false;
   }
+}
+
+// ---------------------------------------------------------------------------
+// A20 (M88): shared provider day-counters (Groq org-wide, OpenRouter
+// account-wide). Gemini has no shared counter — its quota is per
+// project (Phase 5). The counter key is `provider:<pacific-day>`.
+// ---------------------------------------------------------------------------
+
+/** True for providers whose daily budget is shared across ALL keys
+ * (org/account-wide) rather than per key or per project. */
+export function isSharedBudgetProvider(provider: string): boolean {
+  const p = (provider || '').toLowerCase();
+  return p === 'groq' || p === 'openrouter';
+}
+
+function providerDayKey(provider: string, nowMs = Date.now()): string {
+  return `${(provider || '').toLowerCase()}:${pacificDayString(nowMs)}`;
+}
+
+/** Shared uses today for a provider (current Pacific day), from the
+ * persisted store. A store error fails OPEN (returns 0). */
+export async function providerUsesToday(provider: string): Promise<number> {
+  try {
+    await loadEntries();
+    const row = providerDayCounts.get(providerDayKey(provider));
+    if (!row || row.day !== pacificDayString()) return 0;
+    return row.count;
+  } catch {
+    return 0;
+  }
+}
+
+/** True when the provider's SHARED daily budget is exhausted. Gemini
+ * never counts here — its budget is per project, not shared. */
+export async function isProviderOverDailyBudget(provider: string): Promise<boolean> {
+  if (!isSharedBudgetProvider(provider)) return false;
+  const budget = dailyBudgetFor(provider);
+  if (budget === undefined) return false;
+  return (await providerUsesToday(provider)) >= budget;
+}
+
+/** Bump the shared day-counter for a provider by one (a successful
+ * use). Only shared-budget providers count; other providers no-op.
+ * The bump rides the same save as the caller's entry write. */
+function bumpProviderDayCount(provider: string, now: number): void {
+  if (!isSharedBudgetProvider(provider)) return;
+  const key = providerDayKey(provider, now);
+  const today = pacificDayString(now);
+  const row = providerDayCounts.get(key);
+  if (!row || row.day !== today) providerDayCounts.set(key, { day: today, count: 1 });
+  else row.count++;
+}
+
+/** Test-only: reset the shared provider counters (in-memory only — the
+ * next save overwrites the file). Lets a test set up a fresh day. */
+export function resetProviderDayCountsForTests(): void {
+  providerDayCounts = new Map();
+}
+
+// ---------------------------------------------------------------------------
+// A20 (L103): reserve-then-send. The budget check and the send are two
+// separate steps, so two concurrent turns could both pass at 499/500
+// and both send. Reserving increments the governing counter BEFORE the
+// send (inside the serialised save chain, so two concurrent reserves
+// cannot both see 499); a failed send refunds the reservation.
+// ---------------------------------------------------------------------------
+
+/** The governing daily counter for a key: Gemini counts against its
+ * PROJECT total (the key's own usesToday, since the project total is
+ * the sum of its keys' usesToday); Groq/OpenRouter count against the
+ * shared provider counter; any other provider counts per key. */
+function governingUsesToday(provider: string, entry: KeyStateEntry): number {
+  if (isSharedBudgetProvider(provider)) {
+    const row = providerDayCounts.get(providerDayKey(provider));
+    return row && row.day === pacificDayString() ? row.count : 0;
+  }
+  return entry.dayBucket === pacificDayString() ? entry.usesToday : 0;
+}
+
+/** Reserve one daily use for a key BEFORE sending. Returns false when
+ * the governing budget is already exhausted (do not send). The
+ * check+increment runs inside the serialised save chain, so concurrent
+ * reserves serialize. On success, record the send with
+ * recordKeySuccess(..., { alreadyReserved: true }) so the use is not
+ * counted twice; on failure, call refundDailyUse. */
+export async function reserveDailyUse(provider: string, apiKey: string): Promise<boolean> {
+  const task = saveQueue.then(async (): Promise<boolean> => {
+    await loadEntries();
+    const now = Date.now();
+    const entry = getOrCreate(provider, apiKey);
+    const budget = dailyBudgetFor(provider);
+    if (budget !== undefined) {
+      if ((provider || '').toLowerCase() === 'gemini') {
+        // Gemini: the project total governs (sum over the unit).
+        const unit = projectUnitKey(entry);
+        const today = pacificDayString(now);
+        let total = 0;
+        for (const e of entries.values()) {
+          if (e.provider !== provider) continue;
+          if (projectUnitKey(e) !== unit) continue;
+          if (e.dayBucket === today) total += e.usesToday;
+        }
+        if (total >= budget) return false;
+      } else if (governingUsesToday(provider, entry) >= budget) {
+        return false;
+      }
+    }
+    rollDayBucket(entry, now);
+    if (isSharedBudgetProvider(provider)) bumpProviderDayCount(provider, now);
+    else entry.usesToday++;
+    entry.lastUsedAt = now;
+    await writeKeyStateAtomic();
+    return true;
+  });
+  saveQueue = task.then(() => undefined).catch(() => undefined);
+  return task;
+}
+
+/** Refund one reserved use after a failed send (floor 0). A use that
+ * was never reserved refunds nothing — the counter never goes below 0. */
+export async function refundDailyUse(provider: string, apiKey: string): Promise<void> {
+  const task = saveQueue.then(async (): Promise<void> => {
+    await loadEntries();
+    const now = Date.now();
+    if (isSharedBudgetProvider(provider)) {
+      const key = providerDayKey(provider, now);
+      const row = providerDayCounts.get(key);
+      if (row && row.day === pacificDayString(now) && row.count > 0) {
+        row.count--;
+        await writeKeyStateAtomic();
+      }
+      return;
+    }
+    const entry = entries.get(mapKey(provider, keyFingerprint(apiKey)));
+    if (entry && entry.dayBucket === pacificDayString(now) && entry.usesToday > 0) {
+      entry.usesToday--;
+      await writeKeyStateAtomic();
+    }
+  });
+  saveQueue = task.catch(() => {});
+  return task;
 }
 
 /** A key's runtime status. 'limited' = daily (RPD) wall or invalid key;
@@ -212,11 +377,20 @@ function normalizeRetryAfter(value: string | number | null | undefined): number 
 // ---------------------------------------------------------------------------
 // Load / save (lazy, one shared load promise — the keys.ts pattern)
 // ---------------------------------------------------------------------------
-type StoredFile = { version: 1; entries: Record<string, KeyStateEntry> };
+type StoredFile = {
+  version: 1;
+  entries: Record<string, KeyStateEntry>;
+  /** A20 (M88): persisted shared day-counters, keyed
+   * `provider:<pacific-day>` (e.g. `groq:2026-12-02`). Same file as
+   * the per-key entries, so the shared counts survive restarts. */
+  providerDayCounts?: Record<string, { day: string; count: number }>;
+};
 
 let entries = new Map<string, KeyStateEntry>();
 let entriesLoaded = false;
 let entriesLoadPromise: Promise<void> | null = null;
+/** A20 (M88): in-memory view of the shared day-counters above. */
+let providerDayCounts = new Map<string, { day: string; count: number }>();
 
 function mapKey(provider: string, fingerprint: string): string {
   return `${provider}:${fingerprint}`;
@@ -261,12 +435,14 @@ async function doLoadEntries(): Promise<void> {
   try {
     const raw = await fs.readFile(KEY_STATE_FILE, 'utf-8');
     let parsedEntries: Record<string, unknown> | null = null;
+    let parsedProviderDayCounts: Record<string, unknown> | null = null;
     try {
       const parsed: unknown = JSON.parse(raw);
       if (!isRecord(parsed) || !isRecord(parsed.entries)) {
         throw new Error('key-state.json has no entries object');
       }
       parsedEntries = parsed.entries;
+      parsedProviderDayCounts = isRecord(parsed.providerDayCounts) ? parsed.providerDayCounts : null;
     } catch (parseErr) {
       // D4 (same handling as router-keys.json / .secrets.json): a corrupt
       // store is preserved for inspection, never silently discarded, and
@@ -284,9 +460,20 @@ async function doLoadEntries(): Promise<void> {
       if (entry) next.set(mapKey(entry.provider, entry.fingerprint), entry);
     }
     entries = next;
+    // A20 (M88): load the shared provider day-counters from the same
+    // file; stale (non-current-day) buckets read as 0 and are dropped.
+    const nextCounts = new Map<string, { day: string; count: number }>();
+    if (parsedProviderDayCounts) {
+      for (const [k, v] of Object.entries(parsedProviderDayCounts)) {
+        if (!isRecord(v) || typeof v.day !== 'string' || typeof v.count !== 'number') continue;
+        nextCounts.set(k, { day: v.day, count: v.count });
+      }
+    }
+    providerDayCounts = nextCounts;
   } catch {
     // No key-state file yet — start empty.
     entries = new Map();
+    providerDayCounts = new Map();
   }
   entriesLoaded = true;
 }
@@ -301,7 +488,11 @@ async function loadEntries(): Promise<void> {
 // crash mid-write can never leave a half-written key-state.json behind.
 async function writeKeyStateAtomic(): Promise<void> {
   await fs.mkdir(DATA_DIR, { recursive: true });
-  const file: StoredFile = { version: 1, entries: Object.fromEntries(entries) };
+  const file: StoredFile = {
+    version: 1,
+    entries: Object.fromEntries(entries),
+    providerDayCounts: Object.fromEntries(providerDayCounts),
+  };
   const tmp = `${KEY_STATE_FILE}.tmp-${String(process.pid)}`;
   await fs.writeFile(tmp, JSON.stringify(file, null, 2), 'utf-8');
   await fs.rename(tmp, KEY_STATE_FILE);
@@ -387,13 +578,24 @@ export async function isKeyUsable(provider: string, apiKey: string): Promise<boo
   return entry.cooldownUntil <= Date.now();
 }
 
-export async function recordKeySuccess(provider: string, apiKey: string): Promise<KeyStateView> {
+export async function recordKeySuccess(
+  provider: string,
+  apiKey: string,
+  opts: { alreadyReserved?: boolean } = {},
+): Promise<KeyStateView> {
   await loadEntries();
   const now = Date.now();
   const entry = getOrCreate(provider, apiKey);
   rollDayBucket(entry, now);
   entry.totalRequests++;
-  entry.usesToday++;
+  // A20 (L103): a use reserved by reserveDailyUse before the send is
+  // already in the budget counter — do not count it twice. A20 (M88):
+  // a fresh success bumps the SHARED provider counter for Groq /
+  // OpenRouter (org/account-wide budgets).
+  if (!opts.alreadyReserved) {
+    entry.usesToday++;
+    bumpProviderDayCount(provider, now);
+  }
   entry.lastSuccessAt = now;
   entry.lastUsedAt = now;
   entry.consecutiveFailures = 0;
@@ -421,7 +623,12 @@ export interface RecordKeyFailureOptions {
 
 /**
  * Failure rules — the router rules, mirrored exactly:
- *  - 401 → park 24 h, status 'limited', lastError 'Invalid API key — check the key'.
+ *  - 401 → status 'disabled' PERMANENTLY (A20 M91: the guarantee lives
+ *    in this primitive now, not in the callers — a 401 through
+ *    recordKeyFailure alone used to park 24 h as 'limited' and revive
+ *    the dead key. Callers' extra disableKey() is now a harmless
+ *    no-op. The way back is enableKey() / a successful testApiKey via
+ *    reenableIfDisabled, never a later turn success).
  *  - 429 + RPD → park until midnight Pacific, status 'limited'.
  *  - 429 RPM/TPM (unknown 429s count as RPM) → max(65, Retry-After) seconds.
  *  - anything else → 60 s cooldown.
@@ -439,7 +646,8 @@ export async function recordKeyFailure(
   entry.consecutiveFailures++;
   const status = opts.status;
   if (status === 401) {
-    entry.status = 'limited';
+    entry.status = 'disabled';
+    entry.disabledReason = INVALID_KEY_MESSAGE;
     entry.limitKind = null;
     entry.cooldownUntil = now + INVALID_KEY_PARK_MS;
     entry.lastError = INVALID_KEY_MESSAGE;
@@ -673,4 +881,5 @@ export function resetKeyStateCacheForTests(): void {
   entries = new Map();
   entriesLoaded = false;
   entriesLoadPromise = null;
+  providerDayCounts = new Map();
 }
