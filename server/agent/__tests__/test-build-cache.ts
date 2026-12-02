@@ -48,7 +48,7 @@ const {
 
 const failures: string[] = [];
 let checks = 0;
-async function check(name: string, fn: () => Promise<void>): Promise<void> {
+async function check(name: string, fn: () => Promise<void> | void): Promise<void> {
   checks += 1;
   try {
     await fn();

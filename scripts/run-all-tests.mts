@@ -78,7 +78,7 @@ for (const file of files) {
     detail = tail(run.stderr) || tail(run.stdout) || `exit ${String(run.status)}`;
   }
   results.push({ file: rel, ok, ms, detail });
-  console.log(`${ok ? 'PASS' : 'FAIL'} ${rel} (${String((ms / 1000).toFixed(1))}s)`);
+  console.log(`${ok ? 'PASS' : 'FAIL'} ${rel} (${((ms / 1000).toFixed(1))}s)`);
 }
 
 const passed = results.filter((r) => r.ok);
