@@ -10,6 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { deployHtmlFile } from "./websiteDeployer.ts";
 import { getSkillByName, listAllSkillsSummary, CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import { nexusTools, executeNexusTool, NEXUS_TOOL_NAMES } from "./nexusTools.ts";
+import { runAstGrepSearch, runAstGrepRewrite, renameSymbol, moveTsFile } from "./preciseEdit.ts";
 import { searchWeb } from "./webSearch.ts";
 import { addFirebaseToProject, deployFirebaseHosting } from "./firebaseConnect.ts";
 import { readUserMemory, appendUserMemory } from "./memory.ts";
@@ -578,6 +579,68 @@ const findByNameTool: FunctionDeclaration = {
       SearchDirectory: { type: Type.STRING, description: "Directory to search in (default '.')." },
     },
     required: ["Pattern"],
+  },
+};
+
+// Precise-edit tools (coding-power upgrade, report Part 1 #3 ast-grep +
+// #6 ts-morph). ast-grep matches code by AST shape, so a rename never
+// touches comments, strings, or unrelated same-named symbols — but it is
+// syntax-only (no type info). ts-morph is type-aware: rename_symbol /
+// move_file know which symbol is which across files. The precise-edits
+// skill teaches when to use each vs a full-file rewrite.
+const astGrepSearchTool: FunctionDeclaration = {
+  name: "ast_grep_search",
+  description: "Structural code search with ast-grep (tree-sitter): match code by AST shape, not text — e.g. pattern '$FN($ARG)' finds every call shaped like that, while comments and strings never match. Use for renames, API migrations, and pattern fixes across many files. The ast-grep binary is optional: when it is not installed this tool reports that it is unavailable instead of failing. Never invoke the `sg` alias (on Linux that is a system command).",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      Pattern: { type: Type.STRING, description: "ast-grep pattern using $METAVARIABLES, e.g. 'oldName', '$OBJ.$METHOD($ARG)', 'if ($C) { $BODY }'. Plain identifiers match that identifier as code only." },
+      Language: { type: Type.STRING, description: "Optional language, e.g. 'ts', 'tsx', 'js', 'jsx', 'html', 'css'. Omit to infer from file extensions." },
+      SearchPath: { type: Type.STRING, description: "Directory or file relative to workspace root to search in (default '.')." },
+    },
+    required: ["Pattern"],
+  },
+};
+
+const astGrepRewriteTool: FunctionDeclaration = {
+  name: "ast_grep_rewrite",
+  description: "Structural code rewrite with ast-grep: apply Rewrite to every code location matching Pattern, in place, non-interactively (e.g. Pattern 'oldName', Rewrite 'newName' renames the identifier everywhere it appears as code — comments and strings are never rewritten). Syntax-only: it cannot tell two same-named symbols apart — use rename_symbol when that matters. The ast-grep binary is optional: when it is not installed this tool reports that it is unavailable and changes nothing.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      Pattern: { type: Type.STRING, description: "ast-grep pattern using $METAVARIABLES, e.g. 'oldName', '$OBJ.$METHOD($ARG)'." },
+      Rewrite: { type: Type.STRING, description: "Replacement using the same $METAVARIABLES, e.g. 'newName', '$OBJ.$METHOD?.($ARG)'." },
+      Language: { type: Type.STRING, description: "Optional language, e.g. 'ts', 'tsx', 'js', 'jsx'. Omit to infer from file extensions." },
+      SearchPath: { type: Type.STRING, description: "Directory or file relative to workspace root to rewrite in (default '.')." },
+    },
+    required: ["Pattern", "Rewrite"],
+  },
+};
+
+const renameSymbolTool: FunctionDeclaration = {
+  name: "rename_symbol",
+  description: "Type-aware rename with ts-morph: rename the symbol declared in File to NewName, updating every reference across files — including imports in other files — while leaving comments, strings, and unrelated same-named symbols untouched. Use this (not ast_grep_rewrite) when the same name appears for different symbols. Heavy per use (loads a whole TypeScript program), so it runs on demand and scoped to the changed package only.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      File: { type: Type.STRING, description: "File containing the symbol's declaration, relative to workspace root (e.g. 'projects/<session>/src/a.ts')." },
+      Symbol: { type: Type.STRING, description: "Current name of the symbol (function, class, interface, type alias, enum, or variable)." },
+      NewName: { type: Type.STRING, description: "New name — a valid TypeScript identifier." },
+    },
+    required: ["File", "Symbol", "NewName"],
+  },
+};
+
+const moveFileTool: FunctionDeclaration = {
+  name: "move_file",
+  description: "Type-aware move with ts-morph: move a TypeScript/JavaScript source file, updating every import that pointed at it. For non-code files or whole directories use the `move` tool instead (plain move, no import updates). Heavy per use (loads a whole TypeScript program), so it runs on demand and scoped to the changed package only.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      SourcePath: { type: Type.STRING, description: "Source file path relative to workspace root." },
+      DestinationPath: { type: Type.STRING, description: "Destination file path relative to workspace root." },
+    },
+    required: ["SourcePath", "DestinationPath"],
   },
 };
 
@@ -1164,6 +1227,8 @@ export const serverTools: FunctionDeclaration[] = [
   analyzeProjectTool,
   grepSearchTool,
   findByNameTool,
+  astGrepSearchTool,
+  astGrepRewriteTool,
   writeToFileTool,
   replaceFileContentTool,
   multiReplaceFileContentTool,
@@ -1179,6 +1244,8 @@ export const serverTools: FunctionDeclaration[] = [
   deleteFileTool,
   deleteDirTool,
   moveTool,
+  renameSymbolTool,
+  moveFileTool,
   gitStatusTool,
   gitDiffTool,
   detectSecretsTool,
@@ -1233,7 +1300,7 @@ export const serverTools: FunctionDeclaration[] = [
 // STEP 4 (P0): the single shared tool allowlist for BOTH agent loops.
 // The Gemini path used to send all 98 serverTools declarations on every
 // call (~10,400 tokens of schema); the OpenAI-compatible path only ever
-// sent the 96 tools below (toOpenAITools, apiOrchestrator.ts). Both loops
+// sent the 100 tools below (toOpenAITools, apiOrchestrator.ts). Both loops
 // now filter through CORE_TOOL_NAMES, so the Gemini path matches the
 // OpenAI path exactly. The 18 tools NOT in this set are excluded from
 // both loops' native declarations:
@@ -1270,6 +1337,8 @@ export const CORE_TOOL_NAMES: Set<string> = new Set([
   'list_dir',
   'grep_search',
   'find_by_name',
+  'ast_grep_search',
+  'ast_grep_rewrite',
   'write_to_file',
   'replace_file_content',
   'multi_replace_file_content',
@@ -1300,6 +1369,8 @@ export const CORE_TOOL_NAMES: Set<string> = new Set([
   'compute_file_diff',
   'detect_secrets',
   'move',
+  'rename_symbol',
+  'move_file',
   'delete_file',
   'delete_dir',
   'install_applet_dependencies',
@@ -1376,7 +1447,7 @@ export const CORE_TOOL_NAMES: Set<string> = new Set([
 ]);
 
 /** STEP 4 (P0): the declarations a loop may offer the model natively —
- * the 96 core tools. Pass the result, never raw serverTools, to any chat.
+ * the 100 core tools. Pass the result, never raw serverTools, to any chat.
  * R4 S01 F1/F2/F3: when a pairing id is supplied and it is NOT an owner
  * pairing, the owner-only tools (run_command, code_execution_sandbox,
  * cloudsql_execute_sql) are withheld from the declarations as well as
@@ -3524,6 +3595,10 @@ export async function executeServerTool(
       'analyze_project': `Analyzing workspace structure & dependencies...`,
       'grep_search': `Searching code for "${strField(toolArgs, 'Pattern') || ''}"...`,
       'find_by_name': `Finding files matching "${strField(toolArgs, 'Pattern') || ''}"...`,
+      'ast_grep_search': `Structural search for "${strField(toolArgs, 'Pattern') || ''}"...`,
+      'ast_grep_rewrite': `Structural rewrite of "${strField(toolArgs, 'Pattern') || ''}"...`,
+      'rename_symbol': `Renaming symbol ${strField(toolArgs, 'Symbol') || ''} to ${strField(toolArgs, 'NewName') || ''}...`,
+      'move_file': `Moving ${strField(toolArgs, 'SourcePath') || 'file'} with import updates...`,
       'view_file': `Reading ${strField(toolArgs, 'AbsolutePath') || strField(toolArgs, 'filePath') || 'file'}...`,
       'fileRead': `Reading ${strField(toolArgs, 'filePath') || strField(toolArgs, 'AbsolutePath') || 'file'}...`,
       'write_to_file': `Writing ${strField(toolArgs, 'TargetFile') || strField(toolArgs, 'filePath') || 'file'}...`,
@@ -4025,6 +4100,76 @@ export async function executeServerTool(
         } catch (err: unknown) {
           return { error: errorText(err), files: [] };
         }
+      }
+
+      // Precise-edit tools (coding-power upgrade, report Part 1 #3 + #6).
+      // Same guard shape as grep_search / move: paths stay inside the
+      // workspace, secret/protected files are refused, and a non-owner
+      // pairing may only touch its own session project.
+      case 'ast_grep_search': {
+        const pattern = (strField(toolArgs, 'Pattern') || '').trim();
+        if (!pattern) return { error: 'Pattern is required' };
+        const searchPathArg = strField(toolArgs, 'SearchPath');
+        const safeSearch = searchPathArg ? resolveSafePath(searchPathArg) : { relative: '.', isOutside: false };
+        const searchTarget = safeSearch.relative || '.';
+        if (safeSearch.isOutside) return { error: 'Access denied — search path is outside the working directory.' };
+        if (isSecretRelativePath(searchTarget)) return { error: 'Access denied — secret files cannot be searched.' };
+        if (!isModelPathReadableByOwner(searchTarget, modelToolOwnerKey(execCtx))) return { error: 'Access denied — this project belongs to another browser.' };
+        const lang = strField(toolArgs, 'Language') || undefined;
+        return await runAstGrepSearch({ pattern, lang, target: searchTarget, cwd: process.cwd() });
+      }
+
+      case 'ast_grep_rewrite': {
+        const pattern = (strField(toolArgs, 'Pattern') || '').trim();
+        const rewrite = strField(toolArgs, 'Rewrite') || '';
+        if (!pattern) return { error: 'Pattern is required' };
+        if (!rewrite) return { error: 'Rewrite is required' };
+        const searchPathArg = strField(toolArgs, 'SearchPath');
+        const safeSearch = searchPathArg ? resolveSafePath(searchPathArg) : { relative: '.', isOutside: false };
+        const searchTarget = safeSearch.relative || '.';
+        if (safeSearch.isOutside) return { error: 'Access denied — rewrite path is outside the working directory.' };
+        if (isSecretRelativePath(searchTarget)) return { error: 'Access denied — secret files cannot be rewritten.' };
+        if (modelRepoSourceWriteDenied(searchTarget, execCtx)) return { error: 'Access denied — only the owner browser may rewrite files outside projects/.' };
+        if (modelPathWriteDenied(searchTarget, execCtx)) return { error: 'Access denied — this project belongs to another browser.' };
+        const lang = strField(toolArgs, 'Language') || undefined;
+        return await runAstGrepRewrite({ pattern, rewrite, lang, target: searchTarget, cwd: process.cwd() });
+      }
+
+      case 'rename_symbol': {
+        const fileArg = (strField(toolArgs, 'File') || '').trim();
+        const symbol = (strField(toolArgs, 'Symbol') || '').trim();
+        const newName = (strField(toolArgs, 'NewName') || '').trim();
+        if (!fileArg) return { error: 'File is required' };
+        if (!symbol) return { error: 'Symbol is required' };
+        if (!newName) return { error: 'NewName is required' };
+        const safeFile = resolveSafePath(fileArg);
+        if (safeFile.isOutside) return { error: 'Access denied — file is outside the working directory.' };
+        if (safeFile.isSecret) return { error: 'Access denied — secret files cannot be renamed.' };
+        if (safeFile.isProtected) return { error: `Protected file: cannot rename symbols in ${safeFile.relative}.` };
+        if (modelRepoSourceWriteDenied(safeFile.relative, execCtx)) return { error: 'Access denied — only the owner browser may rename symbols outside projects/.' };
+        if (modelPathWriteDenied(safeFile.relative, execCtx)) return { error: 'Access denied — this project belongs to another browser.' };
+        const rootDir = (execCtx?.sessionId ? await sessionProjectDir(execCtx.sessionId) : null) ?? process.cwd();
+        return await renameSymbol({ file: safeFile.abs, symbol, newName, rootDir });
+      }
+
+      case 'move_file': {
+        const srcArg = (strField(toolArgs, 'SourcePath') || '').trim();
+        const destArg = (strField(toolArgs, 'DestinationPath') || '').trim();
+        if (!srcArg) return { error: 'SourcePath is required' };
+        if (!destArg) return { error: 'DestinationPath is required' };
+        const safeSrc = resolveSafePath(srcArg);
+        const safeDest = resolveSafePath(destArg);
+        if (safeSrc.isOutside || safeDest.isOutside) return { error: 'Access denied — source and destination must stay inside the working directory.' };
+        if (safeSrc.isSecret || safeDest.isSecret) return { error: 'Access denied — secret files cannot be moved.' };
+        if (safeSrc.isProtected || safeDest.isProtected) return { error: `Protected file: cannot move ${safeSrc.isProtected ? safeSrc.relative : safeDest.relative}.` };
+        if (modelRepoSourceWriteDenied(safeSrc.relative, execCtx) || modelRepoSourceWriteDenied(safeDest.relative, execCtx)) {
+          return { error: 'Access denied — only the owner browser may move files outside projects/.' };
+        }
+        if (modelPathWriteDenied(safeSrc.relative, execCtx) || modelPathWriteDenied(safeDest.relative, execCtx)) {
+          return { error: 'Access denied — this project belongs to another browser.' };
+        }
+        const rootDir = (execCtx?.sessionId ? await sessionProjectDir(execCtx.sessionId) : null) ?? process.cwd();
+        return await moveTsFile({ from: safeSrc.abs, to: safeDest.abs, rootDir });
       }
 
       case 'run_command':

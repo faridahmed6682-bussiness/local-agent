@@ -1,7 +1,7 @@
 // Tool-schema proof — mocks/stubs ONLY, no real API keys, no network.
 // Run: npx tsx scripts/tool-schema-proof.mts
 // Proves (Step 4, P0):
-//  1. The Gemini path offers exactly the 87 core tools (was 104) — the same
+//  1. The Gemini path offers exactly the 100 core tools (was 104, then 96) — the same
 //     name set the OpenAI-compatible path sends. The 18 dropped tools are
 //     exactly the expected list, and each keeps a live executor (no
 //     capability deleted, only the per-call declaration cost removed).
@@ -59,11 +59,11 @@ const EXPECTED_DROPPED = sorted([
 
 // --- 1. Counts, sets, executors --------------------------------------------
 const allNames = names(serverTools);
-assert.strictEqual(allNames.length, 105, `serverTools should still declare 105 tools, got ${String(allNames.length)}`);
-assert.strictEqual(CORE_TOOL_NAMES.size, 87, `CORE_TOOL_NAMES should hold 87 tools, got ${String(CORE_TOOL_NAMES.size)}`);
+assert.strictEqual(allNames.length, 118, `serverTools should still declare 118 tools, got ${String(allNames.length)}`);
+assert.strictEqual(CORE_TOOL_NAMES.size, 100, `CORE_TOOL_NAMES should hold 100 tools, got ${String(CORE_TOOL_NAMES.size)}`);
 
 const coreDecls = filterCoreTools(serverTools);
-assert.strictEqual(coreDecls.length, 87, `filterCoreTools should keep 87, got ${String(coreDecls.length)}`);
+assert.strictEqual(coreDecls.length, 100, `filterCoreTools should keep 100, got ${String(coreDecls.length)}`);
 assert.deepStrictEqual(sorted(names(coreDecls)), sorted([...CORE_TOOL_NAMES]), 'filtered declarations must equal CORE_TOOL_NAMES');
 
 const dropped = sorted(allNames.filter((n) => !CORE_TOOL_NAMES.has(n)));
@@ -89,7 +89,7 @@ const geminiBefore = estimateTokens(JSON.stringify(serverTools));
 const geminiAfter = estimateTokens(JSON.stringify(coreDecls));
 const openAiTools = toOpenAITools(serverTools);
 const openAiTokens = estimateTokens(JSON.stringify(openAiTools));
-assert.strictEqual(openAiTools.length, 87, `OpenAI path should send 87 tools, got ${String(openAiTools.length)}`);
+assert.strictEqual(openAiTools.length, 100, `OpenAI path should send 100 tools, got ${String(openAiTools.length)}`);
 assert.deepStrictEqual(sorted(openAiTools.map((t) => asString(asRecord(asRecord(t).function).name))), sorted(names(coreDecls)),
   'Gemini-after and OpenAI name sets must be identical');
 assert.ok(geminiAfter < geminiBefore, 'Gemini schema tokens must drop');
@@ -170,12 +170,12 @@ assert.ok(fullText.includes('test build summary'), `loop should return the final
 assert.strictEqual(sentConfigs.length, 16, `loop should run all 16 rounds, got ${String(sentConfigs.length)}`);
 assert.strictEqual(sentChatConfigs.length, 1, 'one chat should be created');
 
-// Chat-level declarations: exactly the 87 core tools, none dropped.
+// Chat-level declarations: exactly the 100 core tools, none dropped.
 const chatConfig = sentChatConfigs[0];
 assert.ok(chatConfig, 'chat should be created with a config');
 const firstTool = chatConfig.tools?.[0];
 const chatDecls = firstTool && 'functionDeclarations' in firstTool ? (firstTool.functionDeclarations ?? []) : [];
-assert.strictEqual(chatDecls.length, 87, `chat should be created with 87 tools, got ${String(chatDecls.length)}`);
+assert.strictEqual(chatDecls.length, 100, `chat should be created with 100 tools, got ${String(chatDecls.length)}`);
 for (const d of chatDecls) {
   const name = d.name;
   assert.ok(typeof name === 'string', 'chat declaration must have a name');
@@ -184,7 +184,7 @@ for (const d of chatDecls) {
 }
 // Rounds 0-14 carry a per-request config (H4: the SDK timeout + abort
 // signal live there, so the config replaces the chat config wholesale and
-// the 87 core tools are repeated on every non-final round). No dropped
+// the 100 core tools are repeated on every non-final round). No dropped
 // tool may appear in any round's declarations.
 for (let r = 0; r < 15; r++) {
   const cfg = sentConfigs[r];
@@ -193,7 +193,7 @@ for (let r = 0; r < 15; r++) {
   assert.ok(Array.isArray(roundTools) && roundTools.length === 1, `round ${String(r)} must repeat the tool declarations`);
   const roundTool = roundTools[0];
   const roundDecls = 'functionDeclarations' in roundTool ? (roundTool.functionDeclarations ?? []) : [];
-  assert.strictEqual(roundDecls.length, 87, `round ${String(r)} should offer 87 tools, got ${String(roundDecls.length)}`);
+  assert.strictEqual(roundDecls.length, 100, `round ${String(r)} should offer 100 tools, got ${String(roundDecls.length)}`);
   for (const d of roundDecls) {
     const name = d.name;
     assert.ok(typeof name === 'string', 'round declaration must have a name');
@@ -215,6 +215,6 @@ for (const t of executedToolNames) {
   assert.ok(!EXPECTED_DROPPED.includes(t), `loop executed dropped tool ${t}`);
   assert.ok(CORE_TOOL_NAMES.has(t), `loop executed non-core tool ${t}`);
 }
-console.log(`Behavioural: ${String(sentConfigs.length)} rounds; offered tools/round: 87 (rounds 0-14), 0 (final round 15); executed tools: ${[...new Set(executedToolNames)].join(', ')} (no dropped tool offered or executed)`);
+console.log(`Behavioural: ${String(sentConfigs.length)} rounds; offered tools/round: 100 (rounds 0-14), 0 (final round 15); executed tools: ${[...new Set(executedToolNames)].join(', ')} (no dropped tool offered or executed)`);
 
 console.log('tool-schema proof: PASS');

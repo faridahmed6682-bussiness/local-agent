@@ -4928,6 +4928,36 @@ export const CODING_SKILLS_REGISTRY: SkillDefinition[] = [
 5. Full verbatim text: server/agent/skills/code-review/ux-microcopy-reviewer/SKILL.md — read it with view_file before following this skill.`
   },
   {
+    name: 'precise-edits',
+    category: 'workflow',
+    description: 'Mechanical code edits without full-file rewrites: ast-grep structural search/rewrite vs ts-morph type-aware rename/move — which to use and how.',
+    triggers: ['precise edits', 'ast-grep', 'ast grep', 'rename symbol', 'rename_symbol', 'move file', 'move_file', 'structural search', 'structural rewrite', 'ts-morph', 'mechanical edit'],
+    instructions: `# Precise Edits — ast-grep vs ts-morph vs full-file rewrite
+1. WHEN TO USE WHICH:
+   - ast_grep_search / ast_grep_rewrite — the edit is a SYNTAX SHAPE: rename an identifier everywhere it appears as code, migrate an API call pattern (e.g. \`$OBJ.$M($A)\` -> \`$OBJ.$M?.($A)\`), fix a repeated pattern across many files. Zero tokens for the match/rewrite itself; milliseconds. Use first for mechanical edits.
+   - rename_symbol / move_file (ts-morph) — the edit needs TYPE / SYMBOL knowledge: rename THIS symbol but not a different same-named one (two components both exporting \`Card\`, a local shadowing an import), or move a file so every import updates. Heavy per use (loads a whole TS program) — on-demand only, scoped to the changed package; never call it twice in a row for what one call does.
+   - Full-file rewrite (write_to_file) — the file is new, small (<~400 lines), or the edit touches >~10% of it. A diff that re-prints the whole file costs more than the rewrite saves.
+2. AST-GREP PATTERNS: write patterns like ordinary code with $METAVARIABLES for the parts that vary: \`oldName\` matches that identifier as code; \`$FN($ARG)\` matches any one-argument call; \`$OBJ.$METHOD($ARG)\` matches a method call. Patterns match AST nodes — comments and strings NEVER match, so a rename done this way cannot corrupt a comment or a string literal. Language: pass Language 'ts' / 'tsx' / 'js' / 'jsx' when the target is one language, or omit it and let ast-grep infer from extensions.
+3. AST-GREP LIMITS (do not work around them — switch tools): syntax-only, NO type / scope / control-flow / data-flow analysis. It cannot tell two same-named symbols apart; that is rename_symbol's job. If ast_grep_rewrite reports 0 matches, the pattern shape is wrong — read the file with view_file and fix the pattern, do not fall back to a blind text replace.
+4. BINARY: invoke as \`ast-grep\` — NEVER \`sg\` (on Linux \`sg\` is the setgroups system command). The binary is optional on the host: when it is absent the tools report available:false with a reason and change nothing — fall back to grep_search + replace_file_content for that edit, and say so in the turn summary.
+5. TS-MORPH: rename_symbol needs the File holding the symbol's DECLARATION (not a use site); move_file needs SourcePath + DestinationPath for a TS/JS source file (other files and directories go through the plain \`move\` tool, which does not update imports). Both report changedFiles — verify with git_diff and re-run compile_applet + lint_applet after a rename/move, then verify_live_preview for a built site.
+6. VERIFY AFTER EVERY PRECISE EDIT: git_diff to see exactly what changed (a precise edit must never touch a file it was not asked about), then the normal verify step. If the diff shows an unexpected file, revert that file with git and redo the edit with a narrower pattern / the type-aware tool.`
+  },
+  {
+    name: 'open-code-review-delegate',
+    category: 'code-review',
+    description: 'Second-reviewer delegation with Alibaba Open Code Review: OCR picks the files and rules, the site agent judges them with its own free models.',
+    triggers: ['open code review', 'open-code-review', 'ocr delegation', 'ocr delegate', 'delegate review', 'delegation mode', 'alibaba code review'],
+    instructions: `# Open Code Review — delegation mode (second reviewer)
+1. WHAT IT IS: Alibaba Open Code Review (https://github.com/alibaba/open-code-review, Apache-2.0, Go CLI \`ocr\`) in DELEGATION mode. OCR's deterministic pipeline does file selection, bundling, and rule matching (\`ocr delegate preview\` then \`ocr delegate rule <files...>\`); the site's own agent does the review judgement with its existing FREE models (Gemini / OpenRouter free). No separate LLM configuration or API key is needed in OCR, and no paid endpoint is ever used.
+2. SECOND REVIEWER, NEVER A REPLACEMENT: OCR trades recall for precision by design, and it is NOT a SAST scanner. The existing reviewer pass still runs; OCR delegation only adds its selected files + resolved rules to the review brief so the reviewer pays extra attention there. Keep the separate security scan (security-audit skill) — OCR does not replace it.
+3. WHEN IT RUNS: the server appends OCR's selection to the reviewer-pass brief automatically when the \`ocr\` CLI is installed. You do not call the CLI yourself in a normal build turn. If you are asked to run a delegation review explicitly, run \`ocr delegate preview\` in the session project directory, then \`ocr delegate rule\` on the files it selected, then review those files yourself against the resolved rules and report findings as file + line + what is wrong.
+4. VERSION FLOOR: refuse any \`ocr\` binary older than 1.11.1 (the September 2026 advisory — rule files could pull host files into the prompt — was fixed in 1.11.1). Check with \`ocr --version\`. The server enforces this floor; if you run it by hand, enforce it too.
+5. ABSENT CLI: when \`ocr\` is not installed, delegation is SKIPPED with a logged reason — never install anything, never fail the build, never block delivery. The normal reviewer pass is the whole review then. Install command for a host that wants it: \`npm i -g @alibaba-group/open-code-review\`.
+6. NEVER CONFUSE IT with raye-deng/open-code-review (a different project, commercial licence) — never install or reference that one.
+7. NEVER ASSERT A TOKEN-RATIO CLAIM: do not say OCR uses a fraction (e.g. one-ninth) of the tokens of another reviewer — that vendor figure is unverified. Say only that deterministic file selection + rule matching keeps the review focused.`
+  },
+  {
     name: 'agent-browser',
     category: 'ok-skills',
     description: 'Browser automation CLI for AI agents. Use when the user needs to interact with websites, including navigating pages, filling forms, clicking buttons, taking screenshots, extracting data, testing web apps, or automating any browser task.',

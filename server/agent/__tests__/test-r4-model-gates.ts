@@ -436,12 +436,12 @@ await check('filterCoreTools withholds owner-only tools from B, keeps them for A
   assert.equal(namesB.has('cloudsql_execute_sql'), false, 'B must not be offered cloudsql_execute_sql');
   assert.equal(namesB.has('view_file'), true, 'B keeps view_file');
   assert.equal(namesB.has('verify_live_preview'), true, 'B keeps verify_live_preview');
-  assert.equal(namesB.size, 93, `B should see 96-3=93 core tools, saw ${String(namesB.size)}`);
+  assert.equal(namesB.size, 97, `B should see 100-3=97 core tools, saw ${String(namesB.size)}`);
   const namesA = new Set(filterCoreTools(serverTools, PAIRING_A).map((t) => t.name));
-  assert.equal(namesA.size, 96, `owner A should see all 96 core tools, saw ${String(namesA.size)}`);
+  assert.equal(namesA.size, 100, `owner A should see all 100 core tools, saw ${String(namesA.size)}`);
   const namesLegacy = new Set(filterCoreTools(serverTools, null).map((t) => t.name));
-  assert.equal(namesLegacy.size, 96, `legacy owner should see all 96 core tools, saw ${String(namesLegacy.size)}`);
-  assert.equal(filterCoreTools(serverTools).length, 96, 'no pairing argument keeps the old behaviour');
+  assert.equal(namesLegacy.size, 100, `legacy owner should see all 100 core tools, saw ${String(namesLegacy.size)}`);
+  assert.equal(filterCoreTools(serverTools).length, 100, 'no pairing argument keeps the old behaviour');
 });
 
 // ---------------------------------------------------------------------------
