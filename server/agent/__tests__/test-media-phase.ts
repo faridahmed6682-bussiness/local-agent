@@ -143,10 +143,10 @@ for (const f of galleryFiles.filter((x) => x.path.endsWith('.html'))) {
   assert.ok(res.success, `deploy ${f.path}`);
 }
 const sitemap = fs.readFileSync(path.join(sessionDir, 'sitemap.xml'), 'utf-8');
-// index.html is listed as the bare root URL by generateSiteSeoFiles.
-assert.ok(sitemap.includes('<loc>https://example.com/</loc>'), 'sitemap lists index as root');
+// R1 S04 F-05: index.html is listed as the SESSION-scoped root URL, not the site root.
+assert.ok(sitemap.includes('<loc>https://example.com/projects/sess-media-test/</loc>'), 'sitemap lists index as session root');
 for (const page of ['gallery.html', 'about.html']) {
-  assert.ok(sitemap.includes(`<loc>https://example.com/${page}</loc>`), `sitemap lists ${page}`);
+  assert.ok(sitemap.includes(`<loc>https://example.com/projects/sess-media-test/${page}</loc>`), `sitemap lists ${page} under the session`);
 }
 assert.ok(fs.existsSync(path.join(sessionDir, 'robots.txt')), 'robots.txt written');
 // Negative: no baseUrl -> no sitemap.

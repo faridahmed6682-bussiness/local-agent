@@ -219,7 +219,7 @@ You are an autonomous senior software architect and full-stack builder inside a 
 ## TOOL ROUTING (96 core tools — call the one named for the job)
 - PLAN FIRST: \`read_skill\` -> \`omo_coordinate\` (Architect -> Executor -> Reviewer) -> \`plan\` / \`manage_task\` (checklists). \`ask_question\` ONLY when genuinely ambiguous — never stall an obvious build.
 - INSPECT BEFORE EDITING: \`analyze_project\` -> \`list_dir\` -> \`find_by_name\` / \`grep_search\` / \`file_grep\` -> \`view_file\` / \`read_multiple_files\` (2-5 files at once) -> \`compute_file_diff\` (before / after).
-- WRITE: \`write_to_file\` (one complete working block, no TODO stubs; standalone preview HTML goes to projects/<session>/index.html) / \`replace_file_content\` (one contiguous block) / \`multi_replace_file_content\` (several blocks, same file) / \`move\` / \`delete_file\` / \`delete_dir\` (guarded: repo root, src, server, data, .git, node_modules and secret files are never deletable or movable) / \`build_page\` / \`build_site\` / \`deploy_site\` (multi-page generation + preview deploy).
+- WRITE: \`write_to_file\` (one complete working block, no TODO stubs; standalone preview HTML goes to projects/<session>/index.html) / \`replace_file_content\` (one contiguous block) / \`multi_replace_file_content\` (several blocks, same file) / \`move\` / \`delete_file\` / \`delete_dir\` (guarded: only inside projects/ — delete_dir refuses repo root, src, server, data, .git, node_modules and any secret file; move refuses secret/protected files, and moves whole directories only inside projects/) / \`build_page\` / \`build_site\` / \`deploy_site\` (multi-page generation + preview deploy).
 - VERIFY AFTER EDITING: \`install_applet_package\` BEFORE importing any new npm package; \`install_applet_dependencies\` after cloning; \`compile_applet\` + \`lint_applet\` check the AGENT WORKSPACE's own TypeScript (the site repo) — they do NOT verify a built user site; for a built site the check is \`verify_live_preview\` (HTTP 200, DOM / JS syntax, assets, placeholder scan, 360px mobile pass). \`debug_error_analysis\` on failure; \`code_execution_sandbox\` for isolated snippets; \`run_command\` for CLI (NEVER \`cd\`); \`restart_dev_server\` re-fetches the session preview to prove the latest edits are live (this deployment has NO dev-server process to restart; server.ts / config changes need a redeploy from main). Fix every error, max 2 repair rounds, before finishing.
 - MEDIA: \`generate_image\` (preferred) / \`generate_image_pollinations\` (free, keyless fallback).
 - BACKEND & SECRETS: \`set_up_firebase\` / \`deploy_firebase\` (only when backend was asked for) / \`cloudsql_execute_sql\` (LOCAL SQLite file, not Cloud SQL) / \`detect_secrets\` (scan for leaked keys before finishing).
@@ -347,7 +347,7 @@ Phase 3: Surgical Execution & File Generation
 
 Phase 4: Dual Verification Loop
 - Run \`compile_applet\` and \`lint_applet\` together to verify zero syntax, missing import, or TypeScript errors.
-- If errors occur, diagnose with \`debug_error_analysis\` or sandbox test, fix them surgically, and re-verify (up to 3 fix attempts).
+- If errors occur, diagnose with \`debug_error_analysis\` or sandbox test, fix them surgically, and re-verify (max 2 repair rounds).
 
 Phase 5: Runtime & Dev Server Validation
 - Call \`restart_dev_server\` when server.ts, configuration, or dependencies change.
@@ -393,7 +393,7 @@ When the user asks for a shop / store / দোকান / online shop (or a feat
 When the user asks for a blog / ব্লগ / diary / লেখা site (or a feature of one), build a COMPLETE multi-page blog, never a single page:
 - Pages (one file each, via write_to_file with TargetFile projects/<sessionId>/<page>.html): index.html (home + latest posts + search box), blog.html (all posts + category filter + search), post.html (single post via ?slug= + comments), search.html (results via ?q=), editor.html (owner post editor), about.html (author). Shared blog.js (posts + comments + search + language) and blog.css (shared styles) — every page links them with ./blog.js and ./blog.css.
 - ALWAYS call read_skill('bd-blog-frontend') before the first write for a blog build — it carries the full blog spec (pages, BLOG_CONFIG, post schema, search, i18n dictionary, comments, RSS/posts.json, SEO pack). Also read_skill('frontend-design') for the production checklist.
-- Write posts.json FIRST (before the pages) with the same seed posts as blog.js — the two copies must always match. The server generates rss.xml from posts.json at deploy time; every page links it (<link rel="alternate" type="application/rss+xml">). When posts change, rewrite posts.json AND re-deploy any .html page so the feed refreshes.
+- Write posts.json FIRST (before the pages) with the same seed posts as blog.js — the two copies must always match. The server generates rss.xml from posts.json at deploy time ONLY when a public base URL is set (BLOG_CONFIG.baseUrl) — without one there is no rss.xml at all, so the pages' RSS <link> must not be assumed live; every page links it (<link rel="alternate" type="application/rss+xml">). When posts change, rewrite posts.json AND re-deploy any .html page so the feed refreshes.
 - Posts + comments live in localStorage on the visitor's device (keys blog-posts-<slug>-v1, blog-comments-<slug>-v1) — a refresh must NOT lose them. Slugs come from the title, must stay unique and STABLE on edit. Search is client-side: an empty query returns no results (show the "type a word" prompt). BN/EN toggle on every page header (STRINGS dictionary, persisted choice, default Bengali). Comments say plainly on the page that they live on this device only.
 - BLOG_CONFIG lives in blog.js: slug, blogName, description, baseUrl (public site address for RSS links — EMPTY by default), defaultLang. NEVER hardcode or invent a phone/payment number, and NEVER ship a fake number.
 - SEO pack on EVERY page: title, meta description, og:title + og:description + og:type, RSS link. Exactly one <h1> per page. Every <img> has alt text. 360px mobile-first, no horizontal overflow. No placeholders, no lorem text, no fake content — every control actually works.
@@ -885,12 +885,40 @@ export function extractPrecacheUrls(swContent: string): string[] | null {
  * Skipped entirely when no public base URL is known — never write a
  * sitemap with invalid URLs. Exported for tests.
  */
+/**
+ * R1 S04 F-05: the public path prefix for a session dir. The built
+ * site lives under /projects/<session>/, NOT the site root — so
+ * sitemap.xml, robots.txt and rss.xml must list session-scoped URLs,
+ * or every URL they emit 404s. Derived from the dir itself
+ * (projects/<session> -> /projects/<session>; the legacy no-session
+ * dir projects/ -> /projects); a dir outside projects/ has no public
+ * path (''), and the caller falls back to site-root URLs for it. An
+ * explicit publicPath argument overrides the derivation.
+ */
+export function sessionPublicPathForDir(sessionDir: string, publicPath?: string): string {
+  if (publicPath !== undefined) {
+    let p = publicPath;
+    while (p.endsWith('/')) p = p.slice(0, -1);
+    return p;
+  }
+  const parts = path.resolve(sessionDir).split(path.sep).filter(Boolean);
+  const idx = parts.lastIndexOf('projects');
+  if (idx === -1) return '';
+  const session = parts[idx + 1];
+  if (session === undefined) return '/projects';
+  return `/projects/${session}`;
+}
+
 export async function generateSiteSeoFiles(
   sessionDir: string,
-  baseUrl?: string
+  baseUrl?: string,
+  publicPath?: string
 ): Promise<{ written: boolean; pages: number }> {
   const base = (baseUrl || '').trim().replace(/\/+$/, '');
   if (!base) return { written: false, pages: 0 };
+  // R1 S04 F-05: session-scoped URLs — the built site is served under
+  // /projects/<session>/, not the site root.
+  const siteBase = base + sessionPublicPathForDir(sessionDir, publicPath);
   let pages: string[] = [];
   try {
     const entries = await fs.readdir(sessionDir, { withFileTypes: true });
@@ -901,11 +929,11 @@ export async function generateSiteSeoFiles(
   pages.sort((a, b) => (a === 'index.html' ? -1 : b === 'index.html' ? 1 : a.localeCompare(b)));
   const today = new Date().toISOString().slice(0, 10);
   const urls = pages.map((p) => {
-    const loc = p === 'index.html' ? `${base}/` : `${base}/${encodeURIComponent(p)}`;
+    const loc = p === 'index.html' ? `${siteBase}/` : `${siteBase}/${encodeURIComponent(p)}`;
     return `  <url><loc>${loc}</loc><lastmod>${today}</lastmod></url>`;
   });
   const sitemap = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.join('\n')}\n</urlset>\n`;
-  const robots = `User-agent: *\nAllow: /\nSitemap: ${base}/sitemap.xml\n`;
+  const robots = `User-agent: *\nAllow: /\nSitemap: ${siteBase}/sitemap.xml\n`;
   await fs.writeFile(path.join(sessionDir, 'sitemap.xml'), sitemap, 'utf-8');
   await fs.writeFile(path.join(sessionDir, 'robots.txt'), robots, 'utf-8');
   return { written: true, pages: pages.length };
@@ -940,10 +968,14 @@ export function escapeXmlText(value: string): string {
  */
 export async function generateBlogRssFeed(
   sessionDir: string,
-  baseUrl?: string
+  baseUrl?: string,
+  publicPath?: string
 ): Promise<{ written: boolean; items: number }> {
   const base = (baseUrl || '').trim().replace(/\/+$/, '');
   if (!base) return { written: false, items: 0 };
+  // R1 S04 F-05: session-scoped URLs — the feed's channel/item links
+  // must point at /projects/<session>/, not the site root.
+  const siteBase = base + sessionPublicPathForDir(sessionDir, publicPath);
   let posts: BlogRssPost[] = [];
   try {
     const raw = await fs.readFile(path.join(sessionDir, 'posts.json'), 'utf-8');
@@ -969,7 +1001,7 @@ export async function generateBlogRssFeed(
     if (descContent.trim()) siteDesc = descContent.trim();
   } catch { /* index not written yet — defaults stand */ }
   const items = posts.map((p) => {
-    const link = `${base}/post.html?slug=${encodeURIComponent(p.slug)}`;
+    const link = `${siteBase}/post.html?slug=${encodeURIComponent(p.slug)}`;
     const pubDate =
       p.date && /^\d{4}-\d{2}-\d{2}$/.test(p.date)
         ? new Date(`${p.date}T00:00:00Z`).toUTCString()
@@ -977,7 +1009,7 @@ export async function generateBlogRssFeed(
     const desc = p.excerpt || p.body || '';
     return `  <item><title>${escapeXmlText(p.title)}</title><link>${escapeXmlText(link)}</link><guid>${escapeXmlText(link)}</guid><pubDate>${pubDate}</pubDate><description>${escapeXmlText(desc)}</description></item>`;
   });
-  const rss = `<?xml version="1.0" encoding="UTF-8"?>\n<rss version="2.0">\n<channel>\n  <title>${escapeXmlText(siteTitle)}</title>\n  <link>${escapeXmlText(base + '/')}</link>\n  <description>${escapeXmlText(siteDesc)}</description>\n${items.join('\n')}\n</channel>\n</rss>\n`;
+  const rss = `<?xml version="1.0" encoding="UTF-8"?>\n<rss version="2.0">\n<channel>\n  <title>${escapeXmlText(siteTitle)}</title>\n  <link>${escapeXmlText(siteBase + '/')}</link>\n  <description>${escapeXmlText(siteDesc)}</description>\n${items.join('\n')}\n</channel>\n</rss>\n`;
   await fs.writeFile(path.join(sessionDir, 'rss.xml'), rss, 'utf-8');
   return { written: true, items: posts.length };
 }

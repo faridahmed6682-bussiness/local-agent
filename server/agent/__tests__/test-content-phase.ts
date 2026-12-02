@@ -90,12 +90,14 @@ const rss = fs.readFileSync(rssPath, 'utf-8');
 assert.equal((rss.match(/<item>/g) || []).length, 6, 'RSS has 6 items');
 assert.ok(rss.includes('<title>মেহেদীর ডায়েরি — গল্প, ব্যবসা ও জীবন</title>'), 'RSS channel title from index.html');
 assert.ok(rss.includes('post.html?slug=choto-dokan-online-shop'), 'RSS item links to the post page');
+assert.ok(rss.includes('<link>https://example.com/projects/sess-blog-test/</link>'), 'RSS channel link is session-scoped');
+assert.ok(rss.includes('https://example.com/projects/sess-blog-test/post.html?slug=choto-dokan-online-shop'), 'RSS item link is session-scoped');
 assert.ok(rss.includes('<pubDate>Wed, 25 Nov 2026'), 'RSS pubDate is RFC-822');
 const sitemap = fs.readFileSync(path.join(sessionDir, 'sitemap.xml'), 'utf-8');
-// index.html is listed as the bare root URL by generateSiteSeoFiles.
-assert.ok(sitemap.includes('<loc>https://example.com/</loc>'), 'sitemap lists index as root');
+// R1 S04 F-05: index.html is listed as the SESSION-scoped root URL, not the site root.
+assert.ok(sitemap.includes('<loc>https://example.com/projects/sess-blog-test/</loc>'), 'sitemap lists index as session root');
 for (const page of ['blog.html', 'post.html', 'search.html', 'editor.html', 'about.html']) {
-  assert.ok(sitemap.includes(`<loc>https://example.com/${page}</loc>`), `sitemap lists ${page}`);
+  assert.ok(sitemap.includes(`<loc>https://example.com/projects/sess-blog-test/${page}</loc>`), `sitemap lists ${page} under the session`);
 }
 assert.ok(fs.existsSync(path.join(sessionDir, 'robots.txt')), 'robots.txt written');
 // Negative: malicious title is escaped, never raw markup in the feed.
