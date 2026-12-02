@@ -70,7 +70,7 @@ await fs.writeFile(path.join(TMP_DIR, 'projects', 'session_a', '.env.staging'), 
 await fs.writeFile(path.join(TMP_DIR, '.secrets.json'), '{invalid json', 'utf-8');
 
 const { initServerAuth, requireServerAuth, isOwnerRequest } = await import('../../auth.ts');
-const { isForbiddenToolFile, isForbiddenProjectFile } = await import('../../../server.ts');
+const { isForbiddenToolFile } = await import('../../../server.ts');
 const { isSecretBasename, isArchiveExcludedBasename } = await import('../secretDenyList.ts');
 const { canonicalizePath, canonicalInside } = await import('../pathSafety.ts');
 const { dirContainsSecret, isSecretRelativePath, executeServerTool } = await import('../geminiService.ts');
@@ -363,8 +363,8 @@ await check('M8: addSystemLog scrubs key material from details', () => {
 //  plus the shared gate predicate, isOwnerRequest, functionally.)
 // ---------------------------------------------------------------------------
 await check('gates: a non-owner pairing is never the owner', () => {
-  assert.strictEqual(isOwnerRequest({ headers: { cookie: `nexus_pair_id=${PAIRING_B}` } } as never), false);
-  assert.strictEqual(isOwnerRequest({ headers: {} } as never), false);
+  assert.strictEqual(isOwnerRequest({ headers: { cookie: `nexus_pair_id=${PAIRING_B}` } }), false);
+  assert.strictEqual(isOwnerRequest({ headers: {} }), false);
 });
 await check('H3: git-commit route is owner-gated', async () => {
   const src = await fs.readFile(path.join(REPO_ROOT, 'server.ts'), 'utf-8');
