@@ -593,10 +593,9 @@ export async function readIdentityDocRaw(): Promise<Record<string, unknown> | nu
     if (!db || !uid) return null;
     const snap = await identityRef(db, uid).get();
     if (!snap.exists) return null;
-    const data = snap.data() ?? {};
-    return data && typeof data === 'object' && !Array.isArray(data)
-      ? (data as Record<string, unknown>)
-      : null;
+    const data: unknown = snap.data() ?? {};
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+    return data as Record<string, unknown>;
   } catch {
     return null;
   }

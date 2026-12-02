@@ -345,7 +345,7 @@ export async function loadPersonaWithSource(ownerKey = 'legacy'): Promise<{ snap
   const cloudWins = cloudUpdatedAtMs > local.updatedAtMs;
   if (!cloudWins) return { snapshot: local, source: 'local' };
 
-  const cloudFacts = extractCloudFacts(doc as IdentityDocShape);
+  const cloudFacts = extractCloudFacts(doc);
   // userFacts: present (even empty) wins verbatim; absent falls back
   // to the local facts — same M79 rule as the text fields.
   const merged: Snapshot = {

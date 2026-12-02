@@ -31,7 +31,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { listChats, loadChat } from './memory.ts';
-import { getSessionOwner, ownerMatches } from './sessionOwnership.ts';
+import { claimSession, getSessionOwner, ownerMatches } from './sessionOwnership.ts';
 import { isOwnerPairing } from './pairingRegistry.ts';
 import type { ChatMessage, StoredChat } from './memory.ts';
 
@@ -73,6 +73,13 @@ export interface ContinueResult {
   sessionId: string;
   title: string;
   messageCount: number;
+  /** Local-only turns kept by the union merge when the cloud was newer
+   * (M82): turns that were never synced up and would have been
+   * discarded by the old wholesale overwrite. */
+  localMessagesPreserved: number;
+  /** Local-only turns dropped by the 500-message cap during the merge
+   * (oldest first). 0 in the normal case. */
+  localMessagesDropped: number;
 }
 
 export interface SyncResult {
@@ -365,6 +372,30 @@ export async function listCloudConversations(ownerKey?: string): Promise<MergedC
 // ---------------------------------------------------------------------------
 // 2. Continue a cloud conversation in a local site session
 // ---------------------------------------------------------------------------
+/** M82 — merge cloud messages into a local chat by derived id (same
+ * union rule as durableMemory.syncDown): a local message is keyed by
+ * its derived cloud id, a cloud message by its cloud id; the two match
+ * exactly for a message synced up from this site, so a re-import never
+ * duplicates it. Returns the merged list (sorted, 500 newest) plus how
+ * many local-only turns were kept vs dropped by the cap. */
+export function mergeCloudMessagesIntoLocal(
+  local: ChatMessage[],
+  cloud: CloudMessage[],
+): { messages: ChatMessage[]; preserved: number; dropped: number } {
+  const cloudIds = new Set(cloud.map((m) => m.id));
+  const localOnly = local.filter((m) => !cloudIds.has(localToCloudMessage(m).id));
+  const cloudLocal = cloud.map(cloudToLocalMessage);
+  const merged = new Map<string, ChatMessage>();
+  cloud.forEach((cm, i) => {
+    merged.set(cm.id, cloudLocal[i]);
+  });
+  for (const lm of localOnly) merged.set(localToCloudMessage(lm).id, lm);
+  const sorted = [...merged.values()].sort((a, b) => a.at - b.at);
+  const kept = sorted.slice(-500);
+  const preserved = localOnly.filter((m) => kept.includes(m)).length;
+  return { messages: kept, preserved, dropped: localOnly.length - preserved };
+}
+
 /**
  * Fetch a cloud conversation + its messages and write them into a local
  * site session (data/chats/<session>.json, StoredChat shape) so the site's
@@ -377,6 +408,9 @@ export async function listCloudConversations(ownerKey?: string): Promise<MergedC
  *   without overwriting it.
  * - When a different local chat already uses a requested target session
  *   id, this fails (409) rather than overwriting someone else's chat.
+ * - When the cloud is newer (same id), local and cloud messages are
+ *   MERGED by id (M82) — local-only turns are preserved, not discarded
+ *   by a wholesale overwrite; the result reports how many were kept.
  * - Throws HandoffError (404 cloud conversation not found, 503 cloud not
  *   configured, 409 target session taken). Callers (routes) map it to HTTP.
  */
@@ -420,12 +454,36 @@ export async function continueInSite(
     }
     if (sameId && existing.updatedAt >= cloud.updatedAtMs) {
       // Local copy is newer-or-equal: keep it, do not overwrite.
-      return { sessionId: existing.id, title: existing.title, messageCount: existing.messages.length };
+      return {
+        sessionId: existing.id,
+        title: existing.title,
+        messageCount: existing.messages.length,
+        localMessagesPreserved: existing.messages.length,
+        localMessagesDropped: 0,
+      };
     }
     if (!sameId) {
       throw new HandoffError(409, 'A local chat already uses that session id.');
     }
-    // Same id and cloud is newer: fall through and overwrite with cloud.
+    // Same id and cloud is newer: merge (M82) instead of overwriting
+    // with cloud messages only — local-only turns survive.
+    const cloudMessages = await client.getCloudMessages(cleanCloudId);
+    const merged = mergeCloudMessagesIntoLocal(existing.messages, cloudMessages);
+    const mergedChat: StoredChat = {
+      id: target,
+      title: cloud.title || 'Untitled chat',
+      createdAt: cloud.createdAtMs,
+      updatedAt: cloud.updatedAtMs,
+      messages: merged.messages,
+    };
+    await writeLocalChat(mergedChat);
+    return {
+      sessionId: mergedChat.id,
+      title: mergedChat.title,
+      messageCount: mergedChat.messages.length,
+      localMessagesPreserved: merged.preserved,
+      localMessagesDropped: merged.dropped,
+    };
   }
 
   const cloudMessages = await client.getCloudMessages(cleanCloudId);
@@ -440,8 +498,18 @@ export async function continueInSite(
     updatedAt: cloud.updatedAtMs,
     messages: kept.map(cloudToLocalMessage),
   };
+  // Claim the imported session for the caller before writing, so it is
+  // owned instead of landing as unclaimed/legacy data (same rule as
+  // syncDown's import claim, L97).
+  claimSession(target, ownerKey || 'legacy');
   await writeLocalChat(chat);
-  return { sessionId: chat.id, title: chat.title, messageCount: chat.messages.length };
+  return {
+    sessionId: chat.id,
+    title: chat.title,
+    messageCount: chat.messages.length,
+    localMessagesPreserved: 0,
+    localMessagesDropped: 0,
+  };
 }
 
 // ---------------------------------------------------------------------------

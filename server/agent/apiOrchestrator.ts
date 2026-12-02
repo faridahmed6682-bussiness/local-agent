@@ -5678,7 +5678,11 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       // the turn counter (chat file) advances; a due summary refresh may
       // still run inside recordChatTurn. Fire-and-forget, never blocks.
       if (sessionId) {
-        recordChatTurn(sessionId, { userText: initialLastMessage, assistantText: text }).catch(() => {});
+        recordChatTurn(
+          sessionId,
+          { userText: initialLastMessage, assistantText: text },
+          { ownerKey: ownerKeyForPairing(req.pairingId ?? null) },
+        ).catch(() => {});
       }
       const totals = usageTotals(usageLedger);
       recordTurnUsage(sessionId || 'default', totals, usageLedger.startedAt);
@@ -5745,7 +5749,9 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   // Best-effort — a recall failure never breaks the turn.
   try {
     if (sessionId && systemOptions.personaPrompt) {
-      const perChatBlock = buildPerChatMemoryBlock(await loadPerChatMemory(sessionId));
+      const perChatBlock = buildPerChatMemoryBlock(
+        await loadPerChatMemory(sessionId, ownerKeyForPairing(req.pairingId ?? null)),
+      );
       if (perChatBlock) systemOptions.personaPrompt = `${systemOptions.personaPrompt}\n\n${perChatBlock}`;
     }
   } catch { /* per-chat recall unavailable — continue without it */ }
@@ -6919,11 +6925,15 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   // Per-chat memory write-back (docs/PER_CHAT_MEMORY.md): record this
   // turn's files changed. Fire-and-forget — never blocks the reply.
   if (sessionId) {
-    recordChatTurn(sessionId, {
-      userText: initialLastMessage,
-      assistantText: finalAssistantText || '',
-      filesChanged: turnCheckpoint.mutatedFiles,
-    }).catch(() => {});
+    recordChatTurn(
+      sessionId,
+      {
+        userText: initialLastMessage,
+        assistantText: finalAssistantText || '',
+        filesChanged: turnCheckpoint.mutatedFiles,
+      },
+      { ownerKey: ownerKeyForPairing(req.pairingId ?? null) },
+    ).catch(() => {});
   }
   // S1 — version checkpoint: snapshot projects/<sessionId>/ after a
   // successful turn. createVersion is a no-op when there is no project

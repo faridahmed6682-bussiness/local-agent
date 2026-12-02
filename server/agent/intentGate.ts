@@ -323,7 +323,7 @@ export async function getCasualSystem(conversationId?: string, ownerKey = 'legac
     const snapshot = await loadPersona(ownerKey);
     const base = `${buildBasePrompt(snapshot)}\n\n${CASUAL_SUFFIX}`;
     if (!conversationId) return base;
-    const block = buildPerChatMemoryBlock(await loadPerChatMemory(conversationId));
+    const block = buildPerChatMemoryBlock(await loadPerChatMemory(conversationId, ownerKey));
     return block ? `${base}\n\n${block}` : base;
   } catch {
     return CASUAL_SYSTEM;

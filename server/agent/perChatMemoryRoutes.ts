@@ -64,7 +64,7 @@ export function registerPerChatMemoryRoutes(app: Express): void {
           res.status(403).json({ error: 'This conversation belongs to another browser.' });
           return;
         }
-        const memory = await loadPerChatMemory(req.params.conversationId || '');
+        const memory = await loadPerChatMemory(req.params.conversationId || '', owner);
         res.json({ memory });
       } catch (e) {
         res.status(500).json({ error: errorMessage(e) });
@@ -87,7 +87,7 @@ export function registerPerChatMemoryRoutes(app: Express): void {
           res.status(403).json({ error: 'This conversation belongs to another browser.' });
           return;
         }
-        const memory = await recordChatTurn(req.params.conversationId || '', turn);
+        const memory = await recordChatTurn(req.params.conversationId || '', turn, { ownerKey: owner });
         res.json({ ok: true, updatedAtMs: memory ? memory.updatedAtMs : null });
       } catch (e) {
         res.status(500).json({ error: errorMessage(e) });

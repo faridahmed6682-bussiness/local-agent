@@ -19,9 +19,11 @@
 // No tools/files are passed, so no work entry is duplicated — only a due
 // summary refresh may run (guarded inside recordChatTurn).
 import type { Request, Response } from 'express';
+import { resolvePairingId } from '../auth.ts';
 import { listProviderKeys, parseRetryAfter } from './modelChain.ts';
 import { isKeyUsable, recordKeyFailure, recordKeySuccess, disableKey, INVALID_KEY_MESSAGE } from './keyState.ts';
 import { recordChatTurn } from './perChatMemory.ts';
+import { ownerKeyForPairing } from './sessionOwnership.ts';
 
 /** Free-tier Gemini TTS models — flash first, flash-lite as the fallback.
  * C4 (2026-12-02): the 2.5 preview TTS models shut down 18 Dec 2026 —
@@ -303,12 +305,18 @@ export async function handleVoiceSpeak(req: Request, res: Response): Promise<voi
     // no-work voice turn records nothing there unless a summary refresh
     // fires — this second call is what makes the voice turn land in the
     // chat's memory even then. No tools/files are passed, so no work
-    // entry is ever duplicated.
+    // entry is ever duplicated. M80: the caller's owner key is passed
+    // through, so a foreign conversationId records nothing instead of
+    // writing into another pairing's memory.
     if (conversationId && userText) {
-      void recordChatTurn(conversationId, {
-        userText,
-        assistantText: text,
-      }).catch(() => undefined);
+      void recordChatTurn(
+        conversationId,
+        {
+          userText,
+          assistantText: text,
+        },
+        { ownerKey: ownerKeyForPairing(resolvePairingId(req)) },
+      ).catch(() => undefined);
     }
     res.json({
       audio: result.audioBase64,

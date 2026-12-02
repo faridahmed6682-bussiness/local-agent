@@ -297,19 +297,21 @@ export const defaultLiveKeyStore: LiveKeyStore = {
 export interface LiveRecorder {
   /** Normal chat-history path (saveChatTurn) — the transcript survives. */
   saveTurn(conversationId: string, userText: string, assistantText: string): Promise<void>;
-  /** Per-chat memory (recordChatTurn, once per session). */
-  recordTurn(conversationId: string, userText: string, assistantText: string): Promise<void>;
+  /** Per-chat memory (recordChatTurn, once per session). The ownerKey
+   * (M80) is the live session's owner — the turn records only into a
+   * conversation that owner may use. */
+  recordTurn(conversationId: string, userText: string, assistantText: string, ownerKey?: string): Promise<void>;
 }
 
 export const defaultLiveRecorder: LiveRecorder = {
   saveTurn: (conversationId, userText, assistantText) =>
     saveChatTurn(conversationId, userText, assistantText),
-  recordTurn: (conversationId, userText, assistantText) =>
+  recordTurn: (conversationId, userText, assistantText, ownerKey) =>
     recordChatTurn(conversationId, {
       userText,
       assistantText,
       toolsUsed: ['voice-live'],
-    }).then(() => undefined),
+    }, { ownerKey }).then(() => undefined),
 };
 
 export interface LiveSessionHandle {
@@ -869,7 +871,7 @@ export class VoiceLiveSession {
         console.error('[voice-live] Failed to save voice turn to chat history:', err);
       }
       try {
-        await this.deps.recorder.recordTurn(this.conversationId, userText, assistantText);
+        await this.deps.recorder.recordTurn(this.conversationId, userText, assistantText, this.ownerKey);
       } catch (err) {
         console.error('[voice-live] Failed to record voice turn in per-chat memory:', err);
       }

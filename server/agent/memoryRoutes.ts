@@ -44,9 +44,14 @@ export function registerMemoryRoutes(app: Express): void {
           res.status(403).json({ error: 'Cloud memory sync belongs to the owner.' });
           return;
         }
-        const down = await syncDown();
-        const up = await syncUp();
-        const status = await getStatus();
+        // H36 (defence in depth): the route passes its already-computed
+        // owner key into the sync functions themselves, so the sync
+        // filters to the caller's own chats/facts instead of relying on
+        // this route gate alone.
+        const ownerKey = ownerKeyForPairing(resolvePairingId(req));
+        const down = await syncDown(ownerKey);
+        const up = await syncUp(ownerKey);
+        const status = await getStatus(ownerKey);
         res.json({ down, up, lastSyncAtMs: status.lastSyncAtMs, mode: status.mode });
       } catch (e) {
         res.status(500).json({ error: errorMessage(e) });

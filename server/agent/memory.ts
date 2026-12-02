@@ -214,9 +214,13 @@ export async function readUserMemory(ownerKey?: string): Promise<string> {
     const dm = await import('./durableMemory.ts');
     if (dm.isCloudEnabled()) {
       const facts = await dm.listFacts(owner);
+      // L94: dedupe against the parsed EXACT fact lines, not a substring
+      // test — a cloud fact that merely contains (or is contained in)
+      // existing text must still be merged, not silently dropped.
+      const have = factLineSet(base);
       const extra = facts
         .map((f) => (f.text || '').trim())
-        .filter((t) => t && !base.includes(t));
+        .filter((t) => t && !have.has(t));
       if (extra.length > 0) {
         if (!base.endsWith('\n')) base += '\n';
         base += extra.map((t) => `- ${t}\n`).join('');
@@ -226,13 +230,30 @@ export async function readUserMemory(ownerKey?: string): Promise<string> {
   return base;
 }
 
+/** L94: the exact `- fact` lines of memory text, as a set. Dedupe must
+ * compare whole fact lines — the old `String.includes` substring test
+ * silently dropped a new fact that happened to be a substring of (or
+ * contain) existing memory text. */
+export function factLineSet(text: string): Set<string> {
+  const out = new Set<string>();
+  for (const raw of (text || '').split('\n')) {
+    const line = raw.trim();
+    if (!line.startsWith('- ')) continue;
+    const fact = line.slice(2).trim();
+    if (fact) out.add(fact);
+  }
+  return out;
+}
+
 export async function appendUserMemory(line: string, ownerKey?: string): Promise<void> {
   const clean = (line || '').trim().slice(0, USER_MEMORY_MAX_LINE_CHARS);
   if (!clean) return;
   const owner = ownerKeyForPairing(ownerKey ?? null);
   const file = memoryFileFor(owner);
   const current = await readUserMemory(owner);
-  if (current.includes(clean)) return; // already recorded
+  // L94: exact-line dedupe (see factLineSet) — a fact that is a
+  // substring of an existing line is still a new fact.
+  if (factLineSet(current).has(clean)) return; // already recorded
   // R4 F-02: rewrite (not appendFile) through the byte budget, so the
   // file can never exceed USER_MEMORY_MAX_BYTES — oldest facts trim out.
   const next = trimUserMemoryToBudget(`${current.endsWith('\n') ? current : `${current}\n`}- ${clean}\n`);
