@@ -49,7 +49,14 @@ async function check(name: string, fn: () => Promise<void> | void): Promise<void
   }
 }
 
-const legacyReq = { headers: { cookie: '' } } as unknown as Parameters<typeof repoSourceWriteDenied>[1];
+// R3 S01 C-1: the owner is a RECORDED owner pairing, not "no cookie".
+// The old test used a cookie-less request as the owner — that WAS the
+// bypass. The first registration claims ownership (first-pair-wins).
+const { registerPairing } = await import('../pairingRegistry.ts');
+const OWNER_ID = 'aa'.repeat(16);
+registerPairing(OWNER_ID);
+const ownerReq = { headers: { cookie: `nexus_pair_id=${OWNER_ID}` } } as unknown as Parameters<typeof repoSourceWriteDenied>[1];
+const noCookieReq = { headers: { cookie: '' } } as unknown as Parameters<typeof repoSourceWriteDenied>[1];
 const secondReq = { headers: { cookie: 'nexus_pair_id=abcdef0123456789abcdef0123456789' } } as unknown as Parameters<typeof repoSourceWriteDenied>[1];
 
 const testKey = (name: string, apiKey: string) => ({
@@ -93,7 +100,8 @@ await check('F08: known value is accepted without re-verification; new bad key i
 
 // --- R2 L-7: repo-source writes confined to the owner ---
 await check('L-7: owner may write repo source; second pairing may not', () => {
-  assert.strictEqual(repoSourceWriteDenied('server/agent/x.ts', legacyReq), false, 'owner keeps full access');
+  assert.strictEqual(repoSourceWriteDenied('server/agent/x.ts', ownerReq), false, 'owner keeps full access');
+  assert.strictEqual(repoSourceWriteDenied('server/agent/x.ts', noCookieReq), true, 'no cookie is NEVER the owner (R3 S01 C-1)');
   assert.strictEqual(repoSourceWriteDenied('server/agent/x.ts', secondReq), true, 'second pairing may not write repo source');
   assert.strictEqual(repoSourceWriteDenied('src/App.tsx', secondReq), true);
   assert.strictEqual(repoSourceWriteDenied('package.json', secondReq), true);

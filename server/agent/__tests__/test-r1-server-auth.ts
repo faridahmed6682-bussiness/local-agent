@@ -134,9 +134,14 @@ const intentGateSrc = readFileSync(path.join(repoRoot, 'server', 'agent', 'inten
 const durableSrc = readFileSync(path.join(repoRoot, 'server', 'agent', 'durableMemory.ts'), 'utf8');
 
 // ---------------------------------------------------------------------------
-// S03 H1 / S01 H-3 — the six cookie-store routes are legacy-only.
+// S03 H1 / S01 H-3 — the six cookie-store routes are owner-or-claim
+// guarded (R3 S01 C-1: the owner pairing passes; a non-owner pairing
+// may only import into an unclaimed store; a cookie-less caller must
+// pair first). The old rule ("legacy-only", i.e. ownerKey === 'legacy')
+// was the bypass: any paired caller became the owner by dropping the
+// cookie.
 // ---------------------------------------------------------------------------
-await check('cookie stores: all six routes carry the legacy-only guard', () => {
+await check('cookie stores: all six routes carry the owner-or-claim guard', () => {
   for (const route of [
     "app.get('/api/browser/live/google-cookies'",
     "app.post('/api/browser/live/google-cookies'",
@@ -151,8 +156,16 @@ await check('cookie stores: all six routes carry the legacy-only guard', () => {
   const calls = serverSrc.match(/forbidNonLegacyCookieStore\(req, res\)/g) || [];
   assert.strictEqual(calls.length, 6, `expected 6 guard calls, got ${String(calls.length)}`);
   assert.ok(
-    serverSrc.includes("if (ownerKeyForPairing(resolvePairingId(req)) !== 'legacy')"),
-    'the guard must refuse non-legacy pairings',
+    serverSrc.includes('if (isOwnerRequest(req)) return false;'),
+    'the guard must let the owner pairing through (R3 S01 C-1)',
+  );
+  assert.ok(
+    serverSrc.includes("if (!canAccessCookieStore(pairingId, { forImport: req.method === 'POST' }))"),
+    'the guard must refuse non-owner pairings that cannot claim the store',
+  );
+  assert.ok(
+    serverSrc.includes('Pair this browser first'),
+    'the guard must refuse cookie-less callers (pair first)',
   );
   assert.ok(
     serverSrc.includes('Stored sign-in cookies belong to the owner.'),
@@ -338,11 +351,11 @@ await check('memory status: non-legacy callers get no uid (local mode + cloud br
 // ---------------------------------------------------------------------------
 await check('projects serving: first path segment is ownership-checked before the static mount', () => {
   assert.ok(
-    serverSrc.includes("(getSessionOwner(segment) ?? 'legacy') !== ownerKeyForPairing(resolvePairingId(req))"),
-    'the /projects middleware must 403 a foreign session id',
+    serverSrc.includes("if (!ownerMatches(getSessionOwner(segment) ?? 'legacy', ownerKeyForPairing(resolvePairingId(req))))"),
+    'the /projects middleware must 403 a foreign session id (owner pairing may still fetch legacy-owned sessions, R3 S01 C-1)',
   );
   const projectsIdx = serverSrc.indexOf("app.use('/projects', express.static");
-  const guardIdx = serverSrc.indexOf("(getSessionOwner(segment) ?? 'legacy')");
+  const guardIdx = serverSrc.indexOf("getSessionOwner(segment) ?? 'legacy'");
   assert.ok(guardIdx !== -1 && guardIdx < projectsIdx, 'the ownership check must run before express.static');
 });
 

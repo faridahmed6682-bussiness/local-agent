@@ -462,15 +462,18 @@ await check('source: /generated is auth-gated; token prints only when fresh', ()
   assert.ok(serverText.includes('serverAuthTokenFresh'), 'the token must print only when freshly generated');
 });
 await check('source: SSRF gate wired into all four server-side fetch routes', () => {
-  const hits = (serverText.match(/await fetchUrlRefusal\(/g) || []).length;
-  assert.ok(hits >= 4, `expected >=4 fetchUrlRefusal call sites, got ${String(hits)}`);
+  // R3 S01 M-3: the gate is fetchAllowlisted (redirect-safe — it
+  // re-validates every redirect target). fetchUrlRefusal now lives
+  // inside server/agent/ssrfFetch.ts; the routes call fetchAllowlisted.
+  const hits = (serverText.match(/fetchAllowlisted\(/g) || []).length;
+  assert.ok(hits >= 4, `expected >=4 fetchAllowlisted call sites, got ${String(hits)}`);
 });
 await check('source: chat-turn key pool filtered to the caller’s keys', () => {
   assert.ok(orchestratorText.includes('isRouterKeyVisibleTo({ id: k.id, source: \'secrets\', addedBy: k.addedBy ?? null }, turnOwnerKey)'), 'handleOrchestratedChat must filter diskSecrets by owner');
   assert.ok(orchestratorText.includes('getCachedToolResult(direct.tool, direct.args, ownerKeyForPairing(req.pairingId ?? null))'), 'direct-tool cache lookups must be owner-scoped');
 });
 await check('source: HTTP list-dir filters projects/ by ownership', () => {
-  assert.ok(serverText.includes("if (relSlash === 'projects' && (getSessionOwner(entry.name) ?? 'legacy') !== listOwner) return false;"), 'list-dir must filter projects/ entries by owner');
+  assert.ok(serverText.includes("if (relSlash === 'projects' && !ownerMatches(getSessionOwner(entry.name) ?? 'legacy', listOwner)) return false;"), 'list-dir must filter projects/ entries by owner (owner pairing still sees legacy-owned entries, R3 S01 C-1)');
 });
 
 // Cleanup: kill any daemon task left running (the M-5 check kills its own,
