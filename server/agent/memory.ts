@@ -19,8 +19,8 @@
 // GET /api/backup (zip of memory.md + chats + projects).
 import fs from 'fs/promises';
 import path from 'path';
-import AdmZip from 'adm-zip';
 import { claimSession, filterOwnedSessionIds, ownerKeyForPairing } from './sessionOwnership.ts';
+import { StreamingZipWriter, ZIP_ENTRY_MAX_BYTES } from './streamZip.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const MEMORY_FILE = path.join(DATA_DIR, 'memory.md');
@@ -46,6 +46,58 @@ function truncateStoredText(text: string): string {
   return `${text.slice(0, CHAT_MAX_MESSAGE_CHARS)}\n…[stored history truncated to ${String(CHAT_MAX_MESSAGE_CHARS / 1024)} KB]`;
 }
 
+/** R3 MEMORY L3: the image directory had a 10 MB per-file cap but no
+ * count/total cap, and trimming a chat left its image files behind
+ * forever (disk growth only — nothing reads these into memory — but
+ * unbounded all the same). 200 files / 200 MB is generous for a chat
+ * attachment directory (a 10 MB image is the max single file, typical
+ * screenshots are far smaller); oldest first, so a busy session keeps
+ * its newest attachments. */
+export const CHAT_IMAGES_MAX_FILES = 200;
+export const CHAT_IMAGES_MAX_BYTES = 200 * 1024 * 1024;
+
+/** Delete one stored chat image by the relative ref kept in a message
+ * (`chat-images/<name>`). Refuses anything that is not a plain file
+ * name inside the image directory. Best-effort — a missing file is not
+ * an error. */
+export async function deleteChatImage(ref: string | undefined): Promise<void> {
+  if (!ref || !ref.startsWith('chat-images/')) return;
+  const name = ref.slice('chat-images/'.length);
+  if (!name || name.includes('/') || name.includes('\\') || name.includes('..')) return;
+  await fs.unlink(path.join(CHAT_IMAGES_DIR, name)).catch(() => {});
+}
+
+/** Enforce the L3 directory budget (oldest first). Runs after every
+ * store, so the directory can only exceed the budget by one file
+ * between stores. Best-effort — a prune failure never fails the turn. */
+async function pruneChatImages(): Promise<void> {
+  let names: string[];
+  try {
+    names = await fs.readdir(CHAT_IMAGES_DIR);
+  } catch {
+    return;
+  }
+  const sized: Array<{ name: string; size: number; mtimeMs: number }> = [];
+  let total = 0;
+  for (const name of names) {
+    try {
+      const st = await fs.stat(path.join(CHAT_IMAGES_DIR, name));
+      if (!st.isFile()) continue;
+      sized.push({ name, size: st.size, mtimeMs: st.mtimeMs });
+      total += st.size;
+    } catch { /* vanished mid-prune — ignore */ }
+  }
+  if (sized.length <= CHAT_IMAGES_MAX_FILES && total <= CHAT_IMAGES_MAX_BYTES) return;
+  sized.sort((a, b) => a.mtimeMs - b.mtimeMs); // oldest first
+  let remaining = sized.length;
+  for (const entry of sized) {
+    if (remaining <= CHAT_IMAGES_MAX_FILES && total <= CHAT_IMAGES_MAX_BYTES) break;
+    await fs.unlink(path.join(CHAT_IMAGES_DIR, entry.name)).catch(() => {});
+    total -= entry.size;
+    remaining--;
+  }
+}
+
 /** Store an attached image out-of-band and return the relative path
  * to keep in the message (never the base64 inline). Returns null
  * when the image is not decodable base64 — the turn is still saved,
@@ -62,6 +114,8 @@ async function storeChatImage(sessionId: string, image: string): Promise<string 
     await fs.mkdir(CHAT_IMAGES_DIR, { recursive: true });
     const name = `${safeSessionId(sessionId)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
     await fs.writeFile(path.join(CHAT_IMAGES_DIR, name), buf);
+    // R3 MEMORY L3: enforce the directory budget after every store.
+    await pruneChatImages().catch(() => {});
     return `chat-images/${name}`;
   } catch {
     return null;
@@ -254,21 +308,51 @@ export async function saveChatTurn(sessionId: string, userText: string, assistan
   push({ role: 'user', text: truncateStoredText(userText), at: now, ...(imageRef ? { image: imageRef } : {}) });
   push({ role: 'model', text: truncateStoredText(assistantText), at: now });
   // Cap history at 500 messages (oldest dropped) so the file stays small.
-  if (chat.messages.length > 500) chat.messages = chat.messages.slice(-500);
+  // R3 MEMORY L3: a dropped message's image file goes with it — the old
+  // code left orphaned files in data/chat-images/ forever.
+  if (chat.messages.length > 500) {
+    const dropped = chat.messages.slice(0, chat.messages.length - 500);
+    chat.messages = chat.messages.slice(-500);
+    for (const m of dropped) await deleteChatImage(m.image);
+  }
   chat.updatedAt = now;
   // Whole-file byte budget: drop oldest messages until the serialised
-  // file fits (always keep at least the last 2).
+  // file fits (always keep at least the last 2) — and delete their
+  // image files too (R3 MEMORY L3).
+  const { serialised, dropped } = trimChatToBudget(chat);
+  for (const m of dropped) await deleteChatImage(m.image);
+  await fs.writeFile(chatPath(sessionId), serialised, 'utf-8').catch(() => {});
+}
+
+/** Serialise a chat within the whole-file byte budget, dropping oldest
+ * messages until it fits (always keeping at least the last 2), and
+ * report the dropped messages so the caller can delete their image
+ * files (R3 MEMORY L3). `summaryUpTo` counts stored messages from the
+ * start, so dropping N oldest messages shifts it down by N (floor 0) —
+ * historyWindow.ts tolerates a shift of a turn or two, and this keeps
+ * it exact instead of drifting. Shared by saveChatTurn and
+ * updateChatSummary (R3 MEMORY L6: the summary writer used to bypass
+ * the budget entirely, growing a capped file by ≤ 8 KB). */
+function trimChatToBudget(chat: StoredChat): { serialised: string; dropped: ChatMessage[] } {
+  const dropped: ChatMessage[] = [];
   let serialised = JSON.stringify(chat);
   while (Buffer.byteLength(serialised, 'utf-8') > CHAT_MAX_FILE_BYTES && chat.messages.length > 2) {
-    chat.messages.shift();
+    dropped.push(chat.messages.shift()!);
     serialised = JSON.stringify(chat);
   }
-  await fs.writeFile(chatPath(sessionId), serialised, 'utf-8').catch(() => {});
+  if (dropped.length > 0 && chat.summaryUpTo !== undefined) {
+    chat.summaryUpTo = Math.max(0, chat.summaryUpTo - dropped.length);
+    serialised = JSON.stringify(chat);
+  }
+  return { serialised, dropped };
 }
 
 /** Persist a refreshed rolling summary (Step 3). `upTo` counts the stored
  * messages, from the start, that the summary covers. saveChatTurn spreads
- * the existing chat object, so the summary survives later turns. */
+ * the existing chat object, so the summary survives later turns.
+ * R3 MEMORY L6: this writer used to bypass the whole-file byte budget —
+ * a file already at 512 KB grew to ~520 KB. It now runs the same trim
+ * as saveChatTurn before writing. */
 export async function updateChatSummary(sessionId: string, summary: string, upTo: number): Promise<void> {
   if (!sessionId) return;
   const chat = await loadChat(sessionId);
@@ -276,7 +360,9 @@ export async function updateChatSummary(sessionId: string, summary: string, upTo
   chat.summary = summary.slice(0, CHAT_MAX_SUMMARY_CHARS);
   chat.summaryUpTo = upTo;
   chat.updatedAt = Date.now();
-  await fs.writeFile(chatPath(sessionId), JSON.stringify(chat), 'utf-8').catch(() => {});
+  const { serialised, dropped } = trimChatToBudget(chat);
+  for (const m of dropped) await deleteChatImage(m.image);
+  await fs.writeFile(chatPath(sessionId), serialised, 'utf-8').catch(() => {});
 }
 
 /** List stored chats, newest first. When ownerKey is given, only that
@@ -442,8 +528,18 @@ export async function cloneProject(sourceId: string, ownerKey?: string): Promise
 // Backup / export (zip: memory.md + chats + projects + key material)
 // ---------------------------------------------------------------------------
 /** L9: add a whole project directory to the zip RECURSIVELY, preserving
- * nested paths — subdirectories used to be silently dropped from backups. */
-async function addProjectDirToZip(zip: AdmZip, dir: string, zipPrefix: string): Promise<void> {
+ * nested paths — subdirectories used to be silently dropped from backups.
+ * R3 MEMORY M1: streams into the writer instead of buffering — one file
+ * at a time, each ≤ ZIP_ENTRY_MAX_BYTES. Files over the cap are skipped
+ * and reported (the old code read them all into AdmZip with no total
+ * cap). Returns the skipped paths so the caller can list them in the
+ * archive. */
+async function addProjectDirToZip(
+  zip: StreamingZipWriter,
+  dir: string,
+  zipPrefix: string,
+  skipped: string[],
+): Promise<void> {
   let entries: import('fs').Dirent[];
   try {
     entries = await fs.readdir(dir, { withFileTypes: true });
@@ -454,28 +550,32 @@ async function addProjectDirToZip(zip: AdmZip, dir: string, zipPrefix: string): 
     const fp = path.join(dir, e.name);
     const zp = `${zipPrefix}/${e.name}`;
     if (e.isDirectory()) {
-      await addProjectDirToZip(zip, fp, zp);
+      await addProjectDirToZip(zip, fp, zp, skipped);
     } else if (e.isFile()) {
-      try {
-        const st = await fs.stat(fp);
-        if (st.size <= 5 * 1024 * 1024) {
-          zip.addFile(zp, await fs.readFile(fp));
-        }
-      } catch { /* skip */ }
+      const res = await zip.addFile(zp, fp);
+      if (res === 'skipped-too-large') skipped.push(zp);
     }
   }
 }
 
-/** Backup / export (zip: the caller's memory + chats + projects).
+/** Backup / export (zip: the caller's memory + chats + projects),
+ * STREAMED to `out` (an Express `res` or any Writable) instead of
+ * built in memory. The old `exportBackup` returned a Buffer holding
+ * the whole archive — transient ≈ 2× the archived bytes, no total cap
+ * (100 × 5 MB project files = 500 MB). The stream holds one file at a
+ * time (≤ 5 MB); the archive size itself is unbounded, but it never
+ * lands in RAM. Files over the per-file cap are listed in a
+ * `_skipped-large-files.txt` entry instead of being silently dropped.
  * When ownerKey is given, only that pairing's chats/projects are
  * included (S18-H5). Key material is NEVER in the zip: the old code
  * bundled router-keys.json / .secrets.json / nexus-store.json /
  * jobs.json, so one backup download handed over every API key — and
  * the restore/import endpoint that justified it was never built. */
-export async function exportBackup(ownerKey?: string): Promise<Buffer> {
-  const zip = new AdmZip();
+export async function streamBackup(out: NodeJS.WritableStream, ownerKey?: string): Promise<void> {
+  const zip = new StreamingZipWriter(out);
+  const skipped: string[] = [];
   const memory = await readUserMemory(ownerKey);
-  zip.addFile('memory.md', Buffer.from(memory, 'utf-8'));
+  await zip.addBuffer('memory.md', Buffer.from(memory, 'utf-8'));
   try {
     const chats = await fs.readdir(CHATS_DIR);
     const owned = ownerKey === undefined
@@ -487,14 +587,22 @@ export async function exportBackup(ownerKey?: string): Promise<Buffer> {
     for (const f of chats) {
       if (!f.endsWith('.json')) continue;
       if (owned && !owned.has(f.slice(0, -'.json'.length))) continue;
-      try {
-        zip.addFile(`chats/${f}`, await fs.readFile(path.join(CHATS_DIR, f)));
-      } catch { /* skip */ }
+      const res = await zip.addFile(`chats/${f}`, path.join(CHATS_DIR, f));
+      if (res === 'skipped-too-large') skipped.push(`chats/${f}`);
     }
   } catch { /* no chats yet */ }
   const projects = await listProjects(ownerKey);
   for (const p of projects) {
-    await addProjectDirToZip(zip, path.join(PROJECTS_DIR, p.sessionId), `projects/${p.sessionId}`);
+    await addProjectDirToZip(zip, path.join(PROJECTS_DIR, p.sessionId), `projects/${p.sessionId}`, skipped);
   }
-  return zip.toBuffer();
+  if (skipped.length > 0) {
+    await zip.addBuffer(
+      '_skipped-large-files.txt',
+      Buffer.from(
+        `These files were over the ${String(ZIP_ENTRY_MAX_BYTES / 1024 / 1024)} MB per-file limit and were left out of this backup:\n${skipped.join('\n')}\n`,
+        'utf-8',
+      ),
+    );
+  }
+  await zip.finish();
 }
