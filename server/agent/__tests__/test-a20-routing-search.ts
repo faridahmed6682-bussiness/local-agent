@@ -565,6 +565,13 @@ globalThis.fetch = (async (input: unknown, init?: RequestInit): Promise<Response
         results: [{ title: 'Bangladesh news', url: 'https://example.com/bd-news', content: 'Latest Bangladesh news headlines.' }],
       }));
     }
+    // R1 L8: a book result for queries about বই (extended map).
+    if (/বই/.test(q)) {
+      return Promise.resolve(jsonResponse(200, {
+        query: 'x',
+        results: [{ title: 'Book price guide', url: 'https://example.com/book-price', content: 'How much does a book cost today.' }],
+      }));
+    }
     return Promise.resolve(jsonResponse(200, {
       query: 'x',
       results: [{ title: 'SearXNG Gold Result', url: 'https://example.com/searxng-gold', content: 'SearXNG found the gold price.' }],
@@ -649,6 +656,89 @@ await check('H21 negative: unmapped Bengali query softens instead of false "no r
     // cannot be judged against Latin-script results — serve them.
     const out = await searchWeb('অজানা শব্দগুলো নিয়ে প্রশ্ন');
     assert.ok(out.results.length >= 1, 'softened filter must serve the leg results');
+  } finally {
+    process.env.BROWSER_WORKER_URL = 'http://worker.test';
+    process.env.BROWSER_WORKER_KEY = 'test-worker-key';
+  }
+});
+
+// R1 H1/H2/M3 — generate_image is free-only and fails honestly: no
+// local-router call, no paid Gemini call, no stock photo as "generated".
+await check('R1 H1/H2/M3: generate_image with no image endpoint fails honestly', async () => {
+  setMode('searxng-ok');
+  fetchLog.length = 0;
+  process.env.FREE_LLM_API_KEY = 'test-key';
+  process.env.FREE_LLM_API_URL = '';
+  process.env.GEMINI_API_KEY = 'AIzaFakeKeyForTest';
+  try {
+    const res = await executeServerTool('generate_image', { prompt: 'A red shop banner' }, undefined, { sessionId: 'a20' }) as Record<string, unknown>;
+    assert.strictEqual(typeof res.error, 'string', 'generate_image must fail honestly with no free backend');
+    assert.ok((res.error as string).includes('No free image generation available'), `error must say so, got ${String(res.error)}`);
+    assert.strictEqual(res.imageUrl, undefined, 'no image URL may be returned on failure');
+    assert.strictEqual(fetchLog.length, 0, `no fetch may happen at all, got ${fetchLog.join(', ')}`);
+    assert.ok(!fetchLog.some((u) => u.includes('127.0.0.1')), 'must never call the local router as the image backend (R1 H2)');
+    assert.ok(!fetchLog.some((u) => u.includes('generativelanguage.googleapis.com')), 'must never call the paid Gemini image model (R1 H1)');
+    assert.ok(!JSON.stringify(res).includes('picsum'), 'must never present a stock photo as generated (R1 M3)');
+  } finally {
+    process.env.FREE_LLM_API_KEY = 'test-key';
+    process.env.FREE_LLM_API_URL = 'http://llm.test';
+    process.env.GEMINI_API_KEY = '';
+  }
+});
+
+await check('R1 H2: generate_image with a failing external endpoint still fails honestly', async () => {
+  setMode('searxng-ok');
+  fetchLog.length = 0;
+  process.env.FREE_LLM_API_KEY = 'test-key';
+  process.env.FREE_LLM_API_URL = 'http://llm.test';
+  process.env.GEMINI_API_KEY = 'AIzaFakeKeyForTest';
+  try {
+    const res = await executeServerTool('generate_image', { prompt: 'A blue logo' }, undefined, { sessionId: 'a20' }) as Record<string, unknown>;
+    assert.strictEqual(typeof res.error, 'string', 'a failing external endpoint must fail honestly');
+    assert.ok((res.error as string).includes('No free image generation available'));
+    assert.strictEqual(res.imageUrl, undefined);
+    // The configured external endpoint IS attempted (the stub 404s it);
+    // the local router and the paid model are never attempted. The
+    // endpoint is base + /images/generations, the same convention the
+    // chat path uses (base + /chat/completions) — the configured URL
+    // carries its own /v1 when the provider needs one.
+    assert.ok(fetchLog.some((u) => u === 'http://llm.test/images/generations'), `must attempt the configured external endpoint, got ${fetchLog.join(', ')}`);
+    assert.ok(!fetchLog.some((u) => u.includes('127.0.0.1')), 'must never fall back to the local router');
+    assert.ok(!fetchLog.some((u) => u.includes('generativelanguage.googleapis.com')), 'must never call the paid Gemini image model');
+    assert.ok(!JSON.stringify(res).includes('picsum'), 'must never present a stock photo as generated');
+  } finally {
+    process.env.FREE_LLM_API_KEY = 'test-key';
+    process.env.FREE_LLM_API_URL = 'http://llm.test';
+    process.env.GEMINI_API_KEY = '';
+  }
+});
+
+// R1 L8 — the extended Bengali→English map: a mapped common noun is
+// filtered strictly instead of serving unfiltered Latin results.
+await check('R1 L8: "বইয়ের দাম" matches a book result (extended map)', async () => {
+  setMode('searxng-ok');
+  process.env.BROWSER_WORKER_URL = '';
+  process.env.BROWSER_WORKER_KEY = '';
+  try {
+    const out = await searchWeb('বইয়ের দাম');
+    assert.strictEqual(out.provider, 'searxng');
+    assert.ok(out.results.some((r) => /book/i.test(`${r.title} ${r.snippet}`)), 'mapped noun must match its English result');
+  } finally {
+    process.env.BROWSER_WORKER_URL = 'http://worker.test';
+    process.env.BROWSER_WORKER_KEY = 'test-worker-key';
+  }
+});
+
+await check('R1 L8: "বিশ্ববিদ্যালয়ের খবর" no longer serves the irrelevant gold result', async () => {
+  setMode('searxng-ok');
+  process.env.BROWSER_WORKER_URL = '';
+  process.env.BROWSER_WORKER_KEY = '';
+  try {
+    // Pre-fix 'বিশ্ববিদ্যালয়' was unmapped, so the soften branch
+    // served the leg's (gold) result unfiltered. Mapped now, the
+    // strict filter drops it and no later leg has a university result.
+    const out = await searchWeb('বিশ্ববিদ্যালয়ের খবর');
+    assert.strictEqual(out.results.length, 0, `mapped query must not be answered from irrelevant results, got ${JSON.stringify(out.results)}`);
   } finally {
     process.env.BROWSER_WORKER_URL = 'http://worker.test';
     process.env.BROWSER_WORKER_KEY = 'test-worker-key';

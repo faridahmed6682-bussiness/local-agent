@@ -24,6 +24,12 @@
 //         pairing's local session.
 //   M82 — continueInSite merges local-only turns when the cloud is
 //         newer instead of overwriting them.
+//   R1 H3 — listFacts uses ownerMatches: legacy facts are visible to
+//         a re-paired owner pairing; syncUp stamps pairing: owner and
+//         never re-pushes facts it can already see; a one-off
+//         migration re-homes pairing-stamped owner facts to legacy.
+//   R1 L2 — getStatus counts legacy-owned chats for a re-paired owner
+//         pairing (ownerMatches, like syncUp).
 import assert from 'node:assert';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -181,6 +187,7 @@ async function checkAsync(name: string, fn: () => Promise<void>): Promise<void> 
 
 const dm = await import('../durableMemory.ts');
 const { claimSession, getSessionOwner } = await import('../sessionOwnership.ts');
+const { registerPairing, resetPairingRegistryForTests, setPairingRegistryMirrorForTests } = await import('../pairingRegistry.ts');
 const handoff = await import('../handoff.ts');
 
 const fake = new FakeFirestore();
@@ -459,6 +466,102 @@ async function main(): Promise<void> {
       ['newer local turn'],
       'newer local chat was modified',
     );
+  });
+
+  // --- R1 H3: legacy facts are visible to a re-paired owner pairing.
+  await checkAsync('R1 H3: listFacts shows legacy + own facts to a re-paired owner pairing', async () => {
+    setPairingRegistryMirrorForTests(null);
+    resetPairingRegistryForTests();
+    // First registration claims ownership — this is the owner's
+    // second browser (re-paired), not a stranger.
+    registerPairing('pairing-owner');
+    for (const key of [...fake.store.keys()]) {
+      if (key.startsWith('nexus_users/test-uid/facts/')) fake.store.delete(key);
+    }
+    fake.store.set('nexus_users/test-uid/facts/fact-legacy', {
+      text: 'Legacy fact for owner.', createdAtMs: 1, updatedAtMs: 1, pairing: 'legacy',
+    });
+    fake.store.set('nexus_users/test-uid/facts/fact-own', {
+      text: 'Second browser fact.', createdAtMs: 2, updatedAtMs: 2, pairing: 'pairing-owner',
+    });
+    fake.store.set('nexus_users/test-uid/facts/fact-foreign', {
+      text: 'Foreign pairing fact.', createdAtMs: 3, updatedAtMs: 3, pairing: 'pairing-b',
+    });
+    const facts = await dm.listFacts('pairing-owner');
+    const texts = facts.map((f) => f.text);
+    assert.ok(texts.includes('Legacy fact for owner.'), 'legacy fact must be visible to the re-paired owner');
+    assert.ok(texts.includes('Second browser fact.'), 'own pairing fact must be visible');
+    assert.ok(!texts.includes('Foreign pairing fact.'), 'foreign pairing fact must stay hidden');
+    // The legacy browser still sees only legacy facts.
+    const legacyFacts = await dm.listFacts('legacy');
+    assert.deepEqual(
+      legacyFacts.map((f) => f.text),
+      ['Legacy fact for owner.'],
+      'legacy browser must see only legacy facts',
+    );
+  });
+
+  // --- R1 H3: syncUp stamps pairing: owner, never re-pushes visible
+  // facts, and migrates pairing-stamped owner facts to legacy.
+  await checkAsync('R1 H3: syncUp stamps pairing: owner, skips visible facts, migrates to legacy', async () => {
+    fs.writeFileSync(
+      path.join(tmp, 'data', 'memory-pairing-owner.md'),
+      '- Second browser new fact.\n',
+      'utf-8',
+    );
+    const up = await dm.syncUp('pairing-owner');
+    assert.equal(up.facts, 1, `expected 1 fact upserted, got ${String(up.facts)}`);
+    const stored = [...fake.store.entries()].find(
+      ([, v]) => (v as Record<string, unknown>).text === 'Second browser new fact.',
+    );
+    assert.ok(stored, 'new fact must be in the cloud mock');
+    assert.strictEqual(
+      (stored[1] as Record<string, unknown>).pairing,
+      'pairing-owner',
+      'syncUp must stamp the upsert with pairing: owner',
+    );
+    // Second run: the fact is visible now (ownerMatches), so no re-push.
+    const up2 = await dm.syncUp('pairing-owner');
+    assert.equal(up2.facts, 0, `expected 0 facts re-upserted, got ${String(up2.facts)}`);
+    // The pairing-stamped fact seeded in the previous check was
+    // re-homed to legacy by the migration pass inside syncUp.
+    const migrated = [...fake.store.entries()].find(
+      ([, v]) => (v as Record<string, unknown>).text === 'Second browser fact.',
+    );
+    assert.ok(migrated, 'migrated fact must still exist');
+    assert.strictEqual(
+      (migrated[1] as Record<string, unknown>).pairing,
+      'legacy',
+      'pairing-stamped owner fact must be re-homed to legacy',
+    );
+    const legacyFacts = await dm.listFacts('legacy');
+    assert.ok(
+      legacyFacts.some((f) => f.text === 'Second browser fact.'),
+      're-homed fact must be visible to the legacy browser',
+    );
+    // The migration is a no-op for the legacy owner itself.
+    assert.strictEqual(await dm.migrateOwnerPairingFactsToLegacy('legacy'), 0);
+  });
+
+  // --- R1 L2: getStatus counts legacy-owned chats for a re-paired
+  // owner pairing (ownerMatches, like syncUp).
+  await checkAsync('R1 L2: getStatus counts legacy-owned chats for a re-paired owner pairing', async () => {
+    // A legacy-owned chat: no session-owner record at all.
+    writeLocalChat('chat-legacy-unclaimed', 6000, [
+      { role: 'user', text: 'legacy chat turn', at: 5000 },
+    ]);
+    // The cloud path reports cloud counts, not local chats — the
+    // local-count path is the fallback with the cloud handle off.
+    dm.setDurableMemoryCloudHandleForTests(null);
+    try {
+      const status = await dm.getStatus('pairing-owner');
+      assert.ok(
+        status.counts.conversations >= 1,
+        `expected >=1 local conversation for the re-paired owner, got ${String(status.counts.conversations)}`,
+      );
+    } finally {
+      dm.setDurableMemoryCloudHandleForTests({ db: fake as never, uid: 'test-uid' });
+    }
   });
 
   console.log(`\nmemory-sync (a20): ${String(checks - failures.length)}/${String(checks)} checks passed`);

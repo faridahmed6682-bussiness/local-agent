@@ -24,6 +24,9 @@
 //         (toPerChatMemory) and before the cloud write.
 //   L96 — refreshSummary reuses the StoredChat rolling summary when it
 //         already covers the same turns (no second model call, no drift).
+//   R1 L1 — getPerChatMemoryStatus counts only the caller's own local
+//         files / cloud records (pairing stamp + ownerMatches), never
+//         another pairing's chats.
 import assert from 'node:assert';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -539,6 +542,47 @@ async function main(): Promise<void> {
       loaded.summary,
       'local summary wins on tie',
       'tie did not keep the local record',
+    );
+  });
+
+  // --- R1 L1: getPerChatMemoryStatus counts only the caller's own records.
+  await checkAsync('R1 L1: status counts only the caller pairing local files + cloud records', async () => {
+    const beforeLegacy = await pcm.getPerChatMemoryStatus('legacy');
+    const beforeB = await pcm.getPerChatMemoryStatus('pairing-b');
+    // Local: one legacy record (the caller's own), one foreign record.
+    const base = {
+      summary: 'status probe', decisions: [], workDone: [], openItems: [],
+      summarizedUpToMs: 0, summarizedTurnCount: 0, updatedAtMs: 100, schemaVersion: 1,
+    };
+    writeMemoryFile('chat-status-own', { ...base, conversationId: 'chat-status-own', pairing: 'legacy' });
+    writeMemoryFile('chat-status-foreign', { ...base, conversationId: 'chat-status-foreign', pairing: 'pairing-b' });
+    // Cloud: one legacy record, one foreign record.
+    fake.store.set('nexus_users/test-uid/conversations/chat-cloud-own', {
+      title: 'Cloud own', createdAtMs: 1, updatedAtMs: 100, isScheduled: false,
+    });
+    fake.store.set('nexus_users/test-uid/conversations/chat-cloud-own/chatMemory/memory', {
+      ...base, conversationId: 'chat-cloud-own', pairing: 'legacy',
+    });
+    fake.store.set('nexus_users/test-uid/conversations/chat-cloud-foreign', {
+      title: 'Cloud foreign', createdAtMs: 1, updatedAtMs: 100, isScheduled: false,
+    });
+    fake.store.set('nexus_users/test-uid/conversations/chat-cloud-foreign/chatMemory/memory', {
+      ...base, conversationId: 'chat-cloud-foreign', pairing: 'pairing-b',
+    });
+    // Each caller gains exactly one (their own local file + their own
+    // cloud record); the other pairing's records never count. The
+    // delta form is used because earlier checks already seeded records.
+    const afterLegacy = await pcm.getPerChatMemoryStatus('legacy');
+    const afterB = await pcm.getPerChatMemoryStatus('pairing-b');
+    assert.strictEqual(
+      afterLegacy.counts.chatsWithMemory,
+      beforeLegacy.counts.chatsWithMemory + 1,
+      `legacy status must grow by exactly 1, got ${String(beforeLegacy.counts.chatsWithMemory)} -> ${String(afterLegacy.counts.chatsWithMemory)}`,
+    );
+    assert.strictEqual(
+      afterB.counts.chatsWithMemory,
+      beforeB.counts.chatsWithMemory + 1,
+      `pairing-b status must grow by exactly 1, got ${String(beforeB.counts.chatsWithMemory)} -> ${String(afterB.counts.chatsWithMemory)}`,
     );
   });
 

@@ -43,10 +43,12 @@ function parseTurn(body: unknown): ChatTurn | null {
 }
 
 export function registerPerChatMemoryRoutes(app: Express): void {
-  app.get('/api/chat-memory/status', (_req: Request, res: Response) => {
+  app.get('/api/chat-memory/status', (req: Request, res: Response) => {
     void (async () => {
       try {
-        res.json(await getPerChatMemoryStatus());
+        // R1 L1: the status is the caller's own — pass their owner key
+        // so other pairings' chats are never counted.
+        res.json(await getPerChatMemoryStatus(ownerKeyForPairing(resolvePairingId(req))));
       } catch (e) {
         res.status(500).json({ error: errorMessage(e) });
       }

@@ -4,7 +4,7 @@
 // Exit 0 on pass, non-zero on failure.
 //
 // The README used to say "34 skills / 98 tools" while the registry held
-// 646 skills and 114 tools (96 in the model-facing allow-list). These
+// 649 skills and 114 tools (96 in the model-facing allow-list). These
 // numbers drift every time a skill batch lands or the tool list grows,
 // so this test reads them from the live registry and fails when the
 // README (or metadata.json) still carries the old numbers — update the

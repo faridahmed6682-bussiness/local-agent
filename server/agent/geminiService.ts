@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type, type FunctionDeclaration } from "@google/genai";
+import { Type, type FunctionDeclaration } from "@google/genai";
 import { exec, execFile, spawn, type ChildProcess } from "child_process";
 import { promisify } from "util";
 import fs from "fs/promises";
@@ -383,17 +383,6 @@ export function manageBackgroundTask(action: 'list' | 'status' | 'kill' | 'send_
 }
 
 // Lazy Server-Side Gemini client
-function getAiClient(): GoogleGenAI {
-  return new GoogleGenAI({
-    apiKey: process.env.GEMINI_API_KEY || "",
-    httpOptions: {
-      headers: {
-        "User-Agent": "aistudio-build",
-      },
-    },
-  });
-}
-
 // ============================================================================
 // OFFICIAL GOOGLE AI STUDIO BUILD TOOL DECLARATIONS
 // ============================================================================
@@ -4705,13 +4694,20 @@ export async function executeServerTool(
         const toolArgs = args as Record<string, unknown>;
         const prompt = (typeof toolArgs.Prompt === 'string' && toolArgs.Prompt) || (typeof toolArgs.prompt === 'string' && toolArgs.prompt) || 'Modern web application interface';
         const rawName = (typeof toolArgs.ImageName === 'string' && toolArgs.ImageName ? toolArgs.ImageName : `img_${String(Date.now())}`).replace(/[^a-zA-Z0-9_-]/g, '_');
-        // FreeLLMAPI image route first (free-only): POST /v1/images/generations
-        // with model 'auto' — the router picks an enabled media provider.
+        // Free-only image generation (R1 H1/H2): the only image leg is
+        // an EXPLICITLY configured external FreeLLMAPI endpoint. The
+        // embedded router has no free image backend (its
+        // /v1/images/generations answers 501) and its key is
+        // ROUTER_API_KEY, not FREE_LLM_API_KEY — so the local router is
+        // never used as the image base and the FreeLLMAPI key is never
+        // sent to it. There is no Gemini fallback: gemini-2.5-flash-image
+        // is a paid Nano Banana model with no free API tier, so calling
+        // it would silently spend on the user's key.
         const freeLlmKey = (process.env.FREE_LLM_API_KEY || '').trim();
-        if (freeLlmKey) {
+        const freeLlmImageUrl = (process.env.FREE_LLM_API_URL || '').trim();
+        if (freeLlmKey && freeLlmImageUrl) {
           try {
-            const base = (process.env.FREE_LLM_API_URL || `http://127.0.0.1:${process.env.PORT || '3000'}/v1`)
-              .trim().replace(/\/+$/, '').replace(/\/chat\/completions$/, '');
+            const base = freeLlmImageUrl.replace(/\/+$/, '').replace(/\/chat\/completions$/, '');
             const imgEndpoint = `${base}/images/generations`;
             const imgRes = await fetch(imgEndpoint, {
               method: 'POST',
@@ -4764,37 +4760,18 @@ export async function executeServerTool(
           } catch (imgErr: unknown) {
             console.warn('FreeLLMAPI image generation fallback:', imgErr instanceof Error ? imgErr.message : String(imgErr));
           }
+        } else if (freeLlmKey) {
+          console.warn('FreeLLMAPI image generation skipped: FREE_LLM_API_KEY is set but FREE_LLM_API_URL is not — no external image endpoint is configured.');
         }
-        if (process.env.GEMINI_API_KEY) {
-          try {
-            const imgRes = await getAiClient().models.generateContent({
-              model: 'gemini-2.5-flash-image',
-              contents: prompt,
-            });
-            const parts = imgRes.candidates?.[0]?.content?.parts || [];
-            for (const part of parts) {
-              if (part.inlineData?.data) {
-                const outDir = path.resolve(process.cwd(), 'public', 'generated');
-                await fs.mkdir(outDir, { recursive: true });
-                const ext = (part.inlineData.mimeType || 'image/png').includes('jpeg') ? 'jpg' : 'png';
-                const fileName = `${rawName}.${ext}`;
-                await fs.writeFile(path.join(outDir, fileName), Buffer.from(part.inlineData.data, 'base64'));
-                return {
-                  imageUrl: `/generated/${fileName}`,
-                  prompt,
-                  description: `Generated image asset saved to /generated/${fileName}`,
-                };
-              }
-            }
-          } catch (imgErr: unknown) {
-            console.warn('Gemini image generation fallback to stock asset:', imgErr instanceof Error ? imgErr.message : String(imgErr));
-          }
-        }
-        const seed = encodeURIComponent(prompt.slice(0, 50));
-        return { 
-          imageUrl: `https://picsum.photos/seed/${seed}/1200/800`,
+        // R1 H1/M3: no paid Gemini fallback and no stock-photo fallback
+        // presented as generated art. Fail honestly so the agent can say
+        // so (or use the free generate_image_pollinations tool, or a
+        // clearly-labelled stock placeholder) instead of silently
+        // spending on a paid model or shipping a random photo as a
+        // bespoke asset.
+        return {
+          error: 'No free image generation available: no free image backend is configured. Set FREE_LLM_API_URL to an external FreeLLMAPI image endpoint, or use the free generate_image_pollinations tool instead.',
           prompt,
-          description: "High-resolution graphic asset generated successfully"
         };
       }
 

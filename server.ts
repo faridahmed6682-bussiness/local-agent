@@ -29,7 +29,7 @@ import {
 } from './server/agent/geminiService.ts';
 import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsRegistry.ts';
 import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
-import { getGitHubConnection, getGitHubToken, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, readStoredGitHubToken, getGitHubTokenReadError, deleteStoredGitHubToken, revokeOAuthToken } from './server/agent/githubAuth.ts';
+import { getGitHubConnection, getGitHubToken, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, getGitHubTokenReadError, disconnectGitHubToken } from './server/agent/githubAuth.ts';
 import { startDeploy, getDeployJob, deployStatus } from './server/agent/deployService.ts';
 import { deployHtmlFile, refreshBlogRssForSessionDir } from './server/agent/websiteDeployer.ts';
 import { initModelChain, refreshCatalog, getChainForTask, catalogStatus, modelChainStatus, type TaskKind } from './server/agent/modelChain.ts';
@@ -3421,19 +3421,14 @@ service cloud.firestore {
   }));
   app.post('/api/github/disconnect', toAsyncHandler(async (req, res) => {
     try {
-      const pairingId = resolvePairingId(req);
-      const conn = await getGitHubConnection(pairingId);
-      if (conn.connected && conn.source === 'oauth') {
-        const stored = await readStoredGitHubToken(pairingId);
-        if (stored) await revokeOAuthToken(stored.token).catch(() => {});
-      }
-      // R4-F3: a failed Firestore delete is reported, not claimed —
-      // deleteStoredGitHubToken returns false and keeps the file copy
-      // when the cloud delete fails, so Disconnect must not answer
-      // { success: true } while the token is still stored.
-      const deleted = await deleteStoredGitHubToken(pairingId);
-      if (!deleted) return res.status(500).json({ error: 'Could not delete the stored GitHub token — the cloud store was unreachable and the token is still stored. Try disconnecting again.' });
-      res.json({ success: true });
+      // R1 M1/M2: the disconnect rules live in disconnectGitHubToken
+      // (githubAuth.ts) — a failed OAuth revocation keeps the token and
+      // answers an error, and a PAT disconnect carries the message the
+      // UI must show (the PAT stays valid at GitHub until deleted
+      // there). A failed stored-token delete is reported, not claimed.
+      const result = await disconnectGitHubToken(resolvePairingId(req));
+      if (!result.success) return res.status(500).json({ error: result.error || 'Could not disconnect GitHub.' });
+      res.json({ success: true, ...(result.message ? { message: result.message } : {}) });
     } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }
   }));
 
@@ -4368,7 +4363,7 @@ service cloud.firestore {
   // R2 MEMORY F8: the tools list is static — serialise it once, not on
   // every request (114 tools mapped per call, and /api/skills is polled).
   // R3 MEMORY L1: the SKILLS half was still re-serialised on every poll
-  // (646 skills, ~593 KB of JSON — live: +27 MB RSS after 30 polls).
+  // (649 skills, ~593 KB of JSON — live: +27 MB RSS after 30 polls).
   // The whole payload is now serialised ONCE into a Buffer and served
   // as-is; the registry is static for the life of the process, so the
   // cached bytes never go stale.

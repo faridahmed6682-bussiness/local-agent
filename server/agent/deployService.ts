@@ -615,19 +615,27 @@ export function deployRecordMatchesRepo(recordRepo: string, wanted: string): boo
  * pairing's service exists, let alone its id.
  *
  * R4-F8: a bare wanted name (`my-shop`) suffix-matches both
- * `alice/my-shop` and `bob/my-shop`, and the old code returned
- * whichever the scan hit first. An exact owner-qualified match now
+ * `alice/my-shop` and `bob/my-shop`. An exact owner-qualified match
  * wins over a suffix match in both stores, so a dialog that passes the
- * full `owner/repo` once known always gets that owner's record. A bare
- * query with two qualified matches is still ambiguous (first match
- * wins) — only the caller can disambiguate it by passing the full name. */
+ * full `owner/repo` once known always gets that owner's record.
+ * R1 L7: a bare query with two qualified matches is ambiguous and
+ * returns null (never first-match) — only the caller can
+ * disambiguate it by passing the full name. */
 export async function findDeployServiceRecordForRepo(repo: string, pairingId?: string | null): Promise<DeployServiceRecord | null> {
   const wanted = repo.trim();
   const handle = getDeployServicesCloudHandle();
   // R4-F8: an exact match in EITHER store beats a suffix match in the
   // other — a Firestore suffix hit must not shadow a file-only exact
   // record. Firestore-first ordering is otherwise preserved.
-  let firestoreMatch: DeployServiceRecord | null = null;
+  // R2 S02 M-R2-2: a Firestore scan that finds no match must NOT
+  // return null yet — the record may live only in the local file, so
+  // both stores are consulted before deciding.
+  // R1 L7: ambiguity is judged across BOTH stores — a bare name
+  // matching more than one qualified repo returns null instead of
+  // first-match, so the dialog can never show another owner's service
+  // as "hook configured". Only the caller can disambiguate it by
+  // passing the full owner/repo.
+  const all: DeployServiceRecord[] = [];
   if (handle) {
     try {
       const snap = await handle.db
@@ -635,36 +643,23 @@ export async function findDeployServiceRecordForRepo(repo: string, pairingId?: s
         .doc(handle.uid)
         .collection(DEPLOY_SERVICES_COLLECTION)
         .get();
-      const records: DeployServiceRecord[] = [];
       for (const doc of snap.docs) {
         const data: unknown = doc.data();
-        if (isDeployServiceRecord(data) && recordVisibleTo(data, pairingId)) records.push(data);
+        if (isDeployServiceRecord(data) && recordVisibleTo(data, pairingId)) all.push(data);
       }
-      firestoreMatch = pickRepoRecord(records, wanted);
-      if (firestoreMatch && isExactRepoMatch(firestoreMatch, wanted)) return firestoreMatch;
-      // R2 S02 M-R2-2: same hole as getDeployServiceRecord above — a
-      // Firestore scan that finds no match must NOT return null yet;
-      // the record may live only in the local file. Fall through to
-      // the file scan below.
     } catch (err) {
       // R1 S02 M1: same file fallback as getDeployServiceRecord above.
       console.error('[deploy] Failed to list deploy service records from Firestore; falling back to local file:', err);
     }
   }
   const records = await readDeployServicesFile();
-  const visible = Object.values(records).filter((record) => recordVisibleTo(record, pairingId));
-  const fileExact = visible.find((record) => isExactRepoMatch(record, wanted));
-  if (fileExact) {
-    await restoreFileRecordToFirestore(handle, fileExact);
-    return fileExact;
+  const fileRecords = Object.values(records).filter((record) => recordVisibleTo(record, pairingId));
+  all.push(...fileRecords);
+  const match = pickRepoRecord(all, wanted);
+  if (match && fileRecords.includes(match)) {
+    await restoreFileRecordToFirestore(handle, match);
   }
-  if (firestoreMatch) return firestoreMatch;
-  const fileMatch = pickRepoRecord(visible, wanted);
-  if (fileMatch) {
-    await restoreFileRecordToFirestore(handle, fileMatch);
-    return fileMatch;
-  }
-  return null;
+  return match;
 }
 
 /** True when the record's repo is exactly the wanted repo (owner-qualified,
@@ -674,13 +669,23 @@ function isExactRepoMatch(record: DeployServiceRecord, wanted: string): boolean 
 }
 
 /** R4-F8: prefer an exact (owner-qualified, case-insensitive) repo
- * match; only then fall back to the bare-name suffix match. */
+ * match; only then fall back to the bare-name suffix match.
+ * R1 L7: a bare query matching MORE THAN ONE distinct qualified repo
+ * is ambiguous — return null instead of first-match. Suffix matches
+ * are deduped by repo first, so the same record mirrored in both
+ * stores still counts as one match, not an ambiguity. */
 function pickRepoRecord(records: DeployServiceRecord[], wanted: string): DeployServiceRecord | null {
   const w = wanted.trim().toLowerCase();
   if (!w) return null;
-  const exact = records.find((r) => r.repo.trim().toLowerCase() === w);
+  const exact = records.find((r) => isExactRepoMatch(r, wanted));
   if (exact) return exact;
-  return records.find((r) => deployRecordMatchesRepo(r.repo, wanted)) ?? null;
+  const byRepo = new Map<string, DeployServiceRecord>();
+  for (const r of records) {
+    if (!deployRecordMatchesRepo(r.repo, wanted)) continue;
+    const key = r.repo.trim().toLowerCase();
+    if (!byRepo.has(key)) byRepo.set(key, r);
+  }
+  return byRepo.size === 1 ? (byRepo.values().next().value as DeployServiceRecord) : null;
 }
 
 /** Directory-confinement check (same semantics as geminiService.ts):

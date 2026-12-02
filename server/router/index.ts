@@ -673,6 +673,14 @@ export function mountRouter(app: Express): void {
     })();
   });
 
+  // R1 H2: the embedded router has NO free image backend — but a
+  // caller that POSTs here used to get a bare 404 and fall through to
+  // a paid model or a stock photo. Answer an explicit 501 instead, so
+  // the failure is loud and honest. Never invent a paid backend.
+  app.post('/v1/images/generations', requireRouterKey, (_req, res) => {
+    res.status(501).json({ error: { message: 'Image generation is not supported by the embedded router: no free image backend is configured. Set FREE_LLM_API_URL to an external FreeLLMAPI image endpoint.', type: 'unsupported' } });
+  });
+
   app.get('/v1/models', requireRouterKey, (_req, res) => {
     const ids = listCatalogIds();
     res.json({
