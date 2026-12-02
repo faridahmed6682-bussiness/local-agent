@@ -160,15 +160,15 @@ class FakeLiveFactory {
 
 class FakeRecorder implements LiveRecorder {
   saved: Array<{ conversationId: string; userText: string; assistantText: string }> = [];
-  recorded: Array<{ conversationId: string; userText: string; assistantText: string }> = [];
+  recorded: Array<{ conversationId: string; userText: string; assistantText: string; ownerKey?: string }> = [];
 
   saveTurn(conversationId: string, userText: string, assistantText: string): Promise<void> {
     this.saved.push({ conversationId, userText, assistantText });
     return Promise.resolve();
   }
 
-  recordTurn(conversationId: string, userText: string, assistantText: string): Promise<void> {
-    this.recorded.push({ conversationId, userText, assistantText });
+  recordTurn(conversationId: string, userText: string, assistantText: string, ownerKey?: string): Promise<void> {
+    this.recorded.push({ conversationId, userText, assistantText, ownerKey });
     return Promise.resolve();
   }
 }
@@ -535,8 +535,70 @@ async function main(): Promise<void> {
         assert.strictEqual(recorder.recorded[0].userText, 'আমি একটি দোকান বানাতে চাই');
         assert.strictEqual(recorder.recorded[0].assistantText, 'অবশ্যই, কী ধরনের দোকান?');
       });
+      check('close-time recordTurn forwards the session owner (H35, two layers)', () => {
+        // The merge branch's recordChatTurn defaults a missing owner to
+        // 'legacy' and silently refuses a paired owner's conversation —
+        // the session must forward its owner explicitly.
+        assert.strictEqual(recorder.recorded[0].ownerKey, 'legacy');
+      });
       check('turn leaks no key to the client', () => {
         assertNoKeyLeak(client.messages, keys);
+      });
+      await waitFor(() => activeVoiceLiveCount() === 0, 5000, 'session count back to 0');
+    } finally {
+      await t.close();
+    }
+  }
+
+  // 4b. Audit A20 H35, two layers (memory cluster 42360cc): a PAIRED
+  //     owner's call records with the pairing's owner key — not 'legacy'.
+  //     The merge branch's recordChatTurn refuses a foreign conversation,
+  //     so a close-time record that omitted the owner would be silently
+  //     dropped for this pairing. Negative control: without the forward,
+  //     recorder.recorded[0].ownerKey would be undefined.
+  {
+    const PAIRED_OWNER = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const store = new FakeKeyStore(keys);
+    const recorder = new FakeRecorder();
+    const factory = new FakeLiveFactory((call) => {
+      call.callbacks.onopen?.();
+    });
+    const t = await startTestServer({
+      watchdogMs: 5000,
+      retryDelaysMs: [50],
+      listKeys: () => Promise.resolve([...keys]),
+      keyStore: store,
+      connectLive: factory.connect,
+      recorder,
+    });
+    try {
+      // NOTE: the query is built with concatenation (not a template
+      // literal) — a template interpolation here was once mangled into a
+      // literal placeholder by a redaction step while editing.
+      const client = await connectClient(t.url, '?token=' + TEST_TOKEN + '&conversationId=chat-paired-2', {
+        'x-nexus-pairing': PAIRED_OWNER,
+      });
+      await waitFor(() => factory.calls.length >= 1, 5000, 'connect attempt');
+      driveSetup(factory.calls[0]);
+      await waitFor(() => client.messages.some((m) => (m as { type?: string }).type === 'ready'), 5000, 'ready');
+      const call = factory.calls[0];
+      call.callbacks.onmessage({
+        serverContent: { inputTranscription: { text: 'জোড়া মালিকের কল' }, turnComplete: true },
+      });
+      await waitFor(
+        () =>
+          client.messages.some(
+            (m) => (m as { type?: string }).type === 'transcript' && (m as { final?: boolean }).final === true,
+          ),
+        5000,
+        'final transcript',
+      );
+      client.ws.send(JSON.stringify({ type: 'end' }));
+      await waitFor(() => recorder.recorded.length >= 1, 5000, 'recordTurn called');
+      check('paired owner call records with the pairing owner key (H35)', () => {
+        assert.strictEqual(recorder.recorded.length, 1);
+        assert.strictEqual(recorder.recorded[0].conversationId, 'chat-paired-2');
+        assert.strictEqual(recorder.recorded[0].ownerKey, PAIRED_OWNER);
       });
       await waitFor(() => activeVoiceLiveCount() === 0, 5000, 'session count back to 0');
     } finally {

@@ -489,14 +489,14 @@ async function main(): Promise<void> {
     await check('handler drops a foreign conversationId, records an own one', async () => {
       process.env.GEMINI_API_KEYS = fakeKey('handler-key-2');
       process.env.GEMINI_API_KEY = '';
-      const recorded: Array<{ conversationId: string; userText: string }> = [];
+      const recorded: Array<{ conversationId: string; userText: string; ownerKey?: string }> = [];
       const app = express();
       app.use(express.json());
       app.post('/api/voice/speak', (req, res) => {
         void handleVoiceSpeak(req, res, {
           ownerKey: 'some-other-pairing',
-          recordTurn: (conversationId, turn) => {
-            recorded.push({ conversationId, userText: turn.userText });
+          recordTurn: (conversationId, turn, ownerKey) => {
+            recorded.push({ conversationId, userText: turn.userText, ownerKey });
             return Promise.resolve();
           },
         });
@@ -504,8 +504,17 @@ async function main(): Promise<void> {
       app.post('/api/voice/speak-own', (req, res) => {
         void handleVoiceSpeak(req, res, {
           ownerKey: 'legacy',
-          recordTurn: (conversationId, turn) => {
-            recorded.push({ conversationId, userText: turn.userText });
+          recordTurn: (conversationId, turn, ownerKey) => {
+            recorded.push({ conversationId, userText: turn.userText, ownerKey });
+            return Promise.resolve();
+          },
+        });
+      });
+      app.post('/api/voice/speak-paired', (req, res) => {
+        void handleVoiceSpeak(req, res, {
+          ownerKey: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          recordTurn: (conversationId, turn, ownerKey) => {
+            recorded.push({ conversationId, userText: turn.userText, ownerKey });
             return Promise.resolve();
           },
         });
@@ -540,6 +549,22 @@ async function main(): Promise<void> {
         assert.strictEqual(recorded.length, 1);
         assert.strictEqual(recorded[0]?.conversationId, 'default');
         assert.strictEqual(recorded[0]?.userText, 'হ্যালো বলো');
+        assert.strictEqual(recorded[0]?.ownerKey, 'legacy');
+        // Paired owner: the handler forwards the pairing's owner key with
+        // the record (H35, two layers) — the merge branch's recordChatTurn
+        // refuses a paired owner's conversation when no owner is passed
+        // (it defaults to 'legacy'), so the forward is what keeps a
+        // paired caller's TTS turn recorded.
+        scripted = [geminiAudioResponse(FAKE_AUDIO_B64)];
+        const paired = await realFetch(`${base}/api/voice/speak-paired`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: 'হ্যালো', conversationId: 'chat-paired-tts', userText: 'হ্যালো বলো' }),
+        });
+        assert.strictEqual(paired.status, 200);
+        assert.strictEqual(recorded.length, 2);
+        assert.strictEqual(recorded[1]?.conversationId, 'chat-paired-tts');
+        assert.strictEqual(recorded[1]?.ownerKey, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
       } finally {
         await new Promise<void>((resolve) => {
           server.close(() => {

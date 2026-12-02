@@ -351,9 +351,12 @@ export const defaultLiveKeyStore: LiveKeyStore = {
 export interface LiveRecorder {
   /** Normal chat-history path (saveChatTurn) — the transcript survives. */
   saveTurn(conversationId: string, userText: string, assistantText: string): Promise<void>;
-  /** Per-chat memory (recordChatTurn, once per session). The ownerKey
-   * (M80) is the live session's owner — the turn records only into a
-   * conversation that owner may use. */
+  /** Per-chat memory (recordChatTurn, once per session). Audit A20 H35,
+   * two layers: the caller forwards its owner key so the merge branch's
+   * recordChatTurn can enforce per-chat ownership (memory cluster,
+   * 42360cc — a call with no owner defaults to 'legacy' and is silently
+   * refused for a paired owner's conversation). The session passes its
+   * ownerKey here; the default recorder forwards it as opts.ownerKey. */
   recordTurn(conversationId: string, userText: string, assistantText: string, ownerKey?: string): Promise<void>;
 }
 
@@ -1006,6 +1009,9 @@ export class VoiceLiveSession {
         console.error('[voice-live] Failed to save voice turn to chat history:', err);
       }
       try {
+        // Audit A20 H35: forward the session owner so the merge branch's
+        // recordChatTurn accepts the turn for a paired owner (no owner
+        // defaults to 'legacy' and is silently refused).
         await this.deps.recorder.recordTurn(this.conversationId, userText, assistantText, this.ownerKey);
       } catch (err) {
         console.error('[voice-live] Failed to record voice turn in per-chat memory:', err);
