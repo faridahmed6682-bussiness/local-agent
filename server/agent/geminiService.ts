@@ -7,7 +7,7 @@ import { fileURLToPath } from "url";
 import vm from "node:vm";
 import { DatabaseSync } from "node:sqlite";
 import type { Response } from "express";
-import { autoDeployWebsiteFromText, deployHtmlFile, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage } from "./websiteDeployer.ts";
+import { deployHtmlFile } from "./websiteDeployer.ts";
 import { getSkillByName, listAllSkillsSummary, CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import { nexusTools, executeNexusTool, NEXUS_TOOL_NAMES } from "./nexusTools.ts";
 import { searchWeb } from "./webSearch.ts";
@@ -1099,10 +1099,11 @@ export const serverTools: FunctionDeclaration[] = [
 //     in executeNexusTool (server/nexusTools.ts), reached via the default
 //     delegation below, and it stays callable through the text-JSON
 //     fallback like the other excluded tools.
-// Executors for all 18 stay in executeServerTool, and KNOWN_TOOL_NAMES
-// (apiOrchestrator.ts) still accepts them in the text-JSON fallback —
-// exactly as the OpenAI path already did. Only the per-call declaration
-// cost is removed; no capability is deleted.
+// Executors for 17 stay in executeServerTool (bolt_actions lives in
+// executeNexusTool, reached via the default delegation below), and
+// KNOWN_TOOL_NAMES (apiOrchestrator.ts) still accepts them in the
+// text-JSON fallback — exactly as the OpenAI path already did. Only
+// the per-call declaration cost is removed; no capability is deleted.
 // ---------------------------------------------------------------------------
 export const CORE_TOOL_NAMES: Set<string> = new Set([
   'read_skill',
@@ -1898,13 +1899,18 @@ const SECRET_REL_PATHS = new Set(['data/router-keys.json', 'data/session-owners.
 // .env / router-keys.json is caught wherever it sits). The walk is
 // capped (200 entries) because the directory-confinement check in the
 // move case is the real guard; this is belt-and-braces.
+// R2 F-10 / S06 R2-F06: the cap FAILS CLOSED — exhausting the budget
+// returns true ("unknown, treat as secret, refuse the move"), never
+// false. The old `return false` said "no secret" for a directory
+// whose tail was never inspected, so a >200-entry dir hiding a copied
+// .env would have passed the guard.
 export async function dirContainsSecret(dirAbs: string, budget = 200): Promise<boolean> {
   let seen = 0;
   const walk = async (dir: string): Promise<boolean> => {
     const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => null);
     if (!entries) return false;
     for (const entry of entries) {
-      if (++seen > budget) return false;
+      if (++seen > budget) return true;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         if (await walk(full)) return true;
@@ -2308,13 +2314,21 @@ export function checkPerfOfHtml(
   let missingLazy = 0;
   for (const tag of imgTags) {
     if (!/\bwidth\s*=/i.test(tag) || !/\bheight\s*=/i.test(tag)) missingDims++;
-    if (!/\bloading\s*=\s*["'](lazy|eager)["']/i.test(tag) || !/\bdecoding\s*=\s*["']async["']/i.test(tag)) missingLazy++;
+    // R2 F-09: an image counts as lazy-ok when loading is "lazy" OR
+    // "eager" — the old `|| decoding` clause flagged a correct hero
+    // image (loading="eager", no decoding="async") as "without lazy
+    // loading" even though the message itself allows eager for the
+    // hero, burning a repair round on a non-issue. A missing
+    // decoding="async" is no longer a failing condition (the system
+    // prompt already instructs it on every image); only a missing
+    // loading attribute fails.
+    if (!/\bloading\s*=\s*["'](lazy|eager)["']/i.test(tag)) missingLazy++;
   }
   if (missingDims > 0) {
     issues.push(`${String(missingDims)} <img> without width and height attributes — add both so the layout does not shift while images load`);
   }
   if (missingLazy > 0) {
-    issues.push(`${String(missingLazy)} <img> without lazy loading — add loading="lazy" decoding="async" (the hero image may use loading="eager")`);
+    issues.push(`${String(missingLazy)} <img> without lazy loading — add loading="lazy" (the hero image may use loading="eager")`);
   }
   return {
     issues,
@@ -3920,95 +3934,11 @@ export async function executeServerTool(
   }
 }
 
-// Full Gemini Chat Stream Handler with Function Calling & Tool Loop
-export async function handleServerGeminiChat(req: { messages: unknown[]; mode?: string }, res: Response) {
-  res.setHeader("Content-Type", "text/event-stream");
-  res.setHeader("Cache-Control", "no-cache");
-  res.setHeader("Connection", "keep-alive");
-
-  const sendEvent = (data: unknown) => {
-    res.write(`data: ${JSON.stringify(data)}\n\n`);
-  };
-
-  try {
-    const { messages, mode = "general" } = req;
-    const modelName = "gemini-3.8-flash";
-
-    const { history, lastMessage } = prepareGeminiHistoryAndLastMessage(messages);
-    const chat = getAiClient().chats.create({
-      model: modelName,
-      config: {
-        systemInstruction: getNexusSystemInstruction(mode),
-        // STEP 4 (P0): offer only the 96 core tools, never all 114
-        // serverTools — same set the OpenAI-compatible loop sends.
-        tools: [{ functionDeclarations: filterCoreTools(serverTools) }],
-      },
-      history,
-    });
-
-    let currentResult = await chat.sendMessageStream({ message: lastMessage });
-    let fullText = "";
-
-    for (;;) {
-      const functionCalls: Array<{ name?: string; args?: Record<string, unknown> }> = [];
-
-      for await (const chunk of currentResult) {
-        if (chunk.text) {
-          fullText += chunk.text;
-          sendEvent({ type: "text", text: fullText });
-        }
-        if (chunk.functionCalls && chunk.functionCalls.length > 0) {
-          functionCalls.push(...chunk.functionCalls);
-        }
-      }
-
-      if (functionCalls.length === 0) break;
-
-      const toolResponses = await Promise.all(
-        functionCalls.map(async (call) => {
-          if (!call.name) return null;
-          const toolResult: unknown = await executeServerTool(call.name, call.args, (action) => {
-            sendEvent({ type: "action", action });
-          });
-          const imageUrl = typeof toolResult === 'object' && toolResult !== null && 'imageUrl' in toolResult && typeof toolResult.imageUrl === 'string' ? toolResult.imageUrl : undefined;
-          if ((call.name === "generate_image" || call.name === "generateImage") && imageUrl) {
-            sendEvent({ type: "image", imageUrl });
-          }
-          return {
-            functionResponse: {
-              name: call.name,
-              response: { output: toolResult },
-            },
-          };
-        })
-      );
-
-      const validResponses = toolResponses.filter((r) => r !== null);
-      currentResult = await chat.sendMessageStream({ message: validResponses });
-    }
-
-    const deployed = await autoDeployWebsiteFromText(fullText);
-    if (deployed.success) {
-      const previewUrl = deployed.url || "/projects/index.html";
-      sendEvent({ type: "action", action: `✓ Website & PWA generated & saved (${previewUrl})! Live Preview ready.` });
-      sendEvent({ 
-        type: "preview_ready", 
-        url: previewUrl, 
-        html: deployed.html,
-        timestamp: Date.now() 
-      });
-    }
-
-    sendEvent({ type: "done", fullText });
-    res.end();
-  } catch (error: unknown) {
-    console.error("Gemini Server Error:", error);
-    const messageText = error instanceof Error ? error.message : '';
-    sendEvent({
-      type: "error",
-      error: messageText || "An error occurred with Gemini on the server.",
-      is429: messageText.includes("429") || String(error).includes("429"),
-    });
-    res.end();
-  }
-}
+// R2 F-07: the legacy handleServerGeminiChat handler was deleted here
+// (2026-12-02). It was dead code — no caller anywhere in the repo —
+// and it auto-deployed unverified, session-less (shared
+// projects/index.html, breaking fresh-session isolation) with no
+// didMutateFiles guard and no verifyBuiltSite before announcing
+// success. The live paths (apiOrchestrator.ts) gate auto-deploy on
+// didMutateFiles and verify first (H32); do NOT resurrect this
+// handler without those guards and a session id.

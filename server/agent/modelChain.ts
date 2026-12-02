@@ -181,7 +181,13 @@ export function isModelExcluded(id: string): boolean {
 // 'openrouter/'). Fallbacks, in order: catalog providers[0]; a
 // ':free' suffix (OpenRouter free); the known Groq-served slash ids;
 // bare gemini-/gemma- ids (Gemini); a 'groq' marker in the id; then
-// the vendor prefix before '/' (or 'freellmapi' for bare ids).
+// 'freellmapi' for anything unrecognised.
+// R2 F-12: the old last fallback returned the vendor prefix before
+// '/' (moonshot/kimi-k2 -> 'moonshot', google/gemma-4-31b-it ->
+// 'google') — phantom providers that match no real provider, so the
+// id got the default budget under a mislabelled name in
+// modelChainStatus. An uncatalogued slash id is a model that should
+// not be in a chain at all; it gets the honest 'freellmapi' default.
 export function providerOf(id: string): string {
   const entry = catalog.get(id);
   if (entry && entry.providers.length > 0) return entry.providers[0];
@@ -189,7 +195,6 @@ export function providerOf(id: string): string {
   if (id === 'openai/gpt-oss-120b' || id === 'openai/gpt-oss-20b' || id === 'qwen/qwen3.8-27b') return 'groq';
   if (id.startsWith('gemini') || id.startsWith('gemma-')) return 'gemini';
   if (/groq/i.test(id)) return 'groq';
-  if (id.includes('/')) return id.split('/')[0]?.toLowerCase() || 'freellmapi';
   return 'freellmapi';
 }
 
