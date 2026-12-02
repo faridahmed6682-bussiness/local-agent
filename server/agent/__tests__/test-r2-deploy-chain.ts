@@ -386,13 +386,16 @@ function createCalls(): RecordedCall[] {
 }
 
 await check('M-R2-3: deriveRenderServiceNames qualifies with the owner, branch suffix as before', () => {
-  assert.deepEqual(deriveRenderServiceNames('alice', 'my-shop', 'main'), { name: 'alice-my-shop', legacyName: 'my-shop' });
-  assert.deepEqual(deriveRenderServiceNames('alice', 'my-shop', 'dev'), { name: 'alice-my-shop-dev', legacyName: 'my-shop-dev' });
+  assert.deepEqual(deriveRenderServiceNames('alice', 'my-shop', 'main'), { name: 'alice-my-shop', legacyName: 'my-shop', candidates: ['alice-my-shop', 'my-shop'] });
+  assert.deepEqual(deriveRenderServiceNames('alice', 'my-shop', 'dev'), { name: 'alice-my-shop-dev', legacyName: 'my-shop-dev', candidates: ['alice-my-shop-dev', 'my-shop-dev'] });
   // R3-L2: names are lowercased — `Alice_Org` / `My Shop!` derive the
   // same name as `alice_org` / `my shop!`, so a re-attach cannot miss
   // on owner/repo case alone.
-  assert.deepEqual(deriveRenderServiceNames('Alice_Org', 'My Shop!', 'main'), { name: 'alice-org-my-shop-', legacyName: 'my-shop-' });
-  assert.deepEqual(deriveRenderServiceNames('', 'my-shop', 'main'), { name: 'my-shop', legacyName: 'my-shop' });
+  // R4-F10: sanitisation that changes a part appends a short hash of
+  // the raw owner/repo/branch, so `My Shop!` no longer collides with
+  // `my-shop-` — the old unsuffixed name stays a re-attach candidate.
+  assert.deepEqual(deriveRenderServiceNames('Alice_Org', 'My Shop!', 'main'), { name: 'alice-org-my-shop--48f609', legacyName: 'my-shop-', candidates: ['alice-org-my-shop--48f609', 'alice-org-my-shop-', 'my-shop-'] });
+  assert.deepEqual(deriveRenderServiceNames('', 'my-shop', 'main'), { name: 'my-shop', legacyName: 'my-shop', candidates: ['my-shop'] });
 });
 
 await check('M-R2-3: alice/shop and bob/shop deploy to DISTINCT services — the second does NOT 409', async () => {
