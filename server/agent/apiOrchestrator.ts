@@ -689,6 +689,52 @@ export function orchestratorTurnTask(prompt: string): TaskKind {
   return classified === 'reasoning' ? 'planning' : classified;
 }
 
+// Order the Gemini models for one turn. Pure function so the ordering is
+// unit-testable (server/agent/__tests__/test-gemini-chat-chain.ts).
+// `primary` is the key's stored model (or the user's explicit pick),
+// already passed through gateGeminiPrimary; `live` is the
+// live-discovered Gemini-only chain (quality-ordered for the turn's
+// task); `cheapGemini` is the live-verified cheap Gemini models
+// (cheapChain(), Gemini entries only); `failed` is the set of models
+// that already 429'd on every Gemini key this turn.
+// Chat turns (casual questions, translations — anything that is NOT
+// coding/planning) run on the CHEAP chain, exactly as routeTurnModel
+// already does for the OpenRouter/Groq branch: the stored Hydrogen
+// primary is NOT prepended and Hydrogen sits LAST as a fallback that
+// should essentially never be reached. An explicit user pick is always
+// honored, and FREE_LLM_API_ROUTING=off preserves the old behaviour
+// (primary first), mirroring routeTurnModel. Coding/planning turns keep
+// the old order (primary first, then the quality-ordered live chain).
+export function orderGeminiChain(opts: {
+  turnTask: TaskKind;
+  primary: string | null;
+  explicitPrimary: boolean;
+  live: string[];
+  cheapGemini: string[];
+  failed: ReadonlySet<string>;
+  routingOff: boolean;
+}): string[] {
+  const defaults = [
+    'gemini-4-hydrogen',
+    'gemini-3.8-flash',
+    'gemini-3.6-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
+  ];
+  const base = opts.live.length ? opts.live : defaults;
+  if (opts.turnTask === 'chat' && !opts.explicitPrimary && !opts.routingOff) {
+    const cheapFirst = (opts.cheapGemini.length ? opts.cheapGemini : ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'])
+      .filter((m) => m !== 'gemini-4-hydrogen');
+    const rest = base.filter((m) => !cheapFirst.includes(m) && m !== 'gemini-4-hydrogen');
+    const ordered = [...cheapFirst, ...rest, 'gemini-4-hydrogen'];
+    return ordered.filter((m) => !opts.failed.has(m));
+  }
+  const ordered = opts.primary
+    ? [opts.primary, ...base.filter((m) => m !== opts.primary)]
+    : base;
+  return ordered.filter((m) => !opts.failed.has(m));
+}
+
 // Build the FreeLLMAPI key entry.
 // MERGE: this entry ALWAYS exists now. With FREE_LLM_API_URL + FREE_LLM_API_KEY
 // set it points at the external FreeLLMAPI; otherwise it points at the
@@ -5402,20 +5448,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   // chain (Hydrogen first) instead of its own quality-ordered chain.
   const turnTask = orchestratorTurnTask(initialLastMessage);
 
-  const buildGeminiModelChain = (primary?: string | null) => {
-    // Live-discovered Gemini-only chain (quality-ordered for THIS turn's
-    // task, healthy only; Hydrogen already scores 95 so it stays first
-    // when live). The hardcoded list below is the cold-boot fallback when
-    // the catalog is empty — never the authority.
-    const live = getChainForTask(turnTask, 'gemini', 12).map((e) => e.model);
-    const defaults = [
-      'gemini-4-hydrogen',
-      'gemini-3.8-flash',
-      'gemini-3.6-flash',
-      'gemini-3.5-flash-lite',
-      'gemini-3.1-flash-lite',
-    ];
-    const base = live.length ? live : defaults;
+  const buildGeminiModelChain = (primary?: string | null, explicitPrimary = false) => {
     // STEP 16 (b): the primary model comes from the key's STORED model
     // (or the explicit override) and used to be prepended unchecked — a
     // key whose stored model is paid-only (gemini-4-argon/carbon etc.)
@@ -5428,10 +5461,22 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     if (primary && !usablePrimary) {
       console.warn(`[orchestrator] Stored primary model ${primary} is paid-only/retired — excluded from the Gemini chain.`);
     }
-    const ordered = usablePrimary
-      ? [usablePrimary, ...base.filter(m => m !== usablePrimary)]
-      : base;
-    return ordered.filter(m => !failedGeminiModels.has(m));
+    // Live-discovered Gemini-only chain (quality-ordered for THIS turn's
+    // task, healthy only; Hydrogen already scores 95 so it stays first
+    // when live). The hardcoded list inside orderGeminiChain is the
+    // cold-boot fallback when the catalog is empty — never the authority.
+    // Ordering itself (cheap-first for chat, primary-first otherwise)
+    // lives in the exported orderGeminiChain, unit-tested in
+    // test-gemini-chat-chain.ts.
+    return orderGeminiChain({
+      turnTask,
+      primary: usablePrimary,
+      explicitPrimary,
+      live: getChainForTask(turnTask, 'gemini', 12).map((e) => e.model),
+      cheapGemini: cheapChain().filter((m) => m.startsWith('gemini-')),
+      failed: failedGeminiModels,
+      routingOff: (process.env.FREE_LLM_API_ROUTING || '').toLowerCase() === 'off',
+    });
   };
 
   while (attempts < maxAttempts && !succeeded) {
@@ -5445,9 +5490,18 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       if (selectionReason) {
         sendEvent({ type: "action", action: `🔑 ${selectionReason}: ${key.name}` });
       }
-      const activeModel = key.provider === 'gemini'
-        ? (explicitGeminiModel || normalizeModelName('gemini', key.model))
-        : (key.model || 'default');
+      // The Gemini chain is built here (not in the provider branch below)
+      // so the "Connected …" step shows the model that will actually
+      // answer — for a chat turn that is Flash-Lite, not the key's stored
+      // Hydrogen primary (2026-12-02: a casual "বাংলায় বলো" reply was
+      // shown as Hydrogen because this line named the stored model).
+      const geminiChainForKey = key.provider === 'gemini'
+        ? buildGeminiModelChain(explicitGeminiModel || normalizeModelName('gemini', key.model), Boolean(explicitGeminiModel))
+        : null;
+      const activeModel = geminiChainForKey?.[0]
+        ?? (key.provider === 'gemini'
+          ? (explicitGeminiModel || normalizeModelName('gemini', key.model))
+          : (key.model || 'default'));
       sendEvent({
         type: "key_active",
         keyId: key.id,
@@ -5571,7 +5625,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               }
             }
           });
-          const geminiChain = buildGeminiModelChain(explicitGeminiModel || normalizeModelName('gemini', key.model));
+          // Chain was built above (before the key_active event) so the
+          // displayed model matches the model that answers.
+          const geminiChain = geminiChainForKey ?? buildGeminiModelChain(explicitGeminiModel || normalizeModelName('gemini', key.model), Boolean(explicitGeminiModel));
           // FIX (2026-11-27): when every model in the chain was already
           // marked failed this turn, geminiChain is EMPTY and the candidate
           // loop below runs zero times — fullText stays '' and the code
@@ -6103,7 +6159,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       apiKey: process.env.GEMINI_API_KEY,
       httpOptions: { headers: { "User-Agent": "aistudio-build" } }
     });
-    const fallbackChain = buildGeminiModelChain(explicitGeminiModel);
+    const fallbackChain = buildGeminiModelChain(explicitGeminiModel, Boolean(explicitGeminiModel));
 
     for (const fallbackModel of fallbackChain) {
       try {
