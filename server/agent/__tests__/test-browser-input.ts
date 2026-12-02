@@ -23,14 +23,14 @@
 //   getLiveDownload — list first (for the file name), then the bytes;
 //     an unknown id throws 404.
 //   Tool definitions + CORE_TOOL_NAMES — browser_hover / browser_find /
-//     browser_copy_text exist, each with a `tab` param; CORE is 96.
+//     browser_copy_text exist, each with a `tab` param; CORE is 100.
 //   executeNexusTool hover/find/copy_text — hover by x/y and by selector;
 //     find reports "match 2 of 3" and a miss is a plain success; copy
 //     returns the page text; missing x/y/selector is a clear error.
 //   Static — BROWSER_DRIVE_TOOLS includes the three tools; server.ts has
 //     the /find, /find-clear, /text, /upload, /downloads routes; the
 //     panel has the find bar, shortcuts, upload picker, downloads list;
-//     the matrix names the three tools and says 96 core tools.
+//     the matrix names the three tools and says 100 core tools.
 
 import assert from 'node:assert';
 import { readFileSync } from 'node:fs';
@@ -297,11 +297,11 @@ await check('nexusTools: browser_hover/find/copy_text exist, each with a tab par
   assert.ok(Array.isArray(find?.parameters?.required) && find.parameters.required.includes('query'), 'browser_find query must be required');
 });
 
-await check('CORE_TOOL_NAMES: contains the three input tools; size is 96', () => {
+await check('CORE_TOOL_NAMES: contains the three input tools; size is 100', () => {
   for (const name of ['browser_hover', 'browser_find', 'browser_copy_text']) {
     assert.ok(CORE_TOOL_NAMES.has(name), `CORE_TOOL_NAMES must include ${name}`);
   }
-  assert.strictEqual(CORE_TOOL_NAMES.size, 96, `CORE_TOOL_NAMES must be 96, got ${String(CORE_TOOL_NAMES.size)}`);
+  assert.strictEqual(CORE_TOOL_NAMES.size, 100, `CORE_TOOL_NAMES must be 100, got ${String(CORE_TOOL_NAMES.size)}`);
 });
 
 // ---------------------------------------------------------------------------
@@ -460,12 +460,12 @@ await check('LiveBrowserPanel: Phase 3 toolbar fits 360px (code + test proof)', 
   }
 });
 
-await check('matrix: names the three input tools and says 96 core tools', () => {
+await check('matrix: names the three input tools and says 100 core tools', () => {
   const instruction = getNexusSystemInstruction('general');
   for (const name of ['browser_hover', 'browser_find', 'browser_copy_text']) {
     assert.ok(instruction.includes(`\`${name}\``), `the matrix must name ${name}`);
   }
-  assert.ok(instruction.includes('96 core tools'), 'the matrix must say 96 core tools');
+  assert.ok(instruction.includes('100 core tools'), 'the matrix must say 100 core tools');
 });
 
 // ---------------------------------------------------------------------------

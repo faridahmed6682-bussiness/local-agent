@@ -1,15 +1,16 @@
 // Skill-list proof — mocks/stubs ONLY, no real API keys, no network.
 // Run: npx tsx scripts/skill-list-proof.mts
 // Proves (Step 5, P0):
-//  1. The system prompt lists skill NAMES only (no descriptions): all 642
-//     names present, zero of the 642 descriptions present; section token
+//  1. The system prompt lists skill NAMES only (no descriptions): all 648
+//     names present, zero of the 648 descriptions present; section token
 //     size before vs after, and full-prompt size before vs after. The
 //     "before" prompt is reconstructed from the registry with the exact
 //     old formula + old intro text + the four stale tool names. (The
 //     16384-char baseline measured at 34 skills was retired 2026-12-01
 //     when the registry grew to 89 — the reconstruction grows with it;
 //     batch 2 (2026-12-01) grew it further to 446;
-//     batch 3 (2026-12-01) grew it further to 642.)
+//     batch 3 (2026-12-01) grew it further to 642; the coding-power
+//     upgrade (2026-12-03) added precise-edits + open-code-review-delegate, 648.)
 //  2. Matched-skill preload intact: a prompt built with matchedSkills
 //     still carries that skill's full instructions verbatim, while a
 //     non-matched skill's instructions are NOT in the default prompt
@@ -35,7 +36,7 @@ const { estimateTokens } = await import('../server/agent/usage.ts');
 const { serverTools } = await import('../server/agent/geminiService.ts');
 
 const skills = CODING_SKILLS_REGISTRY;
-assert.strictEqual(skills.length, 642, `registry should hold 642 skills, got ${String(skills.length)}`);
+assert.strictEqual(skills.length, 648, `registry should hold 648 skills, got ${String(skills.length)}`);
 
 // --- Old (pre-step-5) section, exact formula from HEAD ----------------------
 const oldSection = skills
@@ -109,7 +110,7 @@ assert.ok(resolved && resolved.instructions.includes('Anti-AI Slop'),
   'getSkillByName should resolve frontend-design with full instructions');
 assert.strictEqual(getSkillByName('no-such-skill'), undefined, 'unknown skill should resolve to undefined');
 const summaries = listAllSkillsSummary();
-assert.strictEqual(summaries.length, 642, `read_skill 'list' should summarise 642 skills, got ${String(summaries.length)}`);
+assert.strictEqual(summaries.length, 648, `read_skill 'list' should summarise 648 skills, got ${String(summaries.length)}`);
 assert.ok(summaries.every((s) => s.description && s.triggers.length > 0),
   'every list summary should carry a description + triggers');
 assert.ok(serverTools.some((t) => typeof t === 'object' && 'name' in t && t.name === 'read_skill'), 'read_skill declaration missing from serverTools');
@@ -131,5 +132,5 @@ console.log('STEP 5 PROOF — all assertions passed');
 console.log(`  skill section: ${String(before.section.chars)} chars / ${String(before.section.tokens)} tokens -> ${String(after.section.chars)} chars / ${String(after.section.tokens)} tokens (saved ${String(savedSection)} tokens, -${((savedSection / before.section.tokens) * 100).toFixed(1)}%)`);
 console.log(`  full prompt:   ${String(before.prompt.chars)} chars / ${String(before.prompt.tokens)} tokens -> ${String(after.prompt.chars)} chars / ${String(after.prompt.tokens)} tokens (saved ${String(savedPrompt)} tokens, -${((savedPrompt / before.prompt.tokens) * 100).toFixed(1)}%)`);
 console.log(`  matched preload: frontend-design instructions (${String(frontend.instructions.length)} chars) present verbatim; non-matched 'testing' instructions absent from default prompt`);
-console.log(`  read_skill: resolves 'frontend-design' by name; 'list' summarises 642 skills; declaration present in serverTools`);
+console.log(`  read_skill: resolves 'frontend-design' by name; 'list' summarises 648 skills; declaration present in serverTools`);
 console.log(`  stale tools: 0 of the 17 dropped tools named in the prompt`);

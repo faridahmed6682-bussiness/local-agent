@@ -24,6 +24,7 @@ import { tryRunParallelBuild, clearParallelBuildForSession, sessionFileTarget } 
 import { describeImage, describeLiveView, visualQACheck, asksAboutImage } from "./vision.ts";
 import { getLiveFrame, getScreenshot } from "./browserWorker.ts";
 import { checkBrowserTaskBudget, formatBrowserTaskBudgetSpent, browserTaskProgressText, newBrowserTaskBudget, BROWSER_TASK_MAX_ROUNDS, BROWSER_TASK_LIVE_VIEW_MAX } from "./browserTaskBudget.ts";
+import { runOcrDelegation, ocrReviewBriefSection } from "./openCodeReview.ts";
 import { CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import {
   batchFingerprint,
@@ -1996,8 +1997,8 @@ async function executeToolWithLiveEvents(
   return toolResult;
 }
 
-// STEP 4 (P0): KNOWN_TOOL_NAMES deliberately still covers ALL 114
-// serverTools, not just the 96 core tools. It gates the TEXT-JSON fallback
+// STEP 4 (P0): KNOWN_TOOL_NAMES deliberately still covers ALL 118
+// serverTools, not just the 100 core tools. It gates the TEXT-JSON fallback
 // (extractAndStripTextToolCalls), where the model may name a tool the
 // declarations did not offer — the OpenAI path already behaved this way,
 // and the 18 non-core tools keep working executors. Only the native
@@ -2007,7 +2008,7 @@ const KNOWN_TOOL_NAMES = new Set(
 );
 
 // STEP 4 (P0): the OpenAI path's tool set is the shared CORE_TOOL_NAMES
-// (geminiService.ts) — the Gemini path now sends exactly the same 96.
+// (geminiService.ts) — the Gemini path now sends exactly the same 100.
 const OPENAI_CORE_TOOL_NAMES = CORE_TOOL_NAMES;
 
 interface PendingQuestionEntry {
@@ -2972,6 +2973,21 @@ async function buildReviewBrief(sessionId: string | undefined, rawUserPrompt: st
     }
     const html = await fs.readFile(path.join(dir, 'index.html'), 'utf-8').catch(() => '');
     if (html) lines.push(`\nMain index.html (first 1500 chars):\n${html.slice(0, 1500)}`);
+    // OCR delegation (coding-power upgrade, report Part 1 #1): an OPTIONAL
+    // second-reviewer step. When the `ocr` CLI is installed (>= 1.11.1),
+    // its deterministic file selection + rule resolution are appended to
+    // the brief so the reviewer judges those files with extra care; when
+    // it is absent (the usual case — nothing installs it) the brief is
+    // unchanged and the normal reviewer pass runs alone. Never throws,
+    // never blocks delivery.
+    try {
+      const ocr = await runOcrDelegation({ cwd: dir });
+      const section = ocrReviewBriefSection(ocr);
+      if (section) lines.push(`\n${section}`);
+    } catch {
+      // Delegation is best-effort by design — a failure here must never
+      // lose the review brief.
+    }
     return lines.join('\n');
   } catch {
     return `User request: ${rawUserPrompt.slice(0, 500)}\n(Built files could not be listed.)`;
@@ -4319,7 +4335,7 @@ export async function runGeminiAgentLoop(
       systemInstruction,
       // STEP 10 (P1): cap per-round output — see AGENT_LOOP_MAX_OUTPUT_TOKENS.
       maxOutputTokens: AGENT_LOOP_MAX_OUTPUT_TOKENS,
-      // STEP 4 (P0): offer only the 96 core tools, never all 114
+      // STEP 4 (P0): offer only the 100 core tools, never all 118
       // serverTools — same set the OpenAI-compatible loop sends.
       ...(allowTools ? { tools: [{ functionDeclarations: coreToolsForTurn }] } : {}),
     },
@@ -4927,7 +4943,7 @@ export async function runGeminiAgentLoop(
   // Usage ledger (aggregate for the direct-Gemini loop). STEP 15 (b):
   // provider-reported usage when the stream carried usageMetadata
   // (estimated: false); otherwise an estimate that COUNTS the tool-schema
-  // cost via toolsSchemaTokensEstimate (the 96 core declarations are sent
+  // cost via toolsSchemaTokensEstimate (the 100 core declarations are sent
   // as input tokens on every round that offers tools).
   // R3 F-06: the aggregate step is recorded whenever any round ran —
   // the old `committedText` gate dropped failed-turn usage entirely

@@ -17,7 +17,7 @@
 //     all-sites store; a non-Google domain (facebook.com) is kept in
 //     the status, and empty text throws before any fetch.
 //   Tool definition + CORE_TOOL_NAMES — browse_resume gains a
-//     sessionId param; no new tools in Phase 4, CORE is 96 after Phase 6.
+//     sessionId param; no new tools in Phase 4, CORE is 100 after Phase 6 + precise-edit tools.
 //   executeNexusTool browse_resume — with a sessionId arg, and with
 //     the turn's active tab as fallback, the resume POST carries the
 //     harvested cookies (not []); with no live tab it resumes with []
@@ -218,9 +218,9 @@ await check('clearSiteCookies: returns true', async () => {
 });
 
 // ---------------------------------------------------------------------------
-// Tool definition + CORE_TOOL_NAMES (no new tools in Phase 4; 96 after Phase 6)
+// Tool definition + CORE_TOOL_NAMES (no new tools in Phase 4; 100 after Phase 6 + precise-edit tools)
 // ---------------------------------------------------------------------------
-await check('browse_resume: gains an optional sessionId param; CORE is 96 (Phase 6 added three tools after Phase 4)', () => {
+await check('browse_resume: gains an optional sessionId param; CORE is 100 (Phase 6 added three tools after Phase 4; four precise-edit tools later)', () => {
   const tool = nexusTools.find((t) => t.name === 'browse_resume');
   assert.ok(tool, 'nexusTools must define browse_resume');
   const props = tool.parameters?.properties as Record<string, unknown> | undefined;
@@ -229,7 +229,7 @@ await check('browse_resume: gains an optional sessionId param; CORE is 96 (Phase
   assert.ok(Array.isArray(tool.parameters?.required) && tool.parameters.required.includes('jobId'), 'jobId must stay required');
   assert.ok(!tool.parameters.required.includes('sessionId'), 'sessionId must stay optional');
   assert.ok(typeof tool.description === 'string' && /harvest/i.test(tool.description), 'the description must say it harvests the tab\'s cookies');
-  assert.strictEqual(CORE_TOOL_NAMES.size, 96, `CORE_TOOL_NAMES must be 96 (three tools added in Phase 6), got ${String(CORE_TOOL_NAMES.size)}`);
+  assert.strictEqual(CORE_TOOL_NAMES.size, 100, `CORE_TOOL_NAMES must be 100 (three tools added in Phase 6), got ${String(CORE_TOOL_NAMES.size)}`);
 });
 
 // ---------------------------------------------------------------------------
@@ -337,7 +337,7 @@ await check('matrix + pause message: resume harvests the solved tab\'s cookies',
   const instruction = getNexusSystemInstruction('general');
   assert.ok(instruction.includes('harvests that tab\'s cookies so the job resumes signed in'), 'the matrix must say resume harvests the tab\'s cookies');
   assert.ok(!instruction.includes('does not carry cookies over'), 'the matrix must no longer say resume carries nothing over');
-  assert.ok(instruction.includes('96 core tools'), 'the matrix must still say 96 core tools');
+  assert.ok(instruction.includes('100 core tools'), 'the matrix must still say 100 core tools');
   const tools = readFileSync(path.join(repoRoot, 'server', 'agent', 'nexusTools.ts'), 'utf8');
   assert.ok(tools.includes('harvests that tab\'s cookies, so the job resumes signed in'), 'the browse_job pause message must tell the agent resume harvests the tab');
 });

@@ -23,7 +23,7 @@
 //     most-recent first, capped at 10, corrupt store reads as empty.
 //   Tool definitions + CORE_TOOL_NAMES — browser_reader /
 //     browser_translate / browser_viewport exist, each with a `tab`
-//     param; CORE is 96, serverTools 114.
+//     param; CORE is 100, serverTools 118.
 //   executeNexusTool reader/translate/viewport — reader names the
 //     article, translate returns Bengali by default, viewport reports
 //     the new size; bad preset / no tabs are clear errors.
@@ -32,7 +32,7 @@
 //     the S18-H8 owner check sliced out of its handler; the panel has
 //     the reader overlay, translate, PDF/print, ad-block toggle,
 //     viewport switch and history dropdown, and the toolbar still
-//     fits 360px; the matrix names the three tools and says 96.
+//     fits 360px; the matrix names the three tools and says 100.
 
 import assert from 'node:assert';
 import { readFileSync } from 'node:fs';
@@ -326,12 +326,12 @@ await check('nexusTools: browser_reader/translate/viewport exist, each with a ta
   assert.ok(viewportProps && 'preset' in viewportProps, 'browser_viewport must accept a preset');
 });
 
-await check('CORE_TOOL_NAMES: contains the three polish tools; size is 96', () => {
+await check('CORE_TOOL_NAMES: contains the three polish tools; size is 100', () => {
   for (const name of ['browser_reader', 'browser_translate', 'browser_viewport']) {
     assert.ok(CORE_TOOL_NAMES.has(name), `CORE_TOOL_NAMES must include ${name}`);
   }
-  assert.strictEqual(CORE_TOOL_NAMES.size, 96, `CORE_TOOL_NAMES must be 96, got ${String(CORE_TOOL_NAMES.size)}`);
-  assert.strictEqual(serverTools.length, 114, `serverTools must be 114, got ${String(serverTools.length)}`);
+  assert.strictEqual(CORE_TOOL_NAMES.size, 100, `CORE_TOOL_NAMES must be 100, got ${String(CORE_TOOL_NAMES.size)}`);
+  assert.strictEqual(serverTools.length, 118, `serverTools must be 118, got ${String(serverTools.length)}`);
 });
 
 // ---------------------------------------------------------------------------
@@ -502,12 +502,12 @@ await check('LiveBrowserPanel: Phase 6 toolbar fits 360px (code + test proof)', 
   assert.ok(viewportButton.includes('flex-shrink-0'), 'the Mobile width (360px) button must be flex-shrink-0');
 });
 
-await check('matrix: names the three polish tools and says 96 core tools', () => {
+await check('matrix: names the three polish tools and says 100 core tools', () => {
   const instruction = getNexusSystemInstruction('general');
   for (const name of ['browser_reader', 'browser_translate', 'browser_viewport']) {
     assert.ok(instruction.includes(`\`${name}\``), `the matrix must name ${name}`);
   }
-  assert.ok(instruction.includes('96 core tools'), 'the matrix must say 96 core tools');
+  assert.ok(instruction.includes('100 core tools'), 'the matrix must say 100 core tools');
 });
 
 // ---------------------------------------------------------------------------
