@@ -8,6 +8,7 @@ import fs from 'fs';
 import path from 'path';
 import { getServerAuthToken, SERVER_AUTH_COOKIE } from "../auth.ts";
 import { isOwnerPairing } from './pairingRegistry.ts';
+import type { CloudMirror } from './cloudMirror.ts';
 export interface WorkerConfig {
   primaryUrl: string;
   secondaryUrl: string;
@@ -535,10 +536,252 @@ const LIVE_CAP_LEGACY = 4;
 const LIVE_CAP_OTHER = 2;
 const liveSessionOwners = new Map<string, { owner: string; createdAtMs: number }>();
 
-function pruneLiveSessionOwners(now = Date.now()): void {
-  for (const [id, rec] of liveSessionOwners) {
-    if (now - rec.createdAtMs > LIVE_OWNER_TTL_MS) liveSessionOwners.delete(id);
+/** Durable live-session owners (R4 S03-M5): the map used to be
+ * process-local, so a site restart orphaned every live tab — the
+ * worker sessions survived, but the site forgot who owned them and
+ * every paired browser 403'd on its own tab. The map is now persisted
+ * like the cookie claims: one Firestore document
+ * (nexus_users/{uid}/serverState/live-session-owners) is the durable
+ * home and data/live-session-owners.json is the offline fallback /
+ * local mirror (same cloud-first merge rule — a stale file never
+ * overrides a Firestore record). Boot hydrates it before listen();
+ * readoptLiveSessions() then verifies each recorded session against
+ * the worker and drops the dead ones, so a restart re-binds the
+ * surviving tabs instead of orphaning them. Records still expire by
+ * TTL (60 min, the worker's max session life) and are pruned on
+ * access; a record for a session that died while the site was down
+ * fails the worker call with sessionGone (the panel already shows
+ * Restore for that), never with a misleading 403. */
+export type LiveSessionOwnersSnapshot = Record<string, { owner: string; createdAtMs: number }>;
+
+let liveSessionOwnersFileOverride: string | null = null;
+/** Test-only override for the live-session owners file. Production
+ * never sets it. */
+export function setLiveSessionOwnersFileForTests(filePath: string | null): void {
+  liveSessionOwnersFileOverride = filePath;
+  liveOwnersLoaded = false;
+  liveOwnersHydrated = false;
+  liveOwnersHydratePromise = null;
+  liveOwnersLastHydrateAttemptMs = 0;
+}
+
+function liveSessionOwnersFilePath(): string {
+  return liveSessionOwnersFileOverride
+    || path.join(path.resolve(process.cwd(), 'data'), 'live-session-owners.json');
+}
+
+let liveOwnersLoaded = false;
+let liveOwnersMirror: CloudMirror<LiveSessionOwnersSnapshot> | null | undefined = undefined;
+let liveOwnersHydrated = false;
+let liveOwnersHydratePromise: Promise<void> | null = null;
+let liveOwnersLastHydrateAttemptMs = 0;
+let pendingLiveOwnersCloudSave: Promise<void> | null = null;
+const LIVE_OWNERS_HYDRATE_RETRY_MS = 60_000;
+
+/** Install the cloud mirror (production: initDurableRegistries at
+ * boot; tests: an in-memory fake). Pass null for explicit no-cloud. */
+export function setLiveSessionOwnersMirror(mirror: CloudMirror<LiveSessionOwnersSnapshot> | null): void {
+  liveOwnersMirror = mirror;
+  liveOwnersHydrated = false;
+  liveOwnersHydratePromise = null;
+  liveOwnersLastHydrateAttemptMs = 0;
+}
+/** Test-only alias with the ForTests naming used by the other setters. */
+export function setLiveSessionOwnersMirrorForTests(mirror: CloudMirror<LiveSessionOwnersSnapshot> | null): void {
+  setLiveSessionOwnersMirror(mirror);
+}
+
+/** Snapshot of the map for the cloud mirror / file. */
+function liveOwnersSnapshot(): LiveSessionOwnersSnapshot {
+  const out: LiveSessionOwnersSnapshot = {};
+  for (const [id, rec] of liveSessionOwners) out[id] = { owner: rec.owner, createdAtMs: rec.createdAtMs };
+  return out;
+}
+
+/** Parse the owners file (no cache): the snapshot plus its mtime, or
+ * null when there is no file / it is unreadable. */
+function readLiveOwnersFileSnapshot(): { owners: LiveSessionOwnersSnapshot; mtimeMs: number } | null {
+  const file = liveSessionOwnersFilePath();
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    let mtimeMs = 0;
+    try {
+      mtimeMs = fs.statSync(file).mtimeMs;
+    } catch {
+      /* keep 0 */
+    }
+    const owners: LiveSessionOwnersSnapshot = {};
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const [id, rec] of Object.entries(parsed as Record<string, unknown>)) {
+        if (rec && typeof rec === 'object' && typeof (rec as Record<string, unknown>).owner === 'string') {
+          owners[id] = {
+            owner: (rec as Record<string, unknown>).owner as string,
+            createdAtMs: typeof (rec as Record<string, unknown>).createdAtMs === 'number'
+              ? (rec as Record<string, unknown>).createdAtMs as number
+              : 0,
+          };
+        }
+      }
+    }
+    return { owners, mtimeMs };
+  } catch {
+    return null;
   }
+}
+
+/** File write only (atomic tmp-file + rename). */
+function writeLiveOwnersFile(snapshot: LiveSessionOwnersSnapshot): void {
+  const file = liveSessionOwnersFilePath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp-${String(process.pid)}`;
+  fs.writeFileSync(tmp, JSON.stringify(snapshot, null, 2), 'utf-8');
+  fs.renameSync(tmp, file);
+}
+
+/** Persist the map: file synchronously + write-through to the durable
+ * home (fire-and-forget — the file already holds it; callers await
+ * flushLiveSessionOwnersToCloud() where durability must precede the
+ * response). A failed cloud save resolves, never throws. */
+function saveLiveSessionOwners(): void {
+  const snapshot = liveOwnersSnapshot();
+  writeLiveOwnersFile(snapshot);
+  // NOTE: a write does NOT mark the merge done (see
+  // saveCookieStoreClaims) — a later hydrate still merges by
+  // timestamp and pushes this file's fresh mtime up.
+  if (liveOwnersMirror) {
+    pendingLiveOwnersCloudSave = liveOwnersMirror
+      .save(JSON.parse(JSON.stringify(snapshot)) as LiveSessionOwnersSnapshot, Date.now())
+      .catch(() => undefined);
+  }
+}
+
+/** Await the latest cloud write kicked off by a live-session mutation.
+ * Races a 10 s timer so a hung Firestore can never stall a tab open. */
+export async function flushLiveSessionOwnersToCloud(): Promise<void> {
+  const pending = pendingLiveOwnersCloudSave;
+  if (!pending) return;
+  await Promise.race([
+    pending.catch(() => undefined),
+    new Promise<void>((resolve) => setTimeout(() => resolve(), 10000)),
+  ]);
+}
+
+/** Load the map from the file fallback once per process (sync — the
+ * accessors are sync). TTL-expired records are dropped on load. */
+function ensureLiveOwnersLoaded(): void {
+  if (liveOwnersLoaded) return;
+  liveOwnersLoaded = true;
+  const snapshot = readLiveOwnersFileSnapshot();
+  if (!snapshot) return;
+  const now = Date.now();
+  for (const [id, rec] of Object.entries(snapshot.owners)) {
+    if (now - rec.createdAtMs <= LIVE_OWNER_TTL_MS) liveSessionOwners.set(id, rec);
+  }
+}
+
+/** Hydrate the map from the cloud mirror (same cloud-first merge rule
+ * as the cookie claims). Returns true when the merge decision is
+ * final (a cloud record or a file record existed); false when neither
+ * existed, so the caller retries later instead of settling on empty
+ * during a Firestore outage. Never throws. */
+export async function hydrateLiveSessionOwnersFromCloud(): Promise<boolean> {
+  const mirror = liveOwnersMirror;
+  ensureLiveOwnersLoaded();
+  if (!mirror) return true;
+  const file = readLiveOwnersFileSnapshot();
+  let cloud: { updatedAtMs: number; data: LiveSessionOwnersSnapshot } | null = null;
+  try {
+    cloud = await mirror.load();
+  } catch {
+    cloud = null;
+  }
+  const now = Date.now();
+  const fresh = (owners: LiveSessionOwnersSnapshot): LiveSessionOwnersSnapshot => {
+    const out: LiveSessionOwnersSnapshot = {};
+    for (const [id, rec] of Object.entries(owners)) {
+      if (now - rec.createdAtMs <= LIVE_OWNER_TTL_MS) out[id] = rec;
+    }
+    return out;
+  };
+  if (cloud && (!file || cloud.updatedAtMs >= file.mtimeMs)) {
+    const owners = fresh(cloud.data);
+    liveSessionOwners.clear();
+    for (const [id, rec] of Object.entries(owners)) liveSessionOwners.set(id, rec);
+    writeLiveOwnersFile(owners);
+    return true;
+  }
+  if (file) {
+    const owners = fresh(file.owners);
+    liveSessionOwners.clear();
+    for (const [id, rec] of Object.entries(owners)) liveSessionOwners.set(id, rec);
+    try {
+      await mirror.save(owners, file.mtimeMs);
+    } catch {
+      /* adopt on the next hydrate — the file still holds it */
+    }
+    return true;
+  }
+  return false;
+}
+
+/** Make sure the map has been hydrated from the cloud (once per
+ * process once the merge settles, shared in-flight promise; an
+ * unsettled attempt retries at most once a minute). Awaited at boot
+ * (before listen) and lazily by the live routes / WS upgrade, so a
+ * restart re-binds the surviving tabs before any gate decision.
+ * No-op when there is no mirror. */
+export async function ensureLiveSessionOwnersReady(): Promise<void> {
+  if (liveOwnersHydrated || !liveOwnersMirror) return;
+  if (liveOwnersHydratePromise) {
+    await liveOwnersHydratePromise;
+    return;
+  }
+  if (Date.now() - liveOwnersLastHydrateAttemptMs < LIVE_OWNERS_HYDRATE_RETRY_MS) return;
+  liveOwnersLastHydrateAttemptMs = Date.now();
+  liveOwnersHydratePromise = hydrateLiveSessionOwnersFromCloud()
+    .catch(() => false)
+    .then((settled) => {
+      if (settled) liveOwnersHydrated = true;
+    });
+  await liveOwnersHydratePromise;
+  liveOwnersHydratePromise = null;
+}
+
+/** Re-adopt surviving worker sessions after a (re)start: probe every
+ * recorded session against the worker concurrently and drop the ones
+ * the worker answers session-gone for. 'alive' and 'unknown' (worker
+ * asleep / transient failure) records are KEPT — a transient failure
+ * must never orphan a live tab. Best-effort: never throws. Runs in the
+ * background after boot (the map is already hydrated by then, so the
+ * gates work immediately; this only frees cap slots held by dead
+ * sessions). Returns how many records were kept vs dropped. */
+export async function readoptLiveSessions(): Promise<{ kept: number; dropped: number }> {
+  ensureLiveOwnersLoaded();
+  const ids = [...liveSessionOwners.keys()];
+  if (ids.length === 0) return { kept: 0, dropped: 0 };
+  const probes = await Promise.all(
+    ids.map(async (id) => ({ id, probe: await probeLiveSession(id) })),
+  );
+  let dropped = 0;
+  for (const { id, probe } of probes) {
+    if (probe !== 'gone') continue;
+    liveSessionOwners.delete(id);
+    dropped++;
+  }
+  if (dropped > 0) saveLiveSessionOwners();
+  return { kept: ids.length - dropped, dropped };
+}
+
+function pruneLiveSessionOwners(now = Date.now()): void {
+  ensureLiveOwnersLoaded();
+  let deleted = 0;
+  for (const [id, rec] of liveSessionOwners) {
+    if (now - rec.createdAtMs > LIVE_OWNER_TTL_MS) {
+      liveSessionOwners.delete(id);
+      deleted++;
+    }
+  }
+  if (deleted > 0) saveLiveSessionOwners();
 }
 
 /** The owner of a live session, or undefined when the session predates
@@ -561,12 +804,37 @@ export function canAccessLiveSession(sessionId: string, ownerKey: string): boole
 
 /** Test hooks (S18): seed / reset the live-session owner map.
  * `createdAtMs` is test-only (R3 S03-L7: seed an aged record to prove
- * a live probe refreshes it instead of letting it expire). */
+ * a live probe refreshes it instead of letting it expire). Seeding
+ * persists through the file + cloud write-through, like a real start;
+ * resetting clears the map AND removes the persisted file, so a
+ * simulated redeploy starts from the cloud record alone. */
 export function setLiveSessionOwnerForTests(sessionId: string, owner: string, createdAtMs?: number): void {
+  ensureLiveOwnersLoaded();
   liveSessionOwners.set(sessionId, { owner, createdAtMs: createdAtMs ?? Date.now() });
+  saveLiveSessionOwners();
 }
 export function resetLiveSessionOwnersForTests(): void {
   liveSessionOwners.clear();
+  liveOwnersLoaded = false;
+  liveOwnersHydrated = false;
+  liveOwnersHydratePromise = null;
+  liveOwnersLastHydrateAttemptMs = 0;
+  pendingLiveOwnersCloudSave = null;
+  try {
+    fs.unlinkSync(liveSessionOwnersFilePath());
+  } catch {
+    /* no file yet — nothing to remove */
+  }
+}
+/** Test-only: drop the in-memory map WITHOUT touching the persisted
+ * file or cloud — the simulated-restart half of a redeploy (the file
+ * is wiped separately by the test, like Render wipes data/). */
+export function dropLiveSessionOwnersCacheForTests(): void {
+  liveSessionOwners.clear();
+  liveOwnersLoaded = false;
+  liveOwnersHydrated = false;
+  liveOwnersHydratePromise = null;
+  liveOwnersLastHydrateAttemptMs = 0;
 }
 
 /** S03-M1 (R2): the cap probe must never delete a live record on a
@@ -588,7 +856,9 @@ async function probeLiveSession(sessionId: string): Promise<LiveSessionProbe> {
   // so assume it is — dropping the record would silently lift the cap.
   if (!getWorkerConfig()) return 'alive';
   try {
-    await getLiveSessionStatus(sessionId);
+    // R4 S03-L6: a 5 s probe is enough to distinguish "alive" from
+    // "gone"; anything slower reads 'unknown' and keeps the record.
+    await getLiveSessionStatus(sessionId, 5000);
     return 'alive';
   } catch (err: unknown) {
     return isWorkerSessionGoneError(err) ? 'gone' : 'unknown';
@@ -620,18 +890,31 @@ async function liveSessionCountFor(owner: string): Promise<number> {
     .filter(([, rec]) => rec.owner === owner)
     .sort((a, b) => a[1].createdAtMs - b[1].createdAtMs);
   let count = owned.length;
-  for (const [id, rec] of owned) {
-    const probe = await probeLiveSession(id);
+  // R4 S03-L6: probe owned sessions CONCURRENTLY — the old sequential
+  // loop cost 15 s per session after the 90 s wake wait, so tab-open
+  // could take minutes on a cold worker. One slow probe still reads
+  // 'unknown' (5 s) and keeps its record; only a session-gone 404
+  // drops one.
+  const probes = await Promise.all(
+    owned.map(async ([id]) => ({ id, probe: await probeLiveSession(id) })),
+  );
+  let dropped = 0;
+  for (const { id, probe } of probes) {
     // R3 S03-L7: prune on last-seen-alive, not on creation — a probe
     // that finds the session alive refreshes the record, so a
     // still-alive session can never strand its owner by outliving
     // the 60-min-from-creation clock (e.g. clock skew or a worker-side
     // lifetime change). Only a session-gone 404 drops a record.
-    if (probe === 'alive') rec.createdAtMs = Date.now();
+    if (probe === 'alive') {
+      const rec = liveSessionOwners.get(id);
+      if (rec) rec.createdAtMs = Date.now();
+    }
     if (probe !== 'gone') continue;
     liveSessionOwners.delete(id);
     count--;
+    dropped++;
   }
+  if (dropped > 0) saveLiveSessionOwners();
   return count;
 }
 
@@ -686,6 +969,12 @@ export async function startLiveSession(
   const id = strField(body, 'sessionId') || strField(body, 'id') || '';
   if (!id) throw new Error('Browser worker did not return a live session id.');
   liveSessionOwners.set(id, { owner, createdAtMs: Date.now() });
+  // R4 S03-M5: persist the owner record (file + durable home) so a
+  // site restart re-adopts this tab instead of orphaning it. The
+  // cloud write is awaited (bounded) — the tab id is not returned
+  // until its ownership is durable.
+  saveLiveSessionOwners();
+  await flushLiveSessionOwnersToCloud();
   return { id, url: strField(body, 'url') || url, width: numField(body, 'width'), height: numField(body, 'height'), paused: isRecord(body) ? Boolean(body.paused) : false };
 }
 
@@ -758,7 +1047,9 @@ export async function closeLiveSession(sessionId: string): Promise<boolean> {
     // S18-H8: the owner record goes away with the session either way —
     // a failed close (session already dead on the worker) must not
     // leave a stale record holding the pairing's tab cap hostage.
-    liveSessionOwners.delete(sessionId);
+    // R4 S03-M5: persist the removal, so a restart does not resurrect
+    // a closed tab's record from the durable home.
+    if (liveSessionOwners.delete(sessionId)) saveLiveSessionOwners();
   }
   return true;
 }
@@ -1175,12 +1466,13 @@ export async function decideLivePermission(
 
 /** GET /api/live/:id — one session's worker status (id + url). Used to
  * verify an adopted popup really exists before registering it. Throws
- * a 404 (isWorkerSessionGoneError) when the session is gone. */
-export async function getLiveSessionStatus(sessionId: string): Promise<{ id: string; url?: string }> {
+ * a 404 (isWorkerSessionGoneError) when the session is gone. The
+ * timeout is 15 s by default; cap probes pass 5 s (R4 S03-L6). */
+export async function getLiveSessionStatus(sessionId: string, timeoutMs = 15000): Promise<{ id: string; url?: string }> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('getLiveSessionStatus needs a session id.');
-  const body = await workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}`, {}, 15000);
+  const body = await workerFetch(cfg, cfg.primaryUrl, `/api/live/${encodeURIComponent(sessionId)}`, {}, timeoutMs);
   return { id: strField(body, 'sessionId') || sessionId, url: strField(body, 'url') };
 }
 
@@ -1232,6 +1524,9 @@ export async function adoptLiveSession(
   }
   const status = await getLiveSessionStatus(sessionId);
   liveSessionOwners.set(sessionId, { owner, createdAtMs: Date.now() });
+  // R4 S03-M5: persist the adopted owner record (see startLiveSession).
+  saveLiveSessionOwners();
+  await flushLiveSessionOwnersToCloud();
   return { id: status.id, url: status.url };
 }
 
@@ -1289,36 +1584,52 @@ export interface GoogleCookiesStatus {
 //   * any other pairing gets 403 with an honest message;
 //   * deleting the store releases the claim, so the next importer owns it.
 //
-// R3 S03-H1/M1/L6 — the R2 claim was one in-memory variable shared by
-// BOTH stores, so a Render sleep/wake or redeploy reset it to
-// "unclaimed" while the worker still held the owner's cookies, and a
-// non-owner could then import-replace + lock the owner out; deleting
-// the (possibly empty) site store released the Google claim too; and
-// two concurrent first imports could both pass the gate. The claim is
-// now PER STORE (google / site) and PERSISTED to
-// data/cookie-store-owners.json (atomic tmp-file + rename, same shape
-// as data/session-owners.json), loaded lazily on first use — so a
-// restart reloads the claim from disk instead of resetting to
-// "unclaimed". The in-memory copy is only a cache of that file.
+// R4 S03-H1/H2 — the R3 claim was persisted to
+// data/cookie-store-owners.json, but data/ is ephemeral on Render
+// (gitignored, no persistent disk in render.yaml): every redeploy
+// wiped the claim while the worker still held the owner's cookies, so
+// the owner's next import 403'd and the only recovery (delete first)
+// destroyed the only copy of the cookies. The claim is now DURABLE:
+// one Firestore document (nexus_users/{uid}/serverState/
+// cookie-store-owners — see durableRegistries.ts) is the home, and
+// the data/ file is the offline fallback / local mirror. On boot (and
+// lazily on first cookie-route touch) the cloud record is loaded and
+// wins over a stale file; a file that is strictly newer (it holds a
+// write the cloud has not seen yet) is pushed UP to the cloud at once.
+// When Firestore is unconfigured the file behaviour is exactly as
+// before. The in-memory copy is only a cache of whichever source won.
 //
-// MIGRATION RULE (R3): a store that already holds cookies but has no
-// persisted claim (imported before this change, or imported while the
-// claim was in-memory-only and then lost to a restart) is sealed as
-// owned-by-'unknown' the first time any cookie route touches it (see
-// sealCookieStoreIfOccupied): no non-legacy pairing may read, import
-// into, or delete it — the next importer can NOT steal a store that
-// already holds another pairing's cookies. Only legacy (the owner's
-// original browser) may still use it, and a legacy import reclaims it
-// as legacy-owned while a legacy delete releases it. A store with no
-// cookies and no claim is genuinely unclaimed: the first importer
-// claims it, as before. The probe that seals the store is best-effort
-// — if the worker is down / unconfigured / has no cookie endpoint yet
-// (deploy pending), the store stays unclaimed and the route fails
-// later with its usual error, never with a false 403.
+// MIGRATION RULE (R3, still true for genuinely pre-fix stores): a
+// store that already holds cookies but has no recorded claim
+// (imported before ownership tracking existed) is sealed as
+// owned-by-'unknown' the first time a POST/DELETE touches it (see
+// sealCookieStoreIfOccupied — a plain status GET never seals, R4
+// S03-M3): no pairing may read, import into, or delete it. An OWNER
+// pairing may reclaim an unknown-sealed store by importing into it
+// (R4: the owner pairing is authenticated by the server token at pair
+// time, so reclaim is no weaker than the owner delete that was already
+// allowed — and the claim is durable now, so this is a rare backstop,
+// not the routine post-deploy path). A store with no cookies and no
+// claim is genuinely unclaimed: the first importer claims it, as
+// before. The probe that seals the store is best-effort — if the
+// worker is down / unconfigured / has no cookie endpoint yet (deploy
+// pending), the store stays unclaimed and the route fails later with
+// its usual error, never with a false 403.
+// REMOVED (R4 S03-M4): the "legacy reclaims an unknown-sealed store"
+// path was dead code through the HTTP routes — forbidNonLegacyCookie-
+// Store 403s every cookie-less caller before the handler body, so no
+// request ever reached the claim functions with ownerKey 'legacy',
+// and making it reachable (a cookie-less caller presenting the server
+// token) would reopen the R3 S01 C-1 hole (dropping the pairing cookie
+// to bypass owner gates). The real recovery is now: the owner's
+// pairing reclaims by re-importing (above), or deletes then re-imports
+// — safe now that the claim is durable and the UI warns to keep the
+// cookies.txt export before any delete. 'legacy' is therefore just
+// another owner key here: it matches only a store recorded as owned
+// by 'legacy' (pre-R4 legacy-owned stores keep working via equality).
 // LIMITATION (documented, not fixable site-side): the store is one
 // global bucket, so a non-owner pairing CAN claim an empty store first
-// and its import then replaces whatever the owner stored; legacy can
-// always read/delete but cannot tell whose cookies they are. The real
+// and its import then replaces whatever the owner stored. The real
 // fix is per-pairing worker stores.
 export type CookieStoreKind = 'google' | 'site';
 
@@ -1332,7 +1643,7 @@ interface CookieStoreClaim {
   claimedAt: number;
 }
 
-type CookieStoreClaims = Record<CookieStoreKind, CookieStoreClaim | null>;
+export type CookieStoreClaims = Record<CookieStoreKind, CookieStoreClaim | null>;
 
 let cookieStoreOwnersFileOverride: string | null = null;
 /** Test-only override for the claims file (same pattern as
@@ -1340,6 +1651,9 @@ let cookieStoreOwnersFileOverride: string | null = null;
 export function setCookieStoreOwnersFileForTests(filePath: string | null): void {
   cookieStoreOwnersFileOverride = filePath;
   cookieStoreClaimsCache = null;
+  cookieClaimsHydrated = false;
+  cookieClaimsHydratePromise = null;
+  cookieClaimsLastHydrateAttemptMs = 0;
 }
 
 function cookieStoreOwnersFilePath(): string {
@@ -1349,11 +1663,44 @@ function cookieStoreOwnersFilePath(): string {
 
 let cookieStoreClaimsCache: CookieStoreClaims | null = null;
 
-function loadCookieStoreClaims(): CookieStoreClaims {
-  if (cookieStoreClaimsCache) return cookieStoreClaimsCache;
-  const claims: CookieStoreClaims = { google: null, site: null };
+// --- Durable home (R4 S03-H1/H2): Firestore mirror + hydrate. -------
+// `undefined` = no mirror installed yet (boot has not run / tests that
+// never set one) — file-only. `null` = explicitly no cloud (Firestore
+// unconfigured) — file-only. A set mirror is the durable home.
+let cookieClaimsMirror: CloudMirror<CookieStoreClaims> | null | undefined = undefined;
+let cookieClaimsHydrated = false;
+let cookieClaimsHydratePromise: Promise<void> | null = null;
+let cookieClaimsLastHydrateAttemptMs = 0;
+let pendingCookieClaimsCloudSave: Promise<void> | null = null;
+const COOKIE_CLAIMS_HYDRATE_RETRY_MS = 60_000;
+
+/** Install the cloud mirror (production: initDurableRegistries at
+ * boot; tests: an in-memory fake). Pass null for explicit no-cloud. */
+export function setCookieStoreOwnersMirror(mirror: CloudMirror<CookieStoreClaims> | null): void {
+  cookieClaimsMirror = mirror;
+  cookieClaimsHydrated = false;
+  cookieClaimsHydratePromise = null;
+  cookieClaimsLastHydrateAttemptMs = 0;
+}
+/** Test-only alias with the ForTests naming used by the other setters. */
+export function setCookieStoreOwnersMirrorForTests(mirror: CloudMirror<CookieStoreClaims> | null): void {
+  setCookieStoreOwnersMirror(mirror);
+}
+
+/** Parse the claims file (no cache): the snapshot plus its mtime, or
+ * null when there is no file / it is unreadable. The mtime is the
+ * file's write time for the hydrate merge rule. */
+function readCookieClaimsFileSnapshot(): { claims: CookieStoreClaims; mtimeMs: number } | null {
+  const file = cookieStoreOwnersFilePath();
   try {
-    const parsed: unknown = JSON.parse(fs.readFileSync(cookieStoreOwnersFilePath(), 'utf-8'));
+    const parsed: unknown = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    let mtimeMs = 0;
+    try {
+      mtimeMs = fs.statSync(file).mtimeMs;
+    } catch {
+      /* keep 0 */
+    }
+    const claims: CookieStoreClaims = { google: null, site: null };
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       for (const store of ['google', 'site'] as const) {
         const rec = (parsed as Record<string, unknown>)[store];
@@ -1367,20 +1714,123 @@ function loadCookieStoreClaims(): CookieStoreClaims {
         }
       }
     }
+    return { claims, mtimeMs };
   } catch {
-    /* no file yet / corrupt — both stores unclaimed */
+    return null;
   }
-  cookieStoreClaimsCache = claims;
-  return claims;
 }
 
-function saveCookieStoreClaims(): void {
-  const snapshot = cookieStoreClaimsCache || { google: null, site: null };
+/** Hydrate the claims from the cloud mirror (merge rule: the cloud
+ * record wins when it is at least as new as the file; a strictly
+ * newer file is pushed UP to the cloud at once — a stale file never
+ * silently overrides a Firestore record). No mirror / no record on
+ * either side = file-only behaviour, unchanged. Returns true when the
+ * merge decision is final (a cloud record or a file record existed —
+ * the cache is authoritative); false when NEITHER existed, so the
+ * caller retries later instead of settling on "unclaimed" during a
+ * Firestore outage. Never throws. */
+export async function hydrateCookieStoreClaimsFromCloud(): Promise<boolean> {
+  const mirror = cookieClaimsMirror;
+  if (!mirror) {
+    loadCookieStoreClaims();
+    return true;
+  }
+  const file = readCookieClaimsFileSnapshot();
+  let cloud: { updatedAtMs: number; data: CookieStoreClaims } | null = null;
+  try {
+    cloud = await mirror.load();
+  } catch {
+    cloud = null;
+  }
+  if (cloud && (!file || cloud.updatedAtMs >= file.mtimeMs)) {
+    cookieStoreClaimsCache = cloud.data;
+    writeCookieStoreClaimsFile(cloud.data);
+    return true;
+  }
+  if (file) {
+    cookieStoreClaimsCache = file.claims;
+    try {
+      await mirror.save(file.claims, file.mtimeMs);
+    } catch {
+      /* adopt on the next hydrate — the file still holds it */
+    }
+    return true;
+  }
+  cookieStoreClaimsCache = { google: null, site: null };
+  return false;
+}
+
+/** Make sure the claims have been hydrated from the cloud (once per
+ * process once the merge settles, shared in-flight promise; an
+ * unsettled attempt retries at most once a minute). Called at the top
+ * of every cookie route and by the seal step — after a redeploy the
+ * first touch loads the Firestore record BEFORE any gate/seal
+ * decision, so the owner's store is never sealed unknown and never
+ * 403s. No-op when there is no mirror. */
+export async function ensureCookieStoreClaimsReady(): Promise<void> {
+  if (cookieClaimsHydrated || !cookieClaimsMirror) return;
+  if (cookieClaimsHydratePromise) {
+    await cookieClaimsHydratePromise;
+    return;
+  }
+  if (Date.now() - cookieClaimsLastHydrateAttemptMs < COOKIE_CLAIMS_HYDRATE_RETRY_MS) return;
+  cookieClaimsLastHydrateAttemptMs = Date.now();
+  cookieClaimsHydratePromise = hydrateCookieStoreClaimsFromCloud()
+    .catch(() => false)
+    .then((settled) => {
+      if (settled) cookieClaimsHydrated = true;
+    });
+  await cookieClaimsHydratePromise;
+  cookieClaimsHydratePromise = null;
+}
+
+/** Await the latest cloud write kicked off by a claim/release (the
+ * file already holds it synchronously). Races a 10 s timer so a hung
+ * Firestore can never stall a cookie route — the file is the fallback
+ * and the next hydrate adopts it up. */
+export async function flushCookieStoreClaimsToCloud(): Promise<void> {
+  const pending = pendingCookieClaimsCloudSave;
+  if (!pending) return;
+  await Promise.race([
+    pending.catch(() => undefined),
+    new Promise<void>((resolve) => setTimeout(() => resolve(), 10000)),
+  ]);
+}
+
+function loadCookieStoreClaims(): CookieStoreClaims {
+  if (cookieStoreClaimsCache) return cookieStoreClaimsCache;
+  const snapshot = readCookieClaimsFileSnapshot();
+  cookieStoreClaimsCache = snapshot ? snapshot.claims : { google: null, site: null };
+  return cookieStoreClaimsCache;
+}
+
+/** File write only (atomic tmp-file + rename) — used by the hydrate
+ * step when the cloud record wins, so syncing down never triggers a
+ * cloud write back. */
+function writeCookieStoreClaimsFile(snapshot: CookieStoreClaims): void {
   const file = cookieStoreOwnersFilePath();
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp-${String(process.pid)}`;
   fs.writeFileSync(tmp, JSON.stringify(snapshot, null, 2), 'utf-8');
   fs.renameSync(tmp, file);
+}
+
+function saveCookieStoreClaims(): void {
+  const snapshot = cookieStoreClaimsCache || { google: null, site: null };
+  writeCookieStoreClaimsFile(snapshot);
+  // NOTE: a write does NOT mark the merge done — a later hydrate
+  // still runs and merges by timestamp (this file's fresh mtime wins
+  // and is pushed up). Marking hydrated here would let a write made
+  // before the first ensure() seal off the cloud merge entirely.
+  // Write-through to the durable home (fire-and-forget — the file
+  // already holds it; routes await flushCookieStoreClaimsToCloud()
+  // before responding so the claim is durable before the user sees
+  // success). A failed cloud save resolves, never throws.
+  if (cookieClaimsMirror) {
+    pendingCookieClaimsCloudSave = cookieClaimsMirror
+      .save({ ...snapshot, google: snapshot.google ? { ...snapshot.google } : null, site: snapshot.site ? { ...snapshot.site } : null }, Date.now())
+      .catch(() => undefined);
+  }
 }
 
 /** The persisted owner of one store, or null when it is unclaimed.
@@ -1394,25 +1844,36 @@ export function getCookieStoreOwner(store: CookieStoreKind): string | null {
   }
 }
 
-/** True when this owner may touch ONE cookie store: legacy always;
- * the owning pairing always; anyone else only when importing into a
- * store nobody has claimed yet (the import then claims it — see
- * claimCookieStoreOwner). A non-legacy read/delete of an unclaimed
- * store is refused: it may still hold the owner's pre-fix cookies.
- * A store sealed as 'unknown' admits nobody but legacy. */
+/** True when this owner may touch ONE cookie store: the owning
+ * pairing always; an OWNER pairing may also touch a store sealed as
+ * 'unknown' (reclaim — see claimCookieStoreOwner); anyone else only
+ * when importing into a store nobody has claimed yet (the import then
+ * claims it — see claimCookieStoreOwner). A non-legacy read/delete of
+ * an unclaimed store is refused: it may still hold the owner's pre-fix
+ * cookies. A store sealed as 'unknown' admits nobody but an owner
+ * pairing. R4: the old blanket `ownerKey === 'legacy'` pass is gone —
+ * no HTTP request ever reaches this function with 'legacy' (the cookie
+ * routes 403 cookie-less callers first), so it was dead code that
+ * promised route behaviour the routes never offered; 'legacy' now
+ * matches only a store recorded as owned by 'legacy', like any other
+ * owner key. */
 export function canAccessCookieStore(store: CookieStoreKind, ownerKey: string, opts?: { forImport?: boolean }): boolean {
-  if (ownerKey === 'legacy') return true;
   const owner = getCookieStoreOwner(store);
   if (owner === null) return opts?.forImport === true;
-  return owner === ownerKey;
+  if (owner === ownerKey) return true;
+  if (owner === UNKNOWN_COOKIE_STORE_OWNER) return isOwnerPairing(ownerKey);
+  return false;
 }
 
 /** Record the first importer as the store's owner. No-op when the
- * store is already claimed by a real pairing. A legacy import
- * reclaims a store sealed as 'unknown' (the owner's own browser
- * proving prior ownership — see the migration rule); legacy never
- * overwrites a real pairing's claim. Call only after a successful
- * import (or before it, via tryClaimCookieStoreOwner — see L6). */
+ * store is already claimed by a real pairing. An OWNER pairing's
+ * import reclaims a store sealed as 'unknown' (R4 S03-H1 backstop:
+ * the owner's own browser re-importing after a site update, instead
+ * of having to delete first; the owner pairing is authenticated by
+ * the server token at pair time, so reclaim is no weaker than the
+ * owner delete that was already allowed). A non-owner pairing never
+ * overwrites a claim. Call only after a successful import (or before
+ * it, via tryClaimCookieStoreOwner — see L6). */
 export function claimCookieStoreOwner(store: CookieStoreKind, ownerKey: string): void {
   const claims = loadCookieStoreClaims();
   const current = claims[store]?.owner ?? null;
@@ -1421,8 +1882,8 @@ export function claimCookieStoreOwner(store: CookieStoreKind, ownerKey: string):
     saveCookieStoreClaims();
     return;
   }
-  if (ownerKey === 'legacy' && current === UNKNOWN_COOKIE_STORE_OWNER) {
-    claims[store] = { owner: 'legacy', claimedAt: Date.now() };
+  if (current === UNKNOWN_COOKIE_STORE_OWNER && isOwnerPairing(ownerKey)) {
+    claims[store] = { owner: ownerKey, claimedAt: Date.now() };
     saveCookieStoreClaims();
   }
 }
@@ -1431,10 +1892,11 @@ export function claimCookieStoreOwner(store: CookieStoreKind, ownerKey: string):
  * S03-L6): first claim wins, persisted at once, so two concurrent
  * first imports cannot both pass the gate and then disagree about
  * whose cookies survived. Returns true when the caller now owns the
- * store (it was unclaimed, already theirs, or — for legacy — sealed
- * as unknown); false when another pairing owns it — the caller must
- * 403 WITHOUT importing. The caller releases the claim again (see
- * releaseCookieStoreOwner) when the import it claimed for fails. */
+ * store (it was unclaimed, already theirs, or — for an OWNER pairing
+ * — sealed as unknown, which the owner reclaims); false when another
+ * pairing owns it — the caller must 403 WITHOUT importing. The caller
+ * releases the claim again (see releaseCookieStoreOwner) when the
+ * import it claimed for fails. */
 export function tryClaimCookieStoreOwner(store: CookieStoreKind, ownerKey: string): boolean {
   const claims = loadCookieStoreClaims();
   const current = claims[store]?.owner ?? null;
@@ -1444,8 +1906,8 @@ export function tryClaimCookieStoreOwner(store: CookieStoreKind, ownerKey: strin
     return true;
   }
   if (current === ownerKey) return true;
-  if (ownerKey === 'legacy' && current === UNKNOWN_COOKIE_STORE_OWNER) {
-    claims[store] = { owner: 'legacy', claimedAt: Date.now() };
+  if (current === UNKNOWN_COOKIE_STORE_OWNER && isOwnerPairing(ownerKey)) {
+    claims[store] = { owner: ownerKey, claimedAt: Date.now() };
     saveCookieStoreClaims();
     return true;
   }
@@ -1470,12 +1932,18 @@ export function releaseCookieStoreOwner(store: CookieStoreKind): void {
  * store with no cookies stays genuinely unclaimed. Best-effort: any
  * worker failure (unconfigured, sleeping, no cookie endpoint yet)
  * leaves the store unclaimed — the route fails later with its usual
- * error, never with a false 403. Callers pass the store's own status
- * fetcher so this stays testable without a live worker. */
+ * error, never with a false 403. R4: the cloud record is loaded first
+ * (ensureCookieStoreClaimsReady) so a post-redeploy seal can never
+ * fire on a store whose claim survived in Firestore; and the seal
+ * runs ONLY on POST/DELETE (never on a status GET — R4 S03-M3 — so
+ * merely opening the cookie panel cannot seal a store out from under
+ * its first importer). Callers pass the store's own status fetcher so
+ * this stays testable without a live worker. */
 export async function sealCookieStoreIfOccupied(
   store: CookieStoreKind,
   getStatus: () => Promise<{ stored: boolean }>,
 ): Promise<void> {
+  await ensureCookieStoreClaimsReady();
   if (getCookieStoreOwner(store) !== null) return;
   let stored = false;
   try {
@@ -1495,12 +1963,19 @@ export async function sealCookieStoreIfOccupied(
  * file, so tests start from a genuinely unclaimed store. To simulate
  * a server restart instead (claim must survive), use
  * dropCookieStoreOwnersCacheForTests: it clears the cache only, and
- * the next read reloads the claim from disk. */
+ * the next read reloads the claim from disk — and resets the cloud
+ * hydrate flag, so the next ensure() re-runs the cloud-first merge
+ * exactly as a fresh process would. Both resets also drop any pending
+ * cloud save. */
 export function getCookieStoreOwnerForTests(store: CookieStoreKind): string | null {
   return getCookieStoreOwner(store);
 }
 export function resetCookieStoreOwnersForTests(): void {
   cookieStoreClaimsCache = null;
+  cookieClaimsHydrated = false;
+  cookieClaimsHydratePromise = null;
+  cookieClaimsLastHydrateAttemptMs = 0;
+  pendingCookieClaimsCloudSave = null;
   try {
     fs.unlinkSync(cookieStoreOwnersFilePath());
   } catch {
@@ -1509,6 +1984,9 @@ export function resetCookieStoreOwnersForTests(): void {
 }
 export function dropCookieStoreOwnersCacheForTests(): void {
   cookieStoreClaimsCache = null;
+  cookieClaimsHydrated = false;
+  cookieClaimsHydratePromise = null;
+  cookieClaimsLastHydrateAttemptMs = 0;
 }
 
 /** All-sites import uses the same status shape (counts/domains only,

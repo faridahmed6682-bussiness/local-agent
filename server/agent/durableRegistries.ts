@@ -1,0 +1,219 @@
+// Durable registries — Round 4 final audit, slice 03 (S03 H1/H2).
+//
+// The three registries that decide who owns what — the cookie-store
+// claims, the session-owners registry and the pairing registry — plus
+// the live-session owner map (S03 M5) all lived in ephemeral data/
+// (gitignored, no persistent disk in render.yaml), so every Render
+// redeploy wiped them together: the owner's own cookie import then
+// 403'd, the owner pairing itself was unrecorded, and every live tab
+// was orphaned. This module moves all four to Firestore (durable)
+// with the data/ file kept as the offline fallback / local mirror:
+//
+//   nexus_users/{uid}/server-state/{cookie-store-owners,
+//     session-owners, pairings, live-session-owners}
+//
+// One document per registry: { updatedAtMs, schemaVersion: 1, data }.
+// The doc path follows the existing convention (deployService.ts uses
+// nexus_users/{uid}/deployServices/{key}; perChatMemory.ts uses
+// nexus_users/{uid}/conversations/{id}/chatMemory/memory) and the
+// nexus_users/{uid} doc itself is never written. getFirestoreDb() /
+// getCloudUid() (durableMemory.ts) gate everything: when Firestore is
+// unconfigured (local dev, no service-account JSON / uid) the factory
+// returns null and every registry keeps exactly its file behaviour
+// from before — no cloud, no error, no behaviour change.
+//
+// Wiring: initDurableRegistries() is awaited once at server boot,
+// before listen() — it installs the Firestore mirror on each registry
+// and hydrates each one (cloud-first merge, see cloudMirror.ts). It
+// never throws and never blocks boot for long (15 s overall race):
+// a hung/unreachable Firestore degrades to file-only for this boot,
+// and the cookie routes re-try the hydrate lazily on first touch.
+// Live-session re-adoption (S03 M5) runs separately after listen()
+// — see readoptLiveSessions() in browserWorker.ts.
+import { getCloudUid, getFirestoreDb } from './durableMemory.ts';
+import type { CloudMirror } from './cloudMirror.ts';
+import {
+  hydrateCookieStoreClaimsFromCloud,
+  hydrateLiveSessionOwnersFromCloud,
+  setCookieStoreOwnersMirror,
+  setLiveSessionOwnersMirror,
+  type CookieStoreClaims,
+  type LiveSessionOwnersSnapshot,
+} from './browserWorker.ts';
+import {
+  hydrateSessionOwnersFromCloud,
+  setSessionOwnersMirror,
+  type SessionOwnersSnapshot,
+} from './sessionOwnership.ts';
+import {
+  hydratePairingRegistryFromCloud,
+  setPairingRegistryMirror,
+  type PairingRegistrySnapshot,
+} from './pairingRegistry.ts';
+
+export const SERVER_STATE_COLLECTION = 'serverState';
+export const COOKIE_STORE_OWNERS_DOC = 'cookie-store-owners';
+export const SESSION_OWNERS_DOC = 'session-owners';
+export const PAIRING_REGISTRY_DOC = 'pairings';
+export const LIVE_SESSION_OWNERS_DOC = 'live-session-owners';
+
+const SCHEMA_VERSION = 1;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Strict shape check for one claim record ({ owner: string,
+ * claimedAt: number }) — anything else is not a record. */
+function toClaimRecord(value: unknown): { owner: string; claimedAt: number } | null {
+  if (!isRecord(value) || typeof value.owner !== 'string' || !value.owner) return null;
+  return {
+    owner: value.owner,
+    claimedAt: typeof value.claimedAt === 'number' && Number.isFinite(value.claimedAt) ? value.claimedAt : 0,
+  };
+}
+
+/** Validate a stored cookie-store claims payload, or null when the
+ * shape is wrong (a corrupt cloud doc reads as "no record" — the
+ * file fallback stands, and the next save overwrites the bad doc). */
+export function validateCookieStoreClaims(value: unknown): CookieStoreClaims | null {
+  if (!isRecord(value)) return null;
+  const google = 'google' in value ? toClaimRecord(value.google) : null;
+  const site = 'site' in value ? toClaimRecord(value.site) : null;
+  // A present-but-malformed store entry invalidates the doc: silently
+  // dropping it would un-claim a store the file still thinks is owned.
+  if ('google' in value && value.google !== null && google === null) return null;
+  if ('site' in value && value.site !== null && site === null) return null;
+  return { google, site };
+}
+
+/** Validate a stored session-owners payload ({ [sessionId]: { owner,
+ * createdAt } }), or null on a wrong shape. */
+export function validateSessionOwners(value: unknown): SessionOwnersSnapshot | null {
+  if (!isRecord(value)) return null;
+  const out: SessionOwnersSnapshot = {};
+  for (const [id, rec] of Object.entries(value)) {
+    if (!isRecord(rec) || typeof rec.owner !== 'string' || !rec.owner) return null;
+    out[id] = {
+      owner: rec.owner,
+      createdAt: typeof rec.createdAt === 'number' && Number.isFinite(rec.createdAt) ? rec.createdAt : 0,
+    };
+  }
+  return out;
+}
+
+/** Validate a stored pairing-registry payload, or null on a wrong
+ * shape. */
+export function validatePairingRegistry(value: unknown): PairingRegistrySnapshot | null {
+  if (!isRecord(value)) return null;
+  const out: PairingRegistrySnapshot = {};
+  for (const [id, rec] of Object.entries(value)) {
+    if (!isRecord(rec) || typeof rec.createdAt !== 'number') return null;
+    const entry: PairingRegistrySnapshot[string] = {
+      createdAt: rec.createdAt,
+      lastSeenAt: typeof rec.lastSeenAt === 'number' ? rec.lastSeenAt : rec.createdAt,
+    };
+    if (typeof rec.revokedAt === 'number') entry.revokedAt = rec.revokedAt;
+    if (rec.isOwner === true) entry.isOwner = true;
+    out[id] = entry;
+  }
+  return out;
+}
+
+/** Validate a stored live-session-owners payload ({ [sessionId]:
+ * { owner, createdAtMs } }), or null on a wrong shape. */
+export function validateLiveSessionOwners(value: unknown): LiveSessionOwnersSnapshot | null {
+  if (!isRecord(value)) return null;
+  const out: LiveSessionOwnersSnapshot = {};
+  for (const [id, rec] of Object.entries(value)) {
+    if (!isRecord(rec) || typeof rec.owner !== 'string' || !rec.owner) return null;
+    out[id] = {
+      owner: rec.owner,
+      createdAtMs: typeof rec.createdAtMs === 'number' && Number.isFinite(rec.createdAtMs) ? rec.createdAtMs : 0,
+    };
+  }
+  return out;
+}
+
+/**
+ * A Firestore-backed mirror for one registry document, or null when
+ * the cloud is unavailable (no service-account JSON / uid, or the
+ * Admin SDK failed to init) — the caller then stays file-only.
+ * Reads/writes never throw: load returns null and save resolves on
+ * any failure, so a Firestore outage degrades to the file fallback
+ * instead of failing the request that triggered the write.
+ */
+export function firestoreMirror<T>(
+  docId: string,
+  validate: (value: unknown) => T | null,
+): CloudMirror<T> | null {
+  const db = getFirestoreDb();
+  const uid = getCloudUid();
+  if (!db || !uid) return null;
+  const ref = db.collection('nexus_users').doc(uid).collection(SERVER_STATE_COLLECTION).doc(docId);
+  return {
+    async load(): Promise<{ updatedAtMs: number; data: T } | null> {
+      try {
+        const snap = await ref.get();
+        if (!snap.exists) return null;
+        const raw = snap.data() ?? {};
+        if (!isRecord(raw)) return null;
+        const updatedAtMs = typeof raw.updatedAtMs === 'number' && Number.isFinite(raw.updatedAtMs)
+          ? raw.updatedAtMs
+          : 0;
+        const data = validate(raw.data);
+        if (data === null) return null;
+        return { updatedAtMs, data };
+      } catch {
+        return null;
+      }
+    },
+    async save(data: T, updatedAtMs: number): Promise<void> {
+      try {
+        await ref.set({ updatedAtMs, schemaVersion: SCHEMA_VERSION, data }, { merge: false });
+      } catch {
+        // Best-effort: the file still holds the snapshot.
+      }
+    },
+  };
+}
+
+/** Install the Firestore mirrors on all four registries and hydrate
+ * each one (cloud-first merge). Best-effort and bounded: a hung
+ * Firestore read cannot block boot — the whole step races a 15 s
+ * timer and any failure leaves that registry file-only for this boot
+ * (the cookie routes retry lazily; live sessions retry on next touch).
+ * Never throws. Returns how many registries hydrated from a cloud
+ * record (0 when the cloud is unconfigured — the normal local-dev
+ * case). */
+export async function initDurableRegistries(): Promise<{ hydratedFromCloud: number }> {
+  const mirrors = {
+    cookieClaims: firestoreMirror(COOKIE_STORE_OWNERS_DOC, validateCookieStoreClaims),
+    sessionOwners: firestoreMirror(SESSION_OWNERS_DOC, validateSessionOwners),
+    pairings: firestoreMirror(PAIRING_REGISTRY_DOC, validatePairingRegistry),
+    liveSessions: firestoreMirror(LIVE_SESSION_OWNERS_DOC, validateLiveSessionOwners),
+  };
+  setCookieStoreOwnersMirror(mirrors.cookieClaims);
+  setSessionOwnersMirror(mirrors.sessionOwners);
+  setPairingRegistryMirror(mirrors.pairings);
+  setLiveSessionOwnersMirror(mirrors.liveSessions);
+
+  let hydratedFromCloud = 0;
+  const steps: Array<Promise<boolean>> = [
+    hydrateCookieStoreClaimsFromCloud(),
+    hydrateSessionOwnersFromCloud(),
+    hydratePairingRegistryFromCloud(),
+    hydrateLiveSessionOwnersFromCloud(),
+  ];
+  const results = await Promise.race([
+    Promise.allSettled(steps),
+    new Promise<[]>((resolve) => setTimeout(() => resolve([]), 15000)),
+  ]);
+  for (const r of results) {
+    if (r.status === 'fulfilled' && r.value) hydratedFromCloud++;
+  }
+  if (mirrors.cookieClaims || mirrors.sessionOwners || mirrors.pairings || mirrors.liveSessions) {
+    console.log(`[startup] Durable registries: ${String(hydratedFromCloud)}/4 hydrated from Firestore (0 = file-only / no cloud record yet).`);
+  }
+  return { hydratedFromCloud };
+}

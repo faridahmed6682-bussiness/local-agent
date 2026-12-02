@@ -18,17 +18,27 @@
 //   stored data is unclaimed: first use claims it.
 //
 // Live browser sessions are ephemeral — their owners live in the
-// process-local map in server/agent/browserWorker.ts (liveSessionOwners
-// + canAccessLiveSession), NOT here: the parallel map that used to live
-// in this file (recordLiveSessionOwner / checkLiveSessionAccess / …)
-// had zero callers and was removed in R2 (S03 L1) so a future fix cannot
-// be wired to the wrong registry. This module owns chat/project session
+// durable live-session map in server/agent/browserWorker.ts
+// (Firestore + data/live-session-owners.json, R4 S03-M5), NOT here:
+// the parallel map that used to live in this file
+// (recordLiveSessionOwner / checkLiveSessionAccess / …) had zero
+// callers and was removed in R2 (S03 L1) so a future fix cannot be
+// wired to the wrong registry. This module owns chat/project session
 // ownership only.
+//
+// R4 S03-H2: this registry itself is durable now too — one Firestore
+// document (nexus_users/{uid}/serverState/session-owners, see
+// durableRegistries.ts) is the home and data/session-owners.json is
+// the offline fallback / local mirror (cloud-first merge; a stale
+// file never overrides a Firestore record). Boot hydrates it before
+// listen(); saves write through to both. When Firestore is
+// unconfigured the file behaviour is exactly as before.
 
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { isOwnerPairing } from './pairingRegistry.ts';
+import type { CloudMirror } from './cloudMirror.ts';
 
 /** Owner key for browsers with no pairing cookie (pre-Feature-B pairings,
  * Bearer-only app clients). This is the owner's slot. */
@@ -84,12 +94,18 @@ interface OwnerRecord {
   createdAt: number;
 }
 
+/** The registry payload as stored in Firestore / the file. */
+export type SessionOwnersSnapshot = Record<string, OwnerRecord>;
+
 let ownersFileOverride: string | null = null;
 /** Test-only override for the registry file (same pattern as
  * setDeployServicesCloudHandleForTests). Production never sets it. */
 export function setSessionOwnersFileForTests(filePath: string | null): void {
   ownersFileOverride = filePath;
   ownersCache = null;
+  ownersHydrated = false;
+  ownersHydratePromise = null;
+  ownersLastHydrateAttemptMs = 0;
 }
 
 function ownersFilePath(): string {
@@ -97,6 +113,140 @@ function ownersFilePath(): string {
 }
 
 let ownersCache: Record<string, OwnerRecord> | null = null;
+
+// --- Durable home (R4 S03-H2): Firestore mirror + hydrate. ---------
+// Same tri-state as the cookie claims (see browserWorker.ts):
+// undefined = no mirror installed yet, null = explicit no-cloud.
+let ownersMirror: CloudMirror<SessionOwnersSnapshot> | null | undefined = undefined;
+let ownersHydrated = false;
+let ownersHydratePromise: Promise<void> | null = null;
+let ownersLastHydrateAttemptMs = 0;
+let pendingOwnersCloudSave: Promise<void> | null = null;
+const OWNERS_HYDRATE_RETRY_MS = 60_000;
+
+/** Install the cloud mirror (production: initDurableRegistries at
+ * boot; tests: an in-memory fake). Pass null for explicit no-cloud. */
+export function setSessionOwnersMirror(mirror: CloudMirror<SessionOwnersSnapshot> | null): void {
+  ownersMirror = mirror;
+  ownersHydrated = false;
+  ownersHydratePromise = null;
+  ownersLastHydrateAttemptMs = 0;
+}
+/** Test-only alias with the ForTests naming used by the other setters. */
+export function setSessionOwnersMirrorForTests(mirror: CloudMirror<SessionOwnersSnapshot> | null): void {
+  setSessionOwnersMirror(mirror);
+}
+
+/** Parse the registry file (no cache): the snapshot plus its mtime,
+ * or null when there is no file / it is unreadable. */
+function readOwnersFileSnapshot(): { owners: SessionOwnersSnapshot; mtimeMs: number } | null {
+  const file = ownersFilePath();
+  try {
+    const raw = fs.readFileSync(file, 'utf-8');
+    const parsed: unknown = JSON.parse(raw);
+    let mtimeMs = 0;
+    try {
+      mtimeMs = fs.statSync(file).mtimeMs;
+    } catch {
+      /* keep 0 */
+    }
+    const out: SessionOwnersSnapshot = {};
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (v && typeof v === 'object' && typeof (v as Record<string, unknown>).owner === 'string') {
+          out[k] = {
+            owner: (v as Record<string, unknown>).owner as string,
+            createdAt: typeof (v as Record<string, unknown>).createdAt === 'number'
+              ? (v as Record<string, unknown>).createdAt as number
+              : 0,
+          };
+        }
+      }
+    }
+    return { owners: out, mtimeMs };
+  } catch {
+    return null;
+  }
+}
+
+/** File write only (atomic tmp-file + rename). */
+function writeOwnersFile(snapshot: SessionOwnersSnapshot): void {
+  const file = ownersFilePath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp-${String(process.pid)}`;
+  fs.writeFileSync(tmp, JSON.stringify(snapshot, null, 2), 'utf-8');
+  fs.renameSync(tmp, file);
+}
+
+/** Hydrate the registry from the cloud mirror (merge rule: the cloud
+ * record wins when it is at least as new as the file; a strictly
+ * newer file is pushed UP to the cloud at once). Returns true when
+ * the merge decision is final; false when neither side had a record
+ * (retry later). Never throws. */
+export async function hydrateSessionOwnersFromCloud(): Promise<boolean> {
+  const mirror = ownersMirror;
+  if (!mirror) {
+    loadOwners();
+    return true;
+  }
+  const file = readOwnersFileSnapshot();
+  let cloud: { updatedAtMs: number; data: SessionOwnersSnapshot } | null = null;
+  try {
+    cloud = await mirror.load();
+  } catch {
+    cloud = null;
+  }
+  if (cloud && (!file || cloud.updatedAtMs >= file.mtimeMs)) {
+    ownersCache = cloud.data;
+    writeOwnersFile(cloud.data);
+    return true;
+  }
+  if (file) {
+    ownersCache = file.owners;
+    try {
+      await mirror.save(file.owners, file.mtimeMs);
+    } catch {
+      /* adopt on the next hydrate — the file still holds it */
+    }
+    return true;
+  }
+  ownersCache = {};
+  return false;
+}
+
+/** Make sure the registry has been hydrated from the cloud (once per
+ * process once the merge settles; an unsettled attempt retries at
+ * most once a minute). Awaited at boot before listen(); the sync
+ * accessors below serve from the cache after that. No-op when there
+ * is no mirror. */
+export async function ensureSessionOwnersReady(): Promise<void> {
+  if (ownersHydrated || !ownersMirror) return;
+  if (ownersHydratePromise) {
+    await ownersHydratePromise;
+    return;
+  }
+  if (Date.now() - ownersLastHydrateAttemptMs < OWNERS_HYDRATE_RETRY_MS) return;
+  ownersLastHydrateAttemptMs = Date.now();
+  ownersHydratePromise = hydrateSessionOwnersFromCloud()
+    .catch(() => false)
+    .then((settled) => {
+      if (settled) ownersHydrated = true;
+    });
+  await ownersHydratePromise;
+  ownersHydratePromise = null;
+}
+
+/** Await the latest cloud write kicked off by a claim/prune (the file
+ * already holds it synchronously). Races a 10 s timer so a hung
+ * Firestore can never stall a request. */
+export async function flushSessionOwnersToCloud(): Promise<void> {
+  const pending = pendingOwnersCloudSave;
+  if (!pending) return;
+  await Promise.race([
+    pending.catch(() => undefined),
+    new Promise<void>((resolve) => setTimeout(() => resolve(), 10000)),
+  ]);
+}
 
 /** R3 MEMORY L4: the registry had no cap, no TTL, and the whole file
  * was re-serialised on every claim — one record per session ever
@@ -176,46 +326,36 @@ export function pruneSessionOwners(maxRecords: number = maxRecordsOverride ?? SE
  * after a test override), then serve from the cache. */
 function loadOwners(): Record<string, OwnerRecord> {
   if (ownersCache) return ownersCache;
-  ownersCache = {};
-  try {
-    const raw = fs.readFileSync(ownersFilePath(), 'utf-8');
-    const parsed: unknown = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      const out: Record<string, OwnerRecord> = {};
-      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-        if (v && typeof v === 'object' && typeof (v as Record<string, unknown>).owner === 'string') {
-          out[k] = {
-            owner: (v as Record<string, unknown>).owner as string,
-            createdAt: typeof (v as Record<string, unknown>).createdAt === 'number'
-              ? (v as Record<string, unknown>).createdAt as number
-              : 0,
-          };
-        }
-      }
-      ownersCache = out;
-    }
-  } catch {
-    ownersCache = {};
-  }
+  const snapshot = readOwnersFileSnapshot();
+  ownersCache = snapshot ? snapshot.owners : {};
   return ownersCache;
 }
 
 // Serialised registry writes: two concurrent claims must never
 // interleave their read-modify-writes. Claims run on the same thread
 // (sync), so a plain write is atomic enough — tmp file + rename, the
-// same crash-safe shape as the async version.
+// same crash-safe shape as the async version. The write also goes
+// through to the durable home (fire-and-forget — the file already
+// holds it; callers that must be sure await
+// flushSessionOwnersToCloud()).
 function saveOwners(): void {
   const snapshot = ownersCache || {};
-  const file = ownersFilePath();
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp-${String(process.pid)}`;
-  fs.writeFileSync(tmp, JSON.stringify(snapshot, null, 2), 'utf-8');
-  fs.renameSync(tmp, file);
+  writeOwnersFile(snapshot);
+  if (ownersMirror) {
+    pendingOwnersCloudSave = ownersMirror
+      .save(JSON.parse(JSON.stringify(snapshot)) as SessionOwnersSnapshot, Date.now())
+      .catch(() => undefined);
+  }
 }
 
-/** Reset the in-memory registry (tests only — the file is untouched). */
+/** Reset the in-memory registry (tests only — the file is untouched).
+ * Also resets the cloud hydrate state, so the next ensure re-runs the
+ * cloud-first merge exactly as a fresh process would. */
 export function resetSessionOwnershipForTests(): void {
   ownersCache = null;
+  ownersHydrated = false;
+  ownersHydratePromise = null;
+  ownersLastHydrateAttemptMs = 0;
 }
 
 function sessionHasStoredData(sessionId: string): boolean {
