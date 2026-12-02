@@ -1,0 +1,112 @@
+# লাইভ কল — ফোনে যাচাই (Phone Check)
+
+> এই ফাইলটি audit cluster VOICE (`fix/a20-voice`) এর জন্য। স্যান্ডবক্স থেকে আসল ভয়েস কল
+> চালানো যায়নি — নিচের ধাপগুলো ইউজারের ফোনে চালাতে হবে। প্রতিটি ধাপের পাশে লেখা আছে
+> কোন টেস্ট/কোড দিয়ে সেটা প্রমাণিত (sandbox evidence) আর কোনটা ফোনে না চালালে জানা যাবে না।
+
+**শুরুর আগে:** এই ব্রাঞ্চের কোড ডিপ্লয় করা সাইট খুলুন (coordinator মার্জ + ডিপ্লয় করবে),
+Gemini API key সেট আছে কি না দেখুন (লাইভ কল Gemini Live ব্যবহার করে), আর ফোনে
+ইন্টারনেট স্থিতিশীল রাখুন।
+
+## ধাপ ১ — কল শুরু (Behaviour 1)
+
+1. চ্যাট খুলুন। নিচে মেসেজ লেখার বাক্সের পাশে **মাইকের বোতাম** চাপুন।
+2. ব্রাউজার মাইকের অনুমতি চাইলে **Allow** দিন।
+3. দেখবেন: কল স্ক্রিন খুলেছে, "Listening…" লেখা, মাইকের লেভেল নড়ছে।
+
+**পাস:** কল স্ক্রিন খোলে, অনুমতি দিলেই listening শুরু হয়।
+**ফেল:** অনুমতি দিলেও কল শুরু হয় না / "mic unavailable" আটকে থাকে / কল স্ক্রিন খোলে না।
+**Sandbox প্রমাণ:** `src/lib/__tests__/test-live-call.ts` §4, §7 — `start()` mic-first,
+`MIC_DENIED` / `MIC_UNAVAILABLE` fail-fast।
+
+## ধাপ ২ — কথা বললেই লাইভ লেখা (Behaviour 2)
+
+1. কল চলাকালীন বাংলায় কিছু বলুন, যেমন: "আমি একটি দোকান বানাতে চাই"।
+2. দেখবেন: আপনার কথা **বলার সময়েই** কল বারে লেখা উঠছে (আপনি থামার আগেই)।
+3. থামলে সেই লেখা চ্যাটে user bubble হয়ে বসে যাবে।
+
+**পাস:** কথা বলার সময়েই লেখা আসে; থামার পর পুরো বাক্য চ্যাটে থাকে।
+**ফেল:** কথা শেষ হওয়ার পরেই প্রথম লেখা আসে / মাঝখানে কিছুই দেখায় না / লেখা ভুলভাবে কেটে যায়।
+**Sandbox প্রমাণ:** `server/agent/__tests__/test-voice-live.ts` §4 (interim transcript,
+`final:false`) + `server/agent/__tests__/test-voice-e2e.ts` (interim round-trip)।
+
+## ধাপ ৩ — এজেন্টের ভয়েস উত্তর + চ্যাটে লেখা (Behaviour 3)
+
+1. কিছু জিজ্ঞেস করুন, যেমন: "দোকানের জন্য কী কী লাগবে?"
+2. শুনবেন: এজেন্ট মুখে উত্তর দিচ্ছে।
+3. দেখবেন: উত্তরের লেখা **বলার সময়েই** আসছে, শেষে চ্যাটে model bubble হয়ে থাকছে।
+
+**পাস:** ভয়েস উত্তর শোনা যায়, আর তার লেখাও চ্যাটে দেখা যায়।
+**ফেল:** শুধু ভয়েস, লেখা নেই / শুধু লেখা, ভয়েস নেই / উত্তর চ্যাটে আসে না।
+**Sandbox প্রমাণ:** `test-voice-e2e.ts` — আসল `LiveCallClient` ↔ আসল `attachVoiceLive`,
+fake Live backend দিয়ে transcript round-trip।
+
+## ধাপ ৪ — কথা বলার ইন্ডিকেটর (Behaviour 4)
+
+1. এজেন্ট উত্তর দেওয়ার সময় দেখুন: কল স্ক্রিনে **"Speaking…" / waveform / ডট**
+   দেখাচ্ছে কি না।
+2. এজেন্ট থামলে ইন্ডিকেটর "Listening…" এ ফিরে যায় কি না দেখুন।
+
+**পাস:** এজেন্ট বলার সময় speaking ইন্ডিকেটর জ্বলে, থামলে listening হয়।
+**ফেল:** এজেন্ট বললেও কোনো ইন্ডিকেটর নেই / ইন্ডিকেটর আটকে থাকে।
+**Sandbox প্রমাণ:** `test-voice-live.ts` §4 (`speaking: true/false`), `test-voice-e2e.ts`,
+`test-live-call.ts` §4।
+
+## ধাপ ৫ — মাঝখানে থামানো / Barge-in (Behaviour 5)
+
+1. এজেন্ট লম্বা উত্তর দেওয়ার সময় **মাঝখানে কথা বলুন** (যেমন "থামো, অন্য প্রশ্ন আছে")।
+2. দেখবেন: এজেন্ট মাঝপথে থেমে গেছে, আবার listening-এ ফিরেছে, আপনার নতুন কথা শুনছে।
+
+**পাস:** মাঝখানে বললেই এজেন্ট থামে, আপনার কথা শোনে।
+**ফেল:** এজেন্ট নিজের উত্তর শেষ না করে থামে না / থামলেও আপনার কথা শোনে না।
+**Sandbox প্রমাণ:** `test-voice-e2e.ts` (interrupted stops playback), `test-live-call.ts` §4
+(server `interrupted` + local mic-level barge-in), `test-voice-live.ts` §4।
+
+## ধাপ ৬ — Mute আর কল শেষ (Behaviour 6)
+
+1. **Mute বোতাম** চাপুন → কথা বলুন → এজেন্টের কোনো প্রতিক্রিয়া নেই (শুনতে পাচ্ছে না)।
+2. আবার চাপুন (unmute) → কথা বলুন → এজেন্ট আবার শুনছে।
+3. **End / কল শেষ বোতাম** চাপুন → কল স্ক্রিন বন্ধ, চ্যাটে ফিরে আসে, কোনো
+   "connecting" বা আটকে থাকা অবস্থা নেই।
+
+**পাস:** mute কাজ করে, unmute-এ আবার শোনে, end করলে পরিষ্কারভাবে শেষ হয়।
+**ফেল:** mute করেও এজেন্ট শোনে / end করলেও কল স্ক্রিন আটকে থাকে / মাইক গরম থাকে।
+**Sandbox প্রমাণ:** `test-live-call.ts` §4 (mute gating), §4 (end idempotent),
+§8 (server close), §9 (server-sent `ended`)।
+
+## ধাপ ৭ — কলের পর পুরো কল চ্যাটে সংরক্ষিত (Behaviour 7)
+
+1. কল শেষ করার পর চ্যাটে দেখুন: আপনার আর এজেন্টের **দুটো পক্ষেরই** লেখা
+   bubble হিসেবে আছে কি না।
+2. অ্যাপ বন্ধ করে আবার খুলুন (বা পেজ reload করুন) → একই চ্যাট খুলুন →
+   কলের লেখাগুলো **এখনো আছে কি না** দেখুন।
+
+**পাস:** কল শেষে দুই পক্ষের লেখাই চ্যাটে থাকে, reload-এর পরেও থাকে।
+**ফেল:** কলের লেখা চ্যাটে নেই / reload করলে উধাও হয়ে যায়।
+**Sandbox প্রমাণ:** `test-voice-e2e.ts` (server saves the turn into the conversation
+exactly once at close), `test-voice-live.ts` §4 (server save), `test-r1-client-ui.ts`
+(App persists voice turns with the session like typed turns)।
+
+## ফোনে না চালালে যা জানা যাবে না (honest limits)
+
+- আসল ফোনের মাইক/স্পিকার দিয়ে Gemini Live-এর আসল latency ও অডিও মান।
+- আসল নেটওয়ার্কে barge-in কত দ্রুত কাজ করে।
+- ৪ জনের বেশি একসাথে কল করলে "too many live calls — close one and retry"
+  বার্তা (pool-full) — এটা sandbox-এ fake server দিয়ে টেস্ট করা (`test-voice-live.ts` §7),
+  ফোনে একসাথে ৪টি কল খুলে যাচাই করা যায়।
+
+## English note for the coordinator
+
+- Evidence is unit/e2e tests with fake Live backends and fake sockets/mics — no
+  real voice call was run from the sandbox. Do not report any behaviour as
+  "verified live" until the phone check above passes on the deployed build.
+- Behaviour 2 needed a real fix in this round: the server previously sent
+  transcripts only at turn end; it now emits live interim transcripts
+  (`final:false`) per fragment.
+- Behaviour 7 needed a real fix too: voice turns are now persisted into the
+  IndexedDB session like typed turns (M77 revised — one copy per store), so
+  the call survives reload.
+- Two background-suite failures are NOT voice: `scripts/explain-routing-proof.mts`
+  (classifier routes "explain how to update the homepage" to `casual`, expects
+  `task`) and `scripts/failover-p6c-proof.mts` (parallel-build retry writes 4
+  files, expects 1) — neither imports any voice file.
