@@ -23,7 +23,7 @@ export const LESSONS_FILE = path.join(DATA_DIR, 'lessons.md');
  * turn is injected with the owner's lessons PLUS its own — never the
  * reverse. The owner's seed entries are NEVER copied into a second
  * pairing's file; a fresh per-pairing file starts from a short header. */
-export function lessonsFileFor(ownerKey: string): string {
+export function lessonsFileFor(ownerKey?: string): string {
   const owner = ownerKeyForPairing(ownerKey ?? null);
   if (!owner || owner === 'legacy') return LESSONS_FILE;
   const safe = owner.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'other';

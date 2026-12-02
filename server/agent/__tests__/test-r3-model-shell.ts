@@ -161,7 +161,6 @@ async function toolAs(pairing: string | null, sessionId: string | undefined, nam
 }
 const toolA = (name: string, args: Record<string, unknown>): Promise<ToolOut> => toolAs(PAIRING_A, 'session_a', name, args);
 const toolB = (name: string, args: Record<string, unknown>): Promise<ToolOut> => toolAs(PAIRING_B, 'session_b', name, args);
-const toolC = (name: string, args: Record<string, unknown>): Promise<ToolOut> => toolAs(PAIRING_C, 'session_c', name, args);
 const toolLegacy = (name: string, args: Record<string, unknown>): Promise<ToolOut> => toolAs(null, 'session_a', name, args);
 // R4 S01 F2: run_command is owner-only — the positive controls below run
 // as the legacy owner in the same session dir B/C used to use; the

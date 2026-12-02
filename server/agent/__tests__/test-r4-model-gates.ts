@@ -297,12 +297,12 @@ await check('F5 verifyPreviewTargetRefusal unit matrix', () => {
 await check('F5 verify_live_preview refuses a metadata absolute URL', async () => {
   const r = await toolB('verify_live_preview', { targetUrl: 'http://169.254.169.254/projects/x/index.html' });
   assert.equal((r as Record<string, unknown>).ok, false);
-  assert.ok(String((r as Record<string, unknown>).error || '').includes('own preview'), `expected own-preview refusal, got ${JSON.stringify(r)}`);
+  assert.ok(errText(r).includes('own preview'), `expected own-preview refusal, got ${JSON.stringify(r)}`);
 });
 await check('F5 verify_live_preview refuses a relative /api target', async () => {
   const r = await toolB('verify_live_preview', { targetUrl: '/api/chats' });
   assert.equal((r as Record<string, unknown>).ok, false);
-  assert.ok(String((r as Record<string, unknown>).error || '').includes('/projects/'), `expected /projects/ refusal, got ${JSON.stringify(r)}`);
+  assert.ok(errText(r).includes('/projects/'), `expected /projects/ refusal, got ${JSON.stringify(r)}`);
 });
 await check('F5 checkPreviewPage routes a metadata URL through the allowlist (refused, never fetched)', async () => {
   await assert.rejects(
@@ -312,7 +312,7 @@ await check('F5 checkPreviewPage routes a metadata URL through the allowlist (re
 });
 await check('F5 verify_live_preview of a loopback /projects/ URL passes validation and fetches (404 from the test server)', async () => {
   const server = createServer((_req, res) => { res.writeHead(404, { 'content-type': 'text/html' }); res.end(''); });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', () => { resolve(); }); });
   try {
     const addr = server.address();
     assert.ok(addr && typeof addr === 'object', 'test server did not bind');
@@ -321,7 +321,7 @@ await check('F5 verify_live_preview of a loopback /projects/ URL passes validati
     assert.equal(r.status, 404, `expected the fetch to reach the server (404), got ${JSON.stringify(r)}`);
     assert.equal(r.error, undefined, `validation must have passed, got ${JSON.stringify(r)}`);
   } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await new Promise<void>((resolve) => { server.close(() => { resolve(); }); });
   }
 });
 
