@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { X, Bot, Save, Cloud, HardDrive, RefreshCw } from 'lucide-react';
+import { X, Bot, Save, Cloud, HardDrive, RefreshCw, History } from 'lucide-react';
 
 // Assistant panel — name, personality and durable memory, shared with the
 // app (see docs/CHAT_AGENT_SITE.md). Talks to the persona + memory-status
@@ -28,9 +28,32 @@ interface MemoryStatus {
   lastSyncAtMs: number | null;
 }
 
+// R1 F6: per-chat memory status (GET /api/chat-memory/status) + the
+// current chat's stored memory (GET /api/chat-memory/:conversationId).
+// The server has no clear/delete endpoint for per-chat memory, so the
+// panel shows state only — no clear action until the server supports one.
+interface ChatMemoryStatus {
+  mode: 'local' | 'cloud';
+  configured: boolean;
+  uidLinked: boolean;
+  counts: { chatsWithMemory: number };
+}
+
+interface ChatMemorySnapshot {
+  summary: string;
+  summarizedTurnCount: number;
+  decisions: number;
+  workDone: number;
+  openItems: number;
+  updatedAtMs: number | null;
+}
+
 interface AgentPanelProps {
   isOpen: boolean;
   onClose: () => void;
+  /** Current chat/session id — per-chat memory is keyed by it. When
+      absent only the global per-chat status is shown. */
+  conversationId?: string | null;
 }
 
 const PERSONALITY_LABELS: Array<{ value: Personality; label: string }> = [
@@ -57,13 +80,18 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null;
 }
 
-export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose }) => {
+export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose, conversationId = null }) => {
   const [persona, setPersona] = useState<PersonaSnapshot>(EMPTY_PERSONA);
   const [personaAvailable, setPersonaAvailable] = useState(false);
   const [personaLoading, setPersonaLoading] = useState(false);
   const [personaError, setPersonaError] = useState<string | null>(null);
   const [memoryStatus, setMemoryStatus] = useState<MemoryStatus | null>(null);
   const [memoryError, setMemoryError] = useState<string | null>(null);
+  const [chatMemoryStatus, setChatMemoryStatus] = useState<ChatMemoryStatus | null>(null);
+  const [chatMemoryError, setChatMemoryError] = useState<string | null>(null);
+  const [chatMemory, setChatMemory] = useState<ChatMemorySnapshot | null>(null);
+  const [chatMemoryLoading, setChatMemoryLoading] = useState(false);
+  const [chatMemoryNotFound, setChatMemoryNotFound] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -74,6 +102,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose }) => {
     setPersonaLoading(true);
     setPersonaError(null);
     setMemoryError(null);
+    setChatMemoryError(null);
+    setChatMemoryStatus(null);
+    setChatMemoryNotFound(false);
     setSaveMessage(null);
     setSaveError(null);
 
@@ -131,10 +162,79 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose }) => {
         setMemoryError('মেমোরির অবস্থা জানা যায়নি।');
       });
 
+    // Per-chat memory status — independent of the other fetches, so one
+    // failing endpoint never hides the others (R1 F6).
+    fetch('/api/chat-memory/status')
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${String(res.status)}`);
+        const raw: unknown = await res.json().catch(() => ({}));
+        if (cancelled) return;
+        const d = isRecord(raw) ? raw : {};
+        const counts = isRecord(d.counts) ? d.counts : null;
+        setChatMemoryStatus({
+          mode: d.mode === 'cloud' ? 'cloud' : 'local',
+          configured: d.configured === true,
+          uidLinked: d.uidLinked === true,
+          counts: {
+            chatsWithMemory: counts && typeof counts.chatsWithMemory === 'number' ? counts.chatsWithMemory : 0,
+          },
+        });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setChatMemoryError('প্রতি-চ্যাট মেমোরির অবস্থা জানা যায়নি।');
+      });
+
     return () => {
       cancelled = true;
     };
   }, [isOpen]);
+
+  // Per-chat memory for the current chat — refetches when the panel opens
+  // or the chat changes. A null memory means this chat has stored nothing
+  // yet (not an error).
+  useEffect(() => {
+    if (!isOpen || !conversationId) {
+      setChatMemory(null);
+      setChatMemoryNotFound(false);
+      setChatMemoryLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setChatMemoryLoading(true);
+    setChatMemoryNotFound(false);
+    fetch(`/api/chat-memory/${encodeURIComponent(conversationId)}`)
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${String(res.status)}`);
+        const raw: unknown = await res.json().catch(() => ({}));
+        if (cancelled) return;
+        const mem = isRecord(raw) && isRecord(raw.memory) ? raw.memory : null;
+        if (!mem) {
+          setChatMemory(null);
+          setChatMemoryNotFound(true);
+          return;
+        }
+        setChatMemory({
+          summary: typeof mem.summary === 'string' ? mem.summary : '',
+          summarizedTurnCount: typeof mem.summarizedTurnCount === 'number' ? mem.summarizedTurnCount : 0,
+          decisions: Array.isArray(mem.decisions) ? mem.decisions.length : 0,
+          workDone: Array.isArray(mem.workDone) ? mem.workDone.length : 0,
+          openItems: Array.isArray(mem.openItems) ? mem.openItems.length : 0,
+          updatedAtMs: typeof mem.updatedAtMs === 'number' ? mem.updatedAtMs : null,
+        });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setChatMemory(null);
+        setChatMemoryNotFound(true);
+      })
+      .finally(() => {
+        if (!cancelled) setChatMemoryLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, conversationId]);
 
   const handleSave = async () => {
     setSaving(true);
@@ -189,6 +289,32 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose }) => {
     return 'শুধু এই সাইটে সংরক্ষিত (Local only) — ক্লাউড সংযুক্ত হয়নি।';
   })();
 
+  const chatMemoryLine = (() => {
+    if (chatMemoryError) return chatMemoryError;
+    if (!chatMemoryStatus) return 'প্রতি-চ্যাট মেমোরির অবস্থা লোড হচ্ছে…';
+    const total = chatMemoryStatus.counts.chatsWithMemory;
+    const where = chatMemoryStatus.mode === 'cloud' ? 'ক্লাউডে' : 'এই সাইটে';
+    return total > 0
+      ? `${String(total)}টি চ্যাটে মেমোরি আছে (${where})`
+      : `কোনো চ্যাটে এখনো মেমোরি জমা হয়নি (${where})`;
+  })();
+
+  const currentChatMemoryLine = (() => {
+    if (!conversationId) return null;
+    if (chatMemoryLoading) return 'এই চ্যাটের মেমোরি লোড হচ্ছে…';
+    if (chatMemoryNotFound || !chatMemory) return 'এই চ্যাটে এখনো কোনো মেমোরি জমা হয়নি।';
+    const parts = [
+      `সারাংশে ${String(chatMemory.summarizedTurnCount)}টি টার্ন`,
+      `${String(chatMemory.decisions)}টি সিদ্ধান্ত`,
+      `${String(chatMemory.workDone)}টি কাজের বিবরণ`,
+      `${String(chatMemory.openItems)}টি খোলা বিষয়`,
+    ];
+    const updated = chatMemory.updatedAtMs
+      ? ` · শেষ আপডেট: ${new Date(chatMemory.updatedAtMs).toLocaleString()}`
+      : '';
+    return `এই চ্যাট: ${parts.join(' · ')}${updated}`;
+  })();
+
   return (
     <div className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in">
       <div className="w-full max-w-lg bg-[#0b1329] border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
@@ -205,6 +331,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose }) => {
           </div>
           <button
             onClick={onClose}
+            aria-label="Close assistant"
             className="w-8 h-8 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 flex items-center justify-center transition-colors"
           >
             <X className="w-4 h-4" />
@@ -223,6 +350,20 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose }) => {
             <div>
               <div className="font-bold text-slate-200 mb-0.5">মেমোরি</div>
               <div className="text-slate-400 leading-relaxed">{memoryLine}</div>
+            </div>
+          </div>
+
+          {/* Per-chat memory status (R1 F6) — what this chat remembers is
+              otherwise invisible behaviour. No clear action here: the
+              server exposes no per-chat clear endpoint. */}
+          <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 flex items-start gap-2.5">
+            <History className="w-4 h-4 text-slate-400 flex-shrink-0 mt-0.5" />
+            <div>
+              <div className="font-bold text-slate-200 mb-0.5">প্রতি-চ্যাট মেমোরি</div>
+              <div className="text-slate-400 leading-relaxed">{chatMemoryLine}</div>
+              {currentChatMemoryLine && (
+                <div className="text-slate-400 leading-relaxed mt-1">{currentChatMemoryLine}</div>
+              )}
             </div>
           </div>
 

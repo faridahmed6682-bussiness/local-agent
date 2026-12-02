@@ -257,6 +257,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
           </div>
           <button 
             onClick={onClose}
+            aria-label="Close menu"
             className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors"
           >
             <X className="w-4 h-4" />
