@@ -1,0 +1,256 @@
+// Antigravity coder adapter proof — stubs ONLY, no real API keys,
+// no network. Run: npx tsx scripts/antigravity-coder-proof.mts
+// Proves:
+//  (a) the adapter synthesizes parseable --- FILE: --- text from a fake
+//      snapshot dir (skipping node_modules / .git / binaries) and
+//      parseCoderOutput recovers the files; usage + keyId/provider are
+//      reported, the pinned key is leased first, and the snapshot dir
+//      is removed afterwards.
+//  (b) files land under projects/<session>/ via sessionFileTarget
+//      (mapping only — no real filesystem writes outside the temp dir).
+//  (c) an "incomplete" Antigravity result becomes a thrown error with
+//      the token budget named (and the lease is still released).
+//  (d) parseOrchestratedChatRequest accepts coderEngine and drops
+//      non-string / unknown values.
+//  (e) no key value is logged or embedded in the adapter's text.
+import assert from 'node:assert';
+import { mkdir, mkdtemp, readFile, stat, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import type { RouterKey } from '../server/router/keys.ts';
+import type {
+  AntigravityTaskResult,
+  StartAntigravityTaskOptions,
+} from '../server/agent/antigravity.ts';
+
+// Temp files live under ~/.tmp, never /tmp.
+const HOME_TMP = path.join(homedir(), '.tmp');
+await mkdir(HOME_TMP, { recursive: true });
+process.env.TMPDIR = HOME_TMP;
+
+const tmp = await mkdtemp(path.join(HOME_TMP, 'antigravity-coder-proof-'));
+process.chdir(tmp);
+
+const {
+  ANTIGRAVITY_MODEL,
+  DEFAULT_BUDGET_TOKENS,
+  DEFAULT_TIMEOUT_MS,
+} = await import('../server/agent/antigravity.ts');
+const { antigravityCoderFn } = await import(
+  '../server/agent/antigravityCoder.ts'
+);
+const { parseCoderOutput, sessionFileTarget } = await import(
+  '../server/agent/parallelBuild.ts'
+);
+const { parseOrchestratedChatRequest } = await import('../server.ts');
+const { keyFingerprint } = await import('../server/agent/keyState.ts');
+
+// --- Fake keys (obviously not real) ---------------------------------------
+const FAKE_KEY_A = 'fake-antigravity-test-key-A-not-real';
+const FAKE_KEY_B = 'fake-antigravity-test-key-B-not-real';
+const fakeKeys: RouterKey[] = [
+  { id: 'gemini-test-A', provider: 'gemini', name: 'test-A', key: FAKE_KEY_A, source: 'env', cooldownUntil: 0, uses: 0 },
+  { id: 'gemini-test-B', provider: 'gemini', name: 'test-B', key: FAKE_KEY_B, source: 'env', cooldownUntil: 0, uses: 0 },
+];
+
+const INDEX_HTML = '<h1>hello</h1>';
+const APP_JS = "console.log(1);";
+
+// --- Fake Antigravity task --------------------------------------------------
+interface FakeTaskCalls {
+  opts: StartAntigravityTaskOptions;
+}
+const taskCalls: FakeTaskCalls[] = [];
+
+function makeFakeStartTask(status: 'completed' | 'incomplete') {
+  return async (opts: StartAntigravityTaskOptions): Promise<AntigravityTaskResult> => {
+    taskCalls.push({ opts });
+    const dir = opts.snapshotDir ?? '';
+    // The adapter created this dir; populate it like a real snapshot.
+    await mkdir(path.join(dir, 'src'), { recursive: true });
+    await writeFile(path.join(dir, 'index.html'), INDEX_HTML);
+    await writeFile(path.join(dir, 'src', 'app.js'), APP_JS);
+    await mkdir(path.join(dir, 'node_modules', 'evil'), { recursive: true });
+    await writeFile(path.join(dir, 'node_modules', 'evil', 'x.js'), 'Evil should be skipped');
+    await mkdir(path.join(dir, '.git'), { recursive: true });
+    await writeFile(path.join(dir, '.git', 'config'), 'git config should be skipped');
+    // Binary file (PNG magic + NUL) — must be skipped, never synthesized.
+    await writeFile(path.join(dir, 'logo.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02]));
+    return {
+      status,
+      interactionId: 'int-fake-1',
+      environmentId: 'env-fake-1',
+      outputText: 'done',
+      usage: { total_tokens: 1234, total_input_tokens: 1000, total_output_tokens: 234, total_cached_tokens: 10 },
+      files: [
+        { path: 'index.html', size: INDEX_HTML.length },
+        { path: 'src/app.js', size: APP_JS.length },
+      ],
+      snapshotDir: dir,
+    };
+  };
+}
+
+// --- Fake lease --------------------------------------------------------------
+const leaseCalls: Array<{ apiKey: string; holder: string }> = [];
+const releaseCalls: Array<{ apiKey: string; holder: string }> = [];
+const fakeLease = async (apiKey: string, holder: string): Promise<boolean> => {
+  leaseCalls.push({ apiKey, holder });
+  return true;
+};
+const fakeRelease = async (apiKey: string, holder: string): Promise<void> => {
+  releaseCalls.push({ apiKey, holder });
+};
+
+// --- Capture console output (check (e)) --------------------------------------
+const captured: string[] = [];
+const origLog = console.log;
+const origWarn = console.warn;
+const origError = console.error;
+console.log = (...a: unknown[]) => { captured.push(a.map(String).join(' ')); };
+console.warn = (...a: unknown[]) => { captured.push(a.map(String).join(' ')); };
+console.error = (...a: unknown[]) => { captured.push(a.map(String).join(' ')); };
+
+// --- (a) completed task -> parseable FILE blocks ------------------------------
+const coder = antigravityCoderFn({
+  startTask: makeFakeStartTask('completed'),
+  listGeminiKeys: async () => fakeKeys,
+  leaseKeyFn: fakeLease,
+  releaseKeyFn: fakeRelease,
+});
+const result = await coder({
+  system: 'You are a background Coder worker.',
+  user: 'Task: build the shop page.\nFiles: index.html, src/app.js.',
+  chain: ['gemini-4-hydrogen'],
+  pinKeyFingerprint: keyFingerprint(FAKE_KEY_A),
+  leaseHolder: 'parallel-build:test-session',
+  maxTokens: 8000,
+  timeoutMs: 90000,
+});
+
+// The part prompt reaches the agent (system + user), without the key.
+assert.strictEqual(taskCalls.length, 1, 'startTask called once');
+assert.strictEqual(taskCalls[0].opts.apiKey, FAKE_KEY_A, 'pinned key A is used');
+assert.ok(String(taskCalls[0].opts.prompt).includes('build the shop page'), 'user prompt forwarded');
+assert.ok(String(taskCalls[0].opts.prompt).includes('background Coder worker'), 'system prompt forwarded');
+assert.ok(!String(taskCalls[0].opts.prompt).includes(FAKE_KEY_A), 'prompt never contains the key');
+assert.strictEqual(taskCalls[0].opts.budgetTokens, DEFAULT_BUDGET_TOKENS, 'budget guard passed through');
+assert.strictEqual(taskCalls[0].opts.timeoutMs, DEFAULT_TIMEOUT_MS, '90s caller cap floored at the 10-min default');
+
+// The pinned key is leased first, under the run holder, then released.
+assert.deepStrictEqual(leaseCalls[0], { apiKey: FAKE_KEY_A, holder: 'parallel-build:test-session' }, 'pinned key leased first');
+assert.ok(releaseCalls.some((r) => r.apiKey === FAKE_KEY_A), 'lease released');
+
+// Snapshot files become FILE blocks; junk never does.
+assert.ok(result.text.includes('--- FILE: index.html ---'), 'index.html block synthesized');
+assert.ok(result.text.includes('--- FILE: src/app.js ---'), 'src/app.js block synthesized');
+assert.ok(!result.text.includes('node_modules'), 'node_modules skipped');
+assert.ok(!result.text.includes('Evil should be skipped'), 'node_modules content skipped');
+assert.ok(!result.text.includes('.git'), '.git skipped');
+assert.ok(!result.text.includes('logo.png'), 'binary skipped');
+assert.ok(!result.text.includes(FAKE_KEY_A), 'text never contains the key');
+assert.strictEqual(result.model, ANTIGRAVITY_MODEL, 'Hydrogen pinned');
+assert.strictEqual(result.model, 'gemini-4-hydrogen', 'model is gemini-4-hydrogen');
+assert.deepStrictEqual(
+  result.usage,
+  { prompt_tokens: 1000, completion_tokens: 234, total_tokens: 1234, cached_tokens: 10 },
+  'provider usage mapped',
+);
+assert.strictEqual(result.keyId, 'gemini-test-A', 'keyId reported for the ledger');
+assert.strictEqual(result.provider, 'gemini', 'provider reported for the ledger');
+
+// parseCoderOutput recovers exactly the assigned files.
+const parsed = parseCoderOutput(result.text, ['index.html', 'src/app.js']);
+assert.strictEqual(parsed.size, 2, 'both files parsed');
+assert.strictEqual(parsed.get('index.html'), INDEX_HTML, 'index.html content exact');
+assert.strictEqual(parsed.get('src/app.js'), APP_JS, 'app.js content exact');
+
+// The adapter-owned snapshot dir is removed after the read.
+await assert.rejects(stat(String(taskCalls[0].opts.snapshotDir)), 'snapshot dir removed');
+
+// --- (b) session target mapping ----------------------------------------------
+assert.strictEqual(sessionFileTarget('index.html', 'sess-1'), 'projects/sess-1/index.html', 'index lands in the session dir');
+assert.strictEqual(sessionFileTarget('src/app.js', 'sess-1'), 'projects/sess-1/src/app.js', 'nested file lands in the session dir');
+assert.strictEqual(sessionFileTarget('../escape.js', 'sess-1'), 'projects/sess-1/escape.js', 'escape clamped into the session dir');
+assert.strictEqual(
+  sessionFileTarget('projects/sess-1/index.html', 'sess-1'),
+  'projects/sess-1/index.html',
+  'already-scoped path left as-is',
+);
+for (const f of [...parsed.keys()]) {
+  assert.ok(
+    sessionFileTarget(f, 'sess-1').startsWith('projects/sess-1/'),
+    `${f} maps under projects/sess-1/`,
+  );
+}
+
+// --- (c) incomplete -> thrown error naming the budget -------------------------
+const incompleteCoder = antigravityCoderFn({
+  startTask: makeFakeStartTask('incomplete'),
+  listGeminiKeys: async () => fakeKeys,
+  leaseKeyFn: fakeLease,
+  releaseKeyFn: fakeRelease,
+});
+const releasesBefore = releaseCalls.length;
+await assert.rejects(
+  incompleteCoder({
+    system: 'sys',
+    user: 'Build it.',
+    chain: ['gemini-4-hydrogen'],
+    maxTokens: 8000,
+    timeoutMs: 90000,
+  }),
+  (err: unknown) => {
+    assert.ok(err instanceof Error, 'incomplete throws an Error');
+    assert.ok(/incomplete/i.test(err.message), 'error says incomplete');
+    assert.ok(err.message.includes(String(DEFAULT_BUDGET_TOKENS)), 'error names the token budget');
+    return true;
+  },
+  'incomplete must throw',
+);
+assert.ok(releaseCalls.length > releasesBefore, 'lease released even when the task is incomplete');
+
+// --- (d) parseOrchestratedChatRequest -----------------------------------------
+assert.strictEqual(
+  parseOrchestratedChatRequest({ messages: [], coderEngine: 'antigravity' }).coderEngine,
+  'antigravity',
+  'antigravity accepted',
+);
+assert.strictEqual(
+  parseOrchestratedChatRequest({ messages: [], coderEngine: 'chat' }).coderEngine,
+  'chat',
+  'chat accepted',
+);
+assert.strictEqual(
+  parseOrchestratedChatRequest({ messages: [], coderEngine: 123 }).coderEngine,
+  undefined,
+  'non-string coderEngine dropped',
+);
+assert.strictEqual(
+  parseOrchestratedChatRequest({ messages: [], coderEngine: true }).coderEngine,
+  undefined,
+  'boolean coderEngine dropped',
+);
+assert.strictEqual(
+  parseOrchestratedChatRequest({ messages: [], coderEngine: 'bogus' }).coderEngine,
+  undefined,
+  'unknown engine string dropped',
+);
+assert.strictEqual(
+  parseOrchestratedChatRequest({ messages: [] }).coderEngine,
+  undefined,
+  'missing coderEngine stays undefined',
+);
+
+// --- (e) no key value anywhere in captured logs -------------------------------
+console.log = origLog;
+console.warn = origWarn;
+console.error = origError;
+for (const line of captured) {
+  assert.ok(!line.includes(FAKE_KEY_A), `log must not contain the key: ${line.slice(0, 80)}`);
+  assert.ok(!line.includes(FAKE_KEY_B), `log must not contain the key: ${line.slice(0, 80)}`);
+}
+const proofTmpMarker = await readFile(path.join(tmp, 'index.html')).catch(() => null);
+assert.strictEqual(proofTmpMarker, null, 'proof never wrote outside its temp dir');
+
+console.log('antigravity-coder-proof: all checks passed (a) FILE blocks + parse + usage/keyId, (b) session targets, (c) incomplete throws naming budget, (d) coderEngine parsing, (e) no key in text/logs)');

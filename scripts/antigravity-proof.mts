@@ -1,0 +1,300 @@
+// Slice A (Antigravity server client) proof — stubs ONLY, no real API keys,
+// no network. Run: npx tsx scripts/antigravity-proof.mts
+// Proves:
+//  1. create is called with agent antigravity-preview-09-2026, model
+//     gemini-4-hydrogen (never Carbon/Neon), max_total_tokens set from the
+//     budget guard, environment "remote", background true, and the 5-min
+//     create timeout.
+//  2. The poll loop reaches completed and returns outputText + usage +
+//     the files extracted from the snapshot tar.
+//  3. An "incomplete" status surfaces as incomplete (not success).
+//  4. A "failed" status throws with the agent's message.
+//  5. A timeout cancels the interaction and then throws.
+//  6. cancel/delete helpers are best-effort: a failing cleanup returns
+//     false and never throws.
+//  7. The module never loads the real SDK at import time (only a type-only
+//     import) — the hermetic tests run with zero network and zero keys.
+import assert from 'node:assert';
+import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+const {
+  ANTIGRAVITY_AGENT_ID,
+  ANTIGRAVITY_MODEL,
+  DEFAULT_BUDGET_TOKENS,
+  DEFAULT_POLL_MS,
+  DEFAULT_TIMEOUT_MS,
+  startAntigravityTask,
+  cancelAntigravityTask,
+  deleteAntigravityEnvironment,
+} = await import('../server/agent/antigravity.ts');
+import type {
+  AntigravityClientLike,
+  AntigravityInteractionLike,
+} from '../server/agent/antigravity.ts';
+
+const FAKE_KEY = 'fake-test-key-not-real';
+
+// --- Build a real tarball for the mocked snapshot download ------------------
+const tarSrc = await mkdtemp(path.join(tmpdir(), 'ag-proof-src-'));
+await writeFile(path.join(tarSrc, 'index.html'), '<h1>hello</h1>');
+await mkdir(path.join(tarSrc, 'src'));
+await writeFile(path.join(tarSrc, 'src', 'app.js'), 'console.log(1);\n');
+const tarPath = path.join(await mkdtemp(path.join(tmpdir(), 'ag-proof-tar-')), 'snapshot.tar');
+await execFileAsync('tar', ['-cf', tarPath, '-C', tarSrc, '.']);
+const tarBuf = await readFile(tarPath);
+const tarArrayBuffer = (): ArrayBuffer =>
+  tarBuf.buffer.slice(tarBuf.byteOffset, tarBuf.byteOffset + tarBuf.byteLength) as ArrayBuffer;
+
+// --- Mock client ------------------------------------------------------------
+interface MockState {
+  createCalls: Array<{ params: Record<string, unknown>; options?: { timeout?: number } }>;
+  getCalls: string[];
+  cancelCalls: string[];
+  deleteCalls: string[];
+  createResult: AntigravityInteractionLike;
+  getQueue: AntigravityInteractionLike[];
+  getFallback?: AntigravityInteractionLike;
+  cancelThrows: boolean;
+  deleteThrows: boolean;
+}
+
+function makeMock(state: MockState): AntigravityClientLike {
+  const client = {
+    interactions: {
+      create: async (params: Record<string, unknown>, options?: { timeout?: number }) => {
+        state.createCalls.push({ params, options });
+        return state.createResult;
+      },
+      get: async (id: string) => {
+        state.getCalls.push(id);
+        const next = state.getQueue.shift() ?? state.getFallback;
+        if (!next) throw new Error('mock get queue empty');
+        return next;
+      },
+      cancel: async (id: string) => {
+        state.cancelCalls.push(id);
+        if (state.cancelThrows) throw new Error('mock cancel boom');
+        return { ...state.createResult, status: 'cancelled' };
+      },
+    },
+    environments: {
+      delete: async (id: string) => {
+        state.deleteCalls.push(id);
+        if (state.deleteThrows) throw new Error('mock delete boom');
+      },
+    },
+  };
+  return client as unknown as AntigravityClientLike;
+}
+
+function newState(partial: Partial<MockState>): MockState {
+  return {
+    createCalls: [],
+    getCalls: [],
+    cancelCalls: [],
+    deleteCalls: [],
+    createResult: { id: 'it-1', status: 'in_progress' },
+    getQueue: [],
+    cancelThrows: false,
+    deleteThrows: false,
+    ...partial,
+  };
+}
+
+// Mock fetch: returns the real tar built above; records URL + headers.
+const fetchCalls: Array<{ url: string; headers?: Record<string, string> }> = [];
+const fetchImpl = async (url: string, init?: { headers?: Record<string, string> }) => {
+  fetchCalls.push({ url, headers: init?.headers });
+  return { ok: true, status: 200, arrayBuffer: async () => tarArrayBuffer() };
+};
+
+const completedInteraction = (id: string): AntigravityInteractionLike => ({
+  id,
+  status: 'completed',
+  output_text: 'Built your site.',
+  environment_id: 'env-123',
+  usage: {
+    total_tokens: 42000,
+    total_input_tokens: 30000,
+    total_output_tokens: 12000,
+    total_cached_tokens: 5000,
+  },
+});
+
+// --- 1. Create call shape: agent + Hydrogen + budget guard ------------------
+const s1 = newState({
+  createResult: { id: 'it-a', status: 'in_progress' },
+  getQueue: [completedInteraction('it-a')],
+});
+const r1 = await startAntigravityTask({
+  apiKey: FAKE_KEY,
+  prompt: 'Build a landing page',
+  budgetTokens: 5000,
+  pollMs: 5,
+  clientFactory: () => makeMock(s1),
+  fetchImpl,
+});
+assert.equal(s1.createCalls.length, 1, 'one create call');
+const createParams = s1.createCalls[0]!.params;
+assert.equal(createParams.agent, 'antigravity-preview-09-2026', 'agent id pinned');
+assert.equal(createParams.agent, ANTIGRAVITY_AGENT_ID, 'agent id matches export');
+assert.equal(createParams.environment, 'remote', 'remote environment');
+assert.equal(createParams.background, true, 'background run');
+assert.equal(createParams.input, 'Build a landing page', 'input is the prompt');
+const agentConfig = createParams.agent_config as Record<string, unknown>;
+assert.equal(agentConfig.type, 'antigravity', 'agent_config type');
+assert.equal(agentConfig.model, 'gemini-4-hydrogen', 'Hydrogen pinned');
+assert.equal(agentConfig.model, ANTIGRAVITY_MODEL, 'model matches export');
+assert.equal(agentConfig.max_total_tokens, '5000', 'budget guard passed through');
+assert.equal(s1.createCalls[0]!.options?.timeout, 300000, 'create timeout 5 min');
+// No generation-config params may ever be sent (they 400).
+for (const banned of ['temperature', 'top_p', 'top_k', 'stop_sequences', 'max_output_tokens', 'thinking_level', 'thinking_summaries']) {
+  assert.equal(banned in createParams, false, `no ${banned} in create params`);
+  assert.equal(banned in agentConfig, false, `no ${banned} in agent_config`);
+}
+assert.equal(r1.status, 'completed', 'explicit-budget run completes');
+
+// --- 2. Poll loop reaches completed: outputText + usage + snapshot files ----
+assert.equal(DEFAULT_BUDGET_TOKENS, 100000, 'default budget 100k');
+assert.equal(DEFAULT_POLL_MS, 5000, 'default poll 5s');
+assert.equal(DEFAULT_TIMEOUT_MS, 600000, 'default timeout 10 min');
+const s2 = newState({
+  createResult: { id: 'it-b', status: 'in_progress' },
+  getQueue: [
+    { id: 'it-b', status: 'in_progress' },
+    completedInteraction('it-b'),
+  ],
+});
+const progress: string[] = [];
+const r2 = await startAntigravityTask({
+  apiKey: FAKE_KEY,
+  prompt: 'Build a shop',
+  pollMs: 5,
+  onProgress: (p) => progress.push(p.status),
+  clientFactory: () => makeMock(s2),
+  fetchImpl,
+});
+assert.equal(r2.status, 'completed', 'completed status');
+assert.equal(r2.interactionId, 'it-b', 'interaction id');
+assert.equal(r2.environmentId, 'env-123', 'environment id');
+assert.equal(r2.outputText, 'Built your site.', 'outputText returned');
+assert.deepEqual(
+  r2.usage,
+  { total_tokens: 42000, total_input_tokens: 30000, total_output_tokens: 12000, total_cached_tokens: 5000 },
+  'usage passthrough',
+);
+assert.deepEqual(
+  r2.files.map((f) => f.path),
+  ['index.html', 'src/app.js'],
+  'snapshot tar extracted + listed',
+);
+assert.ok(r2.files.every((f) => f.size > 0), 'file sizes recorded');
+assert.ok(r2.snapshotDir.length > 0, 'snapshotDir returned');
+assert.deepEqual(progress, ['in_progress', 'completed'], 'onProgress saw both polls');
+assert.equal(s2.getCalls.length, 2, 'polled until terminal');
+const snapCall = fetchCalls.find((c) => c.url.includes('environment-env-123'));
+assert.ok(snapCall, 'snapshot downloaded for the environment');
+assert.match(snapCall!.url, /\/v1beta\/files\/environment-env-123:download\?alt=media$/, 'snapshot URL shape');
+assert.equal(snapCall!.headers?.['x-goog-api-key'], FAKE_KEY, 'snapshot auth header sent');
+assert.deepEqual(s2.deleteCalls, ['env-123'], 'environment deleted after snapshot');
+await rm(r2.snapshotDir, { recursive: true, force: true });
+
+// --- 3. "incomplete" is honest, never a silent success -----------------------
+const s3 = newState({
+  createResult: { id: 'it-c', status: 'in_progress' },
+  getQueue: [
+    { id: 'it-c', status: 'in_progress' },
+    { id: 'it-c', status: 'incomplete', output_text: 'Ran out of budget.', environment_id: 'env-9', usage: { total_tokens: 100000, total_input_tokens: 90000, total_output_tokens: 10000, total_cached_tokens: 0 } },
+  ],
+});
+const r3 = await startAntigravityTask({
+  apiKey: FAKE_KEY,
+  prompt: 'Build something huge',
+  pollMs: 5,
+  clientFactory: () => makeMock(s3),
+  fetchImpl,
+});
+assert.equal(r3.status, 'incomplete', 'incomplete surfaces as incomplete');
+assert.notEqual(r3.status, 'completed', 'incomplete is NOT reported as success');
+assert.equal(r3.outputText, 'Ran out of budget.', 'partial output kept');
+assert.equal(r3.usage.total_tokens, 100000, 'budget usage reported');
+await rm(r3.snapshotDir, { recursive: true, force: true });
+
+// --- 4. "failed" throws with the agent's message -----------------------------
+const s4 = newState({
+  createResult: { id: 'it-d', status: 'in_progress' },
+  getQueue: [
+    { id: 'it-d', status: 'failed', environment_id: 'env-4', errors: [{ message: 'agent exploded: sandbox OOM' }] },
+  ],
+});
+await assert.rejects(
+  () =>
+    startAntigravityTask({
+      apiKey: FAKE_KEY,
+      prompt: 'Doomed task',
+      pollMs: 5,
+      clientFactory: () => makeMock(s4),
+      fetchImpl,
+    }),
+  /agent exploded: sandbox OOM/,
+  'failed throws the agent message',
+);
+assert.deepEqual(s4.deleteCalls, ['env-4'], 'environment still cleaned up on failure');
+
+// --- 5. Timeout cancels the interaction, then throws -------------------------
+const s5 = newState({
+  createResult: { id: 'it-e', status: 'in_progress' },
+  getFallback: { id: 'it-e', status: 'in_progress' },
+});
+await assert.rejects(
+  () =>
+    startAntigravityTask({
+      apiKey: FAKE_KEY,
+      prompt: 'Never finishes',
+      timeoutMs: 150,
+      pollMs: 10,
+      clientFactory: () => makeMock(s5),
+      fetchImpl,
+    }),
+  /timed out after 150ms/,
+  'timeout throws',
+);
+assert.deepEqual(s5.cancelCalls, ['it-e'], 'timeout cancelled the interaction');
+
+// --- 6. Cleanup helpers are best-effort --------------------------------------
+const s6 = newState({ cancelThrows: true, deleteThrows: true });
+assert.equal(
+  await cancelAntigravityTask({ apiKey: FAKE_KEY, interactionId: 'it-x', clientFactory: () => makeMock(s6) }),
+  false,
+  'failing cancel returns false',
+);
+assert.equal(
+  await deleteAntigravityEnvironment({ apiKey: FAKE_KEY, environmentId: 'env-x', clientFactory: () => makeMock(s6) }),
+  false,
+  'failing delete returns false',
+);
+assert.equal(
+  await deleteAntigravityEnvironment({ apiKey: FAKE_KEY, environmentId: null, clientFactory: () => makeMock(s6) }),
+  true,
+  'null environment id is a no-op success',
+);
+
+// --- 7. Hermetic: no static SDK import at module top-level -------------------
+const moduleSrc = await readFile(
+  new URL('../server/agent/antigravity.ts', import.meta.url),
+  'utf-8',
+);
+for (const line of moduleSrc.split('\n')) {
+  // Only real import statements count — comments mentioning the SDK are fine.
+  if (/^\s*import\b/.test(line) && line.includes('@google/genai')) {
+    assert.match(line, /import\s+type\b/, `only a type-only SDK import allowed, found: ${line.trim()}`);
+  }
+}
+
+console.log('antigravity-proof: all checks passed (7 groups, mocked client + mocked fetch — no live API call, no real key).');

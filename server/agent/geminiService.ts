@@ -67,6 +67,13 @@ export interface ToolExecutionContext {
    * re-run them (the module-level session guard in parallelBuild.ts is the
    * durable guard across key rotations; this is the fast path). */
   parallelBuildRan?: boolean;
+  /** Coder engine for this turn's parallel build ('chat' default,
+   * 'antigravity' for the remote Antigravity agent) — set by the
+   * orchestrator from the chat request; the omo_coordinate hook in
+   * apiOrchestrator threads it into tryRunParallelBuild. Same union as
+   * CoderEngine in parallelBuild.ts (kept literal here to avoid a
+   * runtime import cycle — parallelBuild imports this module). */
+  coderEngine?: 'chat' | 'antigravity';
   /** Per-turn usage ledger (usage.ts) — the orchestrator sets this on the
    * execCtx it builds per turn, so sub-agent calls made through tools
    * (OmO planner, parallel coders, vision-in-the-loop) can record their

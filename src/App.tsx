@@ -366,6 +366,10 @@ export default function App() {
   const [activeMode, setActiveMode] = useState<'general' | 'coding' | 'image' | 'search'>('general');
   const [showModeMenu, setShowModeMenu] = useState(false);
   const [selectedModel, setSelectedModel] = useState<string>('Default');
+  // Coder engine for the parallel-build stage ('chat' default, or
+  // 'antigravity' for the remote Antigravity agent) — passed to the
+  // chat call and down to the coder view's engine picker.
+  const [coderEngine, setCoderEngine] = useState<'chat' | 'antigravity'>('chat');
   const [developerPersona, setDeveloperPersona] = useState<string>('');
   const [customSystemInstruction, setCustomSystemInstruction] = useState<string>('');
   const [outputFormat, setOutputFormat] = useState<'auto' | 'markdown' | 'json'>('auto');
@@ -902,6 +906,7 @@ export default function App() {
           customSystemInstruction,
           outputFormat,
           multiAgent,
+          coderEngine,
           imageBase64: imageForThisTurn?.base64,
           imageMime: imageForThisTurn?.mime,
           // STEP 13 (P1): "rebuild anyway" bypasses the build cache.
@@ -1436,6 +1441,8 @@ export default function App() {
           setSelectedModel={(m: string) => {
             setSelectedModel(m);
           }}
+          coderEngine={coderEngine}
+          setCoderEngine={setCoderEngine}
           developerPersona={developerPersona}
           setDeveloperPersona={setDeveloperPersona}
           customSystemInstruction={customSystemInstruction}

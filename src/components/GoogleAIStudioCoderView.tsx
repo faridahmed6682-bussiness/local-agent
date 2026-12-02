@@ -244,6 +244,12 @@ interface GoogleAIStudioCoderViewProps {
   setActiveMode: (mode: AppMode) => void;
   selectedModel?: string;
   setSelectedModel?: (model: string) => void;
+  /** Coder engine for the parallel-build stage ('chat' default, or
+   * 'antigravity' for the remote Antigravity agent). A coder engine,
+   * not a model — deliberately separate from MODEL_OPTIONS, and it
+   * never touches the 'Default' model display fallback below. */
+  coderEngine?: 'chat' | 'antigravity';
+  setCoderEngine?: (engine: 'chat' | 'antigravity') => void;
   developerPersona?: string;
   setDeveloperPersona?: (persona: string) => void;
   customSystemInstruction?: string;
@@ -380,6 +386,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   setActiveMode,
   selectedModel,
   setSelectedModel,
+  coderEngine = 'chat',
+  setCoderEngine,
   developerPersona = '',
   setDeveloperPersona,
   customSystemInstruction = '',
@@ -431,6 +439,10 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   const [lastRunDuration, setLastRunDuration] = useState<number>(156);
   const [selectedModelLabel, setSelectedModelLabel] = useState<string>('Default');
   const [showModelDropdown, setShowModelDropdown] = useState(false);
+  // Coder-engine picker (next to the model dropdown): which engine the
+  // parallel-build coders run on. Independent open state from the model
+  // menu — opening one closes the other.
+  const [showCoderEngineDropdown, setShowCoderEngineDropdown] = useState(false);
   const [showPersonaPopover, setShowPersonaPopover] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [selectedArtifact, setSelectedArtifact] = useState<string>('metadata.json');
@@ -744,6 +756,18 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     setSelectedModelLabel(modelId);
     setSelectedModel?.(modelId);
     setShowModelDropdown(false);
+  };
+  /** Coder engine options — a coder ENGINE, not a model: 'Chat' runs
+   * the parallel coders on the coding chain; 'Antigravity' runs each
+   * part on Google's remote Antigravity agent (Gemini 4 Hydrogen,
+   * token-budget guarded). Never added to MODEL_OPTIONS. */
+  const CODER_ENGINE_OPTIONS = [
+    { id: 'chat' as const, label: 'Chat', desc: 'Parallel coders on the coding chain' },
+    { id: 'antigravity' as const, label: 'Antigravity', desc: 'Remote agent · Gemini 4 Hydrogen · budget-guarded' },
+  ];
+  const handleSelectCoderEngine = (engine: 'chat' | 'antigravity') => {
+    setCoderEngine?.(engine);
+    setShowCoderEngineDropdown(false);
   };
   const MODEL_OPTIONS = [
     { id: 'Default', label: 'Default (Key Model)', desc: 'Uses each API key’s chosen model' },
@@ -1835,6 +1859,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                         onClick={() => {
                           setShowModelDropdown(!showModelDropdown);
                           setShowPersonaPopover(false);
+                          setShowCoderEngineDropdown(false);
                         }}
                         className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#27282d] hover:bg-[#2f3137] text-slate-200 text-xs font-medium border border-slate-700/80 transition-colors cursor-pointer"
                       >
@@ -1863,6 +1888,52 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                                   <div className="text-[10px] text-slate-400">{m.desc}</div>
                                 </div>
                                 {effectiveModel === m.id && <Check className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />}
+                              </button>
+                            ))}
+                          </div>
+                        </>
+                      )}
+                    </div>
+
+                    {/* Coder engine picker (next to the model dropdown):
+                        which engine the parallel-build coders run on —
+                        plain Chat coders or the remote Antigravity agent.
+                        A coder engine, not a model: it never touches the
+                        model dropdown or its 'Default' display fallback. */}
+                    <div className="relative">
+                      <button
+                        onClick={() => {
+                          setShowCoderEngineDropdown(!showCoderEngineDropdown);
+                          setShowModelDropdown(false);
+                          setShowPersonaPopover(false);
+                        }}
+                        className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#27282d] hover:bg-[#2f3137] text-slate-200 text-xs font-medium border border-slate-700/80 transition-colors cursor-pointer"
+                        title="Coder engine for parallel builds — Chat runs the coders on the coding chain; Antigravity runs each part on Google's remote agent (Gemini 4 Hydrogen, token-budget guarded)"
+                        aria-label="Coder engine for parallel builds"
+                      >
+                        <span>Coder: {CODER_ENGINE_OPTIONS.find(o => o.id === coderEngine)?.label || 'Chat'}</span>
+                        <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                      </button>
+
+                      {showCoderEngineDropdown && (
+                        <>
+                          <button
+                            className="fixed inset-0 z-40 cursor-default"
+                            aria-label="Close coder engine menu"
+                            onClick={() => { setShowCoderEngineDropdown(false); }}
+                          />
+                          <div className="absolute bottom-full mb-2 right-0 bg-[#1c1d22] border border-slate-700 rounded-xl p-1.5 shadow-2xl z-50 min-w-[240px]">
+                            {CODER_ENGINE_OPTIONS.map((o) => (
+                              <button
+                                key={o.id}
+                                onClick={() => { handleSelectCoderEngine(o.id); }}
+                                className="w-full text-left px-3 py-2 rounded-lg text-xs hover:bg-slate-800 text-slate-200 flex items-center justify-between gap-2 cursor-pointer"
+                              >
+                                <div>
+                                  <div className="font-medium text-white">{o.label}</div>
+                                  <div className="text-[10px] text-slate-400">{o.desc}</div>
+                                </div>
+                                {coderEngine === o.id && <Check className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />}
                               </button>
                             ))}
                           </div>

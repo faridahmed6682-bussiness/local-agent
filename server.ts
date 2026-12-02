@@ -389,7 +389,7 @@ function parseKeyConfigs(raw: unknown[]): KeyConfig[] {
   return out;
 }
 
-function parseOrchestratedChatRequest(body: Record<string, unknown>): OrchestratedChatRequest {
+export function parseOrchestratedChatRequest(body: Record<string, unknown>): OrchestratedChatRequest {
   const outFmt = body.outputFormat;
   const outputFormat = outFmt === 'auto' || outFmt === 'markdown' || outFmt === 'json' ? outFmt : undefined;
   const liveTabs = Array.isArray(body.liveTabs)
@@ -411,6 +411,9 @@ function parseOrchestratedChatRequest(body: Record<string, unknown>): Orchestrat
     customSystemInstruction: typeof body.customSystemInstruction === 'string' ? body.customSystemInstruction : undefined,
     outputFormat,
     multiAgent: typeof body.multiAgent === 'boolean' ? body.multiAgent : undefined,
+    // Antigravity coder engine for the parallel-build stage: string
+    // only, and only the two known engines — anything else is dropped.
+    coderEngine: body.coderEngine === 'chat' || body.coderEngine === 'antigravity' ? body.coderEngine : undefined,
     preferOnlyCustomKeys: typeof body.preferOnlyCustomKeys === 'boolean' ? body.preferOnlyCustomKeys : undefined,
     stickyKeyId: typeof body.stickyKeyId === 'string' || body.stickyKeyId === null ? body.stickyKeyId : undefined,
     imageBase64: typeof body.imageBase64 === 'string' ? body.imageBase64 : undefined,

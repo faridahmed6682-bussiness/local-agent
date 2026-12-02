@@ -41,6 +41,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { chatOnce, cheapChain, codingChain } from './llmClient.ts';
+import { antigravityCoderFn } from './antigravityCoder.ts';
 import { planSliceForPart } from './planFile.ts';
 import { listRouterKeys, type RouterKey, type RouterProvider } from '../router/keys.ts';
 import { keyFingerprint, leaseKey, releaseKey } from './keyState.ts';
@@ -526,7 +527,25 @@ export type CoderFn = (opts: {
   leaseHolder?: string;
   maxTokens: number;
   timeoutMs: number;
-}) => Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } }>;
+}) => Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number };
+  /**
+   * Pool id / provider of the key the coder ACTUALLY used — the
+   * Antigravity adapter reports these so the usage ledger and part
+   * results stay truthful when it leases a different key than the
+   * part's assigned one. Chat coders omit them (the assigned key
+   * applies, and runParallelCoders falls back to it).
+   */
+  keyId?: string;
+  provider?: string;
+}>;
+
+/** Coder engine for a parallel build: plain chat coders on the coding
+ * chain (default) or the Antigravity remote agent (optional per-turn
+ * opt-in from the UI). Antigravity runs one interaction per part, each
+ * on its own leased Gemini key, Hydrogen pinned, token-budget guarded;
+ * a part it fails falls back to the cheap-chain chat retry exactly
+ * like any other failed coder. */
+export type CoderEngine = 'chat' | 'antigravity';
 
 const defaultCoderFn: CoderFn = (opts) =>
   chatOnce({
@@ -924,6 +943,11 @@ export async function runParallelCoders(opts: {
   sendEvent?: (data: Record<string, unknown>) => void;
   isCancelled?: () => boolean;
   coderFn?: CoderFn;
+  /** Coder engine for the first attempt ('chat' default). The
+   * wrote-nothing retry always runs on the cheap CHAT chain, whatever
+   * the engine — an Antigravity failure never triggers a second remote
+   * interaction. */
+  coderEngine?: CoderEngine;
   /**
    * Slice 8c (PLAN-AS-A-FILE): the full planner text. When present, each
    * coder receives only its slice (planSliceForPart: shared architecture
@@ -973,7 +997,13 @@ export async function runParallelCoders(opts: {
   }
 
   try {
-    const coderFn = opts.coderFn ?? defaultCoderFn;
+    const coderFn = opts.coderFn ??
+      (opts.coderEngine === 'antigravity' ? antigravityCoderFn() : defaultCoderFn);
+    // The retry below always runs on the cheap CHAT chain
+    // (retryCoderFn), never a second Antigravity interaction — even
+    // when the first attempt ran on Antigravity, the fallback is the
+    // existing cheap-chain chat retry.
+    const retryCoderFn = opts.coderFn ?? defaultCoderFn;
     const onAgentStep = opts.execCtx.onAgentStep;
 
     // MEDIUM bug: every onAgentStep call generated a FRESH id
@@ -1005,7 +1035,7 @@ export async function runParallelCoders(opts: {
       parts.map(async (part, i) => {
         const s = Date.now();
         const userPrompt = coderUserPrompt(opts.task, partArchitectures[i], i, n, part);
-        const { text, model, usage } = await coderFn({
+        const { text, model, usage, keyId, provider } = await coderFn({
           system: CODER_SYSTEM,
           user: userPrompt,
           // Coders WRITE code, so they run on the CODING chain (Hydrogen
@@ -1025,7 +1055,7 @@ export async function runParallelCoders(opts: {
           maxTokens: parallelCoderMaxTokensForPart(part.files.length),
           timeoutMs: PARALLEL_CODER_TIMEOUT_MS,
         });
-        return { text, model, usage, userPrompt, startedAt: s, endedAt: Date.now() };
+        return { text, model, usage, keyId, provider, userPrompt, startedAt: s, endedAt: Date.now() };
       }),
     );
 
@@ -1048,8 +1078,10 @@ export async function runParallelCoders(opts: {
           cachedTokens: u?.cached_tokens,
           estimated: !u, note: `parallel coder ${String(i + 1)}/${String(n)} — ${parts[i].title}`,
           // Phase 7: the pool key id pinned for this coder — the ledger
-          // shows which key each coder's tokens were spent on.
-          keyName: keys[i].id,
+          // shows which key each coder's tokens were spent on. A coder
+          // that reports the key it actually used (Antigravity) wins
+          // over the assigned key.
+          keyName: v.keyId ?? keys[i].id,
         });
       });
     }
@@ -1249,7 +1281,7 @@ export async function runParallelCoders(opts: {
       const fulfilled = s.status === 'fulfilled' ? s.value : null;
       const durationMs = fulfilled ? fulfilled.endedAt - fulfilled.startedAt : 0;
       const base: ParallelCoderPartResult = {
-        title: part.title, files: part.files, keyId: key.id, provider: key.provider,
+        title: part.title, files: part.files, keyId: fulfilled?.keyId ?? key.id, provider: fulfilled?.provider ?? key.provider,
         model: fulfilled ? fulfilled.model : 'unknown',
         status: 'failed', durationMs,
         startedAt: fulfilled ? fulfilled.startedAt : startedAt,
@@ -1364,7 +1396,10 @@ export async function runParallelCoders(opts: {
           };
           const hint = diagnosis ? diagnosis.hint : 'coder call failed';
           const userPrompt = coderRetryPrompt(opts.task, partArchitectures[i], i, n, retryPart, hint);
-          const { text, model, usage } = await coderFn({
+          // Cheap-chain CHAT retry (retryCoderFn) — never a second
+          // Antigravity interaction, even when the first attempt ran on
+          // Antigravity.
+          const { text, model, usage, keyId, provider } = await retryCoderFn({
             system: CODER_SYSTEM,
             user: userPrompt,
             chain: cheapChain(),
@@ -1374,7 +1409,7 @@ export async function runParallelCoders(opts: {
             maxTokens: parallelCoderMaxTokensForPart(retryFiles.length),
             timeoutMs: PARALLEL_CODER_TIMEOUT_MS,
           });
-          return { text, model, usage, userPrompt, startedAt: s, endedAt: Date.now() };
+          return { text, model, usage, keyId, provider, userPrompt, startedAt: s, endedAt: Date.now() };
         }),
       );
       if (ledger) {
@@ -1390,7 +1425,7 @@ export async function runParallelCoders(opts: {
             // Slice 1: provider-reported cached input tokens, when reported.
             cachedTokens: u?.cached_tokens,
             estimated: !u, note: `parallel coder ${String(i + 1)}/${String(n)} — ${parts[i].title} (retry)`,
-            keyName: spareKeys[p]?.id ?? 'unpinned',
+            keyName: v.keyId ?? spareKeys[p]?.id ?? 'unpinned',
           });
         });
       }
@@ -1558,6 +1593,9 @@ export async function tryRunParallelBuild(opts: {
   sendEvent?: (data: Record<string, unknown>) => void;
   isCancelled?: () => boolean;
   coderFn?: CoderFn;
+  /** Coder engine for the first attempt ('chat' default) — threaded
+   * into runParallelCoders; the retry stays on the cheap chat chain. */
+  coderEngine?: CoderEngine;
   usageLedger?: TurnUsage;
 }): Promise<ParallelBuildResult | null> {
   if (!opts.planText || hasParallelBuildRun(opts.sessionId) || opts.execCtx.parallelBuildRan) return null;
@@ -1596,6 +1634,7 @@ export async function tryRunParallelBuild(opts: {
     sendEvent: opts.sendEvent,
     isCancelled: opts.isCancelled,
     coderFn: opts.coderFn,
+    coderEngine: opts.coderEngine,
     usageLedger: opts.usageLedger ?? opts.execCtx.usageLedger,
     leaseHolder,
   });

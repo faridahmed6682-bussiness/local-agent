@@ -1,0 +1,459 @@
+// Antigravity server client (Slice A, 2026-12-03).
+//
+// Talks to Google's Antigravity agent (Interactions API, @google/genai
+// >= 2.3.0) to run a coding task in a remote sandbox and pull the resulting
+// files back out as a snapshot tarball.
+//
+// Verified against Google's official docs 2026-12-03 — do not re-derive:
+//  - Client: new GoogleGenAI({ apiKey, httpOptions: { apiVersion: "v1beta" } })
+//  - Create: client.interactions.create({ agent, input, environment:
+//    "remote", background: true, agent_config: { type: "antigravity",
+//    model, max_total_tokens } }, { timeout: 300000 })
+//  - Poll GET /interactions/{id} until completed / failed / incomplete /
+//    requires_action. "incomplete" means the token budget was hit: it is
+//    reported honestly, NEVER as a silent success.
+//  - No diff/patch endpoint: download the whole sandbox snapshot as a tar
+//    (GET /v1beta/files/environment-{id}:download?alt=media, header
+//    x-goog-api-key), extract with tar, list the files, then best-effort
+//    DELETE the environment.
+//  - Do NOT send generation-config params (temperature/top_p/top_k/
+//    stop_sequences/max_output_tokens/thinking_level/thinking_summaries all
+//    return 400). Input is text only.
+//  - Retention: free-tier interaction storage 1 day; sandbox idle 15 min
+//    then snapshot+stop, offline 7 days.
+//
+// QUOTA REALITY — one interaction can burn 100k-3M tokens; Hydrogen free
+// tier is 5 RPM / 250K TPM / 20 RPD per project. The budget guard
+// (max_total_tokens, DEFAULT_BUDGET_TOKENS) is mandatory, not optional.
+//
+// The API key is ALWAYS caller-supplied (the site's Gemini key pool). This
+// module never reads keys from disk or env.
+//
+// The real SDK is loaded lazily (dynamic import) inside the default client
+// factory so hermetic tests can inject a mock client without touching the
+// network or the SDK. The only static import from "@google/genai" is a
+// type-only import, erased at compile time.
+import { execFile } from "node:child_process";
+import { mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import type { GoogleGenAI } from "@google/genai";
+
+const execFileAsync = promisify(execFile);
+
+/** Agent id pinned by the Interactions API (Antigravity preview). */
+export const ANTIGRAVITY_AGENT_ID = "antigravity-preview-09-2026";
+/** The ONLY model this client ever sends. NEVER Carbon/Neon or any paid model. */
+export const ANTIGRAVITY_MODEL = "gemini-4-hydrogen";
+/** Default per-task token budget guard (Hydrogen free tier: 250K TPM / 20 RPD). */
+export const DEFAULT_BUDGET_TOKENS = 100000;
+/** Poll interval for GET /interactions/{id}. */
+export const DEFAULT_POLL_MS = 5000;
+/** Hard wall-clock cap per task; on expiry the interaction is cancelled. */
+export const DEFAULT_TIMEOUT_MS = 600000; // 10 min
+/** Timeout for the create call itself (per the verified call shape). */
+export const CREATE_TIMEOUT_MS = 300000; // 5 min
+
+const SNAPSHOT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
+
+/** Terminal statuses the poll loop stops on. */
+const TERMINAL_STATUSES = new Set([
+  "completed",
+  "failed",
+  "incomplete",
+  "cancelled",
+  "budget_exceeded",
+  "requires_action",
+]);
+
+export interface AntigravityUsage {
+  total_tokens: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_cached_tokens: number;
+}
+
+export interface AntigravitySnapshotFile {
+  /** Path relative to the snapshot root, posix-style. */
+  path: string;
+  size: number;
+}
+
+/** A finished task. "failed" is never returned — it throws (see below). */
+export interface AntigravityTaskResult {
+  status: "completed" | "incomplete";
+  interactionId: string;
+  environmentId: string | null;
+  outputText: string;
+  usage: AntigravityUsage;
+  files: AntigravitySnapshotFile[];
+  /** Extracted snapshot contents (temp dir; caller owns cleanup). */
+  snapshotDir: string;
+}
+
+export interface AntigravityProgress {
+  interactionId: string;
+  status: string;
+  polls: number;
+  elapsedMs: number;
+}
+
+/** Minimal shape of an Interaction the client needs (subset of the SDK type). */
+export interface AntigravityInteractionLike {
+  id: string;
+  status: string;
+  output_text?: string;
+  environment_id?: string;
+  usage?: {
+    total_tokens?: number;
+    total_input_tokens?: number;
+    total_output_tokens?: number;
+    total_cached_tokens?: number;
+  };
+  errors?: Array<{ message?: string; code?: string }>;
+}
+
+/** Minimal client surface this module uses — satisfied by the real SDK client
+ *  and by hermetic mocks. */
+export interface AntigravityClientLike {
+  interactions: {
+    create(
+      params: Record<string, unknown>,
+      options?: { timeout?: number },
+    ): Promise<AntigravityInteractionLike>;
+    get(id: string): Promise<AntigravityInteractionLike>;
+    cancel(id: string): Promise<AntigravityInteractionLike>;
+  };
+  environments: {
+    delete(id: string): Promise<unknown>;
+  };
+}
+
+export type AntigravityClientFactory = (
+  apiKey: string,
+) => Promise<AntigravityClientLike> | AntigravityClientLike;
+
+/** Default factory: builds the real SDK client. Dynamic import only — the
+ *  SDK is never loaded at module top-level. */
+export async function defaultAntigravityClientFactory(
+  apiKey: string,
+): Promise<AntigravityClientLike> {
+  const { GoogleGenAI } = await import("@google/genai");
+  const client: GoogleGenAI = new GoogleGenAI({
+    apiKey,
+    httpOptions: { apiVersion: "v1beta" },
+  });
+  // The SDK's typed client satisfies AntigravityClientLike structurally
+  // (its environments.delete is the runtime method name in 2.32.0; the
+  // legacy deleteEnvironment name does NOT exist on this client).
+  return client as unknown as AntigravityClientLike;
+}
+
+export type FetchLike = (
+  url: string,
+  init?: { headers?: Record<string, string> },
+) => Promise<{
+  ok: boolean;
+  status: number;
+  arrayBuffer(): Promise<ArrayBuffer>;
+}>;
+
+export interface StartAntigravityTaskOptions {
+  apiKey: string;
+  prompt: string;
+  /** Per-task token budget guard. Defaults to DEFAULT_BUDGET_TOKENS. */
+  budgetTokens?: number;
+  /** Wall-clock cap; the interaction is cancelled on expiry. Defaults to DEFAULT_TIMEOUT_MS. */
+  timeoutMs?: number;
+  /** Poll interval. Defaults to DEFAULT_POLL_MS. */
+  pollMs?: number;
+  /** Called after every poll with the latest status. */
+  onProgress?: (progress: AntigravityProgress) => void;
+  /** Extract the snapshot here instead of a fresh temp dir. */
+  snapshotDir?: string;
+  /** Injectable for hermetic tests (defaults to the real SDK client). */
+  clientFactory?: AntigravityClientFactory;
+  /** Injectable for hermetic tests (defaults to global fetch). */
+  fetchImpl?: FetchLike;
+}
+
+const sleep = (ms: number) =>
+  new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+function toUsage(
+  raw: AntigravityInteractionLike["usage"],
+): AntigravityUsage {
+  return {
+    total_tokens: raw?.total_tokens ?? 0,
+    total_input_tokens: raw?.total_input_tokens ?? 0,
+    total_output_tokens: raw?.total_output_tokens ?? 0,
+    total_cached_tokens: raw?.total_cached_tokens ?? 0,
+  };
+}
+
+function failureMessage(interaction: AntigravityInteractionLike): string {
+  const fromErrors = (interaction.errors ?? [])
+    .map((e) => e.message?.trim())
+    .filter((m): m is string => Boolean(m));
+  if (fromErrors.length > 0) return fromErrors.join("; ");
+  if (interaction.output_text?.trim()) return interaction.output_text.trim();
+  return `Antigravity interaction ${interaction.id} failed with no error message`;
+}
+
+async function listFilesRecursive(
+  dir: string,
+  base: string,
+): Promise<AntigravitySnapshotFile[]> {
+  const out: AntigravitySnapshotFile[] = [];
+  const entries = await readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    const rel = path.relative(base, full).split(path.sep).join("/");
+    if (entry.isDirectory()) {
+      out.push(...(await listFilesRecursive(full, base)));
+    } else if (entry.isFile()) {
+      const info = await stat(full);
+      out.push({ path: rel, size: info.size });
+    }
+  }
+  out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return out;
+}
+
+/**
+ * Download the whole sandbox snapshot as a tar and extract it.
+ * Best-effort callers catch the throw and fall back to an empty file list.
+ */
+async function downloadSnapshot(opts: {
+  apiKey: string;
+  environmentId: string;
+  snapshotDir: string;
+  fetchImpl: FetchLike;
+}): Promise<AntigravitySnapshotFile[]> {
+  const url =
+    `${SNAPSHOT_BASE_URL}/files/environment-${opts.environmentId}:download` +
+    `?alt=media`;
+  const res = await opts.fetchImpl(url, {
+    headers: { "x-goog-api-key": opts.apiKey },
+  });
+  if (!res.ok) {
+    throw new Error(
+      `Antigravity snapshot download failed: HTTP ${res.status} for environment ${opts.environmentId}`,
+    );
+  }
+  const stageDir = await mkdtemp(path.join(tmpdir(), "antigravity-tar-"));
+  try {
+    const tarPath = path.join(stageDir, "snapshot.tar");
+    await writeFile(tarPath, Buffer.from(await res.arrayBuffer()));
+    await execFileAsync("tar", ["-xf", tarPath, "-C", opts.snapshotDir]);
+  } finally {
+    await rm(stageDir, { recursive: true, force: true });
+  }
+  return listFilesRecursive(opts.snapshotDir, opts.snapshotDir);
+}
+
+/**
+ * Start a background Antigravity task (Hydrogen pinned, budget set), poll to
+ * a terminal status, and return the result with the extracted snapshot.
+ *
+ * - "completed" -> result with status "completed".
+ * - "incomplete" / "budget_exceeded" -> result with status "incomplete"
+ *   (the token budget was hit). NEVER a silent success.
+ * - "failed" -> throws an Error carrying the agent's message.
+ * - "requires_action" / "cancelled" -> throws (human input / cancellation
+ *   is not something this client can complete).
+ * - timeout -> cancels the interaction, then throws.
+ */
+export async function startAntigravityTask(
+  opts: StartAntigravityTaskOptions,
+): Promise<AntigravityTaskResult> {
+  const { apiKey, prompt } = opts;
+  if (!apiKey) throw new Error("startAntigravityTask: apiKey is required");
+  if (!prompt.trim()) throw new Error("startAntigravityTask: prompt is required");
+  const budgetTokens = opts.budgetTokens ?? DEFAULT_BUDGET_TOKENS;
+  if (!Number.isInteger(budgetTokens) || budgetTokens <= 0) {
+    throw new Error(
+      `startAntigravityTask: budgetTokens must be a positive integer, got ${String(budgetTokens)}`,
+    );
+  }
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new Error(
+      `startAntigravityTask: timeoutMs must be positive, got ${String(timeoutMs)}`,
+    );
+  }
+  const pollMs = opts.pollMs ?? DEFAULT_POLL_MS;
+  if (!Number.isFinite(pollMs) || pollMs <= 0) {
+    throw new Error(
+      `startAntigravityTask: pollMs must be positive, got ${String(pollMs)}`,
+    );
+  }
+  const clientFactory = opts.clientFactory ?? defaultAntigravityClientFactory;
+  const fetchImpl =
+    opts.fetchImpl ??
+    ((globalThis.fetch as unknown) as FetchLike);
+
+  const client = await clientFactory(apiKey);
+  // NOTE: the SDK types AntigravityAgentConfig.max_total_tokens as a string
+  // (int64 wire format); the brief's "<number>" is sent as String(budget).
+  const created = await client.interactions.create(
+    {
+      agent: ANTIGRAVITY_AGENT_ID,
+      input: prompt,
+      environment: "remote",
+      background: true,
+      agent_config: {
+        type: "antigravity",
+        model: ANTIGRAVITY_MODEL,
+        max_total_tokens: String(budgetTokens),
+      },
+    },
+    { timeout: CREATE_TIMEOUT_MS },
+  );
+  const interactionId = created.id;
+  const startedAt = Date.now();
+  let polls = 0;
+
+  const snapshotDir =
+    opts.snapshotDir ??
+    (await mkdtemp(path.join(tmpdir(), "antigravity-snapshot-")));
+
+  const finishWithSnapshot = async (
+    status: "completed" | "incomplete",
+    interaction: AntigravityInteractionLike,
+  ): Promise<AntigravityTaskResult> => {
+    const environmentId = interaction.environment_id ?? null;
+    let files: AntigravitySnapshotFile[] = [];
+    if (environmentId) {
+      try {
+        files = await downloadSnapshot({
+          apiKey,
+          environmentId,
+          snapshotDir,
+          fetchImpl,
+        });
+      } catch (err) {
+        // Snapshot loss must not turn a real agent result into a throw —
+        // report the result with an empty file list instead.
+        console.warn(
+          `[antigravity] snapshot download failed for ${interactionId}:`,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+      // Best-effort cleanup: a leftover remote sandbox costs quota/retention.
+      await deleteAntigravityEnvironment({
+        apiKey,
+        environmentId,
+        clientFactory,
+      });
+    }
+    return {
+      status,
+      interactionId,
+      environmentId,
+      outputText: interaction.output_text ?? "",
+      usage: toUsage(interaction.usage),
+      files,
+      snapshotDir,
+    };
+  };
+
+  while (true) {
+    if (Date.now() - startedAt > timeoutMs) {
+      await cancelAntigravityTask({
+        apiKey,
+        interactionId,
+        clientFactory,
+      });
+      throw new Error(
+        `Antigravity task ${interactionId} timed out after ${timeoutMs}ms; interaction cancelled`,
+      );
+    }
+    const current = await client.interactions.get(interactionId);
+    polls += 1;
+    opts.onProgress?.({
+      interactionId,
+      status: current.status,
+      polls,
+      elapsedMs: Date.now() - startedAt,
+    });
+    if (TERMINAL_STATUSES.has(current.status)) {
+      if (current.status === "completed") {
+        return finishWithSnapshot("completed", current);
+      }
+      if (
+        current.status === "incomplete" ||
+        current.status === "budget_exceeded"
+      ) {
+        // Honest incomplete: the budget guard fired, the task did NOT finish.
+        return finishWithSnapshot("incomplete", current);
+      }
+      if (current.status === "failed") {
+        await deleteAntigravityEnvironment({
+          apiKey,
+          environmentId: current.environment_id ?? null,
+          clientFactory,
+        });
+        throw new Error(failureMessage(current));
+      }
+      if (current.status === "cancelled") {
+        throw new Error(
+          `Antigravity interaction ${interactionId} was cancelled`,
+        );
+      }
+      // requires_action: the agent needs human input this client cannot give.
+      throw new Error(
+        `Antigravity interaction ${interactionId} requires action and cannot continue unattended`,
+      );
+    }
+    await sleep(pollMs);
+  }
+}
+
+/**
+ * Cancel a running background interaction. Best-effort: returns false (and
+ * never throws) when the cancel itself fails.
+ */
+export async function cancelAntigravityTask(opts: {
+  apiKey: string;
+  interactionId: string;
+  clientFactory?: AntigravityClientFactory;
+}): Promise<boolean> {
+  try {
+    const factory = opts.clientFactory ?? defaultAntigravityClientFactory;
+    const client = await factory(opts.apiKey);
+    await client.interactions.cancel(opts.interactionId);
+    return true;
+  } catch (err) {
+    console.warn(
+      `[antigravity] cancel failed for ${opts.interactionId}:`,
+      err instanceof Error ? err.message : String(err),
+    );
+    return false;
+  }
+}
+
+/**
+ * Delete a remote sandbox environment. Best-effort: returns false (and never
+ * throws) when the delete itself fails. Accepts a null id as a no-op success.
+ */
+export async function deleteAntigravityEnvironment(opts: {
+  apiKey: string;
+  environmentId: string | null;
+  clientFactory?: AntigravityClientFactory;
+}): Promise<boolean> {
+  if (!opts.environmentId) return true;
+  try {
+    const factory = opts.clientFactory ?? defaultAntigravityClientFactory;
+    const client = await factory(opts.apiKey);
+    await client.environments.delete(opts.environmentId);
+    return true;
+  } catch (err) {
+    console.warn(
+      `[antigravity] environment delete failed for ${opts.environmentId}:`,
+      err instanceof Error ? err.message : String(err),
+    );
+    return false;
+  }
+}

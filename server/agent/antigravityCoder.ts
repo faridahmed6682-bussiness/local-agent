@@ -1,0 +1,232 @@
+// Antigravity coder adapter (wiring slice, 2026-12-03).
+//
+// Adapts the Antigravity remote agent (server/agent/antigravity.ts) to the
+// parallel-build CoderFn shape, so a build part can run on the Antigravity
+// agent instead of a plain chat coder. One interaction per part, each on
+// its own leased Gemini key, Hydrogen pinned inside the client (this
+// adapter NEVER names another model), token-budget guarded by
+// DEFAULT_BUDGET_TOKENS.
+//
+// How it works: lease one Gemini key (the part's pinned key first —
+// pinKeyFingerprint / pinKeyId carried by runParallelCoders — else the
+// first leasable key in the pool), start one Antigravity task with the
+// part's system+user prompt, then read the extracted snapshot files and
+// synthesize "--- FILE: <path> ---" blocks from them, which the existing
+// parseCoderOutput / mergePart machinery consumes unchanged. The merge,
+// the wrote-nothing retry (cheap chat chain) and verify are untouched.
+//
+// Honest failure, never silent success:
+//  - "incomplete" (budget exhausted) throws an Error NAMING the budget,
+//    so the part records failureReason and the cheap-chain retry can run.
+//  - a client throw is rethrown with context.
+//  - a completed task whose snapshot holds no usable files returns empty
+//    text, which the merge treats as wrote-nothing (retry path), not as
+//    a success.
+//
+// The API key is caller-supplied from the pool and is NEVER logged,
+// persisted, or included in the returned text. The snapshot dir is
+// removed in `finally` (caller-owned cleanup, per antigravity.ts).
+//
+// Timeout: the parallel-coder call cap (90s) is far below a remote
+// agent's minutes-long run, so the adapter floors the task timeout at
+// DEFAULT_TIMEOUT_MS (10 min) and only honours a longer caller cap.
+import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import {
+  ANTIGRAVITY_MODEL,
+  DEFAULT_BUDGET_TOKENS,
+  DEFAULT_TIMEOUT_MS,
+  startAntigravityTask,
+} from "./antigravity.ts";
+import { keyFingerprint, leaseKey, releaseKey } from "./keyState.ts";
+import { listRouterKeys, type RouterKey } from "../router/keys.ts";
+import type { CoderFn } from "./parallelBuild.ts";
+
+/** Snapshot dirs the agent's workspace can never contribute as files. */
+const SKIP_DIR_NAMES = new Set(["node_modules", ".git"]);
+/** A snapshot file bigger than this is skipped (never a website source). */
+const MAX_SNAPSHOT_FILE_BYTES = 1_000_000;
+/** Bytes scanned for a NUL byte when deciding text vs binary. */
+const BINARY_PROBE_BYTES = 8192;
+
+/** The agent works in its own sandbox — its workspace files ARE the
+ * deliverable, so it must not burn tokens pasting file contents into
+ * its reply (the snapshot is collected automatically). */
+const ANTIGRAVITY_WORKSPACE_NOTE =
+  "Work in your sandbox workspace: create each assigned file there with its complete contents — the files in your workspace are the deliverable. Do not paste file contents into your reply; the workspace snapshot is collected automatically.";
+
+export interface AntigravityCoderDeps {
+  /** Injectable for hermetic tests (defaults to the real client). */
+  startTask?: typeof startAntigravityTask;
+  /** Per-task token budget guard. Defaults to DEFAULT_BUDGET_TOKENS. */
+  budgetTokens?: number;
+  /** Injectable key list (defaults to the Gemini router pool). */
+  listGeminiKeys?: (holder: string) => Promise<RouterKey[]>;
+  /** Injectable lease (defaults to the real keyState lease). */
+  leaseKeyFn?: (apiKey: string, holder: string) => Promise<boolean>;
+  /** Injectable release (defaults to the real keyState release). */
+  releaseKeyFn?: (apiKey: string, holder: string) => Promise<void>;
+}
+
+/** NUL byte in the probe window = binary (image, font, archive, ...). */
+function isBinary(buf: Buffer): boolean {
+  const n = Math.min(buf.length, BINARY_PROBE_BYTES);
+  for (let i = 0; i < n; i++) {
+    if (buf[i] === 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Collect the snapshot's usable text files (posix paths relative to the
+ * snapshot root, sorted). Skips node_modules / .git, binaries, oversized
+ * files, and anything escaping the snapshot root.
+ */
+async function collectSnapshotFiles(
+  dir: string,
+  base: string,
+  out: Array<{ rel: string; content: string }>,
+): Promise<void> {
+  const entries = await readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (SKIP_DIR_NAMES.has(entry.name)) continue;
+    const full = path.join(dir, entry.name);
+    const rel = path.relative(base, full).split(path.sep).join("/");
+    if (rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) continue;
+    if (entry.isDirectory()) {
+      await collectSnapshotFiles(full, base, out);
+      continue;
+    }
+    if (!entry.isFile()) continue;
+    const info = await stat(full);
+    if (info.size > MAX_SNAPSHOT_FILE_BYTES) continue;
+    const buf = await readFile(full);
+    if (isBinary(buf)) continue;
+    out.push({ rel, content: buf.toString("utf-8") });
+  }
+  out.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+}
+
+/** One "--- FILE: ---" block per snapshot file (parseCoderOutput input). */
+function synthesizeFileBlocks(files: Array<{ rel: string; content: string }>): string {
+  return files
+    .map((f) => `--- FILE: ${f.rel} ---\n${f.content}\n--- END FILE ---`)
+    .join("\n");
+}
+
+/**
+ * Lease ONE Gemini key for this part: the part's pinned key first
+ * (fingerprint, then pool id), then the first other leasable key in
+ * pool order. Returns null when the pool has nothing leasable.
+ */
+async function leaseOneGeminiKey(
+  keys: RouterKey[],
+  pinKeyId: string | undefined,
+  pinKeyFingerprint: string | undefined,
+  holder: string,
+  leaseKeyFn: (apiKey: string, holder: string) => Promise<boolean>,
+): Promise<RouterKey | null> {
+  const rank = (k: RouterKey): number => {
+    if (pinKeyFingerprint && keyFingerprint(k.key) === pinKeyFingerprint) return 0;
+    if (pinKeyId && k.id === pinKeyId) return 1;
+    return 2;
+  };
+  // Array.sort is stable: pinned keys move first, pool order preserved.
+  const ordered = [...keys].sort((a, b) => rank(a) - rank(b));
+  for (const k of ordered) {
+    const leased = await leaseKeyFn(k.key, holder).catch(() => false);
+    if (leased) return k;
+  }
+  return null;
+}
+
+/**
+ * Build a CoderFn that runs one part on the Antigravity remote agent.
+ * Returns { text, model: "gemini-4-hydrogen", usage?, keyId, provider:
+ * "gemini" } — keyId/provider name the key actually used, so the usage
+ * ledger and part results stay truthful when the leased key differs
+ * from the part's assigned key.
+ */
+export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
+  const startTask = deps.startTask ?? startAntigravityTask;
+  const budgetTokens = deps.budgetTokens ?? DEFAULT_BUDGET_TOKENS;
+  const listGeminiKeys =
+    deps.listGeminiKeys ??
+    ((holder: string) => listRouterKeys("gemini", { leaseHolder: holder }));
+  const leaseKeyFn =
+    deps.leaseKeyFn ??
+    ((apiKey: string, holder: string) => leaseKey("gemini", apiKey, holder));
+  const releaseKeyFn =
+    deps.releaseKeyFn ??
+    ((apiKey: string, holder: string) => releaseKey("gemini", apiKey, holder));
+
+  return async (opts) => {
+    const holder = opts.leaseHolder ?? "parallel-build:antigravity";
+    const keys = await listGeminiKeys(holder);
+    const leased = await leaseOneGeminiKey(
+      keys,
+      opts.pinKeyId,
+      opts.pinKeyFingerprint,
+      holder,
+      leaseKeyFn,
+    );
+    if (!leased) {
+      throw new Error(
+        "Antigravity coder: no Gemini key could be leased for this part — the Gemini pool is empty or every key is leased by another holder",
+      );
+    }
+    // The adapter owns this dir: startTask extracts the snapshot into it
+    // and the adapter removes it in `finally` after reading the files.
+    const snapshotDir = await mkdtemp(path.join(tmpdir(), "antigravity-coder-"));
+    let extractedDir: string | undefined;
+    try {
+      const prompt = [opts.system, opts.user, ANTIGRAVITY_WORKSPACE_NOTE].join("\n\n");
+      const result = await startTask({
+        apiKey: leased.key,
+        prompt,
+        budgetTokens,
+        // Floor at the 10-min default: the 90s parallel-coder cap would
+        // cancel almost every remote-agent run before it finishes.
+        timeoutMs: Math.max(opts.timeoutMs, DEFAULT_TIMEOUT_MS),
+        snapshotDir,
+      }).catch((err: unknown) => {
+        throw new Error(
+          `Antigravity coder failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+      extractedDir = result.snapshotDir;
+      if (result.status === "incomplete") {
+        throw new Error(
+          `Antigravity task ${result.interactionId} incomplete: the ${String(budgetTokens)}-token budget (max_total_tokens) was exhausted before the part finished; the part is recorded as failed so the cheap-chain retry can run`,
+        );
+      }
+      const files: Array<{ rel: string; content: string }> = [];
+      await collectSnapshotFiles(result.snapshotDir, result.snapshotDir, files);
+      const usage =
+        result.usage.total_tokens > 0
+          ? {
+              prompt_tokens: result.usage.total_input_tokens,
+              completion_tokens: result.usage.total_output_tokens,
+              total_tokens: result.usage.total_tokens,
+              cached_tokens: result.usage.total_cached_tokens,
+            }
+          : undefined;
+      return {
+        text: synthesizeFileBlocks(files),
+        model: ANTIGRAVITY_MODEL,
+        ...(usage ? { usage } : {}),
+        keyId: leased.id,
+        provider: "gemini",
+      };
+    } finally {
+      // Release the lease even when the task threw — a leaked lease
+      // blocks the key for the whole 10-min TTL.
+      await releaseKeyFn(leased.key, holder).catch(() => undefined);
+      await rm(snapshotDir, { recursive: true, force: true }).catch(() => undefined);
+      if (extractedDir && extractedDir !== snapshotDir) {
+        await rm(extractedDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
+  };
+}

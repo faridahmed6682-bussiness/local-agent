@@ -53,6 +53,9 @@ export interface ChatAIOptions {
   customSystemInstruction?: string;
   outputFormat?: 'auto' | 'markdown' | 'json';
   multiAgent?: boolean;
+  /** Coder engine for the parallel-build stage ('chat' default, or
+   * 'antigravity' for the remote Antigravity agent). */
+  coderEngine?: 'chat' | 'antigravity';
   /** Vision: base64 image (client-downscaled) + mime, sent to the server. */
   imageBase64?: string;
   imageMime?: string;
@@ -119,6 +122,7 @@ export async function chatWithAI(
       customSystemInstruction: options?.customSystemInstruction,
       outputFormat: options?.outputFormat,
       multiAgent: options?.multiAgent,
+      coderEngine: options?.coderEngine,
       imageBase64: options?.imageBase64,
       imageMime: options?.imageMime,
       bypassCache: options?.bypassCache,

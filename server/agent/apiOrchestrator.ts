@@ -19,7 +19,7 @@ import { splitHistoryWindow, ensureRollingSummary, summaryTurn } from "./history
 import { readLessons, recordLesson } from "./lessons.ts";
 import { newTurnUsage, addLlmStep, addToolCall, usageTotals, recordTurnUsage, costTierOfModel, estimateTokens, toolsSchemaTokensEstimate, sessionUsageSummary, type TurnUsage } from "./usage.ts";
 import { parseSseUsageChunk } from "../router/index.ts";
-import { tryRunParallelBuild, clearParallelBuildForSession } from "./parallelBuild.ts";
+import { tryRunParallelBuild, clearParallelBuildForSession, type CoderEngine } from "./parallelBuild.ts";
 import { describeImage, describeLiveView, visualQACheck, asksAboutImage } from "./vision.ts";
 import { getLiveFrame, getScreenshot } from "./browserWorker.ts";
 import { checkBrowserTaskBudget, formatBrowserTaskBudgetSpent, browserTaskProgressText, newBrowserTaskBudget, BROWSER_TASK_MAX_ROUNDS, BROWSER_TASK_LIVE_VIEW_MAX } from "./browserTaskBudget.ts";
@@ -1740,6 +1740,7 @@ async function executeToolWithLiveEvents(
       sendEvent,
       isCancelled: () => isTurnCancelledFor(execCtx),
       usageLedger: execCtx.usageLedger,
+      coderEngine: execCtx.coderEngine,
     });
     if (pb && pb.ran && !pb.cancelled) {
       const summary = {
@@ -4616,6 +4617,11 @@ export interface OrchestratedChatRequest {
   customSystemInstruction?: string;
   outputFormat?: 'auto' | 'markdown' | 'json';
   multiAgent?: boolean;
+  /** Coder engine for the parallel-build stage ('chat' default, or
+   * 'antigravity' for the remote Antigravity agent). Threaded via the
+   * turn's execCtx into tryRunParallelBuild; the main chat loop is
+   * unaffected. */
+  coderEngine?: CoderEngine;
   preferOnlyCustomKeys?: boolean;
   stickyKeyId?: string | null;
   imageBase64?: string;
@@ -5446,6 +5452,10 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // vision-in-the-loop hook + drive-step budget in
           // executeToolWithLiveEvents apply to its browser_* calls.
           browserWork: browserWork ? { site: browserWork.site, url: browserWork.url, task: browserWork.action } : undefined,
+          // Antigravity coder engine for this turn's parallel build
+          // ('chat' default) — the omo_coordinate hook threads it into
+          // tryRunParallelBuild.
+          coderEngine: req.coderEngine,
           // Phase 5 — the task's drive budget starts when the browser
           // opened for it (40 actions / 10 minutes); the gate spends
           // it, and the step detail shows the progress.
