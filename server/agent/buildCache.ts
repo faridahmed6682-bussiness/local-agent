@@ -134,10 +134,10 @@ function trimToMaxEntries(): void {
   // the total byte budget hold.
   while (
     entries.size > BUILD_CACHE_MAX_ENTRIES ||
-    (entries.size > 0 && cacheTotalBytes() > BUILD_CACHE_MAX_TOTAL_BYTES)
+    cacheTotalBytes() > BUILD_CACHE_MAX_TOTAL_BYTES
   ) {
     const sorted = [...entries.values()].sort((a, b) => (a.lastServedAt || a.createdAt || 0) - (b.lastServedAt || b.createdAt || 0));
-    const victim = sorted[0];
+    const victim = sorted.at(0);
     if (!victim) break;
     entries.delete(victim.key);
   }

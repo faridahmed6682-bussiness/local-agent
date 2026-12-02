@@ -767,7 +767,9 @@ export async function setCachedToolResult(tool: string, args: Record<string, unk
   // result whose serialised size exceeds the per-entry cap.
   let sizeBytes = 0;
   try {
-    sizeBytes = Buffer.byteLength(JSON.stringify(result) ?? '', 'utf-8');
+    const serialised: unknown = JSON.stringify(result);
+    if (typeof serialised !== 'string') return; // undefined / function / symbol — never cache it.
+    sizeBytes = Buffer.byteLength(serialised, 'utf-8');
   } catch {
     return; // unserialisable result — never cache it.
   }
