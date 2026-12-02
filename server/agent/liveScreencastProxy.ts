@@ -39,7 +39,15 @@ export interface LiveScreencastProxyOptions {
 }
 
 /** Worker screencast URL for a session: http(s) -> ws(s), key as a query
- * param (the worker's own auth — this URL never leaves the server). */
+ * param (the worker's own auth — this URL never leaves the server).
+ * A20 L45 — ACCEPTED RISK (recorded, not fixed): the key travels as
+ * `?key=` because the worker's WS endpoint only accepts the query
+ * param — no Authorization-header or WS-subprotocol auth exists for
+ * it in this repo, and the worker is the user's own service. A query
+ * string is the URL part most likely to land in worker/proxy access
+ * logs, so if the worker ever accepts a header/subprotocol, prefer
+ * that here instead. */
+
 export function buildWorkerStreamUrl(workerUrl: string, sessionId: string, apiKey: string): string {
   const base = workerUrl.replace(/\/$/, '');
   const wsBase = base.replace(/^http:/, 'ws:').replace(/^https:/, 'wss:');
@@ -51,6 +59,36 @@ const activeSockets = new Set<WebSocket>();
 /** R2 L-4: owner per proxied socket, so a pairing revoke can close
  * only that pairing's streams (activeSockets alone carries no owner). */
 const socketOwners = new Map<WebSocket, string>();
+
+/** A20 L46 — per-pairing concurrency cap on live streams: one SSE
+ * stream + one WS screencast proxy per (pairing, session). Without it
+ * a caller opening many streams multiplied frame-fetch load on the
+ * shared 4-context worker pool. The slot is keyed by owner + session
+ * + kind ('sse' | 'ws'); extras are answered 429 (SSE) or closed
+ * with a message (WS). Slots are released on stream close. */
+const liveStreamSlots = new Map<string, { kind: 'sse' | 'ws'; ownerKey: string; sessionId: string }>();
+
+export function liveStreamSlotKey(ownerKey: string, sessionId: string, kind: 'sse' | 'ws'): string {
+  return `${ownerKey}::${sessionId}::${kind}`;
+}
+
+/** Try to take a stream slot; false when one is already held. */
+export function acquireLiveStreamSlot(ownerKey: string, sessionId: string, kind: 'sse' | 'ws'): boolean {
+  const key = liveStreamSlotKey(ownerKey, sessionId, kind);
+  if (liveStreamSlots.has(key)) return false;
+  liveStreamSlots.set(key, { kind, ownerKey, sessionId });
+  return true;
+}
+
+/** Release a stream slot (idempotent). */
+export function releaseLiveStreamSlot(ownerKey: string, sessionId: string, kind: 'sse' | 'ws'): void {
+  liveStreamSlots.delete(liveStreamSlotKey(ownerKey, sessionId, kind));
+}
+
+/** How many stream slots are held (for tests). */
+export function activeLiveStreamSlotCount(): number {
+  return liveStreamSlots.size;
+}
 
 /** Browser sockets currently proxied (for tests / shutdown). */
 export function activeLiveScreencastCount(): number {
@@ -220,6 +258,13 @@ export function attachLiveScreencast(
       return;
     }
     const ownerKey = ownerKeyForPairing(resolvePairingId(req));
+    // A20 L46: one WS screencast proxy per (pairing, session) — an
+    // extra socket is refused instead of opening a second worker WS
+    // for the same tab. The slot is released on socket close.
+    if (!acquireLiveStreamSlot(ownerKey, sessionId, 'ws')) {
+      rejectUpgrade(socket, 429, 'Too Many Requests', 'This live tab already has a screencast stream open in another window.');
+      return;
+    }
     wss.handleUpgrade(req, socket, head, (ws) => {
       activeSockets.add(ws);
       socketOwners.set(ws, ownerKey);
@@ -292,6 +337,7 @@ export function attachLiveScreencast(
       ws.on('close', () => {
         activeSockets.delete(ws);
         socketOwners.delete(ws);
+        releaseLiveStreamSlot(ownerKey, sessionId, 'ws');
         clearTimeout(openTimer);
         stopKeepAliveIfRunning();
         try {

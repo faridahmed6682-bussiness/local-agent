@@ -72,14 +72,14 @@ import {
   type OrchestratedChatRequest,
   type OrchestratedChatResponse,
 } from './server/agent/apiOrchestrator.ts';
-import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES } from './server/agent/browserWorker.ts';
+import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, clientSafeErrorMessage } from './server/agent/browserWorker.ts';
 import { initDurableRegistries } from './server/agent/durableRegistries.ts';
 import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTranslate.ts';
 import { registerLiveTabs } from './server/agent/liveKeepAlive.ts';
 import { searchWeb } from './server/agent/webSearch.ts';
 import { attachVoiceLive, closeAllVoiceLiveSessions, closeVoiceLiveSessionsForOwner, bindVoiceConversationId } from './server/agent/voiceLive.ts';
 import { registerPairing, removePairing, revokePairing, listPairings, adoptOwnerPairing, isPairingRevoked, isOwnerPairing } from './server/agent/pairingRegistry.ts';
-import { attachLiveScreencast, closeLiveScreencastsForOwner } from './server/agent/liveScreencastProxy.ts';
+import { attachLiveScreencast, closeLiveScreencastsForOwner, acquireLiveStreamSlot, releaseLiveStreamSlot } from './server/agent/liveScreencastProxy.ts';
 import { flushStoreSave } from './server/agent/nexusStore.ts';
 import { handleVoiceSpeak } from './server/agent/voiceTts.ts';
 import { fetchAllowlisted, isSsrfRefusal } from './server/agent/ssrfFetch.ts';
@@ -314,7 +314,10 @@ function strVal(value: unknown, fallback = ''): string {
 }
 
 function errMsg(err: unknown, fallback = 'Unknown error'): string {
-  if (err instanceof Error) return err.message || fallback;
+  // A20 L49: worker HTTP errors carry the worker's own error text in
+  // their message — the client gets the fixed fallback instead (the
+  // detail is already in the server log via workerFetch).
+  if (err instanceof Error) return clientSafeErrorMessage(err, fallback) || fallback;
   const msg = strField(err, 'message');
   if (msg) return msg;
   if (typeof err === 'string' && err) return err;
@@ -1080,6 +1083,12 @@ async function startServer() {
         res.status(429).json({ success: false, poolFull: true, error: 'The live browser already has 4 tabs open — close a tab first, then try again.' });
         return;
       }
+      // A20 M48: an out-of-range start size is the caller's error (400),
+      // not a worker failure (502) — same rule as the viewport route.
+      if (/Viewport must be/i.test(errMsg(err))) {
+        res.status(400).json({ success: false, error: errMsg(err, 'Failed to start a live browser session') });
+        return;
+      }
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to start a live browser session') });
     }
   }));
@@ -1094,9 +1103,6 @@ async function startServer() {
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
         return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
       }
-      const rest: Record<string, unknown> = { ...body };
-      delete rest.sessionId;
-      delete rest.action;
       // 'pause'/'resume' are NOT worker /action verbs — they go through the
       // worker's dedicated /pause endpoint (Take over / Give back to agent).
       if (action === 'pause' || action === 'resume') {
@@ -1104,7 +1110,14 @@ async function startServer() {
         res.json({ success: true, result: result ?? null });
         return;
       }
-      const result = await liveAction(sessionId, action, rest);
+      // A20 M43: allowlist + per-verb payload shape — unknown verbs and
+      // malformed payloads are 400 here, never forwarded to the worker,
+      // and only the verb's known fields reach it.
+      const validated = validateLiveAction(action, body);
+      if ('error' in validated) {
+        return res.status(400).json({ success: false, error: validated.error });
+      }
+      const result = await liveAction(sessionId, action, validated.payload);
       res.json({ success: true, result: result ?? null });
     } catch (err: unknown) {
       // Session gone (idle timeout / 60-min max life / worker restart):
@@ -1382,6 +1395,11 @@ async function startServer() {
         res.status(404).json({ success: false, error: 'Download not found' });
         return;
       }
+      // A20 H20: an over-cap download is the caller's 413, not a 502.
+      if (err instanceof Error && /exceeds the .* MB cap/.test(err.message)) {
+        res.status(413).json({ success: false, error: err.message });
+        return;
+      }
       if (isWorkerSessionGoneError(err)) {
         res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
         return;
@@ -1636,6 +1654,11 @@ async function startServer() {
         return;
       }
       if (pausedResponse(res, err)) return;
+      // A20 H20: an over-cap PDF is the caller's 413, not a 502.
+      if (err instanceof Error && /exceeds the .* MB cap/.test(err.message)) {
+        res.status(413).json({ success: false, error: err.message });
+        return;
+      }
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to print the live browser page as PDF') });
     }
   }));
@@ -1725,8 +1748,16 @@ async function startServer() {
       return;
     }
     // S18-H8: a pairing may only watch a live session it opened.
-    if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+    const streamOwner = ownerKeyForPairing(resolvePairingId(req));
+    if (!canAccessLiveSession(sessionId, streamOwner)) {
       res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+      return;
+    }
+    // A20 L46: one SSE stream per (pairing, session) — a second
+    // stream for the same tab is 429 instead of doubling frame-fetch
+    // load on the shared worker pool. Released on stream close.
+    if (!acquireLiveStreamSlot(streamOwner, sessionId, 'sse')) {
+      res.status(429).json({ success: false, error: 'This live tab already has a stream open in another window.' });
       return;
     }
     // Render Free worker sleeps after 15 min idle: wait for it to wake
@@ -1736,7 +1767,10 @@ async function startServer() {
     // the error, and the client retries with backoff. The close listener
     // goes on first so a client that leaves during the wait is noticed.
     const streamState = { closed: false };
-    res.on('close', () => { streamState.closed = true; });
+    // A20 L46: release the SSE slot when the client leaves — including
+    // while the worker is still waking (idempotent; the later close
+    // handler releases it again harmlessly).
+    res.on('close', () => { streamState.closed = true; releaseLiveStreamSlot(streamOwner, sessionId, 'sse'); });
     await waitForWorkerReady(60000);
     // Client left while the worker was waking: don't start a stream on
     // a dead response.
@@ -1781,7 +1815,7 @@ async function startServer() {
     };
     const timer = setInterval(() => { void sendFrame(); }, 600);
     timer.unref();
-    res.on('close', () => { state.closed = true; clearInterval(timer); });
+    res.on('close', () => { state.closed = true; clearInterval(timer); releaseLiveStreamSlot(streamOwner, sessionId, 'sse'); });
     res.on('error', () => { /* client gone — 'close' handles teardown */ });
     await sendFrame();
   }));
