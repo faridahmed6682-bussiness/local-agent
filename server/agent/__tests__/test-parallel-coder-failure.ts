@@ -35,6 +35,7 @@ process.env.NODE_ENV = 'test';
 const { parseCoderOutput, diagnoseCoderOutput, runParallelCoders } = await import('../parallelBuild.js');
 const { CHEAP_SEED, cheapChain, codingChain } = await import('../llmClient.js');
 const { verifyLive } = await import('../modelChain.js');
+const { parallelBuildFailureNudge, formatParallelBuildFailureError } = await import('../apiOrchestrator.js');
 
 const FILES = ['src/components/Navbar.tsx', 'src/components/Hero.tsx'];
 const NAV = "import React from 'react';\nexport default function Navbar() { return <nav>Cha-Bari</nav>; }";
@@ -295,8 +296,8 @@ const strictFor = (files: string[]): string => files.map((f) => {
   const body = f.includes('Navbar') ? NAV2 : f.includes('Hero') ? HERO2 : f.includes('Menu') ? MENU2 : ABOUT2;
   return `--- FILE: ${f} ---\n${body}\n--- END FILE ---`;
 }).join('\n');
-const fakeKey = (id: string, provider: 'gemini' | 'groq' | 'openrouter'): { id: string; provider: 'gemini' | 'groq' | 'openrouter'; name: string; key: string; source: 'env'; cooldownUntil: number } => (
-  { id, provider, name: id, key: `fake-${id}`, source: 'env', cooldownUntil: 0 }
+const fakeKey = (id: string, provider: 'gemini' | 'groq' | 'openrouter'): { id: string; provider: 'gemini' | 'groq' | 'openrouter'; name: string; key: string; source: 'env'; cooldownUntil: number; uses: number } => (
+  { id, provider, name: id, key: `fake-${id}`, source: 'env', cooldownUntil: 0, uses: 0 }
 );
 
 async function runScenario(name: string, script: (partIndex: number, callNo: number) => string): Promise<{ calls: Array<{ chain: string[]; pinKeyId?: string; user: string }>; result: Awaited<ReturnType<typeof runParallelCoders>> }> {
@@ -411,5 +412,47 @@ async function runScenario(name: string, script: (partIndex: number, callNo: num
   assert.strictEqual(result.parts[0].status, 'done');
   assert.strictEqual(result.parts[0].retried, undefined);
 }
+
+// --- (e) enforced fallback: nudge + user-facing error ----------------------
+const FAILURE = {
+  failedFiles: ['src/components/Navbar.tsx', 'src/components/Hero.tsx'],
+  parts: [
+    { title: 'Nav + Hero', reason: 'empty response', rawPreview: '' },
+    { title: 'Menu + About', reason: 'unparseable output — no file blocks found', rawPreview: 'hello world, no files here' },
+  ],
+};
+
+check('nudge: names the files + reasons when nothing was written', () => {
+  const nudge = parallelBuildFailureNudge({ parallelBuildFailure: FAILURE }, false);
+  assert.ok(nudge);
+  assert.ok(nudge.includes('src/components/Navbar.tsx'));
+  assert.ok(nudge.includes('empty response'));
+  assert.ok(nudge.includes('write_to_file'));
+});
+
+check('nudge: null when files were written (fallback already succeeded)', () => {
+  assert.strictEqual(parallelBuildFailureNudge({ parallelBuildFailure: FAILURE }, true), null);
+});
+
+check('nudge: null when no parallel build failed', () => {
+  assert.strictEqual(parallelBuildFailureNudge({}, false), null);
+});
+
+check('error: reports the failure WITH the coder raw output attached', () => {
+  const err = formatParallelBuildFailureError(FAILURE);
+  assert.ok(err.includes('Build failed'));
+  assert.ok(err.includes('src/components/Navbar.tsx'));
+  assert.ok(err.includes('empty response'));
+  assert.ok(err.includes('hello world, no files here'));
+});
+
+check('error: no raw output section when every preview is empty', () => {
+  const err = formatParallelBuildFailureError({
+    failedFiles: ['src/components/Navbar.tsx'],
+    parts: [{ title: 'Nav + Hero', reason: 'empty response', rawPreview: '' }],
+  });
+  assert.ok(err.includes('Build failed'));
+  assert.ok(!err.includes("raw output"));
+});
 
 console.log(`\n${checks} checks passed — test-parallel-coder-failure`);

@@ -67,6 +67,16 @@ export interface ToolExecutionContext {
    * re-run them (the module-level session guard in parallelBuild.ts is the
    * durable guard across key rotations; this is the fast path). */
   parallelBuildRan?: boolean;
+  /** Parallel-coder TOTAL failure (2026-12-02 live failure): set by the
+   * orchestrator when a parallel build ran but wrote ZERO files, so the
+   * agent loops can nudge the main agent to write the files itself and
+   * the turn can never end silently — the post-loop guard appends a
+   * diagnosable error to the reply. Cleared implicitly: execCtx is
+   * rebuilt per turn. */
+  parallelBuildFailure?: {
+    failedFiles: string[];
+    parts: Array<{ title: string; reason: string; rawPreview: string }>;
+  };
   /** Per-turn usage ledger (usage.ts) — the orchestrator sets this on the
    * execCtx it builds per turn, so sub-agent calls made through tools
    * (OmO planner, parallel coders, vision-in-the-loop) can record their

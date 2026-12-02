@@ -257,6 +257,32 @@ export function isTurnCancelledFor(execCtx: { sessionId?: string; jobId?: string
   return isTurnCancelled(execCtx.sessionId) || isJobTurnCancelled(execCtx.jobId);
 }
 
+/**
+ * Enforced fallback (2026-12-02 live failure): the parallel coders wrote
+ * ZERO files and the main agent has not written any either. The generic
+ * "continue working" nudge is not enough — the model must be told
+ * exactly which files to write itself, with the coders' failure reasons.
+ * Returns null when there is no total failure to nudge about.
+ */
+export function parallelBuildFailureNudge(execCtx: ToolExecutionContext, didMutateFiles: boolean): string | null {
+  const f = execCtx.parallelBuildFailure;
+  if (!f || didMutateFiles) return null;
+  const reasons = f.parts.map((p) => `${p.title}: ${p.reason}`).join('; ');
+  return `The parallel background coders wrote nothing (${reasons}). Write the files yourself NOW with write_to_file — ${f.failedFiles.join(', ') || 'the planned files'}. Do not narrate next steps and do not end the turn without writing these files. Then verify with compile_applet and lint_applet.`;
+}
+
+/**
+ * Enforced fallback, last resort: the turn is about to end with zero
+ * files written and no error. Report the failure plainly WITH the
+ * coder's raw output attached (truncated), so the next failure is
+ * diagnosable from the chat UI instead of three red "wrote nothing"
+ * boxes and silence.
+ */
+export function formatParallelBuildFailureError(failure: NonNullable<ToolExecutionContext['parallelBuildFailure']>): string {
+  const preview = failure.parts.map((p) => p.rawPreview).find((s) => s && s.trim()) || '';
+  return `\n\n[⚠️ Build failed: the background coders could not write any files (${failure.failedFiles.join(', ') || 'no output'}), and no files were written this turn. ${failure.parts.map((p) => `${p.title}: ${p.reason}`).join('; ')}.${preview ? ` First coder's raw output: ${preview.slice(0, 500)}` : ''} Please try the prompt again — or tell me and I will build it step by step.]`;
+}
+
 // H4: per-round abort wiring — one AbortSignal that fires on (a) a
 // wall-clock timeout (default 120 s) or (b) the user stopping the turn
 // (Stop / Take over / client disconnect). Loops pass this signal into the
@@ -1739,6 +1765,21 @@ async function executeToolWithLiveEvents(
       usageLedger: execCtx.usageLedger,
     });
     if (pb && pb.ran && !pb.cancelled) {
+      // Total failure (2026-12-02 live failure): the coders wrote ZERO
+      // files even after their one retry. Stash the diagnostics on the
+      // turn context so the loops can nudge the main agent specifically
+      // and the post-loop guard can report a clear error instead of the
+      // turn ending silently with no website and no explanation.
+      if (pb.writtenFiles.length === 0) {
+        execCtx.parallelBuildFailure = {
+          failedFiles: pb.failedFiles,
+          parts: pb.parts.map((p) => ({
+            title: p.title,
+            reason: p.failureReason || 'no usable output',
+            rawPreview: p.rawPreview || '',
+          })),
+        };
+      }
       const summary = {
         ran: true,
         coders: pb.parts.length,
@@ -1747,7 +1788,7 @@ async function executeToolWithLiveEvents(
         failedFiles: pb.failedFiles,
         note: pb.writtenFiles.length
           ? `Parallel background coders already wrote these files — do NOT rewrite them: ${pb.writtenFiles.join(', ')}. ${pb.failedFiles.length ? `Still to do — write them yourself: ${pb.failedFiles.join(', ')}.` : 'Verify the build (compile_applet / lint_applet), fix any gaps, then summarise.'}`
-          : `Parallel background coders could not write any files. Build them yourself with write_to_file as planned (${pb.failedFiles.join(', ') || 'no output'}).`,
+          : `Parallel background coders could not write any files even after a retry (${pb.parts.map((p) => `${p.title}: ${p.failureReason || 'no usable output'}`).join('; ')}). You MUST write them yourself with write_to_file as planned (${pb.failedFiles.join(', ') || 'no output'}) — do NOT end the turn without writing these files. If a file cannot be written, say so in your reply.`,
       };
       toolResult = {
         parallelBuild: summary,
@@ -3791,13 +3832,17 @@ The server will execute it immediately and send back the result so you can conti
         role: 'assistant',
         content: roundText || 'Proceeding with next step.',
       });
+      // Enforced fallback (2026-12-02 live failure): when the parallel
+      // coders wrote nothing, the nudge names the files to write — the
+      // generic "continue working" nudge let the turn end silently.
+      const pbNudge = browserWorkMode ? null : parallelBuildFailureNudge(execCtx, didMutateFiles);
       openAiMessages.push({
         role: 'user',
         content: browserWorkMode
           ? `Do NOT stop or narrate what tool you will call next. Continue working in the live browser — use browser_click / browser_type / browser_press_key to do the next step there (or browse_vision to read the page). Do NOT write any files and do NOT call omo_coordinate.`
-          : toolsEnabled
+          : pbNudge ?? (toolsEnabled
             ? `Do NOT stop or narrate what tool you will call next. Immediately execute the real tool calls now (inspect target file with view_file if needed, write/update features directly in files using write_to_file or replace_file_content, and verify with compile_applet / lint_applet). Never write code or tool_calls JSON in chat.`
-            : `Do NOT stop or narrate. Call the next tool immediately using <tool_call>{"name":"TOOL_NAME","arguments":{...}}</tool_call> to inspect/write the actual workspace files and add all requested features.`,
+            : `Do NOT stop or narrate. Call the next tool immediately using <tool_call>{"name":"TOOL_NAME","arguments":{...}}</tool_call> to inspect/write the actual workspace files and add all requested features.`),
       });
       continue;
     }
@@ -3916,6 +3961,14 @@ The server will execute it immediately and send back the result so you can conti
   }
   if (didMutateFiles && !verificationDone && lastVerificationBrief) {
     committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} repair rounds — ${lastVerificationBrief}]`;
+  }
+
+  // Enforced fallback (2026-12-02 live failure): a turn that wrote zero
+  // files must never end silently — report the failure with the coder's
+  // raw output attached. A stop is not a failure (the empty-reply check
+  // below returns a short note instead of throwing).
+  if (!didMutateFiles && execCtx.parallelBuildFailure && !isTurnCancelledFor(execCtx)) {
+    committedText += formatParallelBuildFailureError(execCtx.parallelBuildFailure);
   }
 
   // FIX (2026-11-27): an empty model reply used to be returned as success,
@@ -4368,7 +4421,7 @@ export async function runGeminiAgentLoop(
       continuationNudges++;
       nextPayload = browserWorkMode
         ? `Do NOT stop or narrate next steps. Continue working in the live browser — use browser_click / browser_type / browser_press_key to do the next step there (or browse_vision to read the page). Do NOT write any files and do NOT call omo_coordinate.`
-        : `Do NOT stop or narrate next steps. Call write_to_file or replace_file_content NOW to write/update the actual files with all requested features, then verify with compile_applet and lint_applet. Never write code or tool_calls JSON in chat.`;
+        : parallelBuildFailureNudge(execCtx, didMutateFiles) ?? `Do NOT stop or narrate next steps. Call write_to_file or replace_file_content NOW to write/update the actual files with all requested features, then verify with compile_applet and lint_applet. Never write code or tool_calls JSON in chat.`;
       continue;
     }
 
@@ -4467,6 +4520,14 @@ export async function runGeminiAgentLoop(
   }
   if (didMutateFiles && !verificationDone && lastVerificationBrief) {
     committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} repair rounds — ${lastVerificationBrief}]`;
+  }
+
+  // Enforced fallback (2026-12-02 live failure): a turn that wrote zero
+  // files must never end silently — report the failure with the coder's
+  // raw output attached. A stop is not a failure (the empty-reply check
+  // below returns a short note instead of throwing).
+  if (!didMutateFiles && execCtx.parallelBuildFailure && !isTurnCancelledFor(execCtx)) {
+    committedText += formatParallelBuildFailureError(execCtx.parallelBuildFailure);
   }
 
   // Usage ledger (aggregate for the direct-Gemini loop). STEP 15 (b):
