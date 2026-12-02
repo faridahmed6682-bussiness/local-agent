@@ -223,7 +223,7 @@ check('DOCUMENTED GAP: email-translation prompt with "credit" classifies as codi
 });
 
 if (failures.length) {
-  console.error(`FAIL (${failures.length}/${checks}):\n- ${failures.join('\n- ')}`);
+  console.error(`FAIL (${String(failures.length)}/${String(checks)}):\n- ${failures.join('\n- ')}`);
   process.exit(1);
 }
-console.log(`PASS: test-gemini-chat-chain ${checks}/${checks}`);
+console.log(`PASS: test-gemini-chat-chain ${String(checks)}/${String(checks)}`);

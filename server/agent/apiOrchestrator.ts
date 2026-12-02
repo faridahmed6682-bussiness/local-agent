@@ -4035,11 +4035,20 @@ The server will execute it immediately and send back the result so you can conti
   // files must never end silently — report the failure with the coder's
   // raw output attached. A stop is not a failure (the empty-reply check
   // below returns a short note instead of throwing).
+  // NOTE (TS CFA): failedToolCalls / lastToolFailed are only ever
+  // mutated inside noteToolCall (a closure), so at this point TS sees
+  // just the initializers (0 / null) and treats the guard below as
+  // always-false — tsc narrows lastToolFailed to `never` and ESLint
+  // flags the condition as unnecessary. The casts restore the declared
+  // types; the runtime values are correct (proven by
+  // test-resolve-safe-path.ts, which drives this loop with 4 failing
+  // view_file rounds).
+  const lastFailed = lastToolFailed as { name: string; error: string } | null;
   if (!didMutateFiles && execCtx.parallelBuildFailure && !isTurnCancelledFor(execCtx)) {
     committedText += formatParallelBuildFailureError(execCtx.parallelBuildFailure);
   } else if (
     !didMutateFiles && requiresImplementation && calledAnyTool &&
-    lastToolFailed && failedToolCalls >= 2 && !isTurnCancelledFor(execCtx)
+    lastFailed && failedToolCalls >= 2 && !isTurnCancelledFor(execCtx)
   ) {
     // Analyze-phase death (2026-12-02 live re-proof): the turn died
     // BEFORE omo_coordinate — repeated failed tool calls (5x view_file
@@ -4050,7 +4059,7 @@ The server will execute it immediately and send back the result so you can conti
     // honestly so the user sees a failure, not silence. A single failed
     // probe followed by a question does not trip this (>= 2 failures,
     // and the last call must have failed).
-    committedText += `\n\n[⚠️ Build failed before writing any files — the last tool call (${lastToolFailed.name}) failed: ${lastToolFailed.error.slice(0, 300)} Please try the prompt again — or tell me and I will build it step by step.]`;
+    committedText += `\n\n[⚠️ Build failed before writing any files — the last tool call (${lastFailed.name}) failed: ${lastFailed.error.slice(0, 300)} Please try the prompt again — or tell me and I will build it step by step.]`;
   }
 
   // FIX (2026-11-27): an empty model reply used to be returned as success,
