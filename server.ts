@@ -613,11 +613,20 @@ async function startServer() {
   // browsers carry no pairing id and are unaffected. The WS upgrades
   // (voice live, screencast) check revocation the same way (R2 L-4)
   // and revoking closes the pairing's open voice/screencast sessions
-  // (server.ts revoke handler). Residual (R3 S01 C-1): a revoked
-  // browser that drops its pairing cookie is indistinguishable from a
-  // genuine legacy browser, so it keeps unprivileged access — but it
-  // is NOT the owner (owner gates need a recorded owner pairing), and
-  // it cannot reach any session recorded under its revoked id.
+  // (server.ts revoke handler). Residual (R3 S01 C-1, measured R4 S01
+  // F6 — CARRIED, not closed): a revoked browser that drops its
+  // pairing cookie is indistinguishable from a genuine legacy browser,
+  // so it keeps reading/writing the owner's legacy-owned data
+  // (chats/memory/projects/jobs) — it is NOT the owner (owner gates
+  // need a recorded owner pairing), and it cannot reach any session
+  // recorded under its revoked id, but revocation must NOT be presented
+  // to the owner as a full lockout. A clean close needs "no pairing
+  // cookie means no data access", which would lock out the Bearer-only
+  // app until it presents a pairing id (R4 S01 F8 now gives it the
+  // x-nexus-pairing header path — the app client still has to adopt
+  // it) and force every legacy browser to re-pair once; until the app
+  // adopts the header, that close risks locking the owner out, so it
+  // stays open with this warning instead of a half-close.
   app.use('/api', (req, res, next) => {
     const url = req.originalUrl || '';
     if (url.startsWith('/api/auth/') || url === '/api/health' || url.startsWith('/api/health?')) {
@@ -650,7 +659,11 @@ async function startServer() {
     // S18-M4 (R1): record the pairing server-side so the owner can list
     // and revoke it (best-effort — pairing must never fail on registry IO).
     try { registerPairing(pairingId); } catch { /* registry write failed — pairing still succeeds */ }
-    res.json({ success: true });
+    // R4 S01 F8: return the id as well as setting the cookie — a
+    // Bearer-only client (no cookie jar) stores it and presents it in
+    // the x-nexus-pairing header on later calls, so it can hold owner
+    // powers (first-pair-wins / adopt) like a paired browser.
+    res.json({ success: true, pairingId });
   });
   app.post('/api/auth/unpair', (req, res) => {
     // S18-M4 (R1): unpair deletes the pairing's registry record — the id
@@ -3180,7 +3193,7 @@ service cloud.firestore {
       res.status(500).json({ error: errMsg(error) });
     }
   }));
-  app.get('/api/lessons', toAsyncHandler(async (_req, res) => { res.json({ lessons: await readLessons() }); }));
+  app.get('/api/lessons', toAsyncHandler(async (req, res) => { res.json({ lessons: await readLessons(ownerKeyForPairing(resolvePairingId(req))) }); }));
 
   // ---- Background jobs ------------------------------------------------------
   // S18-H9: jobs are stamped with the creating pairing — a pairing can

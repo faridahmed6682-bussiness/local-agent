@@ -172,7 +172,9 @@ export function clearServerAuthCookie(res: Response): void {
 // a 128-bit random hex id stored in an HttpOnly cookie for 1 year.
 // Browsers paired BEFORE this change have no pairing cookie and keep the
 // legacy/default token path (pairingId null); Bearer-only API clients
-// (the app) likewise use the legacy token.
+// (the app) likewise use the legacy token — unless they present a pairing
+// id in the x-nexus-pairing header (R4 S01 F8), which resolvePairingId
+// accepts as equivalent to the cookie.
 //
 // SameSite=Lax, deliberately NOT Strict: the GitHub OAuth callback is a
 // cross-site top-level navigation from github.com back to this server,
@@ -193,10 +195,27 @@ const PAIRING_ID_RE = /^[0-9a-f]{32}$/;
  * invalid value — never throw on a bad cookie). Accepts an express
  * Request or a raw http.IncomingMessage (S18-H8: the screencast WS
  * upgrade handler needs the pairing id before any express request
- * exists). */
-export function resolvePairingId(req: { headers: { cookie?: string | string[] } }): string | null {
+ * exists).
+ * R4 S01 F8: Bearer-only clients (the Nexus app) have no cookie jar,
+ * so they can never present the nexus_pair_id cookie — isOwnerRequest
+ * was always false for them and every owner-only route 403'd. A Bearer
+ * client may present its pairing id in the `x-nexus-pairing` header
+ * instead (same 32-hex shape, same registry lookup). The id is a slot
+ * selector, not a credential — every route still needs the server token
+ * (Bearer header / auth cookie) — and an id is 128-bit random, so it
+ * cannot be guessed; presenting an unknown id selects nothing and
+ * presenting a revoked id is still refused by the revocation
+ * middleware, exactly as with the cookie. The cookie wins when both
+ * are present. A client learns its id from POST /api/auth/pair, which
+ * now returns it alongside setting the cookie; the owner can then
+ * adopt that pairing (first-pair-wins / adopt flow) to give the app
+ * owner powers. */
+export function resolvePairingId(req: { headers: { cookie?: string | string[]; 'x-nexus-pairing'?: string | string[] } }): string | null {
   const raw = parseCookies(req)[PAIRING_COOKIE] || '';
-  return PAIRING_ID_RE.test(raw) ? raw : null;
+  if (PAIRING_ID_RE.test(raw)) return raw;
+  const header = req.headers['x-nexus-pairing'];
+  const headerVal = Array.isArray(header) ? header[0] || '' : header || '';
+  return PAIRING_ID_RE.test(headerVal) ? headerVal : null;
 }
 
 /** R3 S01 C-1/M-6 — the owner test for owner-only gates. True ONLY
