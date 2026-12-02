@@ -168,7 +168,12 @@ export function attachLiveScreencast(
     };
   };
 
-  httpServer.on('upgrade', async (req, socket, head) => {
+  // R4 S03-M5: the handler awaits the durable live-session hydrate
+  // before the gate, so it is async — but httpServer.on('upgrade')
+  // expects a void listener, so the async work runs through a named
+  // function called with `void` (a floating promise here would be a
+  // lint error and an unhandled rejection on failure).
+  const handleUpgrade = async (req: http.IncomingMessage, socket: Duplex, head: Buffer): Promise<void> => {
     let pathname = '';
     let sessionId = '';
     try {
@@ -299,5 +304,9 @@ export function attachLiveScreencast(
         /* 'close' handles teardown */
       });
     });
+  };
+
+  httpServer.on('upgrade', (req, socket, head) => {
+    void handleUpgrade(req, socket, head);
   });
 }

@@ -207,7 +207,7 @@ export async function initDurableRegistries(): Promise<{ hydratedFromCloud: numb
   ];
   const results = await Promise.race([
     Promise.allSettled(steps),
-    new Promise<[]>((resolve) => setTimeout(() => resolve([]), 15000)),
+    new Promise<[]>((resolve) => setTimeout(() => { resolve([]); }, 15000)),
   ]);
   for (const r of results) {
     if (r.status === 'fulfilled' && r.value.fromCloud) hydratedFromCloud++;

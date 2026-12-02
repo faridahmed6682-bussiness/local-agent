@@ -662,7 +662,7 @@ export async function flushLiveSessionOwnersToCloud(): Promise<void> {
   if (!pending) return;
   await Promise.race([
     pending.catch(() => undefined),
-    new Promise<void>((resolve) => setTimeout(() => resolve(), 10000)),
+    new Promise<void>((resolve) => setTimeout(() => { resolve(); }, 10000)),
   ]);
 }
 
@@ -1793,7 +1793,7 @@ export async function flushCookieStoreClaimsToCloud(): Promise<void> {
   if (!pending) return;
   await Promise.race([
     pending.catch(() => undefined),
-    new Promise<void>((resolve) => setTimeout(() => resolve(), 10000)),
+    new Promise<void>((resolve) => setTimeout(() => { resolve(); }, 10000)),
   ]);
 }
 

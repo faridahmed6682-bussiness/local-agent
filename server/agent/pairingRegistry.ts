@@ -210,7 +210,7 @@ export async function flushPairingRegistryToCloud(): Promise<void> {
   if (!pending) return;
   await Promise.race([
     pending.catch(() => undefined),
-    new Promise<void>((resolve) => setTimeout(() => resolve(), 10000)),
+    new Promise<void>((resolve) => setTimeout(() => { resolve(); }, 10000)),
   ]);
 }
 
