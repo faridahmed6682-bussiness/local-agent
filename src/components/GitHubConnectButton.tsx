@@ -153,12 +153,26 @@ export const GitHubConnectButton: React.FC = () => {
 
   const disconnect = async () => {
     setLoading(true);
+    setError(null);
     try {
-      await fetch('/api/github/disconnect', { method: 'POST' });
+      const res = await fetch('/api/github/disconnect', { method: 'POST' });
+      const data: unknown = await res.json().catch(() => null);
+      if (!res.ok) {
+        // R1 M2: a failed revocation keeps the token stored — stay
+        // connected and say why instead of claiming a disconnect.
+        const message = isRecord(data) && typeof data.error === 'string' ? data.error : 'Failed to disconnect';
+        setError(message);
+        return;
+      }
       setConn({ connected: false });
-      setNotice('GitHub disconnected.');
+      // R1 M1: a PAT disconnect carries the message the user must see
+      // (the PAT stays valid at GitHub until deleted there).
+      const message = isRecord(data) && typeof data.message === 'string' && data.message
+        ? data.message
+        : 'GitHub disconnected.';
+      setNotice(message);
     } catch {
-      /* best-effort — the disconnect button stays usable */
+      setError('Failed to disconnect');
     }
     setLoading(false);
   };

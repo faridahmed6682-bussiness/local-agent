@@ -96,6 +96,28 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
   // close over a stale `job` value.
   const jobRef = useRef<DeployJob | null>(null);
   useEffect(() => { jobRef.current = job; }, [job]);
+  // R1 L7: the repo input closes over stale state in the poll tick
+  // (same hazard as jobRef above) — read it through this ref when
+  // qualifying a bare repo name from a job's repoUrl.
+  const repoRef = useRef(repo);
+  useEffect(() => { repoRef.current = repo; }, [repo]);
+  // R1 L7: once a deploy is known, the job's repoUrl carries the full
+  // owner/repo — remember it, so the status lookup stops using the
+  // bare name (ambiguous when two owners share a repo name) and the
+  // next open of the dialog asks for the exact repo.
+  const qualifyRepoFromJob = (j: DeployJob) => {
+    const m = j.repoUrl?.match(/github\.com\/([^/]+\/[^/?#]+)/);
+    if (!m || !m[1]) return;
+    const qualified = m[1].replace(/\.git$/, '').replace(/\/+$/, '');
+    if (!qualified || !repoRef.current.trim() || repoRef.current.includes('/')) return;
+    setRepo(qualified);
+    try { localStorage.setItem('nexus-deploy-repo', qualified); } catch { /* ignore */ }
+  };
+  const rememberJob = (j: DeployJob) => {
+    setJob(j);
+    rememberLiveUrl(j.liveUrl);
+    qualifyRepoFromJob(j);
+  };
   // R2 S05 M-B: Escape-to-close + focus into the dialog on open + focus
   // return on close. The trigger lives in the phone More menu, which
   // closes (display: none) when the dialog opens — so the fallback is
@@ -150,8 +172,7 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
           return;
         }
         const j = (await r.json()) as DeployJob;
-        setJob(j);
-        rememberLiveUrl(j.liveUrl);
+        rememberJob(j);
         if (TERMINAL.has(j.stage)) {
           if (timer.current) clearInterval(timer.current);
         }
@@ -184,8 +205,7 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
         return;
       }
       const j = (await r.json()) as DeployJob;
-      setJob(j);
-      rememberLiveUrl(j.liveUrl);
+      rememberJob(j);
       if (!TERMINAL.has(j.stage)) poll(jobId);
     } catch { /* leave the last known job — the user can retry Deploy */ }
   };
@@ -225,8 +245,7 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
       const r = await fetch(`/api/deploy/${data.jobId}`);
       if (!r.ok) throw new Error('Deploy started but its status could not be read — press Deploy again to check.');
       const j = (await r.json()) as DeployJob;
-      setJob(j);
-      rememberLiveUrl(j.liveUrl);
+      rememberJob(j);
       if (!TERMINAL.has(j.stage)) poll(data.jobId);
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Deploy failed');

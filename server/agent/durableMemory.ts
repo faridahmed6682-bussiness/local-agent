@@ -490,7 +490,10 @@ export async function getStatus(ownerKey?: string): Promise<MemoryStatus> {
   try {
     const localFacts = await readOwnerMemoryFacts(owner);
     const localChats = (await listLocalChats()).filter(
-      (c) => (getSessionOwner(c.id) ?? 'legacy') === owner,
+      // R1 L2: ownerMatches, exactly like syncUp — a legacy-owned chat
+      // belongs to a re-paired owner pairing too, so it counts here
+      // instead of being reported as 0.
+      (c) => ownerMatches(getSessionOwner(c.id) ?? 'legacy', owner),
     );
     fallback.counts = { facts: localFacts.length, conversations: localChats.length };
     if (!isCloudEnabled()) return fallback;
@@ -678,7 +681,12 @@ export async function listFactsPaged(ownerKey?: string): Promise<{ facts: Fact[]
       if (docs.length < 500) break;
       lastDoc = docs[docs.length - 1];
     }
-    const visible = all.filter((f) => (f.pairing || 'legacy') === owner);
+    // R1 H3: ownerMatches, exactly like sessions — a legacy-stamped
+    // fact (pre-stamp facts, app-written facts, and every fact syncUp
+    // wrote before pairing stamps existed) is visible to any owner
+    // pairing, not just to 'legacy' itself. Strict equality split the
+    // owner's fact pool across their own browsers.
+    const visible = all.filter((f) => ownerMatches(f.pairing || 'legacy', owner));
     return { facts: visible, total: visible.length };
   } catch {
     return { facts: [], total: 0 };
@@ -687,6 +695,28 @@ export async function listFactsPaged(ownerKey?: string): Promise<{ facts: Fact[]
 
 export async function listFacts(ownerKey?: string): Promise<Fact[]> {
   return (await listFactsPaged(ownerKey)).facts;
+}
+
+/**
+ * R1 H3 one-off migration: re-stamp facts an owner pairing wrote
+ * while on its own pairing id back to 'legacy', the shared owner
+ * pool — so the owner's legacy browser (phone) sees them too. Only
+ * facts stamped with the caller's own owner pairing id move; legacy
+ * facts and other pairings' facts are untouched. Returns the number
+ * re-stamped. A no-op for the legacy owner itself (its facts are
+ * already legacy-stamped).
+ */
+export async function migrateOwnerPairingFactsToLegacy(ownerKey = 'legacy'): Promise<number> {
+  const owner = ownerKey || 'legacy';
+  if (owner === 'legacy') return 0;
+  const visible = await listFacts(owner);
+  let moved = 0;
+  for (const fact of visible) {
+    if (fact.pairing !== owner) continue;
+    await upsertFact({ ...fact, pairing: 'legacy' });
+    moved++;
+  }
+  return moved;
 }
 
 export async function upsertFact(fact: Fact): Promise<void> {
@@ -976,6 +1006,12 @@ export async function syncUp(ownerKey = 'legacy'): Promise<SyncUpResult> {
     const out: SyncUpResult = { ...zero };
 
     // Facts (caller's own file only).
+    // R1 H3: re-home facts this owner pairing previously wrote under
+    // its own pairing id into the shared legacy pool first, so the
+    // owner's other browsers see them. This run's new facts keep
+    // their pairing: owner stamp below until a later run re-homes
+    // them; listFacts already shows both to any owner pairing.
+    await migrateOwnerPairingFactsToLegacy(owner);
     const localFacts = await readMemoryFactsFile(memoryFileForOwner(owner));
     const cloudFacts = await listFacts(owner);
     const cloudById = new Map(cloudFacts.map((f) => [f.id, f]));
@@ -990,6 +1026,10 @@ export async function syncUp(ownerKey = 'legacy'): Promise<SyncUpResult> {
         text,
         createdAtMs: localFacts.mtimeMs,
         updatedAtMs: localFacts.mtimeMs,
+        // R1 H3: stamp the writer's pairing (mirrors
+        // memory.ts appendUserMemory) instead of defaulting to
+        // 'legacy' — the fact belongs to this owner pairing.
+        pairing: owner,
       });
       out.facts++;
     }

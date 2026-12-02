@@ -40,6 +40,7 @@ process.env.GITHUB_TOKEN = '';
 const {
   deriveGitHubTokenKey,
   deleteStoredGitHubToken,
+  disconnectGitHubToken,
   getGitHubTokenReadError,
   readStoredGitHubToken,
   setCloudHandleForTests,
@@ -109,10 +110,12 @@ class FakeFirestore {
 }
 
 // ---------------------------------------------------------------------------
-// fetch stub for Octokit (GET https://api.github.com/user only).
+// fetch stub for Octokit (GET https://api.github.com/user only) + the
+// OAuth revoke endpoint (DELETE /applications/:client_id/token, R1 M2).
 // ---------------------------------------------------------------------------
 const realFetch = globalThis.fetch;
-globalThis.fetch = (input: unknown): Promise<Response> => {
+let revokeStatus = 204;
+globalThis.fetch = (input: unknown, init?: RequestInit): Promise<Response> => {
   const url = input instanceof Request ? input.url : String(input);
   if (url === 'https://api.github.com/user') {
     return Promise.resolve(
@@ -120,6 +123,17 @@ globalThis.fetch = (input: unknown): Promise<Response> => {
         JSON.stringify({ login: 'test-user', avatar_url: 'https://example.invalid/avatar.png' }),
         { status: 200, headers: { 'content-type': 'application/json' } },
       ),
+    );
+  }
+  if (url.startsWith('https://api.github.com/applications/') && (init?.method || 'GET').toUpperCase() === 'DELETE') {
+    // Revocation: 204 confirms, anything else is a failure (R1 M2).
+    return Promise.resolve(
+      revokeStatus === 204
+        ? new Response(null, { status: 204 })
+        : new Response(JSON.stringify({ message: 'revoke failed' }), {
+            status: revokeStatus,
+            headers: { 'Content-Type': 'application/json' },
+          }),
     );
   }
   return Promise.reject(new Error(`Unexpected fetch in test: ${url}`));
@@ -132,6 +146,8 @@ const savedEnv: Record<string, string | undefined> = {
   SERVER_AUTH_TOKEN: process.env.SERVER_AUTH_TOKEN,
   GITHUB_TOKEN_ENCRYPTION_KEY: process.env.GITHUB_TOKEN_ENCRYPTION_KEY,
   GITHUB_TOKEN: process.env.GITHUB_TOKEN,
+  GITHUB_OAUTH_CLIENT_ID: process.env.GITHUB_OAUTH_CLIENT_ID,
+  GITHUB_OAUTH_CLIENT_SECRET: process.env.GITHUB_OAUTH_CLIENT_SECRET,
 };
 let backupTokenFile: string | null = null;
 let backupKeyFile: string | null = null;
@@ -276,6 +292,82 @@ try {
     const read = await readStoredGitHubToken();
     assert.ok(read);
     assert.strictEqual(read.token, TEST_TOKEN_C);
+  });
+
+  // --- R1 M1: a PAT disconnect deletes the stored token AND warns
+  // that the PAT stays valid at GitHub until deleted there.
+  await check('R1 M1: PAT disconnect deletes the token and returns the delete-at-GitHub warning', async () => {
+    useCloud();
+    setEnv('SERVER_AUTH_TOKEN', TEST_SERVER_TOKEN);
+    setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '');
+    await storeGitHubToken(TEST_TOKEN_B, 'pat');
+    const result = await disconnectGitHubToken();
+    assert.strictEqual(result.success, true);
+    assert.ok(
+      typeof result.message === 'string' && result.message.includes('still valid at GitHub'),
+      `PAT disconnect must warn the token is still valid at GitHub, got ${String(result.message)}`,
+    );
+    assert.ok(
+      typeof result.message === 'string' && result.message.includes('Personal access tokens'),
+      'PAT disconnect must point at GitHub Settings → Personal access tokens',
+    );
+    assert.strictEqual(await readStoredGitHubToken(), null, 'PAT must be deleted locally');
+    assert.strictEqual(fake.store.get(tokenDocPath()), undefined, 'Firestore doc must be deleted');
+  });
+
+  // --- R1 M2: a failed OAuth revocation keeps the token and reports
+  // an error instead of { success: true }.
+  await check('R1 M2: OAuth disconnect with no OAuth App configured keeps the token and reports an error', async () => {
+    useCloud();
+    setEnv('SERVER_AUTH_TOKEN', TEST_SERVER_TOKEN);
+    setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '');
+    await storeGitHubToken(TEST_TOKEN_A, 'oauth');
+    // No OAuth App credentials: revokeOAuthToken returns false without
+    // ever calling GitHub — the revocation cannot be confirmed.
+    setEnv('GITHUB_OAUTH_CLIENT_ID', undefined);
+    setEnv('GITHUB_OAUTH_CLIENT_SECRET', undefined);
+    const result = await disconnectGitHubToken();
+    assert.strictEqual(result.success, false, 'failed revocation must not report success');
+    assert.ok(
+      typeof result.error === 'string' && result.error.includes('still valid'),
+      `error must say the token is still valid, got ${String(result.error)}`,
+    );
+    const read = await readStoredGitHubToken();
+    assert.ok(read, 'token must be kept so revocation can be retried');
+    assert.strictEqual(read.token, TEST_TOKEN_A);
+  });
+
+  await check('R1 M2: OAuth disconnect with a GitHub 500 on revoke keeps the token', async () => {
+    useCloud();
+    setEnv('SERVER_AUTH_TOKEN', TEST_SERVER_TOKEN);
+    setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '');
+    await storeGitHubToken(TEST_TOKEN_D, 'oauth');
+    setEnv('GITHUB_OAUTH_CLIENT_ID', 'test-client-id');
+    setEnv('GITHUB_OAUTH_CLIENT_SECRET', 'test-client-secret');
+    revokeStatus = 500;
+    try {
+      const result = await disconnectGitHubToken();
+      assert.strictEqual(result.success, false, 'GitHub 500 on revoke must not report success');
+      const read = await readStoredGitHubToken();
+      assert.ok(read, 'token must be kept after a failed revoke');
+      assert.strictEqual(read.token, TEST_TOKEN_D);
+    } finally {
+      revokeStatus = 204;
+    }
+  });
+
+  await check('R1 M2: OAuth disconnect with a confirmed revocation deletes the token', async () => {
+    useCloud();
+    setEnv('SERVER_AUTH_TOKEN', TEST_SERVER_TOKEN);
+    setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '');
+    await storeGitHubToken(TEST_TOKEN_C, 'oauth');
+    setEnv('GITHUB_OAUTH_CLIENT_ID', 'test-client-id');
+    setEnv('GITHUB_OAUTH_CLIENT_SECRET', 'test-client-secret');
+    revokeStatus = 204;
+    const result = await disconnectGitHubToken();
+    assert.strictEqual(result.success, true);
+    assert.strictEqual(result.message, undefined, 'OAuth disconnect carries no PAT warning');
+    assert.strictEqual(await readStoredGitHubToken(), null, 'token must be deleted after a confirmed revocation');
   });
 } finally {
   // Restore ambient state.

@@ -138,6 +138,41 @@ const BENGALI_TO_ENGLISH: Record<string, string> = {
   'আজ': 'today', 'আজকের': 'today', 'এখন': 'now',
   'আগামীকাল': 'tomorrow', 'গতকাল': 'yesterday',
   'লাইভ': 'live', 'আপডেট': 'update', 'ফলাফল': 'result', 'স্কোর': 'score',
+  // R1 L8: common nouns, so unmapped Bengali queries stop serving
+  // unfiltered Latin-script results. Inflected -র/-এর forms are
+  // listed explicitly, like the entries above — the filter needs the
+  // exact stem.
+  'বই': 'book', 'বইয়ের': 'book',
+  'বিশ্ববিদ্যালয়': 'university', 'বিশ্ববিদ্যালয়ের': 'university',
+  'স্কুল': 'school', 'স্কুলের': 'school',
+  'চাকরি': 'job', 'চাকরির': 'job',
+  'ভ্রমণ': 'travel', 'ভ্রমণের': 'travel',
+  'খাবার': 'food', 'খাবারের': 'food',
+  'মোবাইল': 'mobile', 'মোবাইলের': 'mobile',
+  'কম্পিউটার': 'computer', 'ইন্টারনেট': 'internet',
+  'স্বাস্থ্য': 'health', 'শিক্ষা': 'education',
+  'রাজনীতি': 'politics', 'সরকার': 'government',
+  'ব্যাংক': 'bank', 'ব্যাংকের': 'bank',
+  'ইতিহাস': 'history', 'বিজ্ঞান': 'science',
+  'অর্থনীতি': 'economy', 'আইন': 'law',
+  'ভাষা': 'language', 'সংস্কৃতি': 'culture',
+  'বাড়ি': 'house', 'বাড়ির': 'house',
+  'গাড়ি': 'car', 'গাড়ির': 'car',
+  'ট্রেন': 'train', 'বিমান': 'flight',
+  'নদী': 'river', 'সাগর': 'sea',
+  'ফল': 'fruit', 'সবজি': 'vegetable',
+  'মাছ': 'fish', 'মাংস': 'meat',
+  'দুধ': 'milk', 'পানি': 'water',
+  'বিদ্যুৎ': 'electricity', 'কৃষি': 'agriculture',
+  'শিল্প': 'industry', 'দোকান': 'shop',
+  'ব্যবসা': 'business', 'বেতন': 'salary',
+  'মানুষ': 'people', 'শহর': 'city',
+  'গ্রাম': 'village', 'দেশ': 'country',
+  'পৃথিবী': 'world', 'পরিবেশ': 'environment',
+  'ধর্ম': 'religion', 'জলবায়ু': 'climate',
+  'ভারত': 'india', 'ভারতের': 'india',
+  'পাকিস্তান': 'pakistan', 'আমেরিকা': 'america',
+  'চীন': 'china', 'বাংলা': 'bengali',
 };
 
 /** Reverse map (English → Bengali) so an English query can also match a

@@ -5,7 +5,7 @@
 one-click deploy. Free-only — Gemini / Groq / OpenRouter free tiers, $0, no card.
 
 > **সৎ দাবি (honest claim):** this system is stronger than a single Pro plan **at building
-> work** — many providers, many good models, quotas that stack, plus 114 tools, 646 skills,
+> work** — many providers, many good models, quotas that stack, plus 114 tools, 649 skills,
 > plan-first, verify-then-fix loops, memory and a multi-agent team. Raw single-model
 > frontier capability (paid Gemini Pro / Argon) is still above any single free model —
 > the win is at **system level**, not raw model level. See "Why it beats Pro" below.
@@ -128,11 +128,12 @@ optional external override (`FREE_LLM_API_URL` + `FREE_LLM_API_KEY`).
 
 ## 4. What the agent has — tools & skills (verified live)
 
-- **646 skills** (Nexus-hi registry + 5 new: `code-review`, `testing`,
+- **649 skills** (Nexus-hi registry + 5 new: `code-review`, `testing`,
   `security-audit`, `accessibility`, `performance-optimization`, plus the
-  three skill-import batches that grew the registry to 646 — most entries
-  are short stubs whose full text lives in their `SKILL.md`, inlined
-  server-side by `read_skill`). The registry loads at runtime; `read_skill`
+  three skill-import batches that grew the registry to 649 — most entries
+  are short stubs whose full text lives in their `SKILL.md` where one
+  exists, inlined server-side by `read_skill` (41 registry entries have
+  no `SKILL.md` and carry only their inline registry text). The registry loads at runtime; `read_skill`
   fetches any skill by name (its description list is generated from the
   registry, never a hardcoded copy that drifts);
   the agent loop auto-triggers skills from the `triggers` field (top 3
@@ -140,21 +141,13 @@ optional external override (`FREE_LLM_API_URL` + `FREE_LLM_API_KEY`).
 - **114 tools** registered in the agent loop, **96 in the model-facing
   allow-list** (the rest are legacy aliases, setup helpers or coordination
   protocols the model does not call — e.g. `fileRead`/`fileWrite` are aliases
-  of `view_file`/`write_to_file`; `bash` is an alias of `run_command`):
-  - 53 Nexus-hi tools (file tools, compile/lint, preview, sandbox, Firebase, …)
-  - 41 Nexus tools (GitHub, search, RAG, Desh, browser worker, Google APIs, …)
-  - 4 memory/lesson/job tools (`save_memory`, `read_memory`, `save_lesson`, `queue_job`)
-  - 11 more Nexus-hi tools the model could not call before (hardening,
-    2026-11-27): `plan`, `manage_task`, `git_status`, `git_diff`,
-    `read_multiple_files`, `compute_file_diff`, `detect_secrets`, `move`,
-    `delete_file`, `delete_dir`, `install_applet_dependencies` (fixed to take
-    an optional project path — it used to always install in the service's own
-    directory).
-  (The family breakdown above is from the original 98-tool layout and no
-  longer sums to the live 114 — the live counts are
-  `CODING_SKILLS_REGISTRY.length` (646) and `CORE_TOOL_NAMES.size` (96),
-  pinned by `server/agent/__tests__/test-readme-counts.ts`, which fails
-  when this README's numbers drift.)
+  of `view_file`/`write_to_file`; `bash` is an alias of `run_command`).
+  (The live counts are `CODING_SKILLS_REGISTRY.length` (649) and
+  `CORE_TOOL_NAMES.size` (96), pinned by
+  `server/agent/__tests__/test-readme-counts.ts`, which fails
+  when this README's numbers drift. The per-family breakdown that used
+  to sit here was deleted — it was from the original 98-tool layout
+  and no longer summed to the live 114.)
 - New GitHub tools: `github_pull_request` (create/list PRs — review instead of
   direct push), `github_issues` (create/list/comment — bug tracking),
   `github_actions` (trigger + check CI runs), `github_release` (publish a
@@ -213,7 +206,7 @@ error — **never a dead tool**.
 | Tier | Model | Work |
 |---|---|---|
 | **0 — zero cost** | rule-based routing (local intent matcher) | Deterministic commands ("show file X", "list files", "git status") — **no model call at all** |
-| **1 — cheap loop** | `gemini-3.5-flash-lite` first, then `gemini-3.1-flash-lite`, Groq `gpt-oss-20b`, OpenRouter `google/gemma-4-31b-it:free`, `nvidia/nemotron-3-ultra-550b-a55b:free`, `auto:fast` (500 RPD each Gemini project ≈ 5,000/day, published reference) | Tool calling, simple tasks end-to-end — **without Hydrogen** |
+| **1 — cheap loop** | `gemini-3.5-flash-lite` first, then `gemini-3.1-flash-lite`, Groq `gpt-oss-20b`, OpenRouter `google/gemma-4-31b-it:free`, `nvidia/nemotron-3-ultra-550b-a55b:free`, `auto:fast` (500 RPD for Flash-Lite; 20 RPD each for 3.8/3.6 Flash, per Gemini project, published reference) | Tool calling, simple tasks end-to-end — **without Hydrogen** |
 | **2 — planning** | Gemini 4 Hydrogen `high` (default knee) / `xhigh` (hard plans only) — or a free reasoning model via OpenRouter (verified live) | Plans, reasoning |
 | **3 — coding** | Hydrogen across all 10 Gemini keys first → `gemini-3.8-flash` → `gemini-3.6-flash` → `gemini-3.1-flash-lite` → live-discovered OpenRouter free coding models (`particle-ai/particle-1:free`, `nvidia/nemotron-3-ultra-550b-a55b:free`, `google/gemma-4-31b-it:free`) → Groq free coding models (`openai/gpt-oss-120b`, `openai/gpt-oss-20b`) | Coding, debugging, final review |
 
@@ -332,7 +325,7 @@ planning with 1M context.
 Pro = one provider, one frontier model, one limit — when it hits, work stops
 or throttles. This system = three providers (Gemini + Groq + OpenRouter), many
 good models, quotas that stack (10 Gemini projects + Groq + OpenRouter), plus
-114 tools, 646 skills, plan-first, verify-then-fix loops, memory — at $0.
+114 tools, 649 skills, plan-first, verify-then-fix loops, memory — at $0.
 **Honest limit:** raw single-model frontier capability (paid Argon/Pro) is
 still above any single free model. The win is system-level: more total daily
 work, no single point of failure, and the agent loop.
@@ -586,7 +579,7 @@ The model itself is stateless — memory comes from the system:
 
 **Verified:**
 - `npx tsc --noEmit` — 0 errors. `npm run build` — OK (PWA precache 17 entries).
-- Server boots (`node dist-server/server.js` — plain Node, not tsx); `/api/health` OK; `/api/skills` → **646 skills / 114 tools** (96 in the model-facing allow-list).
+- Server boots (`node dist-server/server.js` — plain Node, not tsx); `/api/health` OK; `/api/skills` → **649 skills / 114 tools** (96 in the model-facing allow-list).
 - Live discovery: catalog refreshes from OpenRouter (11 free models); with
   Gemini keys configured the coding chain starts with `gemini-4-hydrogen`
   (catalog 23 = 11 OpenRouter + 12 configured); 10/10 dummy Gemini keys live

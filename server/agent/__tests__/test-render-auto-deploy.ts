@@ -50,10 +50,12 @@ process.chdir(TMP_DIR);
 
 const {
   deployStatus,
+  findDeployServiceRecordForRepo,
   getDeployJob,
   getDeployServiceRecord,
   setDeployServicesCloudHandleForTests,
   startDeploy,
+  storeDeployServiceRecord,
 } = await import('../deployService.ts');
 const { getOwnerId } = await import('../renderApi.ts');
 import type { Firestore } from 'firebase-admin/firestore';
@@ -459,6 +461,32 @@ try {
     } finally {
       setDeployServicesCloudHandleForTests({ db: fakeDb as unknown as Firestore, uid: 'test-uid' });
     }
+  });
+
+  // --- R1 L7: a bare repo name matching two owners is ambiguous.
+  await check('R1 L7: bare repo name matching two owners returns null (ambiguous)', async () => {
+    await storeDeployServiceRecord({ serviceId: 'srv-alice', repo: 'alice/my-shop', branch: 'main', pairingId: null, createdAtMs: 1, updatedAtMs: 1, schemaVersion: 1 });
+    await storeDeployServiceRecord({ serviceId: 'srv-bob', repo: 'bob/my-shop', branch: 'main', pairingId: null, createdAtMs: 2, updatedAtMs: 2, schemaVersion: 1 });
+    const ambiguous = await findDeployServiceRecordForRepo('my-shop');
+    assert.strictEqual(ambiguous, null, 'bare name with two owners must be ambiguous, not first-match');
+    const status = await deployStatus({ repo: 'my-shop' });
+    assert.strictEqual(status.deployHookConfigured, false, 'ambiguous bare name must not claim a hook is configured');
+    // The full owner/repo still resolves exactly.
+    const alice = await findDeployServiceRecordForRepo('alice/my-shop');
+    assert.ok(alice, 'exact owner/repo must resolve');
+    assert.strictEqual(alice.serviceId, 'srv-alice');
+    const bob = await findDeployServiceRecordForRepo('bob/my-shop');
+    assert.ok(bob, 'exact owner/repo must resolve');
+    assert.strictEqual(bob.serviceId, 'srv-bob');
+  });
+
+  await check('R1 L7: bare repo name with exactly one owner still resolves', async () => {
+    await storeDeployServiceRecord({ serviceId: 'srv-carol', repo: 'carol/solo-shop', branch: 'main', pairingId: null, createdAtMs: 3, updatedAtMs: 3, schemaVersion: 1 });
+    const only = await findDeployServiceRecordForRepo('solo-shop');
+    assert.ok(only, 'single suffix match must still resolve');
+    assert.strictEqual(only.serviceId, 'srv-carol');
+    const status = await deployStatus({ repo: 'solo-shop' });
+    assert.strictEqual(status.deployHookConfigured, true, 'single match must report the hook configured');
   });
 } finally {
   globalThis.fetch = realFetch;

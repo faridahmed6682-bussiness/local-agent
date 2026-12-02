@@ -465,7 +465,55 @@ export async function deleteStoredGitHubToken(pairingId?: string | null): Promis
   return true;
 }
 
-/** Preferred token: the one-click connected token first, GITHUB_TOKEN env as fallback. */
+/** Message the UI must show after a PAT disconnect (R1 M1): a PAT
+ * cannot be revoked via the API, so the token stays valid at GitHub
+ * until the user deletes it there. */
+export const PAT_DISCONNECT_MESSAGE =
+  'Disconnected locally — your PAT is still valid at GitHub; delete it in GitHub Settings → Developer settings → Personal access tokens.';
+
+export interface GitHubDisconnectResult {
+  success: boolean;
+  /** Message the UI must show on success (the PAT warning). */
+  message?: string;
+  /** Why the disconnect did not happen; the token is still stored. */
+  error?: string;
+}
+
+/**
+ * Disconnect the stored GitHub token for a pairing (R1 M1/M2).
+ *
+ * - OAuth: revoke at GitHub FIRST. A failed revocation keeps the
+ *   stored token and reports an error instead of `{ success: true }`
+ *   — the local copy is the only handle on the token, and deleting
+ *   it after a failed revoke would leave a live token with no way
+ *   to retry revocation.
+ * - PAT: PATs cannot be revoked via the API, so the stored token is
+ *   deleted and the result carries PAT_DISCONNECT_MESSAGE, which the
+ *   UI must show — the token stays valid at GitHub until deleted
+ *   there. The stored-token deletion itself is unchanged.
+ * - A failed stored-token delete is reported, not claimed (the R4-F3
+ *   rule the route already applied to the delete step).
+ */
+export async function disconnectGitHubToken(pairingId?: string | null): Promise<GitHubDisconnectResult> {
+  const conn = await getGitHubConnection(pairingId ?? null);
+  if (conn.connected && conn.source === 'oauth') {
+    const stored = await readStoredGitHubToken(pairingId ?? null);
+    if (stored) {
+      const revoked = await revokeOAuthToken(stored.token);
+      if (!revoked) {
+        return { success: false, error: 'Could not revoke the GitHub OAuth token — GitHub did not confirm revocation, so the token is still valid and still stored. Try disconnecting again.' };
+      }
+    }
+  }
+  const deleted = await deleteStoredGitHubToken(pairingId ?? null);
+  if (!deleted) {
+    return { success: false, error: 'Could not delete the stored GitHub token — the cloud store was unreachable and the token is still stored. Try disconnecting again.' };
+  }
+  if (conn.connected && conn.source === 'pat') {
+    return { success: true, message: PAT_DISCONNECT_MESSAGE };
+  }
+  return { success: true };
+}
 export async function getGitHubToken(pairingId?: string | null): Promise<{ token: string; source: GitHubTokenSource } | null> {
   const stored = await readStoredGitHubToken(pairingId ?? null);
   if (stored) return { token: stored.token, source: stored.meta.source };
