@@ -76,8 +76,15 @@ export class StreamingZipWriter {
   private offset = 0;
   private central: CentralEntry[] = [];
   private finished = false;
+  private readonly out: NodeJS.WritableStream;
 
-  constructor(private readonly out: NodeJS.WritableStream) {}
+  // NOTE: no parameter properties (`constructor(private out ...)`) —
+  // they are non-erasable TypeScript: Node 24 type-stripping refuses
+  // them (`ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX`) and plain `node
+  // server.ts` will not boot. The field is assigned explicitly.
+  constructor(out: NodeJS.WritableStream) {
+    this.out = out;
+  }
 
   private async write(chunk: Buffer): Promise<void> {
     this.offset += chunk.length;

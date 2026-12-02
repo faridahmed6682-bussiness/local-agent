@@ -833,7 +833,12 @@ await check('L1 100 /api/skills polls return identical bytes, tree RSS grows < 1
 // ---------------------------------------------------------------------------
 // M5-compat — no NEW variable-specifier dynamic import (precompile owns
 // the two known sites: handoff.ts DURABLE_MEMORY_SPEC, persona.ts
-// `specifier`. This branch must not add a third.)
+// `specifier`. This branch must not add a third.) AND no non-erasable
+// TypeScript syntax (parameter properties, enums, namespaces) anywhere
+// in the server tree: Node 24 type-stripping refuses it, so plain
+// `node server.ts` will not boot — the R3 audit verified the tree was
+// clean, and streamZip.ts originally broke it with a parameter
+// property (fixed: explicit field assignment).
 // ---------------------------------------------------------------------------
 await check('M5-compat no variable-specifier dynamic import outside the two precompile-owned sites', async () => {
   const agentDir = path.join(REPO_ROOT, 'server', 'agent');
@@ -851,6 +856,26 @@ await check('M5-compat no variable-specifier dynamic import outside the two prec
     }
   }
   assert.deepStrictEqual(offenders, [], `variable-specifier dynamic imports: ${offenders.join('; ')}`);
+});
+
+await check('M5-compat no non-erasable TypeScript syntax in the server tree', async () => {
+  const dirs = [
+    path.join(REPO_ROOT, 'server.ts'),
+    ...(await fs.readdir(path.join(REPO_ROOT, 'server', 'agent'))).filter((f) => f.endsWith('.ts')).map((f) => path.join(REPO_ROOT, 'server', 'agent', f)),
+    ...(await fs.readdir(path.join(REPO_ROOT, 'server', 'router'))).filter((f) => f.endsWith('.ts')).map((f) => path.join(REPO_ROOT, 'server', 'router', f)),
+  ];
+  const offenders: string[] = [];
+  for (const file of dirs) {
+    const src = await fs.readFile(file, 'utf-8');
+    // Parameter properties are the only non-erasable form this codebase
+    // has ever used; enums/namespaces are checked the same way. Lines
+    // inside comments do not count (strip //-comments first).
+    const code = src.split('\n').map((l) => l.split('//')[0]).join('\n');
+    if (/constructor\s*\(\s*(private|public|protected|readonly)\b/.test(code)) offenders.push(`${path.basename(file)}: parameter property`);
+    if (/^\s*enum\s+\w/m.test(code)) offenders.push(`${path.basename(file)}: enum`);
+    if (/^\s*namespace\s+\w/m.test(code)) offenders.push(`${path.basename(file)}: namespace`);
+  }
+  assert.deepStrictEqual(offenders, [], `non-erasable syntax: ${offenders.join('; ')}`);
 });
 
 // ---------------------------------------------------------------------------
