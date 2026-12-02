@@ -1,0 +1,247 @@
+// Plan-as-a-file architect/editor split (coding-power slice 8c,
+// report Part 2 #4).
+//
+// The planner turn (runOmoCoordinate, geminiService.ts) already makes ONE
+// prose-only, tool-free call on the cheap chain. The new bits are:
+//   (a) the plan is persisted as PLAN.md + tasks.md in the project
+//       session dir (projects/<session>/ — the placement rule; S18
+//       session ownership: the files land in the session's own dir, never
+//       the repo root, and only when a session id exists);
+//   (b) each parallel coder receives only its slice + the files it
+//       touches (planSliceForPart), not the full plan or history — the
+//       shared architecture section rides along as the design contract,
+//       other parts' entries do not;
+//   (c) a cheap plan sanity check (each task names real, safe files)
+//       runs at persist time and warns instead of blocking — a bad plan
+//       propagates, so the existing reviewer + verify gates stay the
+//       enforcement; this check only surfaces the problem early.
+// Trivial / one-file builds skip the fan-out as before: tryRunParallelBuild
+// returns null for <2 parts and the turn stays serial (zero extra model
+// calls). Persisting the two small files is file I/O, not a model turn,
+// so it is not skipped — it is the audit trail the serial path re-reads.
+// Pure + filesystem only: no imports from geminiService/parallelBuild
+// (both would be import cycles — parallelBuild imports geminiService,
+// geminiService imports this module).
+
+import fs from 'fs/promises';
+import path from 'path';
+
+const PROTECTED_FILES = new Set(['server.ts', 'vite.config.ts', 'tsconfig.json']);
+
+/** Normalise a planner-mentioned path to a safe workspace-relative file,
+ * or null (same rule as parallelBuild.normalizePlanFile — duplicated
+ * here deliberately to avoid the import cycle). */
+export function normalizePlanFile(raw: string): string | null {
+  let f = (raw || '').trim().replace(/^['"`]+|['"`]+$/g, '').replace(/^[/\\]+/, '');
+  if (!f || f.includes('..')) return null;
+  if (PROTECTED_FILES.has(f)) return null;
+  if (f === 'index.html' || (f.endsWith('.html') && !f.startsWith('projects/') && !f.startsWith('src/'))) {
+    f = `projects/${f}`;
+  }
+  if (!(f.startsWith('projects/') || f.startsWith('src/'))) return null;
+  return f;
+}
+
+/** Every file path the plan names (normalised, deduped, in plan order). */
+export function extractPlanFiles(planText: string): string[] {
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const re = /\b((?:projects\/|src\/)[A-Za-z0-9_.\-/]+\.(?:html|css|js|ts|tsx|json))\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(planText || ''))) {
+    const f = normalizePlanFile(m[1]);
+    if (f && !seen.has(f)) { seen.add(f); found.push(f); }
+  }
+  return found;
+}
+
+export interface PlanSanity {
+  ok: boolean;
+  issues: string[];
+}
+
+/**
+ * Cheap plan sanity check: the plan has an architecture + file-operations
+ * section, names at least one file, and every path-like token it names
+ * is a safe workspace-relative path (no traversal, no absolute paths, no
+ * protected repo files). Warn-only: a failing check never blocks the
+ * build — the reviewer + verify gates stay the enforcement.
+ */
+export function sanityCheckPlan(planText: string): PlanSanity {
+  const issues: string[] = [];
+  const text = planText || '';
+  if (!/ARCHITECTURE:/i.test(text)) issues.push('plan has no ARCHITECTURE section');
+  if (!/FILE OPERATIONS:/i.test(text)) issues.push('plan has no FILE OPERATIONS section');
+  const files = extractPlanFiles(text);
+  if (files.length === 0) issues.push('plan names no files to create or edit');
+  // Path-like tokens that FAILED normalisation (absolute paths, traversal,
+  // protected files, or directory paths outside projects/ + src/) — likely
+  // hallucinations the coder would otherwise chase. A bare filename with
+  // no directory (e.g. "app.js" in prose) is ambiguous, not unsafe, and
+  // is deliberately NOT flagged.
+  const tokenRe = /[`'"\s(]([A-Za-z0-9_.\-/]+\.(?:html|css|js|ts|tsx|json))\b/g;
+  const bad: string[] = [];
+  let tm: RegExpExecArray | null;
+  while ((tm = tokenRe.exec(text))) {
+    const raw = tm[1];
+    if (raw.startsWith('/') || raw.includes('..') || PROTECTED_FILES.has(raw.split('/').pop() || '')) {
+      if (!bad.includes(raw)) bad.push(raw);
+    } else if (raw.includes('/') && !normalizePlanFile(raw)) {
+      if (!bad.includes(raw)) bad.push(raw);
+    }
+  }
+  // Absolute / traversal paths WITHOUT a file extension (e.g. /etc/passwd)
+  // never match the extension regex above — scan for them separately.
+  const unsafeRe = /[`'"\s(]((?:\/[A-Za-z0-9_.-]+)+|\.\.[A-Za-z0-9_./-]*)/g;
+  let um: RegExpExecArray | null;
+  while ((um = unsafeRe.exec(text))) {
+    if (!bad.includes(um[1])) bad.push(um[1]);
+  }
+  for (const b of bad.slice(0, 5)) issues.push(`plan names an unsafe or out-of-scope file: ${b}`);
+  return { ok: issues.length === 0, issues };
+}
+
+/** One PARTS: entry as parsed from the plan text (same shape as the
+ * planner prompt asks for: `N. <title> — files: <a>, <b>`). */
+export interface PlanPartEntry {
+  title: string;
+  files: string[];
+}
+
+/** Parse the plan's PARTS: section into entries (empty when the plan has
+ * none / "PARTS: none"). */
+export function parsePlanParts(planText: string): PlanPartEntry[] {
+  const text = planText || '';
+  const partsIdx = text.search(/^PARTS:\s*$/im);
+  if (partsIdx < 0) return [];
+  const entries: PlanPartEntry[] = [];
+  for (const line of text.slice(partsIdx).split('\n').slice(1)) {
+    if (/^[A-Z][A-Z _-]{2,}:\s*$/.test(line)) break;
+    if (/^\s*none\s*$/i.test(line)) return [];
+    const m = line.match(/^\s*\d+[.)]\s*(.+?)\s*[—–-]\s*files:\s*(.+)$/i);
+    if (!m) continue;
+    const files = m[2].split(',').map(normalizePlanFile).filter((x): x is string => !!x);
+    if (files.length) entries.push({ title: m[1].trim().slice(0, 80), files });
+  }
+  return entries;
+}
+
+export interface PlanFiles {
+  planMd: string;
+  tasksMd: string;
+  files: string[];
+  sanity: PlanSanity;
+}
+
+/**
+ * Render PLAN.md + tasks.md from one planner turn. PLAN.md keeps the raw
+ * plan text VERBATIM (the source of truth — never reworded by this
+ * function); tasks.md is the spec-kit-style checklist the reviewer /
+ * tester check off against the plan instead of re-reading code.
+ */
+export function buildPlanFiles(task: string, planText: string): PlanFiles {
+  const sanity = sanityCheckPlan(planText);
+  const files = extractPlanFiles(planText);
+  const parts = parsePlanParts(planText);
+  const planMd = [
+    '# Plan',
+    '',
+    `Task: ${task}`,
+    '',
+    ...(sanity.ok ? [] : ['> Plan sanity check flagged issues (warn-only — the reviewer + verify gates still enforce):', ...sanity.issues.map((i) => `> - ${i}`), '']),
+    '## Planner output (verbatim)',
+    '',
+    (planText || '').trim() || '(empty plan)',
+    '',
+  ].join('\n');
+  const lines: string[] = ['# Tasks', '', `Task: ${task}`, ''];
+  if (parts.length) {
+    for (const p of parts) {
+      lines.push(`## ${p.title}`);
+      for (const f of p.files) lines.push(`- [ ] ${f}`);
+      lines.push('');
+    }
+    const inParts = new Set(parts.flatMap((p) => p.files));
+    const unassigned = files.filter((f) => !inParts.has(f));
+    if (unassigned.length) {
+      lines.push('## Unassigned files');
+      for (const f of unassigned) lines.push(`- [ ] ${f}`);
+      lines.push('');
+    }
+  } else {
+    for (const f of files) lines.push(`- [ ] ${f}`);
+    if (!files.length) lines.push('- [ ] (no files named in the plan)');
+    lines.push('');
+  }
+  return { planMd, tasksMd: lines.join('\n'), files, sanity };
+}
+
+export interface PlanSlice {
+  /** Shared design contract (ARCHITECTURE section, capped) + this part's
+   * title — other parts' entries and the full file list are NOT in it.
+   * The file list itself is added by coderUserPrompt's YOUR PART section,
+   * so it is not repeated here. */
+  architecture: string;
+}
+
+/**
+ * The slice one parallel coder receives: the shared architecture section
+ * (design contract, capped at 1500 chars) + its own part title. Never
+ * the full plan, never another part's files, never history. The file list
+ * is added by coderUserPrompt's YOUR PART section, so it is not repeated
+ * here. Falls back to the whole plan (capped) when the plan has no
+ * parseable PARTS section — the caller (tryRunParallelBuild) only fans
+ * out when parts parsed, so the fallback is a safety net, not the normal
+ * path.
+ */
+export function planSliceForPart(planText: string, part: { title: string; files: string[] }): PlanSlice {
+  const text = planText || '';
+  const fileOpsIdx = text.search(/^FILE OPERATIONS:/im);
+  const archRaw = (fileOpsIdx >= 0 ? text.slice(0, fileOpsIdx) : text)
+    .replace(/^ARCHITECTURE:\s*/i, '')
+    .trim();
+  const architecture = [
+    archRaw.slice(0, 1500) || '(no architecture spec — use sensible defaults matching the task)',
+    '',
+    `YOUR PART: ${part.title}`,
+  ].join('\n');
+  return { architecture };
+}
+
+export interface PersistedPlan {
+  planPath: string;
+  tasksPath: string;
+  files: string[];
+  sanity: PlanSanity;
+}
+
+/**
+ * Persist PLAN.md + tasks.md into the session dir (projects/<session>/).
+ * Returns null when there is no session (no dir to own the files) or no
+ * plan text, or when the write fails (logged, never throws — a plan-file
+ * failure must never fail the turn). The session dir is created on
+ * demand; a dir with only PLAN.md is not a listed project (listProjects
+ * requires index.html), so a turn that dies before writing code leaves
+ * no stray project entry.
+ */
+export async function persistPlanFiles(
+  sessionId: string | undefined | null,
+  task: string,
+  planText: string,
+): Promise<PersistedPlan | null> {
+  const safe = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (!safe || !(planText || '').trim()) return null;
+  try {
+    const dir = path.resolve(process.cwd(), 'projects', safe);
+    await fs.mkdir(dir, { recursive: true });
+    const built = buildPlanFiles(task, planText);
+    const planPath = path.join(dir, 'PLAN.md');
+    const tasksPath = path.join(dir, 'tasks.md');
+    await fs.writeFile(planPath, built.planMd, 'utf-8');
+    await fs.writeFile(tasksPath, built.tasksMd, 'utf-8');
+    return { planPath, tasksPath, files: built.files, sanity: built.sanity };
+  } catch (e: unknown) {
+    console.warn(`[plan-file] could not persist PLAN.md/tasks.md for session ${safe}:`, e);
+    return null;
+  }
+}

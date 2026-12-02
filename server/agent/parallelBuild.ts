@@ -41,6 +41,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { chatOnce, cheapChain, codingChain } from './llmClient.ts';
+import { planSliceForPart } from './planFile.ts';
 import { listRouterKeys, type RouterKey, type RouterProvider } from '../router/keys.ts';
 import { keyFingerprint, leaseKey, releaseKey } from './keyState.ts';
 import { executeServerTool, type ToolExecutionContext } from './geminiService.ts';
@@ -342,7 +343,7 @@ export type CoderFn = (opts: {
   leaseHolder?: string;
   maxTokens: number;
   timeoutMs: number;
-}) => Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } }>;
+}) => Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } }>;
 
 const defaultCoderFn: CoderFn = (opts) =>
   chatOnce({
@@ -386,12 +387,24 @@ export const CODER_FORMAT_SUFFIX = [
   '- SEARCH text must be copied verbatim from the file, indentation included, and must match exactly ONE place — include enough surrounding lines to make it unique.',
 ].join('\n');
 
-export function coderUserPrompt(task: string, architecture: string, partIndex: number, partCount: number, part: BuildPart): string {
+/** Shared prompt prefix for every parallel coder of one build (slice 8a,
+ * cache-stable ordering): task + shared architecture — byte-identical
+ * across parts, so the provider's implicit cache can reuse it. The
+ * per-part section is the volatile tail: coderUserPrompt appends it
+ * AFTER this prefix, never before it. Exported for the prefix-stability
+ * proof. */
+export function coderPromptSharedPrefix(task: string, architecture: string): string {
   return [
     `Task: ${task}`,
     '',
     'Architecture (shared design — follow it):',
     architecture || '(no architecture spec — use sensible defaults matching the task)',
+  ].join('\n');
+}
+
+export function coderUserPrompt(task: string, architecture: string, partIndex: number, partCount: number, part: BuildPart): string {
+  return [
+    coderPromptSharedPrefix(task, architecture),
     '',
     `YOUR PART (${String(partIndex + 1)} of ${String(partCount)}): ${part.title}`,
     'Files you must write (and nothing else):',
@@ -674,6 +687,14 @@ export async function runParallelCoders(opts: {
   sendEvent?: (data: Record<string, unknown>) => void;
   isCancelled?: () => boolean;
   coderFn?: CoderFn;
+  /**
+   * Slice 8c (PLAN-AS-A-FILE): the full planner text. When present, each
+   * coder receives only its slice (planSliceForPart: shared architecture
+   * + its own part entry and files — never the full plan, never another
+   * part's files, never history). When absent (standalone use / tests),
+   * `architecture` is used as-is, exactly as before.
+   */
+  planText?: string;
   /** Lease holder for this run's coder keys — the holder the leases are
    * taken under at key-assignment time. Threaded from the assignment site
    * (tryRunParallelBuild); defaults to parallelBuildLeaseHolder(sessionId).
@@ -735,11 +756,18 @@ export async function runParallelCoders(opts: {
       });
     });
 
+    // Slice 8c: per-part architecture — the slice, not the full plan.
+    // Computed once here so the first attempt and the retry use the same
+    // slice for a part.
+    const partArchitectures = parts.map((part) =>
+      opts.planText ? planSliceForPart(opts.planText, part).architecture : opts.architecture,
+    );
+
     // Launch ALL workers together — this is the parallelism (not serial rounds).
     const settled = await Promise.allSettled(
       parts.map(async (part, i) => {
         const s = Date.now();
-        const userPrompt = coderUserPrompt(opts.task, opts.architecture, i, n, part);
+        const userPrompt = coderUserPrompt(opts.task, partArchitectures[i], i, n, part);
         const { text, model, usage } = await coderFn({
           system: CODER_SYSTEM,
           user: userPrompt,
@@ -776,6 +804,9 @@ export async function runParallelCoders(opts: {
           kind: 'llm', agent: 'parallel-coder', model: v.model, tier: costTierOfModel(v.model),
           promptTokens: u?.prompt_tokens ?? estimateTokens(v.userPrompt),
           completionTokens: u?.completion_tokens ?? estimateTokens(v.text),
+          // Slice 1: provider-reported cached input tokens, when the
+          // provider reported them (never estimated).
+          cachedTokens: u?.cached_tokens,
           estimated: !u, note: `parallel coder ${String(i + 1)}/${String(n)} — ${parts[i].title}`,
           // Phase 7: the pool key id pinned for this coder — the ledger
           // shows which key each coder's tokens were spent on.
@@ -1025,7 +1056,7 @@ export async function runParallelCoders(opts: {
           const hint = lastTextByPart[i] !== null
             ? diagnoseCoderOutput(lastTextByPart[i] ?? '', parts[i].files).hint
             : 'coder call failed';
-          const userPrompt = coderRetryPrompt(opts.task, opts.architecture, i, n, parts[i], hint);
+          const userPrompt = coderRetryPrompt(opts.task, partArchitectures[i], i, n, parts[i], hint);
           const { text, model, usage } = await coderFn({
             system: CODER_SYSTEM,
             user: userPrompt,
@@ -1049,6 +1080,8 @@ export async function runParallelCoders(opts: {
             kind: 'llm', agent: 'parallel-coder', model: v.model, tier: costTierOfModel(v.model),
             promptTokens: u?.prompt_tokens ?? estimateTokens(v.userPrompt),
             completionTokens: u?.completion_tokens ?? estimateTokens(v.text),
+            // Slice 1: provider-reported cached input tokens, when reported.
+            cachedTokens: u?.cached_tokens,
             estimated: !u, note: `parallel coder ${String(i + 1)}/${String(n)} — ${parts[i].title} (retry)`,
             keyName: spareKeys[p]?.id ?? 'unpinned',
           });
@@ -1201,6 +1234,7 @@ export async function tryRunParallelBuild(opts: {
   const result = await runParallelCoders({
     task: opts.task,
     architecture: opts.architecture || opts.planText.slice(0, 3000),
+    planText: opts.planText,
     parts: useParts,
     keys,
     sessionId: opts.sessionId,

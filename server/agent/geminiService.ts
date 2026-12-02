@@ -19,6 +19,7 @@ import { fetchAllowlisted, isSsrfRefusal, isPrivateOrReservedIp } from "./ssrfFe
 import { recordLesson } from "./lessons.ts";
 import { createJob } from "./jobs.ts";
 import { chatOnce, cheapChain } from "./llmClient.ts";
+import { persistPlanFiles } from "./planFile.ts";
 import { loadStore, saveStoreSoon, newId } from "./nexusStore.ts";
 import { addLlmStep, costTierOfModel, estimateTokens, type TurnUsage } from "./usage.ts";
 import { getServerAuthToken } from "../auth.ts";
@@ -2212,6 +2213,13 @@ export async function runClawPrompt(prompt: string, role: string = 'developer', 
   };
 }
 
+// Planner system prompt — PROSE-ONLY (coding-power slice 8a, report
+// Part 2 #4a / #1). The planner turn is a plain chatOnce call with ZERO
+// tool definitions, so naming tools in its prompt is pure overhead: the
+// planner writes a plan, it never calls a tool. No tool name, no tool
+// assignment, no output-cap pressure on the plan itself — the output cap
+// (OMO_PLAN_MAX_TOKENS) stays on the call, not in the prompt.
+export const OMO_PLANNER_SYSTEM = 'You are the Planner in a multi-agent engineering pipeline. Output a concrete plan only: an architectural specification, then the exact workspace file operations, then the parallel-work split. For UI builds: read the design guidance first, then inspect the workspace, write the files, then compile, lint and verify the live preview; for bug fixes: inspect the failing file and the error, apply a surgical fix, then re-verify; backend work is front-end only unless the user asked for it (Firebase is the default backend when asked); verification is a live-preview check plus a review pass. Never assign work that does not fit the task type.';
 // STEP 9 (P1-2): omo_coordinate makes ONE planner sub-call on the CHEAP
 // chain (never Hydrogen) with an output cap. The old code made TWO sub-calls
 // through execCtx.llmInvoker — the turn model's invoker (Hydrogen on coding
@@ -2256,7 +2264,7 @@ export async function runOmoCoordinate(
   const plannerUser = `Task: ${task}\n${context ? `Context: ${context}\n` : ''}${workspaceSnapshot}\n\nRespond in exactly three sections:\nARCHITECTURE: Provide a concise, concrete architectural specification (target files, components/routes, data flow, and verification criteria). Keep it under 180 words.\nFILE OPERATIONS: List the exact files to create/edit via write_to_file or replace_file_content, and exact packages/commands if needed. Keep under 160 words.\nPARTS: Split the work into 2-4 independent parts that can be built in parallel. Each part is a disjoint set of files — no file in two parts, and no part depends on another part's output. If the build is a single file or the parts cannot be independent, write "PARTS: none". Format exactly:\nPARTS:\n1. <short title> — files: <path1>, <path2>\n2. <short title> — files: <path3>`;
   try {
     const { text, model, usage } = await chatOnce({
-      system: 'You are the Planner Sub-Agent in a multi-agent engineering pipeline. Output a concrete plan only: an architectural specification, then the exact workspace file operations, then the parallel-work split. Assign the right tool per job: UI builds go through read_skill(\'frontend-design\') (+ \'frontend-developer\' for React) then view_file/list_dir, write_to_file/replace_file_content, then compile_applet + lint_applet + verify_live_preview; bug fixes through view_file + debug_error_analysis + replace_file_content + re-verify; backend work is front-end only unless the user asked for it (Firebase is the default backend when asked); verification is verify_live_preview + reviewer. Never assign a tool that does not fit the task type.',
+      system: OMO_PLANNER_SYSTEM,
       user: plannerUser,
       chain: cheapChain(),
       maxTokens: OMO_PLAN_MAX_TOKENS,
@@ -2274,8 +2282,21 @@ export async function runOmoCoordinate(
         kind: 'plan', agent: 'planner', model, tier: costTierOfModel(model),
         promptTokens: usage?.prompt_tokens ?? estimateTokens(plannerUser),
         completionTokens: usage?.completion_tokens ?? estimateTokens(planText),
+        // Slice 1: provider-reported cached input tokens, when reported.
+        cachedTokens: usage?.cached_tokens,
         estimated: !usage, note: 'OmO planner (cheap chain)',
       });
+    }
+    // Slice 8c (PLAN-AS-A-FILE): persist PLAN.md + tasks.md in the
+    // session dir, so the plan file — not chat history — is the handoff
+    // to the coders. Best-effort: a persist failure never fails the turn.
+    // Sanity issues warn only; the reviewer + verify gates stay the
+    // enforcement for a bad plan.
+    if (planText && execCtx?.sessionId) {
+      const persisted = await persistPlanFiles(execCtx.sessionId, task, planText);
+      if (persisted && !persisted.sanity.ok) {
+        console.warn(`[OmO] plan sanity issues: ${persisted.sanity.issues.join('; ')}`);
+      }
     }
   } catch (e) {
     console.warn('OmO cheap planner call failed — falling back to static plan:', e);

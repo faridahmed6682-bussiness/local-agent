@@ -5,7 +5,8 @@ import path from "path";
 import { serverTools, executeServerTool, isRecord, strField, CORE_TOOL_NAMES, filterCoreTools, type ToolExecutionContext } from "./geminiService.ts";
 import { matchSkillsForPrompt } from "./skillsRegistry.ts";
 import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage, type SystemInstructionOptions } from "./websiteDeployer.ts";
-import { routeTurnModel, turnReasoningEffort, classifyTask, modeTurnTask, pickPlanningEffort, planningChain, cheapChain, chatOnce, chatChain, firstCheapOpenRouterFreeModel, type PlanningEffort } from "./llmClient.ts";
+import { routeTurnModel, turnReasoningEffort, classifyTask, modeTurnTask, pickPlanningEffort, planningChain, codingChain, cheapChain, chatOnce, chatChain, firstCheapOpenRouterFreeModel, type PlanningEffort } from "./llmClient.ts";
+import { MAX_VERIFY_CHEAP_RETRIES, escalationDecision, escalationLogLine, verifyRepairPrompt, type EscalationDecision } from "./verifyEscalation.ts";
 import { getRouterApiKey, isRouterKeyVisibleTo, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE } from "../router/keys.ts";
 import { decideIntent, getCasualSystem, TASK_VERBS, isMidTaskConfirmation } from "./intentGate.ts";
 import { loadPerChatMemory, buildPerChatMemoryBlock, recordChatTurn } from "./perChatMemory.ts";
@@ -1896,7 +1897,7 @@ async function executeToolWithLiveEvents(
           // entirely (no ledger step). Provider-reported when present;
           // otherwise the image-token estimate, labelled as such.
           if (view.text && execCtx.usageLedger) {
-            addLlmStep(execCtx.usageLedger, { kind: 'vision', agent: 'vision', model: view.model, tier: costTierOfModel(view.model), promptTokens: view.usage?.prompt_tokens ?? 1000, completionTokens: view.usage?.completion_tokens ?? estimateTokens(view.text), estimated: !view.usage, note: 'live view after browser action' });
+            addLlmStep(execCtx.usageLedger, { kind: 'vision', agent: 'vision', model: view.model, tier: costTierOfModel(view.model), promptTokens: view.usage?.prompt_tokens ?? 1000, completionTokens: view.usage?.completion_tokens ?? estimateTokens(view.text), cachedTokens: view.usage?.cached_tokens, estimated: !view.usage, note: 'live view after browser action' });
           }
         }
       } catch { /* no view this round — drive on from the tool result */ }
@@ -2527,7 +2528,7 @@ const TOOL_RESULT_MAX_CHARS = Number.isFinite(_toolResultMaxChars) && _toolResul
 const _loopMaxOut = Number(process.env.AGENT_LOOP_MAX_OUTPUT_TOKENS || 8192);
 const AGENT_LOOP_MAX_OUTPUT_TOKENS = Number.isFinite(_loopMaxOut) && _loopMaxOut > 0 ? Math.floor(_loopMaxOut) : 8192;
 // Max repair rounds shared by the verify-then-fix loop and the reviewer pass.
-const MAX_REPAIR_ROUNDS = 2;
+const MAX_REPAIR_ROUNDS = MAX_VERIFY_CHEAP_RETRIES; // Slice 8d: the verify-gated escalation rule owns this number (verifyEscalation.ts).
 
 // STEP 8 (P1) — conditional reviewer. The reviewer pass costs 1 extra model
 // call + a ~2,000-token brief, so it runs ONLY when the build warrants a
@@ -2788,7 +2789,7 @@ export async function runVisualQA(
       }
       const qa = await visualQACheck(b64, `${label} live preview of ${targetUrl}`);
       if (execCtx.usageLedger) {
-        addLlmStep(execCtx.usageLedger, { kind: 'vision', agent: 'vision', model: qa.model, tier: costTierOfModel(qa.model), promptTokens: qa.usage?.prompt_tokens ?? 1000, completionTokens: qa.usage?.completion_tokens ?? estimateTokens(qa.findings), estimated: !qa.usage, note: `visual QA (${label}) after verify_live_preview` });
+        addLlmStep(execCtx.usageLedger, { kind: 'vision', agent: 'vision', model: qa.model, tier: costTierOfModel(qa.model), promptTokens: qa.usage?.prompt_tokens ?? 1000, completionTokens: qa.usage?.completion_tokens ?? estimateTokens(qa.findings), cachedTokens: qa.usage?.cached_tokens, estimated: !qa.usage, note: `visual QA (${label}) after verify_live_preview` });
       }
       return { passed: qa.passed, findings: qa.findings };
     };
@@ -3022,7 +3023,11 @@ export async function runReviewerPass(
       const ru = isRecord(json) && isRecord(json.usage) ? json.usage : undefined;
       const pTok = ru ? numField(ru, 'prompt_tokens') : undefined;
       const cTok = ru ? numField(ru, 'completion_tokens') : undefined;
-      addLlmStep(usageLedger, { kind: 'review', agent: 'reviewer', model, tier: costTierOfModel(model), promptTokens: pTok ?? estimateTokens(reviewBrief), completionTokens: cTok ?? estimateTokens(text), estimated: !ru, note: 'reviewer pass' });
+      // Slice 1: provider-reported cached input tokens, when the provider
+      // reports them (OpenAI prompt_tokens_details.cached_tokens).
+      const details = ru && isRecord(ru.prompt_tokens_details) ? ru.prompt_tokens_details : undefined;
+      const cachedTok = details ? numField(details, 'cached_tokens') : undefined;
+      addLlmStep(usageLedger, { kind: 'review', agent: 'reviewer', model, tier: costTierOfModel(model), promptTokens: pTok ?? estimateTokens(reviewBrief), completionTokens: cTok ?? estimateTokens(text), cachedTokens: cachedTok, estimated: !ru, note: 'reviewer pass' });
     }
     if (!text) return { approved: false, skipped: true, findings: 'reviewer returned no text' };
     // H50 (round-2): a clean pass is exactly "APPROVED" and nothing else.
@@ -3065,7 +3070,9 @@ export async function runGeminiReviewerPass(
       const meta = res.usageMetadata;
       const pTok = typeof meta?.promptTokenCount === 'number' ? meta.promptTokenCount : undefined;
       const cTok = typeof meta?.candidatesTokenCount === 'number' ? meta.candidatesTokenCount : undefined;
-      addLlmStep(usageLedger, { kind: 'review', agent: 'reviewer', model, tier: costTierOfModel(model), promptTokens: pTok ?? estimateTokens(reviewBrief), completionTokens: cTok ?? estimateTokens(text), estimated: pTok === undefined, note: 'reviewer pass' });
+      // Slice 1: provider-reported cached input tokens (implicit cache).
+      const cachedTok = typeof meta?.cachedContentTokenCount === 'number' ? meta.cachedContentTokenCount : undefined;
+      addLlmStep(usageLedger, { kind: 'review', agent: 'reviewer', model, tier: costTierOfModel(model), promptTokens: pTok ?? estimateTokens(reviewBrief), completionTokens: cTok ?? estimateTokens(text), cachedTokens: cachedTok, estimated: pTok === undefined, note: 'reviewer pass' });
     }
     if (!text) return { approved: false, skipped: true, findings: 'reviewer returned no text' };
     // H50: a clean pass is exactly "APPROVED" and nothing else.
@@ -3191,6 +3198,14 @@ export async function streamOpenAICompatible(
   // small while a full-page write counts in full.
   let mutatedChars = 0;
   let escalatedToOpenRouter = false;
+  // Slice 8d: set once this turn's coder was escalated to Hydrogen after
+  // a second verify failure — the reviewer pass below must then use the
+  // cheap chain head, never the escalated model (reviewer stays cheap).
+  // A holder object, not a `let`: the flag is only ever set inside the
+  // applyVerifyEscalation closure, and TS narrows a closure-mutated
+  // `let` to its initializer at later reads (see the NOTE on
+  // failedToolCalls/lastToolFailed below) — a property read is not narrowed.
+  const hydrogenEscalation = { done: false };
   // Parked cross-provider escalation: set by noteToolCall when the guard
   // fires on a key whose provider cannot serve an OpenRouter model id.
   // Thrown (as EscalateToOpenRouterError) at the end of the tool branch —
@@ -3344,6 +3359,29 @@ export async function streamOpenAICompatible(
   const loopTracker = createLoopTracker();
   let loopStopReason: AgentLoopStopReason | null = null;
   let loopDetectedTools = '';
+  // Slice 8d (verify-gated escalation): apply the escalation decision
+  // after a verify failure — repairRounds is already incremented by the
+  // caller. 1st failure: cheap retry, nothing to do here. 2nd failure:
+  // switch the loop model in place to the coding-chain Hydrogen head —
+  // but ONLY when this key's provider can serve a Gemini model id (the
+  // FreeLLMAPI router fans out to Gemini); any other provider parks the
+  // escalation with a log line + action event, exactly like the parked
+  // OpenRouter escalation (no new error plumbing, no outer-loop change).
+  // The reviewer stays cheap: escalatedToHydrogen flips the reviewer
+  // pass below to the cheap chain head.
+  const applyVerifyEscalation = (): EscalationDecision => {
+    const decision = escalationDecision(repairRounds);
+    if (decision.step !== 'escalate-hydrogen') return decision;
+    const hydrogenHead = codingChain().find((m) => /hydrogen/i.test(m));
+    if (trackedKey?.provider === 'freellmapi' && hydrogenHead && targetModel !== hydrogenHead) {
+      switchModel(hydrogenHead, 'verify failed twice — escalating coder to Hydrogen');
+      hydrogenEscalation.done = true;
+    } else {
+      console.log(`${escalationLogLine(systemOptions.sessionId, repairRounds, decision)} — parked: this key's provider (${trackedKey?.provider ?? 'unknown'}) cannot serve a Gemini model id in this loop; the next fix attempt should use the coding chain`);
+      sendEvent({ type: 'action', action: '🔧 Verification failed twice — coder escalation to Hydrogen is due (this key cannot serve it here; the next fix attempt should use the coding model).' });
+    }
+    return decision;
+  };
   // R1 F-05: skills actually read this turn (successful read_skill
   // results only) + whether this is a front-end build, for the
   // plan-first gate's frontend-design enforcement below.
@@ -3637,7 +3675,10 @@ The server will execute it immediately and send back the result so you can conti
     let roundText = '';
     // STEP 15 (b): provider-reported usage for this round, when the final
     // SSE chunk carries it (see parseSseUsageChunk). Null = estimate path.
-    let streamUsage: { promptTokens: number; completionTokens: number } | null = null;
+    // Slice 1: cachedTokens is the provider-reported implicit-cache read
+    // for the round (prompt_tokens_details.cached_tokens /
+    // cachedContentTokenCount), when the provider reports it.
+    let streamUsage: { promptTokens: number; completionTokens: number; cachedTokens?: number } | null = null;
     let streamError: { message: string; status: number } | null = null;
     const toolCallsMap = new Map<number, { id: string; type: 'function'; function: { name: string; arguments: string } }>();
 
@@ -3841,7 +3882,7 @@ The server will execute it immediately and send back the result so you can conti
       roundUsageRecorded = true;
       const toolsSentThisRound = sendToolsThisRound;
       if (streamUsage) {
-        addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, provider: trackedKey?.provider, keyName: trackedKey?.name, tier: costTierOfModel(targetModel), promptTokens: streamUsage.promptTokens, completionTokens: streamUsage.completionTokens, estimated: false, note: 'provider-reported stream usage' });
+        addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, provider: trackedKey?.provider, keyName: trackedKey?.name, tier: costTierOfModel(targetModel), promptTokens: streamUsage.promptTokens, completionTokens: streamUsage.completionTokens, cachedTokens: streamUsage.cachedTokens, estimated: false, note: 'provider-reported stream usage' });
       } else {
         const toolCallTokens = estimateTokens(JSON.stringify(nativeCalls)) + estimateTokens(JSON.stringify(textParsedCalls));
         addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, provider: trackedKey?.provider, keyName: trackedKey?.name, tier: costTierOfModel(targetModel), promptTokens: estimateTokens(JSON.stringify(openAiMessages).slice(-20000)) + (toolsSentThisRound ? toolsSchemaTokens : 0), completionTokens: estimateTokens(roundText) + toolCallTokens, estimated: true, note: toolsSentThisRound ? `estimate, incl. ~${String(toolsSchemaTokens)} tool-schema tokens` : 'estimate (no usage reported by provider)' });
@@ -3886,7 +3927,11 @@ The server will execute it immediately and send back the result so you can conti
       repairRounds++;
       maxRounds += 2; // R2 F-02: one tool round for the repair + the summary round
       openAiMessages.push({ role: 'assistant', content: roundText || 'Verifying build.' });
-      openAiMessages.push({ role: 'user', content: `[BUILD VERIFICATION FAILED — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.` });
+      // Slice 8d: the repair prompt carries the failing-test output only;
+      // on the 2nd failure the escalation decision switches the loop model
+      // to Hydrogen when this key can serve it (else parked, logged).
+      const escDecision = applyVerifyEscalation();
+      openAiMessages.push({ role: 'user', content: verifyRepairPrompt(verification.brief, repairRounds, MAX_REPAIR_ROUNDS, escDecision.step === 'escalate-hydrogen') });
       sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
     };
 
@@ -4082,7 +4127,11 @@ The server will execute it immediately and send back the result so you can conti
           // summary round.
           if (round === maxRounds - 1) maxRounds += 2;
           openAiMessages.push({ role: 'assistant', content: roundText || 'Verifying build.' });
-          openAiMessages.push({ role: 'user', content: `[BUILD VERIFICATION FAILED — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.` });
+          // Slice 8d: failing-test output only; on the 2nd failure the
+          // escalation decision switches the loop model to Hydrogen when
+          // this key can serve it (else parked, logged).
+          const escDecision = applyVerifyEscalation();
+          openAiMessages.push({ role: 'user', content: verifyRepairPrompt(verification.brief, repairRounds, MAX_REPAIR_ROUNDS, escDecision.step === 'escalate-hydrogen') });
           sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
           continue;
         }
@@ -4117,7 +4166,13 @@ The server will execute it immediately and send back the result so you can conti
         } else {
           if (teamEnabled) sendEvent({ type: 'agent_status', agent: 'reviewer', status: 'working' });
           const brief = await buildReviewBrief(systemOptions.sessionId, rawUserPrompt);
-          const review = await runReviewerPass(endpoint, apiKey, targetModel, headers, brief, usageLedger);
+          // Slice 8d: the reviewer stays cheap ALWAYS — after a Hydrogen
+          // escalation the reviewer pass runs on the cheap chain head,
+          // never on the escalated model (the turn's endpoint is the
+          // FreeLLMAPI router in the escalated case, which serves the
+          // bare Gemini cheap id).
+          const reviewerModel = hydrogenEscalation.done ? cheapChain()[0] : targetModel;
+          const review = await runReviewerPass(endpoint, apiKey, reviewerModel, headers, brief, usageLedger);
           if (teamEnabled) sendEvent({ type: 'agent_status', agent: 'reviewer', status: review.approved ? 'done' : 'failed' });
           // H50: the reviewer itself being unreachable is not a finding —
           // starting a repair round with an empty findings list would send
@@ -4165,7 +4220,16 @@ The server will execute it immediately and send back the result so you can conti
     }
   }
   if (didMutateFiles && !verificationDone && lastVerificationBrief) {
-    committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} repair rounds — ${lastVerificationBrief}]`;
+    // Slice 8d: name the escalation outcome in the failure note — the
+    // Hydrogen-escalated repair also failed, or the escalation is due on
+    // the next fix attempt (parked: this key could not serve it here).
+    const finalDecision = escalationDecision(repairRounds);
+    const escalationNote = hydrogenEscalation.done
+      ? ' (including the Hydrogen-escalated repair)'
+      : finalDecision.step === 'escalate-hydrogen'
+        ? ' — coder escalation to Hydrogen is due on the next fix attempt'
+        : '';
+    committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} repair rounds${escalationNote} — ${lastVerificationBrief}]`;
   }
 
   // Qwen Code agent-loop: a loop-detected stop is reported honestly —
@@ -4289,6 +4353,10 @@ export async function runGeminiAgentLoop(
   // wins, so a usageMetadata repeated across chunks is never double-counted.
   let geminiPromptTokens = 0;
   let geminiCompletionTokens = 0;
+  // Slice 1: cached input tokens — MAX across rounds, like prompt tokens
+  // (the cached prefix is part of each round's prompt; summing would
+  // count the same cached read once per round).
+  let geminiCachedTokens = 0;
   // R3 F-06: rounds with NO usageMetadata used to vanish from the
   // ledger — a turn where only round 1 reported usage recorded ~one
   // round's tokens as if they were the whole turn. Silent rounds now
@@ -4406,6 +4474,9 @@ export async function runGeminiAgentLoop(
     // round — folded into the turn totals after the chunk loop).
     let roundPromptTokens = 0;
     let roundCompletionTokens = 0;
+    // Slice 1: this round's provider-reported cached input tokens
+    // (usageMetadata.cachedContentTokenCount — the implicit-cache read).
+    let roundCachedTokens = 0;
     // R3 F-06: whether THIS round carried provider usage at all.
     let roundReported = false;
 
@@ -4445,6 +4516,10 @@ export async function runGeminiAgentLoop(
         roundReported = true;
         roundPromptTokens = usageMeta.promptTokenCount;
         roundCompletionTokens = typeof usageMeta.candidatesTokenCount === 'number' ? usageMeta.candidatesTokenCount : 0;
+        // Slice 1: implicit-cache read for this round (0 when the provider
+        // reports none — Gemini implicit caching needs a >=2,048/4,096-token
+        // prompt, so small turns legitimately read 0 cached tokens).
+        roundCachedTokens = typeof usageMeta.cachedContentTokenCount === 'number' ? usageMeta.cachedContentTokenCount : 0;
       }
       if (chunk.text) {
         roundText += chunk.text;
@@ -4468,6 +4543,8 @@ export async function runGeminiAgentLoop(
       geminiReportedRounds++;
       geminiPromptTokens = Math.max(geminiPromptTokens, roundPromptTokens);
       geminiCompletionTokens += roundCompletionTokens;
+      // Slice 1: cached tokens fold like prompt tokens (MAX across rounds).
+      geminiCachedTokens = Math.max(geminiCachedTokens, roundCachedTokens);
     } else {
       geminiEstimatedRounds++;
       geminiEstimatedPromptTokens +=
@@ -4527,8 +4604,19 @@ export async function runGeminiAgentLoop(
       verificationFailedThisTurn = true;
       repairRounds++;
       maxRounds += 2; // R2 F-02: one tool round for the repair + the summary round
+      // Slice 8d: the repair prompt carries the failing-test output only.
+      // This loop cannot switch models mid-turn (its chat object is fixed
+      // per key attempt), so on the 2nd failure the escalation is decided
+      // + logged + named in the final note — the switch itself is CARRIED
+      // (it needs a loop restructure), never faked by relabelling a cheap
+      // repair as Hydrogen.
+      const geminiEscDecision = escalationDecision(repairRounds);
+      if (geminiEscDecision.step === 'escalate-hydrogen') {
+        console.log(`${escalationLogLine(systemOptions.sessionId, repairRounds, geminiEscDecision)} — carried: this loop cannot switch models mid-turn; the next fix attempt should use the coding chain`);
+        sendEvent({ type: 'action', action: '🔧 Verification failed twice — coder escalation to Hydrogen is due on the next fix attempt.' });
+      }
       sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
-      return `[BUILD VERIFICATION FAILED — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.`;
+      return verifyRepairPrompt(verification.brief, repairRounds, MAX_REPAIR_ROUNDS, geminiEscDecision.step === 'escalate-hydrogen');
     };
 
     if (functionCalls.length > 0) {
@@ -4736,7 +4824,15 @@ export async function runGeminiAgentLoop(
           // is the new final round and offers NO tools, so +1 handed
           // the model a repair prompt it could not act on.
           if (round === maxRounds - 1) maxRounds += 2;
-          nextPayload = `[BUILD VERIFICATION FAILED — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n- ${verification.brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.`;
+          // Slice 8d: failing-test output only; on the 2nd failure the
+          // escalation is decided + logged (no mid-turn switch in this
+          // loop — see verifyFinalToolRound above).
+          const geminiEscDecision = escalationDecision(repairRounds);
+          if (geminiEscDecision.step === 'escalate-hydrogen') {
+            console.log(`${escalationLogLine(systemOptions.sessionId, repairRounds, geminiEscDecision)} — carried: this loop cannot switch models mid-turn; the next fix attempt should use the coding chain`);
+            sendEvent({ type: 'action', action: '🔧 Verification failed twice — coder escalation to Hydrogen is due on the next fix attempt.' });
+          }
+          nextPayload = verifyRepairPrompt(verification.brief, repairRounds, MAX_REPAIR_ROUNDS, geminiEscDecision.step === 'escalate-hydrogen');
           sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
           continue;
         }
@@ -4803,7 +4899,14 @@ export async function runGeminiAgentLoop(
     }
   }
   if (didMutateFiles && !verificationDone && lastVerificationBrief) {
-    committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} repair rounds — ${lastVerificationBrief}]`;
+    // Slice 8d: name the escalation outcome — this loop cannot switch
+    // models mid-turn, so after two failures the escalation is DUE on
+    // the next fix attempt (the switch itself is carried, not faked).
+    const finalDecision = escalationDecision(repairRounds);
+    const escalationNote = finalDecision.step === 'escalate-hydrogen'
+      ? ' — coder escalation to Hydrogen is due on the next fix attempt'
+      : '';
+    committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} repair rounds${escalationNote} — ${lastVerificationBrief}]`;
   }
 
   // Qwen Code agent-loop: a loop-detected stop is reported honestly —
@@ -4839,7 +4942,7 @@ export async function runGeminiAgentLoop(
     // reported totals (see the fold above).
     const anyEstimated = geminiEstimatedRounds > 0;
     if (geminiPromptTokens > 0 || geminiCompletionTokens > 0 || geminiEstimatedPromptTokens > 0 || geminiEstimatedCompletionTokens > 0) {
-      addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, tier: costTierOfModel(targetModel), promptTokens: geminiPromptTokens + geminiEstimatedPromptTokens, completionTokens: geminiCompletionTokens + geminiEstimatedCompletionTokens, estimated: anyEstimated, note: anyEstimated ? `direct Gemini loop (aggregate, mixed: ${String(geminiReportedRounds)} round(s) provider-reported, ${String(geminiEstimatedRounds)} round(s) estimated; prompt=max reported + sum estimated, completion=sum)` : 'direct Gemini loop (aggregate, provider-reported; prompt=max across rounds, completion=sum across rounds)' });
+      addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, tier: costTierOfModel(targetModel), promptTokens: geminiPromptTokens + geminiEstimatedPromptTokens, completionTokens: geminiCompletionTokens + geminiEstimatedCompletionTokens, cachedTokens: geminiCachedTokens, estimated: anyEstimated, note: anyEstimated ? `direct Gemini loop (aggregate, mixed: ${String(geminiReportedRounds)} round(s) provider-reported, ${String(geminiEstimatedRounds)} round(s) estimated; prompt=max reported + sum estimated, completion=sum)` : 'direct Gemini loop (aggregate, provider-reported; prompt=max across rounds, completion=sum across rounds)' });
     } else {
       addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, tier: costTierOfModel(targetModel), promptTokens: estimateTokens(JSON.stringify(history).slice(-20000) + lastMessage) + (allowTools ? schemaTokens : 0), completionTokens: estimateTokens(committedText), estimated: true, note: `direct Gemini loop (aggregate estimate, incl. ~${String(schemaTokens)} tool-schema tokens)` });
     }
@@ -5215,7 +5318,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
           const view = await describeLiveView(b64, browserWork.action);
           if (view.text) {
             lastMessage += `\n\n[LIVE VIEW — what is visible in the browser right now:\n${view.text.slice(0, 1200)}]`;
-            addLlmStep(usageLedger, { kind: 'vision', agent: 'vision', model: view.model, tier: costTierOfModel(view.model), promptTokens: view.usage?.prompt_tokens ?? 1000, completionTokens: view.usage?.completion_tokens ?? estimateTokens(view.text), estimated: !view.usage, note: 'live view on browser open' });
+            addLlmStep(usageLedger, { kind: 'vision', agent: 'vision', model: view.model, tier: costTierOfModel(view.model), promptTokens: view.usage?.prompt_tokens ?? 1000, completionTokens: view.usage?.completion_tokens ?? estimateTokens(view.text), cachedTokens: view.usage?.cached_tokens, estimated: !view.usage, note: 'live view on browser open' });
           }
         }
       } catch { /* no initial view — the model drives from tool results */ }
@@ -5353,7 +5456,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
         res.end();
         return;
       }
-      addLlmStep(usageLedger, { kind: 'llm', agent: 'main', model, tier: costTierOfModel(model), promptTokens: usage?.prompt_tokens ?? estimateTokens(initialLastMessage), completionTokens: usage?.completion_tokens ?? estimateTokens(text), estimated: !usage });
+      addLlmStep(usageLedger, { kind: 'llm', agent: 'main', model, tier: costTierOfModel(model), promptTokens: usage?.prompt_tokens ?? estimateTokens(initialLastMessage), completionTokens: usage?.completion_tokens ?? estimateTokens(text), cachedTokens: usage?.cached_tokens, estimated: !usage });
       sendEvent({ type: 'text', text });
       finalAssistantText = text;
       sendEvent({ type: 'done', fullText: text, model, direct: false, apiCalls: 1 });

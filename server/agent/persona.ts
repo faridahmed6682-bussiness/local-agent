@@ -193,8 +193,13 @@ export function formatPersonaDate(now: Date = new Date()): string {
 
 /** Base prompt — identity line + language line + concise/honest rule +
  * never-invent rule + browser/tools instruction + clean-Bengali rule +
- * date + facts block + MemoryFiles block, mirroring the app composition.
- * Every prompt path on the site starts from this. */
+ * facts block + MemoryFiles block + date, mirroring the app composition.
+ * Every prompt path on the site starts from this.
+ * Cache-stable ordering (coding-power slice 8a, report Part 2 #2): the
+ * volatile `Today is ...` date line is LAST, after all stable blocks —
+ * a date at the top (or mid-prompt, before the facts) would mutate the
+ * prefix every day and invalidate the provider's implicit cache. Same
+ * content, stable-first order only. */
 export function buildBasePrompt(snapshot: Snapshot, now: Date = new Date()): string {
   const parts: string[] = [
     buildIdentityLine(snapshot.assistantName, snapshot.personality),
@@ -203,12 +208,14 @@ export function buildBasePrompt(snapshot: Snapshot, now: Date = new Date()): str
     'Never invent facts, prices, links, file contents, or things that happened. Only state what you know from the conversation, your memory, or a tool result.',
     'When the user asks for work on a website or a task that needs doing, use the live browser and the tools you have — do the work there instead of describing it. Never type passwords, OTPs, PINs, or any secret anywhere. If a site asks for sign-in, a CAPTCHA, an OTP, or a payment, stop and tell the user plainly to take over and sign in themselves.',
     'Write clean, correct Bengali (শুদ্ধ বাংলা) — natural and measured, not transliterated slang — when you answer in Bengali.',
-    `Today is ${formatPersonaDate(now)} (Asia/Dhaka).`,
   ];
   const factsBlock = buildFactsBlock(snapshot);
   if (factsBlock) parts.push(factsBlock);
   const memoryFilesBlock = buildMemoryFilesBlock(snapshot);
   if (memoryFilesBlock) parts.push(memoryFilesBlock);
+  // Volatile last (slice 8a): the date changes daily, so it closes the
+  // prompt instead of sitting mid-prompt before the stable blocks.
+  parts.push(`Today is ${formatPersonaDate(now)} (Asia/Dhaka).`);
   return parts.join('\n\n');
 }
 

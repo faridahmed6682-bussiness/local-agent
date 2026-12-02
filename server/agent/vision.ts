@@ -28,7 +28,7 @@ export interface ImageBrief {
   model: string;
   /** Provider-reported usage when the provider returns it (undefined when
    * it does not — callers estimate then, and label it as an estimate). */
-  usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
+  usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number };
 }
 
 /** Describe an uploaded image as a build brief. Throws when no model answers. */
@@ -85,7 +85,7 @@ export function browserVisionChain(): string[] {
  * second, OpenRouter free Gemma 4 last; no Hydrogen). Throws when no
  * model answers — callers treat that as "no view this round" and drive
  * on from the tool result alone. */
-export async function describeLiveView(imageBase64: string, task: string): Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } }> {
+export async function describeLiveView(imageBase64: string, task: string): Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } }> {
   const chain = browserVisionChain();
   const { text, model, usage } = await chatOnce({
     system: LIVE_VIEW_SYSTEM,
@@ -126,7 +126,7 @@ Start your reply with exactly PASS if there are no defects. Otherwise start with
  * vision chain as browse_vision / describeLiveView. Throws when no model answers
  * (incl. an empty reply) — callers treat that as "no QA this round" and
  * the deterministic verification result stands on its own. */
-export async function visualQACheck(imageBase64: string, task: string): Promise<{ passed: boolean; findings: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } }> {
+export async function visualQACheck(imageBase64: string, task: string): Promise<{ passed: boolean; findings: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } }> {
   const chain = browserVisionChain();
   const { text, model, usage } = await chatOnce({
     system: VISUAL_QA_SYSTEM,

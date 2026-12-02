@@ -246,16 +246,32 @@ function recordUsage(model: string, promptTokens: number, completionTokens: numb
 // (`usageMetadata: { promptTokenCount, candidatesTokenCount }`). Returns
 // null when the chunk carries no usage. The usage chunk is the LAST chunk,
 // so the last non-null value wins (never summed — it is a turn total).
-export function parseSseUsageChunk(json: unknown): { promptTokens: number; completionTokens: number } | null {
+export function parseSseUsageChunk(json: unknown): { promptTokens: number; completionTokens: number; cachedTokens?: number } | null {
   if (!isRecord(json)) return null;
   const u = isRecord(json.usage) ? json.usage : null;
   if (u && typeof u.prompt_tokens === 'number') {
-    return { promptTokens: u.prompt_tokens, completionTokens: typeof u.completion_tokens === 'number' ? u.completion_tokens : 0 };
+    // Slice 1: provider-reported cached input tokens (OpenAI shape:
+    // usage.prompt_tokens_details.cached_tokens, honoured by OpenRouter
+    // / Groq on the final usage chunk). Absent when not reported.
+    const details = isRecord(u.prompt_tokens_details) ? u.prompt_tokens_details : null;
+    const cached = details && typeof details.cached_tokens === 'number' ? details.cached_tokens : undefined;
+    return {
+      promptTokens: u.prompt_tokens,
+      completionTokens: typeof u.completion_tokens === 'number' ? u.completion_tokens : 0,
+      ...(cached !== undefined ? { cachedTokens: cached } : {}),
+    };
   }
   const rawMeta = json.usageMetadata ?? json.usage_metadata;
   const m = isRecord(rawMeta) ? rawMeta : null;
   if (m && typeof m.promptTokenCount === 'number') {
-    return { promptTokens: m.promptTokenCount, completionTokens: typeof m.candidatesTokenCount === 'number' ? m.candidatesTokenCount : 0 };
+    // Slice 1: Gemini native shape — cachedContentTokenCount is the
+    // implicit-cache read for this request.
+    const cached = typeof m.cachedContentTokenCount === 'number' ? m.cachedContentTokenCount : undefined;
+    return {
+      promptTokens: m.promptTokenCount,
+      completionTokens: typeof m.candidatesTokenCount === 'number' ? m.candidatesTokenCount : 0,
+      ...(cached !== undefined ? { cachedTokens: cached } : {}),
+    };
   }
   return null;
 }
