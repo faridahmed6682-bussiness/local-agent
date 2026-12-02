@@ -128,7 +128,7 @@ async function triggerRenderHook(hookUrl: string): Promise<{ deployId?: string }
   return { deployId: stringField(deploy, 'id') || stringField(body, 'id') || undefined };
 }
 
-export async function pollRenderDeploy(serviceId: string, deployId: string, apiKey: string): Promise<'live' | 'failed' | 'timeout'> {
+export async function pollRenderDeploy(serviceId: string, deployId: string, apiKey: string): Promise<'live' | 'failed' | 'timeout' | 'canceled'> {
   const deadline = Date.now() + 5 * 60 * 1000;
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 10000));
@@ -142,7 +142,11 @@ export async function pollRenderDeploy(serviceId: string, deployId: string, apiK
       const deploy = isRecord(body) ? body.deploy : undefined;
       const status = stringField(deploy, 'status') || stringField(body, 'status') || '';
       if (status === 'live') return 'live';
-      if (['build_failed', 'update_failed', 'deactivated'].includes(status)) return 'failed';
+      // R1 S02 L2: 'canceled' is a distinct outcome (a user canceled
+      // the deploy — not a build failure), and 'pre_deploy_failed'
+      // used to poll for the full 5 minutes before timing out.
+      if (status === 'canceled') return 'canceled';
+      if (['build_failed', 'update_failed', 'deactivated', 'pre_deploy_failed'].includes(status)) return 'failed';
     } catch {
       // keep polling
     }
@@ -207,6 +211,9 @@ export function sanitizeDeployServiceKeyPart(value: string): string {
  * service. Records written before pairing segments existed use the old
  * key (no pairing segment) and belong to the legacy owner. */
 export function deployServiceDocKey(repo: string, branch: string, pairingId?: string | null): string {
+  // R1 S02 M2: "owner/repo/extra" must be rejected, not silently
+  // truncated to "owner/repo" (the old split('/', 2) did exactly that).
+  if (repo.split('/').length > 2) throw new Error(`Invalid repository name: "${repo}" — use owner/repo.`);
   const [ownerPart, repoPart] = repo.includes('/') ? repo.split('/', 2) : ['', repo];
   const pairingPart = pairingId
     ? sanitizeDeployServiceKeyPart(pairingId)
@@ -221,6 +228,7 @@ export function deployServiceDocKey(repo: string, branch: string, pairingId?: st
 
 /** The pre-pairing doc key (no pairing segment) — legacy records only. */
 export function legacyDeployServiceDocKey(repo: string, branch: string): string {
+  if (repo.split('/').length > 2) throw new Error(`Invalid repository name: "${repo}" — use owner/repo.`);
   const [ownerPart, repoPart] = repo.includes('/') ? repo.split('/', 2) : ['', repo];
   return [
     sanitizeDeployServiceKeyPart(ownerPart),
@@ -314,8 +322,10 @@ export async function getDeployServiceRecord(repo: string, branch: string, pairi
       }
       return null;
     } catch (err) {
-      console.error('[deploy] Failed to read deploy service record from Firestore:', err);
-      return null;
+      // R1 S02 M1: reads must fall back to the local file exactly like
+      // writes do — a transient Firestore failure used to return null
+      // (no record) while data/deploy-services.json still held it.
+      console.error('[deploy] Failed to read deploy service record from Firestore; falling back to local file:', err);
     }
   }
   const records = await readDeployServicesFile();
@@ -399,8 +409,8 @@ export async function findDeployServiceRecordForRepo(repo: string, pairingId?: s
       }
       return null;
     } catch (err) {
-      console.error('[deploy] Failed to list deploy service records from Firestore:', err);
-      return null;
+      // R1 S02 M1: same file fallback as getDeployServiceRecord above.
+      console.error('[deploy] Failed to list deploy service records from Firestore; falling back to local file:', err);
     }
   }
   const records = await readDeployServicesFile();
@@ -506,6 +516,10 @@ export function startDeploy(opts: {
       // ---- 1. Build check -------------------------------------------------
       const repoInput = (opts.repo || '').trim();
       if (!repoInput) throw new Error('A GitHub repo is required (owner/repo or just a name).');
+      // R1 S02 M2: reject "owner/repo/extra" — the old split('/', 2)
+      // silently deployed it as "owner/repo" (the legacy sync route
+      // returns 400 for the same input).
+      if ((repoInput.match(/\//g) || []).length > 1) throw new Error(`Invalid repository name: "${repoInput}" — use owner/repo.`);
       const [ownerPart, repoPart] = repoInput.includes('/') ? repoInput.split('/', 2) : ['', repoInput];
       const repoName = (repoPart || ownerPart).trim();
       if (!repoName || /[\s]/.test(repoName)) throw new Error(`Invalid repo name: "${repoInput}". Use owner/repo or a plain repo name.`);
@@ -598,7 +612,9 @@ export function startDeploy(opts: {
           // may have created the service and then lost its record (the
           // create ran before the record was stored, or data/ was wiped
           // by a redeploy). Creating again would leave a duplicate.
-          const reattached = await findRenderServiceByName(apiKey, serviceName);
+          // R1 S02 H1: pass the pushed repo URL + branch — re-attach
+          // matches by name + repo + branch, never by name alone.
+          const reattached = await findRenderServiceByName(apiKey, serviceName, { repoUrl: push.repoUrl, branch });
           if (reattached) {
             serviceId = reattached.id;
             serviceUrl = reattached.url || serviceUrl;
@@ -655,8 +671,10 @@ export function startDeploy(opts: {
         if (outcome === 'live') {
           const url = serviceUrl || (await fetchRenderServiceUrl(serviceId, apiKey)) || envLiveUrl || undefined;
           update({ stage: 'live', message: 'Deployed — the site is live.', liveUrl: url });
+        } else if (outcome === 'canceled') {
+          update({ stage: 'error', message: 'Render deploy was canceled — see the Render dashboard.', error: 'Render reported the deploy as canceled.' });
         } else if (outcome === 'failed') {
-          update({ stage: 'error', message: 'Render deploy failed — see the Render dashboard logs.', error: 'Render reported build_failed / update_failed. Open the dashboard link for the build log.' });
+          update({ stage: 'error', message: 'Render deploy failed — see the Render dashboard logs.', error: 'Render reported build_failed / update_failed / pre_deploy_failed. Open the dashboard link for the build log.' });
         } else {
           update({
             stage: 'triggered',
@@ -692,31 +710,20 @@ export function startDeploy(opts: {
       const dashboardUrl = serviceId ? `https://dashboard.render.com/web/${serviceId}` : 'https://dashboard.render.com/';
       update({ dashboardUrl });
       update({ stage: 'deploying', message: 'Triggering Render deploy…' });
-      const { deployId } = await triggerRenderHook(hookUrl);
+      await triggerRenderHook(hookUrl);
       // R2-H8 (same rule as the API path): a fetched service URL outranks
       // the global env fallback — the env var stays last.
       const envLiveUrl = process.env.RENDER_SERVICE_URL || '';
-      if (!apiKey || !serviceId || !deployId) {
-        update({
-          stage: 'triggered',
-          message: 'Render deploy triggered. Live status tracking needs RENDER_API_KEY — check the Render dashboard for progress.',
-          liveUrl: envLiveUrl || undefined,
-        });
-        return;
-      }
-      const outcome = await pollRenderDeploy(serviceId, deployId, apiKey);
-      if (outcome === 'live') {
-        const url = (await fetchRenderServiceUrl(serviceId, apiKey)) || envLiveUrl || undefined;
-        update({ stage: 'live', message: 'Deployed — the site is live.', liveUrl: url });
-      } else if (outcome === 'failed') {
-        update({ stage: 'error', message: 'Render deploy failed — see the Render dashboard logs.', error: 'Render reported build_failed / update_failed. Open the dashboard link for the build log.' });
-      } else {
-        update({
-          stage: 'triggered',
-          message: 'Deploy is still running after 5 minutes of polling — it may still go live; check the Render dashboard.',
-          liveUrl: envLiveUrl || undefined,
-        });
-      }
+      // R1 S02 L4: the old `if (!apiKey || !serviceId || !deployId)`
+      // guard was always true here (this legacy path runs only when no
+      // API key is set), so the poll block after it was dead code. The
+      // legacy path ends in 'triggered' by design — live tracking needs
+      // RENDER_API_KEY, which routes through the API path above.
+      update({
+        stage: 'triggered',
+        message: 'Render deploy triggered. Live status tracking needs RENDER_API_KEY — check the Render dashboard for progress.',
+        liveUrl: envLiveUrl || undefined,
+      });
     } catch (err) {
       const msg = stringField(err, 'message') || String(err);
       if (/GitHub is not connected/.test(msg)) {

@@ -126,27 +126,42 @@ export async function createStaticSite(
   fetchFn: RenderFetch = globalThis.fetch,
 ): Promise<RenderCreateResult> {
   const ownerId = await getOwnerId(apiKey, fetchFn);
-  const body = await renderRequest(
-    apiKey,
-    '/services',
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        type: 'static_site',
-        name: opts.name,
-        ownerId,
-        repo: opts.repoUrl,
-        branch: opts.branch,
-        autoDeployTrigger: 'off',
-        serviceDetails: {
-          buildCommand: "echo 'static site - nothing to build'",
-          publishPath: '.',
-        },
-      }),
-    },
-    fetchFn,
-  );
+  let body: unknown;
+  try {
+    body = await renderRequest(
+      apiKey,
+      '/services',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: 'static_site',
+          name: opts.name,
+          ownerId,
+          repo: opts.repoUrl,
+          branch: opts.branch,
+          autoDeployTrigger: 'off',
+          serviceDetails: {
+            buildCommand: "echo 'static site - nothing to build'",
+            publishPath: '.',
+          },
+        }),
+      },
+      fetchFn,
+    );
+  } catch (err) {
+    // R1 S02 M3: a 409 means a Render service with this name already
+    // exists (names are unique per workspace) — the generic
+    // "Render API /services failed (HTTP 409)" told the user nothing
+    // actionable.
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/HTTP 409/.test(msg)) {
+      throw new Error(
+        `A Render service named "${opts.name}" already exists — rename the repo or delete/rename the existing service on the Render dashboard, then deploy again. (Render API returned 409.)`,
+      );
+    }
+    throw err;
+  }
   const service = isRecord(body) ? body.service : undefined;
   const serviceId = stringField(service, 'id');
   if (!serviceId) {
@@ -232,48 +247,109 @@ export async function checkRenderService(
  * the service object directly — both shapes are accepted). Only the
  * fields the caller needs are kept.
  */
+export interface RenderListedService {
+  id: string;
+  name?: string;
+  type?: string;
+  url?: string;
+  /** Linked repo URL (Render service.repo) — the re-attach disambiguator. */
+  repo?: string;
+  /** Linked branch (Render service.branch). */
+  branch?: string;
+}
+
 export async function listRenderServices(
   apiKey: string,
   fetchFn: RenderFetch = globalThis.fetch,
-): Promise<Array<{ id: string; name?: string; type?: string; url?: string }>> {
-  const body = await renderRequest(apiKey, '/services?limit=100', { method: 'GET' }, fetchFn);
-  const items: unknown[] = Array.isArray(body)
-    ? body
-    : isRecord(body) && Array.isArray(body.items)
-      ? (body.items as unknown[])
-      : [];
-  const out: Array<{ id: string; name?: string; type?: string; url?: string }> = [];
-  for (const item of items) {
-    const service = isRecord(item) && isRecord(item.service) ? item.service : isRecord(item) ? item : undefined;
-    if (!service) continue;
-    const id = stringField(service, 'id');
-    if (!id) continue;
-    const details = isRecord(service.serviceDetails) ? service.serviceDetails : undefined;
-    out.push({
-      id,
-      name: stringField(service, 'name'),
-      type: stringField(service, 'type'),
-      url: stringField(details, 'url'),
-    });
+): Promise<RenderListedService[]> {
+  // R1 S02 L1: the old code fetched one page of 100 and stopped — a
+  // workspace with more services could miss the one to re-attach. The
+  // list response carries a `cursor` for the next page; follow it
+  // (capped at 10 pages). The FIRST request is exactly
+  // /services?limit=100, as before, so existing stubs still match.
+  const out: RenderListedService[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < 10; page++) {
+    const query = cursor ? `/services?limit=100&cursor=${encodeURIComponent(cursor)}` : '/services?limit=100';
+    const body = await renderRequest(apiKey, query, { method: 'GET' }, fetchFn);
+    const items: unknown[] = Array.isArray(body)
+      ? body
+      : isRecord(body) && Array.isArray(body.items)
+        ? (body.items as unknown[])
+        : [];
+    for (const item of items) {
+      const service = isRecord(item) && isRecord(item.service) ? item.service : isRecord(item) ? item : undefined;
+      if (!service) continue;
+      const id = stringField(service, 'id');
+      if (!id) continue;
+      const details = isRecord(service.serviceDetails) ? service.serviceDetails : undefined;
+      out.push({
+        id,
+        name: stringField(service, 'name'),
+        type: stringField(service, 'type'),
+        url: stringField(details, 'url'),
+        // R1 S02 H1: the list parser used to discard repo/branch, so
+        // re-attach could only match by name.
+        repo: stringField(service, 'repo'),
+        branch: stringField(service, 'branch'),
+      });
+    }
+    const next = isRecord(body) ? stringField(body, 'cursor') : undefined;
+    if (!next) break;
+    cursor = next;
   }
   return out;
 }
 
-/** R2-H11: the stored-service record is gone — find the service the
- * earlier deploy created by its name instead of creating a duplicate.
- * Matches a static_site with the exact name; anything else (list failure,
+/** Normalise a repo reference for comparison: `https://github.com/
+ * Alice/Shop.git`, `git@github.com:alice/shop`, `github.com/alice/shop`
+ * and `alice/shop` all mean the same repo. Case-insensitive; a
+ * trailing `.git` or `/` is ignored. */
+export function normalizeRepoRef(value: string): string {
+  let v = value.trim().toLowerCase().replace(/\.git$/, '').replace(/\/+$/, '');
+  const ssh = v.match(/^git@[^:]+:(.+)$/);
+  if (ssh) return ssh[1];
+  const url = v.match(/^https?:\/\/[^/]+\/(.+)$/);
+  if (url) return url[1];
+  return v.replace(/^github\.com\//, '');
+}
+
+/** R2-H11 + R1 S02 H1: the stored-service record is gone — find the
+ * service the earlier deploy created instead of creating a duplicate.
+ * Name alone is NOT enough: two repos with the same name (different
+ * owners/pairings) share a Render service name, and matching by name
+ * only re-attached to the wrong service. The match requires the name +
+ * static_site + the linked repo (normalised: scheme/host, trailing
+ * .git and case are ignored) + the branch when the caller provides
+ * one and the listed service carries one. Anything else (list failure,
  * no match) returns null and the caller creates a fresh service. */
 export async function findRenderServiceByName(
   apiKey: string,
   name: string,
-  fetchFn: RenderFetch = globalThis.fetch,
+  optsOrFetch?: RenderFetch | { repoUrl?: string; branch?: string },
+  fetchFnArg?: RenderFetch,
 ): Promise<{ id: string; url?: string } | null> {
-  let services: Array<{ id: string; name?: string; type?: string; url?: string }>;
+  const opts = typeof optsOrFetch === 'function' ? undefined : optsOrFetch;
+  const fetchFn = typeof optsOrFetch === 'function' ? optsOrFetch : (fetchFnArg ?? globalThis.fetch);
+  let services: RenderListedService[];
   try {
     services = await listRenderServices(apiKey, fetchFn);
   } catch {
     return null;
   }
-  const match = services.find((s) => s.name === name && (s.type === undefined || s.type === 'static_site'));
+  const wantedRepo = opts?.repoUrl ? normalizeRepoRef(opts.repoUrl) : undefined;
+  const wantedBranch = opts?.branch;
+  const match = services.find((s) => {
+    if (s.name !== name) return false;
+    if (s.type !== undefined && s.type !== 'static_site') return false;
+    // R1 S02 H1: a listed service that carries a repo for a DIFFERENT
+    // repo is never matched — the caller creates fresh instead. A
+    // listed service with NO repo field (older API responses / stubs)
+    // falls back to name-only matching; that residual is documented,
+    // not hidden.
+    if (wantedRepo && s.repo && normalizeRepoRef(s.repo) !== wantedRepo) return false;
+    if (wantedBranch && s.branch && s.branch !== wantedBranch) return false;
+    return true;
+  });
   return match ? { id: match.id, url: match.url } : null;
 }
