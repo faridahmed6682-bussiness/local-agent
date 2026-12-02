@@ -120,6 +120,16 @@ async function killAllDaemons(
 // ---------------------------------------------------------------------------
 // H2 + L2 — running-daemon cap, runtime TTL, kill path
 // ---------------------------------------------------------------------------
+// R4 MERGE: run_command is owner-only since model-gates (S01 F2), so a
+// pairing id that never registered is refused by the owner gate before
+// the daemon cap is even consulted. 'r3-pair-b' registers FIRST here,
+// so it claims owner (first-pair-wins) and its spawns exercise the
+// per-pairing share instead of the gate. The legacy spawns (no
+// pairingId) pass via the legacy owner key.
+const { setPairingRegistryFileForTests, registerPairing } = await import('../pairingRegistry.ts');
+setPairingRegistryFileForTests(path.join(TMP_DIR, 'data', 'pairings.json'));
+registerPairing('r3-pair-b');
+
 const {
   executeServerTool,
   listBackgroundTasks,

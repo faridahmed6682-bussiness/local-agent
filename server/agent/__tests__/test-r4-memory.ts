@@ -354,6 +354,17 @@ await check('F-04 a cancelled turn aborts the signal and leaves no live timers b
 // ---------------------------------------------------------------------------
 // F-05 — per-pairing daemon share
 // ---------------------------------------------------------------------------
+// R4 MERGE: run_command is owner-only since model-gates (S01 F2), so a
+// pairing id that never registered is refused by the owner gate before
+// the daemon cap is even consulted. Both test pairings register as
+// owners here (A first-claims, B is adopted — the owner's own second
+// browser), so the check exercises the per-pairing cap, not the gate.
+const { setPairingRegistryFileForTests, registerPairing, adoptOwnerPairing } = await import('../pairingRegistry.ts');
+setPairingRegistryFileForTests(path.join(TMP_DIR, 'data', 'pairings.json'));
+registerPairing('r4-pair-a');
+registerPairing('r4-pair-b');
+adoptOwnerPairing('r4-pair-b');
+
 const {
   executeServerTool,
   listBackgroundTasks,
