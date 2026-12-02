@@ -38,6 +38,7 @@ const { verifyLive } = await import('../modelChain.js');
 const { parallelBuildFailureNudge, formatParallelBuildFailureError } = await import('../apiOrchestrator.js');
 const { BROWSER_VISION_SEED, browserVisionChain } = await import('../vision.js');
 const { setCatalogIdsForTests } = await import('../modelChain.js');
+const { ensureSessionAccess } = await import('../sessionOwnership.js');
 
 const FILES = ['src/components/Navbar.tsx', 'src/components/Hero.tsx'];
 const NAV = "import React from 'react';\nexport default function Navbar() { return <nav>Cha-Bari</nav>; }";
@@ -302,9 +303,12 @@ const fakeKey = (id: string, provider: 'gemini' | 'groq' | 'openrouter'): { id: 
   { id, provider, name: id, key: `fake-${id}`, source: 'env', cooldownUntil: 0, uses: 0 }
 );
 
-async function runScenario(name: string, script: (partIndex: number, callNo: number) => string): Promise<{ calls: Array<{ chain: string[]; pinKeyId?: string; user: string }>; result: Awaited<ReturnType<typeof runParallelCoders>> }> {
+async function runScenario(name: string, script: (partIndex: number, callNo: number) => string, opts: { pairingId?: string; sessionId?: string; parts?: Array<{ title: string; files: string[] }>; setup?: () => void } = {}): Promise<{ calls: Array<{ chain: string[]; pinKeyId?: string; user: string }>; result: Awaited<ReturnType<typeof runParallelCoders>> }> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'parallel-coder-failure-'));
   process.chdir(tmpDir);
+  opts.setup?.();
+  const parts = opts.parts ?? CODER_PARTS;
+  const sessionId = opts.sessionId ?? 'test-session';
   const calls: Array<{ chain: string[]; pinKeyId?: string; user: string }> = [];
   const callCounts = [0, 0];
   const coderFn = (o: { system: string; user: string; chain: string[]; pinKeyId?: string; maxTokens: number; timeoutMs: number }): Promise<{ text: string; model: string }> => {
@@ -316,11 +320,11 @@ async function runScenario(name: string, script: (partIndex: number, callNo: num
   const result = await runParallelCoders({
     task: 'Build a small complete landing page for a tea shop in Rangpur',
     architecture: 'Cha-Bari Rangpur, mobile-first 360px',
-    parts: CODER_PARTS,
+    parts,
     keys: [fakeKey('test-key-1', 'gemini'), fakeKey('test-key-2', 'groq')],
     spareKeys: [fakeKey('spare-key-1', 'groq'), fakeKey('spare-key-2', 'openrouter')],
-    sessionId: 'test-session',
-    execCtx: { sessionId: 'test-session' },
+    sessionId,
+    execCtx: { sessionId, ...(opts.pairingId ? { pairingId: opts.pairingId } : {}) },
     coderFn,
   });
   checks++;
@@ -350,7 +354,7 @@ async function runScenario(name: string, script: (partIndex: number, callNo: num
   assert.strictEqual(result.failedFiles.length, 0);
   assert.strictEqual(result.parts[0].status, 'done');
   assert.strictEqual(result.parts[0].retried, undefined);
-  assert.strictEqual(fs.readFileSync('src/components/Navbar.tsx', 'utf-8'), NAV2);
+  assert.strictEqual(fs.readFileSync('projects/test-session/src/components/Navbar.tsx', 'utf-8'), NAV2);
 }
 
 // 2. Empty first attempt, strict retry — the retry runs on the CHEAP chain
@@ -372,7 +376,7 @@ async function runScenario(name: string, script: (partIndex: number, callNo: num
   assert.strictEqual(result.failedFiles.length, 0);
   assert.strictEqual(result.parts[0].status, 'done');
   assert.strictEqual(result.parts[0].retried, true);
-  assert.strictEqual(fs.readFileSync('src/components/Menu.tsx', 'utf-8'), MENU2);
+  assert.strictEqual(fs.readFileSync('projects/test-session/src/components/Menu.tsx', 'utf-8'), MENU2);
 }
 
 // 3. Unparseable output twice — zero files, but the failure is diagnosable:
@@ -414,6 +418,65 @@ async function runScenario(name: string, script: (partIndex: number, callNo: num
   assert.deepStrictEqual(result.failedFiles, ['src/components/Hero.tsx']);
   assert.strictEqual(result.parts[0].status, 'done');
   assert.strictEqual(result.parts[0].retried, undefined);
+}
+
+// 5. Paired turn (non-legacy pairingId) — the live failure (2026-12-02
+// 18:38, dashboard build): strict coder output, but every write was
+// refused by the S18 ownership guard because mergePart wrote bare
+// src/... paths to the repo root instead of projects/<session>/. The
+// files must land under projects/<session>/ with status done.
+// NOTE: the session id must be fresh — the session-owner registry is
+// cached per process, and the legacy scenarios above already claimed
+// 'test-session' for the legacy owner; a fresh id mirrors production,
+// where every chat gets a fresh 128-bit session id first-claimed by the
+// owner's pairing.
+{
+  const { calls, result } = await runScenario(
+    'run: paired turn writes land in projects/<session>/, not the repo root',
+    (partIndex) => strictFor(CODER_PARTS[partIndex].files),
+    { pairingId: 'test-pairing-nonlegacy', sessionId: 'test-session-paired' },
+  );
+  assert.strictEqual(calls.length, 2);
+  assert.strictEqual(result.writtenFiles.length, 4);
+  assert.deepStrictEqual([...result.writtenFiles].sort(), [
+    'projects/test-session-paired/src/components/About.tsx',
+    'projects/test-session-paired/src/components/Hero.tsx',
+    'projects/test-session-paired/src/components/Menu.tsx',
+    'projects/test-session-paired/src/components/Navbar.tsx',
+  ]);
+  assert.strictEqual(result.failedFiles.length, 0);
+  assert.strictEqual(result.parts[0].status, 'done');
+  assert.strictEqual(result.parts[1].status, 'done');
+  assert.strictEqual(fs.readFileSync('projects/test-session-paired/src/components/Navbar.tsx', 'utf-8'), NAV2);
+  assert.strictEqual(fs.readFileSync('projects/test-session-paired/src/components/Menu.tsx', 'utf-8'), MENU2);
+  assert.ok(!fs.existsSync('src/components/Navbar.tsx'), 'no repo-root write may happen');
+}
+
+// 6. Parse succeeded but the write failed — failureReason must carry the
+// WRITE error, not the parser diagnosis. The part files sit under another
+// pairing's session (pre-claimed for 'someone-else'), so write_to_file
+// refuses them; the reason must name the denial.
+const OTHER_PARTS = [
+  { title: 'Nav + Hero', files: ['projects/other-session/src/components/Navbar.tsx', 'projects/other-session/src/components/Hero.tsx'] },
+  { title: 'Menu + About', files: ['projects/other-session/src/components/Menu.tsx', 'projects/other-session/src/components/About.tsx'] },
+];
+{
+  const { result } = await runScenario(
+    'run: write denial surfaces in failureReason, not the parser diagnosis',
+    (partIndex) => strictFor(OTHER_PARTS[partIndex].files),
+    {
+      pairingId: 'test-pairing-nonlegacy',
+      parts: OTHER_PARTS,
+      setup: () => { ensureSessionAccess('other-session', 'someone-else'); },
+    },
+  );
+  assert.strictEqual(result.writtenFiles.length, 0);
+  assert.strictEqual(result.parts[0].status, 'failed');
+  assert.strictEqual(result.parts[1].status, 'failed');
+  for (const p of result.parts) {
+    assert.ok(p.failureReason && /belongs to another browser/i.test(p.failureReason), `failureReason must name the write denial, got: ${String(p.failureReason)}`);
+    assert.ok(!/parsed/i.test(p.failureReason ?? ''), 'failureReason must not fall back to the parser diagnosis when the write failed');
+  }
 }
 
 // --- (e) enforced fallback: nudge + user-facing error ----------------------

@@ -814,11 +814,26 @@ export async function runParallelCoders(opts: {
 
     const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
 
+    // Session-target mapping (2026-12-02 live failure, dashboard build):
+    // coder files are website files for THIS session, so they belong under
+    // projects/<sessionId>/ — the only place the preview/verify read, and
+    // the only place a paired turn may write (S18 modelRepoSourceWriteDenied
+    // refuses bare src/... writes for non-legacy pairings, and bare src/...
+    // otherwise pollutes the repo root). Files already under projects/ are
+    // left as-is. Session id sanitized like the L1 snapshot above.
+    const sessionIdForPaths = (opts.sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const sessionTargetFile = (f: string): string => {
+      if (f.startsWith('projects/')) return f;
+      return sessionIdForPaths ? `projects/${sessionIdForPaths}/${f}` : `projects/${f}`;
+    };
+
     // Merge one coder's output into the workspace. A file already written
     // by an earlier attempt is skipped — write_to_file refuses an existing
     // file without Overwrite, and a file written once must not be
-    // re-written. Returns true when the part wrote at least one NEW file.
-    const mergePart = async (i: number, text: string, attempt: number, durationMs: number): Promise<boolean> => {
+    // re-written. Returns whether at least one NEW file was written plus
+    // the first concrete merge error (write denial / read failure) so the
+    // caller can report the real cause instead of the parser diagnosis.
+    const mergePart = async (i: number, text: string, attempt: number, durationMs: number): Promise<{ wroteAny: boolean; writeError?: string }> => {
       const part = parts[i];
       const parsed = parseCoderOutput(text, part.files);
       // Aider SEARCH/REPLACE blocks (diff-fenced): a worker may patch an
@@ -833,6 +848,7 @@ export async function runParallelCoders(opts: {
         aiderByFile.set(e.file, list);
       }
       let wroteAny = false;
+      let writeError: string | undefined;
       for (const f of part.files) {
         if (writtenSet.has(f)) continue;
         let content = parsed.get(f);
@@ -842,7 +858,7 @@ export async function runParallelCoders(opts: {
             try {
               const viewed = await executeServerTool(
                 'view_file',
-                { AbsolutePath: f },
+                { AbsolutePath: sessionTargetFile(f) },
                 (a) => opts.sendEvent?.({ type: 'action', action: a }),
                 opts.execCtx,
               );
@@ -851,6 +867,7 @@ export async function runParallelCoders(opts: {
               content = applyAiderEdits(baseContent, edits);
             } catch {
               content = undefined;
+              if (!writeError) writeError = `cannot read ${f} for Aider edits`;
             }
           }
         }
@@ -861,13 +878,17 @@ export async function runParallelCoders(opts: {
         try {
           const res = await executeServerTool(
             'write_to_file',
-            { TargetFile: f, CodeContent: content },
+            { TargetFile: sessionTargetFile(f), CodeContent: content },
             (a) => opts.sendEvent?.({ type: 'action', action: a }),
             opts.execCtx,
           );
           const resObj = isRecord(res) ? res : null;
           if (resObj && (resObj.error || resObj.success === false)) {
             failedSet.add(f);
+            if (!writeError) {
+              const msg = typeof resObj.error === 'string' && resObj.error ? resObj.error : 'write failed';
+              writeError = /access denied/i.test(msg) ? `write denied: ${msg}` : `write failed: ${msg}`;
+            }
           } else {
             wroteAny = true;
             writtenSet.add(f);
@@ -880,8 +901,9 @@ export async function runParallelCoders(opts: {
               deployedHtml = typeof resObj.deployedHtml === 'string' ? resObj.deployedHtml : undefined;
             }
           }
-        } catch {
+        } catch (e) {
           failedSet.add(f);
+          if (!writeError) writeError = `write failed: ${e instanceof Error ? e.message : 'write failed'}`;
         }
       }
       onAgentStep?.({
@@ -894,7 +916,7 @@ export async function runParallelCoders(opts: {
         status: wroteAny ? 'done' : 'error',
         durationSec: Math.max(0.1, durationMs / 1000),
       });
-      return wroteAny;
+      return { wroteAny, ...(writeError ? { writeError } : {}) };
     };
 
     // Pass 1 — merge every coder's first attempt (coding chain).
@@ -938,13 +960,19 @@ export async function runParallelCoders(opts: {
         continue;
       }
       lastTextByPart.push(s.value.text);
-      const wroteAny = await mergePart(i, s.value.text, 1, durationMs);
+      const merged = await mergePart(i, s.value.text, 1, durationMs);
+      const wroteAny = merged.wroteAny;
       wroteAnyByPart.push(wroteAny);
+      if (!wroteAny) {
+        // Server-side log: key id + model + diagnosis only — never key
+        // values or the coder's full output.
+        console.warn(`[parallel-build] coder ${String(i + 1)}/${String(n)} (${key.id}, ${fulfilled?.model ?? 'unknown'}) wrote nothing — ${merged.writeError ?? diagnoseCoderOutput(s.value.text, part.files).hint}`);
+      }
       partResults.push({
         ...base,
         status: wroteAny ? 'done' : 'failed',
         ...(wroteAny ? {} : {
-          failureReason: diagnoseCoderOutput(s.value.text, part.files).hint,
+          failureReason: merged.writeError ?? diagnoseCoderOutput(s.value.text, part.files).hint,
           rawPreview: s.value.text.slice(0, 500),
         }),
       });
@@ -1044,7 +1072,11 @@ export async function runParallelCoders(opts: {
         const v = rs.value;
         const retryDurationMs = v.endedAt - v.startedAt;
         lastTextByPart[i] = v.text;
-        const wroteAny = await mergePart(i, v.text, 2, retryDurationMs);
+        const merged = await mergePart(i, v.text, 2, retryDurationMs);
+        const wroteAny = merged.wroteAny;
+        if (!wroteAny) {
+          console.warn(`[parallel-build] coder ${String(i + 1)}/${String(n)} retry (${keys[i].id}, ${v.model}) wrote nothing — ${merged.writeError ?? diagnoseCoderOutput(v.text, parts[i].files).hint}`);
+        }
         partResults[i] = {
           ...prev,
           retried: true,
@@ -1055,7 +1087,7 @@ export async function runParallelCoders(opts: {
           completionTokens: prev.completionTokens + (v.usage?.completion_tokens ?? estimateTokens(v.text)),
           estimated: prev.estimated && !v.usage,
           status: wroteAny ? 'done' : 'failed',
-          failureReason: wroteAny ? undefined : diagnoseCoderOutput(v.text, parts[i].files).hint,
+          failureReason: wroteAny ? undefined : (merged.writeError ?? diagnoseCoderOutput(v.text, parts[i].files).hint),
           rawPreview: wroteAny ? undefined : v.text.slice(0, 500),
         };
       }
