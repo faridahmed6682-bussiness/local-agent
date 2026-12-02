@@ -90,8 +90,16 @@ var Biz = (function () {
   function makeId(prefix, now) {
     var d = now || new Date();
     var ymd = String(d.getFullYear()) + ('0' + (d.getMonth() + 1)).slice(-2) + ('0' + d.getDate()).slice(-2);
-    var rnd = String(Math.floor(1000 + Math.random() * 9000));
-    return prefix + '-' + ymd + '-' + rnd;
+    var existing = prefix === 'BK' ? getBookings() : getEnquiries();
+    var taken = {};
+    existing.forEach(function (r) { taken[r.id] = true; });
+    var id = '';
+    for (var i = 0; i < 100; i++) {
+      var rnd = String(Math.floor(1000 + Math.random() * 9000));
+      id = prefix + '-' + ymd + '-' + rnd;
+      if (!taken[id]) return id;
+    }
+    return prefix + '-' + ymd + '-' + String(Math.floor(1000 + Math.random() * 9000)) + '-' + String(Date.now() % 10000);
   }
   function validatePhone(phone) {
     return /^01[3-9]\\d{8}$/.test(String(phone || '').trim());
@@ -161,7 +169,7 @@ var Biz = (function () {
     return 'https://wa.me/' + BIZ_CONFIG.whatsappNumber + '?text=' + encodeURIComponent(buildEnquiryWhatsAppMessage(enq));
   }
   function enquiryMailto(enq) {
-    if (!BIZ_CONFIG.email) return '';
+    if (!BIZ_CONFIG.email || !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(String(BIZ_CONFIG.email))) return '';
     var subject = 'জিজ্ঞাসা: ' + enq.subject + ' — ' + BIZ_CONFIG.businessName;
     var body = 'নাম: ' + enq.name + '\\n' + (enq.phone ? 'ফোন: ' + enq.phone + '\\n' : '') + 'বার্তা: ' + enq.message;
     return 'mailto:' + BIZ_CONFIG.email + '?subject=' + encodeURIComponent(subject) + '&body=' + encodeURIComponent(body);
@@ -184,15 +192,26 @@ var Biz = (function () {
     if (isNaN(d.getTime())) return true;
     return d.getDay() === BIZ_CONFIG.closedWeekday;
   }
-  function slotsFor(dateStr) {
+  function slotEndTime(slot, durationMin) {
+    var parts = String(slot || '').split(':');
+    var start = (parseInt(parts[0], 10) || 0) * 60 + (parseInt(parts[1], 10) || 0);
+    var end = start + (parseInt(durationMin, 10) || 0);
+    return ('0' + Math.floor(end / 60)).slice(-2) + ':' + ('0' + (end % 60)).slice(-2);
+  }
+  function slotsFor(dateStr, serviceId) {
     if (!dateStr || !/^\\d{4}-\\d{2}-\\d{2}$/.test(String(dateStr))) return [];
     if (isClosedDay(dateStr)) return [];
     var taken = {};
     getBookings().forEach(function (b) {
       if (b.date === dateStr && b.status !== 'cancelled') taken[b.slot] = true;
     });
+    var svc = serviceId ? serviceById(serviceId) : null;
     var slots = [];
     for (var h = BIZ_CONFIG.openHour; h < BIZ_CONFIG.closeHour; h++) {
+      // H28: a slot is only offered when the service ENDS by closing
+      // time (bridal 180 min: last start 17:00, not 19:00). Without a
+      // service the full hours are listed, as before.
+      if (svc && h + Math.ceil(svc.durationMin / 60) > BIZ_CONFIG.closeHour) continue;
       var slot = ('0' + h).slice(-2) + ':00';
       if (!taken[slot]) slots.push(slot);
     }
@@ -209,7 +228,7 @@ var Biz = (function () {
     if (!f.date || !/^\\d{4}-\\d{2}-\\d{2}$/.test(String(f.date))) errors.push('সঠিক তারিখ দিন');
     else if (String(f.date) < todayIso()) errors.push('আগের তারিখে বুকিং করা যায় না');
     else if (isClosedDay(f.date)) errors.push('ওই দিন বন্ধ থাকে — অন্য দিন বাছুন');
-    else if (!f.slot || slotsFor(f.date).indexOf(f.slot) === -1) errors.push('ওই সময়ে স্লট খালি নেই — অন্য সময় বাছুন');
+    else if (!f.slot || slotsFor(f.date, f.serviceId).indexOf(f.slot) === -1) errors.push('ওই সময়ে স্লট খালি নেই — অন্য সময় বাছুন');
     if (!f.name || !String(f.name).trim()) errors.push('আপনার নাম দিন');
     if (!validatePhone(f.phone)) errors.push('সঠিক মোবাইল নম্বর দিন (01 দিয়ে শুরু, মোট ১১ সংখ্যা)');
     return errors;
@@ -273,6 +292,7 @@ var Biz = (function () {
     else if (isClosedDay(date)) errors.push('ওই দিন বন্ধ থাকে — অন্য দিন বাছুন');
     else if (!slot) errors.push('সময় বাছুন');
     else if (!(String(date) === booking.date && String(slot) === booking.slot) && isSlotTaken(date, slot, id)) errors.push('ওই সময়ে স্লট খালি নেই — অন্য সময় বাছুন');
+    else if (serviceById(booking.serviceId) && (parseInt(String(slot).split(':')[0], 10) || 0) + Math.ceil(serviceById(booking.serviceId).durationMin / 60) > BIZ_CONFIG.closeHour) errors.push('ওই সেবা ওই সময়ে শুরু করলে বন্ধের পর শেষ হবে — আরও আগের সময় বাছুন');
     if (errors.length) return { ok: false, errors: errors };
     var list = getBookings();
     for (var i = 0; i < list.length; i++) {
@@ -290,6 +310,67 @@ var Biz = (function () {
     return rows.map(function (r) { return r.map(csvCell).join(','); }).join('\\n');
   }
   // ---- Admin starter (D3) — on-device passcode, set by the owner ----
+  function sha256Hex(msg) {
+    function rr(v, a) { return (v >>> a) | (v << (32 - a)); }
+    var maxWord = Math.pow(2, 32);
+    var result = '';
+    var words = [];
+    var bytes = unescape(encodeURIComponent(String(msg || '')));
+    var bitLen = bytes.length * 8;
+    var hash = sha256Hex.h = sha256Hex.h || [];
+    var k = sha256Hex.k = sha256Hex.k || [];
+    var primeCounter = k.length;
+    var isComposite = {};
+    for (var candidate = 2; primeCounter < 64; candidate++) {
+      if (!isComposite[candidate]) {
+        for (var i = 0; i < 313; i += candidate) isComposite[i] = candidate;
+        hash[primeCounter] = (Math.pow(candidate, 0.5) * maxWord) | 0;
+        k[primeCounter++] = (Math.pow(candidate, 1 / 3) * maxWord) | 0;
+      }
+    }
+    bytes += '\\x80';
+    while (bytes.length % 64 - 56) bytes += '\\x00';
+    for (var i = 0; i < bytes.length; i++) {
+      var j = bytes.charCodeAt(i);
+      if (j >> 8) return '';
+      words[i >> 2] |= j << ((3 - i) % 4) * 8;
+    }
+    words[words.length] = (bitLen / maxWord) | 0;
+    words[words.length] = bitLen;
+    for (var j = 0; j < words.length;) {
+      var w = words.slice(j, j += 16);
+      var oldHash = hash;
+      hash = hash.slice(0, 8);
+      for (var i = 0; i < 64; i++) {
+        var w15 = w[i - 15], w2 = w[i - 2];
+        var a = hash[0], e = hash[4];
+        var temp1 = hash[7]
+          + (rr(e, 6) ^ rr(e, 11) ^ rr(e, 25))
+          + ((e & hash[5]) ^ ((~e) & hash[6]))
+          + k[i]
+          + (w[i] = (i < 16) ? w[i] : (w[i - 16] + (rr(w15, 7) ^ rr(w15, 18) ^ (w15 >>> 3)) + w[i - 7] + (rr(w2, 17) ^ rr(w2, 19) ^ (w2 >>> 10))) | 0);
+        var temp2 = (rr(a, 2) ^ rr(a, 13) ^ rr(a, 22)) + ((a & hash[1]) ^ (a & hash[2]) ^ (hash[1] & hash[2]));
+        hash = [(temp1 + temp2) | 0].concat(hash);
+        hash[4] = (hash[4] + temp1) | 0;
+      }
+      for (var i = 0; i < 8; i++) hash[i] = (hash[i] + oldHash[i]) | 0;
+    }
+    for (var i = 0; i < 8; i++) {
+      for (var j = 3; j + 1; j--) {
+        var b = (hash[i] >> (j * 8)) & 255;
+        result += ((b < 16) ? 0 : '') + b.toString(16);
+      }
+    }
+    return result;
+  }
+  function adminFailKey() { return 'biz-admin-fail-' + BIZ_CONFIG.slug + '-v1'; }
+  function readAdminFails() {
+    var f = readStore(adminFailKey());
+    return (f && typeof f === 'object') ? f : { count: 0, lockedUntil: 0 };
+  }
+  function isAdminLocked() {
+    return readAdminFails().lockedUntil > Date.now();
+  }
   function isAdminSetup() {
     var v = readStore(adminPassKey());
     return typeof v === 'string' && v.length >= 4;
@@ -297,12 +378,28 @@ var Biz = (function () {
   function setAdminPasscode(code) {
     var c = String(code || '');
     if (c.length < 4) return { ok: false, errors: ['পাসকোড কমপক্ষে ৪ অক্ষরের হতে হবে'] };
-    writeStore(adminPassKey(), c);
+    writeStore(adminPassKey(), 'sha256:' + sha256Hex(c));
+    writeStore(adminFailKey(), { count: 0, lockedUntil: 0 });
     return { ok: true };
   }
   function checkAdminPasscode(code) {
-    if (!isAdminSetup()) return false;
-    return readStore(adminPassKey()) === String(code || '');
+    if (!isAdminSetup() || isAdminLocked()) return false;
+    var stored = readStore(adminPassKey());
+    var c = String(code || '');
+    var ok = false;
+    if (typeof stored === 'string' && stored.indexOf('sha256:') === 0) {
+      ok = stored === 'sha256:' + sha256Hex(c);
+    } else {
+      // Legacy plaintext value (pre-hash builds): accept once, re-hash.
+      ok = stored === c;
+      if (ok) writeStore(adminPassKey(), 'sha256:' + sha256Hex(c));
+    }
+    if (ok) { writeStore(adminFailKey(), { count: 0, lockedUntil: 0 }); return true; }
+    var f = readAdminFails();
+    f.count = (f.count || 0) + 1;
+    if (f.count >= 5) { f.lockedUntil = Date.now() + 5 * 60 * 1000; f.count = 0; }
+    writeStore(adminFailKey(), f);
+    return false;
   }
   // ---- Map embed (D4) — keyless embeds only, never a fake map ----
   function isAllowedMapUrl(url) {
@@ -312,7 +409,8 @@ var Biz = (function () {
     if (u.hostname === 'www.openstreetmap.org' && u.pathname.indexOf('/export/embed.html') === 0) return true;
     if (u.hostname === 'www.google.com' && u.pathname.indexOf('/maps/embed') === 0) return true;
     if (u.hostname === 'www.google.com' && u.pathname === '/maps' && u.search.indexOf('output=embed') !== -1) return true;
-    if (u.hostname === 'maps.google.com' && u.pathname === '/maps') return true;
+    if (u.hostname === 'maps.google.com' && u.pathname.indexOf('/maps/embed') === 0) return true;
+    if (u.hostname === 'maps.google.com' && u.pathname === '/maps' && u.search.indexOf('output=embed') !== -1) return true;
     return false;
   }
   function normalizeMapUrl(url) {
@@ -351,6 +449,32 @@ var Biz = (function () {
     if (typeof document === 'undefined') return null;
     return document.getElementById(id);
   }
+  function hourLabel(h) {
+    var hh = parseInt(h, 10) || 0;
+    if (hh === 0) return 'রাত ১২টা';
+    if (hh < 12) return 'সকাল ' + hh + 'টা';
+    if (hh === 12) return 'দুপুর ১২টা';
+    if (hh <= 15) return 'দুপুর ' + (hh - 12) + 'টা';
+    if (hh <= 18) return 'বিকেল ' + (hh - 12) + 'টা';
+    return 'রাত ' + (hh - 12) + 'টা';
+  }
+  var WEEKDAYS_BN = ['রবিবার', 'সোমবার', 'মঙ্গলবার', 'বুধবার', 'বৃহস্পতিবার', 'শুক্রবার', 'শনিবার'];
+  var WEEKDAYS_BN_SHORT = ['রবি', 'সোম', 'মঙ্গল', 'বুধ', 'বৃহস্পতি', 'শুক্র', 'শনি'];
+  function renderHours() {
+    if (typeof document === 'undefined') return;
+    var closed = BIZ_CONFIG.closedWeekday;
+    var openDays = [];
+    for (var i = 1; i <= 6; i++) openDays.push(WEEKDAYS_BN[(closed + i) % 7]);
+    var openLabel = openDays[0] + ' — ' + openDays[openDays.length - 1];
+    var openShort = WEEKDAYS_BN_SHORT[(closed + 1) % 7] + '–' + WEEKDAYS_BN_SHORT[(closed + 6) % 7];
+    var timeLabel = hourLabel(BIZ_CONFIG.openHour) + ' — ' + hourLabel(BIZ_CONFIG.closeHour);
+    var setText = function (id, text) { var n = el(id); if (n) n.textContent = text; };
+    setText('hoursOpenDays', openLabel);
+    setText('hoursOpenTime', timeLabel);
+    setText('hoursClosedDay', WEEKDAYS_BN[closed]);
+    setText('hoursClosedTime', 'বন্ধ');
+    setText('contactHours', 'সময়: ' + openShort + ' ' + timeLabel + ' (' + WEEKDAYS_BN[closed] + ' বন্ধ)');
+  }
   function renderServices(gridId, cat) {
     var g = el(gridId);
     if (!g) return;
@@ -362,17 +486,19 @@ var Biz = (function () {
     });
     g.innerHTML = html;
   }
-  function renderSlots(boxId, dateStr) {
+  function renderSlots(boxId, dateStr, serviceId) {
     var box = el(boxId);
     if (!box) return;
-    var slots = slotsFor(dateStr);
+    var svc = serviceId ? serviceById(serviceId) : null;
+    var slots = slotsFor(dateStr, serviceId);
     if (!slots.length) {
       box.innerHTML = '<p class="note">' + esc(!dateStr ? 'প্রথমে তারিখ বাছুন।' : (isClosedDay(dateStr) ? 'ওই দিন বন্ধ থাকে — অন্য দিন বাছুন।' : 'ওই দিনের সব স্লট বুক হয়ে গেছে — অন্য দিন বাছুন।')) + '</p>';
       return;
     }
     var html = '';
     slots.forEach(function (s) {
-      html += '<button type="button" class="slot" data-slot="' + esc(s) + '" onclick="pickSlot(&#39;' + s + '&#39;, this)">' + esc(s) + '</button>';
+      var label = svc ? esc(s) + ' – ' + esc(slotEndTime(s, svc.durationMin)) : esc(s);
+      html += '<button type="button" class="slot" data-slot="' + esc(s) + '" onclick="pickSlot(&#39;' + s + '&#39;, this)">' + label + '</button>';
     });
     box.innerHTML = html;
   }
@@ -407,7 +533,8 @@ var Biz = (function () {
     var status = b.status === 'cancelled' ? 'বাতিল করা হয়েছে' : (b.status === 'done' ? 'সম্পন্ন' : 'নিশ্চিত');
     var html = '<div class="row"><span>বুকিং আইডি</span><b>' + esc(b.id) + '</b></div>';
     html += '<div class="row"><span>সেবা</span><span>' + esc(b.serviceName) + '</span></div>';
-    html += '<div class="row"><span>তারিখ ও সময়</span><span>' + esc(b.date) + ' • ' + esc(b.slot) + '</span></div>';
+    var bSvc = b.serviceId ? serviceById(b.serviceId) : null;
+    html += '<div class="row"><span>তারিখ ও সময়</span><span>' + esc(b.date) + ' • ' + esc(b.slot) + (bSvc ? ' – ' + esc(slotEndTime(b.slot, bSvc.durationMin)) : '') + '</span></div>';
     html += '<div class="row"><span>টাকা</span><span>৳' + b.price + '</span></div>';
     html += '<div class="row"><span>নাম</span><span>' + esc(b.name) + '</span></div>';
     html += '<div class="row"><span>ফোন</span><span>' + esc(b.phone) + '</span></div>';
@@ -476,6 +603,9 @@ var Biz = (function () {
     enquiryMailto: enquiryMailto,
     enquiriesToCsv: enquiriesToCsv,
     slotsFor: slotsFor,
+    slotEndTime: slotEndTime,
+    renderHours: renderHours,
+    isAdminLocked: isAdminLocked,
     isSlotTaken: isSlotTaken,
     validateBooking: validateBooking,
     getBookings: getBookings,
@@ -595,8 +725,8 @@ export const BIZ_INDEX_HTML = BIZ_HEAD('রূপসী বিউটি পা�
 <div class="grid" id="servicesGrid"></div>
 <div class="box"><h2>কাজের সময়</h2>
 <table class="hours">
-<tr><td>শনিবার — বৃহস্পতিবার</td><td>সকাল ১০টা — রাত ৮টা</td></tr>
-<tr><td>শুক্রবার</td><td>বন্ধ</td></tr>
+<tr><td id="hoursOpenDays">শনিবার — বৃহস্পতিবার</td><td id="hoursOpenTime">সকাল ১০টা — রাত ৮টা</td></tr>
+<tr><td id="hoursClosedDay">শুক্রবার</td><td id="hoursClosedTime">বন্ধ</td></tr><!-- BIZ_CONFIG.openHour / closeHour / closedWeekday — renderHours() overwrites this table from the config at runtime. -->
 </table>
 <p class="note">বুকিং করতে <a href="./booking.html" style="color:#0d9488;font-weight:700">বুকিং পাতায়</a> যান।</p>
 </div>
@@ -605,6 +735,7 @@ ${BIZ_SHARE_BLOCK}
 </div>
 <script>
 document.addEventListener('DOMContentLoaded', function () { Biz.renderServices('servicesGrid', 'all');
+Biz.renderHours();
 Biz.renderMap('mapBox'); });
 </script>
 ` + BIZ_FOOTER;
@@ -649,7 +780,7 @@ function onDateChange() {
   selectedSlot = '';
   document.getElementById('bookSlot').value = '';
   var date = document.getElementById('bookDate').value;
-  Biz.renderSlots('slotBox', date);
+  Biz.renderSlots('slotBox', date, document.getElementById('serviceSel').value);
 }
 function pickSlot(slot, btn) {
   selectedSlot = slot;
@@ -744,14 +875,14 @@ export const BIZ_CONTACT_HTML = BIZ_HEAD('যোগাযোগ — রূপস
 </div>
 <div class="box"><h2>সরাসরি যোগাযোগ</h2>
 <p>ঠিকানা: রংপুর, বাংলাদেশ</p>
-<p>সময়: শনি–বৃহ সকাল ১০টা — রাত ৮টা (শুক্রবার বন্ধ)</p>
+<p id="contactHours">সময়: শনি–বৃহ সকাল ১০টা — রাত ৮টা (শুক্রবার বন্ধ)</p><!-- BIZ_CONFIG.openHour / closeHour / closedWeekday — renderHours() overwrites this line from the config at runtime. -->
 <div id="contactWhatsApp" style="margin-top:16px"></div>
 </div>
 <div class="box"><h2>আমাদের খুঁজুন</h2><div id="mapBox"></div></div>
 ${BIZ_SHARE_BLOCK}
 </div>
 <script>
-document.addEventListener('DOMContentLoaded', function () { Biz.renderMap('mapBox'); });
+document.addEventListener('DOMContentLoaded', function () { Biz.renderHours(); Biz.renderMap('mapBox'); });
 function copyPageLink() {
   var url = window.location.href;
   if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -793,7 +924,7 @@ export const BIZ_ADMIN_HTML = BIZ_HEAD('অ্যাডমিন — রূপ�
 <h1>অ্যাডমিন</h1>
 <p class="sub">বুকিং ও জিজ্ঞাসা এই ডিভাইসেই সংরক্ষিত থাকে — এই পাতা শুধু এই ডিভাইসে খোলা যায়।</p>
 <div class="box" id="passSetupBox" style="display:none"><h2>পাসকোড সেট করুন</h2>
-<p>প্রথমবার ব্যবহারের জন্য একটি পাসকোড সেট করুন — এই পাসকোড শুধু এই ডিভাইসে থাকবে, কোথাও পাঠানো হয় না।</p>
+<p>প্রথমবার ব্যবহারের জন্য একটি পাসকোড সেট করুন — এই পাসকোড শুধু এই ডিভাইসে হ্যাশ আকারে থাকবে, কোথাও পাঠানো হয় না। এটি ডিভাইস লক, সার্ভারের নিরাপত্তা নয়।</p>
 <label for="newPass">নতুন পাসকোড (কমপক্ষে ৪ অক্ষর)</label>
 <input type="password" id="newPass">
 <p class="err" id="passSetupError"></p>
@@ -837,9 +968,10 @@ function setupPass() {
   showAdmin();
 }
 function unlockAdmin() {
-  var ok = Biz.checkAdminPasscode(document.getElementById('adminPass').value);
   var errBox = document.getElementById('passLoginError');
-  if (!ok) { errBox.textContent = 'পাসকোড সঠিক নয়'; return; }
+  if (Biz.isAdminLocked && Biz.isAdminLocked()) { errBox.textContent = 'অনেকবার ভুল পাসকোড দেওয়া হয়েছে — ৫ মিনিট পর আবার চেষ্টা করুন।'; return; }
+  var ok = Biz.checkAdminPasscode(document.getElementById('adminPass').value);
+  if (!ok) { errBox.textContent = Biz.isAdminLocked && Biz.isAdminLocked() ? 'অনেকবার ভুল পাসকোড দেওয়া হয়েছে — ৫ মিনিট পর আবার চেষ্টা করুন।' : 'পাসকোড সঠিক নয়'; return; }
   errBox.textContent = '';
   showAdmin();
 }
