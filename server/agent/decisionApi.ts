@@ -1,0 +1,221 @@
+// Gemini Decisions API — gemini-decision-1 (NOT a text-generation model).
+//
+// A separate endpoint from generateContent: POST
+// https://generativelanguage.googleapis.com/v1beta/decisions, authenticated
+// with an x-goog-api-key header. One request carries a shared input + up to
+// 1,000 typed questions (noul / choice / score); the response returns a
+// probability + confidence per question and 0 output tokens (the model
+// scores a fixed set of options in one forward pass instead of decoding
+// text). Free tier (user's own AI Studio rate-limits table, his account,
+// no billing, 2026-12-03): 200 RPM / 50,000 TPM / 10,000 RPD — and
+// completely unused on his account, which confirms using it for the
+// classifier/routing fast path (Google launch blog, 11 Nov 2026, lists
+// the same numbers).
+//
+// Decision 1 must NEVER go into any text/coding/chat chain — it has no
+// generateContent method and answers no open question. It is used only
+// through decideWithGemini() below, for closed-set decisions (currently
+// one: the intent gate's chat-vs-build classification in intentGate.ts).
+// Any HTTP error / timeout / malformed response throws a DecisionError;
+// callers that have a fallback (the intent gate) treat that as "Decision 1
+// unavailable" and run the old path unchanged.
+//
+// Request shape (REST, verified against Google's docs via the launch
+// coverage, 2026-12-03):
+//   { "model": "gemini-decision-1", "input": "<shared text>",
+//     "questions": { "<key>": { "type": "noul"|"choice"|"score",
+//       "instructions": "<full question — keys are never seen by the model>",
+//       "criteria": { "<option>": "<description>", ... }   // choice: 2-255
+//                  | [ "<level lowest first>", ... ]      // score: 2-255
+//                  | { "true_description", "false_description" } } }  // noul, optional
+// Response shape:
+//   { "answers": { "<key>": { "type", "noul"?, "choice"?,
+//       "probabilities"?, "score"?, "legend"?, "confidence" } },
+//     "usage": { "total_input_tokens", "total_output_tokens": 0, ... } }
+//
+// Keys come from the SAME pool as the chat chain — readGeminiKeysFromStores
+// (env lists, dashboard pool, synced secrets pool) — no new key store.
+// One key, one attempt per call: no rotation, no retry. A 429 here is a
+// signal to fall back, not to burn the next key on the same decision.
+import { readGeminiKeysFromStores } from './modelChain.ts';
+
+export const DECISION_MODEL_ID = 'gemini-decision-1';
+export const DECISIONS_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/decisions';
+export const DECISION_MAX_QUESTIONS = 1000;
+/** Decision 1 answers in ~150-250 ms; 10 s is a generous ceiling — past
+ * it the caller falls back instead of stalling the turn. */
+export const DECISION_DEFAULT_TIMEOUT_MS = 10000;
+
+export type DecisionQuestionType = 'noul' | 'choice' | 'score';
+
+/** One typed question. `criteria` shape depends on `type`:
+ *  - choice: map of option id -> description (2-255 options, required).
+ *  - score: ordered levels, lowest first (2-255, required).
+ *  - noul: optional { true_description, false_description }. */
+export interface DecisionQuestion {
+  type: DecisionQuestionType;
+  instructions: string;
+  criteria?: Record<string, string> | string[] | { true_description?: string; false_description?: string };
+}
+
+/** One answer. `confidence` is the estimated chance the top answer is
+ * right (top outcome's probability; max(noul, 1 - noul) for noul). */
+export interface DecisionAnswer {
+  type: DecisionQuestionType;
+  noul?: number;
+  choice?: string;
+  score?: number;
+  probabilities?: Record<string, number>;
+  legend?: Record<string, string>;
+  confidence: number;
+}
+
+export interface DecisionResult {
+  answers: Record<string, DecisionAnswer>;
+  totalInputTokens?: number;
+}
+
+/** Typed failure from the Decisions API: no key, HTTP error, timeout, or
+ * malformed response. `status` is the HTTP status when one was received. */
+export class DecisionError extends Error {
+  readonly status?: number;
+  constructor(message: string, status?: number) {
+    super(message);
+    this.name = 'DecisionError';
+    this.status = status;
+  }
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null;
+}
+
+/** Client-side validation of the questions map: a malformed request
+ * fails here, before any network call. */
+function validateQuestions(questions: Record<string, DecisionQuestion>): void {
+  const keys = Object.keys(questions);
+  if (!keys.length) throw new DecisionError('decideWithGemini: at least one question is required');
+  if (keys.length > DECISION_MAX_QUESTIONS) {
+    throw new DecisionError(`decideWithGemini: at most ${String(DECISION_MAX_QUESTIONS)} questions per request`);
+  }
+  for (const key of keys) {
+    const q = questions[key];
+    if (typeof q.instructions !== 'string' || !q.instructions.trim()) {
+      throw new DecisionError(`decideWithGemini: question "${key}" needs non-empty instructions`);
+    }
+    if (q.type === 'choice') {
+      const c = q.criteria;
+      const n = isRecord(c) ? Object.keys(c).length : 0;
+      if (n < 2 || n > 255) {
+        throw new DecisionError(`decideWithGemini: choice question "${key}" needs 2-255 criteria options`);
+      }
+    }
+    if (q.type === 'score') {
+      const n = Array.isArray(q.criteria) ? q.criteria.length : 0;
+      if (n < 2 || n > 255) {
+        throw new DecisionError(`decideWithGemini: score question "${key}" needs 2-255 criteria levels`);
+      }
+    }
+  }
+}
+
+/**
+ * One Decisions API call: shared `input` + typed `questions`, answered by
+ * gemini-decision-1 with a probability + confidence per question and zero
+ * output tokens. One key (the first from the Gemini pool), one attempt —
+ * any failure throws a DecisionError for the caller to fall back on.
+ * `apiKey` is a test override only; production always reads the pool.
+ * Never logs or returns any key value.
+ */
+export async function decideWithGemini(opts: {
+  input: string;
+  questions: Record<string, DecisionQuestion>;
+  timeoutMs?: number;
+  apiKey?: string;
+}): Promise<DecisionResult> {
+  if (typeof opts.input !== 'string' || !opts.input.trim()) {
+    throw new DecisionError('decideWithGemini: non-empty input is required');
+  }
+  validateQuestions(opts.questions);
+  const keys = opts.apiKey ? [opts.apiKey] : await readGeminiKeysFromStores();
+  if (!keys.length) throw new DecisionError('decideWithGemini: no Gemini API key configured');
+  const timeoutMs = opts.timeoutMs ?? DECISION_DEFAULT_TIMEOUT_MS;
+  const controller = new AbortController();
+  const timer = setTimeout(() => { controller.abort(); }, timeoutMs);
+  let res: Response;
+  try {
+    res = await fetch(DECISIONS_ENDPOINT, {
+      method: 'POST',
+      headers: { 'x-goog-api-key': keys[0], 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: DECISION_MODEL_ID, input: opts.input, questions: opts.questions }),
+      signal: controller.signal,
+    });
+  } catch (e) {
+    if (e instanceof Error && e.name === 'AbortError') {
+      throw new DecisionError(`decideWithGemini: timed out after ${String(timeoutMs)}ms`);
+    }
+    throw new DecisionError(`decideWithGemini: request failed: ${e instanceof Error ? e.message : String(e)}`);
+  } finally {
+    clearTimeout(timer);
+  }
+  const text = await res.text();
+  if (!res.ok) {
+    throw new DecisionError(`decideWithGemini: HTTP ${String(res.status)}`, res.status);
+  }
+  let body: unknown;
+  try {
+    body = JSON.parse(text) as unknown;
+  } catch {
+    throw new DecisionError('decideWithGemini: invalid JSON response');
+  }
+  if (!isRecord(body) || !isRecord(body.answers)) {
+    throw new DecisionError('decideWithGemini: response has no answers object');
+  }
+  const answers: Record<string, DecisionAnswer> = {};
+  for (const key of Object.keys(opts.questions)) {
+    const a: unknown = body.answers[key];
+    if (!isRecord(a) || typeof a.confidence !== 'number' || typeof a.type !== 'string') {
+      throw new DecisionError(`decideWithGemini: missing or malformed answer for question "${key}"`);
+    }
+    const answer: DecisionAnswer = { type: a.type as DecisionQuestionType, confidence: a.confidence };
+    if (typeof a.noul === 'number') answer.noul = a.noul;
+    if (typeof a.choice === 'string') answer.choice = a.choice;
+    if (typeof a.score === 'number') answer.score = a.score;
+    if (isRecord(a.probabilities)) {
+      const probs: Record<string, number> = {};
+      for (const [k, v] of Object.entries(a.probabilities)) {
+        if (typeof v === 'number') probs[k] = v;
+      }
+      answer.probabilities = probs;
+    }
+    if (isRecord(a.legend)) {
+      const legend: Record<string, string> = {};
+      for (const [k, v] of Object.entries(a.legend)) {
+        if (typeof v === 'string') legend[k] = v;
+      }
+      answer.legend = legend;
+    }
+    answers[key] = answer;
+  }
+  const result: DecisionResult = { answers };
+  if (isRecord(body.usage) && typeof body.usage.total_input_tokens === 'number') {
+    result.totalInputTokens = body.usage.total_input_tokens;
+  }
+  return result;
+}
+
+/** Top-probability option of a choice answer. The `probabilities` map
+ * wins over the `choice` field (the API's `choice` is already the argmax,
+ * so they agree on a well-formed response — but a malformed `choice`
+ * must never beat the numbers). Returns null when neither is usable. */
+export function topChoice(answer: DecisionAnswer): string | null {
+  if (answer.probabilities) {
+    let best: string | null = null;
+    let bestP = -Infinity;
+    for (const [k, v] of Object.entries(answer.probabilities)) {
+      if (typeof v === 'number' && v > bestP) { bestP = v; best = k; }
+    }
+    if (best !== null) return best;
+  }
+  return typeof answer.choice === 'string' ? answer.choice : null;
+}

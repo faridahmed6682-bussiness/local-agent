@@ -13,6 +13,7 @@
 // session already has tool activity or the agent asked a question — the user
 // is continuing the build, not chatting.
 import { chatOnce, chatChain } from './llmClient.ts';
+import { decideWithGemini, topChoice } from './decisionApi.ts';
 import { buildBasePrompt, defaultSnapshot, loadPersona } from './persona.ts';
 import { loadPerChatMemory, buildPerChatMemoryBlock } from './perChatMemory.ts';
 
@@ -312,10 +313,59 @@ export function classifyIntentLocal(prompt: string, history: HistoryTurn[] = [],
   return 'unclear';
 }
 
+/** Decision-1 fast path for the binary chat-vs-build classification.
+ * Runs BEFORE the cheap-model classifier inside classifyWithFastModel.
+ * One forward pass, zero output tokens, ~150-250 ms — cheaper than the
+ * ~10-token chat completion it replaces when it answers confidently.
+ *
+ * TOTAL fallback: returns null on ANY failure — no key, HTTP error
+ * (404/429/...), timeout, malformed answer, or a low-confidence answer
+ * (below DECISION_MIN_CONFIDENCE: a wrong fast label is worse than one
+ * cheap-model call). The caller then runs the existing classifier
+ * unchanged, so behavior is exactly as before when Decision 1 is
+ * unavailable. Kill-switch: GEMINI_DECISION_ENABLED=0 (or 'false').
+ * Decision 1 is the ONLY decision routed through the Decisions API. */
+export const DECISION_MIN_CONFIDENCE = 0.6;
+
+export async function classifyWithDecision(prompt: string): Promise<'casual' | 'task' | null> {
+  if (process.env.GEMINI_DECISION_ENABLED === '0' || process.env.GEMINI_DECISION_ENABLED === 'false') return null;
+  try {
+    const { answers } = await decideWithGemini({
+      input: prompt,
+      questions: {
+        intent: {
+          type: 'choice',
+          instructions: 'Is the user asking for work to be done (building, fixing, searching, files, code, deploy, or any tool use), or is this casual chat (a greeting, thanks, small talk, or a general question with no work requested)?',
+          criteria: {
+            casual: 'Greeting, thanks, small talk, or a general question with no work requested.',
+            task: 'Needs building, fixing, searching, files, code, deploy, or a tool.',
+          },
+        },
+      },
+      timeoutMs: 10000,
+    });
+    const answer = answers.intent;
+    if (answer.type !== 'choice') return null;
+    if (typeof answer.confidence !== 'number' || answer.confidence < DECISION_MIN_CONFIDENCE) return null;
+    const pick = topChoice(answer);
+    if (pick === 'casual') return 'casual';
+    if (pick === 'task') return 'task';
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 /** One fast-model classification call (chat chain, ~10 tokens out). Only used
  * when the local check is unclear. Any failure -> 'task' (safe default: run
  * the loop rather than refuse a task). */
-async function classifyWithFastModel(prompt: string): Promise<'casual' | 'task'> {
+export async function classifyWithFastModel(prompt: string): Promise<'casual' | 'task'> {
+  // Decision-1 fast path first (see classifyWithDecision): on any failure
+  // it returns null and the cheap-model classifier below runs exactly as
+  // before — the Decision path can never change the outcome, only skip
+  // the chat call when it answers confidently.
+  const fast = await classifyWithDecision(prompt);
+  if (fast) return fast;
   try {
     const chain = chatChain();
     const { text } = await chatOnce({
