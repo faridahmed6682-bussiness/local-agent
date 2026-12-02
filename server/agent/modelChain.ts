@@ -181,6 +181,7 @@ const EXCLUDED_MODEL_PATTERNS: RegExp[] = [
   /flash-image/i,
   /-image/i,
   /-live/i,
+  /-tts/i,
   /native-audio/i,
   /gemini-3\.7-flash/i,
   /gemini-3\.5-flash(?!-lite)/i,
@@ -210,7 +211,7 @@ export function isModelExcluded(id: string): boolean {
 // semantic-search feature would call the embedContent endpoint directly,
 // never through a chain.
 // ---------------------------------------------------------------------------
-const NON_GENERATIVE_MODEL_PATTERNS: RegExp[] = [/embedding/i];
+const NON_GENERATIVE_MODEL_PATTERNS: RegExp[] = [/embedding/i, /decision/i];
 
 /** True when a model id is a registered non-generative model (embedding)
  * — catalogued, but never in a text/coding/chat chain. */

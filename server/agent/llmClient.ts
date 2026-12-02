@@ -119,8 +119,9 @@ export const CODING_SEED = [
   // 5 RPM / 250K TPM / 20 RPD (10/20 RPD already used); 3.8/3.6 Flash
   // 5 RPM / 250K TPM / 20 RPD EACH, separate per-model buckets.
   'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.6-flash',
-  'gemini-3.1-flash-lite', 'particle-ai/particle-1:free',
+  'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'particle-ai/particle-1:free',
   'nvidia/nemotron-3-ultra-550b-a55b:free', 'google/gemma-4-31b-it:free',
+  'google/gemma-4-26b-a4b-it:free',
   'openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'auto:smart',
 ];
 export const PLANNING_SEED = [
@@ -192,6 +193,12 @@ function verifiedEnvChain(varName: string): string[] | null {
  * Live chain for a task: env override (verified live, unverified IDs dropped
  * with a warning) else the discovered quality-ordered chain. Never returns
  * an unverified hardcoded model ID — the floor is the router's named chains.
+ * NOTE (seed order, R1 L5): the `seed` lists are catalog-seeding / test
+ * fixtures, NOT the runtime order — when the discovered chain is empty,
+ * liveChain() keeps ONLY the seed's `auto:` entries and discards every
+ * hardcoded id. Only cheapChain() uses seed order (CHEAP_SEED verified
+ * live, in order). getChainForTask() appends 3 `auto:` floor entries AFTER
+ * the limit cut, so a chain can hold up to limit + 3 entries.
  */
 export function liveChain(task: TaskKind, envVar: string, seed: string[]): string[] {
   const override = verifiedEnvChain(envVar);
@@ -433,6 +440,14 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
             recordModelFailure(model, 429, res.headers.get('retry-after'), text);
             lastErr = new Error(`Model ${model} rate-limited (429); trying next in chain.`);
             break;
+          }
+          // M7 (R1): 5xx/403 are transient provider failures, not fatal —
+          // record the failure and try the next model, like 429/401.
+          // Only truly unrecoverable responses (below) throw.
+          if (res.status === 403 || res.status >= 500) {
+            recordModelFailure(model, res.status, null, text);
+            lastErr = new Error(`Model ${model} failed (${String(res.status)}); trying next in chain.`);
+            break; // next model
           }
           throw new Error(`LLM request failed (HTTP ${String(res.status)}): ${text.slice(0, 200)}`);
         }

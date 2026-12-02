@@ -128,6 +128,30 @@ check('Live, Live Translate and Live Transcribe lists are disjoint', () => {
   assert.strictEqual(new Set(all).size, all.length, 'a Live model id appears in two lists');
 });
 
+// 8. (R1 M2) No TTS model id in any text chain — *-tts ids are voice
+//    only (voiceTts.ts drives them directly, never via the catalog), so
+//    they must never be routable into a text/coding/chat chain. The
+//    assertion is about TEXT seeds/chains, not TTS_MODELS itself, which
+//    legitimately lists the TTS ids.
+check('no *-tts model id in any text-chain seed or cold-boot chain', () => {
+  const assertNoTtsModels = (chain: readonly string[], label: string): void => {
+    for (const id of chain) {
+      assert.ok(!/-tts/i.test(id), `${label} must not contain TTS model ${id}`);
+    }
+  };
+  assertNoTtsModels(CODING_SEED, 'CODING_SEED');
+  assertNoTtsModels(PLANNING_SEED, 'PLANNING_SEED');
+  assertNoTtsModels(CHAT_SEED, 'CHAT_SEED');
+  assertNoTtsModels(CHEAP_SEED, 'CHEAP_SEED');
+  assertNoTtsModels(cheapChain(), 'cheapChain()');
+  assertNoTtsModels(chatChain(), 'chatChain()');
+  assertNoTtsModels(codingChain(), 'codingChain()');
+  assertNoTtsModels(planningChain(), 'planningChain()');
+  // The TTS ids themselves are excluded at ingestion, so a catalog that
+  // lists them still cannot route them into a text chain.
+  for (const id of TTS_MODELS) assert.ok(/-tts/i.test(id), `TTS_MODELS entry ${id} is expected to be a *-tts id`);
+});
+
 console.log(`\nlive-models: ${String(checks - failures.length)}/${String(checks)} checks passed`);
 if (failures.length > 0) {
   console.log('failures:');

@@ -90,6 +90,7 @@ const {
   getChainForTask,
   verifyLive,
   isModelExcluded,
+  isNonGenerativeModel,
   setCatalogIdsForTests,
 } = await import('../modelChain.ts');
 const { cheapChain, codingChain, planningChain, chatChain } = await import('../llmClient.ts');
@@ -196,6 +197,23 @@ await check('gateGeminiPrimary rejects Live primaries, keeps generative ones', (
   for (const id of LIVE_IDS) assert.strictEqual(gateGeminiPrimary(id), null);
   assert.strictEqual(gateGeminiPrimary('gemini-3.8-flash'), 'gemini-3.8-flash');
   assert.strictEqual(gateGeminiPrimary('gemini-4-hydrogen'), 'gemini-4-hydrogen');
+});
+
+// (R1 L3) Decision 1 is non-generative: it has no generateContent
+// method, so it must never enter a text chain even when catalogued.
+await check('isNonGenerativeModel covers gemini-decision-1; seeded Decision ids never enter a chain', () => {
+  assert.strictEqual(isNonGenerativeModel('gemini-decision-1'), true, 'decision-1 must be non-generative');
+  assert.strictEqual(isNonGenerativeModel('gemini-embedding-001'), true, 'embedding must stay non-generative');
+  assert.strictEqual(isNonGenerativeModel('gemini-3.8-flash'), false, 'a generative id must not match');
+  setCatalogIdsForTests(['gemini-decision-1', 'gemini-3.8-flash', 'gemini-3.5-flash-lite']);
+  try {
+    for (const task of ['chat', 'coding', 'planning'] as const) {
+      const chain = getChainForTask(task, undefined, 8).map((e) => e.model);
+      assert.ok(!chain.includes('gemini-decision-1'), `decision-1 entered the ${task} chain: ${chain.join(', ')}`);
+    }
+  } finally {
+    setCatalogIdsForTests(null);
+  }
 });
 
 globalThis.fetch = realFetch;

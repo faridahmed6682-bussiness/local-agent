@@ -1,11 +1,11 @@
-import { GoogleGenAI, Type, FunctionResponse, type FunctionDeclaration, type FunctionCall, type GenerateContentConfig, type Content, type Part } from "@google/genai";
+import { GoogleGenAI, Type, ThinkingLevel, FunctionResponse, type FunctionDeclaration, type FunctionCall, type GenerateContentConfig, type Content, type Part } from "@google/genai";
 import { fetchAllowlisted } from './ssrfFetch.ts';
 import fs from "fs/promises";
 import path from "path";
-import { serverTools, executeServerTool, isRecord, strField, CORE_TOOL_NAMES, filterCoreTools, type ToolExecutionContext } from "./geminiService.ts";
+import { serverTools, executeServerTool, isRecord, strField, listSessionHtmlFiles, CORE_TOOL_NAMES, filterCoreTools, type ToolExecutionContext } from "./geminiService.ts";
 import { matchSkillsForPrompt } from "./skillsRegistry.ts";
 import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage, type SystemInstructionOptions } from "./websiteDeployer.ts";
-import { routeTurnModel, turnReasoningEffort, classifyTask, pickPlanningEffort, planningChain, cheapChain, codingChain, chatOnce, chatChain, type PlanningEffort } from "./llmClient.ts";
+import { routeTurnModel, turnReasoningEffort, classifyTask, modeTurnTask, firstCheapOpenRouterFreeModel, pickPlanningEffort, planningChain, cheapChain, chatOnce, chatChain, type PlanningEffort } from "./llmClient.ts";
 import { getRouterApiKey, isRouterKeyVisibleTo, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE } from "../router/keys.ts";
 import { decideIntent, getCasualSystem, TASK_VERBS, isMidTaskConfirmation } from "./intentGate.ts";
 import { loadPerChatMemory, buildPerChatMemoryBlock, recordChatTurn } from "./perChatMemory.ts";
@@ -19,7 +19,7 @@ import { splitHistoryWindow, ensureRollingSummary, summaryTurn } from "./history
 import { readLessons, recordLesson } from "./lessons.ts";
 import { newTurnUsage, addLlmStep, addToolCall, usageTotals, recordTurnUsage, costTierOfModel, estimateTokens, toolsSchemaTokensEstimate, sessionUsageSummary, type TurnUsage } from "./usage.ts";
 import { parseSseUsageChunk } from "../router/index.ts";
-import { tryRunParallelBuild, clearParallelBuildForSession } from "./parallelBuild.ts";
+import { tryRunParallelBuild, clearParallelBuildForSession, sessionFileTarget } from "./parallelBuild.ts";
 import { describeImage, describeLiveView, visualQACheck, asksAboutImage } from "./vision.ts";
 import { getLiveFrame, getScreenshot } from "./browserWorker.ts";
 import { checkBrowserTaskBudget, formatBrowserTaskBudgetSpent, browserTaskProgressText, newBrowserTaskBudget, BROWSER_TASK_MAX_ROUNDS, BROWSER_TASK_LIVE_VIEW_MAX } from "./browserTaskBudget.ts";
@@ -27,7 +27,7 @@ import { CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import {
   getChainForTask, nextAfterFailure, noteModelAttempt, recordModelSuccess, recordModelFailure,
   parseRetryAfter, degradationBetween, handoffNote, isModelLive, isModelExcluded, isNonGenerativeModel,
-  classifyRateLimit, limitLabel, nextMidnightPacificMs, firstOpenRouterFreeModel, type TaskKind, type RateLimitKind,
+  classifyRateLimit, limitLabel, nextMidnightPacificMs, firstOpenRouterFreeModel, listCatalogIds, type TaskKind, type RateLimitKind,
 } from "./modelChain.ts";
 import {
   getKeyState as getPersistedKeyState,
@@ -40,6 +40,7 @@ import {
   reenableIfDisabled as persistReenableIfDisabled,
   dailyBudgetFor,
   getProjectId as getPersistedProjectId,
+  providerUsesToday as getPersistedProviderUsesToday,
   keyFingerprint,
   listKeyStates,
   projectUnitKey,
@@ -192,6 +193,28 @@ function projectUsesTodayFor(unit: string): number {
   return projectUsesMap.get(unit) ?? 0;
 }
 
+// A20 (M88): in-memory SHARED day-counters for Groq / OpenRouter, the
+// selectBestKey-side mirror of keyState.ts's persisted provider
+// day-counters. Their quotas are org/account-wide, so one key's
+// usesToday under-counts the pool — this map counts every success for
+// the provider (bumped by recordKeySuccess, rebuilt from the persisted
+// store at rehydrate alongside projectUsesMap) and selectBestKey
+// consults it alongside the per-key check. A stale bucket reads as 0
+// (fail open — the next rehydrate rebuilds it).
+const sharedProviderUsesMap = new Map<string, number>();
+
+function sharedProviderUsesTodayFor(provider: string): number {
+  rollProjectUsesIfNeeded(Date.now());
+  return sharedProviderUsesMap.get((provider || '').toLowerCase()) ?? 0;
+}
+
+/** Test-only: set the in-memory shared-provider count (lets a test
+ * drive selectBestKey's shared-budget skip without a store round-trip). */
+export function setSharedProviderUsesForTests(provider: string, usesToday: number): void {
+  rollProjectUsesIfNeeded(Date.now());
+  sharedProviderUsesMap.set((provider || '').toLowerCase(), usesToday);
+}
+
 // ---------------------------------------------------------------------------
 // Per-turn cancellation (Live Browser tab "Take over" + the Stop button).
 // The frontend aborts its fetch AND POSTs /api/gemini/cancel; both land
@@ -220,6 +243,9 @@ function addCappedFlag(set: Set<string>, key: string): void {
 
 export function cancelTurn(sessionId: string): void {
   if (sessionId) addCappedFlag(cancelledTurns, sessionId);
+  // A20-M20: wake a turn parked on ask_question (scoped — a foreign
+  // session's question is untouched).
+  cancelPendingQuestions(sessionId);
 }
 
 export function isTurnCancelled(sessionId?: string): boolean {
@@ -241,6 +267,8 @@ const cancelledJobTurns = new Set<string>();
 
 export function cancelJobTurn(jobId: string): void {
   if (jobId) addCappedFlag(cancelledJobTurns, jobId);
+  // A20-M20: wake only this job's parked question.
+  cancelPendingQuestions(undefined, jobId);
 }
 
 export function isJobTurnCancelled(jobId?: string): boolean {
@@ -426,23 +454,29 @@ export async function fetchLiveProviderModels(
       { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', badge: 'Free · Coding' },
       { id: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash', badge: 'Free · Coding' },
       { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite', badge: 'Free · ≈500 RPD/project' },
-      { id: 'gemini-3.1-pro', label: 'Gemini 3.1 Pro', badge: 'Pro · Architecture' },
       { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', badge: 'Deep Reasoning' },
     ],
     openrouter: [
       { id: 'openrouter/free', label: 'OpenRouter Free Auto-Router', badge: 'Free · Auto' },
-      { id: 'qwen/qwen3-coder:free', label: 'Qwen3 Coder 480B (:free)', badge: 'Free · Coding' },
-      { id: 'deepseek/deepseek-r1:free', label: 'DeepSeek R1 (:free)', badge: 'Free · Reasoning' },
+      // M5 (R1): qwen3-coder:free, deepseek-r1:free and llama-3.3-70b:free
+      // are no longer free (modelChain header, checked 26 Nov 2026) —
+      // replaced with live-verified free ids (Gemma 4 31B/26B, Nemotron 3
+      // Ultra, Particle-1).
+      { id: 'google/gemma-4-31b-it:free', label: 'Gemma 4 31B (:free)', badge: 'Free · Coding' },
+      { id: 'google/gemma-4-26b-a4b-it:free', label: 'Gemma 4 26B (:free)', badge: 'Free · Coding' },
+      { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', label: 'Nemotron 3 Ultra (:free)', badge: 'Free · Reasoning' },
+      { id: 'particle-ai/particle-1:free', label: 'Particle-1 (:free)', badge: 'Free · Coding' },
       { id: 'deepseek/deepseek-chat-v3-0324:free', label: 'DeepSeek Chat V3 (:free)', badge: 'Free · General' },
-      { id: 'meta-llama/llama-3.3-70b-instruct:free', label: 'Llama 3.3 70B Instruct (:free)', badge: 'Free · 70B' },
       { id: 'google/gemma-3-27b-it:free', label: 'Gemma 3 27B (:free)', badge: 'Free · Google' },
       { id: 'mistralai/mistral-small-3.1-24b-instruct:free', label: 'Mistral Small 3.1 24B (:free)', badge: 'Free · Fast' },
     ],
     groq: [
-      { id: 'llama-3.3-70b-versatile', label: 'Llama 3.3 70B Versatile', badge: 'Free · Coding' },
-      { id: 'qwen/qwen3-32b', label: 'Qwen 3 32B', badge: 'Free · Reasoning' },
-      { id: 'llama-3.1-8b-instant', label: 'Llama 3.1 8B Instant', badge: 'Free · Instant' },
+      // M5 (R1): llama-3.3-70b-versatile and llama-3.1-8b-instant lost
+      // free access 16 Aug 2026 — replaced with verified Groq free ids.
       { id: 'openai/gpt-oss-120b', label: 'GPT-OSS 120B', badge: 'Free · 120B' },
+      { id: 'openai/gpt-oss-20b', label: 'GPT-OSS 20B', badge: 'Free · Fast' },
+      { id: 'qwen/qwen3.8-27b', label: 'Qwen 3.8 27B', badge: 'Free · Reasoning' },
+      { id: 'qwen/qwen3-32b', label: 'Qwen 3 32B', badge: 'Free · Reasoning' },
     ],
     cerebras: [
       { id: 'llama-3.3-70b', label: 'Llama 3.3 70B', badge: 'Free · Fast' },
@@ -485,6 +519,10 @@ export async function fetchLiveProviderModels(
           .filter((m): m is Record<string, unknown> => {
             if (!isRecord(m)) return false;
             const id = strField(m, 'id') || '';
+            // M5 (R1): the live list is filtered here, not by the caller —
+            // paid/retired/non-generative ids (incl. *-tts) never reach
+            // the picker even when the provider still lists them.
+            if (isModelExcluded(id) || isNonGenerativeModel(id)) return false;
             const pricing = isRecord(m.pricing) ? m.pricing : undefined;
             return id.endsWith(':free') || id === 'openrouter/free' || (pricing?.prompt === '0' && pricing.completion === '0');
           })
@@ -523,11 +561,14 @@ export async function fetchLiveProviderModels(
             const displayName = strField(m, 'displayName');
             return { id, label: displayName || id, badge: 'Live · Gemini' };
           })
-          .filter((m) => !m.id.includes('1.0') && !m.id.includes('1.5'));
+          .filter((m) => !m.id.includes('1.0') && !m.id.includes('1.5'))
+          // M5 (R1): paid/retired/non-generative ids are dropped by the
+          // exclusion gate HERE, before returning — never by the caller.
+          .filter((m) => !isModelExcluded(m.id) && !isNonGenerativeModel(m.id));
         // STEP 16 (a): NO cap on the live list. The old `.slice(0, 25)`
         // silently dropped any free model past position 25; the full
         // live list is returned (paid/retired ids are dropped by the
-        // caller's exclusion gate, never by position).
+        // exclusion gate above, never by position).
         if (live.length > 0) return live;
       }
     } else if (['groq', 'cerebras', 'mistral', 'grok', 'custom', 'freellmapi'].includes(provider) && apiKey) {
@@ -543,6 +584,8 @@ export async function fetchLiveProviderModels(
         const list = rawData
           .map((m) => (isRecord(m) ? strField(m, 'id') : undefined))
           .filter((id): id is string => Boolean(id))
+          // M5 (R1): same exclusion gate as the other live branches.
+          .filter((id) => !isModelExcluded(id) && !isNonGenerativeModel(id))
           .map((id) => ({ id, label: id, badge: `Live · ${provider}` }))
           .slice(0, 35);
         if (list.length > 0) return list;
@@ -552,7 +595,9 @@ export async function fetchLiveProviderModels(
     console.warn(`Live model fetch failed for ${provider}:`, err);
   }
 
-  return curated[provider] ?? curated.custom;
+  // M5 (R1): the curated fallback goes through the same exclusion gate,
+  // so a stale curated entry can never leak into the picker again.
+  return (curated[provider] ?? curated.custom).filter((m) => !isModelExcluded(m.id) && !isNonGenerativeModel(m.id));
 }
 
 // Normalize any model name according to active @google/genai & free provider guidelines
@@ -560,28 +605,38 @@ export function normalizeModelName(provider: string, model?: string): string {
   if (provider === 'gemini') {
     if (!model) return 'gemini-3.5-flash-lite';
     const lower = model.toLowerCase().trim();
+    // M6 (R1): paid/media ids are NEVER valid Gemini text models — they
+    // route to the free default instead of being attempted (and the
+    // exclusion gate below runs BEFORE the live check, so a live-listed
+    // paid id still reroutes). gemini-2.5-pro is the exception to the
+    // 2.5 rule below: Pro routes UP to 3.8-flash, plain 2.5-flash routes
+    // DOWN to 3.5-flash-lite, and 2.5-flash-lite stays as-is.
+    if (lower.includes('2.5-pro')) return 'gemini-3.8-flash';
     // Re-route deprecated 2.5/2.0/1.5 models to gemini-3.5-flash-lite
+    // (2.5-flash-lite is excluded from this rule — it stays valid).
     if (
       lower.includes('1.5') ||
       lower.includes('2.0') ||
-      lower.includes('2.5') ||
+      (lower.includes('2.5') && !lower.includes('flash-lite')) ||
       lower.includes('gemini-pro') ||
       lower.includes('flash-latest') ||
       lower === 'gemini-flash'
     ) {
       return 'gemini-3.5-flash-lite';
     }
+    // Paid, media, live-audio, TTS and non-generative ids never pass
+    // through — gemini-3.1-pro / *-pro-preview / argon / neon / carbon /
+    // *-image / nano-banana / *-live / *-tts / decision / embedding all
+    // land on the free default.
+    if (isModelExcluded(lower) || isNonGenerativeModel(lower) || /-live/i.test(lower) || /-tts/i.test(lower)) {
+      return 'gemini-3.8-flash';
+    }
     const validGeminiModels = [
       'gemini-3.5-flash-lite',
       'gemini-3.8-flash',
+      'gemini-3.6-flash',
       'gemini-3.1-flash-lite',
-      'gemini-3.1-pro',
       'gemini-4-hydrogen',
-      'gemini-4-argon',
-      'gemini-4-carbon',
-      'gemini-3.1-flash-lite-image',
-      'gemini-nano-banana-2.1',
-      'gemini-3-pro-image'
     ];
     // Live-discovered Gemini ids are valid as-is: the catalog is the
     // authority for which ids exist today. Without this, any newly
@@ -598,7 +653,9 @@ export function normalizeModelName(provider: string, model?: string): string {
     return model.trim();
   }
   if (provider === 'groq') {
-    if (!model || model.trim() === '') return 'llama-3.3-70b-versatile';
+    // M5 (R1): llama-3.3-70b-versatile's free access ended 16 Aug 2026 —
+    // the default is now the verified-free gpt-oss-120b.
+    if (!model || model.trim() === '') return 'openai/gpt-oss-120b';
     return model.trim();
   }
   if (provider === 'cerebras') {
@@ -664,6 +721,66 @@ export function gateGeminiPrimary(primary?: string | null): string | null {
 export function orchestratorTurnTask(prompt: string): TaskKind {
   const classified = classifyTask(prompt);
   return classified === 'reasoning' ? 'planning' : classified;
+}
+
+// Order the Gemini models for one turn. Pure function so the ordering is
+// unit-testable (server/agent/__tests__/test-gemini-chat-chain.ts).
+// `primary` is the key's stored model (or the user's explicit pick),
+// already passed through gateGeminiPrimary; `live` is the
+// live-discovered Gemini-only chain (quality-ordered for the turn's
+// task); `cheapGemini` is the live-verified cheap Gemini models
+// (cheapChain(), Gemini entries only); `failed` is the set of models
+// that already 429'd on every Gemini key this turn.
+// A20 H5 (coordinator decision, 2026-12-02, under the user's standing
+// rule "tool calling stays cheap (Flash-Lite); code writing moves to
+// Hydrogen" and the cross-provider consistency rule): the tool loop
+// starts CHEAP on Gemini exactly as on OpenRouter/Groq — cheap-first
+// now covers 'coding' turns as well as 'chat' turns. The stored
+// Hydrogen primary is NOT prepended and Hydrogen sits LAST as a
+// fallback that should essentially never be reached. Hydrogen stays
+// for the planning invoker, debugging, review passes, and the parallel
+// coders (codingChain, untouched) — the tool loop itself never burns
+// it. Planning turns keep Hydrogen first, unchanged. An explicit user
+// pick is always honored, and FREE_LLM_API_ROUTING=off preserves the
+// old behaviour (primary first), mirroring routeTurnModel. (The
+// routeTurnModel docstring in llmClient.ts already states this rule —
+// it is NOT amended; the Gemini branch now implements it.)
+// A20 L21: the appended Hydrogen (and any hardcoded default) is
+// filtered through the live catalog when the catalog is non-empty — a
+// dead/retired Hydrogen is never attempted as the last resort.
+export function orderGeminiChain(opts: {
+  turnTask: TaskKind;
+  primary: string | null;
+  explicitPrimary: boolean;
+  live: string[];
+  cheapGemini: string[];
+  failed: ReadonlySet<string>;
+  routingOff: boolean;
+}): string[] {
+  const defaults = [
+    'gemini-4-hydrogen',
+    'gemini-3.8-flash',
+    'gemini-3.6-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
+  ];
+  // A20 L21: when the live catalog is known, only live models (or router
+  // profiles, which are not catalog ids) may be ordered — a hardcoded
+  // default naming a dead model is dropped instead of attempted.
+  const catalogKnown = listCatalogIds().length > 0;
+  const liveOnly = (m: string): boolean => !catalogKnown || m.startsWith('auto:') || isModelLive(m);
+  const base = (opts.live.length ? opts.live : defaults).filter(liveOnly);
+  if ((opts.turnTask === 'chat' || opts.turnTask === 'coding') && !opts.explicitPrimary && !opts.routingOff) {
+    const cheapFirst = (opts.cheapGemini.length ? opts.cheapGemini : ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'])
+      .filter((m) => m !== 'gemini-4-hydrogen' && liveOnly(m));
+    const rest = base.filter((m) => !cheapFirst.includes(m) && m !== 'gemini-4-hydrogen');
+    const ordered = [...cheapFirst, ...rest, 'gemini-4-hydrogen'];
+    return ordered.filter((m) => !opts.failed.has(m) && liveOnly(m));
+  }
+  const ordered = opts.primary
+    ? [opts.primary, ...base.filter((m) => m !== opts.primary)]
+    : base;
+  return ordered.filter((m) => !opts.failed.has(m));
 }
 
 // Build the FreeLLMAPI key entry.
@@ -928,10 +1045,17 @@ export async function rehydrateKeyStats(keys: KeyConfig[]): Promise<void> {
     const today = pacificDayString(Date.now());
     projectUsesMap.clear();
     projectUsesDayBucket = today;
+    sharedProviderUsesMap.clear();
     for (const st of await listKeyStates()) {
       if (st.dayBucket !== today) continue;
       const unit = projectUnitKey(st);
       projectUsesMap.set(unit, (projectUsesMap.get(unit) ?? 0) + st.usesToday);
+    }
+    // A20 (M88): rebuild the shared-provider map from the persisted
+    // provider day-counters (same store) — the in-memory map must see
+    // router-path uses for the same provider, not just this pool's.
+    for (const p of ['groq', 'openrouter'] as const) {
+      sharedProviderUsesMap.set(p, await getPersistedProviderUsesToday(p).catch(() => 0));
     }
   } catch (e) {
     console.error('[key-state] Failed to rebuild project uses map:', e);
@@ -1096,6 +1220,55 @@ export function getKeyPoolStatus(keys: KeyConfig[]) {
 // Select the optimal key from the pool:
 // 1) Remembers and prioritizes the previously working sticky key first
 // 2) Keeps rotating through EVERY active key in the pool until a working one is found
+/**
+ * Enforced fallback (2026-12-02 live failure): the parallel coders wrote
+ * ZERO files and the main agent has not written any either. The generic
+ * "continue working" nudge is not enough — the model must be told
+ * exactly which files to write itself, with the coders' failure reasons.
+ * Returns null when there is no total failure to nudge about.
+ */
+export function parallelBuildFailureNudge(execCtx: ToolExecutionContext, didMutateFiles: boolean): string | null {
+  const f = execCtx.parallelBuildFailure;
+  if (!f || didMutateFiles) return null;
+  const reasons = f.parts.map((p) => `${p.title}: ${p.reason}`).join('; ');
+  // Main-agent session paths (2026-12-02): the failed names are bare plan
+  // paths (src/...) — telling the model to write those gets refused by the
+  // S18 file guard for paired turns, exactly like the coders' writes were.
+  // Name the session-prefixed paths instead (same rule as mergePart).
+  const files = f.failedFiles.map((file) => sessionFileTarget(file, execCtx.sessionId));
+  return `The parallel background coders wrote nothing (${reasons}). Write the files yourself NOW with write_to_file at these exact session paths — ${files.join(', ') || 'the planned files'}. Never write them as bare repo paths like src/... (the file guard refuses those writes). Do not narrate next steps and do not end the turn without writing these files. Then verify with compile_applet and lint_applet.`;
+}
+
+/**
+ * Progress note for the omo_coordinate tool result after a parallel build
+ * (2026-12-02, main-agent session paths): file lists use the
+ * session-prefixed paths, so a "write them yourself" instruction never
+ * hands the model a bare repo path the file guard refuses.
+ */
+export function parallelBuildProgressNote(
+  pb: { writtenFiles: string[]; failedFiles: string[]; parts: Array<{ title: string; failureReason?: string }> },
+  sessionId?: string | null,
+): string {
+  const written = pb.writtenFiles.map((f) => sessionFileTarget(f, sessionId));
+  const failed = pb.failedFiles.map((f) => sessionFileTarget(f, sessionId));
+  if (written.length) {
+    return `Parallel background coders already wrote these files — do NOT rewrite them: ${written.join(', ')}. ${failed.length ? `Still to do — write them yourself at these exact session paths: ${failed.join(', ')}.` : 'Verify the build (compile_applet / lint_applet), fix any gaps, then summarise.'}`;
+  }
+  return `Parallel background coders could not write any files even after a retry (${pb.parts.map((p) => `${p.title}: ${p.failureReason || 'no usable output'}`).join('; ')}). You MUST write them yourself with write_to_file at these exact session paths (${failed.join(', ') || 'no output'}) — do NOT end the turn without writing these files. If a file cannot be written, say so in your reply.`;
+}
+
+/**
+ * Enforced fallback, last resort: the turn is about to end with zero
+ * files written and no error. Report the failure plainly WITH the
+ * coder's raw output attached (truncated), so the next failure is
+ * diagnosable from the chat UI instead of three red "wrote nothing"
+ * boxes and silence.
+ */
+export function formatParallelBuildFailureError(failure: NonNullable<ToolExecutionContext['parallelBuildFailure']>): string {
+  const preview = failure.parts.map((p) => p.rawPreview).find((s) => s && s.trim()) || '';
+  return `\n\n[⚠️ Build failed: the background coders could not write any files (${failure.failedFiles.join(', ') || 'no output'}), and no files were written this turn. ${failure.parts.map((p) => `${p.title}: ${p.reason}`).join('; ')}.${preview ? ` First coder's raw output: ${preview.slice(0, 500)}` : ''} Please try the prompt again — or tell me and I will build it step by step.]`;
+}
+
 export function selectBestKey(
   keys: KeyConfig[],
   preferredProvider: string = 'all',
@@ -1126,6 +1299,13 @@ export function selectBestKey(
       if (budget !== undefined) {
         return projectUsesTodayFor(projectUnitOf(k)) < budget;
       }
+    }
+    // A20 (M88): Groq / OpenRouter quotas are SHARED across all keys,
+    // so a key whose own usesToday is 0 can still be at the provider's
+    // daily budget — skip it (the shared counter is the enforcement).
+    if (k.provider === 'groq' || k.provider === 'openrouter') {
+      const budget = dailyBudgetFor(k.provider);
+      if (budget !== undefined && sharedProviderUsesTodayFor(k.provider) >= budget) return false;
     }
     const stats = getOrCreateStats(k.id);
     return !isOverDailyBudget(k.provider, stats.usesToday, stats.dayBucket);
@@ -1272,6 +1452,12 @@ export async function recordKeySuccess(keyId: string, provider?: ApiProviderId, 
     const unit = pid ? `project:${pid}` : `key:${keyFingerprint(apiKey)}`;
     rollProjectUsesIfNeeded(now);
     projectUsesMap.set(unit, (projectUsesMap.get(unit) ?? 0) + 1);
+    // A20 (M88): bump the SHARED provider counter too, so selectBestKey
+    // sees this turn's Groq / OpenRouter successes without an async
+    // store read (mirror of keyState.ts's persisted provider counter).
+    if (provider === 'groq' || provider === 'openrouter') {
+      sharedProviderUsesMap.set(provider, (sharedProviderUsesMap.get(provider) ?? 0) + 1);
+    }
   }
 }
 
@@ -1331,6 +1517,34 @@ export async function recordKeyRateLimit(keyId: string, kind: RateLimitKind, ret
   }
 }
 
+// A20-M87: provider error text is NEVER forwarded verbatim from
+// testApiKey — it can contain key material, account ids or internal
+// detail (the verify-on-save path already honours this with a generic
+// message; the test-key path did not). Map raw errors to the same
+// plain-words message as verify-on-save, keeping only the failure
+// class (invalid key / rate-limited / unreachable) and the HTTP
+// status — never the provider's body.
+const TEST_KEY_GENERIC_MESSAGE = 'Could not verify this key — check the key and try again.';
+export function sanitizeTestKeyError(raw: string, provider: string, status?: number): string {
+  const msg = (raw || '').trim();
+  if (!msg) return TEST_KEY_GENERIC_MESSAGE;
+  // Key-like material must never round-trip, even inside a provider error.
+  if (/AIza[0-9A-Za-z_-]{10,}|sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|xox[baprs]-[A-Za-z0-9-]{8,}|Bearer\s+\S+/i.test(msg)) {
+    return TEST_KEY_GENERIC_MESSAGE;
+  }
+  if (/API key not valid|API_KEY_INVALID|invalid (api )?key|incorrect api key|authentication failed|unauthorized|\b401\b/i.test(msg)) {
+    return 'The key was not accepted — check the key and try again.';
+  }
+  if (/\b429\b|rate limit|quota|RESOURCE_EXHAUSTED/i.test(msg)) {
+    return 'The provider rate-limited the test — try again shortly.';
+  }
+  if (/network|timeout|ECONN|ENOTFOUND|fetch failed/i.test(msg)) {
+    return 'Could not reach the provider — check the network and try again.';
+  }
+  if (status) return `${provider} returned status ${String(status)} — the key was not accepted.`;
+  return TEST_KEY_GENERIC_MESSAGE;
+}
+
 // Test an API key connectivity
 export async function testApiKey(
   provider: string,
@@ -1351,7 +1565,10 @@ export async function testApiKey(
   try {
     if (provider === 'gemini') {
       const cleanKey = apiKey.trim().replace(/^["']|["']$/g, '');
-      const targetModel = normalizeModelName('gemini', model);
+      // M6 (R1): a paid/retired stored model must never be attempted —
+      // gate through gateGeminiPrimary; a gated-out id falls back to the
+      // safe free default instead of failing the test.
+      const targetModel = gateGeminiPrimary(normalizeModelName('gemini', model)) ?? 'gemini-3.5-flash-lite';
       try {
         const client = new GoogleGenAI({
           apiKey: cleanKey,
@@ -1401,7 +1618,8 @@ export async function testApiKey(
             message: `Google সার্ভার এই AQ. কী-টি গ্রহণ করেনি (401 ACCESS_TOKEN_TYPE_UNSUPPORTED)। কারণ: (১) Google Cloud Console > Credentials-এ "API restrictions"-এ ভুল করে "Gemini API" দেওয়া থাকলে পরিবর্তন করে "Generative Language API" করুন অথবা "Don't restrict key" রাখুন; অথবা (২) কী-টি বাতিল/সীমাবদ্ধ হলে aistudio.google.com থেকে নতুন প্রজেক্টে নতুন কী তৈরি করুন।`
           };
         }
-        return { success: false, latencyMs, message: rawMsg };
+        // A20-M87: never forward the raw provider error.
+        return { success: false, latencyMs, message: sanitizeTestKeyError(rawMsg, provider) };
       }
     }
 
@@ -1438,7 +1656,7 @@ export async function testApiKey(
             message: "User not found: এই OpenRouter কী-টি অকার্যকর বা মেয়াদোত্তীর্ণ।"
           };
         }
-        return { success: false, latencyMs, message: rawMsg };
+        return { success: false, latencyMs, message: sanitizeTestKeyError(rawMsg, provider, res.status) };
       }
       await maybeReenable(apiKey);
       return { success: true, latencyMs, message: `Connected to ${provider.toUpperCase()} (${targetModel}) in ${String(latencyMs)}ms.` };
@@ -1446,7 +1664,7 @@ export async function testApiKey(
 
     return { success: false, latencyMs: 0, message: `Unknown provider: ${provider}` };
   } catch (err: unknown) {
-    return { success: false, latencyMs: Date.now() - start, message: errMsgText(err, 'Connection failed') };
+    return { success: false, latencyMs: Date.now() - start, message: sanitizeTestKeyError(errMsgText(err, 'Connection failed'), provider) };
   }
 }
 
@@ -1900,9 +2118,58 @@ interface PendingQuestionEntry {
   /** Owner key of the pairing whose turn asked the question (S01 M-4,
    * R1): the answer route 403s any other pairing. */
   ownerKey: string;
+  /** A20-M20: session/job the question belongs to, so a cancel of that
+   * turn wakes it (foreign-session cancels must not). */
+  sessionId?: string;
+  jobId?: string;
 }
 
 const pendingQuestionResolvers = new Map<string, PendingQuestionEntry>();
+
+/** A20-M20: resolve every pending ask_question that belongs to the
+ * cancelled turn, so a turn parked on a question ends at once instead
+ * of hanging up to the 120 s timeout. Scoped by session/job — another
+ * pairing's question is never resolved by this turn's cancel. */
+function cancelPendingQuestions(sessionId?: string, jobId?: string): void {
+  for (const [questionId, entry] of [...pendingQuestionResolvers.entries()]) {
+    if ((sessionId && entry.sessionId === sessionId) || (jobId && entry.jobId === jobId)) {
+      clearTimeout(entry.timer);
+      pendingQuestionResolvers.delete(questionId);
+      entry.resolve({ answers: {}, skipped: true, notes: 'Turn stopped.' });
+    }
+  }
+}
+
+/** A20-M23: is there a question still waiting for an answer from this
+ * pairing's turn? The intent gate uses it as real mid-task state
+ * (a bare "ok" after the agent asked a question continues the build). */
+export function hasPendingQuestionForOwner(ownerKey: string): boolean {
+  for (const entry of pendingQuestionResolvers.values()) {
+    if (entry.ownerKey === ownerKey) return true;
+  }
+  return false;
+}
+
+/** Test hook (A20-M20): register a pending ask_question exactly as
+ * buildExecCtx's onAskQuestion does, so a test can prove cancelTurn /
+ * cancelJobTurn wakes it. Production code never calls this. */
+export function registerPendingQuestionForTest(
+  sessionId: string | undefined,
+  jobId: string | undefined,
+  ownerKey: string
+): { questionId: string; promise: Promise<{ answers: Record<string, string[]>; skipped?: boolean; notes?: string }> } {
+  const questionId = `q_test_${String(Date.now())}_${Math.random().toString(36).slice(2, 10)}`;
+  const promise = new Promise<{ answers: Record<string, string[]>; skipped?: boolean; notes?: string }>((resolve) => {
+    const timer = setTimeout(() => {
+      if (pendingQuestionResolvers.delete(questionId)) {
+        resolve({ answers: {}, skipped: true, notes: 'Timed out waiting for response.' });
+      }
+    }, 120000);
+    timer.unref();
+    pendingQuestionResolvers.set(questionId, { resolve, timer, ownerKey, sessionId, jobId });
+  });
+  return { questionId, promise };
+}
 
 /** Owner key recorded for a pending question, or null when there is no
  * such question. The answer route uses this to 403 a foreign pairing
@@ -2572,6 +2839,18 @@ export interface TurnCheckpoint {
   geminiNextPayload: string | Part[] | null;
   geminiLastToolResults: string;
   geminiHasProgress: boolean;
+  /** A20-H10/H17/M18 (2026-12-02): plan-first + repair/continuation
+   * budgets are PER-TURN, not per key attempt. Before this, a 429
+   * rotation re-initialised them to 0/false, so the first write after a
+   * resume was refused with PLAN-FIRST and the repair cap (max 2)
+   * restarted from scratch on every key. Both loops initialise their
+   * locals from these fields and sync them back in syncCheckpoint(). */
+  planCompleted: boolean;
+  skillsRead: string[];
+  repairRounds: number;
+  verificationDone: boolean;
+  continuationNudges: number;
+  reviewed: boolean;
 }
 
 export function newTurnCheckpoint(): TurnCheckpoint {
@@ -2585,6 +2864,12 @@ export function newTurnCheckpoint(): TurnCheckpoint {
     geminiNextPayload: null,
     geminiLastToolResults: '',
     geminiHasProgress: false,
+    planCompleted: false,
+    skillsRead: [],
+    repairRounds: 0,
+    verificationDone: false,
+    continuationNudges: 0,
+    reviewed: false,
   };
 }
 
@@ -2642,19 +2927,21 @@ export function isUsableMobileShot(shot: { width?: number | null }, viewport?: {
 }
 
 // Exported for the visual-QA proof (scripts/visual-qa-proof.mts).
+// Exported for the visual-QA proof (scripts/visual-qa-proof.mts).
 export async function runVisualQA(
   targetUrl: string,
   sendEvent: SseSendEvent,
   execCtx: ToolExecutionContext
-): Promise<{ ran: boolean; passed: boolean; brief: string }> {
+): Promise<{ ran: boolean; passed: boolean; brief: string; skippedReasons: string[] }> {
   // H48 (round-2): a skipped visual QA used to return passed:true with an
   // empty brief — the verify pipeline degraded to "passed" whenever the
   // screenshot or the vision call failed. A skip is now an honest
   // non-pass with the reason in the brief, so nothing downstream can
   // read it as a clean bill of health.
-  const skipped = (reason: string): { ran: boolean; passed: boolean; brief: string } => {
-    console.warn(`[visual-qa] skipped: ${reason}`);
-    return { ran: false, passed: false, brief: `visual QA skipped: ${reason}` };
+  const skipped = (reasons: string[]): { ran: boolean; passed: boolean; brief: string; skippedReasons: string[] } => {
+    const brief = `visual QA skipped: ${reasons.join('; ')}`;
+    for (const reason of reasons) console.warn(`[visual-qa] skipped: ${reason}`);
+    return { ran: false, passed: false, brief, skippedReasons: reasons };
   };
   try {
     const base = (execCtx.origin || process.env.RENDER_EXTERNAL_URL || process.env.SITE_URL || process.env.PUBLIC_URL || '').trim().replace(/\/+$/, '');
@@ -2663,78 +2950,151 @@ export async function runVisualQA(
       : base
         ? `${base}${targetUrl.startsWith('/') ? targetUrl : `/${targetUrl}`}`
         : '';
-    if (!publicUrl) return skipped('no public URL for the preview (no request origin and no RENDER_EXTERNAL_URL/SITE_URL/PUBLIC_URL)');
+    if (!publicUrl) return skipped(['no public URL for the preview (no request origin and no RENDER_EXTERNAL_URL/SITE_URL/PUBLIC_URL)']);
     // One QA pass: screenshot + vision verdict for one viewport. Returns
     // null when the pass could not run (empty/oversize shot) — the caller
     // treats that as "not run", never as a pass or a fail.
+    // M41 (20-agent audit): a failed pass is retried once — a transient
+    // worker/vision hiccup used to drop the whole pass silently.
     const onePass = async (
       label: string,
       viewport?: { width: number; height: number },
     ): Promise<{ passed: boolean; findings: string } | null> => {
-      const shot = await getScreenshot(publicUrl, undefined, viewport);
-      const b64 = shot.jpegBase64 || '';
-      const byteLen = Math.floor(b64.length * 0.75);
-      if (!b64 || byteLen > LIVE_VIEW_MAX_FRAME_BYTES) {
-        console.warn(`[visual-qa] ${label} skipped: ${!b64 ? 'worker returned an empty screenshot' : `screenshot too large for vision (${String(Math.round(byteLen / 1024))} KB > ${String(Math.round(LIVE_VIEW_MAX_FRAME_BYTES / 1024))} KB cap)`}`);
-        return null;
+      let lastReason = 'unknown error';
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const shot = await getScreenshot(publicUrl, undefined, viewport);
+          const b64 = shot.jpegBase64 || '';
+          const byteLen = Math.floor(b64.length * 0.75);
+          if (!b64 || byteLen > LIVE_VIEW_MAX_FRAME_BYTES) {
+            lastReason = !b64
+              ? `${label}: worker returned an empty screenshot`
+              : `${label}: screenshot too large for vision (${String(Math.round(byteLen / 1024))} KB > ${String(Math.round(LIVE_VIEW_MAX_FRAME_BYTES / 1024))} KB cap)`;
+            console.warn(`[visual-qa] ${label} skipped: ${lastReason}${attempt === 0 ? ' — retrying once' : ''}`);
+            continue;
+          }
+          if (viewport && !isUsableMobileShot(shot, viewport)) {
+            // S20-M1 (round-2): a mobile pass needs a shot that IS mobile-wide.
+            // The old check `(shot.width ?? 0) > 400` let an undefined width
+            // through as 0 — a shot of unknown width was vision-checked and
+            // reported as the mobile pass. Missing width skips the pass now,
+            // as does a desktop-wide shot (older worker ignoring the viewport).
+            lastReason = `${label}: worker returned a screenshot with no usable width (${String(shot.width)}), so it cannot be trusted as a mobile render`;
+            console.warn(`[visual-qa] ${label} skipped: ${lastReason}`);
+            return null;
+          }
+          const qa = await visualQACheck(b64, `${label} live preview of ${targetUrl}`);
+          if (execCtx.usageLedger) {
+            addLlmStep(execCtx.usageLedger, { kind: 'vision', agent: 'vision', model: qa.model, tier: costTierOfModel(qa.model), promptTokens: qa.usage?.prompt_tokens ?? 1000, completionTokens: qa.usage?.completion_tokens ?? estimateTokens(qa.findings), cachedTokens: qa.usage?.cached_tokens, estimated: !qa.usage, note: `visual QA (${label}) after verify_live_preview` });
+          }
+          return { passed: qa.passed, findings: qa.findings };
+        } catch (err: unknown) {
+          lastReason = `${label}: ${errMsgText(err, 'unknown error')}`;
+          console.warn(`[visual-qa] ${label} failed: ${lastReason}${attempt === 0 ? ' — retrying once' : ''}`);
+        }
       }
-      if (viewport && !isUsableMobileShot(shot, viewport)) {
-        // S20-M1 (round-2): a mobile pass needs a shot that IS mobile-wide.
-        // The old check `(shot.width ?? 0) > 400` let an undefined width
-        // through as 0 — a shot of unknown width was vision-checked and
-        // reported as the mobile pass. Missing width skips the pass now,
-        // as does a desktop-wide shot (older worker ignoring the viewport).
-        console.warn(`[visual-qa] mobile 360px skipped: worker returned a screenshot with no usable width (${String(shot.width)}), so it cannot be trusted as a mobile render`);
-        return null;
-      }
-      const qa = await visualQACheck(b64, `${label} live preview of ${targetUrl}`);
-      if (execCtx.usageLedger) {
-        addLlmStep(execCtx.usageLedger, { kind: 'vision', agent: 'vision', model: qa.model, tier: costTierOfModel(qa.model), promptTokens: qa.usage?.prompt_tokens ?? 1000, completionTokens: qa.usage?.completion_tokens ?? estimateTokens(qa.findings), estimated: !qa.usage, note: `visual QA (${label}) after verify_live_preview` });
-      }
-      return { passed: qa.passed, findings: qa.findings };
+      console.warn(`[visual-qa] ${label} skipped after retry: ${lastReason}`);
+      return null;
     };
+    // M41: the desktop and mobile passes run INDEPENDENTLY — a failed
+    // desktop screenshot used to skip mobile too, so a mobile-only
+    // overflow shipped with the site reported as fully verified.
     const desktop = await onePass('desktop');
-    if (!desktop) return skipped('desktop screenshot unavailable');
     // Mobile 360px pass: same vision check on a phone-width render, so
     // overflow / cut-off content on small screens is caught before
     // delivery. Bounded: at most one extra vision call per verification.
-    // Degrades to "not run" when the worker cannot do a mobile viewport —
-    // the desktop result stands on its own.
-    let mobile: { passed: boolean; findings: string } | null = null;
-    try {
-      mobile = await onePass('mobile 360px', { width: 360, height: 800 });
-    } catch (err: unknown) {
-      console.warn(`[visual-qa] mobile 360px skipped: ${errMsgText(err, 'unknown error')}`);
-    }
+    const mobile = await onePass('mobile 360px', { width: 360, height: 800 });
+    const skippedReasons: string[] = [];
+    if (!desktop) skippedReasons.push('desktop screenshot unavailable');
+    if (!mobile) skippedReasons.push('mobile 360px screenshot unavailable');
+    if (!desktop && !mobile) return skipped(skippedReasons);
     const findings: string[] = [];
-    if (!desktop.passed) findings.push(desktop.findings);
+    if (desktop && !desktop.passed) findings.push(desktop.findings);
     if (mobile && !mobile.passed) findings.push(`Mobile 360px: ${mobile.findings}`);
-    if (findings.length === 0) return { ran: true, passed: true, brief: '' };
+    if (findings.length === 0) {
+      return { ran: true, passed: true, brief: '', skippedReasons };
+    }
     sendEvent({ type: 'action', action: `👁️ Visual QA found issues in the live preview — repair round next...` });
-    return { ran: true, passed: false, brief: findings.join('\n').slice(0, 1200) };
+    return { ran: true, passed: false, brief: truncateFindingsAtBullet(findings.join('\n')), skippedReasons };
   } catch (err: unknown) {
     // Worker down, no key, timeout, vision chain exhausted — degrade.
-    return skipped(errMsgText(err, 'unknown error'));
+    return skipped([errMsgText(err, 'unknown error')]);
   }
 }
 
 // Deterministic build verification: live-preview check of the built site.
-async function verifyBuiltSite(
+// A20-M24: rounds left in this turn's budget. When the checkpoint
+// already used the whole budget, the resumed attempt runs ZERO further
+// rounds — the old Math.max(1, 0) granted a 17th (or 41st) round on
+// every budget-exhausted resume. The minimum of 1 applies only to a
+// fresh turn (roundsCompleted === 0); a turn with no rounds left is
+// budget-exhausted, and the loops return/throw that state instead of
+// running another round.
+export function remainingRounds(browserWorkMode: boolean, checkpoint?: TurnCheckpoint): number {
+  const budget = browserWorkMode ? BROWSER_TASK_MAX_ROUNDS : 16;
+  const done = checkpoint?.roundsCompleted ?? 0;
+  return done <= 0 ? budget : Math.max(0, budget - done);
+}
+
+// A20-L30: chars a shell command actually wrote, from the executor's
+// filesystem snapshot (changedFiles are relative to the turn's session
+// project dir — the run_command cwd). The reviewer gate's "large diff"
+// leg counted 0 for every shell-written build because
+// writtenCharsForToolCall returns 0 for run_command; a scaffolded app
+// written entirely via the shell could then skip the reviewer on the
+// chars leg. Sizes come from disk (stat), never invented; a missing
+// file (deleted by the same command) counts 0.
+export function shellWrittenChars(toolName: string, toolResult: unknown, sessionId?: string): number {
+  if (toolName !== 'run_command' && toolName !== 'bash') return 0;
+  const res = isRecord(toolResult) ? toolResult : null;
+  const changed = res && Array.isArray(res.changedFiles)
+    ? res.changedFiles.filter((f): f is string => typeof f === 'string')
+    : [];
+  if (changed.length === 0) return 0;
+  const base = sessionId
+    ? path.resolve(process.cwd(), 'projects', sessionId.replace(/[^a-zA-Z0-9_-]/g, '_'))
+    : process.cwd();
+  let total = 0;
+  for (const f of changed) {
+    try {
+      const st = fsSync.statSync(path.resolve(base, f));
+      if (st.isFile()) total += st.size;
+    } catch { /* deleted mid-command — counts 0 */ }
+  }
+  return total;
+}
+
+// L40 (20-agent audit): truncate a findings list at a bullet boundary
+// (a newline) instead of mid-bullet, with a higher cap — the old
+// 1200-char slice cut the last defect's instruction in half.
+// Exported for tests.
+export function truncateFindingsAtBullet(text: string, maxChars = 4000): string {
+  if (text.length <= maxChars) return text;
+  const cut = text.slice(0, maxChars);
+  const lastBreak = cut.lastIndexOf('\n');
+  return (lastBreak > maxChars / 2 ? cut.slice(0, lastBreak) : cut).trimEnd() + '\n…[truncated]';
+}
+
+// Deterministic build verification: live-preview check of the built site.
+// Exported for the a20-verify test (test-a20-verify.ts).
+export async function verifyBuiltSite(
   targetUrl: string,
   sendEvent: SseSendEvent,
   execCtx: ToolExecutionContext
-): Promise<{ ok: boolean; brief: string }> {
+): Promise<{ ok: boolean; brief: string; visualQaSkipped?: string }> {
   try {
     // Multi-page (shop phase, 2026-12-02): when the session holds more
     // than one .html page, verify every page (checkAllPages) so a broken
     // sub-page or a missing SEO pack is caught before delivery.
+    // M38 (20-agent audit): count recursively — nested pages count as
+    // pages too.
     let multiPage = false;
     try {
       const sessionDirName = execCtx.sessionId
         ? `projects/${execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
         : 'projects';
-      const entries = await fs.readdir(path.resolve(process.cwd(), sessionDirName), { withFileTypes: true });
-      multiPage = entries.filter((e) => e.isFile() && e.name.toLowerCase().endsWith('.html')).length > 1;
+      const htmlFiles = await listSessionHtmlFiles(path.resolve(process.cwd(), sessionDirName));
+      multiPage = htmlFiles.length > 1;
     } catch { multiPage = false; }
     const result = await executeToolWithLiveEvents('verify_live_preview', { targetUrl, checkAssets: true, checkAllPages: multiPage }, sendEvent, execCtx);
     const statusVal = numField(result, 'status');
@@ -2742,6 +3102,16 @@ async function verifyBuiltSite(
     const scriptsCheckedVal = numField(result, 'scriptsChecked') ?? 0;
     const assetsCheckedVal = numField(result, 'assetsCheckedCount') ?? 0;
     const pagesVal = Array.isArray(result.pages) ? result.pages : [];
+    // M38: checked N of M pages (the executor reports the totals and
+    // lists pages past the check cap).
+    const pagesCheckedVal = numField(result, 'pagesChecked');
+    const pagesTotalVal = numField(result, 'pagesTotal');
+    const uncheckedPages = Array.isArray(result.uncheckedPages)
+      ? result.uncheckedPages.filter((u): u is string => typeof u === 'string')
+      : [];
+    const pagesNote = pagesTotalVal !== undefined && pagesTotalVal > 1
+      ? `, ${String(pagesCheckedVal ?? pagesVal.length)} of ${String(pagesTotalVal)} pages verified${uncheckedPages.length > 0 ? ` (unchecked: ${uncheckedPages.slice(0, 5).join(', ')}${uncheckedPages.length > 5 ? ', …' : ''})` : ''}`
+      : pagesVal.length > 0 ? `, ${String(pagesVal.length)} pages verified` : '';
     // Phase 5: the numbers behind the perf findings (bytes, not grades).
     const perfNumbers = isRecord(result.perfNumbers) ? result.perfNumbers : null;
     const perfTotal = perfNumbers ? numField(perfNumbers, 'totalBytes') : null;
@@ -2755,6 +3125,15 @@ async function verifyBuiltSite(
     const unknownBytesNote = unknownBytesAssets.length > 0
       ? `; note: ${String(unknownBytesAssets.length)} asset(s) have unknown byte sizes (${unknownBytesAssets.slice(0, 5).join(', ')}${unknownBytesAssets.length > 5 ? ', …' : ''}) so the page weight above understates the real total`
       : '';
+    const seoIssues = Array.isArray(result.seoIssues)
+      ? result.seoIssues.filter((m): m is string => typeof m === 'string')
+      : [];
+    const perfIssues = Array.isArray(result.perfIssues)
+      ? result.perfIssues.filter((m): m is string => typeof m === 'string')
+      : [];
+    const a11yNotes = Array.isArray(result.a11yNotes)
+      ? result.a11yNotes.filter((m): m is string => typeof m === 'string')
+      : [];
     if (result.ok) {
       if (result.isSandpackReact === true) {
         const checkedFiles = numField(result, 'sandpackFilesChecked') ?? scriptsCheckedVal;
@@ -2767,10 +3146,31 @@ async function verifyBuiltSite(
       // findings feed the same repair rounds as a failed check: the brief
       // goes back to the model with the usual "fix every issue" prompt.
       const visual = await runVisualQA(targetUrl, sendEvent, execCtx);
+      // M41: surface a skipped (or partially skipped) visual QA so the
+      // caller can tell the USER, not only the model — the deterministic
+      // result stands, but the visual appearance was not reviewed.
+      const visualQaSkipped = visual.skippedReasons.length > 0 ? visual.skippedReasons.join('; ') : undefined;
+      // M42: in single-page mode SEO/perf issues are report-only — they
+      // used to vanish from the success brief entirely. Carry them as
+      // advisory text so a missing <title> or an over-weight page is
+      // visible, not silently "Preview OK". (In checkAllPages mode these
+      // lists are empty on the ok path — they fail the page there.)
+      const advisory: string[] = [
+        ...seoIssues.map((s) => `SEO: ${s}`),
+        ...perfIssues.map((p) => `Performance: ${p}`),
+        ...a11yNotes.map((n) => `Accessibility note: ${n}`),
+      ];
+      const advisoryNote = advisory.length > 0 ? ` Advisory — ${advisory.join('; ')}` : '';
       if (visual.ran && !visual.passed) {
-        return { ok: false, brief: `Preview loads OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes), but VISUAL QA found issues:\n- ${visual.brief}` };
+        return { ok: false, brief: `Preview loads OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes), but VISUAL QA found issues:\n- ${visual.brief}`, visualQaSkipped };
       }
-      return { ok: true, brief: `Preview OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes, ${String(scriptsCheckedVal)} inline scripts, ${String(assetsCheckedVal)} assets${pagesVal.length > 0 ? `, ${String(pagesVal.length)} pages verified` : ''}${perfTotal !== null ? `, page weight ${String(perfTotal)} bytes (${String(perfImages ?? 0)} image bytes)` : ''}${unknownBytesNote})${visual.ran ? ' — visual QA passed.' : ` — ${visual.brief}`}` };
+      // H19: visual QA covers the above-fold viewports only — say so,
+      // and name any pass that was skipped, instead of implying full
+      // visual coverage.
+      const visualNote = visual.ran
+        ? ` — visual QA passed (above-fold viewports only; below-fold content was not visually checked)${visualQaSkipped ? `; skipped: ${visualQaSkipped}` : ''}.`
+        : ` — ${visual.brief}`;
+      return { ok: true, brief: `Preview OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes, ${String(scriptsCheckedVal)} inline scripts, ${String(assetsCheckedVal)} assets${pagesNote}${perfTotal !== null ? `, page weight ${String(perfTotal)} bytes (${String(perfImages ?? 0)} image bytes)` : ''}${unknownBytesNote})${visualNote}${advisoryNote}`, visualQaSkipped };
     }
     const problems: string[] = [];
     const errStr = strField(result, 'error');
@@ -2778,6 +3178,9 @@ async function verifyBuiltSite(
     // H47: without this the brief would say "failed for an unknown reason"
     // — the marker is the only thing that failed.
     if (result.isBuiltInReadyPage === true) problems.push('the preview served the built-in "Live Canvas Ready" placeholder — no real build exists at this URL yet; write the site files first');
+    // H16: an empty body / JS-rendered shell fails ok with no other
+    // field naming the cause — say so explicitly.
+    if (result.hasVisibleText === false) problems.push('the page has no visible text (empty body or a JS-rendered shell — nothing renders without JavaScript)');
     if (result.hasDocStructure === false) problems.push('missing HTML document structure (no <!doctype>/<html>/<body>)');
     const syntaxErrors = Array.isArray(result.syntaxErrors) ? result.syntaxErrors : [];
     for (const e of syntaxErrors) {
@@ -2797,9 +3200,6 @@ async function verifyBuiltSite(
     if (placeholderMarkers.length > 0) {
       problems.push(`placeholder / fake content found in the built page: ${placeholderMarkers.join(', ')} — replace it with real, working content`);
     }
-    const seoIssues = Array.isArray(result.seoIssues)
-      ? result.seoIssues.filter((m): m is string => typeof m === 'string')
-      : [];
     for (const s of seoIssues) problems.push(`SEO: ${s}`);
     const jsSyntaxErrors = Array.isArray(result.jsSyntaxErrors) ? result.jsSyntaxErrors : [];
     for (const j of jsSyntaxErrors) {
@@ -2813,10 +3213,8 @@ async function verifyBuiltSite(
       ? result.a11yIssues.filter((m): m is string => typeof m === 'string')
       : [];
     for (const a of a11yIssues) problems.push(`Accessibility: ${a}`);
-    const perfIssues = Array.isArray(result.perfIssues)
-      ? result.perfIssues.filter((m): m is string => typeof m === 'string')
-      : [];
     for (const p of perfIssues) problems.push(`Performance: ${p}`);
+    for (const n of a11yNotes) problems.push(`Accessibility note: ${n}`);
     // Multi-page: per-page failures, so the repair round knows exactly
     // which page is broken and how.
     for (const p of pagesVal) {
@@ -2853,6 +3251,8 @@ async function verifyBuiltSite(
       problems.push(`page ${pageUrl}: ${pageIssues.length > 0 ? pageIssues.join('; ') : 'failed'}`);
     }
     if (statusVal && statusVal !== 200) problems.push(`preview HTTP ${String(statusVal)}`);
+    // M38: pages past the check cap are reported, not silently dropped.
+    if (uncheckedPages.length > 0) problems.push(`unchecked pages (past the ${String(pagesCheckedVal ?? 0)}-page check cap — verify them separately): ${uncheckedPages.join(', ')}`);
     return { ok: false, brief: problems.length > 0 ? problems.join('\n- ') : 'Live preview verification failed for an unknown reason.' };
   } catch (err: unknown) {
     return { ok: false, brief: `verification crashed: ${errMsgText(err, 'unknown error')}` };
@@ -2995,6 +3395,30 @@ export async function runGeminiReviewerPass(
 // and scripts/step15-proof.mts), which drive the loop with a stubbed
 // fetch and record the request payloads — same pattern as
 // runGeminiAgentLoop below.
+/**
+ * Tool-failure escalation signal (2026-12-02, user: "ওপেনরাউটার করে দাও
+ * হাইড্রোজেন বাদ দিয়ে"). Thrown inside the OpenAI-compatible loop when
+ * the guard fires on a key whose provider cannot serve an OpenRouter model
+ * id (Groq / Cerebras / Mistral / Grok / custom endpoints only serve
+ * their own models — an OpenRouter id would 404 and the turn would rotate
+ * to the next key with the escalation lost). The outer key loop catches it
+ * and rotates to an OpenRouter key with this model instead of failing the
+ * turn. The key itself did not fail: no cooldown, no stats penalty.
+ */
+export class EscalateToOpenRouterError extends Error {
+  readonly escalateToOpenRouter = true;
+  readonly model: string;
+  constructor(model: string) {
+    super(`escalate to OpenRouter free model ${model}`);
+    this.name = 'EscalateToOpenRouterError';
+    this.model = model;
+  }
+}
+
+export function isEscalateToOpenRouterError(err: unknown): err is EscalateToOpenRouterError {
+  return err instanceof EscalateToOpenRouterError;
+}
+
 export async function streamOpenAICompatible(
   endpoint: string,
   apiKey: string,
@@ -3037,8 +3461,29 @@ export async function streamOpenAICompatible(
     checkpoint.didMutateFiles = didMutateFiles;
     checkpoint.calledAnyTool = calledAnyTool;
     checkpoint.mutatedFiles = [...mutatedFiles];
+    // A20-H10/H17/M18: plan-first + repair/continuation budgets persist
+    // across key rotations (per-turn, not per-attempt).
+    checkpoint.planCompleted = planCompleted;
+    checkpoint.skillsRead = [...skillsRead];
+    checkpoint.repairRounds = repairRounds;
+    checkpoint.verificationDone = verificationDone;
+    checkpoint.continuationNudges = continuationNudges;
+    checkpoint.reviewed = reviewed;
+    // A20-M19: cross-provider resume — the Gemini loop reads
+    // geminiLastToolResults for its resume brief, so the OpenAI loop
+    // writes a truncated summary of its last tool results here (and
+    // marks progress, so the Gemini resume brief is used at all).
+    const toolSummary = openAiMessages
+      .filter((m) => m.role === 'tool' && typeof m.content === 'string' && m.content.trim())
+      .slice(-3)
+      .map((m) => (m.content as string).slice(0, 300))
+      .join('\n');
+    if (toolSummary) {
+      checkpoint.geminiLastToolResults = toolSummary.slice(0, 1000);
+      checkpoint.geminiHasProgress = true;
+    }
   };
-  let continuationNudges = 0;
+  let continuationNudges = checkpoint?.continuationNudges ?? 0;
   const requiresImplementation = isActionOrBuildPrompt(rawUserPrompt);
   // BROWSER WORK: the model works in the live browser, never in workspace
   // files — so the file-write nudges below must not fire, and the
@@ -3056,8 +3501,20 @@ export async function streamOpenAICompatible(
 
   // Tiered-routing guardrail state: the cheap loop model (Tier 1) is watched
   // for bad tool choices. 3 consecutive tool failures, or the same tool+args
-  // 3 times, escalates the turn to Hydrogen (Tier 2) once.
+  // 3 times, escalates the turn to an OpenRouter free model once (2026-12-02,
+  // user: "ওপেনরাউটার করে দাও হাইড্রোজেন বাদ দিয়ে" — Hydrogen is never the
+  // escalation target).
   let consecutiveToolFailures = 0;
+  // Analyze-phase death watch (2026-12-02 live re-proof): the turn died
+  // before omo_coordinate — 5 failed view_file calls (absolute-path
+  // doubling), zero files, no error to the user. The parallel-coder
+  // guard below never fires there because the coders never ran. Track
+  // whether the turn's LAST tool call failed and how many failed in
+  // total, so the post-loop guard can report the death honestly instead
+  // of ending silently. A single failed probe followed by a question
+  // must NOT trip it (threshold >= 2 failed calls).
+  let failedToolCalls = 0;
+  let lastToolFailed: { name: string; error: string } | null = null;
   const toolCallCounts = new Map<string, number>();
   // (mutatedFiles is declared above, from the checkpoint — shared so a
   // resumed turn keeps the written-files list.)
@@ -3066,7 +3523,23 @@ export async function streamOpenAICompatible(
   // only); counts the new content, so a 1-line edit to a big file stays
   // small while a full-page write counts in full.
   let mutatedChars = 0;
-  let escalatedToHydrogen = false;
+  let escalatedToOpenRouter = false;
+  // Parked cross-provider escalation: set by noteToolCall when the guard
+  // fires on a key whose provider cannot serve an OpenRouter model id.
+  // Thrown (as EscalateToOpenRouterError) at the end of the tool branch —
+  // after the tool result is recorded and the checkpoint synced, so the
+  // next key attempt resumes with a consistent history — and the outer
+  // key loop rotates to an OpenRouter key with this model.
+  let pendingOpenRouterEscalation: string | null = null;
+
+  /** Throw the parked cross-provider escalation, if any. */
+  const throwPendingOpenRouterEscalation = (): void => {
+    if (!pendingOpenRouterEscalation) return;
+    const m = pendingOpenRouterEscalation;
+    pendingOpenRouterEscalation = null;
+    openAiMessages.push({ role: 'system', content: handoffNote(targetModel, 'escalated to OpenRouter free after repeated tool failures', m) });
+    throw new EscalateToOpenRouterError(m);
+  };
 
   /** Compact handoff brief (~200-300 tokens): what was done, key files, tool
    * counts, last result — never the full tool output. The new model reads
@@ -3101,12 +3574,28 @@ export async function streamOpenAICompatible(
   /** Watch one tool call for the escalation guardrail. Call after every tool
    * execution in this loop. Escalates to Hydrogen once when the cheap loop
    * model fails 3 tool calls in a row or repeats the same call 3 times. */
+  /** Watch one tool call for the escalation guardrail. Call after every tool
+   * execution in this loop. Escalates to an OpenRouter free model once when
+   * the cheap loop model fails 3 tool calls in a row or repeats the same
+   * call 3 times. Hydrogen is never the target. */
   const noteToolCall = (toolName: string, args: Record<string, unknown>, toolResult: Record<string, unknown>): void => {
     if (usageLedger) addToolCall(usageLedger, false);
     const key = `${toolName}:${JSON.stringify(args)}`;
     toolCallCounts.set(key, (toolCallCounts.get(key) || 0) + 1);
     const failed = Boolean(toolResult.error || toolResult.success === false);
     consecutiveToolFailures = failed ? consecutiveToolFailures + 1 : 0;
+    // Analyze-phase death watch (see above): only the LAST call's outcome
+    // counts — a failure followed by a successful call means the turn
+    // recovered, and the post-loop guard must stay quiet.
+    if (failed) {
+      failedToolCalls++;
+      lastToolFailed = {
+        name: toolName,
+        error: typeof toolResult.error === 'string' ? toolResult.error : 'tool call failed',
+      };
+    } else {
+      lastToolFailed = null;
+    }
     // R4 M-1 + L-2: one shared mutation rule (see toolCallMutation) —
     // deletes/moves join mutatedFiles too, and a shell command that
     // changed files joins even when it exited non-zero. A refused or
@@ -3117,6 +3606,13 @@ export async function streamOpenAICompatible(
       // STEP 8 (P1): only successful writes grow the diff — a refused or
       // failed write changed nothing on disk.
       mutatedChars += writtenCharsForToolCall(toolName, args);
+    }
+    // A20-L30: a shell command that changed files grows the diff too —
+    // writtenCharsForToolCall returns 0 for run_command, so a build
+    // written entirely via the shell never tripped the reviewer's
+    // large-diff chars leg. Sizes come from disk (shellWrittenChars).
+    if ((toolName === 'run_command' || toolName === 'bash') && toolCallMutation(toolName, toolResult, args).mutated) {
+      mutatedChars += shellWrittenChars(toolName, toolResult, execCtx.sessionId);
     }
     // Parallel build: files the background coders wrote (attached to the
     // omo_coordinate result as modifiedFiles) count as mutations, so the
@@ -3134,18 +3630,34 @@ export async function streamOpenAICompatible(
       verificationDone = false;
       reviewed = false;
     }
-    if (escalatedToHydrogen) return;
+    if (escalatedToOpenRouter) return;
     const isCheapLoop = cheapChain().includes(targetModel) || targetModel.startsWith('auto:');
     if (!isCheapLoop) return;
     const repeated = (toolCallCounts.get(key) || 0) >= 3;
     if (consecutiveToolFailures >= 3 || repeated) {
-      escalatedToHydrogen = true;
+      escalatedToOpenRouter = true;
       const why = repeated
         ? `the cheap loop model repeated the same tool call 3 times (${toolName})`
         : `the cheap loop model failed ${String(consecutiveToolFailures)} tool calls in a row`;
-      sendEvent({ type: 'action', action: `⬆️ Escalating to Hydrogen — ${why}. Hydrogen takes over the rest of this turn.` });
-      const hydrogen = codingChain()[0] || 'gemini-4-hydrogen';
-      switchModel(hydrogen, `escalated to Hydrogen: ${why}`);
+      const openRouterFree = firstCheapOpenRouterFreeModel();
+      if (!openRouterFree) return; // A20 M17: nothing verified — skip escalation
+      if (trackedKey?.provider === 'openrouter' || trackedKey?.provider === 'freellmapi') {
+        // Both endpoints serve OpenRouter model ids: openrouter.ai
+        // directly, and the FreeLLMAPI router fans out to OpenRouter (its
+        // /v1/models advertises these ids). Switch in place — same key,
+        // same endpoint, no rotation needed.
+        sendEvent({ type: 'action', action: `⬆️ Escalating to OpenRouter free (${openRouterFree}) — ${why}.` });
+        switchModel(openRouterFree, `escalated to OpenRouter free: ${why}`);
+      } else {
+        // Groq / Cerebras / Mistral / Grok / custom endpoints only serve
+        // their own models — an OpenRouter id would 404 there and the turn
+        // would rotate to the next key with the escalation lost. Park it
+        // instead: the round loop throws EscalateToOpenRouterError below
+        // (after the tool result is recorded), and the outer key loop
+        // rotates to an OpenRouter key with this model.
+        sendEvent({ type: 'action', action: `⬆️ Escalating to OpenRouter free (${openRouterFree}) — ${why}. Rotating to an OpenRouter key...` });
+        pendingOpenRouterEscalation = openRouterFree;
+      }
     }
   };
 
@@ -3160,19 +3672,19 @@ export async function streamOpenAICompatible(
   if (teamEnabled) {
     sendEvent({ type: 'agent_status', agent: 'planner', status: 'working' });
   }
-  let planCompleted: boolean = false;
-  let verificationDone = false;
-  let reviewed = false;
+  let planCompleted: boolean = checkpoint?.planCompleted ?? false;
+  let verificationDone = checkpoint?.verificationDone ?? false;
+  let reviewed = checkpoint?.reviewed ?? false;
   // STEP 8 (P1): sticky for the turn — set the first time verification
   // fails, never cleared, so a later passing verification still counts as
   // "failed and was fixed" for the reviewer gate.
   let verificationFailedThisTurn = false;
-  let repairRounds = 0;
+  let repairRounds = checkpoint?.repairRounds ?? 0;
   let lastVerificationBrief = '';
   // R1 F-05: skills actually read this turn (successful read_skill
   // results only) + whether this is a front-end build, for the
   // plan-first gate's frontend-design enforcement below.
-  const skillsRead = new Set<string>();
+  const skillsRead = new Set(checkpoint?.skillsRead ?? []);
   const frontendBuild = isFrontendBuildPrompt(rawUserPrompt);
   // R1 F-05: record a plan step AND which skill was read (a real,
   // non-empty read_skill result only — a 'list' or an error counts for
@@ -3221,7 +3733,7 @@ export async function streamOpenAICompatible(
   // (c)), so a +1 extension handed the model a repair prompt it could
   // not act on (except via uninstructed text-embedded tool calls).
   // +2 gives one tool round to do the repair plus the summary round.
-  let maxRounds = allowTools ? Math.max(1, (browserWorkMode ? BROWSER_TASK_MAX_ROUNDS : 16) - (checkpoint?.roundsCompleted ?? 0)) : 1;
+  let maxRounds = allowTools ? remainingRounds(browserWorkMode, checkpoint) : 1;
   // R2 F-01: whether this provider accepts stream_options.include_usage.
   // Cleared on the first rejection naming it — the estimate path in
   // recordRoundUsage then meters the round instead (see below).
@@ -3706,6 +4218,9 @@ The server will execute it immediately and send back the result so you can conti
       });
 
       for (const tc of nativeCalls) {
+        // A20-M20: Stop ends the batch — a later call in the same batch
+        // must not run after the user stopped the turn.
+        if (isTurnCancelledFor(execCtx)) break;
         let parsedArgs: Record<string, unknown> = {};
         try {
           const rawParsed: unknown = tc.function.arguments ? JSON.parse(tc.function.arguments) : {};
@@ -3746,8 +4261,17 @@ The server will execute it immediately and send back the result so you can conti
         });
       }
       await verifyFinalToolRound(); // R2 F-02: last-round writes are verified here, not only post-loop
+      // A20-M21: a final-round tool call must not execute blind — the
+      // loop exits right after, so its result is never seen by a model
+      // round. Extend the budget (one tool round + the summary round,
+      // R2 F-02) — AFTER the verify hook, and only when the hook did
+      // not already extend it. Extending before the hook moves the
+      // final-round boundary, so the in-loop verification is skipped
+      // and the repair count shifts by one (R2 F-02 spent-budget).
+      if (round === maxRounds - 1) maxRounds += 2;
       recordRoundUsage(); // R1 F-02: meter tool-call rounds before the continue
       syncCheckpoint(); // STEP 15 (a): tool results persist for the next key
+      throwPendingOpenRouterEscalation();
       continue;
     }
 
@@ -3759,6 +4283,8 @@ The server will execute it immediately and send back the result so you can conti
       });
       const resultSummaries: Array<{ tool: string; result: unknown }> = [];
       for (const tc of textParsedCalls) {
+        // A20-M20: Stop ends the batch (see the native branch above).
+        if (isTurnCancelledFor(execCtx)) break;
         const planBlock = planBlockReason();
         if (planBlock && FILE_WRITE_TOOL_NAMES.has(tc.name)) {
           resultSummaries.push({ tool: tc.name, result: { error: planBlock } });
@@ -3785,8 +4311,17 @@ The server will execute it immediately and send back the result so you can conti
           : `[TOOL EXECUTION RESULTS]:\n${JSON.stringify(resultSummaries)}\n\nContinue immediately: implement all requested features directly in workspace files using write_to_file or replace_file_content (never output tool_calls JSON or full code in chat), then verify and summarize.`,
       });
       await verifyFinalToolRound(); // R2 F-02: last-round writes are verified here, not only post-loop
+      // A20-M21: a final-round tool call must not execute blind — the
+      // loop exits right after, so its result is never seen by a model
+      // round. Extend the budget (one tool round + the summary round,
+      // R2 F-02) — AFTER the verify hook, and only when the hook did
+      // not already extend it. Extending before the hook moves the
+      // final-round boundary, so the in-loop verification is skipped
+      // and the repair count shifts by one (R2 F-02 spent-budget).
+      if (round === maxRounds - 1) maxRounds += 2;
       recordRoundUsage(); // R1 F-02: meter tool-call rounds before the continue
       syncCheckpoint(); // STEP 15 (a): tool results persist for the next key
+      throwPendingOpenRouterEscalation();
       continue;
     }
 
@@ -3950,15 +4485,51 @@ The server will execute it immediately and send back the result so you can conti
     committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} repair rounds — ${lastVerificationBrief}]`;
   }
 
+  // Enforced fallback (2026-12-02 live failure): a turn that wrote zero
+  // files must never end silently — report the failure with the coder's
+  // raw output attached. A stop is not a failure (the empty-reply check
+  // below returns a short note instead of throwing).
+  // NOTE (TS CFA): failedToolCalls / lastToolFailed are only ever
+  // mutated inside noteToolCall (a closure), so at this point TS sees
+  // just the initializers (0 / null) and treats the guard below as
+  // always-false — tsc narrows lastToolFailed to `never` and ESLint
+  // flags the condition as unnecessary. The casts restore the declared
+  // types; the runtime values are correct (proven by
+  // test-resolve-safe-path.ts, which drives this loop with 4 failing
+  // view_file rounds).
+  const lastFailed = lastToolFailed as { name: string; error: string } | null;
+  if (!didMutateFiles && execCtx.parallelBuildFailure && !isTurnCancelledFor(execCtx)) {
+    committedText += formatParallelBuildFailureError(execCtx.parallelBuildFailure);
+  } else if (
+    !didMutateFiles && requiresImplementation && calledAnyTool &&
+    lastFailed && failedToolCalls >= 2 && !isTurnCancelledFor(execCtx)
+  ) {
+    // Analyze-phase death (2026-12-02 live re-proof): the turn died
+    // BEFORE omo_coordinate — repeated failed tool calls (5x view_file
+    // on the doubled absolute path), zero files, and the parallel-coder
+    // guard above never fires because the coders never ran. The 2-nudge
+    // cap + text-round break ends such a turn with no error at all
+    // (Preview: "no project built yet"). Report the last failed call
+    // honestly so the user sees a failure, not silence. A single failed
+    // probe followed by a question does not trip this (>= 2 failures,
+    // and the last call must have failed).
+    committedText += `\n\n[⚠️ Build failed before writing any files — the last tool call (${lastFailed.name}) failed: ${lastFailed.error.slice(0, 300)} Please try the prompt again — or tell me and I will build it step by step.]`;
+  }
+
   // FIX (2026-11-27): an empty model reply used to be returned as success,
   // and the outer key loop then sent `done` with an empty fullText — the
   // user saw an empty reply with no error. An empty reply is a failure:
   // throw so the outer loop rotates to the next key/model and, when the
   // whole chain is exhausted, the friendly `!succeeded` error is sent.
+  // A20-H9: a cancelled turn returns the stop note even when the model
+  // already produced text — partial text is never delivered as success.
+  // A stop is not a failure: the user took over, so return a short note
+  // instead of throwing (which would rotate keys and retry the turn).
+  if (isTurnCancelledFor(execCtx)) return '⏹ Turn stopped — you took over the browser.';
   if (!committedText.trim()) {
-    // A stop is not a failure: the user took over, so return a short note
-    // instead of throwing (which would rotate keys and retry the turn).
-    if (isTurnCancelledFor(execCtx)) return '⏹ Turn stopped — you took over the browser.';
+    // A20-M24: the round budget was already spent before this attempt
+    // ran a round — report the exhausted budget, not a generic empty reply.
+    if (maxRounds === 0) throw new Error('Turn round budget already exhausted — no rounds left this turn.');
     throw new Error('The model returned an empty response (no text produced).');
   }
   recordModelSuccess(targetModel);
@@ -3981,7 +4552,10 @@ export async function runGeminiAgentLoop(
   trackedKey?: KeyConfig,
   allowTools: boolean = true,
   usageLedger?: TurnUsage,
-  checkpoint?: TurnCheckpoint
+  checkpoint?: TurnCheckpoint,
+  // M3 (R1): planning effort for this turn — 'high' puts the model in
+  // high-thinking mode (thinkingLevel HIGH) for hard plans.
+  reasoningEffort?: PlanningEffort
 ): Promise<string> {
   // Hoisted so the last-round tool-free request (below) carries the exact
   // same system instruction the chat was created with — a per-request
@@ -4043,6 +4617,10 @@ export async function runGeminiAgentLoop(
   let geminiReportedRounds = 0;
   let geminiEstimatedRounds = 0;
   let geminiRoundsRun = 0;
+  // A20-M19: last tool-history summary already pushed into
+  // checkpoint.openAiMessages, so syncCheckpoint never appends the
+  // same summary twice on repeated calls within one round.
+  let lastSyncedToolSummary = '';
   const syncCheckpoint = (): void => {
     if (!checkpoint) return;
     checkpoint.committedText = committedText;
@@ -4051,26 +4629,65 @@ export async function runGeminiAgentLoop(
     checkpoint.mutatedFiles = [...mutatedFiles];
     checkpoint.geminiNextPayload = nextPayload;
     checkpoint.geminiHasProgress = geminiHasProgress;
+    // A20-H10/H17/M18: plan-first + repair/continuation budgets persist
+    // across key rotations (per-turn, not per-attempt).
+    checkpoint.planCompleted = planCompleted;
+    checkpoint.skillsRead = [...skillsRead];
+    checkpoint.repairRounds = repairRounds;
+    checkpoint.verificationDone = verificationDone;
+    checkpoint.continuationNudges = continuationNudges;
+    checkpoint.reviewed = reviewed;
+    // A20-M19: cross-provider resume — the OpenAI loop reads only
+    // checkpoint.openAiMessages, so the Gemini attempt appends a
+    // compact tool-history summary as a system message there. Without
+    // it the resumed model re-reads files and re-runs inspections it
+    // already did. Deduped: only a changed summary is appended.
+    const summary = checkpoint.geminiLastToolResults;
+    if (summary && summary !== lastSyncedToolSummary && checkpoint.openAiMessages) {
+      lastSyncedToolSummary = summary;
+      checkpoint.openAiMessages.push({
+        role: 'system',
+        content: `[GEMINI TOOL HISTORY — compact summary of tool calls/results from the Gemini attempt (truncated, do NOT redo this work): ${summary.slice(0, 1000)}]`,
+      });
+    }
   };
-  let continuationNudges = 0;
+  let continuationNudges = checkpoint?.continuationNudges ?? 0;
   // H3: plan-first + verify-then-fix state, mirroring streamOpenAICompatible.
   // planCompleted tracks whether a plan step ran this turn; verificationDone
   // / repairRounds / lastVerificationBrief drive the repair loop below.
-  let planCompleted: boolean = false;
-  let verificationDone = false;
-  let repairRounds = 0;
+  let planCompleted: boolean = checkpoint?.planCompleted ?? false;
+  let verificationDone = checkpoint?.verificationDone ?? false;
+  let repairRounds = checkpoint?.repairRounds ?? 0;
   let lastVerificationBrief = '';
   // R1 F-03: the Gemini loop had no reviewer pass at all — these mirror
   // the OpenAI loop's STEP-8 state (reviewed, failed-and-fixed sticky,
   // mutatedChars for the large-diff gate) so the conditional reviewer
   // below can run here too.
-  let reviewed = false;
+  let reviewed = checkpoint?.reviewed ?? false;
   let verificationFailedThisTurn = false;
   let mutatedChars = 0;
+  // A20-H8: analyze-phase death watch, mirroring the OpenAI loop's
+  // noteToolCall guard (5061437, never mirrored here). A build turn
+  // that dies on repeated failing tool calls with zero files must
+  // report the failure, not end silently on narration text.
+  let failedToolCalls = 0;
+  let lastToolFailed: { name: string; error: string } | null = null;
+  const noteGeminiToolFailure = (toolName: string, toolResult: Record<string, unknown>): void => {
+    const failed = Boolean(toolResult.error || toolResult.success === false);
+    if (failed) {
+      failedToolCalls++;
+      lastToolFailed = {
+        name: toolName,
+        error: typeof toolResult.error === 'string' ? toolResult.error : 'tool call failed',
+      };
+    } else {
+      lastToolFailed = null;
+    }
+  };
   // R1 F-05: skills actually read this turn + front-end-build flag, for
   // the plan-first gate's frontend-design enforcement (see the OpenAI
   // loop's notePlanTool / planBlockReason — same shape here).
-  const skillsRead = new Set<string>();
+  const skillsRead = new Set(checkpoint?.skillsRead ?? []);
   const frontendBuild = isFrontendBuildPrompt(rawUserPrompt);
   const notePlanTool = (toolName: string, args: Record<string, unknown>, toolResult: Record<string, unknown>): boolean => {
     // Returns whether this call completed the plan; the call sites
@@ -4083,6 +4700,53 @@ export async function runGeminiAgentLoop(
       if (skillName) skillsRead.add(skillName);
     }
     return completedPlan;
+  };
+  // A20 H6: tool-failure escalation guard, mirroring the OpenAI loop's
+  // noteToolCall (6d305fb) — the Gemini loop had no equivalent, so a
+  // cheap loop model failing tool calls in a row burned rounds until
+  // maxRounds with no escalation. 3 consecutive tool failures, or the
+  // same tool+args 3 times, on a cheap-loop model parks an escalation
+  // to the first verified OpenRouter free model; the loop throws
+  // EscalateToOpenRouterError after the tool branch records its results
+  // (see throwPendingGeminiEscalation below) and the outer key loop
+  // rotates to an OpenRouter key. When nothing is verified
+  // (firstCheapOpenRouterFreeModel() === null, cold boot) there is no
+  // escalation target and the loop simply continues — never a hardcoded
+  // unverified id. Plan-blocked refusals never reach this function
+  // (they are not executed tool calls).
+  let geminiConsecutiveToolFailures = 0;
+  const geminiToolCallCounts = new Map<string, number>();
+  let geminiEscalatedToOpenRouter = false;
+  let pendingGeminiEscalation: string | null = null;
+  const noteGeminiToolCall = (toolName: string, args: Record<string, unknown>, toolResult: Record<string, unknown>): void => {
+    if (usageLedger) addToolCall(usageLedger, false);
+    const key = `${toolName}:${JSON.stringify(args)}`;
+    geminiToolCallCounts.set(key, (geminiToolCallCounts.get(key) || 0) + 1);
+    const failed = Boolean(toolResult.error || toolResult.success === false);
+    geminiConsecutiveToolFailures = failed ? geminiConsecutiveToolFailures + 1 : 0;
+    if (geminiEscalatedToOpenRouter) return;
+    const isCheapLoop = cheapChain().includes(targetModel) || targetModel.startsWith('auto:');
+    if (!isCheapLoop) return;
+    const repeated = (geminiToolCallCounts.get(key) || 0) >= 3;
+    if (geminiConsecutiveToolFailures >= 3 || repeated) {
+      geminiEscalatedToOpenRouter = true;
+      const openRouterFree = firstCheapOpenRouterFreeModel();
+      if (!openRouterFree) return; // nothing verified — skip escalation
+      const why = repeated
+        ? `the cheap loop model repeated the same tool call 3 times (${toolName})`
+        : `the cheap loop model failed ${String(geminiConsecutiveToolFailures)} tool calls in a row`;
+      sendEvent({ type: 'action', action: `⬆️ Escalating to OpenRouter free (${openRouterFree}) — ${why}. Rotating to an OpenRouter key...` });
+      pendingGeminiEscalation = openRouterFree;
+    }
+  };
+  /** Throw the parked cross-provider escalation, if any — called after
+   * the tool branch has recorded its results and synced the checkpoint,
+   * so the next key attempt resumes with a consistent history. */
+  const throwPendingGeminiEscalation = (): void => {
+    if (!pendingGeminiEscalation) return;
+    const m = pendingGeminiEscalation;
+    pendingGeminiEscalation = null;
+    throw new EscalateToOpenRouterError(m);
   };
   const planBlockReason = (): string | null => {
     if (!requiresImplementation) return null;
@@ -4103,7 +4767,7 @@ export async function runGeminiAgentLoop(
   // actions), so it gets the task's round budget instead — 16 rounds
   // could never spend a 40-action budget.
   // R1 F-10: `let`, not `const` — see the OpenAI loop's note.
-  let maxRounds = allowTools ? Math.max(1, (browserWorkMode ? BROWSER_TASK_MAX_ROUNDS : 16) - (checkpoint?.roundsCompleted ?? 0)) : 1;
+  let maxRounds = allowTools ? remainingRounds(browserWorkMode, checkpoint) : 1;
 
   for (let round = 0; round < maxRounds; round++) {
     if (checkpoint) checkpoint.roundsCompleted++;
@@ -4136,6 +4800,9 @@ export async function runGeminiAgentLoop(
       httpOptions: { timeout: 120_000 },
       abortSignal: turnAbort.signal,
       ...(allowTools && !isFinalRound ? { tools: [{ functionDeclarations: coreToolsForTurn }] } : {}),
+      // M3 (R1): high planning effort runs the model in high-thinking
+      // mode; any other effort leaves thinking unset (the default).
+      ...(reasoningEffort === 'high' ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } } : {}),
     };
     const currentResult = await chat.sendMessageStream({ message: nextPayload, config: roundConfig });
     let roundText = '';
@@ -4260,6 +4927,9 @@ export async function runGeminiAgentLoop(
       // result (isRealPlanResult).
       const validResponses: Part[] = [];
       for (const call of functionCalls) {
+        // A20-M20: Stop ends the batch — a later call in the same batch
+        // must not run after the user stopped the turn.
+        if (isTurnCancelledFor(execCtx)) break;
         if (!call.name) continue;
         // PLAN-FIRST guard: refuse the first code write until a plan step ran
         // (R1 F-05: and, for front-end builds, until frontend-design was read).
@@ -4274,6 +4944,10 @@ export async function runGeminiAgentLoop(
         }
         const callArgs = isRecord(call.args) ? call.args : {};
         const toolResult = await executeToolWithLiveEvents(call.name, callArgs, sendEvent, execCtx);
+        // A20 H6: tool-failure escalation guard (mirrors noteToolCall).
+        noteGeminiToolCall(call.name, callArgs, toolResult);
+        // A20-H8: analyze-phase death watch (see noteGeminiToolFailure).
+        noteGeminiToolFailure(call.name, toolResult);
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
         if (notePlanTool(call.name, callArgs, toolResult)) planCompleted = true;
@@ -4320,10 +4994,19 @@ export async function runGeminiAgentLoop(
       // part after the functionResponse parts) — overwriting nextPayload
       // would drop results the model still needs.
       const repairBrief = await verifyFinalToolRound();
+      // A20-M21: a final-round tool call must not execute blind — the
+      // loop exits right after, so its result is never seen by a model
+      // round. Extend the budget (one tool round + the summary round,
+      // R2 F-02) — AFTER the verify hook, and only when the hook did
+      // not already extend it. Extending before the hook moves the
+      // final-round boundary, so the in-loop verification is skipped
+      // and the repair count shifts by one (R2 F-02 spent-budget).
+      if (round === maxRounds - 1) maxRounds += 2;
       nextPayload = repairBrief ? [...validResponses, { text: repairBrief }] : validResponses;
       geminiHasProgress = true;
       if (checkpoint) checkpoint.geminiLastToolResults = JSON.stringify(validResponses).slice(0, 1000);
       syncCheckpoint(); // STEP 15 (a): progress persists for the next key
+      throwPendingGeminiEscalation(); // A20 H6: tool results recorded — escalate now
       continue;
     }
 
@@ -4331,6 +5014,8 @@ export async function runGeminiAgentLoop(
       calledAnyTool = true;
       const results: Array<{ tool: string; result: unknown }> = [];
       for (const tc of textParsedCalls) {
+        // A20-M20: Stop ends the batch (see the functionCalls branch).
+        if (isTurnCancelledFor(execCtx)) break;
         // H3: plan-first (mirror streamOpenAICompatible) — refuse the
         // write and report the refusal instead of executing it.
         // R1 F-05: the refusal names the missing step (plan and/or frontend-design).
@@ -4341,6 +5026,10 @@ export async function runGeminiAgentLoop(
           continue;
         }
         const toolResult = await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
+        // A20 H6: tool-failure escalation guard (mirrors noteToolCall).
+        noteGeminiToolCall(tc.name, tc.args, toolResult);
+        // A20-H8: analyze-phase death watch (see noteGeminiToolFailure).
+        noteGeminiToolFailure(tc.name, toolResult);
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
         if (notePlanTool(tc.name, tc.args, toolResult)) planCompleted = true;
@@ -4374,12 +5063,21 @@ export async function runGeminiAgentLoop(
         results.push({ tool: tc.name, result: truncateToolOutput(toolResult) });
       }
       const repairBrief = await verifyFinalToolRound(); // R2 F-02: last-round writes are verified here, not only post-loop
+      // A20-M21: a final-round tool call must not execute blind — the
+      // loop exits right after, so its result is never seen by a model
+      // round. Extend the budget (one tool round + the summary round,
+      // R2 F-02) — AFTER the verify hook, and only when the hook did
+      // not already extend it. Extending before the hook moves the
+      // final-round boundary, so the in-loop verification is skipped
+      // and the repair count shifts by one (R2 F-02 spent-budget).
+      if (round === maxRounds - 1) maxRounds += 2;
       nextPayload = browserWorkMode
         ? `[TOOL EXECUTION RESULTS]:\n${JSON.stringify(results)}\n\nContinue immediately in the live browser using the browser_* tools (browser_click / browser_type / browser_press_key). Do NOT write any files and do NOT call omo_coordinate.`
         : `[TOOL EXECUTION RESULTS]:\n${JSON.stringify(results)}\n\nContinue immediately using real function calls (write_to_file / replace_file_content) to write all requested code into workspace files. Do NOT output tool_calls JSON in chat.${repairBrief ? `\n\n${repairBrief}` : ''}`;
       geminiHasProgress = true;
       if (checkpoint) checkpoint.geminiLastToolResults = JSON.stringify(results).slice(0, 1000);
       syncCheckpoint(); // STEP 15 (a): progress persists for the next key
+      throwPendingGeminiEscalation(); // A20 H6: tool results recorded — escalate now
       continue;
     }
 
@@ -4501,6 +5199,29 @@ export async function runGeminiAgentLoop(
     committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} repair rounds — ${lastVerificationBrief}]`;
   }
 
+  // Enforced fallback (2026-12-02 live failure): a turn that wrote zero
+  // files must never end silently — report the failure with the coder's
+  // raw output attached. A stop is not a failure (the empty-reply check
+  // below returns a short note instead of throwing).
+  // NOTE (TS CFA): failedToolCalls / lastToolFailed are only ever
+  // mutated inside noteGeminiToolFailure (a closure), so at this point
+  // TS narrows lastToolFailed to `never` — same as the OpenAI loop's
+  // noteToolCall guard. The cast restores the declared type; the
+  // runtime values are correct.
+  const lastFailed = lastToolFailed as { name: string; error: string } | null;
+  if (!didMutateFiles && execCtx.parallelBuildFailure && !isTurnCancelledFor(execCtx)) {
+    committedText += formatParallelBuildFailureError(execCtx.parallelBuildFailure);
+  } else if (
+    // A20-H8: analyze-phase death guard, mirroring the OpenAI loop
+    // (5061437). A build turn that died on repeated failing tool calls
+    // with zero files must report the failure, not end silently on
+    // narration text. Same conditions: >= 2 failures, last call failed.
+    !didMutateFiles && requiresImplementation && calledAnyTool &&
+    lastFailed && failedToolCalls >= 2 && !isTurnCancelledFor(execCtx)
+  ) {
+    committedText += `\n\n[⚠️ Build failed before writing any files — the last tool call (${lastFailed.name}) failed: ${lastFailed.error.slice(0, 300)} Please try the prompt again — or tell me and I will build it step by step.]`;
+  }
+
   // Usage ledger (aggregate for the direct-Gemini loop). STEP 15 (b):
   // provider-reported usage when the stream carried usageMetadata
   // (estimated: false); otherwise an estimate that COUNTS the tool-schema
@@ -4527,10 +5248,15 @@ export async function runGeminiAgentLoop(
   // FIX (2026-11-27): see the same guard in streamOpenAICompatible — an
   // empty reply is a failure, not a success. Throw so the outer loop
   // rotates to the next key/model instead of sending an empty `done`.
+  // A20-H9: a cancelled turn returns the stop note even when the model
+  // already produced text — partial text is never delivered as success.
+  // A stop is not a failure: the user took over, so return a short note
+  // instead of throwing (which would rotate keys and retry the turn).
+  if (isTurnCancelledFor(execCtx)) return '⏹ Turn stopped — you took over the browser.';
   if (!committedText.trim()) {
-    // A stop is not a failure: the user took over, so return a short note
-    // instead of throwing (which would rotate keys and retry the turn).
-    if (isTurnCancelledFor(execCtx)) return '⏹ Turn stopped — you took over the browser.';
+    // A20-M24: the round budget was already spent before this attempt
+    // ran a round — report the exhausted budget, not a generic empty reply.
+    if (maxRounds === 0) throw new Error('Turn round budget already exhausted — no rounds left this turn.');
     throw new Error('The model returned an empty response (no text produced).');
   }
   recordModelSuccess(targetModel);
@@ -5320,6 +6046,12 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   let didMinuteRolloverRetry = false;
   let didNetworkRetry = false;
   let lastFailureMessage = '';
+  // H2 (R1): a parked tool-failure escalation — when the cheap loop
+  // fires on a key whose provider cannot serve an OpenRouter model id, it
+  // throws EscalateToOpenRouterError; the catch below parks the model here,
+  // and the next key attempt prefers an OpenRouter key and uses this model
+  // instead of routeTurnModel's head. Hydrogen is never the target.
+  let escalatedOpenRouterModel: string | null = null;
   const failedGeminiModels = new Set<string>();
   // Turn-scoped (model -> keyIds) map of pairs that already 429'd this
   // turn. A 429 rotates keys on the SAME model; only when EVERY Gemini key
@@ -5327,30 +6059,20 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   const gemini429ByModel = new Map<string, Set<string>>();
   const geminiKeyIds = new Set(activePool.filter((k) => k.provider === 'gemini').map((k) => k.id));
 
-  // The task this turn is really doing, derived from the user's own
-  // message — the same derivation the router uses (routeChatCompletion
-  // derives its task from the user messages instead of hardcoding one).
-  // The orchestrator's canonical classifier is classifyTask (llmClient):
-  // 'reasoning' maps to the 'planning' chain, exactly as
-  // streamOpenAICompatible already does above. The old code hardcoded
-  // 'coding' here, so a chat/reasoning turn was sent down the coding
-  // chain (Hydrogen first) instead of its own quality-ordered chain.
-  const turnTask = orchestratorTurnTask(initialLastMessage);
+  // The task this turn is really doing — MODE-DRIVEN (2026-12-02, user:
+  // "মোড দিয়ে চালাও"): modeTurnTask maps the UI mode to the routing
+  // task, so coding mode is always coding, chat is cheap unless the
+  // message is a genuine build request (which escalates to coding),
+  // search/image are always chat. This feeds buildGeminiModelChain
+  // (orderGeminiChain) below and the OpenRouter/Groq branch's
+  // routeTurnModel, so no provider bypasses mode routing. The
+  // "Connected …" step reads chain[0], so it shows the model that will
+  // actually answer under mode routing too.
+  // A20 L22: routing-off falls back to the text classification
+  // (modeTurnTask's routingOff parameter).
+  const turnTask = modeTurnTask(mode, initialLastMessage, (process.env.FREE_LLM_API_ROUTING || '').toLowerCase() === 'off');
 
-  const buildGeminiModelChain = (primary?: string | null) => {
-    // Live-discovered Gemini-only chain (quality-ordered for THIS turn's
-    // task, healthy only; Hydrogen already scores 95 so it stays first
-    // when live). The hardcoded list below is the cold-boot fallback when
-    // the catalog is empty — never the authority.
-    const live = getChainForTask(turnTask, 'gemini', 12).map((e) => e.model);
-    const defaults = [
-      'gemini-4-hydrogen',
-      'gemini-3.8-flash',
-      'gemini-3.6-flash',
-      'gemini-3.5-flash-lite',
-      'gemini-3.1-flash-lite',
-    ];
-    const base = live.length ? live : defaults;
+  const buildGeminiModelChain = (primary?: string | null, explicitPrimary = false) => {
     // STEP 16 (b): the primary model comes from the key's STORED model
     // (or the explicit override) and used to be prepended unchecked — a
     // key whose stored model is paid-only (gemini-4-argon/carbon etc.)
@@ -5361,19 +6083,35 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     // attempting a paid model.
     const usablePrimary = gateGeminiPrimary(primary);
     if (primary && !usablePrimary) {
-      console.warn(`[orchestrator] Stored primary model ${primary} is paid-only/retired/non-generative — excluded from the Gemini chain.`);
+      console.warn(`[orchestrator] Stored primary model ${primary} is paid-only/retired — excluded from the Gemini chain.`);
     }
-    const ordered = usablePrimary
-      ? [usablePrimary, ...base.filter(m => m !== usablePrimary)]
-      : base;
-    return ordered.filter(m => !failedGeminiModels.has(m));
+    // Live-discovered Gemini-only chain (quality-ordered for THIS turn's
+    // task, healthy only; Hydrogen already scores 95 so it stays first
+    // when live). The hardcoded list inside orderGeminiChain is the
+    // cold-boot fallback when the catalog is empty — never the authority.
+    // Ordering itself (cheap-first for chat AND coding — A20 H5 —,
+    // primary-first only for planning / explicit picks / routing-off)
+    // lives in the exported orderGeminiChain, unit-tested in
+    // test-gemini-chat-chain.ts.
+    return orderGeminiChain({
+      turnTask,
+      primary: usablePrimary,
+      explicitPrimary,
+      live: getChainForTask(turnTask, 'gemini', 12).map((e) => e.model),
+      cheapGemini: cheapChain().filter((m) => m.startsWith('gemini-')),
+      failed: failedGeminiModels,
+      routingOff: (process.env.FREE_LLM_API_ROUTING || '').toLowerCase() === 'off',
+    });
   };
 
   while (attempts < maxAttempts && !succeeded) {
     attempts++;
     
-    // Select the best key: prioritizes remembered working key, otherwise rotates through every remaining active key
-    const { key, reason: selectionReason } = selectBestKey(activePool, preferredProvider, excludedKeyIds, reqStickyKeyId);
+    // Select the best key: prioritizes remembered working key, otherwise rotates through every remaining active key.
+    // A parked tool-failure escalation overrides the provider preference:
+    // the next attempt must land on an OpenRouter key (selectBestKey falls
+    // back to the unfiltered pool when no OpenRouter key exists).
+    const { key, reason: selectionReason } = selectBestKey(activePool, escalatedOpenRouterModel ? 'openrouter' : preferredProvider, excludedKeyIds, reqStickyKeyId);
 
     if (key) {
       excludedKeyIds.add(key.id);
@@ -5470,7 +6208,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
                   resolve({ answers: {}, skipped: true, notes: 'Timed out waiting for response.' });
                 }
               }, 120000);
-              pendingQuestionResolvers.set(questionId, { resolve, timer, ownerKey: ownerKeyForPairing(req.pairingId ?? null) });
+              pendingQuestionResolvers.set(questionId, { resolve, timer, ownerKey: ownerKeyForPairing(req.pairingId ?? null), sessionId, jobId: req.jobId });
               res.once('close', () => {
                 if (pendingQuestionResolvers.delete(questionId)) {
                   clearTimeout(timer);
@@ -5506,7 +6244,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               }
             }
           });
-          const geminiChain = buildGeminiModelChain(explicitGeminiModel || normalizeModelName('gemini', key.model));
+          const geminiChain = buildGeminiModelChain(explicitGeminiModel || normalizeModelName('gemini', key.model), Boolean(explicitGeminiModel));
           // FIX (2026-11-27): when every model in the chain was already
           // marked failed this turn, geminiChain is EMPTY and the candidate
           // loop below runs zero times — fullText stays '' and the code
@@ -5545,11 +6283,18 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
                 key,
                 allowTools,
                 usageLedger,
-                turnCheckpoint
+                turnCheckpoint,
+                // A20 H7: high planning effort runs in high-thinking mode.
+                turnReasoningEffort(initialLastMessage, turnTask)
               );
               geminiChainErr = null;
               break;
             } catch (mErr: unknown) {
+              // H2 (R1): an escalation is not a model failure — rethrow
+              // at once so the outer key loop rotates to an OpenRouter
+              // key instead of retrying it here (the Vertex retry /
+              // quota logic below would misclassify it).
+              if (isEscalateToOpenRouterError(mErr)) throw mErr;
               geminiChainErr = mErr;
               const mMsg = errMsgText(mErr);
               const mStatus = errStatusNum(mErr);
@@ -5582,11 +6327,15 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
                     key,
                     allowTools,
                     usageLedger,
-                    turnCheckpoint
+                    turnCheckpoint,
+                    // A20 H7: high planning effort runs in high-thinking mode.
+                    turnReasoningEffort(initialLastMessage, turnTask)
                   );
                   geminiChainErr = null;
                   break;
                 } catch (vErr: unknown) {
+                  // H2 (R1): same as above — never swallow an escalation.
+                  if (isEscalateToOpenRouterError(vErr)) throw vErr;
                   geminiChainErr = vErr;
                 }
               }
@@ -5713,12 +6462,23 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         } 
         else if (['openrouter', 'groq', 'cerebras', 'mistral', 'grok', 'custom', 'freellmapi'].includes(key.provider)) {
           // Quality-ordered routing: the turn's first model comes from the
-          // live chain for its task (coding → Hydrogen first when live;
+          // live chain for its task (coding → cheap chain head, NOT
+          // Hydrogen — routeTurnModel returns cheapChain()[0] for coding;
           // planning → strongest free reasoner; chat → fastest). The
           // configured model is the fallback when discovery has no data.
+          // H3 (R1): the mode-derived turnTask overrides the text
+          // classification, so the mode decides the budget on every
+          // provider, not just Gemini.
           const configuredModel = normalizeModelName(key.provider, key.model);
-          const targetModel = routeTurnModel(initialLastMessage, configuredModel);
-          const turnEffort = turnReasoningEffort(initialLastMessage);
+          // key whose provider cannot serve an OpenRouter model id, so this
+          // attempt runs the parked OpenRouter free model — but only on a
+          // key that can serve it (openrouter.ai, or the FreeLLMAPI router
+          // which fans out to OpenRouter). Any other provider keeps the
+          // routed model (the escalation simply cannot land there).
+          const targetModel = escalatedOpenRouterModel && (key.provider === 'openrouter' || key.provider === 'freellmapi')
+            ? escalatedOpenRouterModel
+            : routeTurnModel(initialLastMessage, configuredModel, turnTask);
+          const turnEffort = turnReasoningEffort(initialLastMessage, turnTask);
           const endpoint = getOpenAICompatibleEndpoint(key.provider, key.baseUrl);
           const extraHeaders: Record<string, string> = key.provider === 'openrouter'
             ? { 'HTTP-Referer': 'https://nexus-ai.local', 'X-Title': 'Nexus AI' }
@@ -5845,6 +6605,26 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           break;
         }
       } catch (err: unknown) {
+        if (isEscalateToOpenRouterError(err)) {
+          // Tool-failure escalation to OpenRouter: the key itself did not
+          // fail — no cooldown, no stats penalty, no error classification.
+          // Park the model and rotate to an OpenRouter key on the next
+          // attempt (the key selection above prefers 'openrouter' while
+          // this is set).
+          escalatedOpenRouterModel = err.model;
+          addSystemLog({
+            level: 'info',
+            category: 'rotation',
+            keyName: key.name,
+            provider: key.provider,
+            message: `⬆️ Tool-failure escalation: rotating to an OpenRouter key (${err.model}).`,
+          });
+          sendEvent({
+            type: 'action',
+            action: `⬆️ Tool failures — rotating to OpenRouter free (${err.model})...`,
+          });
+          continue;
+        }
         const errMsg = errMsgText(err, 'Unknown error');
         const errStatus = errStatusNum(err);
         const errCode = errCodeVal(err);
@@ -6038,7 +6818,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       apiKey: process.env.GEMINI_API_KEY,
       httpOptions: { headers: { "User-Agent": "aistudio-build" } }
     });
-    const fallbackChain = buildGeminiModelChain(explicitGeminiModel);
+    const fallbackChain = buildGeminiModelChain(explicitGeminiModel, Boolean(explicitGeminiModel));
 
     for (const fallbackModel of fallbackChain) {
       try {
@@ -6095,7 +6875,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           undefined,
           allowTools,
           usageLedger,
-          turnCheckpoint
+          turnCheckpoint,
+          // A20 H7: high planning effort runs in high-thinking mode.
+          turnReasoningEffort(initialLastMessage, turnTask)
         );
 
         succeeded = true;
