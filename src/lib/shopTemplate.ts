@@ -72,15 +72,19 @@ var Shop = (function () {
   function addToCart(id, qty) {
     var p = productById(id);
     if (!p) return loadCart();
+    var q = Math.floor(Number(qty));
+    if (!(q >= 1)) q = 1;
     var cart = loadCart();
     cart[id] = cart[id] || { id: p.id, name: p.name, price: p.price, qty: 0 };
-    cart[id].qty += (qty || 1);
+    cart[id].qty += q;
     saveCart(cart);
     return cart;
   }
   function setQty(id, qty) {
     var cart = loadCart();
-    if (qty <= 0) { delete cart[id]; } else if (cart[id]) { cart[id].qty = qty; }
+    var q = Math.floor(Number(qty));
+    if (isNaN(q)) q = 0;
+    if (q <= 0) { delete cart[id]; } else if (cart[id]) { cart[id].qty = q; }
     saveCart(cart);
     return cart;
   }
@@ -93,7 +97,16 @@ var Shop = (function () {
   function clearCart() { saveCart({}); }
   function cartItems() {
     var cart = loadCart();
-    return Object.keys(cart).map(function (k) { return cart[k]; });
+    var items = [];
+    Object.keys(cart).forEach(function (k) {
+      var it = cart[k];
+      if (!it) return;
+      var q = Math.floor(Number(it.qty));
+      if (!(q >= 1)) return;
+      var p = productById(it.id);
+      items.push({ id: it.id, name: p ? p.name : it.name, price: p ? p.price : it.price, qty: q });
+    });
+    return items;
   }
   function cartCount() {
     return cartItems().reduce(function (n, it) { return n + it.qty; }, 0);
@@ -111,6 +124,7 @@ var Shop = (function () {
   }
   function validateOrder(form) {
     var errors = [];
+    if (cartItems().length === 0) errors.push('কার্ট খালি — প্রথমে পণ্য যোগ করুন।');
     if (!form.name || !String(form.name).trim()) errors.push('নাম দিন');
     if (!/^01[3-9]\\d{8}$/.test(String(form.phone || '').trim())) errors.push('সঠিক মোবাইল নম্বর দিন (01 দিয়ে শুরু, মোট ১১ সংখ্যা)');
     if (!form.address || !String(form.address).trim()) errors.push('ঠিকানা দিন');
@@ -124,11 +138,19 @@ var Shop = (function () {
   function makeOrderId(now) {
     var d = now || new Date();
     var ymd = String(d.getFullYear()) + ('0' + (d.getMonth() + 1)).slice(-2) + ('0' + d.getDate()).slice(-2);
-    var rnd = String(Math.floor(1000 + Math.random() * 9000));
-    return 'ORD-' + ymd + '-' + rnd;
+    var taken = {};
+    getOrders().forEach(function (o) { taken[o.id] = true; });
+    var id = '';
+    for (var i = 0; i < 100; i++) {
+      var rnd = String(Math.floor(1000 + Math.random() * 9000));
+      id = 'ORD-' + ymd + '-' + rnd;
+      if (!taken[id]) return id;
+    }
+    return 'ORD-' + ymd + '-' + String(Math.floor(1000 + Math.random() * 9000)) + '-' + String(Date.now() % 10000);
   }
   function buildOrder(form, now) {
     var items = cartItems();
+    if (!items.length) throw new Error('কার্ট খালি — প্রথমে পণ্য যোগ করুন।');
     var subtotal = cartSubtotal();
     var delivery = deliveryCharge(subtotal, form.area);
     return {
@@ -183,7 +205,29 @@ var Shop = (function () {
     return document.getElementById(id);
   }
   function esc(s) {
-    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+  // M59: cart buttons carry the item id in data-shop-id and are bound
+  // with addEventListener — never interpolated into an inline onclick
+  // string, so a tampered cart id cannot break out into script.
+  function bindShopButtons(box) {
+    if (!box || typeof box.querySelectorAll !== 'function') return;
+    var btns = box.querySelectorAll('[data-shop-action]');
+    for (var i = 0; i < btns.length; i++) {
+      (function (btn) {
+        if (typeof btn.addEventListener !== 'function') return;
+        btn.addEventListener('click', function () {
+          var id = btn.getAttribute ? btn.getAttribute('data-shop-id') : '';
+          var action = btn.getAttribute ? btn.getAttribute('data-shop-action') : '';
+          if (action === 'add') { addToCart(id); renderCartCount(); }
+          else if (action === 'inc' || action === 'dec') {
+            var cur = (loadCart()[id] && loadCart()[id].qty) || 0;
+            setQty(id, cur + (action === 'inc' ? 1 : -1));
+            renderCartPage(); renderCartCount();
+          } else if (action === 'remove') { removeFromCart(id); renderCartPage(); renderCartCount(); }
+        });
+      })(btns[i]);
+    }
   }
   function renderCartCount() {
     var n = cartCount();
@@ -192,7 +236,7 @@ var Shop = (function () {
     for (var i = 0; i < nodes.length; i++) nodes[i].textContent = String(n);
   }
   function cardHtml(p) {
-    return '<div class="pic">' + p.pic + '</div><h3>' + esc(p.name) + '</h3><div class="pr">৳' + p.price + '<span class="old">৳' + p.old + '</span></div><button onclick="Shop.addToCart(\\'' + p.id + '\\');Shop.renderCartCount();">কার্টে যোগ করুন</button>';
+    return '<div class="pic">' + p.pic + '</div><h3>' + esc(p.name) + '</h3><div class="pr">৳' + p.price + '<span class="old">৳' + p.old + '</span></div><button type="button" data-shop-action="add" data-shop-id="' + esc(p.id) + '">কার্টে যোগ করুন</button>';
   }
   function renderProducts(gridId, opts) {
     var g = el(gridId);
@@ -202,7 +246,7 @@ var Shop = (function () {
     var cat = opts && opts.cat ? opts.cat : 'all';
     var sort = opts && opts.sort ? opts.sort : '';
     if (cat !== 'all') list = list.filter(function (p) { return p.cat === cat; });
-    if (q) list = list.filter(function (p) { return p.name.indexOf(q) !== -1; });
+    if (q) list = list.filter(function (p) { return p.name.toLowerCase().indexOf(q.toLowerCase()) !== -1; });
     if (sort === 'low') list.sort(function (a, b) { return a.price - b.price; });
     if (sort === 'high') list.sort(function (a, b) { return b.price - a.price; });
     if (sort === 'name') list.sort(function (a, b) { return a.name.localeCompare(b.name); });
@@ -210,6 +254,7 @@ var Shop = (function () {
     var html = '';
     list.forEach(function (p) { html += '<div class="card">' + cardHtml(p) + '</div>'; });
     g.innerHTML = html;
+    bindShopButtons(g);
   }
   function renderFeatured(gridId) {
     var g = el(gridId);
@@ -217,6 +262,7 @@ var Shop = (function () {
     var html = '';
     PRODUCTS.slice(0, 4).forEach(function (p) { html += '<div class="card">' + cardHtml(p) + '</div>'; });
     g.innerHTML = html;
+    bindShopButtons(g);
   }
   function renderCartPage() {
     var box = el('cartItems');
@@ -232,9 +278,10 @@ var Shop = (function () {
     }
     var html = '';
     items.forEach(function (it) {
-      html += '<div class="row"><span>' + esc(it.name) + '</span><span class="qty"><button onclick="Shop.setQty(\\'' + it.id + '\\', ' + (it.qty - 1) + ');Shop.renderCartPage();Shop.renderCartCount();">−</button><b>' + it.qty + '</b><button onclick="Shop.setQty(\\'' + it.id + '\\', ' + (it.qty + 1) + ');Shop.renderCartPage();Shop.renderCartCount();">+</button></span><span>৳' + (it.price * it.qty) + '</span><button onclick="Shop.removeFromCart(\\'' + it.id + '\\');Shop.renderCartPage();Shop.renderCartCount();" style="border:0;background:none;color:#b91c1c;cursor:pointer;font-size:16px">✕</button></div>';
+      html += '<div class="row"><span>' + esc(it.name) + '</span><span class="qty"><button type="button" data-shop-action="dec" data-shop-id="' + esc(it.id) + '">−</button><b>' + it.qty + '</b><button type="button" data-shop-action="inc" data-shop-id="' + esc(it.id) + '">+</button></span><span>৳' + (it.price * it.qty) + '</span><button type="button" data-shop-action="remove" data-shop-id="' + esc(it.id) + '" style="border:0;background:none;color:#b91c1c;cursor:pointer;font-size:16px">✕</button></div>';
     });
     box.innerHTML = html;
+    bindShopButtons(box);
     if (total) total.textContent = 'পণ্যের মোট: ৳' + cartSubtotal() + ' (ডেলিভারি চার্জ অর্ডারের সময় যোগ হবে)';
     if (btn) btn.style.display = '';
   }
@@ -271,6 +318,17 @@ var Shop = (function () {
     html += '<div class="total">সব মিলিয়ে: ৳' + (sub + del) + '</div>';
     box.innerHTML = html;
   }
+  function renderDeliveryInfo() {
+    if (typeof document === 'undefined') return;
+    var note = el('deliveryNote');
+    if (note) note.textContent = 'ডেলিভারি চার্জ: ঢাকায় ৳' + SHOP_CONFIG.deliveryDhaka + ', ঢাকার বাইরে ৳' + SHOP_CONFIG.deliveryOutside + ' • ৳' + SHOP_CONFIG.freeDeliveryOver.toLocaleString('en-US') + '+ অর্ডারে ফ্রি ডেলিভারি';
+    var dhakaOpt = el('areaDhaka');
+    if (dhakaOpt) dhakaOpt.textContent = 'ঢাকার ভেতরে (৳' + SHOP_CONFIG.deliveryDhaka + ')';
+    var outsideOpt = el('areaOutside');
+    if (outsideOpt) outsideOpt.textContent = 'ঢাকার বাইরে (৳' + SHOP_CONFIG.deliveryOutside + ')';
+    var freeNote = el('freeDeliveryNote');
+    if (freeNote) freeNote.textContent = '৳' + SHOP_CONFIG.freeDeliveryOver.toLocaleString('en-US') + '+ অর্ডারে ডেলিভারি ফ্রি।';
+  }
   function renderContact() {
     if (typeof document === 'undefined') return;
     var wa = el('contactWhatsApp');
@@ -296,6 +354,7 @@ var Shop = (function () {
     var order = getLastOrder();
     if (!order) { box.innerHTML = '<p>কোনো অর্ডার পাওয়া যায়নি।</p>'; return; }
     var html = '<div class="row"><span>অর্ডার আইডি</span><b>' + esc(order.id) + '</b></div>';
+    if (!SHOP_CONFIG.whatsappNumber) html += '<p class="setup">দোকানের WhatsApp নম্বর এখনো বসানো হয়নি — অর্ডারটি সংরক্ষিত হয়েছে, দোকানদার ফোনে যোগাযোগ করবেন।</p>';
     order.items.forEach(function (it) { html += '<div class="row"><span>' + esc(it.name) + ' × ' + it.qty + '</span><span>৳' + (it.price * it.qty) + '</span></div>'; });
     html += '<div class="row"><span>পণ্যের মোট</span><span>৳' + order.subtotal + '</span></div>';
     html += '<div class="row"><span>ডেলিভারি</span><span>৳' + order.delivery + '</span></div>';
@@ -306,6 +365,7 @@ var Shop = (function () {
   function initPage() {
     renderCartCount();
     renderContact();
+    renderDeliveryInfo();
   }
   return {
     config: SHOP_CONFIG,
@@ -336,6 +396,7 @@ var Shop = (function () {
     renderPaymentOptions: renderPaymentOptions,
     renderOrderSummary: renderOrderSummary,
     renderContact: renderContact,
+    renderDeliveryInfo: renderDeliveryInfo,
     initOrderSuccess: initOrderSuccess,
     initPage: initPage
   };
@@ -427,7 +488,7 @@ export const SHOP_INDEX_HTML = SHOP_HEAD('মুনসি স্টোর — �
 <div class="wrap">
 <h2 style="font-size:20px;margin-bottom:14px">জনপ্রিয় পণ্য</h2>
 <div class="grid" id="featuredGrid"></div>
-<p class="note">ডেলিভারি চার্জ: ঢাকায় ৳৬০, ঢাকার বাইরে ৳১২০ • ৳১,০০০+ অর্ডারে ফ্রি ডেলিভারি</p>
+<p class="note" id="deliveryNote">ডেলিভারি চার্জ: ঢাকায় ৳৬০, ঢাকার বাইরে ৳১২০ • ৳১,০০০+ অর্ডারে ফ্রি ডেলিভারি</p><!-- SHOP_CONFIG.deliveryDhaka / deliveryOutside / freeDeliveryOver — renderDeliveryInfo() overwrites this line from the config at runtime. -->
 <p style="text-align:center;margin-top:16px"><a class="btn" href="./products.html" style="display:inline-block;width:auto">সব পণ্য দেখুন</a></p>
 </div>
 <script>document.addEventListener('DOMContentLoaded', function () { Shop.renderFeatured('featuredGrid'); });</script>
@@ -493,10 +554,10 @@ export const SHOP_CHECKOUT_HTML = SHOP_HEAD('অর্ডার করুন —
 <textarea id="custAddress" rows="3"></textarea>
 <label for="area">ডেলিভারি এলাকা</label>
 <select id="area" onchange="Shop.renderOrderSummary()">
-<option value="dhaka">ঢাকার ভেতরে (৳৬০)</option>
-<option value="outside">ঢাকার বাইরে (৳১২০)</option>
+<option value="dhaka" id="areaDhaka">ঢাকার ভেতরে (৳৬০)</option>
+<option value="outside" id="areaOutside">ঢাকার বাইরে (৳১২০)</option>
 </select>
-<p class="note">৳১,০০০+ অর্ডারে ডেলিভারি ফ্রি।</p>
+<p class="note" id="freeDeliveryNote">৳১,০০০+ অর্ডারে ডেলিভারি ফ্রি।</p><!-- SHOP_CONFIG.freeDeliveryOver — renderDeliveryInfo() overwrites this line from the config at runtime. -->
 <label>পেমেন্ট মাধ্যম</label>
 <div class="pay" id="payOptions"></div>
 <div id="txnWrap" style="display:none">
@@ -529,7 +590,7 @@ function placeOrder(ev) {
   };
   var errors = Shop.validateOrder(form);
   var errBox = document.getElementById('formError');
-  if (Shop.cartItems().length === 0) errors.unshift('কার্ট খালি — প্রথমে পণ্য যোগ করুন।');
+  if (Shop.cartItems().length === 0 && errors.indexOf('কার্ট খালি — প্রথমে পণ্য যোগ করুন।') === -1) errors.unshift('কার্ট খালি — প্রথমে পণ্য যোগ করুন।');
   if (errors.length) { errBox.textContent = errors.join(' • '); return false; }
   errBox.textContent = '';
   var order = Shop.buildOrder(form);
