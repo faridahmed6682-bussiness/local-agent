@@ -108,6 +108,15 @@ assert.ok(!portfolio.html.includes('reply within 24 hours'), 'R2 L2: portfolio m
 assert.ok(!portfolio.html.includes('href="mailto:"'), 'R2 L1: portfolio has no empty mailto:');
 assert.ok(portfolio.html.includes('নিজের মূল্যায়ন'), 'R2 L2: portfolio skill bars are labelled as the owner\u2019s own self-rating');
 assert.ok(!cv.html.includes('href="mailto:"'), 'R2 L1: CV has no empty mailto:');
+// R3 L2: the shop hero promises no return the shop cannot honour, and
+// the contact page states no unverified hours (both dropped — the
+// owner never confirmed return terms or 9–9 hours).
+const shopIndex = (SHOP_FILES as Array<{ path: string; html: string }>).find((f) => f.path === 'index.html');
+assert.ok(shopIndex, 'R3 L2: shop index.html in SHOP_FILES');
+assert.ok(!shopIndex.html.includes('সহজ রিটার্ন'), 'L2 (R3): shop hero promises no return');
+const shopContact = (SHOP_FILES as Array<{ path: string; html: string }>).find((f) => f.path === 'contact.html');
+assert.ok(shopContact, 'R3 L2: shop contact.html in SHOP_FILES');
+assert.ok(!shopContact.html.includes('সকাল ৯টা'), 'L2 (R3): shop contact states no unverified hours');
 console.log('(a) invented content removed: OK');
 
 // ---------------------------------------------------------------- fake DOM for vm

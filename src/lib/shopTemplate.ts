@@ -494,7 +494,7 @@ const SHOP_FOOTER = `<footer><div id="footerContact">© ২০২৬ মুন�
 </body>
 </html>`;
 
-export const SHOP_INDEX_HTML = SHOP_HEAD('মুনসি স্টোর — অনলাইন শপ', 'মুনসি স্টোর: জিলেট গার্ড রেজার, হ্যান্ডমেড ক্রোশে, টুথব্রাশ — ক্যাশ অন ডেলিভারিতে সারা দেশে ডেলিভারি।') + SHOP_HEADER('home') + `<div class="hero"><h1>প্রয়োজনীয় সব পণ্য এক জায়গায়</h1><p>ক্যাশ অন ডেলিভারি • সারা দেশে ডেলিভারি • সহজ রিটার্ন</p></div>
+export const SHOP_INDEX_HTML = SHOP_HEAD('মুনসি স্টোর — অনলাইন শপ', 'মুনসি স্টোর: জিলেট গার্ড রেজার, হ্যান্ডমেড ক্রোশে, টুথব্রাশ — ক্যাশ অন ডেলিভারিতে সারা দেশে ডেলিভারি।') + SHOP_HEADER('home') + `<div class="hero"><h1>প্রয়োজনীয় সব পণ্য এক জায়গায়</h1><p>ক্যাশ অন ডেলিভারি • সারা দেশে ডেলিভারি</p></div>
 <div class="wrap">
 <h2 style="font-size:20px;margin-bottom:14px">জনপ্রিয় পণ্য</h2>
 <div class="grid" id="featuredGrid"></div>
@@ -633,7 +633,6 @@ export const SHOP_CONTACT_HTML = SHOP_HEAD('যোগাযোগ — মুন�
 <div class="box"><h2>মুনসি স্টোর</h2>
 <p>ঠিকানা: রংপুর, বাংলাদেশ</p>
 <p>ডেলিভারি: সারা দেশে ক্যাশ অন ডেলিভারি</p>
-<p>সময়: সকাল ৯টা — রাত ৯টা</p>
 <div id="contactWhatsApp" style="margin-top:16px"></div>
 </div>
 </div>
