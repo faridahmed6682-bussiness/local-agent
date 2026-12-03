@@ -246,7 +246,18 @@ await check('L-1 static: both GET routes forward secondaryMirrorFailed + warning
   assert.ok(siteGet.includes('warning:'), 'the site GET must carry a warning while a mirror is pending');
   const refresh = cookieImportSrc.slice(cookieImportSrc.indexOf('const refreshStatus'), cookieImportSrc.indexOf('useEffect', cookieImportSrc.indexOf('const refreshStatus')));
   assert.ok(refresh.includes('s.secondaryMirrorFailed'), 'refreshStatus must read the flag from the GET response');
-  assert.ok(refresh.includes('ব্যাকআপ worker-এ পৌঁছায়নি'), 'refreshStatus must show the Bengali backup-worker warning while a mirror is pending');
+  // R5 L-1: the warning text lives in the shared MIRROR_WARNING_TEXT
+  // constant (so refreshStatus can also clear exactly that banner on
+  // a clean refresh) — either the literal or the constant reference
+  // in refreshStatus proves the warning is shown.
+  assert.ok(
+    refresh.includes('ব্যাকআপ worker-এ পৌঁছায়নি') || refresh.includes('MIRROR_WARNING_TEXT'),
+    'refreshStatus must show the Bengali backup-worker warning while a mirror is pending',
+  );
+  assert.ok(
+    cookieImportSrc.includes("const MIRROR_WARNING_TEXT = 'ব্যাকআপ worker-এ পৌঁছায়নি"),
+    'MIRROR_WARNING_TEXT must hold the Bengali backup-worker warning',
+  );
 });
 
 // ---------------------------------------------------------------------------

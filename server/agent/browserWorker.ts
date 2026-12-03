@@ -2617,18 +2617,73 @@ function normalizeGoogleCookiesStatus(body: unknown): GoogleCookiesStatus {
  * replayed after a fresh POST v2 overwrote the fresh cookies with
  * stale ones. A landed write is newer than anything pending for
  * that store, so writeCookieStoreOnSecondary now drops ALL pending
- * entries for the store before flushing the rest. */
+ * entries for the store before flushing the rest.
+ *
+ * R5 M-1 — correction to the R4 claim above ("a landed write is
+ * newer than anything pending for that store"): it is true only
+ * for entries recorded BEFORE the landed write STARTED. A pending
+ * entry recorded while the write's mirror fetch was still in flight
+ * is NEWER than the write — a user action that happened after the
+ * write started — and dropping it silently loses that action with
+ * no pending record and no status flag left to surface it. And a
+ * flush snapshot taken before a fresh write landed still replays
+ * the stale entry after it. Every write and pending entry is
+ * therefore stamped with a sequence (see cookieStoreMirrorSeq):
+ * the drop only removes entries older than the landed write, the
+ * flush re-validates each snapshot entry against the map before
+ * replaying it, and a replay found superseded while it was in
+ * flight is repaired by re-sending the freshest landed write for
+ * the store. */
 
-/** One cookie-store write the secondary never received. */
+/** One cookie-store write the secondary never received.
+ * R5 M-1: `seq` orders every mirror write and every pending entry
+ * on one monotonically increasing sequence, so a landed write can
+ * tell a pending entry recorded BEFORE it started (older seq —
+ * superseded) from one recorded WHILE its fetch was in flight
+ * (newer seq — a fresher user action that must survive). */
 interface PendingCookieStoreMirror {
   store: 'google' | 'site';
   storePath: string;
   method: 'POST' | 'DELETE';
   cookiesText?: string;
+  seq: number;
 }
 
 const pendingCookieStoreMirrors = new Map<string, PendingCookieStoreMirror>();
 let retryingPendingCookieStoreMirrors = false;
+
+/** R5 M-1: one sequence for every cookie-store mirror write and
+ * pending entry. A write stamps its seq when its mirror fetch
+ * STARTS, so any entry recorded while that fetch is in flight gets
+ * a HIGHER seq and is never mistaken for something the write
+ * superseded. (Single-threaded JS: increments between awaits are
+ * atomic, so the order is the order the writes started.) */
+let cookieStoreMirrorSeq = 0;
+function nextCookieStoreMirrorSeq(): number {
+  cookieStoreMirrorSeq += 1;
+  return cookieStoreMirrorSeq;
+}
+
+/** R5 M-1: the freshest write known to have LANDED on the secondary,
+ * per store — the repair target when a flush replay is found to
+ * have been superseded while it was in flight (see
+ * retryPendingCookieStoreMirrors). Stamped with the write's seq, so
+ * the repair only ever re-sends a write NEWER than the stale replay.
+ * Values live in memory only, like the pending entries — never
+ * logged, never returned to any client. */
+const lastLandedCookieStoreMirror = new Map<'google' | 'site', PendingCookieStoreMirror>();
+
+/** Record a failed mirror as pending — but never let an older write
+ * clobber a newer pending entry for the same store + method:
+ * concurrent writes can fail out of order, and the newer payload is
+ * the one the secondary must eventually receive. */
+function recordPendingCookieStoreMirror(mirror: PendingCookieStoreMirror): void {
+  const key = pendingCookieStoreMirrorKey(mirror.store, mirror.method);
+  const existing = pendingCookieStoreMirrors.get(key);
+  if (!existing || existing.seq < mirror.seq) {
+    pendingCookieStoreMirrors.set(key, mirror);
+  }
+}
 
 function pendingCookieStoreMirrorKey(store: 'google' | 'site', method: 'POST' | 'DELETE'): string {
   return `${store}:${method}`;
@@ -2647,21 +2702,27 @@ export function hasPendingCookieStoreMirror(store: 'google' | 'site'): boolean {
   return [...pendingCookieStoreMirrors.values()].some((m) => m.store === store);
 }
 
-/** R4 M-1: drop every pending mirror for a store. A write that just
- * landed on the secondary is newer than anything pending for that
- * store (both methods) — replaying a pending DELETE after a fresh
- * POST, or a pending POST v1 after a fresh POST v2, can only move
- * the secondary backwards. Called on a successful mirror write,
- * BEFORE the flush replays the remaining (other-store) entries. */
-function dropPendingCookieStoreMirrorsForStore(store: 'google' | 'site'): void {
+/** R5 M-1: drop pending mirrors for a store that are OLDER than the
+ * landed write (seq < writeSeq) — only those can the write have
+ * superseded. A pending entry recorded while the write's mirror
+ * fetch was in flight has a HIGHER seq (a fresher user action: a
+ * clear that happened after an import started, or an import after a
+ * clear started) and MUST survive, or the secondary silently keeps
+ * the state the user just undid with no pending record and no
+ * status flag left to surface it. Called on a successful mirror
+ * write, BEFORE the flush replays the remaining (other-store)
+ * entries. */
+function dropPendingCookieStoreMirrorsForStore(store: 'google' | 'site', writeSeq: number): void {
   for (const [key, mirror] of [...pendingCookieStoreMirrors.entries()]) {
-    if (mirror.store === store) pendingCookieStoreMirrors.delete(key);
+    if (mirror.store === store && mirror.seq < writeSeq) pendingCookieStoreMirrors.delete(key);
   }
 }
 
 /** Clear all pending mirrors (tests). */
 export function resetPendingCookieStoreMirrorsForTests(): void {
   pendingCookieStoreMirrors.clear();
+  lastLandedCookieStoreMirror.clear();
+  cookieStoreMirrorSeq = 0;
 }
 
 /** Retry every pending cookie-store mirror against the secondary.
@@ -2682,14 +2743,63 @@ export async function retryPendingCookieStoreMirrors(): Promise<{ retried: numbe
   let retried = 0;
   try {
     for (const [key, mirror] of [...pendingCookieStoreMirrors.entries()]) {
+      // R5 M-1: the snapshot was taken at flush start — re-validate
+      // each entry before replaying it. A fresher write may have
+      // landed (dropping this entry) or failed (replacing it with a
+      // newer seq) since the snapshot; replaying the snapshot entry
+      // then would move the secondary BACKWARDS past that write.
+      const current = pendingCookieStoreMirrors.get(key);
+      if (!current || current.seq !== mirror.seq) continue;
       retried += 1;
       try {
         await workerFetch(cfg, cfg.secondaryUrl, mirror.storePath, {
           method: mirror.method,
           ...(mirror.method === 'POST' ? { body: JSON.stringify({ cookiesText: mirror.cookiesText || '' }) } : {}),
         }, 10000);
-        pendingCookieStoreMirrors.delete(key);
-        succeeded += 1;
+        // R5 M-1: only drop the entry if it is STILL this exact one —
+        // a newer write may have replaced it (same key, newer seq)
+        // while the replay was in flight, and an unconditional
+        // delete would silently drop that fresher pending record.
+        const stillCurrent = pendingCookieStoreMirrors.get(key);
+        if (stillCurrent && stillCurrent.seq === mirror.seq) {
+          pendingCookieStoreMirrors.delete(key);
+          succeeded += 1;
+        } else {
+          // The entry was superseded while the replay was in flight.
+          // If a FRESHER write landed on the secondary in the
+          // meantime, this replay may have applied AFTER it (a slow
+          // replay overtaken by the fast fresh write) — re-send the
+          // freshest landed write so the secondary ends on it, not
+          // on the stale replay. If nothing fresher landed (the
+          // entry was only replaced by a newer PENDING write), the
+          // replay stands and the pending entry is retried later.
+          // Re-sending the freshest write is a no-op state-wise when
+          // it already applied last, so this is safe either way.
+          // The loop follows newer landings (bounded): if an even
+          // newer write lands while the re-send is in flight, that
+          // one is re-sent too instead of leaving the repair stale.
+          succeeded += 1;
+          let sentSeq = mirror.seq;
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            const freshest = lastLandedCookieStoreMirror.get(mirror.store);
+            if (!freshest || freshest.seq <= sentSeq) break;
+            sentSeq = freshest.seq;
+            try {
+              await workerFetch(cfg, cfg.secondaryUrl, freshest.storePath, {
+                method: freshest.method,
+                ...(freshest.method === 'POST' ? { body: JSON.stringify({ cookiesText: freshest.cookiesText || '' }) } : {}),
+              }, 10000);
+            } catch (repairErr: unknown) {
+              console.warn(`[browser] stale-mirror repair re-send failed (${freshest.method} ${freshest.storePath}): ${repairErr instanceof Error ? repairErr.message : String(repairErr)}`);
+              // The secondary may now hold the stale replay — record
+              // the freshest landed write as pending (never clobbering
+              // a newer entry) so it is retried and flagged instead
+              // of silently diverging.
+              recordPendingCookieStoreMirror({ ...freshest, seq: nextCookieStoreMirrorSeq() });
+              break;
+            }
+          }
+        }
       } catch (err: unknown) {
         failed += 1;
         console.warn(`[browser] pending cookie-store mirror retry failed (${mirror.method} ${mirror.storePath}): ${err instanceof Error ? err.message : String(err)}`);
@@ -2705,17 +2815,30 @@ async function writeCookieStoreOnSecondary(storePath: string, method: 'POST' | '
   const cfg = getWorkerConfig();
   if (!cfg || !cfg.secondaryUrl) return true;
   const store: 'google' | 'site' = storePath.includes('/site-cookies') ? 'site' : 'google';
+  // R5 M-1: stamp the write's seq when its mirror fetch STARTS — any
+  // pending entry recorded while this fetch is in flight gets a
+  // higher seq, so the success path below can tell it apart from
+  // entries this write genuinely supersedes.
+  const writeSeq = nextCookieStoreMirrorSeq();
   try {
     await workerFetch(cfg, cfg.secondaryUrl, storePath, {
       method,
       ...(method === 'POST' ? { body: JSON.stringify({ cookiesText: cookiesText || '' }) } : {}),
     }, 10000);
-    // R4 M-1: this write just landed, so it is newer than ANYTHING
-    // pending for this store — drop those entries BEFORE flushing,
-    // or the flush would replay a stale DELETE/POST v1 after the
-    // fresh write and silently undo it on the secondary. The flush
-    // then only replays pending mirrors for OTHER stores.
-    dropPendingCookieStoreMirrorsForStore(store);
+    // R5 M-1: this write just landed — remember it as the freshest
+    // landed write for the store (the flush's repair target; only a
+    // strictly newer write may replace it, since concurrent writes
+    // can land out of order), then drop only the pending entries
+    // OLDER than this write (seq < writeSeq). Entries recorded while
+    // this fetch was in flight are NEWER — a user action that
+    // happened after this write started — and must survive for the
+    // flush to replay. The flush then only replays pending mirrors
+    // the write did not supersede.
+    const prevLanded = lastLandedCookieStoreMirror.get(store);
+    if (!prevLanded || prevLanded.seq < writeSeq) {
+      lastLandedCookieStoreMirror.set(store, { store, storePath, method, ...(method === 'POST' ? { cookiesText: cookiesText || '' } : {}), seq: writeSeq });
+    }
+    dropPendingCookieStoreMirrorsForStore(store, writeSeq);
     // R3 L-4: the secondary is reachable again — flush any mirror an
     // earlier outage left pending, so the stores converge instead of
     // diverging silently until the next import/clear.
@@ -2727,7 +2850,10 @@ async function writeCookieStoreOnSecondary(storePath: string, method: 'POST' | '
     // DELETE leaves the deleted sign-in alive on the secondary, and a
     // failed POST leaves the secondary without the new sign-in. The
     // retry above runs it on the next successful secondary contact.
-    pendingCookieStoreMirrors.set(pendingCookieStoreMirrorKey(store, method), { store, storePath, method, ...(method === 'POST' ? { cookiesText: cookiesText || '' } : {}) });
+    // R5 M-1: stamp it with this write's seq, and never let it
+    // clobber a NEWER pending entry for the same store + method
+    // (concurrent writes can fail out of order).
+    recordPendingCookieStoreMirror({ store, storePath, method, ...(method === 'POST' ? { cookiesText: cookiesText || '' } : {}), seq: writeSeq });
     return false;
   }
 }

@@ -35,6 +35,13 @@ interface GoogleCookiesStatus {
 
 type Msg = { kind: 'ok' | 'err'; text: string } | null;
 
+/** R4 L-1 / R5 L-1: the divergence warning refreshStatus shows while
+ * a mirror is pending. Kept as one constant so refreshStatus can
+ * recognise — and clear — exactly the banner it set, without wiping
+ * an unrelated error (a failed file read, a write result) on a clean
+ * refresh. */
+const MIRROR_WARNING_TEXT = 'ব্যাকআপ worker-এ পৌঁছায়নি — সেখানে সাইন-ইন ভিন্ন হতে পারে; worker ফিরলে স্বয়ংক্রিয়ভাবে মিলিয়ে নেওয়া হবে।';
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
@@ -124,7 +131,16 @@ const CookieImportSection: React.FC<CookieImportSectionProps> = ({
       // divergence warning survives a reload — show it on refresh
       // instead of only on the write that recorded the mirror.
       if (s.secondaryMirrorFailed) {
-        setMsg({ kind: 'err', text: 'ব্যাকআপ worker-এ পৌঁছায়নি — সেখানে সাইন-ইন ভিন্ন হতে পারে; worker ফিরলে স্বয়ংক্রিয়ভাবে মিলিয়ে নেওয়া হবে।' });
+        setMsg({ kind: 'err', text: MIRROR_WARNING_TEXT });
+      } else {
+        // R5 L-1: a clean refresh means the mirror has landed — clear
+        // the divergence warning instead of leaving the stale
+        // "backup worker unreachable" message on screen. Only the
+        // banner refreshStatus itself set is cleared (matched by its
+        // exact text, via the functional update so a message set by
+        // a concurrent import/clear is never wiped by a stale
+        // closure) — any other error stays put.
+        setMsg((prev) => (prev?.kind === 'err' && prev.text === MIRROR_WARNING_TEXT ? null : prev));
       }
     } catch (err: unknown) {
       setStatus(null);
