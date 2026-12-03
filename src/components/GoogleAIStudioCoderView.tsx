@@ -61,11 +61,13 @@ import {
   saveCheckpoint,
   checkpointHistoryKey,
   checkpointLabelFor,
+  checkpointSubPages,
   saveCheckpointHistoryEntry,
   listCheckpointHistory,
   deleteCheckpointHistoryEntry,
   type Checkpoint,
   type CheckpointHistoryEntry,
+  type CheckpointRestoreResult,
 } from '../lib/db';
 import QRCode from 'qrcode';
 import { buildPreviewShareUrl } from '../lib/share';
@@ -277,7 +279,7 @@ interface GoogleAIStudioCoderViewProps {
   // snapshot; this view only loads it from IndexedDB and hands it over.
   // R1 M5: the parent reports whether the restored HTML actually
   // reached disk ({written, reason}) so the toast can say so honestly.
-  onRestoreCheckpoint?: (checkpoint: Checkpoint) => Promise<{ written: boolean; reason?: string }> | undefined;
+  onRestoreCheckpoint?: (checkpoint: Checkpoint) => Promise<CheckpointRestoreResult> | undefined;
   // Live Browser tab: the live tabs open in the panel (max 4 — the worker
   // pool cap). Empty = no session yet. The active id is the visible tab.
   liveBrowserTabs?: Array<{ id: string; url?: string }>;
@@ -1011,6 +1013,27 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   // modifiedFiles, actionSteps} to IndexedDB under this session id, so the
   // state can actually be restored (Restore button, same action row, last
   // message only). Without a session there is nothing to key it under.
+  // R4 M4: also snapshot the sub-pages' contents (files) from the
+  // served session dir, so restore can write back every page instead
+  // of only index.html. Best-effort per file — a file that cannot be
+  // read is simply absent from the snapshot and the restore reports
+  // it as skipped.
+  const fetchCheckpointFiles = async (sessionId: string): Promise<Record<string, string>> => {
+    const out: Record<string, string> = {};
+    const TEXT_EXT = /\.(html|js|css|json|xml|txt|md|svg)$/i;
+    for (const name of checkpointSubPages(modifiedFiles)) {
+      if (!TEXT_EXT.test(name)) continue;
+      try {
+        const url = `/projects/${encodeURIComponent(sessionId)}/${name.split('/').map(encodeURIComponent).join('/')}?t=${String(Date.now())}`;
+        const res = await fetch(url);
+        if (!res.ok) continue;
+        out[name] = await res.text();
+      } catch {
+        // Best-effort — that file just isn't in the snapshot.
+      }
+    }
+    return out;
+  };
   const handleCheckpoint = async () => {
     if (!currentSessionId) {
       setCheckpointToast("⚠ No session yet — send a message first, then save a checkpoint");
@@ -1019,6 +1042,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     }
     const savedAt = Date.now();
     try {
+      const files = await fetchCheckpointFiles(currentSessionId);
       await saveCheckpoint({
         id: currentSessionId,
         savedAt,
@@ -1026,6 +1050,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         currentSessionHtml,
         modifiedFiles,
         actionSteps,
+        files,
       });
       // Phase 6 (H2): also append to the per-session history (newest
       // first, capped at 10 in db.ts). Best-effort — the latest-wins
@@ -1041,6 +1066,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
           currentSessionHtml,
           modifiedFiles,
           actionSteps,
+          files,
         });
         void loadCheckpointHistory(currentSessionId);
       } catch {
@@ -1058,7 +1084,10 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   // A20 H32: the restore toast must come from the disk-write result —
   // a failed /api/tools/file-write (or a null-HTML restore) must not
   // toast success while the share/QR link still serves the old build.
-  const historyRestoreToast = (res: { written: boolean; reason?: string } | undefined): string => {
+  // R4 M4: a partial restore (index written, sub-pages skipped) must
+  // not toast full success either — it says only the index came back.
+  const historyRestoreToast = (res: CheckpointRestoreResult | undefined): string => {
+    if (res && res.written && res.skippedFiles && res.skippedFiles.length > 0) return '⚠ শুধু index.html ফেরানো হয়েছে — অন্য পাতাগুলো আগের অবস্থায় আছে';
     if (res && res.written) return '✓ চেকপয়েন্ট ফেরানো হয়েছে';
     if (res && res.reason === 'no-html') return '⚠ চেকপয়েন্টে HTML নেই — ডিস্কে লেখা হয়নি';
     if (res && res.reason === 'no-session') return '⚠ চেকপয়েন্টে সেশন নেই — ডিস্কে লেখা হয়নি';
@@ -1091,7 +1120,10 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         return;
       }
       const res = await onRestoreCheckpoint(cp);
-      setCheckpointToast(res && res.written ? '✓ Checkpoint restored' : historyRestoreToast(res));
+      // R4 M4: a partial restore toasts honestly in English here, as
+      // the full-success branch does (the history path uses
+      // historyRestoreToast, same rule, in Bengali).
+      setCheckpointToast(res && res.written ? (res.skippedFiles && res.skippedFiles.length > 0 ? '⚠ Only index.html was restored — other pages are unchanged' : '✓ Checkpoint restored') : historyRestoreToast(res));
       setTimeout(() => { setCheckpointToast(null); }, 3000);
     } catch {
       setCheckpointToast("⚠ Checkpoint could not be restored (storage unavailable)");

@@ -364,6 +364,11 @@ var Shop = (function () {
     if (!order) { box.innerHTML = '<p>কোনো অর্ডার পাওয়া যায়নি।</p>'; return; }
     var html = '<div class="row"><span>অর্ডার আইডি</span><b>' + esc(order.id) + '</b></div>';
     if (!SHOP_CONFIG.whatsappNumber) html += '<p class="setup">দোকানের WhatsApp নম্বর এখনো বসানো হয়নি — অর্ডারটি সংরক্ষিত হয়েছে, দোকানদার ফোনে যোগাযোগ করবেন।</p>';
+    // R4 L3: WhatsApp retry — the only send used to be the checkout
+    // popup (placeOrder); if it was blocked or closed unsent, the
+    // order never reached the shop and this page offered no resend.
+    var wa = orderWhatsAppUrl(order);
+    if (wa) html += '<p style="text-align:center;margin-top:14px"><a class="btn" href="' + esc(wa) + '" target="_blank" rel="noopener">হোয়াটসঅ্যাপে অর্ডার পাঠান</a></p>';
     order.items.forEach(function (it) { html += '<div class="row"><span>' + esc(it.name) + ' × ' + it.qty + '</span><span>৳' + (it.price * it.qty) + '</span></div>'; });
     html += '<div class="row"><span>পণ্যের মোট</span><span>৳' + order.subtotal + '</span></div>';
     html += '<div class="row"><span>ডেলিভারি</span><span>৳' + order.delivery + '</span></div>';

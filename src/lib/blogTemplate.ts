@@ -488,7 +488,9 @@ var Blog = (function () {
     var box = el('editorList');
     if (!box) return;
     var posts = listPosts('all');
-    if (!posts.length) { box.innerHTML = '<p class="note">' + esc(t('noResults')) + '</p>'; return; }
+    // R4 L7: no posts at all is NOT a failed search — show the
+    // empty-list state (noPosts), not the no-results string.
+    if (!posts.length) { box.innerHTML = '<p class="note">' + esc(t('noPosts')) + '</p>'; return; }
     var html = '';
     posts.forEach(function (p) {
       html += '<div class="row"><span>' + esc(p.emoji || '✍️') + ' ' + esc(p.title) + ' <small>(' + esc(catLabel(p.cat)) + ' • ' + esc(p.date) + ')</small></span><span><button onclick="editPost(&#39;' + p.slug + '&#39;)">' + esc(t('editPost')) + '</button> <button onclick="deletePost(&#39;' + p.slug + '&#39;)">' + esc(t('delete')) + '</button></span></div>';

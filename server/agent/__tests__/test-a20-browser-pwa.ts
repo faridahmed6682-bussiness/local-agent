@@ -572,7 +572,7 @@ await check('M70: an asset change rewrites sw.js with a new content-hashed cache
   const first = await deployHtmlFile(indexHtml, session, 'index.html');
   assert.ok(first.success, 'the index deploy must succeed');
   const sw1 = readFileSync(path.join(dir, 'sw.js'), 'utf-8');
-  const hash1 = /CACHE_NAME = 'nexus-pwa-([0-9a-f]+)'/.exec(sw1)?.[1];
+  const hash1 = /CACHE_NAME = 'nexus-pwa-(?:[A-Za-z0-9_-]+-)?([0-9a-f]+)'/.exec(sw1)?.[1];
   assert.ok(hash1, 'the SW cache name must be a content hash');
   assert.ok(!sw1.includes('Date.now()'), 'the cache name must not be time-based');
   // Asset-only change: a new shared asset appears, sub-page deploys.
@@ -580,14 +580,14 @@ await check('M70: an asset change rewrites sw.js with a new content-hashed cache
   const second = await deployHtmlFile(indexHtml.replace('Shop</h1>', 'Shop v2</h1>'), session, 'shop.html');
   assert.ok(second.success, 'the sub-page deploy must succeed');
   const sw2 = readFileSync(path.join(dir, 'sw.js'), 'utf-8');
-  const hash2 = /CACHE_NAME = 'nexus-pwa-([0-9a-f]+)'/.exec(sw2)?.[1];
+  const hash2 = /CACHE_NAME = 'nexus-pwa-(?:[A-Za-z0-9_-]+-)?([0-9a-f]+)'/.exec(sw2)?.[1];
   assert.ok(hash2 && hash2 !== hash1, 'adding a shared asset must change the cache name');
   // Same asset edited in place (size changes): another deploy must
   // change the hash again — the old SW would have served it stale.
   writeFileSync(path.join(dir, 'shop.js'), 'console.log("v2 — much longer script body");', 'utf-8');
   await deployHtmlFile(indexHtml, session, 'index.html');
   const sw3 = readFileSync(path.join(dir, 'sw.js'), 'utf-8');
-  const hash3 = /CACHE_NAME = 'nexus-pwa-([0-9a-f]+)'/.exec(sw3)?.[1];
+  const hash3 = /CACHE_NAME = 'nexus-pwa-(?:[A-Za-z0-9_-]+-)?([0-9a-f]+)'/.exec(sw3)?.[1];
   assert.ok(hash3 && hash3 !== hash2, 'editing a shared asset must change the cache name');
   assert.ok(sw3.includes("event.request.destination === 'script'"), 'JS/CSS must be stale-while-revalidate');
 });

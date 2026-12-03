@@ -181,7 +181,9 @@ function docStub(elements: Map<string, FakeEl>, meta: Map<string, string>): Reco
   }
   const robots = fs.readFileSync(path.join(sessionDir, 'robots.txt'), 'utf-8');
   for (const page of ['cart.html', 'checkout.html', 'order-success.html', 'admin.html', 'editor.html', 'booking.html', 'booking-success.html', 'search.html']) {
-    assert.ok(robots.includes(`Disallow: /${page}`), `H27: robots disallows ${page}`);
+    // R4 L4: the session robots.txt Disallow lines are session-scoped
+    // (the file lives under /projects/<session>/, not the host root).
+    assert.ok(robots.includes(`Disallow: /projects/${sessionId}/${page}`), `H27: robots disallows ${page}`);
   }
   console.log('(b) H27 sitemap/robots denylist: OK');
 }

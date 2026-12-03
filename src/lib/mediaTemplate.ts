@@ -100,6 +100,7 @@ var PHOTOS = ${JSON.stringify(GALLERY_PHOTOS)};
 var THEME_KEY = 'gallery-theme-v1';
 var grid, lightbox, lbImg, lbCaption, lbPrev, lbNext, lbClose, themeBtn;
 var currentIndex = 0, lastFocused = null, filter = 'সব';
+var visibleIndices = PHOTOS.map(function (p, i) { return i; });
 
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
 
@@ -127,6 +128,7 @@ function toggleTheme(){
 function renderGrid(){
   if (!grid) return;
   var list = PHOTOS.filter(function(p){ return filter === 'সব' || p.cat === filter; });
+  visibleIndices = list.map(function(p){ return PHOTOS.indexOf(p); });
   var html = '';
   list.forEach(function(p, i){
     var idx = PHOTOS.indexOf(p);
@@ -148,20 +150,28 @@ function renderGrid(){
 }
 
 function showPhoto(i){
-  currentIndex = (i + PHOTOS.length) % PHOTOS.length;
-  var p = PHOTOS[currentIndex];
+  // R4 M3: navigate the FILTERED list (visibleIndices), not the full
+  // PHOTOS array — with filter "বন" (1 photo), → must stay on that
+  // photo and the counter must read (1/1), not (3/6). currentIndex
+  // is a position inside visibleIndices.
+  if (!visibleIndices.length) return;
+  currentIndex = (i + visibleIndices.length) % visibleIndices.length;
+  var p = PHOTOS[visibleIndices[currentIndex]];
   if (!p) return;
   if (lbImg) {
     lbImg.src = p.src; lbImg.srcset = p.srcset; lbImg.alt = p.alt;
     lbImg.width = p.width; lbImg.height = p.height;
   }
-  if (lbCaption) lbCaption.textContent = p.caption + ' (' + (currentIndex + 1) + '/' + PHOTOS.length + ')';
+  if (lbCaption) lbCaption.textContent = p.caption + ' (' + (currentIndex + 1) + '/' + visibleIndices.length + ')';
 }
 
 function openLightbox(i, trigger){
   if (!lightbox) return;
   lastFocused = trigger || document.activeElement;
-  showPhoto(i);
+  // R4 M3: the grid passes an absolute PHOTOS index — translate it
+  // into its position in the filtered list before showing it.
+  var pos = visibleIndices.indexOf(i);
+  showPhoto(pos < 0 ? 0 : pos);
   lightbox.classList.add('open');
   lightbox.setAttribute('aria-hidden', 'false');
   document.body.style.overflow = 'hidden';
@@ -316,8 +326,8 @@ function staticFigure(p: GalleryPhoto, eager: boolean): string {
   return `<figure><img src="${p.src}" srcset="${p.srcset}" sizes="(max-width: 600px) 400px, (max-width: 1000px) 800px, 1200px" width="${String(p.width)}" height="${String(p.height)}" loading="${eager ? 'eager' : 'lazy'}" decoding="async" alt="${p.alt}"><figcaption>${p.caption}</figcaption></figure>`;
 }
 
-export const GALLERY_INDEX_HTML = GALLERY_HEAD('মেহেদীর ছবিঘর — প্রকৃতি, পাহাড় আর সমুদ্রের ছবি', 'মেহেদীর ছবিঘর: প্রকৃতি, পাহাড় আর সমুদ্রের ছবি — বড় করে দেখুন, কীবোর্ড দিয়েও ঘুরে দেখতে পারবেন।') + GALLERY_HEADER('home') + `<div class="wrap">
-<div class="hero"><h1>প্রকৃতি, পাহাড় আর সমুদ্রের ছবি</h1><p>রংপুরের এক ছোট ব্যবসায়ীর পছন্দের ছবি — পাহাড়ের ভোর, বনের পথ, সমুদ্রের ঢেউ। ছবিতে চাপ দিলে বড় করে দেখা যায়, কীবোর্ডের তীর চিহ্নে আগের-পরের ছবি, Esc চাপলে বন্ধ হয়।</p><a class="btn" href="./gallery.html">সব ছবি দেখুন</a></div>
+export const GALLERY_INDEX_HTML = GALLERY_HEAD('মেহেদীর ছবিঘর — প্রকৃতি, পাহাড় আর সমুদ্রের ছবি', 'মেহেদীর ছবিঘর: প্রকৃতি, পাহাড় আর সমুদ্রের ছবি — গ্যালারি পাতায় বড় করে দেখুন, কীবোর্ড দিয়েও ঘুরে দেখতে পারবেন।') + GALLERY_HEADER('home') + `<div class="wrap">
+<div class="hero"><h1>প্রকৃতি, পাহাড় আর সমুদ্রের ছবি</h1><p>রংপুরের এক ছোট ব্যবসায়ীর পছন্দের ছবি — পাহাড়ের ভোর, বনের পথ, সমুদ্রের ঢেউ। "সব ছবি দেখুন"-এ গেলে ছবিতে চাপ দিয়ে বড় করে দেখা যায়, কীবোর্ডের তীর চিহ্নে আগের-পরের ছবি, Esc চাপলে বন্ধ হয়।</p><a class="btn" href="./gallery.html">সব ছবি দেখুন</a></div>
 <div class="featured">
 ${staticFigure(GALLERY_PHOTOS[0], true)}
 ${staticFigure(GALLERY_PHOTOS[3], false)}
@@ -349,7 +359,7 @@ ${GALLERY_PHOTOS.map((p) => staticFigure(p, false)).join('\n')}
 export const GALLERY_ABOUT_HTML = GALLERY_HEAD('সম্পর্কে — মেহেদীর ছবিঘর', 'মেহেদীর ছবিঘর সম্পর্কে: রংপুরের এক ছোট ব্যবসায়ীর পছন্দের ছবির সংগ্রহ।') + GALLERY_HEADER('about') + `<div class="wrap"><div class="about">
 <h1>ছবিঘর সম্পর্কে</h1>
 <p>আমি মেহেদী হাসান — রংপুরের একজন ছোট ব্যবসায়ী। ব্যবসার পাশাপাশি প্রকৃতির ছবি দেখতে ও সংগ্রহ করতে ভালোবাসি। এই ছবিঘরে আমার পছন্দের ছবিগুলো সাজানো আছে: পাহাড়ের ভোর, বনের পথ, সমুদ্রের ঢেউ আর সোনালি মাঠ।</p>
-<p>ছবিগুলো Unsplash থেকে নেওয়া — যারা ছবিগুলো তুলেছেন, তাঁদের প্রতি কৃতজ্ঞতা। ছবিতে চাপ দিলে বড় করে দেখা যায়; কীবোর্ডের তীর চিহ্নে আগের-পরের ছবি ঘোরা যায়, Esc চাপলে বন্ধ হয়।</p>
+<p>ছবিগুলো Unsplash থেকে নেওয়া — যারা ছবিগুলো তুলেছেন, তাঁদের প্রতি কৃতজ্ঞতা। গ্যালারি পাতায় ছবিতে চাপ দিলে বড় করে দেখা যায়; কীবোর্ডের তীর চিহ্নে আগের-পরের ছবি ঘোরা যায়, Esc চাপলে বন্ধ হয়।</p>
 <p>আলো বা অন্ধকার — যেভাবে পড়তে ভালো লাগে, ওপরে বোতাম চাপলেই থিম বদলে যাবে, আর পছন্দটা এই ডিভাইসে মনে থাকবে।</p>
 </div></div>
 ` + GALLERY_FOOTER;

@@ -250,7 +250,10 @@ const fetchStub = (url: string | URL): Promise<Response> => {
   const file = path.join(sessionDir, rel);
   if (rel !== u.pathname && fs.existsSync(file) && fs.statSync(file).isFile()) {
     const buf = fs.readFileSync(file);
-    const ct = rel.endsWith('.html') ? 'text/html' : rel.endsWith('.js') ? 'text/javascript' : rel.endsWith('.css') ? 'text/css' : rel.endsWith('.jpg') ? 'image/jpeg' : 'text/plain';
+    // R4 L5: the deployer links the icon relatively (./icon.svg), so
+    // the session copy is fetched — serve it with its real MIME type
+    // like the real static server does, not text/plain.
+    const ct = rel.endsWith('.html') ? 'text/html' : rel.endsWith('.js') ? 'text/javascript' : rel.endsWith('.css') ? 'text/css' : rel.endsWith('.jpg') ? 'image/jpeg' : rel.endsWith('.svg') ? 'image/svg+xml' : rel.endsWith('.png') ? 'image/png' : 'text/plain';
     return Promise.resolve(new Response(buf, { status: 200, headers: { 'content-type': ct, 'content-length': String(buf.length) } }));
   }
   return Promise.resolve(new Response('Not found', { status: 404 }));
@@ -278,7 +281,10 @@ try {
   assert.deepEqual(goodRes.a11yIssues, [], 'good index has no a11y issues');
   assert.deepEqual(goodRes.perfIssues, [], 'good index has no perf issues');
   assert.ok(goodRes.perfNumbers.totalBytes > goodRes.perfNumbers.htmlBytes, 'totalBytes includes local gallery.js + gallery.css');
-  assert.equal(goodRes.perfNumbers.imageBytes, 80, 'the only local image is the 80-byte site icon stub — remote Unsplash images do not count');
+  // R4 L5: the only local image is the session's own icon.svg (the
+  // deployer links it relatively now) — remote Unsplash images do not
+  // count. Its size is read from the deployed copy, not hardcoded.
+  assert.equal(goodRes.perfNumbers.imageBytes, fs.readFileSync(path.join(sessionDir, 'icon.svg')).length, 'the only local image is the session icon.svg — remote Unsplash images do not count');
   assert.equal(goodRes.perfNumbers.renderBlockingScripts, 0, 'no render-blocking scripts on the good gallery');
   assert.ok(Array.isArray(goodRes.pages) && goodRes.pages.length === 2, `2 sibling pages verified (gallery + about; index is the top-level result), got ${String(goodRes.pages.length)}`);
   for (const p of goodRes.pages) {
