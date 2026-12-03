@@ -6,7 +6,9 @@
 //     Architect + Executor, each through the turn model's llmInvoker —
 //     Hydrogen on coding turns).
 //  2. That one call goes to the CHEAP chain (cheapChain() head — never
-//     Hydrogen) with the output cap applied (max_tokens = 600).
+//     Hydrogen) with the output cap applied (max_tokens = 900,
+//     OMO_PLAN_MAX_TOKENS in geminiService.ts — was 600, raised
+//     deliberately; R3 L4 updated this pin).
 //  3. The single plan is split into the Architect spec and the Executor
 //     file-operations list; the result keeps its 3 phases + consensus shape.
 //  4. The old paths are dead: execCtx.llmInvoker is never called, and no
@@ -87,7 +89,7 @@ const result = await runOmoCoordinate(
 assert.strictEqual(requests.length, 1, `exactly ONE planner sub-call expected, got ${String(requests.length)}`);
 assert.strictEqual(requests[0].model, chain[0], `planner call must use the cheap chain head (${chain[0]}), got ${requests[0].model}`);
 assert.ok(!/hydrogen/i.test(requests[0].model), `planner call model must not be Hydrogen, got ${requests[0].model}`);
-assert.strictEqual(requests[0].max_tokens, 600, `planner call must carry the output cap max_tokens=600, got ${String(requests[0].max_tokens)}`);
+assert.strictEqual(requests[0].max_tokens, 900, `planner call must carry the output cap max_tokens=900 (OMO_PLAN_MAX_TOKENS), got ${String(requests[0].max_tokens)}`);
 console.log(`1. Exactly one planner sub-call (was two) — OK`);
 console.log(`2. Model=${requests[0].model} (cheap chain head, not Hydrogen), max_tokens=${String(requests[0].max_tokens)} (cap) — OK`);
 assert.strictEqual(llmInvokerCalls.length, 0, 'execCtx.llmInvoker must never be called');

@@ -297,14 +297,18 @@ try {
       `expected 2 requests / live after reload, got ${JSON.stringify(s && { totalRequests: s.totalRequests, usesToday: s.usesToday, status: s.status })}`);
   });
 
-  // 10. 401 -> status 'limited' with a 24 h park
+  // 10. 401 -> status 'disabled' PERMANENTLY (A20 M91, deliberate:
+  // recordKeyFailure used to park 24 h as 'limited' and revive the
+  // dead key; the way back is enableKey() / a successful testApiKey
+  // via reenableIfDisabled, never a later turn success). The 24 h
+  // park value is still recorded as cooldownUntil (INVALID_KEY_PARK_MS).
   const t401Before = Date.now();
   await ksFailure('gemini', KS_401, { status: 401 });
   const s401 = await getKeyState('gemini', KS_401);
   const usable401 = await isKeyUsable('gemini', KS_401);
-  ok("keyState: 401 parks 24 h as 'limited' with the invalid-key label", () => {
+  ok("keyState: 401 disables permanently with the invalid-key label (A20 M91)", () => {
     assert.ok(s401);
-    assert.equal(s401.status, 'limited');
+    assert.equal(s401.status, 'disabled');
     assert.equal(s401.lastError, 'Invalid API key — check the key');
     assert.ok(s401.cooldownUntil >= t401Before + 24 * 3600 * 1000 - 5000, `cooldownUntil ${String(s401.cooldownUntil)} too early`);
     assert.ok(s401.cooldownUntil <= Date.now() + 24 * 3600 * 1000 + 5000, `cooldownUntil ${String(s401.cooldownUntil)} too late`);

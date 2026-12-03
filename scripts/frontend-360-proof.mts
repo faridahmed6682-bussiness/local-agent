@@ -29,7 +29,7 @@
 // refresh may touch provider catalog endpoints with those fake keys and
 // fails/degrades inside its bounded 25s race. No message is sent.
 import assert from 'node:assert';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { mkdtemp, mkdir, symlink, access, writeFile } from 'node:fs/promises';
 import { tmpdir, homedir } from 'node:os';
 import path from 'node:path';
@@ -41,6 +41,24 @@ const TEST_TOKEN = 'test-frontend-360-token';
 const PORT: number = 3459;
 const BASE = `http://localhost:${String(PORT)}`;
 const SHOT_DIR = '/tmp/frontend-360';
+
+// R3 L7: the production server only mounts the app when dist/index.html
+// exists (server.ts serves the frontend only then), so running this
+// proof without a build times out on the app mount with zero page
+// errors — an environment gap, not a frontend bug. Build first when
+// dist is missing; fail fast with a clear precondition error if the
+// build still leaves no dist (never report the mount timeout as a bug).
+const distIndex = path.join(WORKTREE, 'dist', 'index.html');
+if (!(await access(distIndex).then(() => true).catch(() => false))) {
+  console.log('[360] dist/index.html missing — running `npm run build` first (R3 L7)');
+  const built = spawnSync('npm', ['run', 'build'], { cwd: WORKTREE, stdio: 'inherit' });
+  if (built.status !== 0) {
+    throw new Error('[360] PRECONDITION FAILED: `npm run build` failed, so dist/index.html is missing and the app cannot mount — build the frontend, then re-run this proof.');
+  }
+  if (!(await access(distIndex).then(() => true).catch(() => false))) {
+    throw new Error('[360] PRECONDITION FAILED: dist/index.html is still missing after a successful build — the app cannot mount; fix the build, then re-run this proof.');
+  }
+}
 
 process.env.GEMINI_API_KEYS = 'AIzaFAKEKEYONE';
 process.env.GROQ_API_KEYS = 'gsk_FAKEGROQONE';

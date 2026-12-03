@@ -29,7 +29,7 @@ const APP = await fs.readFile(path.join(ROOT, 'src/App.tsx'), 'utf-8');
 // --- 1. Component source checks -------------------------------------------
 // Read-only view is still the default: <pre> present, edit mode off initially.
 assert.ok(COMPONENT.includes("useState(false)"), 'edit mode defaults off');
-assert.ok(COMPONENT.includes('<pre className="flex-1 whitespace-pre-wrap'), 'read-only <pre> still present');
+assert.ok(COMPONENT.includes('<pre className="p-3 overflow-x-auto text-xs font-mono text-emerald-300 leading-relaxed">'), 'read-only <pre> still present');
 // Edit toggle + textarea editor + Save button.
 assert.ok(COMPONENT.includes('handleStartEditingArtifact'), 'Edit toggle handler present');
 assert.ok(COMPONENT.includes('<textarea'), 'textarea editor present');
@@ -38,9 +38,12 @@ assert.ok(COMPONENT.includes("'/api/tools/file-write'"), 'Save calls existing /a
 // Preview refresh: previewKey bump + parent sync callback.
 assert.ok(COMPONENT.includes('setPreviewKey((k) => k + 1)'), 'Save bumps previewKey');
 assert.ok(COMPONENT.includes('onArtifactSaved?.(selectedArtifact, editedArtifactContent)'), 'Save notifies parent');
-// Save status shown to the user.
-assert.ok(COMPONENT.includes('Saved — preview refreshed'), 'saved status shown');
-assert.ok(COMPONENT.includes('Save failed'), 'error status shown');
+// Save status shown to the user — now via the artifactSaveStatus state
+// ('saved'/'error', passed to the artifact panel) rather than the old
+// literal 'Saved — preview refreshed' string (R3 L6: same refactor as
+// the <pre> pin above; the save flow itself is unchanged).
+assert.ok(COMPONENT.includes("setArtifactSaveStatus('saved')"), 'saved status shown');
+assert.ok(COMPONENT.includes("setArtifactSaveStatus('error')"), 'error status shown');
 // No provider/model call anywhere in the save path: the component's only
 // fetch calls in the artifact flow are file-read / file-write.
 const artifactFetches = [...COMPONENT.matchAll(/fetch\('([^']+)'/g)].map((m) => m[1]);

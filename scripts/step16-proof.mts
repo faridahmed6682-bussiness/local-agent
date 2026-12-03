@@ -74,8 +74,11 @@ ok('(a) fetchGeminiModels returns all 31 generateContent models (no slice)', () 
 });
 
 const live = await fetchLiveProviderModels('gemini', 'AIzaFAKEKEYONE');
-ok('(a) fetchLiveProviderModels returns all 31 stubbed models (no slice)', () => {
-  assert.equal(live.length, 31, `expected 31, got ${String(live.length)}`);
+ok('(a) fetchLiveProviderModels returns all 30 stubbed models (argon excluded at ingestion)', () => {
+  // 30 = 32 stubbed − 1.5 (generation filter) − argon (isModelExcluded
+  // at ingestion); the proof's own refreshCatalog block below asserts
+  // the same 30. R3 L5: the old 31 pin contradicted that block.
+  assert.equal(live.length, 30, `expected 30, got ${String(live.length)}`);
   assert.ok(live.some((m) => m.id === 'gemini-test-30'), 'position 30 must survive');
 });
 

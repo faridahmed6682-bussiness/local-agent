@@ -29,7 +29,11 @@ import { logBuildTokenBreakdown } from './buildTokenBreakdown.ts';
 export type CostTier = 0 | 1 | 2;
 
 const CHEAP_MODEL_RE =
-  /flash-lite|auto:fast|gpt-oss-20b|lfm-3|ling-3\.2-flash|ernie.*flash|nemotron-3\.5-lightning|gemma-4-26b/i;
+  /flash-lite|auto:fast|gpt-oss-20b|lfm-3|ernie.*flash|nemotron-3\.5-lightning|gemma-4-26b/i;
+// R3 L2: the `ling-3\.2-flash` alternative was dropped — no chain, seed,
+// catalog, config, or curated list anywhere in the repo produces that
+// id, and the live OpenRouter catalog has no such id (closest are the
+// paid inclusionai/ling-3.2-air and ling-3.1-flash).
 
 /** Cost tier of a model: 0 = no model (direct / Tier 0), 1 = cheap loop
  * model (Tier 1), 2 = quality model — Hydrogen / planning / coding (Tier 2/3). */

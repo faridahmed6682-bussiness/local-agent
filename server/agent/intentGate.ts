@@ -105,8 +105,15 @@ const OWN_CODE_RE = /\b(this|my|that|the)\s+(code|file|script|function|component
 // imperative forms, so a match there still means work). A bare topic
 // noun ("what a copy is", "the difference between copy and move",
 // "what does copy mean") returns casual.
+// R3 M2: the work object need not sit next to the verb — "write a
+// React component", "build a beautiful website", "write a simple
+// function" all name a real work object behind 1–2 adjectives, so up
+// to 2 modifier words may intervene between the article and the
+// object. "homepage" joins the object list ("update the homepage").
+// The object must still be a work object, so a bare topic noun
+// ("explain what a copy is") stays casual.
 const EXPLAIN_WORK_OBJECT_RE =
-  /\b(build|make|create|fix|repair|debug|deploy|publish|write|edit|change|update|add|remove|delete|generate|improve|refactor|move|rename|copy|convert|clone|import|export|push|install|upload|download|implement|modify|upgrade|compile)\b\s+(a\s+|an\s+|the\s+|my\s+|this\s+|that\s+|these\s+|those\s+)?(website|web\s*site|web\s*app|app|page|site|code|file|script|function|component|repo|project|feature|bug|shop|store|dashboard|landing|game|database|api|endpoint|button|form|layout|post|blog|image|folder|branch|package|library|server|domain|menu|section|header|footer|cart|checkout|theme|style|css|html|design|colour|color|text|content|it)s?\b/i;
+  /\b(build|make|create|fix|repair|debug|deploy|publish|write|edit|change|update|add|remove|delete|generate|improve|refactor|move|rename|copy|convert|clone|import|export|push|install|upload|download|implement|modify|upgrade|compile)\b\s+(a\s+|an\s+|the\s+|my\s+|this\s+|that\s+|these\s+|those\s+)?(?:\w+\s+){0,2}?(website|web\s*site|web\s*app|app|page|site|code|file|script|function|component|repo|project|feature|bug|shop|store|dashboard|landing|game|database|api|endpoint|button|form|layout|post|blog|image|folder|branch|package|library|server|domain|menu|section|header|footer|cart|checkout|theme|style|css|html|design|colour|color|text|content|homepage|it)s?\b/i;
 // R3 F-03: the work object need not sit next to the verb — "change the
 // colour of my site" names the object (colour) and the site only in a
 // trailing "of my site" tail, and "build it" uses a pronoun object.
@@ -214,6 +221,21 @@ const CURRENT_TIME_BN = new Set([
 ]);
 const CURRENT_TOPIC_EN_RE =
   /\b(breaking|news|weather|price|prices|score|scores|result|results|stock|stocks)\b/i;
+// R3 M1: a pure-definition shape — "explain what an update is",
+// "what is an update", "what does update mean". The time word in
+// such a question is the TOPIC noun, not a recency signal, so a bare
+// `update` must not fire isCurrentQuestion on it. The "what is"
+// shape excludes a following latest/current/newest ("what is the
+// latest update" is genuinely time-sensitive and still fires via the
+// `latest` time word, checked before this carve-out).
+const PURE_DEFINITION_RE =
+  /\b(explain|define)\b[^.?!]{0,60}?\b(is|are|mean|means|meaning|definition)\b/i;
+const WHAT_IS_DEFINITION_RE =
+  /\bwhat\s+(is|are)\s+(?!the\s+(latest|current|newest)\b)(a|an|the)?\s*\w+/i;
+const WHAT_DOES_MEAN_RE = /\bwhat\s+does\b[^.?!]{0,40}?\b(mean|means)\b/i;
+function isPureDefinitionQuestion(prompt: string): boolean {
+  return PURE_DEFINITION_RE.test(prompt) || WHAT_IS_DEFINITION_RE.test(prompt) || WHAT_DOES_MEAN_RE.test(prompt);
+}
 const CURRENT_TOPIC_BN = new Set(['খবর', 'দাম', 'আবহাওয়া', 'ফলাফল', 'স্কোর']);
 // Words that mark a topic question as a pure explanation, not a subject.
 const CURRENT_EXPLAIN_WORDS = new Set([
@@ -235,7 +257,19 @@ function bengaliTokens(text: string): string[] {
  */
 export function isCurrentQuestion(prompt: string): boolean {
   const bn = bengaliTokens(prompt);
-  if (CURRENT_TIME_EN_RE.test(prompt) || bn.some((t) => CURRENT_TIME_BN.has(t))) return true;
+  // R3 M1: bare `update`/`updates`/`updated` is also a topic noun.
+  // When it is the ONLY time word and the prompt is a pure-definition
+  // question ("explain what an update is"), it must not route to the
+  // agent loop — fall through to the topic-word check below, which
+  // returns false (no topic word names a subject). Any other time
+  // word (latest/today/…) fires first, so "what is the latest update"
+  // stays a task, as does a non-definition update question.
+  const hasOtherTimeWord = /\b(today|now|latest|current|tonight|tomorrow|yesterday|live|this week|this month)\b/i.test(prompt);
+  if (hasOtherTimeWord || bn.some((t) => CURRENT_TIME_BN.has(t))) return true;
+  if (CURRENT_TIME_EN_RE.test(prompt)) {
+    const onlyUpdate = /\b(update|updates|updated)\b/i.test(prompt);
+    if (!onlyUpdate || !isPureDefinitionQuestion(prompt)) return true;
+  }
   if (!CURRENT_TOPIC_EN_RE.test(prompt) && !bn.some((t) => CURRENT_TOPIC_BN.has(t))) return false;
   const topicWords = new Set([
     'breaking', 'news', 'weather', 'price', 'prices', 'score', 'scores',

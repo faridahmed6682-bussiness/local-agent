@@ -764,7 +764,9 @@ export async function readGeminiKeysFromStores(ownerKey?: string): Promise<strin
 // into a text chain (see isNonGenerativeModel). Free tier (user's own
 // AI Studio rate-limits table, his account, no billing, 2026-12-03):
 // 100 RPM / 30,000 TPM / 1,000 RPD for both embedding models.
-const CONFIGURED_FREE_MODELS: Array<{ id: string; providers: string[]; envVar: string }> = [
+// Exported so tests can pin the roster (test-r3-routing-fixes.ts),
+// like CURATED_PROVIDER_MODELS in apiOrchestrator.ts.
+export const CONFIGURED_FREE_MODELS: Array<{ id: string; providers: string[]; envVar: string }> = [
   { id: 'gemini-4-hydrogen', providers: ['gemini'], envVar: 'GEMINI_API_KEYS' },
   { id: 'gemini-3.8-flash', providers: ['gemini'], envVar: 'GEMINI_API_KEYS' },
   { id: 'gemini-3.6-flash', providers: ['gemini'], envVar: 'GEMINI_API_KEYS' },
@@ -777,10 +779,12 @@ const CONFIGURED_FREE_MODELS: Array<{ id: string; providers: string[]; envVar: s
   { id: 'openai/gpt-oss-120b', providers: ['groq'], envVar: 'GROQ_API_KEYS' },
   { id: 'openai/gpt-oss-20b', providers: ['groq'], envVar: 'GROQ_API_KEYS' },
   { id: 'qwen/qwen3.8-27b', providers: ['groq'], envVar: 'GROQ_API_KEYS' },
-  // F5 (R2): qwen3-32b is in the Groq picker + curated lists, so the
-  // catalog must know it too — otherwise the router's explicit-model
-  // liveness gate would demote a picker-offered Groq model.
-  { id: 'qwen/qwen3-32b', providers: ['groq'], envVar: 'GROQ_API_KEYS' },
+  // R3: qwen/qwen3-32b REMOVED — Groq shut it down 17 Jul 2026
+  // (replacement openai/gpt-oss-120b, already in the list above).
+  // It 404s on free/developer tiers, so it must not be seeded into
+  // any catalog, picker, or chain. (Was here per R2 F5; the id was
+  // already dead when R2 verified the picker against the repo's own
+  // record instead of Groq's live deprecation list.)
 ];
 
 async function seedConfiguredProviderModels(skipGemini = false): Promise<number> {
