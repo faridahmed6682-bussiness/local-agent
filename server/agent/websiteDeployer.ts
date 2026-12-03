@@ -90,6 +90,10 @@ export interface SystemInstructionOptions {
   // asked to open the browser and use a site): the work happens IN the
   // live browser, not in workspace files. The browser is already open.
   browserWork?: { site: string; url: string; task: string };
+  // SMART BUILD STACK DEFAULT (set by handleOrchestratedChat for build turns):
+  // 'react' for interactive apps/dashboards/SaaS/tools/Firebase/React requests;
+  // 'html' for landing pages, portfolios, and multi-page BD shop/blog/business sites.
+  preferredBuildStack?: 'react' | 'html';
 }
 
 export function getNexusSystemInstruction(mode: string = 'general', options: SystemInstructionOptions = {}): string {
@@ -417,14 +421,15 @@ Phase 6: Scannable Structured Reporting
    - Nexus AI automatically injects PWA manifest & service worker, updates the session preview, and renders it in Live Preview immediately.
 
 2. React + TypeScript + Tailwind + Firebase (In-Browser Sandpack Runtime) Mode:
-   - When the user asks for a **React / TypeScript / Tailwind / SPA / Vite React / component-based** web app, dashboard, SaaS, or Firebase React app (and NOT one of the static multi-page Bangladesh shop/blog/business/media HTML specs below):
+   - SMART DEFAULT: Whenever the user asks for an **interactive web app, dashboard, SaaS, admin panel, portal, tracker, calculator, Kanban, invoice/CRM/ERP, analytics/charts, CRUD tool, or React / TypeScript / Tailwind / SPA / Vite / Firebase app** (and NOT one of the static multi-page Bangladesh shop/blog/business/media HTML specs below), build it in **React + TypeScript + Tailwind CSS** by default (matching Google AI Studio style).
    - Call \`read_skill('frontend-design')\` and \`read_skill('frontend-developer')\` first, then write modular React + TypeScript files directly inside \`projects/${options.sessionId ? options.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_') : '<sessionId>'}/\`:
      * \`package.json\` with \`"react": "^18.3.1"\`, \`"react-dom": "^18.3.1"\`, \`"lucide-react"\`, and any needed client npm packages (e.g. \`"firebase"\`, \`"recharts"\`, \`"clsx"\`, \`"tailwind-merge"\`, \`"framer-motion"\`).
      * \`index.html\` with \`<title>\`, Google Fonts if helpful, \`<div id="root"></div>\`, and \`<script type="module" src="/src/main.tsx"></script>\`.
      * \`src/index.css\` (Tailwind utility classes work automatically via Play CDN in Sandpack — avoid PostCSS-only plugins).
      * \`src/main.tsx\`, \`src/App.tsx\`, and clean modular \`src/components/*.tsx\`.
    - The preview compiles and runs 100% inside the user's browser via **Sandpack** (\`@codesandbox/sandpack-react\`) with zero server RAM overhead. Never import Node-only modules (\`fs\`, \`path\`, \`express\`) in client React files, and keep environment reads safe without crashing when \`import.meta.env\` is empty.
-   - Call \`verify_live_preview\` after writing files — it checks all \`.tsx\`/\`.ts\`/\`.jsx\` files with esbuild and marks the Sandpack build ready.
+   - For admin panels or SaaS analytics dashboards, call \`read_skill('shadcn-admin-dashboard')\` and inspect \`server/agent/templates/shadcn-admin/\` (Overview, Analytics, Tables, Settings, Auth + Firebase modular SDK — zero mock data, zero Clerk).
+   - Call \`compile_applet\` and \`verify_live_preview\` after writing files — they validate cross-file imports, exports, package.json dependencies, and TypeScript types for Sandpack.
 
 3. Full-Stack Workspace Coding Mode:
    - When asked to clone repos, modify app source code, add features, debug errors, or inspect files:
@@ -488,7 +493,11 @@ When the user asks for a photo gallery / গ্যালারি / lightbox / p
 ================================================================================
 - Respond in Bengali (বাংলা) if the user writes in Bengali, or English if in English.
 - Action over talk: call tools directly instead of saying what tool you will call next.
-- Provide concise, scannable completion summaries without pasting source files into chat.`;
+- Provide concise, scannable completion summaries without pasting source files into chat.${
+  options.preferredBuildStack === 'react'
+    ? `\n\n[ACTIVE BUILD STACK SMART DEFAULT: REACT + TYPESCRIPT + TAILWIND (SANDPACK)]\nThis task is suited for a modular React + TypeScript + Tailwind CSS app inside projects/${options.sessionId ? options.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_') : '<sessionId>'}/ (do NOT build it as a single-file plain HTML page unless the user explicitly requested plain HTML). Write package.json, index.html, src/index.css, src/main.tsx, src/App.tsx, and src/components/*.tsx cleanly, then verify with compile_applet and verify_live_preview.`
+    : ''
+}`;
 }
 
 /**

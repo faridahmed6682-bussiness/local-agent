@@ -3,11 +3,11 @@ import { fetchAllowlisted } from './ssrfFetch.ts';
 import fs from "fs/promises";
 import path from "path";
 import { serverTools, executeServerTool, isRecord, strField, listSessionHtmlFiles, CORE_TOOL_NAMES, filterCoreTools, type ToolExecutionContext } from "./geminiService.ts";
-import { matchSkillsForPrompt } from "./skillsRegistry.ts";
+import { matchSkillsForPrompt, getSkillByName } from "./skillsRegistry.ts";
 import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage, type SystemInstructionOptions } from "./websiteDeployer.ts";
 import { routeTurnModel, turnReasoningEffort, classifyTask, modeTurnTask, pickPlanningEffort, planningChain, cheapChain, chatOnce, chatChain, firstCheapOpenRouterFreeModel, type PlanningEffort } from "./llmClient.ts";
 import { getRouterApiKey, isRouterKeyVisibleTo, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE } from "../router/keys.ts";
-import { decideIntent, getCasualSystem, TASK_VERBS, isMidTaskConfirmation } from "./intentGate.ts";
+import { decideIntent, getCasualSystem, TASK_VERBS, isMidTaskConfirmation, detectPreferredBuildStack, type BuildStack } from "./intentGate.ts";
 import { loadPerChatMemory, buildPerChatMemoryBlock, recordChatTurn } from "./perChatMemory.ts";
 import { buildBasePrompt, loadPersona } from "./persona.ts";
 import { matchDirectCommand, resolveBrowserWork, getCachedToolResult, setCachedToolResult, applyDirectEdit } from "./directTools.ts";
@@ -20,7 +20,7 @@ import { readLessons, recordLesson } from "./lessons.ts";
 import { newTurnUsage, addLlmStep, addToolCall, usageTotals, recordTurnUsage, costTierOfModel, estimateTokens, toolsSchemaTokensEstimate, sessionUsageSummary, type TurnUsage } from "./usage.ts";
 import { parseSseUsageChunk } from "../router/index.ts";
 import { tryRunParallelBuild, clearParallelBuildForSession, sessionFileTarget, type CoderEngine } from "./parallelBuild.ts";
-import { persistPlanFiles, readPersistedPlan } from "./planFile.ts";
+import { persistPlanFiles, readPersistedPlan, syncPlanTasksProgress } from "./planFile.ts";
 // R1 C1/H1/M1: tool-failure escalation (OpenRouter :free, never Hydrogen),
 // verify-gated escalation decisions, and Qwen-style loop discipline
 // (duplicate-call answers + stuck-loop detection). All three modules are
@@ -37,6 +37,8 @@ import {
 } from "./agentLoop.ts";
 import { describeImage, describeLiveView, visualQACheck, asksAboutImage } from "./vision.ts";
 import { getLiveFrame, getScreenshot } from "./browserWorker.ts";
+import { runPostBuildGates } from "./verifyGates.ts";
+import { runAxeAccessibilityScan, formatAxeViolationFindings } from "./axeScan.ts";
 import { checkBrowserTaskBudget, formatBrowserTaskBudgetSpent, browserTaskProgressText, newBrowserTaskBudget, BROWSER_TASK_MAX_ROUNDS, BROWSER_TASK_LIVE_VIEW_MAX } from "./browserTaskBudget.ts";
 import { CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import {
@@ -3070,18 +3072,7 @@ export async function collectSessionWorkspaceNotes(
   const sessionDir = sessionId
     ? `projects/${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
     : 'projects';
-  const target = `${sessionDir}/index.html`;
   const notes: string[] = [];
-  const abs = path.resolve(baseDir, target);
-  try {
-    const stat = await fs.stat(abs);
-    if (stat.isFile() && stat.size > 40) {
-      const head = await fs.readFile(abs, 'utf-8').then((c) => c.slice(0, 600)).catch(() => '');
-      const titleMatch = head.match(/<title>([^<]+)<\/title>/i);
-      notes.push(`- ${target} exists (${String(stat.size)} bytes${titleMatch ? `, title: "${titleMatch[1].trim()}"` : ''})`);
-      return notes;
-    }
-  } catch { /* file missing — check React Sandpack entry below */ }
 
   if (sessionId) {
     for (const candidate of ['src/App.tsx', 'App.tsx', 'src/App.jsx', 'App.jsx']) {
@@ -3091,12 +3082,47 @@ export async function collectSessionWorkspaceNotes(
         const st = await fs.stat(cAbs);
         if (st.isFile() && st.size > 20) {
           notes.push(`- ${rel} exists (${String(st.size)} bytes, React Sandpack project)`);
-          break;
+          return notes;
         }
       } catch { /* try next candidate */ }
     }
   }
+
+  const target = `${sessionDir}/index.html`;
+  const abs = path.resolve(baseDir, target);
+  try {
+    const stat = await fs.stat(abs);
+    if (stat.isFile() && stat.size > 40) {
+      const head = await fs.readFile(abs, 'utf-8').then((c) => c.slice(0, 600)).catch(() => '');
+      const titleMatch = head.match(/<title>([^<]+)<\/title>/i);
+      notes.push(`- ${target} exists (${String(stat.size)} bytes${titleMatch ? `, title: "${titleMatch[1].trim()}"` : ''})`);
+      return notes;
+    }
+  } catch { /* file missing */ }
   return notes;
+}
+
+export async function detectSessionDiskBuildStack(
+  sessionId: string | undefined,
+  baseDir: string = process.cwd(),
+): Promise<BuildStack | null> {
+  if (!sessionId) return null;
+  const sessionDir = path.resolve(baseDir, 'projects', sessionId.replace(/[^a-zA-Z0-9_-]/g, '_'));
+  for (const candidate of ['src/App.tsx', 'App.tsx', 'src/App.jsx', 'App.jsx']) {
+    try {
+      const st = await fs.stat(path.join(sessionDir, candidate));
+      if (st.isFile() && st.size > 20) return 'react';
+    } catch { /* next */ }
+  }
+  try {
+    const pkgRaw = await fs.readFile(path.join(sessionDir, 'package.json'), 'utf-8');
+    if (/"react"\s*:/.test(pkgRaw)) return 'react';
+  } catch { /* no package.json */ }
+  try {
+    const htmlStat = await fs.stat(path.join(sessionDir, 'index.html'));
+    if (htmlStat.isFile() && htmlStat.size > 40) return 'html';
+  } catch { /* no index.html */ }
+  return null;
 }
 
 // STEP 15 (d): reference-website scrape cap — 6,000 chars of Jina Reader
@@ -3310,9 +3336,29 @@ export async function runVisualQA(
     if (!desktop) skippedReasons.push('desktop screenshot unavailable');
     if (!mobile) skippedReasons.push('mobile 360px screenshot unavailable');
     if (!desktop && !mobile) return skipped(skippedReasons);
+    execCtx.axeCaveatNote = undefined;
     const findings: string[] = [];
     if (desktop && !desktop.passed) findings.push(desktop.findings);
     if (mobile && !mobile.passed) findings.push(`Mobile 360px: ${mobile.findings}`);
+
+    // Item 6 (axe-core runtime scan): best-effort automated WCAG check via
+    // chunked browser-worker evaluate. Never skips visual QA when unavailable,
+    // triggers at most 1 bounded repair round for critical/serious violations,
+    // and attaches the ~57% WCAG coverage caveat via execCtx.axeCaveatNote.
+    const axe = await runAxeAccessibilityScan(publicUrl, execCtx);
+    if (axe.ran) {
+      execCtx.axeCaveatNote = axe.caveat;
+      if (axe.violations.length > 0) {
+        const axeFindings = formatAxeViolationFindings(axe.violations);
+        if (!execCtx.axeRepairTriggered) {
+          execCtx.axeRepairTriggered = true;
+          findings.push(...axeFindings, axe.caveat);
+        } else {
+          execCtx.axeCaveatNote = `Accessibility warning (after 1 repair round): ${axeFindings.slice(0, 4).join('; ')}. ${axe.caveat}`;
+        }
+      }
+    }
+
     if (findings.length === 0) {
       return { ran: true, passed: true, brief: '', skippedReasons };
     }
@@ -3392,12 +3438,13 @@ export async function verifyBuiltSite(
     // sub-page or a missing SEO pack is caught before delivery.
     // M38 (20-agent audit): count recursively — nested pages count as
     // pages too.
+    const sessionDirName = execCtx.sessionId
+      ? `projects/${execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
+      : 'projects';
+    const sessionDir = path.resolve(process.cwd(), sessionDirName);
     let multiPage = false;
     try {
-      const sessionDirName = execCtx.sessionId
-        ? `projects/${execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
-        : 'projects';
-      const htmlFiles = await listSessionHtmlFiles(path.resolve(process.cwd(), sessionDirName));
+      const htmlFiles = await listSessionHtmlFiles(sessionDir);
       multiPage = htmlFiles.length > 1;
     } catch { multiPage = false; }
     const result = await executeToolWithLiveEvents('verify_live_preview', { targetUrl, checkAssets: true, checkAllPages: multiPage }, sendEvent, execCtx);
@@ -3439,11 +3486,19 @@ export async function verifyBuiltSite(
       ? result.a11yNotes.filter((m): m is string => typeof m === 'string')
       : [];
     if (result.ok) {
+      const gates = await runPostBuildGates(sessionDir);
+      if (gates.repairFindings.length > 0) {
+        return {
+          ok: false,
+          brief: truncateFindingsAtBullet(gates.repairFindings.join('\n')),
+        };
+      }
       if (result.isSandpackReact === true) {
         const checkedFiles = numField(result, 'sandpackFilesChecked') ?? scriptsCheckedVal;
+        const sandpackAdvisory = gates.advisoryNotes.length > 0 ? ` Advisory — ${gates.advisoryNotes.join('; ')}` : '';
         return {
           ok: true,
-          brief: `React/TypeScript Sandpack project verified (${String(checkedFiles)} TSX/TS/JS files parsed cleanly with esbuild, ready for in-browser Sandpack runtime).`,
+          brief: `React/TypeScript Sandpack project verified (${String(checkedFiles)} TSX/TS/JS files parsed cleanly with esbuild, ready for in-browser Sandpack runtime).${sandpackAdvisory}`,
         };
       }
       // S4: deterministic checks passed — now LOOK at the page. Visual
@@ -3463,6 +3518,7 @@ export async function verifyBuiltSite(
         ...seoIssues.map((s) => `SEO: ${s}`),
         ...perfIssues.map((p) => `Performance: ${p}`),
         ...a11yNotes.map((n) => `Accessibility note: ${n}`),
+        ...gates.advisoryNotes,
       ];
       const advisoryNote = advisory.length > 0 ? ` Advisory — ${advisory.join('; ')}` : '';
       if (visual.ran && !visual.passed) {
@@ -3489,8 +3545,9 @@ export async function verifyBuiltSite(
       // H19: visual QA covers the above-fold viewports only — say so,
       // and name any pass that was skipped, instead of implying full
       // visual coverage.
+      const axeSuffix = execCtx.axeCaveatNote ? ` ${execCtx.axeCaveatNote}` : '';
       const visualNote = visual.ran
-        ? ` — visual QA passed (above-fold viewports only; below-fold content was not visually checked)${visualQaSkipped ? `; skipped: ${visualQaSkipped}` : ''}.`
+        ? ` — visual QA passed (above-fold viewports only; below-fold content was not visually checked)${visualQaSkipped ? `; skipped: ${visualQaSkipped}` : ''}.${axeSuffix}`
         : ` — ${visual.brief}`;
       return { ok: true, brief: `Preview OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes, ${String(scriptsCheckedVal)} inline scripts, ${String(assetsCheckedVal)} assets${pagesNote}${perfTotal !== null ? `, page weight ${String(perfTotal)} bytes (${String(perfImages ?? 0)} image bytes)` : ''}${unknownBytesNote})${visualNote}${advisoryNote}`, visualQaSkipped };
     }
@@ -3655,7 +3712,7 @@ export async function runReviewerPass(
       body: JSON.stringify({
         model,
         messages: [
-          { role: 'system', content: 'You are a senior code reviewer. Review the built website described below for completeness and quality. Reply with exactly "APPROVED" if it fully implements the request with no material issues. Otherwise reply with a short bullet list of concrete issues to fix (file + what is wrong). No praise, no filler.' },
+          { role: 'system', content: 'You are a senior code reviewer. Review the built website described below for completeness and quality. Reply with exactly "APPROVED" if it fully implements the request with no material issues. Otherwise reply with a terse bullet list of concrete issues (file + defect only). No praise, no filler, and never cut validation, auth, or escaping to save tokens.' },
           { role: 'user', content: reviewBrief },
         ],
         max_tokens: 700,
@@ -3707,7 +3764,7 @@ export async function runGeminiReviewerPass(
       model,
       contents: reviewBrief,
       config: {
-        systemInstruction: 'You are a senior code reviewer. Review the built website described below for completeness and quality. Reply with exactly "APPROVED" if it fully implements the request with no material issues. Otherwise reply with a short bullet list of concrete issues to fix (file + what is wrong). No praise, no filler.',
+        systemInstruction: 'You are a senior code reviewer. Review the built website described below for completeness and quality. Reply with exactly "APPROVED" if it fully implements the request with no material issues. Otherwise reply with a terse bullet list of concrete issues (file + defect only). No praise, no filler, and never cut validation, auth, or escaping to save tokens.',
         maxOutputTokens: 700,
       },
     });
@@ -4832,15 +4889,29 @@ The server will execute it immediately and send back the result so you can conti
       sendEvent({ type: 'agent_status', agent: 'coder', status: 'working' });
     }
 
+    const remainingPlanTasks =
+      !browserWorkMode && didMutateFiles && systemOptions.sessionId
+        ? await syncPlanTasksProgress(systemOptions.sessionId, mutatedFiles)
+        : [];
+    const needsRemainingPlanTasks =
+      !browserWorkMode &&
+      requiresImplementation &&
+      didMutateFiles &&
+      !verificationDone &&
+      remainingPlanTasks.length > 0 &&
+      continuationNudges === 0 &&
+      round < maxRounds - 2;
+
     // Auto-continuation guard: if model stopped after only planning/setup or narrated next tool calls without writing files yet
     // Browser-work turns never write files, so the file-write nudge must
     // not fire — a stalled browser turn is nudged back to the browser.
     const shouldNudge =
-      continuationNudges < 2 &&
-      (browserWorkMode
-        ? looksLikeUnfinishedNarration(roundText)
-        : ((requiresImplementation && !didMutateFiles && (calledAnyTool || looksLikeUnfinishedNarration(roundText))) ||
-          looksLikeUnfinishedNarration(roundText)));
+      needsRemainingPlanTasks ||
+      (continuationNudges < 2 &&
+        (browserWorkMode
+          ? looksLikeUnfinishedNarration(roundText)
+          : ((requiresImplementation && !didMutateFiles && (calledAnyTool || looksLikeUnfinishedNarration(roundText))) ||
+            looksLikeUnfinishedNarration(roundText))));
 
     // R2 F-02: a nudge on the FINAL round is pointless — the loop exits
     // right after it, so the pushed nudge is never answered and the
@@ -4855,11 +4926,13 @@ The server will execute it immediately and send back the result so you can conti
       });
       openAiMessages.push({
         role: 'user',
-        content: browserWorkMode
-          ? `Do NOT stop or narrate what tool you will call next. Continue working in the live browser — use browser_click / browser_type / browser_press_key to do the next step there (or browse_vision to read the page). Do NOT write any files and do NOT call omo_coordinate.`
-          : toolsEnabled
-            ? `Do NOT stop or narrate what tool you will call next. Immediately execute the real tool calls now (inspect target file with view_file if needed, write/update features directly in files using write_to_file or replace_file_content, and verify with compile_applet / lint_applet). Never write code or tool_calls JSON in chat.`
-            : `Do NOT stop or narrate. Call the next tool immediately using <tool_call>{"name":"TOOL_NAME","arguments":{...}}</tool_call> to inspect/write the actual workspace files and add all requested features.`,
+        content: needsRemainingPlanTasks
+          ? `Some planned files in tasks.md are still missing (${remainingPlanTasks.slice(0, 6).join(', ')}). Write those remaining files NOW with write_to_file / replace_file_content, or update your entry files before verifying with compile_applet / lint_applet.`
+          : browserWorkMode
+            ? `Do NOT stop or narrate what tool you will call next. Continue working in the live browser — use browser_click / browser_type / browser_press_key to do the next step there (or browse_vision to read the page). Do NOT write any files and do NOT call omo_coordinate.`
+            : toolsEnabled
+              ? `Do NOT stop or narrate what tool you will call next. Immediately execute the real tool calls now (inspect target file with view_file if needed, write/update features directly in files using write_to_file or replace_file_content, and verify with compile_applet / lint_applet). Never write code or tool_calls JSON in chat.`
+              : `Do NOT stop or narrate. Call the next tool immediately using <tool_call>{"name":"TOOL_NAME","arguments":{...}}</tool_call> to inspect/write the actual workspace files and add all requested features.`,
       });
       continue;
     }
@@ -5017,6 +5090,14 @@ The server will execute it immediately and send back the result so you can conti
     // R1 H1: name a parked verify escalation in the delivered note, so
     // the turn does not silently claim a cheap repair was escalated.
     if (verifyEscalationParked !== '') committedText += `\n\n[Note: ${verifyEscalationParked}]`;
+  }
+
+  if (didMutateFiles && systemOptions.sessionId && !browserWorkMode && !isTurnCancelledFor(execCtx)) {
+    const finalRemainingTasks = await syncPlanTasksProgress(systemOptions.sessionId, mutatedFiles);
+    if (finalRemainingTasks.length > 0) {
+      sendEvent({ type: 'continuation_available', remainingTasks: finalRemainingTasks });
+      committedText += `\n\n[📋 Remaining tasks in tasks.md (${String(finalRemainingTasks.length)}): ${finalRemainingTasks.slice(0, 6).join(', ')} — Reply "Continue" / "পরের ধাপ করো" to finish them.]`;
+    }
   }
 
   // Enforced fallback (2026-12-02 live failure): a turn that wrote zero
@@ -5723,14 +5804,28 @@ export async function runGeminiAgentLoop(
       continue;
     }
 
+    const remainingPlanTasks =
+      !browserWorkMode && didMutateFiles && systemOptions.sessionId
+        ? await syncPlanTasksProgress(systemOptions.sessionId, mutatedFiles)
+        : [];
+    const needsRemainingPlanTasks =
+      !browserWorkMode &&
+      requiresImplementation &&
+      didMutateFiles &&
+      !verificationDone &&
+      remainingPlanTasks.length > 0 &&
+      continuationNudges === 0 &&
+      round < maxRounds - 2;
+
     // Browser-work turns never write files, so the file-write nudge must
     // not fire — a stalled browser turn is nudged back to the browser.
     const shouldNudge =
-      continuationNudges < 2 &&
-      (browserWorkMode
-        ? looksLikeUnfinishedNarration(roundText)
-        : ((requiresImplementation && !didMutateFiles && (calledAnyTool || looksLikeUnfinishedNarration(roundText))) ||
-          looksLikeUnfinishedNarration(roundText)));
+      needsRemainingPlanTasks ||
+      (continuationNudges < 2 &&
+        (browserWorkMode
+          ? looksLikeUnfinishedNarration(roundText)
+          : ((requiresImplementation && !didMutateFiles && (calledAnyTool || looksLikeUnfinishedNarration(roundText))) ||
+            looksLikeUnfinishedNarration(roundText))));
 
     // R2 F-02: a nudge on the FINAL round is pointless — the loop exits
     // right after it, so the pushed nudge is never answered and the
@@ -5738,9 +5833,11 @@ export async function runGeminiAgentLoop(
     // to the verify hook instead (mirrors the OpenAI loop).
     if (shouldNudge && round < maxRounds - 1) {
       continuationNudges++;
-      nextPayload = browserWorkMode
-        ? `Do NOT stop or narrate next steps. Continue working in the live browser — use browser_click / browser_type / browser_press_key to do the next step there (or browse_vision to read the page). Do NOT write any files and do NOT call omo_coordinate.`
-        : `Do NOT stop or narrate next steps. Call write_to_file or replace_file_content NOW to write/update the actual files with all requested features, then verify with compile_applet and lint_applet. Never write code or tool_calls JSON in chat.`;
+      nextPayload = needsRemainingPlanTasks
+        ? `Some planned files in tasks.md are still missing (${remainingPlanTasks.slice(0, 6).join(', ')}). Write those remaining files NOW with write_to_file / replace_file_content, or update your entry files before verifying with compile_applet / lint_applet.`
+        : browserWorkMode
+          ? `Do NOT stop or narrate next steps. Continue working in the live browser — use browser_click / browser_type / browser_press_key to do the next step there (or browse_vision to read the page). Do NOT write any files and do NOT call omo_coordinate.`
+          : `Do NOT stop or narrate next steps. Call write_to_file or replace_file_content NOW to write/update the actual files with all requested features, then verify with compile_applet and lint_applet. Never write code or tool_calls JSON in chat.`;
       continue;
     }
 
@@ -5873,6 +5970,14 @@ export async function runGeminiAgentLoop(
     // R1 H1: name a parked verify escalation in the delivered note, so
     // the turn does not silently claim a cheap repair was escalated.
     if (verifyEscalationParked !== '') committedText += `\n\n[Note: ${verifyEscalationParked}]`;
+  }
+
+  if (didMutateFiles && systemOptions.sessionId && !browserWorkMode && !isTurnCancelledFor(execCtx)) {
+    const finalRemainingTasks = await syncPlanTasksProgress(systemOptions.sessionId, mutatedFiles);
+    if (finalRemainingTasks.length > 0) {
+      sendEvent({ type: 'continuation_available', remainingTasks: finalRemainingTasks });
+      committedText += `\n\n[📋 Remaining tasks in tasks.md (${String(finalRemainingTasks.length)}): ${finalRemainingTasks.slice(0, 6).join(', ')} — Reply "Continue" / "পরের ধাপ করো" to finish them.]`;
+    }
   }
 
   // Enforced fallback (2026-12-02 live failure): a turn that wrote zero
@@ -6561,7 +6666,20 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   // fetching any skill by name at any time. Browser-work turns need no
   // Nexus build skills — the work happens in the browser, not the workspace.
   if (!browserWork) {
-    const matchedSkills = matchSkillsForPrompt(initialLastMessage, 3);
+    const diskStack = await detectSessionDiskBuildStack(sessionId);
+    const preferredBuildStack = diskStack ?? (isBuildTurn ? detectPreferredBuildStack(initialLastMessage) : undefined);
+    if (preferredBuildStack) {
+      systemOptions.preferredBuildStack = preferredBuildStack;
+    }
+
+    const isBuildOrFixTurn = isBuildTurn || /\b(fix|debug|repair|diagnose|error|bug|failing|broken|test|tdd)\b|ফিক্স|ডিবাগ|ঠিক/i.test(initialLastMessage);
+    const matchedSkills = matchSkillsForPrompt(initialLastMessage, 3, { isBuildOrFix: isBuildOrFixTurn });
+    if (preferredBuildStack === 'react' && !matchedSkills.some((s) => s.name === 'frontend-developer')) {
+      const feDevSkill = getSkillByName('frontend-developer');
+      if (feDevSkill) {
+        matchedSkills.push(feDevSkill);
+      }
+    }
     if (matchedSkills.length > 0) {
       systemOptions.matchedSkills = matchedSkills
         .map(s => `### ${s.name}\n${s.instructions}`)

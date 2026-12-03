@@ -299,3 +299,103 @@ export async function persistPlanFiles(
     return null;
   }
 }
+
+function normalizeTaskEntry(raw: string, safeSession: string): string {
+  const cleaned = raw.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+  const sessionPrefix = `projects/${safeSession}/`;
+  if (cleaned.startsWith(sessionPrefix)) return cleaned.slice(sessionPrefix.length);
+  if (cleaned.startsWith('projects/')) return cleaned.slice('projects/'.length);
+  return cleaned;
+}
+
+/**
+ * Tick off completed `- [ ] <file>` items in `projects/<session>/tasks.md`
+ * whenever those files were mutated or exist on disk, returning the remaining
+ * unchecked planned tasks. Never throws.
+ */
+export async function syncPlanTasksProgress(
+  sessionId: string | undefined | null,
+  mutatedFiles: Iterable<string> = [],
+): Promise<string[]> {
+  const safe = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (!safe) return [];
+  const dir = path.resolve(process.cwd(), 'projects', safe);
+  const tasksPath = path.join(dir, 'tasks.md');
+  let content = '';
+  try {
+    content = await fs.readFile(tasksPath, 'utf-8');
+  } catch {
+    return [];
+  }
+  if (!content.trim()) return [];
+
+  const doneSet = new Set<string>();
+  for (const f of mutatedFiles) {
+    if (typeof f !== 'string' || !f.trim()) continue;
+    doneSet.add(normalizeTaskEntry(f, safe));
+  }
+
+  const lines = content.split('\n');
+  let changed = false;
+  const remaining: string[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^(\s*-\s*)\[\s\]\s+(.+?)\s*$/);
+    if (!m) continue;
+    const rawEntry = m[2];
+    if (rawEntry === '(no files named in the plan)') continue;
+    const normEntry = normalizeTaskEntry(rawEntry, safe);
+    let completed = doneSet.has(normEntry);
+    if (!completed && normEntry) {
+      try {
+        const st = await fs.stat(path.resolve(dir, normEntry));
+        if (st.isFile()) completed = true;
+      } catch {
+        // Not written on disk yet
+      }
+    }
+    if (completed) {
+      lines[i] = `${m[1]}[x] ${rawEntry}`;
+      changed = true;
+    } else {
+      remaining.push(rawEntry);
+    }
+  }
+
+  if (changed) {
+    try {
+      await fs.writeFile(tasksPath, lines.join('\n'), 'utf-8');
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  return remaining;
+}
+
+/**
+ * Read currently unchecked `- [ ] ...` entries from `projects/<session>/tasks.md`.
+ * Never throws.
+ */
+export async function getRemainingPlanTasks(
+  sessionId: string | undefined | null,
+): Promise<string[]> {
+  const safe = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (!safe) return [];
+  try {
+    const tasksPath = path.resolve(process.cwd(), 'projects', safe, 'tasks.md');
+    const content = await fs.readFile(tasksPath, 'utf-8');
+    const remaining: string[] = [];
+    for (const line of content.split('\n')) {
+      const m = line.match(/^\s*-\s*\[\s\]\s+(.+?)\s*$/);
+      if (!m) continue;
+      const entry = m[1].trim();
+      if (entry && entry !== '(no files named in the plan)') {
+        remaining.push(entry);
+      }
+    }
+    return remaining;
+  } catch {
+    return [];
+  }
+}

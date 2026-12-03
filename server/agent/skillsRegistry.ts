@@ -1,6 +1,6 @@
 export interface SkillDefinition {
   name: string;
-  category: 'design' | 'migration' | 'backend' | 'ai' | 'realtime' | 'spatial' | 'workflow' | 'superpowers' | 'aitmpl' | 'voltagent' | 'anthropic' | 'aitmpl-agents' | 'agent-skills' | 'cal1888' | 'ok-skills' | 'code-review';
+  category: 'design' | 'migration' | 'backend' | 'ai' | 'realtime' | 'spatial' | 'workflow' | 'superpowers' | 'aitmpl' | 'voltagent' | 'anthropic' | 'aitmpl-agents' | 'agent-skills' | 'cal1888' | 'ok-skills' | 'code-review' | 'pocock' | 'nonhuman';
   description: string;
   triggers: string[];
   instructions: string;
@@ -7803,6 +7803,90 @@ Motion Brew (https://motion-brew.com) is a FREE library of 100 animated React co
 6. USE IT LIKE ANY COMPONENT: import it from ./components/<slug> (e.g. import { BlurText } from './components/blur-text.tsx') and render it with real content (the owner's real words, prices, names — never fake text). Keep the component's reduced-motion behaviour intact (it already shows content at once for reduced-motion users). 360px mobile-first, no horizontal overflow — the component's own classes already comply, do not wrap it in a fixed-width container.
 7. VERIFY: after writing, the normal verify pipeline runs (tsc + vite build + verify_live_preview) — fix any missing-dep or import error it reports, max 2 repair rounds, before finishing.`
   },
+  // --- Matt Pocock engineering skills (github.com/mattpocock/skills) ---
+  {
+    name: 'pocock-tdd',
+    category: 'pocock',
+    description: 'Test-driven development loop at pre-agreed seams using vertical slices and tracer bullets.',
+    triggers: ['tdd', 'test-driven development', 'red-green-refactor', 'unit tests', 'integration test', 'vertical slice', 'tracer bullet'],
+    instructions: `# Pocock TDD
+1. Work in vertical slices (red -> green -> repeat) through public seams, never implementation-coupled mocks or tautological assertions.
+2. Full verbatim text: server/agent/skills/pocock/tdd/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'pocock-diagnosing-bugs',
+    category: 'pocock',
+    description: 'Systematic bug diagnosis: trace backward from symptom to root cause, state invariants, never shotgun-debug.',
+    triggers: ['diagnose', 'diagnosing bugs', 'root cause', 'stack trace', 'debug failure', 'investigate bug', 'repro'],
+    instructions: `# Pocock Diagnosing Bugs
+1. Reproduce first, inspect the failing boundary cleanly, isolate root cause before patching, and verify the invariant.
+2. Full verbatim text: server/agent/skills/pocock/diagnosing-bugs/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'pocock-code-review',
+    category: 'pocock',
+    description: 'Structured code review checklist covering correctness, boundaries, type safety, tests, and maintainability.',
+    triggers: ['code review', 'review changes', 'pr review', 'audit diff'],
+    instructions: `# Pocock Code Review
+1. Review behavior at public interfaces, error paths, edge cases, and security boundaries before approving.
+2. Full verbatim text: server/agent/skills/pocock/code-review/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'pocock-implement',
+    category: 'pocock',
+    description: 'Implement a spec or ticket with TDD seams, typecheck cadence, single-test runs, and final code review.',
+    triggers: ['implement spec', 'implement feature', 'ticket'],
+    instructions: `# Pocock Implement
+1. Implement in vertical slices, verify typecheck and targeted tests after edits, and run code-review at completion.
+2. Full verbatim text: server/agent/skills/pocock/implement/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'pocock-improve-codebase-architecture',
+    category: 'pocock',
+    description: 'Identify shallow wrappers and refactor toward deep modules with small, stable interfaces.',
+    triggers: ['deep module', 'shallow wrapper', 'improve architecture', 'refactor module'],
+    instructions: `# Pocock Improve Codebase Architecture
+1. Replace fragmented shallow wrappers with cohesive deep modules behind clean, testable interfaces.
+2. Full verbatim text: server/agent/skills/pocock/improve-codebase-architecture/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'pocock-grill-with-docs',
+    category: 'pocock',
+    description: 'Audit an implementation plan or design spec thoroughly against docs before coding.',
+    triggers: ['grill docs', 'clarify spec', 'architecture questions'],
+    instructions: `# Pocock Grill With Docs
+1. Stress-test architectural assumptions against documentation and constraints before writing code.
+2. Full verbatim text: server/agent/skills/pocock/grill-with-docs/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'pocock-domain-modeling',
+    category: 'pocock',
+    description: 'Model domain entities, discriminated unions, invalid-state elimination, and ubiquitous language.',
+    triggers: ['domain model', 'domain modeling', 'ubiquitous language', 'state machine', 'bounded context'],
+    instructions: `# Pocock Domain Modeling
+1. Make illegal states unrepresentable with discriminated unions and strict boundary validation.
+2. Full verbatim text: server/agent/skills/pocock/domain-modeling/SKILL.md — read it with view_file before following this skill.`
+  },
+  // --- Agent-first token discipline skill (github.com/nagisanzenin/nonhuman) ---
+  {
+    name: 'nonhuman',
+    category: 'nonhuman',
+    description: 'Agent-first token-discipline coding mode: fewest tool calls and output tokens without sacrificing correctness or security.',
+    triggers: ['nonhuman', 'token discipline', 'minimal diff', 'fewer calls'],
+    instructions: `# Nonhuman Agent Discipline
+1. Batch independent searches/reads/edits, keep diffs minimal and complete, and never cut validation, auth, or escaping to save tokens.
+2. Full verbatim text: server/agent/skills/nonhuman/SKILL.md — read it with view_file before following this skill.`
+  },
+  // --- Clean shadcn-admin React + Tailwind + Firebase dashboard starter ---
+  {
+    name: 'shadcn-admin-dashboard',
+    category: 'design',
+    description: 'Clean React 19 + TypeScript + Tailwind v4 + Firebase modular Admin Dashboard starter (Overview, Analytics, Tables, Settings, Auth). Zero mock data, zero Clerk.',
+    triggers: ['admin panel', 'admin dashboard', 'analytics dashboard', 'saas admin', 'shadcn admin', 'shadcn-admin'],
+    instructions: `# Shadcn-Admin Clean Dashboard Starter
+1. Template files live at server/agent/templates/shadcn-admin/ (overview, analytics, tables, settings, auth + firebase.ts). Zero mock data, zero Clerk.
+2. Full verbatim text: server/agent/skills/shadcn-admin/SKILL.md — read it with view_file before following this skill.`
+  },
 ];
 
 // A20 (M57): dedupe each skill's triggers array at load — several
@@ -7916,10 +8000,24 @@ export function listAllSkillsSummary(): Array<{ name: string; category: string; 
  * best match first. The full instruction text of every skill is kept
  * intact in the registry — this only selects.
  */
-export function matchSkillsForPrompt(prompt: string, maxSkills: number = 3): SkillDefinition[] {
+/** Build/fix-only engineering skills: never auto-loaded on plain chat turns. */
+export const BUILD_FIX_ONLY_SKILLS = new Set<string>([
+  'pocock-tdd',
+  'pocock-diagnosing-bugs',
+]);
+
+export function matchSkillsForPrompt(
+  prompt: string,
+  maxSkills: number = 3,
+  options?: { isBuildOrFix?: boolean },
+): SkillDefinition[] {
   const text = (prompt || '').toLowerCase();
   if (!text.trim()) return [];
+  const allowBuildFixSkills = options?.isBuildOrFix === true;
   const scored = CODING_SKILLS_REGISTRY.map((skill) => {
+    if (BUILD_FIX_ONLY_SKILLS.has(skill.name) && !allowBuildFixSkills) {
+      return { skill, score: 0 };
+    }
     let score = 0;
     for (const trigger of skill.triggers) {
       const t = trigger.toLowerCase().trim();

@@ -569,13 +569,14 @@ const defaultCoderFn: CoderFn = (opts) =>
     timeoutMs: opts.timeoutMs,
   });
 
-const CODER_SYSTEM = [
+export const CODER_SYSTEM = [
   'You are a background Coder worker in a parallel multi-agent build. You NEVER talk to the user — the main agent does that.',
   'Write ONLY the files assigned to you below. Output each file exactly in this format, nothing else:',
   '--- FILE: <path> ---',
   '<complete file content>',
   '--- END FILE ---',
   'Rules: output ONLY the file blocks (no explanation, no markdown fences, no code in chat). Write complete, working files — never truncate or summarise. Follow the shared design in the architecture spec so your files match the other parts. Do not write any file outside your assigned list.',
+  'Token discipline (nonhuman): minimal correct diff, no narration, no filler, no unrequested comments/blank-line padding, and no re-printing unchanged code. Never cut validation, auth, or escaping to save tokens.',
   'If you cannot use that format, put each file in its own markdown code fence with the file path as the fence info string (```src/components/Navbar.tsx) — never mix formats in one reply.',
   '',
   // Aider SEARCH/REPLACE (diff-fenced — Aider's Gemini-family format):

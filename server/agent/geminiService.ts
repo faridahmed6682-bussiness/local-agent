@@ -10,6 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { deployHtmlFile } from "./websiteDeployer.ts";
 import { countExactOccurrences } from "./aiderEditFormat.ts";
 import { PROTECTED_FILES } from "./planFile.ts";
+import { checkProjectImportsAndTypes } from "./projectTypeCheck.ts";
 import { runAstGrepSearch, runAstGrepRewrite, renameSymbol, moveTsFile } from "./preciseEdit.ts";
 import { getSkillByName, suggestSkills, listAllSkillsSummary, CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import { nexusTools, executeNexusTool, NEXUS_TOOL_NAMES } from "./nexusTools.ts";
@@ -121,6 +122,12 @@ export interface ToolExecutionContext {
     status: 'running' | 'done' | 'error';
     durationSec?: number;
   }) => void;
+  /** Item 6 (axe-core): tracks whether runtime axe accessibility scan already
+   * triggered a bounded repair round in this turn (capped at max 1 round). */
+  axeRepairTriggered?: boolean;
+  /** Item 6 (axe-core): carries the WCAG ~57% coverage caveat (and any post-cap
+   * warning-only findings) into verifyBuiltSite's user-facing verdict. */
+  axeCaveatNote?: string;
 }
 
 const execPromise = promisify(exec);
@@ -4577,6 +4584,17 @@ async function verifySandpackReactProject(
     });
   }
 
+  // Cross-file import/export, dependency, and TypeScript semantic validation
+  // (catches missing relative modules, export mismatches, unlisted npm deps, and TS errors)
+  const crossFileCheck = await checkProjectImportsAndTypes(sessionDirAbs);
+  for (const issue of crossFileCheck.issues) {
+    const loc = issue.line ? `:${String(issue.line)}` : '';
+    jsSyntaxErrors.push({
+      url: `/${sessionDirRel}/${issue.file}${loc}`,
+      error: `[${issue.code}] ${issue.message}`,
+    });
+  }
+
   const ok = hasEntryOrApp && jsSyntaxErrors.length === 0 && placeholderMarkers.length === 0;
   return {
     ok,
@@ -5594,22 +5612,34 @@ export async function executeServerTool(
       }
 
       case 'compile_applet': {
-        // H41 (round-2): this used to run `npx tsc --noEmit` at the
-        // server's own repo root — it checked the site's code, never the
-        // user's project, and reported the site's result as the applet's.
-        // It now checks the current session's project dir (with the
-        // site's tsc binary, so no download), and says so honestly when
-        // there is no TypeScript there to compile.
+        // H41 (round-2): checks the current session's project dir. When the
+        // session workspace has no local node_modules (Sandpack React/TS apps),
+        // use the in-process cross-file import/export/type checker with workspace
+        // @types fallback instead of raw `tsc ...files` (which fails on JSX and
+        // ignores tsconfig.json).
         const projectDir = await sessionProjectDir(execCtx?.sessionId);
         if (!projectDir) return { success: false, message: 'No session project to compile — this turn has no session id or no project dir yet.' };
         let tsFiles: string[] = [];
         try { tsFiles = await listFilesWithExtension(projectDir, ['.ts', '.tsx']); } catch { /* fall through */ }
         if (tsFiles.length === 0) return { success: true, message: 'No TypeScript files in this session project — nothing to compile.', stdout: '' };
+        const hasLocalNodeModules = await fs.stat(path.join(projectDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
+        if (!hasLocalNodeModules) {
+          const checkRes = await checkProjectImportsAndTypes(projectDir);
+          if (checkRes.ok) {
+            return { success: true, message: `Build succeeded - verified ${String(checkRes.filesChecked)} files cleanly (imports, exports, dependencies, TypeScript)`, stdout: '' };
+          }
+          const output = checkRes.issues.map((i) => `${i.file}${i.line ? `:${String(i.line)}` : ''} [${i.code}] ${i.message}`).join('\n');
+          return {
+            success: false,
+            message: 'Build failed with TypeScript/import errors',
+            output,
+          };
+        }
         const tscBin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'node_modules', '.bin', 'tsc');
+        const hasTsConfig = await fs.stat(path.join(projectDir, 'tsconfig.json')).then((s) => s.isFile()).catch(() => false);
+        const tscArgs = hasTsConfig ? ['--noEmit', '-p', path.join(projectDir, 'tsconfig.json')] : ['--noEmit', ...tsFiles];
         try {
-          // argv array (no shell): the files are passed explicitly so tsc
-          // checks them even when the project has no tsconfig.json.
-          const { stdout } = await execFilePromise(tscBin, ['--noEmit', ...tsFiles], { cwd: projectDir, timeout: 30000, env: scrubbedChildEnv() });
+          const { stdout } = await execFilePromise(tscBin, tscArgs, { cwd: projectDir, timeout: 30000, env: scrubbedChildEnv() });
           return { success: true, message: "Build succeeded - the applet is compiled", stdout: stdout.trim() };
         } catch (compErr: unknown) {
           const stdout = compErr instanceof Error && 'stdout' in compErr && typeof compErr.stdout === 'string' ? compErr.stdout : '';
@@ -5624,26 +5654,31 @@ export async function executeServerTool(
       }
 
       case 'lint_applet': {
-        // R3 S01 C-2: this used to run `npm run lint` — the session
-        // project's OWN lint script from its package.json, as the server
-        // user, for any pairing's turn. package.json was writable by the
-        // pairing through write_to_file, so the executed command was
-        // attacker-controlled (proven live: a lint script writing a marker
-        // file executed). The HTTP lint-project route got the fixed
-        // `npx tsc --noEmit` in R2; the model path never mirrored it.
-        // lint_applet now runs the same fixed type-check as compile_applet
-        // (the repo's own tsc binary, --noEmit, over the session project's
-        // .ts/.tsx files) and never reads or executes the project's lint
-        // script at all. A project with no TypeScript reports honestly,
-        // like compile_applet.
+        // R3 S01 C-2: never reads or executes the session project's own lint script.
+        // Uses the same safe fixed type & cross-file import check as compile_applet.
         const lintDir = await sessionProjectDir(execCtx?.sessionId);
         if (!lintDir) return { success: false, message: 'No session project to lint — this turn has no session id or no project dir yet.' };
         let tsFiles: string[] = [];
         try { tsFiles = await listFilesWithExtension(lintDir, ['.ts', '.tsx']); } catch { /* fall through */ }
         if (tsFiles.length === 0) return { success: true, message: 'No TypeScript files in this session project — nothing to lint.', output: '' };
+        const hasLocalNodeModules = await fs.stat(path.join(lintDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
+        if (!hasLocalNodeModules) {
+          const checkRes = await checkProjectImportsAndTypes(lintDir);
+          if (checkRes.ok) {
+            return { success: true, message: `Linting completed successfully (verified ${String(checkRes.filesChecked)} files cleanly; the project's own lint script is never executed)`, output: '' };
+          }
+          const output = checkRes.issues.map((i) => `${i.file}${i.line ? `:${String(i.line)}` : ''} [${i.code}] ${i.message}`).join('\n');
+          return {
+            success: false,
+            message: 'Lint/type errors detected',
+            output,
+          };
+        }
         const tscBin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'node_modules', '.bin', 'tsc');
+        const hasTsConfig = await fs.stat(path.join(lintDir, 'tsconfig.json')).then((s) => s.isFile()).catch(() => false);
+        const tscArgs = hasTsConfig ? ['--noEmit', '-p', path.join(lintDir, 'tsconfig.json')] : ['--noEmit', ...tsFiles];
         try {
-          const { stdout } = await execFilePromise(tscBin, ['--noEmit', ...tsFiles], { cwd: lintDir, timeout: 30000, env: scrubbedChildEnv() });
+          const { stdout } = await execFilePromise(tscBin, tscArgs, { cwd: lintDir, timeout: 30000, env: scrubbedChildEnv() });
           return { success: true, message: 'Linting completed successfully (type-check via tsc --noEmit; the project\'s own lint script is never executed)', output: stdout.trim() };
         } catch (lintErr: unknown) {
           const stdout = lintErr instanceof Error && 'stdout' in lintErr && typeof lintErr.stdout === 'string' ? lintErr.stdout : '';

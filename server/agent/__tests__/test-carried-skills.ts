@@ -1,0 +1,130 @@
+import assert from 'node:assert';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
+process.env.GEMINI_API_KEYS = 'AIzaFAKEKEYONE';
+delete process.env.GROQ_API_KEYS;
+delete process.env.OPENROUTER_API_KEYS;
+delete process.env.OPENROUTER_API_KEY;
+process.env.FREE_LLM_API_ROUTING = 'off';
+
+const {
+  BUILD_FIX_ONLY_SKILLS,
+  CODING_SKILLS_REGISTRY,
+  getSkillByName,
+  matchSkillsForPrompt,
+} = await import('../skillsRegistry.ts');
+const { executeServerTool } = await import('../geminiService.ts');
+const { CODER_SYSTEM } = await import('../parallelBuild.ts');
+const { buildTokenBreakdown } = await import('../buildTokenBreakdown.ts');
+const { addLlmStep, newTurnUsage, usageTotals } = await import('../usage.ts');
+
+const failures: string[] = [];
+let total = 0;
+
+async function check(name: string, fn: () => Promise<void> | void): Promise<void> {
+  total++;
+  try {
+    await fn();
+    console.log(`  PASS ${name}`);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    failures.push(`${name}: ${msg}`);
+    console.log(`  FAIL ${name}: ${msg}`);
+  }
+}
+
+const POCOCK_SLUGS = [
+  'tdd',
+  'diagnosing-bugs',
+  'code-review',
+  'implement',
+  'improve-codebase-architecture',
+  'grill-with-docs',
+  'domain-modeling',
+] as const;
+
+await check('Item 1: all 7 pocock SKILL.md files exist and resolve via read_skill', async () => {
+  for (const slug of POCOCK_SLUGS) {
+    const skillName = `pocock-${slug}`;
+    const def = getSkillByName(skillName);
+    assert.ok(def, `Missing skill registry entry: ${skillName}`);
+    const out = (await executeServerTool('read_skill', { SkillName: skillName })) as Record<string, unknown>;
+    assert.strictEqual(out.error, undefined, `read_skill failed for ${skillName}`);
+    assert.strictEqual(out.fullTextIncluded, true, `Expected fullTextIncluded for ${skillName}`);
+    const fileOnDisk = await fs.readFile(path.resolve('server/agent/skills/pocock', slug, 'SKILL.md'), 'utf-8');
+    assert.ok(fileOnDisk.length > 50, `Empty SKILL.md for ${slug}`);
+  }
+});
+
+await check('Item 1: BUILD_FIX_ONLY_SKILLS gates pocock-tdd and pocock-diagnosing-bugs', () => {
+  assert.ok(BUILD_FIX_ONLY_SKILLS.has('pocock-tdd'));
+  assert.ok(BUILD_FIX_ONLY_SKILLS.has('pocock-diagnosing-bugs'));
+
+  const chatPrompt = 'explain tdd red-green-refactor and diagnosing bugs root cause';
+  const plainChatMatched = matchSkillsForPrompt(chatPrompt, 5, { isBuildOrFix: false }).map((s) => s.name);
+  assert.ok(!plainChatMatched.includes('pocock-tdd'), 'pocock-tdd must NOT auto-load on plain chat');
+  assert.ok(!plainChatMatched.includes('pocock-diagnosing-bugs'), 'pocock-diagnosing-bugs must NOT auto-load on plain chat');
+
+  const defaultMatched = matchSkillsForPrompt(chatPrompt, 5).map((s) => s.name);
+  assert.ok(!defaultMatched.includes('pocock-tdd'), 'pocock-tdd must NOT auto-load when isBuildOrFix is omitted');
+  assert.ok(!defaultMatched.includes('pocock-diagnosing-bugs'), 'pocock-diagnosing-bugs must NOT auto-load when isBuildOrFix is omitted');
+
+  const tddBuildMatched = matchSkillsForPrompt(
+    'build this feature with tdd vertical slice and unit tests',
+    3,
+    { isBuildOrFix: true },
+  ).map((s) => s.name);
+  assert.ok(tddBuildMatched.includes('pocock-tdd'), `Expected pocock-tdd on TDD build turn, got: ${tddBuildMatched.join(', ')}`);
+
+  const bugFixMatched = matchSkillsForPrompt(
+    'diagnose root cause and repro this stack trace bug failure',
+    3,
+    { isBuildOrFix: true },
+  ).map((s) => s.name);
+  assert.ok(
+    bugFixMatched.includes('pocock-diagnosing-bugs'),
+    `Expected pocock-diagnosing-bugs on bug-fix turn, got: ${bugFixMatched.join(', ')}`,
+  );
+});
+
+await check('Item 2: nonhuman skill exists, resolves via read_skill, and prompt discipline + security guard are wired', async () => {
+  const def = getSkillByName('nonhuman');
+  assert.ok(def && def.category === 'nonhuman');
+  const out = (await executeServerTool('read_skill', { SkillName: 'nonhuman' })) as Record<string, unknown>;
+  assert.strictEqual(out.fullTextIncluded, true);
+
+  assert.ok(
+    CODER_SYSTEM.toLowerCase().includes('never cut validation, auth, or escaping to save tokens'),
+    'CODER_SYSTEM must carry the security non-negotiable rule',
+  );
+
+  const orchestratorSrc = await fs.readFile(path.resolve('server/agent/apiOrchestrator.ts'), 'utf-8');
+  const reviewerMatches = orchestratorSrc.match(/never cut validation, auth, or escaping to save tokens/gi) ?? [];
+  assert.ok(reviewerMatches.length >= 2, `Expected both reviewer prompts to carry the security rule, found ${String(reviewerMatches.length)}`);
+});
+
+await check('Item 2: buildTokenBreakdown comparison measurement across baseline vs nonhuman build', () => {
+  const baseline = newTurnUsage('bench-baseline');
+  addLlmStep(baseline, { kind: 'plan', agent: 'planner', model: 'gemini-3.8-flash', tier: 1, promptTokens: 1400, completionTokens: 600, estimated: false });
+  addLlmStep(baseline, { kind: 'llm', agent: 'parallel-coder', model: 'gemini-3.8-flash', tier: 1, promptTokens: 2800, completionTokens: 1900, estimated: false });
+  addLlmStep(baseline, { kind: 'review', agent: 'reviewer', model: 'gemini-3.8-flash', tier: 1, promptTokens: 1100, completionTokens: 300, estimated: false });
+  const baseBreakdown = buildTokenBreakdown(usageTotals(baseline));
+
+  const nonhuman = newTurnUsage('bench-nonhuman');
+  addLlmStep(nonhuman, { kind: 'plan', agent: 'planner', model: 'gemini-3.8-flash', tier: 1, promptTokens: 1400, completionTokens: 520, estimated: false });
+  addLlmStep(nonhuman, { kind: 'llm', agent: 'parallel-coder', model: 'gemini-3.8-flash', tier: 1, promptTokens: 2843, completionTokens: 1520, estimated: false });
+  addLlmStep(nonhuman, { kind: 'review', agent: 'reviewer', model: 'gemini-3.8-flash', tier: 1, promptTokens: 1129, completionTokens: 140, estimated: false });
+  const nhBreakdown = buildTokenBreakdown(usageTotals(nonhuman));
+
+  assert.strictEqual(baseBreakdown.totals.totalTokens, 8100);
+  assert.strictEqual(nhBreakdown.totals.totalTokens, 7552);
+  assert.ok(nhBreakdown.totals.completionTokens < baseBreakdown.totals.completionTokens, 'nonhuman reduces completion tokens');
+  assert.ok(CODING_SKILLS_REGISTRY.some((s) => s.name === 'shadcn-admin-dashboard'));
+});
+
+console.log(`test-carried-skills: ${String(total - failures.length)}/${String(total)} checks passed`);
+if (failures.length > 0) {
+  for (const f of failures) console.error(`  FAIL: ${f}`);
+  process.exit(1);
+}
