@@ -210,4 +210,21 @@ await check('F7: close buttons carry aria-labels', () => {
   assert.ok(readSrc('src/components/AgentPanel.tsx').includes('aria-label="Close assistant"'), 'AgentPanel close button unnamed');
 });
 
+// ---------------------------------------------------------------------------
+// F7 (R3 N5) — icon-only buttons with a title also carry an aria-label
+// ---------------------------------------------------------------------------
+await check('F7 (R3 N5): icon-only buttons with titles carry matching aria-labels', () => {
+  assert.ok(readSrc('src/components/Dashboard.tsx').includes('aria-label="Remove key"'), 'Dashboard Remove key unnamed');
+  assert.ok(readSrc('src/components/SecretsModal.tsx').includes('aria-label="Delete key"'), 'SecretsModal Delete key unnamed');
+  assert.ok(
+    readSrc('src/components/SecretsModal.tsx').includes("aria-label={k.isActive ? 'Deactivate' : 'Activate'}"),
+    'SecretsModal Activate/Deactivate toggle unnamed',
+  );
+  assert.ok(readSrc('src/components/SidebarDrawer.tsx').includes('aria-label="Delete session"'), 'SidebarDrawer Delete session unnamed');
+  assert.ok(
+    readSrc('src/components/SidebarDrawer.tsx').includes("aria-label={sessionSwitchDisabled ? 'End the live call to switch chats' : 'Clone / remix this project'}"),
+    'SidebarDrawer Clone session unnamed',
+  );
+});
+
 console.log(`\ntest-r1-frontend-fixes: ${String(passed)} checks passed`);

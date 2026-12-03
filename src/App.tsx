@@ -1600,7 +1600,7 @@ export default function App() {
           <div className="fixed bottom-[4.5rem] left-1/2 -translate-x-1/2 z-[90] flex items-center gap-3 px-4 py-2.5 bg-indigo-600 text-white text-xs font-semibold rounded-2xl shadow-2xl max-w-[calc(100vw-32px)]">
             <span>নতুন ভার্সন এসেছে — রিলোড করলে আপডেট হবে।</span>
             <button onClick={() => { window.location.reload(); }} className="px-2.5 py-1 bg-white text-indigo-700 rounded-lg font-bold flex-shrink-0 cursor-pointer" aria-label="Reload to update the app">Reload</button>
-            <button onClick={() => { setSwUpdateAvailable(false); }} className="text-white/80 hover:text-white font-bold flex-shrink-0 cursor-pointer" aria-label="Dismiss update notice">
+            <button onClick={() => { setSwUpdateAvailable(false); }} className="p-1.5 text-white/80 hover:text-white font-bold flex-shrink-0 cursor-pointer" aria-label="Dismiss update notice">
               <X className="w-4 h-4" />
             </button>
           </div>
@@ -2156,13 +2156,18 @@ export default function App() {
               {attachedImage && (
                 <div className="relative shrink-0">
                   <img src={attachedImage.dataUrl} className="w-11 h-11 rounded-xl object-cover border border-slate-700" alt="Attached design" />
+                  {/* R3 N4: the 16px badge keeps its visual, but the
+                      button itself is 28px — the rose circle sits inside
+                      a larger invisible hit area. */}
                   <button
                     onClick={() => { setAttachedImage(null); }}
-                    className="absolute -top-1.5 -right-1.5 w-4 h-4 bg-rose-600 rounded-full flex items-center justify-center text-white"
+                    className="absolute -top-1.5 -right-1.5 w-7 h-7 flex items-center justify-center text-white"
                     title="Remove image"
                     aria-label="Remove image"
                   >
-                    <X className="w-3 h-3" />
+                    <span className="w-4 h-4 bg-rose-600 rounded-full flex items-center justify-center">
+                      <X className="w-3 h-3" />
+                    </span>
                   </button>
                 </div>
               )}
@@ -2631,7 +2636,7 @@ export default function App() {
           <div className="fixed bottom-24 left-1/2 -translate-x-1/2 z-[90] flex items-center gap-3 px-4 py-2.5 bg-indigo-600 text-white text-xs font-semibold rounded-2xl shadow-2xl max-w-[calc(100vw-32px)]">
             <span>নতুন ভার্সন এসেছে — রিলোড করলে আপডেট হবে।</span>
             <button onClick={() => { window.location.reload(); }} className="px-2.5 py-1 bg-white text-indigo-700 rounded-lg font-bold flex-shrink-0 cursor-pointer" aria-label="Reload to update the app">Reload</button>
-            <button onClick={() => { setSwUpdateAvailable(false); }} className="text-white/80 hover:text-white font-bold flex-shrink-0 cursor-pointer" aria-label="Dismiss update notice">
+            <button onClick={() => { setSwUpdateAvailable(false); }} className="p-1.5 text-white/80 hover:text-white font-bold flex-shrink-0 cursor-pointer" aria-label="Dismiss update notice">
               <X className="w-4 h-4" />
             </button>
           </div>

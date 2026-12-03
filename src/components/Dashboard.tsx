@@ -602,7 +602,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
       <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-2xl max-h-[85vh] flex flex-col" onClick={(e) => { e.stopPropagation(); }}>
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800">
           <h3 className="text-white font-bold">Dashboard</h3>
-          <button onClick={onClose} aria-label="Close dashboard" className="text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
+          <button onClick={onClose} aria-label="Close dashboard" className="p-1.5 text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
         </div>
         <div className="flex gap-1 px-5 pt-3 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
           {tabs.map((t) => (
@@ -627,16 +627,23 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
               <div className="space-y-2 mb-4">
                 {keys.length === 0 && <p className="text-xs text-slate-500">No provider keys yet — add one below or set the env vars.</p>}
                 {keys.map((k) => (
-                  <div key={k.id} className="flex items-center justify-between bg-slate-800 border border-slate-700 rounded-xl px-3 py-2">
-                    <div className="flex items-center gap-2 text-xs">
-                      <span className={`w-2 h-2 rounded-full ${k.status === 'live' ? 'bg-emerald-400' : k.status === 'limited' ? 'bg-rose-400' : 'bg-amber-400'}`} />
-                      <span className="text-white font-medium">{k.name}</span>
-                      <span className="text-slate-400">· {k.provider} · {k.source}</span>
-                      <span className="text-slate-400">{k.status === 'live' ? 'live' : k.limitLabel || k.status}{k.retryInSec ? ` (${String(k.retryInSec)}s)` : ''}</span>
-                      <span className="text-slate-500">· {k.uses} uses</span>
+                  // R3 N2: the row must fit 360px with the Remove button
+                  // on-screen — the left group shrinks (min-w-0) and the
+                  // name + status truncate into it; the uses count hides
+                  // below sm. Dialog 328px - content p-5 (40) - row px-3
+                  // (24) = 264px; Remove 24 + gap 8 = 32, leaving 232
+                  // for the left group (dot 8 + provider ~130 + status
+                  // ~22 + 3x8 gaps = 184 fixed, name gets >= 48px).
+                  <div key={k.id} className="flex items-center justify-between gap-2 bg-slate-800 border border-slate-700 rounded-xl px-3 py-2">
+                    <div className="flex items-center gap-2 text-xs min-w-0">
+                      <span className={`w-2 h-2 flex-shrink-0 rounded-full ${k.status === 'live' ? 'bg-emerald-400' : k.status === 'limited' ? 'bg-rose-400' : 'bg-amber-400'}`} />
+                      <span className="text-white font-medium truncate">{k.name}</span>
+                      <span className="text-slate-400 flex-shrink-0 whitespace-nowrap">· {k.provider} · {k.source}</span>
+                      <span className="text-slate-400 truncate">{k.status === 'live' ? 'live' : k.limitLabel || k.status}{k.retryInSec ? ` (${String(k.retryInSec)}s)` : ''}</span>
+                      <span className="hidden sm:inline text-slate-500">· {k.uses} uses</span>
                     </div>
                     {k.source === 'dashboard' && (
-                      <button onClick={() => void removeKey(k.id)} className="p-1 text-slate-400 hover:text-rose-400" title="Remove key">
+                      <button onClick={() => void removeKey(k.id)} className="p-1.5 flex-shrink-0 text-slate-400 hover:text-rose-400" title="Remove key" aria-label="Remove key">
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
                     )}

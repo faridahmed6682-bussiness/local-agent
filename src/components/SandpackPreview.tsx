@@ -360,7 +360,7 @@ const SandpackInner: React.FC<SandpackInnerProps> = ({
             <button
               type="button"
               onClick={() => { setDismissedError(rawError); }}
-              className="p-1 text-rose-300 hover:text-white rounded-md cursor-pointer"
+              className="p-1.5 text-rose-300 hover:text-white rounded-md cursor-pointer"
               title="Dismiss error"
               aria-label="Dismiss error"
             >

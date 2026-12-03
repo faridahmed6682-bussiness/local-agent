@@ -668,7 +668,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                       <button
                         type="button"
                         onClick={() => { setSearchQuery(''); }}
-                        className="text-slate-500 hover:text-slate-200 cursor-pointer"
+                        className="p-1.5 text-slate-500 hover:text-slate-200 cursor-pointer"
                         aria-label="Clear search"
                       >
                         <X className="w-3 h-3" />
@@ -1023,7 +1023,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                 <button
                   type="button"
                   onClick={onRefreshVersions}
-                  className="text-xs text-slate-400 hover:text-white flex items-center gap-1 cursor-pointer"
+                  className="text-xs text-slate-400 hover:text-white flex items-center gap-1 cursor-pointer py-1"
                 >
                   <RefreshCw className="w-3 h-3" />
                   <span>রিফ্রেশ</span>
@@ -1100,7 +1100,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                 <button
                   type="button"
                   onClick={onRefreshCheckpointHistory}
-                  className="text-xs text-slate-400 hover:text-white flex items-center gap-1 cursor-pointer"
+                  className="text-xs text-slate-400 hover:text-white flex items-center gap-1 cursor-pointer py-1"
                 >
                   <RefreshCw className="w-3 h-3" />
                   <span>রিফ্রেশ</span>
