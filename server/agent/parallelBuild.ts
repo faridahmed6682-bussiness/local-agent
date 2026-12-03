@@ -1014,7 +1014,12 @@ export async function runParallelCoders(opts: {
 
   try {
     const coderFn = opts.coderFn ??
-      (opts.coderEngine === 'antigravity' ? antigravityCoderFn() : defaultCoderFn);
+      // R2 N3: thread the run's owner key into the Antigravity coder —
+      // without it the coder leased from the unfiltered pool when the
+      // pinned key failed (R1 M2 residual). The per-part call below
+      // also passes ownerKey in opts; the construction-time value is
+      // the one the adapter's key list uses.
+      (opts.coderEngine === 'antigravity' ? antigravityCoderFn({ ownerKey: runOwnerKey }) : defaultCoderFn);
     // The retry below always runs on the cheap CHAT chain
     // (retryCoderFn), never a second Antigravity interaction — even
     // when the first attempt ran on Antigravity, the fallback is the

@@ -15,6 +15,8 @@ import { searchWeb } from "./webSearch.ts";
 import { addFirebaseToProject, deployFirebaseHosting } from "./firebaseConnect.ts";
 import { readUserMemory, appendUserMemory } from "./memory.ts";
 import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, newSessionId, LEGACY_OWNER, isOwnerKey, filterGitStatusForOwner, filterGitDiffForOwner } from "./sessionOwnership.ts";
+import { canonicalizePath } from "./pathSafety.ts";
+import { isSecretBasename } from "./secretDenyList.ts";
 import { fetchAllowlisted, isSsrfRefusal, isPrivateOrReservedIp } from "./ssrfFetch.ts";
 import { recordLesson } from "./lessons.ts";
 import { createJob } from "./jobs.ts";
@@ -2673,8 +2675,17 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false, ses
     cleaned = path.join('projects', cleaned);
   }
 
-  const abs = path.resolve(process.cwd(), cleaned);
-  const relative = path.relative(process.cwd(), abs);
+  // R2 N1: canonicalize — the lexical path above can run through a
+  // symlink (projects/<own>/leak -> ../../data or /etc), and every fs
+  // call below follows it. Canonicalize the nearest existing ancestor
+  // (the pattern the HTTP file routes already use) and derive
+  // `relative` from the canonical path, so the isPathInside + isSecret
+  // checks at every call site run against where the file REALLY is.
+  // A symlink to outside the workspace canonicalizes outside it (the
+  // confinement check refuses it); a symlink to data/ canonicalizes
+  // into data/ (the secret check refuses it).
+  const abs = canonicalizePath(path.resolve(process.cwd(), cleaned));
+  const relative = path.relative(canonicalizePath(process.cwd()), abs);
 
   return { abs, relative, isProtected, isSecret: isSecretRelativePath(relative) };
 }
@@ -2683,8 +2694,10 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false, ses
  * model tools (HIGH bug, live-proven: a prompt-injected model could read
  * .secrets.json / data/router-keys.json / .env and exfiltrate every API
  * key in chat). Matched against the workspace-relative path; the basename
- * rule also covers copies in subdirectories. */
-const SECRET_FILE_NAMES = new Set(['.secrets.json', '.env', '.env.local', '.env.production', '.nexus_sticky_key.json', '.server-auth-token', '.nexus_local.db', 'google-services.json']);
+ * rule also covers copies in subdirectories. The basename rules live in
+ * the shared deny-list (secretDenyList.ts) — R2 N2 deleted the hand-kept
+ * SECRET_FILE_NAMES set this function used to carry, which had drifted
+ * narrower than the HTTP guard. */
 const SECRET_REL_PATHS = new Set(['data/router-keys.json', 'data/session-owners.json', 'data/jobs.json', 'data/agent-usage.json', 'data/firebase-config.enc.json', 'data/firebase-enc-key', 'data/github-oauth-states.json', 'data/deploy-services.json', 'data/nexus-store.json', 'data/key-state.json', 'data/persona.json', '.oauth-config.json']);
 // R1 S06 F-01: bounded walk — true when any file under dirAbs is a
 // secret by isSecretRelativePath (basename rule, so a moved copy of
@@ -2735,10 +2748,19 @@ export function isSecretRelativePath(relative: string): boolean {
   // read_memory, ...) are the only way in. This also covers write_to_file
   // / replace / delete / move / grep / find, which all consult this guard.
   if (rel === 'data' || rel.startsWith('data/')) return true;
+  // R2 N2: the whole .git/ tree is forbidden (same rule as the HTTP
+  // file guard, isForbiddenToolFile) — .git/config used to carry a
+  // plaintext GitHub token and is readable via file-read otherwise.
+  if (rel === '.git' || rel.startsWith('.git/')) return true;
   const base = rel.split('/').pop() || '';
-  if (SECRET_FILE_NAMES.has(base)) return true;
-  if (base.endsWith('.pem') || base.endsWith('.key')) return true;
-  if (base.startsWith('github-token') || base === 'github-enc-key' || base === 'firebase-enc-key') return true;
+  // R2 N2: delegate the basename rules to the shared deny-list
+  // (secretDenyList.ts) instead of the hand-kept set this function used
+  // to carry. The old set matched only exact basenames, so it missed
+  // .env.* variants (.env.staging), .secrets.json.corrupt-*/.tmp-*
+  // variants, and router-keys.json copies outside data/ — all of which
+  // the HTTP guard already denied. The shared list's prefix rules cover
+  // those, plus .pem/.key suffixes and github-token* prefixes.
+  if (isSecretBasename(base)) return true;
   return false;
 }
 
@@ -5015,7 +5037,13 @@ export async function executeServerTool(
         const pattern = (strField(toolArgs, 'Pattern') || '').trim();
         if (!pattern) return { error: 'Pattern is required' };
         const searchPathArg = strField(toolArgs, 'SearchPath');
-        const searchTarget = searchPathArg ? resolveSafePath(searchPathArg).relative || '.' : '.';
+        // R2 N1: confinement — resolveSafePath canonicalizes, so a
+        // symlinked search dir escaping the workspace canonicalizes
+        // outside it and is refused here (the ownership check below
+        // returns true for non-projects paths, so it cannot catch this).
+        const safeSearchPath = searchPathArg ? resolveSafePath(searchPathArg) : null;
+        const searchTarget = safeSearchPath?.relative || '.';
+        if (safeSearchPath && !isPathInside(process.cwd(), safeSearchPath.abs)) return { error: 'Access denied — search path is outside the working directory.' };
         // HIGH bug: never grep secret files — matches would leak key
         // material into the model's context. Also argv-array execFile (bug 4):
         // the old shell string executed $(...) / backticks in the pattern.
@@ -5046,7 +5074,10 @@ export async function executeServerTool(
       case 'find_by_name': {
         const pattern = (strField(toolArgs, 'Pattern') || '*').trim();
         const searchDirArg = strField(toolArgs, 'SearchDirectory');
-        const dir = searchDirArg ? resolveSafePath(searchDirArg).relative || '.' : '.';
+        // R2 N1: confinement — see grep_search above.
+        const safeSearchDir = searchDirArg ? resolveSafePath(searchDirArg) : null;
+        const dir = safeSearchDir?.relative || '.';
+        if (safeSearchDir && !isPathInside(process.cwd(), safeSearchDir.abs)) return { error: 'Access denied — search path is outside the working directory.' };
         if (isSecretRelativePath(dir)) return { error: 'Access denied — secret paths cannot be searched.' };
         // R2 S01 H-1: never search another pairing's project.
         if (!isModelPathReadableByOwner(dir, modelToolOwnerKey(execCtx))) return { error: 'Access denied — this project belongs to another browser.' };
