@@ -1246,21 +1246,42 @@ export async function startLiveSession(
   // The worker is already awake (woken above) — start the session.
   // R1 H2: the create falls back to the secondary when the primary
   // is down; the session is then recorded on the worker that made it.
+  // The fallback is spelled out here (rather than
+  // workerFetchWithFallback) so the failover step can run first:
+  // R4 L-2 — a pending cookie-store mirror must land BEFORE the
+  // session is created on the secondary, because the worker applies
+  // the stored cookies at creation. The old post-create flush ran
+  // after the session already existed, so that very session could
+  // still open with the stale store (signed in after a delete, or
+  // unsigned after an import). The flush is awaited and only on the
+  // failover path — a primary-created session never waits on a
+  // possibly-down secondary, and with nothing pending the flush is
+  // an immediate no-op. A still-down secondary just leaves the
+  // mirror pending (the secondary start below fails the same way it
+  // would have without the flush).
+  const startPayload = JSON.stringify({
+    ...(url ? { url } : {}),
+    ...(opts?.width ? { width: opts.width } : {}),
+    ...(opts?.height ? { height: opts.height } : {}),
+  });
   let body: unknown;
   let createdOn = cfg.primaryUrl;
   try {
-    ({ body, baseUrl: createdOn } = await workerFetchWithFallback(cfg, '/api/live/start', {
-      method: 'POST',
-      body: JSON.stringify({
-        ...(url ? { url } : {}),
-        ...(opts?.width ? { width: opts.width } : {}),
-        ...(opts?.height ? { height: opts.height } : {}),
-      }),
-    }, 30000));
-  } catch (err: unknown) {
-    // Pool full: a 5th tab has no context — the caller turns this into
-    // the "close a tab first" message for the user/agent.
-    throw withPoolFullHint(err);
+    body = await workerFetch(cfg, cfg.primaryUrl, '/api/live/start', { method: 'POST', body: startPayload }, 30000);
+  } catch (primaryErr: unknown) {
+    if (!cfg.secondaryUrl || !isRetryableWorkerError(primaryErr)) throw withPoolFullHint(primaryErr);
+    await retryPendingCookieStoreMirrors();
+    try {
+      body = await workerFetch(cfg, cfg.secondaryUrl, '/api/live/start', { method: 'POST', body: startPayload }, 30000);
+      createdOn = cfg.secondaryUrl;
+    } catch (secondaryErr: unknown) {
+      // Same 404 discipline as workerFetchWithFallback: when the
+      // secondary answers 404 while the primary never answered, the
+      // secondary simply holds no such session — rethrow the primary
+      // error instead of misreading it as session-gone.
+      if (errorStatus(secondaryErr) === 404) throw withPoolFullHint(primaryErr);
+      throw withPoolFullHint(secondaryErr);
+    }
   }
   const id = strField(body, 'sessionId') || strField(body, 'id') || '';
   if (!id) throw new Error('Browser worker did not return a live session id.');
@@ -1269,13 +1290,10 @@ export async function startLiveSession(
     createdAtMs: Date.now(),
     ...(createdOn !== cfg.primaryUrl ? { workerUrl: createdOn } : {}),
   });
-  // R3 L-4: a session created on the secondary is the next contact
-  // with it — flush any cookie-store mirror an earlier outage left
-  // pending, so a sign-in deleted while the secondary was down does
-  // not resurrect on this failover session. Fire-and-forget: the
-  // session is already open, and a still-down secondary just leaves
-  // the mirror pending for the next contact.
-  if (createdOn !== cfg.primaryUrl) void retryPendingCookieStoreMirrors();
+  // R4 L-2: the pending-mirror flush already ran BEFORE the
+  // secondary create (see above) — there is no post-create flush
+  // here any more, because a flush after creation cannot protect
+  // the session that was just created from the stale store.
   // R4 S03-M5: persist the owner record (file + durable home) so a
   // site restart re-adopts this tab instead of orphaning it. The
   // cloud write is awaited (bounded) — the tab id is not returned
@@ -2084,8 +2102,9 @@ export interface GoogleCookiesStatus {
   count: number;
   /** R3 L-4: true when the primary write landed but the secondary
    * mirror did not — the stores have diverged and the failed mirror
-   * is recorded for retry. Absent/false = mirrored (or no secondary
-   * configured). */
+   * is recorded for retry. R4 L-1: a status GET also sets this while
+   * a mirror is pending for the store, so the warning survives a
+   * reload. Absent/false = mirrored (or no secondary configured). */
   secondaryMirrorFailed?: boolean;
 }
 
@@ -2580,15 +2599,25 @@ function normalizeGoogleCookiesStatus(body: unknown): GoogleCookiesStatus {
  * deleted sign-in stayed alive on the secondary, and a later
  * failover session would come back signed in after the user deleted
  * it. A failed mirror now leaves a pending-mirror record (one per
- * store + method, so a later write supersedes an older one), the
- * clear/import result carries `secondaryMirrorFailed` so the route
- * can say so honestly, and the pending mirror is retried on the
- * next successful secondary contact (any later mirror write that
- * lands) and on the next session created on the secondary
- * (startLiveSession). The record is in-memory only: a site restart
- * drops it, and the next import/clear re-records the divergence —
- * the response at clear time already told the user, so the loss is
- * bounded to the restart window. */
+ * store + method), the clear/import result carries
+ * `secondaryMirrorFailed` so the route can say so honestly, and the
+ * pending mirror is retried on the next successful secondary contact
+ * (any later mirror write that lands) and on the next session
+ * created on the secondary (startLiveSession). The record is
+ * in-memory only: a site restart drops it, and the next import/clear
+ * re-records the divergence — the response at clear time already
+ * told the user, so the loss is bounded to the restart window.
+ *
+ * R4 M-1 — correction to the R3 claim above: a later write only
+ * superseded an older pending entry when the later write FAILED (it
+ * overwrote the map entry). When the later write SUCCEEDED, the
+ * older pending entry was never removed before the flush replayed
+ * it — so a pending DELETE replayed after a fresh POST deleted the
+ * just-imported sign-in on the secondary, and a pending POST v1
+ * replayed after a fresh POST v2 overwrote the fresh cookies with
+ * stale ones. A landed write is newer than anything pending for
+ * that store, so writeCookieStoreOnSecondary now drops ALL pending
+ * entries for the store before flushing the rest. */
 
 /** One cookie-store write the secondary never received. */
 interface PendingCookieStoreMirror {
@@ -2608,6 +2637,26 @@ function pendingCookieStoreMirrorKey(store: 'google' | 'site', method: 'POST' | 
 /** Pending mirrors, for tests (store + method only — never values). */
 export function getPendingCookieStoreMirrorsForTests(): Array<{ store: string; method: string }> {
   return [...pendingCookieStoreMirrors.values()].map((m) => ({ store: m.store, method: m.method }));
+}
+
+/** R4 L-1: whether a mirror is pending for a store — the GET status
+ * routes (and the panel's refreshStatus) surface this so the
+ * divergence warning survives a reload instead of dying with the
+ * write-time response. */
+export function hasPendingCookieStoreMirror(store: 'google' | 'site'): boolean {
+  return [...pendingCookieStoreMirrors.values()].some((m) => m.store === store);
+}
+
+/** R4 M-1: drop every pending mirror for a store. A write that just
+ * landed on the secondary is newer than anything pending for that
+ * store (both methods) — replaying a pending DELETE after a fresh
+ * POST, or a pending POST v1 after a fresh POST v2, can only move
+ * the secondary backwards. Called on a successful mirror write,
+ * BEFORE the flush replays the remaining (other-store) entries. */
+function dropPendingCookieStoreMirrorsForStore(store: 'google' | 'site'): void {
+  for (const [key, mirror] of [...pendingCookieStoreMirrors.entries()]) {
+    if (mirror.store === store) pendingCookieStoreMirrors.delete(key);
+  }
 }
 
 /** Clear all pending mirrors (tests). */
@@ -2661,6 +2710,12 @@ async function writeCookieStoreOnSecondary(storePath: string, method: 'POST' | '
       method,
       ...(method === 'POST' ? { body: JSON.stringify({ cookiesText: cookiesText || '' }) } : {}),
     }, 10000);
+    // R4 M-1: this write just landed, so it is newer than ANYTHING
+    // pending for this store — drop those entries BEFORE flushing,
+    // or the flush would replay a stale DELETE/POST v1 after the
+    // fresh write and silently undo it on the secondary. The flush
+    // then only replays pending mirrors for OTHER stores.
+    dropPendingCookieStoreMirrorsForStore(store);
     // R3 L-4: the secondary is reachable again — flush any mirror an
     // earlier outage left pending, so the stores converge instead of
     // diverging silently until the next import/clear.
@@ -2677,12 +2732,16 @@ async function writeCookieStoreOnSecondary(storePath: string, method: 'POST' | '
   }
 }
 
-/** GET /api/live/google-cookies — status only (counts/domains, never values). */
+/** GET /api/live/google-cookies — status only (counts/domains, never values).
+ * R4 L-1: a pending mirror for this store is reported here too
+ * (`secondaryMirrorFailed`), so the divergence warning survives a
+ * panel reload — the write-time response is not the only surface. */
 export async function getGoogleCookiesStatus(): Promise<GoogleCookiesStatus> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   const body = await workerFetch(cfg, cfg.primaryUrl, '/api/live/google-cookies', {}, 15000);
-  return normalizeGoogleCookiesStatus(body);
+  const status = normalizeGoogleCookiesStatus(body);
+  return hasPendingCookieStoreMirror('google') ? { ...status, secondaryMirrorFailed: true } : status;
 }
 
 /** POST /api/live/google-cookies {cookiesText} — import a Netscape cookies.txt.
@@ -2729,12 +2788,15 @@ export async function clearGoogleCookies(): Promise<{ cleared: boolean; secondar
 // counts/domains only — values never leave the worker.
 // ---------------------------------------------------------------------------
 
-/** GET /api/live/site-cookies — status only (counts/domains, never values). */
+/** GET /api/live/site-cookies — status only (counts/domains, never values).
+ * R4 L-1: like the Google status, a pending mirror for this store
+ * is reported here so the warning survives a reload. */
 export async function getSiteCookiesStatus(): Promise<SiteCookiesStatus> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   const body = await workerFetch(cfg, cfg.primaryUrl, '/api/live/site-cookies', {}, 15000);
-  return normalizeStoredCookiesStatus(body);
+  const status = normalizeStoredCookiesStatus(body);
+  return hasPendingCookieStoreMirror('site') ? { ...status, secondaryMirrorFailed: true } : status;
 }
 
 /** POST /api/live/site-cookies {cookiesText} — import a Netscape cookies.txt.

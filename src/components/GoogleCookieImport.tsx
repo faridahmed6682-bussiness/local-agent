@@ -120,6 +120,12 @@ const CookieImportSection: React.FC<CookieImportSectionProps> = ({
       const s = await callCookieStore(endpoint, 'GET');
       setStatus(s);
       setStatusUnavailable(null);
+      // R4 L-1: the status read reports a pending mirror too, so the
+      // divergence warning survives a reload — show it on refresh
+      // instead of only on the write that recorded the mirror.
+      if (s.secondaryMirrorFailed) {
+        setMsg({ kind: 'err', text: 'ব্যাকআপ worker-এ পৌঁছায়নি — সেখানে সাইন-ইন ভিন্ন হতে পারে; worker ফিরলে স্বয়ংক্রিয়ভাবে মিলিয়ে নেওয়া হবে।' });
+      }
     } catch (err: unknown) {
       setStatus(null);
       setStatusUnavailable(errorMessage(err, 'Could not check stored cookies.'));

@@ -1967,7 +1967,10 @@ async function startServer() {
       await ensureCookieStoreClaimsReady();
       if (forbidNonLegacyCookieStore(req, res, 'google')) return;
       const status = await getGoogleCookiesStatus();
-      res.json({ success: true, stored: status.stored, domains: status.domains, count: status.count });
+      // R4 L-1: a pending mirror for this store is reported on the
+      // status read too, so the divergence warning survives a panel
+      // reload — the write-time response is not the only surface.
+      res.json({ success: true, stored: status.stored, domains: status.domains, count: status.count, ...(status.secondaryMirrorFailed ? { secondaryMirrorFailed: true, warning: 'The backup worker could not be reached — the saved sign-in may differ there until the pending mirror is retried automatically.' } : {}) });
     } catch (err: unknown) {
       if (errNum(err, 'status') === 404) return res.status(502).json({ success: false, error: googleCookiesPending });
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to check stored Google cookies') });
@@ -2061,7 +2064,9 @@ async function startServer() {
       await ensureCookieStoreClaimsReady();
       if (forbidNonLegacyCookieStore(req, res, 'site')) return;
       const status = await getSiteCookiesStatus();
-      res.json({ success: true, stored: status.stored, domains: status.domains, count: status.count });
+      // R4 L-1: a pending mirror for this store is reported on the
+      // status read too (see the Google GET above).
+      res.json({ success: true, stored: status.stored, domains: status.domains, count: status.count, ...(status.secondaryMirrorFailed ? { secondaryMirrorFailed: true, warning: 'The backup worker could not be reached — the saved sign-in may differ there until the pending mirror is retried automatically.' } : {}) });
     } catch (err: unknown) {
       if (errNum(err, 'status') === 404) return res.status(502).json({ success: false, error: siteCookiesPending });
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to check stored site cookies') });
