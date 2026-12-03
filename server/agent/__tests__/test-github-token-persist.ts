@@ -41,6 +41,7 @@ const {
   deriveGitHubTokenKey,
   deleteStoredGitHubToken,
   disconnectGitHubToken,
+  getGitHubConnection,
   getGitHubToken,
   getGitHubTokenReadError,
   readStoredGitHubToken,
@@ -353,6 +354,48 @@ try {
     assert.strictEqual(result.success, true);
     assert.strictEqual(result.message, undefined, 'no env token set means nothing to warn about');
     setEnv('GITHUB_TOKEN', 'ghp_FAKEENVTOKEN');
+  });
+
+  // --- R3 M1: a stored token that cannot be decrypted must NOT fall
+  // through to the env token. The old getGitHubToken returned the env
+  // token whenever the stored read came back null, so a push deployed
+  // under the env token's account while /api/github/status reported a
+  // decrypt error (D15 honoured by status, bypassed by push).
+  await check('R3 M1: undecryptable stored token blocks the env fallback in getGitHubToken', async () => {
+    useLocalOnly();
+    setEnv('SERVER_AUTH_TOKEN', TEST_SERVER_TOKEN);
+    setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '');
+    await removeIfExists(TOKEN_FILE);
+    await removeIfExists(KEY_FILE);
+    await storeGitHubToken(TEST_TOKEN_C, 'pat');
+    // Corrupt the ciphertext so decryption fails with every key.
+    const raw = await readIfExists(TOKEN_FILE);
+    assert.ok(raw, 'token file must exist before corrupting it');
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    assert.strictEqual(typeof parsed.data, 'string');
+    const data = String(parsed.data);
+    parsed.data = `${data.slice(0, -2)}AA`;
+    await fs.writeFile(TOKEN_FILE, JSON.stringify(parsed), 'utf-8');
+    setEnv('GITHUB_TOKEN', 'ghp_FAKEENVTOKEN');
+    const read = await readStoredGitHubToken();
+    assert.strictEqual(read, null, 'corrupt token must not read');
+    assert.ok(getGitHubTokenReadError(), 'a read error must be recorded for the corrupt token');
+    const token = await getGitHubToken();
+    assert.strictEqual(token, null, 'getGitHubToken must NOT fall back to the env token when the stored token is undecryptable');
+    const conn = await getGitHubConnection();
+    assert.strictEqual(conn.connected, false, 'status must not report connected on a decrypt failure');
+    assert.ok(
+      typeof conn.error === 'string' && /could not be decrypted/i.test(conn.error),
+      `status must surface the decrypt error, got ${String(conn.error)}`,
+    );
+    // And with no stored token at all, the env fallback still works.
+    await removeIfExists(TOKEN_FILE);
+    assert.strictEqual(await readStoredGitHubToken(), null, 'precondition: no stored token after removal');
+    assert.strictEqual(getGitHubTokenReadError(), null, 'no stored token means no read error');
+    const envToken = await getGitHubToken();
+    assert.ok(envToken, 'env fallback must still work when no stored token exists');
+    assert.strictEqual(envToken.source, 'env');
+    setEnv('GITHUB_TOKEN', '');
   });
 
   // --- R1 M2: a failed OAuth revocation keeps the token and reports

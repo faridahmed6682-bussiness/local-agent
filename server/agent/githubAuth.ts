@@ -554,6 +554,12 @@ export async function disconnectGitHubToken(pairingId?: string | null): Promise<
 export async function getGitHubToken(pairingId?: string | null): Promise<{ token: string; source: GitHubTokenSource } | null> {
   const stored = await readStoredGitHubToken(pairingId ?? null);
   if (stored) return { token: stored.token, source: stored.meta.source };
+  // R3 M1 (D15): a stored token that failed to decrypt is a real
+  // problem, not "not connected" — never fall through to the env token
+  // here, or a push would silently deploy under the env token's
+  // account while /api/github/status reports a decrypt error. The
+  // caller (resolveGitHubToken) then fails loudly as "not connected".
+  if (getGitHubTokenReadError()) return null;
   // L-R2-10: the GITHUB_TOKEN env var is the LEGACY owner's fallback
   // only — a pairing with no stored token used to silently push with the
   // owner's env token, and /api/github/status reported that pairing as

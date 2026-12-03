@@ -56,6 +56,16 @@ export function estimateTokens(text: string): number {
 export type AgentName = 'planner' | 'coder' | 'reviewer' | 'tester' | 'parallel-coder' | 'main' | 'vision';
 export const AGENT_NAMES: AgentName[] = ['planner', 'coder', 'reviewer', 'tester', 'parallel-coder', 'main', 'vision'];
 
+/** R3 L2: step `agent` values from disk JSON are arbitrary strings, and
+ * `in` consults the prototype chain — `'__proto__' in byAgent` is true
+ * and `byAgent['__proto__']` is Object.prototype, so the `+=` wrote
+ * .requests/.tokens onto Object.prototype for the life of the process.
+ * An allow-list test never touches the prototype; unknown names fall
+ * back to 'main' exactly as the old `in` fallback intended. */
+function knownAgent(agent: string): AgentName {
+  return (AGENT_NAMES as string[]).includes(agent) ? (agent as AgentName) : 'main';
+}
+
 export interface UsageStep {
   kind: 'llm' | 'tool' | 'plan' | 'review' | 'vision' | 'direct';
   agent: AgentName;
@@ -184,17 +194,17 @@ export function usageTotals(u: TurnUsage): UsageTotals {
     byTier[s.tier].tokens += s.promptTokens + s.completionTokens;
     // Steps loaded from disk JSON may carry an agent name this version does
     // not know — fall back to 'main' instead of crashing on undefined.
-    const a = s.agent in byAgent ? byAgent[s.agent] : byAgent.main;
+    const a = byAgent[knownAgent(s.agent)];
     a.requests += s.requests;
     a.tokens += s.promptTokens + s.completionTokens;
     // R3 MEMORY M4: keep the prompt/completion split alongside the
     // aggregates — retained steps are trimmed, so this cannot be
     // recomputed from `steps` later.
-    const pc = s.agent in byAgentPc ? byAgentPc[s.agent] : byAgentPc.main;
+    const pc = byAgentPc[knownAgent(s.agent)];
     pc.promptTokens += s.promptTokens;
     pc.completionTokens += s.completionTokens;
     // Slice 1: cached tokens per agent, same provenance as byAgentPc.
-    const ca = s.agent in byAgentCached ? s.agent : 'main';
+    const ca = knownAgent(s.agent);
     byAgentCached[ca] += s.cachedTokens ?? 0;
   }
   return {
@@ -361,7 +371,7 @@ export function byAgentPromptCompletion(totals: UsageTotals): Record<AgentName, 
     vision: { promptTokens: 0, completionTokens: 0 },
   };
   for (const s of totals.steps) {
-    const a = s.agent in byAgent ? byAgent[s.agent] : byAgent.main;
+    const a = byAgent[knownAgent(s.agent)];
     a.promptTokens += s.promptTokens;
     a.completionTokens += s.completionTokens;
   }
@@ -503,6 +513,16 @@ async function doLoadPersistedTurns(): Promise<void> {
           Array.isArray((t as { steps?: unknown }).steps),
         )
         .slice(-AGENT_USAGE_MAX_TURNS);
+      // R3 L2: a step's `agent` is an arbitrary string in the file —
+      // coerce anything outside the known set to 'main' at load time
+      // so no later reader can resolve a prototype-chain name (the
+      // summary loops allow-list the same way; this keeps the rows
+      // the Dashboard renders honest too).
+      for (const t of persistedTurns) {
+        for (const s of t.steps) {
+          if (!(AGENT_NAMES as string[]).includes(s.agent)) s.agent = 'main';
+        }
+      }
     }
   } catch {
     // No file yet (first boot) — start empty.
@@ -663,7 +683,7 @@ export async function agentUsageSummary(ownerKey?: string): Promise<{
         }
       } else {
         for (const s of t.steps) {
-          const a = s.agent in byAgentPc ? byAgentPc[s.agent] : byAgentPc.main;
+          const a = byAgentPc[knownAgent(s.agent)];
           a.promptTokens += s.promptTokens;
           a.completionTokens += s.completionTokens;
         }
@@ -671,10 +691,10 @@ export async function agentUsageSummary(ownerKey?: string): Promise<{
       continue;
     }
     for (const s of t.steps) {
-      const a = s.agent in byAgent ? byAgent[s.agent] : byAgent.main;
+      const a = byAgent[knownAgent(s.agent)];
       a.requests += s.requests || 0;
       a.tokens += s.promptTokens + s.completionTokens;
-      const pc = s.agent in byAgentPc ? byAgentPc[s.agent] : byAgentPc.main;
+      const pc = byAgentPc[knownAgent(s.agent)];
       pc.promptTokens += s.promptTokens;
       pc.completionTokens += s.completionTokens;
     }

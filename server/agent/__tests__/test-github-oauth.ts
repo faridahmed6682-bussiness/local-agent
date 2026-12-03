@@ -11,7 +11,10 @@
 //     THEIR GitHub account, overwriting the stored token with theirs and
 //     hijacking the site's GitHub connection. /github/oauth/callback
 //     stays open (GitHub's redirect cannot carry the site token; the
-//     one-time state protects it), as does /health.
+//     one-time state protects it), as does /health. A no-Origin OPTIONS
+//     request is 401 by design (A20-H1: no blanket OPTIONS bypass);
+//     legitimate preflights carry Origin and are terminated by the CORS
+//     middleware in server.ts before auth ever runs.
 //   - OAuth state: unique values, consume-once, unknown states rejected.
 //   - buildAuthorizeUrl: github.com authorize URL, scope=repo, state.
 //   - getOAuthCallbackUrl: APP_URL > RENDER_EXTERNAL_URL > Host > Origin.
@@ -21,7 +24,9 @@
 
 import assert from 'node:assert';
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { NextFunction, Request, Response } from 'express';
 import { initServerAuth, requireServerAuth } from '../../auth.ts';
 import {
@@ -186,9 +191,28 @@ async function main(): Promise<void> {
       assert.strictEqual(out.nextCalled, false);
       assert.strictEqual(out.status, 401);
     });
-    check('OPTIONS preflight passes without auth', () => {
+    check('OPTIONS without Origin is 401 by design (A20-H1: no blanket OPTIONS bypass)', () => {
+      // R3 L5: the old check expected requireServerAuth to pass every
+      // OPTIONS request — that was the pre-hardening behaviour. A
+      // direct no-Origin OPTIONS request is exactly what A20-H1 is
+      // designed to 401; legitimate preflights carry Origin and are
+      // terminated by the CORS middleware before auth ever runs.
       const out = runAuth(makeReq('/github/oauth/start', {}, 'OPTIONS'));
-      assert.strictEqual(out.nextCalled, true);
+      assert.strictEqual(out.nextCalled, false);
+      assert.strictEqual(out.status, 401);
+    });
+    check('CORS terminates Origin-carrying OPTIONS before auth (server.ts ordering)', () => {
+      const here = path.dirname(fileURLToPath(import.meta.url));
+      const serverSrc = fsSync.readFileSync(path.join(here, '../../../server.ts'), 'utf-8');
+      const optionsAt = serverSrc.indexOf("if (req.method === 'OPTIONS')");
+      const authMountAt = serverSrc.indexOf("app.use('/api', requireServerAuth)");
+      assert.ok(optionsAt >= 0, 'CORS OPTIONS termination not found in server.ts');
+      assert.ok(authMountAt > optionsAt, 'the CORS middleware must run before the auth mount');
+      const corsBlock = serverSrc.slice(optionsAt, authMountAt);
+      assert.ok(
+        corsBlock.includes('res.status(allowed ? 204 : 403).end()'),
+        'CORS must end Origin-carrying OPTIONS itself (204 allowed / 403 otherwise) so no legitimate preflight reaches requireServerAuth',
+      );
     });
 
     // --- OAuth configured flag. ------------------------------------------
