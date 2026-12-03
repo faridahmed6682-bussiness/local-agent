@@ -389,7 +389,7 @@ export default function App() {
   // through the same controller (see stopCurrentTurn).
   const chatAbortRef = useRef<AbortController | null>(null);
   // Live browser tabs (agent tools + Browser tab share up to 4 live pages).
-  const [liveBrowserTabs, setLiveBrowserTabs] = useState<Array<{ id: string; url?: string }>>([]);
+  const [liveBrowserTabs, setLiveBrowserTabs] = useState<Array<{ id: string; url?: string; createdOnSecondary?: boolean }>>([]);
   const [activeLiveBrowserTabId, setActiveLiveBrowserTabId] = useState<string | null>(null);
   const actionStepsRef = useRef<ActionStep[]>([]);
   const modifiedFilesRef = useRef<string[]>([]);
@@ -943,7 +943,7 @@ export default function App() {
           // opens/uses one — upsert by session id, activate it. A 5th tab
           // cannot exist (the worker pool holds 4); guard anyway.
           onLiveBrowser: (info) => {
-            const tab = { id: info.sessionId, url: info.url };
+            const tab = { id: info.sessionId, url: info.url, ...(info.createdOnSecondary ? { createdOnSecondary: true as const } : {}) };
             setLiveBrowserTabs((prev) => {
               if (prev.some((t) => t.id === tab.id)) return prev.map((t) => (t.id === tab.id ? tab : t));
               return prev.length >= 4 ? prev : [...prev, tab];

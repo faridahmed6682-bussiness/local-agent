@@ -31,6 +31,7 @@ import assert from 'node:assert';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { tmpdir } from 'node:os';
 
 const failures: string[] = [];
 let checks = 0;
@@ -70,6 +71,11 @@ const {
 const { nexusTools, executeNexusTool } = await import('../nexusTools.ts');
 const { CORE_TOOL_NAMES } = await import('../geminiService.ts');
 const { getNexusSystemInstruction } = await import('../websiteDeployer.ts');
+const {
+  recordBrowseJob,
+  setBrowseJobsFileForTests,
+  resetBrowseJobsForTests,
+} = await import('../browseJobRegistry.ts');
 
 // ---------------------------------------------------------------------------
 // Fetch stub (worker cookies + job resume)
@@ -235,6 +241,18 @@ await check('browse_resume: gains an optional sessionId param; CORE is 100 (Phas
 // ---------------------------------------------------------------------------
 // executeNexusTool browse_resume — the resume actually carries cookies
 // ---------------------------------------------------------------------------
+// R2 M-2: browse_resume enforces ownership against the pairing-stamped
+// browse-job registry and fails closed on unknown ids — so these
+// harvest checks register their jobs first (legacy jobs, no pairing,
+// on the stub worker — as a browse_job call would have created them).
+// The registry file goes to tmp so these tests never touch the real
+// data/browse-jobs.json.
+setBrowseJobsFileForTests(path.join(tmpdir(), `signin-browse-jobs-${String(process.pid)}.json`));
+resetBrowseJobsForTests();
+for (const id of ['job-1', 'job-2', 'job-3', 'job-4']) {
+  await recordBrowseJob(id, null, 'http://127.0.0.1:1');
+}
+
 function resumeCtx(): { liveSessions: { id: string; url?: string }[]; liveSessionId: string; liveSessionUrl: string } {
   return {
     liveSessions: [{ id: 's1', url: 'https://shop.example/checkout' }],

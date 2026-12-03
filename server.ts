@@ -1108,7 +1108,7 @@ async function startServer() {
         ownerKeyForPairing(resolvePairingId(req)),
         { width: width || undefined, height: height || undefined },
       );
-      res.json({ success: true, sessionId: session.id, url: session.url, width: session.width, height: session.height });
+      res.json({ success: true, sessionId: session.id, url: session.url, width: session.width, height: session.height, ...(session.createdOnSecondary ? { createdOnSecondary: true } : {}) });
     } catch (err: unknown) {
       // Per-pairing tab cap (S18-H8): a clean 429 with the caller's own
       // cap in the message — not a worker 502.

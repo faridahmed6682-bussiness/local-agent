@@ -345,6 +345,16 @@ await check('R1 M3: every gated drive/job attempt spends a budget step (success 
   assert.ok(orchestratorSrc.includes('const doneDetail = isBudgetedBrowserCall'), 'failed gated steps must still show budget progress');
 });
 
+await check('R2 L-3: the pre-turn browser-work goto counts as one drive step', () => {
+  assert.ok(orchestratorSrc.includes('let browserWorkPreTurnDriveSteps = 0;'), 'the pre-turn step counter must exist next to the live-session id');
+  assert.ok(orchestratorSrc.includes('browserWorkPreTurnDriveSteps = 1;'), 'a successful pre-turn goto must spend one drive step');
+  assert.ok(orchestratorSrc.includes('browserDriveSteps: browserWorkPreTurnDriveSteps > 0 ? browserWorkPreTurnDriveSteps : undefined,'), 'buildExecCtx must seed the counted open into the turn budget (progress starts at 1/40, not 0/40 with the tab already open)');
+  // The Tier-0 direct open is the whole turn (no budget, no loop after
+  // it) — it documents why there is no step to count, instead of
+  // silently skipping the count.
+  assert.ok(orchestratorSrc.includes('R2 L-3 note: this Tier-0 open has no drive budget'), 'the direct open must document the no-budget case');
+});
+
 await check('server.ts: four Phase 5 routes exist, each owner-checked (S18-H8, sliced)', () => {
   for (const route of [
     "app.get('/api/browser/live/popups'",

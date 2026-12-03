@@ -237,12 +237,25 @@ await check('M-3 a redirect loop is refused after the hop limit', async () => {
 // C. browse_resume ownership (model path, worker stubbed)
 // ---------------------------------------------------------------------------
 const { executeServerTool } = await import('../geminiService.ts');
-const { createJob } = await import('../jobs.ts');
+const {
+  recordBrowseJob,
+  setBrowseJobsFileForTests,
+  resetBrowseJobsForTests,
+} = await import('../browseJobRegistry.ts');
 const {
   setLiveSessionOwnerForTests,
   resetLiveSessionOwnersForTests,
 } = await import('../browserWorker.ts');
 const { initServerAuth } = await import('../../auth.ts');
+
+// R2 M-2: browse_resume enforces ownership against the
+// pairing-stamped browse-job registry (fail closed on unknown ids) —
+// these checks register their jobs there first, like a browse_job
+// call would have created them. The registry file lives in the temp
+// cwd's data/ dir, like everything else in this file.
+setBrowseJobsFileForTests(path.join(TMP_DIR, 'data', 'browse-jobs.json'));
+resetBrowseJobsForTests();
+const WORKER_URL = 'http://127.0.0.1:1';
 
 await initServerAuth();
 
@@ -282,6 +295,10 @@ async function resume(
 
 await check('S03 M2 cross-pairing harvest is refused (no worker call)', async () => {
   fetchLog.length = 0;
+  // The job belongs to the CALLER (pairing B), so the job check passes
+  // and the refusal below proves the HARVEST check: live-a is the
+  // owner's tab, and B must not harvest its cookies.
+  await recordBrowseJob('job-x', PAIRING_B, WORKER_URL);
   const out = await resume(
     { jobId: 'job-x', sessionId: 'live-a' },
     { sessionId: 'session_b', pairingId: PAIRING_B },
@@ -292,6 +309,7 @@ await check('S03 M2 cross-pairing harvest is refused (no worker call)', async ()
 });
 await check('S03 M2 the owner harvests its own tab and resumes', async () => {
   fetchLog.length = 0;
+  await recordBrowseJob('job-x', PAIRING_OWNER, WORKER_URL);
   const out = await resume(
     { jobId: 'job-x', sessionId: 'live-a' },
     { sessionId: 'session_a', pairingId: PAIRING_OWNER },
@@ -303,6 +321,7 @@ await check('S03 M2 the owner harvests its own tab and resumes', async () => {
   assert.ok(fetchLog.some((c) => c.includes('/api/job/job-x/resume')), `job never resumed: ${JSON.stringify(fetchLog)}`);
 });
 await check('S03 M2 the turn default tab (own) passes without a sessionId arg', async () => {
+  await recordBrowseJob('job-x', PAIRING_OWNER, WORKER_URL);
   const out = await resume(
     { jobId: 'job-x' },
     { sessionId: 'session_a', pairingId: PAIRING_OWNER, liveSessionId: 'live-a' },
@@ -310,18 +329,23 @@ await check('S03 M2 the turn default tab (own) passes without a sessionId arg', 
   assert.strictEqual(out.success, true, JSON.stringify(out));
 });
 await check('S03 M2 resuming another pairing job is refused (job ownership)', async () => {
-  const job = await createJob('build a shop', 'session_a', PAIRING_OWNER);
+  // The job is pairing-stamped to the owner in the browse-job
+  // registry (R2 M-2: the background-job registry never contained
+  // browser-worker jobs, so the old createJob setup proved nothing
+  // about browse_resume). B resumes it from its own tab — the
+  // refusal must come from the job check, before any harvest.
+  await recordBrowseJob('job-y', PAIRING_OWNER, WORKER_URL);
   const out = await resume(
-    { jobId: job.id, sessionId: 'live-b' },
+    { jobId: 'job-y', sessionId: 'live-b' },
     { sessionId: 'session_b', pairingId: PAIRING_B },
   );
   assert.strictEqual(typeof out.error, 'string', `expected an error, got ${JSON.stringify(out)}`);
   assert.ok((out.error as string).includes('belongs to another browser'), out.error as string);
 });
 await check('S03 M2 the job owner resumes its own job from its own tab', async () => {
-  const job = await createJob('build a shop', 'session_a', PAIRING_OWNER);
+  await recordBrowseJob('job-y', PAIRING_OWNER, WORKER_URL);
   const out = await resume(
-    { jobId: job.id, sessionId: 'live-a' },
+    { jobId: 'job-y', sessionId: 'live-a' },
     { sessionId: 'session_a', pairingId: PAIRING_OWNER },
   );
   assert.strictEqual(out.success, true, JSON.stringify(out));

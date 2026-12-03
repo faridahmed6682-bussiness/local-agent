@@ -71,7 +71,7 @@ export interface ChatAIOptions {
    * the fetch also cancels the turn server-side (see /api/gemini/cancel). */
   signal?: AbortSignal;
   /** Fired when an agent tool opens/uses a shared live browser session. */
-  onLiveBrowser?: (info: { sessionId: string; url?: string }) => void;
+  onLiveBrowser?: (info: { sessionId: string; url?: string; createdOnSecondary?: boolean }) => void;
   /** Live browser tabs open in the Browser tab (max 4) — sent with the
    * turn so the agent can drive tabs the user opened, not only its own. */
   liveTabs?: Array<{ id: string; url?: string }>;
@@ -258,6 +258,9 @@ export async function chatWithAI(
             options.onLiveBrowser({
               sessionId: event.sessionId,
               url: typeof event.url === 'string' ? event.url : undefined,
+              // R2 M-4: a tab created on the secondary worker may open
+              // without the stored sign-in — the panel shows a notice.
+              createdOnSecondary: event.createdOnSecondary === true ? true : undefined,
             });
           }
           break;

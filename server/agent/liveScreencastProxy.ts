@@ -23,7 +23,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { checkVoiceLiveAuth } from './voiceLive.ts';
 import { resolvePairingId } from '../auth.ts';
 import { isPairingRevoked } from './pairingRegistry.ts';
-import { canAccessLiveSession, ensureLiveSessionOwnersReady, getWorkerConfig, startLiveKeepAlive } from './browserWorker.ts';
+import { canAccessLiveSession, ensureLiveSessionOwnersReady, getWorkerConfig, startLiveKeepAlive, workerBaseForLiveSession } from './browserWorker.ts';
 import { ownerKeyForPairing } from './sessionOwnership.ts';
 
 /** WS path the Browser tab connects to (same origin as the site). */
@@ -268,7 +268,13 @@ export function attachLiveScreencast(
     wss.handleUpgrade(req, socket, head, (ws) => {
       activeSockets.add(ws);
       socketOwners.set(ws, ownerKey);
-      const workerUrl = buildWorkerStreamUrl(cfg.primaryUrl, sessionId, cfg.apiKey);
+      // R2 M-1: dial the worker the session actually runs on — a
+      // session created on the secondary (primary down at create
+      // time) does not exist on the primary, so dialling the primary
+      // never opened the worker WS and the panel silently fell back
+      // to ~600 ms SSE polling. workerBaseForLiveSession returns the
+      // recorded worker, else the primary (pre-fix sessions).
+      const workerUrl = buildWorkerStreamUrl(workerBaseForLiveSession(cfg, sessionId), sessionId, cfg.apiKey);
       const workerWs = new WebSocket(workerUrl);
       let workerOpen = false;
       let stopKeepAlive: (() => void) | null = null;

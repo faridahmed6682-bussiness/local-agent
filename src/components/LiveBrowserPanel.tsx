@@ -38,6 +38,12 @@ export interface LiveBrowserSession {
    * until the first fetch answers, so they never promise a dead click. */
   canGoBack?: boolean;
   canGoForward?: boolean;
+  /** R2 M-4: true when the tab was created on the secondary worker
+   * (primary down at create time). The panel shows a notice: the
+   * stored sign-in cookies are mirrored to the secondary on import,
+   * but a mirror made while the secondary was down does not reach
+   * it, so this tab may open unsigned. */
+  createdOnSecondary?: boolean;
 }
 
 /** Functional tabs updater (C-MED-8): the panel upserts against the latest
@@ -786,9 +792,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     const url = activeTab.url || '';
     const oldId = activeTab.id;
     setStarting(true);
-    const swapIn = (sessionId: string, newUrl: string): void => {
+    const swapIn = (sessionId: string, newUrl: string, createdOnSecondary?: boolean): void => {
       onTabsChange((prev) => prev.map((t) => (t.id === oldId
-        ? { id: sessionId, url: newUrl, canGoBack: false, canGoForward: false }
+        ? { id: sessionId, url: newUrl, canGoBack: false, canGoForward: false, ...(createdOnSecondary ? { createdOnSecondary: true as const } : {}) }
         : t)));
       onActiveTabChange(sessionId);
       setSessionGone(false);
@@ -803,7 +809,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       const sessionId = typeof json.sessionId === 'string' ? json.sessionId : '';
       if (!sessionId) throw new Error('The browser worker did not return a session.');
       const newUrl = typeof json.url === 'string' && json.url ? json.url : url;
-      swapIn(sessionId, newUrl);
+      swapIn(sessionId, newUrl, json.createdOnSecondary === true ? true : undefined);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Could not restore the live browser tab.';
       // R3 S03-L4: restoring at a full cap fails when the probe could
@@ -825,7 +831,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           const retryId = typeof retry.sessionId === 'string' ? retry.sessionId : '';
           if (!retryId) throw new Error('The browser worker did not return a session.');
           const retryUrl = typeof retry.url === 'string' && retry.url ? retry.url : url;
-          swapIn(retryId, retryUrl);
+          swapIn(retryId, retryUrl, retry.createdOnSecondary === true ? true : undefined);
         } catch {
           setErrorMsg('Close this dead tab first, then restore — it still holds its browser slot.');
         }
@@ -1259,7 +1265,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         const started = await postLive('start', { url });
         const sessionId = typeof started.sessionId === 'string' ? started.sessionId : '';
         const startedUrl = typeof started.url === 'string' ? started.url : undefined;
-        const tab: LiveBrowserSession = { id: sessionId, url: startedUrl || url };
+        const tab: LiveBrowserSession = { id: sessionId, url: startedUrl || url, ...(started.createdOnSecondary === true ? { createdOnSecondary: true as const } : {}) };
         onTabsChange((prev) => [...prev, tab]);
         onActiveTabChange(tab.id);
       }
@@ -1285,7 +1291,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       const started = await postLive('start', { ...(url ? { url } : {}) });
       const sessionId = typeof started.sessionId === 'string' ? started.sessionId : '';
       const startedUrl = typeof started.url === 'string' ? started.url : undefined;
-      const tab: LiveBrowserSession = { id: sessionId, url: startedUrl || url };
+      const tab: LiveBrowserSession = { id: sessionId, url: startedUrl || url, ...(started.createdOnSecondary === true ? { createdOnSecondary: true as const } : {}) };
       // C-MED-8: functional upsert (see handleGo).
       onTabsChange((prev) => [...prev, tab]);
       onActiveTabChange(tab.id);
@@ -1800,6 +1806,29 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   // Allow/Deny (or Open/Dismiss for a popup), with a +N badge when
   // more are waiting. Rendered inside the screencast div, next to the
   // floating cluster.
+
+  // R2 M-4: a tab created on the secondary worker may open without the
+  // stored sign-in (the cookie mirror only reaches a secondary that was
+  // up at import time). One dismissible line on that tab — hidden in
+  // view mode like the other banners, and dismissed per tab (the flag
+  // is cleared on the tab record, so switching back does not re-show it).
+  const secondaryBanner = !isViewMode && activeTab?.createdOnSecondary ? (
+    <div className="flex items-center gap-2 px-3 py-1.5 bg-amber-950/60 border-b border-amber-900/60 flex-shrink-0">
+      <ExternalLink className="w-3.5 h-3.5 text-amber-300 flex-shrink-0" />
+      <span className="flex-1 min-w-0 truncate text-[11px] text-amber-200">This tab opened on the backup worker — your saved sign-in may not apply here. If pages show signed out, close this tab and reopen it once the main worker is back.</span>
+      <button
+        onClick={() => {
+          const id = activeTab.id;
+          onTabsChange((prev) => prev.map((t) => (t.id === id ? { ...t, createdOnSecondary: undefined } : t)));
+        }}
+        className="p-0.5 text-amber-300/70 hover:text-white rounded transition-colors cursor-pointer flex-shrink-0"
+        title="Dismiss"
+        aria-label="Dismiss"
+      >
+        <X className="w-3 h-3" />
+      </button>
+    </div>
+  ) : null;
   const viewModePrompt = isViewMode && (activePopups.length > 0 || pendingPermissions.length > 0) ? (
     <div className="absolute top-2 left-2 z-10 flex items-center gap-1.5 bg-black/60 backdrop-blur-sm rounded-full pl-2 pr-1 py-1 max-w-[calc(100%-90px)]">
       {pendingPermissions.length > 0 ? (
@@ -1968,6 +1997,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
 
         {/* Phase 5 — popup + permission banners (same as the full tab). */}
         {phase5Banners}
+        {secondaryBanner}
 
         {/* Compact screencast — fixed small height, same click/key/wheel input */}
         <div
@@ -2454,6 +2484,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
 
       {/* Phase 5 — popup + permission banners (same as the mini panel). */}
       {phase5Banners}
+      {secondaryBanner}
 
       {/* Phase 3 — find bar. Full tab only (the mini panel has no room;
           the agent's browser_find tool works from any variant). Enter =

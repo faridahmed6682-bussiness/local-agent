@@ -2153,6 +2153,7 @@ async function executeToolWithLiveEvents(
         type: 'live_browser',
         sessionId: toolResult.liveSessionId,
         url: strField(toolResult, 'liveSessionUrl') || mapped.detail,
+        ...(toolResult.createdOnSecondary === true ? { createdOnSecondary: true } : {}),
       });
     }
     if (['write_to_file', 'fileWrite', 'replace_file_content', 'fileEdit', 'multi_replace_file_content'].includes(callName)) {
@@ -5920,12 +5921,16 @@ export async function handleOrchestratedChat(
         // tools). The reply is a short confirmation in the user's language.
         // R2 S01 H-1: thread the pairing — a direct browser open is still
         // a turn for this caller, and its tools must enforce ownership.
+        // R2 L-3 note: this Tier-0 open has no drive budget and no model
+        // loop after it — it IS the turn — so there is no budget step to
+        // count here (unlike the browser-work pre-turn goto, which seeds
+        // browserWorkPreTurnDriveSteps for the loop that follows).
         const browserExecCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? null };
         const browserResult: unknown = await executeServerTool('browser_goto', direct.args, (a) => { sendEvent({ type: 'action', action: a }); }, browserExecCtx);
         const isBn = /[\u0980-\u09FF]/.test(initialLastMessage);
         const targetUrl = strField(direct.args, 'url') || '';
         if (isRecord(browserResult) && typeof browserResult.liveSessionId === 'string' && browserResult.liveSessionId) {
-          sendEvent({ type: 'live_browser', sessionId: browserResult.liveSessionId, url: (typeof browserResult.liveSessionUrl === 'string' ? browserResult.liveSessionUrl : '') || targetUrl });
+          sendEvent({ type: 'live_browser', sessionId: browserResult.liveSessionId, url: (typeof browserResult.liveSessionUrl === 'string' ? browserResult.liveSessionUrl : '') || targetUrl, ...(browserResult.createdOnSecondary === true ? { createdOnSecondary: true } : {}) });
         }
         if (isRecord(browserResult) && browserResult.error) {
           resultText = isBn
@@ -5985,6 +5990,12 @@ export async function handleOrchestratedChat(
   // because the site is not in the known list.
   const browserWork = await resolveBrowserWork(initialLastMessage);
   let browserWorkLiveSessionId: string | undefined;
+  // R2 L-3: the deterministic pre-turn open is one drive step. The
+  // drive gate counts model-loop tool calls only, so without this the
+  // "n/40 browser actions" progress started at 0/40 with the tab
+  // already open. Seeded into the loop's execCtx below (the budget
+  // itself still starts when the loop starts).
+  let browserWorkPreTurnDriveSteps = 0;
   if (browserWork) {
     const isBn = /[\u0980-\u09FF]/.test(initialLastMessage);
     try {
@@ -5999,7 +6010,8 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
         throw new Error((isRecord(gotoResult) ? errMsgText(gotoResult.error) : '') || 'live browser session could not be started');
       }
       browserWorkLiveSessionId = liveSessionId;
-      sendEvent({ type: 'live_browser', sessionId: browserWorkLiveSessionId, url: strField(gotoResult, 'liveSessionUrl') || browserWork.url });
+      browserWorkPreTurnDriveSteps = 1; // R2 L-3: the open counts as one drive step (see above)
+      sendEvent({ type: 'live_browser', sessionId: browserWorkLiveSessionId, url: strField(gotoResult, 'liveSessionUrl') || browserWork.url, ...(isRecord(gotoResult) && gotoResult.createdOnSecondary === true ? { createdOnSecondary: true } : {}) });
       const openedNote = browserWork.resolvedVia === 'search-page'
         ? (isBn ? `🌐 ব্রাউজার খোলা হয়েছে: ${browserWork.site}-এর সার্চ পেজ — ঠিক সাইটটা খুঁজে সেখানেই কাজ করছি।` : `🌐 Live browser opened: search page for ${browserWork.site} — finding the right site and working there.`)
         : browserWork.resolvedVia === 'guess'
@@ -6617,6 +6629,11 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // opened for it (40 actions / 10 minutes); the gate spends
           // it, and the step detail shows the progress.
           browserTaskBudget: browserWork ? newBrowserTaskBudget() : undefined,
+          // R2 L-3: the deterministic pre-turn open already spent one
+          // drive step (browserWorkPreTurnDriveSteps = 1 when the
+          // browser-work goto succeeded), so the "n/40" progress
+          // starts at 1/40, not 0/40 with the tab already open.
+          browserDriveSteps: browserWorkPreTurnDriveSteps > 0 ? browserWorkPreTurnDriveSteps : undefined,
           // Per-agent usage: sub-agent calls made through tools (OmO
           // planner, parallel coders, vision-in-the-loop) record their
           // tokens on this turn's ledger instead of dropping them.

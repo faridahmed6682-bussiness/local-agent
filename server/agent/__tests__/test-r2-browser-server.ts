@@ -32,9 +32,12 @@
 //   L4 — session-gone: structural 'session_gone' code counts on any
 //     4xx/5xx; a structured 404 naming another problem does not; the
 //     prose regex survives only as a fallback for non-JSON bodies.
-//     R1 L2 — the cap is checked before the worker is woken: an
-//     at-cap caller is refused fast, with zero wake pings, while the
-//     worker is still asleep.
+//     R2 L2 (merged order: wake → probe-all → cap) — an at-cap caller
+//     with all-alive tabs waits out the wake and is then refused with
+//     the cap error, and a full house with a dead slot restores once
+//     the probe drops it. The R1 pre-wake fast-refusal is gone by
+//     merge design (it 429'd a restore while dead tabs held cap
+//     slots, breaking S03-M4).
 //   L3 — screencast proxy: after frames flowed, a dead worker WS
 //     still closes the browser socket (1011, SSE fallback signal).
 //     Static: onWorkerGone no longer has the !hadFrame guard.
@@ -107,7 +110,16 @@ const {
   setLiveSessionOwnersFileForTests,
   resetLiveSessionOwnersForTests,
   getLiveSessionOwner,
+  getLiveSessionWorkerUrl,
   canAccessLiveSession,
+  runBrowseTask,
+  runBrowseJob,
+  getScreenshot,
+  searchWorkerSites,
+  importGoogleCookies,
+  importSiteCookies,
+  clearGoogleCookies,
+  clearSiteCookies,
 } = await import('../browserWorker.ts');
 const { translateText } = await import('../liveTranslate.ts');
 const {
@@ -398,12 +410,11 @@ await check('M1: a transient 502 probe keeps the record and its cap slot (no fra
 await check('M1: a session-gone 404 DOES drop the record, and restore proceeds', async () => {
   resetStub();
   resetLiveSessionOwnersForTests();
-  // R1 L2: the pre-wake cap check refuses an at-cap caller before any
-  // probe, so this restore is set up one slot under the cap (3 of 4)
-  // — the probe still has dead slots to drop, which is what this
-  // check proves. A full house with dead slots now needs a close
-  // first (the panel's Restore already closes the known-dead session
-  // before retrying, so a single-tab restore still works).
+  // The merged wake→probe-all→cap order (R2 L2) needs no pre-wake
+  // fast-refusal: this restore is set up one slot under the cap (3
+  // of 4) — the probe still has dead slots to drop, which is what
+  // this check proves. A full house with dead slots is covered by
+  // the L2 check below.
   setLiveSessionOwnerForTests('alive-1', 'legacy');
   setLiveSessionOwnerForTests('dead-1', 'legacy');
   setLiveSessionOwnerForTests('dead-2', 'legacy');
@@ -422,9 +433,9 @@ await check('M1: the worker is woken BEFORE any probe — a sleeping worker dele
   resetLiveSessionOwnersForTests();
   healthSucceedAfter = 2; // first health ping fails (asleep), second wakes it
   workerAsleep = true;
-  // R1 L2: the pre-wake cap check refuses an at-cap caller before any
-  // wake, so this check runs one slot under the cap (1 of 2) — the
-  // wake-before-probe order it proves is unchanged.
+  // The merged order wakes before probing — this check runs one slot
+  // under the cap (1 of 2); the wake-before-probe order it proves is
+  // unchanged by the R1 L2 removal.
   setLiveSessionOwnerForTests('sleepy-1', 'pair-x');
   const restored = await startLiveSession('https://a.example/page', 'pair-x');
   assert.strictEqual(restored.id, 'new-1', 'a below-cap start must open a fresh session after the wake');
@@ -472,26 +483,191 @@ await check('M1 static: startLiveSession wakes before the cap probe; adopt does 
   assert.ok(workerSrc.includes("return isWorkerSessionGoneError(err) ? 'gone' : 'unknown'"), 'only a session-gone 404 may drop a record');
 });
 
-await check('L2: an at-cap caller is refused BEFORE the worker is woken (no wake pings at all)', async () => {
+await check('L2: merged wake→probe-all→cap order — all-alive at cap waits out the wake, then is refused; a full house with a dead slot restores', async () => {
+  // (a) All-alive at cap: the wake happens FIRST (a health ping is
+  // sent) and the refusal is the cap error — the R1 pre-wake
+  // fast-refusal is gone by merge design: it 429'd a restore while
+  // dead tabs held cap slots, breaking the S03-M4 probe-all contract.
   resetStub();
   resetLiveSessionOwnersForTests();
-  healthSucceedAfter = 1_000_000; // the worker never answers — a wake would take the full 90 s
   setLiveSessionOwnerForTests('s1', 'pair-x');
   setLiveSessionOwnerForTests('s2', 'pair-x'); // cap is 2 for a non-owner pairing
-  const started = Date.now();
   let caught: unknown = null;
   try {
     await startLiveSession('https://a.example/page', 'pair-x');
   } catch (err) {
     caught = err;
   }
-  const elapsed = Date.now() - started;
-  assert.ok(caught instanceof Error && /Live browser tab limit reached/.test(caught.message), `an at-cap start must be refused, got: ${String(caught)}`);
-  assert.ok(elapsed < 5000, `the refusal must be fast (no 90 s wake), took ${String(elapsed)} ms`);
-  assert.strictEqual(healthCalls, 0, 'no wake ping may be sent for an at-cap caller');
+  assert.ok(caught instanceof Error && /Live browser tab limit reached/.test(caught.message), `an at-cap start must be refused with the cap error, got: ${String(caught)}`);
+  assert.ok(healthCalls >= 1, `the worker must have been woken before the cap decision (health calls: ${String(healthCalls)})`);
+  const firstHealth = fetchLog.findIndex((l) => l.includes('/health'));
+  const firstStatus = fetchLog.findIndex((l) => l.includes('/api/live/') && !l.includes('/health'));
+  assert.ok(firstHealth >= 0 && firstStatus > firstHealth, 'the wake ping must come before the first cap probe');
   assert.strictEqual(getLiveSessionOwner('s1'), 'pair-x', 'the refusal must not drop the existing records');
   assert.strictEqual(getLiveSessionOwner('s2'), 'pair-x');
+  // (b) Full house with a dead slot: probe-all drops the dead record
+  // first and the restore opens — this is the S03-M4 contract the
+  // pre-wake check used to break.
+  resetStub();
   resetLiveSessionOwnersForTests();
+  setLiveSessionOwnerForTests('alive-1', 'pair-x');
+  setLiveSessionOwnerForTests('dead-1', 'pair-x');
+  const restored = await startLiveSession('https://a.example/restored', 'pair-x');
+  assert.strictEqual(restored.id, 'new-1', 'a full house with a dead slot must restore once the probe drops it');
+  assert.strictEqual(getLiveSessionOwner('dead-1'), undefined, 'the dead record must be dropped by the probe');
+  assert.strictEqual(getLiveSessionOwner('alive-1'), 'pair-x', 'the live record must survive');
+  resetLiveSessionOwnersForTests();
+});
+
+// ---------------------------------------------------------------------------
+// R2 M-3 / M-4 — worker failover for job/task/screenshot/search +
+// cookie-store mirror to the secondary
+// ---------------------------------------------------------------------------
+// URL-routed fetch stub: the primary refuses every connection, the
+// secondary answers (same pattern as test-browser-phase1's h2Fetch).
+// Each check swaps it in, sets BROWSER_WORKER_URL/URL2, and restores
+// both in a finally — the module-level stub stays in place otherwise.
+const R2_PRIMARY = 'http://primary.example.test';
+const R2_SECONDARY = 'http://secondary.example.test';
+let failoverPrimary: 'refuse' | 'ok' = 'refuse';
+let failoverSecondary: 'refuse' | 'ok' = 'ok';
+const failoverCalls: string[] = [];
+
+function failoverCookieResponse(): Response {
+  return jsonResponse({ stored: true, domains: ['google.com'], count: 3 });
+}
+
+function failoverHostFetch(host: string, url: string, method: string): Promise<Response> {
+  if (url.endsWith('/health')) return Promise.resolve(jsonResponse({ ok: true }));
+  if (url.endsWith('/api/browse') && method === 'POST') return Promise.resolve(jsonResponse({ result: `task done on ${host}` }));
+  if (url.endsWith('/api/job') && method === 'POST') return Promise.resolve(jsonResponse({ jobId: 'job-sec-1' }));
+  const pollMatch = url.match(/\/api\/job\/([^/]+)$/);
+  if (pollMatch && method === 'GET') return Promise.resolve(jsonResponse({ status: 'done', result: 'job result' }));
+  const resumeMatch = url.match(/\/api\/job\/([^/]+)\/resume$/);
+  if (resumeMatch && method === 'POST') return Promise.resolve(jsonResponse({ ok: true }));
+  if (url.endsWith('/api/screenshot') && method === 'POST') return Promise.resolve(jsonResponse({ jpegBase64: 'aGVsbG8=', width: 100, height: 100 }));
+  if (url.endsWith('/api/search') && method === 'POST') return Promise.resolve(jsonResponse({ results: [{ title: 'T', url: 'https://x.example/', snippet: 'S' }] }));
+  if (url.endsWith('/api/live/google-cookies') || url.endsWith('/api/live/site-cookies')) {
+    if (method === 'POST') return Promise.resolve(failoverCookieResponse());
+    if (method === 'DELETE') return Promise.resolve(jsonResponse({ ok: true }));
+    return Promise.resolve(failoverCookieResponse());
+  }
+  return Promise.resolve(jsonResponse({ ok: false, error: 'not found' }, 404));
+}
+
+function failoverFetch(input: unknown, init?: { body?: unknown; method?: string }): Promise<Response> {
+  const url = input instanceof Request ? input.url : String(input);
+  const method = (init?.method || 'GET').toUpperCase();
+  failoverCalls.push(`${method} ${url}`);
+  if (url.startsWith(R2_PRIMARY)) {
+    if (failoverPrimary === 'refuse') return Promise.reject(new Error('connect ECONNREFUSED'));
+    return failoverHostFetch('primary', url, method);
+  }
+  if (url.startsWith(R2_SECONDARY)) {
+    if (failoverSecondary === 'refuse') return Promise.reject(new Error('connect ECONNREFUSED'));
+    return failoverHostFetch('secondary', url, method);
+  }
+  return Promise.resolve(jsonResponse({ ok: false, error: `unexpected fetch ${method} ${url}` }, 404));
+}
+
+async function withFailoverEnv<T>(primary: 'refuse' | 'ok', secondary: 'refuse' | 'ok', fn: () => Promise<T>): Promise<T> {
+  const savedFetch = globalThis.fetch;
+  const savedUrl = process.env.BROWSER_WORKER_URL || '';
+  const savedUrl2 = process.env.BROWSER_WORKER_URL2 || '';
+  failoverPrimary = primary;
+  failoverSecondary = secondary;
+  failoverCalls.length = 0;
+  globalThis.fetch = failoverFetch;
+  process.env.BROWSER_WORKER_URL = R2_PRIMARY;
+  process.env.BROWSER_WORKER_URL2 = R2_SECONDARY;
+  try {
+    return await fn();
+  } finally {
+    globalThis.fetch = savedFetch;
+    process.env.BROWSER_WORKER_URL = savedUrl;
+    if (savedUrl2) process.env.BROWSER_WORKER_URL2 = savedUrl2;
+    else delete process.env.BROWSER_WORKER_URL2;
+  }
+}
+
+await check('M-3: runBrowseTask fails over to the secondary when the primary is down (and dies without one)', async () => {
+  const text = await withFailoverEnv('refuse', 'ok', () => runBrowseTask('do the thing', 'https://a.example/page'));
+  assert.strictEqual(text, 'task done on secondary', `the task must run on the secondary, got: ${text}`);
+  assert.ok(failoverCalls.some((c) => c.startsWith(`POST ${R2_PRIMARY}/api/browse`)), 'the primary must be tried first');
+  assert.ok(failoverCalls.some((c) => c.startsWith(`POST ${R2_SECONDARY}/api/browse`)), 'the secondary must answer after the primary fails');
+  // Without a secondary the same outage is still a failure — the
+  // fallback is what saves it, not a silent empty result.
+  await withFailoverEnv('refuse', 'refuse', async () => {
+    await assert.rejects(() => runBrowseTask('do the thing'), /ECONNREFUSED/, 'a dead primary with no secondary must fail, not silently succeed');
+  });
+});
+
+await check('M-3: runBrowseJob creates on the secondary when the primary is down, and polls there', async () => {
+  const result = await withFailoverEnv('refuse', 'ok', () => runBrowseJob({ url: 'https://a.example/page', type: 'read' }));
+  assert.strictEqual(result.status, 'done', `the job must finish, got: ${result.status}`);
+  assert.strictEqual(result.jobId, 'job-sec-1');
+  assert.strictEqual(result.workerUrl, R2_SECONDARY, `the job must be recorded on the answering worker, got: ${result.workerUrl}`);
+  assert.ok(failoverCalls.some((c) => c.startsWith(`POST ${R2_PRIMARY}/api/job`)), 'creation must try the primary first');
+  assert.ok(failoverCalls.some((c) => c.startsWith(`POST ${R2_SECONDARY}/api/job`)), 'creation must fall back to the secondary');
+  assert.ok(failoverCalls.some((c) => c === `GET ${R2_SECONDARY}/api/job/job-sec-1`), 'the poll must follow the creating worker');
+  assert.ok(!failoverCalls.some((c) => c.includes(`${R2_PRIMARY}/api/job/job-sec-1`)), 'the poll must never ask the dead primary about the job');
+});
+
+await check('M-3: getScreenshot fails over to the secondary when the primary is down', async () => {
+  const shot = await withFailoverEnv('refuse', 'ok', () => getScreenshot('https://a.example/page'));
+  assert.strictEqual(shot.jpegBase64, 'aGVsbG8=', 'the screenshot must come from the secondary');
+  assert.strictEqual(shot.width, 100);
+  assert.ok(failoverCalls.some((c) => c.startsWith(`POST ${R2_SECONDARY}/api/screenshot`)), 'the secondary must answer the screenshot');
+});
+
+await check('M-3: searchWorkerSites fails over to the secondary when the primary is down', async () => {
+  const results = await withFailoverEnv('refuse', 'ok', () => searchWorkerSites('example query'));
+  assert.strictEqual(results.length, 1, 'the worker search leg must survive a primary outage');
+  assert.strictEqual(results[0].url, 'https://x.example/');
+  assert.ok(failoverCalls.some((c) => c.startsWith(`POST ${R2_SECONDARY}/api/search`)), 'the search must reach the secondary');
+});
+
+await check('M-4: a Google cookie import is mirrored to the secondary (and the site import too)', async () => {
+  const status = await withFailoverEnv('ok', 'ok', () => importGoogleCookies('google.com\tTRUE\t/\tTRUE\t0\tSID\tsecret'));
+  assert.strictEqual(status.stored, true, 'the import must report the primary status');
+  assert.ok(failoverCalls.some((c) => c === `POST ${R2_PRIMARY}/api/live/google-cookies`), 'the primary must receive the import');
+  assert.ok(failoverCalls.some((c) => c === `POST ${R2_SECONDARY}/api/live/google-cookies`), 'the secondary must receive the mirrored import');
+  const site = await withFailoverEnv('ok', 'ok', () => importSiteCookies('example.com\tTRUE\t/\tTRUE\t0\tSID\tsecret'));
+  assert.strictEqual(site.stored, true);
+  assert.ok(failoverCalls.some((c) => c === `POST ${R2_SECONDARY}/api/live/site-cookies`), 'the site import must be mirrored too');
+});
+
+await check('M-4: a failed mirror does not fail the import (the secondary may legitimately be down)', async () => {
+  const status = await withFailoverEnv('ok', 'refuse', () => importGoogleCookies('google.com\tTRUE\t/\tTRUE\t0\tSID\tsecret'));
+  assert.strictEqual(status.stored, true, 'the import must still succeed on the primary when the mirror fails');
+  assert.ok(failoverCalls.some((c) => c === `POST ${R2_PRIMARY}/api/live/google-cookies`), 'the primary must receive the import');
+  assert.ok(failoverCalls.some((c) => c === `POST ${R2_SECONDARY}/api/live/google-cookies`), 'the mirror must still be attempted');
+});
+
+await check('M-4: clearing a cookie store clears the secondary too', async () => {
+  await withFailoverEnv('ok', 'ok', async () => {
+    assert.strictEqual(await clearGoogleCookies(), true);
+    assert.strictEqual(await clearSiteCookies(), true);
+  });
+  assert.ok(failoverCalls.some((c) => c === `DELETE ${R2_PRIMARY}/api/live/google-cookies`), 'the primary google store must be cleared');
+  assert.ok(failoverCalls.some((c) => c === `DELETE ${R2_SECONDARY}/api/live/google-cookies`), 'the secondary google store must be cleared too — a deleted sign-in must not linger there');
+  assert.ok(failoverCalls.some((c) => c === `DELETE ${R2_SECONDARY}/api/live/site-cookies`), 'the secondary site store must be cleared too');
+});
+
+await check('M-4 static: status reads stay primary-only (store of record); the start route + panel surface a secondary-created tab', () => {
+  const workerSrc = readFileSync(path.join(repoRoot, 'server', 'agent', 'browserWorker.ts'), 'utf8');
+  const statusFrom = workerSrc.indexOf('export async function getGoogleCookiesStatus()');
+  const statusFn = workerSrc.slice(statusFrom, workerSrc.indexOf('export async function importGoogleCookies', statusFrom));
+  assert.ok(statusFn.includes("workerFetch(cfg, cfg.primaryUrl, '/api/live/google-cookies'"), 'the google status read must stay on the primary (store of record)');
+  const siteStatusFrom = workerSrc.indexOf('export async function getSiteCookiesStatus()');
+  const siteStatusFn = workerSrc.slice(siteStatusFrom, workerSrc.indexOf('export async function importSiteCookies', siteStatusFrom));
+  assert.ok(siteStatusFn.includes("workerFetch(cfg, cfg.primaryUrl, '/api/live/site-cookies'"), 'the site status read must stay on the primary');
+  assert.ok(workerSrc.includes('createdOnSecondary'), 'startLiveSession must flag a secondary-created session');
+  assert.ok(workerSrc.includes('WORKER-SIDE HALF STILL NEEDED'), 'the worker-side half of the cookie-store fix must be documented in code');
+  assert.ok(serverSrc.includes('createdOnSecondary: true'), 'the /start route must pass the flag through to the panel');
+  const panelSrc = readFileSync(path.join(repoRoot, 'src', 'components', 'LiveBrowserPanel.tsx'), 'utf8');
+  assert.ok(panelSrc.includes('createdOnSecondary'), 'the panel must carry the flag on its tabs');
+  assert.ok(panelSrc.includes('This tab opened on the backup worker'), 'the panel must tell the user the saved sign-in may not apply');
 });
 
 // ---------------------------------------------------------------------------
@@ -691,6 +867,89 @@ await check('L3: worker WS dies after frames flowed -> browser socket closes wit
       /* already closed */
     }
     closeAllLiveScreencasts();
+    await new Promise<void>((resolve) => {
+      server.close(() => {
+        resolve();
+      });
+    });
+    await new Promise<void>((resolve) => {
+      wss.close(() => {
+        resolve();
+      });
+    });
+  }
+});
+
+await check('M-1: the screencast proxy dials the secondary for a secondary-created session (not the dead primary)', async () => {
+  // Fake worker on the SECONDARY only: the primary is a dead address.
+  // If the proxy still dialled the primary, the worker WS would never
+  // open, the browser socket would close 1011, and no frame would
+  // arrive — the exact silent SSE-polling degradation of the finding.
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((resolve) => {
+    wss.on('listening', resolve);
+  });
+  const workerPort = (wss.address() as AddressInfo).port;
+  const secondaryUrl = `http://127.0.0.1:${String(workerPort)}`;
+  let workerConnectionPath = '';
+  wss.on('connection', (ws, req) => {
+    workerConnectionPath = req.url || '';
+    const key = new URL(req.url || '', 'http://localhost').searchParams.get('key') || '';
+    assert.strictEqual(key, TEST_WORKER_KEY, 'proxy must pass the worker key to the secondary too');
+    ws.send(JSON.stringify({ type: 'hello', sessionId: TEST_SESSION_ID, width: 1366, height: 768, paused: false }));
+    ws.send(JSON.stringify({ type: 'frame', data: Buffer.from('fake-frame').toString('base64'), ts: Date.now() }));
+  });
+  const savedUrl = process.env.BROWSER_WORKER_URL || '';
+  const savedUrl2 = process.env.BROWSER_WORKER_URL2 || '';
+  process.env.BROWSER_WORKER_URL = 'http://127.0.0.1:1'; // dead primary
+  delete process.env.BROWSER_WORKER_URL2;
+  setLiveSessionOwnerForTests(TEST_SESSION_ID, 'legacy', undefined, secondaryUrl);
+  assert.strictEqual(getLiveSessionWorkerUrl(TEST_SESSION_ID), secondaryUrl, 'the session must be recorded on the secondary');
+
+  const server: Server = createServer((_req, res) => {
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  attachLiveScreencast(server, {
+    workerOpenTimeoutMs: 2000,
+    startKeepAlive: () => () => undefined,
+  });
+  const port = (server.address() as AddressInfo).port;
+  const client = new WebSocket(`http://127.0.0.1:${String(port)}${LIVE_SCREENCAST_WS_PATH}?sessionId=${TEST_SESSION_ID}&token=${TEST_SERVER_TOKEN}`);
+  const messages: unknown[] = [];
+  let closeCode: number | null = null;
+  client.on('message', (d) => {
+    try {
+      messages.push(JSON.parse(rawDataToString(d)));
+    } catch {
+      messages.push(rawDataToString(d));
+    }
+  });
+  client.on('close', (code) => {
+    closeCode = code;
+  });
+  await new Promise<void>((resolve, reject) => {
+    client.once('open', resolve);
+    client.once('error', reject);
+  });
+  try {
+    await waitFor(() => messages.length >= 2, 5000, 'hello + frame from the secondary');
+    assert.ok(workerConnectionPath.startsWith(`/api/live/${TEST_SESSION_ID}/stream`), `the proxy must dial the secondary's stream for the session, got: ${workerConnectionPath}`);
+    assert.strictEqual(closeCode, null, 'the browser socket must stay open once the secondary answers');
+  } finally {
+    try {
+      client.close();
+    } catch {
+      /* already closed */
+    }
+    closeAllLiveScreencasts();
+    resetLiveSessionOwnersForTests();
+    process.env.BROWSER_WORKER_URL = savedUrl;
+    if (savedUrl2) process.env.BROWSER_WORKER_URL2 = savedUrl2;
+    else delete process.env.BROWSER_WORKER_URL2;
     await new Promise<void>((resolve) => {
       server.close(() => {
         resolve();

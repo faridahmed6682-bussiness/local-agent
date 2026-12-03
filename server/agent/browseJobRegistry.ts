@@ -1,0 +1,175 @@
+// Pairing-stamped registry for browser-worker jobs (R2 M-2 / L-2).
+//
+// `browse_resume` used to check job ownership against the agent
+// background-job registry (jobs.ts `getJob`) — but browser-worker jobs
+// are never recorded there, so the check could never fire and ANY
+// pairing could resume ANY worker job id, handing its own harvested
+// cookies to a job another pairing authorised. This registry records
+// every job `browse_job` creates — jobId → creating pairing +
+// the worker it runs on — and `browse_resume` enforces ownership
+// against it (fail closed when the id is unknown).
+//
+// The record is also the home of L-2: `resumeBrowseJob` takes the
+// worker URL the job actually runs on, and the creating call is the
+// only place that knows it — so the registry carries `workerUrl` from
+// creation to resume (a job created on the secondary is resumed on
+// the secondary, where its id exists).
+//
+// Persistence: the map is file-persisted (data/browse-jobs.json,
+// atomic tmp+rename like jobs.ts) so a server restart does not turn
+// every in-flight paused job into an "unknown job" refusal — that is
+// what makes fail-closed safe. Records live 24 h (a paused job waits
+// on the user solving a challenge, which can take hours) and are
+// pruned on load/access; the file is capped at 200 records (oldest
+// dropped). A save failure is logged, never fatal to the tool call —
+// the job already runs on the worker; only a later resume would
+// fail closed on the missing record.
+
+import fs from 'fs';
+import path from 'path';
+
+export interface BrowseJobRecord {
+  jobId: string;
+  /** Pairing that created the job (null = legacy / no pairing cookie). */
+  pairingId: string | null;
+  /** Worker the job runs on — the resume must go here, not the primary. */
+  workerUrl: string;
+  createdAtMs: number;
+}
+
+/** Paused jobs wait on the user — keep records a full day. */
+export const BROWSE_JOB_RECORD_TTL_MS = 24 * 60 * 60 * 1000;
+const BROWSE_JOBS_MAX_RECORDS = 200;
+
+let browseJobsFileOverride: string | null = null;
+/** Test-only override for the registry file. Production never sets it. */
+export function setBrowseJobsFileForTests(filePath: string | null): void {
+  browseJobsFileOverride = filePath;
+  browseJobsLoaded = false;
+  browseJobsLoadPromise = null;
+}
+
+function browseJobsFilePath(): string {
+  return browseJobsFileOverride
+    || path.join(path.resolve(process.cwd(), 'data'), 'browse-jobs.json');
+}
+
+let browseJobs = new Map<string, BrowseJobRecord>();
+let browseJobsLoaded = false;
+let browseJobsLoadPromise: Promise<void> | null = null;
+
+function pruneBrowseJobs(nowMs = Date.now()): void {
+  for (const [id, rec] of browseJobs) {
+    if (nowMs - rec.createdAtMs > BROWSE_JOB_RECORD_TTL_MS) browseJobs.delete(id);
+  }
+}
+
+async function loadBrowseJobs(): Promise<void> {
+  if (browseJobsLoaded) return;
+  if (!browseJobsLoadPromise) browseJobsLoadPromise = doLoadBrowseJobs();
+  await browseJobsLoadPromise;
+}
+
+async function doLoadBrowseJobs(): Promise<void> {
+  try {
+    const raw = await fs.promises.readFile(browseJobsFilePath(), 'utf-8');
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw) as unknown;
+    } catch (parseErr) {
+      // A corrupt file must never wipe the registry silently — preserve
+      // it for inspection (same rule as jobs.ts) and start empty.
+      const backup = `${browseJobsFilePath()}.corrupt-${String(Date.now())}`;
+      await fs.promises.rename(browseJobsFilePath(), backup).catch((e: unknown) => {
+        console.error(`[browse-jobs] Could not preserve corrupt browse-jobs.json as ${backup}:`, e);
+      });
+      console.error('[browse-jobs] browse-jobs.json is corrupt JSON — preserved as ' + backup + ', starting with an empty registry:', parseErr);
+      browseJobs = new Map();
+      browseJobsLoaded = true;
+      return;
+    }
+    const next = new Map<string, BrowseJobRecord>();
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const [id, rec] of Object.entries(parsed as Record<string, unknown>)) {
+        if (rec && typeof rec === 'object'
+          && typeof (rec as Record<string, unknown>).workerUrl === 'string'
+          && typeof (rec as Record<string, unknown>).createdAtMs === 'number') {
+          next.set(id, {
+            jobId: id,
+            pairingId: typeof (rec as Record<string, unknown>).pairingId === 'string'
+              ? (rec as Record<string, unknown>).pairingId as string
+              : null,
+            workerUrl: (rec as Record<string, unknown>).workerUrl as string,
+            createdAtMs: (rec as Record<string, unknown>).createdAtMs as number,
+          });
+        }
+      }
+    }
+    browseJobs = next;
+    pruneBrowseJobs();
+  } catch {
+    // No file yet (first boot) — start empty.
+    browseJobs = new Map();
+  }
+  browseJobsLoaded = true;
+}
+
+/** Atomic save (tmp file + rename, like jobs.ts). Best-effort: a save
+ * failure is logged, never thrown — the job already runs on the
+ * worker, and a failed tool call would not help the caller. */
+async function saveBrowseJobs(): Promise<void> {
+  const file = browseJobsFilePath();
+  const snapshot: Record<string, BrowseJobRecord> = {};
+  for (const [id, rec] of browseJobs) snapshot[id] = rec;
+  try {
+    await fs.promises.mkdir(path.dirname(file), { recursive: true });
+    const tmp = `${file}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
+    await fs.promises.writeFile(tmp, JSON.stringify(snapshot, null, 2), 'utf-8');
+    await fs.promises.rename(tmp, file);
+  } catch (err: unknown) {
+    console.error('[browse-jobs] Failed to persist browse-jobs.json (resumes may fail closed until the job is recreated):', err);
+  }
+}
+
+/** Record a job at creation (browse_job). Overwrites a same-id record
+ * (a worker re-issuing an id is the same job); oldest records drop
+ * past the cap. */
+export async function recordBrowseJob(jobId: string, pairingId: string | null, workerUrl: string): Promise<void> {
+  if (!jobId || !workerUrl) return;
+  await loadBrowseJobs();
+  browseJobs.set(jobId, { jobId, pairingId: pairingId ?? null, workerUrl, createdAtMs: Date.now() });
+  if (browseJobs.size > BROWSE_JOBS_MAX_RECORDS) {
+    // The size guard above guarantees the map is non-empty here.
+    const oldest = [...browseJobs.entries()].sort((a, b) => a[1].createdAtMs - b[1].createdAtMs)[0];
+    browseJobs.delete(oldest[0]);
+  }
+  await saveBrowseJobs();
+}
+
+/** The record for a job id, or null when this server never created it
+ * (or its record expired). Unknown = fail closed in browse_resume. */
+export async function getBrowseJob(jobId: string): Promise<BrowseJobRecord | null> {
+  if (!jobId) return null;
+  await loadBrowseJobs();
+  pruneBrowseJobs();
+  return browseJobs.get(jobId) ?? null;
+}
+
+/** Test hooks: drop the in-memory map WITHOUT touching the persisted
+ * file (the simulated-restart half — a reload must re-read the file),
+ * and reset everything (map + file) for a clean test. */
+export function dropBrowseJobsCacheForTests(): void {
+  browseJobs = new Map();
+  browseJobsLoaded = false;
+  browseJobsLoadPromise = null;
+}
+export function resetBrowseJobsForTests(): void {
+  browseJobs = new Map();
+  browseJobsLoaded = false;
+  browseJobsLoadPromise = null;
+  try {
+    fs.unlinkSync(browseJobsFilePath());
+  } catch {
+    /* no file yet — nothing to remove */
+  }
+}
