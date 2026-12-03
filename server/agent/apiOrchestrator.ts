@@ -478,72 +478,82 @@ export function getOpenAICompatibleEndpoint(provider: string, baseUrl?: string):
   return `${clean}/v1/chat/completions`;
 }
 
+/** Curated fallback model lists for the Keys picker, used only when the
+ * live fetch fails or returns empty. Every id here must be a currently
+ * live free id — verified against the live provider catalog, never
+ * assumed. F2 (R2, verified 2026-12-03 against OpenRouter /v1/models):
+ * particle-1:free, deepseek-chat-v3-0324:free,
+ * mistral-small-3.1-24b-instruct:free and gemma-3-27b-it:free are ABSENT
+ * from the live list, so they were dropped; Gemma 4 31B/26B (:free,
+ * pricing $0) + Nemotron 3 Ultra (:free) + openrouter/free are the live
+ * OpenRouter entries. The old "live-verified" comment named ids that had
+ * not been re-checked since 26 Nov 2026. Exported so tests can pin the
+ * roster (test-r2-routing-fixes.ts). */
+export const CURATED_PROVIDER_MODELS: Record<string, Array<{ id: string; label: string; badge: string }>> = {
+  gemini: [
+    { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', badge: 'Free · Ultra Fast' },
+    { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', badge: 'Free · Coding' },
+    { id: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash', badge: 'Free · Coding' },
+    { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite', badge: 'Free · ≈500 RPD/project' },
+    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', badge: 'Deep Reasoning' },
+  ],
+  openrouter: [
+    { id: 'openrouter/free', label: 'OpenRouter Free Auto-Router', badge: 'Free · Auto' },
+    // M5 (R1): qwen3-coder:free, deepseek-r1:free and llama-3.3-70b:free
+    // are no longer free (modelChain header, checked 26 Nov 2026).
+    // F2 (R2): particle-1:free, deepseek-chat-v3-0324:free,
+    // mistral-small-3.1-24b-instruct:free and gemma-3-27b-it:free are
+    // likewise absent from the live catalog (checked 2026-12-03) —
+    // the entries below are the ids verified live + $0 on that list.
+    { id: 'google/gemma-4-31b-it:free', label: 'Gemma 4 31B (:free)', badge: 'Free · Coding' },
+    { id: 'google/gemma-4-26b-a4b-it:free', label: 'Gemma 4 26B (:free)', badge: 'Free · Coding' },
+    { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', label: 'Nemotron 3 Ultra (:free)', badge: 'Free · Reasoning' },
+    // Gemma 4 has no bare Gemini-API id (the Gemini API serves
+    // gemma-3-27b-it) — it is callable only as an OpenRouter :free id,
+    // so it lives in this list, never in the Gemini picker.
+  ],
+  groq: [
+    // M5 (R1): llama-3.3-70b-versatile and llama-3.1-8b-instant lost
+    // free access 16 Aug 2026 — replaced with verified Groq free ids.
+    { id: 'openai/gpt-oss-120b', label: 'GPT-OSS 120B', badge: 'Free · 120B' },
+    { id: 'openai/gpt-oss-20b', label: 'GPT-OSS 20B', badge: 'Free · Fast' },
+    { id: 'qwen/qwen3.8-27b', label: 'Qwen 3.8 27B', badge: 'Free · Reasoning' },
+    { id: 'qwen/qwen3-32b', label: 'Qwen 3 32B', badge: 'Free · Reasoning' },
+  ],
+  cerebras: [
+    { id: 'llama-3.3-70b', label: 'Llama 3.3 70B', badge: 'Free · Fast' },
+    { id: 'qwen-3-32b', label: 'Qwen 3 32B', badge: 'Free · Coding' },
+    { id: 'llama3.1-8b', label: 'Llama 3.1 8B', badge: 'Free · Instant' },
+  ],
+  mistral: [
+    { id: 'codestral-latest', label: 'Codestral Latest', badge: 'Free · Coding' },
+    { id: 'mistral-small-latest', label: 'Mistral Small Latest', badge: 'Free · Fast' },
+    { id: 'devstral-small-latest', label: 'Devstral Small', badge: 'Free · Agents' },
+  ],
+  grok: [
+    { id: 'grok-2-latest', label: 'Grok 2 Latest', badge: 'Default' },
+    { id: 'grok-3-mini', label: 'Grok 3 Mini', badge: 'Fast' },
+  ],
+  custom: [
+    { id: 'gpt-4o-mini', label: 'gpt-4o-mini', badge: 'Custom' },
+    { id: 'deepseek-r1', label: 'deepseek-r1', badge: 'Custom' },
+    { id: 'qwen2.5-coder-32b-instruct', label: 'qwen2.5-coder-32b-instruct', badge: 'Custom' },
+  ],
+  freellmapi: [
+    { id: 'auto:balanced', label: 'FreeLLMAPI Auto · Balanced (default)', badge: 'Free · Auto' },
+    { id: 'auto:fast', label: 'FreeLLMAPI Auto · Fast', badge: 'Free · Fast' },
+    { id: 'auto:smart', label: 'FreeLLMAPI Auto · Smart', badge: 'Free · Smart' },
+    { id: 'auto:reliable', label: 'FreeLLMAPI Auto · Reliable', badge: 'Free · Reliable' },
+    { id: 'auto:cheap', label: 'FreeLLMAPI Auto · Cheap', badge: 'Free · Cheap' },
+  ],
+};
+
 export async function fetchLiveProviderModels(
   provider: string,
   apiKey?: string,
   baseUrl?: string
 ): Promise<Array<{ id: string; label: string; badge: string }>> {
-  const curated: Record<string, Array<{ id: string; label: string; badge: string }>> = {
-    gemini: [
-      { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', badge: 'Free · Ultra Fast' },
-      { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', badge: 'Free · Coding' },
-      { id: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash', badge: 'Free · Coding' },
-      { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite', badge: 'Free · ≈500 RPD/project' },
-      { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', badge: 'Deep Reasoning' },
-    ],
-    openrouter: [
-      { id: 'openrouter/free', label: 'OpenRouter Free Auto-Router', badge: 'Free · Auto' },
-      // M5 (R1): qwen3-coder:free, deepseek-r1:free and llama-3.3-70b:free
-      // are no longer free (modelChain header, checked 26 Nov 2026) —
-      // replaced with live-verified free ids (Gemma 4 31B/26B, Nemotron 3
-      // Ultra, Particle-1).
-      { id: 'google/gemma-4-31b-it:free', label: 'Gemma 4 31B (:free)', badge: 'Free · Coding' },
-      { id: 'google/gemma-4-26b-a4b-it:free', label: 'Gemma 4 26B (:free)', badge: 'Free · Coding' },
-      { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', label: 'Nemotron 3 Ultra (:free)', badge: 'Free · Reasoning' },
-      { id: 'particle-ai/particle-1:free', label: 'Particle-1 (:free)', badge: 'Free · Coding' },
-      { id: 'deepseek/deepseek-chat-v3-0324:free', label: 'DeepSeek Chat V3 (:free)', badge: 'Free · General' },
-      { id: 'google/gemma-3-27b-it:free', label: 'Gemma 3 27B (:free)', badge: 'Free · Google' },
-      // Gemma 4 has no bare Gemini-API id (the Gemini API serves
-      // gemma-3-27b-it) — it is callable only as an OpenRouter :free id,
-      // so it lives in this list, never in the Gemini picker.
-      { id: 'google/gemma-4-26b-a4b-it:free', label: 'Gemma 4 26B (:free)', badge: 'Free · Google' },
-      { id: 'mistralai/mistral-small-3.1-24b-instruct:free', label: 'Mistral Small 3.1 24B (:free)', badge: 'Free · Fast' },
-    ],
-    groq: [
-      // M5 (R1): llama-3.3-70b-versatile and llama-3.1-8b-instant lost
-      // free access 16 Aug 2026 — replaced with verified Groq free ids.
-      { id: 'openai/gpt-oss-120b', label: 'GPT-OSS 120B', badge: 'Free · 120B' },
-      { id: 'openai/gpt-oss-20b', label: 'GPT-OSS 20B', badge: 'Free · Fast' },
-      { id: 'qwen/qwen3.8-27b', label: 'Qwen 3.8 27B', badge: 'Free · Reasoning' },
-      { id: 'qwen/qwen3-32b', label: 'Qwen 3 32B', badge: 'Free · Reasoning' },
-    ],
-    cerebras: [
-      { id: 'llama-3.3-70b', label: 'Llama 3.3 70B', badge: 'Free · Fast' },
-      { id: 'qwen-3-32b', label: 'Qwen 3 32B', badge: 'Free · Coding' },
-      { id: 'llama3.1-8b', label: 'Llama 3.1 8B', badge: 'Free · Instant' },
-    ],
-    mistral: [
-      { id: 'codestral-latest', label: 'Codestral Latest', badge: 'Free · Coding' },
-      { id: 'mistral-small-latest', label: 'Mistral Small Latest', badge: 'Free · Fast' },
-      { id: 'devstral-small-latest', label: 'Devstral Small', badge: 'Free · Agents' },
-    ],
-    grok: [
-      { id: 'grok-2-latest', label: 'Grok 2 Latest', badge: 'Default' },
-      { id: 'grok-3-mini', label: 'Grok 3 Mini', badge: 'Fast' },
-    ],
-    custom: [
-      { id: 'gpt-4o-mini', label: 'gpt-4o-mini', badge: 'Custom' },
-      { id: 'deepseek-r1', label: 'deepseek-r1', badge: 'Custom' },
-      { id: 'qwen2.5-coder-32b-instruct', label: 'qwen2.5-coder-32b-instruct', badge: 'Custom' },
-    ],
-    freellmapi: [
-      { id: 'auto:balanced', label: 'FreeLLMAPI Auto · Balanced (default)', badge: 'Free · Auto' },
-      { id: 'auto:fast', label: 'FreeLLMAPI Auto · Fast', badge: 'Free · Fast' },
-      { id: 'auto:smart', label: 'FreeLLMAPI Auto · Smart', badge: 'Free · Smart' },
-      { id: 'auto:reliable', label: 'FreeLLMAPI Auto · Reliable', badge: 'Free · Reliable' },
-      { id: 'auto:cheap', label: 'FreeLLMAPI Auto · Cheap', badge: 'Free · Cheap' },
-    ],
-  };
+  const curated = CURATED_PROVIDER_MODELS;
 
   try {
     if (provider === 'openrouter') {
@@ -920,11 +930,14 @@ export function buildEnvGroqKeys(): KeyConfig[] {
 // 50 requests/day TOTAL across free models (20 RPM, shared pool) — extra keys
 // do not multiply it; they add availability. The default model is the first
 // live :free model in the catalog (verified at boot/daily refresh), falling
-// back to particle-ai/particle-1:free (agentic coding model, verified free on
-// OpenRouter 27 Nov 2026) when the catalog is not loaded yet. The live chain
-// re-verifies the model on every turn — a stale default is dropped, never used.
+// back to 'openrouter/free' (the auto-router, always present in the live
+// list) when the catalog is not loaded yet. F3 (R2): the old fallback
+// 'particle-ai/particle-1:free' is absent from the live OpenRouter catalog
+// (checked 2026-12-03) — a hardcoded single :free id must never be the
+// cold-boot default. The live chain re-verifies the model on every turn —
+// a stale default is dropped, never used.
 export async function buildEnvOpenRouterKeys(): Promise<KeyConfig[]> {
-  const liveDefault = (await firstOpenRouterFreeModel()) || 'particle-ai/particle-1:free';
+  const liveDefault = (await firstOpenRouterFreeModel()) || 'openrouter/free';
   const seen = new Set<string>();
   const out: KeyConfig[] = [];
   const list = (process.env.OPENROUTER_API_KEYS || '').split(',');

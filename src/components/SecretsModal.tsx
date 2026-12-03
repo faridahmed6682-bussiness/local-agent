@@ -595,7 +595,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                   type="text"
                   value={customModelId}
                   onChange={(e) => { setCustomModelId(e.target.value); }}
-                  placeholder="Enter exact model slug (e.g. qwen/qwen3-coder:free)"
+                  placeholder="Enter exact model slug (e.g. google/gemma-4-31b-it:free)"
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
                 />
               ) : (

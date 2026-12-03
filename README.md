@@ -217,7 +217,7 @@ error — **never a dead tool**.
 | **0 — zero cost** | rule-based routing (local intent matcher) | Deterministic commands ("show file X", "list files", "git status") — **no model call at all** |
 | **1 — cheap loop** | `gemini-3.5-flash-lite` first, then `gemini-3.1-flash-lite`, Groq `gpt-oss-20b`, OpenRouter `google/gemma-4-31b-it:free`, `nvidia/nemotron-3-ultra-550b-a55b:free`, `auto:fast` (500 RPD for Flash-Lite; 20 RPD each for 3.8/3.6 Flash, per Gemini project, published reference) | Tool calling, simple tasks end-to-end — **without Hydrogen** |
 | **2 — planning** | Gemini 4 Hydrogen `high` (default knee) / `xhigh` (hard plans only) — or a free reasoning model via OpenRouter (verified live) | Plans, reasoning |
-| **3 — coding** | Hydrogen across all 10 Gemini keys first → `gemini-3.8-flash` → `gemini-3.6-flash` → `gemini-3.1-flash-lite` → live-discovered OpenRouter free coding models (`particle-ai/particle-1:free`, `nvidia/nemotron-3-ultra-550b-a55b:free`, `google/gemma-4-31b-it:free`) → Groq free coding models (`openai/gpt-oss-120b`, `openai/gpt-oss-20b`) | Coding, debugging, final review |
+| **3 — coding** | Hydrogen across all 10 Gemini keys first → `gemini-3.8-flash` → `gemini-3.6-flash` → `gemini-3.1-flash-lite` → live-discovered OpenRouter free coding models (`google/gemma-4-26b-a4b-it:free`, `nvidia/nemotron-3-ultra-550b-a55b:free`, `google/gemma-4-31b-it:free`) → Groq free coding models (`openai/gpt-oss-120b`, `openai/gpt-oss-20b`) | Coding, debugging, final review |
 
 **Pinned seed order (source of truth):** the chains above are the pinned
 seeds in `server/agent/llmClient.ts` (`CHEAP_SEED`, `CODING_SEED`,
@@ -312,7 +312,7 @@ FrontierCode **36.3% vs 18.7%**; Artificial Analysis index **51 vs 31**
 (xhigh can cost ~2x tokens and sometimes hurts — never for routine steps);
 alternative free reasoner via OpenRouter (verify live — DeepSeek R1 free
 status changes often; it was **not** free on OpenRouter as of 27 Nov 2026);
-fallback `gemini-3.8-flash` for planning, `qwen/qwen3.6-plus:free` for fast
+fallback `gemini-3.8-flash` for planning, `google/gemma-4-31b-it:free` for fast
 planning with 1M context.
 
 ### Gemini — included vs excluded (free tier only, no card, no billing)

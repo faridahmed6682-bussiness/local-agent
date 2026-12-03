@@ -31,6 +31,7 @@ import {
   resolveUncataloguedModelKey,
   parseRetryAfter,
   isModelExcluded,
+  isModelLive,
   isNonGenerativeModel,
   type TaskKind,
 } from '../agent/modelChain.ts';
@@ -54,6 +55,48 @@ export function providerOfModel(model: string): RouterProvider {
   if (m.startsWith('nvidia/') || m.startsWith('particle-ai/') || m.startsWith('inclusionai/') || m.startsWith('baidu/') || m.startsWith('liquid/') || m.startsWith('recursive/')) return 'openrouter';
   if (m.startsWith('groq/')) return 'groq';
   return 'gemini'; // bare ids are Gemini models by default
+}
+
+/** Cold-boot fallback list (M4 R1, F6 R2): appended when the chain holds
+ * at most the single explicit model because the catalog is empty. Gemini
+ * first (deepest free pool), then one live cross-provider id per other
+ * keyed provider — a Groq-only or OpenRouter-only setup gets depth too,
+ * instead of resting on a single model. Every id here is verified live:
+ * gpt-oss-20b is a configured Groq free model, gemma-4-31b-it:free is
+ * live + $0 on OpenRouter (checked 2026-12-03). */
+export const ROUTER_COLD_BOOT_MODELS: readonly string[] = [
+  'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'openai/gpt-oss-20b',
+  'google/gemma-4-31b-it:free',
+];
+
+/** F5 (R2): does the explicitly requested model go to the head of the
+ * chain? Same gates as before (not excluded / not non-generative /
+ * provider keyed / not already in the chain) PLUS liveness — but only
+ * when the catalog is known. When the catalog is empty (cold boot) the
+ * model is assumed live: `isModelLive` is false for every id on an empty
+ * catalog, and gating on it there would drop the user's chosen model
+ * entirely. When the catalog IS known and the id is absent, the explicit
+ * model is not attempted first (one wasted 404) — the turn falls through
+ * to the chain head. Exported so tests can pin the decision. */
+export function explicitModelGoesFirst(
+  model: string,
+  seenModels: Set<string>,
+  keyedProviders: Set<RouterProvider>,
+): boolean {
+  const catalogKnown = listCatalogIds().length > 0;
+  const live = !catalogKnown || isModelLive(model);
+  return (
+    !isModelExcluded(model) &&
+    !isNonGenerativeModel(model) &&
+    keyedProviders.has(providerOfModel(model)) &&
+    !seenModels.has(model) &&
+    live
+  );
 }
 
 function resolveAutoModel(auto: string): string {
@@ -469,18 +512,20 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // The explicitly requested model goes first when it is keyed and live.
   // L2 (R1): non-generative models (embeddings, Decision 1) are never
   // a text chain head, even when explicitly requested.
-  if (!isModelExcluded(model) && !isNonGenerativeModel(model) && keyedProviders.has(providerOfModel(model)) && !seenModels.has(model)) {
+  // F5 (R2): liveness is part of the gate — see explicitModelGoesFirst.
+  if (explicitModelGoesFirst(model, seenModels, keyedProviders)) {
     ordered.unshift(model);
   } else if (seenModels.has(model)) {
     ordered.splice(ordered.indexOf(model), 1);
     ordered.unshift(model);
   }
   // M4 (R1): cold boot — the catalog is empty, so the chain above holds
-  // at most the single explicit model. Append the same 5-model cold-boot
-  // default list buildGeminiModelChain uses, filtered by keyed provider,
-  // so one dead/rate-limited model does not end the turn.
+  // at most the single explicit model. Append the cold-boot default list
+  // (ROUTER_COLD_BOOT_MODELS), filtered by keyed provider, so one
+  // dead/rate-limited model does not end the turn. F6 (R2): the list is
+  // no longer Gemini-only — Groq/OpenRouter-only setups get depth too.
   if (ordered.length <= 1) {
-    for (const fallback of ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']) {
+    for (const fallback of ROUTER_COLD_BOOT_MODELS) {
       if (seenModels.has(fallback) || isModelExcluded(fallback) || isNonGenerativeModel(fallback)) continue;
       if (!keyedProviders.has(providerOfModel(fallback))) continue;
       seenModels.add(fallback);
