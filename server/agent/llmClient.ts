@@ -13,10 +13,15 @@
 // not list them, they are dropped automatically. When discovery has no data,
 // the chains fall back to the router's own named chains (auto:smart /
 // auto:balanced / auto:fast) — never to a hardcoded model ID.
-// Coding chain puts Gemini 4 Hydrogen first when live (free tier, everyday
-// coding; vendor-reported Terminal-Bench 4.1 57% vs Gemini 3.8 Flash 18.2%,
-// FrontierCode 36.3% vs 18.7%, Artificial Analysis index 51 vs 31 — vendor
-// figures, not independently verified).
+// Coding and chat chains are CHEAP-FIRST when live: Flash-Lite / 3.8 / 3.6
+// Flash head the chain and Gemini 4 Hydrogen sits LAST (free tier; vendor-
+// reported Terminal-Bench 4.1 57% vs Gemini 3.8 Flash 18.2%, FrontierCode
+// 36.3% vs 18.7%, Artificial Analysis index 51 vs 31 — vendor figures,
+// not independently verified). Hydrogen leads ONLY the planning chain and
+// an explicitly-requested primary. F7 (R2): the old line here said the
+// coding chain puts Hydrogen first — false under cheap-first routing
+// (orderGeminiChain, apiOrchestrator.ts) and the direct cause of the R1
+// H1 regression going unnoticed; the comment now states the real order.
 // Quotas are PER PROJECT, not per key, and OBSERVED, not assumed: Google
 // publishes NO fixed free-tier numbers for Hydrogen — per-project limits
 // vary (see aistudio.google.com/rate-limit). Flash-Lite's published
@@ -112,27 +117,32 @@ function extractUsage(body: unknown): { prompt_tokens: number; completion_tokens
 // Seed candidates (verified live before use — see modelChain.verifyLive).
 export const CODING_SEED = [
   // Tier 3 (coding): Hydrogen across the 10 Gemini keys first, then 3.8 Flash,
-  // then LIVE-discovered OpenRouter free coding models (verified 27 Nov 2026:
-  // particle-1, nemotron-3-ultra, gemma-4-31b), then Groq free coding models
-  // (gpt-oss-120b/20b). Every non-auto ID is verified live before use.
+  // then LIVE-discovered OpenRouter free coding models (verified live + $0
+  // on OpenRouter 3 Dec 2026: nemotron-3-ultra, gemma-4-31b, gemma-4-26b),
+  // then Groq free coding models (gpt-oss-120b/20b). Every non-auto ID is
+  // verified live before use. F4 (R2): particle-1:free was dropped — it is
+  // absent from the live OpenRouter catalog (checked 2026-12-03).
   // AI Studio limits (user's account, no billing, 2026-12-03): Hydrogen
   // 5 RPM / 250K TPM / 20 RPD (10/20 RPD already used); 3.8/3.6 Flash
   // 5 RPM / 250K TPM / 20 RPD EACH, separate per-model buckets.
   'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.6-flash',
-  'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'particle-ai/particle-1:free',
+  'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite',
   'nvidia/nemotron-3-ultra-550b-a55b:free', 'google/gemma-4-31b-it:free',
   'google/gemma-4-26b-a4b-it:free',
   'openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'auto:smart',
 ];
 export const PLANNING_SEED = [
   // Tier 2 (planning): Hydrogen xhigh (hard) / high (normal) first; free
-  // reasoning alternatives are verified live — DeepSeek R1's free status
-  // changes often and it is NOT free on OpenRouter as of 27 Nov 2026, so it
-  // is a candidate only and is dropped when the catalog lacks it. Nemotron 3
-  // Ultra (free, reasoning) is the live alternative.
-  'gemini-4-hydrogen', 'deepseek/deepseek-r1:free',
+  // reasoning alternatives are verified live — Gemma 4 31B (:free, live +
+  // $0 on OpenRouter 3 Dec 2026) is the live alternative to Hydrogen.
+  // F4 (R2): deepseek-r1:free and qwen3.6-plus:free were dropped — neither
+  // exists as a :free id in the live catalog (checked 2026-12-03), and
+  // qwen3.6-plus exists only as a PAID model, so the :free variant was a
+  // phantom id, not a retired one. Nemotron 3 Ultra (free, reasoning) is
+  // the other live alternative.
+  'gemini-4-hydrogen', 'google/gemma-4-31b-it:free',
   'nvidia/nemotron-3-ultra-550b-a55b:free', 'gemini-3.8-flash',
-  'qwen/qwen3.6-plus:free', 'auto:smart',
+  'auto:smart',
 ];
 /** Legacy seed (router profiles only). chatChain() no longer uses the
  * quality-ordered 'chat' chain — casual answers run on the cheap chain

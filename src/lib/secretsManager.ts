@@ -38,14 +38,17 @@ export const PROVIDER_CATALOG: ProviderPresetInfo[] = [
     freeTierNote: 'Multiple free coding models at openrouter.ai/keys ($0/token)',
     keyPlaceholder: 'sk-or-v1-...',
     models: [
+      // F1 (R2): the five :free ids below were removed 2026-12-03 — the
+      // live OpenRouter /v1/models list (checked 2026-12-03) no longer
+      // lists qwen3-coder:free, deepseek-r1:free,
+      // deepseek-chat-v3-0324:free, llama-3.3-70b-instruct:free,
+      // mistral-small-3.1-24b-instruct:free or gemma-3-27b-it:free.
+      // Only ids verified live + $0 on that list are offered here, kept
+      // in sync with the server curated fallback in apiOrchestrator.ts.
       { id: 'openrouter/free', label: 'OpenRouter Free Auto-Router', badge: 'Free · Auto' },
-      { id: 'qwen/qwen3-coder:free', label: 'Qwen3 Coder 480B (:free)', badge: 'Free · Coding' },
-      { id: 'deepseek/deepseek-r1:free', label: 'DeepSeek R1 (:free)', badge: 'Free · Reasoning' },
-      { id: 'deepseek/deepseek-chat-v3-0324:free', label: 'DeepSeek Chat V3 (:free)', badge: 'Free · General' },
-      { id: 'meta-llama/llama-3.3-70b-instruct:free', label: 'Llama 3.3 70B Instruct (:free)', badge: 'Free · 70B' },
-      { id: 'google/gemma-3-27b-it:free', label: 'Gemma 3 27B (:free)', badge: 'Free · Google' },
-      { id: 'google/gemma-4-26b-a4b-it:free', label: 'Gemma 4 26B (:free)', badge: 'Free · Google' },
-      { id: 'mistralai/mistral-small-3.1-24b-instruct:free', label: 'Mistral Small 3.1 24B (:free)', badge: 'Free · Fast' },
+      { id: 'google/gemma-4-31b-it:free', label: 'Gemma 4 31B (:free)', badge: 'Free · Coding' },
+      { id: 'google/gemma-4-26b-a4b-it:free', label: 'Gemma 4 26B (:free)', badge: 'Free · Coding' },
+      { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', label: 'Nemotron 3 Ultra (:free)', badge: 'Free · Reasoning' },
     ],
   },
   {
@@ -54,10 +57,15 @@ export const PROVIDER_CATALOG: ProviderPresetInfo[] = [
     freeTierNote: 'Free high-speed API key at console.groq.com/keys',
     keyPlaceholder: 'gsk_...',
     models: [
-      { id: 'llama-3.3-70b-versatile', label: 'Llama 3.3 70B Versatile', badge: 'Free · Coding' },
-      { id: 'qwen/qwen3-32b', label: 'Qwen 3 32B', badge: 'Free · Reasoning' },
-      { id: 'llama-3.1-8b-instant', label: 'Llama 3.1 8B Instant', badge: 'Free · Instant' },
+      // F1 (R2): llama-3.3-70b-versatile and llama-3.1-8b-instant lost
+      // free access 16 Aug 2026 (modelChain.ts) — replaced with the same
+      // verified Groq free ids the server curated fallback uses. The
+      // first entry is the auto-selected default for a new Groq key, so
+      // it must be a live id.
       { id: 'openai/gpt-oss-120b', label: 'GPT-OSS 120B', badge: 'Free · 120B' },
+      { id: 'openai/gpt-oss-20b', label: 'GPT-OSS 20B', badge: 'Free · Fast' },
+      { id: 'qwen/qwen3.8-27b', label: 'Qwen 3.8 27B', badge: 'Free · Reasoning' },
+      { id: 'qwen/qwen3-32b', label: 'Qwen 3 32B', badge: 'Free · Reasoning' },
     ],
   },
   {

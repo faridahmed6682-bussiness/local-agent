@@ -777,6 +777,10 @@ const CONFIGURED_FREE_MODELS: Array<{ id: string; providers: string[]; envVar: s
   { id: 'openai/gpt-oss-120b', providers: ['groq'], envVar: 'GROQ_API_KEYS' },
   { id: 'openai/gpt-oss-20b', providers: ['groq'], envVar: 'GROQ_API_KEYS' },
   { id: 'qwen/qwen3.8-27b', providers: ['groq'], envVar: 'GROQ_API_KEYS' },
+  // F5 (R2): qwen3-32b is in the Groq picker + curated lists, so the
+  // catalog must know it too — otherwise the router's explicit-model
+  // liveness gate would demote a picker-offered Groq model.
+  { id: 'qwen/qwen3-32b', providers: ['groq'], envVar: 'GROQ_API_KEYS' },
 ];
 
 async function seedConfiguredProviderModels(skipGemini = false): Promise<number> {
