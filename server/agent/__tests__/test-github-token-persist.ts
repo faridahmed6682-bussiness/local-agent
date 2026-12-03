@@ -443,14 +443,17 @@ try {
     useCloud();
     setEnv('SERVER_AUTH_TOKEN', TEST_SERVER_TOKEN);
     setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '');
+    // R4 L1: do NOT rely on file-order state for the env precondition
+    // — the R3 M1 check above ends with GITHUB_TOKEN='' (and the
+    // intervening checks never restore it), so set it explicitly here.
+    setEnv('GITHUB_TOKEN', 'ghp_FAKEENVTOKEN');
     await storeGitHubToken(TEST_TOKEN_C, 'oauth');
     setEnv('GITHUB_OAUTH_CLIENT_ID', 'test-client-id');
     setEnv('GITHUB_OAUTH_CLIENT_SECRET', 'test-client-secret');
     revokeStatus = 204;
     const result = await disconnectGitHubToken();
     assert.strictEqual(result.success, true);
-    // R3 M1: GITHUB_TOKEN is still set at this point in the file (the
-    // bare-success check above restores it), so the env token keeps the
+    // GITHUB_TOKEN is set (see above), so the env token keeps the
     // connection live after the OAuth token is deleted — the result
     // must carry the env warning, not a bare success. It must still
     // carry no PAT warning (an OAuth token was deleted, not a PAT).
@@ -463,6 +466,35 @@ try {
       'OAuth disconnect must not carry the PAT warning',
     );
     assert.strictEqual(await readStoredGitHubToken(), null, 'token must be deleted after a confirmed revocation');
+  });
+
+  // --- R4 L1: the PAT + live-env coexistence case had NO test at all
+  // (the R1 M1 PAT check runs with GITHUB_TOKEN=''), so the R3
+  // coexistence fix had zero passing coverage for a stored PAT. A
+  // PAT disconnect with a live env token must carry BOTH warnings —
+  // the PAT stays valid at GitHub AND the env var keeps the
+  // connection live — not a PAT-only message and not a bare success.
+  await check('R4 L1: PAT disconnect with a live env token warns about both the PAT and GITHUB_TOKEN', async () => {
+    useCloud();
+    setEnv('SERVER_AUTH_TOKEN', TEST_SERVER_TOKEN);
+    setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '');
+    setEnv('GITHUB_TOKEN', 'ghp_FAKEENVTOKEN');
+    await storeGitHubToken(TEST_TOKEN_B, 'pat');
+    const result = await disconnectGitHubToken();
+    assert.strictEqual(result.success, true);
+    assert.ok(
+      typeof result.message === 'string' && result.message.includes('still valid at GitHub'),
+      `PAT+env disconnect must warn the PAT is still valid at GitHub, got ${String(result.message)}`,
+    );
+    assert.ok(
+      typeof result.message === 'string' && result.message.includes('GITHUB_TOKEN'),
+      `PAT+env disconnect must warn about GITHUB_TOKEN, got ${result.message}`,
+    );
+    assert.strictEqual(await readStoredGitHubToken(), null, 'PAT must be deleted locally');
+    assert.strictEqual(fake.store.get(tokenDocPath()), undefined, 'Firestore doc must be deleted');
+    const live = await getGitHubToken();
+    assert.ok(live, 'env token must still be live after the PAT disconnect');
+    assert.strictEqual(live.source, 'env');
   });
 } finally {
   // Restore ambient state.

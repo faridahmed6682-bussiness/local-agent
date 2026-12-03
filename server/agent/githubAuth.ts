@@ -538,7 +538,18 @@ export async function disconnectGitHubToken(pairingId?: string | null): Promise<
   // the at-entry snapshot — a stored token and GITHUB_TOKEN can
   // coexist, and only the post-delete read knows what is still live.
   const after = await getGitHubConnection(pairingId ?? null);
-  const envStillLive = after.connected && after.source === 'env';
+  // R4 L2: the live re-read alone cannot decide the env warning — its
+  // env branch returns `connected: false` on ANY Octokit throw, so a
+  // disconnect during a GitHub outage would return a bare success
+  // while GITHUB_TOKEN stays live (and the next status check, once
+  // GitHub recovers, reports connected again). The env var's presence
+  // decides the warning as well as the live re-read: for the legacy
+  // caller (the only caller the env fallback applies to) a set
+  // GITHUB_TOKEN means the env warning applies even when the live
+  // check failed. A paired caller never gets this message — the env
+  // fallback is legacy-only (see getGitHubToken / getGitHubConnection).
+  const envStillLive = (after.connected && after.source === 'env') ||
+    (normalizePairingId(pairingId ?? null) === null && Boolean(process.env.GITHUB_TOKEN?.trim()));
   const messages: string[] = [];
   if (conn.connected && conn.source === 'pat') {
     messages.push(PAT_DISCONNECT_MESSAGE);
