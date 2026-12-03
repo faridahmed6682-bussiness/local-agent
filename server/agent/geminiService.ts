@@ -2644,7 +2644,7 @@ export async function runLazyCodex(task: string, targetFiles: string[] = [], max
  * PRE-re-root path, so a protected basename (package.json, …) is still
  * refused, never re-routed into the session.
  */
-function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false, sessionId?: string): { abs: string; relative: string; requested: string; isProtected: boolean; isSecret: boolean } {
+function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false, sessionId?: string, execCtx?: ToolExecutionContext): { abs: string; relative: string; requested: string; isProtected: boolean; isSecret: boolean } {
   // R3 H1: an absolute input stays absolute — the old code stripped the
   // leading slash from EVERY path and re-rooted it under process.cwd(),
   // so /tmp/<dir>/src/index.html became /tmp/<dir>/tmp/<dir>/src/…
@@ -2704,7 +2704,22 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false, ses
     const normalized = path.posix.normalize(cleaned);
     const escapes = normalized === '..' || normalized.startsWith('../');
     const bareProjects = /^projects\/([^/]+)$/.exec(normalized);
-    if (bareProjects && bareProjects[1] !== safeSession) {
+    // R5 MERGE-FIX: re-root only into a session the caller may use.
+    // The R5 N1 re-root moved every relative path into
+    // projects/<session>/, but when the turn's session belongs to
+    // another pairing the legacy owner cannot write there — the
+    // ownership guard then refused the write outright, while pre-R5 the
+    // same target resolved at the repo root and succeeded
+    // (test-r3-model-shell R3-F01 legacy control: a legacy write to
+    // `src/legacy-note.txt` must land in repo src/, not die on
+    // session_a's ownership). Call sites that do not pass execCtx keep
+    // the old unconditional re-root. (ensureSessionAccess first-claims
+    // an unowned session for the caller, exactly as the ownership guard
+    // below already does.)
+    const sessionUsable = execCtx === undefined || ensureSessionAccess(safeSession, execCtx.pairingId ?? null);
+    if (!sessionUsable) {
+      cleaned = normalized;
+    } else if (bareProjects && bareProjects[1] !== safeSession) {
       cleaned = `projects/${safeSession}/${bareProjects[1]}`;
     } else if (!escapes && !normalized.startsWith('projects/')) {
       cleaned = `projects/${safeSession}/${normalized}`;
@@ -4737,7 +4752,7 @@ export async function executeServerTool(
         if (!rawTarget) return { error: "TargetFile is required" };
         if (typeof code !== 'string') return { error: "CodeContent string is required" };
 
-        const { abs, relative, requested, isProtected, isSecret } = resolveSafePath(rawTarget, true, execCtx?.sessionId);
+        const { abs, relative, requested, isProtected, isSecret } = resolveSafePath(rawTarget, true, execCtx?.sessionId, execCtx);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         if (isSecret) return { error: `Access denied — secret file ${relative} cannot be overwritten.` };
         if (isProtected) {
@@ -4746,8 +4761,15 @@ export async function executeServerTool(
         // R3 S06 F01: repo source outside projects/ is owner-only — a
         // second pairing's agent may not write server/agent/*.ts, src/* or
         // the manifest through tools (same rule as the HTTP file-write
-        // route; see modelRepoSourceWriteDenied).
-        if (modelRepoSourceWriteDenied(relative, execCtx)) return { error: "Access denied — only the owner browser may write files outside projects/." };
+        // route; see modelRepoSourceWriteDenied). R5 MERGE-FIX: the R5 N1
+        // session re-root in resolveSafePath moves the target inside
+        // projects/ BEFORE this guard sees it, so a non-owner naming repo
+        // source (`server/…`, `src/…`) sailed through as a session write
+        // (test-r3-model-shell R3-F01 broke). The guard must also see the
+        // path as requested — the re-root still applies for the legacy
+        // owner, and a non-owner keeps writing inside projects/ by naming
+        // the session dir explicitly.
+        if (modelRepoSourceWriteDenied(relative, execCtx) || modelRepoSourceWriteDenied(requested, execCtx)) return { error: "Access denied — only the owner browser may write files outside projects/." };
         // R2 S01 H-1: ownership — a pairing may not write another pairing's
         // project (same rule as the HTTP file-write route; a genuinely new
         // session id is first-use-claimed for the caller here).
@@ -4824,7 +4846,7 @@ export async function executeServerTool(
         // (same rule as write_to_file above) — a repair round editing
         // a bare `products.html` means the session's file, never the
         // global projects/ dir.
-        const { abs, relative, requested, isProtected, isSecret } = resolveSafePath(rawTarget, false, execCtx?.sessionId);
+        const { abs, relative, requested, isProtected, isSecret } = resolveSafePath(rawTarget, false, execCtx?.sessionId, execCtx);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         if (isSecret) return { error: `Access denied — secret file ${relative} cannot be edited.` };
         // R3 S01 L-3: replace never checked the protected list — a pairing
@@ -4836,7 +4858,10 @@ export async function executeServerTool(
         }
         // R3 S06 F01: repo source outside projects/ is owner-only (same
         // rule as the HTTP file-edit route; see modelRepoSourceWriteDenied).
-        if (modelRepoSourceWriteDenied(relative, execCtx)) return { error: "Access denied — only the owner browser may edit files outside projects/." };
+        // R5 MERGE-FIX: also check the path as requested — the R5 N1
+        // re-root moves it inside projects/ before this guard sees it
+        // (same break as write_to_file above; R3-F01).
+        if (modelRepoSourceWriteDenied(relative, execCtx) || modelRepoSourceWriteDenied(requested, execCtx)) return { error: "Access denied — only the owner browser may edit files outside projects/." };
         // R2 S01 H-1: ownership (same rule as the HTTP file-edit route).
         if (modelPathWriteDenied(relative, execCtx)) return { error: "Access denied — this project belongs to another browser." };
 
@@ -4924,7 +4949,7 @@ export async function executeServerTool(
         }
 
         // R1 H3: same session re-root as replace_file_content above.
-        const { abs, relative, requested, isProtected, isSecret } = resolveSafePath(rawTarget, false, execCtx?.sessionId);
+        const { abs, relative, requested, isProtected, isSecret } = resolveSafePath(rawTarget, false, execCtx?.sessionId, execCtx);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         if (isSecret) return { error: `Access denied — secret file ${relative} cannot be edited.` };
         // R3 S01 L-3: multi-replace never checked the protected list either
@@ -4934,7 +4959,9 @@ export async function executeServerTool(
         }
         // R3 S06 F01: repo source outside projects/ is owner-only (same
         // rule as the HTTP file-edit route; see modelRepoSourceWriteDenied).
-        if (modelRepoSourceWriteDenied(relative, execCtx)) return { error: "Access denied — only the owner browser may edit files outside projects/." };
+        // R5 MERGE-FIX: also check the path as requested (same R5 N1
+        // re-root break as replace_file_content above; R3-F01).
+        if (modelRepoSourceWriteDenied(relative, execCtx) || modelRepoSourceWriteDenied(requested, execCtx)) return { error: "Access denied — only the owner browser may edit files outside projects/." };
         // R2 S01 H-1: ownership (same rule as the HTTP file-edit route).
         if (modelPathWriteDenied(relative, execCtx)) return { error: "Access denied — this project belongs to another browser." };
 
@@ -5260,7 +5287,7 @@ export async function executeServerTool(
         // even more than the search (the owner turn may rewrite repo
         // source through the old '.' default). R5 N2: an explicit
         // SearchPath re-roots too (same reversal as grep_search).
-        const safeSearch = resolveSafePath(searchPathArg || '.', false, execCtx?.sessionId);
+        const safeSearch = resolveSafePath(searchPathArg || '.', false, execCtx?.sessionId, execCtx);
         const searchTarget = safeSearch.relative || '.';
         if (!isPathInside(process.cwd(), safeSearch.abs)) return { error: 'Access denied — rewrite path is outside the working directory.' };
         if (isSecretRelativePath(searchTarget)) return { error: 'Access denied — secret files cannot be rewritten.' };
@@ -5667,13 +5694,15 @@ export async function executeServerTool(
         // (index.html, the Vite entry, is a valid bare target) while the
         // session file survived. Without a session the legacy repo-root
         // behaviour is unchanged.
-        const { abs, relative, isProtected, isSecret } = resolveSafePath(rawTarget, false, execCtx?.sessionId);
+        const { abs, relative, requested, isProtected, isSecret } = resolveSafePath(rawTarget, false, execCtx?.sessionId, execCtx);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         if (isSecret) return { error: `Access denied — secret file ${relative} cannot be deleted.` };
         if (isProtected) return { error: `Protected file: cannot delete ${relative}` };
         // R3 S06 F01: repo source outside projects/ is owner-only (same
         // rule as the HTTP file-delete route; see modelRepoSourceWriteDenied).
-        if (modelRepoSourceWriteDenied(relative, execCtx)) return { error: "Access denied — only the owner browser may delete files outside projects/." };
+        // R5 MERGE-FIX: also check the path as requested (same R5 N1
+        // re-root break as write_to_file above; R3-F01).
+        if (modelRepoSourceWriteDenied(relative, execCtx) || modelRepoSourceWriteDenied(requested, execCtx)) return { error: "Access denied — only the owner browser may delete files outside projects/." };
         // R2 S01 H-1: ownership — a pairing may not delete another
         // pairing's project file.
         if (modelPathWriteDenied(relative, execCtx)) return { error: "Access denied — this project belongs to another browser." };
@@ -5735,15 +5764,17 @@ export async function executeServerTool(
         // R4 N1: both ends re-root into the session like delete_file —
         // the old call renamed the repo-root file instead of the session
         // file. Without a session the legacy behaviour is unchanged.
-        const safeSrc = resolveSafePath(src, false, execCtx?.sessionId);
-        const safeDest = resolveSafePath(dest, false, execCtx?.sessionId);
+        const safeSrc = resolveSafePath(src, false, execCtx?.sessionId, execCtx);
+        const safeDest = resolveSafePath(dest, false, execCtx?.sessionId, execCtx);
         if (!isPathInside(process.cwd(), safeSrc.abs) || !isPathInside(process.cwd(), safeDest.abs)) return { error: "Access denied" };
         if (safeSrc.isSecret || safeDest.isSecret) return { error: "Access denied — secret files cannot be moved." };
         if (safeSrc.isProtected || safeDest.isProtected) return { error: `Protected file: cannot move ${safeSrc.isProtected ? safeSrc.relative : safeDest.relative}.` };
         // R3 S06 F01: repo source outside projects/ is owner-only at both
         // ends (a move is a destructive write at the source and a write at
         // the destination) — same rule as the HTTP file-move route.
-        if (modelRepoSourceWriteDenied(safeSrc.relative, execCtx) || modelRepoSourceWriteDenied(safeDest.relative, execCtx)) {
+        // R5 MERGE-FIX: also check both ends as requested (same R5 N1
+        // re-root break as write_to_file above; R3-F01).
+        if (modelRepoSourceWriteDenied(safeSrc.relative, execCtx) || modelRepoSourceWriteDenied(safeDest.relative, execCtx) || modelRepoSourceWriteDenied(safeSrc.requested, execCtx) || modelRepoSourceWriteDenied(safeDest.requested, execCtx)) {
           return { error: "Access denied — only the owner browser may move files outside projects/." };
         }
         // R2 S01 H-1: ownership — neither end may be another pairing's
