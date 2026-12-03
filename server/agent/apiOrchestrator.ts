@@ -7045,9 +7045,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // executeToolWithLiveEvents apply to its browser_* calls.
           browserWork: browserWork ? { site: browserWork.site, url: browserWork.url, task: browserWork.action } : undefined,
           // Antigravity coder engine for this turn's parallel build
-          // ('chat' default) — the omo_coordinate hook threads it into
+          // ('antigravity' default) — the omo_coordinate hook threads it into
           // tryRunParallelBuild.
-          coderEngine: req.coderEngine,
+          coderEngine: req.coderEngine ?? 'antigravity',
           // Phase 5 — the task's drive budget starts when the browser
           // opened for it (40 actions / 10 minutes); the gate spends
           // it, and the step detail shows the progress.
