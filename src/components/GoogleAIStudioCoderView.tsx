@@ -1958,7 +1958,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                             aria-label="Close coder engine menu"
                             onClick={() => { setShowCoderEngineDropdown(false); }}
                           />
-                          <div className="absolute bottom-full mb-2 right-0 bg-[#1c1d22] border border-slate-700 rounded-xl p-1.5 shadow-2xl z-50 min-w-[240px]">
+                          <div className="absolute bottom-full mb-2 right-0 bg-[#1c1d22] border border-slate-700 rounded-xl p-1.5 shadow-2xl z-50 w-[200px] sm:w-[240px] max-w-[calc(100vw-32px)]">
                             {CODER_ENGINE_OPTIONS.map((o) => (
                               <button
                                 key={o.id}

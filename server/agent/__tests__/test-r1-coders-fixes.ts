@@ -6,7 +6,7 @@
 // into the session, H4 precise-edit tools re-registered (100 core tools)
 // + OCR delegation removed,
 // L2 unknown tool is an error, L3 thinned planner prompt, L4 planner
-// token cap, L5 foreign session-path clamp, L7 byte-accurate htmlBytes,
+// token cap, L5 foreign session-path left as-is (guard refuses), L7 byte-accurate htmlBytes,
 // L8 re-dealt part titles, L9 url()/srcset asset discovery, L10 a11y
 // class-blindness documented, L11 verify note names the vision bucket,
 // L12 build_page writes into the session, L13 protected plan files,
@@ -244,9 +244,15 @@ await check('L13: normalizePlanFile refuses protected basenames, keeps bare site
   assert.ok(parts.flatMap((p) => p.files).includes('index.html'));
 });
 
-// --- L5: foreign session paths are clamped -----------------------------------
-await check('L5: sessionFileTarget clamps a foreign projects/<other>/… path into the current session', () => {
-  assert.strictEqual(sessionFileTarget('projects/other/index.html', 'sess-c1'), 'projects/sess-c1/index.html');
+// --- L5: foreign session paths are left as-is --------------------------------
+// (Merge R1: the coders branch's L5 clamped a foreign projects/<other>/…
+// path into the current session, but that contradicts the A20 contract
+// pinned by test-main-agent-session-paths (leave-as-is; the ownership
+// guard refuses the write) and the executor's own H3 mirror in
+// geminiService.ts. Silently redirecting a foreign write onto this
+// session's same-named file is worse than refusing it.)
+await check('L5: sessionFileTarget leaves a foreign projects/<other>/… path as-is (guard refuses it)', () => {
+  assert.strictEqual(sessionFileTarget('projects/other/index.html', 'sess-c1'), 'projects/other/index.html');
   assert.strictEqual(sessionFileTarget('projects/sess-c1/index.html', 'sess-c1'), 'projects/sess-c1/index.html');
   assert.strictEqual(sessionFileTarget('index.html', 'sess-c1'), 'projects/sess-c1/index.html');
 });

@@ -1165,17 +1165,15 @@ export async function startLiveSession(
     }
   }
   const cfg = getWorkerConfig();
-  // R1 L2: the tab cap is record-based — check it BEFORE waking the
-  // worker (up to 90 s). A caller already at cap gets the 429 at once
-  // instead of waiting out a cold start. Trade-off (accepted): a
-  // recorded-but-dead session still holds its slot until the
-  // post-wake probe drops it or the user closes it — so an at-cap
-  // caller with a dead tab is refused fast and must close that tab
-  // first (the panel's Restore already closes the known-dead session
-  // before retrying, so a single-tab restore still works).
-  if (ownedLiveSessionCount(owner) >= cap) {
-    throw new Error(`Live browser tab limit reached (${String(cap)} open tabs for this browser) — close a tab first.`);
-  }
+  // (Merge R1: the browser slice's R1 L2 pre-wake cap check used to
+  // throw here when the record count was at cap — before any probe.
+  // That 429'd a restore while dead tabs held cap slots, breaking the
+  // S03-M4 contract (probe every owned session, drop the dead ones,
+  // then decide) pinned by test-r1-server-auth. The fast-fail is gone:
+  // an at-cap caller with all-alive tabs waits out the wake before
+  // being refused, but a restore with dead slots succeeds. The
+  // record-based count is still used below (liveSessionCountFor) and
+  // by the wake-skip at the adopt path.)
   if (cfg) {
     // S03-M1 (R2): wake BEFORE the cap probe. The probe used to run
     // first, against a Render Free worker asleep after 15 min idle —

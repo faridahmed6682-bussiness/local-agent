@@ -1619,19 +1619,19 @@ export function sessionFileTarget(f: string, sessionId?: string | null): string 
   }
   // C1: a bare `projects/<file>` (exactly two segments — the session-less
   // path the old planner rule manufactured) is re-rooted into THIS
-  // session, never left in the global projects/ dir.
+  // session, never left in the global projects/ dir. A path that already
+  // names a session dir (`projects/<session>/…`, 3+ segments) is left
+  // as-is — its second segment is a session id, not a filename. The
+  // executor's ownership guard is the enforcement for foreign paths
+  // (it refuses the write with a clear error); silently re-rooting a
+  // foreign path into this session would redirect the write onto this
+  // session's same-named file instead of refusing it. (Merge R1: the
+  // coders branch's R1 L5 foreign clamp did the redirect — removed;
+  // test-main-agent-session-paths pins the leave-as-is contract, and
+  // the executor's own H3 mirror in geminiService.ts agrees.)
   if (safe) {
     const bare = /^projects\/([^/]+)$/.exec(cleaned);
     if (bare) return `projects/${safe}/${bare[1]}`;
-    // R1 L5: a path that already names a session dir (3+ segments) is
-    // clamped at the mapping layer too — a segment that is NOT the
-    // current session id is re-rooted into THIS session, so isolation
-    // does not rest on the executor's ownership guard alone. A plan
-    // naming another session's files can no longer address them here;
-    // the ownership guard stays as the second layer for direct
-    // write_to_file calls that bypass this mapping.
-    const foreign = /^projects\/([^/]+)\/(.+)$/.exec(cleaned);
-    if (foreign && foreign[1] !== safe) return `projects/${safe}/${foreign[2]}`;
   }
   if (cleaned.startsWith('projects/')) {
     // Already session-scoped by the caller — keep it, unless the

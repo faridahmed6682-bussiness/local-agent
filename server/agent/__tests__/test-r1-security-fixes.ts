@@ -91,7 +91,7 @@ globalThis.fetch = (input: unknown): Promise<Response> => {
   return Promise.reject(new Error(`Unexpected fetch in test: ${url}`));
 };
 
-const { setPairingRegistryFileForTests, registerPairing, isOwnerPairing } = await import('../pairingRegistry.ts');
+const { setPairingRegistryFileForTests, registerPairing, adoptOwnerPairing, isOwnerPairing } = await import('../pairingRegistry.ts');
 const { setSessionOwnersFileForTests, getSessionOwner, ownerMatches } = await import('../sessionOwnership.ts');
 const { isSecretBasename } = await import('../secretDenyList.ts');
 const { sanitizeRepoPath, collectProjectDir } = await import('../githubPush.ts');
@@ -409,6 +409,12 @@ await check('L9: revoke deletes the stored GitHub token (functional)', async () 
 });
 await check('L9: revoke releases the pairing’s cookie-store claims (functional)', () => {
   resetCookieStoreOwnersForTests();
+  // Merge R1: the browser slice's R1 M4 makes first-claim owner-only,
+  // so B must be an owner pairing before it can claim (same pattern as
+  // test-r3-browser.ts). B is adopted here, after the earlier check
+  // that pins B as a non-owner; the claim/release mechanics below are
+  // what this check exercises, not first-claim permissions.
+  adoptOwnerPairing(PAIRING_B);
   assert.strictEqual(tryClaimCookieStoreOwner('google', PAIRING_B), true, 'B claims the google store');
   assert.strictEqual(getCookieStoreOwner('google'), PAIRING_B);
   releaseCookieStoreOwner('google');
