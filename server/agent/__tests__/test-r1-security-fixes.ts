@@ -238,6 +238,23 @@ await check('M2: transcribe scopes its Groq list by owner', async () => {
   assert.ok(slice.includes("source: 'secrets'"), 'the filter must use the secrets-pool visibility rule');
 });
 
+// R2 N3/N4 (R1 M2 residuals — the two execution paths R1 never
+// threaded): the Antigravity coder and the intent-gate Decision call
+// drew the unfiltered pool. Functional coverage lives in
+// test-r2-security-fixes.ts; these source checks pin the threading.
+await check('M2: Antigravity coder scopes its Gemini list by owner', async () => {
+  const src = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'antigravityCoder.ts'), 'utf-8');
+  assert.ok(src.includes('listRouterKeys("gemini", { leaseHolder: holder, ownerKey })'), 'the Antigravity key list must pass ownerKey to listRouterKeys');
+  const pb = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'parallelBuild.ts'), 'utf-8');
+  assert.ok(pb.includes('antigravityCoderFn({ ownerKey: runOwnerKey })'), 'runParallelCoders must pass its owner key to the Antigravity coder');
+});
+await check('M2: intent-gate Decision call scopes its pool by owner', async () => {
+  const gate = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'intentGate.ts'), 'utf-8');
+  assert.ok(gate.includes('return classifyWithFastModel(prompt, ownerKey)'), 'decideIntent must forward ownerKey to the fast-model classifier');
+  const orch = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'apiOrchestrator.ts'), 'utf-8');
+  assert.ok(orch.includes('decideIntent(initialLastMessage, history, undefined, ownerKeyForPairing(req.pairingId ?? null))'), 'the chat-turn path must pass the caller’s owner key to decideIntent');
+});
+
 // ---------------------------------------------------------------------------
 // M3 — ungated LLM/compute routes are owner-only
 // ---------------------------------------------------------------------------

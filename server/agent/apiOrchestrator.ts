@@ -373,11 +373,31 @@ export interface SystemLogEntry {
 const systemLogs: SystemLogEntry[] = [];
 const MAX_LOGS = 200;
 
+// R2 N5: key-shaped values must never be stored in a system log.
+// Provider error text is logged verbatim at several call sites
+// (details: errMsg), and providers sometimes echo the key in the error
+// — the stored entries are returned whole to the owner pairing by GET
+// /api/system-logs, so pairing B's key would land in a log pairing A
+// can read, bypassing the S18-H7 listing filter. Same key shapes as
+// sanitizeTestKeyError below (the test-key path already knew errors
+// carry key material); scrubbing here, at the single store, covers
+// every call site — message and details alike.
+const KEY_MATERIAL_RE = /AIza[0-9A-Za-z_-]{10,}|sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|xox[baprs]-[A-Za-z0-9-]{8,}|Bearer\s+\S+/gi;
+
+/** Replace key-shaped values in free text with a placeholder. */
+export function scrubKeyMaterial(text: string): string {
+  return (text || '').replace(KEY_MATERIAL_RE, '[key-redacted]');
+}
+
 export function addSystemLog(log: Omit<SystemLogEntry, 'id' | 'timestamp'>) {
   const entry: SystemLogEntry = {
     id: `log_${String(Date.now())}_${Math.random().toString(36).slice(2, 7)}`,
     timestamp: Date.now(),
-    ...log
+    ...log,
+    // R2 N5: scrub before storing — the log outlives the turn and is
+    // owner-readable, so raw provider error text must never persist.
+    message: scrubKeyMaterial(log.message),
+    ...(log.details !== undefined ? { details: scrubKeyMaterial(log.details) } : {}),
   };
   systemLogs.unshift(entry);
   if (systemLogs.length > MAX_LOGS) {
@@ -952,9 +972,22 @@ export async function loadSecrets(): Promise<KeyConfig[]> {
       // (`catch { parsed = [] }`) — every synced key vanished with no
       // trace (same pattern as jobs.ts). Preserve the corrupt file for
       // inspection and start from an empty persisted list.
-      const backup = `${SECRETS_FILE}.corrupt-${String(Date.now())}`;
+      // R2 N6: preserve the corrupt file UNDER data/, not the repo root
+      // (same pattern as server/auth.ts's .server-auth-token.corrupt-*
+      // backup). A repo-root backup persisted indefinitely holding every
+      // pairing's keys — and the model-tool guard did not deny the
+      // .corrupt-* name, so any pairing's agent turn could read it
+      // (see R2 N2). Stale backups are rotated away, keeping only the
+      // newest, so corrupt copies do not accumulate.
+      const dataDir = path.resolve(process.cwd(), 'data');
+      const backup = path.join(dataDir, `.secrets.json.corrupt-${String(Date.now())}`);
+      await fs.mkdir(dataDir, { recursive: true }).catch(() => {});
       await fs.rename(SECRETS_FILE, backup).catch((e: unknown) => { console.error('[secrets] Could not preserve corrupt .secrets.json as ' + backup + ':', e); });
       console.error(`[secrets] .secrets.json is corrupt JSON — preserved as ${backup}, starting with an empty persisted key list:`, parseErr);
+      await fs.readdir(dataDir).then((files) => Promise.all(files
+        .filter((f) => f.startsWith('.secrets.json.corrupt-') && path.join(dataDir, f) !== backup)
+        .map((f) => fs.unlink(path.join(dataDir, f)).catch(() => {})),
+      )).catch(() => {});
       parsed = [];
     }
     let modified = false;
@@ -6069,7 +6102,9 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
     isConversationalPrompt = false;
   }
   if (!isConversationalPrompt && !browserWork) {
-    const intent = await decideIntent(initialLastMessage, history);
+    // R2 N4: thread the caller's owner key — the Decision 1 call inside
+    // decideIntent must draw the caller's own keys, not the pool's.
+    const intent = await decideIntent(initialLastMessage, history, undefined, ownerKeyForPairing(req.pairingId ?? null));
     isConversationalPrompt = intent === 'casual';
   }
 

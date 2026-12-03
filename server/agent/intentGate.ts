@@ -390,11 +390,15 @@ export async function classifyWithFastModel(prompt: string, ownerKey?: string): 
   }
 }
 
-/** Full decision: local first, fast-model call only when unclear. */
-export async function decideIntent(prompt: string, history: HistoryTurn[] = [], state?: MidTaskState): Promise<'casual' | 'task'> {
+/** Full decision: local first, fast-model call only when unclear.
+ * R2 N4: the ownerKey threads through to the Decision 1 call (and the
+ * cheap-model fallback) — without it every unclear turn spent a
+ * Decision call on the unfiltered pool's first key(s), which may
+ * belong to another pairing (R1 M2 residual). */
+export async function decideIntent(prompt: string, history: HistoryTurn[] = [], state?: MidTaskState, ownerKey?: string): Promise<'casual' | 'task'> {
   const local = classifyIntentLocal(prompt, history, state);
   if (local !== 'unclear') return local;
-  return classifyWithFastModel(prompt);
+  return classifyWithFastModel(prompt, ownerKey);
 }
 
 /** Casual-turn rule appended after the persona base prompt: plain chat,

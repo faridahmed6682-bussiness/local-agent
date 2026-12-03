@@ -61,8 +61,16 @@ export interface AntigravityCoderDeps {
   startTask?: typeof startAntigravityTask;
   /** Per-task token budget guard. Defaults to DEFAULT_BUDGET_TOKENS. */
   budgetTokens?: number;
-  /** Injectable key list (defaults to the Gemini router pool). */
-  listGeminiKeys?: (holder: string) => Promise<RouterKey[]>;
+  /** Injectable key list (defaults to the Gemini router pool). Receives
+   * the caller's ownerKey as its second argument — the default passes
+   * it to listRouterKeys so the pool is owner-scoped (R2 N3). */
+  listGeminiKeys?: (holder: string, ownerKey?: string) => Promise<RouterKey[]>;
+  /** The calling pairing's owner key (R1 M2 / R2 N3): the coder's key
+   * leases draw only this pairing's keys (+ shared env keys). Without
+   * it the lease falls through to the next leasable key in the
+   * UNFILTERED pool — another pairing's key, held up to the 10-minute
+   * Antigravity timeout. Threaded by runParallelCoders. */
+  ownerKey?: string;
   /** Injectable lease (defaults to the real keyState lease). */
   leaseKeyFn?: (apiKey: string, holder: string) => Promise<boolean>;
   /** Injectable release (defaults to the real keyState release). */
@@ -153,7 +161,7 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
   const budgetTokens = deps.budgetTokens ?? DEFAULT_BUDGET_TOKENS;
   const listGeminiKeys =
     deps.listGeminiKeys ??
-    ((holder: string) => listRouterKeys("gemini", { leaseHolder: holder }));
+    ((holder: string, ownerKey?: string) => listRouterKeys("gemini", { leaseHolder: holder, ownerKey }));
   const leaseKeyFn =
     deps.leaseKeyFn ??
     ((apiKey: string, holder: string) => leaseKey("gemini", apiKey, holder));
@@ -163,7 +171,11 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
 
   return async (opts) => {
     const holder = opts.leaseHolder ?? "parallel-build:antigravity";
-    const keys = await listGeminiKeys(holder);
+    // R2 N3: the ownerKey comes from the deps (set by runParallelCoders
+    // at construction) — the per-part opts carry it too, but the
+    // adapter is built once per run, before the parts loop, so the
+    // construction-time value is the one the lease must use.
+    const keys = await listGeminiKeys(holder, deps.ownerKey ?? opts.ownerKey);
     const leased = await leaseOneGeminiKey(
       keys,
       opts.pinKeyId,
