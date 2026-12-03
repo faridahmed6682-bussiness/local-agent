@@ -216,7 +216,8 @@ export const LogsModal: React.FC<LogsModalProps> = ({ isOpen, onClose, onOpenSec
           {onOpenSecrets && (
             <button
               onClick={() => { onClose(); onOpenSecrets(); }}
-              className="flex items-center gap-1.5 text-sky-400 hover:text-sky-300 font-semibold text-[11px]"
+              // R4 N2: py-1 (24.5px) — was unpadded ~17px.
+              className="flex items-center gap-1.5 text-sky-400 hover:text-sky-300 font-semibold text-[11px] py-1"
             >
               <Key className="w-3.5 h-3.5" />
               <span>Manage API Keys</span>

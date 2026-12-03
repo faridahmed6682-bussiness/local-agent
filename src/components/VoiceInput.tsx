@@ -229,7 +229,9 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
           {error}
           <button
             onClick={(e) => { e.stopPropagation(); setError(''); setState('idle'); }}
-            className="block mt-1 text-rose-300 underline text-[10px]"
+            // R4 N2: py-1.5 (27px) — text-[10px] (15px) + py-1 would be
+            // 23px, still under the floor.
+            className="block mt-1 text-rose-300 underline text-[10px] py-1.5"
           >
             Dismiss
           </button>

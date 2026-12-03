@@ -2646,7 +2646,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               <li key={u}>
                 <button
                   onClick={() => { setHistoryOpen(false); void handleGo(u); }}
-                  className="block w-full text-left truncate text-[11px] text-indigo-300 hover:text-indigo-200"
+                  // R4 N4: py-1 (25px row) — was unpadded 17px; a missed
+                  // tap landed on the neighbouring address and navigated.
+                  className="block w-full text-left truncate text-[11px] text-indigo-300 hover:text-indigo-200 py-1"
                   title={u}
                 >
                   {u}
