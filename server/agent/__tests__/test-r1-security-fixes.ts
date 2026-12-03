@@ -202,8 +202,16 @@ await check('M2: listProviderKeys scopes the JSON stores by owner', async () => 
   assert.ok(bGroq.includes('fake-secret-key-b'), 'B sees its own secrets key');
   assert.strictEqual(bGroq.includes('fake-router-key-legacy'), false, 'B must not see the unstamped router key');
   assert.strictEqual(bGroq.includes('fake-secret-key-legacy'), false, 'B must not see the unstamped secrets key');
+  // R3 L1: the unscoped default is now FAIL-CLOSED (env-only) — a
+  // caller that forgets its ownerKey must never spend another
+  // pairing's keys. The whole pool needs the explicit { unfiltered:
+  // true } flag, reserved for server-side catalog reads.
   const unfiltered = await listProviderKeys('gemini');
-  assert.ok(unfiltered.includes('fake-router-key-a') && unfiltered.includes('fake-router-key-b'), 'no owner threaded keeps the old unfiltered pool (server-side callers)');
+  assert.ok(unfiltered.includes(FAKE_ENV_GEMINI), 'env key stays shared unscoped');
+  assert.strictEqual(unfiltered.includes('fake-router-key-a'), false, 'unscoped read must not hand out A’s router key');
+  assert.strictEqual(unfiltered.includes('fake-router-key-b'), false, 'unscoped read must not hand out B’s router key');
+  const catalog = await listProviderKeys('gemini', undefined, { unfiltered: true });
+  assert.ok(catalog.includes('fake-router-key-a') && catalog.includes('fake-router-key-b'), 'explicit { unfiltered: true } keeps the old whole-pool read for server-side callers');
 });
 await check('M2: listRouterKeys scopes selection by ownerKey', async () => {
   const bKeys = await listRouterKeys('gemini', { ownerKey: PAIRING_B });

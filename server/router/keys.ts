@@ -393,8 +393,16 @@ export async function removeRouterKey(id: string, callerOwnerKey?: string | null
  * first, least-used first — the per-model inner key loop in
  * routeChatCompletion iterates this list so every key is tried for one
  * model before the chain drops to the next model. Values are never exposed
- * outside the server; this is a server-internal accessor. */
-export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHolder?: string; ownerKey?: string }): Promise<RouterKey[]> {
+ * outside the server; this is a server-internal accessor.
+ * R3 L1: owner-scoping is fail-closed — without an ownerKey the pool is
+ * ENV-ONLY (env keys are server-wide by design; a dashboard/secrets key
+ * belongs to the pairing that added it, so an unscoped read must never
+ * hand it out). Every production per-turn caller threads its ownerKey
+ * ('legacy' for the legacy owner, via ownerKeyForPairing), so only
+ * direct/internal callers see the narrower pool. Server-side catalog
+ * reads that genuinely need the whole pool pass { unfiltered: true }
+ * explicitly — that flag is the only unscoped escape hatch. */
+export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHolder?: string; ownerKey?: string; unfiltered?: boolean }): Promise<RouterKey[]> {
   await loadKeys();
   const now = Date.now();
   const out: RouterKey[] = [];
@@ -464,6 +472,13 @@ export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHol
     // keys never enter the selectable pool — a second pairing's turns
     // cannot burn the owner's keys/quota. Env keys stay shared (they are
     // server-wide by design: the operator's env lists).
+    // R3 L1: without an owner (and without the explicit unfiltered
+    // flag) the pool is env-only — the same env-visibility rule as
+    // isRouterKeyVisibleTo, without its legacy-owner branch: an
+    // unstamped dashboard key belongs to the legacy owner, so it must
+    // not leak to a caller that forgot to say who it is.
+    if (opts?.ownerKey === undefined && opts?.unfiltered !== true
+      && !(k.source === 'env' || k.id.startsWith('env-'))) continue;
     if (opts?.ownerKey !== undefined && !isRouterKeyVisibleTo(k, opts.ownerKey)) continue;
     const overBudget = k.provider === 'gemini'
       ? await isProjectOverDailyBudget(k.provider, k.key)

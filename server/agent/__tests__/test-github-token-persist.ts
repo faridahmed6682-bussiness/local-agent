@@ -406,7 +406,19 @@ try {
     revokeStatus = 204;
     const result = await disconnectGitHubToken();
     assert.strictEqual(result.success, true);
-    assert.strictEqual(result.message, undefined, 'OAuth disconnect carries no PAT warning');
+    // R3 M1: GITHUB_TOKEN is still set at this point in the file (the
+    // bare-success check above restores it), so the env token keeps the
+    // connection live after the OAuth token is deleted — the result
+    // must carry the env warning, not a bare success. It must still
+    // carry no PAT warning (an OAuth token was deleted, not a PAT).
+    assert.ok(
+      typeof result.message === 'string' && result.message.includes('GITHUB_TOKEN'),
+      `OAuth disconnect with a live env token must warn about GITHUB_TOKEN, got ${String(result.message)}`,
+    );
+    assert.ok(
+      typeof result.message === 'string' && !result.message.includes('still valid at GitHub'),
+      'OAuth disconnect must not carry the PAT warning',
+    );
     assert.strictEqual(await readStoredGitHubToken(), null, 'token must be deleted after a confirmed revocation');
   });
 } finally {

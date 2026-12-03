@@ -355,8 +355,16 @@ await check('M-7 listRouterKeys with an owner never selects a foreign key', asyn
   const aIds = aGemini.map((k) => k.id);
   assert.ok(aIds.includes('rk-a') && aIds.includes('sk-a'), `A pool must hold its own keys, got ${JSON.stringify(aIds)}`);
   assert.ok(!aIds.includes('rk-b') && !aIds.includes('sk-b'), `A pool must not hold B keys, got ${JSON.stringify(aIds)}`);
+  // R3 L1: the unscoped default is now FAIL-CLOSED (env-only) — a
+  // caller that forgets its ownerKey must never spend another
+  // pairing's dashboard/secrets keys. The explicit { unfiltered: true }
+  // flag is the only unscoped escape hatch (server-side catalog reads).
   const unscoped = await listRouterKeys('gemini');
-  assert.ok(unscoped.some((k) => k.id === 'rk-b'), `unscoped listRouterKeys keeps the old behaviour, got ${JSON.stringify(unscoped.map((k) => k.id))}`);
+  assert.ok(unscoped.length > 0, 'unscoped listRouterKeys still returns the shared env keys');
+  assert.ok(unscoped.every((k) => k.source === 'env'), `unscoped listRouterKeys must be env-only, got ${JSON.stringify(unscoped.map((k) => k.id))}`);
+  assert.ok(!unscoped.some((k) => k.id === 'rk-b'), 'unscoped listRouterKeys must not hand out B’s dashboard key');
+  const catalog = await listRouterKeys('gemini', { unfiltered: true });
+  assert.ok(catalog.some((k) => k.id === 'rk-b'), `unfiltered listRouterKeys keeps the old behaviour for catalog reads, got ${JSON.stringify(catalog.map((k) => k.id))}`);
 });
 await check('M-2/M-7 isRouterKeyVisibleTo follows the GET /api/secrets rule', () => {
   assert.strictEqual(isRouterKeyVisibleTo({ id: 'x', source: 'env', addedBy: null }, PAIRING_B), true);

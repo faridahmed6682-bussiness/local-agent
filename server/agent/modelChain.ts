@@ -664,10 +664,15 @@ export async function fetchGeminiModels(apiKey: string): Promise<string[]> {
 // unstamped key (addedBy null — added before stamps existed) belongs
 // to the legacy owner: reachable by 'legacy' and by any owner pairing
 // (ownerMatches — an owner pairing claims the legacy slot), never by
-// a non-owner pairing. No owner threaded (server-side callers such as
-// refreshCatalog) keeps the old unfiltered pool.
-function isStoreKeyVisibleToOwner(addedBy: string | null, ownerKey: string | undefined): boolean {
-  if (ownerKey === undefined) return true;
+// a non-owner pairing.
+// R3 L1: fail-closed — without an owner the JSON stores are env-only.
+// No owner threaded (server-side callers such as refreshCatalog) keeps
+// the old unfiltered pool ONLY when they pass { unfiltered: true }
+// explicitly; a per-turn read that forgets its ownerKey must never
+// spend another pairing's dashboard/secrets key.
+function isStoreKeyVisibleToOwner(addedBy: string | null, ownerKey: string | undefined, unfiltered = false): boolean {
+  if (unfiltered) return true;
+  if (ownerKey === undefined) return false;
   if (addedBy === null || addedBy === 'legacy') return ownerKey === 'legacy' || isOwnerPairing(ownerKey);
   return addedBy === ownerKey;
 }
@@ -681,7 +686,7 @@ function isStoreKeyVisibleToOwner(addedBy: string | null, ownerKey: string | und
 // R1 M2: when the caller's ownerKey is threaded, the JSON stores are
 // filtered by addedBy (env keys stay shared) — a second pairing's
 // turns can no longer burn the owner's dashboard/secrets keys.
-async function readProviderKeysFromStores(provider: 'gemini' | 'groq', ownerKey?: string): Promise<string[]> {
+async function readProviderKeysFromStores(provider: 'gemini' | 'groq', ownerKey?: string, opts?: { unfiltered?: boolean }): Promise<string[]> {
   const out: string[] = [];
   const add = (v: string | undefined) => {
     const clean = (v || '').trim();
@@ -700,7 +705,7 @@ async function readProviderKeysFromStores(provider: 'gemini' | 'groq', ownerKey?
     if (Array.isArray(parsed)) {
       for (const s of parsed) {
         if (isRecord(s) && s.provider === provider && typeof s.key === 'string'
-          && isStoreKeyVisibleToOwner(typeof s.addedBy === 'string' ? s.addedBy : null, ownerKey)) add(s.key);
+          && isStoreKeyVisibleToOwner(typeof s.addedBy === 'string' ? s.addedBy : null, ownerKey, opts?.unfiltered)) add(s.key);
       }
     }
   } catch { /* no dashboard keys yet */ }
@@ -710,7 +715,7 @@ async function readProviderKeysFromStores(provider: 'gemini' | 'groq', ownerKey?
     if (Array.isArray(parsed)) {
       for (const s of parsed) {
         if (isRecord(s) && s.provider === provider && s.isActive !== false && typeof s.apiKey === 'string'
-          && isStoreKeyVisibleToOwner(typeof s.addedBy === 'string' ? s.addedBy : null, ownerKey)) {
+          && isStoreKeyVisibleToOwner(typeof s.addedBy === 'string' ? s.addedBy : null, ownerKey, opts?.unfiltered)) {
           add(s.apiKey);
         }
       }
@@ -726,10 +731,11 @@ async function readProviderKeysFromStores(provider: 'gemini' | 'groq', ownerKey?
  * a client. The Live proxy must use this list + keyState, never the
  * single-key client in geminiService.ts.
  * R1 M2: pass the caller's ownerKey to scope the JSON stores to their
- * own keys (+ shared env keys); without it the pool stays unfiltered.
+ * own keys (+ shared env keys); without it the pool is env-only
+ * (R3 L1 — fail-closed, unless { unfiltered: true } is passed).
  */
-export async function listProviderKeys(provider: 'gemini' | 'groq', ownerKey?: string): Promise<string[]> {
-  return readProviderKeysFromStores(provider, ownerKey);
+export async function listProviderKeys(provider: 'gemini' | 'groq', ownerKey?: string, opts?: { unfiltered?: boolean }): Promise<string[]> {
+  return readProviderKeysFromStores(provider, ownerKey, opts);
 }
 
 /**
@@ -738,9 +744,11 @@ export async function listProviderKeys(provider: 'gemini' | 'groq', ownerKey?: s
  * added in any store works for live calls too. Values are used only to call
  * Google; they are never logged, persisted, or sent to a client.
  * R1 M2: pass the caller's ownerKey (see listProviderKeys).
+ * R3 L1: without an ownerKey the pool is env-only unless
+ * { unfiltered: true } is passed (server-side catalog reads only).
  */
-export async function readGeminiKeysFromStores(ownerKey?: string): Promise<string[]> {
-  return readProviderKeysFromStores('gemini', ownerKey);
+export async function readGeminiKeysFromStores(ownerKey?: string, opts?: { unfiltered?: boolean }): Promise<string[]> {
+  return readProviderKeysFromStores('gemini', ownerKey, opts);
 }
 
 // Configured-provider free models.
@@ -788,8 +796,10 @@ async function seedConfiguredProviderModels(skipGemini = false): Promise<number>
   // A provider counts as configured when a key exists in ANY store (env,
   // dashboard Keys tab, or the synced secrets pool) — env-only gating hid
   // Gemini entirely when the user's keys lived only in the dashboard.
-  const geminiKeys = await readProviderKeysFromStores('gemini');
-  const groqKeys = await readProviderKeysFromStores('groq');
+  // R3 L1: this is a server-side catalog read, not a per-turn read, so
+  // it passes the explicit { unfiltered: true } flag.
+  const geminiKeys = await readProviderKeysFromStores('gemini', undefined, { unfiltered: true });
+  const groqKeys = await readProviderKeysFromStores('groq', undefined, { unfiltered: true });
   const hasGemini = geminiKeys.length > 0;
   const hasGroq = groqKeys.length > 0;
   for (const m of CONFIGURED_FREE_MODELS) {
@@ -822,7 +832,8 @@ export async function refreshCatalog(): Promise<{ freellmapi: number; openrouter
   // when this fetch returns nothing (no key, or Google unreachable).
   let liveGeminiIds: string[] = [];
   try {
-    const geminiKeys = await readProviderKeysFromStores('gemini');
+    // R3 L1: server-side catalog read — explicit { unfiltered: true }.
+    const geminiKeys = await readProviderKeysFromStores('gemini', undefined, { unfiltered: true });
     if (geminiKeys.length) {
       liveGeminiIds = await fetchGeminiModels(geminiKeys[0]);
       let excluded = 0;

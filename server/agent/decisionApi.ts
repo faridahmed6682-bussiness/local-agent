@@ -131,7 +131,7 @@ function validateQuestions(questions: Record<string, DecisionQuestion>): void {
  * `apiKey` is a test override only; production always reads the pool.
  * Never logs or returns any key value.
  * R1 M2: `ownerKey` scopes the pool to the caller's own keys (+ shared
- * env keys); without it the pool stays unfiltered (server-side use).
+ * env keys); without it the pool is env-only (R3 L1 — fail-closed).
  */
 export async function decideWithGemini(opts: {
   input: string;

@@ -632,8 +632,8 @@ export class VoiceLiveSession {
     this.ownerKey = ownerKeyForPairing(ownerKey);
     // R1 M2: the default key list is the SESSION owner's pool — a live
     // call must not burn another pairing's dashboard/secrets keys (the
-    // bare readGeminiKeysFromStores default is unfiltered). A caller-
-    // supplied listKeys (tests) is used as-is.
+    // bare readGeminiKeysFromStores default is env-only since R3 L1).
+    // A caller-supplied listKeys (tests) is used as-is.
     if (!options.listKeys) {
       this.deps.listKeys = () => readGeminiKeysFromStores(this.ownerKey);
     }
