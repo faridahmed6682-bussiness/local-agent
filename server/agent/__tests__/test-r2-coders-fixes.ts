@@ -74,7 +74,12 @@ await check('N3: normalizeBatchFilePath re-roots bare + bare-projects spellings,
   assert.strictEqual(normalizeBatchFilePath('index.html', 'sess-n3'), 'projects/sess-n3/index.html');
   assert.strictEqual(normalizeBatchFilePath('projects/shop.js', 'sess-n3'), 'projects/sess-n3/shop.js');
   assert.strictEqual(normalizeBatchFilePath('projects/sess-n3/index.html', 'sess-n3'), 'projects/sess-n3/index.html');
-  assert.strictEqual(normalizeBatchFilePath('src/App.tsx', 'sess-n3'), 'src/App.tsx');
+  // R5 N1: multi-segment relative paths re-root too now — the executor
+  // (resolveSafePath) re-roots `src/App.tsx` into the session, so the
+  // normaliser must agree or dedupe staleness judgments drift (R5 N3).
+  // The old expectation ('src/App.tsx' left alone) pinned the pre-R5
+  // single-segment-only rule.
+  assert.strictEqual(normalizeBatchFilePath('src/App.tsx', 'sess-n3'), 'projects/sess-n3/src/App.tsx');
   assert.strictEqual(normalizeBatchFilePath('index.html', undefined), 'index.html');
 });
 

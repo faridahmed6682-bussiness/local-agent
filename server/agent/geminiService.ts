@@ -2634,11 +2634,13 @@ export async function runLazyCodex(task: string, targetFiles: string[] = [], max
  * Resolve a model-supplied path to an absolute path inside the workspace,
  * with the protected / secret flags the executor cases refuse on.
  * R1 H3: when a session id is passed (the write_to_file /
- * replace_file_content cases), bare targets and bare `projects/<file>`
- * targets are re-rooted into `projects/<session>/`, mirroring
- * sessionFileTarget's C1 rule in parallelBuild.ts — a model that ignores
- * the prompt's `projects/<session>/` instruction no longer pollutes the
- * shared global projects/ dir. The protected check runs on the
+ * replace_file_content cases), relative targets are re-rooted into
+ * `projects/<session>/` — bare names, bare `projects/<file>` targets
+ * AND multi-segment relative paths (`pages/x.html`, `src/…`; R5 N1) —
+ * mirroring sessionFileTarget's C1 rule in parallelBuild.ts — a model
+ * that ignores the prompt's `projects/<session>/` instruction no longer
+ * pollutes the shared global projects/ dir or the repo root. Paths that
+ * already name a session dir are left alone. The protected check runs on the
  * PRE-re-root path, so a protected basename (package.json, …) is still
  * refused, never re-routed into the session.
  */
@@ -2685,12 +2687,29 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false, ses
   // R3 H1: absolute paths name their location already — never re-root
   // them into projects/<session>/ (a model echoing back an absolute
   // path from a previous result must read/write that exact file).
+  // R5 N1: the session re-root now covers EVERY relative path, not just
+  // single-segment names — the old `!cleaned.includes('/')` guard meant
+  // `pages/about.html` / `src/components/X.tsx` silently resolved
+  // against the repo root (and `src/…` hit live site source) while the
+  // parallel path (sessionFileTarget) re-rooted the same spelling into
+  // the session, so the two paths disagreed about where one file lives.
+  // Paths that already name a session dir (`projects/<session>/…`, 3+
+  // segments, or `projects/<session>` itself) are left alone — the
+  // executor's ownership guard is the enforcement for those. A path
+  // that escapes the workspace (`../x`, `a/../../x` — normalized first,
+  // so `pages/../..` is caught too) is NOT re-rooted: it keeps the old
+  // resolve-against-cwd behaviour and the call-site isPathInside check
+  // refuses it, exactly as before.
   if (!isAbsolute && safeSession) {
-    const bareProjects = /^projects\/([^/]+)$/.exec(cleaned);
-    if (bareProjects) {
+    const normalized = path.posix.normalize(cleaned);
+    const escapes = normalized === '..' || normalized.startsWith('../');
+    const bareProjects = /^projects\/([^/]+)$/.exec(normalized);
+    if (bareProjects && bareProjects[1] !== safeSession) {
       cleaned = `projects/${safeSession}/${bareProjects[1]}`;
-    } else if (!cleaned.includes('/')) {
-      cleaned = `projects/${safeSession}/${cleaned}`;
+    } else if (!escapes && !normalized.startsWith('projects/')) {
+      cleaned = `projects/${safeSession}/${normalized}`;
+    } else {
+      cleaned = normalized;
     }
   } else if (!isAbsolute && isWebsiteTarget && (cleaned === 'index.html' || (cleaned.endsWith('.html') && !cleaned.startsWith('projects/') && !cleaned.startsWith('src/')))) {
     // No session: keep the legacy rule (bare *.html -> projects/<file>).
@@ -4988,20 +5007,22 @@ export async function executeServerTool(
       case 'list_dir': {
         const dirArg = strField(toolArgs, 'DirectoryPath') || strField(toolArgs, 'dirPath');
         const dir = dirArg || '.';
-        // R4 N2: a bare listing re-roots into the session like the other
-        // bare reads (R3 N2) — the old call listed the workspace root,
-        // including the projects/ dir itself (other sessions' ids),
-        // instead of the session's own files. This also makes the R3 N3
-        // stale-duplicate normalisation ('.' -> projects/<session>) true
-        // instead of aspirational. Only the DEFAULT re-roots, exactly as
-        // grep_search / find_by_name do: an explicit DirectoryPath is
-        // left alone, because resolveSafePath's bare-projects rule would
-        // rewrite an explicitly qualified `projects/<session>` into
-        // `projects/<session>/<session>` (and a bare directory name like
-        // 'src' is a repo dir, not a session file). An explicit '.' is
-        // the same as the default and still re-roots. Absolute paths
-        // stay absolute (R3 H1).
-        const { abs, relative } = !dirArg || dir === '.' ? resolveSafePath('.', false, execCtx?.sessionId) : resolveSafePath(dir);
+        // R5 N2: REVERSAL of the R4 N2 scope limit — an explicit bare
+        // directory name re-roots into the session too. The R4 comment
+        // defended leaving it alone ("a bare directory name like 'src'
+        // is a repo dir, not a session file"), but that premise is
+        // backwards for a session turn: the model is building a project
+        // inside the session, so its 'src' means the session's src/;
+        // the repo-root src/ is the site's own frontend source, which
+        // the model has no business listing. The session re-root in
+        // resolveSafePath (R5 N1) now covers multi-segment relative
+        // paths as well, and its bare-projects guard leaves an
+        // explicitly qualified `projects/<session>` alone, so the R4
+        // worry about rewriting it into
+        // `projects/<session>/<session>` no longer applies. The
+        // default / '.' case re-roots the same way as before; absolute
+        // paths stay absolute (R3 H1).
+        const { abs, relative } = resolveSafePath(dir, false, execCtx?.sessionId);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         // S18 wave: the data/ directory holds every key/token store plus
         // chats and memory — listing it would enumerate per-pairing token
@@ -5065,8 +5086,15 @@ export async function executeServerTool(
       }
 
       case 'analyze_project': {
+        // R5 N2: the target defaults to the session project, not the
+        // whole repo root — with no argument the old call analyzed
+        // process.cwd() and returned the repo's own file listing
+        // (including projects/ itself) as "the project". An explicit
+        // bare directory ('src') re-roots into the session like every
+        // other explicit directory arg. Without a session the legacy
+        // behaviour is unchanged ('.' resolves to the workspace root).
         const targetDirArg = strField(toolArgs, 'TargetDirectory');
-        const targetDir = targetDirArg ? resolveSafePath(targetDirArg).abs : process.cwd();
+        const targetDir = resolveSafePath(targetDirArg || '.', false, execCtx?.sessionId).abs;
         // R2 S01 H-5: analyze_project used to walk the whole workspace and
         // hand the model other pairings' project files. The target dir
         // must be readable by this turn, and the walk drops every entry
@@ -5127,10 +5155,12 @@ export async function executeServerTool(
         // R3 N2: a bare grep (no SearchPath) searches the session
         // project, like a bare view_file reads the session file — the
         // old '.' searched the whole workspace root, including repo
-        // source. An explicit SearchPath is left alone: a bare directory
-        // name ('src') is a repo dir, not a session file, and must not
-        // be re-rooted.
-        const safeSearchPath = searchPathArg ? resolveSafePath(searchPathArg) : resolveSafePath('.', false, execCtx?.sessionId);
+        // source. R5 N2: an explicit SearchPath re-roots too — the R3
+        // comment defended leaving it alone ("a bare directory name
+        // ('src') is a repo dir, not a session file"), but for a
+        // session turn the model's 'src' is the session's src/, and
+        // the repo-root src/ is the site's own source.
+        const safeSearchPath = resolveSafePath(searchPathArg || '.', false, execCtx?.sessionId);
         const searchTarget = safeSearchPath.relative || '.';
         if (!isPathInside(process.cwd(), safeSearchPath.abs)) return { error: 'Access denied — search path is outside the working directory.' };
         // HIGH bug: never grep secret files — matches would leak key
@@ -5165,9 +5195,9 @@ export async function executeServerTool(
         const searchDirArg = strField(toolArgs, 'SearchDirectory');
         // R2 N1: confinement — see grep_search above.
         // R3 N2: a bare find (no SearchDirectory) searches the session
-        // project, like grep_search above; an explicit directory is
-        // left alone.
-        const safeSearchDir = searchDirArg ? resolveSafePath(searchDirArg) : resolveSafePath('.', false, execCtx?.sessionId);
+        // project, like grep_search above; R5 N2: an explicit directory
+        // re-roots too (same reversal as grep_search).
+        const safeSearchDir = resolveSafePath(searchDirArg || '.', false, execCtx?.sessionId);
         const dir = safeSearchDir.relative || '.';
         if (!isPathInside(process.cwd(), safeSearchDir.abs)) return { error: 'Access denied — search path is outside the working directory.' };
         if (isSecretRelativePath(dir)) return { error: 'Access denied — secret paths cannot be searched.' };
@@ -5206,8 +5236,11 @@ export async function executeServerTool(
         // as grep_search does (R3 N2) — the old '.' searched the whole
         // workspace root, including repo source and other sessions'
         // projects, and the '.' ownership check passes unconditionally
-        // for non-projects/ paths, so nothing else caught it.
-        const safeSearch = searchPathArg ? resolveSafePath(searchPathArg) : resolveSafePath('.', false, execCtx?.sessionId);
+        // for non-projects/ paths, so nothing else caught it. R5 N2:
+        // an explicit SearchPath re-roots too (same reversal as
+        // grep_search) — a bare-'src' rewrite otherwise runs against
+        // the site's own source tree for the legacy owner.
+        const safeSearch = resolveSafePath(searchPathArg || '.', false, execCtx?.sessionId);
         const searchTarget = safeSearch.relative || '.';
         if (!isPathInside(process.cwd(), safeSearch.abs)) return { error: 'Access denied — search path is outside the working directory.' };
         if (isSecretRelativePath(searchTarget)) return { error: 'Access denied — secret files cannot be searched.' };
@@ -5225,8 +5258,9 @@ export async function executeServerTool(
         // R4 N3: same session default as ast_grep_search above — a bare
         // rewrite is a mutation, so scoping it to the session matters
         // even more than the search (the owner turn may rewrite repo
-        // source through the old '.' default).
-        const safeSearch = searchPathArg ? resolveSafePath(searchPathArg) : resolveSafePath('.', false, execCtx?.sessionId);
+        // source through the old '.' default). R5 N2: an explicit
+        // SearchPath re-roots too (same reversal as grep_search).
+        const safeSearch = resolveSafePath(searchPathArg || '.', false, execCtx?.sessionId);
         const searchTarget = safeSearch.relative || '.';
         if (!isPathInside(process.cwd(), safeSearch.abs)) return { error: 'Access denied — rewrite path is outside the working directory.' };
         if (isSecretRelativePath(searchTarget)) return { error: 'Access denied — secret files cannot be rewritten.' };
