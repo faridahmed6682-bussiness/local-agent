@@ -1513,7 +1513,7 @@ export default function App() {
           onArtifactSaved={(filePath, content) => {
             if (filePath.endsWith('/index.html')) setCurrentSessionHtml(content);
           }}
-          onRestoreCheckpoint={(cp) => { void handleRestoreCheckpoint(cp); }}
+          onRestoreCheckpoint={handleRestoreCheckpoint}
         />
 
         <SidebarDrawer

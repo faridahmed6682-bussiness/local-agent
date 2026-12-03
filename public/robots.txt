@@ -1,0 +1,18 @@
+# robots.txt — crawl hygiene for the builder host root.
+#
+# The built sites live under /projects/<session>/ and carry their own
+# session-scoped robots.txt (written by generateSiteSeoFiles); this
+# root file only tells crawlers not to fetch the private/transactional
+# pages of any built site. It must NOT disallow /projects/ as a whole —
+# the public pages of built sites are meant to be crawlable.
+# (R2 L7; the noindex meta on the 8 private pages is the real guard.)
+User-agent: *
+Allow: /
+Disallow: /projects/*/admin.html
+Disallow: /projects/*/editor.html
+Disallow: /projects/*/cart.html
+Disallow: /projects/*/checkout.html
+Disallow: /projects/*/order-success.html
+Disallow: /projects/*/booking.html
+Disallow: /projects/*/booking-success.html
+Disallow: /projects/*/search.html

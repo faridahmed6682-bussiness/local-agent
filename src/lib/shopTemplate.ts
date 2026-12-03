@@ -28,14 +28,14 @@ var SHOP_CONFIG = {
 };
 
 var PRODUCTS = [
-  { id: 'guard-12', name: 'জিলেট গার্ড রেজার (১২ পিস)', price: 240, old: 280, cat: 'grooming', pic: '🪒' },
-  { id: 'lord-razor', name: 'লর্ড ডিসপোজেবল রেজার', price: 40, old: 50, cat: 'grooming', pic: '✂️' },
-  { id: 'crochet-bag', name: 'হ্যান্ডমেড ক্রোশে ব্যাগ', price: 850, old: 1100, cat: 'fashion', pic: '👜' },
-  { id: 'cushion-cover', name: 'গ্র্যানি স্কয়ার কুশন কভার', price: 650, old: 800, cat: 'home', pic: '🧶' },
-  { id: 'tote-bag', name: 'সানফ্লাওয়ার টোট ব্যাগ', price: 950, old: 1200, cat: 'fashion', pic: '🌻' },
-  { id: 'bamboo-brush', name: 'বাঁশের টুথব্রাশ (৪ পিস)', price: 180, old: 240, cat: 'grooming', pic: '🪥' },
-  { id: 'table-runner', name: 'হ্যান্ডমেড টেবিল রানার', price: 550, old: 700, cat: 'home', pic: '🏠' },
-  { id: 'crochet-vest', name: 'ক্রোশে ভেস্ট', price: 1250, old: 1500, cat: 'fashion', pic: '🧥' }
+  { id: 'guard-12', name: 'জিলেট গার্ড রেজার (১২ পিস)', price: 240, cat: 'grooming', pic: '🪒' },
+  { id: 'lord-razor', name: 'লর্ড ডিসপোজেবল রেজার', price: 40, cat: 'grooming', pic: '✂️' },
+  { id: 'crochet-bag', name: 'হ্যান্ডমেড ক্রোশে ব্যাগ', price: 850, cat: 'fashion', pic: '👜' },
+  { id: 'cushion-cover', name: 'গ্র্যানি স্কয়ার কুশন কভার', price: 650, cat: 'home', pic: '🧶' },
+  { id: 'tote-bag', name: 'সানফ্লাওয়ার টোট ব্যাগ', price: 950, cat: 'fashion', pic: '🌻' },
+  { id: 'bamboo-brush', name: 'বাঁশের টুথব্রাশ (৪ পিস)', price: 180, cat: 'grooming', pic: '🪥' },
+  { id: 'table-runner', name: 'হ্যান্ডমেড টেবিল রানার', price: 550, cat: 'home', pic: '🏠' },
+  { id: 'crochet-vest', name: 'ক্রোশে ভেস্ট', price: 1250, cat: 'fashion', pic: '🧥' }
 ];
 
 var Shop = (function () {
@@ -104,7 +104,12 @@ var Shop = (function () {
       var q = Math.floor(Number(it.qty));
       if (!(q >= 1)) return;
       var p = productById(it.id);
-      items.push({ id: it.id, name: p ? p.name : it.name, price: p ? p.price : it.price, qty: q });
+      // R2 L4: an id that is not in PRODUCTS is dropped, never ordered
+      // at its stored name/price — a tampered or stale cart entry for
+      // a product the shop does not sell cannot reach buildOrder or
+      // the WhatsApp message. (addToCart already refuses unknown ids.)
+      if (!p) return;
+      items.push({ id: it.id, name: p.name, price: p.price, qty: q });
     });
     return items;
   }
@@ -236,7 +241,10 @@ var Shop = (function () {
     for (var i = 0; i < nodes.length; i++) nodes[i].textContent = String(n);
   }
   function cardHtml(p) {
-    return '<div class="pic">' + p.pic + '</div><h3>' + esc(p.name) + '</h3><div class="pr">৳' + p.price + '<span class="old">৳' + p.old + '</span></div><button type="button" data-shop-action="add" data-shop-id="' + esc(p.id) + '">কার্টে যোগ করুন</button>';
+    // R2 L5: no strikethrough "old" price — none was ever verified
+    // against a real past selling price. Render one only when a
+    // product carries a verified old value.
+    return '<div class="pic">' + p.pic + '</div><h3>' + esc(p.name) + '</h3><div class="pr">৳' + p.price + (p.old ? '<span class="old">৳' + p.old + '</span>' : '') + '</div><button type="button" data-shop-action="add" data-shop-id="' + esc(p.id) + '">কার্টে যোগ করুন</button>';
   }
   function renderProducts(gridId, opts) {
     var g = el(gridId);

@@ -289,7 +289,10 @@ var Biz = (function () {
   function cancelBooking(id) {
     var list = getBookings();
     for (var i = 0; i < list.length; i++) {
-      if (list[i].id === id) list[i].status = 'cancelled';
+      // R2 L3: a finished (done) booking cannot be cancelled — its
+      // service already happened. The customer-side cancel button
+      // goes through this same function, so it is covered too.
+      if (list[i].id === id && list[i].status !== 'done') list[i].status = 'cancelled';
     }
     writeStore(bookingsKey(), list);
     return list;
@@ -297,7 +300,9 @@ var Biz = (function () {
   function markBookingDone(id) {
     var list = getBookings();
     for (var i = 0; i < list.length; i++) {
-      if (list[i].id === id) list[i].status = 'done';
+      // R2 L3: a cancelled booking cannot be marked done — re-doing
+      // it would re-block its slot with a contradictory history.
+      if (list[i].id === id && list[i].status !== 'cancelled') list[i].status = 'done';
     }
     writeStore(bookingsKey(), list);
     return list;
@@ -579,7 +584,13 @@ var Biz = (function () {
     var html = '';
     list.forEach(function (b) {
       var status = b.status === 'cancelled' ? 'বাতিল' : (b.status === 'done' ? 'সম্পন্ন' : 'নতুন');
-      html += '<div class="row"><span><b>' + esc(b.serviceName) + '</b> — ' + esc(b.date) + ' ' + esc(b.slot) + '<br><small>' + esc(b.name) + (b.phone ? ' (' + esc(b.phone) + ')' : '') + ' • ৳' + b.price + ' • ' + esc(b.id) + ' • ' + esc(status) + '</small></span><span><button onclick="Biz.markBookingDone(&#39;' + b.id + '&#39;);Biz.renderBookingList(&#39;' + boxId + '&#39;);">সম্পন্ন</button> <button onclick="Biz.cancelBooking(&#39;' + b.id + '&#39;);Biz.renderBookingList(&#39;' + boxId + '&#39;);">বাতিল</button></span></div>';
+      // R2 L3: only a 'new' booking offers either transition — a done
+      // booking cannot be cancelled and a cancelled one cannot be
+      // marked done, so their buttons are not shown at all.
+      var actions = b.status === 'new'
+        ? '<span><button onclick="Biz.markBookingDone(&#39;' + b.id + '&#39;);Biz.renderBookingList(&#39;' + boxId + '&#39;);">সম্পন্ন</button> <button onclick="Biz.cancelBooking(&#39;' + b.id + '&#39;);Biz.renderBookingList(&#39;' + boxId + '&#39;);">বাতিল</button></span>'
+        : '';
+      html += '<div class="row"><span><b>' + esc(b.serviceName) + '</b> — ' + esc(b.date) + ' ' + esc(b.slot) + '<br><small>' + esc(b.name) + (b.phone ? ' (' + esc(b.phone) + ')' : '') + ' • ৳' + b.price + ' • ' + esc(b.id) + ' • ' + esc(status) + '</small></span>' + actions + '</div>';
     });
     box.innerHTML = html;
   }
@@ -588,6 +599,12 @@ var Biz = (function () {
     if (!box) return;
     var b = getLastBooking();
     if (!b) { box.innerHTML = '<p>কোনো বুকিং পাওয়া যায়নি।</p>'; return; }
+    // R2 L3: the last-booking snapshot is written at booking time, so
+    // a later status change (done/cancelled) is not in it — re-read
+    // the live booking, or the detail page would show a stale status
+    // and offer a cancel button for a finished booking.
+    var fresh = getBooking(b.id);
+    if (fresh) b = fresh;
     var status = b.status === 'cancelled' ? 'বাতিল করা হয়েছে' : (b.status === 'done' ? 'সম্পন্ন' : 'নিশ্চিত');
     var html = '<div class="row"><span>বুকিং আইডি</span><b>' + esc(b.id) + '</b></div>';
     html += '<div class="row"><span>সেবা</span><span>' + esc(b.serviceName) + '</span></div>';
@@ -598,7 +615,11 @@ var Biz = (function () {
     html += '<div class="row"><span>ফোন</span><span>' + esc(b.phone) + '</span></div>';
     html += '<div class="row"><span>অবস্থা</span><span>' + esc(status) + '</span></div>';
     if (b.note) html += '<div class="row"><span>নোট</span><span>' + esc(b.note) + '</span></div>';
-    html += '<p class="note">দোকান থেকে ফোনে নিশ্চিত করা হবে। বুকিং বাতিল করতে চাইলে নিচের বোতাম চাপুন।</p>';
+    // R2 L3: a done or cancelled booking offers no cancel button —
+    // cancelBooking would refuse it anyway, so hide the button.
+    var cancelBtn = el('cancelBtn');
+    if (cancelBtn) cancelBtn.style.display = (b.status === 'done' || b.status === 'cancelled') ? 'none' : '';
+    if (b.status === 'new') html += '<p class="note">দোকান থেকে ফোনে নিশ্চিত করা হবে। বুকিং বাতিল করতে চাইলে নিচের বোতাম চাপুন।</p>';
     box.innerHTML = html;
   }
   function renderContact() {

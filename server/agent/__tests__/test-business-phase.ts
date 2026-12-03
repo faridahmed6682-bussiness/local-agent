@@ -324,6 +324,22 @@ assert.equal(Biz.isSlotTaken(tomorrowIso, '11:00'), false, 'cancelled slot is fr
 assert.equal(Biz.rescheduleBooking(bk2.booking?.id as string, tomorrowIso, '12:00').ok, false, 'cancelled booking cannot be rescheduled');
 Biz.markBookingDone(bk1.booking.id);
 assert.equal(Biz.getBooking(bk1.booking.id)?.status, 'done', 'booking marked done');
+// ---- R2 L3: status transitions are guarded ----
+// bk1 is done (dayAfterIso 12:00); bk2 is cancelled (tomorrowIso 11:00).
+Biz.cancelBooking(bk1.booking.id);
+assert.equal(Biz.getBooking(bk1.booking.id)?.status, 'done', 'R2 L3: a done booking cannot be cancelled');
+assert.equal(Biz.isSlotTaken(dayAfterIso, '12:00'), true, 'R2 L3: the done booking still holds its slot');
+Biz.markBookingDone(bk2.booking?.id as string);
+assert.equal(Biz.getBooking(bk2.booking?.id as string)?.status, 'cancelled', 'R2 L3: a cancelled booking cannot be marked done');
+assert.equal(Biz.isSlotTaken(tomorrowIso, '11:00'), false, 'R2 L3: the re-done booking does not re-block its slot');
+// The admin list offers no transition buttons for done/cancelled rows.
+Biz.renderBookingList('bookingList');
+const listHtml = elements.get('bookingList')?.innerHTML || '';
+assert.ok(!listHtml.includes('markBookingDone'), 'R2 L3: done/cancelled bookings show no done button');
+assert.ok(!listHtml.includes('cancelBooking'), 'R2 L3: done/cancelled bookings show no cancel button');
+// The detail page hides the customer cancel button for a terminal booking.
+Biz.renderBookingDetail('bookingDetail');
+assert.equal(elements.get('cancelBtn')?.style.display, 'none', 'R2 L3: detail hides the cancel button for a cancelled booking');
 assert.ok(Biz.getLastBooking(), 'last booking stored for the confirmation page');
 assert.ok(Biz.bookingsToCsv().includes('BK-'), 'bookings CSV contains the booking id');
 // ---- R1 H1: a multi-hour service blocks the slots it runs through ----

@@ -551,6 +551,15 @@ await check('H32 static: restore writes the HTML to disk before the toast', () =
   assert.ok(restoreBody.indexOf('await onRestoreCheckpoint') < restoreBody.indexOf('setCheckpointToast'), 'the toast must come after the write');
   assert.ok(restoreBody.includes('historyRestoreToast'), 'the toast must come from the write-aware helper');
   assert.ok(viewSrc.includes('ডিস্কে লেখা যায়নি'), 'a failed write must say so in the toast');
+  // R2 H1 (R1 M5 regression): the break was in the App.tsx PROP
+  // WIRING, not the CoderView handlers — the voice fix wrapped the
+  // callback as `(cp) => { void handleRestoreCheckpoint(cp); }`,
+  // which returns undefined, so `await onRestoreCheckpoint(cp)` in
+  // CoderView resolved immediately with res === undefined and every
+  // restore toasted failure. The prop must be passed through
+  // unwrapped so the { written, reason } promise reaches the await.
+  assert.ok(/onRestoreCheckpoint=\{handleRestoreCheckpoint\}/.test(appSrc), 'App must pass handleRestoreCheckpoint through unwrapped');
+  assert.ok(!appSrc.includes('void handleRestoreCheckpoint'), 'App must not void-wrap the restore callback');
 });
 
 // ---------------------------------------------------------------------------

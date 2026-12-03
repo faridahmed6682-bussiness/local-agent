@@ -20,6 +20,7 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
 process.env.SERVER_AUTH_TOKEN = 'test-token';
@@ -34,7 +35,7 @@ const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'a20-templates-'));
 fs.mkdirSync(path.join(tmpDir, 'projects'), { recursive: true });
 process.chdir(tmpDir);
 
-const { deployHtmlFile, generateSiteSeoFiles, generateBlogRssFeed, refreshBlogRssForSessionDir, autoDeployWebsiteFromText } = await import('../websiteDeployer.js');
+const { deployHtmlFile, generateSiteSeoFiles, generateBlogRssFeed, refreshBlogRssForSessionDir, autoDeployWebsiteFromText, PWA_ICON_FILES } = await import('../websiteDeployer.js');
 const { STATIC_TEMPLATES } = await import('../../../src/lib/templates.ts');
 const { SHOP_JS, SHOP_FILES } = await import('../../../src/lib/shopTemplate.ts');
 const { BLOG_JS, BLOG_POSTS_JSON, BLOG_FILES } = await import('../../../src/lib/blogTemplate.ts');
@@ -91,6 +92,22 @@ assert.ok(!news.html.includes('পড়তে সময় লাগবে'), '
 const linkInBio = template('link-in-bio');
 assert.ok(!linkInBio.html.includes('facebook.com/mehedihasan'), 'L74: no unverified handle');
 assert.ok(!linkInBio.html.includes('hello@example.com'), 'L74: no dead example.com email');
+// R2 L1: no dead placeholder links — the labels render as plain text
+// until the owner fills in real URLs (same pattern as the R1 L3 fix).
+assert.ok(!linkInBio.html.includes('href="#"'), 'R2 L1: link-in-bio has no dead # links');
+assert.ok(!linkInBio.html.includes('href="mailto:"'), 'R2 L1: link-in-bio has no empty mailto:');
+assert.ok(linkInBio.html.includes('ফেসবুক পেজ'), 'R2 L1: link-in-bio still lists the destinations as text');
+assert.ok(!soon.html.includes('href="#"'), 'R2 L1: coming-soon has no dead # link');
+assert.ok(!soon.html.includes('href="mailto:"'), 'R2 L1: coming-soon has no empty mailto:');
+// R2 L2: the invented portfolio items live in the 'portfolio'
+// template (the audit cited them as "CV" — the CV template itself
+// is already clean: plain skill tags, no fake project, no mailto:).
+// No fake project, no reply-time promise.
+assert.ok(!portfolio.html.includes('Task Manager PWA'), 'R2 L2: portfolio no longer invents a Task Manager project');
+assert.ok(!portfolio.html.includes('reply within 24 hours'), 'R2 L2: portfolio makes no 24-hour reply promise');
+assert.ok(!portfolio.html.includes('href="mailto:"'), 'R2 L1: portfolio has no empty mailto:');
+assert.ok(portfolio.html.includes('নিজের মূল্যায়ন'), 'R2 L2: portfolio skill bars are labelled as the owner\u2019s own self-rating');
+assert.ok(!cv.html.includes('href="mailto:"'), 'R2 L1: CV has no empty mailto:');
 console.log('(a) invented content removed: OK');
 
 // ---------------------------------------------------------------- fake DOM for vm
@@ -305,8 +322,11 @@ function docStub(elements: Map<string, FakeEl>, meta: Map<string, string>): Reco
   Shop.renderCartPage();
   const cartHtml = elements.get('cartItems')?.innerHTML || '';
   assert.ok(!cartHtml.includes('onclick'), 'M59: cart rows have no inline onclick');
-  assert.ok(!cartHtml.includes("x');alert(1);//"), 'M59: tampered cart id never lands raw in HTML');
-  assert.ok(cartHtml.includes('data-shop-id="x&#39;);alert(1);//"'), 'M59: tampered id is entity-escaped in data-shop-id');
+  // R2 L4: the unknown id is dropped, so nothing tampered renders at
+  // all — the cart shows its empty state instead of an escaped row.
+  assert.ok(!cartHtml.includes("x');alert(1);//"), 'M59/R2 L4: tampered cart id never lands raw in HTML');
+  assert.ok(!cartHtml.includes('data-shop-id="x'), 'R2 L4: tampered id is dropped, not rendered as a row');
+  assert.ok(cartHtml.includes('কার্ট এখনো খালি'), 'R2 L4: a cart of only unknown ids renders the empty state');
   // M62: delivery line renders from the config.
   Shop.config.deliveryDhaka = 70;
   Shop.config.freeDeliveryOver = 2000;
@@ -320,6 +340,20 @@ function docStub(elements: Map<string, FakeEl>, meta: Map<string, string>): Reco
   Shop.saveOrder(order2);
   Shop.initOrderSuccess();
   assert.ok((elements.get('orderDetail')?.innerHTML || '').includes('WhatsApp নম্বর এখনো বসানো হয়নি'), 'L68: success page carries the WhatsApp note');
+  // R2 L4: a tampered cart entry for an unknown product id is dropped
+  // — its stored name/price never reach the order or WhatsApp text.
+  store.set('shop-cart-munsi-store-v1', JSON.stringify({ evil: { id: 'evil', name: '<script>alert(1)</script>', price: 1, qty: 5 } }));
+  assert.deepEqual(Shop.cartItems(), [], 'R2 L4: unknown product id is dropped from cartItems');
+  assert.equal(Shop.cartSubtotal(), 0, 'R2 L4: tampered entry adds nothing to the subtotal');
+  assert.throws(() => Shop.buildOrder(goodForm), /কার্ট খালি/, 'R2 L4: an order of only tampered items is rejected');
+  // A tampered price on a REAL product is still corrected from the catalog.
+  store.set('shop-cart-munsi-store-v1', JSON.stringify({ 'guard-12': { id: 'guard-12', name: 'জিলেট গার্ড রেজার (১২ পিস)', price: 1, qty: 2 } }));
+  assert.equal(Shop.cartSubtotal(), 480, 'R2 L4: known product re-prices from the catalog, not the stored price');
+  store.set('shop-cart-munsi-store-v1', JSON.stringify({}));
+  // R2 L5: no unverified strikethrough "old" prices anywhere.
+  assert.ok(Shop.products.every((p) => !('old' in p)), 'R2 L5: no product carries an unverified old price');
+  Shop.renderProducts('grid', { q: '', cat: 'all', sort: '' });
+  assert.ok(!(elements.get('grid')?.innerHTML || '').includes('class="old"'), 'R2 L5: product cards render no strikethrough old price');
   console.log('(d) M59/M68/L65/L66/L67/L68/M62 shop: OK');
 }
 
@@ -408,6 +442,35 @@ function docStub(elements: Map<string, FakeEl>, meta: Map<string, string>): Reco
   const manifest = JSON.parse(fs.readFileSync(path.join(sessionDir3, 'manifest.webmanifest'), 'utf-8')) as { theme_color: string; name: string };
   assert.equal(manifest.theme_color, '#123456', 'L71(a): content-first theme-color is read');
   assert.equal(manifest.name, 'My Shop - Home', 'L71(b): hyphen is kept in the manifest name');
+  // R2 M1: the manifest's icons are relative AND shipped in the
+  // session dir (copied from public/ at deploy time), so a static
+  // deploy serves them instead of 404ing.
+  const manifestFull = JSON.parse(fs.readFileSync(path.join(sessionDir3, 'manifest.webmanifest'), 'utf-8')) as { icons: Array<{ src: string }> };
+  assert.deepEqual([...PWA_ICON_FILES].sort(), ['icon.svg', 'pwa-192x192.png', 'pwa-512x512.png'], 'R2 M1: the three shipped icons');
+  for (const icon of manifestFull.icons) {
+    assert.ok(icon.src.startsWith('./'), `R2 M1: manifest icon ${icon.src} is relative`);
+    const iconPath = path.join(sessionDir3, icon.src.replace(/^\.\//, ''));
+    assert.ok(fs.existsSync(iconPath), `R2 M1: manifest icon ${icon.src} exists in the session dir`);
+  }
+  const sw3 = fs.readFileSync(path.join(sessionDir3, 'sw.js'), 'utf-8');
+  assert.ok(sw3.includes("'./pwa-192x192.png'"), 'R2 M1: the SW precaches the icons');
+  // The copied icon bytes match the repo's public/ icons.
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+  for (const name of PWA_ICON_FILES) {
+    assert.deepEqual(
+      fs.readFileSync(path.join(sessionDir3, name)),
+      fs.readFileSync(path.join(repoRoot, 'public', name)),
+      `R2 M1: ${name} copied byte-for-byte from public/`,
+    );
+  }
+  // R2 L7: a root robots.txt is served from public/ — the same 8
+  // private pages, scoped under /projects/*/, without blocking the
+  // public pages of built sites.
+  const robots = fs.readFileSync(path.join(repoRoot, 'public', 'robots.txt'), 'utf-8');
+  for (const p of ['admin.html', 'editor.html', 'cart.html', 'checkout.html', 'order-success.html', 'booking.html', 'booking-success.html', 'search.html']) {
+    assert.ok(robots.includes(`Disallow: /projects/*/${p}`), `R2 L7: root robots.txt disallows ${p}`);
+  }
+  assert.ok(!/^Disallow: \/projects\/$/m.test(robots), 'R2 L7: root robots.txt does not block all built sites');
   // L71(d): identical deploys keep the same cache name.
   const sw1 = fs.readFileSync(path.join(sessionDir3, 'sw.js'), 'utf-8');
   await deployHtmlFile('<!DOCTYPE html><html><head><meta content="#123456" name="theme-color"><title>My Shop - Home</title></head><body>HOME</body></html>', sessionId3, 'index.html', { baseUrl });
@@ -519,6 +582,16 @@ function docStub(elements: Map<string, FakeEl>, meta: Map<string, string>): Reco
     assert.equal(saved[0].phone, '01712345678', 'M6: saved salon booking keeps the phone');
     assert.equal(elStyle(elements, 'done'), 'block', 'M6: salon shows the confirmation after saving');
     assert.ok(elHtml(elements, 'bookSend').includes('এই ডিভাইসে সংরক্ষিত'), 'M6: salon explains the on-device save (no owner number set)');
+    // R2 L6: a past date is rejected and nothing is saved.
+    setVal(elements, 'salonDate', '2020-01-02');
+    (sb as { bookNow: (e: unknown) => boolean }).bookNow(fakeEvent);
+    assert.ok(elText(elements, 'bookError').includes('আগের তারিখে'), 'R2 L6: salon rejects a past date');
+    const savedAfterPast = JSON.parse(store.get('salon-bookings-v1') || '[]') as Array<unknown>;
+    assert.equal(savedAfterPast.length, 1, 'R2 L6: rejected past-date booking is not saved');
+    // ...and the date input's min is today (local date).
+    const nowD = new Date();
+    const todayStr = `${String(nowD.getFullYear())}-${String(nowD.getMonth() + 1).padStart(2, '0')}-${String(nowD.getDate()).padStart(2, '0')}`;
+    assert.equal((elements.get('salonDate') as unknown as { min?: string } | undefined)?.min, todayStr, 'R2 L6: salon date input min is today');
   }
   // Tuition: same shape — bad phone rejected, good phone persisted.
   {
