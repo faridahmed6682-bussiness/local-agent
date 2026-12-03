@@ -1,0 +1,30 @@
+// Shared key-material scrubber (R4 M1).
+//
+// R2 N5 / R3 M2 put this regex in apiOrchestrator.ts, where it scrubbed
+// the system-log store — but the key-state store is the other place raw
+// provider error text lands, and keyState.ts cannot import
+// apiOrchestrator.ts (apiOrchestrator imports keyState, so the import
+// would be circular). The regex therefore lives here, in a module with
+// no imports of its own, so every store that persists provider error
+// text can scrub at its boundary: keyState.ts (persisted lastError),
+// server/router/keys.ts (in-memory lastError) and apiOrchestrator.ts
+// (system logs + in-memory key stats).
+//
+// A provider error body sometimes echoes the key that was sent with
+// the request. Stored verbatim, the key persists to disk
+// (data/key-state.json) and is surfaced by routerKeyStatus /
+// getKeyPoolStatus — env keys are visible to every pairing, so one
+// echoing 5xx would display a shared env key to every paired browser.
+// Scrubbing keeps the diagnostic words (the network-error classifier
+// reads lastError) and removes only key-shaped material.
+
+/** Key-shaped values: Gemini `AIza…`, `sk-…` (OpenRouter/Anthropic),
+ * classic `ghp_…` and fine-grained `github_pat_…` PATs, Groq `gsk_…`,
+ * Slack `xox[baprs]-…`, and `Bearer …` tokens. */
+export const KEY_MATERIAL_RE =
+  /AIza[0-9A-Za-z_-]{10,}|sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{20,}|gsk_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{8,}|Bearer\s+\S+/gi;
+
+/** Replace key-shaped values in free text with a placeholder. */
+export function scrubKeyMaterial(text: string): string {
+  return (text || '').replace(KEY_MATERIAL_RE, '[key-redacted]');
+}

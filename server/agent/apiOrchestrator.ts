@@ -386,12 +386,12 @@ const MAX_LOGS = 200;
 // fine-grained GitHub PATs (`github_pat_<22>_<59>`, the current GitHub
 // default) — the R2 regex covered only classic `ghp_` PATs. `sk-`
 // already covers `sk-or-v1-` / `sk-ant-` shapes.
-const KEY_MATERIAL_RE = /AIza[0-9A-Za-z_-]{10,}|sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{20,}|gsk_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{8,}|Bearer\s+\S+/gi;
-
-/** Replace key-shaped values in free text with a placeholder. */
-export function scrubKeyMaterial(text: string): string {
-  return (text || '').replace(KEY_MATERIAL_RE, '[key-redacted]');
-}
+// R4 M1: the regex + scrubber live in ./keyScrub.ts now, so the
+// key-state store (keyState.ts) can share the one regex too — it could
+// not import this file. Re-exported here so existing importers
+// (tests, system-log callers) keep working unchanged.
+export { scrubKeyMaterial };
+import { KEY_MATERIAL_RE, scrubKeyMaterial } from './keyScrub.ts';
 
 export function addSystemLog(log: Omit<SystemLogEntry, 'id' | 'timestamp'>) {
   const entry: SystemLogEntry = {
@@ -1559,7 +1559,10 @@ export async function recordKeySuccess(keyId: string, provider?: ApiProviderId, 
 export async function recordKeyCooldown(keyId: string, durationSec: number = 60, errorMsg?: string, provider?: ApiProviderId, apiKey?: string, status?: number): Promise<void> {
   const stats = getOrCreateStats(keyId);
   stats.cooldownUntil = Date.now() + durationSec * 1000;
-  stats.lastError = errorMsg || 'Rate limit or failure';
+  // R4 M1: the in-memory copy is surfaced by getKeyPoolStatus, so a
+  // provider-echoed key must be scrubbed here too — not only in the
+  // persisted store (persistKeyCooldown below).
+  stats.lastError = errorMsg ? scrubKeyMaterial(errorMsg) : 'Rate limit or failure';
   if (provider && apiKey) {
     if (status === 401) {
       // Phase 4B: a 401 is a dead key, not a temporary park. Disable it in

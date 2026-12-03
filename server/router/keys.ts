@@ -28,6 +28,7 @@ import crypto from 'crypto';
 import { classifyRateLimit, limitLabel, parseRetryAfter, type RateLimitKind } from '../agent/modelChain.ts';
 import { isOwnerPairing } from '../agent/pairingRegistry.ts';
 import { disableKey, getKeyState, getKeyLease, isKeyOverDailyBudget, isProjectOverDailyBudget, isProviderOverDailyBudget, dailyBudgetFor, recordKeyFailure, recordKeySuccess, setProjectId, INVALID_KEY_MESSAGE, type KeyStateView } from '../agent/keyState.ts';
+import { scrubKeyMaterial } from '../agent/keyScrub.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const KEYS_FILE = path.join(DATA_DIR, 'router-keys.json');
@@ -577,7 +578,10 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
     k.lastError = INVALID_KEY_MESSAGE;
   } else {
     k.cooldownUntil = Date.now() + 60_000;
-    k.lastError = message ? message.slice(0, 120) : `HTTP ${String(status || 'error')}`;
+    // R4 M1: the in-memory copy is surfaced by routerKeyStatus, so a
+    // provider-echoed key must be scrubbed here too — not only in the
+    // persisted store (recordKeyFailure below).
+    k.lastError = message ? scrubKeyMaterial(message).slice(0, 120) : `HTTP ${String(status || 'error')}`;
   }
   // Phase 2: persist through the unified store (see above).
   await recordKeyFailure(k.provider, k.key, { status, retryAfter, message }).catch((e: unknown) => { console.error('[router-keys] Failed to persist key failure state:', e); });
