@@ -1236,6 +1236,29 @@ export function mergeSecretsSave(
   return out;
 }
 
+/** Per-pairing saved-key test (2026-12-04): resolve a key for testing by
+ * its saved id, scoped to the CALLER's own pool. The key must exist in
+ * `keys` (the caller's effective pool from loadSecrets()) AND be visible
+ * to the caller (isRouterKeyVisibleTo — own stamped keys, legacy keys
+ * for the legacy owner / owner pairings, and server-wide env keys for
+ * everyone). Anything else — unknown id, another pairing's key — gets
+ * the SAME 403, so the answer never leaks whether the id exists or who
+ * owns it. The resolved key's VALUE is returned to the caller (the
+ * route tests it server-side); it is never sent back to the client. */
+export function resolveSavedKeyForTest(
+  keys: KeyConfig[],
+  callerOwnerKey: string,
+  keyId: string,
+): { ok: true; key: KeyConfig } | { ok: false; error: string } {
+  const NOT_IN_POOL = 'That key is not in your pool — save it in the Keys tab first.';
+  const key = keys.find((k) => k.id === keyId);
+  if (!key) return { ok: false, error: NOT_IN_POOL };
+  if (!isRouterKeyVisibleTo({ id: key.id, source: 'secrets', addedBy: key.addedBy ?? null }, callerOwnerKey)) {
+    return { ok: false, error: NOT_IN_POOL };
+  }
+  return { ok: true, key };
+}
+
 // Save secrets to disk — a failed write MUST throw: the old code caught
 // the error and only console.error'd it, so POST /api/secrets returned
 // success while the keys were never persisted (silent data loss on the
@@ -1658,7 +1681,8 @@ export async function testApiKey(
   provider: string,
   apiKey: string,
   model?: string,
-  baseUrl?: string
+  baseUrl?: string,
+  opts?: { reenable?: boolean }
 ): Promise<{ success: boolean; latencyMs: number; message?: string }> {
   const start = Date.now();
   // Phase 4B: a successful test is the way back for a key disabled by a
@@ -1667,9 +1691,16 @@ export async function testApiKey(
   // no-ops for them and creates no entry). A normal turn success
   // (recordKeySuccess) deliberately does NOT re-enable. The key passed in
   // is the one actually tested (cleanKey for Gemini — quotes stripped).
-  const maybeReenable = (testedKey: string) => persistReenableIfDisabled(provider, testedKey).catch((e: unknown) => {
-    console.error('[key-state] Failed to re-enable key after successful test:', e);
-  });
+  // 2026-12-04: the /api/secrets/test-key route passes reenable: false —
+  // a key test is READ-ONLY and must never resurrect a key the user or
+  // the system disabled; re-enabling is an explicit act (enableKey /
+  // the pool toggle). Other callers (verify-on-save) keep the default.
+  const maybeReenable = (testedKey: string) => {
+    if (opts?.reenable === false) return Promise.resolve();
+    return persistReenableIfDisabled(provider, testedKey).catch((e: unknown) => {
+      console.error('[key-state] Failed to re-enable key after successful test:', e);
+    });
+  };
   try {
     if (provider === 'gemini') {
       const cleanKey = apiKey.trim().replace(/^["']|["']$/g, '');

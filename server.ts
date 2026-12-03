@@ -61,7 +61,8 @@ import {
   loadSecrets, 
   saveSecrets, 
   mergeSecretsSave,
-  testApiKey, 
+  testApiKey,
+  resolveSavedKeyForTest,
   fetchLiveProviderModels,
   getKeyPoolStatus,
   getLastSuccessfulKeyId,
@@ -73,6 +74,7 @@ import {
   type OrchestratedChatRequest,
   type OrchestratedChatResponse,
 } from './server/agent/apiOrchestrator.ts';
+import { checkDraftTestLimit, DRAFT_TEST_LIMIT_PER_HOUR } from './server/agent/draftTestLimiter.ts';
 import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, clientSafeErrorMessage } from './server/agent/browserWorker.ts';
 import { initDurableRegistries } from './server/agent/durableRegistries.ts';
 import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTranslate.ts';
@@ -2222,18 +2224,40 @@ async function startServer() {
     }
   }));
 
-  // Secrets: Test an API key connectivity — R2 S01 M-3: this was a
-  // key-validity oracle for any pairing (submit any candidate key, learn
-  // live whether it is valid — and a successful test re-enables a
-  // disabled pool key). Legacy-only now: the owner can still test a new
-  // key here before saving, and every pairing's save flow (POST
-  // /api/secrets, POST /api/router/keys) already verifies new keys and
-  // reports the result — so no pairing loses the ability to check its own
-  // key, only the free-standing oracle goes away.
+  // Secrets: Test an API key connectivity — two paths (2026-12-04):
+  //
+  // (1) SAVED-KEY test by id: any authenticated pairing may test a key
+  // already saved in its OWN pool. The server resolves the key from the
+  // caller's own pool (resolveSavedKeyForTest) — raw key strings are
+  // never accepted on this path, so one pairing cannot probe another's
+  // keys. Unknown / foreign keyId → the same 403.
+  //
+  // (2) DRAFT test (raw provider + apiKey, before saving): open to every
+  // authenticated pairing by explicit user decision (2026-12-04, accepted
+  // trade-off, told plainly: any paired browser can check any key's
+  // validity). Bounded by a per-pairing rate limit (10/hour) so the
+  // oracle cannot be sprayed, and read-only: the test never saves the
+  // key and never re-enables a disabled pool key (both paths pass
+  // reenable: false — re-enabling is an explicit enableKey / pool-toggle
+  // act). Previously (R2 S01 M-3) this was owner-only because a
+  // successful test re-enabled disabled keys; the reenable: false gate
+  // is what closes that hole.
   app.post('/api/secrets/test-key', toAsyncHandler(async (req, res) => {
     try {
-      if (!isOwnerRequest(req)) return res.status(403).json({ success: false, error: 'Testing a key directly belongs to the owner — save the key in the Keys tab instead; saving verifies it and reports the result.', code: OWNER_PAIRING_REQUIRED_CODE });
       const body = bodyRecord(req);
+      const keyId = typeof body.keyId === 'string' ? body.keyId.trim() : '';
+      if (keyId) {
+        const callerOwnerKey = ownerKeyForPairing(resolvePairingId(req));
+        const keys = await loadSecrets();
+        const resolved = resolveSavedKeyForTest(keys, callerOwnerKey, keyId);
+        if (!resolved.ok) {
+          return res.status(403).json({ success: false, error: resolved.error });
+        }
+        const key = resolved.key;
+        const model = typeof body.model === 'string' ? body.model : key.model;
+        const result = await testApiKey(key.provider, key.apiKey, model, key.baseUrl, { reenable: false });
+        return res.json(result);
+      }
       const provider = strVal(body.provider);
       const apiKey = strVal(body.apiKey);
       const model = typeof body.model === 'string' ? body.model : undefined;
@@ -2241,7 +2265,12 @@ async function startServer() {
       if (!provider || !apiKey) {
         return res.status(400).json({ success: false, error: "Provider and apiKey are required" });
       }
-      const result = await testApiKey(provider, apiKey, model, baseUrl);
+      const callerKey = ownerKeyForPairing(resolvePairingId(req));
+      const limit = checkDraftTestLimit(callerKey);
+      if (!limit.allowed) {
+        return res.status(429).json({ success: false, error: `Too many key tests — try again in ${String(Math.ceil(limit.retryAfterSec / 60))} minute(s). (Limit: ${String(DRAFT_TEST_LIMIT_PER_HOUR)} draft tests per hour per browser.)` });
+      }
+      const result = await testApiKey(provider, apiKey, model, baseUrl, { reenable: false });
       res.json(result);
     } catch (err: unknown) {
       res.status(500).json({ success: false, error: errMsg(err) });

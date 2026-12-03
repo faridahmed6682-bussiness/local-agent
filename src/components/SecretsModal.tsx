@@ -21,6 +21,7 @@ import {
   ModelPreset,
   getProviderPreset,
   getLocalKeys,
+  syncLocalKeysToServer,
   addLocalKey,
   updateLocalKey,
   removeLocalKey,
@@ -470,16 +471,21 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
     }
   };
 
+  // Per-pairing saved-key test (2026-12-04): the server resolves the key
+  // from THIS browser's own pool by id — the key value never leaves the
+  // browser in the test call, and one pairing cannot test another
+  // pairing's key. The local list is synced first (awaited) so a key
+  // added moments ago is already on the server when its id is tested.
   const handleTestKey = async (k: KeyConfig) => {
     setIsTesting(k.id);
     setTestResult(null);
     try {
-      const { res, data } = await postTestKey({
-        provider: k.provider,
-        apiKey: k.apiKey,
-        model: k.model,
-        baseUrl: k.baseUrl,
-      });
+      const synced = await syncLocalKeysToServer(getLocalKeys());
+      if (!synced) {
+        setTestResult({ id: k.id, success: false, message: SERVER_WAKING_MESSAGE });
+        return;
+      }
+      const { res, data } = await postTestKey({ keyId: k.id });
       if (!data) {
         setTestResult({ id: k.id, success: false, message: SERVER_WAKING_MESSAGE });
         return;

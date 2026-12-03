@@ -178,6 +178,26 @@ export function saveLocalKeys(keys: KeyConfig[]): void {
   }
 }
 
+// Awaited version of the saveLocalKeys sync (same endpoint, same merge
+// semantics): the per-saved-key Test posts only the key's id, so the
+// server must already hold that id — await the sync first so a key added
+// moments ago is testable immediately instead of racing the fire-and-
+// forget POST above. Returns false when the server did not answer OK
+// (asleep, unreachable, or a merge conflict); callers show the waking
+// message and do not test.
+export async function syncLocalKeysToServer(keys: KeyConfig[]): Promise<boolean> {
+  try {
+    const res = await fetch('/api/secrets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ keys }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 // Self-heal after a server redeploy wiped the server's key stores
 // (.secrets.json + data/router-keys.json are ephemeral on Render): if this
 // browser still holds keys locally but the server's synced pool is empty,
