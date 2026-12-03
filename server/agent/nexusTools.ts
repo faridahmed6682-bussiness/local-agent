@@ -22,7 +22,7 @@ import { loadStore, saveStoreSoon, enforceVectorStoreCap, enforceNexusStoreCaps,
 import * as googleApis from './googleApis.ts';
 import { startDeploy } from './deployService.ts';
 import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, isOwnerKey } from './sessionOwnership.ts';
-import { getJob } from './jobs.ts';
+import { recordBrowseJob, getBrowseJob } from './browseJobRegistry.ts';
 import { parseBoltActions, BoltActionRunner, normalizeBoltAction } from './boltActions.ts';
 
 // ---------------------------------------------------------------------------
@@ -1978,6 +1978,12 @@ async function execBrowseJob(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Too
       selector: args.selector ? toolString(args.selector) : undefined,
       submit: Boolean(args.submit),
     }, { isCancelled: execCtx?.isCancelled });
+    // R2 M-2 / L-2: stamp the job on the creating pairing (with the
+    // worker it runs on) the moment it exists — browse_resume
+    // enforces ownership against this record and resumes on the
+    // recorded worker. Recorded for every outcome, not only paused:
+    // a done/failed job's id is still a real worker job id.
+    await recordBrowseJob(result.jobId, execCtx?.pairingId ?? null, result.workerUrl);
     if (['done', 'completed', 'success'].includes(result.status)) {
       return { success: true, message: result.result || '(Job finished with no result text.)' };
     }
@@ -2040,19 +2046,27 @@ async function execBrowseResume(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
   // foreign session's signed-in identity must never be applied to the
   // caller's job. The turn's own tab (execCtx.liveSessionId) passes.
   const callerKey = ownerKeyForPairing(execCtx?.pairingId ?? null);
+  // R2 M-2: the job-ownership check used to look the id up in the
+  // agent background-job registry (jobs.ts `getJob`) — browser-worker
+  // jobs are never recorded there, so the check could never fire and
+  // any pairing could resume any worker job id. The check now runs
+  // against the pairing-stamped browse-job registry (browseJobRegistry):
+  // a job created by another pairing is refused, and an id this
+  // server never created (or whose record expired after 24 h) is
+  // refused too — fail closed. A legacy (unstamped) job belongs to
+  // the owner — an owner pairing may resume it.
+  let resumeWorkerUrl: string | undefined;
   if (jobId) {
-    // The job itself is pairing-stamped (S18-H9): resuming another
-    // pairing's job would hand the caller's cookies to a job it never
-    // authorised. A legacy (unstamped) job belongs to the owner — an
-    // owner pairing may resume it.
-    const job = await getJob(jobId).catch(() => null);
-    if (job) {
-      const jobOwner = job.pairingId ?? null;
-      const jobAllowed = jobOwner === (execCtx?.pairingId ?? null)
-        || (jobOwner === null && isOwnerKey(callerKey));
-      if (!jobAllowed) {
-        return { error: `Browse job ${jobId} belongs to another browser.` };
-      }
+    const record = await getBrowseJob(jobId);
+    if (!record) {
+      return { error: `Unknown browse job ${jobId} — it was not created by this server (or its record expired). Create it again with browse_job.` };
+    }
+    resumeWorkerUrl = record.workerUrl;
+    const jobOwner = record.pairingId ?? null;
+    const jobAllowed = jobOwner === (execCtx?.pairingId ?? null)
+      || (jobOwner === null && isOwnerKey(callerKey));
+    if (!jobAllowed) {
+      return { error: `Browse job ${jobId} belongs to another browser.` };
     }
   }
   let cookies: Array<{ name: string; value: string; domain?: string }> = [];
@@ -2075,7 +2089,11 @@ async function execBrowseResume(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
     }
   }
   try {
-    await resumeBrowseJob(jobId, cookies);
+    // R2 L-2: resume on the worker the job actually runs on — the
+    // registry record carries it from creation (a secondary-created
+    // job used to be resumed on the primary, where its id does not
+    // exist). The ownership check above guarantees the record exists.
+    await resumeBrowseJob(jobId, cookies, resumeWorkerUrl);
     const carried = cookies.length > 0
       ? ` Resumed with ${String(cookies.length)} harvested cookie(s) from the solved tab, so it should continue signed in.`
       : (harvestedFrom
@@ -2182,7 +2200,7 @@ async function execBrowserGoto(args: ToolArgs, execCtx?: LiveExecCtx): Promise<T
     const tab: LiveTab = { id: session.id, url };
     tabs.push(tab);
     setActiveLiveTab(execCtx, tab);
-    return { success: true, message: `Opened ${url} in the live browser (tab ${String(tabs.length)} of ${String(tabs.length)}, session ${session.id}). The user can watch it in the Browser tab — narrate what you do there.`, liveSessionId: session.id, liveSessionUrl: url, liveTab: tabs.length, liveTabCount: tabs.length };
+    return { success: true, message: `Opened ${url} in the live browser (tab ${String(tabs.length)} of ${String(tabs.length)}, session ${session.id}). The user can watch it in the Browser tab — narrate what you do there.`, liveSessionId: session.id, liveSessionUrl: url, liveTab: tabs.length, liveTabCount: tabs.length, ...(session.createdOnSecondary ? { createdOnSecondary: true } : {}) };
   } catch (err: unknown) {
     if (isPoolFullError(err)) return { error: POOL_FULL_ERROR };
     return { error: livePausedError(err) ?? errMsg(err) };

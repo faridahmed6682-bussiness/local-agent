@@ -401,11 +401,17 @@ export function isDownloadNotFoundError(err: unknown): boolean {
   return /download not found/i.test(errorMessage(err));
 }
 
-/** POST /api/browse {task, url?} — returns the worker's summary/result text. */
+/** POST /api/browse {task, url?} — returns the worker's summary/result text.
+ * R2 M-3: single-shot POST through the primary→secondary failover —
+ * a primary outage used to fail browse_task outright while the spare
+ * sat idle. Same retry discipline startLiveSession already accepts
+ * (a transport/5xx failure before execution may have executed on
+ * the primary, but the worker call is idempotent enough for a task
+ * retry — and a dead primary is worse than a duplicate task). */
 export async function runBrowseTask(task: string, url?: string): Promise<string> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
-  const body = await workerFetch(cfg, cfg.primaryUrl, '/api/browse', {
+  const { body } = await workerFetchWithFallback(cfg, '/api/browse', {
     method: 'POST',
     body: JSON.stringify({ task, ...(url ? { url } : {}) }),
   }, 180000);
@@ -442,6 +448,13 @@ const NEEDS_USER = new Set(['paused', 'paused-needs-user', 'needs-user', 'waitin
  * Heavy/long jobs prefer the secondary worker when one is configured;
  * a job is always polled on the worker that created it.
  *
+ * R2 M-3: creation goes through the primary→secondary failover (or
+ * secondary-first when preferSecondary is set) and the answering
+ * worker is recorded as `base` — the poll already follows a fixed
+ * base, so a job created on the secondary is polled there. Before
+ * this, creation hard-coded the primary and no caller ever passed
+ * preferSecondary, so a primary outage failed browse_job outright.
+ *
  * MEDIUM bug fix: the old poll ignored cancellation (a stopped turn kept
  * polling up to 10 min) and swallowed EVERY transport error forever
  * (`continue` with no counter), so a dead worker hung the turn for the
@@ -453,14 +466,35 @@ export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSeconda
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!input.url) throw new Error('browse_job requires a url.');
-  const base = opts?.preferSecondary && cfg.secondaryUrl ? cfg.secondaryUrl : cfg.primaryUrl;
   // Flat top-level JSON body — never wrapped in `params`.
+  const createBody = JSON.stringify({ type: input.type || 'read', ...input });
   let created: unknown;
+  let base = cfg.primaryUrl;
   try {
-    created = await workerFetch(cfg, base, '/api/job', {
-      method: 'POST',
-      body: JSON.stringify({ type: input.type || 'read', ...input }),
-    }, 30000);
+    if (opts?.preferSecondary && cfg.secondaryUrl) {
+      // Heavy/long jobs prefer the secondary: try it first, fall back
+      // to the primary on a retryable failure (same rule as
+      // workerFetchWithFallback, other way round).
+      try {
+        created = await workerFetch(cfg, cfg.secondaryUrl, '/api/job', {
+          method: 'POST',
+          body: createBody,
+        }, 30000);
+        base = cfg.secondaryUrl;
+      } catch (secondaryErr: unknown) {
+        if (!isRetryableWorkerError(secondaryErr)) throw secondaryErr;
+        created = await workerFetch(cfg, cfg.primaryUrl, '/api/job', {
+          method: 'POST',
+          body: createBody,
+        }, 30000);
+        base = cfg.primaryUrl;
+      }
+    } else {
+      ({ body: created, baseUrl: base } = await workerFetchWithFallback(cfg, '/api/job', {
+        method: 'POST',
+        body: createBody,
+      }, 30000));
+    }
   } catch (err: unknown) {
     // Pool full (4 live tabs open): surface the close-a-tab guidance
     // instead of a bare worker 429 — the job needs a free context.
@@ -522,17 +556,21 @@ export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSeconda
  * C1 (2026-12-02): /projects is auth-gated, so a same-origin preview
  * screenshot must carry the nexus_auth cookie or the worker photographs
  * a 401 page. The cookie goes ONLY to the site's own host (from the
- * public-origin env vars) — never to any other URL. */
+ * public-origin env vars) — never to any other URL.
+ *
+ * R2 M-3: through the primary→secondary failover — visual QA and
+ * browse_vision used to die with a primary outage while the spare sat
+ * idle (same single-shot retry discipline as runBrowseTask). */
 export async function getScreenshot(url: string, selector?: string, viewport?: { width: number; height: number }): Promise<{ jpegBase64: string; width?: number; height?: number }> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   let body: unknown;
   try {
     const cookies = screenshotAuthCookies(url);
-    body = await workerFetch(cfg, cfg.primaryUrl, '/api/screenshot', {
+    ({ body } = await workerFetchWithFallback(cfg, '/api/screenshot', {
       method: 'POST',
       body: JSON.stringify({ url, ...(selector ? { selector } : {}), ...(viewport ? { viewport } : {}), ...(cookies ? { cookies } : {}) }),
-    }, 60000);
+    }, 60000));
   } catch (err: unknown) {
     // Pool full (4 live tabs open): the screenshot needs a free context —
     // tell the caller to close a live tab first.
@@ -665,6 +703,14 @@ export interface LiveSessionInfo {
   width?: number;
   height?: number;
   paused?: boolean;
+  /** R2 M-4: true when the session was created on the secondary
+   * worker (primary down at create time). The panel shows a notice:
+   * the stored sign-in cookies are mirrored to the secondary on
+   * import, but a mirror made while the secondary was down (or an
+   * import from before the mirror existed) does not reach it, so a
+   * secondary tab may open unsigned. Absent = primary (the common
+   * case, and every pre-fix session). */
+  createdOnSecondary?: boolean;
 }
 
 // S18-H8 — live-session ownership (site side). The worker pool is one
@@ -1224,7 +1270,7 @@ export async function startLiveSession(
   // until its ownership is durable.
   saveLiveSessionOwners();
   await flushLiveSessionOwnersToCloud();
-  return { id, url: strField(body, 'url') || url, width: numField(body, 'width'), height: numField(body, 'height'), paused: isRecord(body) ? Boolean(body.paused) : false };
+  return { id, url: strField(body, 'url') || url, width: numField(body, 'width'), height: numField(body, 'height'), paused: isRecord(body) ? Boolean(body.paused) : false, ...(createdOn !== cfg.primaryUrl ? { createdOnSecondary: true } : {}) };
 }
 
 /** A20 M43 — allowlist for POST /api/browser/live/action. The route
@@ -1978,14 +2024,16 @@ export async function adoptLiveSession(
  * DuckDuckGo → Wikipedia). Returns [] when unconfigured or on any error —
  * callers fall back to opening a search page in the live browser.
  * `signal` (A20 L51) aborts the in-flight worker call when the caller
- * loses its race — without it a lost race still burned the worker. */
+ * loses its race — without it a lost race still burned the worker.
+ * R2 M-3: through the primary→secondary failover (idempotent read) —
+ * a primary outage used to silently drop the worker search leg. */
 export async function searchWorkerSites(query: string, signal?: AbortSignal): Promise<WorkerSearchResult[]> {
   const cfg = getWorkerConfig();
   if (!cfg) return [];
   const q = (query || '').trim();
   if (!q) return [];
   try {
-    const body = await workerFetch(cfg, cfg.primaryUrl, '/api/search', {
+    const { body } = await workerFetchWithFallback(cfg, '/api/search', {
       method: 'POST',
       body: JSON.stringify({ q }),
       ...(signal ? { signal } : {}),
@@ -2478,6 +2526,44 @@ function normalizeGoogleCookiesStatus(body: unknown): GoogleCookiesStatus {
   return normalizeStoredCookiesStatus(body);
 }
 
+/** R2 M-4 — mirror a cookie-store write to the secondary worker.
+ * The worker applies the stored cookies to every new live session
+ * before navigation — on the worker that holds the store. Imports
+ * used to write the primary only, so a session created on the
+ * secondary (primary down at create time) started unsigned even
+ * though the user has a stored sign-in. Best-effort: the primary
+ * write already succeeded, and the secondary may legitimately be
+ * down (that is what the failover is for) — a failed mirror only
+ * logs a warning and the import still reports the primary status.
+ * The residual gap (secondary down at import time, or an import
+ * that predates this mirror) is surfaced, not hidden: a session
+ * created on the secondary carries `createdOnSecondary` (see
+ * LiveSessionInfo) and the panel says the saved sign-in may not
+ * apply to that tab. Status reads stay primary-only (the store of
+ * record — a secondary read would disagree whenever the mirror
+ * lagged or the secondary was down at import time).
+ *
+ * WORKER-SIDE HALF STILL NEEDED (live worker to confirm): the
+ * proper fix is a worker-side shared store / sync endpoint — the
+ * site-side mirror only covers imports made while the secondary is
+ * up, and cannot prove the secondary actually applies the mirrored
+ * cookies to new sessions. If the worker ever exposes a shared
+ * store, this mirror (and the createdOnSecondary notice) can go. */
+async function writeCookieStoreOnSecondary(storePath: string, method: 'POST' | 'DELETE', cookiesText?: string): Promise<boolean> {
+  const cfg = getWorkerConfig();
+  if (!cfg || !cfg.secondaryUrl) return true;
+  try {
+    await workerFetch(cfg, cfg.secondaryUrl, storePath, {
+      method,
+      ...(method === 'POST' ? { body: JSON.stringify({ cookiesText: cookiesText || '' }) } : {}),
+    }, 10000);
+    return true;
+  } catch (err: unknown) {
+    console.warn(`[browser] cookie-store mirror to the secondary worker failed (${method} ${storePath}): ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
+}
+
 /** GET /api/live/google-cookies — status only (counts/domains, never values). */
 export async function getGoogleCookiesStatus(): Promise<GoogleCookiesStatus> {
   const cfg = getWorkerConfig();
@@ -2487,7 +2573,9 @@ export async function getGoogleCookiesStatus(): Promise<GoogleCookiesStatus> {
 }
 
 /** POST /api/live/google-cookies {cookiesText} — import a Netscape cookies.txt.
- * Only Google sign-in domains are kept; everything else is dropped by the worker. */
+ * Only Google sign-in domains are kept; everything else is dropped by the worker.
+ * R2 M-4: the import is mirrored to the secondary (best-effort) so a
+ * failover-created session gets the stored sign-in too. */
 export async function importGoogleCookies(cookiesText: string): Promise<GoogleCookiesStatus> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
@@ -2496,14 +2584,19 @@ export async function importGoogleCookies(cookiesText: string): Promise<GoogleCo
     method: 'POST',
     body: JSON.stringify({ cookiesText }),
   }, 30000);
+  await writeCookieStoreOnSecondary('/api/live/google-cookies', 'POST', cookiesText);
   return normalizeGoogleCookiesStatus(body);
 }
 
-/** DELETE /api/live/google-cookies — clear the stored Google cookies. */
+/** DELETE /api/live/google-cookies — clear the stored Google cookies.
+ * R2 M-4: clears the secondary too (best-effort) — otherwise a
+ * cleared sign-in would linger there and a failover session would
+ * come back signed in after the user deleted it. */
 export async function clearGoogleCookies(): Promise<boolean> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   await workerFetch(cfg, cfg.primaryUrl, '/api/live/google-cookies', { method: 'DELETE' }, 15000);
+  await writeCookieStoreOnSecondary('/api/live/google-cookies', 'DELETE');
   return true;
 }
 
@@ -2525,7 +2618,8 @@ export async function getSiteCookiesStatus(): Promise<SiteCookiesStatus> {
 }
 
 /** POST /api/live/site-cookies {cookiesText} — import a Netscape cookies.txt.
- * Every valid domain is kept (unlike the Google import). */
+ * Every valid domain is kept (unlike the Google import).
+ * R2 M-4: mirrored to the secondary (best-effort), like the Google import. */
 export async function importSiteCookies(cookiesText: string): Promise<SiteCookiesStatus> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
@@ -2534,14 +2628,17 @@ export async function importSiteCookies(cookiesText: string): Promise<SiteCookie
     method: 'POST',
     body: JSON.stringify({ cookiesText }),
   }, 30000);
+  await writeCookieStoreOnSecondary('/api/live/site-cookies', 'POST', cookiesText);
   return normalizeStoredCookiesStatus(body);
 }
 
-/** DELETE /api/live/site-cookies — clear the stored all-sites cookies. */
+/** DELETE /api/live/site-cookies — clear the stored all-sites cookies.
+ * R2 M-4: clears the secondary too (best-effort), like the Google clear. */
 export async function clearSiteCookies(): Promise<boolean> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   await workerFetch(cfg, cfg.primaryUrl, '/api/live/site-cookies', { method: 'DELETE' }, 15000);
+  await writeCookieStoreOnSecondary('/api/live/site-cookies', 'DELETE');
   return true;
 }
 
