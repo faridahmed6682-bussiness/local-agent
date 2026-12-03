@@ -96,6 +96,12 @@ for (const page of ['booking.html', 'booking-success.html', 'admin.html']) {
   assert.ok(robots.includes(`Disallow: /${page}`), `robots.txt disallows ${page}`);
 }
 assert.ok(fs.existsSync(path.join(sessionDir, 'robots.txt')), 'robots.txt written');
+// R3 L3: the booking date input gets min=today on load, like the salon
+// starter — past dates are not offered in the picker.
+const bookingFile = bizFiles.find((f) => f.path === 'booking.html');
+assert.ok(bookingFile, 'booking.html in BUSINESS_FILES');
+assert.ok(bookingFile.html.includes("getElementById('bookDate')"), 'R3 L3: booking page wires the date input');
+assert.ok(bookingFile.html.includes('_bookDateEl.min'), 'R3 L3: booking date input gets min=today');
 // Negative: no baseUrl -> no sitemap.
 const noUrlSession = 'sess-biz-nourl';
 const noUrlDir = path.join(tmpDir, 'projects', noUrlSession);
@@ -238,13 +244,19 @@ assert.equal(Biz.validatePhone('01712345678'), true, 'valid BD phone');
 assert.equal(Biz.validatePhone('0170000000'), false, '10-digit number rejected');
 assert.equal(Biz.validatePhone('02712345678'), false, 'number not starting with 01 rejected');
 assert.equal(Biz.validatePhone(''), false, 'empty phone rejected');
-// Dates: tomorrow is bookable, 2020 is past, next Friday is closed.
+// Dates: the next OPEN day is bookable (tomorrow, skipping Friday —
+// the closed day), 2020 is past, next Friday is closed.
 function isoOf(d: Date): string {
   return String(d.getFullYear()) + '-' + ('0' + String(d.getMonth() + 1)).slice(-2) + '-' + ('0' + String(d.getDate())).slice(-2);
 }
 const tomorrow = new Date();
 tomorrow.setDate(tomorrow.getDate() + 1);
+// R3 H1: tomorrow can itself be the closed Friday (every Thursday) —
+// the bookings fixture needs an open day, not literally tomorrow, so
+// skip Friday the same way dayAfter/h1Day already do.
+while (tomorrow.getDay() === 5) tomorrow.setDate(tomorrow.getDate() + 1);
 const tomorrowIso = isoOf(tomorrow);
+assert.notEqual(tomorrow.getDay(), 5, 'R3 H1: booking fixture day is never the closed Friday');
 const friday = new Date();
 while (friday.getDay() !== 5) friday.setDate(friday.getDate() + 1);
 const fridayIso = isoOf(friday);
@@ -332,6 +344,13 @@ assert.equal(Biz.isSlotTaken(dayAfterIso, '12:00'), true, 'R2 L3: the done booki
 Biz.markBookingDone(bk2.booking?.id as string);
 assert.equal(Biz.getBooking(bk2.booking?.id as string)?.status, 'cancelled', 'R2 L3: a cancelled booking cannot be marked done');
 assert.equal(Biz.isSlotTaken(tomorrowIso, '11:00'), false, 'R2 L3: the re-done booking does not re-block its slot');
+// ---- R3 M1: a done booking cannot be rescheduled ----
+// bk1 is done (dayAfterIso 12:00); it must keep its date and must not
+// re-block the target slot. (14:00 is free on the fixture day — 12:00
+// is bk1's own slot on Thursdays, when tomorrow and day-after coincide.)
+assert.equal(Biz.rescheduleBooking(bk1.booking.id, tomorrowIso, '14:00').ok, false, 'R3 M1: a done booking cannot be rescheduled');
+assert.equal(Biz.getBooking(bk1.booking.id)?.date, dayAfterIso, 'R3 M1: the done booking keeps its original date');
+assert.equal(Biz.isSlotTaken(tomorrowIso, '14:00'), false, 'R3 M1: the refused reschedule does not block the new slot');
 // The admin list offers no transition buttons for done/cancelled rows.
 Biz.renderBookingList('bookingList');
 const listHtml = elements.get('bookingList')?.innerHTML || '';
@@ -378,6 +397,56 @@ assert.ok(reloadedBiz2, 'Biz API exposed after reload');
 Biz = reloadedBiz2;
 assert.equal(Biz.getBookings().length, 6, 'bookings survive a script reload (2 original + 4 R1 H1 bookings)');
 assert.equal(Biz.getEnquiries().length, 1, 'enquiries survive the second reload');
+
+// ---- R3 M2: same-day bookings for already-passed hours are refused ----
+// A second vm context with a clock fixed at 15:00 on the next open day
+// (never Friday): the morning slots must be gone from slotsFor, and
+// addBooking/validateBooking/rescheduleBooking must refuse them.
+{
+  const m2Day = new Date();
+  while (m2Day.getDay() === 5) m2Day.setDate(m2Day.getDate() + 1);
+  m2Day.setHours(15, 0, 0, 0);
+  const m2DayIso = isoOf(m2Day);
+  const fakeNowMs = m2Day.getTime();
+  class FakeDate extends Date {
+    constructor(value?: number | string) {
+      super(value === undefined ? fakeNowMs : value);
+    }
+    static now(): number {
+      return fakeNowMs;
+    }
+  }
+  const fakeStore = new Map<string, string>();
+  const fakeLs = {
+    getItem: (k: string) => { const v = fakeStore.get(k); return v === undefined ? null : v; },
+    setItem: (k: string, v: string) => { fakeStore.set(k, v); },
+    removeItem: (k: string) => { fakeStore.delete(k); },
+  };
+  const fakeSandbox: Record<string, unknown> = {
+    localStorage: fakeLs,
+    document: documentStub,
+    window: { localStorage: fakeLs },
+    location: { search: '', href: 'https://example.com/index.html' },
+    URL,
+    console,
+    Date: FakeDate,
+  };
+  vm.createContext(fakeSandbox);
+  vm.runInContext(BUSINESS_JS, fakeSandbox);
+  const FakeBiz = (fakeSandbox as { Biz?: BizApi }).Biz;
+  assert.ok(FakeBiz, 'R3 M2: Biz API exposed in the fake-clock sandbox');
+  assert.deepEqual(FakeBiz.slotsFor(m2DayIso), ['16:00', '17:00', '18:00', '19:00'], 'R3 M2: today at 15:00 offers only slots starting 30+ min ahead');
+  assert.ok(FakeBiz.validateBooking({ serviceId: 'facial', date: m2DayIso, slot: '10:00', name: 'x', phone: '01712345678' }).length > 0, 'R3 M2: 10:00 today is rejected');
+  assert.ok(FakeBiz.validateBooking({ serviceId: 'facial', date: m2DayIso, slot: '15:00', name: 'x', phone: '01712345678' }).length > 0, 'R3 M2: the 15:00 slot starting now is rejected');
+  assert.equal(FakeBiz.addBooking({ serviceId: 'facial', date: m2DayIso, slot: '14:00', name: 'ফরিদ', phone: '01712345678' }).ok, false, 'R3 M2: a passed hour cannot be booked');
+  const m2Ok = FakeBiz.addBooking({ serviceId: 'facial', date: m2DayIso, slot: '16:00', name: 'ফরিদ', phone: '01712345678' });
+  assert.equal(m2Ok.ok, true, 'R3 M2: the next open slot today still books');
+  // A reschedule into a passed hour today is refused too.
+  const m2Other = FakeBiz.addBooking({ serviceId: 'haircut', date: dayAfterIso, slot: '10:00', name: 'অন্য কেউ', phone: '01812345678' });
+  assert.equal(m2Other.ok, true, 'R3 M2: setup booking on another day');
+  assert.equal(FakeBiz.rescheduleBooking(m2Other.booking?.id as string, m2DayIso, '10:00').ok, false, 'R3 M2: reschedule into a passed hour today is refused');
+  assert.equal(FakeBiz.rescheduleBooking(m2Other.booking?.id as string, m2DayIso, '17:00').ok, true, 'R3 M2: reschedule into a future slot today works');
+}
 
 // ---- Admin (D3) ----
 assert.equal(Biz.isAdminSetup(), false, 'admin not set up at first');

@@ -69,6 +69,12 @@ const seedText = (SEED_POSTS as Array<{ title: string; excerpt: string; body: st
   .join('\n');
 assert.ok(!seedText.includes('%'), 'M3 (R1): seed posts contain no % figures');
 assert.ok(!seedText.includes('দ্বিগুণ') && !seedText.includes('দ্বিগুন'), 'M3 (R1): seed posts claim no doubled sales');
+// R3 L1: seed posts carry no invented first-person diary anecdotes —
+// no six-month 5am habit, no wholesale-market cheating story, no
+// new-year reading resolution (rewritten as general advice).
+assert.ok(!seedText.includes('ছয় মাস ধরে ভোর'), 'L1 (R3): p3 claims no invented 5am habit');
+assert.ok(!seedText.includes('ঠকেছিলাম'), 'L1 (R3): p4 claims no invented wholesale anecdote');
+assert.ok(!seedText.includes('ঠিক করেছিলাম'), 'L1 (R3): p6 claims no invented reading resolution');
 const skill = getSkillByName('bd-blog-frontend');
 assert.ok(skill && skill.name === 'bd-blog-frontend', 'bd-blog-frontend skill resolves');
 const matched = matchSkillsForPrompt('আমার ব্লগ বানাও');

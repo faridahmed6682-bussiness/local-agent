@@ -202,6 +202,19 @@ var Biz = (function () {
     var end = start + (parseInt(durationMin, 10) || 0);
     return ('0' + Math.floor(end / 60)).slice(-2) + ':' + ('0' + (end % 60)).slice(-2);
   }
+  // R3 M2: a slot must start at least 30 minutes from now — a customer
+  // cannot book a slot that already started (or starts in 5 minutes)
+  // today. Past dates are handled by the date check; this is the
+  // time-of-day half. Other days are unaffected.
+  var SLOT_LEAD_MIN = 30;
+  function nowMinutes() {
+    var n = new Date();
+    return n.getHours() * 60 + n.getMinutes();
+  }
+  function isTooSoonSlot(dateStr, slot) {
+    if (String(dateStr) !== todayIso()) return false;
+    return slotToMin(slot) <= nowMinutes() + SLOT_LEAD_MIN;
+  }
   // R1 H1: a booking occupies the interval [slot, slot + duration) —
   // a 90-min service at 10:00 runs through 11:30, so 11:00 is NOT a
   // free start for any service. A stored booking's duration comes
@@ -227,6 +240,9 @@ var Biz = (function () {
       // service the full hours are listed, as before.
       if (svc && h + Math.ceil(svc.durationMin / 60) > BIZ_CONFIG.closeHour) continue;
       var slot = ('0' + h).slice(-2) + ':00';
+      // R3 M2: today, a slot that already started (or starts within
+      // 30 minutes) is not offered.
+      if (isTooSoonSlot(dateStr, slot)) continue;
       if (!isSlotTaken(dateStr, slot, undefined, dur)) slots.push(slot);
     }
     return slots;
@@ -250,6 +266,7 @@ var Biz = (function () {
     if (!f.date || !/^\\d{4}-\\d{2}-\\d{2}$/.test(String(f.date))) errors.push('সঠিক তারিখ দিন');
     else if (String(f.date) < todayIso()) errors.push('আগের তারিখে বুকিং করা যায় না');
     else if (isClosedDay(f.date)) errors.push('ওই দিন বন্ধ থাকে — অন্য দিন বাছুন');
+    else if (f.slot && isTooSoonSlot(f.date, f.slot)) errors.push('ওই সময় পেরিয়ে গেছে — পরের সময় বাছুন');
     else if (!f.slot || slotsFor(f.date, f.serviceId).indexOf(f.slot) === -1) errors.push('ওই সময়ে স্লট খালি নেই — অন্য সময় বাছুন');
     if (!f.name || !String(f.name).trim()) errors.push('আপনার নাম দিন');
     if (!validatePhone(f.phone)) errors.push('সঠিক মোবাইল নম্বর দিন (01 দিয়ে শুরু, মোট ১১ সংখ্যা)');
@@ -311,6 +328,10 @@ var Biz = (function () {
     var booking = getBooking(id);
     if (!booking) return { ok: false, errors: ['বুকিংটি পাওয়া যায়নি'] };
     if (booking.status === 'cancelled') return { ok: false, errors: ['বাতিল করা বুকিং বদলানো যায় না'] };
+    // R3 M1: a finished (done) booking cannot be rescheduled either —
+    // its service already happened, so moving it would put a finished
+    // service in the future and re-block the new slot.
+    if (booking.status === 'done') return { ok: false, errors: ['সম্পন্ন বুকিং বদলানো যায় না'] };
     // Validate the new date/slot directly (validateBooking would reject
     // the booking's OWN slot, because slotsFor excludes taken slots).
     var errors = [];
@@ -318,6 +339,9 @@ var Biz = (function () {
     else if (String(date) < todayIso()) errors.push('আগের তারিখে বুকিং করা যায় না');
     else if (isClosedDay(date)) errors.push('ওই দিন বন্ধ থাকে — অন্য দিন বাছুন');
     else if (!slot) errors.push('সময় বাছুন');
+    // R3 M2: a reschedule into a slot that already started (or starts
+    // within 30 minutes) today is refused, like a fresh booking.
+    else if (isTooSoonSlot(date, slot)) errors.push('ওই সময় পেরিয়ে গেছে — পরের সময় বাছুন');
     // R1 H1: the reschedule must not overlap any OTHER booking's
     // interval — the booking's own service duration decides how far
     // past the new slot it runs (isSlotTaken's duration check).
@@ -879,7 +903,16 @@ function copyPageLink() {
     window.prompt('লিংকটি কপি করুন:', url);
   }
 }
-document.addEventListener('DOMContentLoaded', function () { fillServices(); });
+document.addEventListener('DOMContentLoaded', function () {
+  fillServices();
+  // R3 L3: past dates are not offered in the picker (validateBooking
+  // still rejects them on submit) — same pattern as the salon starter.
+  var _bookDateEl = document.getElementById('bookDate');
+  if (_bookDateEl) {
+    var _t = new Date();
+    _bookDateEl.min = _t.getFullYear() + '-' + ('0' + (_t.getMonth() + 1)).slice(-2) + '-' + ('0' + _t.getDate()).slice(-2);
+  }
+});
 function submitBooking(ev) {
   ev.preventDefault();
   var form = {
