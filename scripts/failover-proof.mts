@@ -604,7 +604,10 @@ try {
   await setUsesToday('gemini', P5_DIFF, 10, undefined, 'proj-beta');
   const p5Combined = await projectUsesToday('gemini', P5_SAME_A);
   const p5CombinedB = await projectUsesToday('gemini', P5_SAME_B);
-  const p5Gemini = await listRouterKeys('gemini');
+  // R3 L1: listRouterKeys is fail-closed without an owner — this proof is
+  // a server-internal caller, so it passes the explicit { unfiltered: true }
+  // escape hatch (the same flag server-side catalog reads use).
+  const p5Gemini = await listRouterKeys('gemini', { unfiltered: true });
   ok('projectBudget: two keys in one project at 300+200 combined are BOTH skipped', () => {
     assert.equal(p5Combined, 500, `expected project total 500 for key A, got ${String(p5Combined)}`);
     assert.equal(p5CombinedB, 500, `expected project total 500 for key B, got ${String(p5CombinedB)}`);
@@ -621,7 +624,7 @@ try {
   await setUsesToday('gemini', P5_UNLAB_B, 0);
   const p5UnlabAUses = await projectUsesToday('gemini', P5_UNLAB_A);
   const p5UnlabBUses = await projectUsesToday('gemini', P5_UNLAB_B);
-  const p5Unlab = await listRouterKeys('gemini');
+  const p5Unlab = await listRouterKeys('gemini', { unfiltered: true });
   ok('projectBudget: unlabeled keys are distinct units (500 on one does not block the other)', () => {
     assert.equal(p5UnlabAUses, 500, `expected 500 uses for the unlabeled key at budget, got ${String(p5UnlabAUses)}`);
     assert.equal(p5UnlabBUses, 0, `expected 0 uses for the other unlabeled key, got ${String(p5UnlabBUses)}`);
@@ -637,7 +640,7 @@ try {
   const p5LabelBefore = await getProjectId('gemini', P5_LABEL);
   resetKeyStateCacheForTests(); // simulated restart: drop the in-memory cache
   const p5LabelAfter = await getProjectId('gemini', P5_LABEL);
-  const p5LabelKey = (await listRouterKeys('gemini')).find((k) => k.key === P5_LABEL);
+  const p5LabelKey = (await listRouterKeys('gemini', { unfiltered: true })).find((k) => k.key === P5_LABEL);
   ok('projectBudget: project label survives a simulated restart and shows on the RouterKey', () => {
     assert.equal(p5LabelBefore, 'proj-gamma', `expected label proj-gamma before restart, got ${String(p5LabelBefore)}`);
     assert.equal(p5LabelAfter, 'proj-gamma', `label must survive a reload from disk, got ${String(p5LabelAfter)}`);
