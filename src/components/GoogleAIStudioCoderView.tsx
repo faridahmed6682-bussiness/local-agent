@@ -2169,6 +2169,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                           : "text-slate-400 hover:text-white"
                       )}
                       title="Toggle Sandpack Code Editor"
+                      aria-label="Toggle Sandpack Code Editor"
                     >
                       <Code2 className="w-4 h-4" />
                       <span className="hidden md:inline">Code</span>
@@ -2227,6 +2228,15 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     (noProjectYet || isSandpackActive) && "opacity-40 cursor-not-allowed"
                   )}
                   title={
+                    isSandpackActive
+                      ? "অ্যানোটেট শুধু HTML প্রিভিউতে চালু থাকে"
+                      : noProjectYet
+                        ? "প্রথমে একটি প্রজেক্ট বানান"
+                        : annotationMode
+                          ? "অ্যানোটেট বন্ধ করুন"
+                          : "অ্যানোটেট: প্রিভিউতে ক্লিক করে এলিমেন্ট বাছুন"
+                  }
+                  aria-label={
                     isSandpackActive
                       ? "অ্যানোটেট শুধু HTML প্রিভিউতে চালু থাকে"
                       : noProjectYet

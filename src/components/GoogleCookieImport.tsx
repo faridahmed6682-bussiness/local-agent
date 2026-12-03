@@ -241,6 +241,7 @@ const CookieImportSection: React.FC<CookieImportSectionProps> = ({
         onClick={() => { setOpen((v) => !v); }}
         className="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-slate-800/40 transition-colors cursor-pointer"
         title={title}
+        aria-label={title}
       >
         <span className="relative flex-shrink-0">
           <Cookie className={cn('w-3.5 h-3.5', iconClassName)} />
@@ -285,6 +286,7 @@ const CookieImportSection: React.FC<CookieImportSectionProps> = ({
               disabled={refreshing}
               className="p-1.5 text-slate-400 hover:text-white rounded-lg transition-colors cursor-pointer disabled:opacity-50"
               title="অবস্থা আবার যাচাই করুন"
+              aria-label="অবস্থা আবার যাচাই করুন"
             >
               <RefreshCw className={cn('w-3.5 h-3.5', refreshing && 'animate-spin')} />
             </button>

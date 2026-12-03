@@ -11,8 +11,9 @@
 //       Live-call residual: with the longest short label ("3.8 Flash")
 //       AND live-call mode on (VoiceCall button replaces the 32px Mic),
 //       Send must still sit inside the card.
-//   M69 Artifacts header: title is one line in the 48px bar, the ZIP
-//       button is on-screen.
+//   M69 Artifacts header: the real h-11 (44px) top bar, and the ZIP
+//       action inside the Export menu (Download All (ZIP)) is on-screen.
+//       The menu must be opened first — the ZIP item only renders then.
 //   H30 code-viewer header: Edit + Copy are on-screen (default path
 //       projects/index.html; the 60-char session path is covered by the
 //       static test's basename/truncate assertions — a fresh session id
@@ -307,31 +308,45 @@ try {
   await sleep(500);
 
   // --- M69 + H30: Artifacts tab --------------------------------------------
+  // R5 N1: rewritten against the current UI. The old section waited for
+  // a ZIP aria-label that exists nowhere in src/ since the M69 fix moved
+  // ZIP into the Export menu — the 30s waitFor timed out and the proof
+  // died looking like an app failure. The old header assert (div.h-12,
+  // artifacts top bar is h-11 (44px); the only h-12 in the CoderView is
+  // the preview toolbar, a mutually-exclusive render branch.
   await evalJs(`[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Artifacts').click(); 'ok'`);
-  await waitFor(`document.querySelector('[aria-label="Download Entire Project (ZIP)"]') ? 'artifacts' : null`, 'Artifacts tab');
+  await waitFor(`[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Export') ? 'artifacts' : null`, 'Artifacts tab (Export button)');
   await sleep(500);
+  // Open the Export menu — the ZIP item only renders while it is open.
+  await evalJs(`[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Export').click(); 'ok'`);
+  await waitFor(`[...document.querySelectorAll('span')].find(s => s.textContent.trim() === 'Download All (ZIP)') ? 'zip-item' : null`, 'Export menu (Download All (ZIP))');
   const art = asRecord(await evalJs(`(() => {
     const r = (el) => el ? (() => { const b = el.getBoundingClientRect(); return { x: b.x, y: b.y, width: b.width, height: b.height, right: b.right, bottom: b.bottom }; })() : null;
-    const zip = document.querySelector('[aria-label="Download Entire Project (ZIP)"]');
-    const header = zip ? zip.closest('div.h-12') : null;
-    const title = header ? [...header.querySelectorAll('span')].find(s => s.textContent.trim() === 'Artifacts' && s.getBoundingClientRect().width > 0) : null;
-    const edit = document.querySelector('[title="Edit this file"]');
-    const group = edit ? edit.closest('div') : null;
-    const copy = group ? [...group.querySelectorAll('button')].find(b => b.textContent.trim() === 'Copy') : null;
-    return { header: r(header), title: r(title), zip: r(zip), edit: r(edit), copy: r(copy) };
+    const zipSpan = [...document.querySelectorAll('span')].find(s => s.textContent.trim() === 'Download All (ZIP)');
+    const zip = zipSpan ? zipSpan.closest('button') : null;
+    const header = zip ? zip.closest('div.h-11') : null;
+    // H30: the Edit button carries title="Edit file" once the file has
+    // loaded, and title="Waiting for file to load…" before that — same
+    // button, same position either way. The proof never sends a message,
+    // so no file ever loads; match either title, never wait for load.
+    const edit = document.querySelector('[title="Edit file"]') || document.querySelector('[title="Waiting for file to load…"]');
+    const copy = document.querySelector('[aria-label="Copy file contents"]');
+    return { header: r(header), zip: r(zip), edit: r(edit), copy: r(copy) };
   })()`), 'artifacts');
   const headerRect = asRect(art.header);
-  const titleRect = asRect(art.title);
   const zipRect = asRect(art.zip);
   const editRect = asRect(art.edit);
   const copyRect = asRect(art.copy);
-  assert.ok(headerRect.height === 48, `M69: artifacts header must stay 48px tall, got ${String(headerRect.height)}`);
-  assert.ok(titleRect.height <= 20, `M69: title must be a single line, got height ${String(titleRect.height)}`);
-  assert.ok(zipRect.right <= 360, `M69: ZIP button must be on-screen (right ${String(zipRect.right)})`);
+  assert.ok(headerRect.height === 44, `M69: artifacts header must be the real h-11 top bar (44px), got ${String(headerRect.height)}`);
+  assert.ok(zipRect.right <= 360, `M69: Download All (ZIP) menu item must be on-screen (right ${String(zipRect.right)})`);
   assert.ok(editRect.right <= 360, `H30: Edit must be on-screen (right ${String(editRect.right)})`);
   assert.ok(copyRect.right <= 360, `H30: Copy must be on-screen (right ${String(copyRect.right)})`);
-  console.log(`[360] M69+H30: header 48px, title 1 line, ZIP right ${String(zipRect.right)}, Edit right ${String(editRect.right)}, Copy right ${String(copyRect.right)}`);
+  console.log(`[360] M69+H30: header 44px, ZIP right ${String(zipRect.right)}, Edit right ${String(editRect.right)}, Copy right ${String(copyRect.right)}`);
   await shot('artifacts-360.png');
+  // Close the Export menu: its fixed inset-0 backdrop would swallow the
+  // next section's clicks (it closes the menu instead of switching mode).
+  await evalJs(`document.querySelector('[aria-label="Close export menu"]')?.click(); 'ok'`);
+  await sleep(300);
   await noOverflow('artifacts');
 
   // --- C2 + L78: Image mode fallback input row ------------------------------
@@ -381,7 +396,7 @@ try {
   console.log('  C2  fallback input row fits at 360px (input >=48px, Send on-screen)');
   console.log('  H29 CoderView Send 32x32 inside the card; model button "Default"; dropdown in viewport');
   console.log('  H29 residual "3.8 Flash" + live-call mode: Send inside card, VoiceCall 40x36');
-  console.log('  M69 artifacts header 48px, single-line title, ZIP on-screen');
+  console.log('  M69 artifacts header 44px (h-11), Download All (ZIP) in the Export menu on-screen');
   console.log('  H30 Edit + Copy on-screen (default path; 60-char session path: static test)');
   console.log('  L78 header scroll cue present exactly when the row can scroll right');
   console.log(`  temp workspace kept at: ${tmp}`);

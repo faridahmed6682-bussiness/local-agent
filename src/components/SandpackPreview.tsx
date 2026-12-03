@@ -414,11 +414,15 @@ const SandpackInner: React.FC<SandpackInnerProps> = ({
               ? 'Bundler timed out — click Reload'
               : 'Compiling TypeScript & React in browser…'}
         </span>
+        {/* R5 N2: py-1 (24.5px) — py-0.5 over the footer bar's inherited
+            text-[11px] was 4 + 16.5 = 20.5px, 3.5px under the 24px floor.
+            The className-only sweep missed it because the button carries
+            no text-size class of its own. */}
         <button
           type="button"
           onClick={() => { setShowConsole((v) => !v); }}
           className={cn(
-            'inline-flex items-center gap-1 px-2 py-0.5 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0',
+            'inline-flex items-center gap-1 px-2 py-1 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0',
             showConsole ? 'bg-slate-700 text-white' : 'text-slate-400 hover:text-slate-200'
           )}
           aria-expanded={showConsole}

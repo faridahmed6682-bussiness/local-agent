@@ -176,6 +176,7 @@ export const LogsModal: React.FC<LogsModalProps> = ({ isOpen, onClose, onOpenSec
               disabled={isLoading}
               className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors"
               title="Refresh logs"
+              aria-label="Refresh logs"
             >
               <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />
             </button>
@@ -183,6 +184,7 @@ export const LogsModal: React.FC<LogsModalProps> = ({ isOpen, onClose, onOpenSec
               onClick={() => void clearLogs()}
               className="p-1.5 text-slate-400 hover:text-rose-400 rounded-lg hover:bg-slate-800 transition-colors"
               title="Clear all logs"
+              aria-label="Clear all logs"
             >
               <Trash2 className="w-4 h-4" />
             </button>

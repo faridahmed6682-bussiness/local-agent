@@ -882,6 +882,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                         disabled={!artifactLoaded || artifactContent === 'Loading file...'}
                         className="px-2.5 py-1 bg-[#26282d] hover:bg-[#32343b] disabled:opacity-50 disabled:cursor-not-allowed text-slate-200 rounded-md text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer"
                         title={!artifactLoaded ? 'Waiting for file to load…' : 'Edit file'}
+                        aria-label={!artifactLoaded ? 'Waiting for file to load…' : 'Edit file'}
                       >
                         <Pencil className="w-3 h-3" />
                         <span className="hidden sm:inline">Edit</span>
