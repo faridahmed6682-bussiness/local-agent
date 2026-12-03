@@ -90,6 +90,7 @@ const {
   storeGitHubToken,
   readStoredGitHubToken,
   deleteStoredGitHubToken,
+  disconnectGitHubToken,
   getGitHubToken,
   getGitHubConnection,
   getOAuthCallbackUrl,
@@ -554,12 +555,36 @@ await check('R4-F3: a file-only token is kept on disk when the Firestore delete 
 
 {
   const serverSrc = fsSync.readFileSync(path.join(HERE, '../../../server.ts'), 'utf-8');
-  await check('R4-F3: /api/github/disconnect answers 500 instead of success when the delete fails', () => {
+  await check('R4-F3: /api/github/disconnect delegates to disconnectGitHubToken and answers 500 when it fails', () => {
     const start = serverSrc.indexOf("app.post('/api/github/disconnect'");
     assert.ok(start >= 0, 'disconnect handler not found');
     const handler = serverSrc.slice(start, serverSrc.indexOf('// ---- One-click deploy', start));
-    assert.ok(handler.includes('deleteStoredGitHubToken(pairingId)'), 'disconnect must use the boolean delete');
-    assert.ok(handler.includes('res.status(500)'), 'disconnect must 500 on a failed delete, not claim success');
+    // R3 L4: the route no longer calls deleteStoredGitHubToken
+    // directly (R1 M2 moved the delete one call down, into
+    // disconnectGitHubToken) — pin the delegation and the 500 on
+    // !result.success instead of the old source literal.
+    assert.ok(handler.includes('disconnectGitHubToken('), 'disconnect must delegate to disconnectGitHubToken');
+    assert.ok(handler.includes('if (!result.success) return res.status(500)'), 'disconnect must 500 when disconnectGitHubToken reports failure, not claim success');
+  });
+  await check('R4-F3: disconnectGitHubToken reports failure (not success) when the stored-token delete fails', async () => {
+    resetStores();
+    await writeDeployServicesFile({});
+    await storeGitHubToken('ghp_test-token-r4', 'pat', null);
+    assert.ok(await readStoredGitHubToken(null), 'token must be stored first');
+    firestoreBehaviour.failDeletes = true;
+    const result = await disconnectGitHubToken(null);
+    assert.strictEqual(result.success, false, 'disconnect must report failure while the Firestore delete fails');
+    assert.ok(
+      typeof result.error === 'string' && /Could not delete the stored GitHub token/i.test(result.error),
+      `disconnect error must say the delete failed, got ${String(result.error)}`,
+    );
+    const stillThere = await readStoredGitHubToken(null);
+    assert.ok(stillThere, 'the token must still be readable after a failed disconnect');
+    assert.equal(stillThere.meta.login, 'alice');
+    firestoreBehaviour.failDeletes = false;
+    const retried = await disconnectGitHubToken(null);
+    assert.strictEqual(retried.success, true, 'disconnect must succeed once the delete works');
+    assert.equal(await readStoredGitHubToken(null), null, 'token must be gone after a successful disconnect');
   });
 }
 
@@ -706,11 +731,14 @@ await check('R4-F8: an exact owner-qualified match wins even when another owner\
   assert.equal(bob?.serviceId, 'srv-bob');
   const cased = await findDeployServiceRecordForRepo('ALICE/MY-SHOP', null);
   assert.equal(cased?.serviceId, 'srv-alice', 'the exact match is case-insensitive');
-  // Residual, documented: a BARE query with two qualified matches is
-  // still ambiguous — first match wins; only the caller passing the
-  // full owner/repo can disambiguate it.
+  // R1 L7: a BARE query with two qualified matches is ambiguous and
+  // returns null (never first-match) — a first-match could show
+  // another owner's service as "hook configured". Only the caller
+  // passing the full owner/repo can disambiguate it. (R3 L3: the old
+  // check expected first-match srv-bob, documenting pre-L7 behaviour
+  // instead of the shipped rule.)
   const bare = await findDeployServiceRecordForRepo('my-shop', null);
-  assert.equal(bare?.serviceId, 'srv-bob', 'a bare query still returns the first suffix match (documented residual)');
+  assert.strictEqual(bare, null, 'a bare query with two qualified matches is ambiguous and must return null (R1 L7)');
 });
 
 await check('R4-F8: an exact match in the file beats a suffix match in Firestore', async () => {
