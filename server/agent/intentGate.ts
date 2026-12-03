@@ -250,8 +250,13 @@ function isPureDefinitionQuestion(prompt: string): boolean {
 //   while কি-final "আপডেট কি" asks what an update is. The same
 //   end-anchor keeps "আমাকে আপডেট দেবে কি" (will you give me an
 //   update — verb before কি) a task.
+// - R5 L2: the end-anchor allows an optional trailing REQUEST tail
+//   (বলতে পারো/বলো/বলুন/বলবেন/বোঝাও) — "আপডেট কি বলতে পারো" (can
+//   you tell me what an update is) is a definition phrased as a
+//   request, not a live question. A কি + verb tail (এসেছে, দেবে)
+//   is NOT in the tail set, so those stay tasks.
 const PURE_DEFINITION_BN_RE =
-  /(মানে|অর্থ)\s*(কি|কী)(?:\s|$|[?।!])|(বলতে)\s*(কি|কী)\s*(বোঝা[য়য]|বুঝা[য়য])|আপডেট(ের)?\s*(কি|কী)\s*[?।!]*$|(কি|কী)\s*(জিনিস)(?:\s|$|[?।!])/;
+  /(মানে|অর্থ)\s*(কি|কী)(?:\s|$|[?।!])|(বলতে)\s*(কি|কী)\s*(বোঝা[য়য]|বুঝা[য়য])|আপডেট(ের)?\s*(কি|কী)(?:\s*(?:বলতে পারো|বলো|বলুন|বলবেন|বোঝাও))?\s*[?।!]*$|(কি|কী)\s*(জিনিস)(?:\s|$|[?।!])/;
 export function isPureDefinitionQuestionBn(prompt: string): boolean {
   return PURE_DEFINITION_BN_RE.test(prompt);
 }
@@ -327,6 +332,14 @@ export function isCurrentQuestion(prompt: string): boolean {
     if (!onlyUpdate) return true;
     if (!isPureDefinitionQuestion(prompt) && !isExplainWithoutWorkObject(prompt)) return true;
   }
+  // R5 M1: the Bengali pure-definition carve-out (R4 M2) was consulted
+  // only in the time-token branch above — a definition question about
+  // a TOPIC word ("দাম মানে কি", "খবর মানে কি") fell through to the
+  // topic-word check, where মানে/অর্থ counted as a "concrete subject"
+  // (CURRENT_EXPLAIN_WORDS is English-only) and fired as
+  // time-sensitive. Consult it in the topic branch too: a Bengali
+  // pure-definition question names no subject, whatever the topic word.
+  if (isPureDefinitionQuestionBn(prompt)) return false;
   if (!CURRENT_TOPIC_EN_RE.test(prompt) && !bn.some((t) => CURRENT_TOPIC_BN.has(t))) return false;
   const topicWords = new Set([
     'breaking', 'news', 'weather', 'price', 'prices', 'score', 'scores',

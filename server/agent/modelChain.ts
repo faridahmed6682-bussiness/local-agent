@@ -246,7 +246,8 @@ export function isNonGenerativeModel(id: string): boolean {
 // FreeLLMAPI), which gave them wrong daily/RPM caps and emptied
 // provider-filtered chains (no catalog id ever starts with
 // 'openrouter/'). Fallbacks, in order: catalog providers[0]; a
-// ':free' suffix (OpenRouter free); the known Groq-served slash ids;
+// ':free' suffix (OpenRouter free); the bare 'openrouter/free'
+// auto-router id (R5 L1); the known Groq-served slash ids;
 // bare gemini-/gemma- ids (Gemini); a 'groq' marker in the id; then
 // 'freellmapi' for anything unrecognised.
 // R2 F-12: the old last fallback returned the vendor prefix before
@@ -259,6 +260,11 @@ export function providerOf(id: string): string {
   const entry = catalog.get(id);
   if (entry && entry.providers.length > 0) return entry.providers[0];
   if (id.endsWith(':free')) return 'openrouter';
+  // R5 L1: the bare auto-router id does not end with ':free' and is not
+  // in the catalog, so it fell through to the 'freellmapi' default —
+  // and its served requests then bypassed the persisted OpenRouter
+  // 50/day pool counter (isOpenRouterModel depends on this).
+  if (id === 'openrouter/free') return 'openrouter';
   if (id === 'openai/gpt-oss-120b' || id === 'openai/gpt-oss-20b' || id === 'qwen/qwen3.8-27b') return 'groq';
   if (id.startsWith('gemini') || id.startsWith('gemma-')) return 'gemini';
   if (/groq/i.test(id)) return 'groq';
@@ -461,7 +467,10 @@ export function modelChainUsageSnapshotForTests(): { models: string[]; unknownDa
 let openRouterPoolDay = { dayKey: '', count: 0 };
 
 function todayKey(): string {
-  return new Date().toISOString().slice(0, 10);
+  // R5 H1 test seam: derived from Date.now(), not a bare new Date(),
+  // so tests can advance the clock by stubbing Date.now. Behaviour in
+  // production is identical.
+  return new Date(Date.now()).toISOString().slice(0, 10);
 }
 
 // ---------------------------------------------------------------------------
@@ -598,10 +607,24 @@ function getUsage(id: string): ModelUsage {
  * churn the capped map — with a catalog larger than the cap, the loop
  * would evict and recreate every entry (including a just-parked
  * model's 404 park) before reading it. A missing entry reads as a
- * fresh, healthy record without being stored. */
+ * fresh, healthy record without being stored.
+ * R5 H1: a STALE-dated stored entry reads as fresh too (dayCount 0,
+ * no cooldown, not dead) — the day rolls over on READ, not only on
+ * the creating getUsage() call. Before this, a model that hit its
+ * per-model daily cap (or 404-parked) never re-entered any chain on
+ * the next day: recovery required an attempt, and an attempt required
+ * health, so the model stayed excluded until a server restart. One
+ * exception: a still-valid RPD park (deadUntil in the future) is
+ * keyed to midnight Pacific, up to 8h after the UTC day rolls over —
+ * it stays parked until its own deadline, not the UTC date change. */
 function peekUsage(id: string): ModelUsage {
   const key = resolveUncataloguedModelKey(id, (candidate) => catalog.has(candidate), uncataloguedUsageKeys, false);
-  return usage.get(key) ?? { dayKey: todayKey(), dayCount: 0, minuteStamps: [], cooldownUntil: 0, dead: false };
+  const stored = usage.get(key);
+  if (!stored) return { dayKey: todayKey(), dayCount: 0, minuteStamps: [], cooldownUntil: 0, dead: false };
+  if (stored.dayKey !== todayKey() && !(stored.dead && stored.deadUntil && stored.deadUntil > Date.now())) {
+    return { dayKey: todayKey(), dayCount: 0, minuteStamps: [], cooldownUntil: 0, dead: false };
+  }
+  return stored;
 }
 
 function pruneMinuteStamps(u: ModelUsage, now: number): void {
@@ -1159,11 +1182,6 @@ export function recordModelFailure(model: string, status?: number, retryAfter?: 
     u.cooldownUntil = now + 60 * 1000;
     u.lastError = status ? `HTTP ${String(status)}` : 'request failed';
   }
-}
-
-export function markModelExhausted(model: string): void {
-  const u = getUsage(model);
-  u.dayCount = dailyCap(model);
 }
 
 function isHealthy(id: string): boolean {
