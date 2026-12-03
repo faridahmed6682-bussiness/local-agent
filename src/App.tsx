@@ -1817,7 +1817,13 @@ export default function App() {
         )}
 
         {/* Messages */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-6 scrollbar-thin scrollbar-thumb-slate-800">
+        <div className={cn(
+          "flex-1 overflow-y-auto p-6 space-y-6 scrollbar-thin scrollbar-thumb-slate-800",
+          // Call panel pinned at top (user order 2026-12-03): while a live
+          // call is active the fixed bar covers ~150px below the header —
+          // pad the scroll area so no message hides under it.
+          liveCallActive && "pt-40",
+        )}>
           {messages.length === 0 && (
             <div className="h-full flex flex-col items-center justify-center max-w-4xl mx-auto py-8">
               <div className="w-16 h-16 bg-gradient-to-tr from-indigo-600 to-violet-500 rounded-3xl flex items-center justify-center mb-4 shadow-xl shadow-indigo-600/30">

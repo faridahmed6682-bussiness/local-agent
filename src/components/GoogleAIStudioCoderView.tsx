@@ -1521,7 +1521,13 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             {/* Conversation Messages — R1 S05 L1: select-text so chat
                 text can be long-pressed and copied on phones (the root
                 used to be select-none). */}
-            <div className="flex-1 overflow-y-auto px-4 py-5 space-y-6 scrollbar-thin scrollbar-thumb-slate-800 select-text">
+            <div className={cn(
+              "flex-1 overflow-y-auto px-4 py-5 space-y-6 scrollbar-thin scrollbar-thumb-slate-800 select-text",
+              // Call panel pinned at top (user order 2026-12-03): while a
+              // live call is active the fixed bar covers ~150px below the
+              // header — pad the scroll area so no message hides under it.
+              liveCallActive && "pt-40",
+            )}>
               {/* Empty State / Starter Templates */}
               {messages.length === 0 && (
                 <div className="h-full flex flex-col items-center justify-center max-w-2xl xl:max-w-4xl mx-auto py-6 text-center">

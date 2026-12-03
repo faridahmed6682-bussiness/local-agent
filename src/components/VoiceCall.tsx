@@ -185,11 +185,14 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
   return (
     <div className="relative shrink-0">
       {/* Call bar: status + waveform + interim transcript + mute/End.
-          Anchored above the button like VoiceInput's error bubble so the
-          input row layout never shifts. R1 S05 M2: width is capped to the
-          viewport — the fixed w-72 bar sat ~64px off-screen left at 360px. */}
+          PINNED AT THE TOP (user order 2026-12-03): fixed just below the
+          h-16 header, centred, so it stays visible at the top during a
+          live call on mobile (360px) and desktop — same dark card, green
+          waveform, Mute/End buttons as before. It used to sit as an
+          absolute bubble above the mic button at the bottom of the
+          screen. R1 S05 M2: width is capped to the viewport. */}
       {isActive && (
-        <div className="absolute bottom-full right-0 mb-2 w-[min(18rem,calc(100vw-32px))] z-50 px-3 py-2.5 bg-slate-900/95 border border-slate-700 rounded-xl shadow-2xl">
+        <div className="fixed top-16 left-1/2 -translate-x-1/2 w-[min(22rem,calc(100vw-16px))] z-50 px-3 py-2.5 bg-slate-900/95 border border-slate-700 rounded-xl shadow-2xl">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-semibold text-slate-200 truncate">
               {stateLabel(callState, stateDetail)}
