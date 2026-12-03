@@ -127,6 +127,19 @@ var Shop = (function () {
     var sub = cartSubtotal();
     return sub + deliveryCharge(sub, area);
   }
+  // R5 M2: wa.me accepts only international format without '+',
+  // spaces or a leading 0 — but an owner naturally types '017…',
+  // '+880…' or '8801 7123 4567'. Normalize once, here, and use the
+  // result everywhere a wa.me URL is built; an unusable value
+  // returns '' so the page degrades to the honest "not set" note
+  // instead of a dead link. Same rules as BUSINESS_JS and the
+  // salon/tuition/event starters (templates.ts).
+  function normalizeWhatsAppNumber(raw) {
+    var digits = String(raw || '').replace(/\\D/g, '');
+    if (digits.charAt(0) === '0') digits = digits.slice(1);
+    if (digits.length === 10 && digits.charAt(0) === '1') digits = '880' + digits;
+    return /^8801[3-9]\\d{8}$/.test(digits) ? digits : '';
+  }
   function validateOrder(form) {
     var errors = [];
     if (cartItems().length === 0) errors.push('কার্ট খালি — প্রথমে পণ্য যোগ করুন।');
@@ -192,8 +205,9 @@ var Shop = (function () {
     return lines.join('\\n');
   }
   function orderWhatsAppUrl(order) {
-    if (!SHOP_CONFIG.whatsappNumber) return '';
-    return 'https://wa.me/' + SHOP_CONFIG.whatsappNumber + '?text=' + encodeURIComponent(buildWhatsAppMessage(order));
+    var num = normalizeWhatsAppNumber(SHOP_CONFIG.whatsappNumber);
+    if (!num) return '';
+    return 'https://wa.me/' + num + '?text=' + encodeURIComponent(buildWhatsAppMessage(order));
   }
   function saveOrder(order) {
     var list = readStore(ordersKey());
@@ -342,8 +356,9 @@ var Shop = (function () {
     if (typeof document === 'undefined') return;
     var wa = el('contactWhatsApp');
     if (wa) {
-      if (SHOP_CONFIG.whatsappNumber) {
-        wa.innerHTML = '<a class="btn" href="https://wa.me/' + SHOP_CONFIG.whatsappNumber + '" target="_blank" rel="noopener">হোয়াটসঅ্যাপে মেসেজ করুন</a>';
+      var waNum = normalizeWhatsAppNumber(SHOP_CONFIG.whatsappNumber);
+      if (waNum) {
+        wa.innerHTML = '<a class="btn" href="https://wa.me/' + waNum + '" target="_blank" rel="noopener">হোয়াটসঅ্যাপে মেসেজ করুন</a>';
       } else {
         wa.innerHTML = '<p class="setup">দোকানদারের জন্য: SHOP_CONFIG-এ আপনার WhatsApp নম্বর বসান।</p>';
       }
@@ -351,7 +366,8 @@ var Shop = (function () {
     var foot = el('footerContact');
     if (foot) {
       var parts = ['© ২০২৬ ' + SHOP_CONFIG.shopName + ' • রংপুর'];
-      if (SHOP_CONFIG.whatsappNumber) parts.push('হোয়াটসঅ্যাপ: ' + SHOP_CONFIG.whatsappNumber);
+      var footWaNum = normalizeWhatsAppNumber(SHOP_CONFIG.whatsappNumber);
+      if (footWaNum) parts.push('হোয়াটসঅ্যাপ: ' + footWaNum);
       if (SHOP_CONFIG.bkashNumber) parts.push('বিকাশ: ' + SHOP_CONFIG.bkashNumber);
       if (SHOP_CONFIG.nagadNumber) parts.push('নগদ: ' + SHOP_CONFIG.nagadNumber);
       foot.textContent = parts.join(' • ');
@@ -369,6 +385,10 @@ var Shop = (function () {
     // order never reached the shop and this page offered no resend.
     var wa = orderWhatsAppUrl(order);
     if (wa) html += '<p style="text-align:center;margin-top:14px"><a class="btn" href="' + esc(wa) + '" target="_blank" rel="noopener">হোয়াটসঅ্যাপে অর্ডার পাঠান</a></p>';
+    // R5 M2: a number that is set but unusable normalizes to '' —
+    // say so plainly instead of leaving the customer with no resend
+    // and no explanation.
+    else if (SHOP_CONFIG.whatsappNumber) html += '<p class="setup">দোকানের WhatsApp নম্বরটি সঠিক ফরম্যাটে বসানো হয়নি (8801XXXXXXXXX) — অর্ডারটি সংরক্ষিত হয়েছে, দোকানদার ফোনে যোগাযোগ করবেন।</p>';
     order.items.forEach(function (it) { html += '<div class="row"><span>' + esc(it.name) + ' × ' + it.qty + '</span><span>৳' + (it.price * it.qty) + '</span></div>'; });
     html += '<div class="row"><span>পণ্যের মোট</span><span>৳' + order.subtotal + '</span></div>';
     html += '<div class="row"><span>ডেলিভারি</span><span>৳' + order.delivery + '</span></div>';
@@ -396,6 +416,7 @@ var Shop = (function () {
     deliveryCharge: deliveryCharge,
     cartTotal: cartTotal,
     validateOrder: validateOrder,
+    normalizeWhatsAppNumber: normalizeWhatsAppNumber,
     makeOrderId: makeOrderId,
     buildOrder: buildOrder,
     buildWhatsAppMessage: buildWhatsAppMessage,
@@ -582,7 +603,6 @@ export const SHOP_CHECKOUT_HTML = SHOP_HEAD('অর্ডার করুন —
 <p class="err" id="formError"></p>
 <button class="btn" type="submit">অর্ডার সম্পন্ন করুন</button>
 </form>
-<p class="note" id="waNote" style="display:none">দোকানের WhatsApp নম্বর এখনো বসানো হয়নি — অর্ডারটি সংরক্ষিত হয়েছে, দোকানদার ফোনে যোগাযোগ করবেন।</p>
 </div>
 <script>
 document.addEventListener('DOMContentLoaded', function () { Shop.renderPaymentOptions();
@@ -614,9 +634,11 @@ function placeOrder(ev) {
   var url = Shop.orderWhatsAppUrl(order);
   if (url) {
     window.open(url, '_blank');
-  } else {
-    document.getElementById('waNote').style.display = '';
   }
+  // R5 L6: no "WhatsApp not set" note here — the old code showed
+  // the waNote and navigated away in the same task, so it was
+  // never visible. The note lives on order-success now (R4 L3),
+  // which is where the customer actually sees it.
   window.location.href = './order-success.html';
   return false;
 }

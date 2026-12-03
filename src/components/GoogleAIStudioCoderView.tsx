@@ -1087,7 +1087,12 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   // R4 M4: a partial restore (index written, sub-pages skipped) must
   // not toast full success either — it says only the index came back.
   const historyRestoreToast = (res: CheckpointRestoreResult | undefined): string => {
+    if (res && res.written && res.skippedFiles && res.skippedFiles.length > 0 && res.extraFiles && res.extraFiles.length > 0) return '⚠ শুধু index.html ফেরানো হয়েছে — অন্য পাতাগুলো আগের অবস্থায় আছে; চেকপয়েন্টের পরে যোগ করা ফাইল ডিস্কে রয়ে গেছে';
     if (res && res.written && res.skippedFiles && res.skippedFiles.length > 0) return '⚠ শুধু index.html ফেরানো হয়েছে — অন্য পাতাগুলো আগের অবস্থায় আছে';
+    // R5 L5: files added after the checkpoint stay on disk (and stay
+    // tracked) — the toast must say so instead of claiming a clean
+    // restore to exactly the checkpoint.
+    if (res && res.written && res.extraFiles && res.extraFiles.length > 0) return '⚠ চেকপয়েন্ট ফেরানো হয়েছে — চেকপয়েন্টের পরে যোগ করা ফাইল ডিস্কে রয়ে গেছে';
     if (res && res.written) return '✓ চেকপয়েন্ট ফেরানো হয়েছে';
     if (res && res.reason === 'no-html') return '⚠ চেকপয়েন্টে HTML নেই — ডিস্কে লেখা হয়নি';
     if (res && res.reason === 'no-session') return '⚠ চেকপয়েন্টে সেশন নেই — ডিস্কে লেখা হয়নি';
@@ -1122,8 +1127,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       const res = await onRestoreCheckpoint(cp);
       // R4 M4: a partial restore toasts honestly in English here, as
       // the full-success branch does (the history path uses
-      // historyRestoreToast, same rule, in Bengali).
-      setCheckpointToast(res && res.written ? (res.skippedFiles && res.skippedFiles.length > 0 ? '⚠ Only index.html was restored — other pages are unchanged' : '✓ Checkpoint restored') : historyRestoreToast(res));
+      // historyRestoreToast, same rule, in Bengali). R5 L5: same
+      // honesty for files added after the checkpoint.
+      setCheckpointToast(res && res.written ? (res.skippedFiles && res.skippedFiles.length > 0 && res.extraFiles && res.extraFiles.length > 0 ? '⚠ Only index.html was restored — other pages are unchanged, and files added after the checkpoint are still on disk' : res.skippedFiles && res.skippedFiles.length > 0 ? '⚠ Only index.html was restored — other pages are unchanged' : res.extraFiles && res.extraFiles.length > 0 ? '⚠ Checkpoint restored — files added after the checkpoint are still on disk' : '✓ Checkpoint restored') : historyRestoreToast(res));
       setTimeout(() => { setCheckpointToast(null); }, 3000);
     } catch {
       setCheckpointToast("⚠ Checkpoint could not be restored (storage unavailable)");

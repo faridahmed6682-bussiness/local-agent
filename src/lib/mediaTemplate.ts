@@ -104,6 +104,10 @@ var visibleIndices = PHOTOS.map(function (p, i) { return i; });
 
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
 
+// R5 L9: the count line is Bengali UI — render it in Bengali digits
+// like the business/shop templates do (bnDigits), not Western ones.
+function bnDigits(n){return String(n).replace(/\\d/g,function(d){return '০১২৩৪৫৬৭৮৯'[Number(d)];});}
+
 function applyTheme(theme){
   document.documentElement.setAttribute('data-theme', theme);
   try { localStorage.setItem(THEME_KEY, theme); } catch (e) {}
@@ -146,7 +150,7 @@ function renderGrid(){
     });
   }
   var count = document.getElementById('photo-count');
-  if (count) count.textContent = list.length + 'টি ছবি';
+  if (count) count.textContent = bnDigits(list.length) + 'টি ছবি';
 }
 
 function showPhoto(i){
@@ -320,6 +324,12 @@ const GALLERY_FOOTER = `<footer class="footer"><div class="wrap">মেহেদ
 </body>
 </html>`;
 
+// R5 L9: Bengali digits for the static count line (same conversion
+// as GALLERY_JS bnDigits above, at TS level for the static HTML).
+const BN_DIGITS = '০১২৩৪৫৬৭৮৯';
+const toBnDigits = (n: number | string): string =>
+  String(n).replace(/\d/g, (d) => BN_DIGITS[Number(d)]);
+
 /** Static <figure> for one photo (used on the home page + the
  * no-JS fallback in gallery.html — the grid itself is JS-rendered). */
 function staticFigure(p: GalleryPhoto, eager: boolean): string {
@@ -345,7 +355,7 @@ export const GALLERY_PAGE_HTML = GALLERY_HEAD('গ্যালারি — ম�
 <button type="button" data-filter="সমুদ্র" aria-pressed="false">সমুদ্র</button>
 <button type="button" data-filter="প্রকৃতি" aria-pressed="false">প্রকৃতি</button>
 </div>
-<p class="count" id="photo-count" aria-live="polite">${String(GALLERY_PHOTOS.length)}টি ছবি</p>
+<p class="count" id="photo-count" aria-live="polite">${toBnDigits(GALLERY_PHOTOS.length)}টি ছবি</p>
 <div class="grid" id="gallery-grid"></div>
 <noscript><div class="grid">
 ${GALLERY_PHOTOS.map((p) => staticFigure(p, false)).join('\n')}

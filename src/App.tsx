@@ -77,7 +77,9 @@ import {
   extractHtmlFromChatMessages,
   Checkpoint,
   CheckpointRestoreResult,
-  checkpointSubPages
+  checkpointSubPages,
+  checkpointFileName,
+  checkpointExtraFiles
 } from './lib/db';
 
 const STARTER_PROMPTS = [
@@ -1382,7 +1384,22 @@ export default function App() {
     const cpMessages = toChatMessages(cp.messages);
     setMessages(cpMessages);
     setCurrentSessionHtml(cp.currentSessionHtml || null);
-    setModifiedFiles(cp.modifiedFiles);
+    // R5 L5: files added AFTER the checkpoint are in the live file
+    // list but in neither the snapshot nor the checkpoint's list —
+    // the old code replaced modifiedFiles with the checkpoint's and
+    // dropped them from tracking entirely (while leaving them on
+    // disk). Keep them tracked and report them; never delete them —
+    // they may be the user's new work. The live list is the union
+    // of the state and the ref (the ref is the during-turn mirror).
+    const liveFiles = Array.from(new Set([...modifiedFiles, ...modifiedFilesRef.current]));
+    const extraFiles = checkpointExtraFiles(liveFiles, cp);
+    const mergedModifiedFiles = [...cp.modifiedFiles];
+    for (const extra of extraFiles) {
+      const entry = liveFiles.find((e) => checkpointFileName(e) === extra);
+      if (entry && !mergedModifiedFiles.includes(entry)) mergedModifiedFiles.push(entry);
+    }
+    setModifiedFiles(mergedModifiedFiles);
+    modifiedFilesRef.current = mergedModifiedFiles;
     setActionSteps(cp.actionSteps);
     setPreviewKey((k) => k + 1);
     if (cp.id) {
@@ -1436,7 +1453,7 @@ export default function App() {
         }
       }
       const skippedFiles = checkpointSubPages(cp.modifiedFiles).filter((n) => !restoredFiles.includes(n));
-      return { written: true, restoredFiles, skippedFiles };
+      return { written: true, restoredFiles, skippedFiles, extraFiles };
     } catch {
       return { written: false, reason: 'write-failed' };
     }

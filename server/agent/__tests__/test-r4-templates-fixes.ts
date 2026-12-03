@@ -319,7 +319,7 @@ await check('M3: lightbox navigates the filtered set, not all photos', () => {
   const forestBtn = dom.filterButtons.find((b) => b.getAttribute('data-filter') === 'বন');
   assert.ok(forestBtn, 'forest filter button exists');
   forestBtn.click();
-  assert.equal(dom.mustEl('photo-count').textContent, '1টি ছবি', 'forest filter shows 1 photo');
+  assert.equal(dom.mustEl('photo-count').textContent, '১টি ছবি'  /* R5 L9: Bengali digits */, 'forest filter shows 1 photo');
   const thumbs = dom.mustEl('gallery-grid').querySelectorAll('.thumb');
   assert.equal(thumbs.length, 1, 'grid has 1 thumbnail after filtering');
   thumbs[0].click();
