@@ -7,6 +7,12 @@
 // The rule: tester and reviewer stay cheap always; the coder escalates
 // to the OpenRouter :free model ONLY if verify fails twice:
 //   cheap -> cheap retry with the failing-test output only -> OpenRouter :free.
+//   Beyond that: give up and report honestly — reached in the post-loop
+//   final check, not the repair hooks (R2 N4): the hooks are guarded by
+//   the repair cap (MAX_REPAIR_ROUNDS = 2), so verifyFailures never
+//   exceeds 2 in-loop; the final check observes the 3rd consecutive
+//   failure after the budget is spent and enforces the give-up by
+//   dispatching no further repair. See finalCheckGiveUpDecision.
 // (R1 C1: the escalation target is the OpenRouter :free model, NEVER
 // Hydrogen — 2026-12-02, user: "ওপেনরাউটার করে দাও হাইড্রোজেন বাদ দিয়ে".
 // The module's original "escalate to Hydrogen" step was retargeted, not
@@ -59,7 +65,8 @@ export interface EscalationDecision {
  * The escalation decision for a verify failure count (consecutive verify
  * failures this turn). 1st failure: cheap retry. 2nd failure: escalate
  * the coder to the OpenRouter :free model. Beyond that: give up and
- * report honestly.
+ * report honestly — see finalCheckGiveUpDecision for where that step is
+ * reached and enforced (R2 N4).
  */
 export function escalationDecision(verifyFailures: number): EscalationDecision {
   if (verifyFailures <= 1) {
@@ -81,6 +88,27 @@ export function escalationDecision(verifyFailures: number): EscalationDecision {
     coderChain: 'openrouter',
     reason: 'verify failed more than twice — no further repair rounds; report honestly',
   };
+}
+
+/**
+ * The decision for a verify failure observed by the post-loop FINAL
+ * check (R2 N4) — the give-up step's only reachable observation point.
+ * In-loop, every applyVerifyEscalation call is followed by a repair
+ * dispatch and guarded by `repairRounds < MAX_REPAIR_ROUNDS` (= 2), so
+ * verifyFailures can never exceed 2 there and the 'give-up' step is
+ * unreachable from the repair hooks. After the budget is spent the
+ * loops stop dispatching repairs and verify once more in the final
+ * check: a failure there is the 3rd consecutive one, and the decision
+ * is 'give-up' — enforced by the final check itself, which dispatches
+ * no further repair and reports honestly instead. Returns the give-up
+ * decision only when this failure IS the 3rd (verifyFailures === 2);
+ * otherwise null — a 'cheap-retry' / 'escalate-openrouter' decision
+ * from the final check would be a lie, since no repair round follows
+ * it, so it is never logged or acted on.
+ */
+export function finalCheckGiveUpDecision(verifyFailures: number): EscalationDecision | null {
+  const decision = escalationDecision(verifyFailures + 1);
+  return decision.step === 'give-up' ? decision : null;
 }
 
 /**

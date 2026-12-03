@@ -230,6 +230,38 @@ export function planSliceForPart(planText: string): PlanSlice {
   return { architecture };
 }
 
+export interface PersistedPlanText {
+  planMd: string;
+  tasksMd: string;
+}
+
+/**
+ * Read the persisted PLAN.md + tasks.md back from the session dir
+ * (R2 N5: R1 M2 persisted them, but nothing read them — the reviewer
+ * re-read code instead of the plan, and the tasks.md checklist was
+ * never checked off against anything). Returns null when there is no
+ * session or neither file exists; a missing half reads as '' — a plan
+ * written by an older turn may have only PLAN.md. Never throws: a
+ * missing/unreadable plan must never fail the reviewer brief.
+ */
+export async function readPersistedPlan(
+  sessionId: string | undefined | null,
+): Promise<PersistedPlanText | null> {
+  const safe = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (!safe) return null;
+  try {
+    const dir = path.resolve(process.cwd(), 'projects', safe);
+    const [planMd, tasksMd] = await Promise.all([
+      fs.readFile(path.join(dir, 'PLAN.md'), 'utf-8').catch(() => ''),
+      fs.readFile(path.join(dir, 'tasks.md'), 'utf-8').catch(() => ''),
+    ]);
+    if (!planMd && !tasksMd) return null;
+    return { planMd, tasksMd };
+  } catch {
+    return null;
+  }
+}
+
 export interface PersistedPlan {
   planPath: string;
   tasksPath: string;
