@@ -137,10 +137,7 @@ check('S05 M1: fallback chat input can shrink (min-w-0)', () => {
 
 // --- S05 M2: VoiceCall call bar fits 360px ---
 check('S05 M2: VoiceCall call bar + error bubble are viewport-capped', () => {
-  assert.ok(
-    VOICE.includes('w-[min(22rem,calc(100vw-16px))]') || VOICE.includes('w-[min(18rem,calc(100vw-32px))]'),
-    'call bar width is viewport-capped',
-  );
+  assertPresent(VOICE, 'w-[min(18rem,calc(100vw-32px))]', 'call bar width');
   assertPresent(VOICE, 'w-[min(14rem,calc(100vw-32px))]', 'error bubble width');
   assertAbsent(VOICE, 'w-72 z-50', 'fixed w-72 call bar must be gone');
 });

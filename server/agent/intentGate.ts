@@ -217,7 +217,7 @@ function historyEndsWithQuestion(h: HistoryTurn[]): boolean {
 const CURRENT_TIME_EN_RE =
   /\b(today|now|latest|current|tonight|tomorrow|yesterday|live|update|updates|updated|this week|this month)\b/i;
 const CURRENT_TIME_BN = new Set([
-  'আজ', 'আজকের', 'এখন', 'এখনকার', 'সর্বশেষ', 'বর্তমান', 'আগামীকাল', 'আগামীকালের', 'গতকাল', 'গতকালের', 'লাইভ', 'আপডেট',
+  'আজ', 'আজকের', 'এখন', 'এখনকার', 'সর্বশেষ', 'বর্তমান', 'আগামীকাল', 'গতকাল', 'লাইভ', 'আপডেট',
 ]);
 const CURRENT_TOPIC_EN_RE =
   /\b(breaking|news|weather|price|prices|score|scores|result|results|stock|stocks)\b/i;

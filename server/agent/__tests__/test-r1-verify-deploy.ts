@@ -248,19 +248,13 @@ async function driveGeminiLoop(reviewText: string): Promise<{ chatRounds: number
   const origFetch = globalThis.fetch;
   (globalThis as { fetch: typeof fetch }).fetch = ((url: string | URL) => {
     const u = new URL(String(url));
-    if (u.pathname === '/icon.svg' || u.pathname.endsWith('/icon.svg') || u.pathname.endsWith('.svg')) {
+    if (u.pathname === '/icon.svg') {
       return Promise.resolve(new Response('<svg xmlns="http://www.w3.org/2000/svg"></svg>', { status: 200, headers: { 'content-type': 'image/svg+xml' } }));
     }
     const rel = u.pathname.replace(new RegExp(`^/projects/${GEMINI_SESSION}/`), '');
     const file = path.join(sessionDir, rel);
     if (rel !== u.pathname && fs.existsSync(file) && fs.statSync(file).isFile()) {
-      const ct = file.endsWith('.svg') ? 'image/svg+xml'
-        : file.endsWith('.webmanifest') ? 'application/manifest+json'
-        : file.endsWith('.json') ? 'application/json'
-        : file.endsWith('.js') ? 'application/javascript'
-        : file.endsWith('.css') ? 'text/css'
-        : 'text/html';
-      return Promise.resolve(new Response(fs.readFileSync(file), { status: 200, headers: { 'content-type': ct } }));
+      return Promise.resolve(new Response(fs.readFileSync(file), { status: 200, headers: { 'content-type': 'text/html' } }));
     }
     return Promise.resolve(new Response('Not found', { status: 404 }));
   }) as typeof fetch;
