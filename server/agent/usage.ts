@@ -77,6 +77,13 @@ function finiteNum(v: unknown): number {
   return Number.isFinite(n) ? n : 0;
 }
 
+/** R5 L2: counts and token totals must never go negative — a negative
+ * persisted count sums straight into the totals (a legacy total of −4
+ * was observed from one −5 row). Clamp to 0 after the finite coercion. */
+function nonNegNum(v: unknown): number {
+  return Math.max(0, finiteNum(v));
+}
+
 function zeroByAgent(): Record<AgentName, { requests: number; tokens: number }> {
   const out = {} as Record<AgentName, { requests: number; tokens: number }>;
   for (const a of AGENT_NAMES) out[a] = { requests: 0, tokens: 0 };
@@ -103,31 +110,49 @@ function zeroByAgentCached(): Record<AgentName, number> {
  * via `finiteNum`. A present-but-empty `byAgent: {}` therefore reads
  * as all-zero aggregates (the step fallback does NOT run for it —
  * that matches the writer, which always writes full aggregates), and
- * a non-object aggregate is dropped so the step fallback runs instead. */
+ * a non-object aggregate is dropped so the step fallback runs instead.
+ * R5 L2: the identity fields are repaired too — a non-string or empty
+ * `owner` matches NO caller key (ownerMatches only matches exact
+ * equality or the 'legacy' rule), so the row is invisible to every
+ * owner while still occupying a cap slot; a numeric `sessionId`
+ * survives to the API and crashes the Dashboard render
+ * (`(t.sessionId ?? '').slice(0, 20)`). Non-string / empty owners
+ * become 'legacy' (rows written before stamping have no owner and
+ * count as legacy-owned), non-string session ids are stringified, and
+ * negative counts/tokens are clamped to 0 via `nonNegNum`. */
 function normalisePersistedRow(raw: unknown): PersistedTurnUsage | null {
   if (typeof raw !== 'object' || raw === null) return null;
   const t = raw as PersistedTurnUsage;
   if (!Array.isArray(t.steps)) return null;
-  t.requests = finiteNum(t.requests);
-  t.promptTokens = finiteNum(t.promptTokens);
-  t.completionTokens = finiteNum(t.completionTokens);
+  // R5 L2: validate the identity fields (see the doc comment above).
+  const rawOwner: unknown = (raw as Record<string, unknown>).owner;
+  t.owner = typeof rawOwner === 'string' && rawOwner.trim() !== '' ? rawOwner : 'legacy';
+  const rawSessionId: unknown = (raw as Record<string, unknown>).sessionId;
+  t.sessionId = typeof rawSessionId === 'string'
+    ? rawSessionId
+    : typeof rawSessionId === 'number' || typeof rawSessionId === 'boolean'
+      ? String(rawSessionId)
+      : '';
+  t.requests = nonNegNum(t.requests);
+  t.promptTokens = nonNegNum(t.promptTokens);
+  t.completionTokens = nonNegNum(t.completionTokens);
   // A missing / non-numeric total is recomputed from the (repaired)
   // prompt+completion split instead of defaulting to 0.
   const origTotal = (raw as Record<string, unknown>).totalTokens;
   t.totalTokens = origTotal !== null && origTotal !== undefined && Number.isFinite(Number(origTotal))
-    ? finiteNum(origTotal)
+    ? nonNegNum(origTotal)
     : t.promptTokens + t.completionTokens;
-  t.cachedTokens = finiteNum(t.cachedTokens);
-  t.toolCalls = finiteNum(t.toolCalls);
+  t.cachedTokens = nonNegNum(t.cachedTokens);
+  t.toolCalls = nonNegNum(t.toolCalls);
   const steps: unknown[] = [];
   for (const s of t.steps as unknown[]) {
     if (typeof s !== 'object' || s === null) continue;
     const step = s as PersistedTurnUsage['steps'][number];
     step.agent = knownAgent(typeof step.agent === 'string' ? step.agent : '');
-    step.requests = finiteNum(step.requests);
-    step.promptTokens = finiteNum(step.promptTokens);
-    step.completionTokens = finiteNum(step.completionTokens);
-    step.cachedTokens = finiteNum(step.cachedTokens);
+    step.requests = nonNegNum(step.requests);
+    step.promptTokens = nonNegNum(step.promptTokens);
+    step.completionTokens = nonNegNum(step.completionTokens);
+    step.cachedTokens = nonNegNum(step.cachedTokens);
     steps.push(step);
   }
   t.steps = steps as PersistedTurnUsage['steps'];
@@ -143,8 +168,8 @@ function normalisePersistedRow(raw: unknown): PersistedTurnUsage | null {
         const entry = (t.byAgent as Record<string, unknown>)[a];
         if (typeof entry === 'object' && entry !== null) {
           repaired[a] = {
-            requests: finiteNum((entry as Record<string, unknown>).requests),
-            tokens: finiteNum((entry as Record<string, unknown>).tokens),
+            requests: nonNegNum((entry as Record<string, unknown>).requests),
+            tokens: nonNegNum((entry as Record<string, unknown>).tokens),
           };
         }
       }
@@ -161,8 +186,8 @@ function normalisePersistedRow(raw: unknown): PersistedTurnUsage | null {
         const entry = (t.byAgentPc as Record<string, unknown>)[a];
         if (typeof entry === 'object' && entry !== null) {
           repaired[a] = {
-            promptTokens: finiteNum((entry as Record<string, unknown>).promptTokens),
-            completionTokens: finiteNum((entry as Record<string, unknown>).completionTokens),
+            promptTokens: nonNegNum((entry as Record<string, unknown>).promptTokens),
+            completionTokens: nonNegNum((entry as Record<string, unknown>).completionTokens),
           };
         }
       }
@@ -176,7 +201,7 @@ function normalisePersistedRow(raw: unknown): PersistedTurnUsage | null {
     } else {
       const repaired = zeroByAgentCached();
       for (const a of AGENT_NAMES) {
-        repaired[a] = finiteNum((t.byAgentCached as Record<string, unknown>)[a]);
+        repaired[a] = nonNegNum((t.byAgentCached as Record<string, unknown>)[a]);
       }
       t.byAgentCached = repaired;
     }
@@ -616,6 +641,19 @@ async function loadPersistedTurns(): Promise<void> {
   await persistedLoadPromise;
 }
 
+/** R5 L1: preserve a malformed `agent-usage.json` before starting
+ * empty — the corrupt-JSON and non-array paths share this, so a
+ * hand-edited file is never silently destroyed by the next persist
+ * (the non-array branch used to only log and start empty, and the
+ * next `persistTurnUsage` overwrote the whole history with no backup).
+ * Returns the backup path. Best effort: a failed rename still logs,
+ * and the load starts empty either way. */
+async function preserveCorruptUsageFile(): Promise<string> {
+  const backup = `${AGENT_USAGE_FILE}.corrupt-${String(Date.now())}`;
+  await fs.rename(AGENT_USAGE_FILE, backup).catch((e: unknown) => { console.error('[agent-usage] Could not preserve corrupt agent-usage.json as ' + backup + ':', e); });
+  return backup;
+}
+
 async function doLoadPersistedTurns(): Promise<void> {
   try {
     const raw = await fs.readFile(AGENT_USAGE_FILE, 'utf-8');
@@ -623,15 +661,15 @@ async function doLoadPersistedTurns(): Promise<void> {
     try {
       parsed = JSON.parse(raw);
     } catch (parseErr) {
-      const backup = `${AGENT_USAGE_FILE}.corrupt-${String(Date.now())}`;
-      await fs.rename(AGENT_USAGE_FILE, backup).catch((e: unknown) => { console.error('[agent-usage] Could not preserve corrupt agent-usage.json as ' + backup + ':', e); });
+      const backup = await preserveCorruptUsageFile();
       console.error(`[agent-usage] agent-usage.json is corrupt JSON — preserved as ${backup}, starting empty:`, parseErr);
       persistedTurns = [];
       persistedLoaded = true;
       return;
     }
     if (!Array.isArray(parsed)) {
-      console.error('[agent-usage] agent-usage.json is not an array — starting empty.');
+      const backup = await preserveCorruptUsageFile();
+      console.error(`[agent-usage] agent-usage.json is not an array — preserved as ${backup}, starting empty.`);
       persistedTurns = [];
     } else {
       // Disk data is untrusted: validate each row's shape instead of
@@ -674,6 +712,17 @@ let saveQueue: Promise<void> = Promise.resolve();
 export async function flushPersistedUsage(): Promise<void> {
   await loadPersistedTurns();
   await saveQueue;
+}
+
+/** Test-only: drop the loaded persisted ledger so the next summary
+ * call re-reads `data/agent-usage.json` from disk (lets one suite
+ * load two different crafted files in sequence). Production never
+ * calls this — callers must flush first so no enqueued save is still
+ * running when the state is dropped. */
+export function resetPersistedUsageForTests(): void {
+  persistedTurns = [];
+  persistedLoaded = false;
+  persistedLoadPromise = null;
 }
 
 async function savePersistedTurns(): Promise<void> {
