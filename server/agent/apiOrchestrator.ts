@@ -382,7 +382,11 @@ const MAX_LOGS = 200;
 // sanitizeTestKeyError below (the test-key path already knew errors
 // carry key material); scrubbing here, at the single store, covers
 // every call site — message and details alike.
-const KEY_MATERIAL_RE = /AIza[0-9A-Za-z_-]{10,}|sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|xox[baprs]-[A-Za-z0-9-]{8,}|Bearer\s+\S+/gi;
+// R3 M2: also Groq `gsk_` keys (a first-class provider here) and
+// fine-grained GitHub PATs (`github_pat_<22>_<59>`, the current GitHub
+// default) — the R2 regex covered only classic `ghp_` PATs. `sk-`
+// already covers `sk-or-v1-` / `sk-ant-` shapes.
+const KEY_MATERIAL_RE = /AIza[0-9A-Za-z_-]{10,}|sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{20,}|gsk_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{8,}|Bearer\s+\S+/gi;
 
 /** Replace key-shaped values in free text with a placeholder. */
 export function scrubKeyMaterial(text: string): string {
@@ -1600,7 +1604,10 @@ export function sanitizeTestKeyError(raw: string, provider: string, status?: num
   const msg = (raw || '').trim();
   if (!msg) return TEST_KEY_GENERIC_MESSAGE;
   // Key-like material must never round-trip, even inside a provider error.
-  if (/AIza[0-9A-Za-z_-]{10,}|sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|xox[baprs]-[A-Za-z0-9-]{8,}|Bearer\s+\S+/i.test(msg)) {
+  // R3 M2: share the single KEY_MATERIAL_RE above (fresh RegExp — the
+  // shared one is global, so .test() on it would be stateful) so the
+  // test-key path cannot drift from the system-log scrubber again.
+  if (new RegExp(KEY_MATERIAL_RE.source, 'i').test(msg)) {
     return TEST_KEY_GENERIC_MESSAGE;
   }
   if (/API key not valid|API_KEY_INVALID|invalid (api )?key|incorrect api key|authentication failed|unauthorized|\b401\b/i.test(msg)) {

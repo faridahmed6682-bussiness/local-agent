@@ -504,14 +504,22 @@ export interface GitHubDisconnectResult {
  *   of a bare success the UI would render as "disconnected" while the
  *   next status check reports connected again. The env fallback is
  *   legacy-only, so a paired caller never gets this message.
+ * - Coexistence (R3 M1): a stored token AND the env var can both be
+ *   set. Deleting the stored token must not report a bare (or
+ *   PAT-only) success while the env token keeps the connection live —
+ *   the connection is re-read AFTER the delete, and when it is still
+ *   connected via source 'env' the result carries
+ *   ENV_DISCONNECT_MESSAGE (combined with PAT_DISCONNECT_MESSAGE
+ *   when the deleted token was a PAT). The at-entry snapshot cannot
+ *   decide this: it describes the stored token, not what survives it.
  * - A failed stored-token delete is reported, not claimed (the R4-F3
  *   rule the route already applied to the delete step).
  */
 export async function disconnectGitHubToken(pairingId?: string | null): Promise<GitHubDisconnectResult> {
   const conn = await getGitHubConnection(pairingId ?? null);
-  // R2 L3-R: whether a stored token existed BEFORE the delete decides
-  // the env case — an env-source connection has no stored token, so a
-  // post-delete read cannot tell it apart from "never connected".
+  // The stored token at entry is needed only for the OAuth revoke
+  // below. The env case is decided by the POST-delete re-read (R3 M1),
+  // not by this snapshot.
   const storedAtEntry = await readStoredGitHubToken(pairingId ?? null);
   if (conn.connected && conn.source === 'oauth') {
     const stored = storedAtEntry;
@@ -526,11 +534,20 @@ export async function disconnectGitHubToken(pairingId?: string | null): Promise<
   if (!deleted) {
     return { success: false, error: 'Could not delete the stored GitHub token — the cloud store was unreachable and the token is still stored. Try disconnecting again.' };
   }
+  // R3 M1: re-read the connection AFTER the delete instead of trusting
+  // the at-entry snapshot — a stored token and GITHUB_TOKEN can
+  // coexist, and only the post-delete read knows what is still live.
+  const after = await getGitHubConnection(pairingId ?? null);
+  const envStillLive = after.connected && after.source === 'env';
+  const messages: string[] = [];
   if (conn.connected && conn.source === 'pat') {
-    return { success: true, message: PAT_DISCONNECT_MESSAGE };
+    messages.push(PAT_DISCONNECT_MESSAGE);
   }
-  if (!storedAtEntry && normalizePairingId(pairingId ?? null) === null && (process.env.GITHUB_TOKEN || '').trim()) {
-    return { success: true, message: ENV_DISCONNECT_MESSAGE };
+  if (envStillLive) {
+    messages.push(ENV_DISCONNECT_MESSAGE);
+  }
+  if (messages.length > 0) {
+    return { success: true, message: messages.join(' ') };
   }
   return { success: true };
 }
