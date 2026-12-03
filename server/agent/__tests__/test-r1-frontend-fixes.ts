@@ -14,7 +14,9 @@
 //        no bare Gemini-API id, so it stays out of the Gemini picker).
 //   F5 — model-picker button truncates with short labels below sm, and
 //        the dropdown panel fits a 360px viewport (200px wide below sm,
-//        right edge ≈212 → left edge ≈12, inside the viewport).
+//        row-anchored left-0 below sm so it spans 28..228; R2 N2). The
+//        coder-engine picker sits above the textarea, NOT in the input
+//        row (R2 N1 — its ~110px button pushed Send off-screen).
 //   F6 — AgentPanel surfaces /api/chat-memory/status + the current
 //        chat's stored memory; App passes the session id at both mounts.
 //        No per-chat clear action: the server exposes no clear endpoint.
@@ -133,18 +135,46 @@ await check('F5: dropdown panel fits 360px (200px wide below sm, capped like the
     'model dropdown panel is not 200px below sm / 240px at sm+ with the viewport cap',
   );
   assert.ok(!src.includes('min-w-[240px]'), 'old min-w-[240px] panel still present');
-  // Arithmetic: panel right edge ≈212 (card right 344 − p-3 12 − send 32
-  // − gap 8 − phone 32 − gap 8 − mic 32 − gap 8); 200px wide → left edge
-  // ≈12, inside the viewport. The old 240px panel started at x≈−28.
-  const panelRightEdge = 212;
+  // R2 N2: the panel anchors to the input ROW (relative), left-0 below
+  // sm — not to the model button. The row's left edge at 360px is 16
+  // (px-4) + 12 (p-3) = 28, so the 200px panel spans 28..228, inside
+  // the viewport whatever sits in the row. The old right-anchored
+  // geometry (button right edge ≈184 once the coder button joined the
+  // row) spanned −16..184 and clipped the left edge.
+  assert.ok(
+    src.includes('flex items-center justify-between pt-1 relative'),
+    'input row is not relative (model panel anchor)',
+  );
+  assert.ok(
+    src.includes('absolute bottom-full mb-2 left-0 sm:left-auto sm:right-0'),
+    'model panel is not row-anchored left-0 below sm',
+  );
+  const rowLeftPx = 16 + 12;
   const panelWidthNarrow = 200;
-  assert.ok(panelRightEdge - panelWidthNarrow >= 0, 'panel still clips the left viewport edge at 360px');
-  // Button budget: 304px card − ~72px left group − 120px mic/phone/send
-  // = ~112px; longest short label "Hydrogen" (8 chars ≈ 56px) + px-3 24
-  // + chevron 14 + gap 6 ≈ 100px, inside budget.
-  const buttonBudget = 112;
+  assert.ok(rowLeftPx + panelWidthNarrow <= 360, 'panel still clips the left viewport edge at 360px');
+  assert.ok(184 - panelWidthNarrow < 0, 'negative control: old right-anchored panel (184-200) must clip left');
+  // Button budget, re-derived R2 N1: 304px card − 96px left group
+  // (PlusCircle 32 + Persona 26 + Multi-Agent 26 + 2x6 gaps, px-1.5
+  // below sm) − 120px mic/phone/send (96 + 3x8 gaps) = 88px. Longest
+  // short label "3.8 Flash" (9 chars ≈ 54px at 6px/char) + px-1.5 12
+  // + chevron 14 + gap 6 = 86px, inside budget; at 7px/char it
+  // truncates by a hair via min-w-0 instead of pushing Send out.
+  const buttonBudget = 304 - 96 - 120;
+  assert.strictEqual(buttonBudget, 88);
   const longestShort = Math.max(...['Default', '3.5 Lite', '3.8 Flash', '3.6 Flash', '3.1 Lite', 'Hydrogen'].map((s) => s.length));
-  assert.ok(longestShort * 7 + 24 + 14 + 6 <= buttonBudget, 'longest short label exceeds the 360px button budget');
+  assert.strictEqual(longestShort, 9);
+  assert.ok(longestShort * 6 + 12 + 14 + 6 <= buttonBudget, 'longest short label exceeds the 360px button budget');
+});
+
+await check('F5 (R2 N1): coder-engine picker is out of the input row', () => {
+  const src = readSrc('src/components/GoogleAIStudioCoderView.tsx');
+  const toggle = src.indexOf('setShowCoderEngineDropdown(!showCoderEngineDropdown)');
+  const textarea = src.indexOf('ref={chatInputRef}');
+  const row = src.indexOf('flex items-center justify-between pt-1 relative');
+  assert.ok(toggle >= 0 && textarea >= 0 && row >= 0, 'coder toggle / textarea / input row not found');
+  assert.ok(toggle < textarea && textarea < row, 'coder-engine picker must sit above the textarea, not in the input row');
+  const rowSlice = src.slice(row, src.indexOf('{showModelDropdown && ('));
+  assert.ok(!rowSlice.includes('Coder: '), 'coder-engine label still in the input row');
 });
 
 // ---------------------------------------------------------------------------
