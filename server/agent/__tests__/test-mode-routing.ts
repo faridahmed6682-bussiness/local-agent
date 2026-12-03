@@ -94,6 +94,10 @@ check('search mode -> chat even for a build request', () => {
 check('image mode -> chat', () => {
   assert.strictEqual(modeTurnTask('image', 'a cat sitting on a roof'), 'chat');
 });
+check('repo mode -> coding always (even for short question)', () => {
+  assert.strictEqual(modeTurnTask('repo', 'explain package.json'), 'coding');
+  assert.strictEqual(modeTurnTask('repo', 'fix broken build'), 'coding');
+});
 check('unknown mode falls back to text classification', () => {
   assert.strictEqual(modeTurnTask('bogus', 'build a website'), 'coding');
   assert.strictEqual(modeTurnTask('bogus', 'hello'), 'chat');

@@ -41,19 +41,47 @@ export const CODING_SKILLS_REGISTRY: SkillDefinition[] = [
   {
     name: 'github-import-migration',
     category: 'migration',
-    description: 'Execute-First migration protocol for cloning and booting GitHub repositories in Node.js 22 / Vite / Express on port 3000.',
-    triggers: ['github', 'clone', 'repo', 'import', 'migrate', 'repository'],
-    instructions: `# GitHub Import & Migration Skill
-1. Triage & Clone:
-   - Clone target repo using run_command ('git clone <url> <dir>') and inspect package.json + directory tree via view_file / list_dir.
-2. Package Manager Normalization:
-   - Remove bun.lock, yarn.lock, pnpm-lock.yaml; convert resolutions -> overrides; remove packageManager / preinstall scripts.
-   - Install dependencies using install_applet_package or install_applet_dependencies (npm only).
-3. Runtime & Port 3000 Constraints:
-   - Ensure dev server binds to host '0.0.0.0' and port 3000.
-   - Replace incompatible native addons (bcrypt -> bcryptjs, node-sass -> sass) and mock external DBs if offline.
-4. Verification Loop:
-   - Run compile_applet and lint_applet together, fix any missing imports or type errors, then call restart_dev_server.`
+    description: 'Execute-First migration protocol for cloning, migrating, repairing, and booting GitHub repositories in Node.js / Vite / Express / Termux on port 3000.',
+    triggers: ['github', 'clone', 'repo', 'import', 'migrate', 'repository', 'রিপো'],
+    instructions: `# GitHub Import & Migration Skill (AI Studio + Termux Execute-First)
+
+## Core Philosophy
+- Attempt the simplest possible refactoring to make the existing repository boot and build cleanly on port 3000 (host \`0.0.0.0\`) without changing its design or stripping features unnecessarily.
+- Do NOT restyle the app or rewrite working features from scratch unless the runtime is fundamentally unsupported (e.g. Flutter, iOS-only, C++/Qt).
+- Iterate \`run_build\` / \`compile_applet\` / \`run_tests\` -> fix errors -> re-run until green.
+
+## Phase 1: Full Import & Project Triage
+1. **Clone full repo**: Call \`github_import\` (uses shallow \`git clone --depth 1\` so \`src/\`, configs, and all source directories land cleanly). Inspect structure with \`analyze_project\`, \`list_dir\`, and \`view_file\`.
+2. **Classify project**:
+   - **Web / Node.js / TS / Vite / Next / Express / React**: Normalize and boot in place.
+   - **Deno / Bun** (\`deno.json\`, \`bunfig.toml\`, \`Bun.serve\`, \`Deno.serve\`): Remove \`deno.json\`/\`bunfig.toml\`/\`bun.lock*\`; convert \`Deno.serve\`/\`Bun.serve\` to Express on \`0.0.0.0:3000\`, \`Bun.password\` -> \`bcryptjs\`, \`Bun.env\`/\`Deno.env\` -> \`process.env\`.
+   - **Monorepo** (\`pnpm-workspace.yaml\`, \`workspaces\`, \`turbo.json\`): Keep workspace structure, delete \`pnpm-workspace.yaml\`, map \`workspace:*\` -> \`*\`, wire root \`dev\`/\`build\` script to the main web app.
+   - **Cross-platform / Exotic** (Flutter, React Native/Expo without web, Python/Go/Rust): Either migrate core routes/UI cleanly to Vite + React + Express or explain unsupported native parts honestly.
+
+## Phase 2: Package Manager & Termux / Native Normalization
+1. **npm only**: Delete \`yarn.lock\`, \`pnpm-lock.yaml\`, \`bun.lockb\`, \`bun.lock\`, \`.yarnrc*\`; remove \`packageManager\` and \`preinstall: only-allow\` from \`package.json\`; convert \`resolutions\` -> \`overrides\`; rewrite \`yarn\`/\`pnpm\`/\`bun\` scripts to \`npm run\` / \`npx\`.
+2. **Termux & Ephemeral Container Compatibility**:
+   - Swap native C++ addons that fail \`node-gyp\` on Termux/ARM64/Node 22:
+     - \`bcrypt\` -> \`bcryptjs\`
+     - \`node-sass\` -> \`sass\`
+     - \`argon2\` -> \`@node-rs/argon2\` or \`bcryptjs\`
+     - \`sqlite3\` / \`better-sqlite3\` -> if native build fails or offline, swap with in-memory or Node built-in \`node:sqlite\` / stub fallback.
+     - \`puppeteer\` / \`canvas\` -> strip/guard if unavailable on Termux without system Chromium.
+3. **Install dependencies**: Run \`install_applet_dependencies\` (falls back to \`--legacy-peer-deps\` automatically).
+
+## Phase 3: Offline DB Mocks, Platform SDKs & Port 3000 Binding
+1. **External DBs / Queues**: Never hang on offline \`pg\`, \`mysql2\`, \`mongoose\`, \`redis\`, \`drizzle-orm\`, \`prisma\`. Wrap connections in fast-failing try/catch + in-memory \`Map\`/array fallback and graceful Express error middleware.
+2. **Platform Adapters**: Strip \`@vercel/analytics\`, \`@vercel/speed-insights\`, \`@netlify/*\`, \`@cloudflare/*\`; swap SvelteKit/Astro/Remix cloudflare/vercel adapters to \`@sveltejs/adapter-node\`, \`@astrojs/node\`, \`@remix-run/node\`.
+3. **Port 3000 & Host 0.0.0.0**:
+   - Vite: ensure \`server: { host: '0.0.0.0', port: 3000 }\` (and \`allowedHosts: true\` when needed).
+   - Next.js: \`next dev -p 3000 -H 0.0.0.0\`.
+   - Express / Fastify / Hono: bind \`Number(process.env.PORT) || 3000, '0.0.0.0'\`.
+4. **Secrets & Env**: Scan \`process.env.*\` / \`import.meta.env.*\`; document vars in \`.env.example\` (never hardcode secrets; keep AI keys server-side behind \`/api/*\`).
+
+## Phase 4: Iterative Build & Test Repair Loop
+1. Run \`run_build\` (and \`compile_applet\` / \`lint_applet\` for TypeScript checking).
+2. Run \`run_tests\` to verify existing tests pass.
+3. If build or tests fail, read the exact failing file and error lines with \`view_file\`, apply surgical edits with \`replace_file_content\` / \`multi_replace_file_content\`, and re-run \`run_build\` + \`run_tests\` until all checks pass.`
   },
   {
     name: 'github-import-rewrite',

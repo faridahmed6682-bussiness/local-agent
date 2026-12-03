@@ -660,6 +660,7 @@ export function modeTurnTask(mode: string | undefined, prompt: string, routingOf
     case 'general':
       return classified === 'coding' ? 'coding' : 'chat';
     case 'coding':
+    case 'repo':
       return 'coding';
     case 'search':
     case 'image':

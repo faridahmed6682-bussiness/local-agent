@@ -1,4 +1,4 @@
-export type ChatMode = 'coding' | 'general' | 'planning' | 'search' | 'image';
+export type ChatMode = 'coding' | 'repo' | 'general' | 'planning' | 'search' | 'image';
 
 export type CoderEngine = 'antigravity' | 'chat';
 

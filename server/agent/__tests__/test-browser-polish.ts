@@ -326,15 +326,13 @@ await check('nexusTools: browser_reader/translate/viewport exist, each with a ta
   assert.ok(viewportProps && 'preset' in viewportProps, 'browser_viewport must accept a preset');
 });
 
-await check('CORE_TOOL_NAMES: contains the three polish tools; size is 100', () => {
+await check('CORE_TOOL_NAMES: contains the three polish tools; size is 102', () => {
   for (const name of ['browser_reader', 'browser_translate', 'browser_viewport']) {
     assert.ok(CORE_TOOL_NAMES.has(name), `CORE_TOOL_NAMES must include ${name}`);
   }
-  assert.strictEqual(CORE_TOOL_NAMES.size, 100, `CORE_TOOL_NAMES must be 100, got ${String(CORE_TOOL_NAMES.size)}`);
-  // R1 merge: 118 server tools (100 core) — the precise-edit tools were
-  // re-registered (R1 H4); the 96/114 pins were the free-models merge's
-  // counts before the re-registration.
-  assert.strictEqual(serverTools.length, 118, `serverTools must be 118, got ${String(serverTools.length)}`);
+  assert.strictEqual(CORE_TOOL_NAMES.size, 102, `CORE_TOOL_NAMES must be 102, got ${String(CORE_TOOL_NAMES.size)}`);
+  // 120 server tools (102 core) after adding run_build and run_tests.
+  assert.strictEqual(serverTools.length, 120, `serverTools must be 120, got ${String(serverTools.length)}`);
 });
 
 // ---------------------------------------------------------------------------
@@ -508,12 +506,12 @@ await check('LiveBrowserPanel: Phase 6 toolbar fits 360px (code + test proof)', 
   assert.ok(viewportButton.includes('flex-shrink-0'), 'the Mobile width (360px) button must be flex-shrink-0');
 });
 
-await check('matrix: names the three polish tools and says 100 core tools', () => {
+await check('matrix: names the three polish tools and says 102 core tools', () => {
   const instruction = getNexusSystemInstruction('general');
   for (const name of ['browser_reader', 'browser_translate', 'browser_viewport']) {
     assert.ok(instruction.includes(`\`${name}\``), `the matrix must name ${name}`);
   }
-  assert.ok(instruction.includes('100 core tools'), 'the matrix must say 100 core tools');
+  assert.ok(instruction.includes('102 core tools'), 'the matrix must say 102 core tools');
 });
 
 // ---------------------------------------------------------------------------

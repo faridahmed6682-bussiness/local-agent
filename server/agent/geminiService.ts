@@ -872,6 +872,33 @@ const lintAppletTool: FunctionDeclaration = {
   parameters: { type: Type.OBJECT, properties: {} },
 };
 
+const runBuildTool: FunctionDeclaration = {
+  name: "run_build",
+  description: "Run the project's build pipeline safely in the session directory or specified project directory (runs npm run build if defined, else tsc --noEmit / import-type check / node --check). Returns structured exitCode, command, and compiler/build diagnostics.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      Path: { type: Type.STRING, description: "Optional project directory path (defaults to the current session project directory, e.g. projects/<session>/ or projects/import_<repo>/)." },
+      Script: { type: Type.STRING, description: "Optional npm build script name from package.json (defaults to 'build')." },
+      TimeoutMs: { type: Type.INTEGER, description: "Optional timeout in ms (5000-180000, default 90000)." },
+    },
+  },
+};
+
+const runTestsTool: FunctionDeclaration = {
+  name: "run_tests",
+  description: "Run the project's automated test suite safely with CI=true in the session directory or specified project directory (runs package.json test script, vitest, jest, tsx --test, or node --test). Reports honestly if no tests exist.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      Path: { type: Type.STRING, description: "Optional project directory path (defaults to the current session project directory)." },
+      Script: { type: Type.STRING, description: "Optional npm test script name from package.json (defaults to 'test')." },
+      Filter: { type: Type.STRING, description: "Optional test file or test name filter." },
+      TimeoutMs: { type: Type.INTEGER, description: "Optional timeout in ms (5000-180000, default 90000)." },
+    },
+  },
+};
+
 const restartDevServerTool: FunctionDeclaration = {
   name: "restart_dev_server",
   // REAL behaviour (2026-12-02): re-fetches the session preview over HTTP
@@ -1251,6 +1278,8 @@ export const serverTools: FunctionDeclaration[] = [
   installAppletDependenciesTool,
   compileAppletTool,
   lintAppletTool,
+  runBuildTool,
+  runTestsTool,
   restartDevServerTool,
   deleteFileTool,
   deleteDirTool,
@@ -1356,6 +1385,8 @@ export const CORE_TOOL_NAMES: Set<string> = new Set([
   'install_applet_package',
   'compile_applet',
   'lint_applet',
+  'run_build',
+  'run_tests',
   'run_command',
   'omo_coordinate',
   'debug_error_analysis',
@@ -2024,6 +2055,292 @@ async function listFilesWithExtension(dir: string, exts: string[], cap = 200): P
   };
   await walk(dir);
   return out;
+}
+
+function capTailOutput(text: string, maxChars = 4000): string {
+  const clean = text.trim();
+  if (clean.length <= maxChars) return clean;
+  return `…[earlier output omitted]\n${clean.slice(-maxChars)}`;
+}
+
+async function readPkgScripts(dir: string): Promise<Record<string, string>> {
+  try {
+    const raw = await fs.readFile(path.join(dir, 'package.json'), 'utf-8');
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && 'scripts' in parsed && parsed.scripts && typeof parsed.scripts === 'object') {
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(parsed.scripts as Record<string, unknown>)) {
+        if (typeof v === 'string') out[k] = v;
+      }
+      return out;
+    }
+  } catch { /* no package.json or invalid JSON */ }
+  return {};
+}
+
+async function resolveProjectOrWorkspaceBin(dir: string, binName: string): Promise<string | null> {
+  const localBin = path.join(dir, 'node_modules', '.bin', binName);
+  if (await fs.stat(localBin).then((s) => s.isFile()).catch(() => false)) return localBin;
+  const hostBin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'node_modules', '.bin', binName);
+  if (await fs.stat(hostBin).then((s) => s.isFile()).catch(() => false)) return hostBin;
+  return null;
+}
+
+export async function runProjectBuild(
+  targetDir: string,
+  options: { script?: string; timeoutMs?: number } = {},
+): Promise<Record<string, unknown>> {
+  const startedAt = Date.now();
+  const relDir = path.relative(process.cwd(), targetDir).replace(/\\/g, '/') || '.';
+  const stat = await fs.stat(targetDir).catch(() => null);
+  if (!stat || !stat.isDirectory()) {
+    return { success: false, exitCode: 1, projectPath: relDir, error: `Directory does not exist: ${relDir}` };
+  }
+  const safeTimeout = Math.min(Math.max(Number(options.timeoutMs) || 90_000, 5_000), 180_000);
+  const scripts = await readPkgScripts(targetDir);
+  const requestedScript = options.script?.trim() || 'build';
+  if (options.script && !/^[A-Za-z0-9:_-]+$/.test(requestedScript)) {
+    return { success: false, exitCode: 1, projectPath: relDir, error: `Invalid build script name: ${requestedScript}` };
+  }
+
+  const runExec = async (cmd: string, args: string[], label: string): Promise<Record<string, unknown>> => {
+    try {
+      const { stdout, stderr } = await execFilePromise(cmd, args, {
+        cwd: targetDir,
+        timeout: safeTimeout,
+        env: { ...scrubbedChildEnv(), CI: 'true' },
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      const combined = [stdout, stderr].filter(Boolean).join('\n');
+      return {
+        success: true,
+        exitCode: 0,
+        command: label,
+        projectPath: relDir,
+        durationMs: Date.now() - startedAt,
+        message: `Build succeeded (${label}).`,
+        stdout: capTailOutput(stdout || '', 2500),
+        stderr: capTailOutput(stderr || '', 1500),
+        output: capTailOutput(combined, 3500),
+      };
+    } catch (err: unknown) {
+      const e = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
+      const exitCode = typeof e.code === 'number' ? e.code : 1;
+      const stdout = typeof e.stdout === 'string' ? e.stdout : '';
+      const stderr = typeof e.stderr === 'string' ? e.stderr : '';
+      const combined = [stdout, stderr, !stdout && !stderr && e.message ? e.message : ''].filter(Boolean).join('\n');
+      return {
+        success: false,
+        exitCode,
+        command: label,
+        projectPath: relDir,
+        durationMs: Date.now() - startedAt,
+        error: `Build failed (${label}, exit ${String(exitCode)})`,
+        stdout: capTailOutput(stdout, 2000),
+        stderr: capTailOutput(stderr, 2000),
+        output: capTailOutput(combined, 4000),
+      };
+    }
+  };
+
+  if (scripts[requestedScript]) {
+    const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+    return await runExec(npmCmd, ['run', requestedScript], `npm run ${requestedScript}`);
+  }
+  if (options.script) {
+    return { success: false, exitCode: 1, projectPath: relDir, error: `Script "${requestedScript}" not found in package.json.` };
+  }
+
+  const tsFiles = await listFilesWithExtension(targetDir, ['.ts', '.tsx'], 200);
+  if (tsFiles.length > 0) {
+    const hasLocalNodeModules = await fs.stat(path.join(targetDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
+    const hasTsConfig = await fs.stat(path.join(targetDir, 'tsconfig.json')).then((s) => s.isFile()).catch(() => false);
+    if (!hasLocalNodeModules && !hasTsConfig) {
+      const checkRes = await checkProjectImportsAndTypes(targetDir);
+      const issuesText = checkRes.issues.map((i) => `${i.file}${i.line ? `:${String(i.line)}` : ''} [${i.code}] ${i.message}`).join('\n');
+      return {
+        success: checkRes.ok,
+        exitCode: checkRes.ok ? 0 : 1,
+        command: 'in-process-typecheck',
+        projectPath: relDir,
+        durationMs: Date.now() - startedAt,
+        message: checkRes.ok ? `Build check passed (${String(checkRes.filesChecked)} files checked).` : 'Type/import errors found.',
+        ...(checkRes.ok ? {} : { error: 'Type/import errors found.' }),
+        output: capTailOutput(issuesText, 4000),
+      };
+    }
+    const tscBin = await resolveProjectOrWorkspaceBin(targetDir, 'tsc');
+    if (tscBin) {
+      const tscArgs = hasTsConfig ? ['--noEmit', '-p', path.join(targetDir, 'tsconfig.json')] : ['--noEmit', ...tsFiles.slice(0, 60)];
+      return await runExec(tscBin, tscArgs, 'tsc --noEmit');
+    }
+  }
+
+  const jsFiles = await listFilesWithExtension(targetDir, ['.js', '.mjs', '.cjs'], 30);
+  if (jsFiles.length > 0) {
+    for (const f of jsFiles) {
+      const res = await runExec(process.execPath, ['--check', f], `node --check ${path.relative(targetDir, f)}`);
+      if (!res.success) return res;
+    }
+    return {
+      success: true,
+      exitCode: 0,
+      command: `node --check (${String(jsFiles.length)} file(s))`,
+      projectPath: relDir,
+      durationMs: Date.now() - startedAt,
+      message: `Syntax check passed for ${String(jsFiles.length)} JavaScript file(s).`,
+      output: '',
+    };
+  }
+
+  if (await fs.stat(path.join(targetDir, 'index.html')).then((s) => s.isFile()).catch(() => false)) {
+    return {
+      success: true,
+      exitCode: 0,
+      command: 'static-html',
+      projectPath: relDir,
+      durationMs: Date.now() - startedAt,
+      message: 'Static HTML project verified (no compile step required).',
+      output: '',
+    };
+  }
+
+  return {
+    success: false,
+    exitCode: 1,
+    projectPath: relDir,
+    durationMs: Date.now() - startedAt,
+    error: 'No build script in package.json and no TypeScript, JavaScript, or index.html entry found.',
+  };
+}
+
+export async function runProjectTests(
+  targetDir: string,
+  options: { script?: string; filter?: string; timeoutMs?: number } = {},
+): Promise<Record<string, unknown>> {
+  const startedAt = Date.now();
+  const relDir = path.relative(process.cwd(), targetDir).replace(/\\/g, '/') || '.';
+  const stat = await fs.stat(targetDir).catch(() => null);
+  if (!stat || !stat.isDirectory()) {
+    return { success: false, exitCode: 1, projectPath: relDir, error: `Directory does not exist: ${relDir}` };
+  }
+  const safeTimeout = Math.min(Math.max(Number(options.timeoutMs) || 90_000, 5_000), 180_000);
+  const scripts = await readPkgScripts(targetDir);
+  const requestedScript = options.script?.trim() || 'test';
+  if (options.script && !/^[A-Za-z0-9:_-]+$/.test(requestedScript)) {
+    return { success: false, exitCode: 1, projectPath: relDir, error: `Invalid test script name: ${requestedScript}` };
+  }
+  const filter = options.filter?.trim();
+  if (filter && /[;&|`$<>]/.test(filter)) {
+    return { success: false, exitCode: 1, projectPath: relDir, error: 'Invalid characters in test filter.' };
+  }
+
+  const runExec = async (cmd: string, args: string[], label: string): Promise<Record<string, unknown>> => {
+    try {
+      const { stdout, stderr } = await execFilePromise(cmd, args, {
+        cwd: targetDir,
+        timeout: safeTimeout,
+        env: { ...scrubbedChildEnv(), CI: 'true', NODE_ENV: 'test' },
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      const combined = [stdout, stderr].filter(Boolean).join('\n');
+      return {
+        success: true,
+        exitCode: 0,
+        command: label,
+        projectPath: relDir,
+        durationMs: Date.now() - startedAt,
+        message: `Tests passed (${label}).`,
+        stdout: capTailOutput(stdout || '', 2500),
+        stderr: capTailOutput(stderr || '', 1500),
+        output: capTailOutput(combined, 3500),
+      };
+    } catch (err: unknown) {
+      const e = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
+      const exitCode = typeof e.code === 'number' ? e.code : 1;
+      const stdout = typeof e.stdout === 'string' ? e.stdout : '';
+      const stderr = typeof e.stderr === 'string' ? e.stderr : '';
+      const combined = [stdout, stderr, !stdout && !stderr && e.message ? e.message : ''].filter(Boolean).join('\n');
+      return {
+        success: false,
+        exitCode,
+        command: label,
+        projectPath: relDir,
+        durationMs: Date.now() - startedAt,
+        error: `Tests failed (${label}, exit ${String(exitCode)})`,
+        stdout: capTailOutput(stdout, 2000),
+        stderr: capTailOutput(stderr, 2000),
+        output: capTailOutput(combined, 4000),
+      };
+    }
+  };
+
+  const scriptVal = scripts[requestedScript];
+  const isNpmPlaceholder = Boolean(scriptVal && /no test specified/i.test(scriptVal));
+  if (scriptVal && !isNpmPlaceholder) {
+    const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+    const argv = requestedScript === 'test' ? ['test'] : ['run', requestedScript];
+    if (filter) argv.push('--', filter);
+    return await runExec(npmCmd, argv, `npm ${requestedScript === 'test' ? 'test' : `run ${requestedScript}`}`);
+  }
+  if (options.script) {
+    return { success: false, exitCode: 1, projectPath: relDir, error: `Test script "${requestedScript}" not found in package.json.` };
+  }
+
+  const vitestBin = await resolveProjectOrWorkspaceBin(targetDir, 'vitest');
+  const allCandidates = await listFilesWithExtension(targetDir, ['.test.ts', '.test.tsx', '.test.mts', '.test.js', '.test.mjs', '.spec.ts', '.spec.tsx', '.spec.js', '.spec.mjs'], 100);
+  const testPrefixCandidates = (await listFilesWithExtension(targetDir, ['.ts', '.js', '.mts', '.mjs'], 150))
+    .filter((f) => /(?:^|[/\\])(?:__tests__|tests?)[/\\]test-/.test(f));
+  const testFiles = Array.from(new Set([...allCandidates, ...testPrefixCandidates]));
+
+  if (testFiles.length === 0) {
+    return {
+      success: true,
+      skipped: true,
+      exitCode: 0,
+      command: 'none',
+      projectPath: relDir,
+      durationMs: Date.now() - startedAt,
+      message: 'No test script or test files found in project.',
+      output: '',
+    };
+  }
+
+  if (vitestBin && allCandidates.length > 0 && await fs.stat(path.join(targetDir, 'node_modules', '.bin', 'vitest')).then((s) => s.isFile()).catch(() => false)) {
+    const argv = ['run', ...(filter ? [filter] : [])];
+    return await runExec(vitestBin, argv, 'vitest run');
+  }
+  const jestBin = await resolveProjectOrWorkspaceBin(targetDir, 'jest');
+  if (jestBin && await fs.stat(path.join(targetDir, 'node_modules', '.bin', 'jest')).then((s) => s.isFile()).catch(() => false)) {
+    const argv = [...(filter ? [filter] : [])];
+    return await runExec(jestBin, argv, 'jest');
+  }
+
+  const tsTests = testFiles.filter((f) => f.endsWith('.ts') || f.endsWith('.tsx') || f.endsWith('.mts'));
+  const jsTests = testFiles.filter((f) => f.endsWith('.js') || f.endsWith('.mjs'));
+  const filteredTests = filter
+    ? testFiles.filter((f) => f.toLowerCase().includes(filter.toLowerCase()))
+    : testFiles;
+  if (filteredTests.length === 0) {
+    return { success: false, exitCode: 1, projectPath: relDir, error: `No test files matched filter "${filter || ''}".` };
+  }
+  if (tsTests.length > 0) {
+    const tsxBin = await resolveProjectOrWorkspaceBin(targetDir, 'tsx');
+    if (tsxBin) {
+      return await runExec(tsxBin, ['--test', ...filteredTests.slice(0, 40)], 'tsx --test');
+    }
+  }
+  if (jsTests.length > 0) {
+    return await runExec(process.execPath, ['--test', ...(filter ? ['--test-name-pattern', filter] : []), ...jsTests.slice(0, 40)], 'node --test');
+  }
+
+  return {
+    success: false,
+    exitCode: 1,
+    projectPath: relDir,
+    durationMs: Date.now() - startedAt,
+    error: 'Found TypeScript test files, but no vitest/jest/tsx runner is available.',
+  };
 }
 
 export async function runCodeInSandbox(
@@ -2868,6 +3185,8 @@ export function modelToolOwnerKey(execCtx?: ToolExecutionContext): string {
 export const OWNER_ONLY_CORE_TOOLS: ReadonlySet<string> = new Set([
   'code_execution_sandbox',
   'run_command',
+  'run_build',
+  'run_tests',
   'cloudsql_execute_sql',
 ]);
 
@@ -4666,6 +4985,8 @@ export async function executeServerTool(
       'compileProject': `Compiling applet & verifying build...`,
       'lint_applet': `Linting codebase for errors...`,
       'lintProject': `Linting codebase for errors...`,
+      'run_build': `Running project build (${strField(toolArgs, 'Path') || 'session project'})...`,
+      'run_tests': `Running test suite (${strField(toolArgs, 'Path') || 'session project'})...`,
       'restart_dev_server': `Refreshing dev server...`,
       'restartServer': `Refreshing dev server...`,
       'delete_file': `Deleting ${strField(toolArgs, 'TargetFile') || strField(toolArgs, 'filePath') || ''}...`,
@@ -5690,6 +6011,53 @@ export async function executeServerTool(
             output: stdout || stderr || message
           };
         }
+      }
+
+      case 'run_build': {
+        const ownerRefusal = modelToolOwnerRefusal(execCtx);
+        if (ownerRefusal) return { error: `run_build is ${ownerRefusal}` };
+        const toolArgs = args as Record<string, unknown>;
+        const rawPath = typeof (toolArgs.Path ?? toolArgs.path) === 'string' ? String(toolArgs.Path ?? toolArgs.path).trim() : '';
+        let targetDir: string | null = null;
+        if (rawPath) {
+          const { abs } = resolveSafePath(rawPath);
+          if (!isPathInside(process.cwd(), abs)) {
+            return { error: `Access denied: path '${rawPath}' is outside the workspace.` };
+          }
+          targetDir = abs;
+        } else {
+          targetDir = await sessionProjectDir(execCtx?.sessionId);
+        }
+        if (!targetDir) {
+          return { success: false, error: 'No session project directory found — import a repo or specify Path explicitly.' };
+        }
+        const script = typeof (toolArgs.Script ?? toolArgs.script) === 'string' ? String(toolArgs.Script ?? toolArgs.script).trim() : undefined;
+        const timeoutMs = typeof (toolArgs.TimeoutMs ?? toolArgs.timeoutMs) === 'number' ? Number(toolArgs.TimeoutMs ?? toolArgs.timeoutMs) : undefined;
+        return await runProjectBuild(targetDir, { script, timeoutMs });
+      }
+
+      case 'run_tests': {
+        const ownerRefusal = modelToolOwnerRefusal(execCtx);
+        if (ownerRefusal) return { error: `run_tests is ${ownerRefusal}` };
+        const toolArgs = args as Record<string, unknown>;
+        const rawPath = typeof (toolArgs.Path ?? toolArgs.path) === 'string' ? String(toolArgs.Path ?? toolArgs.path).trim() : '';
+        let targetDir: string | null = null;
+        if (rawPath) {
+          const { abs } = resolveSafePath(rawPath);
+          if (!isPathInside(process.cwd(), abs)) {
+            return { error: `Access denied: path '${rawPath}' is outside the workspace.` };
+          }
+          targetDir = abs;
+        } else {
+          targetDir = await sessionProjectDir(execCtx?.sessionId);
+        }
+        if (!targetDir) {
+          return { success: false, error: 'No session project directory found — import a repo or specify Path explicitly.' };
+        }
+        const script = typeof (toolArgs.Script ?? toolArgs.script) === 'string' ? String(toolArgs.Script ?? toolArgs.script).trim() : undefined;
+        const filter = typeof (toolArgs.Filter ?? toolArgs.filter) === 'string' ? String(toolArgs.Filter ?? toolArgs.filter).trim() : undefined;
+        const timeoutMs = typeof (toolArgs.TimeoutMs ?? toolArgs.timeoutMs) === 'number' ? Number(toolArgs.TimeoutMs ?? toolArgs.timeoutMs) : undefined;
+        return await runProjectTests(targetDir, { script, filter, timeoutMs });
       }
 
       case 'restart_dev_server': {

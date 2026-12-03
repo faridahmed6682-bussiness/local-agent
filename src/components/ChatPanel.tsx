@@ -352,13 +352,14 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                 value={mode}
                 onChange={(e) => {
                   const v = e.target.value;
-                  if (v === 'coding' || v === 'general' || v === 'planning' || v === 'search' || v === 'image') {
+                  if (v === 'coding' || v === 'repo' || v === 'general' || v === 'planning' || v === 'search' || v === 'image') {
                     onModeChange(v);
                   }
                 }}
                 className="rounded-lg border border-slate-800 bg-[#090d16] px-2.5 py-1.5 text-xs text-slate-300 focus:border-indigo-500 focus:outline-none min-w-0 truncate"
               >
                 <option value="coding">Build (Antigravity)</option>
+                <option value="repo">Work on Repo (Fix / Migrate)</option>
                 <option value="general">Auto Assistant</option>
                 <option value="planning">Plan First</option>
                 <option value="search">Web Search</option>

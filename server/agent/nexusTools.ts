@@ -23,7 +23,21 @@ import * as googleApis from './googleApis.ts';
 import { startDeploy } from './deployService.ts';
 import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, isOwnerKey } from './sessionOwnership.ts';
 import { recordBrowseJob, getBrowseJob } from './browseJobRegistry.ts';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { isSecretBasename } from './secretDenyList.ts';
 import { parseBoltActions, BoltActionRunner, normalizeBoltAction } from './boltActions.ts';
+
+const execFileAsync = promisify(execFile);
+
+function scrubbedGitEnv(): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (/KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|PRIVATE|BEARER|SESSION|COOKIE|APIKEY/i.test(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
 
 // ---------------------------------------------------------------------------
 // Types for tool arguments/results + small narrowing helpers.
@@ -791,9 +805,11 @@ export const nexusTools: FunctionDeclaration[] = [
   },
   {
     name: 'github_import',
-    description: 'Import a public GitHub repo into the workspace: clones its file tree via the GitHub API (no git CLI), up to 200 files / 200 KB each / 10 MB total, into projects/import_<repo>_<time>/. Then inspect and work on it with the file tools. Works without a token for public repos; a connected token raises rate limits.',
+    description: 'Import a complete GitHub repository into the workspace via shallow git clone (--depth 1), bringing in all source files including src/, configs, and docs (with an Octokit fallback if git CLI is unavailable). Clones into the active session directory if empty (or when intoSession=true), otherwise into projects/import_<repo>_<time>/. Works for public repos without a token and private repos when GitHub is connected.',
     parameters: { type: Type.OBJECT, properties: {
       repoUrl: S('GitHub repo URL or owner/repo, e.g. https://github.com/facebook/react or tashfeenahmed/freellmapi.'),
+      branch: S('Optional branch or tag name to clone (defaults to the repo default branch).'),
+      intoSession: { type: Type.BOOLEAN, description: 'Optional: clone directly into the active session directory projects/<session>/ when true.' },
     }, required: ['repoUrl'] },
   },
   {
@@ -1377,50 +1393,224 @@ async function execGithubCodeSearch(args: ToolArgs, pairingId?: string | null): 
   }
 }
 
-async function execGithubImport(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
-  const repoUrl = toolString(args.repoUrl, '');
-  let owner: string, repo: string;
-  try { ({ owner, repo } = parseOwnerRepo(repoUrl)); } catch (err: unknown) { return { error: errMsg(err) }; }
-  try {
-    const octokit = await githubClient(pairingId);
-    const { data: repoInfo } = await octokit.rest.repos.get({ owner, repo });
-    const branch = repoInfo.default_branch || 'main';
-    const { data: tree } = await octokit.rest.git.getTree({ owner, repo, tree_sha: branch, recursive: 'true' });
-    const entries = tree.tree.filter((e) => e.type === 'blob');
-    const destDir = path.resolve(process.cwd(), 'projects', `import_${repo}_${Date.now().toString(36)}`);
-    await fs.mkdir(destDir, { recursive: true });
-        let imported = 0; let totalBytes = 0; const skipped: string[] = []; const importedFiles: string[] = [];
-    for (const entry of entries.slice(0, 200)) {
-      const p = entry.path || '';
-      if (p.startsWith('.git/') || p.includes('node_modules/')) { skipped.push(p); continue; }
-      if ((entry.size || 0) > 200 * 1024) { skipped.push(`${p} (>200 KB)`); continue; }
-      if (totalBytes > 10 * 1024 * 1024) { skipped.push(`${p} (10 MB cap)`); continue; }
-      const clean = sanitizeRepoPath(p);
-      if (!clean) { skipped.push(p); continue; }
-      try {
-        const { data } = await octokit.rest.repos.getContent({ owner, repo, path: p, ref: branch });
-        if (Array.isArray(data) || data.type !== 'file' || !data.content) { skipped.push(p); continue; }
-        const buf = Buffer.from(data.content.replace(/\n/g, ''), 'base64');
-        const abs = path.join(destDir, clean);
-        await fs.mkdir(path.dirname(abs), { recursive: true });
-        await fs.writeFile(abs, buf);
-        totalBytes += buf.length;
-        imported++;
-        importedFiles.push(clean);
-      } catch {
-        skipped.push(p);
+async function sanitizeAndCatalogClonedDir(rootDir: string): Promise<{ importedFiles: string[]; totalBytes: number; skipped: string[] }> {
+  const realRoot = await fs.realpath(rootDir);
+  const importedFiles: string[] = [];
+  const skipped: string[] = [];
+  let totalBytes = 0;
+
+  async function walk(curDir: string, relBase: string): Promise<void> {
+    const entries = await fs.readdir(curDir, { withFileTypes: true });
+    for (const entry of entries) {
+      const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+      const abs = path.join(curDir, entry.name);
+      if (entry.name === '.git' || entry.name === 'node_modules') {
+        await fs.rm(abs, { recursive: true, force: true }).catch(() => {});
+        skipped.push(rel);
+        continue;
+      }
+      if (entry.isSymbolicLink()) {
+        const resolved = await fs.realpath(abs).catch(() => '');
+        if (!resolved || (!resolved.startsWith(`${realRoot}${path.sep}`) && resolved !== realRoot)) {
+          await fs.rm(abs, { recursive: true, force: true }).catch(() => {});
+          skipped.push(`${rel} (unsafe symlink)`);
+          continue;
+        }
+      }
+      if (entry.isDirectory()) {
+        await walk(abs, rel);
+        continue;
+      }
+      if (isSecretBasename(entry.name)) {
+        await fs.rm(abs, { force: true }).catch(() => {});
+        skipped.push(`${rel} (secret file removed)`);
+        continue;
+      }
+      const st = await fs.stat(abs).catch(() => null);
+      if (st && st.isFile()) {
+        totalBytes += st.size;
+        importedFiles.push(rel);
       }
     }
-    const interesting = importedFiles.filter((f) => /^(README|package\.json|index\.html|src\/index|main\.|app\.|vite\.config|tsconfig)/i.test(f)).slice(0, 10);
+  }
+
+  await fs.rm(path.join(rootDir, '.git'), { recursive: true, force: true }).catch(() => {});
+  await walk(rootDir, '');
+  return { importedFiles, totalBytes, skipped };
+}
+
+export async function cloneRepoViaGitCli(options: {
+  cloneUrl: string;
+  destDir: string;
+  branch?: string;
+  token?: string;
+}): Promise<{ importedFiles: string[]; totalBytes: number; skipped: string[]; branchUsed: string }> {
+  const stageDir = `${options.destDir}.__clone_tmp_${Date.now().toString(36)}`;
+  await fs.mkdir(path.dirname(stageDir), { recursive: true });
+  const gitArgs: string[] = [];
+  if (options.token) {
+    const b64 = Buffer.from(`x-access-token:${options.token}`).toString('base64');
+    gitArgs.push('-c', `http.extraheader=AUTHORIZATION: basic ${b64}`);
+  }
+  gitArgs.push('clone', '--depth', '1', '--single-branch');
+  if (options.branch) {
+    gitArgs.push('--branch', options.branch);
+  }
+  gitArgs.push(options.cloneUrl, stageDir);
+
+  try {
+    await execFileAsync('git', gitArgs, {
+      env: { ...scrubbedGitEnv(), GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'echo' },
+      timeout: 120_000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    let branchUsed = options.branch || 'default';
+    try {
+      const { stdout } = await execFileAsync('git', ['-C', stageDir, 'rev-parse', '--abbrev-ref', 'HEAD'], {
+        env: scrubbedGitEnv(),
+        timeout: 5000,
+      });
+      if (stdout.trim()) branchUsed = stdout.trim();
+    } catch { /* ignore */ }
+    const catalog = await sanitizeAndCatalogClonedDir(stageDir);
+    const destExists = await fs.stat(options.destDir).then((s) => s.isDirectory()).catch(() => false);
+    if (!destExists) {
+      await fs.mkdir(path.dirname(options.destDir), { recursive: true });
+      await fs.rename(stageDir, options.destDir);
+    } else {
+      for (const rel of catalog.importedFiles) {
+        const src = path.join(stageDir, rel);
+        const dst = path.join(options.destDir, rel);
+        await fs.mkdir(path.dirname(dst), { recursive: true });
+        await fs.copyFile(src, dst);
+      }
+      await fs.rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    }
+    return { ...catalog, branchUsed };
+  } catch (err: unknown) {
+    await fs.rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+async function execGithubImport(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
+  const repoUrl = toolString(args.repoUrl, '');
+  const branchArg = toolString(args.branch, '').trim();
+  if (branchArg && !/^[A-Za-z0-9._/-]+$/.test(branchArg)) {
+    return { error: 'Invalid branch name.' };
+  }
+  let owner: string, repo: string;
+  try { ({ owner, repo } = parseOwnerRepo(repoUrl)); } catch (err: unknown) { return { error: errMsg(err) }; }
+
+  const pairingId = execCtx?.pairingId ?? null;
+  const ownerKey = ownerKeyForPairing(pairingId);
+  const rawSessionId = execCtx?.sessionId ? execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_') : '';
+  let destProjectName = `import_${repo.replace(/[^a-zA-Z0-9_-]/g, '_')}_${Date.now().toString(36)}`;
+  let useSessionDir = false;
+  if (rawSessionId) {
+    if (!ensureSessionAccess(rawSessionId, ownerKey)) {
+      return { error: `Session projects/${rawSessionId}/ belongs to another paired browser.` };
+    }
+    const sessionDirAbs = path.resolve(process.cwd(), 'projects', rawSessionId);
+    const sessionEntries = await fs.readdir(sessionDirAbs).catch(() => [] as string[]);
+    const nonMetaEntries = sessionEntries.filter((e) => !e.startsWith('.nexus_') && e !== 'PLAN.md' && e !== 'tasks.md');
+    if (args.intoSession === true || (args.intoSession !== false && nonMetaEntries.length === 0)) {
+      useSessionDir = true;
+      destProjectName = rawSessionId;
+    }
+  }
+  if (!useSessionDir) {
+    ensureSessionAccess(destProjectName, ownerKey);
+  }
+  const destDir = path.resolve(process.cwd(), 'projects', destProjectName);
+  const relDest = path.relative(process.cwd(), destDir).replace(/\\/g, '/');
+
+  const token = await resolveGitHubToken(undefined, pairingId).catch(() => '');
+  const cloneUrl = `https://github.com/${owner}/${repo}.git`;
+
+  // Primary path: full shallow git clone (--depth 1), no 200-file / 10MB cap.
+  try {
+    const res = await cloneRepoViaGitCli({
+      cloneUrl,
+      destDir,
+      branch: branchArg || undefined,
+      token: token || undefined,
+    });
+    const interesting = res.importedFiles
+      .filter((f) => /^(README|package\.json|index\.html|src\/|server\.|vite\.config|next\.config|tsconfig)/i.test(f))
+      .slice(0, 15);
+    const hasSrc = res.importedFiles.some((f) => f.startsWith('src/'));
     return {
       success: true,
-      message: `Imported ${owner}/${repo} (@${branch}, ${String(imported)} file(s)) into ${path.relative(process.cwd(), destDir)}/. ` +
-        (interesting.length ? `Entry points: ${interesting.join(', ')}. ` : '') +
-        (skipped.length ? `Skipped ${String(skipped.length)} file(s) (binary/large/git). ` : '') +
-        `Work on it with the file tools (read_file / write_to_file / replace_file_content).`,
+      projectPath: relDest,
+      fileCount: res.importedFiles.length,
+      totalBytes: res.totalBytes,
+      branch: res.branchUsed,
+      hasSrc,
+      importedFiles: res.importedFiles.slice(0, 100),
+      message: `Cloned full repository ${owner}/${repo} (@${res.branchUsed}, ${String(res.importedFiles.length)} file(s), ${String(Math.round(res.totalBytes / 1024))} KB) into ${relDest}/. ` +
+        (interesting.length ? `Key files: ${interesting.join(', ')}. ` : '') +
+        (res.skipped.length ? `Filtered ${String(res.skipped.length)} item(s) (.git/node_modules/secrets). ` : '') +
+        `Inspect with list_dir / analyze_project / view_file, install dependencies with install_applet_dependencies, and verify with run_build / compile_applet / run_tests.`,
     };
-  } catch (err: unknown) {
-    return { error: errStatus(err) === 404 ? `Repo ${owner}/${repo} not found (or private).` : errMsg(err) };
+  } catch (gitErr: unknown) {
+    const rawMsg = errMsg(gitErr).replace(/basic\s+[A-Za-z0-9+/=]+/gi, 'basic [REDACTED]');
+    // Only fall back to Octokit tree+blob download when `git` binary is unavailable
+    // or failed to spawn; auth/404 errors are surfaced directly unless public fallback applies.
+    const isMissingGit = /ENOENT|spawn git/i.test(rawMsg);
+    if (!isMissingGit && /Authentication failed|Repository not found|could not read Username/i.test(rawMsg)) {
+      return { error: `Git clone failed for ${owner}/${repo}: repository not found or private (connect a GitHub token to clone private repos).` };
+    }
+    try {
+      const octokit = await githubClient(pairingId);
+      const { data: repoInfo } = await octokit.rest.repos.get({ owner, repo });
+      const branch = branchArg || repoInfo.default_branch || 'main';
+      const { data: tree } = await octokit.rest.git.getTree({ owner, repo, tree_sha: branch, recursive: 'true' });
+      const entries = tree.tree.filter((e) => e.type === 'blob');
+      await fs.mkdir(destDir, { recursive: true });
+      let imported = 0;
+      let totalBytes = 0;
+      const skipped: string[] = [];
+      const importedFiles: string[] = [];
+      const MAX_API_FILES = 2500;
+      const MAX_API_BYTES = 100 * 1024 * 1024;
+      for (const entry of entries.slice(0, MAX_API_FILES)) {
+        const p = entry.path || '';
+        if (p.startsWith('.git/') || p.includes('node_modules/')) { skipped.push(p); continue; }
+        const clean = sanitizeRepoPath(p);
+        if (!clean || isSecretBasename(path.basename(clean))) { skipped.push(p); continue; }
+        if (totalBytes + (entry.size || 0) > MAX_API_BYTES) { skipped.push(`${p} (100 MB cap)`); continue; }
+        try {
+          if (entry.sha) {
+            const { data: blob } = await octokit.rest.git.getBlob({ owner, repo, file_sha: entry.sha });
+            const buf = Buffer.from(blob.content.replace(/\n/g, ''), blob.encoding === 'base64' ? 'base64' : 'utf-8');
+            const abs = path.join(destDir, clean);
+            await fs.mkdir(path.dirname(abs), { recursive: true });
+            await fs.writeFile(abs, buf);
+            totalBytes += buf.length;
+            imported++;
+            importedFiles.push(clean);
+          }
+        } catch {
+          skipped.push(p);
+        }
+      }
+      const interesting = importedFiles.filter((f) => /^(README|package\.json|index\.html|src\/|server\.|vite\.config|tsconfig)/i.test(f)).slice(0, 15);
+      return {
+        success: true,
+        projectPath: relDest,
+        fileCount: imported,
+        totalBytes,
+        branch,
+        fallback: 'octokit',
+        message: `Imported ${owner}/${repo} (@${branch}, ${String(imported)} file(s) via GitHub API fallback) into ${relDest}/. ` +
+          (interesting.length ? `Key files: ${interesting.join(', ')}. ` : '') +
+          (skipped.length ? `Skipped ${String(skipped.length)} item(s). ` : '') +
+          `Inspect with list_dir / view_file, install with install_applet_dependencies, and build with run_build.`,
+      };
+    } catch (apiErr: unknown) {
+      return { error: errStatus(apiErr) === 404 ? `Repo ${owner}/${repo} not found (or private).` : `Import failed: ${errMsg(apiErr)} (git clone error: ${rawMsg.slice(0, 200)})` };
+    }
   }
 }
 
@@ -2801,7 +2991,7 @@ export async function executeNexusTool(
       case 'github_actions': return await execGithubActions(args, execCtx?.pairingId);
       case 'github_release': return await execGithubRelease(args, execCtx?.pairingId);
       case 'github_code_search': return await execGithubCodeSearch(args, execCtx?.pairingId);
-      case 'github_import': return await execGithubImport(args, execCtx?.pairingId);
+      case 'github_import': return await execGithubImport(args, execCtx);
       case 'build_page': return await execBuildPage(args, execCtx);
       case 'bolt_actions': return await execBoltActions(args, execCtx);
       case 'build_site': return await execBuildSite(args, execCtx);

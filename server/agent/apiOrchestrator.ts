@@ -2,12 +2,12 @@ import { GoogleGenAI, Type, ThinkingLevel, FunctionResponse, type FunctionDeclar
 import { fetchAllowlisted } from './ssrfFetch.ts';
 import fs from "fs/promises";
 import path from "path";
-import { serverTools, executeServerTool, isRecord, strField, listSessionHtmlFiles, CORE_TOOL_NAMES, filterCoreTools, type ToolExecutionContext } from "./geminiService.ts";
+import { serverTools, executeServerTool, isRecord, strField, listSessionHtmlFiles, CORE_TOOL_NAMES, filterCoreTools, runProjectBuild, runProjectTests, modelToolOwnerRefusal, type ToolExecutionContext } from "./geminiService.ts";
 import { matchSkillsForPrompt, getSkillByName } from "./skillsRegistry.ts";
 import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage, type SystemInstructionOptions } from "./websiteDeployer.ts";
 import { routeTurnModel, turnReasoningEffort, classifyTask, modeTurnTask, pickPlanningEffort, planningChain, cheapChain, chatOnce, chatChain, firstCheapOpenRouterFreeModel, type PlanningEffort } from "./llmClient.ts";
 import { getRouterApiKey, isRouterKeyVisibleTo, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE } from "../router/keys.ts";
-import { decideIntent, getCasualSystem, TASK_VERBS, isMidTaskConfirmation, detectPreferredBuildStack, type BuildStack } from "./intentGate.ts";
+import { decideIntent, getCasualSystem, TASK_VERBS, isMidTaskConfirmation, detectPreferredBuildStack, isRepoWorkPrompt, type BuildStack } from "./intentGate.ts";
 import { loadPerChatMemory, buildPerChatMemoryBlock, recordChatTurn } from "./perChatMemory.ts";
 import { buildBasePrompt, loadPersona } from "./persona.ts";
 import { matchDirectCommand, resolveBrowserWork, getCachedToolResult, setCachedToolResult, applyDirectEdit } from "./directTools.ts";
@@ -25,7 +25,7 @@ import { persistPlanFiles, readPersistedPlan, syncPlanTasksProgress } from "./pl
 // verify-gated escalation decisions, and Qwen-style loop discipline
 // (duplicate-call answers + stuck-loop detection). All three modules are
 // pure / filesystem-only — no import cycles with this orchestrator.
-import { escalationDecision, verifyRepairPrompt, escalationLogLine, finalCheckGiveUpDecision } from "./verifyEscalation.ts";
+import { escalationDecision, verifyRepairPrompt, escalationLogLine, finalCheckGiveUpDecision, REPO_MAX_REPAIR_ROUNDS } from "./verifyEscalation.ts";
 import {
   dedupeToolCalls,
   createLoopTracker,
@@ -1883,6 +1883,15 @@ function mapToolToActionStep(toolName: string, args: unknown): { kind: ActionSte
   } else if (toolName === 'compileProject' || toolName === 'compile_applet') {
     kind = 'build';
     label = 'Built project';
+  } else if (toolName === 'run_build') {
+    kind = 'build';
+    label = 'Ran project build';
+  } else if (toolName === 'run_tests') {
+    kind = 'qc';
+    label = 'Ran project tests';
+  } else if (toolName === 'github_import') {
+    kind = 'command';
+    label = 'Imported GitHub repository';
   } else if (toolName === 'lintProject' || toolName === 'lint_applet' || toolName === 'detect_secrets') {
     kind = 'qc';
     label = toolName === 'detect_secrets' ? 'Scanned for secrets' : 'Ran quality control';
@@ -2288,8 +2297,8 @@ export async function executeToolWithLiveEvents(
   return toolResult;
 }
 
-// STEP 4 (P0): KNOWN_TOOL_NAMES deliberately still covers ALL 118
-// serverTools, not just the 100 core tools. It gates the TEXT-JSON fallback
+// STEP 4 (P0): KNOWN_TOOL_NAMES deliberately still covers ALL 120
+// serverTools, not just the 102 core tools. It gates the TEXT-JSON fallback
 // (extractAndStripTextToolCalls), where the model may name a tool the
 // declarations did not offer — the OpenAI path already behaved this way,
 // and the 18 non-core tools keep working executors. Only the native
@@ -2299,7 +2308,7 @@ const KNOWN_TOOL_NAMES = new Set(
 );
 
 // STEP 4 (P0): the OpenAI path's tool set is the shared CORE_TOOL_NAMES
-// (geminiService.ts) — the Gemini path now sends exactly the same 96.
+// (geminiService.ts) — the Gemini path sends the same core set.
 const OPENAI_CORE_TOOL_NAMES = CORE_TOOL_NAMES;
 
 interface PendingQuestionEntry {
@@ -3130,7 +3139,37 @@ export async function collectSessionWorkspaceNotes(
       return notes;
     }
   } catch { /* file missing */ }
+  if (sessionId) {
+    try {
+      const pkgStat = await fs.stat(path.resolve(baseDir, `${sessionDir}/package.json`));
+      if (pkgStat.isFile()) {
+        notes.push(`- ${sessionDir}/package.json exists (${String(pkgStat.size)} bytes, Node/TypeScript project repository)`);
+        return notes;
+      }
+    } catch { /* no package.json */ }
+  }
   return notes;
+}
+
+export async function sessionHasRepoProject(
+  sessionId: string | undefined,
+  baseDir: string = process.cwd(),
+): Promise<boolean> {
+  if (!sessionId) return false;
+  const sessionDir = path.resolve(baseDir, 'projects', sessionId.replace(/[^a-zA-Z0-9_-]/g, '_'));
+  try {
+    const tsStat = await fs.stat(path.join(sessionDir, 'tsconfig.json'));
+    if (tsStat.isFile()) return true;
+  } catch { /* no tsconfig.json */ }
+  try {
+    const pkgRaw = await fs.readFile(path.join(sessionDir, 'package.json'), 'utf-8');
+    const pkg = JSON.parse(pkgRaw) as { scripts?: Record<string, unknown> };
+    const scripts = pkg?.scripts;
+    if (scripts && (typeof scripts.build === 'string' || typeof scripts.test === 'string')) {
+      return true;
+    }
+  } catch { /* no package.json */ }
+  return false;
 }
 
 export async function detectSessionDiskBuildStack(
@@ -3672,6 +3711,61 @@ export async function verifyBuiltSite(
   }
 }
 
+export async function verifyTurnBuild(
+  targetUrl: string,
+  sendEvent: SseSendEvent,
+  execCtx: ToolExecutionContext,
+  systemOptions: SystemInstructionOptions,
+  explicitRepoDir?: string,
+): Promise<{ ok: boolean; brief: string; visualQaSkipped?: string }> {
+  const isRepo = Boolean(systemOptions.repoMode)
+    || Boolean(explicitRepoDir)
+    || await sessionHasRepoProject(execCtx.sessionId);
+  if (!isRepo || modelToolOwnerRefusal(execCtx) !== null) {
+    return verifyBuiltSite(targetUrl, sendEvent, execCtx);
+  }
+  const sessionDirName = execCtx.sessionId
+    ? `projects/${execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
+    : 'projects';
+  const candidateDir = explicitRepoDir
+    ? path.resolve(process.cwd(), explicitRepoDir.replace(/^\/+/, ''))
+    : path.resolve(process.cwd(), sessionDirName);
+  const relCandidate = path.relative(process.cwd(), candidateDir);
+  if (relCandidate.startsWith('..') || path.isAbsolute(relCandidate)) {
+    return verifyBuiltSite(targetUrl, sendEvent, execCtx);
+  }
+  const hasPkg = await fs.stat(path.join(candidateDir, 'package.json')).then((s) => s.isFile()).catch(() => false);
+  const hasTs = await fs.stat(path.join(candidateDir, 'tsconfig.json')).then((s) => s.isFile()).catch(() => false);
+  if (!hasPkg && !hasTs) {
+    return verifyBuiltSite(targetUrl, sendEvent, execCtx);
+  }
+
+  sendEvent({ type: 'action', action: `🔨 Running project build check in ${relCandidate || '.'}...` });
+  const buildRes = await runProjectBuild(candidateDir);
+  const buildCmd = strField(buildRes, 'command') || 'build';
+  const buildOut = strField(buildRes, 'output') || strField(buildRes, 'error') || 'unknown error';
+  if (buildRes.success !== true) {
+    return {
+      ok: false,
+      brief: `Project build failed (${buildCmd}):\n${buildOut}`,
+    };
+  }
+  const testRes = await runProjectTests(candidateDir);
+  const testCmd = strField(testRes, 'command') || 'test';
+  const testOut = strField(testRes, 'output') || strField(testRes, 'error') || 'unknown error';
+  if (testRes.skipped !== true && testRes.success !== true) {
+    return {
+      ok: false,
+      brief: `Project build passed (${buildCmd}), but tests failed (${testCmd}):\n${testOut}`,
+    };
+  }
+  const testSummary = testRes.skipped === true ? 'no test script' : `tests passed (${testCmd})`;
+  return {
+    ok: true,
+    brief: `Project verified in ${relCandidate || '.'}: build passed (${buildCmd}); ${testSummary}.`,
+  };
+}
+
 // Compact brief for the reviewer pass: file list + head of the main page.
 // Exported for the round-2 coders proof (test-r2-coders-fixes.ts).
 export async function buildReviewBrief(sessionId: string | undefined, rawUserPrompt: string): Promise<string> {
@@ -4143,6 +4237,13 @@ export async function streamOpenAICompatible(
   // verifyEscalationParked names an escalation that was decided but
   // could not switch on this key — it is named in the final note.
   let verifyFailures = 0;
+  let alreadyVerifyEscalated = false;
+  let ranRepoTools = false;
+  let repoTargetDir: string | undefined;
+  const effectiveMaxRepairRounds = (): number =>
+    (systemOptions.repoMode || systemOptions.isRepoSession || ranRepoTools)
+      ? REPO_MAX_REPAIR_ROUNDS
+      : MAX_REPAIR_ROUNDS;
   let repairBriefOutstanding = false;
   let verifyEscalationParked = ''; // '' = none parked (empty-string sentinel: a `string | null = null` here is assigned only inside applyVerifyEscalation, which the linter narrows to never at the read site)
   // R1 M1: stuck-loop detection (Qwen's loop detection, agentLoop.ts).
@@ -4165,6 +4266,11 @@ export async function streamOpenAICompatible(
     // assign planCompleted in the loop body so the type checker can see
     // the assignment (an assignment only inside this closure narrows
     // planCompleted to false at the team-status check, a false positive).
+    if ((toolName === 'github_import' || toolName === 'run_build' || toolName === 'run_tests') && !toolResult.error) {
+      ranRepoTools = true;
+      const p = strField(toolResult, 'path') || strField(args, 'Path');
+      if (p) repoTargetDir = p;
+    }
     const completedPlan = PLAN_TOOLS.has(toolName) && isRealPlanResult(toolName, toolResult);
     if (toolName === 'read_skill' && isRealPlanResult(toolName, toolResult)) {
       const skillName = skillNameFromArgs(args);
@@ -4179,8 +4285,12 @@ export async function streamOpenAICompatible(
   // that read mandatory for front-end builds.
   const planBlockReason = (): string | null => {
     if (!requiresImplementation) return null;
-    if (!planCompleted) return 'PLAN-FIRST: no plan step has run yet. Before writing any code, call omo_coordinate with the task (Architect → Executor → Reviewer) and read_skill for each relevant skill. For front-end builds (website, landing page, dashboard, store, portfolio, game, or any UI), read_skill(\'frontend-design\') is required — plus read_skill(\'frontend-developer\') for React apps. Only call ask_question if the request is genuinely ambiguous — otherwise plan with sensible defaults and proceed.';
-    if (frontendBuild && !skillsRead.has('frontend-design')) return 'PLAN-FIRST: a plan step ran, but this is a front-end build and read_skill(\'frontend-design\') has not been called yet — it is mandatory before the first write (anti-AI-slop, real state, responsive). Call read_skill with SkillName \'frontend-design\' first, then write.';
+    if (!planCompleted) {
+      return systemOptions.repoMode
+        ? 'PLAN-FIRST: before modifying files in this repository, inspect the codebase and run plan or read_skill(\'github-import-migration\') or omo_coordinate.'
+        : 'PLAN-FIRST: no plan step has run yet. Before writing any code, call omo_coordinate with the task (Architect → Executor → Reviewer) and read_skill for each relevant skill. For front-end builds (website, landing page, dashboard, store, portfolio, game, or any UI), read_skill(\'frontend-design\') is required — plus read_skill(\'frontend-developer\') for React apps. Only call ask_question if the request is genuinely ambiguous — otherwise plan with sensible defaults and proceed.';
+    }
+    if (!systemOptions.repoMode && frontendBuild && !skillsRead.has('frontend-design')) return 'PLAN-FIRST: a plan step ran, but this is a front-end build and read_skill(\'frontend-design\') has not been called yet — it is mandatory before the first write (anti-AI-slop, real state, responsive). Call read_skill with SkillName \'frontend-design\' first, then write.';
     return null;
   };
 
@@ -4672,27 +4782,31 @@ The server will execute it immediately and send back the result so you can conti
     // escalates. Callers still dispatch the repair round themselves.
     const applyVerifyEscalation = (): boolean => {
       verifyFailures++;
-      const decision = escalationDecision(verifyFailures);
+      const decision = escalationDecision(verifyFailures, effectiveMaxRepairRounds());
       console.log(escalationLogLine(systemOptions.sessionId, verifyFailures, decision));
       if (decision.step !== 'escalate-openrouter') return false;
       const freeModel = firstCheapOpenRouterFreeModel();
       if (!freeModel) return false;
-      if (trackedKey?.provider === 'openrouter' || trackedKey?.provider === 'freellmapi') {
-        sendEvent({ type: 'action', action: `⬆️ Verify failed twice — escalated repair runs on OpenRouter ${freeModel}.` });
-        switchModel(freeModel, `verify failed twice — escalated repair on OpenRouter ${freeModel}`);
-        return true;
+      if (!alreadyVerifyEscalated) {
+        alreadyVerifyEscalated = true;
+        if (trackedKey?.provider === 'openrouter' || trackedKey?.provider === 'freellmapi') {
+          sendEvent({ type: 'action', action: `⬆️ Verify failed twice — escalated repair runs on OpenRouter ${freeModel}.` });
+          switchModel(freeModel, `verify failed twice — escalated repair on OpenRouter ${freeModel}`);
+          return true;
+        }
+        verifyEscalationParked = `verify failed twice — escalated repair was decided for OpenRouter ${freeModel}, but this ${trackedKey?.provider ?? 'unknown'}-provider key cannot serve an OpenRouter id, so the repair ran on the cheap model`;
       }
-      verifyEscalationParked = `verify failed twice — escalated repair was decided for OpenRouter ${freeModel}, but this ${trackedKey?.provider ?? 'unknown'}-provider key cannot serve an OpenRouter id, so the repair ran on the cheap model`;
       return true;
     };
 
     const verifyFinalToolRound = async (): Promise<void> => {
-      if (round !== maxRounds - 1 || !didMutateFiles || verificationDone || repairRounds >= MAX_REPAIR_ROUNDS) return;
+      const cap = effectiveMaxRepairRounds();
+      if (round !== maxRounds - 1 || !didMutateFiles || verificationDone || repairRounds >= cap) return;
       const previewTarget = systemOptions.sessionId
         ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
         : '/projects/index.html';
       if (teamEnabled) sendEvent({ type: 'agent_status', agent: 'tester', status: 'working' });
-      const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
+      const verification = await verifyTurnBuild(previewTarget, sendEvent, execCtx, systemOptions, repoTargetDir);
       if (teamEnabled) sendEvent({ type: 'agent_status', agent: 'tester', status: verification.ok ? 'done' : 'failed' });
       if (verification.ok) {
         verificationDone = true;
@@ -4702,7 +4816,7 @@ The server will execute it immediately and send back the result so you can conti
         }
         // Learning from mistakes: a repair round fixed a real failure.
         if (lastFailureForLesson && repairRounds > 0) {
-          recordLesson(lastFailureForLesson, 'Fixed in a verify-then-fix repair round — the repaired files now pass the live-preview check.', rawUserPrompt, ownerKeyForPairing(execCtx.pairingId ?? null)).catch(() => {});
+          recordLesson(lastFailureForLesson, 'Fixed in a verify-then-fix repair round — the repaired files now pass verification.', rawUserPrompt, ownerKeyForPairing(execCtx.pairingId ?? null)).catch(() => {});
           lastFailureForLesson = '';
         }
         return;
@@ -4717,7 +4831,7 @@ The server will execute it immediately and send back the result so you can conti
       maxRounds += 2; // R2 F-02: one tool round for the repair + the summary round
       repairBriefOutstanding = true; // R1 M5: outstanding until a tool executes
       openAiMessages.push({ role: 'assistant', content: roundText || 'Verifying build.' });
-      openAiMessages.push({ role: 'user', content: verifyRepairPrompt(verification.brief, repairRounds, MAX_REPAIR_ROUNDS, escalated) });
+      openAiMessages.push({ role: 'user', content: verifyRepairPrompt(verification.brief, repairRounds, cap, escalated) });
       sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
     };
 
@@ -4977,7 +5091,8 @@ The server will execute it immediately and send back the result so you can conti
     // never present a broken build as done. Verification runs first, then
     // one reviewer pass; findings go back to the model for repair
     // (max MAX_REPAIR_ROUNDS repair rounds in total).
-    if (didMutateFiles && repairRounds < MAX_REPAIR_ROUNDS) {
+    if (didMutateFiles && repairRounds < effectiveMaxRepairRounds()) {
+      const cap = effectiveMaxRepairRounds();
       // R1 M5: the previous repair brief is still outstanding — the model
       // answered it with text and no tool calls, so the files are
       // unchanged. Re-verifying them here would burn another repair round
@@ -4989,7 +5104,7 @@ The server will execute it immediately and send back the result so you can conti
         : '/projects/index.html';
       if (!verificationDone) {
         if (teamEnabled) sendEvent({ type: 'agent_status', agent: 'tester', status: 'working' });
-        const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
+        const verification = await verifyTurnBuild(previewTarget, sendEvent, execCtx, systemOptions, repoTargetDir);
         if (teamEnabled) sendEvent({ type: 'agent_status', agent: 'tester', status: verification.ok ? 'done' : 'failed' });
         if (!verification.ok) {
           lastVerificationBrief = verification.brief;
@@ -5013,7 +5128,7 @@ The server will execute it immediately and send back the result so you can conti
           if (round === maxRounds - 1) maxRounds += 2;
           repairBriefOutstanding = true; // R1 M5: outstanding until a tool executes
           openAiMessages.push({ role: 'assistant', content: roundText || 'Verifying build.' });
-          openAiMessages.push({ role: 'user', content: verifyRepairPrompt(verification.brief, repairRounds, MAX_REPAIR_ROUNDS, escalated) });
+          openAiMessages.push({ role: 'user', content: verifyRepairPrompt(verification.brief, repairRounds, cap, escalated) });
           sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
           continue;
         }
@@ -5024,7 +5139,7 @@ The server will execute it immediately and send back the result so you can conti
         }
         // Learning from mistakes: a repair round fixed a real failure — record it.
         if (lastFailureForLesson && repairRounds > 0) {
-          recordLesson(lastFailureForLesson, 'Fixed in a verify-then-fix repair round — the repaired files now pass the live-preview check.', rawUserPrompt, ownerKeyForPairing(execCtx.pairingId ?? null)).catch(() => {});
+          recordLesson(lastFailureForLesson, 'Fixed in a verify-then-fix repair round — the repaired files now pass verification.', rawUserPrompt, ownerKeyForPairing(execCtx.pairingId ?? null)).catch(() => {});
           lastFailureForLesson = '';
         }
       }
@@ -5076,7 +5191,7 @@ The server will execute it immediately and send back the result so you can conti
             // (R2 F-02: +2 so the repair round actually offers tools).
             if (round === maxRounds - 1) maxRounds += 2;
             openAiMessages.push({ role: 'assistant', content: roundText || 'Reviewing build.' });
-            openAiMessages.push({ role: 'user', content: `[REVIEWER PASS — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n${review.findings}\nFix every issue above in the workspace files with the file tools, then stop.` });
+            openAiMessages.push({ role: 'user', content: `[REVIEWER PASS — repair round ${String(repairRounds)}/${String(cap)}]:\n${review.findings}\nFix every issue above in the workspace files with the file tools, then stop.` });
             sendEvent({ type: 'action', action: `🔍 Reviewer found issues — repair round ${String(repairRounds)}...` });
             continue;
           }
@@ -5098,11 +5213,12 @@ The server will execute it immediately and send back the result so you can conti
   // honestly instead of delivering a known-broken build silently —
   // and the note states the TRUE repair count (the old text always
   // claimed all MAX_REPAIR_ROUNDS ran, even when zero did).
+  const finalRepairCap = effectiveMaxRepairRounds();
   if (didMutateFiles && !verificationDone) {
     const previewTarget = systemOptions.sessionId
       ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
       : '/projects/index.html';
-    const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
+    const verification = await verifyTurnBuild(previewTarget, sendEvent, execCtx, systemOptions, repoTargetDir);
     if (verification.ok) {
       verificationDone = true;
     } else {
@@ -5113,7 +5229,7 @@ The server will execute it immediately and send back the result so you can conti
       // is the 3rd consecutive one. Count it and enforce it: no further
       // repair is dispatched (there is no round machinery left), the
       // turn reports honestly, and the give-up is named in the note.
-      const giveUp = finalCheckGiveUpDecision(verifyFailures);
+      const giveUp = finalCheckGiveUpDecision(verifyFailures, finalRepairCap);
       if (giveUp) {
         verifyFailures++;
         console.log(escalationLogLine(systemOptions.sessionId, verifyFailures, giveUp));
@@ -5122,7 +5238,7 @@ The server will execute it immediately and send back the result so you can conti
     }
   }
   if (didMutateFiles && !verificationDone && lastVerificationBrief) {
-    committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} repair rounds — ${lastVerificationBrief}]`;
+    committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(repairRounds)} of ${String(finalRepairCap)} repair rounds — ${lastVerificationBrief}]`;
     // R1 H1: name a parked verify escalation in the delivered note, so
     // the turn does not silently claim a cheap repair was escalated.
     if (verifyEscalationParked !== '') committedText += `\n\n[Note: ${verifyEscalationParked}]`;
@@ -5403,11 +5519,23 @@ export async function runGeminiAgentLoop(
   // loop's notePlanTool / planBlockReason — same shape here).
   const skillsRead = new Set(checkpoint?.skillsRead ?? []);
   const frontendBuild = isFrontendBuildPrompt(rawUserPrompt);
+  let ranRepoTools = false;
+  let repoTargetDir: string | undefined;
+  let alreadyVerifyEscalated = false;
+  const effectiveMaxRepairRounds = (): number =>
+    (systemOptions.repoMode || systemOptions.isRepoSession || ranRepoTools)
+      ? REPO_MAX_REPAIR_ROUNDS
+      : MAX_REPAIR_ROUNDS;
   const notePlanTool = (toolName: string, args: Record<string, unknown>, toolResult: Record<string, unknown>): boolean => {
     // Returns whether this call completed the plan; the call sites
     // assign planCompleted in the loop body so the type checker can see
     // the assignment (an assignment only inside this closure narrows
     // planCompleted to false at the team-status check, a false positive).
+    if ((toolName === 'github_import' || toolName === 'run_build' || toolName === 'run_tests') && !toolResult.error) {
+      ranRepoTools = true;
+      const p = strField(toolResult, 'path') || strField(args, 'Path');
+      if (p) repoTargetDir = p;
+    }
     const completedPlan = PLAN_TOOLS.has(toolName) && isRealPlanResult(toolName, toolResult);
     if (toolName === 'read_skill' && isRealPlanResult(toolName, toolResult)) {
       const skillName = skillNameFromArgs(args);
@@ -5417,8 +5545,12 @@ export async function runGeminiAgentLoop(
   };
   const planBlockReason = (): string | null => {
     if (!requiresImplementation) return null;
-    if (!planCompleted) return 'PLAN-FIRST: no plan step has run yet. Before writing any code, call omo_coordinate with the task (Architect → Executor → Reviewer) and read_skill for each relevant skill. For front-end builds (website, landing page, dashboard, store, portfolio, game, or any UI), read_skill(\'frontend-design\') is required — plus read_skill(\'frontend-developer\') for React apps. Only call ask_question if the request is genuinely ambiguous — otherwise plan with sensible defaults and proceed.';
-    if (frontendBuild && !skillsRead.has('frontend-design')) return 'PLAN-FIRST: a plan step ran, but this is a front-end build and read_skill(\'frontend-design\') has not been called yet — it is mandatory before the first write (anti-AI-slop, real state, responsive). Call read_skill with SkillName \'frontend-design\' first, then write.';
+    if (!planCompleted) {
+      return systemOptions.repoMode
+        ? 'PLAN-FIRST: before modifying files in this repository, inspect the codebase and run plan or read_skill(\'github-import-migration\') or omo_coordinate.'
+        : 'PLAN-FIRST: no plan step has run yet. Before writing any code, call omo_coordinate with the task (Architect → Executor → Reviewer) and read_skill for each relevant skill. For front-end builds (website, landing page, dashboard, store, portfolio, game, or any UI), read_skill(\'frontend-design\') is required — plus read_skill(\'frontend-developer\') for React apps. Only call ask_question if the request is genuinely ambiguous — otherwise plan with sensible defaults and proceed.';
+    }
+    if (!systemOptions.repoMode && frontendBuild && !skillsRead.has('frontend-design')) return 'PLAN-FIRST: a plan step ran, but this is a front-end build and read_skill(\'frontend-design\') has not been called yet — it is mandatory before the first write (anti-AI-slop, real state, responsive). Call read_skill with SkillName \'frontend-design\' first, then write.';
     return null;
   };
   const requiresImplementation = isActionOrBuildPrompt(rawUserPrompt);
@@ -5573,21 +5705,25 @@ export async function runGeminiAgentLoop(
     // repair runs on the cheap model (see verifyEscalation.ts).
     const applyVerifyEscalation = (): boolean => {
       verifyFailures++;
-      const decision = escalationDecision(verifyFailures);
+      const decision = escalationDecision(verifyFailures, effectiveMaxRepairRounds());
       console.log(escalationLogLine(systemOptions.sessionId, verifyFailures, decision));
       if (decision.step !== 'escalate-openrouter') return false;
       const freeModel = firstCheapOpenRouterFreeModel();
       if (!freeModel) return false;
-      verifyEscalationParked = `verify failed twice — escalated repair was decided for OpenRouter ${freeModel}, but the Gemini loop cannot switch models mid-turn, so the repair ran on the cheap model`;
+      if (!alreadyVerifyEscalated) {
+        alreadyVerifyEscalated = true;
+        verifyEscalationParked = `verify failed twice — escalated repair was decided for OpenRouter ${freeModel}, but the Gemini loop cannot switch models mid-turn, so the repair ran on the cheap model`;
+      }
       return true;
     };
 
     const verifyFinalToolRound = async (): Promise<string | null> => {
-      if (round !== maxRounds - 1 || !didMutateFiles || verificationDone || repairRounds >= MAX_REPAIR_ROUNDS) return null;
+      const cap = effectiveMaxRepairRounds();
+      if (round !== maxRounds - 1 || !didMutateFiles || verificationDone || repairRounds >= cap) return null;
       const previewTarget = systemOptions.sessionId
         ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
         : '/projects/index.html';
-      const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
+      const verification = await verifyTurnBuild(previewTarget, sendEvent, execCtx, systemOptions, repoTargetDir);
       if (verification.ok) {
         verificationDone = true;
         return null;
@@ -5601,7 +5737,7 @@ export async function runGeminiAgentLoop(
       maxRounds += 2; // R2 F-02: one tool round for the repair + the summary round
       repairBriefOutstanding = true; // R1 M5: outstanding until a tool executes
       sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
-      return verifyRepairPrompt(verification.brief, repairRounds, MAX_REPAIR_ROUNDS, escalated);
+      return verifyRepairPrompt(verification.brief, repairRounds, cap, escalated);
     };
 
     if (functionCalls.length > 0) {
@@ -5885,7 +6021,8 @@ export async function runGeminiAgentLoop(
     // R1 F-03: the Gemini loop is the primary provider path and had NO
     // reviewer pass at all — the reviewer gate existed only in the
     // OpenAI loop, so the majority of build turns were never reviewed.
-    if (didMutateFiles && repairRounds < MAX_REPAIR_ROUNDS) {
+    if (didMutateFiles && repairRounds < effectiveMaxRepairRounds()) {
+      const cap = effectiveMaxRepairRounds();
       // R1 M5: the previous repair brief is still outstanding — the model
       // answered it with text and no tool calls, so the files are
       // unchanged. Re-verifying them here would burn another repair round
@@ -5896,7 +6033,7 @@ export async function runGeminiAgentLoop(
         ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
         : '/projects/index.html';
       if (!verificationDone) {
-        const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
+        const verification = await verifyTurnBuild(previewTarget, sendEvent, execCtx, systemOptions, repoTargetDir);
         if (!verification.ok) {
           lastVerificationBrief = verification.brief;
           // STEP 8 (P1): condition (a) for the reviewer gate — a real
@@ -5914,7 +6051,7 @@ export async function runGeminiAgentLoop(
           // the model a repair prompt it could not act on.
           if (round === maxRounds - 1) maxRounds += 2;
           repairBriefOutstanding = true; // R1 M5: outstanding until a tool executes
-          nextPayload = verifyRepairPrompt(verification.brief, repairRounds, MAX_REPAIR_ROUNDS, escalated);
+          nextPayload = verifyRepairPrompt(verification.brief, repairRounds, cap, escalated);
           sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
           continue;
         }
@@ -5960,7 +6097,7 @@ export async function runGeminiAgentLoop(
             // R1 F-10: see the verification-failure extension above
             // (R2 F-02: +2 so the repair round actually offers tools).
             if (round === maxRounds - 1) maxRounds += 2;
-            nextPayload = `[REVIEWER PASS — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n${review.findings}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.`;
+            nextPayload = `[REVIEWER PASS — repair round ${String(repairRounds)}/${String(cap)}]:\n${review.findings}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.`;
             sendEvent({ type: 'action', action: `🔍 Reviewer found issues — repair round ${String(repairRounds)}...` });
             continue;
           }
@@ -5979,11 +6116,12 @@ export async function runGeminiAgentLoop(
   // exited abnormally (Stop / empty-response break), where another
   // model round would be wrong. The note states the TRUE repair
   // count, not the maximum.
+  const finalRepairCap = effectiveMaxRepairRounds();
   if (didMutateFiles && !verificationDone) {
     const previewTarget = systemOptions.sessionId
       ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
       : '/projects/index.html';
-    const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
+    const verification = await verifyTurnBuild(previewTarget, sendEvent, execCtx, systemOptions, repoTargetDir);
     if (verification.ok) {
       verificationDone = true;
     } else {
@@ -5993,7 +6131,7 @@ export async function runGeminiAgentLoop(
       // repair budget is spent is the 3rd consecutive one. Count it
       // and enforce it: no further repair is dispatched, the turn
       // reports honestly, and the give-up is named in the note.
-      const giveUp = finalCheckGiveUpDecision(verifyFailures);
+      const giveUp = finalCheckGiveUpDecision(verifyFailures, finalRepairCap);
       if (giveUp) {
         verifyFailures++;
         console.log(escalationLogLine(systemOptions.sessionId, verifyFailures, giveUp));
@@ -6002,7 +6140,7 @@ export async function runGeminiAgentLoop(
     }
   }
   if (didMutateFiles && !verificationDone && lastVerificationBrief) {
-    committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} repair rounds — ${lastVerificationBrief}]`;
+    committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(repairRounds)} of ${String(finalRepairCap)} repair rounds — ${lastVerificationBrief}]`;
     // R1 H1: name a parked verify escalation in the delivered note, so
     // the turn does not silently claim a cheap repair was escalated.
     if (verifyEscalationParked !== '') committedText += `\n\n[Note: ${verifyEscalationParked}]`;
@@ -6487,8 +6625,11 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   // A browser-work turn must never serve a cached workspace build — the
   // user asked for the work to happen in the browser.
   const isBuildTurn = isActionOrBuildPrompt(initialLastMessage);
+  const isRepoMode = mode === 'repo' || isRepoWorkPrompt(initialLastMessage);
+  systemOptions.repoMode = isRepoMode;
+  systemOptions.isRepoSession = isRepoMode || await sessionHasRepoProject(sessionId);
   const cacheModelKey = explicitGeminiModel ?? 'auto';
-  const buildCacheKeyValue = isBuildTurn && !imageBase64 && !browserWork
+  const buildCacheKeyValue = isBuildTurn && !imageBase64 && !browserWork && !isRepoMode
     ? buildCacheKey(initialLastMessage, cacheModelKey, 'coding')
     : null;
   if (buildCacheKeyValue && !bypassCache) {
@@ -6533,8 +6674,8 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   // Intent gate: tools/code ONLY when the message actually needs them.
   // Local check first, then the cheap gate. Casual messages get ONE direct
   // fast-model answer — no tools, no code, no agent loop.
-  // Browser-work turns are tasks by construction — no classification call.
-  let isConversationalPrompt = browserWork ? false : isCasualOrConversationalOnly(initialLastMessage);
+  // Browser-work and repo-work turns are tasks by construction — no classification call.
+  let isConversationalPrompt = (browserWork || isRepoMode) ? false : isCasualOrConversationalOnly(initialLastMessage);
   // H33 (round-2): a mid-build "ok" / "ঠিক আছে" was answered as casual —
   // the pre-check above has no history, so it never saw the session was
   // mid-task. A confirmation in a mid-task session skips the pre-check
@@ -6543,7 +6684,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   if (isConversationalPrompt && !browserWork && isMidTaskConfirmation(initialLastMessage, history)) {
     isConversationalPrompt = false;
   }
-  if (!isConversationalPrompt && !browserWork) {
+  if (!isConversationalPrompt && !browserWork && !isRepoMode) {
     // R2 N4: thread the caller's owner key — the Decision 1 call inside
     // decideIntent must draw the caller's own keys, not the pool's.
     const intent = await decideIntent(initialLastMessage, history, undefined, ownerKeyForPairing(req.pairingId ?? null));
@@ -6710,8 +6851,14 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       systemOptions.preferredBuildStack = preferredBuildStack;
     }
 
-    const isBuildOrFixTurn = isBuildTurn || /\b(fix|debug|repair|diagnose|error|bug|failing|broken|test|tdd)\b|ফিক্স|ডিবাগ|ঠিক/i.test(initialLastMessage);
+    const isBuildOrFixTurn = isBuildTurn || isRepoMode || /\b(fix|debug|repair|diagnose|error|bug|failing|broken|test|tdd)\b|ফিক্স|ডিবাগ|ঠিক/i.test(initialLastMessage);
     const matchedSkills = matchSkillsForPrompt(initialLastMessage, 3, { isBuildOrFix: isBuildOrFixTurn });
+    if (isRepoMode && !matchedSkills.some((s) => s.name === 'github-import-migration')) {
+      const migrationSkill = getSkillByName('github-import-migration');
+      if (migrationSkill) {
+        matchedSkills.unshift(migrationSkill);
+      }
+    }
     if (preferredBuildStack === 'react' && !matchedSkills.some((s) => s.name === 'frontend-developer')) {
       const feDevSkill = getSkillByName('frontend-developer');
       if (feDevSkill) {

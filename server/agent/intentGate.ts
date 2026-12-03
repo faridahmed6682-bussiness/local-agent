@@ -50,6 +50,13 @@ export function isProseWritePrompt(promptText: string): boolean {
   const text = promptText || '';
   return PROSE_WRITE_RE.test(text) && !WORKSPACE_ARTIFACT_RE.test(text);
 }
+
+const REPO_WORK_RE =
+  /(\b(imported\s+repo|cloned?\s+repo|github\s+repo|work\s+on\s+(this|the|my)?\s*repo|fix\s+(this|the|my)?\s*repo|migrate\s+(this|the)?\s*repo|run_build|run_tests|fix\s+(all\s+)?build\s+errors?|fix\s+(the\s+)?failing\s+tests?)\b|(রিপো\s*নিয়ে\s*কাজ|রিপো\s*ঠিক|রিপোটা|এই\s*রিপো|ইম্পোর্ট\s*করা\s*রিপো|ক্লোন\s*করা\s*রিপো))/i;
+
+export function isRepoWorkPrompt(promptText: string): boolean {
+  return REPO_WORK_RE.test(promptText || '');
+}
 // "how does X work" — used to hit TASK_VERBS ("explain") and go to the full
 // 16-round tool loop on Hydrogen. They now get one direct cheap-model answer
 // like the casual path. The boundary is sharp: a build/change verb, or a
@@ -353,8 +360,8 @@ export function isCurrentQuestion(prompt: string): boolean {
 export function classifyIntentLocal(prompt: string, history: HistoryTurn[] = [], state?: MidTaskState): Intent {
   const trimmed = (prompt || '').trim();
   if (!trimmed) return 'unclear';
-  // Never casual: URLs, code fences, file paths, or a task verb anywhere.
-  if (URL_OR_CODE_RE.test(trimmed)) return 'task';
+  // Never casual: URLs, code fences, file paths, repo work, or a task verb anywhere.
+  if (URL_OR_CODE_RE.test(trimmed) || isRepoWorkPrompt(trimmed)) return 'task';
   // Time-sensitive questions go to the agent loop so web_search can run —
   // a casual direct answer would be stale knowledge with no sources.
   // Greetings that merely contain a time word ("আজ কেমন আছো?") are
