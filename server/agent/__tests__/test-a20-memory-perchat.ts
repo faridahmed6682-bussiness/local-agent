@@ -569,20 +569,54 @@ async function main(): Promise<void> {
     fake.store.set('nexus_users/test-uid/conversations/chat-cloud-foreign/chatMemory/memory', {
       ...base, conversationId: 'chat-cloud-foreign', pairing: 'pairing-b',
     });
-    // Each caller gains exactly one (their own local file + their own
-    // cloud record); the other pairing's records never count. The
-    // delta form is used because earlier checks already seeded records.
+    // Each caller gains exactly two (their own local-only file + their
+    // own cloud-only record — R2 L5-R counts the UNION, not max(), so
+    // two disjoint chats are two, not one). The delta form is used
+    // because earlier checks already seeded records.
     const afterLegacy = await pcm.getPerChatMemoryStatus('legacy');
     const afterB = await pcm.getPerChatMemoryStatus('pairing-b');
     assert.strictEqual(
       afterLegacy.counts.chatsWithMemory,
-      beforeLegacy.counts.chatsWithMemory + 1,
-      `legacy status must grow by exactly 1, got ${String(beforeLegacy.counts.chatsWithMemory)} -> ${String(afterLegacy.counts.chatsWithMemory)}`,
+      beforeLegacy.counts.chatsWithMemory + 2,
+      `legacy status must grow by exactly 2, got ${String(beforeLegacy.counts.chatsWithMemory)} -> ${String(afterLegacy.counts.chatsWithMemory)}`,
     );
     assert.strictEqual(
       afterB.counts.chatsWithMemory,
-      beforeB.counts.chatsWithMemory + 1,
-      `pairing-b status must grow by exactly 1, got ${String(beforeB.counts.chatsWithMemory)} -> ${String(afterB.counts.chatsWithMemory)}`,
+      beforeB.counts.chatsWithMemory + 2,
+      `pairing-b status must grow by exactly 2, got ${String(beforeB.counts.chatsWithMemory)} -> ${String(afterB.counts.chatsWithMemory)}`,
+    );
+  });
+
+  // --- R2 L5-R: status counts the union of local + cloud chats, not
+  // max() — a local-only chat, a cloud-only chat and a chat in both
+  // stores are three chats with memory, not two.
+  await checkAsync('R2 L5-R: status counts the union of local + cloud chats (overlap counts once)', async () => {
+    const before = await pcm.getPerChatMemoryStatus('legacy');
+    const base = {
+      summary: 'union probe', decisions: [], workDone: [], openItems: [],
+      summarizedUpToMs: 0, summarizedTurnCount: 0, updatedAtMs: 100, schemaVersion: 1,
+    };
+    // Local-only chat + a chat present in both stores.
+    writeMemoryFile('chat-union-local', { ...base, conversationId: 'chat-union-local', pairing: 'legacy' });
+    writeMemoryFile('chat-union-both', { ...base, conversationId: 'chat-union-both', pairing: 'legacy' });
+    // Cloud-only chat + the cloud half of the shared chat.
+    fake.store.set('nexus_users/test-uid/conversations/chat-union-cloud', {
+      title: 'Cloud union-only', createdAtMs: 1, updatedAtMs: 100, isScheduled: false,
+    });
+    fake.store.set('nexus_users/test-uid/conversations/chat-union-cloud/chatMemory/memory', {
+      ...base, conversationId: 'chat-union-cloud', pairing: 'legacy',
+    });
+    fake.store.set('nexus_users/test-uid/conversations/chat-union-both', {
+      title: 'Cloud union-both', createdAtMs: 1, updatedAtMs: 100, isScheduled: false,
+    });
+    fake.store.set('nexus_users/test-uid/conversations/chat-union-both/chatMemory/memory', {
+      ...base, conversationId: 'chat-union-both', pairing: 'legacy',
+    });
+    const after = await pcm.getPerChatMemoryStatus('legacy');
+    assert.strictEqual(
+      after.counts.chatsWithMemory,
+      before.counts.chatsWithMemory + 3,
+      `union status must grow by exactly 3 (local-only + cloud-only + shared-once), got ${String(before.counts.chatsWithMemory)} -> ${String(after.counts.chatsWithMemory)}`,
     );
   });
 

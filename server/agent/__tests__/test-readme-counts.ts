@@ -71,6 +71,15 @@ check('README carries no stale counts (negative control)', () => {
   assert.ok(!String(metadata.description).includes('25 specialized skills'), 'metadata.json must not still say 25 skills');
 });
 
+check('README carries no stale tool-family breakdown (R1 L3, regressed in R2)', () => {
+  // The per-family breakdown was deleted in R1 (d062ff6) and silently
+  // re-introduced by a merge; it summed to 113, not the live 118. The
+  // pinned totals above are the only counts the README may carry.
+  assert.ok(!readme.includes('family breakdown above'), 'README must not resurrect the stale family breakdown');
+  assert.ok(!readme.includes('53 Nexus-hi tools'), 'README must not resurrect the stale 53-tool family line');
+  assert.ok(!readme.includes('no longer sums to the live'), 'README must not carry the stale-breakdown disclaimer');
+});
+
 check('metadata.json states the live skill count', () => {
   assert.ok(String(metadata.description).includes(`${String(skills)} specialized skills`), `metadata.json description must say "${String(skills)} specialized skills"`);
   const caps = metadata.majorCapabilities;

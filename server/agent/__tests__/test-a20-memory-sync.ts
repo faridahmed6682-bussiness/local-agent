@@ -103,7 +103,7 @@ class FakeQuery {
     return new FakeQuery(this.store, this.collPath, this.orderField, this.limitN, doc.id);
   }
 
-  get(): Promise<{ docs: FakeDocSnap[] }> {
+  get(): Promise<{ docs: FakeDocSnap[]; size: number }> {
     let docs: FakeDocSnap[] = [];
     for (const [key, value] of this.store) {
       if (!key.startsWith(`${this.collPath}/`)) continue;
@@ -125,7 +125,9 @@ class FakeQuery {
       docs = idx >= 0 ? docs.slice(idx + 1) : [];
     }
     if (this.limitN !== null) docs = docs.slice(0, this.limitN);
-    return Promise.resolve({ docs });
+    // R2 L2-R: a real Firestore QuerySnapshot carries .size — getStatus
+    // counts cloud conversations from it, so the fake must too.
+    return Promise.resolve({ docs, size: docs.length });
   }
 }
 
@@ -562,6 +564,43 @@ async function main(): Promise<void> {
     } finally {
       dm.setDurableMemoryCloudHandleForTests({ db: fake as never, uid: 'test-uid' });
     }
+  });
+
+  // --- R2 L2-R: getStatus counts cloud conversations for a re-paired
+  // owner pairing (isOwnerKey), not just for the legacy key — the old
+  // `owner === 'legacy'` gate reported 0 here while facts counted
+  // fine. A foreign pairing still gets 0.
+  await checkAsync('R2 L2-R: getStatus counts cloud conversations for a re-paired owner pairing', async () => {
+    seedCloudConversation('cloud-status-a', 7000, [
+      { id: 'm1', text: 'cloud status turn a', role: 'user', createdAtMs: 6000 },
+    ]);
+    seedCloudConversation('cloud-status-b', 7000, [
+      { id: 'm1', text: 'cloud status turn b', role: 'user', createdAtMs: 6000 },
+    ]);
+    // Every conversation doc in the cloud collection, including ones
+    // seeded by earlier checks — getStatus counts the whole collection.
+    const expected = [...fake.store.keys()].filter((k) =>
+      /^nexus_users\/test-uid\/conversations\/[^/]+$/.test(k),
+    ).length;
+    assert.ok(expected >= 2, `test setup must seed >=2 cloud conversations, got ${String(expected)}`);
+    const ownerStatus = await dm.getStatus('pairing-owner');
+    assert.strictEqual(
+      ownerStatus.counts.conversations,
+      expected,
+      `re-paired owner must see all ${String(expected)} cloud conversations, got ${String(ownerStatus.counts.conversations)}`,
+    );
+    const legacyStatus = await dm.getStatus('legacy');
+    assert.strictEqual(
+      legacyStatus.counts.conversations,
+      expected,
+      `legacy owner must see all ${String(expected)} cloud conversations, got ${String(legacyStatus.counts.conversations)}`,
+    );
+    const foreignStatus = await dm.getStatus('pairing-b');
+    assert.strictEqual(
+      foreignStatus.counts.conversations,
+      0,
+      `foreign pairing must see 0 cloud conversations, got ${String(foreignStatus.counts.conversations)}`,
+    );
   });
 
   console.log(`\nmemory-sync (a20): ${String(checks - failures.length)}/${String(checks)} checks passed`);

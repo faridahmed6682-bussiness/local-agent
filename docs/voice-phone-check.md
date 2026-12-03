@@ -126,9 +126,9 @@ into the open chat, not the shared default conversation).
   commit: 95 PASS / 8 FAIL; 6 of the 8 were the stale r1-client-ui pin — the
   C1 fix in this round makes `test-r1-client-ui.ts` pass 33/33 at this commit
   (verified in the fix worktree, 2026-12-03), so those 6 are gone — the
-  remaining failures are parallel-build, reviewer-gate, skill-list
-  (registry 642 vs 646), tool-schema (105 vs 114) and visual-qa proofs, none
-  of which import voice code.)
+  remaining failures are parallel-build, reviewer-gate and visual-qa proofs; the
+  skill-list and tool-schema proofs pass now (649 skills; 100 core / 118 total tools),
+  none of which import voice code.)
 - H35 has TWO layers that must both hold (memory cluster 42360cc + this
   branch): (1) the voice handler binds the conversationId to the caller's
   pairing before recording (a foreign id is dropped); (2) recordChatTurn

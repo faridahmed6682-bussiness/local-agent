@@ -23,7 +23,7 @@
 
 import fs from 'fs/promises';
 import path from 'path';
-import { getSessionOwner } from './sessionOwnership.ts';
+import { getSessionOwner, ownerMatches } from './sessionOwnership.ts';
 import { logBuildTokenBreakdown } from './buildTokenBreakdown.ts';
 
 export type CostTier = 0 | 1 | 2;
@@ -594,7 +594,11 @@ export async function persistTurnUsage(sessionId: string, totals: UsageTotals, s
  * S04 F-06 (R1): when an owner key is given, only that pairing's turns
  * are returned — the old call returned every session's predictable
  * session_<timestamp> ids to any paired browser. Rows without a stamp
- * predate stamping and belong to the legacy owner. */
+ * predate stamping and belong to the legacy owner.
+ * R2 M1: the filter is ownerMatches, not strict equality — a legacy
+ * turn belongs to a re-paired owner pairing too (same rule R1 H3/L2
+ * applied to facts and status counts), so the owner's second browser
+ * sees the same usage history instead of 0. */
 export async function agentUsageSummary(ownerKey?: string): Promise<{
   turns: PersistedTurnUsage[];
   turnCount: number;
@@ -613,7 +617,7 @@ export async function agentUsageSummary(ownerKey?: string): Promise<{
   await loadPersistedTurns();
   const visible = ownerKey === undefined
     ? persistedTurns
-    : persistedTurns.filter((t) => (t.owner ?? 'legacy') === ownerKey);
+    : persistedTurns.filter((t) => ownerMatches(t.owner ?? 'legacy', ownerKey));
   const byAgent: Record<AgentName, { requests: number; tokens: number }> = {
     planner: { requests: 0, tokens: 0 },
     coder: { requests: 0, tokens: 0 },

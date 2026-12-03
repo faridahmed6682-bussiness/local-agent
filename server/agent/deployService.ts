@@ -16,6 +16,7 @@ import crypto from 'node:crypto';
 import type { Firestore } from 'firebase-admin/firestore';
 import { pushFilesToGitHub, collectProjectDir } from './githubPush.ts';
 import { getGitHubToken } from './githubAuth.ts';
+import { isOwnerPairing } from './pairingRegistry.ts';
 import { getCloudUid, getFirestoreDb } from './durableMemory.ts';
 import { createStaticSite, triggerServiceDeploy, checkRenderService, findRenderServiceByName, normalizeRepoRef } from './renderApi.ts';
 
@@ -460,10 +461,13 @@ async function removeDeployServiceKeysFromFile(keys: string[]): Promise<void> {
 }
 
 /** The stored record for (pairing, repo, branch) — or null. A record
- * without a pairingId belongs to the legacy owner and is only ever
- * returned to a legacy caller. Legacy callers also fall back to the
- * pre-pairing key, so the owner's existing service records (written
- * before this change) keep working. */
+ * without a pairingId belongs to the legacy owner and is returned to a
+ * legacy caller AND to any owner pairing (a re-paired second browser
+ * — R2 M2, same ownerMatches rule as facts/usage). The legacy fallbacks
+ * below cover both key formats a legacy record can live under: the
+ * legacy-segment key (`legacy__owner__repo__branch`, written by the
+ * legacy browser today) and the pre-pairing key (`owner__repo__branch`,
+ * written before pairing segments existed). */
 export async function getDeployServiceRecord(repo: string, branch: string, pairingId?: string | null): Promise<DeployServiceRecord | null> {
   const key = deployServiceDocKey(repo, branch, pairingId);
   const handle = getDeployServicesCloudHandle();
@@ -474,11 +478,21 @@ export async function getDeployServiceRecord(repo: string, branch: string, pairi
         const data: unknown = snap.data();
         if (isDeployServiceRecord(data) && recordVisibleTo(data, pairingId)) return data;
       }
-      if ((pairingId ?? null) === null) {
-        const legacySnap = await deployServiceDocRef(handle.db, handle.uid, legacyDeployServiceDocKey(repo, branch)).get();
-        if (legacySnap.exists) {
-          const data: unknown = legacySnap.data();
-          if (isDeployServiceRecord(data)) return data;
+      // R2 M2: a legacy record may live under the legacy-segment key
+      // (written by the legacy browser today, pairingId null) or the
+      // pre-pairing key (written before pairing segments existed).
+      // Either is visible to the legacy caller and to any owner
+      // pairing — never to a foreign pairing. The primary-key read
+      // above already covers the legacy-segment key for a legacy
+      // caller, so it is skipped when it equals `key`.
+      if ((pairingId ?? null) === null || isOwnerPairing(pairingId ?? null)) {
+        for (const fallbackKey of [deployServiceDocKey(repo, branch, null), legacyDeployServiceDocKey(repo, branch)]) {
+          if (fallbackKey === key) continue;
+          const fallbackSnap = await deployServiceDocRef(handle.db, handle.uid, fallbackKey).get();
+          if (fallbackSnap.exists) {
+            const data: unknown = fallbackSnap.data();
+            if (isDeployServiceRecord(data) && recordVisibleTo(data, pairingId)) return data;
+          }
         }
       }
       // R2 S02 M-R2-2: a successful Firestore read that finds NO doc
@@ -498,11 +512,13 @@ export async function getDeployServiceRecord(repo: string, branch: string, pairi
     await restoreFileRecordToFirestore(handle, records[key]);
     return records[key];
   }
-  if ((pairingId ?? null) === null) {
-    const legacyKey = legacyDeployServiceDocKey(repo, branch);
-    if (legacyKey in records) {
-      await restoreFileRecordToFirestore(handle, records[legacyKey]);
-      return records[legacyKey];
+  if ((pairingId ?? null) === null || isOwnerPairing(pairingId ?? null)) {
+    for (const fallbackKey of [deployServiceDocKey(repo, branch, null), legacyDeployServiceDocKey(repo, branch)]) {
+      if (fallbackKey === key) continue;
+      if (fallbackKey in records && recordVisibleTo(records[fallbackKey], pairingId)) {
+        await restoreFileRecordToFirestore(handle, records[fallbackKey]);
+        return records[fallbackKey];
+      }
     }
   }
   return null;
@@ -524,10 +540,13 @@ async function restoreFileRecordToFirestore(handle: CloudHandle | null, record: 
 
 /** True when a stored record may be shown to this caller: the record's
  * pairing matches, or the record predates pairing stamps (no pairingId)
- * and the caller is the legacy owner. */
+ * and the caller is the legacy owner or any owner pairing (R2 M2 — a
+ * re-paired second browser must see the owner's pre-pairing record,
+ * exactly like ownerMatches elsewhere; a foreign pairing never does). */
 function recordVisibleTo(record: DeployServiceRecord, pairingId?: string | null): boolean {
   const owner = record.pairingId ?? null;
-  return owner === (pairingId ?? null);
+  if (owner === (pairingId ?? null)) return true;
+  return owner === null && isOwnerPairing(pairingId ?? null);
 }
 
 export async function storeDeployServiceRecord(record: DeployServiceRecord): Promise<void> {
@@ -554,8 +573,12 @@ export async function storeDeployServiceRecord(record: DeployServiceRecord): Pro
 /** R2-H10: drop a stored record whose Render service is gone (GET 404)
  * so the next deploy re-creates (or re-attaches by name) instead of
  * re-triggering a dead service forever. When the caller is the legacy
- * owner, the pre-pairing key is dropped too — the record may have been
- * read through that fallback.
+ * owner or an owner pairing, the pre-pairing key is dropped too — the
+ * record may have been read through that fallback (R2 M2: a re-paired
+ * owner must be able to clean up an orphaned legacy record). The
+ * legacy-segment key goes too: a null-pairing record written today
+ * lives under it, not the pre-pairing key, so deleting only the
+ * pre-pairing key would leave the record behind.
  *
  * R4-F3: returns true when the record is gone from every store, false
  * when the Firestore delete failed. On failure the local file copy is
@@ -567,16 +590,24 @@ export async function storeDeployServiceRecord(record: DeployServiceRecord): Pro
  * key; callers that delete on a user's behalf must surface `false`. */
 export async function deleteDeployServiceRecord(repo: string, branch: string, pairingId?: string | null): Promise<boolean> {
   const key = deployServiceDocKey(repo, branch, pairingId);
-  const legacyKey = (pairingId ?? null) === null ? legacyDeployServiceDocKey(repo, branch) : null;
+  // R2 M2: the caller's own key plus, for the legacy caller or an owner
+  // pairing, both legacy key formats (the legacy-segment key a
+  // null-pairing record lives under today, and the pre-pairing key from
+  // before pairing segments existed). For the legacy caller the primary
+  // key already IS the legacy-segment key, so the set dedupes it.
+  const allKeys = [...new Set(
+    (pairingId ?? null) === null || isOwnerPairing(pairingId ?? null)
+      ? [key, deployServiceDocKey(repo, branch, null), legacyDeployServiceDocKey(repo, branch)]
+      : [key],
+  )];
   const handle = getDeployServicesCloudHandle();
   if (handle) {
     try {
-      await deployServiceDocRef(handle.db, handle.uid, key).delete();
-      if (legacyKey) await deployServiceDocRef(handle.db, handle.uid, legacyKey).delete();
+      for (const k of allKeys) await deployServiceDocRef(handle.db, handle.uid, k).delete();
       // R3-L1: the local file copy must go too — otherwise the M-R2-2
       // fallback re-stores it on the next read and the delete does not
       // stick (a poisoned file record could then never be deleted).
-      await removeDeployServiceKeysFromFile(legacyKey ? [key, legacyKey] : [key]);
+      await removeDeployServiceKeysFromFile(allKeys);
       return true;
     } catch (err) {
       // R4-F3: a failed Firestore delete is NOT a delete — keep the
@@ -590,7 +621,7 @@ export async function deleteDeployServiceRecord(repo: string, branch: string, pa
   const next: Record<string, DeployServiceRecord> = {};
   let changed = false;
   for (const [k, v] of Object.entries(records)) {
-    if (k === key || (legacyKey !== null && k === legacyKey)) { changed = true; continue; }
+    if (allKeys.includes(k)) { changed = true; continue; }
     next[k] = v;
   }
   if (changed) await writeDeployServicesFile(next);

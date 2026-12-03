@@ -36,7 +36,7 @@ import {
 import { getFirestore, type Firestore, type QueryDocumentSnapshot, type QuerySnapshot } from 'firebase-admin/firestore';
 import fs from 'fs/promises';
 import path from 'path';
-import { claimSession, getSessionOwner, ownerMatches } from './sessionOwnership.ts';
+import { claimSession, getSessionOwner, isOwnerKey, ownerMatches } from './sessionOwnership.ts';
 
 // ---------------------------------------------------------------------------
 // Shapes (verbatim app shapes — docs/CHAT_AGENT_SITE.md)
@@ -474,7 +474,7 @@ function conversationsRef(db: Firestore, uid: string) {
 // ---------------------------------------------------------------------------
 /** Status for GET /api/memory/status. S18-H3: counts are the caller's
  * own — their local facts + chats, and their cloud facts only. The
- * owner's cloud conversation count is never reported to a second
+ * owner's cloud conversation count is never reported to a foreign
  * pairing (those are the owner's phone conversations). */
 export async function getStatus(ownerKey?: string): Promise<MemoryStatus> {
   const owner = ownerKey || 'legacy';
@@ -503,8 +503,11 @@ export async function getStatus(ownerKey?: string): Promise<MemoryStatus> {
     try {
       const convsSnap = await conversationsRef(db, cloudUid).get();
       // Cloud facts are filtered to the caller's pairing (listFacts);
-      // cloud conversations belong to the owner and are only counted
-      // for legacy.
+      // cloud conversations belong to the owner and are counted for
+      // the owner only — the legacy key or any owner pairing (R2 L2-R:
+      // the old `owner === 'legacy'` gate reported 0 to a re-paired
+      // owner pairing; isOwnerKey draws the same line as facts do).
+      // A foreign pairing still gets 0 here, exactly as before.
       const visibleFacts = await listFacts(owner);
       // S18-L1 (R1): the owner's Firestore uid is an exact
       // cross-pairing identifier — it is returned only to the legacy
@@ -516,7 +519,7 @@ export async function getStatus(ownerKey?: string): Promise<MemoryStatus> {
         configured: true,
         uidLinked: owner === 'legacy',
         uid: owner === 'legacy' ? cloudUid : null,
-        counts: { facts: visibleFacts.length, conversations: owner === 'legacy' ? convsSnap.size : 0 },
+        counts: { facts: visibleFacts.length, conversations: isOwnerKey(owner) ? convsSnap.size : 0 },
         lastSyncAtMs,
       };
     } catch {

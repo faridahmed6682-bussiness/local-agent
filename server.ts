@@ -3504,7 +3504,9 @@ service cloud.firestore {
       // (githubAuth.ts) — a failed OAuth revocation keeps the token and
       // answers an error, and a PAT disconnect carries the message the
       // UI must show (the PAT stays valid at GitHub until deleted
-      // there). A failed stored-token delete is reported, not claimed.
+      // there). An env-token disconnect carries its own message (the
+      // server's GITHUB_TOKEN stays live until unset). A failed
+      // stored-token delete is reported, not claimed.
       const result = await disconnectGitHubToken(resolvePairingId(req));
       if (!result.success) return res.status(500).json({ error: result.error || 'Could not disconnect GitHub.' });
       res.json({ success: true, ...(result.message ? { message: result.message } : {}) });
@@ -3585,8 +3587,9 @@ service cloud.firestore {
   // NOT filtered here: routerUsageSummary aggregates by model with no
   // owner field on the records (see server/router/index.ts) — scoping it
   // needs a usage-schema change, out of this cluster. The per-pairing
-  // agent-usage endpoint (/api/agent-usage, already filtered in R1) is
-  // the scoped usage view.
+  // agent-usage endpoint (/api/agent-usage, ownerMatches-filtered since
+  // R2 — R1 filtered it by strict equality, which hid legacy history
+  // from a re-paired owner pairing) is the scoped usage view.
   app.get('/api/router/keys', toAsyncHandler(async (req, res) => { res.json({ keys: await routerKeyStatus(ownerKeyForPairing(resolvePairingId(req))) }); }));
   app.post('/api/router/keys', toAsyncHandler(async (req, res) => {
     const body = bodyRecord(req);

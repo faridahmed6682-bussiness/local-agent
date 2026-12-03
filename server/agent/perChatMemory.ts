@@ -667,7 +667,11 @@ async function recordChatTurnLocked(
  * number of chats with memory across pairings. Local files are read
  * for their pairing stamp and cloud records for theirs (pairingAllows:
  * legacy records match any owner pairing, foreign stamps never
- * count), exactly like the per-chat read/record routes. */
+ * count), exactly like the per-chat read/record routes.
+ * R2 L5-R: the count is the UNION of the local + cloud chat ids, not
+ * max() — a chat recorded on the phone (cloud-only, not synced down
+ * yet) and one recorded here (local-only, not synced up yet) are two
+ * chats with memory, and a chat in both stores still counts once. */
 export async function getPerChatMemoryStatus(ownerKey?: string): Promise<PerChatMemoryStatus> {
   const owner = ownerKey || 'legacy';
   const fallback: PerChatMemoryStatus = {
@@ -681,25 +685,25 @@ export async function getPerChatMemoryStatus(ownerKey?: string): Promise<PerChat
   };
   try {
     const localFiles = await listLocalMemoryFiles();
-    let localCount = 0;
+    const chatIds = new Set<string>();
     for (const file of localFiles) {
-      const record = await readLocalMemory(file.replace(/\.memory\.json$/, ''));
-      if (record && pairingAllows(record, owner)) localCount++;
+      const id = file.replace(/\.memory\.json$/, '');
+      const record = await readLocalMemory(id);
+      if (record && pairingAllows(record, owner)) chatIds.add(id);
     }
-    fallback.counts.chatsWithMemory = localCount;
+    fallback.counts.chatsWithMemory = chatIds.size;
     if (!isCloudEnabled()) return fallback;
     const db = getFirestoreDb();
     const uid = getCloudUid();
     if (!db || !uid) return fallback;
     try {
       const convs = await listCloudConversations();
-      let cloudCount = 0;
       for (const conv of convs) {
         try {
           const snap = await memoryRef(db, uid, conv.id).get();
           if (!snap.exists) continue;
           const record = toPerChatMemory(conv.id, snap.data() ?? {});
-          if (record && pairingAllows(record, owner)) cloudCount++;
+          if (record && pairingAllows(record, owner)) chatIds.add(conv.id);
         } catch {
           // skip this conversation — best-effort
         }
@@ -708,7 +712,7 @@ export async function getPerChatMemoryStatus(ownerKey?: string): Promise<PerChat
         mode: 'cloud',
         configured: true,
         uidLinked: true,
-        counts: { chatsWithMemory: Math.max(localCount, cloudCount) },
+        counts: { chatsWithMemory: chatIds.size },
       };
     } catch {
       return { ...fallback, configured: true, uidLinked: true };
