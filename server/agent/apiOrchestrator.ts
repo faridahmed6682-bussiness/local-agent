@@ -20,12 +20,12 @@ import { readLessons, recordLesson } from "./lessons.ts";
 import { newTurnUsage, addLlmStep, addToolCall, usageTotals, recordTurnUsage, costTierOfModel, estimateTokens, toolsSchemaTokensEstimate, sessionUsageSummary, type TurnUsage } from "./usage.ts";
 import { parseSseUsageChunk } from "../router/index.ts";
 import { tryRunParallelBuild, clearParallelBuildForSession, sessionFileTarget, type CoderEngine } from "./parallelBuild.ts";
-import { persistPlanFiles } from "./planFile.ts";
+import { persistPlanFiles, readPersistedPlan } from "./planFile.ts";
 // R1 C1/H1/M1: tool-failure escalation (OpenRouter :free, never Hydrogen),
 // verify-gated escalation decisions, and Qwen-style loop discipline
 // (duplicate-call answers + stuck-loop detection). All three modules are
 // pure / filesystem-only — no import cycles with this orchestrator.
-import { escalationDecision, verifyRepairPrompt, escalationLogLine } from "./verifyEscalation.ts";
+import { escalationDecision, verifyRepairPrompt, escalationLogLine, finalCheckGiveUpDecision } from "./verifyEscalation.ts";
 import {
   dedupeToolCalls,
   createLoopTracker,
@@ -2723,6 +2723,101 @@ export function toolCallMutation(toolName: string, toolResult: unknown, args: un
   return { mutated: true, files: fp ? [fp] : [] };
 }
 
+// R2 N3: in-batch dedupe must not answer a re-read with stale pre-write
+// content. The duplicate map is built from the whole batch before
+// execution, so [view_file(X), write_to_file(X, new), view_file(X)]
+// answered the second view from the FIRST view's result — the model
+// then believed X still held the old content and could repair on that
+// basis. Only a read whose target was mutated AFTER its first call in
+// the same batch is affected; pure duplicates (no intervening mutation)
+// still answer from the first call's result.
+const STALE_SENSITIVE_READ_TOOLS = new Set(['view_file', 'fileRead', 'grep_search']);
+
+/** Normalize a model-supplied file path the way resolveSafePath re-roots
+ * it (bare + bare `projects/<file>` → `projects/<session>/…`), so a
+ * write and a later read of the same file compare equal whatever
+ * spelling the model used in each call. Idempotent on already-normalized
+ * paths. Exported for tests. */
+export function normalizeBatchFilePath(raw: string, sessionId: string | undefined): string {
+  let cleaned = (raw || '').trim();
+  // A genuine filesystem-absolute path under the workspace relativizes;
+  // a workspace-rooted path ('/projects/<session>/…', the AbsolutePath
+  // spelling view_file takes) only loses its leading slash — treating
+  // it as filesystem-absolute would relativize it against the temp cwd
+  // ('../../projects/…') and it would never match a mutated file.
+  if (path.isAbsolute(cleaned) && cleaned.startsWith(process.cwd() + path.sep)) {
+    cleaned = path.relative(process.cwd(), cleaned);
+  }
+  cleaned = cleaned.replace(/^[/\\]+/, '').replace(/\\/g, '/');
+  const safe = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (safe) {
+    const bareProjects = /^projects\/([^/]+)$/.exec(cleaned);
+    if (bareProjects) return `projects/${safe}/${bareProjects[1]}`;
+    if (!cleaned.includes('/')) return `projects/${safe}/${cleaned}`;
+  }
+  return cleaned;
+}
+
+/** The (normalized) file a read call answers from, or null for non-read
+ * calls / calls without a path. view_file takes AbsolutePath or
+ * filePath; TargetFile/path/file are accepted for the same reason
+ * mutatedFilePathForToolCall accepts every spelling. grep_search reads
+ * through its SearchPath (a file or a directory; '.' when omitted —
+ * the whole workspace, so any in-batch mutation stales it).
+ * No session re-root here, deliberately: the executor resolves reads
+ * WITHOUT a session id (resolveSafePath(targetPath)), so a bare
+ * `index.html` read means ./index.html, not the session file — the
+ * re-root lives on the MUTATED side only (writes pass the session id;
+ * run_command changedFiles are session-dir-relative). Normalizing a
+ * read with the re-root would match files the read never touched.
+ * Exported for tests. */
+export function readTargetForToolCall(toolName: string, args: unknown): string | null {
+  if (!isRecord(args)) return null;
+  if (toolName === 'grep_search') {
+    return normalizeBatchFilePath(strField(args, 'SearchPath') || '.', undefined);
+  }
+  if (!STALE_SENSITIVE_READ_TOOLS.has(toolName)) return null;
+  for (const key of ['AbsolutePath', 'filePath', 'TargetFile', 'path', 'file']) {
+    const v = strField(args, key);
+    if (v) return normalizeBatchFilePath(v, undefined);
+  }
+  return null;
+}
+
+/** True when a duplicate read must re-execute instead of answering from
+ * its first call's result: its target was mutated by an earlier call in
+ * the same batch AFTER the first call ran (mutatedAt maps normalized
+ * path → batch index of the latest mutation). A mutation at or before
+ * the first call's index is already reflected in the first result, so
+ * the duplicate is still safe to answer from cache. Overlap counts, not
+ * just equality: a grep over a directory is staled by a write to any
+ * file under it, and a workspace-wide grep (target '.') by any write.
+ * Exported for tests. */
+export function duplicateReadIsStale(firstIndex: number, target: string | null, mutatedAt: ReadonlyMap<string, number>): boolean {
+  if (target === null) return false;
+  for (const [mutated, mutatedIndex] of mutatedAt) {
+    if (mutatedIndex <= firstIndex) continue;
+    if (mutated === target || mutated.startsWith(`${target}/`) || target === '.') return true;
+  }
+  return false;
+}
+
+/** Record the files one executed batch call mutated, keyed by batch
+ * index, for the R2 N3 stale-duplicate check. Covers the file tools
+ * (via toolCallMutation) and parallel-build modifiedFiles. */
+function recordBatchMutations(mutatedAt: Map<string, number>, toolName: string, toolResult: unknown, args: unknown, callIndex: number, sessionId: string | undefined): void {
+  const mutation = toolCallMutation(toolName, toolResult, args);
+  if (mutation.mutated) {
+    for (const f of mutation.files) mutatedAt.set(normalizeBatchFilePath(f, sessionId), callIndex);
+  }
+  const res = isRecord(toolResult) ? toolResult : null;
+  if (res && !res.error && res.success !== false && Array.isArray(res.modifiedFiles)) {
+    for (const f of res.modifiedFiles) {
+      if (typeof f === 'string') mutatedAt.set(normalizeBatchFilePath(f, sessionId), callIndex);
+    }
+  }
+}
+
 // R3 F-09 + R4 L-6: is this 400/422 a generic parameter rejection of
 // stream_options/include_usage? R3 took the retry on any generic
 // parameter phrasing, but a 400 about a genuinely bad parameter (e.g.
@@ -3407,7 +3502,8 @@ export async function verifyBuiltSite(
 }
 
 // Compact brief for the reviewer pass: file list + head of the main page.
-async function buildReviewBrief(sessionId: string | undefined, rawUserPrompt: string): Promise<string> {
+// Exported for the round-2 coders proof (test-r2-coders-fixes.ts).
+export async function buildReviewBrief(sessionId: string | undefined, rawUserPrompt: string): Promise<string> {
   const dirName = sessionId
     ? `projects/${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
     : 'projects';
@@ -3431,6 +3527,17 @@ async function buildReviewBrief(sessionId: string | undefined, rawUserPrompt: st
       if (content) {
         lines.push(`\n${rel} (first 1500 chars):\n${content.slice(0, 1500)}`);
       }
+    }
+    // R2 N5: the reviewer checks the build against the PLAN it was
+    // supposed to implement — the persisted PLAN.md + tasks.md
+    // checklist (R1 M2 persisted them, but nothing read them back, so
+    // the reviewer re-read code instead of the plan). Capped so the
+    // brief stays near its ~2,000-token budget; absent when no plan
+    // was persisted for this session.
+    const persisted = await readPersistedPlan(sessionId);
+    if (persisted) {
+      if (persisted.planMd.trim()) lines.push(`\nPersisted plan (PLAN.md, first 1500 chars):\n${persisted.planMd.slice(0, 1500)}`);
+      if (persisted.tasksMd.trim()) lines.push(`\nTask checklist (tasks.md, first 1000 chars):\n${persisted.tasksMd.slice(0, 1000)}`);
     }
     return lines.join('\n');
   } catch {
@@ -4444,7 +4551,14 @@ The server will execute it immediately and send back the result so you can conti
       const nativeDupes = dedupeToolCalls(nativeCalls, (tc) => toolCallFingerprint(nativeToolCallIdentity(tc)));
       const nativeDupeOf = new Map<object, object>(nativeDupes.duplicates.map((d) => [d.call as object, d.first as object]));
       const nativeResults = new Map<object, string>();
-      for (const tc of nativeCalls) {
+      // R2 N3: batch index of each call + files mutated earlier in this
+      // batch — a duplicate read of a file written after its first call
+      // must re-execute (duplicateReadIsStale), never answer from the
+      // first call's pre-write result.
+      const nativeCallIndex = new Map<object, number>(nativeCalls.map((c, i) => [c as object, i]));
+      const nativeMutatedAt = new Map<string, number>();
+      for (let nativeCallIdx = 0; nativeCallIdx < nativeCalls.length; nativeCallIdx++) {
+        const tc = nativeCalls[nativeCallIdx];
         // A20-M20: Stop ends the batch — a later call in the same batch
         // must not run after the user stopped the turn.
         if (isTurnCancelledFor(execCtx)) break;
@@ -4457,9 +4571,11 @@ The server will execute it immediately and send back the result so you can conti
         }
         const toolName = tc.function.name;
         // A duplicate of an earlier call in this batch: answer it with
-        // the first call's result instead of executing it again.
+        // the first call's result instead of executing it again — unless
+        // it is a read of a file mutated after that first call (R2 N3:
+        // the cached result is pre-write content, so re-execute).
         const dupeFirst = nativeDupeOf.get(tc);
-        if (dupeFirst) {
+        if (dupeFirst && !duplicateReadIsStale(nativeCallIndex.get(dupeFirst) ?? 0, readTargetForToolCall(toolName, parsedArgs), nativeMutatedAt)) {
           openAiMessages.push({
             role: 'tool',
             tool_call_id: tc.id,
@@ -4493,6 +4609,8 @@ The server will execute it immediately and send back the result so you can conti
           verificationDone = false;
           reviewed = false;
         }
+        // R2 N3: record this call's mutations for later duplicates.
+        recordBatchMutations(nativeMutatedAt, toolName, toolResult, parsedArgs, nativeCallIdx, systemOptions.sessionId);
         noteToolCall(toolName, parsedArgs, toolResult);
         const resultText = truncateToolOutput(toolResult);
         nativeResults.set(tc, resultText);
@@ -4541,13 +4659,19 @@ The server will execute it immediately and send back the result so you can conti
       const textDupes = dedupeToolCalls(textParsedCalls, (tc) => toolCallFingerprint({ name: tc.name, args: tc.args }));
       const textDupeOf = new Map<object, object>(textDupes.duplicates.map((d) => [d.call as object, d.first as object]));
       const textResults = new Map<object, unknown>();
-      for (const tc of textParsedCalls) {
+      // R2 N3: batch index of each call + files mutated earlier in this
+      // batch (see the native-calls branch above).
+      const textCallIndex = new Map<object, number>(textParsedCalls.map((c, i) => [c as object, i]));
+      const textMutatedAt = new Map<string, number>();
+      for (let textCallIdx = 0; textCallIdx < textParsedCalls.length; textCallIdx++) {
+        const tc = textParsedCalls[textCallIdx];
         // A20-M20: Stop ends the batch (see the native branch above).
         if (isTurnCancelledFor(execCtx)) break;
         // A duplicate of an earlier call in this batch: answer it with
-        // the first call's result instead of executing it again.
+        // the first call's result instead of executing it again — unless
+        // it is a read of a file mutated after that first call (R2 N3).
         const dupeFirst = textDupeOf.get(tc);
-        if (dupeFirst) {
+        if (dupeFirst && !duplicateReadIsStale(textCallIndex.get(dupeFirst) ?? 0, readTargetForToolCall(tc.name, tc.args), textMutatedAt)) {
           resultSummaries.push({ tool: tc.name, result: textResults.get(dupeFirst) ?? { error: 'duplicate tool call — answered from the first call' } });
           continue;
         }
@@ -4569,6 +4693,8 @@ The server will execute it immediately and send back the result so you can conti
           verificationDone = false;
           reviewed = false;
         }
+        // R2 N3: record this call's mutations for later duplicates.
+        recordBatchMutations(textMutatedAt, tc.name, toolResult, tc.args, textCallIdx, systemOptions.sessionId);
         noteToolCall(tc.name, tc.args, toolResult);
         const resultText = truncateToolOutput(toolResult);
         textResults.set(tc, resultText);
@@ -4770,6 +4896,18 @@ The server will execute it immediately and send back the result so you can conti
       verificationDone = true;
     } else {
       lastVerificationBrief = verification.brief;
+      // R2 N4: the give-up step is reachable HERE — the repair hooks are
+      // guarded by the repair cap, so verifyFailures never exceeds 2
+      // in-loop; a failure in this final check after the budget is spent
+      // is the 3rd consecutive one. Count it and enforce it: no further
+      // repair is dispatched (there is no round machinery left), the
+      // turn reports honestly, and the give-up is named in the note.
+      const giveUp = finalCheckGiveUpDecision(verifyFailures);
+      if (giveUp) {
+        verifyFailures++;
+        console.log(escalationLogLine(systemOptions.sessionId, verifyFailures, giveUp));
+        committedText += `\n\n[verify-escalation: gave up after ${String(verifyFailures)} verify failures — no further repair rounds; reporting honestly.]`;
+      }
     }
   }
   if (didMutateFiles && !verificationDone && lastVerificationBrief) {
@@ -5264,15 +5402,21 @@ export async function runGeminiAgentLoop(
       const geminiDupes = dedupeToolCalls(namedCalls, (c) => toolCallFingerprint({ name: c.name ?? '', args: isRecord(c.args) ? c.args : {} }));
       const geminiDupeOf = new Map<object, object>(geminiDupes.duplicates.map((d) => [d.call as object, d.first as object]));
       const geminiResults = new Map<object, string>();
-      for (const call of functionCalls) {
+      // R2 N3: batch index of each call + files mutated earlier in this
+      // batch (see the OpenAI loop's native-calls branch).
+      const geminiCallIndex = new Map<object, number>(functionCalls.map((c, i) => [c as object, i]));
+      const geminiMutatedAt = new Map<string, number>();
+      for (let geminiCallIdx = 0; geminiCallIdx < functionCalls.length; geminiCallIdx++) {
+        const call = functionCalls[geminiCallIdx];
         // A20-M20: Stop ends the batch — a later call in the same batch
         // must not run after the user stopped the turn.
         if (isTurnCancelledFor(execCtx)) break;
         if (!call.name) continue;
         // A duplicate of an earlier call in this batch: answer it with
-        // the first call's result instead of executing it again.
+        // the first call's result instead of executing it again — unless
+        // it is a read of a file mutated after that first call (R2 N3).
         const dupeFirst = geminiDupeOf.get(call);
-        if (dupeFirst) {
+        if (dupeFirst && !duplicateReadIsStale(geminiCallIndex.get(dupeFirst) ?? 0, readTargetForToolCall(call.name, call.args), geminiMutatedAt)) {
           const dupFr = new FunctionResponse();
           dupFr.name = call.name;
           dupFr.response = { output: geminiResults.get(dupeFirst) ?? JSON.stringify({ error: 'duplicate tool call — answered from the first call' }) };
@@ -5320,6 +5464,8 @@ export async function runGeminiAgentLoop(
           // "files written" lists with files merely read.
           for (const f of callMutation.files) mutatedFiles.add(f);
         }
+        // R2 N3: record this call's mutations for later duplicates.
+        recordBatchMutations(geminiMutatedAt, call.name, toolResult, callArgs, geminiCallIdx, systemOptions.sessionId);
         // Parallel build: files the background coders wrote (attached to
         // the omo_coordinate result as modifiedFiles) count as mutations
         // for the checkpoint, so verify / reviewer see the merged result.
@@ -5380,13 +5526,19 @@ export async function runGeminiAgentLoop(
       const geminiTextDupes = dedupeToolCalls(textParsedCalls, (tc) => toolCallFingerprint({ name: tc.name, args: tc.args }));
       const geminiTextDupeOf = new Map<object, object>(geminiTextDupes.duplicates.map((d) => [d.call as object, d.first as object]));
       const geminiTextResults = new Map<object, unknown>();
-      for (const tc of textParsedCalls) {
+      // R2 N3: batch index of each call + files mutated earlier in this
+      // batch (see the functionCalls branch above).
+      const geminiTextCallIndex = new Map<object, number>(textParsedCalls.map((c, i) => [c as object, i]));
+      const geminiTextMutatedAt = new Map<string, number>();
+      for (let geminiTextCallIdx = 0; geminiTextCallIdx < textParsedCalls.length; geminiTextCallIdx++) {
+        const tc = textParsedCalls[geminiTextCallIdx];
         // A20-M20: Stop ends the batch (see the functionCalls branch).
         if (isTurnCancelledFor(execCtx)) break;
         // A duplicate of an earlier call in this batch: answer it with
-        // the first call's result instead of executing it again.
+        // the first call's result instead of executing it again — unless
+        // it is a read of a file mutated after that first call (R2 N3).
         const dupeFirst = geminiTextDupeOf.get(tc);
-        if (dupeFirst) {
+        if (dupeFirst && !duplicateReadIsStale(geminiTextCallIndex.get(dupeFirst) ?? 0, readTargetForToolCall(tc.name, tc.args), geminiTextMutatedAt)) {
           results.push({ tool: tc.name, result: geminiTextResults.get(dupeFirst) ?? { error: 'duplicate tool call — answered from the first call' } });
           continue;
         }
@@ -5424,6 +5576,8 @@ export async function runGeminiAgentLoop(
           // inflate the reviewer large-diff gate.
           for (const f of tcMutation.files) mutatedFiles.add(f);
         }
+        // R2 N3: record this call's mutations for later duplicates.
+        recordBatchMutations(geminiTextMutatedAt, tc.name, toolResult, tc.args, geminiTextCallIdx, systemOptions.sessionId);
         // Parallel build: see the functionCalls branch above.
         const pbFiles = toolResult.modifiedFiles;
         // R3 F-01: a failed parallel build wrote nothing — its claimed
@@ -5592,6 +5746,17 @@ export async function runGeminiAgentLoop(
       verificationDone = true;
     } else {
       lastVerificationBrief = verification.brief;
+      // R2 N4: the give-up step is reachable HERE (see the OpenAI
+      // loop's final check) — a failure in this final check after the
+      // repair budget is spent is the 3rd consecutive one. Count it
+      // and enforce it: no further repair is dispatched, the turn
+      // reports honestly, and the give-up is named in the note.
+      const giveUp = finalCheckGiveUpDecision(verifyFailures);
+      if (giveUp) {
+        verifyFailures++;
+        console.log(escalationLogLine(systemOptions.sessionId, verifyFailures, giveUp));
+        committedText += `\n\n[verify-escalation: gave up after ${String(verifyFailures)} verify failures — no further repair rounds; reporting honestly.]`;
+      }
     }
   }
   if (didMutateFiles && !verificationDone && lastVerificationBrief) {

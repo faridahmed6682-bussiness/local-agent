@@ -5,7 +5,9 @@
 //  1. The decision rule: 1st verify failure -> cheap retry on the cheap
 //     chain; 2nd failure -> escalate the coder to the OpenRouter :free
 //     model (never Hydrogen — R1 C1, user order 2026-12-02); 3rd+ ->
-//     give up and report honestly.
+//     give up and report honestly. The 3rd failure is observed by the
+//     post-loop final check (R2 N4) — the repair hooks are capped at 2,
+//     so finalCheckGiveUpDecision fires only at 2 prior failures.
 //  2. The repair prompt carries ONLY the failing-test output (the
 //     verification brief) plus the round marker — never re-sent history
 //     or the plan — in both the cheap and the escalated variant.
@@ -25,6 +27,7 @@ import assert from 'node:assert';
 const {
   MAX_VERIFY_CHEAP_RETRIES,
   escalationDecision,
+  finalCheckGiveUpDecision,
   verifyRepairPrompt,
   escalationLogLine,
 } = await import('../server/agent/verifyEscalation.ts');
@@ -50,6 +53,14 @@ const giveUp = escalationDecision(3);
 assert.equal(giveUp.step, 'give-up', '3rd failure: give up');
 assert.equal(giveUp.coderChain, 'openrouter', 'give-up keeps the openrouter chain named (no more rounds to run)');
 assert.match(giveUp.reason, /report honestly/, 'give-up reason says so');
+
+// --- 1b. Final-check give-up: reachable only at 2 prior failures (R2 N4) ---
+assert.equal(finalCheckGiveUpDecision(0), null, '0 prior failures: a final-check failure is not a give-up (a cheap retry would be the lie — no round follows)');
+assert.equal(finalCheckGiveUpDecision(1), null, '1 prior failure: a final-check failure is not a give-up');
+const finalGiveUp = finalCheckGiveUpDecision(2);
+assert.ok(finalGiveUp, '2 prior failures: the final-check failure IS the give-up');
+assert.equal(finalGiveUp.step, 'give-up', 'final-check give-up step');
+assert.match(finalGiveUp.reason, /report honestly/, 'final-check give-up reason says so');
 
 // --- 2. Repair prompt: failing-test output ONLY --------------------------------
 const brief = 'broken asset: /projects/x/app.js (HTTP 404)\ninline script #0 JS syntax error: Unexpected token';
@@ -84,4 +95,4 @@ assert.equal(
 );
 assert.match(escalationLogLine(undefined, 1, escalationDecision(1)), /session=unknown/, 'missing session reads unknown, never crashes');
 
-console.log('cp-verify-escalation-proof: all checks passed (5 groups, stubs only — the live switch/park behaviour needs a real build turn to observe).');
+console.log('cp-verify-escalation-proof: all checks passed (6 groups, stubs only — the live switch/park behaviour needs a real build turn to observe).');

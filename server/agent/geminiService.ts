@@ -8,6 +8,7 @@ import vm from "node:vm";
 import net from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { deployHtmlFile } from "./websiteDeployer.ts";
+import { PROTECTED_FILES } from "./planFile.ts";
 import { runAstGrepSearch, runAstGrepRewrite, renameSymbol, moveTsFile } from "./preciseEdit.ts";
 import { getSkillByName, suggestSkills, listAllSkillsSummary, CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import { nexusTools, executeNexusTool, NEXUS_TOOL_NAMES } from "./nexusTools.ts";
@@ -2640,21 +2641,25 @@ export async function runLazyCodex(task: string, targetFiles: string[] = [], max
  * PRE-re-root path, so a protected basename (package.json, …) is still
  * refused, never re-routed into the session.
  */
-function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false, sessionId?: string): { abs: string; relative: string; isProtected: boolean; isSecret: boolean } {
+function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false, sessionId?: string): { abs: string; relative: string; requested: string; isProtected: boolean; isSecret: boolean } {
   let cleaned = (userPath || '').trim().replace(/^[/\\]+/, '');
   if (!cleaned) cleaned = '.';
 
-  // Protected check on the pre-re-root path (R1 H3): a bare
-  // `package.json` must stay refused even though the re-root below
-  // would otherwise move it under projects/<session>/.
+  // Protected check (R2 N2): on the BASENAME, anywhere in the path —
+  // the old pre-re-root equality only caught the bare form, so
+  // `projects/package.json` slipped past the refusal and the H3 re-root
+  // then wrote it into the session (`projects/<session>/package.json`).
+  // This mirrors planFile.normalizePlanFile's basename rule (and shares
+  // its PROTECTED_FILES set, R1 L13), so the serial path, the plan
+  // normaliser and the parallel path can never disagree again: a
+  // protected basename is refused in the bare, `projects/<file>` and
+  // `projects/<session>/<file>` forms alike. (R3 S01 L-3: package.json /
+  // package-lock.json are in the list — parity with
+  // isForbiddenToolWritePath on the HTTP routes; npm itself is the only
+  // writer of the manifest, via the install tools.)
   const preRootRelative = path.relative(process.cwd(), path.resolve(process.cwd(), cleaned));
-  // R3 S01 L-3: package.json / package-lock.json join the protected list
-  // (parity with isForbiddenToolWritePath on the HTTP routes) — no pairing
-  // may rewrite the server's own dependency manifest through the file
-  // tools; npm itself is the only writer of the manifest, via the install
-  // tools. Previously only server.ts / vite.config.ts / tsconfig.json were
-  // protected here, and replace_file_content did not check the list at all.
-  const isProtected = ['server.ts', 'vite.config.ts', 'tsconfig.json', 'package.json', 'package-lock.json'].includes(preRootRelative);
+  const protectedBase = path.basename(preRootRelative).toLowerCase();
+  const isProtected = PROTECTED_FILES.has(protectedBase);
 
   // R1 H3: session re-root (mirrors sessionFileTarget's C1 rule). A bare
   // file (`products.html`, `shop.js`, `posts.json` — not just *.html,
@@ -2687,7 +2692,11 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false, ses
   const abs = canonicalizePath(path.resolve(process.cwd(), cleaned));
   const relative = path.relative(canonicalizePath(process.cwd()), abs);
 
-  return { abs, relative, isProtected, isSecret: isSecretRelativePath(relative) };
+  // `requested` is the pre-re-root path the model asked for — the
+  // protected-refusal messages name it (R2 N2), never the re-rooted
+  // path: a bare `package.json` is not a "system root file
+  // projects/<session>/package.json", it is the requested target.
+  return { abs, relative, requested: preRootRelative, isProtected, isSecret: isSecretRelativePath(relative) };
 }
 
 /** Secret stores — never readable, writable, greppable or deletable by
@@ -4688,11 +4697,11 @@ export async function executeServerTool(
         if (!rawTarget) return { error: "TargetFile is required" };
         if (typeof code !== 'string') return { error: "CodeContent string is required" };
 
-        const { abs, relative, isProtected, isSecret } = resolveSafePath(rawTarget, true, execCtx?.sessionId);
+        const { abs, relative, requested, isProtected, isSecret } = resolveSafePath(rawTarget, true, execCtx?.sessionId);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         if (isSecret) return { error: `Access denied — secret file ${relative} cannot be overwritten.` };
         if (isProtected) {
-          return { error: `Protected file: writing to system root file ${relative} is prohibited. Write inside 'projects/'.` };
+          return { error: `Protected file: writing to ${requested} is prohibited — it is a protected system file. Write inside 'projects/'.` };
         }
         // R3 S06 F01: repo source outside projects/ is owner-only — a
         // second pairing's agent may not write server/agent/*.ts, src/* or
@@ -4766,7 +4775,7 @@ export async function executeServerTool(
         // (same rule as write_to_file above) — a repair round editing
         // a bare `products.html` means the session's file, never the
         // global projects/ dir.
-        const { abs, relative, isProtected, isSecret } = resolveSafePath(rawTarget, false, execCtx?.sessionId);
+        const { abs, relative, requested, isProtected, isSecret } = resolveSafePath(rawTarget, false, execCtx?.sessionId);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         if (isSecret) return { error: `Access denied — secret file ${relative} cannot be edited.` };
         // R3 S01 L-3: replace never checked the protected list — a pairing
@@ -4774,7 +4783,7 @@ export async function executeServerTool(
         // refused them. Now refused, like write_to_file (and the HTTP
         // file-edit route).
         if (isProtected) {
-          return { error: `Protected file: editing system root file ${relative} is prohibited. Edit inside 'projects/'.` };
+          return { error: `Protected file: editing ${requested} is prohibited — it is a protected system file. Edit inside 'projects/'.` };
         }
         // R3 S06 F01: repo source outside projects/ is owner-only (same
         // rule as the HTTP file-edit route; see modelRepoSourceWriteDenied).
@@ -4848,13 +4857,13 @@ export async function executeServerTool(
         }
 
         // R1 H3: same session re-root as replace_file_content above.
-        const { abs, relative, isProtected, isSecret } = resolveSafePath(rawTarget, false, execCtx?.sessionId);
+        const { abs, relative, requested, isProtected, isSecret } = resolveSafePath(rawTarget, false, execCtx?.sessionId);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         if (isSecret) return { error: `Access denied — secret file ${relative} cannot be edited.` };
         // R3 S01 L-3: multi-replace never checked the protected list either
         // (same gap as replace_file_content above).
         if (isProtected) {
-          return { error: `Protected file: editing system root file ${relative} is prohibited. Edit inside 'projects/'.` };
+          return { error: `Protected file: editing ${requested} is prohibited — it is a protected system file. Edit inside 'projects/'.` };
         }
         // R3 S06 F01: repo source outside projects/ is owner-only (same
         // rule as the HTTP file-edit route; see modelRepoSourceWriteDenied).

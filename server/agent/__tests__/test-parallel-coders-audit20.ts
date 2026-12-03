@@ -58,9 +58,14 @@ check('C1: splitPlanIntoParts keeps bare products.html bare (no projects/ prefix
 check('C1: sessionFileTarget re-roots bare projects/<file> into the session', () => {
   assert.strictEqual(sessionFileTarget('projects/products.html', 'sess-c1'), 'projects/sess-c1/products.html');
   assert.strictEqual(sessionFileTarget('products.html', 'sess-c1'), 'projects/sess-c1/products.html');
-  // R1 L5: a foreign 3+-segment projects/<other>/… path is CLAMPED into
-  // the current session — it must never write into another session's dir.
-  assert.strictEqual(sessionFileTarget('projects/other/index.html', 'sess-c1'), 'projects/sess-c1/index.html');
+  // R1 L5 (merged contract, R2 N1): a foreign 3+-segment
+  // projects/<other>/… path is left AS-IS — never clamped into the
+  // current session. Enforcement is the executor's ownership guard,
+  // which refuses a non-owner write to it (guard check at the end of
+  // this file); silently re-rooting would redirect the write onto this
+  // session's same-named file instead of refusing it. (The R1 fix
+  // branch's clamp did the redirect — removed in the merge.)
+  assert.strictEqual(sessionFileTarget('projects/other/index.html', 'sess-c1'), 'projects/other/index.html');
   assert.strictEqual(sessionFileTarget('projects/sess-c1/index.html', 'sess-c1'), 'projects/sess-c1/index.html');
 });
 
@@ -428,13 +433,15 @@ async function runScenario(name: string, script: (partIndex: number, callNo: num
 // M26 (run): write-denied part is NOT retried.
 // R1 L5 note: the old version of this check built its denial from a
 // foreign session path (projects/other-a20/…) so the executor's ownership
-// guard refused it. The L5 clamp now re-roots such paths into the
-// caller's own session at the mapping layer, so that construction can no
-// longer deny — the part would silently succeed in the wrong place
-// instead of failing loudly. The denial is rebuilt from a refusal that
-// survives the mapping: the part's files already exist in the session,
-// and a whole-file write without Overwrite is refused (H43) — a
-// deterministic write denial, so the part fails and is never retried.
+// guard refused it. Under the merged leave-as-is contract that path is
+// no longer re-rooted at the mapping layer — it stays foreign and the
+// guard still refuses a non-owner write (see the L5 guard check at the
+// end of this file) — but the runScenario harness runs with no pairing,
+// so the guard would not deny there. The denial is therefore rebuilt
+// from a refusal that survives the mapping regardless of pairing: the
+// part's files already exist in the session, and a whole-file write
+// without Overwrite is refused (H43) — a deterministic write denial, so
+// the part fails and is never retried.
 {
   const { calls, result } = await runScenario('run M26: write-denied parts are not retried', (partIndex) => strictFor([['index.html', 'products.html'], ['cart.html', 'checkout.html']][partIndex], {}), {
     sessionId: 'a20-m26-denied',
@@ -604,6 +611,12 @@ async function runScenario(name: string, script: (partIndex: number, callNo: num
 // C1 guard: a protected basename must NEVER be re-routed under
 // projects/<session>/ — that would defeat the isProtected refusal
 // (write_to_file('package.json') must stay refused).
+// R2 N2: the refusal is on the BASENAME anywhere in the path, so the
+// 2-segment `projects/<protected>` and 3-segment
+// `projects/<session>/<protected>` forms are refused exactly like the
+// bare form — and the message names the REQUESTED target, never the
+// re-rooted path (a bare `package.json` is not a "system root file
+// projects/<session>/package.json").
 {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'parallel-coders-a20-protected-'));
   process.chdir(tmpDir);
@@ -616,11 +629,82 @@ async function runScenario(name: string, script: (partIndex: number, callNo: num
       { sessionId },
     );
     const res = resRaw as Record<string, unknown>;
-    assert.ok(typeof res['error'] === 'string' && res['error'].includes('Protected'), `${target} must be refused as protected, got: ${JSON.stringify(res)}`);
+    const errText = typeof res['error'] === 'string' ? res['error'] : '';
+    assert.ok(errText.includes('Protected'), `${target} must be refused as protected, got: ${JSON.stringify(res)}`);
     assert.ok(!fs.existsSync(`projects/${sessionId}/${target}`), `${target} must not land in the session dir`);
+    // The message names the requested target — never the re-rooted path.
+    assert.ok(!errText.includes(`projects/${sessionId}/${target}`), `refusal must not name the re-rooted path, got: ${errText}`);
+    assert.ok(errText.includes(target), `refusal must name the requested target ${target}, got: ${errText}`);
   }
+  for (const target of ['projects/package.json', 'projects/server.ts', 'projects/vite.config.ts', `projects/${sessionId}/package.json`, `projects/${sessionId}/server.ts`]) {
+    const resRaw = await executeServerTool(
+      'write_to_file',
+      { TargetFile: target, CodeContent: '{}' },
+      () => undefined,
+      { sessionId },
+    );
+    const res = resRaw as Record<string, unknown>;
+    const errText = typeof res['error'] === 'string' ? res['error'] : '';
+    assert.ok(errText.includes('Protected'), `${target} must be refused as protected, got: ${JSON.stringify(res)}`);
+    assert.ok(errText.includes(target), `refusal must name the requested target ${target}, got: ${errText}`);
+  }
+  // replace_file_content refuses the 2-segment form too (same rule).
+  const repRaw = await executeServerTool(
+    'replace_file_content',
+    { TargetFile: 'projects/package.json', TargetContent: 'x', ReplacementContent: 'y' },
+    () => undefined,
+    { sessionId },
+  );
+  const rep = repRaw as Record<string, unknown>;
+  assert.ok(typeof rep['error'] === 'string' && rep['error'].includes('Protected'), `replace projects/package.json must be refused, got: ${JSON.stringify(rep)}`);
+  // A non-protected 2-segment form still writes (no over-refusal).
+  const okRaw = await executeServerTool(
+    'write_to_file',
+    { TargetFile: 'projects/shop.js', CodeContent: 'console.log(1);' },
+    () => undefined,
+    { sessionId },
+  );
+  assert.strictEqual((okRaw as Record<string, unknown>)['success'], true, `projects/shop.js must still write, got: ${JSON.stringify(okRaw)}`);
   checks++;
   console.log('ok - run C1: protected basenames are never re-routed under projects/<session>/');
+}
+
+// R1 L5 guard half (R2 N1): the leave-as-is mapping relies on the
+// executor's ownership guard — a non-owner pairing's write_to_file to a
+// foreign session's path must be refused, never land in either session,
+// while the owning pairing's write to the same path still lands.
+{
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'parallel-coders-a20-foreign-'));
+  process.chdir(tmpDir);
+  const { claimSession, setSessionOwnersFileForTests } = await import('../sessionOwnership.js');
+  setSessionOwnersFileForTests(path.join(tmpDir, 'data', 'session-owners.json'));
+  const PAIRING_A = 'aa'.repeat(16);
+  const PAIRING_B = 'bb'.repeat(16);
+  // Claim FIRST (like production, where the chat route claims on first
+  // use before any file exists) — a claim after the files exist is a
+  // no-op by design and the session would stay legacy-owned.
+  claimSession('other', PAIRING_A);
+  const resRaw = await executeServerTool(
+    'write_to_file',
+    { TargetFile: 'projects/other/index.html', CodeContent: '<h1>Foreign</h1>' },
+    () => undefined,
+    { sessionId: 'sess-c1', pairingId: PAIRING_B },
+  );
+  const res = resRaw as Record<string, unknown>;
+  assert.ok(typeof res['error'] === 'string' && res['error'].includes('belongs to another browser'), `foreign-session write must be refused by the ownership guard, got: ${JSON.stringify(res)}`);
+  assert.ok(!fs.existsSync('projects/other/index.html'), 'refused write must not land in the foreign session');
+  assert.ok(!fs.existsSync('projects/sess-c1/index.html'), 'refused write must not be re-rooted into the caller session either');
+  const okRaw = await executeServerTool(
+    'write_to_file',
+    { TargetFile: 'projects/other/index.html', CodeContent: '<h1>Own</h1>' },
+    () => undefined,
+    { sessionId: 'other', pairingId: PAIRING_A },
+  );
+  const okRes = okRaw as Record<string, unknown>;
+  assert.strictEqual(okRes['success'], true, `owner write must succeed, got: ${JSON.stringify(okRes)}`);
+  assert.strictEqual(fs.readFileSync('projects/other/index.html', 'utf-8'), '<h1>Own</h1>');
+  checks++;
+  console.log('ok - run C1/L5: foreign-session write is refused by the ownership guard, owner write lands');
 }
 
 console.log(`\n${String(checks)} checks passed — test-parallel-coders-audit20`);
