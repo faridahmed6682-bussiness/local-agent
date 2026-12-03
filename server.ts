@@ -29,7 +29,7 @@ import {
   serverTools
 } from './server/agent/geminiService.ts';
 import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsRegistry.ts';
-import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
+import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting, type FirebaseWebConfig } from './server/agent/firebaseConnect.ts';
 import { getGitHubConnection, getGitHubToken, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, deleteStoredGitHubToken, getGitHubTokenReadError, disconnectGitHubToken } from './server/agent/githubAuth.ts';
 import { startDeploy, getDeployJob, deployStatus } from './server/agent/deployService.ts';
 import { deployHtmlFile, refreshBlogRssForSessionDir } from './server/agent/websiteDeployer.ts';
@@ -3318,7 +3318,7 @@ async function startServer() {
     try {
       if (!isOwnerRequest(req)) return res.status(403).json({ error: 'Firebase configuration belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
       const body = bodyRecord(req);
-      let config = null;
+      let config: FirebaseWebConfig | null = null;
       if (body.googleServicesJson) {
         config = parseGoogleServicesJson(typeof body.googleServicesJson === 'string' ? body.googleServicesJson : JSON.stringify(body.googleServicesJson));
       } else if (body.config) {
@@ -4871,7 +4871,7 @@ service cloud.firestore {
           const since = job.startedAt || 0;
           const lastUsage = lastTurnUsage(job.sessionId);
           const lastFiles = getLastTurnFiles(job.sessionId);
-          const tokenUsage = lastUsage && lastUsage.startedAt >= since
+          const tokenUsage = lastUsage && (lastUsage.startedAt ?? 0) >= since
             ? {
                 promptTokens: lastUsage.totals.promptTokens,
                 completionTokens: lastUsage.totals.completionTokens,

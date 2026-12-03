@@ -325,7 +325,7 @@ function isOwnerCloudKey(ownerKey?: string): boolean {
 }
 
 export async function listCloudConversations(ownerKey?: string): Promise<MergedConversation[]> {
-  const local = await listChats(ownerKey).catch(() => []);
+  const local = await listChats(ownerKey).catch(() => [] as Awaited<ReturnType<typeof listChats>>);
   const localById = new Map(local.map((c) => [c.id, c]));
 
   let cloud: CloudConversation[] = [];

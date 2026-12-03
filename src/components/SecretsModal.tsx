@@ -1,951 +1,353 @@
-import React, { useState, useEffect } from 'react';
-import {
-  X,
-  Key,
-  Plus,
-  Trash2,
-  CheckCircle,
-  AlertCircle,
-  Loader2,
-  RefreshCw,
-  ToggleLeft,
-  ToggleRight,
-  Cpu,
-  Sparkles,
-  ShieldCheck
-} from 'lucide-react';
-import { ApiProviderId, KeyConfig } from '../types/secrets';
-import { useModalKeyboard } from '../lib/useModalKeyboard';
-import {
-  PROVIDER_CATALOG,
-  ModelPreset,
-  getProviderPreset,
-  getLocalKeys,
-  syncLocalKeysToServer,
-  addLocalKey,
-  updateLocalKey,
-  removeLocalKey,
-  toggleKeyActive,
-  getPreferOnlyCustomKeys,
-  setPreferOnlyCustomKeys,
-  getLastSuccessfulKeyId,
-  setLastSuccessfulKeyId
-} from '../lib/secretsManager';
+import React, { useCallback, useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { KeyRound, Plus, Trash2, CheckCircle2, AlertCircle, X, FlaskConical } from 'lucide-react';
+import { apiFetch } from '../lib/serverAuth.ts';
+import { useModalKeyboard } from '../lib/useModalKeyboard.ts';
+import { isRecord, type RouterKeyInfo } from '../lib/types.ts';
 
 interface SecretsModalProps {
-  isOpen: boolean;
+  open: boolean;
   onClose: () => void;
-  onKeysUpdated?: () => void;
-  /** R4 S05 L3: focus-return fallback order, per mode. The hook tries
-   * these in order and takes the first that resolves to a laid-out
-   * element, so the FIRST entry must be a mounted element in the
-   * mode Secrets was opened from. Default (fallback image/search
-   * mode): the header Settings button, then the phone More button.
-   * The coding/general branch passes More-first, because the App
-   * header (and its Settings button) is not mounted there. */
   fallbackFocusSelector?: string | string[];
 }
 
-// ---- Unknown-JSON narrowing helpers --------------------------------------
-// fetch().json() returns `any`; every access below goes through these
-// guards so a malformed payload degrades to an empty list / null instead
-// of an unsafe value flowing into state and the UI.
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
+interface PoolCounts {
+  envGeminiKeyCount: number;
+  envGeminiKeysLive: number;
+  envGroqKeyCount: number;
+  envOpenRouterKeyCount: number;
 }
 
-function asString(value: unknown): string | undefined {
-  return typeof value === 'string' ? value : undefined;
-}
+export const SecretsModal: React.FC<SecretsModalProps> = ({
+  open,
+  onClose,
+  fallbackFocusSelector,
+}) => {
+  const [keys, setKeys] = useState<RouterKeyInfo[]>([]);
+  const [counts, setCounts] = useState<PoolCounts>({
+    envGeminiKeyCount: 0,
+    envGeminiKeysLive: 0,
+    envGroqKeyCount: 0,
+    envOpenRouterKeyCount: 0,
+  });
+  const [provider, setProvider] = useState<'gemini' | 'groq' | 'openrouter'>('gemini');
+  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [projectIdInput, setProjectIdInput] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
-function asNumber(value: unknown): number | undefined {
-  return typeof value === 'number' ? value : undefined;
-}
+  const dialogRef = useModalKeyboard(open, onClose, { fallbackFocusSelector });
 
-function asBoolean(value: unknown): boolean | undefined {
-  return typeof value === 'boolean' ? value : undefined;
-}
-
-function errorMessage(err: unknown): string {
-  if (err instanceof Error) return err.message;
-  if (typeof err === 'string') return err;
-  return 'Unknown error';
-}
-
-// One server pool entry (GET /api/secrets/pool-status): a key's name + live
-// status only — key VALUES are never sent to the client. Shared by the
-// pool list and the per-key runtime map.
-interface PoolEntry {
-  id: string;
-  provider: string;
-  name: string;
-  model: string;
-  status: string;
-  cooldownRemainingSec: number;
-  requestsThisMinute?: number;
-  rpmLimit?: number;
-  isPinned?: boolean;
-  limitKind?: string | null;
-  limitLabel?: string | null;
-  dailyResetAt?: number | null;
-  retryInSec?: number;
-}
-
-function asPoolEntry(value: unknown): PoolEntry | null {
-  if (!isRecord(value)) return null;
-  const id = asString(value.id);
-  const provider = asString(value.provider);
-  const name = asString(value.name);
-  const model = asString(value.model);
-  const status = asString(value.status);
-  const cooldownRemainingSec = asNumber(value.cooldownRemainingSec);
-  if (!id || !provider || !name || !model || !status || cooldownRemainingSec === undefined) return null;
-  return {
-    id,
-    provider,
-    name,
-    model,
-    status,
-    cooldownRemainingSec,
-    requestsThisMinute: asNumber(value.requestsThisMinute),
-    rpmLimit: asNumber(value.rpmLimit),
-    isPinned: asBoolean(value.isPinned),
-    limitKind: asString(value.limitKind),
-    limitLabel: asString(value.limitLabel),
-    dailyResetAt: asNumber(value.dailyResetAt),
-    retryInSec: asNumber(value.retryInSec),
-  };
-}
-
-// POST /api/secrets/test-key answer: only success/valid/message/error are
-// read; anything else in the payload is ignored.
-interface TestKeyResponse {
-  success?: boolean;
-  valid?: boolean;
-  message?: string;
-  error?: string;
-}
-
-function asTestKeyResponse(value: unknown): TestKeyResponse | null {
-  if (!isRecord(value)) return null;
-  return {
-    success: asBoolean(value.success),
-    valid: asBoolean(value.valid),
-    message: asString(value.message),
-    error: asString(value.error),
-  };
-}
-
-function isModelPreset(value: unknown): value is ModelPreset {
-  return isRecord(value)
-    && typeof value.id === 'string'
-    && typeof value.label === 'string'
-    && typeof value.badge === 'string';
-}
-
-function asModelPresets(value: unknown): ModelPreset[] {
-  return Array.isArray(value) ? value.filter(isModelPreset) : [];
-}
-
-// Safe JSON parse for panel fetches. The server always answers JSON, but
-// Render's free-plan proxy answers with an HTML wake-up/error page while
-// the service is asleep — res.json() on that throws a raw SyntaxError
-// ("Unexpected token '<', '<!DOCTYPE '... is not valid JSON") which used to
-// surface verbatim as the key-test result. A non-JSON response returns null
-// instead, so callers can show a friendly Bengali message.
-export async function parseJsonSafe(res: Response): Promise<unknown> {
-  const ct = res.headers.get('content-type') || '';
-  if (!ct.includes('application/json')) return null; // HTML error page, e.g. Render waking up
-  try {
-    const data: unknown = await res.json();
-    return data;
-  } catch { return null; }
-}
-
-// The key was NOT checked when the server never answered JSON — say so, so
-// the user does not conclude the key itself is bad.
-export const SERVER_WAKING_MESSAGE =
-  'সার্ভার এখন জেগে উঠছে — কয়েক সেকেন্ড অপেক্ষা করে আবার Test চাপুন। আপনার কী-তে সমস্যা নয়, সার্ভার থেকে উত্তর আসেনি; কী-টি ঠিক আছে কি না, তা এখনো যাচাই হয়নি।';
-
-// POST /api/secrets/test-key with one automatic retry: a null (non-JSON)
-// first answer usually means Render free is waking up, which is one-shot —
-// retry once after ~5 s before giving up. Returns { res, data } where data
-// is null when the server never answered JSON on either attempt.
-async function postTestKey(payload: Record<string, unknown>): Promise<{ res: Response; data: unknown }> {
-  const doPost = async () => {
-    const res = await fetch('/api/secrets/test-key', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    return { res, data: await parseJsonSafe(res) };
-  };
-  const first = await doPost();
-  if (first.data) return first;
-  await new Promise((r) => setTimeout(r, 5000));
-  return doPost();
-}
-
-export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onKeysUpdated, fallbackFocusSelector }) => {
-  const [keys, setKeys] = useState<KeyConfig[]>([]);
-  const [newKeyName, setNewKeyName] = useState('');
-  const [newApiKey, setNewApiKey] = useState('');
-  const [newProvider, setNewProvider] = useState<ApiProviderId>('gemini');
-  const [newModel, setNewModel] = useState('gemini-3.8-flash');
-  const [useCustomModelInput, setUseCustomModelInput] = useState(false);
-  const [customModelId, setCustomModelId] = useState('');
-  const [newBaseUrl, setNewBaseUrl] = useState('https://models.inference.ai.azure.com');
-  const [liveModelsByProvider, setLiveModelsByProvider] = useState<Record<string, ModelPreset[] | undefined>>({});
-  const [isFetchingModels, setIsFetchingModels] = useState(false);
-  // R3 N7: a failed "Refresh Live Models" fetch must say so — the
-  // curated preset list stays, but the user must know it is the saved
-  // list, not a fresh live one.
-  const [liveModelsError, setLiveModelsError] = useState<string | null>(null);
-  const [isTesting, setIsTesting] = useState<string | null>(null);
-  const [testResult, setTestResult] = useState<{ id: string; success: boolean; message: string } | null>(null);
-  const [preferOnlyFreeKeys, setPreferOnlyFreeKeys] = useState(false);
-  const [stickyKeyId, setStickyKeyId] = useState<string | null>(null);
-  const [poolRuntimeMap, setPoolRuntimeMap] = useState<Record<string, PoolEntry | undefined>>({});
-  // Server-side env key pool (FreeLLMAPI + GEMINI_API_KEYS): names + live
-  // status only — key VALUES are never sent to the client or shown here.
-  const [poolList, setPoolList] = useState<PoolEntry[]>([]);
-
-  // ---- Bulk key entry: paste many keys at once, one per line -------------
-  // Provider is auto-detected from the key prefix; unrecognized lines are
-  // reported and never stored. Keys are saved through the SAME local path as
-  // the single-key form (addLocalKey) — this panel's pool is local browser
-  // storage (synced to the server by saveLocalKeys), NOT the server router
-  // pool. Each bulk key gets its own provider's default model (the first
-  // model of that provider's preset — the same model a provider switch
-  // would pick): the server passes a key's model through verbatim, so a
-  // cross-provider model (e.g. a Groq key saved with a Gemini model) would
-  // fail. Key VALUES are never shown back — results show only provider + a
-  // 4-char hint.
-  const [bulkText, setBulkText] = useState('');
-  const [bulkBusy, setBulkBusy] = useState(false);
-  type BulkResult = { provider: string; hint: string; status: 'added' | 'exists' | 'failed' | 'unrecognized'; message?: string };
-  const [bulkResults, setBulkResults] = useState<BulkResult[]>([]);
-
-  const detectProvider = (line: string): 'gemini' | 'groq' | 'openrouter' | null => {
-    if (line.startsWith('AIza') || line.startsWith('AQ.')) return 'gemini';
-    if (line.startsWith('gsk_')) return 'groq';
-    if (line.startsWith('sk-or-v1-')) return 'openrouter';
-    return null;
-  };
-
-  const handleAddBulkKeys = () => {
-    const lines = bulkText.split('\n').map((l) => l.trim()).filter(Boolean);
-    if (!lines.length) return;
-    setBulkBusy(true);
-    setBulkResults([]);
-    // addLocalKey() does NOT dedupe — check against the existing local pool
-    // (plus keys added earlier in this same run) before saving.
-    const seen = new Set(getLocalKeys().map((k) => k.apiKey));
-    const results: BulkResult[] = [];
-    for (const line of lines) {
-      const provider = detectProvider(line);
-      const hint = `${line.slice(0, 4)}…`;
-      if (!provider) {
-        results.push({ provider: 'অচেনা', hint, status: 'unrecognized', message: 'প্রোভাইডার চেনা যায়নি — AIza / AQ. / gsk_ / sk-or-v1- দিয়ে শুরু হতে হবে।' });
-        continue;
+  const loadData = useCallback(async () => {
+    try {
+      const [keysRes, poolRes] = await Promise.all([
+        apiFetch('/api/router/keys'),
+        apiFetch('/api/secrets/pool-status'),
+      ]);
+      if (keysRes.ok) {
+        const kd: unknown = await keysRes.json().catch(() => null);
+        if (isRecord(kd) && Array.isArray(kd.keys)) {
+          const parsed: RouterKeyInfo[] = [];
+          for (const item of kd.keys) {
+            if (!isRecord(item) || typeof item.id !== 'string') continue;
+            const prov = item.provider === 'groq' || item.provider === 'openrouter' ? item.provider : 'gemini';
+            const src = item.source === 'env' || item.source === 'secrets' ? item.source : 'user';
+            parsed.push({
+              id: item.id,
+              provider: prov,
+              name: typeof item.name === 'string' ? item.name : item.id,
+              source: src,
+              projectId: typeof item.projectId === 'string' ? item.projectId : null,
+              cooldownUntil: typeof item.cooldownUntil === 'number' ? item.cooldownUntil : 0,
+              uses: typeof item.uses === 'number' ? item.uses : 0,
+              masked: typeof item.masked === 'string' ? item.masked : undefined,
+            });
+          }
+          setKeys(parsed);
+        }
       }
-      if (seen.has(line)) {
-        results.push({ provider, hint, status: 'exists', message: 'এই key আগেই পুলে আছে।' });
-        continue;
+      if (poolRes.ok) {
+        const pd: unknown = await poolRes.json().catch(() => null);
+        if (isRecord(pd)) {
+          setCounts({
+            envGeminiKeyCount: typeof pd.envGeminiKeyCount === 'number' ? pd.envGeminiKeyCount : 0,
+            envGeminiKeysLive: typeof pd.envGeminiKeysLive === 'number' ? pd.envGeminiKeysLive : 0,
+            envGroqKeyCount: typeof pd.envGroqKeyCount === 'number' ? pd.envGroqKeyCount : 0,
+            envOpenRouterKeyCount: typeof pd.envOpenRouterKeyCount === 'number' ? pd.envOpenRouterKeyCount : 0,
+          });
+        }
       }
-      try {
-        const model = getProviderPreset(provider).models[0]?.id || 'gemini-3.8-flash';
-        addLocalKey({
-          name: `${provider.toUpperCase()} (${model.split('/').pop() ?? model})`,
-          apiKey: line,
-          provider,
-          model,
-          isActive: true,
-          rpmLimit: provider === 'gemini' || provider === 'groq' ? 15 : 20,
-        });
-        seen.add(line);
-        results.push({ provider, hint, status: 'added' });
-      } catch (e: unknown) {
-        const message = e instanceof Error ? e.message : '';
-        results.push({ provider, hint, status: 'failed', message: message || 'যোগ করা যায়নি' });
-      }
+    } catch {
+      /* ignore transient fetch failure */
     }
-    setBulkResults(results);
-    setBulkText('');
-    setBulkBusy(false);
-    loadKeys();
-    onKeysUpdated?.();
-  };
-
-  const loadKeys = () => {
-    const local = getLocalKeys();
-    setKeys(local);
-    setPreferOnlyFreeKeys(getPreferOnlyCustomKeys());
-    setStickyKeyId(getLastSuccessfulKeyId());
-    fetch('/api/secrets/pool-status')
-      .then(r => parseJsonSafe(r))
-      .then(data => {
-        if (!data) return; // HTML wake-up page — keep previous pool state
-        if (!isRecord(data)) return;
-        const lastId = asString(data.lastSuccessfulKeyId);
-        if (lastId) {
-          setStickyKeyId(lastId);
-          setLastSuccessfulKeyId(lastId);
-        }
-        if (Array.isArray(data.pool)) {
-          const entries: PoolEntry[] = [];
-          for (const item of data.pool) {
-            const entry = asPoolEntry(item);
-            if (entry) entries.push(entry);
-          }
-          const map: Record<string, PoolEntry> = {};
-          for (const entry of entries) {
-            map[entry.id] = entry;
-          }
-          setPoolRuntimeMap(map);
-          setPoolList(entries);
-        }
-      })
-      .catch(() => {});
-  };
+  }, []);
 
   useEffect(() => {
-    if (isOpen) {
-      loadKeys();
-      setTestResult(null);
+    if (open) {
+      setStatusMsg(null);
+      void loadData();
     }
-  }, [isOpen]);
+  }, [open, loadData]);
 
-  // R3 S05 F2: Escape-to-close + focus trap + focus into the dialog on
-  // open + focus return on close, like the other seven dialogs.
-  // R3 S05 F3: two open paths, so two fallbacks, tried in order — the
-  // header Settings button when chained open from inside Settings
-  // (that row button unmounts with Settings in the same commit), else
-  // the phone More button when opened from the CoderView key-pool
-  // button, which lives inside the More menu below sm.
-  // R4 S05 L3: the order is per-mode (see the prop comment) — the
-  // Settings button is only mounted in the fallback image/search
-  // branch, so in coding/general mode it must NOT be first: the hook
-  // would waste its first lookup on an element that can never resolve
-  // there. The caller passes the order for its branch; the default
-  // below is the fallback-branch order.
-  const { dialogRef } = useModalKeyboard(isOpen, onClose, {
-    fallbackFocusSelector: fallbackFocusSelector ?? [
-      '[aria-label="Settings (সেটিংস: এপিআই সিক্রেটস ও গিটহাব)"]',
-      '[aria-label="More actions"]',
-    ],
-  });
-
-  if (!isOpen) return null;
-
-  const activePreset = getProviderPreset(newProvider);
-  const availableModels: ModelPreset[] = liveModelsByProvider[newProvider] || activePreset.models;
-
-  const handleProviderChange = (prov: ApiProviderId) => {
-    setNewProvider(prov);
-    const preset = getProviderPreset(prov);
-    const list = liveModelsByProvider[prov] || preset.models;
-    setNewModel(list[0]?.id || '');
-    setUseCustomModelInput(false);
-    setCustomModelId('');
-    if (preset.defaultBaseUrl) {
-      setNewBaseUrl(preset.defaultBaseUrl);
+  const handleTestKey = async () => {
+    if (!apiKeyInput.trim() || testing) return;
+    setTesting(true);
+    setStatusMsg(null);
+    try {
+      const res = await apiFetch('/api/secrets/test-key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider, apiKey: apiKeyInput.trim() }),
+      });
+      const data: unknown = await res.json().catch(() => null);
+      if (res.ok && isRecord(data) && data.success === true) {
+        const ms = typeof data.latencyMs === 'number' ? ` (${String(data.latencyMs)} ms)` : '';
+        setStatusMsg({ ok: true, text: `Key verified successfully${ms}.` });
+      } else {
+        const msg = isRecord(data) && typeof data.error === 'string'
+          ? data.error
+          : isRecord(data) && typeof data.message === 'string'
+            ? data.message
+            : 'Key check failed.';
+        setStatusMsg({ ok: false, text: msg });
+      }
+    } catch (err: unknown) {
+      setStatusMsg({ ok: false, text: err instanceof Error ? err.message : 'Test request failed.' });
+    } finally {
+      setTesting(false);
     }
   };
 
-  const handleFetchLiveModels = async (prov: ApiProviderId = newProvider, keyForAuth?: string, baseUrlForAuth?: string) => {
-    setIsFetchingModels(true);
-    setLiveModelsError(null);
+  const handleAddKey = async (e: React.SyntheticEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!apiKeyInput.trim() || saving) return;
+    setSaving(true);
+    setStatusMsg(null);
     try {
-      const res = await fetch('/api/secrets/models', {
+      const res = await apiFetch('/api/router/keys', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          provider: prov,
-          apiKey: keyForAuth || newApiKey.trim() || undefined,
-          baseUrl: baseUrlForAuth || (prov === 'custom' || prov === 'freellmapi' ? newBaseUrl.trim() : undefined),
+          provider,
+          key: apiKeyInput.trim(),
+          projectId: projectIdInput.trim() || undefined,
         }),
       });
-      const data = await parseJsonSafe(res);
-      if (res.ok && isRecord(data)) {
-        const models = asModelPresets(data.models);
-        if (models.length > 0) {
-          setLiveModelsByProvider(prev => ({ ...prev, [prov]: models }));
-          if (!useCustomModelInput && prov === newProvider) {
-            setNewModel(models[0].id);
-          }
-        }
-      } else {
-        // R3 N7: a non-OK response is a failed refresh too — keep the
-        // curated preset list, but say so instead of silently showing it.
-        setLiveModelsError('Could not reach the provider — showing the saved list');
-      }
-    } catch {
-      // R3 N7: keep the curated preset list if the fetch fails, but
-      // surface the failure — the list on screen is stale, not live.
-      setLiveModelsError('Could not reach the provider — showing the saved list');
-    } finally {
-      setIsFetchingModels(false);
-    }
-  };
-
-  const handleAddKey = () => {
-    if (!newApiKey.trim()) return;
-    const chosenModel = useCustomModelInput ? customModelId.trim() : newModel;
-    if (!chosenModel) return;
-
-    addLocalKey({
-      name: newKeyName.trim() || `${newProvider.toUpperCase()} (${chosenModel.split('/').pop() ?? chosenModel})`,
-      apiKey: newApiKey.trim(),
-      provider: newProvider,
-      model: chosenModel,
-      baseUrl: newProvider === 'custom' || newProvider === 'freellmapi' ? newBaseUrl.trim() : undefined,
-      isActive: true,
-      rpmLimit: newProvider === 'gemini' || newProvider === 'groq' ? 15 : 20,
-    });
-    setNewKeyName('');
-    setNewApiKey('');
-    setCustomModelId('');
-    setUseCustomModelInput(false);
-    loadKeys();
-    onKeysUpdated?.();
-  };
-
-  const handleUpdateKeyModel = (id: string, model: string) => {
-    updateLocalKey(id, { model });
-    loadKeys();
-    onKeysUpdated?.();
-  };
-
-  const handleDeleteKey = (id: string) => {
-    // C-LOW-17: confirm before a destructive delete — a key delete is
-    // irreversible and one stray tap used to wipe it silently.
-    if (!window.confirm('Delete this API key? This cannot be undone.')) return;
-    removeLocalKey(id);
-    loadKeys();
-    onKeysUpdated?.();
-  };
-
-  const handleToggleKey = (id: string) => {
-    toggleKeyActive(id);
-    loadKeys();
-    onKeysUpdated?.();
-  };
-
-  const handleTogglePreferOnlyFree = () => {
-    const next = !preferOnlyFreeKeys;
-    setPreferOnlyCustomKeys(next);
-    setPreferOnlyFreeKeys(next);
-  };
-
-  const handleTestDraftKey = async () => {
-    if (!newApiKey.trim() || isTesting) return;
-    const chosenModel = (useCustomModelInput ? customModelId.trim() : newModel) || availableModels[0]?.id;
-    setIsTesting('__draft__');
-    setTestResult(null);
-    try {
-      const { res, data } = await postTestKey({
-        provider: newProvider,
-        apiKey: newApiKey.trim(),
-        model: chosenModel,
-        baseUrl: newProvider === 'custom' || newProvider === 'freellmapi' ? newBaseUrl.trim() : undefined,
-      });
-      if (!data) {
-        setTestResult({ id: '__draft__', success: false, message: SERVER_WAKING_MESSAGE });
+      const data: unknown = await res.json().catch(() => null);
+      if (!res.ok) {
+        const msg = isRecord(data) && typeof data.error === 'string' ? data.error : 'Could not save key.';
+        setStatusMsg({ ok: false, text: msg });
         return;
       }
-      const body = asTestKeyResponse(data);
-      const ok = Boolean(res.ok && (body?.success || body?.valid));
-      setTestResult({
-        id: '__draft__',
-        success: ok,
-        message: ok
-          ? (body?.message || `Valid (${chosenModel})!`)
-          : (body?.message || body?.error || 'Failed to authenticate key'),
-      });
+      setApiKeyInput('');
+      setProjectIdInput('');
+      setStatusMsg({ ok: true, text: 'Key verified & added to active router pool.' });
+      await loadData();
     } catch (err: unknown) {
-      const message = errorMessage(err);
-      setTestResult({ id: '__draft__', success: false, message: /Unexpected token|is not valid JSON/i.test(message) ? SERVER_WAKING_MESSAGE : message });
+      setStatusMsg({ ok: false, text: err instanceof Error ? err.message : 'Failed to save key.' });
     } finally {
-      setIsTesting(null);
+      setSaving(false);
     }
   };
 
-  // Per-pairing saved-key test (2026-12-04): the server resolves the key
-  // from THIS browser's own pool by id — the key value never leaves the
-  // browser in the test call, and one pairing cannot test another
-  // pairing's key. The local list is synced first (awaited) so a key
-  // added moments ago is already on the server when its id is tested.
-  const handleTestKey = async (k: KeyConfig) => {
-    setIsTesting(k.id);
-    setTestResult(null);
+  const handleDeleteKey = async (id: string) => {
+    setStatusMsg(null);
     try {
-      const synced = await syncLocalKeysToServer(getLocalKeys());
-      if (!synced) {
-        setTestResult({ id: k.id, success: false, message: SERVER_WAKING_MESSAGE });
+      const res = await apiFetch(`/api/router/keys/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      if (!res.ok) {
+        const data: unknown = await res.json().catch(() => null);
+        setStatusMsg({
+          ok: false,
+          text: isRecord(data) && typeof data.error === 'string' ? data.error : 'Could not delete key.',
+        });
         return;
       }
-      const { res, data } = await postTestKey({ keyId: k.id });
-      if (!data) {
-        setTestResult({ id: k.id, success: false, message: SERVER_WAKING_MESSAGE });
-        return;
-      }
-      const body = asTestKeyResponse(data);
-      const ok = Boolean(res.ok && (body?.success || body?.valid));
-      setTestResult({
-        id: k.id,
-        success: ok,
-        message: ok
-          ? (body?.message || `Valid (${k.model})!`)
-          : (body?.message || body?.error || 'Failed to authenticate key'),
-      });
+      await loadData();
     } catch (err: unknown) {
-      const message = errorMessage(err);
-      setTestResult({ id: k.id, success: false, message: /Unexpected token|is not valid JSON/i.test(message) ? SERVER_WAKING_MESSAGE : message });
-    } finally {
-      setIsTesting(null);
+      setStatusMsg({ ok: false, text: err instanceof Error ? err.message : 'Delete failed.' });
     }
   };
 
-  return (
-    <div className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in" onClick={onClose}>
-      <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={-1} onClick={(e) => { e.stopPropagation(); }} className="w-full max-w-2xl bg-[#0b1329] border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
-        {/* Header */}
-        <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-sky-500/20 text-sky-400 border border-sky-500/30 flex items-center justify-center">
-              <Key className="w-4 h-4" />
+  if (!open) return null;
+
+  return createPortal(
+    <div
+      className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm overflow-y-auto"
+      onClick={onClose}
+    >
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="secrets-modal-title"
+        tabIndex={-1}
+        onClick={(e) => { e.stopPropagation(); }}
+        className="w-full max-w-xl my-auto max-h-[90vh] overflow-y-auto rounded-2xl border border-slate-800 bg-[#0d1320] p-5 sm:p-6 shadow-2xl space-y-5"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-400 shrink-0">
+              <KeyRound className="w-4 h-4" />
             </div>
-            <div>
-              <h3 className="text-sm font-bold text-white">Free API Keys & Model Selection Pool</h3>
-              <p className="text-[11px] text-slate-400">
-                Gemini Free, OpenRouter (:free), Groq, Cerebras, Mistral বা Custom Free API যুক্ত করে মডেল বেছে নিন
+            <div className="min-w-0">
+              <h2 id="secrets-modal-title" className="text-base font-semibold text-slate-100 truncate">
+                API Keys &amp; Router Pool
+              </h2>
+              <p className="text-xs text-slate-400">
+                Env keys: Gemini {counts.envGeminiKeysLive}/{counts.envGeminiKeyCount}, Groq {counts.envGroqKeyCount}, OpenRouter {counts.envOpenRouterKeyCount}
               </p>
             </div>
           </div>
           <button
-            data-modal-autofocus
+            type="button"
             onClick={onClose}
             aria-label="Close API keys"
-            className="w-8 h-8 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 flex items-center justify-center transition-colors cursor-pointer"
+            data-modal-autofocus
+            className="p-2 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition-colors shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        {/* Content */}
-        <div className="p-5 overflow-y-auto space-y-4 text-xs">
-          {/* Add Key + Model Selection Form */}
-          <div className="p-4 bg-slate-900/90 border border-slate-800 rounded-xl space-y-3">
-            <div className="flex items-center justify-between">
-              <h4 className="font-bold text-white text-[11px] uppercase tracking-wider flex items-center gap-1.5">
-                <Plus className="w-3.5 h-3.5 text-indigo-400" />
-                <span>নতুন ফ্রি API কী ও মডেল যুক্ত করুন</span>
-              </h4>
-              <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/25">
-                Auto-Rotation Enabled
-              </span>
-            </div>
-
-            {/* Provider & Label */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <div>
-                <label className="text-[10px] text-slate-400 mb-1 block">Free API Provider:</label>
-                <select
-                  value={newProvider}
-                  onChange={(e) => { handleProviderChange(e.target.value as ApiProviderId); }}
-                  className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white text-xs focus:outline-none focus:border-indigo-500"
-                >
-                  {PROVIDER_CATALOG.map((p) => (
-                    <option key={p.id} value={p.id}>{p.label}</option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="text-[10px] text-slate-400 mb-1 block">Key Label (ঐচ্ছিক):</label>
-                <input
-                  type="text"
-                  value={newKeyName}
-                  onChange={(e) => { setNewKeyName(e.target.value); }}
-                  placeholder={`e.g. My ${newProvider.toUpperCase()} Free Key`}
-                  className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white text-xs focus:outline-none focus:border-indigo-500"
-                />
-              </div>
-            </div>
-
-            <div className="text-[11px] text-indigo-300/90 bg-indigo-500/10 border border-indigo-500/20 rounded-lg px-3 py-1.5 flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5 flex-shrink-0 text-indigo-400" />
-              <span>{activePreset.freeTierNote}</span>
-            </div>
-
-            {/* Model Selection */}
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <label className="text-[10px] text-slate-400 flex items-center gap-1">
-                  <Cpu className="w-3 h-3 text-sky-400" />
-                  <span>Select Free Model for this Key:</span>
-                </label>
-                <div className="flex items-center gap-2">
-                  {/* R3 N6: py-1.5 — text-[10px] with no padding was a
-                      ~15px target; 15 + 12 = 27px. */}
-                  <button
-                    type="button"
-                    onClick={() => void handleFetchLiveModels(newProvider)}
-                    disabled={isFetchingModels}
-                    className="text-[10px] text-sky-400 hover:text-sky-300 flex items-center gap-1 cursor-pointer py-1.5 px-1"
-                    title="Fetch live models from provider API"
-                  >
-                    <RefreshCw className={`w-3 h-3 ${isFetchingModels ? 'animate-spin' : ''}`} />
-                    <span>{isFetchingModels ? 'Fetching...' : 'Refresh Live Models'}</span>
-                  </button>
-                  {/* R3 N6: same unpadded ~15px text control, same fix. */}
-                  <button
-                    type="button"
-                    onClick={() => { setUseCustomModelInput(!useCustomModelInput); }}
-                    className="text-[10px] text-indigo-400 hover:text-indigo-300 underline cursor-pointer py-1.5 px-1"
-                  >
-                    {useCustomModelInput ? 'Preset List' : 'Custom Model ID'}
-                  </button>
-                </div>
-              </div>
-
-              {/* R3 N7: the refresh failed — the select below still shows
-                  the saved (curated) list, and this line says so. */}
-              {liveModelsError && (
-                <p className="text-[10px] text-rose-400">{liveModelsError}</p>
-              )}
-
-              {useCustomModelInput ? (
-                <input
-                  type="text"
-                  value={customModelId}
-                  onChange={(e) => { setCustomModelId(e.target.value); }}
-                  placeholder="Enter exact model slug (e.g. google/gemma-4-31b-it:free)"
-                  className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
-                />
-              ) : (
-                <select
-                  value={newModel}
-                  onChange={(e) => { setNewModel(e.target.value); }}
-                  className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
-                >
-                  {availableModels.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.label} — [{m.badge}] ({m.id})
-                    </option>
-                  ))}
-                </select>
-              )}
-            </div>
-
-            {/* Base URL for custom provider */}
-            {(newProvider === 'custom' || newProvider === 'freellmapi') && (
-              <div>
-                <label className="text-[10px] text-slate-400 mb-1 block">OpenAI-Compatible Base URL:</label>
-                <input
-                  type="text"
-                  value={newBaseUrl}
-                  onChange={(e) => { setNewBaseUrl(e.target.value); }}
-                  placeholder="https://models.inference.ai.azure.com"
-                  className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
-                />
-              </div>
-            )}
-
-            {/* API Key Input */}
+        <form onSubmit={(e) => { void handleAddKey(e); }} className="rounded-xl border border-slate-800 bg-[#090d16] p-4 space-y-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="text-[10px] text-slate-400 mb-1 block">API Key:</label>
+              <label htmlFor="key-provider" className="block text-[11px] font-medium text-slate-400 mb-1">
+                Provider
+              </label>
+              <select
+                id="key-provider"
+                value={provider}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (v === 'gemini' || v === 'groq' || v === 'openrouter') setProvider(v);
+                }}
+                className="w-full rounded-lg border border-slate-700 bg-[#0d1320] px-3 py-2 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+              >
+                <option value="gemini">Google Gemini (Antigravity + Flash)</option>
+                <option value="groq">Groq (Fast Whisper + Llama)</option>
+                <option value="openrouter">OpenRouter (Free Escalation)</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="key-project-label" className="block text-[11px] font-medium text-slate-400 mb-1">
+                Project Label (optional)
+              </label>
               <input
-                type="password"
-                value={newApiKey}
-                onChange={(e) => { setNewApiKey(e.target.value); }}
-                placeholder={activePreset.keyPlaceholder}
-                className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
+                id="key-project-label"
+                type="text"
+                value={projectIdInput}
+                onChange={(e) => { setProjectIdInput(e.target.value); }}
+                placeholder="e.g. gcp-project-1"
+                className="w-full rounded-lg border border-slate-700 bg-[#0d1320] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
               />
             </div>
-
-            {testResult?.id === '__draft__' && (
-              <div
-                className={`p-2 rounded-lg border text-[11px] flex items-center gap-1.5 ${
-                  testResult.success
-                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                    : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
-                }`}
-              >
-                {testResult.success ? <CheckCircle className="w-3.5 h-3.5 flex-shrink-0" /> : <AlertCircle className="w-3.5 h-3.5 flex-shrink-0" />}
-                <span className="break-all">{testResult.message}</span>
-              </div>
-            )}
-
-            <div className="flex items-center justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => void handleTestDraftKey()}
-                disabled={!newApiKey.trim() || isTesting === '__draft__'}
-                className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-slate-700 rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer"
-              >
-                {isTesting === '__draft__' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />}
-                <span>Test Key & Model</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleAddKey}
-                disabled={!newApiKey.trim() || (useCustomModelInput && !customModelId.trim())}
-                className="px-4 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Save Key to Pool</span>
-              </button>
-            </div>
           </div>
 
-          {/* Bulk entry — paste all keys at once, one per line */}
-          <div className="p-4 bg-slate-900/90 border border-slate-800 rounded-xl space-y-2">
-            <p className="font-bold text-white text-[11px] uppercase tracking-wider flex items-center gap-1.5">
-              <Plus className="w-3.5 h-3.5 text-indigo-400" />
-              <span>একসাথে অনেক key বসান (বাল্ক)</span>
-            </p>
-            <p className="text-[11px] text-slate-500 leading-relaxed">
-              সব key একসাথে পেস্ট করুন — এক লাইনে একটা key। Gemini (AIza… / AQ.…), Groq (gsk_…) ও OpenRouter (sk-or-v1-…) নিজে থেকেই চেনা হবে। প্রতিটা key-তে তার প্রোভাইডারের ডিফল্ট ফ্রি মডেল বসবে। Key-র মান কোথাও দেখানো হয় না।
-            </p>
-            <textarea
-              value={bulkText}
-              onChange={(e) => { setBulkText(e.target.value); }}
-              placeholder={'AIza… / AQ.…\ngsk_…\nsk-or-v1-…'}
-              rows={4}
-              className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white placeholder:text-slate-500 focus:outline-none font-mono text-xs resize-y"
+          <div>
+            <label htmlFor="key-secret-value" className="block text-[11px] font-medium text-slate-400 mb-1">
+              API Key
+            </label>
+            <input
+              id="key-secret-value"
+              type="password"
+              value={apiKeyInput}
+              onChange={(e) => { setApiKeyInput(e.target.value); }}
+              placeholder="Paste AIza..., gsk_..., or sk-or-..."
+              className="w-full rounded-lg border border-slate-700 bg-[#0d1320] px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
             />
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={handleAddBulkKeys}
-                disabled={!bulkText.trim() || bulkBusy}
-                className="px-4 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer"
-              >
-                {bulkBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />} সবগুলো যোগ করুন
-              </button>
-              {bulkResults.length > 0 && (
-                <span className="text-[11px] text-slate-400">
-                  {bulkResults.filter((r) => r.status === 'added').length}টি যুক্ত হয়েছে · {bulkResults.filter((r) => r.status === 'exists').length}টি আগে থেকেই ছিল
-                </span>
-              )}
-            </div>
-            {bulkResults.length > 0 && (
-              <div className="space-y-1.5">
-                {bulkResults.map((r, i) => (
-                  <div key={i} className="flex items-center gap-2 bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs">
-                    <span className={`w-2 h-2 rounded-full shrink-0 ${r.status === 'added' ? 'bg-emerald-400' : r.status === 'exists' ? 'bg-amber-400' : 'bg-rose-400'}`} />
-                    <span className="text-white font-medium">{r.provider}</span>
-                    <span className="text-slate-500 font-mono">{r.hint}</span>
-                    <span className={r.status === 'added' ? 'text-emerald-300' : r.status === 'exists' ? 'text-amber-300' : 'text-rose-300'}>
-                      {r.status === 'added' ? 'যুক্ত হয়েছে' : r.status === 'exists' ? 'আগে থেকেই আছে' : r.status === 'unrecognized' ? 'চেনা যায়নি' : 'ব্যর্থ'}
-                    </span>
-                    {r.message && <span className="text-slate-400 truncate">{r.message}</span>}
-                  </div>
-                ))}
-              </div>
-            )}
           </div>
 
-          {/* Server key pool (env vars) — names + live status only, never values.
-              GEMINI_API_KEYS: one key per Google Cloud project; quotas are per
-              project, so keys from different projects each carry their own
-              Hydrogen quota. Limits shown here are OBSERVED (from 429s), never
-              assumed numbers. */}
-          {poolList.length > 0 && (
-            <div className="space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h4 className="font-bold text-slate-300 text-[11px] uppercase tracking-wider">
-                  Server pool (env) — {poolList.filter(p => p.status === 'healthy').length} live / {poolList.length} keys
-                </h4>
-                <span className="text-[10px] text-slate-500">values never shown • limits observed, not assumed</span>
-              </div>
-              <div className="space-y-1.5">
-                {poolList.map((p) => (
-                  <div key={p.id} className="flex items-center justify-between gap-2 px-3 py-2 bg-slate-900/60 border border-slate-800 rounded-lg">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span className={`w-2 h-2 rounded-full shrink-0 ${p.status === 'healthy' ? 'bg-emerald-400' : p.limitKind === 'rpd' ? 'bg-rose-400' : 'bg-amber-400'}`} />
-                      <span className="text-xs font-semibold text-slate-200 truncate">{p.name}</span>
-                      <span className="px-1.5 py-0.5 rounded text-[9px] font-mono uppercase bg-indigo-500/15 text-indigo-300 border border-indigo-500/25">{p.provider}</span>
-                      <span className="text-[10px] font-mono text-slate-500 truncate">{p.model}</span>
-                    </div>
-                    {p.limitLabel ? (
-                      <span className={`px-1.5 py-0.5 rounded text-[9px] font-mono border shrink-0 ${p.limitKind === 'rpd' ? 'bg-rose-500/15 text-rose-300 border-rose-500/30' : 'bg-amber-500/15 text-amber-300 border-amber-500/30'}`}>
-                        {p.limitLabel}
-                      </span>
-                    ) : (
-                      <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">live</span>
-                    )}
-                  </div>
-                ))}
-              </div>
+          {statusMsg && (
+            <div
+              className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-xs ${
+                statusMsg.ok
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                  : 'border-rose-500/30 bg-rose-500/10 text-rose-300'
+              }`}
+            >
+              {statusMsg.ok ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+              ) : (
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              )}
+              <span>{statusMsg.text}</span>
             </div>
           )}
 
-          {/* Key Pool List */}
-          <div className="space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h4 className="font-bold text-slate-300 text-[11px] uppercase tracking-wider">
-                Active Free Keys Pool ({keys.filter(k => k.isActive).length}/{keys.length})
-              </h4>
+          <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              disabled={!apiKeyInput.trim() || testing}
+              onClick={() => { void handleTestKey(); }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/70 hover:bg-slate-800 disabled:opacity-50 px-3 py-2 text-xs font-medium text-slate-200 transition-colors"
+            >
+              <FlaskConical className="w-3.5 h-3.5" />
+              <span>{testing ? 'Testing...' : 'Test Key'}</span>
+            </button>
+            <button
+              type="submit"
+              disabled={!apiKeyInput.trim() || saving}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-3.5 py-2 text-xs font-medium text-white transition-colors"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>{saving ? 'Verifying & Saving...' : 'Verify & Add Key'}</span>
+            </button>
+          </div>
+        </form>
 
-              <button
-                type="button"
-                onClick={handleTogglePreferOnlyFree}
-                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border flex items-center gap-1.5 cursor-pointer transition-colors ${
-                  preferOnlyFreeKeys
-                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                    : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
-                }`}
-                title="When enabled, Nexus strictly runs only using your added API keys and never falls back to built-in server quota."
-              >
-                {preferOnlyFreeKeys ? <ToggleRight className="w-4 h-4 text-emerald-400" /> : <ToggleLeft className="w-4 h-4" />}
-                <span>শুধুমাত্র আমার যুক্ত করা Free API Keys ব্যবহার করো</span>
-              </button>
-            </div>
-
-            {keys.length === 0 ? (
-              <div className="p-4 bg-slate-900/40 border border-dashed border-slate-800 rounded-xl text-center text-slate-500 text-xs">
-                এখনো কোনো কাস্টম কী যুক্ত করা হয়নি। উপরে আপনার ফ্রি Gemini / OpenRouter / Groq কী ও মডেল যুক্ত করুন।
-              </div>
-            ) : (
-              keys.map((k) => {
-                const presetModels = liveModelsByProvider[k.provider] || getProviderPreset(k.provider).models;
-                const hasModelInPreset = presetModels.some(m => m.id === k.model);
-                const runtime = poolRuntimeMap[k.id];
-                const isPinned = k.id === stickyKeyId || Boolean(runtime?.isPinned);
-                const rpmUsed = runtime?.requestsThisMinute ?? 0;
-                const rpmCap = runtime?.rpmLimit ?? k.rpmLimit;
-                const cooldownLeft = runtime?.cooldownRemainingSec ?? 0;
+        <div className="space-y-2">
+          <h3 className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
+            Active Pool ({keys.length})
+          </h3>
+          {keys.length === 0 ? (
+            <p className="text-xs text-slate-500 py-4 text-center border border-dashed border-slate-800 rounded-xl">
+              No keys configured yet. Add a Gemini key above to run builds.
+            </p>
+          ) : (
+            <div className="divide-y divide-slate-800/80 rounded-xl border border-slate-800 bg-[#090d16] overflow-hidden">
+              {keys.map((k) => {
+                const cooling = typeof k.cooldownUntil === 'number' && k.cooldownUntil > Date.now();
                 return (
-                  <div
-                    key={k.id}
-                    className={`p-3 bg-slate-900 rounded-xl space-y-2 border ${
-                      isPinned ? 'border-emerald-500/40' : 'border-slate-800'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-2.5 flex-1 overflow-hidden">
-                        {/* R3 N4/N5: p-1.5 (32px target, was 20px bare
-                            icon) + aria-label matching the title. */}
-                        <button
-                          onClick={() => { handleToggleKey(k.id); }}
-                          className="p-1.5 text-slate-400 hover:text-white cursor-pointer"
-                          title={k.isActive ? 'Deactivate' : 'Activate'}
-                          aria-label={k.isActive ? 'Deactivate' : 'Activate'}
-                        >
-                          {k.isActive ? (
-                            <ToggleRight className="w-5 h-5 text-emerald-400" />
-                          ) : (
-                            <ToggleLeft className="w-5 h-5 text-slate-600" />
-                          )}
-                        </button>
-                        <div className="overflow-hidden">
-                          <div className="font-bold text-slate-200 truncate flex flex-wrap items-center gap-1.5">
-                            <span>{k.name}</span>
-                            <span className="px-1.5 py-0.5 rounded text-[9px] font-mono uppercase bg-indigo-500/15 text-indigo-300 border border-indigo-500/25">
-                              {k.provider}
-                            </span>
-                            {isPinned && k.isActive && (
-                              <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                                ★ সচল কী (Pinned)
-                              </span>
-                            )}
-                            {runtime?.limitLabel ? (
-                              <span className={`px-1.5 py-0.5 rounded text-[9px] font-mono border ${runtime.limitKind === 'rpd' ? 'bg-rose-500/15 text-rose-300 border-rose-500/30' : 'bg-amber-500/15 text-amber-300 border-amber-500/30'}`}>
-                                {runtime.limitLabel}
-                              </span>
-                            ) : cooldownLeft > 0 ? (
-                              <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                                Cooldown {cooldownLeft}s
-                              </span>
-                            ) : (
-                              <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-slate-800 text-slate-400 border border-slate-700/70">
-                                {rpmUsed}/{rpmCap} RPM
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[10px] font-mono text-slate-500 truncate">
-                            {k.apiKey.length > 8 ? `${k.apiKey.slice(0, 4)}••••${k.apiKey.slice(-4)}` : '••••••••'}
-                            {k.baseUrl ? ` • ${k.baseUrl}` : ''}
-                          </div>
-                        </div>
-                      </div>
-
+                  <div key={k.id} className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs">
+                    <div className="min-w-0">
                       <div className="flex items-center gap-2">
-                        <button
-                          onClick={() => void handleTestKey(k)}
-                          disabled={isTesting === k.id}
-                          // R4 N3: py-1.5 (27px) — py-1 + text-[10px]
-                          // (15px line-height) was 23px, 1px under the floor.
-                          className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-[10px] font-semibold cursor-pointer"
-                        >
-                          {isTesting === k.id ? <Loader2 className="w-3 h-3 animate-spin" /> : 'Test'}
-                        </button>
-
-                        {/* R3 N3/N5: p-1.5 (24px target, was 22px) +
-                            aria-label matching the title. */}
-                        <button
-                          onClick={() => { handleDeleteKey(k.id); }}
-                          className="p-1.5 text-slate-500 hover:text-rose-400 rounded-lg cursor-pointer"
-                          title="Delete key"
-                          aria-label="Delete key"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        <span className="font-medium text-slate-100 truncate">{k.name}</span>
+                        <span className="text-[11px] font-mono uppercase text-slate-400">
+                          {k.provider}
+                        </span>
+                        {k.projectId && (
+                          <span className="text-[11px] font-mono text-indigo-300 truncate">
+                            {k.projectId}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5">
+                        {k.source === 'env' ? 'Environment key' : 'Saved key'} • Uses: {String(k.uses ?? 0)} •{' '}
+                        <span className={cooling ? 'text-amber-400' : 'text-emerald-400'}>
+                          {cooling ? 'Cooldown' : 'Ready'}
+                        </span>
                       </div>
                     </div>
-
-                    {/* Inline Model Switcher for each saved key */}
-                    <div className="flex flex-wrap items-center gap-2 pl-7">
-                      <span className="text-[10px] text-slate-400">Model:</span>
-                      <select
-                        value={hasModelInPreset ? k.model : '__custom__'}
-                        onChange={(e) => {
-                          if (e.target.value !== '__custom__') {
-                            handleUpdateKeyModel(k.id, e.target.value);
-                          }
-                        }}
-                        className="flex-1 min-w-[200px] bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-[11px] font-mono text-sky-300 focus:outline-none focus:border-indigo-500"
+                    {k.source !== 'env' && (
+                      <button
+                        type="button"
+                        onClick={() => { void handleDeleteKey(k.id); }}
+                        aria-label={`Remove key ${k.name}`}
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-300 hover:bg-slate-800 transition-colors shrink-0"
                       >
-                        {presetModels.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.label} ({m.id})
-                          </option>
-                        ))}
-                        {!hasModelInPreset && (
-                          <option value="__custom__">Custom: {k.model}</option>
-                        )}
-                      </select>
-
-                      {testResult?.id === k.id && (
-                        <span className={`text-[10px] flex items-center gap-1 ${
-                          testResult.success ? 'text-emerald-400' : 'text-rose-400'
-                        }`}>
-                          {testResult.success ? <CheckCircle className="w-3 h-3" /> : <AlertCircle className="w-3 h-3" />}
-                          <span className="truncate max-w-[220px]" title={testResult.message}>{testResult.message}</span>
-                        </span>
-                      )}
-                    </div>
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
                 );
-              })
-            )}
-          </div>
-        </div>
-
-        {/* Footer */}
-        <div className="px-5 py-3 border-t border-slate-800 flex justify-between items-center text-[11px] text-slate-400">
-          <span>টিপস: চ্যাটে মডেল &quot;Default&quot; রাখলে প্রতিটি API কী তার নিজস্ব সিলেক্ট করা ফ্রি মডেল ব্যবহার করবে।</span>
-          <button
-            onClick={onClose}
-            className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl font-medium cursor-pointer"
-          >
-            Close
-          </button>
+              })}
+            </div>
+          )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 };

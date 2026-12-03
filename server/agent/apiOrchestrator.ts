@@ -3680,7 +3680,7 @@ export async function buildReviewBrief(sessionId: string | undefined, rawUserPro
     : 'projects';
   try {
     const dir = path.resolve(process.cwd(), dirName);
-    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => [] as import('fs').Dirent[]);
     const lines: string[] = [
       `User request: ${rawUserPrompt.slice(0, 500)}`,
       `Built files in ${dirName}:`,
@@ -4508,7 +4508,12 @@ The server will execute it immediately and send back the result so you can conti
           // the final usage chunk often carries no delta, so checking the
           // delta first would drop it.
           const sseUsage = parseSseUsageChunk(json);
-          if (sseUsage) streamUsage = sseUsage;
+          if (sseUsage) {
+            streamUsage = {
+              promptTokens: sseUsage.prompt_tokens,
+              completionTokens: sseUsage.completion_tokens,
+            };
+          }
 
           const choicesArr = isRecord(json) && Array.isArray(json.choices) ? json.choices : null;
           const firstChoice = choicesArr && isRecord(choicesArr[0]) ? choicesArr[0] : null;
@@ -6095,9 +6100,11 @@ async function runLocalDirectCommand(tool: string, sessionId?: string, pairingId
       // S18-H3: the model only ever reads the caller's own memory.
       return readUserMemory(ownerKeyForPairing(pairingId));
     case 'show_usage': {
-      const s = sessionUsageSummary(sessionId || 'default');
-      if (!s) return 'No usage recorded yet this session.';
-      return `Usage this session (${String(s.turns)} turns): ${String(s.requests)} requests, ${String(s.totalTokens)} tokens, ${String(s.toolCalls)} tool calls (${String(s.toolCacheHits)} served from cache), ${String(s.directTurns)} direct (zero-cost) turns.`;
+      const s = await sessionUsageSummary(sessionId || 'default');
+      if (!s.turnCount) return 'No usage recorded yet this session.';
+      const cacheHits = s.turns.reduce((n, t) => n + (t.toolCacheHits || 0), 0);
+      const directCount = s.turns.filter((t) => t.directServed).length;
+      return `Usage this session (${String(s.turnCount)} turns): ${String(s.totalRequests)} requests, ${String(s.totalTokens)} tokens, ${String(s.totalToolCalls)} tool calls (${String(cacheHits)} served from cache), ${String(directCount)} direct (zero-cost) turns.`;
     }
     case 'list_skills':
       return `Skills (${String(CODING_SKILLS_REGISTRY.length)}):\n` + CODING_SKILLS_REGISTRY.map((sk) => `- ${sk.name}: ${sk.description}`).join('\n');

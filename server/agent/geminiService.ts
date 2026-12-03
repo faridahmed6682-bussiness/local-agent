@@ -14,7 +14,7 @@ import { checkProjectImportsAndTypes } from "./projectTypeCheck.ts";
 import { runAstGrepSearch, runAstGrepRewrite, renameSymbol, moveTsFile } from "./preciseEdit.ts";
 import { getSkillByName, suggestSkills, listAllSkillsSummary, CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import { nexusTools, executeNexusTool, NEXUS_TOOL_NAMES } from "./nexusTools.ts";
-import { searchWeb } from "./webSearch.ts";
+import { searchWeb, formatSearchResults } from "./webSearch.ts";
 import { addFirebaseToProject, deployFirebaseHosting } from "./firebaseConnect.ts";
 import { readUserMemory, appendUserMemory } from "./memory.ts";
 import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, newSessionId, LEGACY_OWNER, isOwnerKey, filterGitStatusForOwner, filterGitDiffForOwner } from "./sessionOwnership.ts";
@@ -5850,12 +5850,12 @@ export async function executeServerTool(
         // The old inline DDG-instant + Wikipedia code returned nothing for
         // prices, news and "latest" queries, so search usually failed.
         const outcome = await searchWeb(query);
-        const results = outcome.results.slice(0, 6);
+        const results = outcome.results;
         return {
           query,
           count: results.length,
           results,
-          message: results.length > 0 ? `Found ${String(results.length)} search results` : "No direct search results found",
+          message: formatSearchResults(outcome, query),
         };
       }
 

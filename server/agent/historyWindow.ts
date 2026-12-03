@@ -233,7 +233,7 @@ export async function ensureRollingSummary(
     refreshed: false,
   };
   if (!sessionId) return empty;
-  let stored = null;
+  let stored: Awaited<ReturnType<typeof loadChat>> = null;
   try {
     stored = await loadChat(sessionId);
   } catch {

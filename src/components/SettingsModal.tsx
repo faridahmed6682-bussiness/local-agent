@@ -1,360 +1,562 @@
-import React, { useEffect, useState } from 'react';
-import { 
-  X, 
-  Settings, 
-  Key, 
-  Flame, 
-  ChevronRight,
+import React, { useCallback, useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  Sliders,
+  X,
+  RefreshCw,
+  BarChart3,
+  Laptop,
+  LogOut,
+  Shield,
+  CheckCircle2,
+  AlertCircle,
   Cpu,
-  Lock
 } from 'lucide-react';
-import { useModalKeyboard } from '../lib/useModalKeyboard';
-import { getServerToken, pairServerTokenDetailed, fetchPairings, adoptPairing, fetchOwnPairingStatus } from '../lib/serverAuth';
-import type { PairingInfo } from '../lib/serverAuth';
-
-/** Short "x minutes/hours/days ago" for a pairing's last-seen time. */
-function relativeTime(ts: number): string {
-  const diff = Date.now() - ts;
-  if (diff < 60_000) return 'just now';
-  if (diff < 3_600_000) return `${String(Math.floor(diff / 60_000))}m ago`;
-  if (diff < 86_400_000) return `${String(Math.floor(diff / 3_600_000))}h ago`;
-  return `${String(Math.floor(diff / 86_400_000))}d ago`;
-}
-
-// Lucide deprecated its brand icons (`Github` included) with no drop-in
-// replacement, so this file keeps the same mark as a local inline SVG —
-// paths copied from lucide-react's `github` icon (ISC licence).
-function GithubIcon({ className }: { className?: string }) {
-  return (
-    <svg
-      xmlns="http://www.w3.org/2000/svg"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={2}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className={className}
-      aria-hidden="true"
-    >
-      <path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4" />
-      <path d="M9 18c-4.51 2-5-2-7-2" />
-    </svg>
-  );
-}
+import {
+  apiFetch,
+  adoptPairing,
+  fetchOwnPairingStatus,
+  fetchPairings,
+  revokePairing,
+  unpairServerToken,
+} from '../lib/serverAuth.ts';
+import { useModalKeyboard } from '../lib/useModalKeyboard.ts';
+import {
+  isRecord,
+  type CoderEngine,
+  type ModelChainEntry,
+  type PairingEntry,
+} from '../lib/types.ts';
 
 interface SettingsModalProps {
-  isOpen: boolean;
+  open: boolean;
   onClose: () => void;
+  coderEngine: CoderEngine;
+  onCoderEngineChange: (engine: CoderEngine) => void;
+  multiAgent: boolean;
+  onMultiAgentChange: (enabled: boolean) => void;
+  selectedModel: string;
+  onSelectedModelChange: (model: string) => void;
+  developerPersona: string;
+  onDeveloperPersonaChange: (persona: string) => void;
+  customInstruction: string;
+  onCustomInstructionChange: (text: string) => void;
   onOpenSecrets: () => void;
-  onOpenGitHub: () => void;
-  onOpenFirebase: () => void;
+  onOpenLogs: () => void;
+  fallbackFocusSelector?: string | string[];
+}
+
+interface AgentUsageTotals {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  byAgent?: Record<string, { promptTokens?: number; completionTokens?: number; calls?: number }>;
+}
+
+function relativeTime(ts: number): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return `${String(diffSec)}s ago`;
+  const min = Math.floor(diffSec / 60);
+  if (min < 60) return `${String(min)}m ago`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${String(hr)}h ago`;
+  return `${String(Math.floor(hr / 24))}d ago`;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
-  isOpen,
+  open,
   onClose,
+  coderEngine,
+  onCoderEngineChange,
+  multiAgent,
+  onMultiAgentChange,
+  selectedModel,
+  onSelectedModelChange,
+  developerPersona,
+  onDeveloperPersonaChange,
+  customInstruction,
+  onCustomInstructionChange,
   onOpenSecrets,
-  onOpenGitHub,
-  onOpenFirebase,
+  onOpenLogs,
+  fallbackFocusSelector,
 }) => {
-  // R2 S05 M-B: Escape-to-close + focus into the dialog on open + focus
-  // return on close. R2 S05 M-C: scroll containment on short viewports
-  // (Secrets/Dashboard pattern) — the card used to clip with no way to
-  // reach its bottom actions on a 360x640 phone.
-  const { dialogRef } = useModalKeyboard(isOpen, onClose);
-  // R3 S01 C-1/M-6: owner powers belong to a recorded owner pairing,
-  // not to "no pairing cookie". A browser that was never paired — or
-  // whose pairing was wiped by a redeploy — gets 403 on Verify/Lint/
-  // Install until it pairs once. One tap re-pairs with the stored
-  // token (no paste needed); the first pairing claims ownership.
-  // R4 S05 H1: pairing does NOT always grant ownership — a second
-  // browser registers as a non-owner, and the old button still claimed
-  // success while Verify/Lint/Install kept 403ing. The
-  // button now reports the real outcome (see repairPairing), and the
-  // owner adopts further browsers from the Paired browsers list below
-  // (POST /api/auth/pairings/:id/adopt-owner). That also recovers the
-  // R4 S01 F7 redeploy race: after a data wipe the owner re-pairs
-  // first and re-claims, and a second browser that paired first by
-  // accident is adopted from here instead of being stuck.
-  type PairingState = 'idle' | 'busy' | 'done-owner' | 'done-nonowner' | 'failed' | 'no-token';
-  const [pairing, setPairing] = useState<PairingState>('idle');
-  const repairPairing = async () => {
-    if (pairing === 'busy') return;
-    const token = getServerToken();
-    if (!token.trim()) {
-      // A never-paired browser holds no token — posting '' would just
-      // 401. Say so instead of failing silently.
-      setPairing('no-token');
-      return;
-    }
-    setPairing('busy');
+  const [tab, setTab] = useState<'engine' | 'usage' | 'pairings'>('engine');
+  const [models, setModels] = useState<ModelChainEntry[]>([]);
+  const [refreshingModels, setRefreshingModels] = useState(false);
+  const [agentUsage, setAgentUsage] = useState<AgentUsageTotals | null>(null);
+  const [ownPairingId, setOwnPairingId] = useState<string | null>(null);
+  const [isOwner, setIsOwner] = useState(false);
+  const [pairings, setPairings] = useState<PairingEntry[]>([]);
+  const [pairingsError, setPairingsError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const dialogRef = useModalKeyboard(open, onClose, { fallbackFocusSelector });
+
+  const loadModels = useCallback(async () => {
     try {
-      const result = await pairServerTokenDetailed(token);
-      if (!result.ok) {
-        setPairing('failed');
-        return;
-      }
-      if (result.isOwner === true) {
-        setPairing('done-owner');
-        window.location.reload();
-        return;
-      }
-      if (result.isOwner === false) {
-        // Paired, but NOT an owner: reloading would change nothing, so
-        // say so plainly instead of promising owner access.
-        setPairing('done-nonowner');
-        return;
-      }
-      // Older server without isOwner in the pair answer: the pairings
-      // list is owner-only, so 200 means owner, 403 means paired but
-      // not an owner.
-      try {
-        await fetchPairings();
-        setPairing('done-owner');
-        window.location.reload();
-      } catch (e) {
-        setPairing(e instanceof Error && e.message === 'not-owner' ? 'done-nonowner' : 'failed');
+      const res = await apiFetch('/api/models/chain?task=coding');
+      if (!res.ok) return;
+      const data: unknown = await res.json().catch(() => null);
+      if (isRecord(data) && Array.isArray(data.chain)) {
+        const items: ModelChainEntry[] = [];
+        for (const entry of data.chain) {
+          if (typeof entry === 'string') {
+            items.push({ id: entry });
+          } else if (isRecord(entry) && typeof entry.id === 'string') {
+            items.push({
+              id: entry.id,
+              label: typeof entry.label === 'string' ? entry.label : undefined,
+              provider: typeof entry.provider === 'string' ? entry.provider : undefined,
+              available: typeof entry.available === 'boolean' ? entry.available : true,
+            });
+          }
+        }
+        setModels(items);
       }
     } catch {
-      setPairing('failed');
+      /* ignore */
     }
-  };
+  }, []);
 
-  // R4 S05 H1: the pairings list (owner-only on the server). Loaded
-  // whenever Settings opens; a paired non-owner sees the plain
-  // "not an owner yet" note instead of the list.
-  type PairingsState =
-    | { status: 'loading' }
-    | { status: 'not-owner' }
-    | { status: 'error' }
-    | { status: 'ready'; pairings: PairingInfo[] };
-  const [pairings, setPairings] = useState<PairingsState>({ status: 'loading' });
-  const [ownPairingId, setOwnPairingId] = useState('');
-  const [adoptingId, setAdoptingId] = useState<string | null>(null);
-  const loadPairings = async () => {
+  const loadUsage = useCallback(async () => {
     try {
-      const list = await fetchPairings();
-      setPairings({ status: 'ready', pairings: list });
-    } catch (e) {
-      setPairings({ status: e instanceof Error && e.message === 'not-owner' ? 'not-owner' : 'error' });
+      const res = await apiFetch('/api/agent-usage');
+      if (!res.ok) return;
+      const data: unknown = await res.json().catch(() => null);
+      if (!isRecord(data)) return;
+      const totals = isRecord(data.totals) ? data.totals : data;
+      const promptTokens = typeof totals.promptTokens === 'number' ? totals.promptTokens : 0;
+      const completionTokens = typeof totals.completionTokens === 'number' ? totals.completionTokens : 0;
+      const totalTokens = typeof totals.totalTokens === 'number' ? totals.totalTokens : promptTokens + completionTokens;
+      const byAgentRaw = isRecord(totals.byAgent) ? totals.byAgent : undefined;
+      const byAgent: Record<string, { promptTokens?: number; completionTokens?: number; calls?: number }> = {};
+      if (byAgentRaw) {
+        for (const [k, v] of Object.entries(byAgentRaw)) {
+          if (!isRecord(v)) continue;
+          byAgent[k] = {
+            promptTokens: typeof v.promptTokens === 'number' ? v.promptTokens : 0,
+            completionTokens: typeof v.completionTokens === 'number' ? v.completionTokens : 0,
+            calls: typeof v.calls === 'number' ? v.calls : 0,
+          };
+        }
+      }
+      setAgentUsage({ promptTokens, completionTokens, totalTokens, byAgent });
+    } catch {
+      /* ignore */
     }
-  };
+  }, []);
+
+  const loadPairings = useCallback(async () => {
+    setPairingsError(null);
+    try {
+      const me = await fetchOwnPairingStatus();
+      setOwnPairingId(me.pairingId);
+      setIsOwner(me.isOwner);
+      if (me.isOwner) {
+        const list = await fetchPairings();
+        setPairings(list);
+      } else {
+        setPairings([]);
+      }
+    } catch (err: unknown) {
+      if (err instanceof Error && err.message === 'not-owner') {
+        setIsOwner(false);
+        setPairings([]);
+      } else {
+        setPairingsError(err instanceof Error ? err.message : 'Failed to load pairings.');
+      }
+    }
+  }, []);
+
   useEffect(() => {
-    if (!isOpen) return;
-    setPairings({ status: 'loading' });
+    if (!open) return;
+    setNotice(null);
+    void loadModels();
+    void loadUsage();
     void loadPairings();
-    void fetchOwnPairingStatus().then((s) => { setOwnPairingId(s.pairingId || ''); });
-  }, [isOpen]);
-  const adopt = async (id: string) => {
-    if (adoptingId) return;
-    setAdoptingId(id);
+  }, [open, loadModels, loadUsage, loadPairings]);
+
+  const handleRefreshCatalog = async () => {
+    setRefreshingModels(true);
+    setNotice(null);
     try {
-      if (await adoptPairing(id)) await loadPairings();
+      const res = await apiFetch('/api/models/refresh', { method: 'POST' });
+      const data: unknown = await res.json().catch(() => null);
+      if (!res.ok) {
+        setNotice(isRecord(data) && typeof data.error === 'string' ? data.error : 'Catalog refresh failed.');
+      } else {
+        await loadModels();
+        setNotice('Model catalog refreshed.');
+      }
+    } catch (err: unknown) {
+      setNotice(err instanceof Error ? err.message : 'Refresh failed.');
     } finally {
-      setAdoptingId(null);
+      setRefreshingModels(false);
     }
   };
-  if (!isOpen) return null;
 
-  return (
-    <div className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in overflow-y-auto" onClick={onClose}>
-      <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={-1} onClick={(e) => { e.stopPropagation(); }} className="w-full max-w-md bg-[#0b1329] border border-slate-800 rounded-2xl shadow-2xl overflow-y-auto max-h-[90vh] my-auto flex flex-col">
-        {/* Header */}
-        <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-indigo-600/20 text-indigo-400 border border-indigo-500/30 flex items-center justify-center">
-              <Settings className="w-4 h-4" />
+  const handleAdopt = async (id: string) => {
+    try {
+      const updated = await adoptPairing(id);
+      setPairings(updated);
+      setNotice('Adopted browsers get owner access immediately.');
+    } catch (err: unknown) {
+      setPairingsError(err instanceof Error ? err.message : 'Adopt failed.');
+    }
+  };
+
+  const handleRevoke = async (id: string) => {
+    try {
+      await revokePairing(id);
+      await loadPairings();
+    } catch (err: unknown) {
+      setPairingsError(err instanceof Error ? err.message : 'Revoke failed.');
+    }
+  };
+
+  if (!open) return null;
+
+  return createPortal(
+    <div
+      className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm overflow-y-auto"
+      onClick={onClose}
+    >
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-modal-title"
+        tabIndex={-1}
+        onClick={(e) => { e.stopPropagation(); }}
+        className="w-full max-w-2xl my-auto max-h-[90vh] overflow-y-auto rounded-2xl border border-slate-800 bg-[#0d1320] p-5 sm:p-6 shadow-2xl space-y-5"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center text-indigo-400 shrink-0">
+              <Sliders className="w-4 h-4" />
             </div>
-            <div>
-              <h3 className="text-sm font-bold text-white">Project Settings</h3>
-              <p className="text-[11px] text-slate-400">Configure integrations, AI models, and deployment</p>
+            <div className="min-w-0">
+              <h2 id="settings-modal-title" className="text-base font-semibold text-slate-100 truncate">
+                Studio Settings
+              </h2>
+              <p className="text-xs text-slate-400 truncate">
+                Google Antigravity coding engine, model routing, usage &amp; pairings
+              </p>
             </div>
           </div>
-          <button 
-            data-modal-autofocus
+          <button
+            type="button"
             onClick={onClose}
-            className="w-8 h-8 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 flex items-center justify-center transition-colors"
             aria-label="Close settings"
+            data-modal-autofocus
+            className="p-2 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition-colors shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        {/* Settings Links */}
-        <div className="p-5 space-y-2.5 text-xs">
-          <button
-            onClick={() => { onClose(); onOpenSecrets(); }}
-            className="w-full p-3.5 rounded-xl bg-slate-900 hover:bg-slate-800/80 border border-slate-800 hover:border-slate-700 flex items-center justify-between transition-all group text-left cursor-pointer"
-          >
-            <div className="flex items-center gap-3">
-              <div className="w-8 h-8 rounded-lg bg-sky-500/20 text-sky-400 flex items-center justify-center">
-                <Key className="w-4 h-4" />
-              </div>
-              <div>
-                <div className="font-bold text-white group-hover:text-indigo-300 transition-colors">
-                  API Keys & Rotation Pool
-                </div>
-                <div className="text-[11px] text-slate-400">
-                  Manage Gemini, OpenRouter, and Groq API keys
-                </div>
-              </div>
-            </div>
-            <ChevronRight className="w-4 h-4 text-slate-500 group-hover:text-slate-300 transition-transform group-hover:translate-x-0.5" />
-          </button>
+        <div className="flex items-center gap-1 rounded-xl border border-slate-800 bg-[#090d16] p-1">
+          {(
+            [
+              ['engine', 'Engine & Models', Cpu],
+              ['usage', 'Token Usage', BarChart3],
+              ['pairings', 'Paired Browsers', Laptop],
+            ] as const
+          ).map(([id, label, Icon]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => { setTab(id); }}
+              className={`flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                tab === id
+                  ? 'bg-indigo-600 text-white'
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5 shrink-0" />
+              <span>{label}</span>
+            </button>
+          ))}
+        </div>
 
-          <button
-            onClick={() => { onClose(); onOpenGitHub(); }}
-            className="w-full p-3.5 rounded-xl bg-slate-900 hover:bg-slate-800/80 border border-slate-800 hover:border-slate-700 flex items-center justify-between transition-all group text-left cursor-pointer"
-          >
-            <div className="flex items-center gap-3">
-              <div className="w-8 h-8 rounded-lg bg-slate-800 text-slate-200 flex items-center justify-center">
-                <GithubIcon className="w-4 h-4" />
-              </div>
-              <div>
-                <div className="font-bold text-white group-hover:text-indigo-300 transition-colors">
-                  GitHub Synchronization
-                </div>
-                <div className="text-[11px] text-slate-400">
-                  Auto-commit and push code to your GitHub repo
-                </div>
-              </div>
-            </div>
-            <ChevronRight className="w-4 h-4 text-slate-500 group-hover:text-slate-300 transition-transform group-hover:translate-x-0.5" />
-          </button>
+        {notice && (
+          <div className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>{notice}</span>
+          </div>
+        )}
 
-          {/* Pair this browser — R3 S01 C-1/M-6: the one-tap re-pair
-              for a browser that gets 403 on owner-only actions. R4 S05
-              H1: the label reports the real outcome — a second browser
-              pairs as a NON-owner, so it must never claim "Paired"
-              while owner actions still 403. */}
-          <button
-            onClick={() => { void repairPairing(); }}
-            disabled={pairing === 'busy'}
-            className="w-full p-3.5 rounded-xl bg-slate-900 hover:bg-slate-800/80 border border-slate-800 hover:border-slate-700 flex items-center justify-between transition-all group text-left cursor-pointer disabled:opacity-50"
-          >
-            <div className="flex items-center gap-3">
-              <div className="w-8 h-8 rounded-lg bg-emerald-500/20 text-emerald-400 flex items-center justify-center">
-                <Lock className="w-4 h-4" />
-              </div>
-              <div>
-                <div className="font-bold text-white group-hover:text-indigo-300 transition-colors">
-                  {pairing === 'done-owner' ? 'Paired — owner access granted. Reloading…'
-                    : pairing === 'done-nonowner' ? 'Paired — not an owner yet'
-                    : pairing === 'failed' ? 'Pairing failed — try again'
-                    : pairing === 'no-token' ? 'No server token saved'
-                    : pairing === 'busy' ? 'Pairing…'
-                    : 'Pair this browser'}
+        {tab === 'engine' && (
+          <div className="space-y-4">
+            <div className="rounded-xl border border-slate-800 bg-[#090d16] p-4 space-y-3">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-xs font-semibold text-slate-100">Default Coding Engine</div>
+                  <div className="text-[11px] text-slate-400">
+                    Google Antigravity (gemini-4-hydrogen) runs isolated builds with full tool verification.
+                  </div>
                 </div>
-                <div className="text-[11px] text-slate-400">
-                  {pairing === 'done-nonowner'
-                    ? 'This browser is paired, but owner access (Verify, Lint, Install) needs adopting from your owner browser — see Paired browsers below.'
-                    : pairing === 'no-token'
-                    ? 'Unlock from the lock screen first (paste the server token once), then pair.'
-                    : pairing === 'failed'
-                    ? 'Could not pair — check the server is up, or ask the owner browser to adopt this browser.'
-                    : 'Register this browser with the server — no token paste needed. The first pairing claims owner access; later browsers are adopted from an owner browser.'}
-                </div>
-              </div>
-            </div>
-            <ChevronRight className="w-4 h-4 text-slate-500 group-hover:text-slate-300 transition-transform group-hover:translate-x-0.5" />
-          </button>
-
-          {/* Paired browsers — R4 S05 H1: the list the R3 comment
-              claimed existed but did not. Only the owner sees it (the
-              server 403s anyone else); each row shows a truncated id,
-              owner state and last-seen — never a token or secret. The
-              owner adopts a second browser/phone here; the adopted
-              browser gets owner access on its next request, no reload
-              needed there. */}
-          <div className="w-full p-3.5 rounded-xl bg-slate-900 border border-slate-800 text-left">
-            <div className="flex items-center justify-between">
-              <div className="font-bold text-white">Paired browsers</div>
-              {pairings.status === 'ready' && (
-                <button
-                  onClick={() => { void loadPairings(); }}
-                  className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg font-medium text-[11px] cursor-pointer"
+                <select
+                  aria-label="Coding engine"
+                  value={coderEngine}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    if (v === 'antigravity' || v === 'chat') onCoderEngineChange(v);
+                  }}
+                  className="rounded-lg border border-slate-700 bg-[#0d1320] px-3 py-1.5 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none shrink-0"
                 >
-                  Refresh
+                  <option value="antigravity">Google Antigravity (Default)</option>
+                  <option value="chat">Standard Model Loop</option>
+                </select>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 pt-2 border-t border-slate-800/80">
+                <div>
+                  <div className="text-xs font-semibold text-slate-100">Multi-Agent Engineering Pipeline</div>
+                  <div className="text-[11px] text-slate-400">
+                    Coordinates planner, parallel coder, tester &amp; reviewer gates on builds.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={multiAgent}
+                  onClick={() => { onMultiAgentChange(!multiAgent); }}
+                  className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border transition-colors ${
+                    multiAgent ? 'bg-indigo-600 border-indigo-500' : 'bg-slate-800 border-slate-700'
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                      multiAgent ? 'translate-x-5' : 'translate-x-0.5'
+                    }`}
+                  />
                 </button>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-[#090d16] p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="settings-model-override" className="text-xs font-semibold text-slate-100">
+                  Preferred Model Override
+                </label>
+                <button
+                  type="button"
+                  onClick={() => { void handleRefreshCatalog(); }}
+                  disabled={refreshingModels}
+                  className="inline-flex items-center gap-1 text-[11px] text-indigo-400 hover:text-indigo-300"
+                >
+                  <RefreshCw className={`w-3 h-3 ${refreshingModels ? 'animate-spin' : ''}`} />
+                  <span>Refresh Catalog</span>
+                </button>
+              </div>
+              <select
+                id="settings-model-override"
+                value={selectedModel}
+                onChange={(e) => { onSelectedModelChange(e.target.value); }}
+                className="w-full rounded-lg border border-slate-700 bg-[#0d1320] px-3 py-2 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+              >
+                <option value="">Auto (Antigravity + Key Failover Chain)</option>
+                {models.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label || m.id}{m.provider ? ` (${m.provider})` : ''}
+                  </option>
+                ))}
+              </select>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                <div>
+                  <label htmlFor="settings-persona" className="block text-[11px] font-medium text-slate-400 mb-1">
+                    Developer Persona
+                  </label>
+                  <select
+                    id="settings-persona"
+                    value={developerPersona}
+                    onChange={(e) => { onDeveloperPersonaChange(e.target.value); }}
+                    className="w-full rounded-lg border border-slate-700 bg-[#0d1320] px-3 py-2 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+                  >
+                    <option value="fullstack">Full-Stack Web Architect</option>
+                    <option value="frontend">UI/UX &amp; Design Systems</option>
+                    <option value="backend">API &amp; Security Engineer</option>
+                  </select>
+                </div>
+                <div className="flex items-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => { onClose(); onOpenSecrets(); }}
+                    className="flex-1 rounded-lg border border-slate-700 bg-slate-800/70 hover:bg-slate-800 px-3 py-2 text-xs font-medium text-slate-200 transition-colors"
+                  >
+                    Manage API Keys
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { onClose(); onOpenLogs(); }}
+                    className="flex-1 rounded-lg border border-slate-700 bg-slate-800/70 hover:bg-slate-800 px-3 py-2 text-xs font-medium text-slate-200 transition-colors"
+                  >
+                    System Logs
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="settings-custom-instruction" className="block text-[11px] font-medium text-slate-400 mb-1">
+                  Custom System Instructions (optional)
+                </label>
+                <textarea
+                  id="settings-custom-instruction"
+                  rows={2}
+                  value={customInstruction}
+                  onChange={(e) => { onCustomInstructionChange(e.target.value); }}
+                  placeholder="Optional design rules, language preference, or coding standards..."
+                  className="w-full rounded-lg border border-slate-700 bg-[#0d1320] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none resize-none"
+                />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === 'usage' && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-3 gap-3">
+              <div className="rounded-xl border border-slate-800 bg-[#090d16] p-3.5">
+                <div className="text-[11px] text-slate-400">Prompt Tokens</div>
+                <div className="text-lg font-semibold font-mono tabular-nums text-slate-100 mt-1">
+                  {(agentUsage?.promptTokens ?? 0).toLocaleString()}
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-800 bg-[#090d16] p-3.5">
+                <div className="text-[11px] text-slate-400">Completion Tokens</div>
+                <div className="text-lg font-semibold font-mono tabular-nums text-slate-100 mt-1">
+                  {(agentUsage?.completionTokens ?? 0).toLocaleString()}
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-800 bg-[#090d16] p-3.5">
+                <div className="text-[11px] text-slate-400">Total Tokens</div>
+                <div className="text-lg font-semibold font-mono tabular-nums text-indigo-400 mt-1">
+                  {(agentUsage?.totalTokens ?? 0).toLocaleString()}
+                </div>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-[#090d16] overflow-hidden">
+              <div className="px-4 py-2.5 border-b border-slate-800 text-xs font-semibold text-slate-300">
+                Per-Agent Breakdown
+              </div>
+              {agentUsage?.byAgent && Object.keys(agentUsage.byAgent).length > 0 ? (
+                <div className="divide-y divide-slate-800/80">
+                  {Object.entries(agentUsage.byAgent).map(([agent, stats]) => (
+                    <div key={agent} className="flex items-center justify-between px-4 py-2.5 text-xs">
+                      <span className="font-mono text-slate-200 capitalize">{agent}</span>
+                      <span className="font-mono tabular-nums text-slate-400">
+                        in {(stats.promptTokens ?? 0).toLocaleString()} / out {(stats.completionTokens ?? 0).toLocaleString()}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs text-slate-500 text-center py-6">
+                  No token usage recorded for this browser yet.
+                </p>
               )}
             </div>
-            {pairings.status === 'loading' && (
-              <div className="text-[11px] text-slate-400 mt-1">Loading paired browsers…</div>
-            )}
-            {pairings.status === 'not-owner' && (
-              <div className="text-[11px] text-slate-400 mt-1">Only an owner browser can manage pairings. This browser is not an owner yet — ask the owner browser to adopt it from this list there.</div>
-            )}
-            {pairings.status === 'error' && (
-              <div className="text-[11px] text-slate-400 mt-1">Could not load paired browsers — try reopening Settings.</div>
-            )}
-            {pairings.status === 'ready' && pairings.pairings.length === 0 && (
-              <div className="text-[11px] text-slate-400 mt-1">No browsers paired yet.</div>
-            )}
-            {pairings.status === 'ready' && pairings.pairings.map((p) => (
-              <div key={p.id} className="mt-2 flex items-center justify-between gap-2">
-                <div className="text-[11px] text-slate-400 min-w-0">
-                  <span className="font-mono text-slate-200">{p.id.slice(0, 8)}</span>
-                  {p.id === ownPairingId && (
-                    <span className="ml-1.5 px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 font-semibold">This browser</span>
-                  )}
-                  <span className="block sm:inline sm:ml-1.5">last seen {relativeTime(p.lastSeenAt)}</span>
+          </div>
+        )}
+
+        {tab === 'pairings' && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-[#090d16] px-4 py-3 text-xs">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Shield className={`w-4 h-4 shrink-0 ${isOwner ? 'text-emerald-400' : 'text-amber-400'}`} />
+                <div className="min-w-0">
+                  <div className="font-medium text-slate-100 truncate">
+                    {isOwner ? 'Owner Browser Access Active' : 'Paired — not an owner yet'}
+                  </div>
+                  <div className="text-[11px] text-slate-400 font-mono truncate">
+                    {ownPairingId ? `ID: ${ownPairingId.slice(0, 8)}…` : 'No pairing ID'}
+                  </div>
                 </div>
-                {p.isOwner ? (
-                  <span className="flex-shrink-0 px-2 py-1 rounded-lg bg-emerald-500/20 text-emerald-300 font-semibold text-[11px]">Owner</span>
-                ) : (
-                  <button
-                    onClick={() => { void adopt(p.id); }}
-                    disabled={adoptingId !== null}
-                    className="flex-shrink-0 px-2 py-1 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-lg font-semibold text-[11px] cursor-pointer"
-                  >
-                    {adoptingId === p.id ? 'Adopting…' : 'Adopt as owner'}
-                  </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => { onClose(); void unpairServerToken(); }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 px-3 py-1.5 text-xs font-medium text-rose-300 transition-colors shrink-0"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>Unpair</span>
+              </button>
+            </div>
+
+            {pairingsError && (
+              <div className="flex items-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{pairingsError}</span>
+              </div>
+            )}
+
+            <div className="rounded-xl border border-slate-800 bg-[#090d16] overflow-hidden">
+              <div className="px-4 py-2.5 border-b border-slate-800 flex items-center justify-between">
+                <h3 className="text-xs font-semibold text-slate-200">Paired browsers</h3>
+                {!isOwner && (
+                  <span className="text-[11px] text-slate-400">
+                    Only an owner browser can manage pairings
+                  </span>
                 )}
               </div>
-            ))}
-            {pairings.status === 'ready' && pairings.pairings.length > 0 && (
-              <div className="text-[11px] text-slate-500 mt-2">Adopted browsers get owner access immediately — no reload needed there.</div>
-            )}
-          </div>
-
-          <button
-            onClick={() => { onClose(); onOpenFirebase(); }}
-            className="w-full p-3.5 rounded-xl bg-slate-900 hover:bg-slate-800/80 border border-slate-800 hover:border-slate-700 flex items-center justify-between transition-all group text-left cursor-pointer"
-          >
-            <div className="flex items-center gap-3">
-              <div className="w-8 h-8 rounded-lg bg-amber-500/20 text-amber-400 flex items-center justify-center">
-                <Flame className="w-4 h-4" />
-              </div>
-              <div>
-                <div className="font-bold text-white group-hover:text-amber-300 transition-colors">
-                  Firebase & Firestore
-                </div>
-                <div className="text-[11px] text-slate-400">
-                  Configure Firestore database and security rules
-                </div>
-              </div>
+              {isOwner ? (
+                pairings.length === 0 ? (
+                  <p className="text-xs text-slate-500 text-center py-6">No pairings recorded.</p>
+                ) : (
+                  <div className="divide-y divide-slate-800/80">
+                    {pairings.map((p) => (
+                      <div key={p.id} className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-slate-200">{p.id.slice(0, 8)}</span>
+                            {p.id === ownPairingId && (
+                              <span className="text-[11px] text-indigo-400 font-medium">This browser</span>
+                            )}
+                            {p.isOwner && (
+                              <span className="text-[11px] text-emerald-400 font-medium">Owner</span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-500 mt-0.5">
+                            last seen {relativeTime(p.lastSeenAt)}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {!p.isOwner && !p.revoked && (
+                            <button
+                              type="button"
+                              onClick={() => { void handleAdopt(p.id); }}
+                              className="rounded-lg border border-indigo-500/40 bg-indigo-500/10 hover:bg-indigo-500/20 px-2.5 py-1 text-[11px] font-medium text-indigo-300"
+                            >
+                              Adopt as owner
+                            </button>
+                          )}
+                          {p.id !== ownPairingId && !p.revoked && (
+                            <button
+                              type="button"
+                              onClick={() => { void handleRevoke(p.id); }}
+                              className="rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 px-2.5 py-1 text-[11px] font-medium text-rose-300"
+                            >
+                              Revoke
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )
+              ) : (
+                <p className="text-xs text-slate-500 px-4 py-4">
+                  This browser needs adopting from your owner browser to manage keys, models, and pairings.
+                </p>
+              )}
             </div>
-            <ChevronRight className="w-4 h-4 text-slate-500 group-hover:text-slate-300 transition-transform group-hover:translate-x-0.5" />
-          </button>
-
-          {/* Model info banner */}
-          <div className="p-3 bg-indigo-950/30 border border-indigo-500/20 rounded-xl flex items-center gap-2.5 text-indigo-300 text-[11px]">
-            <Cpu className="w-4 h-4 text-indigo-400 flex-shrink-0" />
-            <span>Nexus AI runs on Google Gemini 3.8 Flash with multi-turn tool calling.</span>
           </div>
-        </div>
-
-        {/* Footer */}
-        <div className="px-5 py-3 border-t border-slate-800 flex justify-end">
-          <button
-            onClick={onClose}
-            className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl font-medium text-xs cursor-pointer"
-          >
-            Close
-          </button>
-        </div>
+        )}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 };

@@ -97,7 +97,14 @@ function extractContent(body: unknown): string {
  * (OpenRouter/Groq) or Gemini native shape
  * `usageMetadata.cachedContentTokenCount` when the router passes it
  * through. Absent when the provider reports none — never estimated. */
-function extractUsage(body: unknown): { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } | undefined {
+export interface ChatOnceUsage {
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  cached_tokens?: number;
+}
+
+function extractUsage(body: unknown): ChatOnceUsage | undefined {
   if (!isRecord(body)) return undefined;
   const u = body.usage;
   if (!isRecord(u)) return undefined;

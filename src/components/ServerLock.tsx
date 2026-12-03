@@ -1,78 +1,97 @@
-import { useEffect, useState } from 'react';
-import { getServerToken, pairServerToken } from '../lib/serverAuth.ts';
+import React, { useState } from 'react';
+import { Lock, ArrowRight, AlertCircle, ShieldCheck } from 'lucide-react';
+import { pairServerTokenDetailed } from '../lib/serverAuth.ts';
 
-// Server-lock screen (bug-hunt 2026-11-29: /api/* requires the per-install
-// token — see server/auth.ts). Shown when no token is stored, or when any
-// /api call answers 401 SERVER_AUTH_REQUIRED. The user pastes the token
-// ONCE — it is printed in the server log at every boot (`[auth] SERVER
-// TOKEN: ...`, Render dashboard -> Logs) or set as the SERVER_AUTH_TOKEN
-// env var. After pairing, the page reloads and everything works.
-export default function ServerLock() {
-  const [visible, setVisible] = useState(false);
-  // R3 S01 C-1/M-6: pre-fill with the stored token when one exists —
-  // re-pairing (e.g. after a redeploy wiped the pairing registry, or
-  // when an owner-only action 403s) is then one tap, with no
-  // copy-paste of the long token on the phone.
-  const [token, setToken] = useState(() => getServerToken());
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
+interface ServerLockProps {
+  onUnlocked: (info: { pairingId: string | null; isOwner: boolean }) => void;
+}
 
-  useEffect(() => {
-    if (!getServerToken()) setVisible(true);
-    const onRequired = () => { setVisible(true); };
-    window.addEventListener('nexus:auth-required', onRequired);
-    return () => { window.removeEventListener('nexus:auth-required', onRequired); };
-  }, []);
+export const ServerLock: React.FC<ServerLockProps> = ({ onUnlocked }) => {
+  const [token, setToken] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  if (!visible) return null;
-
-  const unlock = async () => {
-    if (!token.trim() || busy) return;
-    setBusy(true);
-    setError('');
+  const handleSubmit = async (e: React.SyntheticEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!token.trim() || loading) return;
+    setLoading(true);
+    setError(null);
     try {
-      const ok = await pairServerToken(token);
-      if (ok) {
-        window.location.reload();
+      const res = await pairServerTokenDetailed(token);
+      if (!res.ok) {
+        setError(res.error || 'Invalid token.');
         return;
       }
-      setError('ভুল টোকেন — আবার চেষ্টা করুন। (Wrong token — try again.)');
-    } catch {
-      setError('সার্ভারে পৌঁছানো যায়নি — সার্ভার চালু আছে কি না দেখুন। (Could not reach the server.)');
+      onUnlocked({ pairingId: res.pairingId, isOwner: res.isOwner });
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Connection failed.');
     } finally {
-      setBusy(false);
+      setLoading(false);
     }
   };
 
   return (
-    <div className="fixed inset-0 z-[200] flex items-center justify-center bg-slate-950/90 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-md rounded-3xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
-        <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-600/20 text-2xl">🔒</div>
-        <h2 className="text-lg font-bold text-white">সার্ভার লক করা আছে</h2>
-        <p className="mt-1 text-sm leading-relaxed text-slate-400">
-          নিরাপত্তার জন্য এই সার্ভারের API এখন একটি টোকেন চায়। টোকেনটি একবার বসালেই হবে — ব্রাউজারেই থেকে যাবে।
+    <div
+      className="fixed inset-0 z-[200] flex items-center justify-center p-4 bg-[#070b13]/95 backdrop-blur-md overflow-y-auto"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="server-lock-title"
+    >
+      <div className="w-full max-w-md my-auto rounded-2xl border border-slate-800 bg-[#0d1320] p-6 sm:p-7 shadow-2xl">
+        <div className="flex items-center gap-3 mb-5">
+          <div className="w-10 h-10 rounded-xl bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center text-indigo-400 shrink-0">
+            <Lock className="w-5 h-5" />
+          </div>
+          <div>
+            <h1 id="server-lock-title" className="text-lg font-semibold text-slate-100 tracking-tight">
+              Nexus AI Workspace Lock
+            </h1>
+            <p className="text-xs text-slate-400">
+              Enter the server auth token to unlock studio &amp; live preview
+            </p>
+          </div>
+        </div>
+
+        <form onSubmit={(e) => { void handleSubmit(e); }} className="space-y-4">
+          <div>
+            <label htmlFor="server-auth-token-input" className="block text-xs font-medium text-slate-300 mb-1.5">
+              Server Auth Token
+            </label>
+            <input
+              id="server-auth-token-input"
+              type="password"
+              value={token}
+              onChange={(e) => { setToken(e.target.value); }}
+              placeholder="Paste token from server startup log or env..."
+              autoFocus
+              autoComplete="current-password"
+              className="w-full rounded-xl border border-slate-700/80 bg-[#070b13] px-3.5 py-2.5 text-sm font-mono text-slate-100 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
+            />
+          </div>
+
+          {error && (
+            <div className="flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2.5 text-xs text-rose-300">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+              <span>{error}</span>
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={loading || !token.trim()}
+            className="w-full flex items-center justify-center gap-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed px-4 py-2.5 text-sm font-medium text-white transition-colors"
+          >
+            <ShieldCheck className="w-4 h-4" />
+            <span>{loading ? 'Verifying...' : 'Pair & Unlock Studio'}</span>
+            {!loading && <ArrowRight className="w-4 h-4" />}
+          </button>
+        </form>
+
+        <p className="mt-4 text-[11px] leading-relaxed text-slate-500">
+          Pairing sets an HttpOnly session cookie so same-origin live previews in{' '}
+          <code className="font-mono text-slate-400">/projects/</code> authenticate automatically.
         </p>
-        <p className="mt-2 text-xs leading-relaxed text-slate-500">
-          টোকেন কোথায় পাবেন: Render dashboard → Logs-এ সার্ভার চালুর সময় <span className="font-mono text-slate-300">[auth] SERVER TOKEN:</span> লাইনে দেখা যায়। স্থায়ী সমাধান: Render env vars-এ <span className="font-mono text-slate-300">SERVER_AUTH_TOKEN</span> সেট করুন।
-        </p>
-        <input
-          type="password"
-          value={token}
-          onChange={(e) => { setToken(e.target.value); }}
-          onKeyDown={(e) => { if (e.key === 'Enter') void unlock(); }}
-          placeholder="টোকেনটি এখানে বসান (paste the server token)"
-          className="mt-4 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-slate-100 outline-none placeholder:text-slate-600 focus:border-indigo-500"
-          autoFocus
-        />
-        {error && <p className="mt-2 text-xs text-rose-400">{error}</p>}
-        <button
-          onClick={() => { void unlock(); }}
-          disabled={busy || !token.trim()}
-          className="mt-4 w-full rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
-        >
-          {busy ? 'যাচাই হচ্ছে…' : 'আনলক করুন'}
-        </button>
       </div>
     </div>
   );
-}
+};
