@@ -19,10 +19,12 @@
 // reads lastError) and removes only key-shaped material.
 
 /** Key-shaped values: Gemini `AIza…`, `sk-…` (OpenRouter/Anthropic),
- * classic `ghp_…` and fine-grained `github_pat_…` PATs, Groq `gsk_…`,
+ * classic `ghp_…` and fine-grained `github_pat_…` PATs, GitHub OAuth
+ * (`gho_…`), user-to-server (`ghu_…`), server-to-server (`ghs_…`) and
+ * refresh (`ghr_…`) tokens, Groq `gsk_…`,
  * Slack `xox[baprs]-…`, and `Bearer …` tokens. */
 export const KEY_MATERIAL_RE =
-  /AIza[0-9A-Za-z_-]{10,}|sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{20,}|gsk_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{8,}|Bearer\s+\S+/gi;
+  /AIza[0-9A-Za-z_-]{10,}|sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,}|ghu_[A-Za-z0-9]{20,}|ghs_[A-Za-z0-9]{20,}|ghr_[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{8,}|Bearer\s+\S+/gi;
 
 /** Replace key-shaped values in free text with a placeholder. */
 export function scrubKeyMaterial(text: string): string {

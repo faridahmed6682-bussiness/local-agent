@@ -4315,7 +4315,12 @@ The server will execute it immediately and send back the result so you can conti
         const secondError: unknown = await res.json().catch(() => null);
         const secondErrObj = isRecord(secondError) && isRecord(secondError.error) ? secondError.error : null;
         const finalMsg = (secondErrObj ? strField(secondErrObj, 'message') : undefined) || msg;
-        const err: StatusError = new Error(finalMsg);
+        // R5 M1: the provider's error message is echoed verbatim here —
+        // scrub key-shaped material at the throw boundary (the R4 fix
+        // scrubbed only the *stored* lastError). Classification above
+        // reads the raw `msg`, so scrubbing only the thrown copy cannot
+        // break the 429/quota/503 classifiers.
+        const err: StatusError = new Error(scrubKeyMaterial(finalMsg));
         err.status = res.status;
         turnAbort.dispose();
         throw err;
@@ -4476,7 +4481,10 @@ The server will execute it immediately and send back the result so you can conti
         }
       }
 
-      const err: StatusError = new Error(streamError.message);
+      // R5 M1: same as the non-OK throw above — the mid-stream SSE error
+      // chunk carries the provider's raw message (see the classifiers
+      // above, which read the raw streamError.message before this throw).
+      const err: StatusError = new Error(scrubKeyMaterial(streamError.message));
       err.status = streamError.status;
       throw err;
     }
@@ -6392,7 +6400,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       lastMessage += `\n\n[IMAGE DESIGN BRIEF — the user uploaded a design image. Build a site matching this design:\n${brief}]`;
       addLlmStep(usageLedger, { kind: 'vision', agent: 'vision', model, tier: costTierOfModel(model), promptTokens: visionUsage?.prompt_tokens ?? 1000, completionTokens: visionUsage?.completion_tokens ?? estimateTokens(brief), estimated: !visionUsage, note: visionUsage ? 'vision description (provider-reported)' : 'vision description (image tokens estimated)' });
     } catch (err: unknown) {
-      sendEvent({ type: 'action', action: `⚠️ Could not describe the uploaded image (${errMsgText(err, 'Unknown error').slice(0, 120)}). Building from your text instead.` });
+      sendEvent({ type: 'action', action: `⚠️ Could not describe the uploaded image (${scrubKeyMaterial(errMsgText(err, 'Unknown error')).slice(0, 120)}). Building from your text instead.` });
     }
   }
   if (isConversationalPrompt) {
@@ -7658,7 +7666,13 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     } else if (sawNetworkError) {
       finalUserError = "⚠️ নেটওয়ার্ক সমস্যায় মডেল সাড়া দেয়নি — সব কী ও মডেল ঘুরিয়ে চেষ্টা করা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।";
     } else if (lastFailureMessage) {
-      finalUserError = `⚠️ রিকোয়েস্ট সম্পন্ন করা যায়নি: ${lastFailureMessage.slice(0, 180)}`;
+      // R5 M1 (defence in depth): the thrown errors above are scrubbed at
+      // their own boundaries, but lastFailureMessage is the raw text the
+      // per-key loop stored — scrub it again here, where it is built for
+      // the pairing's browser. Classification above already ran on the raw
+      // text (the NO_PROVIDER_KEYS check reads the same string, and the
+      // scrub removes only key-shaped material, never those words).
+      finalUserError = `⚠️ রিকোয়েস্ট সম্পন্ন করা যায়নি: ${scrubKeyMaterial(lastFailureMessage).slice(0, 180)}`;
     }
 
     addSystemLog({

@@ -38,6 +38,7 @@ import {
 import { classifyTask } from '../agent/llmClient.ts';
 import { listRouterKeys, recordRouterKeyFailure, recordRouterKeySuccess, routerKeyStatus, getRouterApiKey, hasAnyRouterKey, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE, type RouterProvider } from './keys.ts';
 import { keyFingerprint, fingerprintPrefix, reserveDailyUse, refundDailyUse } from '../agent/keyState.ts';
+import { scrubKeyMaterial } from '../agent/keyScrub.ts';
 import { callProvider, type RouterChatRequest } from './providers.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -617,7 +618,12 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         recordModelFailure(model, res.status, retryAfter, errText);
         await recordRouterKeyFailure(key.id, res.status, retryAfter, errText);
         await refundDailyUse(provider, key.key);
-        lastErr = new Error(`Model ${model} failed (HTTP ${String(res.status)}): ${errText.slice(0, 200)}`);
+        // R5 M1: errText is the unparsed upstream body — a provider 5xx
+        // echoing the key would ride verbatim into the thrown error and
+        // out through the /v1 mount catch below. Scrub at the throw
+        // boundary; recordModelFailure / recordRouterKeyFailure above
+        // already scrub at their own stores.
+        lastErr = new Error(`Model ${model} failed (HTTP ${String(res.status)}): ${scrubKeyMaterial(errText).slice(0, 200)}`);
         // Model unavailable for every key — stop burning keys on it.
         if (res.status === 404 || res.status === 400) { break; }
         // 429 / 5xx / other: try the next key, SAME model.
@@ -730,7 +736,12 @@ export function mountRouter(app: Express): void {
             : 'Router failed';
         const code = isRecord(err) ? err.code : undefined;
         const status = code === NO_PROVIDER_KEYS_CODE || /No .* key is configured/i.test(msg) ? 400 : 502;
-        res.status(status).json({ error: { message: msg.slice(0, 500), type: 'server_error' } });
+        // R5 M1 (defence in depth): the thrown router error is scrubbed
+        // where it is built, but scrub again at this client-facing
+        // boundary — the catch also sees errors the key loop never built
+        // (e.g. a fetch exception). The status classification above reads
+        // the raw msg, so scrubbing only the returned copy is safe.
+        res.status(status).json({ error: { message: scrubKeyMaterial(msg).slice(0, 500), type: 'server_error' } });
       }
     })();
   });

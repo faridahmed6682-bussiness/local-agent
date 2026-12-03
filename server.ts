@@ -10,6 +10,7 @@ import { pathToFileURL } from 'url';
 import dotenv from 'dotenv';
 import { Octokit } from 'octokit';
 import { initServerAuth, requireServerAuth, checkServerAuthToken, setServerAuthCookie, clearServerAuthCookie, resolvePairingId, isOwnerRequest, setPairingIdCookie, clearPairingIdCookie, SERVER_AUTH_REQUIRED_CODE } from './server/auth.ts';
+import { scrubKeyMaterial } from './server/agent/keyScrub.ts';
 import {
   executeServerTool,
   isRecord,
@@ -1022,7 +1023,10 @@ async function startServer() {
     } catch (err: unknown) {
       console.error("Orchestrated chat error:", err);
       if (!res.headersSent) {
-        res.status(500).json({ error: errMsg(err, "Failed to process chat") });
+        // R5 M1: same boundary as the global /api handler below — this
+        // route-level catch bypasses it, so scrub here too. errMsg is
+        // used only for this response, never for classification.
+        res.status(500).json({ error: scrubKeyMaterial(errMsg(err, "Failed to process chat")) });
       }
     }
   }));
@@ -4908,7 +4912,11 @@ service cloud.firestore {
     const rawStatus = errNum(err, 'status') ?? errNum(err, 'statusCode');
     const status = rawStatus !== undefined && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
     if (req.path.startsWith('/api')) {
-      return res.status(status).json({ error: errMsg(err, 'Internal server error') });
+      // R5 M1: a route that throws provider error text used to reach the
+      // client verbatim here. Scrub at this client-facing boundary only —
+      // errMsg itself stays raw because callers also use it for
+      // server-side classification (e.g. the /Viewport must be/ check).
+      return res.status(status).json({ error: scrubKeyMaterial(errMsg(err, 'Internal server error')) });
     }
     return res.status(status).send('Internal server error');
   });
