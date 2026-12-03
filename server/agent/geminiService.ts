@@ -8,6 +8,7 @@ import vm from "node:vm";
 import net from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { deployHtmlFile } from "./websiteDeployer.ts";
+import { countExactOccurrences } from "./aiderEditFormat.ts";
 import { PROTECTED_FILES } from "./planFile.ts";
 import { runAstGrepSearch, runAstGrepRewrite, renameSymbol, moveTsFile } from "./preciseEdit.ts";
 import { getSkillByName, suggestSkills, listAllSkillsSummary, CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
@@ -2642,7 +2643,18 @@ export async function runLazyCodex(task: string, targetFiles: string[] = [], max
  * refused, never re-routed into the session.
  */
 function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false, sessionId?: string): { abs: string; relative: string; requested: string; isProtected: boolean; isSecret: boolean } {
-  let cleaned = (userPath || '').trim().replace(/^[/\\]+/, '');
+  // R3 H1: an absolute input stays absolute — the old code stripped the
+  // leading slash from EVERY path and re-rooted it under process.cwd(),
+  // so /tmp/<dir>/src/index.html became /tmp/<dir>/tmp/<dir>/src/…
+  // (doubled ENOENT) and an outside-cwd absolute path was silently
+  // re-rooted instead of refused with "Access denied". Only relative
+  // paths are stripped of leading slashes and joined under the cwd;
+  // absolute paths skip the session / website re-roots below (they
+  // already name their location) and the existing isPathInside check
+  // at each call site decides refusal.
+  const raw = (userPath || '').trim();
+  const isAbsolute = path.isAbsolute(raw);
+  let cleaned = isAbsolute ? raw : raw.replace(/^[/\\]+/, '');
   if (!cleaned) cleaned = '.';
 
   // Protected check (R2 N2): on the BASENAME, anywhere in the path —
@@ -2657,7 +2669,9 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false, ses
   // package-lock.json are in the list — parity with
   // isForbiddenToolWritePath on the HTTP routes; npm itself is the only
   // writer of the manifest, via the install tools.)
-  const preRootRelative = path.relative(process.cwd(), path.resolve(process.cwd(), cleaned));
+  const preRootRelative = isAbsolute
+    ? path.relative(process.cwd(), path.resolve(cleaned))
+    : path.relative(process.cwd(), path.resolve(process.cwd(), cleaned));
   const protectedBase = path.basename(preRootRelative).toLowerCase();
   const isProtected = PROTECTED_FILES.has(protectedBase);
 
@@ -2668,14 +2682,17 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false, ses
   // name a session dir (3+ segments) are left alone — the executor's
   // ownership guard is the enforcement for those.
   const safeSession = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
-  if (safeSession) {
+  // R3 H1: absolute paths name their location already — never re-root
+  // them into projects/<session>/ (a model echoing back an absolute
+  // path from a previous result must read/write that exact file).
+  if (!isAbsolute && safeSession) {
     const bareProjects = /^projects\/([^/]+)$/.exec(cleaned);
     if (bareProjects) {
       cleaned = `projects/${safeSession}/${bareProjects[1]}`;
     } else if (!cleaned.includes('/')) {
       cleaned = `projects/${safeSession}/${cleaned}`;
     }
-  } else if (isWebsiteTarget && (cleaned === 'index.html' || (cleaned.endsWith('.html') && !cleaned.startsWith('projects/') && !cleaned.startsWith('src/')))) {
+  } else if (!isAbsolute && isWebsiteTarget && (cleaned === 'index.html' || (cleaned.endsWith('.html') && !cleaned.startsWith('projects/') && !cleaned.startsWith('src/')))) {
     // No session: keep the legacy rule (bare *.html -> projects/<file>).
     cleaned = path.join('projects', cleaned);
   }
@@ -2689,7 +2706,7 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false, ses
   // A symlink to outside the workspace canonicalizes outside it (the
   // confinement check refuses it); a symlink to data/ canonicalizes
   // into data/ (the secret check refuses it).
-  const abs = canonicalizePath(path.resolve(process.cwd(), cleaned));
+  const abs = canonicalizePath(isAbsolute ? path.resolve(cleaned) : path.resolve(process.cwd(), cleaned));
   const relative = path.relative(canonicalizePath(process.cwd()), abs);
 
   // `requested` is the pre-re-root path the model asked for — the
@@ -4771,6 +4788,15 @@ export async function executeServerTool(
           return { error: "Missing required arguments: TargetFile, TargetContent, and ReplacementContent" };
         }
 
+        // Qwen Code edit rule (also the Aider rule in aiderEditFormat.ts):
+        // an empty target would match everywhere — refuse it outright.
+        // (R3 H2: restored — ab2519f rewrote this function and silently
+        // deleted the e5a88e6 exactly-once guard; the qwen-loop proof
+        // caught the regression.)
+        if (targetText === '') {
+          return { error: "TargetContent must not be empty — replace_file_content needs the exact text to replace." };
+        }
+
         // R1 H3: replace re-roots bare targets into the session too
         // (same rule as write_to_file above) — a repair round editing
         // a bare `products.html` means the session's file, never the
@@ -4807,12 +4833,30 @@ export async function executeServerTool(
           if (!slice.includes(targetText)) {
             return { error: `Target content not found in lines ${String(from)}–${String(to)} of /${relative}. The same text may exist elsewhere in the file — narrow the range or fix the line numbers.` };
           }
+          // Qwen Code / Aider exactly-once rule (R3 H2, restored from
+          // e5a88e6): a target matching 2+ places must not silently
+          // replace the FIRST one (that was a live mis-edit class — the
+          // wrong identical block changed). The model narrows with
+          // StartLine/EndLine or more context, or sets AllowMultiple to
+          // replace all of them on purpose.
+          const rangeMatches = countExactOccurrences(slice, targetText);
+          if (rangeMatches > 1 && !toolArgs.AllowMultiple) {
+            return { error: `Target content matches ${String(rangeMatches)} places in lines ${String(from)}–${String(to)} of /${relative}. Include more surrounding lines to make it unique, narrow StartLine/EndLine to the block you mean, or set AllowMultiple: true to replace all ${String(rangeMatches)}.` };
+          }
           const replaced = toolArgs.AllowMultiple ? slice.split(targetText).join(replacementText) : slice.replace(targetText, replacementText);
           lines.splice(from - 1, to - from + 1, ...replaced.split('\n'));
           content = lines.join('\n');
         } else {
           if (!content.includes(targetText)) {
             return { error: `Target content not found in file /${relative}. Verify exact whitespace and lines.` };
+          }
+          // Qwen Code / Aider exactly-once rule (R3 H2, restored from
+          // e5a88e6 — see the range branch above): refuse an ambiguous
+          // target instead of replacing the first match and hoping it
+          // was the right one.
+          const fileMatches = countExactOccurrences(content, targetText);
+          if (fileMatches > 1 && !toolArgs.AllowMultiple) {
+            return { error: `Target content matches ${String(fileMatches)} places in /${relative}. Include more surrounding lines to make it unique, set StartLine/EndLine to the block you mean, or set AllowMultiple: true to replace all ${String(fileMatches)}.` };
           }
           if (toolArgs.AllowMultiple) {
             content = content.split(targetText).join(replacementText);
@@ -4879,6 +4923,12 @@ export async function executeServerTool(
           if (chunkTarget === undefined || chunkReplacement === undefined) {
             return { error: `Chunk ${String(i + 1)} TargetContent not found in /${relative}` };
           }
+          // Qwen Code / Aider exactly-once rule (R3 H2, restored from
+          // e5a88e6 — see replace_file_content above): an empty or
+          // ambiguous chunk target must not silently edit the first match.
+          if (chunkTarget === '') {
+            return { error: `Chunk ${String(i + 1)} TargetContent must not be empty.` };
+          }
           // H44: a chunk's StartLine/EndLine is honoured the same way —
           // the chunk must match inside its range.
           const cStart = numField(chunk, 'StartLine');
@@ -4892,12 +4942,18 @@ export async function executeServerTool(
             if (!slice.includes(chunkTarget)) {
               return { error: `Chunk ${String(i + 1)} TargetContent not found in lines ${String(from)}–${String(to)} of /${relative}` };
             }
+            if (countExactOccurrences(slice, chunkTarget) > 1) {
+              return { error: `Chunk ${String(i + 1)} TargetContent matches ${String(countExactOccurrences(slice, chunkTarget))} places in lines ${String(from)}–${String(to)} of /${relative}. Include more surrounding lines to make it unique, or narrow StartLine/EndLine to the block you mean.` };
+            }
             const replaced = slice.replace(chunkTarget, chunkReplacement);
             lines.splice(from - 1, to - from + 1, ...replaced.split('\n'));
             content = lines.join('\n');
           } else {
             if (!content.includes(chunkTarget)) {
               return { error: `Chunk ${String(i + 1)} TargetContent not found in /${relative}` };
+            }
+            if (countExactOccurrences(content, chunkTarget) > 1) {
+              return { error: `Chunk ${String(i + 1)} TargetContent matches ${String(countExactOccurrences(content, chunkTarget))} places in /${relative}. Include more surrounding lines to make it unique, or set StartLine/EndLine to the block you mean.` };
             }
             content = content.replace(chunkTarget, chunkReplacement);
           }

@@ -79,23 +79,33 @@ const DEAD_OPENROUTER_IDS: readonly string[] = [
   'qwen/qwen3.6-plus:free',
 ];
 
-/** Groq ids whose free access ended 16 Aug 2026 (modelChain.ts). */
-const DEAD_GROQ_IDS: readonly string[] = ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'];
+/** Groq ids whose free access ended (llama-3.3/3.1: 16 Aug 2026;
+ * qwen3-32b: shut down 17 Jul 2026, R3 — Groq replacement gpt-oss-120b). */
+const DEAD_GROQ_IDS: readonly string[] = ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'qwen/qwen3-32b'];
 
-/** The OpenRouter ids verified live + $0 on 2026-12-03. */
+/** The OpenRouter ids verified live + $0 on 2026-12-03 — the :free
+ * roster grew from 4 to 11 (R3 L1: 7 new ids, all verified present +
+ * $0 on the live /v1/models list the same day). */
 const LIVE_OPENROUTER_IDS: readonly string[] = [
   'openrouter/free',
   'google/gemma-4-31b-it:free',
   'google/gemma-4-26b-a4b-it:free',
   'nvidia/nemotron-3-ultra-550b-a55b:free',
+  'baidu/ernie-5.5-flash-preview:free',
+  'liquid/lfm-3-1.7b:free',
+  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
+  'nvidia/nemotron-3.5-lightning:free',
+  'nvidia/nemotron-3.5-super-vl:free',
+  'recursive/flint-v1.1:free',
+  'scaledown/toolcall:free',
 ];
 
-/** The Groq ids the server curated fallback offers (verified free). */
+/** The Groq ids the server curated fallback offers (verified free).
+ * R3: qwen/qwen3-32b removed — Groq shut it down 17 Jul 2026. */
 const LIVE_GROQ_IDS: readonly string[] = [
   'openai/gpt-oss-120b',
   'openai/gpt-oss-20b',
   'qwen/qwen3.8-27b',
-  'qwen/qwen3-32b',
 ];
 
 function catalogModels(providerId: string): string[] {

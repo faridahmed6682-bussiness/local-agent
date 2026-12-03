@@ -103,7 +103,7 @@ function resolveAutoModel(auto: string): string {
   const chain = (task: TaskKind): string[] => getChainForTask(task, undefined, 8).map((e) => e.model);
   const cheap = (): string => {
     const chat = chain('chat');
-    return chat.find((id) => /flash-lite|gpt-oss-20b|lfm-3|ling-3\.2-flash/i.test(id)) || chat[chat.length - 1] || 'gemini-3.5-flash-lite';
+    return chat.find((id) => /flash-lite|gpt-oss-20b|lfm-3/i.test(id)) || chat[chat.length - 1] || 'gemini-3.5-flash-lite';
   };
   switch (auto) {
     case 'auto:smart':

@@ -49,6 +49,15 @@ export const PROVIDER_CATALOG: ProviderPresetInfo[] = [
       { id: 'google/gemma-4-31b-it:free', label: 'Gemma 4 31B (:free)', badge: 'Free · Coding' },
       { id: 'google/gemma-4-26b-a4b-it:free', label: 'Gemma 4 26B (:free)', badge: 'Free · Coding' },
       { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', label: 'Nemotron 3 Ultra (:free)', badge: 'Free · Reasoning' },
+      // L1 (R3): the live :free roster grew to 11 — the 7 ids below
+      // were verified present + $0 on OpenRouter /v1/models 2026-12-03.
+      { id: 'baidu/ernie-5.5-flash-preview:free', label: 'Ernie 5.5 Flash Preview (:free)', badge: 'Free · Fast' },
+      { id: 'liquid/lfm-3-1.7b:free', label: 'LFM-3 1.7B (:free)', badge: 'Free · Ultra Fast' },
+      { id: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free', label: 'Nemotron 3 Nano Omni Reasoning (:free)', badge: 'Free · Reasoning' },
+      { id: 'nvidia/nemotron-3.5-lightning:free', label: 'Nemotron 3.5 Lightning (:free)', badge: 'Free · Fast' },
+      { id: 'nvidia/nemotron-3.5-super-vl:free', label: 'Nemotron 3.5 Super VL (:free)', badge: 'Free · Multimodal' },
+      { id: 'recursive/flint-v1.1:free', label: 'Flint 1.1 (:free)', badge: 'Free · Coding' },
+      { id: 'scaledown/toolcall:free', label: 'Scaledown Toolcall (:free)', badge: 'Free · Tools' },
     ],
   },
   {
@@ -65,7 +74,9 @@ export const PROVIDER_CATALOG: ProviderPresetInfo[] = [
       { id: 'openai/gpt-oss-120b', label: 'GPT-OSS 120B', badge: 'Free · 120B' },
       { id: 'openai/gpt-oss-20b', label: 'GPT-OSS 20B', badge: 'Free · Fast' },
       { id: 'qwen/qwen3.8-27b', label: 'Qwen 3.8 27B', badge: 'Free · Reasoning' },
-      { id: 'qwen/qwen3-32b', label: 'Qwen 3 32B', badge: 'Free · Reasoning' },
+      // R3: qwen/qwen3-32b removed — Groq shut it down 17 Jul 2026
+      // (replacement gpt-oss-120b, listed first here); it 404s on
+      // free/developer tiers.
     ],
   },
   {
