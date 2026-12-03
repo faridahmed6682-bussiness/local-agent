@@ -27,7 +27,7 @@ export type Intent = 'casual' | 'task' | 'unclear';
 // Bengali stays substring: JS \b is ASCII-only and never matches around
 // Bengali letters.
 export const TASK_VERBS =
-  /(\b(build|make|create|fix|repair|debug|deploy|publish|search|find|look\s*up|write|edit|change|update|add|remove|delete|open|show|list|read|run|test|check|convert|clone|import|export|push|install|upload|download|generate|design|improve|refactor|move|rename|copy|count|compare|analyse|analyze|plan|review|website|web\s*site|web\s*app|app|page|landing|shop|store|dashboard|portfolio|game|code|coding|html|css|javascript|typescript|react|component|function|api|database|firebase|button|form|layout|repo|github|preview|responsive|pwa)\b|বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর|ঠিক\s*করো|ঠিক\s*কর|খুঁজে|খোঁজো|দেখাও|দেখান|তালিকা|খোলো|খুলো|চালাও|চালু|ডিপ্লয়|আপলোড|ডাউনলোড|যোগ\s*করো|মুছে|সরাও|পরিবর্তন|লিখো|এডিট|সাইট|অ্যাপ|কোড|ওয়েবসাইট|দোকান|গেম|ড্যাশবোর্ড)/i;
+  /(\b(build|make|create|fix|repair|debug|deploy|publish|search|find|look\s*up|write|edit|change|update|add|remove|delete|open|show|list|read|run|test|check|convert|clone|import|export|push|install|upload|download|generate|design|improve|refactor|move|rename|copy|count|compare|analyse|analyze|plan|review|website|web\s*site|web\s*app|app|page|landing|shop|store|dashboard|portfolio|game|code|coding|html|css|javascript|typescript|react|component|function|api|database|firebase|button|form|layout|repo|github|preview|responsive|pwa)\b|বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর|ঠিক\s*করো|ঠিক\s*কর|খুঁজে|খোঁজো|দেখাও|দেখান|তালিকা|খোলো|খুলো|চালাও|চালু|ডিপ্লয়|আপলোড|ডাউনলোড|যোগ\s*করো|মুছে|সরাও|পরিবর্তন|লিখো|এডিট|সাইট|অ্যাপ|কোড|ওয়েবসাইট|দোকান|গেম|ড্যাশবোর্ড)/i;
 
 // A20-M22: the prose-write exemption, shared with the plan-first guard
 // (apiOrchestrator isActionOrBuildPrompt imports isProseWritePrompt
@@ -41,7 +41,7 @@ export const TASK_VERBS =
 const PROSE_WRITE_RE =
   /\bwrite\b[^.?!]{0,80}?\b(a\s+|an\s+|the\s+)?(poem|poetry|story|email|letter|essay|note|message|blog\s+post|article|speech|song|lyrics)\b/i;
 const WORKSPACE_ARTIFACT_RE =
-  /\b(file|files|site|website|web\s*site|web\s*app|app|page|code|component|repo|project|shop|store|dashboard|landing|game|database|api|endpoint|button|form|layout|html|css|javascript|typescript|react|firebase|github|preview|pwa|script|function|folder|branch|package)\b|বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর|ঠিক\s*করো|ঠিক\s*কর|পরিবর্তন|লিখো|এডিট|সাইট|অ্যাপ|কোড|ওয়েবসাইট|দোকান|গেম|ড্যাশবোর্ড/i;
+  /\b(file|files|site|website|web\s*site|web\s*app|app|page|code|component|repo|project|shop|store|dashboard|landing|game|database|api|endpoint|button|form|layout|html|css|javascript|typescript|react|firebase|github|preview|pwa|script|function|folder|branch|package)\b|বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর|ঠিক\s*করো|ঠিক\s*কর|পরিবর্তন|লিখো|এডিট|সাইট|অ্যাপ|কোড|ওয়েবসাইট|দোকান|গেম|ড্যাশবোর্ড/i;
 
 /** Shared prose-write exemption (A20-M22): true when the prompt asks
  * to write prose (poem/story/email/...) without naming a workspace
@@ -57,12 +57,12 @@ export function isProseWritePrompt(promptText: string): boolean {
 // Nouns alone do NOT keep it a task — "explain what a database is" names a
 // topic, not work to do.
 const EXPLAIN_RE =
-  /(^|\b)(explain|what is|what are|what does|what do|how does|how do|how is|how are|tell me about|describe|what'?s the difference|difference between)\b/i;
+  /(^|\b)(explain|what is|what are|what does|what do|what happens|how does|how do|how is|how are|tell me about|describe|what'?s the difference|difference between)\b/i;
 
 // Bengali explain phrases: NO \b boundaries — JS \b is ASCII-only, so it
 // never matches around Bengali letters and would silently miss these.
 const EXPLAIN_BN_RE =
-  /(ব্যাখ্যা|বুঝিয়ে|বুঝিয়ে|কীভাবে কাজ করে|কিভাবে কাজ করে|কী জিনিস|কি জিনিস)/;
+  /(ব্যাখ্যা|বুঝিয়ে|বুঝিয়ে|কীভাবে কাজ করে|কিভাবে কাজ করে|কী জিনিস|কি জিনিস)/;
 
 // R1 F-01 (HIGH): the old BUILD_CHANGE_RE repeated the H34
 // unbounded-verb bug — "explain what a list/test is" routed to the
@@ -125,19 +125,19 @@ const EXPLAIN_WORK_OBJECT_TAIL_RE =
   /\b(build|make|create|fix|repair|change|update|edit|improve|modify|upgrade)\b[^.?!]{0,50}?\b(of|for|on)\s+(my\s+|the\s+|this\s+)?(site|page|app|website|web\s*site|design|colour|color)\b/i;
 // A20-M22: Bengali work-object shape for "how to build/make a site",
 // mirroring EXPLAIN_WORK_OBJECT_RE. Bengali word order varies — the
-// object can sit before the verb ("কিভাবে সাইট বানাতে হয়") or after
-// it ("কিভাবে বানাতে হয় সাইট") — so both orders match. Without this,
+// object can sit before the verb ("কিভাবে সাইট বানাতে হয়") or after
+// it ("কিভাবে বানাতে হয় সাইট") — so both orders match. Without this,
 // the same question built a site in English but got a one-shot text
 // answer in Bengali ("বানাতে" is not in BUILD_CHANGE_BN_RE).
 const EXPLAIN_WORK_OBJECT_BN_RE =
-  /(কিভাবে|কীভাবে|কেমন করে|কী করে|কি করে)[^.?!]{0,80}?(বানাতে|বানানো|তৈরি করতে|তৈরি করা|বানাবো|তৈরি করবো)[^.?!]{0,40}?(সাইট|ওয়েবসাইট|অ্যাপ|পেজ|ওয়েব অ্যাপ)|(কিভাবে|কীভাবে|কেমন করে|কী করে|কি করে)[^.?!]{0,80}?(সাইট|ওয়েবসাইট|অ্যাপ|পেজ|ওয়েব অ্যাপ)[^.?!]{0,40}?(বানাতে|বানানো|তৈরি করতে|তৈরি করা|বানাবো|তৈরি করবো)/;
+  /(কিভাবে|কীভাবে|কেমন করে|কী করে|কি করে)[^.?!]{0,80}?(বানাতে|বানানো|তৈরি করতে|তৈরি করা|বানাবো|তৈরি করবো)[^.?!]{0,40}?(সাইট|ওয়েবসাইট|অ্যাপ|পেজ|ওয়েব অ্যাপ)|(কিভাবে|কীভাবে|কেমন করে|কী করে|কি করে)[^.?!]{0,80}?(সাইট|ওয়েবসাইট|অ্যাপ|পেজ|ওয়েব অ্যাপ)[^.?!]{0,40}?(বানাতে|বানানো|তৈরি করতে|তৈরি করা|বানাবো|তৈরি করবো)/;
 // ambiguous (a request to build something, or a topic question) —
 // route it to the fast-model classifier instead of the casual
 // one-shot answer. Topic nouns ("explain what a build is") do not
 // match: they have no "how to" + verb shape.
 const EXPLAIN_BARE_BUILD_RE = /\bhow to\s+(build|make|create)\s*[?.!]*$/i;
 const BUILD_CHANGE_BN_RE =
-  /(বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর|ঠিক\s*করো|ঠিক\s*কর|খুঁজে|খোঁজো|দেখাও|দেখান|তালিকা|খোলো|খুলো|চালাও|চালু|ডিপ্লয়|আপলোড|ডাউনলোড|যোগ\s*করো|মুছে|সরাও|পরিবর্তন|লিখো|এডিট)/;
+  /(বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর|ঠিক\s*করো|ঠিক\s*কর|খুঁজে|খোঁজো|দেখাও|দেখান|তালিকা|খোলো|খুলো|চালাও|চালু|ডিপ্লয়|আপলোড|ডাউনলোড|যোগ\s*করো|মুছে|সরাও|পরিবর্তন|লিখো|এডিট)/;
 
 const GREETING_RE =
   /^(hi+|hello+|hey+|helo+|yo+|hola|salam|assalamu\s*alaikum|nomoshkar|namaste|good\s*(morning|afternoon|evening|night)|thanks?|thank\s*you|thx|ok|okay|bye|goodbye|হাই|হ্যালো|হেলো|সালাম|আসসালামু\s*আলাইকুম|নমস্কার|কেমন\s*আছো|কেমন\s*আছেন|কি\s*খবর|কী\s*খবর|ভালো\s*আছো|ধন্যবাদ|শুভ\s*(সকাল|দুপুর|সন্ধ্যা|রাত্রি)|ঠিক\s*আছে|ওকে)$/i;
@@ -145,7 +145,7 @@ const GREETING_RE =
 const CASUAL_QUESTION_RE =
   /^(who are you|what can you do|how are you|what is your name|what'?s up|তুমি কে|আপনি কে|কি করতে পারো|কী করতে পারো|তুমি কি পারো|পরিচয় দাও|তুমি কেমন আছো)/i;
 
-const CONFIRM_RE = /^(yes|yeah|yep|sure|go ahead|continue|do it|ok|okay|হ্যাঁ|হ্যা|হুম|ঠিক আছে|এগিয়ে যাও|এগিয়ে যাও|করো|চালিয়ে যাও|হ্যাঁ করো)[!?.।\s]*$/i;
+const CONFIRM_RE = /^(yes|yeah|yep|sure|go ahead|continue|do it|ok|okay|হ্যাঁ|হ্যা|হুম|ঠিক আছে|এগিয়ে যাও|এগিয়ে যাও|করো|চালিয়ে যাও|হ্যাঁ করো)[!?.।\s]*$/i;
 
 const URL_OR_CODE_RE = /https?:\/\/|```|[a-z0-9_-]+\.(tsx?|jsx?|html|css|json|py|md)\b|[/\\][\w.-]+/i;
 
@@ -236,7 +236,47 @@ const WHAT_DOES_MEAN_RE = /\bwhat\s+does\b[^.?!]{0,40}?\b(mean|means)\b/i;
 function isPureDefinitionQuestion(prompt: string): boolean {
   return PURE_DEFINITION_RE.test(prompt) || WHAT_IS_DEFINITION_RE.test(prompt) || WHAT_DOES_MEAN_RE.test(prompt);
 }
-const CURRENT_TOPIC_BN = new Set(['খবর', 'দাম', 'আবহাওয়া', 'ফলাফল', 'স্কোর']);
+// R4 M2: the Bengali mirror of the English pure-definition carve-out
+// (R3 M1) — "X মানে কি", "X কি / X কী", "X এর মানে কি", "X বলতে কি
+// বোঝায়", "X কি জিনিস". The আপডেট token in such a question is the
+// TOPIC noun, not a recency signal. No \b — JS \b is ASCII-only and
+// never matches around Bengali letters (same reason EXPLAIN_BN_RE
+// avoids it). Two shapes are deliberately narrow:
+// - "মানে কি" / "অর্থ কি" match anywhere: asking what something
+//   means is a definition question wherever it sits.
+// - "আপডেট কি" is anchored at the END: কি is also the yes/no
+//   question particle, so "আপডেট কি এসেছে" (has the update arrived —
+//   কি followed by a verb) is a live question and stays a task,
+//   while কি-final "আপডেট কি" asks what an update is. The same
+//   end-anchor keeps "আমাকে আপডেট দেবে কি" (will you give me an
+//   update — verb before কি) a task.
+const PURE_DEFINITION_BN_RE =
+  /(মানে|অর্থ)\s*(কি|কী)(?:\s|$|[?।!])|(বলতে)\s*(কি|কী)\s*(বোঝা[য়য]|বুঝা[য়য])|আপডেট(ের)?\s*(কি|কী)\s*[?।!]*$|(কি|কী)\s*(জিনিস)(?:\s|$|[?।!])/;
+export function isPureDefinitionQuestionBn(prompt: string): boolean {
+  return PURE_DEFINITION_BN_RE.test(prompt);
+}
+// R4 L1: an explanation INTRODUCED by explain/define/what-is/what-does/
+// tell-me-about/describe/difference/what-happens — NOT a bare "how do /
+// how does" how-to. "how do I update my phone software" is rightly a
+// task (a direct action request, and "update" there is the verb, not
+// the topic), while "explain how to update a recipe" asks for an
+// explanation whose topic happens to be "update". The work-object
+// guards mirror the STEP 7 explain short-circuit in
+// classifyIntentLocal, so "explain how to update the homepage" still
+// routes to task.
+const EXPLAIN_INTRO_RE =
+  /(^|\b)(explain|define|what is|what are|what does|what do|what happens|tell me about|describe|what'?s the difference|difference between)\b/i;
+function isExplainWithoutWorkObject(prompt: string): boolean {
+  return (
+    (EXPLAIN_INTRO_RE.test(prompt) || EXPLAIN_BN_RE.test(prompt)) &&
+    !OWN_CODE_RE.test(prompt) &&
+    !EXPLAIN_WORK_OBJECT_RE.test(prompt) &&
+    !EXPLAIN_WORK_OBJECT_TAIL_RE.test(prompt) &&
+    !EXPLAIN_WORK_OBJECT_BN_RE.test(prompt) &&
+    !BUILD_CHANGE_BN_RE.test(prompt)
+  );
+}
+const CURRENT_TOPIC_BN = new Set(['খবর', 'দাম', 'আবহাওয়া', 'ফলাফল', 'স্কোর']);
 // Words that mark a topic question as a pure explanation, not a subject.
 const CURRENT_EXPLAIN_WORDS = new Set([
   'mean', 'means', 'meaning', 'define', 'definition', 'explain', 'explains',
@@ -257,18 +297,35 @@ function bengaliTokens(text: string): string[] {
  */
 export function isCurrentQuestion(prompt: string): boolean {
   const bn = bengaliTokens(prompt);
-  // R3 M1: bare `update`/`updates`/`updated` is also a topic noun.
-  // When it is the ONLY time word and the prompt is a pure-definition
-  // question ("explain what an update is"), it must not route to the
-  // agent loop — fall through to the topic-word check below, which
-  // returns false (no topic word names a subject). Any other time
-  // word (latest/today/…) fires first, so "what is the latest update"
-  // stays a task, as does a non-definition update question.
   const hasOtherTimeWord = /\b(today|now|latest|current|tonight|tomorrow|yesterday|live|this week|this month)\b/i.test(prompt);
-  if (hasOtherTimeWord || bn.some((t) => CURRENT_TIME_BN.has(t))) return true;
+  if (hasOtherTimeWord) return true;
+  // R4 M2: Bengali time tokens — but a bare আপডেট in a Bengali
+  // pure-definition question ("আপডেট মানে কি", "আপডেট কি") is the
+  // TOPIC, not a recency signal, mirroring the English R3 M1
+  // carve-out below. Any OTHER Bengali time word (আজকের/সর্বশেষ/
+  // এখন/…) still fires first, so "আজকের আপডেট কি" stays a task.
+  const bnTimeTokens = bn.filter((t) => CURRENT_TIME_BN.has(t));
+  if (bnTimeTokens.some((t) => t !== 'আপডেট')) return true;
+  if (bnTimeTokens.length > 0 && !isPureDefinitionQuestionBn(prompt)) return true;
   if (CURRENT_TIME_EN_RE.test(prompt)) {
+    // R3 M1: bare `update`/`updates`/`updated` is also a topic noun.
+    // When it is the ONLY time word and the prompt is a pure-definition
+    // question ("explain what an update is"), it must not route to the
+    // agent loop — fall through to the topic-word check below, which
+    // returns false (no topic word names a subject). Any other time
+    // word (latest/today/…) fires first, so "what is the latest update"
+    // stays a task, as does a non-definition update question.
+    // R4 L1: the same fall-through applies to a non-definition
+    // EXPLANATION whose only time word is bare `update` ("explain how
+    // to update a recipe", "what happens when I update Windows") —
+    // the update is the topic, not a recency signal. A bare how-to
+    // ("how do I update my phone software") is NOT an explanation
+    // intro, and a work object ("explain how to update the homepage")
+    // still returns true via the guard inside
+    // isExplainWithoutWorkObject.
     const onlyUpdate = /\b(update|updates|updated)\b/i.test(prompt);
-    if (!onlyUpdate || !isPureDefinitionQuestion(prompt)) return true;
+    if (!onlyUpdate) return true;
+    if (!isPureDefinitionQuestion(prompt) && !isExplainWithoutWorkObject(prompt)) return true;
   }
   if (!CURRENT_TOPIC_EN_RE.test(prompt) && !bn.some((t) => CURRENT_TOPIC_BN.has(t))) return false;
   const topicWords = new Set([
@@ -304,8 +361,10 @@ export function classifyIntentLocal(prompt: string, history: HistoryTurn[] = [],
   // "explain how to build a website" / "explain and fix this code"
   // still stay tasks. R2 F-03: a bare BUILD_CHANGE verb no longer
   // blocks casual — it is the topic ("explain what a copy is"), not
-  // work (see EXPLAIN_WORK_OBJECT_RE).
-  if ((EXPLAIN_RE.test(trimmed) || EXPLAIN_BN_RE.test(trimmed)) && !OWN_CODE_RE.test(trimmed) && !EXPLAIN_WORK_OBJECT_RE.test(trimmed) && !EXPLAIN_WORK_OBJECT_TAIL_RE.test(trimmed) && !EXPLAIN_WORK_OBJECT_BN_RE.test(trimmed) && !BUILD_CHANGE_BN_RE.test(trimmed)) {
+  // work (see EXPLAIN_WORK_OBJECT_RE). R4 M2: a Bengali pure-definition
+  // shape ("আপডেট মানে কি", "আপডেট কি") is an explanation too — the
+  // same guards apply, so it reaches casual instead of 'unclear'.
+  if ((EXPLAIN_RE.test(trimmed) || EXPLAIN_BN_RE.test(trimmed) || isPureDefinitionQuestionBn(trimmed)) && !OWN_CODE_RE.test(trimmed) && !EXPLAIN_WORK_OBJECT_RE.test(trimmed) && !EXPLAIN_WORK_OBJECT_TAIL_RE.test(trimmed) && !EXPLAIN_WORK_OBJECT_BN_RE.test(trimmed) && !BUILD_CHANGE_BN_RE.test(trimmed)) {
     // R3 F-03: bare "explain how to build" (no object) is ambiguous,
     // not casual — let the fast-model classifier decide.
     if (EXPLAIN_BARE_BUILD_RE.test(trimmed)) return 'unclear';
@@ -341,7 +400,7 @@ export function classifyIntentLocal(prompt: string, history: HistoryTurn[] = [],
   // Short messages with no task verb and no greeting pattern are ambiguous.
   if (wordCount <= 3) return 'unclear';
   // Longer messages without any task verb are usually questions/explanations.
-  if (wordCount > 3 && /^(what|why|how|when|where|is|are|can|could|should|do|does|কি|কী|কেন|কীভাবে|কখন|কোথায়|কোন)/i.test(clean)) {
+  if (wordCount > 3 && /^(what|why|how|when|where|is|are|can|could|should|do|does|কি|কী|কেন|কীভাবে|কখন|কোথায়|কোন)/i.test(clean)) {
     return 'casual';
   }
   return 'unclear';
