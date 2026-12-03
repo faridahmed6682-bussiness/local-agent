@@ -16,6 +16,9 @@
 //   - the client's ?conversationId= reaches the server and the turn is
 //     recorded into exactly that conversation (audit A20 H34)
 //   - no key value ever appears in any message the client receives
+//   - R2 voice N3: the client connects WITHOUT ?token= first; the server
+//     closes that upgrade with 4401, and the client retries once WITH
+//     the token — so socketUrls holds two URLs, the first token-free.
 //
 // The browser side runs in Node: LiveCallClient's WebSocket is injected
 // as a thin adapter over the `ws` client, and its mic/playback backend
@@ -193,8 +196,11 @@ class WsAdapter implements LiveSocket {
     this.ws.on('error', (ev: unknown) => {
       this.onerror?.(ev as Event);
     });
-    this.ws.on('close', (ev: unknown) => {
-      this.onclose?.(ev as CloseEvent);
+    // R2 voice N3: the `ws` 'close' listener gets (code, reason), NOT a
+    // DOM CloseEvent — shape it into one, or the client can never read
+    // ev.code and the 4401 retry-with-token signal is lost.
+    this.ws.on('close', (code: number, reason: Buffer) => {
+      this.onclose?.({ code, reason: reason.toString() } as unknown as CloseEvent);
     });
   }
 
@@ -325,9 +331,12 @@ async function main(): Promise<void> {
       assert.strictEqual(client.currentState, 'listening');
       assert.ok(states.includes('listening'));
     });
-    check('conversationId rides the WS URL (H34)', () => {
-      assert.strictEqual(socketUrls.length, 1);
+    check('conversationId rides the WS URL (H34); first attempt carries no token (R2 N3)', () => {
+      assert.strictEqual(socketUrls.length, 2, 'no-token attempt + one token retry');
       assert.ok((socketUrls[0] || '').includes('conversationId=chat-e2e'));
+      assert.ok(!(socketUrls[0] || '').includes('token='), 'first URL must not carry the token');
+      assert.ok((socketUrls[1] || '').includes('conversationId=chat-e2e'));
+      assert.ok((socketUrls[1] || '').includes('token='), 'retry URL must carry the token');
     });
 
     // The model speaks: audio + output transcription + turn complete.

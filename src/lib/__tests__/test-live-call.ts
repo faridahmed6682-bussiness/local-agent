@@ -34,9 +34,12 @@ import {
   buildLiveWsUrl,
   parseLiveServerMessage,
   LIVE_CONNECT_FAILED_MESSAGE,
+  LIVE_ENDED_MESSAGE,
   LIVE_MIC_DENIED_MESSAGE,
   LIVE_MIC_UNAVAILABLE_MESSAGE,
   LIVE_POOL_FULL_MESSAGE,
+  LIVE_AUTH_FAILED_MESSAGE,
+  LIVE_UNAUTHENTICATED_CLOSE_CODE,
   type LiveCallAudio,
   type LiveCallState,
   type LiveSocket,
@@ -47,7 +50,7 @@ import {
   downsampleTo16k,
   encodePcm16Base64,
 } from '../voiceAudio.ts';
-import { splitSpeechChunks, sanitizeForSpeech } from '../../components/voiceTtsPlayer.ts';
+import { splitSpeechChunks, sanitizeForSpeech, speakReply, stopSpeaking, TTS_SPEAK_CHUNK_CHARS } from '../../components/voiceTtsPlayer.ts';
 
 const failures: string[] = [];
 let checks = 0;
@@ -109,6 +112,15 @@ class FakeSocket implements LiveSocket {
     this.readyState = 3;
     const handler = this.onclose;
     if (handler) handler(new CloseEvent('close'));
+  }
+
+  /** Close with an explicit code (e.g. 4401 unauthenticated, 1006
+   * abnormal) — the client only reads ev.code, so a plain object
+   * carrying it is a faithful stand-in for the browser's CloseEvent. */
+  emitCloseCode(code: number): void {
+    this.readyState = 3;
+    const handler = this.onclose;
+    if (handler) handler({ code } as unknown as CloseEvent);
   }
 }
 
@@ -753,14 +765,19 @@ async function main(): Promise<void> {
     const text = sentence.repeat(400);
     const chunks = splitSpeechChunks(text);
     assert.ok(chunks.length > 1, `expected several chunks, got ${String(chunks.length)}`);
-    assert.ok(chunks.every((c) => c.length <= 4000), 'every chunk fits one TTS request');
+    assert.ok(chunks.every((c) => c.length <= 5000), 'every chunk fits one TTS request');
     assert.strictEqual(chunks.join(' '), text.trim(), 'chunks reassemble to the full reply');
   });
   check('over-long single word is hard-sliced, nothing lost (L7)', () => {
     const text = 'a'.repeat(9000);
     const chunks = splitSpeechChunks(text);
-    assert.deepStrictEqual(chunks.map((c) => c.length), [4000, 4000, 1000]);
+    assert.deepStrictEqual(chunks.map((c) => c.length), [5000, 4000]);
     assert.strictEqual(chunks.join(''), text);
+  });
+  check('chunk size is the full server cap, so a 9000-char reply costs 2 TTS units, not 3 (R2 N7)', () => {
+    assert.strictEqual(TTS_SPEAK_CHUNK_CHARS, 5000);
+    assert.strictEqual(splitSpeechChunks('a'.repeat(9000)).length, 2);
+    assert.strictEqual(splitSpeechChunks('a'.repeat(12000)).length, 3);
   });
   check('sanitizeForSpeech no longer silently truncates long replies (L7)', () => {
     assert.strictEqual(sanitizeForSpeech('x'.repeat(9000)).length, 9000);
@@ -770,6 +787,8 @@ async function main(): Promise<void> {
   // buildLiveWsUrl — `?token=` puts the durable server-lock token in
   // the query string (Render/proxy logs), so it stays only as the
   // fallback for browsers where the paired cookie is absent.
+  // R2 voice N3: the fallback is now a retry AFTER a 4401 close, not
+  // a token on every connect — the comment must say so.
   check('buildLiveWsUrl documents the token-in-URL exposure (L5)', () => {
     const src = fs.readFileSync(
       path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'liveCall.ts'),
@@ -778,7 +797,359 @@ async function main(): Promise<void> {
     assert.ok(src.includes('R1 voice L5'), 'liveCall.ts must carry the L5 note');
     assert.ok(src.includes('Render/proxy access logs'), 'L5 note must name the log exposure');
     assert.ok(src.includes('fallback for browsers where the paired cookie'), 'L5 note must say the token is fallback-only');
+    assert.ok(src.includes('R2 voice N3'), 'liveCall.ts must carry the N3 retry correction');
+    assert.ok(src.includes('4401'), 'N3 note must name the 4401 retry signal');
+    assert.ok(src.includes('ONLY as a retry'), 'N3 note must say the token is retry-only');
   });
+
+  // 12. R2 voice N3: `?token=` is sent ONLY as a retry after the server
+  // closes a no-token upgrade with 4401 — never on the first connect,
+  // never on a non-auth failure. A 4401 with no token (or a rejected
+  // token) fails fast with the pairing message, no wake-retry.
+  {
+    // Stub localStorage so getServerToken() returns a stored token.
+    const g = globalThis as unknown as { localStorage?: { getItem: (key: string) => string | null } };
+    const prevLocalStorage = g.localStorage;
+    const installToken = (token: string | null): void => {
+      g.localStorage = { getItem: (key: string) => (key === 'nexus_server_token' ? token : null) };
+    };
+    const restoreLocalStorage = (): void => {
+      if (prevLocalStorage === undefined) delete g.localStorage;
+      else g.localStorage = prevLocalStorage;
+    };
+    try {
+      // 12a. First socket carries no token; 4401 retries once WITH it.
+      installToken('tok-stored');
+      {
+        const urls: string[] = [];
+        const fakes: FakeSocket[] = [];
+        const audio = new FakeAudio();
+        const { handlers } = makeCallbacks();
+        const client = new LiveCallClient(handlers, {
+          audio,
+          origin: 'https://example.onrender.com',
+          conversationId: 'chat-42',
+          socketFactory: (url: string): WebSocket => {
+            urls.push(url);
+            const fake = new FakeSocket();
+            fakes.push(fake);
+            queueMicrotask(() => {
+              fake.emitOpen();
+              if (fakes.length === 1) fake.emitCloseCode(LIVE_UNAUTHENTICATED_CLOSE_CODE);
+            });
+            return fake as unknown as WebSocket;
+          },
+          sleep: () => Promise.resolve(),
+        });
+        const started = client.start();
+        await sleep(10);
+        assert.strictEqual(fakes.length, 2, '4401 must open a second socket');
+        fakes[1]?.emitMessage({ type: 'ready' });
+        assert.strictEqual(await started, true);
+        check('first attempt carries no token even when one is stored (N3)', () => {
+          assert.ok(!(urls[0] ?? '').includes('token='), `first URL must not carry a token: ${urls[0] ?? ''}`);
+        });
+        check('4401 close retries once WITH the stored token (N3)', () => {
+          assert.ok((urls[1] ?? '').includes('token=tok-stored'), `second URL must carry the token: ${urls[1] ?? ''}`);
+        });
+        client.end();
+      }
+      // 12b. 4401 with no stored token fails fast — one socket, no sleeps.
+      installToken(null);
+      {
+        const fakes: FakeSocket[] = [];
+        const audio = new FakeAudio();
+        const { cb, handlers } = makeCallbacks();
+        const delays: number[] = [];
+        const client = new LiveCallClient(handlers, {
+          audio,
+          origin: 'https://example.onrender.com',
+          maxAttempts: 3,
+          wakeDelaysMs: [5000, 15000],
+          socketFactory: (): WebSocket => {
+            const fake = new FakeSocket();
+            fakes.push(fake);
+            queueMicrotask(() => { fake.emitOpen(); fake.emitCloseCode(LIVE_UNAUTHENTICATED_CLOSE_CODE); });
+            return fake as unknown as WebSocket;
+          },
+          sleep: (ms: number) => { delays.push(ms); return Promise.resolve(); },
+        });
+        assert.strictEqual(await client.start(), false);
+        check('4401 with no token fails fast, one socket, no wake-retry (N3)', () => {
+          assert.strictEqual(fakes.length, 1);
+          assert.deepStrictEqual(delays, []);
+          assert.strictEqual(cb.errors.length, 1);
+          assert.strictEqual(cb.errors[0]?.message, LIVE_AUTH_FAILED_MESSAGE);
+        });
+      }
+      // 12c. 4401 on the token retry too (wrong/rotated token) fails fast.
+      installToken('tok-stale');
+      {
+        const urls: string[] = [];
+        const fakes: FakeSocket[] = [];
+        const audio = new FakeAudio();
+        const { cb, handlers } = makeCallbacks();
+        const delays: number[] = [];
+        const client = new LiveCallClient(handlers, {
+          audio,
+          origin: 'https://example.onrender.com',
+          maxAttempts: 3,
+          wakeDelaysMs: [5000, 15000],
+          socketFactory: (url: string): WebSocket => {
+            urls.push(url);
+            const fake = new FakeSocket();
+            fakes.push(fake);
+            queueMicrotask(() => { fake.emitOpen(); fake.emitCloseCode(LIVE_UNAUTHENTICATED_CLOSE_CODE); });
+            return fake as unknown as WebSocket;
+          },
+          sleep: (ms: number) => { delays.push(ms); return Promise.resolve(); },
+        });
+        assert.strictEqual(await client.start(), false);
+        check('4401 on the token retry fails fast, no wake-retry (N3)', () => {
+          assert.strictEqual(fakes.length, 2, 'one no-token attempt + one token retry, then stop');
+          assert.ok((urls[1] ?? '').includes('token=tok-stale'));
+          assert.deepStrictEqual(delays, []);
+          assert.strictEqual(cb.errors[0]?.message, LIVE_AUTH_FAILED_MESSAGE);
+        });
+      }
+      // 12d. A generic pre-ready close (1006, sleeping server) never
+      // triggers a token retry — the token stays out of every URL.
+      installToken('tok-stored');
+      {
+        const urls: string[] = [];
+        const fakes: FakeSocket[] = [];
+        const audio = new FakeAudio();
+        const { cb, handlers } = makeCallbacks();
+        const delays: number[] = [];
+        const client = new LiveCallClient(handlers, {
+          audio,
+          origin: 'https://example.onrender.com',
+          maxAttempts: 2,
+          wakeDelaysMs: [5000],
+          socketFactory: (url: string): WebSocket => {
+            urls.push(url);
+            const fake = new FakeSocket();
+            fakes.push(fake);
+            queueMicrotask(() => { fake.emitOpen(); fake.emitCloseCode(1006); });
+            return fake as unknown as WebSocket;
+          },
+          sleep: (ms: number) => { delays.push(ms); return Promise.resolve(); },
+        });
+        assert.strictEqual(await client.start(), false);
+        check('generic pre-ready close never sends the token (N3)', () => {
+          assert.strictEqual(urls.length, 2);
+          assert.ok(urls.every((u) => !u.includes('token=')), `no URL may carry a token: ${urls.join(' | ')}`);
+          assert.deepStrictEqual(delays, [5000], 'normal wake-retry still runs');
+          assert.strictEqual(cb.errors[0]?.message, LIVE_CONNECT_FAILED_MESSAGE);
+        });
+      }
+    } finally {
+      restoreLocalStorage();
+    }
+  }
+
+  // 13. R2 voice N2: an abrupt disconnect (or End) promotes the last
+  // interim per side to a final turn — the visible chat keeps the
+  // partial turn the server already saved. A final that already
+  // arrived is never re-promoted.
+  {
+    async function driveReadyCall(): Promise<{ client: LiveCallClient; socket: FakeSocket; audio: FakeAudio; cb: Callbacks }> {
+      const fakes: FakeSocket[] = [];
+      const audio = new FakeAudio();
+      const { cb, handlers } = makeCallbacks();
+      const client = new LiveCallClient(handlers, {
+        audio,
+        socketFactory: autoOpenFactory(fakes),
+        origin: 'https://example.onrender.com',
+        sleep: () => Promise.resolve(),
+      });
+      const started = client.start();
+      await sleep(10);
+      const socket = fakes[0];
+      assert.ok(socket);
+      socket.emitMessage({ type: 'ready' });
+      assert.strictEqual(await started, true);
+      return { client, socket, audio, cb };
+    }
+    {
+      const { socket, cb } = await driveReadyCall();
+      socket.emitMessage({ type: 'transcript', role: 'user', text: 'আমি বলছি', final: false });
+      socket.emitMessage({ type: 'transcript', role: 'model', text: 'বলছি', final: false });
+      socket.emitClose();
+      check('unexpected close promotes the last interim per side (N2)', () => {
+        assert.deepStrictEqual(cb.userTurns, ['আমি বলছি']);
+        assert.deepStrictEqual(cb.assistantTurns, ['বলছি']);
+        assert.strictEqual(cb.errors.length, 1);
+        assert.strictEqual(cb.errors[0]?.message, LIVE_ENDED_MESSAGE);
+      });
+    }
+    {
+      const { client, socket, cb } = await driveReadyCall();
+      // Interim user + model, then End — the End path closes the socket
+      // before the server's flushed finals can arrive, so the interim
+      // is the only copy the visible chat will ever see.
+      socket.emitMessage({ type: 'transcript', role: 'user', text: 'শেষ কথা', final: false });
+      socket.emitMessage({ type: 'transcript', role: 'model', text: 'শেষ উত্তর', final: false });
+      client.end();
+      check('End promotes the in-progress interim, exactly once (N2)', () => {
+        assert.deepStrictEqual(cb.userTurns, ['শেষ কথা']);
+        assert.deepStrictEqual(cb.assistantTurns, ['শেষ উত্তর']);
+      });
+      client.end();
+      check('second End does not re-promote (N2)', () => {
+        assert.deepStrictEqual(cb.userTurns, ['শেষ কথা']);
+        assert.deepStrictEqual(cb.assistantTurns, ['শেষ উত্তর']);
+      });
+    }
+    {
+      const { client, socket, cb } = await driveReadyCall();
+      socket.emitMessage({ type: 'transcript', role: 'user', text: 'হ্যাঁ', final: false });
+      socket.emitMessage({ type: 'transcript', role: 'user', text: 'হ্যাঁ', final: true, turnId: 'live-s-user-9' });
+      client.end();
+      check('a final that already arrived is never re-promoted (N2)', () => {
+        assert.deepStrictEqual(cb.userTurns, ['হ্যাঁ']);
+      });
+    }
+    {
+      const { socket, cb } = await driveReadyCall();
+      socket.emitMessage({ type: 'transcript', role: 'user', text: 'প্রশ্ন', final: true, turnId: 'live-s-user-10' });
+      socket.emitMessage({ type: 'transcript', role: 'model', text: 'উত্তর', final: true, turnId: 'live-s-model-10' });
+      socket.emitMessage({ type: 'ended', reason: 'client-ended' });
+      check('server ended after finals promotes nothing extra (N2)', () => {
+        assert.deepStrictEqual(cb.userTurns, ['প্রশ্ন']);
+        assert.deepStrictEqual(cb.assistantTurns, ['উত্তর']);
+      });
+    }
+    {
+      const { client, cb } = await driveReadyCall();
+      client.end();
+      check('a quiet call promotes nothing (N2)', () => {
+        assert.deepStrictEqual(cb.userTurns, []);
+        assert.deepStrictEqual(cb.assistantTurns, []);
+      });
+    }
+  }
+
+  // 14. R2 voice N4: chunked TTS prefetches the next chunk while the
+  // current one plays — no dead air at chunk boundaries. Proved with a
+  // stubbed fetch (10 ms TTS round-trip) + a stubbed AudioContext
+  // (60 ms playback per chunk): the ordered event log must read
+  // fetch-0, fetch-1, play-0, fetch-2, play-1, play-2 — each fetch
+  // starts before the previous chunk's playback starts, and playback
+  // order stays 0,1,2. Stopping mid-reply must never fetch beyond the
+  // one-chunk lookahead.
+  {
+    const g = globalThis as unknown as {
+      fetch?: typeof fetch;
+      window?: { AudioContext?: unknown };
+    };
+    const prevFetch = g.fetch;
+    const prevWindow = g.window;
+    // One ordered log for fetch starts + playback starts — clock
+    // timestamps are too coarse (sub-ms gaps) to prove the overlap.
+    const events: string[] = [];
+    class FakeAudioBuffer {
+      length: number;
+      sampleRate: number;
+      copied: Float32Array | null = null;
+      constructor(length: number, sampleRate: number) {
+        this.length = length;
+        this.sampleRate = sampleRate;
+      }
+      copyToChannel(data: Float32Array): void {
+        this.copied = data;
+      }
+    }
+    class FakeAudioSource {
+      buffer: FakeAudioBuffer | null = null;
+      onended: (() => void) | null = null;
+      playIndex = 0;
+      connect(): void { /* destination sink — nothing to do */ }
+      start(): void {
+        events.push(`play-${String(this.playIndex)}`);
+        setTimeout(() => { this.onended?.(); }, 60);
+      }
+      stop(): void { this.onended = null; }
+    }
+    // Buffers/sources the stubbed context creates — section-level
+    // arrays, so the test reads them without aliasing `this` out of the
+    // constructor and without tripping CFA narrowing on a captured
+    // instance (which narrowed a `| null` instance read to `never`).
+    const fakeBuffers: FakeAudioBuffer[] = [];
+    const fakeSources: FakeAudioSource[] = [];
+    class FakeAudioContext {
+      state = 'running';
+      destination = {};
+      createBuffer(_channels: number, length: number, sampleRate: number): AudioBuffer {
+        const b = new FakeAudioBuffer(length, sampleRate);
+        fakeBuffers.push(b);
+        return b as unknown as AudioBuffer;
+      }
+      createBufferSource(): AudioBufferSourceNode {
+        const s = new FakeAudioSource();
+        s.playIndex = fakeSources.length;
+        fakeSources.push(s);
+        return s as unknown as AudioBufferSourceNode;
+      }
+      resume(): Promise<void> {
+        return Promise.resolve();
+      }
+    }
+    g.window = { AudioContext: FakeAudioContext as unknown as typeof AudioContext };
+    try {
+      const fetchCalls: Array<{ text: string }> = [];
+      g.fetch = (async (input: unknown, init?: { body?: string }): Promise<unknown> => {
+        const body = JSON.parse(init?.body ?? '{}') as { text?: string };
+        const idx = fetchCalls.length;
+        fetchCalls.push({ text: body.text ?? '' });
+        events.push(`fetch-${String(idx)}`);
+        await sleep(10);
+        // The PCM marks the chunk by fetch order, so playback order is
+        // readable off the played buffers.
+        const pcm = new Int16Array([idx, idx]);
+        return {
+          ok: true,
+          json: () => Promise.resolve({ audio: Buffer.from(pcm.buffer).toString('base64'), sampleRateHz: 24000 }),
+        };
+      }) as unknown as typeof fetch;
+      // ~4500 chars per sentence block -> 3 chunks at the 5000 cap.
+      const reply = `${'Alpha. '.repeat(643)}${'Beta. '.repeat(750)}${'Gamma. '.repeat(643)}`;
+      assert.strictEqual(splitSpeechChunks(reply).length, 3, 'test reply must be 3 chunks');
+      await speakReply(reply);
+      check('chunked TTS plays all chunks in order (N4)', () => {
+        assert.strictEqual(fakeSources.length, 3);
+        const played = fakeBuffers.map((b) => Math.round((b.copied?.[0] ?? -1) * 32768));
+        assert.deepStrictEqual(played, [0, 1, 2]);
+      });
+      check('next chunk is fetched while the current one plays (N4)', () => {
+        assert.strictEqual(fetchCalls.length, 3);
+        assert.deepStrictEqual(events, ['fetch-0', 'fetch-1', 'play-0', 'fetch-2', 'play-1', 'play-2']);
+      });
+      // Stopping mid-reply: chunk 2 must never be fetched — the
+      // lookahead is exactly one chunk. NOTE: the stopped speakReply
+      // never settles (pre-existing wart: stopSpeaking nulls onended,
+      // so the playback promise hangs) — race it with a timeout
+      // instead of awaiting it.
+      fetchCalls.length = 0;
+      events.length = 0;
+      const playedBefore = fakeSources.length;
+      const stopped = speakReply(reply);
+      await sleep(35);
+      stopSpeaking();
+      await Promise.race([stopped, sleep(200).then(() => 'timeout')]);
+      check('stopping mid-reply never fetches past the one-chunk lookahead (N4)', () => {
+        assert.strictEqual(fetchCalls.length, 2, 'only chunks 0 (playing) + 1 (prefetched) may be fetched');
+        // playIndex counts from the shared context's earlier sources,
+        // so the stopped call's first playback is play-<playedBefore>.
+        assert.deepStrictEqual(events, ['fetch-0', 'fetch-1', `play-${String(playedBefore)}`], 'no fetch-2, no play-1');
+        assert.strictEqual(fakeSources.length - playedBefore, 1, 'only chunk 0 played');
+      });
+      stopSpeaking();
+    } finally {
+      if (prevFetch === undefined) delete g.fetch; else g.fetch = prevFetch;
+      if (prevWindow === undefined) delete g.window; else g.window = prevWindow;
+    }
+  }
 
   console.log(`\nlive-call: ${String(checks - failures.length)}/${String(checks)} checks passed`);
   if (failures.length > 0) {

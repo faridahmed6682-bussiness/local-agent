@@ -246,9 +246,13 @@ check('R1 voice L6: VoiceInput has an unmount cleanup stopping the mic', () => {
 });
 
 // --- R1 voice L7: long replies are spoken in chunks ---
+// (R2 voice N4 reshaped the loop: an index loop + fetchChunk closure so
+// the next chunk prefetches while the current one plays — the chunk
+// iteration + first-chunk memory record are unchanged.)
 check('R1 voice L7: TTS player splits long replies into chunks', () => {
   assertPresent(TTS_PLAYER, 'export function splitSpeechChunks', 'splitSpeechChunks exists');
-  assertPresent(TTS_PLAYER, 'for (const [chunkIndex, chunk] of chunks.entries())', 'speakReply iterates chunks');
+  assertPresent(TTS_PLAYER, 'for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1)', 'speakReply iterates chunks');
+  assertPresent(TTS_PLAYER, 'const fetchP = nextFetch ?? fetchChunk(chunkIndex);', 'speakReply fetches each chunk in order');
   assertPresent(TTS_PLAYER, 'recordText: spoken', 'first chunk carries the full reply for the memory record');
   assertAbsent(TTS_PLAYER, '.slice(0, 4000);', 'silent 4000-char truncation must be gone');
 });

@@ -96,6 +96,17 @@ into the open chat, not the shared default conversation).
 - ৪ জনের বেশি একসাথে কল করলে "too many live calls — close one and retry"
   বার্তা (pool-full) — এটা sandbox-এ fake server দিয়ে টেস্ট করা (`test-voice-live.ts` §7),
   ফোনে একসাথে ৪টি কল খুলে যাচাই করা যায়।
+- R2 N4 — লম্বা উত্তরের chunk-এর মাঝে dead air: sandbox-এ stubbed fetch/audio দিয়ে
+  প্রমাণিত যে পরের chunk আগেরটা বাজার সময়েই fetch হয় (`test-live-call.ts` §14),
+  কিন্তু আসল কলে gap আসলেই গেছে কি না, লম্বা উত্তর শুনে যাচাই করতে হবে।
+- R2 N2 — মাঝপথে নেটওয়ার্ক ছিঁড়ে গেলে: sandbox-এ প্রমাণিত যে শেষ interim লেখাটা
+  final turn হিসেবে চ্যাটে বসে (`test-live-call.ts` §13), কিন্তু আসল নেটওয়ার্ক
+  drop-এর সময় সেটা ঠিকমতো কাজ করে কি না ফোনে যাচাই করতে হবে।
+- R2 N6 — ইংরেজিতে push-to-talk: Whisper এখন auto-detect করে (আগে 'bn' জোর করে
+  দেওয়া হতো), কিন্তু আসল ইংরেজি কথা ফোনে বলে যাচাই করতে হবে।
+- R2 N7 — TTS quota খরচ: লম্বা উত্তরের প্রতি ৫০০০ অক্ষরের chunk-এ একটা করে TTS
+  ইউনিট খরচ হয় (প্রতি key-তে দিনে ১০টা); key শেষ হলে পরের key-তে failover হয়,
+  তাই ফোনে শুধু খরচের হারটাই দেখা যাবে — sandbox-এ এটা যাচাই করা যায় না।
 
 ## English note for the coordinator
 

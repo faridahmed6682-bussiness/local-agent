@@ -85,9 +85,14 @@ export function sanitizeForSpeech(text: string): string {
 }
 
 /** R1 voice L7: one spoken chunk — the server caps a single TTS request
- * at 5000 chars, so a chunk must stay below that; 4000 keeps the old
- * single-request behaviour for short replies. */
-export const TTS_SPEAK_CHUNK_CHARS = 4000;
+ * at 5000 chars (MAX_TTS_CHARS in server/agent/voiceTts.ts), so a chunk
+ * must stay at or below that. R2 voice N7: the chunk IS the full cap —
+ * every chunk is one /api/voice/speak request, i.e. one TTS quota unit
+ * against the 10 RPD per-key limit, so a smaller chunk would burn the
+ * daily budget faster for no benefit (a 9000-char reply costs 2 units
+ * at 5000, 3 at the old 4000). Pinned equal to MAX_TTS_CHARS by
+ * test-r2-voice-fixes.ts — never raise it past the server cap. */
+export const TTS_SPEAK_CHUNK_CHARS = 5000;
 
 /** Split speakable text into <= maxChars chunks, preferring a sentence
  * boundary (Bengali danda included), then a word boundary, inside the
@@ -162,9 +167,20 @@ export function stopSpeaking(): void {
  * is stopped); rejects on fetch/HTTP/decode failure. Starting a new
  * speak stops the previous one. The completion settles exactly once —
  * stop() also fires onended, so a guard owns the settle.
- * R1 voice L7: a long reply is spoken in <= 4000-char chunks, in order,
+ * R1 voice L7: a long reply is spoken in <= 5000-char chunks, in order,
  * instead of being cut mid-sentence — each chunk is its own
  * /api/voice/speak request, so the server's 5000-char cap never clips.
+ * R2 voice N7 (quota cost, stated honestly): each chunk costs ONE TTS
+ * quota unit — both TTS models are 10 RPD per key on the user's AI
+ * Studio table — so a long reply costs ceil(chars / 5000) units, and
+ * the pool fails over to the next key when one is exhausted; the user
+ * only hears a failure when the whole pooled key list is spent.
+ * R2 voice N4: the next chunk is fetched WHILE the current one plays
+ * (one-chunk lookahead), so there is no dead air at chunk boundaries —
+ * the old serial fetch-then-play loop stalled a full TTS round-trip
+ * (typically 1–3 s, up to 30 s on failover) between chunks. The
+ * lookahead is exactly one chunk, not all of them: if the user stops
+ * mid-reply, at most one unplayed chunk's quota is already spent.
  */
 export async function speakReply(text: string, opts: SpeakOptions = {}): Promise<void> {
   const spoken = sanitizeForSpeech(text);
@@ -178,39 +194,60 @@ export async function speakReply(text: string, opts: SpeakOptions = {}): Promise
   const seq = speakSeq;
   let source: AudioBufferSourceNode | null = null;
   setSpeaking(true);
+  // R2 voice N4: fetch one chunk — a closure so the loop can start the
+  // NEXT chunk's fetch while the current one plays (one-chunk
+  // lookahead), instead of the old serial fetch-then-play that left a
+  // full TTS round-trip of dead air at every chunk boundary.
+  const fetchChunk = async (chunkIndex: number): Promise<{ audioBase64: string; sampleRate: number }> => {
+    const chunk = chunks[chunkIndex] ?? '';
+    const res = await fetch('/api/voice/speak', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text: chunk,
+        ...(opts.voice ? { voice: opts.voice } : {}),
+        // R1 voice L7: the memory record goes on the FIRST chunk only
+        // — once per reply, never once per chunk. recordText carries
+        // the FULL reply for that record, so a chunked reply is
+        // recorded whole (handleVoiceSpeak prefers it over the chunk).
+        ...(chunkIndex === 0 && opts.conversationId ? { conversationId: opts.conversationId } : {}),
+        ...(chunkIndex === 0 && opts.userText ? { userText: opts.userText } : {}),
+        ...(chunkIndex === 0 && chunks.length > 1 ? { recordText: spoken } : {}),
+      }),
+      // Audit A20 M76: stopSpeaking's abort + the 30 s overall timeout —
+      // whichever fires first ends the fetch.
+      signal: AbortSignal.any([abort.signal, AbortSignal.timeout(TTS_FETCH_TIMEOUT_MS)]),
+    });
+    const data: unknown = await res.json().catch(() => null);
+    if (!res.ok) {
+      const message = (isRecord(data) ? asString(data.error) : undefined) || 'Voice reply failed.';
+      throw new Error(message);
+    }
+    const audioBase64 = isRecord(data) ? asString(data.audio) : undefined;
+    const sampleRate =
+      isRecord(data) && typeof data.sampleRateHz === 'number' && data.sampleRateHz > 0
+        ? data.sampleRateHz
+        : 24000;
+    if (!audioBase64) throw new Error('Voice reply contained no audio.');
+    return { audioBase64, sampleRate };
+  };
   try {
-    for (const [chunkIndex, chunk] of chunks.entries()) {
+    // The fetch for chunk N+1 already in flight (null before chunk 0).
+    let nextFetch: Promise<{ audioBase64: string; sampleRate: number }> | null = null;
+    for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
       // Stopped while speaking an earlier chunk — do not start the next.
       if (speakSeq !== seq) return;
-      const res = await fetch('/api/voice/speak', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          text: chunk,
-          ...(opts.voice ? { voice: opts.voice } : {}),
-          // R1 voice L7: the memory record goes on the FIRST chunk only
-          // — once per reply, never once per chunk. recordText carries
-          // the FULL reply for that record, so a chunked reply is
-          // recorded whole (handleVoiceSpeak prefers it over the chunk).
-          ...(chunkIndex === 0 && opts.conversationId ? { conversationId: opts.conversationId } : {}),
-          ...(chunkIndex === 0 && opts.userText ? { userText: opts.userText } : {}),
-          ...(chunkIndex === 0 && chunks.length > 1 ? { recordText: spoken } : {}),
-        }),
-        // Audit A20 M76: stopSpeaking's abort + the 30 s overall timeout —
-        // whichever fires first ends the fetch.
-        signal: AbortSignal.any([abort.signal, AbortSignal.timeout(TTS_FETCH_TIMEOUT_MS)]),
-      });
-      const data: unknown = await res.json().catch(() => null);
-      if (!res.ok) {
-        const message = (isRecord(data) ? asString(data.error) : undefined) || 'Voice reply failed.';
-        throw new Error(message);
+      const fetchP = nextFetch ?? fetchChunk(chunkIndex);
+      nextFetch = null;
+      if (chunkIndex + 1 < chunks.length) {
+        nextFetch = fetchChunk(chunkIndex + 1);
+        // Swallow the prefetch's rejection HERE so it never surfaces
+        // as an unhandled rejection — the loop awaits the same promise
+        // below and throws there, after the current chunk has played,
+        // exactly like the old serial loop did.
+        void nextFetch.catch(() => undefined);
       }
-      const audioBase64 = isRecord(data) ? asString(data.audio) : undefined;
-      const sampleRate =
-        isRecord(data) && typeof data.sampleRateHz === 'number' && data.sampleRateHz > 0
-          ? data.sampleRateHz
-          : 24000;
-      if (!audioBase64) throw new Error('Voice reply contained no audio.');
+      const { audioBase64, sampleRate } = await fetchP;
       // Stopped while fetching (stopSpeaking bumps the generation) — do
       // not start playback. The generation counter is the live check: the
       // AbortSignal's `aborted` flag is narrowed to false by control flow

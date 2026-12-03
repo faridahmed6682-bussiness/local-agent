@@ -17,7 +17,6 @@
 //   browser -> server (JSON):
 //     { type: 'config', conversationId?: string }   // first message, optional
 //     { type: 'audio', data: '<base64 PCM16 mono 16 kHz>' }
-//     { type: 'text', text: string }                // typed fallback input
 //     { type: 'mute', muted: boolean }             // R1 voice M1: server
 //       drops audio frames while muted; the client re-sends it on
 //       re-connect while still muted
@@ -55,9 +54,11 @@
 // by construction.
 //
 // Auth: WS cannot set an Authorization header, so the upgrade is accepted on
-// the paired `nexus_auth` cookie (same credential as /api/*) or a one-time
-// `?token=` query param, checked with checkServerAuthToken. The token is
-// never logged (req.url is never logged on this path).
+// the paired `nexus_auth` cookie (same credential as /api/*) or — only as a
+// retry after the server closes a no-auth upgrade with close code 4401
+// (R2 voice N3) — a `?token=` query param, checked with
+// checkServerAuthToken. The token is never logged (req.url is never logged
+// on this path).
 //
 // Failover: keys come from the modelChain pool (env + dashboard + secrets
 // pool — the same list the chat chain uses) via readGeminiKeysFromStores,
@@ -227,6 +228,16 @@ export const VOICE_LIVE_LEASE_HEARTBEAT_MS = 5 * 60 * 1000;
  * the socket closes with this code so the client can tell a full pool
  * from a sleeping server and fail fast instead of wake-retrying. */
 export const VOICE_LIVE_POOL_FULL_CLOSE_CODE = 1013;
+
+/** R2 voice N3: close code sent when the WS upgrade carries no usable
+ * auth (no paired cookie, no valid `?token=`). A browser WebSocket
+ * cannot see an HTTP status, so — like the pool-full path above — the
+ * upgrade is ACCEPTED and the socket closes at once with this code, so
+ * the client can tell "unauthenticated" from a sleeping server and
+ * retry ONCE with the stored token instead of burning wake-retries.
+ * Must match LIVE_UNAUTHENTICATED_CLOSE_CODE in src/lib/liveCall.ts
+ * (pinned by test-r2-voice-fixes.ts). */
+export const VOICE_LIVE_UNAUTHENTICATED_CLOSE_CODE = 4401;
 
 /** Dedupe key for one final transcript line (audit A20 M77): the session
  * id + the speaking side + a hash of the text. R1 voice H1: a per-session
@@ -528,18 +539,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 // ---------------------------------------------------------------------------
-// Auth for the WS upgrade: paired cookie first, else one-time ?token=.
-// Browsers cannot set an Authorization header on a WebSocket handshake.
-// req.url is NEVER logged — it may contain the token.
+// Auth for the WS upgrade: paired cookie first, else `?token=` — but ONLY
+// as a retry after a 4401 close (R2 voice N3). Browsers cannot set an
+// Authorization header on a WebSocket handshake. req.url is NEVER
+// logged — it may contain the token.
 //
-// R1 L6 (ACCEPTED RISK — documented, not rebuilt): the ?token= fallback
-// puts the install-wide server token in the URL. The cookie path is
-// primary and is what browsers use; the query path exists only for
-// non-browser WS clients that cannot send the cookie. A ?token= URL
-// must NEVER be shared, pasted into chat/logs/tickets, bookmarked, or
-// recorded by a proxy/CDN in front of the site — anyone holding it
-// bypasses the server lock until SERVER_AUTH_TOKEN is rotated. The
-// one-time upgrade-ticket alternative was considered and deliberately
+// R1 L6 (ACCEPTED RISK — documented, not rebuilt), CORRECTED in R2 (N3):
+// the ?token= fallback puts the install-wide server token in the URL. The
+// cookie path is primary and is what browsers use; the query path exists
+// only for non-browser WS clients that cannot send the cookie, AND for a
+// browser whose cookie is absent — the client first connects WITHOUT the
+// token, and only appends ?token= after the server closes that upgrade
+// with code 4401 (unauthenticated). A paired browser with a valid cookie
+// therefore NEVER sends ?token=. (The R1 record claimed the query path
+// was fallback-only, but the shipped client sent ?token= on EVERY
+// connect — R2 N3 makes the record true.)
+// A ?token= URL must NEVER be shared, pasted into chat/logs/tickets,
+// bookmarked, or recorded by a proxy/CDN in front of the site — anyone
+// holding it bypasses the server lock until SERVER_AUTH_TOKEN is rotated.
+// The one-time upgrade-ticket alternative was considered and deliberately
 // NOT built (carried as accepted risk): the exposure requires the URL
 // itself to leak, and the cookie already covers every browser client.
 // This auth is also reused by the screencast proxy
@@ -1008,18 +1026,6 @@ export class VoiceLiveSession {
         }
         break;
       }
-      case 'text': {
-        if (this.state !== 'live' || !this.liveHandle) break;
-        if (typeof msg.text !== 'string' || !msg.text.trim()) break;
-        try {
-          this.liveHandle.sendClientContent({
-            turns: [{ role: 'user', parts: [{ text: msg.text.trim().slice(0, 4000) }] }],
-          });
-        } catch {
-          /* surfaces via Live callbacks */
-        }
-        break;
-      }
       case 'mute': {
         // R1 voice M1: the client sends this on toggle AND on
         // re-connect while still muted — the flag gates the audio case
@@ -1032,6 +1038,13 @@ export class VoiceLiveSession {
         break;
       }
       default:
+        // R2 voice N5: there is deliberately NO { type: 'text' } case
+        // here — no client sends it (LiveClientMessage has no text
+        // variant), and a typed message sent this way would reach the
+        // model without ever landing in pendingUser/userLines, so the
+        // server record would miss it. If a typed-during-call path is
+        // ever wanted, it needs a client sendText + a pendingUser
+        // append together — do not re-add the bare case.
         break;
     }
   }
@@ -1205,7 +1218,20 @@ export function attachVoiceLive(
     }
     if (pathname !== VOICE_LIVE_PATH) return; // not ours — Vite HMR etc.
     if (!checkVoiceLiveAuth(req)) {
-      rejectUpgrade(socket, 401, 'Unauthorized', 'Server lock: pair this browser first.');
+      // R2 voice N3: a bare HTTP 401 is indistinguishable from a sleeping
+      // server to a browser WebSocket (no status is exposed), so — like
+      // the pool-full path below — the upgrade is ACCEPTED and the socket
+      // closes at once with 4401 (unauthenticated). The client retries
+      // ONCE with the stored ?token= on that code, and only on that
+      // code; a paired browser with a valid cookie never sends the
+      // token at all. Nothing is created for the rejected upgrade.
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        try {
+          ws.close(VOICE_LIVE_UNAUTHENTICATED_CLOSE_CODE, 'unauthenticated');
+        } catch {
+          /* already closed */
+        }
+      });
       return;
     }
     // R2 L-4: a revoked pairing may not open new voice sessions (the

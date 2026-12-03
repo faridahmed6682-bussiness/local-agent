@@ -1238,6 +1238,11 @@ export default function App() {
     // cleared chat. stopCurrentTurn aborts the stream and cancels the
     // job; the poll clears runningJob only once the server confirms it.
     if (isLoading || runningJobRef.current) stopCurrentTurn();
+    // R2 voice N1: a live call records into the OLD chat server-side
+    // while appendVoiceTurn's fresh closure reads the NEW session —
+    // end the call first (same pattern as handleSend's Send-as-Stop),
+    // so no turn can land in the wrong chat.
+    if (liveCallActive) liveCallControlRef.current?.end();
     setActionLog(null);
     setCurrentSessionId(null);
     setCurrentSessionTitle('New Canvas');
@@ -1275,6 +1280,12 @@ export default function App() {
     if (id !== currentSessionId) {
       await refreshRunningJob();
       if (isLoading || runningJobRef.current) stopCurrentTurn();
+      // R2 voice N1: same split-brain as New Chat — a live call records
+      // into the OLD chat server-side while appendVoiceTurn's fresh
+      // closure reads the NEW session. End the call first (same pattern
+      // as handleSend's Send-as-Stop) so no turn can land in the wrong
+      // chat.
+      if (liveCallActive) liveCallControlRef.current?.end();
     }
     try {
       const session = await getSession(id);
@@ -1405,10 +1416,14 @@ export default function App() {
       currentSessionId={currentSessionId}
       onSelectSession={(sid) => { void handleSelectSession(sid); setDashboardOpen(false); }}
       onSelectProject={(sid) => {
+        // R2 voice N1: opening a project switches the session too — end
+        // a live call first, exactly like handleSelectSession does.
+        if (liveCallActive) liveCallControlRef.current?.end();
         setCurrentSessionId(sid);
         setPreviewUrl(`${window.location.origin}/projects/${sid}/index.html?t=${String(Date.now())}`);
         setShowCodePreview(true);
       }}
+      sessionSwitchDisabled={liveCallActive}
     />
   );
 
@@ -1516,6 +1531,7 @@ export default function App() {
           onTogglePreview={() => { setShowCodePreview(!showCodePreview); }}
           onOpenAgent={() => { setShowAgentPanel(true); }}
           activeKeysCount={activeKeysCount}
+          sessionSwitchDisabled={liveCallActive}
         />
 
         <ToolsModal 
@@ -2545,6 +2561,7 @@ export default function App() {
         onTogglePreview={() => { setShowCodePreview(!showCodePreview); }}
         onOpenAgent={() => { setShowAgentPanel(true); }}
         activeKeysCount={activeKeysCount}
+        sessionSwitchDisabled={liveCallActive}
       />
 
       <ToolsModal 

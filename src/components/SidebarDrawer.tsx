@@ -44,6 +44,11 @@ interface SidebarDrawerProps {
   onTogglePreview: () => void;
   onOpenAgent?: () => void;
   activeKeysCount: number;
+  /** R2 voice N1: while a live call runs, switching chats would split
+      the record (server keeps recording into the old chat, the UI mirror
+      lands in the new one) — the session-switch controls are disabled
+      until the call ends. App passes liveCallActive. */
+  sessionSwitchDisabled?: boolean;
 }
 
 export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
@@ -60,6 +65,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
   onOpenLogs,
   onOpenAgent,
   activeKeysCount,
+  sessionSwitchDisabled,
 }) => {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   // Cloud conversations from the app (via Firestore) — merged with the
@@ -271,7 +277,9 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
               onNewChat();
               onClose();
             }}
-            className="w-full py-2.5 px-3.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-semibold text-xs flex items-center justify-center gap-2 transition-all shadow-lg shadow-indigo-600/20 cursor-pointer"
+            disabled={sessionSwitchDisabled}
+            title={sessionSwitchDisabled ? 'End the live call to start a new chat' : undefined}
+            className="w-full py-2.5 px-3.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl font-semibold text-xs flex items-center justify-center gap-2 transition-all shadow-lg shadow-indigo-600/20 cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             <span>New Chat Canvas</span>
@@ -303,12 +311,15 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
                 <div
                   key={row.id}
                   onClick={() => {
-                    if (isCloudOnly) return;
+                    if (isCloudOnly || sessionSwitchDisabled) return;
                     onSelectSession(row.id);
                     onClose();
                   }}
+                  title={sessionSwitchDisabled ? 'End the live call to switch chats' : undefined}
                   className={`group flex items-center justify-between p-2.5 rounded-xl transition-all ${
-                    isCloudOnly
+                    sessionSwitchDisabled
+                      ? 'opacity-50 cursor-not-allowed'
+                      : isCloudOnly
                       ? 'text-slate-300 hover:bg-slate-800/80 hover:text-white cursor-default'
                       : isSelected
                         ? 'bg-indigo-600/20 text-indigo-300 border border-indigo-500/30 cursor-pointer'
@@ -334,9 +345,9 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
                   {isCloudOnly ? (
                     <button
                       onClick={(e) => { void handleContinueCloud(e, row.id); }}
-                      disabled={continuingId === row.id}
+                      disabled={continuingId === row.id || sessionSwitchDisabled}
                       className="flex-shrink-0 px-2 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-[11px] font-semibold transition-colors cursor-pointer"
-                      title="অ্যাপের এই কথোপকথনটি এখানে চালিয়ে যান"
+                      title={sessionSwitchDisabled ? 'End the live call to switch chats' : 'অ্যাপের এই কথোপকথনটি এখানে চালিয়ে যান'}
                     >
                       {continuingId === row.id ? 'খোলা হচ্ছে…' : 'চালিয়ে যান'}
                     </button>
@@ -348,8 +359,9 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
                     }`}>
                       <button
                         onClick={(e) => { void handleCloneSession(e, row.id); }}
-                        className="p-1 text-slate-500 hover:text-indigo-400 rounded transition-opacity"
-                        title="Clone / remix this project"
+                        disabled={sessionSwitchDisabled}
+                        className="p-1 text-slate-500 hover:text-indigo-400 disabled:opacity-50 rounded transition-opacity"
+                        title={sessionSwitchDisabled ? 'End the live call to switch chats' : 'Clone / remix this project'}
                       >
                         <Copy className="w-3.5 h-3.5" />
                       </button>
