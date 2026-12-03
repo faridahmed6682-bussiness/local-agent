@@ -38,7 +38,26 @@
 //       // and the socket then closes with code 1013 — the client fails
 //       // fast on it instead of burning wake-retries (audit A20 M78).
 //     { type: 'ended', reason }
+//     { type: 'live_browser', sessionId, url?, createdOnSecondary? }
+//       // a voice turn opened a live browser tab — the client opens it
+//       // exactly like a typed turn's `live_browser` SSE event.
+//     { type: 'preview_ready', url, html?, sessionId? }
+//       // a voice turn built a preview — the client opens it exactly
+//       // like a typed turn's `preview_ready` SSE event.
 //   No message in either direction ever carries an API key or a model name.
+//
+//   EXECUTION (2026-12-03, live-call like Muse AI): a spoken turn is
+//   not only transcribed — when the user's turn completes, the server
+//   hands the final text to the injected `executeTurn` (VoiceTurnExecutor,
+//   implemented by voiceTaskBridge.ts). It classifies the turn with the
+//   same intent routing as a typed message and runs task turns through
+//   the exact typed-message path (handleOrchestratedChat), so a spoken
+//   "build me a website" starts a build and a spoken "open the browser
+//   and do X" drives the browser. The result is injected back into the
+//   Live session as client content, so the model SPEAKS it, and its
+//   transcription lands in chat like any other model reply. Casual
+//   turns are never executed — the Live model already answered those by
+//   voice, and executing them as well would speak the answer twice.
 //
 // Recording ownership (audit A20 M77 — decided BEFORE the C3 protocol
 // fix, revised for user bar #7): the SERVER owns the durable
@@ -121,6 +140,55 @@ import { recordChatTurn } from './perChatMemory.ts';
 import { ensureSessionAccess, ownerKeyForPairing } from './sessionOwnership.ts';
 import { isPairingRevoked, isOwnerPairing } from './pairingRegistry.ts';
 import { resolvePairingId } from '../auth.ts';
+import type { HistoryTurn } from './intentGate.ts';
+
+/** One progress event from an executed voice turn (a parsed SSE event
+ * from the orchestrated chat — `live_browser`, `preview_ready`,
+ * `action`, ...). Forwarded to the browser so a voice turn's work is
+ * visible exactly like a typed turn's. */
+export interface VoiceTurnEvent {
+  type: string;
+  [key: string]: unknown;
+}
+
+/** A spoken turn handed to the executor (see VoiceTurnExecutor). */
+export interface VoiceTurnRequest {
+  /** Final transcript of the user's spoken turn. */
+  text: string;
+  /** The conversation the turn records into (the call's conversation). */
+  conversationId: string;
+  /** Owner key of the caller ('legacy' or the pairing id). */
+  ownerKey: string;
+  /** Recent turns of this call, for the mid-task confirmation check. */
+  history?: HistoryTurn[];
+  /** True once any earlier turn of this call executed a task. */
+  calledAnyTool?: boolean;
+  /** Progress events from the turn, as they arrive. */
+  onEvent?: (event: VoiceTurnEvent) => void;
+}
+
+export interface VoiceTurnOutcome {
+  /** False for casual turns — the Live model already answered by voice,
+   * so there is nothing to speak back and nothing was executed. */
+  handled: boolean;
+  /** Final assistant text of the executed turn (spoken back by the
+   * caller). Empty when the turn errored — see `error`. */
+  text?: string;
+  /** Preview URL, when the turn built one. */
+  previewUrl?: string;
+  /** The turn's failure, in plain words, when it did not complete. */
+  error?: string;
+}
+
+/**
+ * A spoken turn's executor: decide casual vs task with the same intent
+ * routing as a typed message, and run task turns through the exact
+ * typed-message execution path. Implemented by
+ * server/agent/voiceTaskBridge.ts (createVoiceTurnExecutor) and wired
+ * in server.ts; tests inject a fake. The session owns the interface so
+ * this file imports nothing new at runtime (no import cycle).
+ */
+export type VoiceTurnExecutor = (req: VoiceTurnRequest) => Promise<VoiceTurnOutcome>;
 
 export const VOICE_LIVE_PATH = '/api/voice/live';
 /** Free Live models only, in try order (design doc). No paid model anywhere.
@@ -303,7 +371,18 @@ const MAX_AUDIO_CHUNK_BYTES = 64000;
 const VOICE_LIVE_SYSTEM_INSTRUCTION =
   'You are the voice interface of this website-builder agent. ' +
   'The user speaks Bengali (Bangla) — reply in Bengali unless they speak English. ' +
-  'Keep replies short and spoken-friendly: one or two sentences at a time.';
+  'Keep replies short and spoken-friendly: one or two sentences at a time. ' +
+  // Live-call execution (2026-12-03): the user complained the agent said
+  // it "cannot go to the browser" — that refusal is never correct. When
+  // the user asks you to DO something (build or change a website, open
+  // the browser, search, or any other task), never say you cannot do it
+  // and never do it yourself: say one short acknowledgement in Bengali
+  // (for example "করছি…") and wait. The server executes the task and
+  // will send you the result to speak to the user.
+  'When the user asks you to DO something — build or change a website, ' +
+  'open the browser, search, or any other task — never say you cannot do ' +
+  'it. Say one short acknowledgement in Bengali (for example "করছি…") and ' +
+  'wait: the server executes the task and will send you the result to speak.';
 
 // ---------------------------------------------------------------------------
 // Inbound Live message (structural subset — the real SDK message is mapped
@@ -502,6 +581,11 @@ export interface VoiceLiveOptions {
   keyStore?: LiveKeyStore;
   connectLive?: LiveConnectFn;
   recorder?: LiveRecorder;
+  /** Live-call execution (2026-12-03): runs a spoken turn through the
+   * typed-message path (voiceTaskBridge.ts). Unset = transcript only,
+   * the pre-2026-12-03 behaviour — tests that do not inject it keep
+   * exactly the old behaviour. */
+  executeTurn?: VoiceTurnExecutor;
 }
 
 interface ResolvedDeps {
@@ -514,6 +598,7 @@ interface ResolvedDeps {
   keyStore: LiveKeyStore;
   connectLive: LiveConnectFn;
   recorder: LiveRecorder;
+  executeTurn?: VoiceTurnExecutor;
 }
 
 function resolveDeps(options: VoiceLiveOptions): ResolvedDeps {
@@ -527,6 +612,7 @@ function resolveDeps(options: VoiceLiveOptions): ResolvedDeps {
     keyStore: options.keyStore ?? defaultLiveKeyStore,
     connectLive: options.connectLive ?? defaultLiveConnect,
     recorder: options.recorder ?? defaultLiveRecorder,
+    ...(options.executeTurn ? { executeTurn: options.executeTurn } : {}),
   };
 }
 
@@ -630,6 +716,28 @@ export class VoiceLiveSession {
    * gates its mic frames, but a muted client that reconnects must not
    * stream until it re-sends its mute state). */
   private muted = false;
+  /** Live-call execution (2026-12-03): spoken turns run one at a time,
+   * in order — a second task waits behind a running build instead of
+   * starting a parallel agent loop in the same session. */
+  private turnQueue: Promise<void> = Promise.resolve();
+  /** Fragments of the user's current turn, flushed across barge-in
+   * boundaries (interrupted flushes the fragment spoken so far; the
+   * turn completes at turnComplete). Joined into the one task text. */
+  private currentUserTurnParts: string[] = [];
+  /** User lines the orchestrator already saved (one save per executed
+   * turn) — the close-time transcript save skips them, so the server
+   * record never holds the same user turn twice. */
+  private executedUserTexts = new Set<string>();
+  /** Assistant lines that are the spoken delivery of an executed
+   * turn's result — the orchestrator already saved the full result, so
+   * the close-time save skips the paraphrase. */
+  private deliveredAssistantLines = new Set<string>();
+  /** Set when a task result is injected into the Live session: the
+   * model's next final assistant turn is its delivery, not a new reply. */
+  private expectingDelivery = false;
+  /** Last `action` status forwarded to the browser — consecutive
+   * duplicates are dropped so the call bar does not flicker. */
+  private lastActionStatus = '';
 
   constructor(socket: WebSocket, options: VoiceLiveOptions = {}, conversationId?: string, ownerKey?: string) {
     this.socket = socket;
@@ -968,12 +1076,14 @@ export class VoiceLiveSession {
     }
     if (sc.interrupted) {
       // Barge-in: the client must stop playback; keep the partial turn.
-      this.flushTurn();
+      // No execution here: the user's sentence is not finished — its
+      // fragment joins the turn's parts and executes at turnComplete.
+      this.flushTurn(false);
       this.setSpeaking(false);
       this.sendToBrowser({ type: 'interrupted' });
     }
     if (sc.turnComplete) {
-      this.flushTurn();
+      this.flushTurn(true);
       this.setSpeaking(false);
       this.sendToBrowser({ type: 'turn-complete' });
     }
@@ -1013,8 +1123,18 @@ export class VoiceLiveSession {
   }
 
   /** Move the current turn's transcripts into the session transcript and
-   * forward them to the browser as final transcript messages. */
-  private flushTurn(): void {
+   * forward them to the browser as final transcript messages.
+   *
+   * Live-call execution (2026-12-03): `scheduleTask` is true only at
+   * turnComplete — the user's sentence is finished. The flushed user
+   * fragments (this turn's parts, including any barge-in fragment) are
+   * joined into the one task text and handed to `executeTurn` on the
+   * serial turn queue; a barge-in flush only banks its fragment.
+   * The assistant side marks a delivery: when a task result was injected
+   * into the Live session, the model's next final turn is the spoken
+   * delivery of that result, and the close-time save skips it (the
+   * orchestrator already saved the full result). */
+  private flushTurn(scheduleTask = false): void {
     const user = truncateTranscriptLine(this.pendingUser.trim());
     const assistant = truncateTranscriptLine(this.pendingAssistant.trim());
     this.pendingUser = '';
@@ -1030,6 +1150,7 @@ export class VoiceLiveSession {
       // identical utterance is a new turn, not a replay).
       this.turnSeq += 1;
       this.sendToBrowser({ type: 'transcript', role: 'user', text: user, final: true, turnId: voiceTurnId(this.id, 'user', user, this.turnSeq) });
+      this.currentUserTurnParts.push(user);
     }
     if (assistant) {
       this.assistantLines.push(assistant);
@@ -1038,6 +1159,131 @@ export class VoiceLiveSession {
       }
       this.turnSeq += 1;
       this.sendToBrowser({ type: 'transcript', role: 'model', text: assistant, final: true, turnId: voiceTurnId(this.id, 'model', assistant, this.turnSeq) });
+      if (this.expectingDelivery) {
+        this.deliveredAssistantLines.add(assistant);
+        this.expectingDelivery = false;
+      }
+    }
+    if (scheduleTask && this.currentUserTurnParts.length > 0) {
+      const parts = this.currentUserTurnParts;
+      this.currentUserTurnParts = [];
+      const taskText = parts.join(' ').trim();
+      if (taskText && this.deps.executeTurn && this.state === 'live') {
+        // Fire-and-forget on the serial queue: a long build must never
+        // block the Live message loop, and a second task waits behind it.
+        this.turnQueue = this.turnQueue
+          .then(() => this.runVoiceTurn(taskText, parts))
+          .catch((err: unknown) => {
+            console.error('[voice-live] Voice turn failed:', err);
+          });
+      }
+    }
+  }
+
+  /** History for the intent gate: the call's turns so far, interleaved
+   * per side in order (best available — the transcript keeps one list
+   * per side). Capped to the last 12 turns; only the mid-task
+   * confirmation check reads it. */
+  private buildHistoryForGate(): HistoryTurn[] {
+    const history: HistoryTurn[] = [];
+    const n = Math.max(this.userLines.length, this.assistantLines.length);
+    for (let i = 0; i < n; i += 1) {
+      if (i < this.userLines.length) {
+        history.push({ role: 'user', parts: [{ text: this.userLines[i] }] });
+      }
+      if (i < this.assistantLines.length) {
+        history.push({ role: 'model', parts: [{ text: this.assistantLines[i] }] });
+      }
+    }
+    return history.slice(-12);
+  }
+
+  /** Forward one progress event from an executed turn to the browser, so
+   * a voice turn's work is visible exactly like a typed turn's: the
+   * browser tab opens, the preview appears, and the call bar shows what
+   * the agent is doing. Text/done/usage events are the turn's result —
+   * they are spoken back, not forwarded as status. */
+  private forwardTurnEvent(ev: VoiceTurnEvent): void {
+    if (this.isClosed()) return;
+    if (ev.type === 'live_browser' && typeof ev.sessionId === 'string' && ev.sessionId) {
+      this.sendToBrowser({
+        type: 'live_browser',
+        sessionId: ev.sessionId,
+        ...(typeof ev.url === 'string' && ev.url ? { url: ev.url } : {}),
+        ...(ev.createdOnSecondary === true ? { createdOnSecondary: true } : {}),
+      });
+      return;
+    }
+    if (ev.type === 'preview_ready' && typeof ev.url === 'string' && ev.url) {
+      this.sendToBrowser({
+        type: 'preview_ready',
+        url: ev.url,
+        ...(typeof ev.html === 'string' && ev.html ? { html: ev.html } : {}),
+        ...(typeof ev.sessionId === 'string' && ev.sessionId ? { sessionId: ev.sessionId } : {}),
+      });
+      return;
+    }
+    if (ev.type === 'action' && typeof ev.action === 'string' && ev.action) {
+      const message = ev.action.slice(0, 120);
+      if (message && message !== this.lastActionStatus) {
+        this.lastActionStatus = message;
+        this.sendToBrowser({ type: 'status', message });
+      }
+    }
+  }
+
+  /** Execute one spoken turn and speak the result back.
+   *
+   * `parts` are the flushed user fragments of this turn — each one is
+   * marked executed when the turn runs, so the close-time transcript
+   * save skips them (the orchestrator already saved the turn). Casual
+   * turns return handled:false and nothing is spoken back: the Live
+   * model already answered those by voice.
+   *
+   * The result is injected into the Live session as client content, so
+   * the model SPEAKS it and its transcription lands in chat like any
+   * other model reply — no second transcript message is sent, so the
+   * chat never shows the result twice. If the call already ended, the
+   * injection is skipped: the result is still in chat history from the
+   * orchestrator's own save. */
+  private async runVoiceTurn(taskText: string, parts: string[]): Promise<void> {
+    const execute = this.deps.executeTurn;
+    if (!execute) return;
+    let outcome: VoiceTurnOutcome;
+    try {
+      outcome = await execute({
+        text: taskText,
+        conversationId: this.conversationId,
+        ownerKey: this.ownerKey,
+        history: this.buildHistoryForGate(),
+        calledAnyTool: this.executedUserTexts.size > 0,
+        onEvent: (ev) => {
+          this.forwardTurnEvent(ev);
+        },
+      });
+    } catch (err: unknown) {
+      console.error('[voice-live] Voice turn execution failed:', err);
+      outcome = { handled: true, error: 'কাজটি করতে গিয়ে সমস্যা হয়েছে।' };
+    }
+    if (!outcome.handled) return;
+    for (const part of parts) this.executedUserTexts.add(part);
+    if (this.isClosed() || !this.liveHandle) return;
+    const body = (outcome.error ? outcome.error : outcome.text || '').trim();
+    if (!body) return;
+    // Cap the spoken injection: the full text lives in chat history
+    // (the orchestrator saved the turn); the voice reply stays short.
+    const spoken = body.slice(0, 2000);
+    const prefix = outcome.error
+      ? '[সার্ভারের কাজটি হয়নি — কারণটা এখন ব্যবহারকারীকে মুখে জানাও, সংক্ষেপে, বাংলায়।]\n'
+      : '[সার্ভারের কাজের ফল — এটা এখন ব্যবহারকারীকে মুখে জানাও, সংক্ষেপে, বাংলায়, ১-৩ বাক্যে। নতুন কাজ শুরু করো না, নতুন প্রতিশ্রুতি দিও না।]\n';
+    this.expectingDelivery = true;
+    try {
+      this.liveHandle.sendClientContent({
+        turns: [{ role: 'user', parts: [{ text: `${prefix}${spoken}` }] }],
+        turnComplete: true,
+      });
+    } catch {
+      this.expectingDelivery = false;
     }
   }
 
@@ -1166,8 +1412,13 @@ export class VoiceLiveSession {
       /* already closed */
     }
     await this.releaseLease();
-    const userText = this.userLines.join('\n');
-    const assistantText = this.assistantLines.join('\n');
+    // Live-call execution (2026-12-03): turns the orchestrator already
+    // saved (executed user turns + the spoken delivery of their results)
+    // are skipped here — the server record must never hold the same turn
+    // twice. When every line was executed, both strings are empty and no
+    // second save happens at all; the orchestrator's saves stand.
+    const userText = this.userLines.filter((line) => !this.executedUserTexts.has(line)).join('\n');
+    const assistantText = this.assistantLines.filter((line) => !this.deliveredAssistantLines.has(line)).join('\n');
     if (userText || assistantText) {
       try {
         await this.deps.recorder.saveTurn(this.conversationId, userText, assistantText);

@@ -83,6 +83,7 @@ import { registerPairing, removePairing, revokePairing, listPairings, adoptOwner
 import { attachLiveScreencast, closeLiveScreencastsForOwner, acquireLiveStreamSlot, releaseLiveStreamSlot } from './server/agent/liveScreencastProxy.ts';
 import { flushStoreSave } from './server/agent/nexusStore.ts';
 import { handleVoiceSpeak } from './server/agent/voiceTts.ts';
+import { createVoiceTurnExecutor } from './server/agent/voiceTaskBridge.ts';
 import { fetchAllowlisted, isSsrfRefusal } from './server/agent/ssrfFetch.ts';
 
 /** Re-exported for tests (and for the model path, which used to define
@@ -4993,7 +4994,11 @@ service cloud.firestore {
   // express.static). The server holds the Gemini Live socket; keys never
   // go to the browser. Mounted before listen() so upgrades are accepted
   // from the first connection.
-  attachVoiceLive(httpServer);
+  // Live-call execution (2026-12-03): a spoken turn runs the exact
+  // typed-message path (voiceTaskBridge.ts) — a spoken "build me a
+  // website" builds, a spoken "open the browser and do X" drives the
+  // browser — and the result is spoken back into the call.
+  attachVoiceLive(httpServer, { executeTurn: createVoiceTurnExecutor() });
 
   // Browser parity Phase 1b — live screencast WS proxy: WS
   // /api/browser/live/stream-ws on this same server. The server holds the

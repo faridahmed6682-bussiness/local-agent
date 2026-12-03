@@ -263,6 +263,26 @@ async function main(): Promise<void> {
       { type: 'error', message: 'busy', fallback: 'push-to-talk' },
     );
   });
+  check('parse live_browser + preview_ready (voice-task execution, 2026-12-03)', () => {
+    assert.deepStrictEqual(
+      parseLiveServerMessage({ type: 'live_browser', sessionId: 'tab-1', url: 'https://ai.studio/apps', createdOnSecondary: true }),
+      { type: 'live_browser', sessionId: 'tab-1', url: 'https://ai.studio/apps', createdOnSecondary: true },
+    );
+    assert.deepStrictEqual(
+      parseLiveServerMessage({ type: 'live_browser', sessionId: 'tab-1' }),
+      { type: 'live_browser', sessionId: 'tab-1' },
+    );
+    assert.deepStrictEqual(
+      parseLiveServerMessage({ type: 'preview_ready', url: '/projects/chat-1/index.html', html: '<html/>', sessionId: 'chat-1' }),
+      { type: 'preview_ready', url: '/projects/chat-1/index.html', html: '<html/>', sessionId: 'chat-1' },
+    );
+    assert.deepStrictEqual(
+      parseLiveServerMessage({ type: 'preview_ready', url: '/projects/chat-1/index.html' }),
+      { type: 'preview_ready', url: '/projects/chat-1/index.html' },
+    );
+    assert.strictEqual(parseLiveServerMessage({ type: 'live_browser' }), null);
+    assert.strictEqual(parseLiveServerMessage({ type: 'preview_ready' }), null);
+  });
   check('parse rejects the old client dialect (C3 — one contract)', () => {
     assert.strictEqual(parseLiveServerMessage({ type: 'user_transcript', text: 'x', final: true }), null);
     assert.strictEqual(parseLiveServerMessage({ type: 'assistant_transcript', text: 'x', final: true }), null);
@@ -1207,6 +1227,46 @@ async function main(): Promise<void> {
       assert.strictEqual(fakes[0]?.closed, true);
       assert.deepStrictEqual(cb.errors, [], 'a user-ended connect reports no error');
     });
+  }
+
+  // 16. Live-call execution (2026-12-03): a voice turn's `live_browser`
+  //     and `preview_ready` server messages reach the callbacks, so the
+  //     browser tab opens and the preview appears exactly like a typed
+  //     turn's — the client used to drop unknown server messages.
+  {
+    const fakes: FakeSocket[] = [];
+    const audio = new FakeAudio();
+    const { handlers } = makeCallbacks();
+    const browserTabs: Array<{ sessionId: string; url?: string; createdOnSecondary?: boolean }> = [];
+    const previews: Array<{ url: string; html?: string; sessionId?: string }> = [];
+    const client = new LiveCallClient(
+      {
+        ...handlers,
+        onLiveBrowser: (info) => { browserTabs.push(info); },
+        onPreviewReady: (url, html, sessionId) => { previews.push({ url, html, sessionId }); },
+      },
+      {
+        audio,
+        socketFactory: autoOpenFactory(fakes),
+        origin: 'https://example.onrender.com',
+        conversationId: 'chat-42',
+        sleep: () => Promise.resolve(),
+      },
+    );
+    const started = client.start();
+    await sleep(10);
+    const socket = fakes[0];
+    socket.emitMessage({ type: 'ready' });
+    assert.strictEqual(await started, true);
+    socket.emitMessage({ type: 'live_browser', sessionId: 'tab-1', url: 'https://ai.studio/apps' });
+    socket.emitMessage({ type: 'preview_ready', url: '/projects/chat-42/index.html', html: '<html/>', sessionId: 'chat-42' });
+    check('live_browser opens the tab via onLiveBrowser', () => {
+      assert.deepStrictEqual(browserTabs, [{ sessionId: 'tab-1', url: 'https://ai.studio/apps' }]);
+    });
+    check('preview_ready opens the preview via onPreviewReady', () => {
+      assert.deepStrictEqual(previews, [{ url: '/projects/chat-42/index.html', html: '<html/>', sessionId: 'chat-42' }]);
+    });
+    client.end();
   }
 
   console.log(`\nlive-call: ${String(checks - failures.length)}/${String(checks)} checks passed`);

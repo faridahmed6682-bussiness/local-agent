@@ -311,6 +311,11 @@ interface GoogleAIStudioCoderViewProps {
   onEnsureLiveCallConversationId?: () => string;
   onLiveCallUserTurn?: (text: string, turnId?: string) => void;
   onLiveCallAssistantTurn?: (text: string, turnId?: string) => void;
+  /** Live-call execution (2026-12-03): a voice turn opened a live
+   * browser tab / built a preview — threaded into the VoiceCall so App
+   * handles them exactly like a typed turn's events. */
+  onLiveCallBrowser?: (info: { sessionId: string; url?: string; createdOnSecondary?: boolean }) => void;
+  onLiveCallPreviewReady?: (url: string, html?: string, sessionId?: string) => void;
   liveCallDisabled?: boolean;
   // A background job running under this session (Jobs panel / queue_job).
   // The chat turn's isLoading is false while a job runs, so the Send
@@ -429,6 +434,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   onEnsureLiveCallConversationId,
   onLiveCallUserTurn,
   onLiveCallAssistantTurn,
+  onLiveCallBrowser,
+  onLiveCallPreviewReady,
   liveCallDisabled = false,
 }) => {
   // Busy = a chat turn is streaming OR a background job is running under
@@ -2036,6 +2043,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                         onEnsureConversationId={onEnsureLiveCallConversationId}
                         onUserTurn={(text, turnId) => { onLiveCallUserTurn?.(text, turnId); }}
                         onAssistantTurn={(text, turnId) => { onLiveCallAssistantTurn?.(text, turnId); }}
+                        onLiveBrowser={(info) => { onLiveCallBrowser?.(info); }}
+                        onPreviewReady={(url, html, sessionId) => { onLiveCallPreviewReady?.(url, html, sessionId); }}
                         onActiveChange={(active) => { onLiveCallActiveChange?.(active); }}
                         onRequestPushToTalk={() => { onLiveCallModeChange?.(false); }}
                         controlRef={liveCallControlRef}

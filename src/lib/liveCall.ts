@@ -33,6 +33,10 @@
 //                     { type: 'error', code?, message, fallback?: 'push-to-talk' }
 //                       // code 'pool-full' means the call pool is full:
 //                       // fail fast with the message, never wake-retry.
+//                     { type: 'live_browser', sessionId, url?, createdOnSecondary? }
+//                       // a voice turn opened a live browser tab (2026-12-03)
+//                     { type: 'preview_ready', url, html?, sessionId? }
+//                       // a voice turn built a preview (2026-12-03)
 //
 // Recording ownership (audit A20 M77, revised for user bar #7): the
 // SERVER owns the durable server-side record (saveChatTurn + recordTurn
@@ -120,7 +124,15 @@ export type LiveServerMessage =
   | { type: 'turn-complete' }
   | { type: 'status'; message: string }
   | { type: 'ended'; reason?: string }
-  | { type: 'error'; code?: string; message: string; fallback?: string };
+  | { type: 'error'; code?: string; message: string; fallback?: string }
+  /** Live-call execution (2026-12-03): a voice turn opened a live
+   * browser tab — the client opens it exactly like a typed turn's
+   * `live_browser` SSE event. */
+  | { type: 'live_browser'; sessionId: string; url?: string; createdOnSecondary?: boolean }
+  /** Live-call execution (2026-12-03): a voice turn built a preview —
+   * the client opens it exactly like a typed turn's `preview_ready`
+   * SSE event. */
+  | { type: 'preview_ready'; url: string; html?: string; sessionId?: string };
 
 export interface LiveCallCallbacks {
   onState(state: LiveCallState, detail?: string): void;
@@ -131,6 +143,12 @@ export interface LiveCallCallbacks {
   /** fallbackToPushToTalk is true for every setup/connect failure: the
    * push-to-talk path (VoiceInput) still works when live cannot start. */
   onError(message: string, fallbackToPushToTalk: boolean): void;
+  /** Live-call execution (2026-12-03): a voice turn opened a live
+   * browser tab — same shape as the chat path's onLiveBrowser. */
+  onLiveBrowser?: (info: { sessionId: string; url?: string; createdOnSecondary?: boolean }) => void;
+  /** Live-call execution (2026-12-03): a voice turn built a preview —
+   * same shape as the chat path's onPreviewReady. */
+  onPreviewReady?: (url: string, html?: string, sessionId?: string) => void;
 }
 
 export interface LiveCallOptions {
@@ -225,6 +243,30 @@ export function parseLiveServerMessage(data: unknown): LiveServerMessage | null 
     const message = asString(data.message);
     if (message === undefined) return null;
     return { type: 'status', message };
+  }
+  if (type === 'live_browser') {
+    const sessionId = asString(data.sessionId);
+    if (sessionId === undefined) return null;
+    const url = asString(data.url);
+    const createdOnSecondary = asBoolean(data.createdOnSecondary);
+    return {
+      type: 'live_browser',
+      sessionId,
+      ...(url !== undefined ? { url } : {}),
+      ...(createdOnSecondary === true ? { createdOnSecondary: true } : {}),
+    };
+  }
+  if (type === 'preview_ready') {
+    const url = asString(data.url);
+    if (url === undefined) return null;
+    const html = asString(data.html);
+    const sessionId = asString(data.sessionId);
+    return {
+      type: 'preview_ready',
+      url,
+      ...(html !== undefined ? { html } : {}),
+      ...(sessionId !== undefined ? { sessionId } : {}),
+    };
   }
   if (type === 'ended') {
     const reason = asString(data.reason);
@@ -682,6 +724,22 @@ export class LiveCallClient {
       // Server notice (e.g. wake-retry) — surface it as state detail
       // without changing the state.
       this.callbacks.onState(this.state, msg.message);
+      return;
+    }
+    if (msg.type === 'live_browser') {
+      // Live-call execution (2026-12-03): a voice turn opened a live
+      // browser tab — same handling as a typed turn's live_browser event.
+      this.callbacks.onLiveBrowser?.({
+        sessionId: msg.sessionId,
+        ...(msg.url !== undefined ? { url: msg.url } : {}),
+        ...(msg.createdOnSecondary === true ? { createdOnSecondary: true } : {}),
+      });
+      return;
+    }
+    if (msg.type === 'preview_ready') {
+      // Live-call execution (2026-12-03): a voice turn built a preview —
+      // same handling as a typed turn's preview_ready event.
+      this.callbacks.onPreviewReady?.(msg.url, msg.html, msg.sessionId);
       return;
     }
     if (msg.type === 'ended') {

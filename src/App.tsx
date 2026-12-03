@@ -774,6 +774,55 @@ export default function App() {
     return sessionId;
   };
 
+  // Live browser tab opened by the agent — upsert by session id, activate
+  // it. Shared by typed turns (chatWithAI's onLiveBrowser) and voice
+  // turns (VoiceCall's onLiveBrowser): a spoken "open the browser" must
+  // open the tab exactly like the same typed message. A 5th tab cannot
+  // exist (the worker pool holds 4); guard anyway.
+  const handleLiveBrowser = (info: { sessionId: string; url?: string; createdOnSecondary?: boolean }) => {
+    const tab = { id: info.sessionId, url: info.url, ...(info.createdOnSecondary ? { createdOnSecondary: true as const } : {}) };
+    setLiveBrowserTabs((prev) => {
+      if (prev.some((t) => t.id === tab.id)) return prev.map((t) => (t.id === tab.id ? tab : t));
+      return prev.length >= 4 ? prev : [...prev, tab];
+    });
+    setActiveLiveBrowserTabId(tab.id);
+  };
+
+  // Preview ready — shared by typed turns (chatWithAI's onPreviewReady)
+  // and voice turns (VoiceCall's onPreviewReady): a spoken build must
+  // open its preview exactly like the same typed build.
+  const handlePreviewReady = (url: string, html?: string, sessId?: string) => {
+    if (html) {
+      setCurrentSessionHtml(html);
+    }
+    const targetUrl = url.startsWith('/') ? url : `/${url}`;
+    setPreviewUrl(`${window.location.origin}${targetUrl}?t=${String(Date.now())}`);
+    // Same record as handleSend's recordModifiedFile: track the preview
+    // file in the modified-files list.
+    const clean = targetUrl.replace(/^\/+/, '').trim();
+    if (clean && !modifiedFilesRef.current.includes(clean)) {
+      const next = [...modifiedFilesRef.current, clean];
+      modifiedFilesRef.current = next;
+      setModifiedFiles(next);
+    }
+    setShowCodePreview(true);
+    setPreviewKey(k => k + 1);
+
+    const sid = sessId || currentSessionIdRef.current;
+    if (sid) {
+      void getSession(sid).then(sess => {
+        if (sess) {
+          saveSession({
+            ...sess,
+            generatedHtml: html || sess.generatedHtml,
+            previewUrl: targetUrl,
+            updatedAt: Date.now()
+          }).catch(() => {});
+        }
+      }).catch(() => {});
+    }
+  };
+
   const handleSend = async (overrideText?: string | React.MouseEvent, options?: { bypassCache?: boolean }) => {
     const textToSend = typeof overrideText === 'string' ? overrideText : input;
     const trimmed = (textToSend || '').trim();
@@ -915,30 +964,7 @@ export default function App() {
         (keyId, cooldownSec) => {
           setActionLog(`Rate limit detected on key. Auto-rotated to backup key (${String(cooldownSec)}s cooldown).`);
         },
-        (url, html, sessId) => {
-          if (html) {
-            setCurrentSessionHtml(html);
-          }
-          const targetUrl = url.startsWith('/') ? url : `/${url}`;
-          setPreviewUrl(`${window.location.origin}${targetUrl}?t=${String(Date.now())}`);
-          recordModifiedFile(targetUrl);
-          setShowCodePreview(true);
-          setPreviewKey(k => k + 1);
-
-          const sid = sessId || sessionId;
-          if (sid) {
-            void getSession(sid).then(sess => {
-              if (sess) {
-                saveSession({
-                  ...sess,
-                  generatedHtml: html || sess.generatedHtml,
-                  previewUrl: targetUrl,
-                  updatedAt: Date.now()
-                }).catch(() => {});
-              }
-            }).catch(() => {});
-          }
-        },
+        handlePreviewReady,
         sessionId,
         (keyInfo) => {
           setCurrentActiveKeyInfo(keyInfo);
@@ -978,14 +1004,10 @@ export default function App() {
           // Live browser tabs (max 4): the agent learns a tab the moment it
           // opens/uses one — upsert by session id, activate it. A 5th tab
           // cannot exist (the worker pool holds 4); guard anyway.
-          onLiveBrowser: (info) => {
-            const tab = { id: info.sessionId, url: info.url, ...(info.createdOnSecondary ? { createdOnSecondary: true as const } : {}) };
-            setLiveBrowserTabs((prev) => {
-              if (prev.some((t) => t.id === tab.id)) return prev.map((t) => (t.id === tab.id ? tab : t));
-              return prev.length >= 4 ? prev : [...prev, tab];
-            });
-            setActiveLiveBrowserTabId(tab.id);
-          },
+          // handleLiveBrowser is shared with voice turns (VoiceCall's
+          // onLiveBrowser) — a spoken "open the browser" opens the tab
+          // exactly like this typed path.
+          onLiveBrowser: handleLiveBrowser,
           // Seed the turn with the tabs already open in the Browser tab so
           // the agent can drive tabs the user opened.
           liveTabs: liveBrowserTabs,
@@ -1578,6 +1600,10 @@ export default function App() {
           liveCallControlRef={liveCallControlRef}
           onLiveCallUserTurn={(text, turnId) => { appendVoiceTurn('user', text, turnId); }}
           onLiveCallAssistantTurn={(text, turnId) => { appendVoiceTurn('model', text, turnId); }}
+          // Live-call execution (2026-12-03): a voice turn's browser tab
+          // / preview opens exactly like a typed turn's.
+          onLiveCallBrowser={handleLiveBrowser}
+          onLiveCallPreviewReady={handlePreviewReady}
           liveCallConversationId={currentSessionId ?? undefined}
           onEnsureLiveCallConversationId={ensureLiveCallSession}
           liveCallDisabled={cooldown > 0}
@@ -2298,6 +2324,8 @@ export default function App() {
                   onEnsureConversationId={ensureLiveCallSession}
                   onUserTurn={(text, turnId) => { appendVoiceTurn('user', text, turnId); }}
                   onAssistantTurn={(text, turnId) => { appendVoiceTurn('model', text, turnId); }}
+                  onLiveBrowser={handleLiveBrowser}
+                  onPreviewReady={handlePreviewReady}
                   onActiveChange={(active) => { setLiveCallActive(active); }}
                   onRequestPushToTalk={() => { setLiveCallMode(false); }}
                   controlRef={liveCallControlRef}

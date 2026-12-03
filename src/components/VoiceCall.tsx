@@ -43,6 +43,13 @@ interface VoiceCallProps {
    * server's dedupe key. */
   onUserTurn: (text: string, turnId?: string) => void;
   onAssistantTurn: (text: string, turnId?: string) => void;
+  /** Live-call execution (2026-12-03): a voice turn opened a live
+   * browser tab — App opens it exactly like a typed turn's
+   * `live_browser` event. */
+  onLiveBrowser?: (info: { sessionId: string; url?: string; createdOnSecondary?: boolean }) => void;
+  /** Live-call execution (2026-12-03): a voice turn built a preview —
+   * App opens it exactly like a typed turn's `preview_ready` event. */
+  onPreviewReady?: (url: string, html?: string, sessionId?: string) => void;
   onActiveChange?: (active: boolean) => void;
   /** Offered when live cannot start (mic denied / unreachable): App
    * switches back to the push-to-talk VoiceInput. */
@@ -68,6 +75,8 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
   onEnsureConversationId,
   onUserTurn,
   onAssistantTurn,
+  onLiveBrowser,
+  onPreviewReady,
   onActiveChange,
   onRequestPushToTalk,
   controlRef,
@@ -88,6 +97,10 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
   onUserTurnRef.current = onUserTurn;
   const onAssistantTurnRef = useRef(onAssistantTurn);
   onAssistantTurnRef.current = onAssistantTurn;
+  const onLiveBrowserRef = useRef(onLiveBrowser);
+  onLiveBrowserRef.current = onLiveBrowser;
+  const onPreviewReadyRef = useRef(onPreviewReady);
+  onPreviewReadyRef.current = onPreviewReady;
   const onActiveChangeRef = useRef(onActiveChange);
   onActiveChangeRef.current = onActiveChange;
 
@@ -159,6 +172,8 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
           setInterimAssistant(text);
         }
       },
+      onLiveBrowser: (info) => { onLiveBrowserRef.current?.(info); },
+      onPreviewReady: (url, html, sessionId) => { onPreviewReadyRef.current?.(url, html, sessionId); },
       onLevel: (lv) => { setLevel(lv); },
       onError: (message, fallback) => {
         setError(message);
