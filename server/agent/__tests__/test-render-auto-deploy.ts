@@ -49,6 +49,7 @@ await fs.writeFile(path.join(TMP_DIR, 'projects', 'session_test', 'index.html'),
 process.chdir(TMP_DIR);
 
 const {
+  deleteDeployServiceRecord,
   deployStatus,
   findDeployServiceRecordForRepo,
   getDeployJob,
@@ -57,6 +58,8 @@ const {
   startDeploy,
   storeDeployServiceRecord,
 } = await import('../deployService.ts');
+const { registerPairing, resetPairingRegistryForTests, setPairingRegistryMirrorForTests } =
+  await import('../pairingRegistry.ts');
 const { getOwnerId } = await import('../renderApi.ts');
 import type { Firestore } from 'firebase-admin/firestore';
 
@@ -487,6 +490,63 @@ try {
     assert.strictEqual(only.serviceId, 'srv-carol');
     const status = await deployStatus({ repo: 'solo-shop' });
     assert.strictEqual(status.deployHookConfigured, true, 'single match must report the hook configured');
+  });
+
+  // --- R2 M2: a legacy (pre-pairing) record is visible to a re-paired
+  // owner pairing — same ownerMatches rule as facts/usage — and the
+  // owner pairing can delete the orphaned legacy record.
+  await check('R2 M2: legacy deploy record resolves for an owner pairing, stays hidden from a foreign pairing', async () => {
+    // No cloud mirror in this test — the registry is file-only under tmp.
+    setPairingRegistryMirrorForTests(null);
+    resetPairingRegistryForTests();
+    // First registration claims ownership; the second pairing is foreign.
+    registerPairing('pairing-owner');
+    registerPairing('pairing-b');
+    // Legacy record: stored before pairing stamps (pairingId null).
+    await storeDeployServiceRecord({ serviceId: 'srv-legacy', repo: 'owner/legacy-shop', branch: 'main', pairingId: null, createdAtMs: 1, updatedAtMs: 1, schemaVersion: 1 });
+    const asOwner = await getDeployServiceRecord('owner/legacy-shop', 'main', 'pairing-owner');
+    assert.ok(asOwner, 're-paired owner pairing must see the legacy record');
+    assert.strictEqual(asOwner.serviceId, 'srv-legacy');
+    const asForeign = await getDeployServiceRecord('owner/legacy-shop', 'main', 'pairing-b');
+    assert.strictEqual(asForeign, null, 'foreign pairing must not see the legacy record');
+    const found = await findDeployServiceRecordForRepo('owner/legacy-shop', 'pairing-owner');
+    assert.ok(found, 'repo scan must find the legacy record for the owner pairing');
+    assert.strictEqual(found.serviceId, 'srv-legacy');
+    const status = await deployStatus({ repo: 'owner/legacy-shop', pairingId: 'pairing-owner' });
+    assert.strictEqual(status.deployHookConfigured, true, 'deployStatus must report the hook configured for the owner pairing');
+    const statusForeign = await deployStatus({ repo: 'owner/legacy-shop', pairingId: 'pairing-b' });
+    assert.strictEqual(statusForeign.deployHookConfigured, false, 'deployStatus must not report the hook for a foreign pairing');
+    // A re-paired owner can clean up the orphaned legacy record.
+    assert.strictEqual(await deleteDeployServiceRecord('owner/legacy-shop', 'main', 'pairing-owner'), true, 'owner delete must succeed');
+    assert.strictEqual(await getDeployServiceRecord('owner/legacy-shop', 'main'), null, 'legacy record must be gone for the legacy caller too');
+    assert.strictEqual(await getDeployServiceRecord('owner/legacy-shop', 'main', 'pairing-owner'), null, 'legacy record must be gone for the owner pairing too');
+    // Pre-pairing key format (written before pairing segments existed,
+    // no pairing segment at all): the owner pairing resolves it through
+    // the same fallback, a foreign pairing never does.
+    fakeDb.store.set('nexus_users/test-uid/deployServices/owner__old-shop__main', { serviceId: 'srv-old', repo: 'owner/old-shop', branch: 'main', pairingId: null, createdAtMs: 1, updatedAtMs: 1, schemaVersion: 1 });
+    const oldAsOwner = await getDeployServiceRecord('owner/old-shop', 'main', 'pairing-owner');
+    assert.ok(oldAsOwner, 're-paired owner pairing must see the pre-pairing-key record');
+    assert.strictEqual(oldAsOwner.serviceId, 'srv-old');
+    assert.strictEqual(await getDeployServiceRecord('owner/old-shop', 'main', 'pairing-b'), null, 'foreign pairing must not see the pre-pairing-key record');
+  });
+
+  // --- R2 M2 (file fallback): the same legacy visibility holds when
+  // Firestore is not configured and records live only in
+  // data/deploy-services.json.
+  await check('R2 M2: legacy deploy record resolves for an owner pairing from the JSON fallback', async () => {
+    setDeployServicesCloudHandleForTests(null);
+    try {
+      await storeDeployServiceRecord({ serviceId: 'srv-legacy-file', repo: 'owner/legacy-file-shop', branch: 'main', pairingId: null, createdAtMs: 1, updatedAtMs: 1, schemaVersion: 1 });
+      const asOwner = await getDeployServiceRecord('owner/legacy-file-shop', 'main', 'pairing-owner');
+      assert.ok(asOwner, 're-paired owner pairing must see the legacy file record');
+      assert.strictEqual(asOwner.serviceId, 'srv-legacy-file');
+      const asForeign = await getDeployServiceRecord('owner/legacy-file-shop', 'main', 'pairing-b');
+      assert.strictEqual(asForeign, null, 'foreign pairing must not see the legacy file record');
+      assert.strictEqual(await deleteDeployServiceRecord('owner/legacy-file-shop', 'main', 'pairing-owner'), true, 'owner delete must succeed on the file fallback');
+      assert.strictEqual(await getDeployServiceRecord('owner/legacy-file-shop', 'main', 'pairing-owner'), null, 'legacy file record must be gone after the owner delete');
+    } finally {
+      setDeployServicesCloudHandleForTests({ db: fakeDb as unknown as Firestore, uid: 'test-uid' });
+    }
   });
 } finally {
   globalThis.fetch = realFetch;

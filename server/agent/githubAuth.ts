@@ -471,6 +471,13 @@ export async function deleteStoredGitHubToken(pairingId?: string | null): Promis
 export const PAT_DISCONNECT_MESSAGE =
   'Disconnected locally — your PAT is still valid at GitHub; delete it in GitHub Settings → Developer settings → Personal access tokens.';
 
+/** Message the UI must show after an env-token disconnect (R2 L3-R):
+ * there is no stored token to delete, so the server's GITHUB_TOKEN
+ * env var stays live and the next status check reports connected
+ * again — the user must unset it on the server to fully disconnect. */
+export const ENV_DISCONNECT_MESSAGE =
+  'Disconnected the stored token — the server\u2019s GITHUB_TOKEN env var is still set; unset it on the server to fully disconnect.';
+
 export interface GitHubDisconnectResult {
   success: boolean;
   /** Message the UI must show on success (the PAT warning). */
@@ -491,13 +498,23 @@ export interface GitHubDisconnectResult {
  *   deleted and the result carries PAT_DISCONNECT_MESSAGE, which the
  *   UI must show — the token stays valid at GitHub until deleted
  *   there. The stored-token deletion itself is unchanged.
+ * - Env: when the connection source is the server's GITHUB_TOKEN env
+ *   var (R2 L3-R) there is no stored token to delete — the env var
+ *   stays live, so the result carries ENV_DISCONNECT_MESSAGE instead
+ *   of a bare success the UI would render as "disconnected" while the
+ *   next status check reports connected again. The env fallback is
+ *   legacy-only, so a paired caller never gets this message.
  * - A failed stored-token delete is reported, not claimed (the R4-F3
  *   rule the route already applied to the delete step).
  */
 export async function disconnectGitHubToken(pairingId?: string | null): Promise<GitHubDisconnectResult> {
   const conn = await getGitHubConnection(pairingId ?? null);
+  // R2 L3-R: whether a stored token existed BEFORE the delete decides
+  // the env case — an env-source connection has no stored token, so a
+  // post-delete read cannot tell it apart from "never connected".
+  const storedAtEntry = await readStoredGitHubToken(pairingId ?? null);
   if (conn.connected && conn.source === 'oauth') {
-    const stored = await readStoredGitHubToken(pairingId ?? null);
+    const stored = storedAtEntry;
     if (stored) {
       const revoked = await revokeOAuthToken(stored.token);
       if (!revoked) {
@@ -511,6 +528,9 @@ export async function disconnectGitHubToken(pairingId?: string | null): Promise<
   }
   if (conn.connected && conn.source === 'pat') {
     return { success: true, message: PAT_DISCONNECT_MESSAGE };
+  }
+  if (!storedAtEntry && normalizePairingId(pairingId ?? null) === null && (process.env.GITHUB_TOKEN || '').trim()) {
+    return { success: true, message: ENV_DISCONNECT_MESSAGE };
   }
   return { success: true };
 }

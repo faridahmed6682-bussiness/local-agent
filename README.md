@@ -141,22 +141,13 @@ optional external override (`FREE_LLM_API_URL` + `FREE_LLM_API_KEY`).
 - **118 tools** registered in the agent loop, **100 in the model-facing
   allow-list** (the rest are legacy aliases, setup helpers or coordination
   protocols the model does not call — e.g. `fileRead`/`fileWrite` are aliases
-  of `view_file`/`write_to_file`; `bash` is an alias of `run_command`):
-  - 53 Nexus-hi tools (file tools, compile/lint, preview, sandbox, Firebase, …)
-  - 4 precise-edit tools (`ast_grep_search`, `ast_grep_rewrite`, `rename_symbol`, `move_file` — restored R1 H4; dropped by the ab2519f refactor, re-registered)
-  - 41 Nexus tools (GitHub, search, RAG, Desh, browser worker, Google APIs, …)
-  - 4 memory/lesson/job tools (`save_memory`, `read_memory`, `save_lesson`, `queue_job`)
-  - 11 more Nexus-hi tools the model could not call before (hardening,
-    2026-11-27): `plan`, `manage_task`, `git_status`, `git_diff`,
-    `read_multiple_files`, `compute_file_diff`, `detect_secrets`, `move`,
-    `delete_file`, `delete_dir`, `install_applet_dependencies` (fixed to take
-    an optional project path — it used to always install in the service's own
-    directory).
-  (The family breakdown above is from the original 98-tool layout and no
-  longer sums to the live 118 — the live counts are
-  `CODING_SKILLS_REGISTRY.length` (649) and `CORE_TOOL_NAMES.size` (100),
-  pinned by `server/agent/__tests__/test-readme-counts.ts`, which fails
-  when this README's numbers drift.)
+  of `view_file`/`write_to_file`; `bash` is an alias of `run_command`).
+  (The live counts are `CODING_SKILLS_REGISTRY.length` (649) and
+  `CORE_TOOL_NAMES.size` (100), pinned by
+  `server/agent/__tests__/test-readme-counts.ts`, which fails
+  when this README's numbers drift. The per-family breakdown that used
+  to sit here was deleted — it was from the original 98-tool layout
+  and no longer summed to the live 118.)
 - New GitHub tools: `github_pull_request` (create/list PRs — review instead of
   direct push), `github_issues` (create/list/comment — bug tracking),
   `github_actions` (trigger + check CI runs), `github_release` (publish a

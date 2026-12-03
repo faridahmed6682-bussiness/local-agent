@@ -41,6 +41,7 @@ const {
   deriveGitHubTokenKey,
   deleteStoredGitHubToken,
   disconnectGitHubToken,
+  getGitHubToken,
   getGitHubTokenReadError,
   readStoredGitHubToken,
   setCloudHandleForTests,
@@ -313,6 +314,45 @@ try {
     );
     assert.strictEqual(await readStoredGitHubToken(), null, 'PAT must be deleted locally');
     assert.strictEqual(fake.store.get(tokenDocPath()), undefined, 'Firestore doc must be deleted');
+  });
+
+  // --- R2 L3-R: an env-token disconnect must warn that GITHUB_TOKEN
+  // stays live — the old code returned a bare success the UI rendered
+  // as "GitHub disconnected" while the next status check reported
+  // connected again.
+  await check('R2 L3-R: env-token disconnect warns GITHUB_TOKEN stays live', async () => {
+    useCloud();
+    setEnv('SERVER_AUTH_TOKEN', TEST_SERVER_TOKEN);
+    setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '');
+    setEnv('GITHUB_TOKEN', 'ghp_FAKEENVTOKEN');
+    await deleteStoredGitHubToken();
+    assert.strictEqual(await readStoredGitHubToken(), null, 'precondition: no stored token');
+    const result = await disconnectGitHubToken();
+    assert.strictEqual(result.success, true);
+    assert.ok(
+      typeof result.message === 'string' && result.message.includes('GITHUB_TOKEN'),
+      `env disconnect must warn about GITHUB_TOKEN, got ${result.message ?? 'no message'}`,
+    );
+    assert.ok(
+      typeof result.message === 'string' && result.message.includes('unset it'),
+      `env disconnect must say to unset it, got ${result.message ?? 'no message'}`,
+    );
+    // The warning is honest: the env token is still the live token.
+    const live = await getGitHubToken();
+    assert.ok(live, 'env token must still be live after the disconnect');
+    assert.strictEqual(live.source, 'env');
+  });
+
+  await check('R2 L3-R: disconnect with no stored token and no env token stays a bare success', async () => {
+    useCloud();
+    setEnv('SERVER_AUTH_TOKEN', TEST_SERVER_TOKEN);
+    setEnv('GITHUB_TOKEN', undefined);
+    await deleteStoredGitHubToken();
+    assert.strictEqual(await readStoredGitHubToken(), null, 'precondition: no stored token');
+    const result = await disconnectGitHubToken();
+    assert.strictEqual(result.success, true);
+    assert.strictEqual(result.message, undefined, 'no env token set means nothing to warn about');
+    setEnv('GITHUB_TOKEN', 'ghp_FAKEENVTOKEN');
   });
 
   // --- R1 M2: a failed OAuth revocation keeps the token and reports
