@@ -29,6 +29,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
 import { classifyRateLimit, limitLabel, nextMidnightPacificMs, parseRetryAfter, type RateLimitKind } from './modelChain.ts';
+import { scrubKeyMaterial } from './keyScrub.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const KEY_STATE_FILE = path.join(DATA_DIR, 'key-state.json');
@@ -425,7 +426,7 @@ function normalizeEntry(raw: unknown): KeyStateEntry | null {
     status: raw.status === 'cooldown' || raw.status === 'limited' || raw.status === 'disabled' ? raw.status : 'live',
     cooldownUntil: typeof raw.cooldownUntil === 'number' ? raw.cooldownUntil : 0,
     limitKind: raw.limitKind === 'rpm' || raw.limitKind === 'tpm' || raw.limitKind === 'rpd' ? raw.limitKind : null,
-    lastError: typeof raw.lastError === 'string' ? raw.lastError : null,
+    lastError: typeof raw.lastError === 'string' ? scrubKeyMaterial(raw.lastError) : null,
     lastSuccessAt: typeof raw.lastSuccessAt === 'number' ? raw.lastSuccessAt : 0,
     lastUsedAt: typeof raw.lastUsedAt === 'number' ? raw.lastUsedAt : 0,
     totalRequests: typeof raw.totalRequests === 'number' ? raw.totalRequests : 0,
@@ -463,7 +464,15 @@ async function doLoadEntries(): Promise<void> {
       return;
     }
     const next = new Map<string, KeyStateEntry>();
+    // R4 M1: a key-state.json written before the scrub existed may
+    // already hold a provider-echoed key in a lastError. normalizeEntry
+    // scrubs it in memory; persist the cleaned entries so the secret
+    // does not sit at rest until that key next fails or succeeds.
+    // Best-effort only — a failed rewrite must never break the load.
+    let scrubbedOnLoad = false;
     for (const [, v] of Object.entries(parsedEntries)) {
+      const rawLastError = isRecord(v) && typeof v.lastError === 'string' ? v.lastError : null;
+      if (rawLastError !== null && scrubKeyMaterial(rawLastError) !== rawLastError) scrubbedOnLoad = true;
       const entry = normalizeEntry(v);
       if (entry) next.set(mapKey(entry.provider, entry.fingerprint), entry);
     }
@@ -478,6 +487,9 @@ async function doLoadEntries(): Promise<void> {
       }
     }
     providerDayCounts = nextCounts;
+    if (scrubbedOnLoad) {
+      await saveEntries().catch((e: unknown) => { console.error('[key-state] Could not rewrite key-state.json after scrubbing a stored lastError:', e); });
+    }
   } catch {
     // No key-state file yet — start empty.
     entries = new Map();
@@ -678,7 +690,7 @@ export async function recordKeyFailure(
     entry.status = 'cooldown';
     entry.limitKind = null;
     entry.cooldownUntil = now + 60 * 1000;
-    entry.lastError = opts.message ? opts.message.slice(0, 120) : `HTTP ${String(status || 'error')}`;
+    entry.lastError = opts.message ? scrubKeyMaterial(opts.message).slice(0, 120) : `HTTP ${String(status || 'error')}`;
   }
   // A failure never silently re-enables a manually disabled key.
   if (wasDisabled) entry.status = 'disabled';
@@ -701,7 +713,7 @@ export async function recordKeyCooldown(
   entry.lastUsedAt = now;
   entry.consecutiveFailures++;
   entry.cooldownUntil = now + Math.max(0, durationSec) * 1000;
-  entry.lastError = errorMsg ? errorMsg.slice(0, 120) : 'Rate limit or failure';
+  entry.lastError = errorMsg ? scrubKeyMaterial(errorMsg).slice(0, 120) : 'Rate limit or failure';
   if (entry.status !== 'disabled') entry.status = 'cooldown';
   await saveEntries();
   return toView(entry, now);
