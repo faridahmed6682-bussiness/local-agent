@@ -37,6 +37,7 @@
 // escalates that turn to an OpenRouter free model (see apiOrchestrator.ts).
 // Hydrogen is never the escalation target.
 import { getChainForTask, verifyLive, noteModelAttempt, recordModelSuccess, recordModelFailure, type TaskKind } from './modelChain.ts';
+import { scrubKeyMaterial } from './keyScrub.ts';
 
 // ---------------------------------------------------------------------------
 // Unknown-value narrowing — the JSON bodies parsed below arrive as `unknown`
@@ -471,7 +472,10 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
             lastErr = new Error(`Model ${model} failed (${String(res.status)}); trying next in chain.`);
             break; // next model
           }
-          throw new Error(`LLM request failed (HTTP ${String(res.status)}): ${text.slice(0, 200)}`);
+          // R5 M1: `text` is the raw upstream body — scrub key-shaped
+          // material before it rides out in the thrown error (recordModelFailure
+          // above stores only a status label, never this text).
+          throw new Error(`LLM request failed (HTTP ${String(res.status)}): ${scrubKeyMaterial(text).slice(0, 200)}`);
         }
         // M3: a SyntaxError from JSON.parse is a MODEL failure (the model
         // returned unparseable JSON), not a fatal error — record it and
