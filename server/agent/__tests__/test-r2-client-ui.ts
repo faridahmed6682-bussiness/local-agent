@@ -205,6 +205,14 @@ check('R2 merge: fetchHistory has stable (empty) deps', () => {
   assert.ok(!tail.includes('[onTabsChange]'), 'fetchHistory must not depend on onTabsChange');
 });
 
+// --- R4 N4: recent-address rows are py-1 (24.5px, were 17px) ---
+// A 17px row 4px from its neighbour meant a missed tap landed on the
+// WRONG address and navigated; py-1 (16.5 + 8 = 24.5px) clears the floor.
+check('R4 N4: recent-address rows are py-1 (24.5px targets)', () => {
+  assertPresent(PANEL, 'className="block w-full text-left truncate text-[11px] text-indigo-300 hover:text-indigo-200 py-1"', 'recent-address row');
+  assertAbsent(PANEL, 'className="block w-full text-left truncate text-[11px] text-indigo-300 hover:text-indigo-200"', 'unpadded recent-address row must be gone');
+});
+
 // --- No regressions: R1 portaled modals + tab-bar fix intact ---
 check('No regression: header modals still portaled', () => {
   for (const src of [DEPLOY, GITHUB, FIREBASE_BTN, PWA]) {

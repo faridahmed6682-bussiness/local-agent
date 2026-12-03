@@ -178,7 +178,8 @@ export const FirebaseModal: React.FC<FirebaseModalProps> = ({ isOpen, onClose })
               <button
                 onClick={() => { void handleSaveRules(); }}
                 disabled={isLoading}
-                className="text-amber-400 hover:text-amber-300 flex items-center gap-1 text-[11px] font-semibold"
+                // R4 N2: py-1 (24.5px) — was unpadded ~17px.
+                className="text-amber-400 hover:text-amber-300 flex items-center gap-1 text-[11px] font-semibold py-1"
               >
                 <Save className="w-3 h-3" />
                 <span>Deploy Rules</span>

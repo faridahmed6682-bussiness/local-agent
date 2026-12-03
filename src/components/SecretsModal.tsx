@@ -871,7 +871,9 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                         <button
                           onClick={() => void handleTestKey(k)}
                           disabled={isTesting === k.id}
-                          className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-[10px] font-semibold cursor-pointer"
+                          // R4 N3: py-1.5 (27px) — py-1 + text-[10px]
+                          // (15px line-height) was 23px, 1px under the floor.
+                          className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-[10px] font-semibold cursor-pointer"
                         >
                           {isTesting === k.id ? <Loader2 className="w-3 h-3 animate-spin" /> : 'Test'}
                         </button>

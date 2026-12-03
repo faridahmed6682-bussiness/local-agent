@@ -1620,7 +1620,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                           <div className="flex items-center gap-3">
                             <button
                               onClick={() => void handleCheckpoint()}
-                              className="inline-flex items-center gap-1.5 hover:text-white transition-colors cursor-pointer"
+                              // R4 N1: py-1 (26px target) — was unpadded 18px
+                              // while row siblings Copy/Redo are 24px.
+                              className="inline-flex items-center gap-1.5 py-1 hover:text-white transition-colors cursor-pointer"
                               title="Save Checkpoint"
                               aria-label="Save Checkpoint"
                             >
@@ -1633,7 +1635,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                             {isLastMessage && hasCheckpoint && onRestoreCheckpoint && (
                               <button
                                 onClick={() => void handleRestoreCheckpoint()}
-                                className="inline-flex items-center gap-1.5 hover:text-white transition-colors cursor-pointer"
+                                // R4 N1: py-1 (26px target) — was unpadded 18px.
+                                className="inline-flex items-center gap-1.5 py-1 hover:text-white transition-colors cursor-pointer"
                                 title="Restore the saved checkpoint (chat, HTML, files, steps)"
                                 aria-label="Restore the saved checkpoint (chat, HTML, files, steps)"
                               >

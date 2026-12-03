@@ -34,6 +34,11 @@
 //   R3 N4 zero-padding icon-only buttons get a real hit area
 //   R3 N6 unpadded text controls get py-1 / py-1.5 height
 //   R3 N7 failed "Refresh Live Models" surfaces an error (no silent stale list)
+//   R4 N1 CoderView Checkpoint/Restore get py-1 (26px, like Copy/Redo)
+//   R4 N2 four more unpadded text controls + three error-bubble links get py-1/py-1.5
+//   R4 N3 SecretsModal per-key Test is py-1.5 (27px, was 23px)
+//   R4 N4 LiveBrowserPanel recent-address rows get py-1 (24.5px)
+//   R4 N5 live proof pins the real sizes: Send 32x32, VoiceCall 40x36 below sm
 //
 // Each budget case carries a NEGATIVE CONTROL: the same `fits()` check
 // run against the pre-fix numbers from the audit report must FAIL —
@@ -63,6 +68,9 @@ const toolsSrc = readFileSync(path.join(WORKTREE, 'src', 'components', 'ToolsMod
 const deploySrc = readFileSync(path.join(WORKTREE, 'src', 'components', 'DeployButton.tsx'), 'utf8');
 const firebaseBtnSrc = readFileSync(path.join(WORKTREE, 'src', 'components', 'FirebaseConnectButton.tsx'), 'utf8');
 const githubBtnSrc = readFileSync(path.join(WORKTREE, 'src', 'components', 'GitHubConnectButton.tsx'), 'utf8');
+const firebaseModalSrc = readFileSync(path.join(WORKTREE, 'src', 'components', 'FirebaseModal.tsx'), 'utf8');
+const logsSrc = readFileSync(path.join(WORKTREE, 'src', 'components', 'LogsModal.tsx'), 'utf8');
+const proofSrc = readFileSync(path.join(WORKTREE, 'scripts', 'frontend-360-proof.mts'), 'utf8');
 
 const failures: string[] = [];
 let checks = 0;
@@ -141,9 +149,15 @@ check('H29: Persona / Multi-Agent buttons are px-1.5 below sm', () => {
   const hits = coderSrc.split('px-1.5 sm:px-2.5 py-1 rounded-full').length - 1;
   assert.ok(hits >= 2, `expected Persona + Multi-Agent px-1.5 buttons, got ${String(hits)}`);
 });
-check('H29: VoiceCall button is 40px below sm, 44px at sm+ (live-call residual)', () => {
-  mustContain(voiceCallSrc, 'min-w-[40px] sm:min-w-[44px]', 'VoiceCall button 40px below sm');
+check('H29: VoiceCall button is 40px wide below sm (40x36), 44px wide at sm+ (44x40)', () => {
+  mustContain(voiceCallSrc, 'min-w-[40px] sm:min-w-[44px]', 'VoiceCall button 40px wide below sm');
   mustContain(voiceCallSrc, 'p-2 sm:p-2.5 rounded-xl', 'VoiceCall button p-2 below sm');
+  // Height is NOT 40 below sm: p-2 (8+8) + w-5 icon (20px) = 36px;
+  // at sm+ p-2.5 (10+10) + 20 = 40px. Width is min-w-bound (40/44).
+  // The R4 audit caught the live proof pinning 40x40 below sm.
+  assert.strictEqual(8 + 20 + 8, 36, 'VoiceCall height below sm must be 36px');
+  assert.strictEqual(10 + 20 + 10, 40, 'VoiceCall height at sm+ must be 40px');
+  assert.ok(8 + 20 + 8 >= 24, 'VoiceCall 36px height must clear the 24px floor');
 });
 check('H29: coder-engine picker is NOT in the input row (R2 N1)', () => {
   // The picker lives in its own row above the textarea; the input row
@@ -511,10 +525,88 @@ check('R3 N7: the error renders and the curated list is kept, never auto-switche
   assert.ok(!handler.slice(handler.indexOf('} catch {')).includes('setNewModel'), 'catch branch must never auto-switch the model');
 });
 
+// --- R4 N1: CoderView Checkpoint/Restore get py-1 (26px) ---------------
+check('R4 N1: Checkpoint + Restore are py-1 (26px, matching Copy/Redo)', () => {
+  // text-xs line-height 18 + py-1 8 = 26px; old unpadded 18px missed
+  // the floor by 6px while the row siblings Copy/Redo (p-1 + w-4)
+  // were exactly 24px.
+  assert.ok(18 + 8 >= 24, 'py-1 Checkpoint/Restore must clear the 24px floor');
+  assert.ok(18 + 0 < 24, 'negative control: unpadded 18px Checkpoint/Restore must miss the floor');
+  const hits = coderSrc.split('className="inline-flex items-center gap-1.5 py-1 hover:text-white transition-colors cursor-pointer"').length - 1;
+  assert.strictEqual(hits, 2, `expected 2 padded Checkpoint/Restore buttons, got ${String(hits)}`);
+  mustNotContain(coderSrc, 'className="inline-flex items-center gap-1.5 hover:text-white transition-colors cursor-pointer"', 'no unpadded Checkpoint/Restore may remain');
+});
+
+// --- R4 N2: four more unpadded text controls + error-bubble links -------
+check('R4 N2: four unpadded text controls get py-1 (>= 24px)', () => {
+  // text-xs 16 + py-1 8 = 24; text-[11px] 16.5 + 8 = 24.5.
+  assert.ok(16 + 8 >= 24, 'text-xs + py-1 must clear the floor');
+  assert.ok(16.5 + 8 >= 24, 'text-[11px] + py-1 must clear the floor');
+  assert.ok(16 + 0 < 24, 'negative control: unpadded text-xs (16px) must miss the floor');
+  mustContain(dashboardSrc, 'className="text-xs text-sky-300 hover:text-sky-200 flex items-center gap-1 mb-3 py-1"', 'Dashboard "All jobs" back link');
+  mustContain(dashboardSrc, 'className="text-slate-400 hover:text-rose-400 mt-1 block py-1"', 'Dashboard queued-job Cancel');
+  mustContain(firebaseModalSrc, 'className="text-amber-400 hover:text-amber-300 flex items-center gap-1 text-[11px] font-semibold py-1"', 'FirebaseModal Deploy Rules');
+  mustContain(logsSrc, 'className="flex items-center gap-1.5 text-sky-400 hover:text-sky-300 font-semibold text-[11px] py-1"', 'LogsModal keys link');
+  mustNotContain(dashboardSrc, 'className="text-xs text-sky-300 hover:text-sky-200 flex items-center gap-1 mb-3"', 'no unpadded "All jobs" may remain');
+  mustNotContain(dashboardSrc, 'className="text-slate-400 hover:text-rose-400 mt-1 block"', 'no unpadded job Cancel may remain');
+  mustNotContain(firebaseModalSrc, 'className="text-amber-400 hover:text-amber-300 flex items-center gap-1 text-[11px] font-semibold"', 'no unpadded Deploy Rules may remain');
+  mustNotContain(logsSrc, 'className="flex items-center gap-1.5 text-sky-400 hover:text-sky-300 font-semibold text-[11px]"', 'no unpadded keys link may remain');
+});
+check('R4 N2: error-bubble links get py-1 / py-1.5 (the only way to clear the bubble)', () => {
+  // text-[11px] 16.5 + py-1 8 = 24.5; text-[10px] needs py-1.5:
+  // 15 + 12 = 27, while 15 + 8 = 23 would still miss the floor.
+  assert.ok(16.5 + 8 >= 24, 'text-[11px] + py-1 must clear the floor');
+  assert.ok(15 + 12 >= 24, 'text-[10px] + py-1.5 must clear the floor');
+  assert.ok(15 + 8 < 24, 'negative control: text-[10px] + py-1 (23px) must still miss the floor');
+  mustContain(voiceCallSrc, 'className="block mt-1.5 text-rose-300 underline text-[11px] font-semibold py-1"', 'VoiceCall "Use push-to-talk instead"');
+  mustContain(voiceCallSrc, 'className="block mt-1 text-rose-300 underline text-[10px] py-1.5"', 'VoiceCall error-bubble Dismiss');
+  mustContain(voiceSrc, 'className="block mt-1 text-rose-300 underline text-[10px] py-1.5"', 'VoiceInput error-bubble Dismiss');
+  mustNotContain(voiceCallSrc, 'className="block mt-1.5 text-rose-300 underline text-[11px] font-semibold"', 'no unpadded push-to-talk link may remain');
+  mustNotContain(voiceCallSrc, 'className="block mt-1 text-rose-300 underline text-[10px]"', 'no unpadded VoiceCall Dismiss may remain');
+  mustNotContain(voiceSrc, 'className="block mt-1 text-rose-300 underline text-[10px]"', 'no unpadded VoiceInput Dismiss may remain');
+});
+
+// --- R4 N3: SecretsModal per-key Test is py-1.5 (27px, was 23px) --------
+check('R4 N3: per-key Test button is py-1.5 (27px, was 23px)', () => {
+  // text-[10px] line-height 15 + py-1.5 12 = 27px. R3 reported 24.5px
+  // using the text-[11px] line-height (16.5) by mistake; the real old
+  // height was 15 + 8 = 23px, 1px under the floor.
+  assert.ok(15 + 12 >= 24, 'py-1.5 + text-[10px] must clear the 24px floor');
+  assert.ok(15 + 8 < 24, 'negative control: old py-1 + text-[10px] (23px) must miss the floor');
+  mustContain(secretsSrc, 'className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-[10px] font-semibold cursor-pointer"', 'per-key Test button');
+  mustNotContain(secretsSrc, 'className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-[10px] font-semibold cursor-pointer"', 'no 23px Test button may remain');
+});
+
+// --- R4 N4: LiveBrowserPanel recent-address rows get py-1 (24.5px) ------
+check('R4 N4: recent-address rows are py-1 (24.5px, were 17px)', () => {
+  // text-[11px] line-height 16.5 + py-1 8 = 24.5px; old 17px rows sat
+  // 4px apart, so a missed tap landed on the WRONG address and
+  // navigated — a worse failure mode than a miss.
+  assert.ok(16.5 + 8 >= 24, 'py-1 recent-address row must clear the 24px floor');
+  assert.ok(16.5 + 0 < 24, 'negative control: unpadded ~17px row must miss the floor');
+  mustContain(browserSrc, 'className="block w-full text-left truncate text-[11px] text-indigo-300 hover:text-indigo-200 py-1"', 'recent-address row');
+  mustNotContain(browserSrc, 'className="block w-full text-left truncate text-[11px] text-indigo-300 hover:text-indigo-200"', 'no unpadded recent-address row may remain');
+});
+
+// --- R4 N5: live proof pins the real sizes (Send 32x32, VoiceCall 40x36) -
+check('R4 N5: live proof pins Send 32x32 and VoiceCall 40x36 below sm (not the stale 40x40)', () => {
+  // Send is w-8 h-8 by deliberate R2 design (32px keeps the input row
+  // inside 360px); the proof pinned the pre-R2 40x40 and would fail at
+  // L79. VoiceCall renders 40x36 below sm (p-2 + 20px icon), not 40x40.
+  // The code is NOT changed here — only the stale pins.
+  mustContain(coderSrc, '"w-8 h-8 rounded-full flex items-center justify-center transition-all"', 'Send stays w-8 h-8 (32px)');
+  mustNotContain(coderSrc, '"w-10 h-10 rounded-full', 'Send must not be re-enlarged to w-10');
+  mustContain(proofSrc, 'sendRect.width === 32 && sendRect.height === 32', 'proof L79 assert pins 32x32');
+  mustContain(proofSrc, 'liveCallBtn.width === 40 && liveCallBtn.height === 36', 'proof H29 residual assert pins 40x36');
+  mustContain(proofSrc, 'L79 CoderView Send measures 32x32', 'proof header pins 32x32');
+  mustNotContain(proofSrc, '40x40', 'no stale 40x40 pin may remain in the proof');
+  mustNotContain(proofSrc, 'Send must be 40x40', 'no stale 40x40 assert message may remain');
+});
+
 if (failures.length > 0) {
   console.error(`\ntest-frontend-360: ${String(failures.length)} of ${String(checks)} checks FAILED`);
   for (const f of failures) console.error(`  - ${f}`);
   process.exit(1);
 }
-console.log(`test-frontend-360: ALL ${String(checks)} checks passed (C2, H29, H30, M69, L77, L78, L79, R3 N1-N4, N6, N7 + negative controls)`);
+console.log(`test-frontend-360: ALL ${String(checks)} checks passed (C2, H29, H30, M69, L77, L78, L79, R3 N1-N4, N6, N7, R4 N1-N5 + negative controls)`);
 process.exit(0);

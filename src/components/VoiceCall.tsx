@@ -268,14 +268,17 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
                 setCallState('idle');
                 onRequestPushToTalk();
               }}
-              className="block mt-1.5 text-rose-300 underline text-[11px] font-semibold"
+              // R4 N2: py-1 (24.5px) — was unpadded ~17px.
+              className="block mt-1.5 text-rose-300 underline text-[11px] font-semibold py-1"
             >
               Use push-to-talk instead
             </button>
           )}
           <button
             onClick={(e) => { e.stopPropagation(); setError(''); setCallState('idle'); }}
-            className="block mt-1 text-rose-300 underline text-[10px]"
+            // R4 N2: py-1.5 (27px) — text-[10px] (15px) + py-1 would be
+            // 23px, still under the floor.
+            className="block mt-1 text-rose-300 underline text-[10px] py-1.5"
           >
             Dismiss
           </button>
@@ -286,10 +289,12 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
         disabled={disabled}
         title={isActive ? 'Tap to end the live call' : 'Live voice call — tap to start'}
         aria-label={isActive ? 'End the live voice call' : 'Start a live voice call'}
-        // H29 (FRONTEND-360 residual): 40px below sm, 44px at sm+ — in
-        // live-call mode this button replaces the 32px Mic, and the extra
-        // 12px pushed the CoderView row ~8px past 360px with the longest
-        // model label. 40px still meets the L79 touch target (like Send).
+        // H29 (FRONTEND-360 residual): 40px wide below sm, 44px wide at
+        // sm+ — height is 36px below sm (p-2 + 20px icon), 40px at sm+.
+        // In live-call mode this button replaces the 32px Mic, and the
+        // extra 12px pushed the CoderView row ~8px past 360px with the
+        // longest model label. 40px wide still meets the L79 touch
+        // target (like Send).
         className={`p-2 sm:p-2.5 rounded-xl transition-all flex items-center justify-center min-w-[40px] sm:min-w-[44px] ${
           callState === 'listening' ? 'bg-rose-600 hover:bg-rose-500' :
           callState === 'speaking' ? 'bg-emerald-600 hover:bg-emerald-500' :
