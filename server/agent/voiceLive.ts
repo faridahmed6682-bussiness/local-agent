@@ -608,9 +608,12 @@ export class VoiceLiveSession {
    * from the first model-audio part until turn-complete / interrupted. */
   private speaking = false;
   private setupWaiter: ((result: { ok: boolean; status?: number; message?: string }) => void) | null = null;
-  /** R4 voice R4-1: attempt epoch — incremented per attemptConnect, so
-   * a late message/handle from an already-failed attempt can be told
-   * apart from the current attempt's (see attemptConnect / onLiveMessage). */
+  /** R4 voice R4-1 / R5 voice R5-1: attempt epoch — incremented per
+   * attemptConnect, so a late message/handle/error/close from an
+   * already-failed attempt can be told apart from the current
+   * attempt's (see attemptConnect / onLiveMessage). Every callback
+   * the attempt registers captures its epoch and ignores the event
+   * when it is no longer current. */
   private setupEpoch = 0;
   private ready = false;
   private conversationId = 'default';
@@ -820,9 +823,15 @@ export class VoiceLiveSession {
               /* socket open — setupComplete still pending */
             },
             onmessage: (msg) => {
-              this.onLiveMessage(msg, settle);
+              this.onLiveMessage(msg, settle, epoch);
             },
             onerror: (err) => {
+              // R5 voice R5-1: a stale attempt's socket can still fire
+              // after the failover loop moved on (its connectLive
+              // promise never resolved, so no handle was ever stored
+              // for the loop to close). Without this check its error
+              // kills a healthy live call after ready.
+              if (epoch !== this.setupEpoch) return;
               const classified = classifyLiveError(err);
               if (!this.ready) {
                 settle({ ok: false, status: classified.status, message: classified.message });
@@ -837,6 +846,10 @@ export class VoiceLiveSession {
               }
             },
             onclose: () => {
+              // R5 voice R5-1: same stale-attempt guard as onerror —
+              // a stale socket closing after ready must not silently
+              // end the live call.
+              if (epoch !== this.setupEpoch) return;
               if (!this.ready) {
                 settle({ ok: false, message: 'Live connection closed before setup.' });
               } else {
@@ -885,7 +898,16 @@ export class VoiceLiveSession {
   private onLiveMessage(
     msg: LiveInboundMessage,
     setupSettle: (result: { ok: boolean; status?: number; message?: string }) => void,
+    // R5 voice R5-1: the firing attempt's epoch, captured in
+    // attemptConnect. Omitted only by direct unit probes that drive
+    // the session without an attempt (test-r3-memory) — those are
+    // treated as the current attempt. When supplied and stale, the
+    // message is dropped: after ready a stale socket's serverContent
+    // would otherwise inject a phantom final model turn into the
+    // live call and, via flushTurn, into the durable chat record.
+    epoch?: number,
   ): void {
+    if (epoch !== undefined && epoch !== this.setupEpoch) return;
     if (this.isClosed()) return;
     if (!this.ready) {
       // R4 voice R4-1: only the attempt currently awaiting setup may
