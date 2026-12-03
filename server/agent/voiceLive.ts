@@ -838,6 +838,20 @@ export class VoiceLiveSession {
           },
         })
         .then((handle) => {
+          // R3 voice R3-2: the connect may resolve AFTER close() ran
+          // (the user taps End during the 20 s setup window, or the
+          // watchdog fired) — storing the handle then would orphan the
+          // upstream Live session: close() already ran, the failover
+          // loop already exited, and nothing would ever close it.
+          // Close a late handle at once instead of storing it.
+          if (this.isClosed()) {
+            try {
+              handle.close();
+            } catch {
+              /* already closed */
+            }
+            return;
+          }
           this.liveHandle = handle;
         })
         .catch((err: unknown) => {

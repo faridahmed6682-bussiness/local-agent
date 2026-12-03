@@ -303,6 +303,10 @@ interface GoogleAIStudioCoderViewProps {
       so the call records into the open chat (audit A20 H34), not the
       shared default conversation. */
   liveCallConversationId?: string;
+  /** R3 voice R3-1: App's up-front session creation for a live call
+      started with no open session — threaded into the VoiceCall so
+      the call binds the real session id (see App.ensureLiveCallSession). */
+  onEnsureLiveCallConversationId?: () => string;
   onLiveCallUserTurn?: (text: string, turnId?: string) => void;
   onLiveCallAssistantTurn?: (text: string, turnId?: string) => void;
   liveCallDisabled?: boolean;
@@ -420,6 +424,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   onLiveCallActiveChange,
   liveCallControlRef,
   liveCallConversationId,
+  onEnsureLiveCallConversationId,
   onLiveCallUserTurn,
   onLiveCallAssistantTurn,
   liveCallDisabled = false,
@@ -1979,6 +1984,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                       <VoiceCall
                         disabled={liveCallDisabled}
                         conversationId={liveCallConversationId}
+                        onEnsureConversationId={onEnsureLiveCallConversationId}
                         onUserTurn={(text, turnId) => { onLiveCallUserTurn?.(text, turnId); }}
                         onAssistantTurn={(text, turnId) => { onLiveCallAssistantTurn?.(text, turnId); }}
                         onActiveChange={(active) => { onLiveCallActiveChange?.(active); }}

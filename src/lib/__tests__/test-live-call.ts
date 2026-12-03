@@ -1098,11 +1098,15 @@ async function main(): Promise<void> {
     g.window = { AudioContext: FakeAudioContext as unknown as typeof AudioContext };
     try {
       const fetchCalls: Array<{ text: string }> = [];
+      // R3 voice R3-4: when set, the fetch for that chunk index rejects
+      // (quota / 502) instead of returning audio.
+      let failFetchIndex: number | null = null;
       g.fetch = (async (input: unknown, init?: { body?: string }): Promise<unknown> => {
         const body = JSON.parse(init?.body ?? '{}') as { text?: string };
         const idx = fetchCalls.length;
         fetchCalls.push({ text: body.text ?? '' });
         events.push(`fetch-${String(idx)}`);
+        if (failFetchIndex === idx) throw new Error('TTS quota exhausted');
         await sleep(10);
         // The PCM marks the chunk by fetch order, so playback order is
         // readable off the played buffers.
@@ -1145,10 +1149,64 @@ async function main(): Promise<void> {
         assert.strictEqual(fakeSources.length - playedBefore, 1, 'only chunk 0 played');
       });
       stopSpeaking();
+      // R3 voice R3-4: a chunk-0 fetch failure must not spend chunk 1's
+      // quota — the prefetch starts only after the current chunk's
+      // fetch resolves, so the loop throws before chunk 1 is ever
+      // fetched (and the first-chunk-only memory record is not lost to
+      // a chunk-1 fetch that played nothing).
+      failFetchIndex = 0;
+      fetchCalls.length = 0;
+      events.length = 0;
+      await assert.rejects(speakReply(reply), /TTS quota exhausted/);
+      check('chunk-0 fetch failure never fetches chunk 1 (R3-4)', () => {
+        assert.strictEqual(fetchCalls.length, 1, 'only chunk 0 may be fetched when it fails');
+        assert.deepStrictEqual(events, ['fetch-0']);
+      });
+      failFetchIndex = null;
+      stopSpeaking();
     } finally {
       if (prevFetch === undefined) delete g.fetch; else g.fetch = prevFetch;
       if (prevWindow === undefined) delete g.window; else g.window = prevWindow;
     }
+  }
+
+  // 15. R3 voice R3-3: end() during connectOnce settles start()'s
+  //     promise — the socket's handlers are all detached by
+  //     closeSocket(), so without an explicit settle the pending
+  //     connect attempt would hang start() forever (the mic and
+  //     socket are already cleaned up, so there is no user-visible
+  //     symptom — just a leaked never-settling promise). The socket
+  //     here never opens and never says ready; the watchdog is long
+  //     on purpose, so it cannot be what settles the attempt.
+  {
+    const fakes: FakeSocket[] = [];
+    const audio = new FakeAudio();
+    const { cb, handlers } = makeCallbacks();
+    const client = new LiveCallClient(handlers, {
+      audio,
+      socketFactory: () => {
+        const fake = new FakeSocket();
+        fakes.push(fake);
+        return fake as unknown as WebSocket;
+      },
+      origin: 'https://example.onrender.com',
+      setupTimeoutMs: 5000,
+      sleep: () => Promise.resolve(),
+    });
+    const started = client.start();
+    await sleep(10);
+    assert.strictEqual(fakes.length, 1, 'one socket must exist while connecting');
+    assert.strictEqual(client.currentState, 'connecting');
+    client.end();
+    const result = await Promise.race([started, sleep(1000).then(() => 'timeout' as const)]);
+    check("end() during connect settles start() false instead of hanging (R3-3)", () => {
+      assert.strictEqual(result, false, 'start() must resolve false, not hang on the detached attempt');
+    });
+    check('end() during connect leaves the client idle with the socket closed (R3-3)', () => {
+      assert.strictEqual(client.currentState, 'idle');
+      assert.strictEqual(fakes[0]?.closed, true);
+      assert.deepStrictEqual(cb.errors, [], 'a user-ended connect reports no error');
+    });
   }
 
   console.log(`\nlive-call: ${String(checks - failures.length)}/${String(checks)} checks passed`);
