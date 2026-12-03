@@ -58,6 +58,10 @@ export const PROVIDER_CATALOG: ProviderPresetInfo[] = [
       { id: 'nvidia/nemotron-3.5-super-vl:free', label: 'Nemotron 3.5 Super VL (:free)', badge: 'Free · Multimodal' },
       { id: 'recursive/flint-v1.1:free', label: 'Flint 1.1 (:free)', badge: 'Free · Coding' },
       { id: 'scaledown/toolcall:free', label: 'Scaledown Toolcall (:free)', badge: 'Free · Tools' },
+      // R5 L3: particle-1:free is back on the live OpenRouter list
+      // (verified 2026-12-03, :free + $0) after its R2 removal as
+      // absent — kept in sync with the server curated fallback.
+      { id: 'particle-ai/particle-1:free', label: 'Particle-1 (:free)', badge: 'Free · Coding' },
     ],
   },
   {

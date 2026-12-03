@@ -15,6 +15,8 @@
 //   nvidia/nemotron-3.5-super-vl:free, recursive/flint-v1.1:free,
 //   scaledown/toolcall:free. (~recursive/flint-latest:free also
 //   exists but is a tilde-prefixed alias — deliberately left out.)
+//   R5 L3: particle-ai/particle-1:free is back on the live list
+//   (verified 2026-12-03), so the roster is 12 :free ids.
 // - Groq's own changelog/deprecations: qwen/qwen3-32b shut down
 //   17 Jul 2026 (announced 17 Jun 2026), replacement gpt-oss-120b.
 // - H1 is pinned by test-resolve-safe-path.ts (29 checks); H2's
@@ -115,8 +117,9 @@ const LIVE_OPENROUTER_IDS: readonly string[] = [
   'nvidia/nemotron-3.5-super-vl:free',
   'recursive/flint-v1.1:free',
   'scaledown/toolcall:free',
+  'particle-ai/particle-1:free',
 ];
-await check('L1: server curated OpenRouter fallback is exactly the 11 live :free ids', () => {
+await check('L1: server curated OpenRouter fallback is exactly the 12 live :free ids', () => {
   const ids = CURATED_PROVIDER_MODELS.openrouter.map((m) => m.id);
   assert.deepStrictEqual([...ids].sort(), [...LIVE_OPENROUTER_IDS].sort());
   assert.strictEqual(new Set(ids).size, ids.length, 'no duplicates');

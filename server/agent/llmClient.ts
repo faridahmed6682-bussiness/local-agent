@@ -120,8 +120,12 @@ export const CODING_SEED = [
   // then LIVE-discovered OpenRouter free coding models (verified live + $0
   // on OpenRouter 3 Dec 2026: nemotron-3-ultra, gemma-4-31b, gemma-4-26b),
   // then Groq free coding models (gpt-oss-120b/20b). Every non-auto ID is
-  // verified live before use. F4 (R2): particle-1:free was dropped — it is
-  // absent from the live OpenRouter catalog (checked 2026-12-03).
+  // verified live before use. F4 (R2): particle-1:free was dropped — it was
+  // absent from the live OpenRouter catalog (checked 2026-12-03). R5 L3:
+  // it is BACK on the live list (verified 2026-12-03, 12 :free ids) and
+  // re-added to the curated picker — the seed below still lists only
+  // the verified coding models above, never a single :free id as the
+  // cold-boot default (see apiOrchestrator buildEnvOpenRouterKeys).
   // AI Studio limits (user's account, no billing, 2026-12-03): Hydrogen
   // 5 RPM / 250K TPM / 20 RPD (10/20 RPD already used); 3.8/3.6 Flash
   // 5 RPM / 250K TPM / 20 RPD EACH, separate per-model buckets.

@@ -486,12 +486,14 @@ export function getOpenAICompatibleEndpoint(provider: string, baseUrl?: string):
  * live fetch fails or returns empty. Every id here must be a currently
  * live free id — verified against the live provider catalog, never
  * assumed. F2 (R2, verified 2026-12-03 against OpenRouter /v1/models):
- * particle-1:free, deepseek-chat-v3-0324:free,
- * mistral-small-3.1-24b-instruct:free and gemma-3-27b-it:free are ABSENT
- * from the live list, so they were dropped; Gemma 4 31B/26B (:free,
- * pricing $0) + Nemotron 3 Ultra (:free) + openrouter/free are the live
- * OpenRouter entries. The old "live-verified" comment named ids that had
- * not been re-checked since 26 Nov 2026. Exported so tests can pin the
+ * deepseek-chat-v3-0324:free, mistral-small-3.1-24b-instruct:free
+ * and gemma-3-27b-it:free are ABSENT from the live list, so they were
+ * dropped; Gemma 4 31B/26B (:free, pricing $0) + Nemotron 3 Ultra
+ * (:free) + openrouter/free are the live OpenRouter entries. R5 L3:
+ * particle-1:free — also dropped by F2 as absent — is BACK on the live
+ * list (verified 2026-12-03, 12 :free ids) and is re-added below.
+ * The old "live-verified" comment named ids that had not been
+ * re-checked since 26 Nov 2026. Exported so tests can pin the
  * roster (test-r2-routing-fixes.ts). */
 export const CURATED_PROVIDER_MODELS: Record<string, Array<{ id: string; label: string; badge: string }>> = {
   gemini: [
@@ -505,10 +507,13 @@ export const CURATED_PROVIDER_MODELS: Record<string, Array<{ id: string; label: 
     { id: 'openrouter/free', label: 'OpenRouter Free Auto-Router', badge: 'Free · Auto' },
     // M5 (R1): qwen3-coder:free, deepseek-r1:free and llama-3.3-70b:free
     // are no longer free (modelChain header, checked 26 Nov 2026).
-    // F2 (R2): particle-1:free, deepseek-chat-v3-0324:free,
+    // F2 (R2): deepseek-chat-v3-0324:free,
     // mistral-small-3.1-24b-instruct:free and gemma-3-27b-it:free are
-    // likewise absent from the live catalog (checked 2026-12-03) —
-    // the entries below are the ids verified live + $0 on that list.
+    // absent from the live catalog (checked 2026-12-03) — the entries
+    // below are the ids verified live + $0 on that list. R5 L3:
+    // particle-1:free was dropped by F2 as absent, but it is BACK on
+    // the live list (verified 2026-12-03: 12 :free ids, 468 total) —
+    // re-added below, not left dropped.
     { id: 'google/gemma-4-31b-it:free', label: 'Gemma 4 31B (:free)', badge: 'Free · Coding' },
     { id: 'google/gemma-4-26b-a4b-it:free', label: 'Gemma 4 26B (:free)', badge: 'Free · Coding' },
     { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', label: 'Nemotron 3 Ultra (:free)', badge: 'Free · Reasoning' },
@@ -524,6 +529,10 @@ export const CURATED_PROVIDER_MODELS: Record<string, Array<{ id: string; label: 
     { id: 'nvidia/nemotron-3.5-super-vl:free', label: 'Nemotron 3.5 Super VL (:free)', badge: 'Free · Multimodal' },
     { id: 'recursive/flint-v1.1:free', label: 'Flint 1.1 (:free)', badge: 'Free · Coding' },
     { id: 'scaledown/toolcall:free', label: 'Scaledown Toolcall (:free)', badge: 'Free · Tools' },
+    // R5 L3: particle-1:free is back on the live OpenRouter list
+    // (verified 2026-12-03, :free + $0) after its R2 F2 removal as
+    // absent — the fallback roster tracks the live list, so it returns.
+    { id: 'particle-ai/particle-1:free', label: 'Particle-1 (:free)', badge: 'Free · Coding' },
     // Gemma 4 has no bare Gemini-API id (the Gemini API serves
     // gemma-3-27b-it) — it is callable only as an OpenRouter :free id,
     // so it lives in this list, never in the Gemini picker.
@@ -950,9 +959,11 @@ export function buildEnvGroqKeys(): KeyConfig[] {
 // live :free model in the catalog (verified at boot/daily refresh), falling
 // back to 'openrouter/free' (the auto-router, always present in the live
 // list) when the catalog is not loaded yet. F3 (R2): the old fallback
-// 'particle-ai/particle-1:free' is absent from the live OpenRouter catalog
-// (checked 2026-12-03) — a hardcoded single :free id must never be the
-// cold-boot default. The live chain re-verifies the model on every turn —
+// 'particle-ai/particle-1:free' was absent from the live OpenRouter catalog
+// when it was dropped (checked 2026-12-03) — and a hardcoded single :free
+// id must never be the cold-boot default, whatever the live list says
+// (R5 L3: particle-1 is back on the live list, but the default stays the
+// auto-router). The live chain re-verifies the model on every turn —
 // a stale default is dropped, never used.
 export async function buildEnvOpenRouterKeys(): Promise<KeyConfig[]> {
   const liveDefault = (await firstOpenRouterFreeModel()) || 'openrouter/free';
