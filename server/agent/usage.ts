@@ -66,6 +66,124 @@ function knownAgent(agent: string): AgentName {
   return (AGENT_NAMES as string[]).includes(agent) ? (agent as AgentName) : 'main';
 }
 
+/** R4 M1: disk rows are untrusted — a hand-edited or corrupt
+ * `data/agent-usage.json` row can carry string numerics (`"3"`) or
+ * non-finite values, which silently corrupt totals (`totalRequests`
+ * becomes `"03"` by string concatenation). Coerce numeric strings to
+ * numbers and map anything non-finite to 0, so every total stays a
+ * number. */
+function finiteNum(v: unknown): number {
+  const n = typeof v === 'number' ? v : Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function zeroByAgent(): Record<AgentName, { requests: number; tokens: number }> {
+  const out = {} as Record<AgentName, { requests: number; tokens: number }>;
+  for (const a of AGENT_NAMES) out[a] = { requests: 0, tokens: 0 };
+  return out;
+}
+
+function zeroByAgentPc(): Record<AgentName, { promptTokens: number; completionTokens: number }> {
+  const out = {} as Record<AgentName, { promptTokens: number; completionTokens: number }>;
+  for (const a of AGENT_NAMES) out[a] = { promptTokens: 0, completionTokens: 0 };
+  return out;
+}
+
+function zeroByAgentCached(): Record<AgentName, number> {
+  const out = {} as Record<AgentName, number>;
+  for (const a of AGENT_NAMES) out[a] = 0;
+  return out;
+}
+
+/** R4 M1: repair one persisted row in place (or return null to drop
+ * it). A row is dropped only when it has no usable `steps` array —
+ * the pre-existing rule. Everything else is repaired: missing agents
+ * in `byAgent`/`byAgentPc`/`byAgentCached` are zero-filled, partial
+ * entries are completed, and string / non-finite numerics are coerced
+ * via `finiteNum`. A present-but-empty `byAgent: {}` therefore reads
+ * as all-zero aggregates (the step fallback does NOT run for it —
+ * that matches the writer, which always writes full aggregates), and
+ * a non-object aggregate is dropped so the step fallback runs instead. */
+function normalisePersistedRow(raw: unknown): PersistedTurnUsage | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const t = raw as PersistedTurnUsage;
+  if (!Array.isArray(t.steps)) return null;
+  t.requests = finiteNum(t.requests);
+  t.promptTokens = finiteNum(t.promptTokens);
+  t.completionTokens = finiteNum(t.completionTokens);
+  // A missing / non-numeric total is recomputed from the (repaired)
+  // prompt+completion split instead of defaulting to 0.
+  const origTotal = (raw as Record<string, unknown>).totalTokens;
+  t.totalTokens = origTotal !== null && origTotal !== undefined && Number.isFinite(Number(origTotal))
+    ? finiteNum(origTotal)
+    : t.promptTokens + t.completionTokens;
+  t.cachedTokens = finiteNum(t.cachedTokens);
+  t.toolCalls = finiteNum(t.toolCalls);
+  const steps: unknown[] = [];
+  for (const s of t.steps as unknown[]) {
+    if (typeof s !== 'object' || s === null) continue;
+    const step = s as PersistedTurnUsage['steps'][number];
+    step.agent = knownAgent(typeof step.agent === 'string' ? step.agent : '');
+    step.requests = finiteNum(step.requests);
+    step.promptTokens = finiteNum(step.promptTokens);
+    step.completionTokens = finiteNum(step.completionTokens);
+    step.cachedTokens = finiteNum(step.cachedTokens);
+    steps.push(step);
+  }
+  t.steps = steps as PersistedTurnUsage['steps'];
+  if (t.byAgent !== undefined) {
+    // Read through unknown: the declared type says every value is an
+    // object, but the row came from disk and may hold anything.
+    const byAgentRaw: unknown = t.byAgent;
+    if (typeof byAgentRaw !== 'object' || byAgentRaw === null || Array.isArray(byAgentRaw)) {
+      t.byAgent = undefined;
+    } else {
+      const repaired = zeroByAgent();
+      for (const a of AGENT_NAMES) {
+        const entry = (t.byAgent as Record<string, unknown>)[a];
+        if (typeof entry === 'object' && entry !== null) {
+          repaired[a] = {
+            requests: finiteNum((entry as Record<string, unknown>).requests),
+            tokens: finiteNum((entry as Record<string, unknown>).tokens),
+          };
+        }
+      }
+      t.byAgent = repaired;
+    }
+  }
+  if (t.byAgentPc !== undefined) {
+    const byAgentPcRaw: unknown = t.byAgentPc;
+    if (typeof byAgentPcRaw !== 'object' || byAgentPcRaw === null || Array.isArray(byAgentPcRaw)) {
+      t.byAgentPc = undefined;
+    } else {
+      const repaired = zeroByAgentPc();
+      for (const a of AGENT_NAMES) {
+        const entry = (t.byAgentPc as Record<string, unknown>)[a];
+        if (typeof entry === 'object' && entry !== null) {
+          repaired[a] = {
+            promptTokens: finiteNum((entry as Record<string, unknown>).promptTokens),
+            completionTokens: finiteNum((entry as Record<string, unknown>).completionTokens),
+          };
+        }
+      }
+      t.byAgentPc = repaired;
+    }
+  }
+  if (t.byAgentCached !== undefined) {
+    const byAgentCachedRaw: unknown = t.byAgentCached;
+    if (typeof byAgentCachedRaw !== 'object' || byAgentCachedRaw === null || Array.isArray(byAgentCachedRaw)) {
+      t.byAgentCached = undefined;
+    } else {
+      const repaired = zeroByAgentCached();
+      for (const a of AGENT_NAMES) {
+        repaired[a] = finiteNum((t.byAgentCached as Record<string, unknown>)[a]);
+      }
+      t.byAgentCached = repaired;
+    }
+  }
+  return t;
+}
+
 export interface UsageStep {
   kind: 'llm' | 'tool' | 'plan' | 'review' | 'vision' | 'direct';
   agent: AgentName;
@@ -358,7 +476,18 @@ export function byAgentPromptCompletion(totals: UsageTotals): Record<AgentName, 
   // mutate the stored totals.
   if (totals.byAgentPc) {
     const out = {} as Record<AgentName, { promptTokens: number; completionTokens: number }>;
-    for (const a of AGENT_NAMES) out[a] = { ...totals.byAgentPc[a] };
+    // R4 M1: a persisted / hand-built totals object can carry a
+    // partial byAgentPc — never dereference a missing agent bucket.
+    for (const a of AGENT_NAMES) {
+      // The bucket type says every agent is present, but the row came
+      // from disk — read through a possibly-undefined bucket so a
+      // missing agent reads as 0 via finiteNum.
+      const bucket = totals.byAgentPc[a] as { promptTokens?: unknown; completionTokens?: unknown } | undefined;
+      out[a] = {
+        promptTokens: finiteNum(bucket?.promptTokens),
+        completionTokens: finiteNum(bucket?.completionTokens),
+      };
+    }
     return out;
   }
   const byAgent: Record<AgentName, { promptTokens: number; completionTokens: number }> = {
@@ -372,8 +501,8 @@ export function byAgentPromptCompletion(totals: UsageTotals): Record<AgentName, 
   };
   for (const s of totals.steps) {
     const a = byAgent[knownAgent(s.agent)];
-    a.promptTokens += s.promptTokens;
-    a.completionTokens += s.completionTokens;
+    a.promptTokens += finiteNum(s.promptTokens);
+    a.completionTokens += finiteNum(s.completionTokens);
   }
   return byAgent;
 }
@@ -506,23 +635,15 @@ async function doLoadPersistedTurns(): Promise<void> {
       persistedTurns = [];
     } else {
       // Disk data is untrusted: validate each row's shape instead of
-      // asserting the in-memory type over it.
+      // asserting the in-memory type over it. R4 M1: rows are also
+      // normalised here — missing agents in the per-agent aggregates
+      // are zero-filled and string / non-finite numerics are coerced,
+      // so a malformed row can never crash the summary or corrupt a
+      // total (a row with no usable `steps` array is dropped).
       persistedTurns = (parsed as unknown[])
-        .filter((t): t is PersistedTurnUsage =>
-          typeof t === 'object' && t !== null &&
-          Array.isArray((t as { steps?: unknown }).steps),
-        )
+        .map(normalisePersistedRow)
+        .filter((t): t is PersistedTurnUsage => t !== null)
         .slice(-AGENT_USAGE_MAX_TURNS);
-      // R3 L2: a step's `agent` is an arbitrary string in the file —
-      // coerce anything outside the known set to 'main' at load time
-      // so no later reader can resolve a prototype-chain name (the
-      // summary loops allow-list the same way; this keeps the rows
-      // the Dashboard renders honest too).
-      for (const t of persistedTurns) {
-        for (const s of t.steps) {
-          if (!(AGENT_NAMES as string[]).includes(s.agent)) s.agent = 'main';
-        }
-      }
     }
   } catch {
     // No file yet (first boot) — start empty.
@@ -664,39 +785,47 @@ export async function agentUsageSummary(ownerKey?: string): Promise<{
   let totalTokens = 0;
   let totalCachedTokens = 0;
   for (const t of visible) {
-    totalRequests += t.requests;
-    totalTokens += t.totalTokens;
-    totalCachedTokens += t.cachedTokens ?? 0;
+    // R4 M1: totals are summed through finiteNum and the per-agent
+    // buckets through `?.` — a malformed row that slipped past the
+    // load-time normalisation can never throw here or turn a total
+    // into a string ("03") via concatenation.
+    totalRequests += finiteNum(t.requests);
+    totalTokens += finiteNum(t.totalTokens);
+    totalCachedTokens += finiteNum(t.cachedTokens);
     // R3 MEMORY M4: rows written after the retention trim carry their
     // per-agent aggregates — read those (the trimmed steps no longer
     // sum to the same totals). Rows written before carry no byAgent and
     // fall back to summing their full step lists.
     if (t.byAgent) {
       for (const a of AGENT_NAMES) {
-        byAgent[a].requests += t.byAgent[a].requests || 0;
-        byAgent[a].tokens += t.byAgent[a].tokens || 0;
+        // Buckets are zero-filled at load, but a hand-built row can
+        // omit one — read through a possibly-undefined bucket.
+        const bucket = t.byAgent[a] as { requests?: unknown; tokens?: unknown } | undefined;
+        byAgent[a].requests += finiteNum(bucket?.requests);
+        byAgent[a].tokens += finiteNum(bucket?.tokens);
       }
       if (t.byAgentPc) {
         for (const a of AGENT_NAMES) {
-          byAgentPc[a].promptTokens += t.byAgentPc[a].promptTokens || 0;
-          byAgentPc[a].completionTokens += t.byAgentPc[a].completionTokens || 0;
+          const bucket = t.byAgentPc[a] as { promptTokens?: unknown; completionTokens?: unknown } | undefined;
+          byAgentPc[a].promptTokens += finiteNum(bucket?.promptTokens);
+          byAgentPc[a].completionTokens += finiteNum(bucket?.completionTokens);
         }
       } else {
         for (const s of t.steps) {
           const a = byAgentPc[knownAgent(s.agent)];
-          a.promptTokens += s.promptTokens;
-          a.completionTokens += s.completionTokens;
+          a.promptTokens += finiteNum(s.promptTokens);
+          a.completionTokens += finiteNum(s.completionTokens);
         }
       }
       continue;
     }
     for (const s of t.steps) {
       const a = byAgent[knownAgent(s.agent)];
-      a.requests += s.requests || 0;
-      a.tokens += s.promptTokens + s.completionTokens;
+      a.requests += finiteNum(s.requests);
+      a.tokens += finiteNum(s.promptTokens) + finiteNum(s.completionTokens);
       const pc = byAgentPc[knownAgent(s.agent)];
-      pc.promptTokens += s.promptTokens;
-      pc.completionTokens += s.completionTokens;
+      pc.promptTokens += finiteNum(s.promptTokens);
+      pc.completionTokens += finiteNum(s.completionTokens);
     }
   }
   return {
