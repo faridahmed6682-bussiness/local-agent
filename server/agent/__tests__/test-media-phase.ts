@@ -538,17 +538,17 @@ assert.ok(grid.innerHTML.includes('class="gitem"'), 'grid renders figures');
 assert.ok(grid.innerHTML.includes('loading="lazy"'), 'grid images lazy-load');
 assert.ok(grid.innerHTML.includes('srcset='), 'grid images carry srcset');
 assert.ok(grid.innerHTML.includes('alt="'), 'grid images carry alt');
-assert.equal(dom.mustEl('photo-count').textContent, '6টি ছবি', 'count shows 6 photos');
+assert.equal(dom.mustEl('photo-count').textContent, '৬টি ছবি', 'count shows 6 photos');
 // Category filter: সমুদ্র shows 2, সব restores 6.
 const seaBtn = dom.filterButtons.find((b) => b.getAttribute('data-filter') === 'সমুদ্র');
 assert.ok(seaBtn, 'sea filter button exists');
 seaBtn.click();
-assert.equal(dom.mustEl('photo-count').textContent, '2টি ছবি', 'sea filter shows 2 photos');
+assert.equal(dom.mustEl('photo-count').textContent, '২টি ছবি', 'sea filter shows 2 photos');
 assert.equal((grid.innerHTML.match(/class="gitem"/g) || []).length, 2, 'grid has 2 figures after filtering');
 const allBtn = dom.filterButtons.find((b) => b.getAttribute('data-filter') === 'সব');
 assert.ok(allBtn, 'all filter button exists');
 allBtn.click();
-assert.equal(dom.mustEl('photo-count').textContent, '6টি ছবি', 'all filter restores 6 photos');
+assert.equal(dom.mustEl('photo-count').textContent, '৬টি ছবি', 'all filter restores 6 photos');
 // Lightbox: open from a thumbnail, keyboard nav, focus trap, Esc + focus return.
 const thumbs = grid.querySelectorAll('.thumb');
 assert.equal(thumbs.length, 6, '6 thumbnails');

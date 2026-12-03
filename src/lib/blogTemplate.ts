@@ -456,7 +456,11 @@ var Blog = (function () {
     setMeta('property', 'og:title', post.title + ' — ' + BLOG_CONFIG.blogName);
     setMeta('property', 'og:description', post.excerpt || post.body.slice(0, 160));
     if (metaEl) metaEl.textContent = catLabel(post.cat) + ' • ' + post.date;
-    if (bodyEl) bodyEl.innerHTML = '<p>' + esc(post.body) + '</p>';
+    // R5 L4: split the body on blank lines into real <p> blocks —
+    // one <p> around the whole body collapsed a multi-paragraph
+    // post into a single wall of text (HTML ignores the newlines).
+    // A lone newline inside a paragraph becomes a <br>.
+    if (bodyEl) bodyEl.innerHTML = String(post.body == null ? '' : post.body).replace(/\\r\\n/g, '\\n').split(/\\n\\s*\\n/).map(function (para) { return '<p>' + esc(para.trim()).replace(/\\n/g, '<br>') + '</p>'; }).filter(function (h) { return h !== '<p></p>'; }).join('');
     if (box) box.style.display = '';
     renderComments(slug);
   }

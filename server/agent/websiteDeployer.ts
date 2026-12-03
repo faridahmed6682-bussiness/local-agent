@@ -829,7 +829,13 @@ export async function deployHtmlFile(
     // activation wipe the Nexus app's own Workbox cache and every
     // other session's cache. The name now carries the session id,
     // and the activate handler below deletes only this family's keys.
-    const swCachePrefix = safeSessionId ? `nexus-pwa-${safeSessionId}-` : 'nexus-pwa-';
+    // R5 M1: the legacy no-session deploy had the same hole — its
+    // fallback was the bare 'nexus-pwa-' prefix, whose activate
+    // deleted EVERY session's family. It gets its own non-matching
+    // family instead ('nexus-pwa-legacy-'); session ids are
+    // `session_<32 hex>` so no session family can ever start with
+    // 'legacy-', and the legacy family can never match a session key.
+    const swCachePrefix = safeSessionId ? `nexus-pwa-${safeSessionId}-` : 'nexus-pwa-legacy-';
 
     // Create standard PWA Manifest JSON
     const manifestContent = JSON.stringify({

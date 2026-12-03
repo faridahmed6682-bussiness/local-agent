@@ -48,6 +48,14 @@ export interface StaticTemplate {
   files?: Array<{ path: string; html: string }>;
 }
 
+// R5 M2: ONE shared WhatsApp normalizer for the three single-file
+// starters (salon/tuition/event) — each page is standalone, so the
+// function source is interpolated into each inline script below.
+// Same rules as BUSINESS_JS/SHOP_JS: strip non-digits, drop a
+// leading 0, prepend 880 to a 10-digit 1… number, and return ''
+// unless the result is a plausible 8801… number.
+const WHATSAPP_NORMALIZER_JS = `function normalizeWhatsAppNumber(n){var d=String(n||'').replace(/\\D/g,'');if(d.charAt(0)==='0')d=d.slice(1);if(d.length===10&&d.charAt(0)==='1')d='880'+d;return /^8801[3-9]\\d{8}$/.test(d)?d:'';}`;
+
 export const STATIC_TEMPLATES: StaticTemplate[] = [
   {
     id: 'landing',
@@ -199,7 +207,7 @@ footer{text-align:center;color:#64748b;padding:28px;font-size:13px}
 <a class="btn" href="#work">See my work</a><a class="btn ghost" href="#contact">Hire me</a>
 </div>
 <section id="work"><h2>Selected Work</h2><div class="grid">
-<div class="card"><div class="thumb">🛍️</div><div class="body"><h3>Munsi Store — Online Shop</h3><p>Full e-commerce site with cart, bKash payment and order tracking.</p><span class="tag">E-Commerce</span></div></div>
+<div class="card"><div class="thumb">🛍️</div><div class="body"><h3>Munsi Store — Online Shop</h3><p>Full e-commerce site with cart, bKash payment and WhatsApp orders.</p><span class="tag">E-Commerce</span></div></div>
 <div class="card"><div class="thumb">🎨</div><div class="body"><h3>Brand Identity — Crochet Studio</h3><p>Logo, packaging and Instagram kit for a handmade crochet exporter.</p><span class="tag">Branding</span></div></div>
 <!-- Third project goes here when you have a real one — never invent a project. -->
 </div></section>
@@ -407,8 +415,9 @@ footer{background:#881337;color:#fbcfe8;text-align:center;padding:22px;font-size
 <footer>© ২০২৬ রূপসী বিউটি পার্লার • রংপুর</footer>
 <script>
 var SALON_WHATSAPP=''; /* মালিকের জন্য: বুকিং WhatsApp-এ পেতে নিজের নম্বর বসান, যেমন '8801712345678' — খালি রাখলে বুকিং শুধু এই ডিভাইসে সংরক্ষিত হবে। */
+${WHATSAPP_NORMALIZER_JS}
 var _salonToday=function(){var t=new Date();return t.getFullYear()+'-'+('0'+(t.getMonth()+1)).slice(-2)+'-'+('0'+t.getDate()).slice(-2);}();var _salonDateEl=document.getElementById('salonDate');if(_salonDateEl){_salonDateEl.min=_salonToday;}
-function bookNow(e){e.preventDefault();var phone=document.getElementById('salonPhone').value.trim();var err=document.getElementById('bookError');if(!/^01[3-9]\\d{8}$/.test(phone)){if(err)err.textContent='সঠিক মোবাইল নম্বর দিন (01 দিয়ে শুরু, মোট ১১ সংখ্যা)';return false;}if(err)err.textContent='';var _d=document.getElementById('salonDate').value;if(_d&&_d<_salonToday){if(err)err.textContent='আগের তারিখে বুকিং করা যায় না';return false;}if(_d){var _dd=new Date(_d+'T00:00:00');if(_dd.getDay()===5){if(err)err.textContent='শুক্রবার বন্ধ থাকে — অন্য দিন বাছুন';return false;}}var b={name:document.getElementById('salonName').value.trim(),phone:phone,service:document.getElementById('salonService').value,date:document.getElementById('salonDate').value,createdAt:new Date().toISOString()};try{var k='salon-bookings-v1';var l=JSON.parse(localStorage.getItem(k)||'[]');if(!Array.isArray(l))l=[];l.push(b);localStorage.setItem(k,JSON.stringify(l));}catch(ex){}var send=document.getElementById('bookSend');if(send){if(SALON_WHATSAPP){var msg='আসসালামু আলাইকুম, আমি বুকিং করতে চাই।\\nনাম: '+b.name+'\\nফোন: '+b.phone+'\\nসার্ভিস: '+b.service+'\\nতারিখ: '+b.date;send.innerHTML='<a href="https://wa.me/'+SALON_WHATSAPP+'?text='+encodeURIComponent(msg)+'" target="_blank" rel="noopener" style="display:block;background:#be185d;color:#fff;text-align:center;padding:12px;border-radius:999px;font-weight:800;text-decoration:none">হোয়াটসঅ্যাপে বুকিং পাঠান</a>';}else{send.innerHTML='<p style="color:#6b7280;font-size:13px;text-align:center">বুকিংটি এই ডিভাইসে সংরক্ষিত হয়েছে — মালিকের WhatsApp নম্বর বসানো হলে এখান থেকে সরাসরি পাঠানো যাবে।</p>';}send.style.display='block';}document.getElementById('done').style.display='block';e.target.reset();return false;}
+function bookNow(e){e.preventDefault();var phone=document.getElementById('salonPhone').value.trim();var err=document.getElementById('bookError');if(!/^01[3-9]\\d{8}$/.test(phone)){if(err)err.textContent='সঠিক মোবাইল নম্বর দিন (01 দিয়ে শুরু, মোট ১১ সংখ্যা)';return false;}if(err)err.textContent='';var _d=document.getElementById('salonDate').value;if(_d&&_d<_salonToday){if(err)err.textContent='আগের তারিখে বুকিং করা যায় না';return false;}if(_d){var _dd=new Date(_d+'T00:00:00');if(_dd.getDay()===5){if(err)err.textContent='শুক্রবার বন্ধ থাকে — অন্য দিন বাছুন';return false;}}var b={name:document.getElementById('salonName').value.trim(),phone:phone,service:document.getElementById('salonService').value,date:document.getElementById('salonDate').value,createdAt:new Date().toISOString()};try{var k='salon-bookings-v1';var l=JSON.parse(localStorage.getItem(k)||'[]');if(!Array.isArray(l))l=[];l.push(b);localStorage.setItem(k,JSON.stringify(l));}catch(ex){}var send=document.getElementById('bookSend');if(send){var _wa=normalizeWhatsAppNumber(SALON_WHATSAPP);if(_wa){var msg='আসসালামু আলাইকুম, আমি বুকিং করতে চাই।\\nনাম: '+b.name+'\\nফোন: '+b.phone+'\\nসার্ভিস: '+b.service+'\\nতারিখ: '+b.date;send.innerHTML='<a href="https://wa.me/'+_wa+'?text='+encodeURIComponent(msg)+'" target="_blank" rel="noopener" style="display:block;background:#be185d;color:#fff;text-align:center;padding:12px;border-radius:999px;font-weight:800;text-decoration:none">হোয়াটসঅ্যাপে বুকিং পাঠান</a>';}else{send.innerHTML='<p style="color:#6b7280;font-size:13px;text-align:center">বুকিংটি এই ডিভাইসে সংরক্ষিত হয়েছে — মালিকের WhatsApp নম্বর বসানো হলে এখান থেকে সরাসরি পাঠানো যাবে।</p>';}send.style.display='block';}document.getElementById('done').style.display='block';e.target.reset();return false;}
 </script>
 </body>
 </html>`,
@@ -510,7 +519,8 @@ footer{background:#1e3a8a;color:#bfdbfe;text-align:center;padding:22px;font-size
 <footer>© ২০২৬ আলো কোচিং সেন্টার • রংপুর</footer>
 <script>
 var TUITION_WHATSAPP=''; /* মালিকের জন্য: ভর্তির আবেদন WhatsApp-এ পেতে নিজের নম্বর বসান, যেমন '8801712345678' — খালি রাখলে আবেদন শুধু এই ডিভাইসে সংরক্ষিত হবে। */
-function admitNow(e){e.preventDefault();var phone=document.getElementById('tuitionPhone').value.trim();var err=document.getElementById('admitError');if(!/^01[3-9]\\d{8}$/.test(phone)){if(err)err.textContent='সঠিক মোবাইল নম্বর দিন (01 দিয়ে শুরু, মোট ১১ সংখ্যা)';return false;}if(err)err.textContent='';var b={name:document.getElementById('tuitionName').value.trim(),cls:document.getElementById('tuitionClass').value,phone:phone,createdAt:new Date().toISOString()};try{var k='tuition-admissions-v1';var l=JSON.parse(localStorage.getItem(k)||'[]');if(!Array.isArray(l))l=[];l.push(b);localStorage.setItem(k,JSON.stringify(l));}catch(ex){}var send=document.getElementById('admitSend');if(send){if(TUITION_WHATSAPP){var msg='আসসালামু আলাইকুম, ভর্তির আবেদন করতে চাই।\\nনাম: '+b.name+'\\nশ্রেণি: '+b.cls+'\\nফোন: '+b.phone;send.innerHTML='<a href="https://wa.me/'+TUITION_WHATSAPP+'?text='+encodeURIComponent(msg)+'" target="_blank" rel="noopener" style="display:block;background:#2563eb;color:#fff;text-align:center;padding:12px;border-radius:999px;font-weight:800;text-decoration:none">হোয়াটসঅ্যাপে আবেদন পাঠান</a>';}else{send.innerHTML='<p style="color:#64748b;font-size:13px;text-align:center">আবেদনটি এই ডিভাইসে সংরক্ষিত হয়েছে — মালিকের WhatsApp নম্বর বসানো হলে এখান থেকে সরাসরি পাঠানো যাবে।</p>';}send.style.display='block';}document.getElementById('done').style.display='block';e.target.reset();return false;}
+${WHATSAPP_NORMALIZER_JS}
+function admitNow(e){e.preventDefault();var phone=document.getElementById('tuitionPhone').value.trim();var err=document.getElementById('admitError');if(!/^01[3-9]\\d{8}$/.test(phone)){if(err)err.textContent='সঠিক মোবাইল নম্বর দিন (01 দিয়ে শুরু, মোট ১১ সংখ্যা)';return false;}if(err)err.textContent='';var b={name:document.getElementById('tuitionName').value.trim(),cls:document.getElementById('tuitionClass').value,phone:phone,createdAt:new Date().toISOString()};try{var k='tuition-admissions-v1';var l=JSON.parse(localStorage.getItem(k)||'[]');if(!Array.isArray(l))l=[];l.push(b);localStorage.setItem(k,JSON.stringify(l));}catch(ex){}var send=document.getElementById('admitSend');if(send){var _wa=normalizeWhatsAppNumber(TUITION_WHATSAPP);if(_wa){var msg='আসসালামু আলাইকুম, ভর্তির আবেদন করতে চাই।\\nনাম: '+b.name+'\\nশ্রেণি: '+b.cls+'\\nফোন: '+b.phone;send.innerHTML='<a href="https://wa.me/'+_wa+'?text='+encodeURIComponent(msg)+'" target="_blank" rel="noopener" style="display:block;background:#2563eb;color:#fff;text-align:center;padding:12px;border-radius:999px;font-weight:800;text-decoration:none">হোয়াটসঅ্যাপে আবেদন পাঠান</a>';}else{send.innerHTML='<p style="color:#64748b;font-size:13px;text-align:center">আবেদনটি এই ডিভাইসে সংরক্ষিত হয়েছে — মালিকের WhatsApp নম্বর বসানো হলে এখান থেকে সরাসরি পাঠানো যাবে।</p>';}send.style.display='block';}document.getElementById('done').style.display='block';e.target.reset();return false;}
 </script>
 </body>
 </html>`,
@@ -563,7 +573,7 @@ footer{background:#134e4a;color:#99f6e4;text-align:center;padding:22px;font-size
 <body>
 <header><div class="moon">☪️</div><h1>জামে মসজিদ, রংপুর</h1><p>বিসমিল্লাহির রাহমানির রাহিম — নামাজ কায়েম করুন, যাকাত দিন</p></header>
 <div class="wrap">
-<div class="notice">📢 <b>জরুরি নোটিশ:</b> আগামী শুক্রবার জুমার খুতবা শুরু দুপুর ১২:৩০ মিনিটে। মসজিদের নতুন ভবনের ছাদ ঢালাইয়ের কাজ চলছে — দানের জন্য কমিটির সঙ্গে যোগাযোগ করুন।</div>
+<div class="notice">📢 <b>জরুরি নোটিশ (উদাহরণ — নিজের মসজিদের নোটিশ বসান):</b> আগামী শুক্রবার জুমার খুতবা শুরু দুপুর ১২:৩০ মিনিটে। মসজিদের নতুন ভবনের ছাদ ঢালাইয়ের কাজ চলছে — দানের জন্য কমিটির সঙ্গে যোগাযোগ করুন।</div>
 <h2>🕌 নামাজের সময়সূচি</h2>
 <p style="color:#475569;font-size:14px;margin-bottom:12px">উদাহরণ সময়সূচি — নিজের মসজিদের সময় বসান। নিচের সময়গুলো আসল সময় নয়।</p>
 <table>
@@ -639,12 +649,13 @@ p{font-size:14px}
 <h2>Profile</h2>
 <p>Entrepreneur and self-taught web developer from Rangpur with 3+ years of experience running a retail shop and building websites for local businesses. I combine practical business sense with modern web skills — landing pages, online shops and PWA apps that work on any phone.</p>
 <h2>Experience</h2>
-<div class="job"><div class="row"><b>Owner — Munsi Store</b><i>2023 — Present</i></div><ul><li>Run a retail shop in Rangpur; manage sourcing, pricing and daily sales.</li><li>Built the shop's online store with cart, bKash payment and order tracking.</li><li>Run Facebook marketing and WhatsApp orders for the shop.</li></ul></div>
+<div class="job"><div class="row"><b>Owner — Munsi Store</b><i>2023 — Present</i></div><ul><li>Run a retail shop in Rangpur; manage sourcing, pricing and daily sales.</li><li>Built the shop's online store with cart, bKash payment and WhatsApp orders.</li><li>Run Facebook marketing and WhatsApp orders for the shop.</li></ul></div>
 <div class="job"><div class="row"><b>Freelance Web Developer</b><i>2024 — Present</i></div><ul><li>Built websites for local shops, coaching centres and restaurants.</li><li>Specialise in fast, mobile-first sites that work offline as PWA apps.</li></ul></div>
 <div class="job"><div class="row"><b>Handmade Crochet Exporter</b><i>2025 — Present</i></div><ul><li>Export handmade crochet products to buyers in the USA and UK.</li><li>Manage product photography, wholesale pricing and international shipping.</li></ul></div>
 <h2>Skills</h2>
 <div class="skills"><span>HTML / CSS / JavaScript</span><span>React</span><span>PWA</span><span>Firebase</span><span>GitHub</span><span>Digital Marketing</span><span>Facebook Ads</span><span>Wholesale Sourcing</span></div>
 <h2>Education</h2>
+<p style="color:#64748b;font-size:13px;margin-bottom:10px">Example education — replace with your own schools and years before sending this CV.</p>
 <div class="edu"><b>HSC — Business Studies</b><br>Rangpur Govt. College • 2023</div>
 <div class="edu"><b>SSC — Science</b><br>Rangpur Zilla School • 2021</div>
 <h2>Languages</h2>
@@ -748,7 +759,8 @@ document.getElementById('s').textContent=Math.floor(diff/1000)%60;
 }
 tick();setInterval(tick,1000);
 var EVENT_WHATSAPP=''; /* আয়োজকের জন্য: RSVP WhatsApp-এ পেতে নিজের নম্বর বসান, যেমন '8801712345678' — খালি রাখলে উপস্থিতি শুধু এই ডিভাইসে সংরক্ষিত হবে। */
-function rsvpNow(e){e.preventDefault();var b={name:document.getElementById('rsvpName').value.trim(),guests:document.getElementById('rsvpGuests').value,createdAt:new Date().toISOString()};try{var k='event-rsvps-v1';var l=JSON.parse(localStorage.getItem(k)||'[]');if(!Array.isArray(l))l=[];l.push(b);localStorage.setItem(k,JSON.stringify(l));}catch(ex){}var send=document.getElementById('rsvpSend');if(send){if(EVENT_WHATSAPP){var msg='আসসালামু আলাইকুম, বিয়েতে আসছি।\\nনাম: '+b.name+'\\nআসবেন: '+b.guests;send.innerHTML='<a href="https://wa.me/'+EVENT_WHATSAPP+'?text='+encodeURIComponent(msg)+'" target="_blank" rel="noopener" style="display:block;background:#be185d;color:#fff;text-align:center;padding:12px;border-radius:999px;font-weight:800;text-decoration:none">হোয়াটসঅ্যাপে জানান</a>';}else{send.innerHTML='<p style="color:#6b7280;font-size:13px;text-align:center">উপস্থিতিটি এই ডিভাইসে সংরক্ষিত হয়েছে — আয়োজকের WhatsApp নম্বর বসানো হলে এখান থেকে সরাসরি পাঠানো যাবে।</p>';}send.style.display='block';}document.getElementById('done').style.display='block';e.target.reset();return false;}
+${WHATSAPP_NORMALIZER_JS}
+function rsvpNow(e){e.preventDefault();var b={name:document.getElementById('rsvpName').value.trim(),guests:document.getElementById('rsvpGuests').value,createdAt:new Date().toISOString()};try{var k='event-rsvps-v1';var l=JSON.parse(localStorage.getItem(k)||'[]');if(!Array.isArray(l))l=[];l.push(b);localStorage.setItem(k,JSON.stringify(l));}catch(ex){}var send=document.getElementById('rsvpSend');if(send){var _wa=normalizeWhatsAppNumber(EVENT_WHATSAPP);if(_wa){var msg='আসসালামু আলাইকুম, বিয়েতে আসছি।\\nনাম: '+b.name+'\\nআসবেন: '+b.guests;send.innerHTML='<a href="https://wa.me/'+_wa+'?text='+encodeURIComponent(msg)+'" target="_blank" rel="noopener" style="display:block;background:#be185d;color:#fff;text-align:center;padding:12px;border-radius:999px;font-weight:800;text-decoration:none">হোয়াটসঅ্যাপে জানান</a>';}else{send.innerHTML='<p style="color:#6b7280;font-size:13px;text-align:center">উপস্থিতিটি এই ডিভাইসে সংরক্ষিত হয়েছে — আয়োজকের WhatsApp নম্বর বসানো হলে এখান থেকে সরাসরি পাঠানো যাবে।</p>';}send.style.display='block';}document.getElementById('done').style.display='block';e.target.reset();return false;}
 </script>
 </body>
 </html>`,

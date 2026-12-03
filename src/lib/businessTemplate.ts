@@ -104,6 +104,19 @@ var Biz = (function () {
   function validatePhone(phone) {
     return /^01[3-9]\\d{8}$/.test(String(phone || '').trim());
   }
+  // R5 M2: wa.me accepts only international format without '+',
+  // spaces or a leading 0 — but an owner naturally types '017…',
+  // '+880…' or '8801 7123 4567'. Normalize once, here, and use the
+  // result everywhere a wa.me URL is built; an unusable value
+  // returns '' so the page degrades to the honest "not set" note
+  // instead of a dead link. Same rules as SHOP_JS and the
+  // salon/tuition/event starters (templates.ts).
+  function normalizeWhatsAppNumber(raw) {
+    var digits = String(raw || '').replace(/\\D/g, '');
+    if (digits.charAt(0) === '0') digits = digits.slice(1);
+    if (digits.length === 10 && digits.charAt(0) === '1') digits = '880' + digits;
+    return /^8801[3-9]\\d{8}$/.test(digits) ? digits : '';
+  }
   function serviceById(id) {
     var found = SERVICES.filter(function (x) { return x.id === id; });
     return found.length ? found[0] : null;
@@ -165,8 +178,9 @@ var Biz = (function () {
     return lines.join('\\n');
   }
   function enquiryWhatsAppUrl(enq) {
-    if (!BIZ_CONFIG.whatsappNumber) return '';
-    return 'https://wa.me/' + BIZ_CONFIG.whatsappNumber + '?text=' + encodeURIComponent(buildEnquiryWhatsAppMessage(enq));
+    var num = normalizeWhatsAppNumber(BIZ_CONFIG.whatsappNumber);
+    if (!num) return '';
+    return 'https://wa.me/' + num + '?text=' + encodeURIComponent(buildEnquiryWhatsAppMessage(enq));
   }
   function enquiryMailto(enq) {
     if (!BIZ_CONFIG.email || !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(String(BIZ_CONFIG.email))) return '';
@@ -376,8 +390,10 @@ var Biz = (function () {
     return lines.join('\\n');
   }
   function bookingWhatsAppUrl(b) {
-    if (!b || !BIZ_CONFIG.whatsappNumber) return '';
-    return 'https://wa.me/' + BIZ_CONFIG.whatsappNumber + '?text=' + encodeURIComponent(buildBookingWhatsAppMessage(b));
+    if (!b) return '';
+    var num = normalizeWhatsAppNumber(BIZ_CONFIG.whatsappNumber);
+    if (!num) return '';
+    return 'https://wa.me/' + num + '?text=' + encodeURIComponent(buildBookingWhatsAppMessage(b));
   }
   function bookingMailto(b) {
     if (!b || !BIZ_CONFIG.email || !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(String(BIZ_CONFIG.email))) return '';
@@ -551,7 +567,15 @@ var Biz = (function () {
     }
     if (typeof navigator !== 'undefined' && navigator && navigator.clipboard && navigator.clipboard.writeText) {
       try {
-        navigator.clipboard.writeText(String(url || ''));
+        // R5 L3: writeText is async — a rejection is invisible to
+        // this try/catch, so fall back to the copy prompt on it
+        // instead of reporting a copy that never happened.
+        var clipPromise = navigator.clipboard.writeText(String(url || ''));
+        if (clipPromise && typeof clipPromise.catch === 'function') {
+          clipPromise.catch(function () {
+            if (typeof window !== 'undefined' && window.prompt) window.prompt('লিংকটি কপি করুন:', String(url || ''));
+          });
+        }
         return { method: 'clipboard', links: links };
       } catch (e) { /* fall through to plain links */ }
     }
@@ -615,7 +639,13 @@ var Biz = (function () {
       // nothing was booked at all.
       var emptyMsg = !dateStr ? 'প্রথমে তারিখ বাছুন।' : (isClosedDay(dateStr) ? 'ওই দিন বন্ধ থাকে — অন্য দিন বাছুন।' : 'ওই দিনের সব স্লট বুক হয়ে গেছে — অন্য দিন বাছুন।');
       if (dateStr && !isClosedDay(dateStr) && String(dateStr) === todayIso()) {
-        var lastSlot = ('0' + (BIZ_CONFIG.closeHour - 1)).slice(-2) + ':00';
+        // R5 L2: the last slot depends on the SERVICE's duration —
+        // bridal (180 min) last starts 17:00, not 19:00 — so a
+        // bridal customer at 17:45 was told the day was fully booked
+        // when its slots had merely passed. Without a service keep
+        // the generic last hour, as before.
+        var lastStartHour = svc ? BIZ_CONFIG.closeHour - Math.ceil(svc.durationMin / 60) : BIZ_CONFIG.closeHour - 1;
+        var lastSlot = ('0' + lastStartHour).slice(-2) + ':00';
         if (isTooSoonSlot(dateStr, lastSlot)) emptyMsg = 'আজকের বুকিংয়ের সময় পেরিয়ে গেছে — অন্য দিন বাছুন।';
       }
       box.innerHTML = '<p class="note">' + esc(emptyMsg) + '</p>';
@@ -691,7 +721,11 @@ var Biz = (function () {
       var mail = bookingMailto(b);
       if (wa) html += '<p style="text-align:center;margin-top:14px"><a class="btn" href="' + esc(wa) + '" target="_blank" rel="noopener">হোয়াটসঅ্যাপে বুকিং পাঠান</a></p>';
       if (mail) html += '<p style="text-align:center;margin-top:10px"><a class="btn secondary" href="' + esc(mail) + '">ইমেইলে বুকিং পাঠান</a></p>';
-      if (!wa && !mail) html += '<p class="setup">হোয়াটসঅ্যাপ নম্বর বা ইমেইল এখনো বসানো হয়নি — বুকিংটি এই ডিভাইসে সংরক্ষিত হয়েছে। দোকানকে জানাতে নিজে ফোন করুন।</p>';
+      // R5 M2: a number that is set but unusable (e.g. '017…' typed
+      // raw) normalizes to '' — say so plainly instead of the
+      // "not set yet" note, so the owner knows what to fix.
+      if (!wa && !mail && BIZ_CONFIG.whatsappNumber && !normalizeWhatsAppNumber(BIZ_CONFIG.whatsappNumber)) html += '<p class="setup">হোয়াটসঅ্যাপ নম্বরটি সঠিক ফরম্যাটে বসানো হয়নি (8801XXXXXXXXX) — বুকিংটি এই ডিভাইসে সংরক্ষিত হয়েছে। দোকানকে জানাতে নিজে ফোন করুন।</p>';
+      else if (!wa && !mail) html += '<p class="setup">হোয়াটসঅ্যাপ নম্বর বা ইমেইল এখনো বসানো হয়নি — বুকিংটি এই ডিভাইসে সংরক্ষিত হয়েছে। দোকানকে জানাতে নিজে ফোন করুন।</p>';
     }
     box.innerHTML = html;
   }
@@ -699,8 +733,9 @@ var Biz = (function () {
     if (typeof document === 'undefined') return;
     var wa = el('contactWhatsApp');
     if (wa) {
-      if (BIZ_CONFIG.whatsappNumber) {
-        wa.innerHTML = '<a class="btn" href="https://wa.me/' + BIZ_CONFIG.whatsappNumber + '" target="_blank" rel="noopener">হোয়াটসঅ্যাপে মেসেজ করুন</a>';
+      var waNum = normalizeWhatsAppNumber(BIZ_CONFIG.whatsappNumber);
+      if (waNum) {
+        wa.innerHTML = '<a class="btn" href="https://wa.me/' + waNum + '" target="_blank" rel="noopener">হোয়াটসঅ্যাপে মেসেজ করুন</a>';
       } else {
         wa.innerHTML = '<p class="setup">ব্যবসার মালিকের জন্য: BIZ_CONFIG-এ আপনার WhatsApp নম্বর বসান।</p>';
       }
@@ -708,7 +743,8 @@ var Biz = (function () {
     var foot = el('footerContact');
     if (foot) {
       var parts = ['© ২০২৬ ' + BIZ_CONFIG.businessName + ' • রংপুর'];
-      if (BIZ_CONFIG.whatsappNumber) parts.push('হোয়াটসঅ্যাপ: ' + BIZ_CONFIG.whatsappNumber);
+      var footWaNum = normalizeWhatsAppNumber(BIZ_CONFIG.whatsappNumber);
+      if (footWaNum) parts.push('হোয়াটসঅ্যাপ: ' + footWaNum);
       if (BIZ_CONFIG.email) parts.push('ইমেইল: ' + BIZ_CONFIG.email);
       foot.textContent = parts.join(' • ');
     }
@@ -746,6 +782,7 @@ var Biz = (function () {
     getServices: getServices,
     serviceById: serviceById,
     validatePhone: validatePhone,
+    normalizeWhatsAppNumber: normalizeWhatsAppNumber,
     validateEnquiry: validateEnquiry,
     getEnquiries: getEnquiries,
     saveEnquiry: saveEnquiry,
@@ -949,8 +986,16 @@ function pickSlot(slot, btn) {
 function copyPageLink() {
   var url = window.location.href;
   if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(url);
-    alert('লিংক কপি হয়েছে।');
+    // R5 L3: alert only AFTER the write settles — the old code
+    // alerted synchronously and left a rejection unhandled, so a
+    // denied copy still claimed success. On rejection, fall back
+    // to the copy prompt, as the no-clipboard branch already does.
+    var copyPromise = navigator.clipboard.writeText(url);
+    if (copyPromise && typeof copyPromise.then === 'function') {
+      copyPromise.then(function () { alert('লিংক কপি হয়েছে।'); }).catch(function () { window.prompt('লিংকটি কপি করুন:', url); });
+    } else {
+      alert('লিংক কপি হয়েছে।');
+    }
   } else {
     window.prompt('লিংকটি কপি করুন:', url);
   }
@@ -998,8 +1043,16 @@ document.addEventListener('DOMContentLoaded', function () { Biz.renderBookingDet
 function copyPageLink() {
   var url = window.location.href;
   if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(url);
-    alert('লিংক কপি হয়েছে।');
+    // R5 L3: alert only AFTER the write settles — the old code
+    // alerted synchronously and left a rejection unhandled, so a
+    // denied copy still claimed success. On rejection, fall back
+    // to the copy prompt, as the no-clipboard branch already does.
+    var copyPromise = navigator.clipboard.writeText(url);
+    if (copyPromise && typeof copyPromise.then === 'function') {
+      copyPromise.then(function () { alert('লিংক কপি হয়েছে।'); }).catch(function () { window.prompt('লিংকটি কপি করুন:', url); });
+    } else {
+      alert('লিংক কপি হয়েছে।');
+    }
   } else {
     window.prompt('লিংকটি কপি করুন:', url);
   }
@@ -1052,8 +1105,16 @@ document.addEventListener('DOMContentLoaded', function () { Biz.renderHours(); B
 function copyPageLink() {
   var url = window.location.href;
   if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(url);
-    alert('লিংক কপি হয়েছে।');
+    // R5 L3: alert only AFTER the write settles — the old code
+    // alerted synchronously and left a rejection unhandled, so a
+    // denied copy still claimed success. On rejection, fall back
+    // to the copy prompt, as the no-clipboard branch already does.
+    var copyPromise = navigator.clipboard.writeText(url);
+    if (copyPromise && typeof copyPromise.then === 'function') {
+      copyPromise.then(function () { alert('লিংক কপি হয়েছে।'); }).catch(function () { window.prompt('লিংকটি কপি করুন:', url); });
+    } else {
+      alert('লিংক কপি হয়েছে।');
+    }
   } else {
     window.prompt('লিংকটি কপি করুন:', url);
   }
@@ -1077,7 +1138,8 @@ function submitEnquiry(ev) {
   if (wa) html += '<a class="btn" href="' + wa + '" target="_blank" rel="noopener">হোয়াটসঅ্যাপে পাঠান</a>';
   var mail = Biz.enquiryMailto(res.enquiry);
   if (mail) html += '<a class="btn secondary" href="' + mail + '">ইমেইলে পাঠান</a>';
-  if (!wa && !mail) html += '<p class="setup">হোয়াটসঅ্যাপ নম্বর বা ইমেইল এখনো বসানো হয়নি — জিজ্ঞাসাটি এই ডিভাইসে সংরক্ষিত হয়েছে।</p>';
+  if (!wa && !mail && Biz.config.whatsappNumber && Biz.normalizeWhatsAppNumber && !Biz.normalizeWhatsAppNumber(Biz.config.whatsappNumber)) html += '<p class="setup">হোয়াটসঅ্যাপ নম্বরটি সঠিক ফরম্যাটে বসানো হয়নি (8801XXXXXXXXX) — জিজ্ঞাসাটি এই ডিভাইসে সংরক্ষিত হয়েছে।</p>';
+  else if (!wa && !mail) html += '<p class="setup">হোয়াটসঅ্যাপ নম্বর বা ইমেইল এখনো বসানো হয়নি — জিজ্ঞাসাটি এই ডিভাইসে সংরক্ষিত হয়েছে।</p>';
   links.innerHTML = html;
   links.style.display = '';
   document.getElementById('enquiryForm').reset();
@@ -1153,8 +1215,16 @@ function downloadCsv(kind) {
 function copyPageLink() {
   var url = window.location.href;
   if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(url);
-    alert('লিংক কপি হয়েছে।');
+    // R5 L3: alert only AFTER the write settles — the old code
+    // alerted synchronously and left a rejection unhandled, so a
+    // denied copy still claimed success. On rejection, fall back
+    // to the copy prompt, as the no-clipboard branch already does.
+    var copyPromise = navigator.clipboard.writeText(url);
+    if (copyPromise && typeof copyPromise.then === 'function') {
+      copyPromise.then(function () { alert('লিংক কপি হয়েছে।'); }).catch(function () { window.prompt('লিংকটি কপি করুন:', url); });
+    } else {
+      alert('লিংক কপি হয়েছে।');
+    }
   } else {
     window.prompt('লিংকটি কপি করুন:', url);
   }

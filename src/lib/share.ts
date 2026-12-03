@@ -16,8 +16,19 @@ export function buildPreviewShareUrl(
   if (!sessionId) return null;
   const base = origin.replace(/\/$/, '');
   const trimmed = (previewUrl || '').trim();
+  // R5 L1: compare the PATHNAME, not the raw string — App.tsx sets
+  // the fallback preview URL with a `?t=` cache-buster, which
+  // missed the bare-string guard below and was returned as the
+  // placeholder URL (then QR-coded). The absolute form gets the
+  // same treatment.
+  let fallbackPath = '';
+  try {
+    fallbackPath = new URL(trimmed).pathname;
+  } catch {
+    fallbackPath = trimmed.split('?')[0];
+  }
   // No usable preview path yet — the session's own index is the real URL.
-  if (!trimmed || trimmed === '/projects/index.html') {
+  if (!trimmed || fallbackPath === '/projects/index.html' || fallbackPath === 'projects/index.html') {
     return `${base}/projects/${sessionId}/index.html`;
   }
   // A20 M71: a non-http(s) preview URL (blob:, data:, javascript:,

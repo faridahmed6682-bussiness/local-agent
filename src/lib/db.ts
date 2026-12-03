@@ -69,6 +69,10 @@ export interface CheckpointRestoreResult {
   /** Non-index modified files NOT restored (no snapshot for them, or
    * their write failed) — they stay as they are on disk. */
   skippedFiles?: string[];
+  /** R5 L5: files added AFTER the checkpoint (in the live file list
+   * but in neither the snapshot nor the checkpoint's modifiedFiles)
+   * — left on disk by the restore and kept tracked, never deleted. */
+  extraFiles?: string[];
 }
 
 /** R4 M4: project-relative name of a modifiedFiles entry — entries
@@ -89,6 +93,23 @@ export function checkpointSubPages(modifiedFiles: string[]): string[] {
     if (name && name !== 'index.html' && !out.includes(name)) out.push(name);
   }
   return out;
+}
+
+/** R5 L5: files added after the checkpoint — present in the live
+ * file list but in neither the checkpoint's snapshot nor its
+ * modifiedFiles. The restore writes back only snapshotted pages,
+ * so these stay on disk; the caller must keep them tracked (never
+ * drop them from modifiedFiles) and report them, never delete
+ * them silently — they may be the user's new work. */
+export function checkpointExtraFiles(
+  liveModifiedFiles: string[],
+  cp: { files?: Record<string, string>; modifiedFiles: string[] },
+): string[] {
+  const snapshotNames = Object.keys(cp.files || {});
+  const cpNames = checkpointSubPages(cp.modifiedFiles);
+  return checkpointSubPages(liveModifiedFiles).filter(
+    (n) => !snapshotNames.includes(n) && !cpNames.includes(n),
+  );
 }
 
 /** Max history entries kept per session — older saves are pruned on write. */
