@@ -4986,8 +4986,22 @@ export async function executeServerTool(
       }
 
       case 'list_dir': {
-        const dir = strField(toolArgs, 'DirectoryPath') || strField(toolArgs, 'dirPath') || '.';
-        const { abs, relative } = resolveSafePath(dir);
+        const dirArg = strField(toolArgs, 'DirectoryPath') || strField(toolArgs, 'dirPath');
+        const dir = dirArg || '.';
+        // R4 N2: a bare listing re-roots into the session like the other
+        // bare reads (R3 N2) — the old call listed the workspace root,
+        // including the projects/ dir itself (other sessions' ids),
+        // instead of the session's own files. This also makes the R3 N3
+        // stale-duplicate normalisation ('.' -> projects/<session>) true
+        // instead of aspirational. Only the DEFAULT re-roots, exactly as
+        // grep_search / find_by_name do: an explicit DirectoryPath is
+        // left alone, because resolveSafePath's bare-projects rule would
+        // rewrite an explicitly qualified `projects/<session>` into
+        // `projects/<session>/<session>` (and a bare directory name like
+        // 'src' is a repo dir, not a session file). An explicit '.' is
+        // the same as the default and still re-roots. Absolute paths
+        // stay absolute (R3 H1).
+        const { abs, relative } = !dirArg || dir === '.' ? resolveSafePath('.', false, execCtx?.sessionId) : resolveSafePath(dir);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         // S18 wave: the data/ directory holds every key/token store plus
         // chats and memory — listing it would enumerate per-pairing token
@@ -5188,9 +5202,14 @@ export async function executeServerTool(
         const pattern = (strField(toolArgs, 'Pattern') || '').trim();
         if (!pattern) return { error: 'Pattern is required' };
         const searchPathArg = strField(toolArgs, 'SearchPath');
-        const safeSearch = searchPathArg ? resolveSafePath(searchPathArg) : null;
-        const searchTarget = safeSearch?.relative || '.';
-        if (safeSearch && !isPathInside(process.cwd(), safeSearch.abs)) return { error: 'Access denied — search path is outside the working directory.' };
+        // R4 N3: a bare search defaults to the session project, exactly
+        // as grep_search does (R3 N2) — the old '.' searched the whole
+        // workspace root, including repo source and other sessions'
+        // projects, and the '.' ownership check passes unconditionally
+        // for non-projects/ paths, so nothing else caught it.
+        const safeSearch = searchPathArg ? resolveSafePath(searchPathArg) : resolveSafePath('.', false, execCtx?.sessionId);
+        const searchTarget = safeSearch.relative || '.';
+        if (!isPathInside(process.cwd(), safeSearch.abs)) return { error: 'Access denied — search path is outside the working directory.' };
         if (isSecretRelativePath(searchTarget)) return { error: 'Access denied — secret files cannot be searched.' };
         if (!isModelPathReadableByOwner(searchTarget, modelToolOwnerKey(execCtx))) return { error: 'Access denied — this project belongs to another browser.' };
         const lang = strField(toolArgs, 'Language') || undefined;
@@ -5203,9 +5222,13 @@ export async function executeServerTool(
         if (!pattern) return { error: 'Pattern is required' };
         if (!rewrite) return { error: 'Rewrite is required' };
         const searchPathArg = strField(toolArgs, 'SearchPath');
-        const safeSearch = searchPathArg ? resolveSafePath(searchPathArg) : null;
-        const searchTarget = safeSearch?.relative || '.';
-        if (safeSearch && !isPathInside(process.cwd(), safeSearch.abs)) return { error: 'Access denied — rewrite path is outside the working directory.' };
+        // R4 N3: same session default as ast_grep_search above — a bare
+        // rewrite is a mutation, so scoping it to the session matters
+        // even more than the search (the owner turn may rewrite repo
+        // source through the old '.' default).
+        const safeSearch = searchPathArg ? resolveSafePath(searchPathArg) : resolveSafePath('.', false, execCtx?.sessionId);
+        const searchTarget = safeSearch.relative || '.';
+        if (!isPathInside(process.cwd(), safeSearch.abs)) return { error: 'Access denied — rewrite path is outside the working directory.' };
         if (isSecretRelativePath(searchTarget)) return { error: 'Access denied — secret files cannot be rewritten.' };
         if (modelRepoSourceWriteDenied(searchTarget, execCtx)) return { error: 'Access denied — only the owner browser may rewrite files outside projects/.' };
         if (modelPathWriteDenied(searchTarget, execCtx)) return { error: 'Access denied — this project belongs to another browser.' };
@@ -5605,7 +5628,12 @@ export async function executeServerTool(
       case 'delete_file': {
         const toolArgs = args as Record<string, unknown>;
         const rawTarget = (typeof toolArgs.TargetFile === 'string' && toolArgs.TargetFile) || (typeof toolArgs.filePath === 'string' && toolArgs.filePath) || '';
-        const { abs, relative, isProtected, isSecret } = resolveSafePath(rawTarget);
+        // R4 N1: a bare delete re-roots into the session like the bare
+        // writes do (R3 N2) — the old call unlinked the repo-root file
+        // (index.html, the Vite entry, is a valid bare target) while the
+        // session file survived. Without a session the legacy repo-root
+        // behaviour is unchanged.
+        const { abs, relative, isProtected, isSecret } = resolveSafePath(rawTarget, false, execCtx?.sessionId);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         if (isSecret) return { error: `Access denied — secret file ${relative} cannot be deleted.` };
         if (isProtected) return { error: `Protected file: cannot delete ${relative}` };
@@ -5670,8 +5698,11 @@ export async function executeServerTool(
         // bypass every secret guard — a model could move .secrets.json /
         // router-keys.json out into projects/ and read them. Both ends go
         // through the same resolveSafePath checks as delete_file.
-        const safeSrc = resolveSafePath(src);
-        const safeDest = resolveSafePath(dest);
+        // R4 N1: both ends re-root into the session like delete_file —
+        // the old call renamed the repo-root file instead of the session
+        // file. Without a session the legacy behaviour is unchanged.
+        const safeSrc = resolveSafePath(src, false, execCtx?.sessionId);
+        const safeDest = resolveSafePath(dest, false, execCtx?.sessionId);
         if (!isPathInside(process.cwd(), safeSrc.abs) || !isPathInside(process.cwd(), safeDest.abs)) return { error: "Access denied" };
         if (safeSrc.isSecret || safeDest.isSecret) return { error: "Access denied — secret files cannot be moved." };
         if (safeSrc.isProtected || safeDest.isProtected) return { error: `Protected file: cannot move ${safeSrc.isProtected ? safeSrc.relative : safeDest.relative}.` };
@@ -6106,7 +6137,10 @@ export async function executeServerTool(
         const toolArgs = args as Record<string, unknown>;
         const rawTarget = typeof toolArgs.TargetFile === 'string' ? toolArgs.TargetFile : '';
         if (!rawTarget) return { error: 'TargetFile is required' };
-        const { abs, relative } = resolveSafePath(rawTarget);
+        // R4 N5: a bare diff re-roots into the session like the bare
+        // reads (R3 N2) — the old call diffed the repo-root file while a
+        // bare write to the same name landed in the session.
+        const { abs, relative } = resolveSafePath(rawTarget, false, execCtx?.sessionId);
         if (!isPathInside(process.cwd(), abs)) return { error: 'Access denied' };
         if (isSecretRelativePath(relative)) return { error: 'Access denied — secret files cannot be diffed.' };
         // R2 S01 H-1: ownership — same rule as view_file.

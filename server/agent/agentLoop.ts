@@ -91,21 +91,33 @@ export function stableStringify(value: unknown): string {
  * Only the executor-read spellings are listed: keys the executor never
  * reads (e.g. a stray `path` on view_file) are left alone, so an
  * erroring call never fingerprints equal to a succeeding one.
+ * R4 N4: a tool may have several path slots — `move` has two
+ * (SourcePath/sourcePath, DestinationPath/destinationPath; the executor
+ * reads the capitalised spelling first for both), so each tool maps to
+ * a LIST of slots, canonicalised in order.
  */
-const TOOL_PATH_KEY: Record<string, { primary: string; aliases: readonly string[] } | undefined> = {
-  view_file: { primary: 'AbsolutePath', aliases: ['filePath'] },
-  fileRead: { primary: 'AbsolutePath', aliases: ['filePath'] },
-  write_to_file: { primary: 'TargetFile', aliases: ['filePath'] },
-  fileWrite: { primary: 'TargetFile', aliases: ['filePath'] },
-  replace_file_content: { primary: 'TargetFile', aliases: ['filePath'] },
-  delete_file: { primary: 'TargetFile', aliases: ['filePath'] },
-  list_dir: { primary: 'DirectoryPath', aliases: ['dirPath'] },
+interface ToolPathSlot {
+  primary: string;
+  aliases: readonly string[];
+}
+const TOOL_PATH_KEY: Record<string, readonly ToolPathSlot[] | undefined> = {
+  view_file: [{ primary: 'AbsolutePath', aliases: ['filePath'] }],
+  fileRead: [{ primary: 'AbsolutePath', aliases: ['filePath'] }],
+  write_to_file: [{ primary: 'TargetFile', aliases: ['filePath'] }],
+  fileWrite: [{ primary: 'TargetFile', aliases: ['filePath'] }],
+  replace_file_content: [{ primary: 'TargetFile', aliases: ['filePath'] }],
+  delete_file: [{ primary: 'TargetFile', aliases: ['filePath'] }],
+  list_dir: [{ primary: 'DirectoryPath', aliases: ['dirPath'] }],
+  move: [
+    { primary: 'SourcePath', aliases: ['sourcePath'] },
+    { primary: 'DestinationPath', aliases: ['destinationPath'] },
+  ],
 };
 
 /**
- * Canonicalise one tool call's args for fingerprinting: promote the
- * first present alias of the tool's path slot to the primary key and
- * drop the other spellings. A call that already uses the primary key
+ * Canonicalise one tool call's args for fingerprinting: for each of the
+ * tool's path slots, promote the first present alias to the primary key
+ * and drop the other spellings. A call that already uses the primary key
  * is unchanged; a call with both spellings keeps the primary value
  * (the executor's preference) and drops the ignored one. Non-record
  * args and tools outside the table pass through untouched. Exported
@@ -113,33 +125,40 @@ const TOOL_PATH_KEY: Record<string, { primary: string; aliases: readonly string[
  */
 export function canonicalizeToolArgs(name: string, args: unknown): unknown {
   if (typeof args !== 'object' || args === null || Array.isArray(args)) return args;
-  const spec = TOOL_PATH_KEY[name];
-  if (!spec) return args;
-  const record = args as Record<string, unknown>;
-  const primary = record[spec.primary];
-  if (typeof primary === 'string' && primary !== '') {
-    // Primary present: drop any alias spellings (the executor ignores them).
-    // (hasOwnProperty, not `in`: TS reads `a in Record<string, unknown>`
-    // as always-true via the index signature.)
-    if (!spec.aliases.some((a) => Object.prototype.hasOwnProperty.call(record, a))) return args;
-    const out: Record<string, unknown> = {};
-    for (const k of Object.keys(record)) {
-      if (!spec.aliases.includes(k)) out[k] = record[k];
-    }
-    return out;
-  }
-  for (const alias of spec.aliases) {
-    const v = record[alias];
-    if (typeof v === 'string' && v !== '') {
+  const specs = TOOL_PATH_KEY[name];
+  if (!specs) return args;
+  let record = args as Record<string, unknown>;
+  let changed = false;
+  for (const spec of specs) {
+    const primary = record[spec.primary];
+    if (typeof primary === 'string' && primary !== '') {
+      // Primary present: drop any alias spellings (the executor ignores them).
+      // (hasOwnProperty, not `in`: TS reads `a in Record<string, unknown>`
+      // as always-true via the index signature.)
+      if (!spec.aliases.some((a) => Object.prototype.hasOwnProperty.call(record, a))) continue;
       const out: Record<string, unknown> = {};
       for (const k of Object.keys(record)) {
-        if (k !== alias && !spec.aliases.includes(k)) out[k] = record[k];
+        if (!spec.aliases.includes(k)) out[k] = record[k];
       }
-      out[spec.primary] = v;
-      return out;
+      record = out;
+      changed = true;
+      continue;
+    }
+    for (const alias of spec.aliases) {
+      const v = record[alias];
+      if (typeof v === 'string' && v !== '') {
+        const out: Record<string, unknown> = {};
+        for (const k of Object.keys(record)) {
+          if (k !== alias && !spec.aliases.includes(k)) out[k] = record[k];
+        }
+        out[spec.primary] = v;
+        record = out;
+        changed = true;
+        break;
+      }
     }
   }
-  return args;
+  return changed ? record : args;
 }
 
 /** Fingerprint of one tool call: name + stable args (Qwen's tool-call fingerprint, same idea). */
