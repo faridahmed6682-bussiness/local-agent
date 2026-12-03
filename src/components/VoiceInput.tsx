@@ -249,6 +249,7 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
           onClick={() => { onToggleVoiceMute(); }}
           disabled={disabled}
           title={voiceMuted ? 'Voice replies muted — tap to hear replies spoken' : 'Voice replies on — tap to mute spoken replies'}
+          aria-label={voiceMuted ? 'Voice replies muted — tap to hear replies spoken' : 'Voice replies on — tap to mute spoken replies'}
           // FRONTEND-360 C2: mute hides below sm — the row has room for one
           // 44px VoiceInput button at 360px (the mic); muting stays
           // available at sm+ and speech can still be stopped via the mic.
@@ -265,6 +266,13 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
         onClick={() => void start()}
         disabled={disabled}
         title={
+          speaking
+            ? 'Speaking — tap to stop'
+            : state === 'listening'
+              ? 'Tap to stop recording'
+              : 'Voice input (Bengali) — tap and speak'
+        }
+        aria-label={
           speaking
             ? 'Speaking — tap to stop'
             : state === 'listening'
