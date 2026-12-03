@@ -1300,7 +1300,7 @@ export const serverTools: FunctionDeclaration[] = [
 // STEP 4 (P0): the single shared tool allowlist for BOTH agent loops.
 // The Gemini path used to send all 98 serverTools declarations on every
 // call (~10,400 tokens of schema); the OpenAI-compatible path only ever
-// sent the 96 tools below (toOpenAITools, apiOrchestrator.ts). Both loops
+// sent the 100 tools below (toOpenAITools, apiOrchestrator.ts). Both loops
 // now filter through CORE_TOOL_NAMES, so the Gemini path matches the
 // OpenAI path exactly. The 18 tools NOT in this set are excluded from
 // both loops' native declarations:
@@ -1447,7 +1447,7 @@ export const CORE_TOOL_NAMES: Set<string> = new Set([
 ]);
 
 /** STEP 4 (P0): the declarations a loop may offer the model natively —
- * the 96 core tools. Pass the result, never raw serverTools, to any chat.
+ * the 100 core tools. Pass the result, never raw serverTools, to any chat.
  * R4 S01 F1/F2/F3: when a pairing id is supplied and it is NOT an owner
  * pairing, the owner-only tools (run_command, code_execution_sandbox,
  * cloudsql_execute_sql) are withheld from the declarations as well as
@@ -2281,14 +2281,6 @@ export async function runClawPrompt(prompt: string, role: string = 'developer', 
     guidance: `Harness ready. Proceeding with function calls as needed.`,
   };
 }
-
-// Planner system prompt — PROSE-ONLY (coding-power slice 8a, report
-// Part 2 #4a / #1). The planner turn is a plain chatOnce call with ZERO
-// tool definitions, so naming tools in its prompt is pure overhead: the
-// planner writes a plan, it never calls a tool. No tool name, no tool
-// assignment, no output-cap pressure on the plan itself — the output cap
-// (OMO_PLAN_MAX_TOKENS) stays on the call, not in the prompt.
-export const OMO_PLANNER_SYSTEM = 'You are the Planner in a multi-agent engineering pipeline. Output a concrete plan only: an architectural specification, then the exact workspace file operations, then the parallel-work split. For UI builds: read the design guidance first, then inspect the workspace, write the files, then compile, lint and verify the live preview; for bug fixes: inspect the failing file and the error, apply a surgical fix, then re-verify; backend work is front-end only unless the user asked for it (Firebase is the default backend when asked); verification is a live-preview check plus a review pass. Never assign work that does not fit the task type.';
 
 // STEP 9 (P1-2): omo_coordinate makes ONE planner sub-call on the CHEAP
 // chain (never Hydrogen) with an output cap. The old code made TWO sub-calls
@@ -3266,9 +3258,6 @@ export interface PreviewPageCheck {
    * when contrast could not be checked at all. Recorded so a skip
    * never reads as a pass. */
   a11yNotes?: string[];
-  /** H16 (20-agent audit): true when the page has >= 20 chars of
-   * visible text. A JS-rendered shell has none and fails verify. */
-  hasVisibleText?: boolean;
   /** Phase 5: deterministic performance findings for this page (empty =
    * pass). Reported in every mode; only fails the page in checkAllPages
    * mode, like seoIssues. */
@@ -4331,7 +4320,6 @@ export async function checkPreviewPage(
     jsSyntaxErrors,
     a11yIssues,
     a11yNotes: a11yNote ? [a11yNote] : [],
-    hasVisibleText,
     perfIssues: perf.issues,
     perfNumbers: perf.numbers,
     assetsWithUnknownBytes,

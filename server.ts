@@ -29,7 +29,7 @@ import {
 } from './server/agent/geminiService.ts';
 import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsRegistry.ts';
 import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
-import { getGitHubConnection, getGitHubToken, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, getGitHubTokenReadError, disconnectGitHubToken } from './server/agent/githubAuth.ts';
+import { getGitHubConnection, getGitHubToken, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, deleteStoredGitHubToken, getGitHubTokenReadError, disconnectGitHubToken } from './server/agent/githubAuth.ts';
 import { startDeploy, getDeployJob, deployStatus } from './server/agent/deployService.ts';
 import { deployHtmlFile, refreshBlogRssForSessionDir } from './server/agent/websiteDeployer.ts';
 import { initModelChain, refreshCatalog, getChainForTask, catalogStatus, modelChainStatus, type TaskKind } from './server/agent/modelChain.ts';
@@ -4484,7 +4484,7 @@ service cloud.firestore {
 
   // Coding Mode Skills & Tools Registry (including Function Calling schemas)
   // R2 MEMORY F8: the tools list is static — serialise it once, not on
-  // every request (114 tools mapped per call, and /api/skills is polled).
+  // every request (118 tools mapped per call, and /api/skills is polled).
   // R3 MEMORY L1: the SKILLS half was still re-serialised on every poll
   // (649 skills, ~593 KB of JSON — live: +27 MB RSS after 30 polls).
   // The whole payload is now serialised ONCE into a Buffer and served

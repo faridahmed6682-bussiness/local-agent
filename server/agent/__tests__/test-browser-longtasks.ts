@@ -399,7 +399,7 @@ await check('matrix + instruction: 40 actions / 10 minutes; popups + permissions
   assert.ok(instruction.includes('A popup the page opens becomes a new live tab (never silently lost'), 'the matrix must say popups become tabs');
   assert.ok(instruction.includes('NEVER decide a permission yourself'), 'the matrix must forbid the agent deciding permissions');
   assert.ok(instruction.includes('100 core tools'), 'the matrix must still say 100 core tools');
-  assert.strictEqual(CORE_TOOL_NAMES.size, 96, `CORE_TOOL_NAMES must be 96 (was 100), got ${String(CORE_TOOL_NAMES.size)}`);
+  assert.strictEqual(CORE_TOOL_NAMES.size, 100, `CORE_TOOL_NAMES must be 100, got ${String(CORE_TOOL_NAMES.size)}`);
 });
 
 await check('/api/agent/browse is NOT added: no Phase 5 item needs it', () => {

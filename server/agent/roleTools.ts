@@ -4,7 +4,7 @@
 // REFERENCE ONLY (R1 M7): no production call site wires
 // filterToolsForRole / assembleCacheStablePrompt in — and none must be
 // added to the main loop. The loop deliberately keeps its single stable
-// 96-tool set (STEP 4: 114 -> 96, already landed): a per-round tool-set
+// 100-tool set (STEP 4: 118 -> 100, already landed): a per-round tool-set
 // change IS a prefix invalidation (it would kill the implicit-cache hit
 // the second half of this slice is buying), and the report's own rule is
 // "never reorder tools between turns". The role sets below are the

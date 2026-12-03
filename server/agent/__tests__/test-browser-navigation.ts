@@ -211,11 +211,11 @@ await check('nexusTools: browser_back/forward/reload exist, each with a tab para
   }
 });
 
-await check('CORE_TOOL_NAMES: contains the three nav tools; size is 96', () => {
+await check('CORE_TOOL_NAMES: contains the three nav tools; size is 100', () => {
   for (const name of ['browser_back', 'browser_forward', 'browser_reload']) {
     assert.ok(CORE_TOOL_NAMES.has(name), `CORE_TOOL_NAMES must include ${name}`);
   }
-  assert.strictEqual(CORE_TOOL_NAMES.size, 96, `CORE_TOOL_NAMES must be 96 (was 100, before that 93), got ${String(CORE_TOOL_NAMES.size)}`);
+  assert.strictEqual(CORE_TOOL_NAMES.size, 100, `CORE_TOOL_NAMES must be 100, got ${String(CORE_TOOL_NAMES.size)}`);
 });
 
 // ---------------------------------------------------------------------------

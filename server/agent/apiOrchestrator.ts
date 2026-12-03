@@ -2164,8 +2164,8 @@ async function executeToolWithLiveEvents(
   return toolResult;
 }
 
-// STEP 4 (P0): KNOWN_TOOL_NAMES deliberately still covers ALL 114
-// serverTools, not just the 96 core tools. It gates the TEXT-JSON fallback
+// STEP 4 (P0): KNOWN_TOOL_NAMES deliberately still covers ALL 118
+// serverTools, not just the 100 core tools. It gates the TEXT-JSON fallback
 // (extractAndStripTextToolCalls), where the model may name a tool the
 // declarations did not offer — the OpenAI path already behaved this way,
 // and the 18 non-core tools keep working executors. Only the native
@@ -4819,7 +4819,7 @@ export async function runGeminiAgentLoop(
       systemInstruction,
       // STEP 10 (P1): cap per-round output — see AGENT_LOOP_MAX_OUTPUT_TOKENS.
       maxOutputTokens: AGENT_LOOP_MAX_OUTPUT_TOKENS,
-      // STEP 4 (P0): offer only the 96 core tools, never all 114
+      // STEP 4 (P0): offer only the 100 core tools, never all 118
       // serverTools — same set the OpenAI-compatible loop sends.
       ...(allowTools ? { tools: [{ functionDeclarations: coreToolsForTurn }] } : {}),
     },
@@ -4928,17 +4928,25 @@ export async function runGeminiAgentLoop(
   // outer key loop rotates to an OpenRouter key with the parked model.
   // On Hydrogen the guard does not fire; on a cold boot (no verified
   // :free target) it does not fire either.
+  // A20 H6: the Gemini loop had no equivalent guard, so a cheap loop
+  // model failing tool calls in a row burned rounds until maxRounds
+  // with no escalation. Plan-blocked refusals never reach this function
+  // (they are not executed tool calls).
   let geminiConsecutiveFailures = 0;
   const geminiToolCallCounts = new Map<string, number>();
+  let geminiEscalatedToOpenRouter = false;
   let pendingGeminiEscalation: EscalateToOpenRouterError | null = null;
+  /** Throw the parked cross-provider escalation, if any — called after
+   * the tool branch has recorded its results and synced the checkpoint,
+   * so the next key attempt resumes with a consistent history. */
   const throwPendingGeminiEscalation = (): void => {
-    if (pendingGeminiEscalation) {
-      const err = pendingGeminiEscalation;
-      pendingGeminiEscalation = null;
-      throw err;
-    }
+    if (!pendingGeminiEscalation) return;
+    const err = pendingGeminiEscalation;
+    pendingGeminiEscalation = null;
+    throw err;
   };
   const noteGeminiToolCall = (toolName: string, args: Record<string, unknown>, toolResult: Record<string, unknown>): void => {
+    if (usageLedger) addToolCall(usageLedger, false);
     const key = `${toolName}:${JSON.stringify(args)}`;
     geminiToolCallCounts.set(key, (geminiToolCallCounts.get(key) || 0) + 1);
     const failed = Boolean(toolResult.error || toolResult.success === false);
@@ -4946,12 +4954,14 @@ export async function runGeminiAgentLoop(
     // R1 M5: a tool execution answers the outstanding repair brief.
     repairBriefOutstanding = false;
     if (pendingGeminiEscalation) return;
+    if (geminiEscalatedToOpenRouter) return;
     const isCheapLoop = cheapChain().includes(targetModel) || targetModel.startsWith('auto:');
     if (!isCheapLoop) return;
     const repeated = (geminiToolCallCounts.get(key) || 0) >= 3;
     if (geminiConsecutiveFailures >= 3 || repeated) {
+      geminiEscalatedToOpenRouter = true;
       const freeModel = firstCheapOpenRouterFreeModel();
-      if (!freeModel) return;
+      if (!freeModel) return; // nothing verified — skip escalation
       const why = repeated
         ? `the cheap loop model repeated the same tool call 3 times (${toolName})`
         : `the cheap loop model failed ${String(geminiConsecutiveFailures)} tool calls in a row`;
@@ -5000,53 +5010,6 @@ export async function runGeminiAgentLoop(
       if (skillName) skillsRead.add(skillName);
     }
     return completedPlan;
-  };
-  // A20 H6: tool-failure escalation guard, mirroring the OpenAI loop's
-  // noteToolCall (6d305fb) — the Gemini loop had no equivalent, so a
-  // cheap loop model failing tool calls in a row burned rounds until
-  // maxRounds with no escalation. 3 consecutive tool failures, or the
-  // same tool+args 3 times, on a cheap-loop model parks an escalation
-  // to the first verified OpenRouter free model; the loop throws
-  // EscalateToOpenRouterError after the tool branch records its results
-  // (see throwPendingGeminiEscalation below) and the outer key loop
-  // rotates to an OpenRouter key. When nothing is verified
-  // (firstCheapOpenRouterFreeModel() === null, cold boot) there is no
-  // escalation target and the loop simply continues — never a hardcoded
-  // unverified id. Plan-blocked refusals never reach this function
-  // (they are not executed tool calls).
-  let geminiConsecutiveToolFailures = 0;
-  const geminiToolCallCounts = new Map<string, number>();
-  let geminiEscalatedToOpenRouter = false;
-  let pendingGeminiEscalation: string | null = null;
-  const noteGeminiToolCall = (toolName: string, args: Record<string, unknown>, toolResult: Record<string, unknown>): void => {
-    if (usageLedger) addToolCall(usageLedger, false);
-    const key = `${toolName}:${JSON.stringify(args)}`;
-    geminiToolCallCounts.set(key, (geminiToolCallCounts.get(key) || 0) + 1);
-    const failed = Boolean(toolResult.error || toolResult.success === false);
-    geminiConsecutiveToolFailures = failed ? geminiConsecutiveToolFailures + 1 : 0;
-    if (geminiEscalatedToOpenRouter) return;
-    const isCheapLoop = cheapChain().includes(targetModel) || targetModel.startsWith('auto:');
-    if (!isCheapLoop) return;
-    const repeated = (geminiToolCallCounts.get(key) || 0) >= 3;
-    if (geminiConsecutiveToolFailures >= 3 || repeated) {
-      geminiEscalatedToOpenRouter = true;
-      const openRouterFree = firstCheapOpenRouterFreeModel();
-      if (!openRouterFree) return; // nothing verified — skip escalation
-      const why = repeated
-        ? `the cheap loop model repeated the same tool call 3 times (${toolName})`
-        : `the cheap loop model failed ${String(geminiConsecutiveToolFailures)} tool calls in a row`;
-      sendEvent({ type: 'action', action: `⬆️ Escalating to OpenRouter free (${openRouterFree}) — ${why}. Rotating to an OpenRouter key...` });
-      pendingGeminiEscalation = openRouterFree;
-    }
-  };
-  /** Throw the parked cross-provider escalation, if any — called after
-   * the tool branch has recorded its results and synced the checkpoint,
-   * so the next key attempt resumes with a consistent history. */
-  const throwPendingGeminiEscalation = (): void => {
-    if (!pendingGeminiEscalation) return;
-    const m = pendingGeminiEscalation;
-    pendingGeminiEscalation = null;
-    throw new EscalateToOpenRouterError(m);
   };
   const planBlockReason = (): string | null => {
     if (!requiresImplementation) return null;
@@ -5324,9 +5287,6 @@ export async function runGeminiAgentLoop(
             if (typeof f === 'string') mutatedFiles.add(f);
           }
         }
-        // R1 C1 (H6): the tool-failure escalation guard (mirror of the
-        // OpenAI loop's noteToolCall).
-        noteGeminiToolCall(call.name, callArgs, toolResult);
         const okFr = new FunctionResponse();
         okFr.name = call.name;
         const okOutput = truncateToolOutput(toolResult);
@@ -5429,9 +5389,6 @@ export async function runGeminiAgentLoop(
             if (typeof f === 'string') mutatedFiles.add(f);
           }
         }
-        // R1 C1 (H6): the tool-failure escalation guard (see the
-        // functionCalls branch above).
-        noteGeminiToolCall(tc.name, tc.args, toolResult);
         const resultText = truncateToolOutput(toolResult);
         geminiTextResults.set(tc, resultText);
         results.push({ tool: tc.name, result: resultText });
@@ -5623,7 +5580,7 @@ export async function runGeminiAgentLoop(
   // Usage ledger (aggregate for the direct-Gemini loop). STEP 15 (b):
   // provider-reported usage when the stream carried usageMetadata
   // (estimated: false); otherwise an estimate that COUNTS the tool-schema
-  // cost via toolsSchemaTokensEstimate (the 96 core declarations are sent
+  // cost via toolsSchemaTokensEstimate (the 100 core declarations are sent
   // as input tokens on every round that offers tools).
   // R3 F-06: the aggregate step is recorded whenever any round ran —
   // the old `committedText` gate dropped failed-turn usage entirely

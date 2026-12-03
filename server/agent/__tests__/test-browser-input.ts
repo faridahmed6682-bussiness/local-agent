@@ -369,14 +369,14 @@ await check('nexusTools: browser_hover/find/copy_text exist, each with a tab par
   assert.ok(Array.isArray(find?.parameters?.required) && find.parameters.required.includes('query'), 'browser_find query must be required');
 });
 
-await check('CORE_TOOL_NAMES: contains the three input tools; size is 96', () => {
+await check('CORE_TOOL_NAMES: contains the three input tools; size is 100', () => {
   for (const name of ['browser_hover', 'browser_find', 'browser_copy_text']) {
     assert.ok(CORE_TOOL_NAMES.has(name), `CORE_TOOL_NAMES must include ${name}`);
   }
-  // R1: the free-models merge (1f0f604) ships 96 core tools — the old
-  // 100-pin predates it (the matrix prose still says 100; renumbering
-  // that is a separate decision, not this fix).
-  assert.strictEqual(CORE_TOOL_NAMES.size, 96, `CORE_TOOL_NAMES must be 96 (was 100), got ${String(CORE_TOOL_NAMES.size)}`);
+  // R1 merge: the precise-edit tools were re-registered (R1 H4), so the
+  // live core count is 100 again — the 96-pin was the free-models
+  // merge's count before the re-registration.
+  assert.strictEqual(CORE_TOOL_NAMES.size, 100, `CORE_TOOL_NAMES must be 100, got ${String(CORE_TOOL_NAMES.size)}`);
 });
 
 // ---------------------------------------------------------------------------

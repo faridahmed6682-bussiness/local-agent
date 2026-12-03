@@ -229,7 +229,7 @@ await check('browse_resume: gains an optional sessionId param; CORE is 100 (Phas
   assert.ok(Array.isArray(tool.parameters?.required) && tool.parameters.required.includes('jobId'), 'jobId must stay required');
   assert.ok(!tool.parameters.required.includes('sessionId'), 'sessionId must stay optional');
   assert.ok(typeof tool.description === 'string' && /harvest/i.test(tool.description), 'the description must say it harvests the tab\'s cookies');
-  assert.strictEqual(CORE_TOOL_NAMES.size, 96, `CORE_TOOL_NAMES must be 96 (was 100 — the free-models merge ships 96), got ${String(CORE_TOOL_NAMES.size)}`);
+  assert.strictEqual(CORE_TOOL_NAMES.size, 100, `CORE_TOOL_NAMES must be 100, got ${String(CORE_TOOL_NAMES.size)}`);
 });
 
 // ---------------------------------------------------------------------------
