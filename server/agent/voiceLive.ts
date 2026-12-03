@@ -608,6 +608,10 @@ export class VoiceLiveSession {
    * from the first model-audio part until turn-complete / interrupted. */
   private speaking = false;
   private setupWaiter: ((result: { ok: boolean; status?: number; message?: string }) => void) | null = null;
+  /** R4 voice R4-1: attempt epoch — incremented per attemptConnect, so
+   * a late message/handle from an already-failed attempt can be told
+   * apart from the current attempt's (see attemptConnect / onLiveMessage). */
+  private setupEpoch = 0;
   private ready = false;
   private conversationId = 'default';
   private readonly ownerKey: string;
@@ -790,6 +794,10 @@ export class VoiceLiveSession {
     deadline: number,
   ): Promise<{ ok: boolean; status?: number; message?: string }> {
     return new Promise((resolve) => {
+      // R4 voice R4-1: attempt epoch — captured by the callbacks and
+      // the .then below, so a stale attempt's messages/handles are
+      // recognised as stale once the failover loop has moved on.
+      const epoch = ++this.setupEpoch;
       let settled = false;
       const timer = setTimeout(() => {
         settle({ ok: false, message: 'Live connect timed out before setup.' });
@@ -852,6 +860,19 @@ export class VoiceLiveSession {
             }
             return;
           }
+          // R4 voice R4-1: the connect may resolve AFTER the failover
+          // loop has moved on to a later attempt (the earlier attempt
+          // failed via onerror while its socket stayed open) — storing
+          // that stale handle would overwrite the current attempt's
+          // live session. Close it at once instead of storing it.
+          if (epoch !== this.setupEpoch) {
+            try {
+              handle.close();
+            } catch {
+              /* already closed */
+            }
+            return;
+          }
           this.liveHandle = handle;
         })
         .catch((err: unknown) => {
@@ -867,9 +888,13 @@ export class VoiceLiveSession {
   ): void {
     if (this.isClosed()) return;
     if (!this.ready) {
-      // Only the attempt currently awaiting setup may complete it — a late
-      // setupComplete from an already-failed attempt must not mark us live.
-      if (msg.setupComplete && this.setupWaiter) {
+      // R4 voice R4-1: only the attempt currently awaiting setup may
+      // complete it — compare the firing attempt's settle with the
+      // current waiter. A bare truthiness check on setupWaiter accepts
+      // a late setupComplete from an already-failed attempt (the SDK
+      // flushes queued messages to onmessage even after the attempt
+      // settled false), which would mark us live with no live session.
+      if (msg.setupComplete && setupSettle === this.setupWaiter) {
         this.ready = true;
         this.state = 'live';
         this.clearWatchdog();

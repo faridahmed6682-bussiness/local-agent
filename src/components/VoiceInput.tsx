@@ -139,7 +139,14 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
         // failover deadline.
         signal: AbortSignal.timeout(TRANSCRIBE_FETCH_TIMEOUT_MS),
       });
-      const data: unknown = await res.json();
+      // R4 voice R4-2: a non-JSON error body (e.g. the HTML 413 from the
+      // 10 MB transcribe cap in server.ts) must not surface as a raw
+      // JSON.parse SyntaxError in the bubble — mirror the guard the TTS
+      // slice already uses (voiceTtsPlayer.ts). Check the 413 first,
+      // before any parse is attempted.
+      if (res.status === 413) throw new Error('Recording too long — try a shorter hold.');
+      const data: unknown = await res.json().catch(() => null);
+      if (!data) throw new Error('Transcription failed — try again.');
       if (!res.ok) throw new Error((isRecord(data) ? asString(data.error) : undefined) || 'Transcription failed');
       const text = isRecord(data) ? asString(data.text) : undefined;
       if (text) onTranscript(text);

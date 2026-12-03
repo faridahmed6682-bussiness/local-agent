@@ -80,14 +80,23 @@ fake Live backend দিয়ে transcript round-trip।
    bubble হিসেবে আছে কি না।
 2. অ্যাপ বন্ধ করে আবার খুলুন (বা পেজ reload করুন) → একই চ্যাট খুলুন →
    কলের লেখাগুলো **এখনো আছে কি না** দেখুন।
+3. **R3-1 যাচাই (নতুন চ্যাট):** **New Chat** চাপুন (কোনো চ্যাট খোলা নেই এমন
+   অবস্থা থেকে) → মাইক চেপে লাইভ কল করুন → কিছু বলুন → কল শেষ করুন →
+   reload করুন → কলের লেখাগুলো **সেই নতুন চ্যাটেই** আছে কি না দেখুন,
+   পুরনো চ্যাটে বা ভাগ করা `default` কথোপকথনে নয়।
 
-**পাস:** কল শেষে দুই পক্ষের লেখাই চ্যাটে থাকে, reload-এর পরেও থাকে।
-**ফেল:** কলের লেখা চ্যাটে নেই / reload করলে উধাও হয়ে যায়।
+**পাস:** কল শেষে দুই পক্ষের লেখাই চ্যাটে থাকে, reload-এর পরেও থাকে;
+নতুন চ্যাট থেকে করা কলের লেখা সেই নতুন চ্যাটেই থাকে।
+**ফেল:** কলের লেখা চ্যাটে নেই / reload করলে উধাও হয়ে যায় / নতুন চ্যাটের
+কলের লেখা পুরনো চ্যাটে বা `default`-এ গিয়ে পড়ে।
 **Sandbox প্রমাণ:** `test-voice-e2e.ts` (server saves the turn into the conversation
 exactly once at close), `test-voice-live.ts` §4 (server save), `test-r1-client-ui.ts`
 §S05 H2 ('App passes the live-call state into CoderView' — CoderView threads
 `conversationId={liveCallConversationId}` into VoiceCall, so the call records
-into the open chat, not the shared default conversation).
+into the open chat, not the shared default conversation), `test-r3-voice-fixes.ts`
+(R3-1 — the ensured session id rides the WS URL + first `config` message, never
+`default`). The sandbox pin proves the id binding only — whether the turns land
+in the new conversation server-side is phone-only, which is what step 3 above checks.
 
 ## ফোনে না চালালে যা জানা যাবে না (honest limits)
 
@@ -96,6 +105,10 @@ into the open chat, not the shared default conversation).
 - ৪ জনের বেশি একসাথে কল করলে "too many live calls — close one and retry"
   বার্তা (pool-full) — এটা sandbox-এ fake server দিয়ে টেস্ট করা (`test-voice-live.ts` §7),
   ফোনে একসাথে ৪টি কল খুলে যাচাই করা যায়।
+- R4-1 — বাসি `setupComplete`: sandbox-এ প্রমাণিত যে ব্যর্থ attempt-এর
+  দেরিতে আসা `setupComplete` আর "ready" দেখায় না (`test-r4-voice-fixes.ts`),
+  কিন্তু আসল কলে "Listening" দেখিয়ে deadline-এ ব্যর্থ হওয়ার দৃশ্যটা ফোনে
+  যাচাই করা হয়নি — এটা sandbox-এ live Google ছাড়া পুনরুৎপাদন করা যায় না।
 - R2 N4 — লম্বা উত্তরের chunk-এর মাঝে dead air: sandbox-এ stubbed fetch/audio দিয়ে
   প্রমাণিত যে পরের chunk আগেরটা বাজার সময়েই fetch হয় (`test-live-call.ts` §14),
   কিন্তু আসল কলে gap আসলেই গেছে কি না, লম্বা উত্তর শুনে যাচাই করতে হবে।
@@ -122,13 +135,13 @@ into the open chat, not the shared default conversation).
 - Two background-suite failures are NOT voice: `scripts/explain-routing-proof.mts`
   (classifier routes "explain how to update the homepage" to `casual`, expects
   `task`) and `scripts/failover-p6c-proof.mts` (parallel-build retry writes 4
-  files, expects 1) — neither imports any voice file. (Full suite at the audit
-  commit: 95 PASS / 8 FAIL; 6 of the 8 were the stale r1-client-ui pin — the
-  C1 fix in this round makes `test-r1-client-ui.ts` pass 33/33 at this commit
-  (verified in the fix worktree, 2026-12-03), so those 6 are gone — the
-  remaining failures are parallel-build, reviewer-gate and visual-qa proofs; the
-  skill-list and tool-schema proofs pass now (649 skills; 100 core / 118 total tools),
-  none of which import voice code.)
+  files, expects 1) — neither imports any voice file. No full-suite PASS/FAIL
+  total is quoted here: the full-suite line quoted in earlier rounds was
+  stale (two rounds old, never re-verified) and has been removed — see the
+  Round 4 audit report for the voice suites actually run at the R4 commit
+  (`test-r3-voice-fixes`, `test-voice-live`, `test-r2-voice-fixes`,
+  `test-live-call`, `test-voice-e2e`, `test-voice-tts`, `test-r1-client-ui`),
+  and do not treat any of those as a full-suite result.
 - H35 has TWO layers that must both hold (memory cluster 42360cc + this
   branch): (1) the voice handler binds the conversationId to the caller's
   pairing before recording (a foreign id is dropped); (2) recordChatTurn
