@@ -304,6 +304,14 @@ export class LiveCallClient {
    * server already saved. Cleared by any final transcript. */
   private lastInterimUser = '';
   private lastInterimAssistant = '';
+  /** R3 voice R3-3: the settle of the connectOnce attempt currently
+   * in flight, if any — end() can run mid-connect, and closeSocket()
+   * detaches every handler that could settle the attempt, so the
+   * settle is tracked here and resolved from closeSocket() with
+   * false; otherwise start() would await the attempt forever.
+   * Cleared when the attempt settles; the 4401 retry re-points it
+   * at the retry's settle (same outer promise). */
+  private pendingConnectSettle: ((ok: boolean) => void) | null = null;
 
   /** Take (and clear) a recorded pool-full rejection, if any. A method —
    * not a bare field read — so the check in start() sees the declared
@@ -523,6 +531,11 @@ export class LiveCallClient {
         try {
           socket = this.socketFactory(url);
         } catch {
+          // R3 voice R3-3: a factory throw on the 4401 retry would
+          // otherwise leave pendingConnectSettle pointing at the first
+          // sub-attempt's orphaned settle — clear it so the tracker
+          // only ever names a live attempt's settle.
+          this.pendingConnectSettle = null;
           resolve(false);
           return;
         }
@@ -531,10 +544,14 @@ export class LiveCallClient {
         const settle = (ok: boolean): void => {
           if (settled) return;
           settled = true;
+          if (this.pendingConnectSettle === settle) this.pendingConnectSettle = null;
           this.clearWatchdog();
           if (!ok) this.detachSocket(socket);
           resolve(ok);
         };
+        // R3 voice R3-3: track the attempt's settle so closeSocket()
+        // can resolve it when end() detaches the socket mid-connect.
+        this.pendingConnectSettle = settle;
         // One watchdog budget for both sub-attempts: the 4401 retry
         // must not double the worst-case wait per outer attempt.
         this.watchdog = setTimeout(() => { settle(false); }, Math.max(1, deadline - Date.now()));
@@ -752,12 +769,22 @@ export class LiveCallClient {
     const socket = this.socket;
     this.socket = null;
     this.clearWatchdog();
-    if (!socket) return;
-    socket.onopen = null;
-    socket.onmessage = null;
-    socket.onerror = null;
-    socket.onclose = null;
-    try { socket.close(); } catch { /* already closed */ }
+    if (socket) {
+      socket.onopen = null;
+      socket.onmessage = null;
+      socket.onerror = null;
+      socket.onclose = null;
+      try { socket.close(); } catch { /* already closed */ }
+    }
+    // R3 voice R3-3: a connectOnce attempt may still be awaiting its
+    // socket — every handler that could settle it was just detached,
+    // so settle it here with false, or start() would await it
+    // forever. Settle AFTER detaching, so the settle's own
+    // detachSocket(socket) cannot re-enter the handlers above; a
+    // settle that already ran is a no-op via its settled guard.
+    const pendingSettle = this.pendingConnectSettle;
+    this.pendingConnectSettle = null;
+    pendingSettle?.(false);
   }
 
   private detachSocket(socket: LiveSocket): void {

@@ -1061,6 +1061,55 @@ async function main(): Promise<void> {
     assert.strictEqual(appendCappedTranscript('আমি', ''), 'আমি');
   });
 
+  // 14. R3 voice R3-2: a connectLive that resolves AFTER close() must
+  //     not orphan the Gemini Live handle. The browser socket dies
+  //     while the Google connect is still in flight (End tapped
+  //     during the "Connecting…" window): close() runs, the setup
+  //     waiter resolves, the failover loop exits — and only then does
+  //     the connect resolve. The late handle must be closed at once,
+  //     never stored: close() already ran, so nothing else would ever
+  //     close it. Proved with a gated fake connect: the gate is held
+  //     until the session has fully closed, then released.
+  {
+    const store = new FakeKeyStore(keys);
+    const recorder = new FakeRecorder();
+    let releaseGate: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    const factory = new FakeLiveFactory(() => gate);
+    const t = await startTestServer({
+      watchdogMs: 5000,
+      retryDelaysMs: [50],
+      listKeys: () => Promise.resolve([...keys]),
+      keyStore: store,
+      connectLive: factory.connect,
+      recorder,
+    });
+    try {
+      const client = await connectClient(t.url, '?token=' + TEST_TOKEN);
+      await waitFor(() => factory.calls.length >= 1, 5000, 'connect attempt started');
+      // End the call while the Google connect is still in flight.
+      client.ws.close();
+      await waitFor(() => activeVoiceLiveCount() === 0, 5000, 'session closed');
+      check('late-connect session releases the key lease on close (R3-2)', () => {
+        assert.strictEqual(store.leased.size, 0);
+      });
+      // NOW the upstream connect resolves — after close() already ran.
+      releaseGate();
+      await waitFor(() => factory.calls[0].closed, 5000, 'late Live handle closed');
+      check('a connectLive resolving after close() has its handle closed at once (R3-2)', () => {
+        assert.strictEqual(factory.calls[0].closed, true, 'the orphaned upstream session must be closed, not stored');
+      });
+      check('late-connect session records no transcript (R3-2)', () => {
+        assert.strictEqual(recorder.saved.length, 0);
+        assert.strictEqual(recorder.recorded.length, 0);
+      });
+    } finally {
+      await t.close();
+    }
+  }
+
   console.log(`\nvoice-live: ${String(checks - failures.length)}/${String(checks)} checks passed`);
   if (failures.length > 0) {
     console.log('failures:');

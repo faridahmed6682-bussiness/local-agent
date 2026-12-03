@@ -30,6 +30,13 @@ interface VoiceCallProps {
   /** Audit A20 H34: the active chat session — threaded to the live
    * client so the call records into the open chat. */
   conversationId?: string;
+  /** R3 voice R3-1: App creates the chat session up-front when none is
+   * open, so the call binds the real session id instead of the shared
+   * `default` conversation — called synchronously on tap, BEFORE the
+   * LiveCallClient is constructed (the client binds the id at
+   * construction and never re-binds mid-call). When set, its return
+   * wins over the conversationId prop. */
+  onEnsureConversationId?: () => string;
   /** Final transcripts for the chat (audit A20 M77) — App appends them
    * to the visible chat and persists them with the session, like a typed
    * turn; the server owns the durable server-side record. turnId is the
@@ -58,6 +65,7 @@ function stateLabel(state: LiveCallState, detail?: string): string {
 export const VoiceCall: React.FC<VoiceCallProps> = ({
   disabled,
   conversationId,
+  onEnsureConversationId,
   onUserTurn,
   onAssistantTurn,
   onActiveChange,
@@ -120,6 +128,11 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
   const startCall = (): void => {
     setError('');
     setErrorFallback(false);
+    // R3 voice R3-1: bind the session BEFORE constructing the client —
+    // a call started with no open session would otherwise record
+    // server-side into the shared `default` conversation while the UI
+    // mirror auto-created a different session for the visible turns.
+    const boundConversationId = onEnsureConversationId?.() ?? conversationId;
     const client = new LiveCallClient({
       onState: (state, detail) => {
         setCallState(state);
@@ -153,7 +166,7 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
         clientRef.current = null;
         resetCallUi();
       },
-    }, { conversationId });
+    }, { conversationId: boundConversationId });
     clientRef.current = client;
     void client.start();
   };

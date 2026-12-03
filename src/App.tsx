@@ -738,6 +738,38 @@ export default function App() {
     });
   };
 
+  // R3 voice R3-1: a live call started with NO open session must not
+  // record server-side into the shared `default` conversation — the
+  // client binds `conversationId` at construction and never re-binds
+  // mid-call, while appendVoiceTurn auto-creates a session for the
+  // visible turns, so the two sides would never meet. Create the
+  // session up-front (the same creation handleSend does) and hand its
+  // id to the call, so both sides agree from connect time. The
+  // session is persisted at once — a disk-only id would lose the
+  // first voice turn, because appendVoiceTurn's existing-session
+  // branch only saves when getSession finds the session. Called
+  // synchronously on the mic tap, before the LiveCallClient is
+  // constructed (VoiceCall's onEnsureConversationId); a session that
+  // is already open is returned untouched.
+  const ensureLiveCallSession = (): string => {
+    let sessionId = currentSessionIdRef.current;
+    if (!sessionId) {
+      sessionId = newSessionId();
+      setCurrentSessionId(sessionId);
+      currentSessionIdRef.current = sessionId;
+      setCurrentSessionTitle('Live Canvas');
+      void saveSession({
+        id: sessionId,
+        title: 'Live Canvas',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        messages: [...messages],
+        mode: activeMode,
+      }).catch((err: unknown) => { console.warn('IndexedDB save error:', err); });
+    }
+    return sessionId;
+  };
+
   const handleSend = async (overrideText?: string | React.MouseEvent, options?: { bypassCache?: boolean }) => {
     const textToSend = typeof overrideText === 'string' ? overrideText : input;
     const trimmed = (textToSend || '').trim();
@@ -1504,6 +1536,7 @@ export default function App() {
           onLiveCallUserTurn={(text, turnId) => { appendVoiceTurn('user', text, turnId); }}
           onLiveCallAssistantTurn={(text, turnId) => { appendVoiceTurn('model', text, turnId); }}
           liveCallConversationId={currentSessionId ?? undefined}
+          onEnsureLiveCallConversationId={ensureLiveCallSession}
           liveCallDisabled={cooldown > 0}
           // Step 12 (P1): the preview iframe renders currentSessionHtml via
           // srcDoc, so a disk-only save would never show in preview — sync
@@ -2208,6 +2241,7 @@ export default function App() {
                 <VoiceCall
                   disabled={cooldown > 0}
                   conversationId={currentSessionId ?? undefined}
+                  onEnsureConversationId={ensureLiveCallSession}
                   onUserTurn={(text, turnId) => { appendVoiceTurn('user', text, turnId); }}
                   onAssistantTurn={(text, turnId) => { appendVoiceTurn('model', text, turnId); }}
                   onActiveChange={(active) => { setLiveCallActive(active); }}

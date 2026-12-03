@@ -239,6 +239,13 @@ export async function speakReply(text: string, opts: SpeakOptions = {}): Promise
       if (speakSeq !== seq) return;
       const fetchP = nextFetch ?? fetchChunk(chunkIndex);
       nextFetch = null;
+      const { audioBase64, sampleRate } = await fetchP;
+      // R3 voice R3-4: start the NEXT chunk's fetch only after the
+      // current chunk's fetch has resolved — the old code started it
+      // before the await above, so a chunk-0 failure still spent
+      // chunk 1's quota (and lost the first-chunk-only memory record)
+      // for audio that was never played. The lookahead still overlaps
+      // playback: this fetch runs while the current chunk plays below.
       if (chunkIndex + 1 < chunks.length) {
         nextFetch = fetchChunk(chunkIndex + 1);
         // Swallow the prefetch's rejection HERE so it never surfaces
@@ -247,7 +254,6 @@ export async function speakReply(text: string, opts: SpeakOptions = {}): Promise
         // exactly like the old serial loop did.
         void nextFetch.catch(() => undefined);
       }
-      const { audioBase64, sampleRate } = await fetchP;
       // Stopped while fetching (stopSpeaking bumps the generation) — do
       // not start playback. The generation counter is the live check: the
       // AbortSignal's `aborted` flag is narrowed to false by control flow
