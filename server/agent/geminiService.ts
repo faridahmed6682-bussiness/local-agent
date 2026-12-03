@@ -4665,7 +4665,11 @@ export async function executeServerTool(
       case 'fileRead': {
         const targetPath = strField(toolArgs, 'AbsolutePath') || strField(toolArgs, 'filePath');
         if (!targetPath) return { error: "Path is required" };
-        const { abs, relative, isSecret } = resolveSafePath(targetPath);
+        // R3 N2: reads re-root bare targets into the session exactly like
+        // writes do — a bare `index.html` view must read the session's
+        // file, not the repo-root site shell the old no-session call
+        // returned.
+        const { abs, relative, isSecret } = resolveSafePath(targetPath, false, execCtx?.sessionId);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         // HIGH bug: model tools must never read secret files — a
         // prompt-injected model could otherwise exfiltrate every API key.
@@ -5050,9 +5054,15 @@ export async function executeServerTool(
         // symlinked search dir escaping the workspace canonicalizes
         // outside it and is refused here (the ownership check below
         // returns true for non-projects paths, so it cannot catch this).
-        const safeSearchPath = searchPathArg ? resolveSafePath(searchPathArg) : null;
-        const searchTarget = safeSearchPath?.relative || '.';
-        if (safeSearchPath && !isPathInside(process.cwd(), safeSearchPath.abs)) return { error: 'Access denied — search path is outside the working directory.' };
+        // R3 N2: a bare grep (no SearchPath) searches the session
+        // project, like a bare view_file reads the session file — the
+        // old '.' searched the whole workspace root, including repo
+        // source. An explicit SearchPath is left alone: a bare directory
+        // name ('src') is a repo dir, not a session file, and must not
+        // be re-rooted.
+        const safeSearchPath = searchPathArg ? resolveSafePath(searchPathArg) : resolveSafePath('.', false, execCtx?.sessionId);
+        const searchTarget = safeSearchPath.relative || '.';
+        if (!isPathInside(process.cwd(), safeSearchPath.abs)) return { error: 'Access denied — search path is outside the working directory.' };
         // HIGH bug: never grep secret files — matches would leak key
         // material into the model's context. Also argv-array execFile (bug 4):
         // the old shell string executed $(...) / backticks in the pattern.
@@ -5084,9 +5094,12 @@ export async function executeServerTool(
         const pattern = (strField(toolArgs, 'Pattern') || '*').trim();
         const searchDirArg = strField(toolArgs, 'SearchDirectory');
         // R2 N1: confinement — see grep_search above.
-        const safeSearchDir = searchDirArg ? resolveSafePath(searchDirArg) : null;
-        const dir = safeSearchDir?.relative || '.';
-        if (safeSearchDir && !isPathInside(process.cwd(), safeSearchDir.abs)) return { error: 'Access denied — search path is outside the working directory.' };
+        // R3 N2: a bare find (no SearchDirectory) searches the session
+        // project, like grep_search above; an explicit directory is
+        // left alone.
+        const safeSearchDir = searchDirArg ? resolveSafePath(searchDirArg) : resolveSafePath('.', false, execCtx?.sessionId);
+        const dir = safeSearchDir.relative || '.';
+        if (!isPathInside(process.cwd(), safeSearchDir.abs)) return { error: 'Access denied — search path is outside the working directory.' };
         if (isSecretRelativePath(dir)) return { error: 'Access denied — secret paths cannot be searched.' };
         // R2 S01 H-1: never search another pairing's project.
         if (!isModelPathReadableByOwner(dir, modelToolOwnerKey(execCtx))) return { error: 'Access denied — this project belongs to another browser.' };
@@ -6010,7 +6023,9 @@ export async function executeServerTool(
         if (paths.length === 0) return { error: 'FilePaths array is required' };
         const files = await Promise.all(
           paths.map(async (p) => {
-            const { abs, relative, isSecret } = resolveSafePath(p);
+            // R3 N2: same session re-root as view_file above — a bare
+            // path reads the session file, not the repo-root file.
+            const { abs, relative, isSecret } = resolveSafePath(p, false, execCtx?.sessionId);
             if (!isPathInside(process.cwd(), abs)) return { path: p, error: 'Access denied' };
             if (isSecret) return { path: `/${relative}`, error: 'Access denied — secret files cannot be read.' };
             // R2 S01 H-1: ownership — same rule as view_file.

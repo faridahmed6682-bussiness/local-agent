@@ -80,9 +80,71 @@ export function stableStringify(value: unknown): string {
   return walked === undefined ? 'undefined' : JSON.stringify(walked);
 }
 
+/**
+ * R3 N4: the primary path key per file tool, with the alias spellings the
+ * model may use for the same slot. The executor prefers the primary key
+ * (view_file reads AbsolutePath before filePath; write_to_file reads
+ * TargetFile before filePath; list_dir reads DirectoryPath before
+ * dirPath), so canonicalising to it makes the fingerprint mean "the
+ * call the executor will actually run" — view_file({AbsolutePath: X})
+ * and view_file({filePath: X}) then dedupe instead of both executing.
+ * Only the executor-read spellings are listed: keys the executor never
+ * reads (e.g. a stray `path` on view_file) are left alone, so an
+ * erroring call never fingerprints equal to a succeeding one.
+ */
+const TOOL_PATH_KEY: Record<string, { primary: string; aliases: readonly string[] } | undefined> = {
+  view_file: { primary: 'AbsolutePath', aliases: ['filePath'] },
+  fileRead: { primary: 'AbsolutePath', aliases: ['filePath'] },
+  write_to_file: { primary: 'TargetFile', aliases: ['filePath'] },
+  fileWrite: { primary: 'TargetFile', aliases: ['filePath'] },
+  replace_file_content: { primary: 'TargetFile', aliases: ['filePath'] },
+  delete_file: { primary: 'TargetFile', aliases: ['filePath'] },
+  list_dir: { primary: 'DirectoryPath', aliases: ['dirPath'] },
+};
+
+/**
+ * Canonicalise one tool call's args for fingerprinting: promote the
+ * first present alias of the tool's path slot to the primary key and
+ * drop the other spellings. A call that already uses the primary key
+ * is unchanged; a call with both spellings keeps the primary value
+ * (the executor's preference) and drops the ignored one. Non-record
+ * args and tools outside the table pass through untouched. Exported
+ * for tests.
+ */
+export function canonicalizeToolArgs(name: string, args: unknown): unknown {
+  if (typeof args !== 'object' || args === null || Array.isArray(args)) return args;
+  const spec = TOOL_PATH_KEY[name];
+  if (!spec) return args;
+  const record = args as Record<string, unknown>;
+  const primary = record[spec.primary];
+  if (typeof primary === 'string' && primary !== '') {
+    // Primary present: drop any alias spellings (the executor ignores them).
+    // (hasOwnProperty, not `in`: TS reads `a in Record<string, unknown>`
+    // as always-true via the index signature.)
+    if (!spec.aliases.some((a) => Object.prototype.hasOwnProperty.call(record, a))) return args;
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(record)) {
+      if (!spec.aliases.includes(k)) out[k] = record[k];
+    }
+    return out;
+  }
+  for (const alias of spec.aliases) {
+    const v = record[alias];
+    if (typeof v === 'string' && v !== '') {
+      const out: Record<string, unknown> = {};
+      for (const k of Object.keys(record)) {
+        if (k !== alias && !spec.aliases.includes(k)) out[k] = record[k];
+      }
+      out[spec.primary] = v;
+      return out;
+    }
+  }
+  return args;
+}
+
 /** Fingerprint of one tool call: name + stable args (Qwen's tool-call fingerprint, same idea). */
 export function toolCallFingerprint(call: ToolCallIdentity): string {
-  return `${call.name}(${stableStringify(call.args)})`;
+  return `${call.name}(${stableStringify(canonicalizeToolArgs(call.name, call.args))})`;
 }
 
 /** Fingerprint of a whole round's batch, in call order. */
