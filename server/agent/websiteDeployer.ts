@@ -1,9 +1,51 @@
 import fs from 'fs/promises';
 import path from 'path';
+import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { CODING_SKILLS_REGISTRY } from './skillsRegistry.ts';
 import { splitHistoryWindow } from './historyWindow.ts';
 import { buildBasePrompt, defaultSnapshot } from './persona.ts';
+
+/**
+ * R2 M1: the PWA icon files every deployed manifest references.
+ * deployHtmlFile copies these from the repo's public/ dir into the
+ * session dir, so the manifest's relative icon URLs resolve on a
+ * Feature A static deploy (where the session dir IS the site root)
+ * instead of 404ing — and a built site no longer installs under the
+ * builder's own brand icon. Exported for tests.
+ */
+export const PWA_ICON_FILES = ['icon.svg', 'pwa-192x192.png', 'pwa-512x512.png'];
+
+/**
+ * Best-effort copy of the PWA icons into a session dir. The public/
+ * dir is resolved from process.cwd() first (production: the repo
+ * root), then from this module's location (tests chdir to a temp
+ * cwd, where no public/ exists). Never throws — a missing icon must
+ * not fail the deploy. Returns the names actually copied.
+ */
+export async function copyPwaIcons(targetDir: string): Promise<string[]> {
+  const candidates = [
+    path.resolve(process.cwd(), 'public'),
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'public'),
+  ];
+  let publicDir: string | null = null;
+  for (const dir of candidates) {
+    try {
+      await fs.access(path.join(dir, PWA_ICON_FILES[0]));
+      publicDir = dir;
+      break;
+    } catch { /* try the next candidate */ }
+  }
+  if (!publicDir) return [];
+  const copied: string[] = [];
+  for (const name of PWA_ICON_FILES) {
+    try {
+      await fs.copyFile(path.join(publicDir, name), path.join(targetDir, name));
+      copied.push(name);
+    } catch { /* one missing icon must not fail the deploy */ }
+  }
+  return copied;
+}
 
 export interface DeployResult {
   success: boolean;
@@ -727,6 +769,10 @@ export async function deployHtmlFile(
     const safeSessionId = sessionId ? sessionId.replace(/[^a-zA-Z0-9_-]/g, '_') : null;
     const targetDir = safeSessionId ? path.join(projectsDir, safeSessionId) : projectsDir;
     await fs.mkdir(targetDir, { recursive: true });
+    // R2 M1: ship the manifest's icons with the site (best-effort —
+    // copyPwaIcons never throws, so a missing public/ cannot fail
+    // the deploy).
+    await copyPwaIcons(targetDir);
     const targetUrl = safeSessionId ? `/projects/${safeSessionId}/${safeFileName}` : `/projects/${safeFileName}`;
     const targetPath = safeSessionId ? `projects/${safeSessionId}/${safeFileName}` : `projects/${safeFileName}`;
 
@@ -745,7 +791,7 @@ export async function deployHtmlFile(
     // a failed addAll.
     const precachePages = Array.from(new Set([...listedPages, safeFileName]))
       .sort((a, b) => (a === 'index.html' ? -1 : b === 'index.html' ? 1 : a.localeCompare(b)));
-    const precacheUrls = ['./', ...precachePages.map((f) => `./${f}`), './manifest.webmanifest'];
+    const precacheUrls = ['./', ...precachePages.map((f) => `./${f}`), './manifest.webmanifest', './icon.svg', './pwa-192x192.png', './pwa-512x512.png'];
     const precacheBlock = precacheUrls.map((u) => `  '${u}',`).join('\n');
 
     // A20 M70: the cache name depends on CONTENT, not on write time —
@@ -792,7 +838,10 @@ export async function deployHtmlFile(
       theme_color: themeColor,
       icons: [
         {
-          src: '/icon.svg',
+          // R2 M1: relative — the icons are copied into the session
+          // dir at deploy time (copyPwaIcons, below), so they resolve
+          // wherever the session dir is served from.
+          src: './icon.svg',
           // A20 L80: an SVG icon must use "sizes": "any" — a bitmap
           // size list on an SVG is invalid and Chrome ignores it.
           sizes: 'any',
@@ -800,13 +849,13 @@ export async function deployHtmlFile(
           purpose: 'any maskable'
         },
         {
-          src: '/pwa-192x192.png',
+          src: './pwa-192x192.png',
           sizes: '192x192',
           type: 'image/png',
           purpose: 'any'
         },
         {
-          src: '/pwa-512x512.png',
+          src: './pwa-512x512.png',
           sizes: '512x512',
           type: 'image/png',
           purpose: 'any'

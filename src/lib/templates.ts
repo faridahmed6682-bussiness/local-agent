@@ -202,9 +202,10 @@ footer{text-align:center;color:#64748b;padding:28px;font-size:13px}
 <section id="work"><h2>Selected Work</h2><div class="grid">
 <div class="card"><div class="thumb">🛍️</div><div class="body"><h3>Munsi Store — Online Shop</h3><p>Full e-commerce site with cart, bKash payment and order tracking.</p><span class="tag">E-Commerce</span></div></div>
 <div class="card"><div class="thumb">🎨</div><div class="body"><h3>Brand Identity — Crochet Studio</h3><p>Logo, packaging and Instagram kit for a handmade crochet exporter.</p><span class="tag">Branding</span></div></div>
-<div class="card"><div class="thumb">📱</div><div class="body"><h3>Task Manager PWA</h3><p>Offline-first notes &amp; tasks app, installable on any phone.</p><span class="tag">PWA</span></div></div>
+<!-- Third project goes here when you have a real one — never invent a project. -->
 </div></section>
 <section id="skills"><h2>Skills</h2>
+<p style="color:#94a3b8;font-size:13px">নিচের মাত্রাগুলো নিজের মূল্যায়ন — নিজের মতো করে বদলে নিন।</p>
 <div class="skill"><div class="row"><span>HTML / CSS / JavaScript</span><span>95%</span></div><div class="bar"><i style="width:95%"></i></div></div>
 <div class="skill"><div class="row"><span>React &amp; PWA</span><span>85%</span></div><div class="bar"><i style="width:85%"></i></div></div>
 <div class="skill"><div class="row"><span>UI / UX Design</span><span>88%</span></div><div class="bar"><i style="width:88%"></i></div></div>
@@ -213,7 +214,7 @@ footer{text-align:center;color:#64748b;padding:28px;font-size:13px}
 <section><h2>What clients say</h2><p>Real client words go here — never write an invented quote. Add a testimonial only when a real client has said it.</p><!-- Real client words go here when you have them, e.g.:
 <div class="testi">"...client's real words, quoted exactly..." — Real client name, place</div>
 --></section>
-<section id="contact"><div class="contact"><h2>Let's build something great</h2><p>Available for freelance projects — reply within 24 hours.</p><a href="mailto:">your-email@example.com</a><!-- Replace with your real email address; example.com is not a real mailbox. --></div></section>
+<section id="contact"><div class="contact"><h2>Let's build something great</h2><p>Available for freelance projects — reply as soon as possible.</p><p>Your real email address goes here.</p><!-- Replace with your real email address as a mailto: link only once it is real — example.com is not a real mailbox. --></div></section>
 </div>
 <footer>© 2026 Mehedi Hasan • Rangpur, Bangladesh</footer>
 </body>
@@ -407,7 +408,8 @@ footer{background:#881337;color:#fbcfe8;text-align:center;padding:22px;font-size
 <footer>© ২০২৬ রূপসী বিউটি পার্লার • রংপুর</footer>
 <script>
 var SALON_WHATSAPP=''; /* মালিকের জন্য: বুকিং WhatsApp-এ পেতে নিজের নম্বর বসান, যেমন '8801712345678' — খালি রাখলে বুকিং শুধু এই ডিভাইসে সংরক্ষিত হবে। */
-function bookNow(e){e.preventDefault();var phone=document.getElementById('salonPhone').value.trim();var err=document.getElementById('bookError');if(!/^01[3-9]\\d{8}$/.test(phone)){if(err)err.textContent='সঠিক মোবাইল নম্বর দিন (01 দিয়ে শুরু, মোট ১১ সংখ্যা)';return false;}if(err)err.textContent='';var b={name:document.getElementById('salonName').value.trim(),phone:phone,service:document.getElementById('salonService').value,date:document.getElementById('salonDate').value,createdAt:new Date().toISOString()};try{var k='salon-bookings-v1';var l=JSON.parse(localStorage.getItem(k)||'[]');if(!Array.isArray(l))l=[];l.push(b);localStorage.setItem(k,JSON.stringify(l));}catch(ex){}var send=document.getElementById('bookSend');if(send){if(SALON_WHATSAPP){var msg='আসসালামু আলাইকুম, আমি বুকিং করতে চাই।\\nনাম: '+b.name+'\\nফোন: '+b.phone+'\\nসার্ভিস: '+b.service+'\\nতারিখ: '+b.date;send.innerHTML='<a href="https://wa.me/'+SALON_WHATSAPP+'?text='+encodeURIComponent(msg)+'" target="_blank" rel="noopener" style="display:block;background:#be185d;color:#fff;text-align:center;padding:12px;border-radius:999px;font-weight:800;text-decoration:none">হোয়াটসঅ্যাপে বুকিং পাঠান</a>';}else{send.innerHTML='<p style="color:#6b7280;font-size:13px;text-align:center">বুকিংটি এই ডিভাইসে সংরক্ষিত হয়েছে — মালিকের WhatsApp নম্বর বসানো হলে এখান থেকে সরাসরি পাঠানো যাবে।</p>';}send.style.display='block';}document.getElementById('done').style.display='block';e.target.reset();return false;}
+var _salonToday=function(){var t=new Date();return t.getFullYear()+'-'+('0'+(t.getMonth()+1)).slice(-2)+'-'+('0'+t.getDate()).slice(-2);}();var _salonDateEl=document.getElementById('salonDate');if(_salonDateEl){_salonDateEl.min=_salonToday;}
+function bookNow(e){e.preventDefault();var phone=document.getElementById('salonPhone').value.trim();var err=document.getElementById('bookError');if(!/^01[3-9]\\d{8}$/.test(phone)){if(err)err.textContent='সঠিক মোবাইল নম্বর দিন (01 দিয়ে শুরু, মোট ১১ সংখ্যা)';return false;}if(err)err.textContent='';var _d=document.getElementById('salonDate').value;if(_d&&_d<_salonToday){if(err)err.textContent='আগের তারিখে বুকিং করা যায় না';return false;}var b={name:document.getElementById('salonName').value.trim(),phone:phone,service:document.getElementById('salonService').value,date:document.getElementById('salonDate').value,createdAt:new Date().toISOString()};try{var k='salon-bookings-v1';var l=JSON.parse(localStorage.getItem(k)||'[]');if(!Array.isArray(l))l=[];l.push(b);localStorage.setItem(k,JSON.stringify(l));}catch(ex){}var send=document.getElementById('bookSend');if(send){if(SALON_WHATSAPP){var msg='আসসালামু আলাইকুম, আমি বুকিং করতে চাই।\\nনাম: '+b.name+'\\nফোন: '+b.phone+'\\nসার্ভিস: '+b.service+'\\nতারিখ: '+b.date;send.innerHTML='<a href="https://wa.me/'+SALON_WHATSAPP+'?text='+encodeURIComponent(msg)+'" target="_blank" rel="noopener" style="display:block;background:#be185d;color:#fff;text-align:center;padding:12px;border-radius:999px;font-weight:800;text-decoration:none">হোয়াটসঅ্যাপে বুকিং পাঠান</a>';}else{send.innerHTML='<p style="color:#6b7280;font-size:13px;text-align:center">বুকিংটি এই ডিভাইসে সংরক্ষিত হয়েছে — মালিকের WhatsApp নম্বর বসানো হলে এখান থেকে সরাসরি পাঠানো যাবে।</p>';}send.style.display='block';}document.getElementById('done').style.display='block';e.target.reset();return false;}
 </script>
 </body>
 </html>`,
@@ -988,7 +990,7 @@ body{font-family:'Hind Siliguri','Noto Sans Bengali',system-ui,sans-serif;backgr
 h1{font-size:24px}
 .sub{opacity:.85;font-size:14px;margin:6px 0 4px}
 .bio{font-size:14px;opacity:.9;max-width:340px;margin:10px auto 26px}
-.links a{display:flex;align-items:center;gap:12px;background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.35);color:#fff;text-decoration:none;padding:15px 20px;border-radius:16px;margin-bottom:12px;font-weight:700;font-size:15px;transition:background .2s}
+.links a,.links .link{display:flex;align-items:center;gap:12px;background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.35);color:#fff;text-decoration:none;padding:15px 20px;border-radius:16px;margin-bottom:12px;font-weight:700;font-size:15px;transition:background .2s}
 .links a:hover{background:rgba(255,255,255,.28)}
 .links .ic{font-size:22px;width:30px;text-align:center}
 .links .go{margin-left:auto;opacity:.7}
@@ -1005,12 +1007,13 @@ footer{opacity:.7;font-size:12px;margin-top:28px}
 <p class="bio">নিচের লিংকগুলো নিজের আসল প্রোফাইলের লিংক দিয়ে বদলান — যাচাই না করা হ্যান্ডেল বসাবেন না।</p>
 <p class="bio">ছোট ব্যবসায়ী ও ওয়েব ডেভেলপার 🛒 হাতে বানানো ক্রোশে, রেজার ও নিত্যপ্রয়োজনীয় পণ্য — অনলাইনে অর্ডার করুন 👇</p>
 <div class="links">
-<a href="#" target="_blank" rel="noopener"><span class="ic">📘</span>ফেসবুক পেজ<span class="go">→</span></a>
-<a href="#" target="_blank" rel="noopener"><span class="ic">▶️</span>ইউটিউব চ্যানেল<span class="go">→</span></a>
-<a href="#" target="_blank" rel="noopener"><span class="ic">📸</span>ইনস্টাগ্রাম<span class="go">→</span></a>
-<a href="#" target="_blank" rel="noopener"><span class="ic">🎵</span>টিকটক<span class="go">→</span></a>
-<a href="mailto:"><span class="ic">✉️</span>ইমেইল করুন<span class="go">→</span></a>
+<div class="link"><span class="ic">📘</span>ফেসবুক পেজ<span class="go">→</span></div>
+<div class="link"><span class="ic">▶️</span>ইউটিউব চ্যানেল<span class="go">→</span></div>
+<div class="link"><span class="ic">📸</span>ইনস্টাগ্রাম<span class="go">→</span></div>
+<div class="link"><span class="ic">🎵</span>টিকটক<span class="go">→</span></div>
+<div class="link"><span class="ic">✉️</span>ইমেইল করুন<span class="go">→</span></div>
 </div>
+<!-- মালিকের জন্য: আসল লিংক পেলে প্রতিটি .link সারি <a href="আসল-লিংক"> দিয়ে বদলান — যাচাই না করা লিংক বসাবেন না। -->
 <footer>© ২০২৬ মেহেদী হাসান • সব লিংক এক জায়গায়</footer>
 </div>
 </body>
@@ -1052,7 +1055,7 @@ form input{flex:1;min-width:220px;padding:13px 18px;border-radius:999px;border:1
 form button{background:#4f46e5;color:#fff;border:0;padding:13px 28px;border-radius:999px;font-weight:800;cursor:pointer;font-size:15px}
 #done{display:none;background:#064e3b;border:1px solid #059669;color:#a7f3d0;border-radius:12px;padding:13px;margin:18px auto 0;max-width:460px;font-weight:700}
 .social{margin-top:34px;font-size:14px}
-.social a{color:#818cf8;text-decoration:none;margin:0 10px}
+.social a,.social span{color:#818cf8;text-decoration:none;margin:0 10px}
 footer{margin-top:28px;color:#64748b;font-size:13px}
 @media(max-width:640px){h1{font-size:32px}}
 </style>
@@ -1074,7 +1077,7 @@ footer{margin-top:28px;color:#64748b;font-size:13px}
 </form>
 <div id="done">✅ ধন্যবাদ! লঞ্চের দিন আপনাকেই প্রথম জানানো হবে।</div>
 <div id="notifySend" style="display:none;margin:18px auto 0;max-width:460px"></div>
-<div class="social"><a href="#">ফেসবুক</a><a href="mailto:">ইমেইল</a></div><!-- নিজের আসল ফেসবুক লিংক ও ইমেইল বসান। -->
+<div class="social"><span>ফেসবুক</span> · <span>ইমেইল</span></div><!-- নিজের আসল ফেসবুক লিংক ও ইমেইল বসালে এখানে লিংক হবে — এখনো কোনো লিংক বসানো হয়নি। -->
 <footer>© ২০২৬ সহজ বাজার • রংপুর, বাংলাদেশ</footer>
 </div>
 <script>
