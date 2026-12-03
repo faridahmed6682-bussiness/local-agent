@@ -2782,6 +2782,10 @@ export function normalizeBatchFilePath(raw: string, sessionId: string | undefine
     cleaned = path.relative(process.cwd(), cleaned);
   }
   cleaned = cleaned.replace(/^[/\\]+/, '').replace(/\\/g, '/');
+  // R5 N1: normalize `.` / `..` segments before the re-root decision,
+  // so `pages/../x` and `pages/../..` are judged by where they really
+  // point — the executor (resolveSafePath) normalizes the same way.
+  cleaned = path.posix.normalize(cleaned);
   const safe = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
   // R3 N2/N3: '.' is the session dir itself once reads re-root — a
   // workspace-wide grep / bare list_dir over '.' must normalize to the
@@ -2798,7 +2802,16 @@ export function normalizeBatchFilePath(raw: string, sessionId: string | undefine
       if (bareProjects[1] === safe) return cleaned;
       return `projects/${safe}/${bareProjects[1]}`;
     }
-    if (!cleaned.includes('/')) return `projects/${safe}/${cleaned}`;
+    // R5 N1/N3: the executor re-roots EVERY relative path into the
+    // session now, so the normaliser must too — otherwise a duplicate
+    // grep/list over a multi-segment dir would be judged against a
+    // directory the executor never searched. Paths that already name
+    // a session dir are left alone; escapes (`../x`) are left alone
+    // as well, matching the executor, which refuses them instead of
+    // re-rooting them.
+    if (cleaned !== '..' && !cleaned.startsWith('../') && !cleaned.startsWith('projects/')) {
+      return `projects/${safe}/${cleaned}`;
+    }
   }
   return cleaned;
 }

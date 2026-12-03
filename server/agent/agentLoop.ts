@@ -106,6 +106,12 @@ const TOOL_PATH_KEY: Record<string, readonly ToolPathSlot[] | undefined> = {
   write_to_file: [{ primary: 'TargetFile', aliases: ['filePath'] }],
   fileWrite: [{ primary: 'TargetFile', aliases: ['filePath'] }],
   replace_file_content: [{ primary: 'TargetFile', aliases: ['filePath'] }],
+  // R5 N4: fileEdit is the alias tool name for replace_file_content —
+  // the executor reads TargetFile before filePath for BOTH spellings,
+  // so the same edit under its two spellings fingerprinted differently
+  // and executed twice. (fileRead / fileWrite were already in the
+  // table; fileEdit was the one missed alias of the set.)
+  fileEdit: [{ primary: 'TargetFile', aliases: ['filePath'] }],
   delete_file: [{ primary: 'TargetFile', aliases: ['filePath'] }],
   list_dir: [{ primary: 'DirectoryPath', aliases: ['dirPath'] }],
   move: [
