@@ -356,6 +356,35 @@ var Biz = (function () {
     return { ok: true, booking: getBooking(id) };
   }
   function getLastBooking() { return readStore(lastBookingKey()); }
+  // R4 M2: bookings finally have a send path — before this, a booking
+  // lived only in the customer's localStorage while the success page
+  // promised a confirmation call the shop could never make. Mirror
+  // the enquiry flow: WhatsApp + mailto when the owner configured
+  // them, and the success page shows the honest on-device note when
+  // neither is set. The localStorage record is kept as well.
+  function buildBookingWhatsAppMessage(b) {
+    var lines = [];
+    lines.push('আসসালামু আলাইকুম, আমি বুকিং করতে চাই।');
+    lines.push('সেবা: ' + b.serviceName);
+    lines.push('তারিখ: ' + b.date);
+    lines.push('সময়: ' + b.slot);
+    lines.push('টাকা: ৳' + b.price);
+    lines.push('নাম: ' + b.name);
+    if (b.phone) lines.push('ফোন: ' + b.phone);
+    if (b.note) lines.push('নোট: ' + b.note);
+    lines.push('বুকিং আইডি: ' + b.id);
+    return lines.join('\\n');
+  }
+  function bookingWhatsAppUrl(b) {
+    if (!b || !BIZ_CONFIG.whatsappNumber) return '';
+    return 'https://wa.me/' + BIZ_CONFIG.whatsappNumber + '?text=' + encodeURIComponent(buildBookingWhatsAppMessage(b));
+  }
+  function bookingMailto(b) {
+    if (!b || !BIZ_CONFIG.email || !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(String(BIZ_CONFIG.email))) return '';
+    var subject = 'বুকিং: ' + b.serviceName + ' — ' + b.date + ' ' + b.slot + ' — ' + BIZ_CONFIG.businessName;
+    var body = 'সেবা: ' + b.serviceName + '\\nতারিখ: ' + b.date + '\\nসময়: ' + b.slot + '\\nটাকা: ৳' + b.price + '\\nনাম: ' + b.name + '\\n' + (b.phone ? 'ফোন: ' + b.phone + '\\n' : '') + (b.note ? 'নোট: ' + b.note + '\\n' : '') + 'বুকিং আইডি: ' + b.id;
+    return 'mailto:' + BIZ_CONFIG.email + '?subject=' + encodeURIComponent(subject) + '&body=' + encodeURIComponent(body);
+  }
   function bookingsToCsv() {
     var rows = [['বুকিং আইডি', 'তারিখ', 'সময়', 'সেবা', 'টাকা', 'নাম', 'ফোন', 'অবস্থা']];
     getBookings().forEach(function (b) {
@@ -579,7 +608,17 @@ var Biz = (function () {
     var svc = serviceId ? serviceById(serviceId) : null;
     var slots = slotsFor(dateStr, serviceId);
     if (!slots.length) {
-      box.innerHTML = '<p class="note">' + esc(!dateStr ? 'প্রথমে তারিখ বাছুন।' : (isClosedDay(dateStr) ? 'ওই দিন বন্ধ থাকে — অন্য দিন বাছুন।' : 'ওই দিনের সব স্লট বুক হয়ে গেছে — অন্য দিন বাছুন।')) + '</p>';
+      // R4 L8: the empty branch used to always say the slots were
+      // BOOKED — but since R3 M2 slotsFor also returns [] when the
+      // day's remaining slots have all passed their 30-minute lead,
+      // so a late-day customer was told a day was fully booked when
+      // nothing was booked at all.
+      var emptyMsg = !dateStr ? 'প্রথমে তারিখ বাছুন।' : (isClosedDay(dateStr) ? 'ওই দিন বন্ধ থাকে — অন্য দিন বাছুন।' : 'ওই দিনের সব স্লট বুক হয়ে গেছে — অন্য দিন বাছুন।');
+      if (dateStr && !isClosedDay(dateStr) && String(dateStr) === todayIso()) {
+        var lastSlot = ('0' + (BIZ_CONFIG.closeHour - 1)).slice(-2) + ':00';
+        if (isTooSoonSlot(dateStr, lastSlot)) emptyMsg = 'আজকের বুকিংয়ের সময় পেরিয়ে গেছে — অন্য দিন বাছুন।';
+      }
+      box.innerHTML = '<p class="note">' + esc(emptyMsg) + '</p>';
       return;
     }
     var html = '';
@@ -643,7 +682,17 @@ var Biz = (function () {
     // cancelBooking would refuse it anyway, so hide the button.
     var cancelBtn = el('cancelBtn');
     if (cancelBtn) cancelBtn.style.display = (b.status === 'done' || b.status === 'cancelled') ? 'none' : '';
-    if (b.status === 'new') html += '<p class="note">দোকান থেকে ফোনে নিশ্চিত করা হবে। বুকিং বাতিল করতে চাইলে নিচের বোতাম চাপুন।</p>';
+    if (b.status === 'new') {
+      html += '<p class="note">দোকান থেকে ফোনে নিশ্চিত করা হবে। বুকিং বাতিল করতে চাইলে নিচের বোতাম চাপুন।</p>';
+      // R4 M2: the send path — without it the shop never learns of
+      // the booking. WhatsApp / mailto when configured, else the
+      // honest on-device note (same pattern as the enquiry form).
+      var wa = bookingWhatsAppUrl(b);
+      var mail = bookingMailto(b);
+      if (wa) html += '<p style="text-align:center;margin-top:14px"><a class="btn" href="' + esc(wa) + '" target="_blank" rel="noopener">হোয়াটসঅ্যাপে বুকিং পাঠান</a></p>';
+      if (mail) html += '<p style="text-align:center;margin-top:10px"><a class="btn secondary" href="' + esc(mail) + '">ইমেইলে বুকিং পাঠান</a></p>';
+      if (!wa && !mail) html += '<p class="setup">হোয়াটসঅ্যাপ নম্বর বা ইমেইল এখনো বসানো হয়নি — বুকিংটি এই ডিভাইসে সংরক্ষিত হয়েছে। দোকানকে জানাতে নিজে ফোন করুন।</p>';
+    }
     box.innerHTML = html;
   }
   function renderContact() {
@@ -705,6 +754,9 @@ var Biz = (function () {
     buildEnquiryWhatsAppMessage: buildEnquiryWhatsAppMessage,
     enquiryWhatsAppUrl: enquiryWhatsAppUrl,
     enquiryMailto: enquiryMailto,
+    buildBookingWhatsAppMessage: buildBookingWhatsAppMessage,
+    bookingWhatsAppUrl: bookingWhatsAppUrl,
+    bookingMailto: bookingMailto,
     enquiriesToCsv: enquiriesToCsv,
     slotsFor: slotsFor,
     slotEndTime: slotEndTime,

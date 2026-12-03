@@ -31,6 +31,13 @@ export interface Checkpoint {
   currentSessionHtml: string | null;
   modifiedFiles: string[];
   actionSteps: ActionStep[];
+  /** R4 M4: snapshot of the checkpointed sub-pages' contents, keyed
+   * by project-relative name (e.g. 'booking.html', 'business.js') —
+   * index.html is already carried by currentSessionHtml, so it is
+   * never stored here. Without this, restore was entry-page-only
+   * and silently mixed the old index with newer sub-pages. Text
+   * files only; old checkpoints simply have no `files` field. */
+  files?: Record<string, string>;
 }
 
 /** One saved entry in a session's checkpoint history (Phase 6, H2): the
@@ -48,6 +55,40 @@ export interface CheckpointHistoryEntry {
   currentSessionHtml: string | null;
   modifiedFiles: string[];
   actionSteps: ActionStep[];
+  /** R4 M4: same sub-page snapshot as Checkpoint.files (see above). */
+  files?: Record<string, string>;
+}
+
+/** R4 M4: what a checkpoint restore did on disk — the caller toasts
+ * from this, so a partial restore can never claim full success. */
+export interface CheckpointRestoreResult {
+  written: boolean;
+  reason?: string;
+  /** Sub-pages written back from the checkpoint snapshot. */
+  restoredFiles?: string[];
+  /** Non-index modified files NOT restored (no snapshot for them, or
+   * their write failed) — they stay as they are on disk. */
+  skippedFiles?: string[];
+}
+
+/** R4 M4: project-relative name of a modifiedFiles entry — entries
+ * arrive as `/projects/<session>/booking.html`, `projects/<session>/booking.html`
+ * or a bare `booking.html`. Returns '' for unsafe names (path escape). */
+export function checkpointFileName(entry: string): string {
+  const rel = (entry || '').replace(/^\/+/, '').replace(/^projects\/[^/]+\//, '');
+  if (!rel || rel.includes('..')) return '';
+  return rel;
+}
+
+/** R4 M4: the non-index sub-pages a checkpoint claims to cover, as
+ * project-relative names, de-duplicated, in first-seen order. */
+export function checkpointSubPages(modifiedFiles: string[]): string[] {
+  const out: string[] = [];
+  for (const entry of modifiedFiles) {
+    const name = checkpointFileName(entry);
+    if (name && name !== 'index.html' && !out.includes(name)) out.push(name);
+  }
+  return out;
 }
 
 /** Max history entries kept per session — older saves are pruned on write. */

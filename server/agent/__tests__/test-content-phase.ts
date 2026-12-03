@@ -118,7 +118,8 @@ for (const page of ['search.html', 'editor.html']) {
 }
 const robots = fs.readFileSync(path.join(sessionDir, 'robots.txt'), 'utf-8');
 for (const page of ['search.html', 'editor.html']) {
-  assert.ok(robots.includes(`Disallow: /${page}`), `robots.txt disallows ${page}`);
+  // R4 L4: the session robots.txt Disallow lines are session-scoped.
+  assert.ok(robots.includes(`Disallow: /projects/sess-blog-test/${page}`), `robots.txt disallows ${page}`);
 }
 assert.ok(fs.existsSync(path.join(sessionDir, 'robots.txt')), 'robots.txt written');
 // Negative: malicious title is escaped, never raw markup in the feed.

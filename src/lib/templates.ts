@@ -107,16 +107,15 @@ footer{background:#0f172a;color:#94a3b8;text-align:center;padding:28px;font-size
 <header><div class="nav"><div class="logo">সহজ বাজার</div><a class="btn" href="#contact">যোগাযোগ করুন</a></div></header>
 <div class="hero"><div class="wrap">
 <h1>মানসম্মত পণ্য, সেরা দামে —<br>আপনার দরজায় পৌঁছে যাবে</h1>
-<p>রংপুরসহ সারা দেশে হোম ডেলিভারি। ক্যাশ অন ডেলিভারি সুবিধা, সহজ রিটার্ন আর বন্ধুত্বপূর্ণ সেবা।</p>
+<p>রংপুরসহ সারা দেশে হোম ডেলিভারি। ক্যাশ অন ডেলিভারি সুবিধা আর বন্ধুত্বপূর্ণ সেবা।</p>
 <a class="cta" href="#plans">অর্ডার করুন</a><a class="cta2" href="#features">আরও জানুন</a>
 </div></div>
 <section id="features"><div class="wrap">
 <h2>কেন আমরাই সেরা?</h2><p class="sub">গ্রাহকের আস্থাই আমাদের সবচেয়ে বড় সম্পদ</p>
 <div class="cards">
-<div class="card"><div class="ic">🚚</div><h3>দ্রুত ডেলিভারি</h3><p>ঢাকায় ২৪ ঘণ্টা, ঢাকার বাইরে ৪৮–৭২ ঘণ্টায় ডেলিভারি।</p></div>
+<div class="card"><div class="ic">🚚</div><h3>দ্রুত ডেলিভারি</h3><p>রংপুরসহ সারা দেশে হোম ডেলিভারি।</p></div>
 <div class="card"><div class="ic">💰</div><h3>ক্যাশ অন ডেলিভারি</h3><p>পণ্য হাতে পেয়ে তারপর পেমেন্ট — কোনো আগাম ঝুঁকি নেই।</p></div>
-<div class="card"><div class="ic">🔄</div><h3>সহজ রিটার্ন</h3><p>৭ দিনের মধ্যে যেকোনো ত্রুটিপূর্ণ পণ্য বদলে নেওয়া যায়।</p></div>
-<div class="card"><div class="ic">📞</div><h3>সাপোর্ট</h3><p>সকাল ৯টা থেকে রাত ৯টা — ফোন, মেসেঞ্জার ও হোয়াটসঅ্যাপে।</p></div>
+<div class="card"><div class="ic">📞</div><h3>সাপোর্ট</h3><p>ফোন, মেসেঞ্জার ও হোয়াটসঅ্যাপে যোগাযোগ করুন।</p></div>
 </div></div></section>
 <section id="plans" style="background:#fff"><div class="wrap">
 <h2>জনপ্রিয় প্যাকেজ</h2><p class="sub">আপনার প্রয়োজন অনুযায়ী বেছে নিন</p>
@@ -409,7 +408,7 @@ footer{background:#881337;color:#fbcfe8;text-align:center;padding:22px;font-size
 <script>
 var SALON_WHATSAPP=''; /* মালিকের জন্য: বুকিং WhatsApp-এ পেতে নিজের নম্বর বসান, যেমন '8801712345678' — খালি রাখলে বুকিং শুধু এই ডিভাইসে সংরক্ষিত হবে। */
 var _salonToday=function(){var t=new Date();return t.getFullYear()+'-'+('0'+(t.getMonth()+1)).slice(-2)+'-'+('0'+t.getDate()).slice(-2);}();var _salonDateEl=document.getElementById('salonDate');if(_salonDateEl){_salonDateEl.min=_salonToday;}
-function bookNow(e){e.preventDefault();var phone=document.getElementById('salonPhone').value.trim();var err=document.getElementById('bookError');if(!/^01[3-9]\\d{8}$/.test(phone)){if(err)err.textContent='সঠিক মোবাইল নম্বর দিন (01 দিয়ে শুরু, মোট ১১ সংখ্যা)';return false;}if(err)err.textContent='';var _d=document.getElementById('salonDate').value;if(_d&&_d<_salonToday){if(err)err.textContent='আগের তারিখে বুকিং করা যায় না';return false;}var b={name:document.getElementById('salonName').value.trim(),phone:phone,service:document.getElementById('salonService').value,date:document.getElementById('salonDate').value,createdAt:new Date().toISOString()};try{var k='salon-bookings-v1';var l=JSON.parse(localStorage.getItem(k)||'[]');if(!Array.isArray(l))l=[];l.push(b);localStorage.setItem(k,JSON.stringify(l));}catch(ex){}var send=document.getElementById('bookSend');if(send){if(SALON_WHATSAPP){var msg='আসসালামু আলাইকুম, আমি বুকিং করতে চাই।\\nনাম: '+b.name+'\\nফোন: '+b.phone+'\\nসার্ভিস: '+b.service+'\\nতারিখ: '+b.date;send.innerHTML='<a href="https://wa.me/'+SALON_WHATSAPP+'?text='+encodeURIComponent(msg)+'" target="_blank" rel="noopener" style="display:block;background:#be185d;color:#fff;text-align:center;padding:12px;border-radius:999px;font-weight:800;text-decoration:none">হোয়াটসঅ্যাপে বুকিং পাঠান</a>';}else{send.innerHTML='<p style="color:#6b7280;font-size:13px;text-align:center">বুকিংটি এই ডিভাইসে সংরক্ষিত হয়েছে — মালিকের WhatsApp নম্বর বসানো হলে এখান থেকে সরাসরি পাঠানো যাবে।</p>';}send.style.display='block';}document.getElementById('done').style.display='block';e.target.reset();return false;}
+function bookNow(e){e.preventDefault();var phone=document.getElementById('salonPhone').value.trim();var err=document.getElementById('bookError');if(!/^01[3-9]\\d{8}$/.test(phone)){if(err)err.textContent='সঠিক মোবাইল নম্বর দিন (01 দিয়ে শুরু, মোট ১১ সংখ্যা)';return false;}if(err)err.textContent='';var _d=document.getElementById('salonDate').value;if(_d&&_d<_salonToday){if(err)err.textContent='আগের তারিখে বুকিং করা যায় না';return false;}if(_d){var _dd=new Date(_d+'T00:00:00');if(_dd.getDay()===5){if(err)err.textContent='শুক্রবার বন্ধ থাকে — অন্য দিন বাছুন';return false;}}var b={name:document.getElementById('salonName').value.trim(),phone:phone,service:document.getElementById('salonService').value,date:document.getElementById('salonDate').value,createdAt:new Date().toISOString()};try{var k='salon-bookings-v1';var l=JSON.parse(localStorage.getItem(k)||'[]');if(!Array.isArray(l))l=[];l.push(b);localStorage.setItem(k,JSON.stringify(l));}catch(ex){}var send=document.getElementById('bookSend');if(send){if(SALON_WHATSAPP){var msg='আসসালামু আলাইকুম, আমি বুকিং করতে চাই।\\nনাম: '+b.name+'\\nফোন: '+b.phone+'\\nসার্ভিস: '+b.service+'\\nতারিখ: '+b.date;send.innerHTML='<a href="https://wa.me/'+SALON_WHATSAPP+'?text='+encodeURIComponent(msg)+'" target="_blank" rel="noopener" style="display:block;background:#be185d;color:#fff;text-align:center;padding:12px;border-radius:999px;font-weight:800;text-decoration:none">হোয়াটসঅ্যাপে বুকিং পাঠান</a>';}else{send.innerHTML='<p style="color:#6b7280;font-size:13px;text-align:center">বুকিংটি এই ডিভাইসে সংরক্ষিত হয়েছে — মালিকের WhatsApp নম্বর বসানো হলে এখান থেকে সরাসরি পাঠানো যাবে।</p>';}send.style.display='block';}document.getElementById('done').style.display='block';e.target.reset();return false;}
 </script>
 </body>
 </html>`,

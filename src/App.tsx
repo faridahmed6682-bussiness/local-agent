@@ -75,7 +75,9 @@ import {
   saveSession, 
   generateSessionTitle,
   extractHtmlFromChatMessages,
-  Checkpoint
+  Checkpoint,
+  CheckpointRestoreResult,
+  checkpointSubPages
 } from './lib/db';
 
 const STARTER_PROMPTS = [
@@ -1370,11 +1372,13 @@ export default function App() {
   // preview renders currentSessionHtml via srcDoc, but the share/QR
   // link serves /projects/<sessionId>/index.html from disk, so without
   // this write the shared link kept serving the pre-restore build.
-  // Only the entry page is restored: a checkpoint stores no content
-  // for the other modified files (modifiedFiles is a name list only),
-  // so those stay as they are on disk. Returns whether the disk write
-  // happened, so the toast can say so honestly.
-  const handleRestoreCheckpoint = async (cp: Checkpoint): Promise<{ written: boolean; reason?: string }> => {
+  // R4 M4: the restore writes back EVERY checkpointed page, not just
+  // the entry page — the checkpoint now snapshots sub-page contents
+  // (cp.files, saved by handleCheckpoint in CoderView). Pages with no
+  // snapshot (old checkpoints, or a fetch that failed at save time)
+  // stay as they are on disk and are reported in skippedFiles, so
+  // the toast can say so honestly instead of claiming full success.
+  const handleRestoreCheckpoint = async (cp: Checkpoint): Promise<CheckpointRestoreResult> => {
     const cpMessages = toChatMessages(cp.messages);
     setMessages(cpMessages);
     setCurrentSessionHtml(cp.currentSessionHtml || null);
@@ -1410,7 +1414,29 @@ export default function App() {
         }),
       });
       if (!res.ok) return { written: false, reason: 'write-failed' };
-      return { written: true };
+      const restoredFiles: string[] = [];
+      const snapshot = cp.files || {};
+      for (const name of Object.keys(snapshot)) {
+        if (name === 'index.html') continue;
+        try {
+          const sub = await fetch('/api/tools/file-write', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              filePath: `projects/${cp.id}/${name}`,
+              content: snapshot[name],
+              sessionId: cp.id,
+            }),
+          });
+          if (sub.ok) restoredFiles.push(name);
+        } catch {
+          // A failed sub-page write is recorded below as skipped —
+          // the index restore already succeeded, so this must not
+          // turn the whole restore into a failure.
+        }
+      }
+      const skippedFiles = checkpointSubPages(cp.modifiedFiles).filter((n) => !restoredFiles.includes(n));
+      return { written: true, restoredFiles, skippedFiles };
     } catch {
       return { written: false, reason: 'write-failed' };
     }

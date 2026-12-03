@@ -93,7 +93,8 @@ for (const page of ['booking.html', 'booking-success.html', 'admin.html']) {
 }
 const robots = fs.readFileSync(path.join(sessionDir, 'robots.txt'), 'utf-8');
 for (const page of ['booking.html', 'booking-success.html', 'admin.html']) {
-  assert.ok(robots.includes(`Disallow: /${page}`), `robots.txt disallows ${page}`);
+  // R4 L4: the session robots.txt Disallow lines are session-scoped.
+  assert.ok(robots.includes(`Disallow: /projects/sess-biz-test/${page}`), `robots.txt disallows ${page}`);
 }
 assert.ok(fs.existsSync(path.join(sessionDir, 'robots.txt')), 'robots.txt written');
 // R3 L3: the booking date input gets min=today on load, like the salon
