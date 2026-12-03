@@ -148,6 +148,9 @@ function tierFor(score: number): ModelTier {
 // to gemini-3.5-flash-lite — Google Gemini API changelog, verified
 // 2026-12-02; gemini-2.5-flash-lite is NOT deprecated and stays served
 // until further notice, so it is NOT excluded).
+// EXCLUDED (rolling aliases, R4 L2): any id starting with `~` —
+// OpenRouter `~`-aliases retarget to the newest family version, so
+// they are unpinned by construction; the pinned target stays offered.
 // EXCLUDED (image-only, A20 L23): any *-image model (e.g.
 // gemini-3.1-flash-lite-image) — generateContent on it returns an
 // image, not text, so it must never enter a text chain. No legitimate
@@ -166,7 +169,21 @@ function tierFor(score: number): ModelTier {
 // Live discovery decides — this list only removes what is known-paid or
 // known-retired; everything else still needs a live catalog entry.
 // ---------------------------------------------------------------------------
+// EXCLUDED (rolling aliases, R4 L2): any id starting with `~`
+// (~recursive/flint-latest:free, ~google/gemini-hydrogen-latest,
+// ~moonshotai/kimi-pro-latest, …). OpenRouter's Models API docs:
+// aliases prefixed with `~` "point dynamically to the latest
+// approved stable version of a model family" and pinned version slugs
+// must be used "when reproducibility is critical". The alias IS
+// routable and callable, but the model under it moves with releases —
+// and the live list sorts ~recursive/flint-latest:free FIRST, so it
+// would become the env-key cold-boot default via
+// firstOpenRouterFreeModel if admitted. The pinned target
+// (recursive/flint-v1.1:free) stays offered. No legitimate model id
+// starts with `~` (OpenRouter vendor ids are `vendor/slug`, Gemini
+// ids are `gemini-…`, Groq ids are `provider/model`).
 const EXCLUDED_MODEL_PATTERNS: RegExp[] = [
+  /^~/,
   /gemini-4-argon/i,
   /gemini-4-neon/i,
   /gemini-4-carbon/i,
