@@ -168,14 +168,19 @@ export function attachLiveScreencast(
   const workerOpenTimeoutMs = options.workerOpenTimeoutMs ?? 10000;
   const startKeepAlive = options.startKeepAlive ?? startLiveKeepAlive;
 
-  // R3 S03-L5: ONE keep-alive per live session, shared by every proxy
-  // socket watching it. Each socket used to start its own
-  // startLiveKeepAlive (one frame fetch per 5 min each), so two windows
-  // on the same tab doubled the traffic and the frame fan-out. The
-  // first socket starts it; the last socket's close stops it
-  // (refcounted — a socket that closes while another still watches
-  // keeps the shared keep-alive running). Ownership is enforced at
-  // upgrade, so one session has exactly one owner here.
+  // R3 S03-L5 (rewritten R3 M-1): ONE keep-alive per live session,
+  // owned by the single proxy socket the A20 L46 slot allows. The
+  // L46 cap (one WS screencast proxy per (pairing, session), second
+  // socket refused 429) landed after this refcount, and the two
+  // contracts contradicted each other — the old L5 test opened two
+  // sockets and expected ONE shared keep-alive, which the slot now
+  // refuses. The slot is the contract: a second socket gets 429 and
+  // the panel falls back to SSE polling. The refcount below is kept
+  // as defence-in-depth (it is correct if the slot policy ever
+  // allows a second socket again), but under L46 its refs can never
+  // exceed 1 — the keep-alive starts when the (only) socket's worker
+  // WS opens and stops when that socket closes. Ownership is
+  // enforced at upgrade, so one session has exactly one owner here.
   const sessionKeepAlives = new Map<string, { stop: () => void; refs: number }>();
   const acquireSessionKeepAlive = (sessionId: string): (() => void) => {
     const existing = sessionKeepAlives.get(sessionId);

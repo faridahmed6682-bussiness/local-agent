@@ -646,8 +646,8 @@ await check('M-4: a failed mirror does not fail the import (the secondary may le
 
 await check('M-4: clearing a cookie store clears the secondary too', async () => {
   await withFailoverEnv('ok', 'ok', async () => {
-    assert.strictEqual(await clearGoogleCookies(), true);
-    assert.strictEqual(await clearSiteCookies(), true);
+    assert.deepStrictEqual(await clearGoogleCookies(), { cleared: true, secondaryMirrorFailed: false });
+    assert.deepStrictEqual(await clearSiteCookies(), { cleared: true, secondaryMirrorFailed: false });
   });
   assert.ok(failoverCalls.some((c) => c === `DELETE ${R2_PRIMARY}/api/live/google-cookies`), 'the primary google store must be cleared');
   assert.ok(failoverCalls.some((c) => c === `DELETE ${R2_SECONDARY}/api/live/google-cookies`), 'the secondary google store must be cleared too — a deleted sign-in must not linger there');

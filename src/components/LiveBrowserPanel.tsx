@@ -748,7 +748,14 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       const json = await postLive('popups', { sessionId: popup.openerSessionId, popupSessionId: popup.sessionId });
       const newId = typeof json.sessionId === 'string' ? json.sessionId : popup.sessionId;
       const url = typeof json.url === 'string' && json.url ? json.url : popup.url;
-      onTabsChange((prev) => (prev.some((t) => t.id === newId) ? prev : [...prev, { id: newId, url }]));
+      // R3 L-2: the adopted popup runs on the opener's worker — carry
+      // the secondary flag onto the new tab so the saved-sign-in
+      // banner shows for it. The server sends the flag (adopted from
+      // a secondary opener); fall back to the opener tab's own flag,
+      // which the panel already knows, if the server ever omits it.
+      const openerSecondary = tabsRef.current.find((t) => t.id === popup.openerSessionId)?.createdOnSecondary === true;
+      const createdOnSecondary = json.createdOnSecondary === true || openerSecondary;
+      onTabsChange((prev) => (prev.some((t) => t.id === newId) ? prev : [...prev, { id: newId, url, ...(createdOnSecondary ? { createdOnSecondary: true as const } : {}) }]));
       onActiveTabChange(newId);
       setPendingPopups((prev) => prev.filter((p) => p.sessionId !== popup.sessionId));
     } catch (err) {
