@@ -5,14 +5,13 @@ import {
   ImagePlus,
   X,
   Sparkles,
-  CheckCircle2,
-  Loader2,
   AlertCircle,
   ExternalLink,
   KeyRound,
   Cpu,
 } from 'lucide-react';
 import type { ChatMessage, ChatMode, CoderEngine } from '../lib/types.ts';
+import { WorkingActivityBlock } from './WorkingActivityBlock.tsx';
 
 interface ChatPanelProps {
   messages: ChatMessage[];
@@ -194,48 +193,20 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                   </div>
                 ) : (
                   <div className="w-full space-y-2.5">
-                    {msg.actions && msg.actions.length > 0 && (
-                      <div className="rounded-xl border border-slate-800 bg-[#0d1320] p-3 space-y-1.5">
-                        {msg.actions.slice(-8).map((step) => (
-                          <div key={step.id} className="flex items-start gap-2 text-xs">
-                            {step.status === 'running' ? (
-                              <Loader2 className="w-3.5 h-3.5 text-indigo-400 animate-spin shrink-0 mt-0.5" />
-                            ) : step.status === 'error' ? (
-                              <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
-                            ) : (
-                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
-                            )}
-                            <div className="min-w-0 flex-1">
-                              <span className="text-slate-200 font-medium">{step.label}</span>
-                              {step.detail && (
-                                <span className="text-slate-400 ml-1.5 font-mono text-[11px] break-all">
-                                  {step.detail}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-
-                    {msg.actionLogs && msg.actionLogs.length > 0 && !msg.actions?.length && (
-                      <div className="rounded-xl border border-slate-800 bg-[#0d1320] px-3 py-2 text-[11px] font-mono text-slate-400 space-y-1">
-                        {msg.actionLogs.slice(-5).map((log, idx) => (
-                          <div key={`${msg.id}_log_${String(idx)}`} className="truncate">{log}</div>
-                        ))}
-                      </div>
-                    )}
+                    <WorkingActivityBlock
+                      modelName={msg.modelName || (coderEngine === 'antigravity' ? 'Gemini 4 Hydrogen' : 'Builder')}
+                      isStreaming={msg.isStreaming}
+                      startedAt={msg.timestamp}
+                      runDurationSec={msg.runDurationSec}
+                      actions={msg.actions}
+                      actionLogs={msg.actionLogs}
+                      thoughts={msg.thoughts}
+                      modifiedFiles={msg.modifiedFiles}
+                    />
 
                     {msg.text && (
                       <div className="rounded-2xl border border-slate-800/90 bg-[#0d1320] px-4 py-3 text-sm text-slate-200 whitespace-pre-wrap break-words leading-relaxed">
                         {msg.text}
-                      </div>
-                    )}
-
-                    {msg.isStreaming && !msg.text && (
-                      <div className="inline-flex items-center gap-2 text-xs text-slate-400 px-1">
-                        <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
-                        <span>Working with {coderEngine === 'antigravity' ? 'Antigravity' : 'Builder'}...</span>
                       </div>
                     )}
 

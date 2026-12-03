@@ -8,6 +8,7 @@ export interface ActionStep {
   durationSec?: number;
   timestamp?: number;
   details?: string;
+  args?: string;
   output?: string;
   isError?: boolean;
 }

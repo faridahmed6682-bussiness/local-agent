@@ -1824,6 +1824,9 @@ export function emitActionStep(
     filePath?: string;
     durationSec?: number;
     isError?: boolean;
+    args?: string;
+    output?: string;
+    thought?: string;
   }
 ): string {
   const stepId = options?.id || `step_${String(Date.now())}_${Math.random().toString(36).slice(2, 6)}`;
@@ -1839,6 +1842,9 @@ export function emitActionStep(
       filePath: options?.filePath,
       durationSec: options?.durationSec,
       isError: options?.isError,
+      ...(options?.args !== undefined ? { args: options.args } : {}),
+      ...(options?.output !== undefined ? { output: options.output } : {}),
+      ...(options?.thought !== undefined ? { thought: options.thought } : {}),
       timestamp: Date.now()
     }
   });
@@ -2028,6 +2034,72 @@ function mapToolToActionStep(toolName: string, args: unknown): { kind: ActionSte
   return { kind, label, detail, filePath };
 }
 
+function summarizeUnknownForDetail(value: unknown, depth = 0): unknown {
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string') {
+    const clean = scrubKeyMaterial(value);
+    return clean.length > 500 ? `${clean.slice(0, 500)}… (+${String(clean.length - 500)} chars)` : clean;
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  if (depth >= 3) return '[…]';
+  if (Array.isArray(value)) {
+    const slice = value.slice(0, 20).map((item) => summarizeUnknownForDetail(item, depth + 1));
+    if (value.length > 20) slice.push(`… (+${String(value.length - 20)} more)`);
+    return slice;
+  }
+  if (isRecord(value)) {
+    const out: Record<string, unknown> = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(value)) {
+      if (count >= 24) {
+        out['…'] = `(+${String(Object.keys(value).length - 24)} more keys)`;
+        break;
+      }
+      if (/^(token|secret|password|apikey|api_key|authorization|cookie)$/i.test(k)) {
+        out[k] = '[REDACTED]';
+      } else {
+        out[k] = summarizeUnknownForDetail(v, depth + 1);
+      }
+      count++;
+    }
+    return out;
+  }
+  return String(value);
+}
+
+function formatStepArgs(argsObj: Record<string, unknown>): string | undefined {
+  const keys = Object.keys(argsObj);
+  if (keys.length === 0) return undefined;
+  try {
+    const formatted = JSON.stringify(summarizeUnknownForDetail(argsObj), null, 2);
+    return formatted.length > 2400 ? `${formatted.slice(0, 2400)}\n… (truncated)` : formatted;
+  } catch {
+    return undefined;
+  }
+}
+
+function formatStepOutput(toolResult: Record<string, unknown>): string | undefined {
+  if (Object.keys(toolResult).length === 0) return undefined;
+  try {
+    const primaryText =
+      strField(toolResult, 'output') ||
+      strField(toolResult, 'stdout') ||
+      strField(toolResult, 'stderr') ||
+      strField(toolResult, 'error') ||
+      strField(toolResult, 'brief') ||
+      strField(toolResult, 'message');
+    const summaryObj = summarizeUnknownForDetail(toolResult);
+    if (primaryText && primaryText.trim().length > 0 && Object.keys(toolResult).length <= 4) {
+      const clean = scrubKeyMaterial(primaryText.trim());
+      return clean.length > 3000 ? `${clean.slice(0, 3000)}\n… (truncated)` : clean;
+    }
+    const json = JSON.stringify(summaryObj, null, 2);
+    return json.length > 3000 ? `${json.slice(0, 3000)}\n… (truncated)` : json;
+  } catch {
+    return undefined;
+  }
+}
+
 // ANY-SITE BROWSER WORK (2026-11-29) — vision-in-the-loop driving.
 // After a driving action in a browser-work turn the model is shown what the
 // page looks like NOW (a short live-view description attached to the tool
@@ -2077,6 +2149,7 @@ export async function executeToolWithLiveEvents(
   const mapped = mapToolToActionStep(callName, argsObj);
   const stepId = `step_${String(Date.now())}_${Math.random().toString(36).slice(2, 7)}`;
   const startTime = Date.now();
+  const formattedArgs = formatStepArgs(argsObj);
 
   // Emit live "running" step immediately before execution
   emitActionStep(sendEvent, mapped.kind, mapped.label, mapped.detail, {
@@ -2084,6 +2157,7 @@ export async function executeToolWithLiveEvents(
     status: 'running',
     toolName: callName,
     filePath: mapped.filePath,
+    args: formattedArgs,
   });
 
   // executeServerTool returns unknown — narrow once to a record; every
@@ -2227,6 +2301,8 @@ export async function executeToolWithLiveEvents(
       filePath: strField(toolResult, 'cleanPath') || mapped.filePath,
       durationSec,
       isError: hasError,
+      args: formattedArgs,
+      output: formatStepOutput(toolResult),
     }
   );
 
@@ -4630,6 +4706,15 @@ The server will execute it immediately and send back the result so you can conti
           const choiceDelta = firstChoice && isRecord(firstChoice.delta) ? firstChoice.delta : null;
           if (!choiceDelta) continue;
 
+          const reasoningChunk = typeof choiceDelta.reasoning_content === 'string'
+            ? choiceDelta.reasoning_content
+            : typeof choiceDelta.reasoning === 'string'
+              ? choiceDelta.reasoning
+              : '';
+          if (reasoningChunk) {
+            sendEvent({ type: 'thought', text: reasoningChunk });
+          }
+
           if (typeof choiceDelta.content === 'string' && choiceDelta.content.length > 0) {
             roundText += choiceDelta.content;
             const previewText = (committedText ? committedText + '\n\n' : '') + getSafeStreamableText(roundText);
@@ -5649,6 +5734,14 @@ export async function runGeminiAgentLoop(
         roundReported = true;
         roundPromptTokens = usageMeta.promptTokenCount;
         roundCompletionTokens = typeof usageMeta.candidatesTokenCount === 'number' ? usageMeta.candidatesTokenCount : 0;
+      }
+      const candidateParts = chunk.candidates?.[0]?.content?.parts;
+      if (Array.isArray(candidateParts)) {
+        for (const p of candidateParts) {
+          if (p && p.thought === true && typeof p.text === 'string' && p.text) {
+            sendEvent({ type: 'thought', text: p.text });
+          }
+        }
       }
       if (chunk.text) {
         roundText += chunk.text;

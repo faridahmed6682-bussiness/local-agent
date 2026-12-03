@@ -7,8 +7,14 @@ export interface ActionStepItem {
   kind: string;
   label: string;
   detail?: string;
+  toolName?: string;
+  filePath?: string;
+  args?: string;
+  output?: string;
   status: 'running' | 'done' | 'error';
   durationSec?: number;
+  timestamp?: number;
+  isError?: boolean;
 }
 
 export interface AgentRoleState {
@@ -25,6 +31,11 @@ export interface TurnUsageSummary {
   keyName?: string;
 }
 
+export interface ModifiedFileEntry {
+  filePath: string;
+  action: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -33,6 +44,10 @@ export interface ChatMessage {
   imagePreviewUrl?: string;
   actions?: ActionStepItem[];
   actionLogs?: string[];
+  thoughts?: string;
+  modifiedFiles?: ModifiedFileEntry[];
+  modelName?: string;
+  runDurationSec?: number;
   generatedImages?: string[];
   previewUrl?: string;
   usage?: TurnUsageSummary;

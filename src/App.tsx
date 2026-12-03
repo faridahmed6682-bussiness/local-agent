@@ -15,6 +15,7 @@ import { newSessionId } from './lib/sessionId.ts';
 import { apiFetch, subscribeAuthLock } from './lib/serverAuth.ts';
 import {
   isRecord,
+  type ActionStepItem,
   type ChatMessage,
   type ChatMode,
   type ChatSessionSummary,
@@ -191,6 +192,9 @@ export default function App() {
       timestamp: Date.now(),
       actions: [],
       actionLogs: [],
+      thoughts: '',
+      modifiedFiles: [],
+      modelName: selectedModel || (coderEngine === 'antigravity' ? 'Gemini 4 Hydrogen' : 'Gemini Flash'),
       generatedImages: [],
       isStreaming: true,
     };
@@ -275,26 +279,82 @@ export default function App() {
 
           if (ev.type === 'text' && typeof ev.text === 'string') {
             const chunkText = ev.text;
-            updateAssistant((m) => ({ ...m, text: m.text + chunkText }));
+            updateAssistant((m) => ({ ...m, text: chunkText }));
+          } else if (ev.type === 'thought' && typeof ev.text === 'string') {
+            const thoughtText = ev.text;
+            updateAssistant((m) => ({ ...m, thoughts: (m.thoughts ?? '') + thoughtText }));
           } else if (ev.type === 'action' && typeof ev.action === 'string') {
             const act = ev.action;
             updateAssistant((m) => ({ ...m, actionLogs: [...(m.actionLogs ?? []), act] }));
+          } else if (ev.type === 'key_active') {
+            const model = typeof ev.model === 'string' && ev.model.trim() ? ev.model.trim() : undefined;
+            if (model) {
+              updateAssistant((m) => ({ ...m, modelName: model }));
+            }
+          } else if (ev.type === 'key_info' && isRecord(ev.keyInfo)) {
+            const model = typeof ev.keyInfo.model === 'string' && ev.keyInfo.model.trim() ? ev.keyInfo.model.trim() : undefined;
+            if (model) {
+              updateAssistant((m) => ({ ...m, modelName: model }));
+            }
           } else if (ev.type === 'action_step') {
-            const stepId = typeof ev.id === 'string' ? ev.id : `step_${String(Date.now())}_${String(Math.random())}`;
-            const kind = typeof ev.kind === 'string' ? ev.kind : 'step';
-            const label = typeof ev.label === 'string' ? ev.label : 'Working';
-            const detail = typeof ev.detail === 'string' ? ev.detail : undefined;
-            const status = ev.status === 'done' || ev.status === 'error' ? ev.status : 'running';
+            const rawStep = isRecord(ev.step) ? ev.step : ev;
+            const stepId = typeof rawStep.id === 'string' ? rawStep.id : `step_${String(Date.now())}_${String(Math.random())}`;
+            const kind = typeof rawStep.kind === 'string' ? rawStep.kind : 'step';
+            const label = typeof rawStep.label === 'string' ? rawStep.label : 'Working';
+            const detail = typeof rawStep.detail === 'string'
+              ? rawStep.detail
+              : typeof rawStep.details === 'string'
+                ? rawStep.details
+                : undefined;
+            const toolName = typeof rawStep.toolName === 'string' ? rawStep.toolName : undefined;
+            const filePath = typeof rawStep.filePath === 'string' ? rawStep.filePath : undefined;
+            const args = typeof rawStep.args === 'string' ? rawStep.args : undefined;
+            const output = typeof rawStep.output === 'string' ? rawStep.output : undefined;
+            const durationSec = typeof rawStep.durationSec === 'number' ? rawStep.durationSec : undefined;
+            const timestamp = typeof rawStep.timestamp === 'number' ? rawStep.timestamp : Date.now();
+            const isError = typeof rawStep.isError === 'boolean' ? rawStep.isError : undefined;
+            const status: ActionStepItem['status'] =
+              rawStep.status === 'done'
+                ? 'done'
+                : rawStep.status === 'error'
+                  ? 'error'
+                  : 'running';
             updateAssistant((m) => {
               const existing = m.actions ?? [];
               const idx = existing.findIndex((s) => s.id === stepId);
-              const nextStep = { id: stepId, kind, label, detail, status } as const;
+              const prev = idx >= 0 ? existing[idx] : undefined;
+              const nextStep: ActionStepItem = {
+                id: stepId,
+                kind,
+                label,
+                detail: detail ?? prev?.detail,
+                toolName: toolName ?? prev?.toolName,
+                filePath: filePath ?? prev?.filePath,
+                args: args ?? prev?.args,
+                output: output ?? prev?.output,
+                durationSec: durationSec ?? prev?.durationSec,
+                timestamp,
+                isError: isError ?? prev?.isError,
+                status,
+              };
               const updated = idx >= 0
                 ? existing.map((s, i) => (i === idx ? nextStep : s))
                 : [...existing, nextStep];
               return { ...m, actions: updated };
             });
           } else if (ev.type === 'file_modified') {
+            const fp = typeof ev.filePath === 'string' ? ev.filePath : '';
+            const act = typeof ev.action === 'string' ? ev.action : 'edited';
+            if (fp) {
+              updateAssistant((m) => {
+                const prevFiles = m.modifiedFiles ?? [];
+                const idx = prevFiles.findIndex((f) => f.filePath === fp);
+                const nextFiles = idx >= 0
+                  ? prevFiles.map((f, i) => (i === idx ? { filePath: fp, action: act } : f))
+                  : [...prevFiles, { filePath: fp, action: act }];
+                return { ...m, modifiedFiles: nextFiles };
+              });
+            }
             setArtifactsSignal((n) => n + 1);
             setPreviewNonce((n) => n + 1);
           } else if (ev.type === 'preview_ready') {
@@ -322,22 +382,51 @@ export default function App() {
             }));
           } else if (ev.type === 'error' && typeof ev.error === 'string') {
             const errText = ev.error;
-            updateAssistant((m) => ({ ...m, error: errText, isStreaming: false }));
+            updateAssistant((m) => ({
+              ...m,
+              error: errText,
+              isStreaming: false,
+              runDurationSec: m.runDurationSec ?? Math.max(1, Math.round((Date.now() - m.timestamp) / 1000)),
+              actions: (m.actions ?? []).map((a) => (a.status === 'running' ? { ...a, status: 'error' as const, isError: true } : a)),
+            }));
           } else if (ev.type === 'done') {
-            updateAssistant((m) => ({ ...m, isStreaming: false }));
+            const model = typeof ev.model === 'string' && ev.model.trim() ? ev.model.trim() : undefined;
+            updateAssistant((m) => ({
+              ...m,
+              ...(model ? { modelName: model } : {}),
+              isStreaming: false,
+              runDurationSec: m.runDurationSec ?? Math.max(1, Math.round((Date.now() - m.timestamp) / 1000)),
+              actions: (m.actions ?? []).map((a) => (a.status === 'running' ? { ...a, status: 'done' as const } : a)),
+            }));
           }
         }
       }
 
-      updateAssistant((m) => ({ ...m, isStreaming: false }));
+      updateAssistant((m) => ({
+        ...m,
+        isStreaming: false,
+        runDurationSec: m.runDurationSec ?? Math.max(1, Math.round((Date.now() - m.timestamp) / 1000)),
+        actions: (m.actions ?? []).map((a) => (a.status === 'running' ? { ...a, status: 'done' as const } : a)),
+      }));
       setArtifactsSignal((n) => n + 1);
       void loadChatHistory();
     } catch (err: unknown) {
       if (err instanceof DOMException && err.name === 'AbortError') {
-        updateAssistant((m) => ({ ...m, isStreaming: false }));
+        updateAssistant((m) => ({
+          ...m,
+          isStreaming: false,
+          runDurationSec: m.runDurationSec ?? Math.max(1, Math.round((Date.now() - m.timestamp) / 1000)),
+          actions: (m.actions ?? []).map((a) => (a.status === 'running' ? { ...a, status: 'done' as const } : a)),
+        }));
       } else {
         const msg = err instanceof Error ? err.message : 'Stream interrupted.';
-        updateAssistant((m) => ({ ...m, isStreaming: false, error: msg }));
+        updateAssistant((m) => ({
+          ...m,
+          isStreaming: false,
+          error: msg,
+          runDurationSec: m.runDurationSec ?? Math.max(1, Math.round((Date.now() - m.timestamp) / 1000)),
+          actions: (m.actions ?? []).map((a) => (a.status === 'running' ? { ...a, status: 'error' as const, isError: true } : a)),
+        }));
       }
     } finally {
       setIsBusy(false);

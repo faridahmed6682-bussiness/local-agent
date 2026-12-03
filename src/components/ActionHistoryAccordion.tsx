@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { 
   ChevronDown, 
   ChevronRight, 
@@ -10,7 +10,8 @@ import {
   Wrench,
   Bot,
   AlertCircle,
-  Check
+  Check,
+  Code2
 } from 'lucide-react';
 import { ActionStep } from '../types/secrets';
 import { cn } from '../lib/utils';
@@ -34,15 +35,11 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
   durationText,
   defaultExpanded,
 }) => {
-  const [isOpen, setIsOpen] = useState(defaultExpanded !== undefined ? defaultExpanded : isLoading);
-
-  useEffect(() => {
-    if (isLoading) {
-      setIsOpen(true);
-    }
-  }, [isLoading]);
+  const [isOpen, setIsOpen] = useState(defaultExpanded !== undefined ? defaultExpanded : false);
+  const [showDetails, setShowDetails] = useState(false);
 
   const activeRunningStep = steps.find(s => s.status === 'running');
+  const hasErrors = steps.some(s => s.status === 'error' || s.isError);
 
   const getStepIcon = (step: ActionStep) => {
     if (step.status === 'running') {
@@ -71,52 +68,74 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
   };
 
   return (
-    <div className="w-full rounded-2xl bg-slate-900/90 border border-slate-800 shadow-xl overflow-hidden text-xs transition-all">
-      {/* Header bar */}
-      <button
-        onClick={() => { setIsOpen(!isOpen); }}
-        className="w-full px-4 py-3 flex items-center justify-between hover:bg-slate-800/60 transition-colors cursor-pointer text-left gap-2"
-      >
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="text-slate-200 font-semibold flex items-center gap-2 text-xs flex-shrink-0">
-            {isLoading ? (
-              <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin" />
-            ) : (
-              <span className="text-slate-400">📋</span>
-            )}
-            <span>{isLoading ? (activeRunningStep?.label || 'Working...') : 'Action history'}</span>
-          </div>
-          <span className="px-2 py-0.5 rounded-full bg-slate-800 text-[10px] text-slate-400 font-mono border border-slate-700/60 flex-shrink-0">
-            {steps.length} {steps.length === 1 ? 'step' : 'steps'}
-          </span>
-          <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-500/10 text-[10px] text-indigo-300 font-mono border border-indigo-500/20 truncate max-w-[180px]">
-            ⚡ {modelName}
-          </span>
-        </div>
+    <div className="w-full space-y-2 text-xs">
+      {/* Model & Run Duration header matching Google AI Studio */}
+      <div className="flex items-center gap-2 text-xs text-slate-400 tabular-nums px-0.5">
+        <span className="font-medium text-slate-300 truncate max-w-[200px] sm:max-w-xs">{modelName}</span>
+        <span aria-hidden="true" className="text-slate-600">•</span>
+        <span>{isLoading ? `Running for ${durationText}` : `Ran for ${durationText}`}</span>
+      </div>
 
-        <div className="flex items-center gap-3 flex-shrink-0">
-          <div className="flex items-center gap-1 text-[11px] text-slate-400 font-mono">
-            <span>{isLoading ? `Running ${durationText}` : durationText}</span>
-          </div>
+      {/* Collapsible Working > Trigger */}
+      <button
+        type="button"
+        onClick={() => { setIsOpen(!isOpen); }}
+        aria-expanded={isOpen}
+        className="w-full px-2.5 py-2 flex items-center justify-between hover:bg-slate-800/50 rounded-xl transition-colors cursor-pointer text-left gap-2"
+      >
+        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+          <span className="relative w-5 h-5 flex items-center justify-center flex-shrink-0">
+            {isLoading ? (
+              <>
+                <span className="absolute inset-0 rounded-full border-2 border-sky-400/90 border-t-transparent border-r-transparent animate-spin" />
+                <Sparkles className="w-3 h-3 text-slate-200" />
+              </>
+            ) : hasErrors ? (
+              <AlertCircle className="w-4 h-4 text-rose-400" />
+            ) : (
+              <Sparkles className="w-3.5 h-3.5 text-sky-400" />
+            )}
+          </span>
+          <span className="text-sm font-medium text-slate-100 whitespace-nowrap flex-shrink-0">
+            {isLoading ? 'Working' : 'Worked'}
+          </span>
+          {!isOpen && isLoading && activeRunningStep && (
+            <span className="text-xs text-slate-400 truncate font-mono min-w-0">
+              · {activeRunningStep.label}{activeRunningStep.details ? ` — ${activeRunningStep.details}` : ''}
+            </span>
+          )}
+          {!isLoading && steps.length > 0 && (
+            <span className="text-xs text-slate-400 tabular-nums whitespace-nowrap">
+              {steps.length} {steps.length === 1 ? 'tool' : 'tools'}
+              {modifiedFiles.length > 0 ? ` · ${modifiedFiles.length} files` : ''}
+            </span>
+          )}
           {isOpen ? (
-            <ChevronDown className="w-4 h-4 text-slate-400" />
+            <ChevronDown className="w-4 h-4 text-slate-400 flex-shrink-0" />
           ) : (
-            <ChevronRight className="w-4 h-4 text-slate-400" />
+            <ChevronRight className="w-4 h-4 text-slate-400 flex-shrink-0" />
           )}
         </div>
       </button>
 
-      {/* Expanded Accordion Body */}
+      {/* Level 1: Expanded Working Body */}
       {isOpen && (
-        <div className="px-4 py-3.5 border-t border-slate-800/80 space-y-3.5 bg-[#0b101d]">
-          <div className="text-[11px] text-slate-300 font-medium flex items-center justify-between">
-            <span>Here are key actions taken for the app:</span>
-            {isLoading && (
-              <span className="text-[10px] text-sky-400 font-mono animate-pulse">LIVE STREAM</span>
-            )}
+        <div className="rounded-2xl bg-[#0b101d] border border-slate-800 px-4 py-3.5 space-y-3.5 shadow-xl">
+          <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800/80">
+            <span className="text-[11px] text-slate-300 font-medium">
+              {isLoading ? 'Live Tool & Task Progress' : 'Completed Tool Calls & Actions'}
+            </span>
+            <button
+              type="button"
+              onClick={() => { setShowDetails((v) => !v); }}
+              aria-expanded={showDetails}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700/80 bg-slate-800/70 hover:bg-slate-700/80 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Code2 className="w-3.5 h-3.5 text-sky-400" />
+              <span>{showDetails ? 'Hide details' : 'Show details'}</span>
+            </button>
           </div>
 
-          {/* Real Modified Files Section with green checkmarks matching screenshot */}
           {modifiedFiles.length > 0 && (
             <div className="space-y-2 py-1">
               <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
@@ -135,56 +154,79 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
             </div>
           )}
 
-          {/* Real-time Steps List */}
           {steps.length > 0 ? (
-            <div className="space-y-1.5 font-mono text-[11px] pt-1 border-t border-slate-800/60">
+            <div className="space-y-1.5 font-mono text-[11px]">
               {steps.map((step, idx) => (
                 <div 
                   key={step.id || idx}
                   className={cn(
-                    "flex items-start gap-2.5 py-1.5 px-2 rounded-lg transition-colors",
+                    "py-1.5 px-2.5 rounded-lg transition-colors space-y-2",
                     step.status === 'running'
                       ? "bg-sky-500/10 border border-sky-500/20"
                       : step.status === 'error' || step.isError
                         ? "bg-rose-500/10 border border-rose-500/20"
-                        : "hover:bg-slate-800/40"
+                        : "bg-slate-900/50 border border-slate-800/60"
                   )}
                 >
-                  <div className="mt-0.5 flex-shrink-0">
-                    {getStepIcon(step)}
-                  </div>
-                  <div className="flex-1 overflow-hidden">
-                    <div className="flex items-center gap-2">
-                      <span className={cn(
-                        "font-medium truncate",
-                        step.status === 'running' ? "text-sky-200" : step.isError ? "text-rose-200" : "text-slate-200"
-                      )}>
-                        {step.label}
-                      </span>
-                      {step.toolName && (
-                        <span className="px-1.5 py-0.2 rounded bg-slate-800/90 text-[9px] text-slate-400 border border-slate-700/60 flex-shrink-0">
-                          {step.toolName}
+                  <div className="flex items-start gap-2.5">
+                    <div className="mt-0.5 flex-shrink-0">
+                      {getStepIcon(step)}
+                    </div>
+                    <div className="flex-1 overflow-hidden">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className={cn(
+                          "font-medium truncate font-sans",
+                          step.status === 'running' ? "text-sky-200" : step.isError ? "text-rose-200" : "text-slate-200"
+                        )}>
+                          {step.label}
+                        </span>
+                        {step.toolName && (
+                          <span className="text-[10px] text-sky-300/90 flex-shrink-0">
+                            {step.toolName}
+                          </span>
+                        )}
+                      </div>
+                      {step.details && (
+                        <div className="text-[10px] text-slate-400 mt-0.5 whitespace-pre-wrap break-all">
+                          {step.details}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 flex-shrink-0 tabular-nums">
+                      {step.durationSec !== undefined && (
+                        <span className="text-[10px] text-slate-500">
+                          {step.durationSec}s
+                        </span>
+                      )}
+                      {step.status === 'done' && !step.isError && (
+                        <span className="w-3.5 h-3.5 rounded-full bg-emerald-500/15 text-emerald-400 flex items-center justify-center">
+                          <Check className="w-2.5 h-2.5" />
                         </span>
                       )}
                     </div>
-                    {step.details && (
-                      <div className="text-[10px] text-slate-400 mt-0.5 whitespace-pre-wrap break-all font-sans">
-                        {step.details}
-                      </div>
-                    )}
                   </div>
-                  <div className="flex items-center gap-1.5 flex-shrink-0">
-                    {step.durationSec !== undefined && (
-                      <span className="text-[10px] text-slate-500">
-                        {step.durationSec}s
-                      </span>
-                    )}
-                    {step.status === 'done' && !step.isError && (
-                      <span className="w-3.5 h-3.5 rounded-full bg-emerald-500/15 text-emerald-400 flex items-center justify-center">
-                        <Check className="w-2.5 h-2.5" />
-                      </span>
-                    )}
-                  </div>
+
+                  {/* Level 2: Full Args & Output per step when Show details is active */}
+                  {showDetails && (step.args || step.output) && (
+                    <div className="pt-1.5 border-t border-slate-800/70 space-y-1.5 text-[10px]">
+                      {step.args && (
+                        <div>
+                          <div className="text-slate-400 mb-0.5">Arguments</div>
+                          <pre className="rounded bg-slate-950/90 border border-slate-800 p-2 text-slate-300 overflow-x-auto max-h-40 whitespace-pre-wrap break-all">
+                            {step.args}
+                          </pre>
+                        </div>
+                      )}
+                      {step.output && (
+                        <div>
+                          <div className="text-slate-400 mb-0.5">Output</div>
+                          <pre className="rounded bg-slate-950/90 border border-slate-800 p-2 text-slate-300 overflow-x-auto max-h-48 whitespace-pre-wrap break-all">
+                            {step.output}
+                          </pre>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
@@ -198,3 +240,4 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
     </div>
   );
 };
+
