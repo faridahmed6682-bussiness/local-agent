@@ -2034,6 +2034,14 @@ async function execBrowseVision(args: ToolArgs): Promise<ToolResult> {
 
 async function execBrowseResume(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const jobId = toolString(args.jobId, '');
+  // R3 L-3: an empty jobId used to skip the ownership check below
+  // (`if (jobId)`), harvest cookies, and call resumeBrowseJob(''),
+  // which posted to /api/job//resume on the primary. Schema-required
+  // is not enforced server-side, so refuse here — before any harvest
+  // or worker call — with a plain message naming what is missing.
+  if (!jobId) {
+    return { error: 'browse_resume needs a jobId from a paused browse_job.' };
+  }
   // Phase 4: resume is no longer a dead end — harvest the solved live
   // session's cookies and hand them to the job, so it resumes signed in
   // instead of hitting the same challenge again. The session is the
@@ -2116,7 +2124,7 @@ async function execBrowseResume(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
 /** The worker pool holds 4 browser contexts — a 5th live tab has none. */
 export const MAX_LIVE_TABS = 4;
 
-type LiveTab = { id: string; url?: string };
+type LiveTab = { id: string; url?: string; createdOnSecondary?: boolean };
 type LiveExecCtx = { sessionId?: string; pairingId?: string | null; liveSessionId?: string; liveSessionUrl?: string; liveSessions?: LiveTab[]; isCancelled?: () => boolean };
 
 /** The turn's tab list, kept in sync with the legacy single-session fields
@@ -2333,7 +2341,11 @@ async function surfaceLiveResult(
       }
       try {
         const adopted = await adoptLiveSession(popupId, openerId, ownerKeyForPairing(execCtx?.pairingId ?? null));
-        tabs.push({ id: adopted.id, url: adopted.url });
+        // R3 L-2: carry the opener's secondary flag onto the adopted
+        // tab, like the panel path — the agent has no banner to show,
+        // but the turn's tab list (and the live_browser event built
+        // from it) must not silently drop it.
+        tabs.push({ id: adopted.id, url: adopted.url, ...(adopted.createdOnSecondary ? { createdOnSecondary: true as const } : {}) });
         const n = tabs.length;
         notes.push(`A popup opened as live browser tab ${String(n)} (${adopted.url || popupUrl || popupId}) — pass tab: ${String(n)} to any browser_* tool to switch to it.`);
       } catch (err: unknown) {

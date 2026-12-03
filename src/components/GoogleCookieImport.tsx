@@ -27,6 +27,10 @@ interface GoogleCookiesStatus {
   stored: boolean;
   domains: string[];
   count: number;
+  /** R3 L-4: the primary write landed but the backup-worker's mirror
+   * did not — the failed mirror is recorded for retry, and the user
+   * must be told the two workers disagree for now. */
+  secondaryMirrorFailed?: boolean;
 }
 
 type Msg = { kind: 'ok' | 'err'; text: string } | null;
@@ -62,7 +66,12 @@ async function callCookieStore(
     ? json.domains.map((d) => String(d))
     : [];
   const count = isRecord(json) && typeof json.count === 'number' ? json.count : domains.length;
-  return { stored: isRecord(json) ? Boolean(json.stored ?? count > 0) : count > 0, domains, count };
+  return {
+    stored: isRecord(json) ? Boolean(json.stored ?? count > 0) : count > 0,
+    domains,
+    count,
+    ...(isRecord(json) && json.secondaryMirrorFailed === true ? { secondaryMirrorFailed: true as const } : {}),
+  };
 }
 
 /**
@@ -155,9 +164,14 @@ const CookieImportSection: React.FC<CookieImportSectionProps> = ({
       setStatus(s);
       clearInputs();
       if (s.count > 0) {
+        // R3 L-4: the import landed, but a failed backup-worker mirror
+        // means a backup-worker tab may still open unsigned — say so
+        // instead of reporting a clean success.
         setMsg({
-          kind: 'ok',
-          text: successMessage(s.count, s.domains.length),
+          kind: s.secondaryMirrorFailed ? 'err' : 'ok',
+          text: s.secondaryMirrorFailed
+            ? `${successMessage(s.count, s.domains.length)} তবে ব্যাকআপ worker-এ পৌঁছায়নি — সেখানে সাইন-ইন নাও থাকতে পারে; worker ফিরলে আবার চেষ্টা হবে।`
+            : successMessage(s.count, s.domains.length),
         });
       } else {
         setMsg({
@@ -176,9 +190,17 @@ const CookieImportSection: React.FC<CookieImportSectionProps> = ({
     setClearing(true);
     setMsg(null);
     try {
-      await callCookieStore(endpoint, 'DELETE');
+      const s = await callCookieStore(endpoint, 'DELETE');
       setStatus({ stored: false, domains: [], count: 0 });
-      setMsg({ kind: 'ok', text: clearedMessage });
+      // R3 L-4: the delete landed here, but a failed backup-worker
+      // mirror means the deleted sign-in may still be there — the
+      // user must hear that, not a clean "deleted".
+      setMsg({
+        kind: s.secondaryMirrorFailed ? 'err' : 'ok',
+        text: s.secondaryMirrorFailed
+          ? `${clearedMessage} তবে ব্যাকআপ worker-এ পৌঁছায়নি — মুছে ফেলা সাইন-ইনটি সেখানে থেকে যেতে পারে; worker ফিরলে স্বয়ংক্রিয়ভাবে মুছে ফেলা হবে।`
+          : clearedMessage,
+      });
     } catch (err: unknown) {
       setMsg({ kind: 'err', text: errorMessage(err, 'মুছতে পারা যায়নি — আবার চেষ্টা করুন।') });
     } finally {

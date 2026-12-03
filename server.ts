@@ -1565,7 +1565,10 @@ async function startServer() {
         return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
       }
       const adopted = await adoptLiveSession(popupSessionId, sessionId, owner);
-      res.json({ success: true, sessionId: adopted.id, url: adopted.url });
+      // R3 L-2: forward the opener's secondary flag — a popup adopted
+      // from a secondary opener runs on the secondary, and the panel
+      // needs the flag to show the saved-sign-in banner for it.
+      res.json({ success: true, sessionId: adopted.id, url: adopted.url, ...(adopted.createdOnSecondary ? { createdOnSecondary: true } : {}) });
     } catch (err: unknown) {
       // Per-pairing tab cap (S18-H8): a clean 429 with the caller's own
       // cap in the message — the popup stays listed for a later retry.
@@ -2011,7 +2014,11 @@ async function startServer() {
       // R4 S03-H1/H2: the claim is durable before the response — a
       // redeploy straight after this import must not lose it.
       await flushCookieStoreClaimsToCloud();
-      res.json({ success: true, stored: status.stored, domains: status.domains, count: status.count });
+      // R3 L-4: say honestly when the secondary mirror did not land —
+      // the import is on the primary, the failed mirror is recorded
+      // for retry, and a failover session may open unsigned until it
+      // lands.
+      res.json({ success: true, stored: status.stored, domains: status.domains, count: status.count, ...(status.secondaryMirrorFailed ? { secondaryMirrorFailed: true, warning: 'The saved sign-in was stored, but the backup worker could not be reached — it will be retried automatically. A tab opened on the backup worker may open unsigned until then.' } : {}) });
     } catch (err: unknown) {
       if (errNum(err, 'status') === 404) return res.status(502).json({ success: false, error: googleCookiesPending });
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to import Google cookies') });
@@ -2023,12 +2030,16 @@ async function startServer() {
       await ensureCookieStoreClaimsReady();
       await sealCookieStoreIfOccupied('google', getGoogleCookiesStatus);
       if (forbidNonLegacyCookieStore(req, res, 'google')) return;
-      await clearGoogleCookies();
+      const cleared = await clearGoogleCookies();
       // R3 S03-M1: deleting the Google store releases ONLY the Google
       // claim — the site-cookies claim is untouched.
       releaseCookieStoreOwner('google');
       await flushCookieStoreClaimsToCloud();
-      res.json({ success: true, stored: false, domains: [], count: 0 });
+      // R3 L-4: a failed secondary clear must NOT answer as a clean
+      // success — the deleted sign-in stays alive on the backup
+      // worker until the recorded mirror retry lands, and a failover
+      // session could come back signed in meanwhile.
+      res.json({ success: true, stored: false, domains: [], count: 0, ...(cleared.secondaryMirrorFailed ? { secondaryMirrorFailed: true, warning: 'The stored sign-in was deleted here, but the backup worker could not be reached — the deleted sign-in may still be there, and will be cleared automatically when the backup worker is reachable again.' } : {}) });
     } catch (err: unknown) {
       if (errNum(err, 'status') === 404) return res.status(502).json({ success: false, error: googleCookiesPending });
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to clear stored Google cookies') });
@@ -2096,7 +2107,9 @@ async function startServer() {
       claimCookieStoreOwner('site', owner);
       // R4 S03-H1/H2: the claim is durable before the response.
       await flushCookieStoreClaimsToCloud();
-      res.json({ success: true, stored: status.stored, domains: status.domains, count: status.count });
+      // R3 L-4: say honestly when the secondary mirror did not land
+      // (see the Google import above).
+      res.json({ success: true, stored: status.stored, domains: status.domains, count: status.count, ...(status.secondaryMirrorFailed ? { secondaryMirrorFailed: true, warning: 'The saved sign-in was stored, but the backup worker could not be reached — it will be retried automatically. A tab opened on the backup worker may open unsigned until then.' } : {}) });
     } catch (err: unknown) {
       if (errNum(err, 'status') === 404) return res.status(502).json({ success: false, error: siteCookiesPending });
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to import site cookies') });
@@ -2108,12 +2121,14 @@ async function startServer() {
       await ensureCookieStoreClaimsReady();
       await sealCookieStoreIfOccupied('site', getSiteCookiesStatus);
       if (forbidNonLegacyCookieStore(req, res, 'site')) return;
-      await clearSiteCookies();
+      const cleared = await clearSiteCookies();
       // R3 S03-M1: deleting the site store releases ONLY the site
       // claim — the Google claim is untouched.
       releaseCookieStoreOwner('site');
       await flushCookieStoreClaimsToCloud();
-      res.json({ success: true, stored: false, domains: [], count: 0 });
+      // R3 L-4: a failed secondary clear must NOT answer as a clean
+      // success (see the Google DELETE above).
+      res.json({ success: true, stored: false, domains: [], count: 0, ...(cleared.secondaryMirrorFailed ? { secondaryMirrorFailed: true, warning: 'The stored sign-in was deleted here, but the backup worker could not be reached — the deleted sign-in may still be there, and will be cleared automatically when the backup worker is reachable again.' } : {}) });
     } catch (err: unknown) {
       if (errNum(err, 'status') === 404) return res.status(502).json({ success: false, error: siteCookiesPending });
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to clear stored site cookies') });

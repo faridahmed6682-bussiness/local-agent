@@ -31,8 +31,12 @@
 //     409; the panel no longer regex-tests worker text for "paused";
 //     the agent drive tools report the typed pause.
 //   L3 — browser_screenshot is in BROWSER_DRIVE_TOOLS.
-//   L5 — two proxy sockets on one session start ONE shared keep-alive;
-//     it stops only when the last socket closes.
+//   L5 (rewritten R3 M-1 — KEEP A20 L46): a second proxy socket on one
+//     session is refused 429; the first socket's keep-alive stops
+//     when it closes. The old shared-keep-alive contract (two sockets,
+//     ONE keep-alive) contradicted the L46 one-WS-per-session cap, so
+//     the test now pins the cap instead. The refcount is kept as
+//     defence-in-depth in the proxy, capped at 1 by the slot.
 //   L7 — a live probe refreshes an aged owner record (last-seen, not
 //     creation): with a +30 min clock jump the probed record survives
 //     while an unprobed record of the same age is pruned (negative).
@@ -483,9 +487,9 @@ await check('L4 static: Restore closes the known-dead session before retrying th
 });
 
 // ---------------------------------------------------------------------------
-// S03 L5 — one shared keep-alive per session (live WS test)
+// S03 L5 — one WS proxy per session (A20 L46), rewritten R3 M-1
 // ---------------------------------------------------------------------------
-await check('L5: two proxy sockets on one session start ONE shared keep-alive; it stops only when the last closes', async () => {
+await check('L5: a second proxy socket on one session is refused 429 (A20 L46); the first socket keeps its keep-alive until it closes', async () => {
   const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
   await new Promise<void>((resolve) => {
     wss.on('listening', resolve);
@@ -520,23 +524,38 @@ await check('L5: two proxy sockets on one session start ONE shared keep-alive; i
   const url = `http://127.0.0.1:${String(port)}${LIVE_SCREENCAST_WS_PATH}?sessionId=${TEST_SESSION_ID}&token=${TEST_SERVER_TOKEN}`;
   const client1 = new WebSocket(url);
   const client2 = new WebSocket(url);
+  // Attach the second socket's handlers IMMEDIATELY: its 429 refusal
+  // can arrive while the first socket is still opening, and an
+  // 'error' with no listener crashes the process (unhandled 'error'
+  // event on the WebSocket instance).
+  const client2Refused = new Promise<void>((resolve, reject) => {
+    client2.once('error', (err) => {
+      try {
+        assert.ok(/429/.test(err.message), `the second socket must be refused with 429, got: ${err.message}`);
+        resolve();
+      } catch (e) {
+        reject(e instanceof Error ? e : new Error(String(e)));
+      }
+    });
+    client2.once('open', () => { reject(new Error('the second socket must NOT open under the L46 cap')); });
+    setTimeout(() => { reject(new Error('the second socket neither opened nor errored')); }, 5000);
+  });
   try {
     await new Promise<void>((resolve, reject) => {
       client1.once('open', resolve);
       client1.once('error', reject);
     });
-    await new Promise<void>((resolve, reject) => {
-      client2.once('open', resolve);
-      client2.once('error', reject);
-    });
-    await waitFor(() => starts === 1, 5000, 'shared keep-alive start');
-    assert.strictEqual(starts, 1, `two sockets on one session must start ONE keep-alive, got ${String(starts)}`);
+    await waitFor(() => starts === 1, 5000, 'keep-alive start');
+    assert.strictEqual(starts, 1, `the first socket must start exactly one keep-alive, got ${String(starts)}`);
+    // The second socket on the same session must be refused with 429
+    // (A20 L46) — it never opens, so it starts no second keep-alive
+    // and the panel falls back to SSE polling for that window.
+    await client2Refused;
+    assert.strictEqual(starts, 1, `the refused second socket must not start a second keep-alive, got ${String(starts)}`);
+    assert.strictEqual(stops, 0, 'the refused second socket must not stop the first socket\'s keep-alive');
     client1.close();
-    await new Promise((r) => setTimeout(r, 200));
-    assert.strictEqual(stops, 0, 'closing the first socket must NOT stop the shared keep-alive while the second still watches');
-    client2.close();
-    await waitFor(() => stops === 1, 5000, 'shared keep-alive stop');
-    assert.strictEqual(stops, 1, `the shared keep-alive must stop exactly once, got ${String(stops)}`);
+    await waitFor(() => stops === 1, 5000, 'keep-alive stop');
+    assert.strictEqual(stops, 1, `the keep-alive must stop exactly once when the (only) socket closes, got ${String(stops)}`);
   } finally {
     try {
       client1.close();
@@ -556,9 +575,12 @@ await check('L5: two proxy sockets on one session start ONE shared keep-alive; i
   }
 });
 
-await check('L5 static: the proxy refcounts keep-alives per session', () => {
+await check('L5 static: the proxy caps WS sockets at one per session (A20 L46) and refcounts the keep-alive as defence-in-depth', () => {
+  assert.ok(proxySrc.includes("acquireLiveStreamSlot(ownerKey, sessionId, 'ws')"), 'the upgrade handler must take the L46 WS slot');
+  assert.ok(proxySrc.includes('429'), 'an extra WS socket must be refused with 429');
   assert.ok(proxySrc.includes('acquireSessionKeepAlive(sessionId)'), 'the worker-open handler must acquire the shared keep-alive');
   assert.ok(proxySrc.includes('sessionKeepAlives'), 'the proxy must track keep-alives per session');
+  assert.ok(proxySrc.includes('refs can never'), 'the comment must say the L46 slot caps the keep-alive refcount at 1');
 });
 
 // ---------------------------------------------------------------------------

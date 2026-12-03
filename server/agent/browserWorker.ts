@@ -614,6 +614,11 @@ function screenshotAuthCookies(url: string): Array<{ name: string; value: string
 export async function resumeBrowseJob(jobId: string, cookies: Array<{ name: string; value: string; domain?: string }>, workerUrl?: string): Promise<boolean> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  // R3 L-3: an empty jobId used to reach the worker as
+  // POST /api/job//resume — guard here (and in execBrowseResume, which
+  // refuses it with a plain message before any harvest) so a malformed
+  // path is never sent to the worker from any caller.
+  if (!jobId) throw new Error('resumeBrowseJob needs a jobId from a paused browse_job.');
   const base = (workerUrl || '').replace(/\/$/, '') || cfg.primaryUrl;
   await workerFetch(cfg, base, `/api/job/${encodeURIComponent(jobId)}/resume`, {
     method: 'POST',
@@ -1264,6 +1269,13 @@ export async function startLiveSession(
     createdAtMs: Date.now(),
     ...(createdOn !== cfg.primaryUrl ? { workerUrl: createdOn } : {}),
   });
+  // R3 L-4: a session created on the secondary is the next contact
+  // with it — flush any cookie-store mirror an earlier outage left
+  // pending, so a sign-in deleted while the secondary was down does
+  // not resurrect on this failover session. Fire-and-forget: the
+  // session is already open, and a still-down secondary just leaves
+  // the mirror pending for the next contact.
+  if (createdOn !== cfg.primaryUrl) void retryPendingCookieStoreMirrors();
   // R4 S03-M5: persist the owner record (file + durable home) so a
   // site restart re-adopts this tab instead of orphaning it. The
   // cloud write is awaited (bounded) — the tab id is not returned
@@ -1966,7 +1978,7 @@ export async function adoptLiveSession(
   sessionId: string,
   openerSessionId: string,
   ownerKey?: string,
-): Promise<{ id: string; url?: string }> {
+): Promise<{ id: string; url?: string; createdOnSecondary?: boolean }> {
   const owner = ownerKey || 'legacy';
   if (!sessionId) throw new Error('adoptLiveSession needs a popup session id.');
   if (!openerSessionId) throw new Error('adoptLiveSession needs the opener session id.');
@@ -2009,6 +2021,14 @@ export async function adoptLiveSession(
   const popupBody = await liveSessionJsonFetch(adoptCfg, openerSessionId, `/api/live/${encodeURIComponent(sessionId)}`, {}, 15000, true);
   const status = { id: strField(popupBody, 'sessionId') || sessionId, url: strField(popupBody, 'url') };
   const openerWorkerUrl = getLiveSessionWorkerUrl(openerSessionId);
+  // R3 L-2: the adopted popup runs on the opener's worker — a popup
+  // adopted from a secondary opener runs on the secondary, so it
+  // inherits the opener's createdOnSecondary flag (the R2 M-4 banner
+  // "your saved sign-in may not apply here" was missing exactly for
+  // secondary-opener popups, which opened signed-out with no
+  // explanation). A pre-fix opener record has no workerUrl, which
+  // means the primary — no flag, as before.
+  const createdOnSecondary = Boolean(openerWorkerUrl && openerWorkerUrl !== adoptCfg.primaryUrl);
   liveSessionOwners.set(sessionId, {
     owner,
     createdAtMs: Date.now(),
@@ -2017,7 +2037,7 @@ export async function adoptLiveSession(
   // R4 S03-M5: persist the adopted owner record (see startLiveSession).
   saveLiveSessionOwners();
   await flushLiveSessionOwnersToCloud();
-  return { id: status.id, url: status.url };
+  return { id: status.id, url: status.url, ...(createdOnSecondary ? { createdOnSecondary: true as const } : {}) };
 }
 
 /** POST /api/search {q} — the worker's 11-leg web search (Tavily → … →
@@ -2062,6 +2082,11 @@ export interface GoogleCookiesStatus {
   stored: boolean;
   domains: string[];
   count: number;
+  /** R3 L-4: true when the primary write landed but the secondary
+   * mirror did not — the stores have diverged and the failed mirror
+   * is recorded for retry. Absent/false = mirrored (or no secondary
+   * configured). */
+  secondaryMirrorFailed?: boolean;
 }
 
 // S03-M2 (R2) — cookie-store ownership (site side). The worker's
@@ -2548,18 +2573,106 @@ function normalizeGoogleCookiesStatus(body: unknown): GoogleCookiesStatus {
  * site-side mirror only covers imports made while the secondary is
  * up, and cannot prove the secondary actually applies the mirrored
  * cookies to new sessions. If the worker ever exposes a shared
- * store, this mirror (and the createdOnSecondary notice) can go. */
+ * store, this mirror (and the createdOnSecondary notice) can go.
+ *
+ * R3 L-4 — a failed mirror is RECORDED, not just warned about: the
+ * clear that deletes a sign-in used to answer success while the
+ * deleted sign-in stayed alive on the secondary, and a later
+ * failover session would come back signed in after the user deleted
+ * it. A failed mirror now leaves a pending-mirror record (one per
+ * store + method, so a later write supersedes an older one), the
+ * clear/import result carries `secondaryMirrorFailed` so the route
+ * can say so honestly, and the pending mirror is retried on the
+ * next successful secondary contact (any later mirror write that
+ * lands) and on the next session created on the secondary
+ * (startLiveSession). The record is in-memory only: a site restart
+ * drops it, and the next import/clear re-records the divergence —
+ * the response at clear time already told the user, so the loss is
+ * bounded to the restart window. */
+
+/** One cookie-store write the secondary never received. */
+interface PendingCookieStoreMirror {
+  store: 'google' | 'site';
+  storePath: string;
+  method: 'POST' | 'DELETE';
+  cookiesText?: string;
+}
+
+const pendingCookieStoreMirrors = new Map<string, PendingCookieStoreMirror>();
+let retryingPendingCookieStoreMirrors = false;
+
+function pendingCookieStoreMirrorKey(store: 'google' | 'site', method: 'POST' | 'DELETE'): string {
+  return `${store}:${method}`;
+}
+
+/** Pending mirrors, for tests (store + method only — never values). */
+export function getPendingCookieStoreMirrorsForTests(): Array<{ store: string; method: string }> {
+  return [...pendingCookieStoreMirrors.values()].map((m) => ({ store: m.store, method: m.method }));
+}
+
+/** Clear all pending mirrors (tests). */
+export function resetPendingCookieStoreMirrorsForTests(): void {
+  pendingCookieStoreMirrors.clear();
+}
+
+/** Retry every pending cookie-store mirror against the secondary.
+ * Entries that land are dropped; entries that still fail stay
+ * pending for the next retry. Returns the counts so callers (and
+ * tests) can tell a flushed mirror from a still-diverged store. */
+export async function retryPendingCookieStoreMirrors(): Promise<{ retried: number; succeeded: number; failed: number }> {
+  const cfg = getWorkerConfig();
+  if (!cfg || !cfg.secondaryUrl || pendingCookieStoreMirrors.size === 0) {
+    return { retried: 0, succeeded: 0, failed: 0 };
+  }
+  // One flush at a time — a second concurrent flush would re-send the
+  // same mirror while the first is still in flight.
+  if (retryingPendingCookieStoreMirrors) return { retried: 0, succeeded: 0, failed: 0 };
+  retryingPendingCookieStoreMirrors = true;
+  let succeeded = 0;
+  let failed = 0;
+  let retried = 0;
+  try {
+    for (const [key, mirror] of [...pendingCookieStoreMirrors.entries()]) {
+      retried += 1;
+      try {
+        await workerFetch(cfg, cfg.secondaryUrl, mirror.storePath, {
+          method: mirror.method,
+          ...(mirror.method === 'POST' ? { body: JSON.stringify({ cookiesText: mirror.cookiesText || '' }) } : {}),
+        }, 10000);
+        pendingCookieStoreMirrors.delete(key);
+        succeeded += 1;
+      } catch (err: unknown) {
+        failed += 1;
+        console.warn(`[browser] pending cookie-store mirror retry failed (${mirror.method} ${mirror.storePath}): ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  } finally {
+    retryingPendingCookieStoreMirrors = false;
+  }
+  return { retried, succeeded, failed };
+}
+
 async function writeCookieStoreOnSecondary(storePath: string, method: 'POST' | 'DELETE', cookiesText?: string): Promise<boolean> {
   const cfg = getWorkerConfig();
   if (!cfg || !cfg.secondaryUrl) return true;
+  const store: 'google' | 'site' = storePath.includes('/site-cookies') ? 'site' : 'google';
   try {
     await workerFetch(cfg, cfg.secondaryUrl, storePath, {
       method,
       ...(method === 'POST' ? { body: JSON.stringify({ cookiesText: cookiesText || '' }) } : {}),
     }, 10000);
+    // R3 L-4: the secondary is reachable again — flush any mirror an
+    // earlier outage left pending, so the stores converge instead of
+    // diverging silently until the next import/clear.
+    void retryPendingCookieStoreMirrors();
     return true;
   } catch (err: unknown) {
     console.warn(`[browser] cookie-store mirror to the secondary worker failed (${method} ${storePath}): ${err instanceof Error ? err.message : String(err)}`);
+    // R3 L-4: record the failed mirror (do not just warn) — a failed
+    // DELETE leaves the deleted sign-in alive on the secondary, and a
+    // failed POST leaves the secondary without the new sign-in. The
+    // retry above runs it on the next successful secondary contact.
+    pendingCookieStoreMirrors.set(pendingCookieStoreMirrorKey(store, method), { store, storePath, method, ...(method === 'POST' ? { cookiesText: cookiesText || '' } : {}) });
     return false;
   }
 }
@@ -2575,7 +2688,9 @@ export async function getGoogleCookiesStatus(): Promise<GoogleCookiesStatus> {
 /** POST /api/live/google-cookies {cookiesText} — import a Netscape cookies.txt.
  * Only Google sign-in domains are kept; everything else is dropped by the worker.
  * R2 M-4: the import is mirrored to the secondary (best-effort) so a
- * failover-created session gets the stored sign-in too. */
+ * failover-created session gets the stored sign-in too. R3 L-4: a
+ * failed mirror is recorded for retry and reported on the status
+ * (`secondaryMirrorFailed`) instead of only being warned about. */
 export async function importGoogleCookies(cookiesText: string): Promise<GoogleCookiesStatus> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
@@ -2584,20 +2699,25 @@ export async function importGoogleCookies(cookiesText: string): Promise<GoogleCo
     method: 'POST',
     body: JSON.stringify({ cookiesText }),
   }, 30000);
-  await writeCookieStoreOnSecondary('/api/live/google-cookies', 'POST', cookiesText);
-  return normalizeGoogleCookiesStatus(body);
+  const mirrored = await writeCookieStoreOnSecondary('/api/live/google-cookies', 'POST', cookiesText);
+  const status = normalizeGoogleCookiesStatus(body);
+  return mirrored ? status : { ...status, secondaryMirrorFailed: true };
 }
 
 /** DELETE /api/live/google-cookies — clear the stored Google cookies.
  * R2 M-4: clears the secondary too (best-effort) — otherwise a
  * cleared sign-in would linger there and a failover session would
- * come back signed in after the user deleted it. */
-export async function clearGoogleCookies(): Promise<boolean> {
+ * come back signed in after the user deleted it. R3 L-4: a failed
+ * secondary clear is recorded for retry and reported
+ * (`secondaryMirrorFailed`) — the clear no longer answers as a
+ * clean success while the deleted sign-in stays alive on the
+ * secondary. */
+export async function clearGoogleCookies(): Promise<{ cleared: boolean; secondaryMirrorFailed: boolean }> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   await workerFetch(cfg, cfg.primaryUrl, '/api/live/google-cookies', { method: 'DELETE' }, 15000);
-  await writeCookieStoreOnSecondary('/api/live/google-cookies', 'DELETE');
-  return true;
+  const mirrored = await writeCookieStoreOnSecondary('/api/live/google-cookies', 'DELETE');
+  return { cleared: true, secondaryMirrorFailed: !mirrored };
 }
 
 // ---------------------------------------------------------------------------
@@ -2619,7 +2739,9 @@ export async function getSiteCookiesStatus(): Promise<SiteCookiesStatus> {
 
 /** POST /api/live/site-cookies {cookiesText} — import a Netscape cookies.txt.
  * Every valid domain is kept (unlike the Google import).
- * R2 M-4: mirrored to the secondary (best-effort), like the Google import. */
+ * R2 M-4: mirrored to the secondary (best-effort), like the Google import.
+ * R3 L-4: a failed mirror is recorded for retry and reported
+ * (`secondaryMirrorFailed`), like the Google import. */
 export async function importSiteCookies(cookiesText: string): Promise<SiteCookiesStatus> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
@@ -2628,18 +2750,21 @@ export async function importSiteCookies(cookiesText: string): Promise<SiteCookie
     method: 'POST',
     body: JSON.stringify({ cookiesText }),
   }, 30000);
-  await writeCookieStoreOnSecondary('/api/live/site-cookies', 'POST', cookiesText);
-  return normalizeStoredCookiesStatus(body);
+  const mirrored = await writeCookieStoreOnSecondary('/api/live/site-cookies', 'POST', cookiesText);
+  const status = normalizeStoredCookiesStatus(body);
+  return mirrored ? status : { ...status, secondaryMirrorFailed: true };
 }
 
 /** DELETE /api/live/site-cookies — clear the stored all-sites cookies.
- * R2 M-4: clears the secondary too (best-effort), like the Google clear. */
-export async function clearSiteCookies(): Promise<boolean> {
+ * R2 M-4: clears the secondary too (best-effort), like the Google clear.
+ * R3 L-4: a failed secondary clear is recorded for retry and reported
+ * (`secondaryMirrorFailed`), like the Google clear. */
+export async function clearSiteCookies(): Promise<{ cleared: boolean; secondaryMirrorFailed: boolean }> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   await workerFetch(cfg, cfg.primaryUrl, '/api/live/site-cookies', { method: 'DELETE' }, 15000);
-  await writeCookieStoreOnSecondary('/api/live/site-cookies', 'DELETE');
-  return true;
+  const mirrored = await writeCookieStoreOnSecondary('/api/live/site-cookies', 'DELETE');
+  return { cleared: true, secondaryMirrorFailed: !mirrored };
 }
 
 // ---------------------------------------------------------------------------

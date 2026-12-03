@@ -219,8 +219,8 @@ await check('importSiteCookies: empty text throws before any fetch', async () =>
   assert.ok(caught instanceof Error && /cookies.txt/.test(caught.message), 'empty import text must throw');
 });
 
-await check('clearSiteCookies: returns true', async () => {
-  assert.strictEqual(await clearSiteCookies(), true);
+await check('clearSiteCookies: returns cleared + no mirror failure (no secondary configured)', async () => {
+  assert.deepStrictEqual(await clearSiteCookies(), { cleared: true, secondaryMirrorFailed: false });
 });
 
 // ---------------------------------------------------------------------------

@@ -400,6 +400,10 @@ if (!bootFailed) {
   // The child has no worker configured, so a request that PASSES the
   // gate fails later with 502 (no worker) — that is the proof the gate
   // passed; a refused request is 403.
+  // R3 L-1: B's import is refused (403), not passed — the R1 M4
+  // first-claim rule is owner-only, so a non-owner may not claim an
+  // unclaimed store by importing into it (the old 502 expectation
+  // contradicted the B-read 403 directly above it).
   await check('C-1 no-cookie google-cookies read is refused (403)', async () => {
     const r = await apiGet('/api/browser/live/google-cookies', null);
     assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
@@ -412,9 +416,9 @@ if (!bootFailed) {
     const r = await apiGet('/api/browser/live/google-cookies', OWNER_ID);
     assert.strictEqual(r.status, 502, `expected 502, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
   });
-  await check('C-1 B google-cookies import passes the gate (502 = no worker, not a 403)', async () => {
+  await check('C-1 B google-cookies import is refused (403): the store is unclaimed and may hold the owner\'s pre-fix cookies — R3 L-1, stale 502 expectation fixed, the gate is NOT loosened', async () => {
     const r = await api('/api/browser/live/google-cookies', B_ID, { cookiesText: '# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tFALSE\t9999999999\tsid\tabc' });
-    assert.strictEqual(r.status, 502, `expected 502, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
+    assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
   });
   await check('C-1 owner bash works (positive control)', async () => {
     const r = await api('/api/tools/bash', OWNER_ID, { command: 'echo R3-OWNER-PROBE' });
