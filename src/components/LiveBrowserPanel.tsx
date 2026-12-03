@@ -1752,23 +1752,27 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   // Popups show for the ACTIVE tab only (a popup belongs to its
   // opener); permissions belong to the active tab too. Hidden in view
   // mode (the user is driving — the banner would cover the page).
+  // R3 N1: every banner button is a >= 24px target — dismiss is p-1.5
+  // (24px, was 16px) and Allow/Deny/Open are py-1.5 (~28.5px tall,
+  // were ~20.5px) — with a 12px gap between them, so a missed dismiss
+  // tap cannot land on Allow and grant a permission.
   const activePopups = pendingPopups.filter((p) => p.openerSessionId === activeTabId);
   const phase5Banners = !isViewMode && (activePopups.length > 0 || pendingPermissions.length > 0) ? (
     <div className="flex flex-col flex-shrink-0">
       {activePopups.map((popup) => (
-        <div key={popup.sessionId} className="flex items-center gap-2 px-3 py-1.5 bg-amber-950/60 border-b border-amber-900/60">
+        <div key={popup.sessionId} className="flex items-center gap-3 px-3 py-1.5 bg-amber-950/60 border-b border-amber-900/60">
           <ExternalLink className="w-3.5 h-3.5 text-amber-300 flex-shrink-0" />
           <span className="flex-1 min-w-0 truncate text-[11px] text-amber-200">Popup: {bannerHost(popup.url) || popup.title || 'new window'}</span>
           <button
             onClick={() => void handleOpenPopup(popup)}
             disabled={popupBusy}
-            className="px-2 py-0.5 rounded text-[11px] bg-amber-600 text-white hover:bg-amber-500 transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40"
+            className="px-2 py-1.5 rounded text-[11px] bg-amber-600 text-white hover:bg-amber-500 transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40"
           >
             Open
           </button>
           <button
             onClick={() => { handleDismissPopup(popup); }}
-            className="p-0.5 text-amber-300/70 hover:text-white rounded transition-colors cursor-pointer flex-shrink-0"
+            className="p-1.5 text-amber-300/70 hover:text-white rounded transition-colors cursor-pointer flex-shrink-0"
             title="Dismiss"
             aria-label="Dismiss"
           >
@@ -1777,7 +1781,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         </div>
       ))}
       {pendingPermissions.map((req) => (
-        <div key={req.id} className="flex items-center gap-2 px-3 py-1.5 bg-sky-950/60 border-b border-sky-900/60">
+        <div key={req.id} className="flex items-center gap-3 px-3 py-1.5 bg-sky-950/60 border-b border-sky-900/60">
           {req.type === 'geolocation' ? (
             <MapPin className="w-3.5 h-3.5 text-sky-300 flex-shrink-0" />
           ) : req.type === 'camera' || req.type === 'camera+microphone' ? (
@@ -1791,14 +1795,14 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           <button
             onClick={() => void handleDecidePermission(req, true)}
             disabled={permBusyId === req.id}
-            className="px-2 py-0.5 rounded text-[11px] bg-sky-600 text-white hover:bg-sky-500 transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40"
+            className="px-2 py-1.5 rounded text-[11px] bg-sky-600 text-white hover:bg-sky-500 transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40"
           >
             Allow
           </button>
           <button
             onClick={() => void handleDecidePermission(req, false)}
             disabled={permBusyId === req.id}
-            className="px-2 py-0.5 rounded text-[11px] bg-slate-700 text-slate-200 hover:bg-slate-600 transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40"
+            className="px-2 py-1.5 rounded text-[11px] bg-slate-700 text-slate-200 hover:bg-slate-600 transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40"
           >
             Deny
           </button>
@@ -1820,7 +1824,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   // view mode like the other banners, and dismissed per tab (the flag
   // is cleared on the tab record, so switching back does not re-show it).
   const secondaryBanner = !isViewMode && activeTab?.createdOnSecondary ? (
-    <div className="flex items-center gap-2 px-3 py-1.5 bg-amber-950/60 border-b border-amber-900/60 flex-shrink-0">
+    <div className="flex items-center gap-3 px-3 py-1.5 bg-amber-950/60 border-b border-amber-900/60 flex-shrink-0">
       <ExternalLink className="w-3.5 h-3.5 text-amber-300 flex-shrink-0" />
       <span className="flex-1 min-w-0 truncate text-[11px] text-amber-200">This tab opened on the backup worker — your saved sign-in may not apply here. If pages show signed out, close this tab and reopen it once the main worker is back.</span>
       <button
@@ -1828,7 +1832,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           const id = activeTab.id;
           onTabsChange((prev) => prev.map((t) => (t.id === id ? { ...t, createdOnSecondary: undefined } : t)));
         }}
-        className="p-0.5 text-amber-300/70 hover:text-white rounded transition-colors cursor-pointer flex-shrink-0"
+        className="p-1.5 text-amber-300/70 hover:text-white rounded transition-colors cursor-pointer flex-shrink-0"
         title="Dismiss"
         aria-label="Dismiss"
       >
@@ -1837,7 +1841,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     </div>
   ) : null;
   const viewModePrompt = isViewMode && (activePopups.length > 0 || pendingPermissions.length > 0) ? (
-    <div className="absolute top-2 left-2 z-10 flex items-center gap-1.5 bg-black/60 backdrop-blur-sm rounded-full pl-2 pr-1 py-1 max-w-[calc(100%-90px)]">
+    <div className="absolute top-2 left-2 z-10 flex items-center gap-2 bg-black/60 backdrop-blur-sm rounded-full pl-2 pr-1 py-1 max-w-[calc(100%-90px)]">
       {pendingPermissions.length > 0 ? (
         <>
           <span className="min-w-0 truncate text-[11px] text-sky-200">
@@ -1846,14 +1850,14 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           <button
             onClick={() => void handleDecidePermission(pendingPermissions[0], true)}
             disabled={permBusyId === pendingPermissions[0].id}
-            className="px-2 py-0.5 rounded-full text-[11px] bg-sky-600 text-white hover:bg-sky-500 transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40"
+            className="px-2 py-1.5 rounded-full text-[11px] bg-sky-600 text-white hover:bg-sky-500 transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40"
           >
             Allow
           </button>
           <button
             onClick={() => void handleDecidePermission(pendingPermissions[0], false)}
             disabled={permBusyId === pendingPermissions[0].id}
-            className="px-2 py-0.5 rounded-full text-[11px] bg-slate-700 text-slate-200 hover:bg-slate-600 transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40"
+            className="px-2 py-1.5 rounded-full text-[11px] bg-slate-700 text-slate-200 hover:bg-slate-600 transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40"
           >
             Deny
           </button>
@@ -1871,13 +1875,13 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           <button
             onClick={() => void handleOpenPopup(activePopups[0])}
             disabled={popupBusy}
-            className="px-2 py-0.5 rounded-full text-[11px] bg-amber-600 text-white hover:bg-amber-500 transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40"
+            className="px-2 py-1.5 rounded-full text-[11px] bg-amber-600 text-white hover:bg-amber-500 transition-colors cursor-pointer flex-shrink-0 disabled:opacity-40"
           >
             Open
           </button>
           <button
             onClick={() => { handleDismissPopup(activePopups[0]); }}
-            className="p-0.5 text-amber-300/70 hover:text-white rounded-full transition-colors cursor-pointer flex-shrink-0"
+            className="p-1.5 text-amber-300/70 hover:text-white rounded-full transition-colors cursor-pointer flex-shrink-0"
             title="Dismiss"
             aria-label="Dismiss"
           >
@@ -2476,11 +2480,11 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       {/* Phase 3 — transient one-line feedback (upload result, copy
           failure). Full tab only, below the toolbar. */}
       {notice && !isViewMode && (
-        <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-slate-800/80 border-b border-slate-800 flex-shrink-0">
+        <div className="flex items-center justify-between gap-3 px-3 py-1.5 bg-slate-800/80 border-b border-slate-800 flex-shrink-0">
           <span className="text-[11px] text-slate-300 truncate">{notice}</span>
           <button
             onClick={() => { setNotice(null); }}
-            className="p-0.5 text-slate-400 hover:text-white rounded transition-colors cursor-pointer flex-shrink-0"
+            className="p-1.5 text-slate-400 hover:text-white rounded transition-colors cursor-pointer flex-shrink-0"
             title="Dismiss"
             aria-label="Dismiss"
           >

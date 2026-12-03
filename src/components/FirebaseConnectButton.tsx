@@ -134,7 +134,7 @@ export const FirebaseConnectButton: React.FC = () => {
           <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={-1} className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5 max-h-[90vh] overflow-y-auto my-auto" onClick={(e) => { e.stopPropagation(); }}>
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-white font-bold flex items-center gap-2"><Flame className="w-5 h-5 text-amber-400" /> Connect Firebase</h3>
-              <button data-modal-autofocus onClick={() => { setOpen(false); }} className="text-slate-400 hover:text-white" aria-label="Close Firebase connect dialog"><X className="w-5 h-5" /></button>
+              <button data-modal-autofocus onClick={() => { setOpen(false); }} className="p-1.5 text-slate-400 hover:text-white" aria-label="Close Firebase connect dialog"><X className="w-5 h-5" /></button>
             </div>
             <p className="text-xs text-slate-400 mb-3 leading-relaxed">
               Paste your Firebase web config (Project settings → Your apps → Web app → firebaseConfig) or the whole google-services.json. It is validated + tested, then stored encrypted on the server. The API key is never shown or logged.

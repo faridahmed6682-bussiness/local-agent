@@ -280,7 +280,7 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
           <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={-1} className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5 max-h-[90vh] overflow-y-auto my-auto" onClick={(e) => { e.stopPropagation(); }}>
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-white font-bold flex items-center gap-2"><Rocket className="w-5 h-5 text-emerald-400" /> Deploy this project</h3>
-              <button data-modal-autofocus onClick={() => { setOpen(false); }} className="text-slate-400 hover:text-white" aria-label="Close deploy dialog"><X className="w-5 h-5" /></button>
+              <button data-modal-autofocus onClick={() => { setOpen(false); }} className="p-1.5 text-slate-400 hover:text-white" aria-label="Close deploy dialog"><X className="w-5 h-5" /></button>
             </div>
 
             {statusError && !status && (

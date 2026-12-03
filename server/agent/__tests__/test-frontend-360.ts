@@ -28,6 +28,12 @@
 //   L78 fallback header scroll cue
 //   L79 touch targets (Artifacts + browser tab-strip close, mini-panel
 //       header, CoderView Send)
+//   R3 N1 banner buttons >= 24px + Dismiss separated from Allow/Deny/Open
+//   R3 N2 Dashboard Keys row truncates, Remove stays visible at 360px
+//   R3 N3 six p-1 + w-3.5 (22px) buttons are p-1.5 (24px)
+//   R3 N4 zero-padding icon-only buttons get a real hit area
+//   R3 N6 unpadded text controls get py-1 / py-1.5 height
+//   R3 N7 failed "Refresh Live Models" surfaces an error (no silent stale list)
 //
 // Each budget case carries a NEGATIVE CONTROL: the same `fits()` check
 // run against the pre-fix numbers from the audit report must FAIL —
@@ -49,6 +55,14 @@ const artifactsSrc = readFileSync(path.join(WORKTREE, 'src', 'components', 'Arti
 const voiceSrc = readFileSync(path.join(WORKTREE, 'src', 'components', 'VoiceInput.tsx'), 'utf8');
 const voiceCallSrc = readFileSync(path.join(WORKTREE, 'src', 'components', 'VoiceCall.tsx'), 'utf8');
 const browserSrc = readFileSync(path.join(WORKTREE, 'src', 'components', 'LiveBrowserPanel.tsx'), 'utf8');
+const dashboardSrc = readFileSync(path.join(WORKTREE, 'src', 'components', 'Dashboard.tsx'), 'utf8');
+const secretsSrc = readFileSync(path.join(WORKTREE, 'src', 'components', 'SecretsModal.tsx'), 'utf8');
+const sidebarSrc = readFileSync(path.join(WORKTREE, 'src', 'components', 'SidebarDrawer.tsx'), 'utf8');
+const sandpackSrc = readFileSync(path.join(WORKTREE, 'src', 'components', 'SandpackPreview.tsx'), 'utf8');
+const toolsSrc = readFileSync(path.join(WORKTREE, 'src', 'components', 'ToolsModal.tsx'), 'utf8');
+const deploySrc = readFileSync(path.join(WORKTREE, 'src', 'components', 'DeployButton.tsx'), 'utf8');
+const firebaseBtnSrc = readFileSync(path.join(WORKTREE, 'src', 'components', 'FirebaseConnectButton.tsx'), 'utf8');
+const githubBtnSrc = readFileSync(path.join(WORKTREE, 'src', 'components', 'GitHubConnectButton.tsx'), 'utf8');
 
 const failures: string[] = [];
 let checks = 0;
@@ -319,10 +333,188 @@ check('L79: CoderView Send is w-8 h-8 (32px — smaller than the old w-10)', () 
   mustNotContain(coderSrc, '"w-10 h-10 rounded-full', 'no w-10 Send may remain');
 });
 
+// --- R3 N1: LiveBrowserPanel banner buttons (24px+ targets) --------------
+check('R3 N1: all four banner dismiss buttons are p-1.5 (24px)', () => {
+  // Popup dismiss + secondary-worker banner dismiss (rounded), view-mode
+  // popup dismiss (rounded-full), notice dismiss (slate). Each is p-1.5
+  // around a w-3 (12px) icon = 6+12+6 = 24px.
+  const amber = browserSrc.split('p-1.5 text-amber-300/70 hover:text-white rounded transition-colors cursor-pointer flex-shrink-0').length - 1;
+  assert.strictEqual(amber, 2, `expected 2 amber p-1.5 dismiss buttons, got ${String(amber)}`);
+  mustContain(browserSrc, 'className="p-1.5 text-amber-300/70 hover:text-white rounded-full transition-colors cursor-pointer flex-shrink-0"', 'view-mode popup dismiss');
+  mustContain(browserSrc, 'className="p-1.5 text-slate-400 hover:text-white rounded transition-colors cursor-pointer flex-shrink-0"', 'notice dismiss');
+  mustNotContain(browserSrc, 'className="p-0.5 text-amber-300/70', 'no 16px amber dismiss button may remain');
+  mustNotContain(browserSrc, 'className="p-0.5 text-slate-400 hover:text-white rounded transition-colors', 'no 16px notice dismiss button may remain');
+});
+check('R3 N1: Allow/Deny/Open are py-1.5 (~28.5px tall, were ~20.5px)', () => {
+  // text-[11px] line-height 16.5 + py-1.5 12 = 28.5px >= 24px floor.
+  // Old: py-0.5 -> 16.5 + 4 = 20.5px < 24 (negative control below).
+  assert.ok(16.5 + 12 >= 24, 'new banner buttons must clear the 24px floor');
+  assert.ok(16.5 + 4 < 24, 'negative control: old py-0.5 buttons (20.5px) must miss the floor');
+  for (const [label, needle] of [
+    ['popup Open', 'px-2 py-1.5 rounded text-[11px] bg-amber-600'],
+    ['permission Allow', 'px-2 py-1.5 rounded text-[11px] bg-sky-600'],
+    ['permission Deny', 'px-2 py-1.5 rounded text-[11px] bg-slate-700'],
+    ['view-mode Allow', 'px-2 py-1.5 rounded-full text-[11px] bg-sky-600'],
+    ['view-mode Deny', 'px-2 py-1.5 rounded-full text-[11px] bg-slate-700'],
+    ['view-mode Open', 'px-2 py-1.5 rounded-full text-[11px] bg-amber-600'],
+  ] as const) {
+    mustContain(browserSrc, needle, label);
+  }
+  mustNotContain(browserSrc, 'px-2 py-0.5 rounded text-[11px] bg-', 'no py-0.5 banner button may remain');
+  mustNotContain(browserSrc, 'px-2 py-0.5 rounded-full text-[11px] bg-', 'no py-0.5 view-mode button may remain');
+});
+check('R3 N1: Dismiss is separated from Allow/Deny/Open (gap-3 banners, gap-2 pill)', () => {
+  // A missed dismiss tap must not land on Allow: 12px between the 24px
+  // targets (was one 8px gap-2), 8px in the floating view-mode pill
+  // (was 6px gap-1.5).
+  mustContain(browserSrc, 'flex items-center gap-3 px-3 py-1.5 bg-amber-950/60 border-b border-amber-900/60"', 'popup banner row gap-3');
+  mustContain(browserSrc, 'flex items-center gap-3 px-3 py-1.5 bg-sky-950/60 border-b border-sky-900/60"', 'permission banner row gap-3');
+  mustContain(browserSrc, 'flex items-center gap-3 px-3 py-1.5 bg-amber-950/60 border-b border-amber-900/60 flex-shrink-0"', 'secondary-worker banner row gap-3');
+  mustContain(browserSrc, 'flex items-center gap-2 bg-black/60 backdrop-blur-sm rounded-full pl-2 pr-1 py-1 max-w-[calc(100%-90px)]', 'view-mode prompt pill gap-2');
+  mustNotContain(browserSrc, 'flex items-center gap-2 px-3 py-1.5 bg-amber-950/60', 'no gap-2 amber banner row may remain');
+  mustNotContain(browserSrc, 'flex items-center gap-2 px-3 py-1.5 bg-sky-950/60', 'no gap-2 permission banner row may remain');
+});
+
+// --- R3 N2: Dashboard Keys row fits 360px with Remove visible ------------
+check('R3 N2: Keys row truncates (min-w-0 + truncate name/status, uses hidden below sm)', () => {
+  mustContain(dashboardSrc, 'className="flex items-center justify-between gap-2 bg-slate-800 border border-slate-700 rounded-xl px-3 py-2"', 'key row has a gap so Remove never touches the text');
+  mustContain(dashboardSrc, 'className="flex items-center gap-2 text-xs min-w-0"', 'left group is min-w-0 so it can shrink');
+  mustContain(dashboardSrc, '<span className="text-white font-medium truncate">{k.name}</span>', 'name truncates');
+  mustContain(dashboardSrc, '<span className="text-slate-400 flex-shrink-0 whitespace-nowrap">· {k.provider} · {k.source}</span>', 'provider/source never wraps or shrinks');
+  mustContain(dashboardSrc, '<span className="text-slate-400 truncate">', 'status truncates (long limit labels cannot push Remove out)');
+  mustContain(dashboardSrc, '<span className="hidden sm:inline text-slate-500">· {k.uses} uses</span>', 'uses count hidden below sm');
+  mustContain(dashboardSrc, 'className="p-1.5 flex-shrink-0 text-slate-400 hover:text-rose-400"', 'Remove is 24px and never shrinks');
+  mustNotContain(dashboardSrc, 'className="flex items-center gap-2 text-xs">', 'no unguarded left group may remain');
+  mustNotContain(dashboardSrc, '<span className="text-slate-500">· {k.uses} uses</span>', 'no always-visible uses span may remain');
+});
+check('R3 N2: Keys width budget fits at 360px (negative control: pre-fix 363 vs 264 fails)', () => {
+  // Dialog 328px (360 - 2x16 p-4) - content p-5 (40) - row px-3 (24)
+  // = 264px available. Remove 24 + row gap 8 = 32. Left group: dot 8
+  // + "· gemini · dashboard" ~130 + "live" ~22 + 3x8 gaps = 184 fixed,
+  // so the name gets 264 - 32 - 184 = 48px and truncates into it.
+  const availablePx = 360 - 2 * 16 - 40 - 24;
+  assert.strictEqual(availablePx, 264);
+  const removePx = 24 + 8;
+  assert.strictEqual(removePx, 32);
+  const fixedLeftPx = 8 + 130 + 22 + 3 * 8;
+  assert.strictEqual(fixedLeftPx, 184);
+  const namePx = availablePx - removePx - fixedLeftPx;
+  assert.strictEqual(namePx, 48);
+  assert.ok(fits(removePx + fixedLeftPx + namePx, availablePx, 0), 'default-name row must fit');
+  // Worst provider label "· openrouter · dashboard" ~144px: name gets
+  // 264 - 32 - (8+144+22+24) = 34px — still fits, name truncates more.
+  const worstProviderPx = 8 + 144 + 22 + 3 * 8;
+  assert.strictEqual(worstProviderPx, 198);
+  assert.ok(availablePx - removePx - worstProviderPx >= 0, 'worst-provider row must fit');
+  // Even with the name AND status truncated to zero, the unshrinkable
+  // floor (dot + longest provider + gaps + Remove) is 8+144+24+32 =
+  // 208px <= 264 — the row cannot overflow whatever the labels say.
+  assert.ok(8 + 144 + 3 * 8 + removePx <= availablePx, 'unshrinkable floor must fit');
+  // Negative control — the pre-fix row from the audit: dot 8 + name ~93
+  // + provider ~130 + "live" ~22 + uses ~56 + 4x8 gaps = 341px, plus
+  // the 22px Remove = ~363px vs 264px — Remove sat off-screen.
+  const preFixPx = 8 + 93 + 130 + 22 + 56 + 4 * 8 + 22;
+  assert.strictEqual(preFixPx, 363);
+  assert.ok(!fits(preFixPx, availablePx, 0), 'negative control: pre-fix 363 vs 264 must NOT fit');
+});
+
+// --- R3 N3: p-1 + w-3.5 (22px) icon buttons are p-1.5 (24px) --------------
+check('R3 N3: six 22px icon buttons are p-1.5 (24px targets)', () => {
+  // 6 + 14 + 6 = 24px; old 4 + 14 + 4 = 22px missed the floor by 2px.
+  assert.ok(6 + 14 + 6 >= 24, 'p-1.5 + w-3.5 must clear the 24px floor');
+  assert.ok(4 + 14 + 4 < 24, 'negative control: old p-1 + w-3.5 (22px) must miss the floor');
+  mustContain(dashboardSrc, 'className="p-1.5 flex-shrink-0 text-slate-400 hover:text-rose-400"', 'Dashboard Remove key');
+  mustContain(secretsSrc, 'className="p-1.5 text-slate-500 hover:text-rose-400 rounded-lg cursor-pointer"', 'SecretsModal Delete key');
+  mustContain(sidebarSrc, 'className="p-1.5 text-slate-500 hover:text-indigo-400 disabled:opacity-50 rounded transition-opacity"', 'SidebarDrawer Clone session');
+  mustContain(sidebarSrc, 'className="p-1.5 text-slate-500 hover:text-rose-400 rounded transition-opacity"', 'SidebarDrawer Delete session');
+  mustContain(coderSrc, 'className="p-1.5 text-rose-300 hover:text-white rounded-md cursor-pointer"', 'CoderView Dismiss error');
+  mustContain(sandpackSrc, 'className="p-1.5 text-rose-300 hover:text-white rounded-md cursor-pointer"', 'SandpackPreview Dismiss error');
+  mustNotContain(dashboardSrc, 'className="p-1 text-slate-400 hover:text-rose-400"', 'no p-1 Dashboard Remove may remain');
+  mustNotContain(secretsSrc, 'className="p-1 text-slate-500 hover:text-rose-400 rounded-lg cursor-pointer"', 'no p-1 SecretsModal Delete may remain');
+  mustNotContain(sidebarSrc, 'className="p-1 text-slate-500 hover:text-indigo-400', 'no p-1 SidebarDrawer Clone may remain');
+  mustNotContain(sidebarSrc, 'className="p-1 text-slate-500 hover:text-rose-400 rounded transition-opacity"', 'no p-1 SidebarDrawer Delete may remain');
+  mustNotContain(coderSrc, 'className="p-1 text-rose-300 hover:text-white rounded-md cursor-pointer"', 'no p-1 CoderView Dismiss may remain');
+  mustNotContain(sandpackSrc, 'className="p-1 text-rose-300 hover:text-white rounded-md cursor-pointer"', 'no p-1 SandpackPreview Dismiss may remain');
+});
+
+// --- R3 N4: zero-padding icon-only buttons get a real hit area ------------
+check('R3 N4: modal close buttons are p-1.5 (32px targets)', () => {
+  // w-5 icon 20px + p-1.5 12px = 32px — the established close pattern
+  // (AgentPanel / SettingsModal w-8 h-8). Old: bare 20px icon.
+  assert.ok(6 + 20 + 6 >= 24, 'p-1.5 + w-5 must clear the 24px floor');
+  mustContain(dashboardSrc, 'aria-label="Close dashboard" className="p-1.5 text-slate-400 hover:text-white"', 'Dashboard close');
+  mustContain(deploySrc, 'className="p-1.5 text-slate-400 hover:text-white" aria-label="Close deploy dialog"', 'Deploy close');
+  mustContain(firebaseBtnSrc, 'className="p-1.5 text-slate-400 hover:text-white" aria-label="Close Firebase connect dialog"', 'Firebase close');
+  mustContain(githubBtnSrc, 'className="p-1.5 text-slate-400 hover:text-white" aria-label="Close GitHub connect dialog"', 'GitHub close');
+  mustContain(secretsSrc, 'className="p-1.5 text-slate-400 hover:text-white cursor-pointer"', 'SecretsModal activate/deactivate toggle');
+  mustNotContain(dashboardSrc, 'aria-label="Close dashboard" className="text-slate-400 hover:text-white"', 'no bare Dashboard close may remain');
+  mustNotContain(deploySrc, 'className="text-slate-400 hover:text-white" aria-label="Close deploy dialog"', 'no bare Deploy close may remain');
+  mustNotContain(firebaseBtnSrc, 'className="text-slate-400 hover:text-white" aria-label="Close Firebase connect dialog"', 'no bare Firebase close may remain');
+  mustNotContain(githubBtnSrc, 'className="text-slate-400 hover:text-white" aria-label="Close GitHub connect dialog"', 'no bare GitHub close may remain');
+});
+check('R3 N4: update-notice dismiss, clear-search and remove-image hit areas', () => {
+  // Update notice: w-4 icon 16px + p-1.5 = 28px (was 16px), both views.
+  const noticeHits = appSrc.split('className="p-1.5 text-white/80 hover:text-white font-bold flex-shrink-0 cursor-pointer" aria-label="Dismiss update notice"').length - 1;
+  assert.strictEqual(noticeHits, 2, `expected 2 padded update-notice dismiss buttons, got ${String(noticeHits)}`);
+  assert.ok(6 + 16 + 6 >= 24, 'p-1.5 + w-4 must clear the 24px floor');
+  // Clear search: w-3 icon 12px + p-1.5 = 24px (was 12px, the smallest
+  // target in the sweep).
+  mustContain(artifactsSrc, 'className="p-1.5 text-slate-500 hover:text-slate-200 cursor-pointer"', 'Artifacts clear search');
+  // Remove image: the 16px rose badge keeps its visual, but the button
+  // is 28px — the badge sits inside a larger invisible hit area.
+  mustContain(appSrc, 'className="absolute -top-1.5 -right-1.5 w-7 h-7 flex items-center justify-center text-white"', 'remove-image button is 28px');
+  mustContain(appSrc, '<span className="w-4 h-4 bg-rose-600 rounded-full flex items-center justify-center">', 'remove-image badge keeps its 16px visual');
+  mustNotContain(appSrc, 'className="absolute -top-1.5 -right-1.5 w-4 h-4 bg-rose-600 rounded-full', 'no 16px remove-image button may remain');
+});
+
+// --- R3 N6: unpadded text controls get height/padding ----------------------
+check('R3 N6: text controls are >= 24px tall (py-1 / py-1.5)', () => {
+  // text-xs line-height 16 + py-1 8 = 24; text-[11px] 16.5 + 8 = 24.5;
+  // text-[10px] 15 + py-1.5 12 = 27. Old: 16 / 16.5 / 15, all < 24.
+  assert.ok(16 + 8 >= 24, 'text-xs + py-1 must clear the floor');
+  assert.ok(16.5 + 8 >= 24, 'text-[11px] + py-1 must clear the floor');
+  assert.ok(15 + 12 >= 24, 'text-[10px] + py-1.5 must clear the floor');
+  assert.ok(16 + 0 < 24, 'negative control: unpadded text-xs (16px) must miss the floor');
+  assert.ok(16.5 + 0 < 24, 'negative control: unpadded text-[11px] (16.5px) must miss the floor');
+  assert.ok(15 + 0 < 24, 'negative control: unpadded text-[10px] (15px) must miss the floor');
+  const refreshHits = artifactsSrc.split('className="text-xs text-slate-400 hover:text-white flex items-center gap-1 cursor-pointer py-1"').length - 1;
+  assert.strictEqual(refreshHits, 2, `expected 2 padded Artifacts Refresh buttons, got ${String(refreshHits)}`);
+  mustContain(coderSrc, 'className="text-[11px] text-slate-400 hover:text-white cursor-pointer py-1 px-1.5"', 'Persona Done');
+  mustContain(toolsSrc, 'className="flex items-center gap-1 hover:text-slate-200 transition-colors cursor-pointer py-1"', 'ToolsModal Copy');
+  mustContain(secretsSrc, 'className="text-[10px] text-sky-400 hover:text-sky-300 flex items-center gap-1 cursor-pointer py-1.5 px-1"', 'Refresh Live Models');
+  mustContain(secretsSrc, 'className="text-[10px] text-indigo-400 hover:text-indigo-300 underline cursor-pointer py-1.5 px-1"', 'Custom Model ID toggle (same unpadded class, fixed alongside)');
+  mustNotContain(artifactsSrc, 'className="text-xs text-slate-400 hover:text-white flex items-center gap-1 cursor-pointer"', 'no unpadded Artifacts Refresh may remain');
+  mustNotContain(coderSrc, 'className="text-[11px] text-slate-400 hover:text-white cursor-pointer"', 'no unpadded Persona Done may remain');
+  mustNotContain(toolsSrc, 'className="flex items-center gap-1 hover:text-slate-200 transition-colors cursor-pointer"', 'no unpadded ToolsModal Copy may remain');
+});
+
+// --- R3 N7: "Refresh Live Models" failure is surfaced, not silent ---------
+check('R3 N7: a failed refresh sets an error state (network + non-OK)', () => {
+  mustContain(secretsSrc, 'const [liveModelsError, setLiveModelsError] = useState<string | null>(null);', 'liveModelsError state');
+  mustContain(secretsSrc, 'setLiveModelsError(null);', 'error cleared when a fetch starts');
+  const errSets = secretsSrc.split("setLiveModelsError('Could not reach the provider — showing the saved list')").length - 1;
+  assert.strictEqual(errSets, 2, `expected 2 failure sites setting the error (catch + non-OK), got ${String(errSets)}`);
+  mustNotContain(secretsSrc, '// Keep curated preset list if fetch fails', 'no silent-failure comment may remain');
+});
+check('R3 N7: the error renders and the curated list is kept, never auto-switched', () => {
+  mustContain(secretsSrc, '{liveModelsError && (', 'error renders conditionally');
+  mustContain(secretsSrc, '<p className="text-[10px] text-rose-400">{liveModelsError}</p>', 'error text next to the button');
+  // newModel auto-switches only on a non-empty live list — the error
+  // paths never touch it.
+  const handlerStart = secretsSrc.indexOf('const handleFetchLiveModels');
+  const handlerEnd = secretsSrc.indexOf('const handleAddKey', handlerStart);
+  assert.ok(handlerStart > 0 && handlerEnd > handlerStart, 'handleFetchLiveModels must exist');
+  const handler = secretsSrc.slice(handlerStart, handlerEnd);
+  assert.ok(handler.includes('if (models.length > 0)'), 'auto-switch stays gated on a non-empty live list');
+  const errBranch = handler.slice(handler.indexOf("} else {"));
+  assert.ok(!errBranch.includes('setNewModel'), 'error branches must never auto-switch the model');
+  assert.ok(!handler.slice(handler.indexOf('} catch {')).includes('setNewModel'), 'catch branch must never auto-switch the model');
+});
+
 if (failures.length > 0) {
   console.error(`\ntest-frontend-360: ${String(failures.length)} of ${String(checks)} checks FAILED`);
   for (const f of failures) console.error(`  - ${f}`);
   process.exit(1);
 }
-console.log(`test-frontend-360: ALL ${String(checks)} checks passed (C2, H29, H30, M69, L77, L78, L79 + negative controls)`);
+console.log(`test-frontend-360: ALL ${String(checks)} checks passed (C2, H29, H30, M69, L77, L78, L79, R3 N1-N4, N6, N7 + negative controls)`);
 process.exit(0);

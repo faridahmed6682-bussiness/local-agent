@@ -1149,7 +1149,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                 <span>Output Console</span>
                 <button
                   onClick={copyOutput}
-                  className="flex items-center gap-1 hover:text-slate-200 transition-colors cursor-pointer"
+                  className="flex items-center gap-1 hover:text-slate-200 transition-colors cursor-pointer py-1"
                 >
                   {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
                   <span>{copied ? 'Copied' : 'Copy'}</span>

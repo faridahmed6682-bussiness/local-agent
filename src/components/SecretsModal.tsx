@@ -196,6 +196,10 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   const [newBaseUrl, setNewBaseUrl] = useState('https://models.inference.ai.azure.com');
   const [liveModelsByProvider, setLiveModelsByProvider] = useState<Record<string, ModelPreset[] | undefined>>({});
   const [isFetchingModels, setIsFetchingModels] = useState(false);
+  // R3 N7: a failed "Refresh Live Models" fetch must say so — the
+  // curated preset list stays, but the user must know it is the saved
+  // list, not a fresh live one.
+  const [liveModelsError, setLiveModelsError] = useState<string | null>(null);
   const [isTesting, setIsTesting] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<{ id: string; success: boolean; message: string } | null>(null);
   const [preferOnlyFreeKeys, setPreferOnlyFreeKeys] = useState(false);
@@ -350,6 +354,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
 
   const handleFetchLiveModels = async (prov: ApiProviderId = newProvider, keyForAuth?: string, baseUrlForAuth?: string) => {
     setIsFetchingModels(true);
+    setLiveModelsError(null);
     try {
       const res = await fetch('/api/secrets/models', {
         method: 'POST',
@@ -369,9 +374,15 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
             setNewModel(models[0].id);
           }
         }
+      } else {
+        // R3 N7: a non-OK response is a failed refresh too — keep the
+        // curated preset list, but say so instead of silently showing it.
+        setLiveModelsError('Could not reach the provider — showing the saved list');
       }
     } catch {
-      // Keep curated preset list if fetch fails
+      // R3 N7: keep the curated preset list if the fetch fails, but
+      // surface the failure — the list on screen is stale, not live.
+      setLiveModelsError('Could not reach the provider — showing the saved list');
     } finally {
       setIsFetchingModels(false);
     }
@@ -570,25 +581,34 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                   <span>Select Free Model for this Key:</span>
                 </label>
                 <div className="flex items-center gap-2">
+                  {/* R3 N6: py-1.5 — text-[10px] with no padding was a
+                      ~15px target; 15 + 12 = 27px. */}
                   <button
                     type="button"
                     onClick={() => void handleFetchLiveModels(newProvider)}
                     disabled={isFetchingModels}
-                    className="text-[10px] text-sky-400 hover:text-sky-300 flex items-center gap-1 cursor-pointer"
+                    className="text-[10px] text-sky-400 hover:text-sky-300 flex items-center gap-1 cursor-pointer py-1.5 px-1"
                     title="Fetch live models from provider API"
                   >
                     <RefreshCw className={`w-3 h-3 ${isFetchingModels ? 'animate-spin' : ''}`} />
                     <span>{isFetchingModels ? 'Fetching...' : 'Refresh Live Models'}</span>
                   </button>
+                  {/* R3 N6: same unpadded ~15px text control, same fix. */}
                   <button
                     type="button"
                     onClick={() => { setUseCustomModelInput(!useCustomModelInput); }}
-                    className="text-[10px] text-indigo-400 hover:text-indigo-300 underline cursor-pointer"
+                    className="text-[10px] text-indigo-400 hover:text-indigo-300 underline cursor-pointer py-1.5 px-1"
                   >
                     {useCustomModelInput ? 'Preset List' : 'Custom Model ID'}
                   </button>
                 </div>
               </div>
+
+              {/* R3 N7: the refresh failed — the select below still shows
+                  the saved (curated) list, and this line says so. */}
+              {liveModelsError && (
+                <p className="text-[10px] text-rose-400">{liveModelsError}</p>
+              )}
 
               {useCustomModelInput ? (
                 <input
@@ -801,10 +821,13 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                   >
                     <div className="flex items-center justify-between gap-3">
                       <div className="flex items-center gap-2.5 flex-1 overflow-hidden">
+                        {/* R3 N4/N5: p-1.5 (32px target, was 20px bare
+                            icon) + aria-label matching the title. */}
                         <button
                           onClick={() => { handleToggleKey(k.id); }}
-                          className="text-slate-400 hover:text-white cursor-pointer"
+                          className="p-1.5 text-slate-400 hover:text-white cursor-pointer"
                           title={k.isActive ? 'Deactivate' : 'Activate'}
+                          aria-label={k.isActive ? 'Deactivate' : 'Activate'}
                         >
                           {k.isActive ? (
                             <ToggleRight className="w-5 h-5 text-emerald-400" />
@@ -853,10 +876,13 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                           {isTesting === k.id ? <Loader2 className="w-3 h-3 animate-spin" /> : 'Test'}
                         </button>
 
+                        {/* R3 N3/N5: p-1.5 (24px target, was 22px) +
+                            aria-label matching the title. */}
                         <button
                           onClick={() => { handleDeleteKey(k.id); }}
-                          className="p-1 text-slate-500 hover:text-rose-400 rounded-lg cursor-pointer"
+                          className="p-1.5 text-slate-500 hover:text-rose-400 rounded-lg cursor-pointer"
                           title="Delete key"
+                          aria-label="Delete key"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>

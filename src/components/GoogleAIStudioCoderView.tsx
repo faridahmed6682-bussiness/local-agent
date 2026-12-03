@@ -1868,9 +1868,11 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                         <div className="absolute bottom-full mb-2 left-0 bg-[#1c1d22] border border-slate-700 rounded-2xl p-3.5 shadow-2xl z-50 w-80 max-w-[calc(100vw-32px)] space-y-3">
                           <div className="flex items-center justify-between border-b border-slate-800 pb-2">
                             <span className="text-xs font-bold text-white">System Instructions & Format</span>
+                            {/* R3 N6: py-1 — text-[11px] with no padding
+                                was a ~16.5px target; 16.5 + 8 = 24.5px. */}
                             <button
                               onClick={() => { setShowPersonaPopover(false); }}
-                              className="text-[11px] text-slate-400 hover:text-white cursor-pointer"
+                              className="text-[11px] text-slate-400 hover:text-white cursor-pointer py-1 px-1.5"
                             >
                               Done
                             </button>
@@ -2380,7 +2382,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   <button
                     type="button"
                     onClick={() => { setPreviewErrors([]); }}
-                    className="p-1 text-rose-300 hover:text-white rounded-md cursor-pointer"
+                    className="p-1.5 text-rose-300 hover:text-white rounded-md cursor-pointer"
                     title="Dismiss error"
                     aria-label="Dismiss error"
                   >

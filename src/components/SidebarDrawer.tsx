@@ -357,18 +357,22 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
                         ? 'opacity-100'
                         : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100'
                     }`}>
+                      {/* R3 N3/N5: p-1.5 (24px targets, were 22px) +
+                          aria-labels matching the titles. */}
                       <button
                         onClick={(e) => { void handleCloneSession(e, row.id); }}
                         disabled={sessionSwitchDisabled}
-                        className="p-1 text-slate-500 hover:text-indigo-400 disabled:opacity-50 rounded transition-opacity"
+                        className="p-1.5 text-slate-500 hover:text-indigo-400 disabled:opacity-50 rounded transition-opacity"
                         title={sessionSwitchDisabled ? 'End the live call to switch chats' : 'Clone / remix this project'}
+                        aria-label={sessionSwitchDisabled ? 'End the live call to switch chats' : 'Clone / remix this project'}
                       >
                         <Copy className="w-3.5 h-3.5" />
                       </button>
                       <button
                         onClick={(e) => { void handleDeleteSession(e, row.id); }}
-                        className="p-1 text-slate-500 hover:text-rose-400 rounded transition-opacity"
+                        className="p-1.5 text-slate-500 hover:text-rose-400 rounded transition-opacity"
                         title="Delete session"
+                        aria-label="Delete session"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
