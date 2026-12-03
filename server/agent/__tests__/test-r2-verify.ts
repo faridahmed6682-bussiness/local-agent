@@ -273,7 +273,13 @@ function makeOaStub(sessionId: string, script: string[]) {
       const rel = u.pathname.replace(`/projects/${sessionId}/`, '');
       const file = path.join(sessionDir, rel);
       if (fs.existsSync(file) && fs.statSync(file).isFile()) {
-        return Promise.resolve(new Response(fs.readFileSync(file), { status: 200, headers: { 'content-type': 'text/html' } }));
+        // R4 L5 (merge fix): the deployer links the icon relatively
+        // (./icon.svg), so the session copy is fetched — serve files
+        // with their real MIME type like the real static server does,
+        // or the H18 content-type check flags the icon as broken.
+        const buf = fs.readFileSync(file);
+        const ct = rel.endsWith('.svg') ? 'image/svg+xml' : rel.endsWith('.png') ? 'image/png' : rel.endsWith('.js') ? 'text/javascript' : rel.endsWith('.css') ? 'text/css' : rel.endsWith('.webmanifest') ? 'application/manifest+json' : 'text/html';
+        return Promise.resolve(new Response(buf, { status: 200, headers: { 'content-type': ct } }));
       }
       return Promise.resolve(new Response('Not found', { status: 404 }));
     }
@@ -459,7 +465,13 @@ async function driveOaLoop(sessionId: string, script: string[]): Promise<{ text:
     const rel = u.pathname.replace(new RegExp(`^/projects/${sessionId}/`), '');
     const file = path.join(sessionDir, rel);
     if (rel !== u.pathname && fs.existsSync(file) && fs.statSync(file).isFile()) {
-      return Promise.resolve(new Response(fs.readFileSync(file), { status: 200, headers: { 'content-type': 'text/html' } }));
+      // R4 L5 (merge fix): the deployer links the icon relatively
+      // (./icon.svg), so the session copy is fetched — serve files
+      // with their real MIME type like the real static server does,
+      // or the H18 content-type check flags the icon as broken.
+      const buf = fs.readFileSync(file);
+      const ct = rel.endsWith('.svg') ? 'image/svg+xml' : rel.endsWith('.png') ? 'image/png' : rel.endsWith('.js') ? 'text/javascript' : rel.endsWith('.css') ? 'text/css' : rel.endsWith('.webmanifest') ? 'application/manifest+json' : 'text/html';
+      return Promise.resolve(new Response(buf, { status: 200, headers: { 'content-type': ct } }));
     }
     return Promise.resolve(new Response('Not found', { status: 404 }));
   }) as typeof fetch;
@@ -539,7 +551,13 @@ async function driveOaLoop(sessionId: string, script: string[]): Promise<{ text:
     const rel = u.pathname.replace(new RegExp(`^/projects/${sessionId}/`), '');
     const file = path.join(sessionDir, rel);
     if (rel !== u.pathname && fs.existsSync(file) && fs.statSync(file).isFile()) {
-      return Promise.resolve(new Response(fs.readFileSync(file), { status: 200, headers: { 'content-type': 'text/html' } }));
+      // R4 L5 (merge fix): the deployer links the icon relatively
+      // (./icon.svg), so the session copy is fetched — serve files
+      // with their real MIME type like the real static server does,
+      // or the H18 content-type check flags the icon as broken.
+      const buf = fs.readFileSync(file);
+      const ct = rel.endsWith('.svg') ? 'image/svg+xml' : rel.endsWith('.png') ? 'image/png' : rel.endsWith('.js') ? 'text/javascript' : rel.endsWith('.css') ? 'text/css' : rel.endsWith('.webmanifest') ? 'application/manifest+json' : 'text/html';
+      return Promise.resolve(new Response(buf, { status: 200, headers: { 'content-type': ct } }));
     }
     return Promise.resolve(new Response('Not found', { status: 404 }));
   }) as typeof fetch;
