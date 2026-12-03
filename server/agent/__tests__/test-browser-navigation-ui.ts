@@ -90,11 +90,13 @@ check('nav buttons use the ArrowLeft / ArrowRight / RotateCw icons', () => {
 
 // --- Disabled at the history bounds ---
 check('back/forward disabled at the history bounds in every surface', () => {
-  assert.strictEqual(count(PANEL, 'disabled={navBusy || !activeTab.canGoBack}'), 2, 'full + mini back must disable on !canGoBack');
-  assert.strictEqual(count(PANEL, 'disabled={navBusy || !activeTab.canGoForward}'), 2, 'full + mini forward must disable on !canGoForward');
-  assertPresent(PANEL, 'disabled={navBusy || !activeTab?.canGoBack}', 'view-mode back must disable on !canGoBack');
-  assertPresent(PANEL, 'disabled={navBusy || !activeTab?.canGoForward}', 'view-mode forward must disable on !canGoForward');
-  assertPresent(PANEL, "disabled={navBusy}", 'reload must disable while a nav round-trip is in flight');
+  // R4 L-3: the literal predates the userInputLocked clause — the
+  // buttons ARE disabled at the bounds, with userInputLocked as well.
+  assert.strictEqual(count(PANEL, 'disabled={navBusy || userInputLocked || !activeTab.canGoBack}'), 2, 'full + mini back must disable on !canGoBack');
+  assert.strictEqual(count(PANEL, 'disabled={navBusy || userInputLocked || !activeTab.canGoForward}'), 2, 'full + mini forward must disable on !canGoForward');
+  assertPresent(PANEL, 'disabled={navBusy || userInputLocked || !activeTab?.canGoBack}', 'view-mode back must disable on !canGoBack');
+  assertPresent(PANEL, 'disabled={navBusy || userInputLocked || !activeTab?.canGoForward}', 'view-mode forward must disable on !canGoForward');
+  assert.strictEqual(count(PANEL, 'disabled={navBusy || userInputLocked}'), 3, 'full + mini + view-mode reload must disable while a nav round-trip is in flight');
 });
 
 check('LiveBrowserSession carries the history state', () => {
