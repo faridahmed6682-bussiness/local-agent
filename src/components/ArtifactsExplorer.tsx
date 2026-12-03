@@ -806,12 +806,15 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                     >
                       <FileIcon fileName={tabName} />
                       <span className="max-w-[140px] truncate">{tabName}</span>
+                      {/* R2 N5: tab close is p-1.5 (24px target) — the
+                          16px target missed and tapped the tab itself
+                          instead of closing it. */}
                       {openTabs.length > 1 && (
                         <button
                           type="button"
                           onClick={(e) => { handleCloseTab(e, tabPath); }}
                           aria-label={`Close ${tabName}`}
-                          className="p-0.5 rounded-full text-slate-500 hover:text-white hover:bg-slate-700/60 cursor-pointer"
+                          className="p-1.5 rounded-full text-slate-500 hover:text-white hover:bg-slate-700/60 cursor-pointer"
                         >
                           <X className="w-3 h-3" />
                         </button>

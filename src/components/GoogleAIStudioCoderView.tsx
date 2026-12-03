@@ -1267,17 +1267,20 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
   return (
     <div className="flex flex-col h-screen bg-[#131314] text-slate-100 font-sans overflow-hidden">
-      {/* Toast Notification */}
+      {/* Toast Notification — R2 N4: capped to the viewport +
+          centred text so the longest message (~66 chars ≈ 456px
+          uncapped) wraps inside 360px instead of clipping ~48px
+          off each side; the icon never squashes and the span wraps. */}
       <AnimatePresence>
         {checkpointToast && (
           <motion.div 
             initial={{ opacity: 0, y: -20 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -20 }}
-            className="fixed top-16 left-1/2 -translate-x-1/2 bg-[#1c1d22] border border-emerald-500/40 text-emerald-300 px-4 py-2 rounded-full text-xs font-semibold shadow-2xl z-50 flex items-center gap-2"
+            className="fixed top-16 left-1/2 -translate-x-1/2 max-w-[calc(100vw-32px)] text-center bg-[#1c1d22] border border-emerald-500/40 text-emerald-300 px-4 py-2 rounded-full text-xs font-semibold shadow-2xl z-50 flex items-center gap-2"
           >
-            <Check className="w-4 h-4 text-emerald-400" />
-            <span>{checkpointToast}</span>
+            <Check className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+            <span className="min-w-0">{checkpointToast}</span>
           </motion.div>
         )}
       </AnimatePresence>
@@ -1740,6 +1743,63 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             {/* Input Card Container matching screenshot */}
             <div className="px-4 py-3 bg-[#131314] flex-shrink-0">
               <div className="max-w-2xl xl:max-w-4xl mx-auto bg-[#1e2024] border border-slate-700/60 rounded-3xl p-3 shadow-2xl flex flex-col gap-2">
+                {/* R2 N1: coder-engine picker lives in its own row above
+                    the textarea — the input row at 360px has 304px and
+                    the model + mic/phone/send chrome already fills it
+                    (96px left + 120px right + 88px model); the ~110px
+                    engine button sat in that row and pushed Send
+                    off-screen while crushing the model label to ~44px.
+                    One tap away here, same menu. The header More menu
+                    was rejected as a home: its overflow-x-auto row
+                    would clip the dropdown panel. */}
+                <div className="flex items-center px-1.5">
+                  <div className="relative">
+                    <button
+                      onClick={() => {
+                        setShowCoderEngineDropdown(!showCoderEngineDropdown);
+                        setShowModelDropdown(false);
+                        setShowPersonaPopover(false);
+                      }}
+                      className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#27282d] hover:bg-[#2f3137] text-slate-200 text-xs font-medium border border-slate-700/80 transition-colors cursor-pointer"
+                      title="Coder engine for parallel builds — Chat runs the coders on the coding chain; Antigravity runs each part on Google's remote agent (Gemini 4 Hydrogen, token-budget guarded)"
+                      aria-label="Coder engine for parallel builds"
+                    >
+                      <span>Coder: {CODER_ENGINE_OPTIONS.find(o => o.id === coderEngine)?.label || 'Chat'}</span>
+                      <ChevronDown className="w-3.5 h-3.5 text-slate-400 flex-shrink-0" />
+                    </button>
+
+                    {showCoderEngineDropdown && (
+                      <>
+                        <button
+                          className="fixed inset-0 z-40 cursor-default"
+                          aria-label="Close coder engine menu"
+                          onClick={() => { setShowCoderEngineDropdown(false); }}
+                        />
+                        {/* R2 N1/N2: left-anchored to its button (first in
+                            its row), so the 200px panel always opens
+                            rightward from x≈34 at 360px and can never
+                            clip the left edge the way the right-anchored
+                            model panel did. */}
+                        <div className="absolute bottom-full mb-2 left-0 bg-[#1c1d22] border border-slate-700 rounded-xl p-1.5 shadow-2xl z-50 w-[200px] sm:w-[240px] max-w-[calc(100vw-32px)]">
+                          {CODER_ENGINE_OPTIONS.map((o) => (
+                            <button
+                              key={o.id}
+                              onClick={() => { handleSelectCoderEngine(o.id); }}
+                              className="w-full text-left px-3 py-2 rounded-lg text-xs hover:bg-slate-800 text-slate-200 flex items-center justify-between gap-2 cursor-pointer"
+                            >
+                              <div>
+                                <div className="font-medium text-white">{o.label}</div>
+                                <div className="text-[10px] text-slate-400">{o.desc}</div>
+                              </div>
+                              {coderEngine === o.id && <Check className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />}
+                            </button>
+                          ))}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                </div>
+
                 <textarea
                   ref={chatInputRef}
                   value={input}
@@ -1755,7 +1815,12 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   className="w-full bg-transparent resize-none focus:outline-none text-slate-100 placeholder:text-slate-500 text-sm px-1.5 py-1"
                 />
 
-                <div className="flex items-center justify-between pt-1">
+                {/* R2 N2: `relative` — the model dropdown panel anchors
+                    to this row (full card width), not to the model
+                    button, so a button added to the row can never push
+                    the panel off the left edge again (same pattern as
+                    the Persona popover, which anchors to the row). */}
+                <div className="flex items-center justify-between pt-1 relative">
                   {/* Left: ⊕ PlusCircle + System Instructions & Persona button */}
                   <div className="flex items-center gap-1.5 relative">
                     <button 
@@ -1779,7 +1844,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                           setShowModelDropdown(false);
                         }}
                         className={cn(
-                          "flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-colors cursor-pointer",
+                          "flex items-center gap-1.5 px-1.5 sm:px-2.5 py-1 rounded-full text-xs font-medium border transition-colors cursor-pointer",
                           hasActiveSystemConfig
                             ? "bg-indigo-500/20 border-indigo-500/40 text-indigo-300"
                             : "bg-[#27282d] hover:bg-[#2f3137] border-slate-700/80 text-slate-300"
@@ -1859,7 +1924,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                         type="button"
                         onClick={() => { setMultiAgent(!multiAgent); onToggleTeamPanel?.(); }}
                         className={cn(
-                          "flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-colors cursor-pointer",
+                          "flex items-center gap-1.5 px-1.5 sm:px-2.5 py-1 rounded-full text-xs font-medium border transition-colors cursor-pointer",
                           multiAgent
                             ? "bg-violet-500/20 border-violet-500/40 text-violet-300"
                             : "bg-[#27282d] hover:bg-[#2f3137] border-slate-700/80 text-slate-400"
@@ -1874,108 +1939,36 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   </div>
 
                   <div className="flex items-center gap-2">
-                    {/* Center: Multi-Model Selector dropdown */}
-                    <div className="relative">
-                      <button
-                        onClick={() => {
-                          setShowModelDropdown(!showModelDropdown);
-                          setShowPersonaPopover(false);
-                          setShowCoderEngineDropdown(false);
-                        }}
-                        className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#27282d] hover:bg-[#2f3137] text-slate-200 text-xs font-medium border border-slate-700/80 transition-colors cursor-pointer min-w-0 max-w-[112px] sm:max-w-none"
-                      >
-                        {/* R1 F5: at 360px the model button has ~112px of
-                            row budget (304px card − ~72px left group −
-                            120px mic/phone/send) — the full label
-                            ("Default (Key Model)" ≈169px) wraps/overflows
-                            it. Below sm the short label is shown, truncated
-                            as a guard; the full label returns at sm+. */}
-                        <span className="sm:hidden truncate">{MODEL_OPTIONS.find(m => m.id === effectiveModel)?.short || effectiveModel}</span>
-                        <span className="hidden sm:inline truncate">{MODEL_OPTIONS.find(m => m.id === effectiveModel)?.label || effectiveModel}</span>
-                        <ChevronDown className="w-3.5 h-3.5 text-slate-400 flex-shrink-0" />
-                      </button>
-
-                      {showModelDropdown && (
-                        <>
-                          {/* C-LOW-16: outside-click close (backdrop button,
-                              like the persona popover and the mode menu). */}
-                          <button
-                            className="fixed inset-0 z-40 cursor-default"
-                            aria-label="Close model menu"
-                            onClick={() => { setShowModelDropdown(false); }}
-                          />
-                          {/* R1 F5: right-anchored to a button whose right
-                              edge sits at ≈x=212 on a 360px screen, a 240px
-                              panel starts at x=−28 — clipped off the left
-                              viewport edge. Below sm the panel is 200px
-                              wide (right edge 212 → left edge ≈12, inside
-                              the viewport); 240px returns at sm+, capped by
-                              max-w-[calc(100vw-32px)] like the Persona
-                              popover. */}
-                          <div className="absolute bottom-full mb-2 right-0 bg-[#1c1d22] border border-slate-700 rounded-xl p-1.5 shadow-2xl z-50 w-[200px] sm:w-[240px] max-w-[calc(100vw-32px)]">
-                            {MODEL_OPTIONS.map((m) => (
-                              <button
-                                key={m.id}
-                                onClick={() => { handleSelectModel(m.id); }}
-                                className="w-full text-left px-3 py-2 rounded-lg text-xs hover:bg-slate-800 text-slate-200 flex items-center justify-between gap-2 cursor-pointer"
-                              >
-                                <div>
-                                  <div className="font-medium text-white">{m.label}</div>
-                                  <div className="text-[10px] text-slate-400">{m.desc}</div>
-                                </div>
-                                {effectiveModel === m.id && <Check className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />}
-                              </button>
-                            ))}
-                          </div>
-                        </>
-                      )}
-                    </div>
-
-                    {/* Coder engine picker (next to the model dropdown):
-                        which engine the parallel-build coders run on —
-                        plain Chat coders or the remote Antigravity agent.
-                        A coder engine, not a model: it never touches the
-                        model dropdown or its 'Default' display fallback. */}
-                    <div className="relative">
-                      <button
-                        onClick={() => {
-                          setShowCoderEngineDropdown(!showCoderEngineDropdown);
-                          setShowModelDropdown(false);
-                          setShowPersonaPopover(false);
-                        }}
-                        className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#27282d] hover:bg-[#2f3137] text-slate-200 text-xs font-medium border border-slate-700/80 transition-colors cursor-pointer"
-                        title="Coder engine for parallel builds — Chat runs the coders on the coding chain; Antigravity runs each part on Google's remote agent (Gemini 4 Hydrogen, token-budget guarded)"
-                        aria-label="Coder engine for parallel builds"
-                      >
-                        <span>Coder: {CODER_ENGINE_OPTIONS.find(o => o.id === coderEngine)?.label || 'Chat'}</span>
-                        <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
-                      </button>
-
-                      {showCoderEngineDropdown && (
-                        <>
-                          <button
-                            className="fixed inset-0 z-40 cursor-default"
-                            aria-label="Close coder engine menu"
-                            onClick={() => { setShowCoderEngineDropdown(false); }}
-                          />
-                          <div className="absolute bottom-full mb-2 right-0 bg-[#1c1d22] border border-slate-700 rounded-xl p-1.5 shadow-2xl z-50 w-[200px] sm:w-[240px] max-w-[calc(100vw-32px)]">
-                            {CODER_ENGINE_OPTIONS.map((o) => (
-                              <button
-                                key={o.id}
-                                onClick={() => { handleSelectCoderEngine(o.id); }}
-                                className="w-full text-left px-3 py-2 rounded-lg text-xs hover:bg-slate-800 text-slate-200 flex items-center justify-between gap-2 cursor-pointer"
-                              >
-                                <div>
-                                  <div className="font-medium text-white">{o.label}</div>
-                                  <div className="text-[10px] text-slate-400">{o.desc}</div>
-                                </div>
-                                {coderEngine === o.id && <Check className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />}
-                              </button>
-                            ))}
-                          </div>
-                        </>
-                      )}
-                    </div>
+                    {/* Center: Multi-Model Selector dropdown — the button
+                        only; its panel lives at the end of this row
+                        (R2 N2), anchored to the row, not the button. */}
+                    <button
+                      onClick={() => {
+                        setShowModelDropdown(!showModelDropdown);
+                        setShowPersonaPopover(false);
+                        setShowCoderEngineDropdown(false);
+                      }}
+                      className="flex items-center gap-1.5 px-1.5 sm:px-3 py-1 rounded-full bg-[#27282d] hover:bg-[#2f3137] text-slate-200 text-xs font-medium border border-slate-700/80 transition-colors cursor-pointer min-w-0 max-w-[112px] sm:max-w-none"
+                    >
+                      {/* R1 F5 (budget re-derived R2 N1): at 360px the
+                          card inner width is 304px (360 − 2×16 px-4 −
+                          2×12 p-3); the left group takes 96px
+                          (PlusCircle 32 + Persona 26 + Multi-Agent 26 +
+                          2×6 gaps, px-1.5 below sm) and mic/phone/send
+                          take 120px (96 + 3×8 gaps), leaving 88px for
+                          the model button — the longest short label
+                          ("3.8 Flash" ≈54px) needs 86px at px-1.5, so
+                          it fits; the full label ("Default (Key Model)"
+                          ≈169px) would overflow it. Below sm the short
+                          label is shown, truncated as a guard; the full
+                          label returns at sm+. In live-call mode the
+                          40px VoiceCall replaces the 32px mic and the
+                          button shrinks to 80px via min-w-0 instead of
+                          pushing Send off-screen. */}
+                      <span className="sm:hidden truncate">{MODEL_OPTIONS.find(m => m.id === effectiveModel)?.short || effectiveModel}</span>
+                      <span className="hidden sm:inline truncate">{MODEL_OPTIONS.find(m => m.id === effectiveModel)?.label || effectiveModel}</span>
+                      <ChevronDown className="w-3.5 h-3.5 text-slate-400 flex-shrink-0" />
+                    </button>
 
                     {/* Voice: live call in the main UI (R1 S05 H2) — the
                         same VoiceCall the fallback view mounts, with the
@@ -2050,6 +2043,45 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                       )}
                     </button>
                   </div>
+
+                  {/* R2 N2: model dropdown panel, anchored to the input
+                      ROW (the relative flex row above) — NOT to the
+                      model button. R1 F5 right-anchored it to the
+                      button; when the Antigravity button joined the row
+                      the button moved left and the 200px panel spanned
+                      ≈−16..184 at 360px, clipping every option label.
+                      Row-anchored with left-0 below sm, the panel spans
+                      28..228 (row left = 16 px-4 + 12 p-3) whatever sits
+                      in the row; at sm+ it returns to the right edge,
+                      which is the button's right edge there. Same
+                      absolute-position pattern as the Persona popover,
+                      which anchors to the row for the same reason. */}
+                  {showModelDropdown && (
+                    <>
+                      {/* C-LOW-16: outside-click close (backdrop button,
+                          like the persona popover and the mode menu). */}
+                      <button
+                        className="fixed inset-0 z-40 cursor-default"
+                        aria-label="Close model menu"
+                        onClick={() => { setShowModelDropdown(false); }}
+                      />
+                      <div className="absolute bottom-full mb-2 left-0 sm:left-auto sm:right-0 bg-[#1c1d22] border border-slate-700 rounded-xl p-1.5 shadow-2xl z-50 w-[200px] sm:w-[240px] max-w-[calc(100vw-32px)]">
+                        {MODEL_OPTIONS.map((m) => (
+                          <button
+                            key={m.id}
+                            onClick={() => { handleSelectModel(m.id); }}
+                            className="w-full text-left px-3 py-2 rounded-lg text-xs hover:bg-slate-800 text-slate-200 flex items-center justify-between gap-2 cursor-pointer"
+                          >
+                            <div>
+                              <div className="font-medium text-white">{m.label}</div>
+                              <div className="text-[10px] text-slate-400">{m.desc}</div>
+                            </div>
+                            {effectiveModel === m.id && <Check className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />}
+                          </button>
+                        ))}
+                      </div>
+                    </>
+                  )}
                 </div>
               </div>
             </div>
