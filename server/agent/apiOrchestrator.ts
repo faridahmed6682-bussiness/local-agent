@@ -1993,7 +1993,7 @@ const BROWSER_JOB_TOOLS = new Set(['browse_job', 'browse_task', 'browse_resume']
 const LIVE_VIEW_MAX_PER_TURN = BROWSER_TASK_LIVE_VIEW_MAX;
 const LIVE_VIEW_MAX_FRAME_BYTES = 150 * 1024;
 
-async function executeToolWithLiveEvents(
+export async function executeToolWithLiveEvents(
   callName: string,
   callArgs: unknown,
   sendEvent: SseSendEvent,
@@ -2032,13 +2032,22 @@ async function executeToolWithLiveEvents(
 
   // executeServerTool returns unknown — narrow once to a record; every
   // read below goes through the record (strField for string slots).
+  // R3 N1: view_file/fileRead return a bare string on success — the old
+  // `... : {}` dropped it, so the model saw literal '{}' and could never
+  // read file contents in any loop. Preserve it as { content } so
+  // truncateToolOutput (which JSON-stringifies the record) carries the
+  // text through to the model message.
   const rawToolResult: unknown = await executeServerTool(
     callName,
     argsObj,
     (action) => { sendEvent({ type: "action", action }); },
     execCtx
   );
-  let toolResult: Record<string, unknown> = isRecord(rawToolResult) ? rawToolResult : {};
+  let toolResult: Record<string, unknown> = isRecord(rawToolResult)
+    ? rawToolResult
+    : typeof rawToolResult === 'string'
+      ? { content: rawToolResult }
+      : {};
 
   // Parallel multi-agent build (2026-11-29): ONE main agent (this loop) is
   // the only agent the user talks to. When it calls omo_coordinate and the
@@ -2752,7 +2761,7 @@ export function toolCallMutation(toolName: string, toolResult: unknown, args: un
 // basis. Only a read whose target was mutated AFTER its first call in
 // the same batch is affected; pure duplicates (no intervening mutation)
 // still answer from the first call's result.
-const STALE_SENSITIVE_READ_TOOLS = new Set(['view_file', 'fileRead', 'grep_search']);
+const STALE_SENSITIVE_READ_TOOLS = new Set(['view_file', 'fileRead', 'grep_search', 'read_multiple_files', 'list_dir']);
 
 /** Normalize a model-supplied file path the way resolveSafePath re-roots
  * it (bare + bare `projects/<file>` → `projects/<session>/…`), so a
@@ -2771,36 +2780,58 @@ export function normalizeBatchFilePath(raw: string, sessionId: string | undefine
   }
   cleaned = cleaned.replace(/^[/\\]+/, '').replace(/\\/g, '/');
   const safe = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  // R3 N2/N3: '.' is the session dir itself once reads re-root — a
+  // workspace-wide grep / bare list_dir over '.' must normalize to the
+  // session dir (not 'projects/<session>/.'), or the overlap check in
+  // duplicateReadIsStale would never match a file under it.
+  if (cleaned === '.') return safe ? `projects/${safe}` : '.';
   if (safe) {
     const bareProjects = /^projects\/([^/]+)$/.exec(cleaned);
-    if (bareProjects) return `projects/${safe}/${bareProjects[1]}`;
+    // R3 N3: `projects/<session>` already IS this session's dir — the
+    // bare-projects rule would otherwise re-root it a second time
+    // ('projects/<session>/<session>'), so a list_dir/grep over the
+    // session dir itself would never match a mutation under it.
+    if (bareProjects) {
+      if (bareProjects[1] === safe) return cleaned;
+      return `projects/${safe}/${bareProjects[1]}`;
+    }
     if (!cleaned.includes('/')) return `projects/${safe}/${cleaned}`;
   }
   return cleaned;
 }
 
-/** The (normalized) file a read call answers from, or null for non-read
+/** The (normalized) file(s) a read call answers from, or null for non-read
  * calls / calls without a path. view_file takes AbsolutePath or
  * filePath; TargetFile/path/file are accepted for the same reason
  * mutatedFilePathForToolCall accepts every spelling. grep_search reads
  * through its SearchPath (a file or a directory; '.' when omitted —
  * the whole workspace, so any in-batch mutation stales it).
- * No session re-root here, deliberately: the executor resolves reads
- * WITHOUT a session id (resolveSafePath(targetPath)), so a bare
- * `index.html` read means ./index.html, not the session file — the
- * re-root lives on the MUTATED side only (writes pass the session id;
- * run_command changedFiles are session-dir-relative). Normalizing a
- * read with the re-root would match files the read never touched.
- * Exported for tests. */
-export function readTargetForToolCall(toolName: string, args: unknown): string | null {
+ * read_multiple_files reads its FilePaths list — the return is a list,
+ * stale if ANY listed file was mutated. list_dir reads its directory —
+ * stale if any file under it was mutated, mirroring the grep_search
+ * directory-overlap rule. R3 N2: reads now re-root into the session
+ * exactly like writes (the R2 comment here claimed the executor
+ * resolved reads WITHOUT a session id — no longer true), so the target
+ * is normalized WITH the session id, matching the mutated side
+ * recorded by recordBatchMutations. Exported for tests. */
+export function readTargetForToolCall(toolName: string, args: unknown, sessionId?: string): string | string[] | null {
   if (!isRecord(args)) return null;
   if (toolName === 'grep_search') {
-    return normalizeBatchFilePath(strField(args, 'SearchPath') || '.', undefined);
+    return normalizeBatchFilePath(strField(args, 'SearchPath') || '.', sessionId);
   }
   if (!STALE_SENSITIVE_READ_TOOLS.has(toolName)) return null;
+  if (toolName === 'read_multiple_files') {
+    const rawPaths = Array.isArray(args.FilePaths) ? args.FilePaths : (Array.isArray(args.filePaths) ? args.filePaths : []);
+    const paths = rawPaths.filter((p): p is string => typeof p === 'string');
+    if (paths.length === 0) return null;
+    return paths.map((p) => normalizeBatchFilePath(p, sessionId));
+  }
+  if (toolName === 'list_dir') {
+    return normalizeBatchFilePath(strField(args, 'DirectoryPath') || strField(args, 'dirPath') || '.', sessionId);
+  }
   for (const key of ['AbsolutePath', 'filePath', 'TargetFile', 'path', 'file']) {
     const v = strField(args, key);
-    if (v) return normalizeBatchFilePath(v, undefined);
+    if (v) return normalizeBatchFilePath(v, sessionId);
   }
   return null;
 }
@@ -2813,12 +2844,16 @@ export function readTargetForToolCall(toolName: string, args: unknown): string |
  * the duplicate is still safe to answer from cache. Overlap counts, not
  * just equality: a grep over a directory is staled by a write to any
  * file under it, and a workspace-wide grep (target '.') by any write.
- * Exported for tests. */
-export function duplicateReadIsStale(firstIndex: number, target: string | null, mutatedAt: ReadonlyMap<string, number>): boolean {
+ * R3 N3: the target may be a list (read_multiple_files) — stale if ANY
+ * listed file was mutated. Exported for tests. */
+export function duplicateReadIsStale(firstIndex: number, target: string | string[] | null, mutatedAt: ReadonlyMap<string, number>): boolean {
   if (target === null) return false;
-  for (const [mutated, mutatedIndex] of mutatedAt) {
-    if (mutatedIndex <= firstIndex) continue;
-    if (mutated === target || mutated.startsWith(`${target}/`) || target === '.') return true;
+  const targets = Array.isArray(target) ? target : [target];
+  for (const t of targets) {
+    for (const [mutated, mutatedIndex] of mutatedAt) {
+      if (mutatedIndex <= firstIndex) continue;
+      if (mutated === t || mutated.startsWith(`${t}/`) || t === '.') return true;
+    }
   }
   return false;
 }
@@ -4596,7 +4631,7 @@ The server will execute it immediately and send back the result so you can conti
         // it is a read of a file mutated after that first call (R2 N3:
         // the cached result is pre-write content, so re-execute).
         const dupeFirst = nativeDupeOf.get(tc);
-        if (dupeFirst && !duplicateReadIsStale(nativeCallIndex.get(dupeFirst) ?? 0, readTargetForToolCall(toolName, parsedArgs), nativeMutatedAt)) {
+        if (dupeFirst && !duplicateReadIsStale(nativeCallIndex.get(dupeFirst) ?? 0, readTargetForToolCall(toolName, parsedArgs, systemOptions.sessionId), nativeMutatedAt)) {
           openAiMessages.push({
             role: 'tool',
             tool_call_id: tc.id,
@@ -4692,7 +4727,7 @@ The server will execute it immediately and send back the result so you can conti
         // the first call's result instead of executing it again — unless
         // it is a read of a file mutated after that first call (R2 N3).
         const dupeFirst = textDupeOf.get(tc);
-        if (dupeFirst && !duplicateReadIsStale(textCallIndex.get(dupeFirst) ?? 0, readTargetForToolCall(tc.name, tc.args), textMutatedAt)) {
+        if (dupeFirst && !duplicateReadIsStale(textCallIndex.get(dupeFirst) ?? 0, readTargetForToolCall(tc.name, tc.args, systemOptions.sessionId), textMutatedAt)) {
           resultSummaries.push({ tool: tc.name, result: textResults.get(dupeFirst) ?? { error: 'duplicate tool call — answered from the first call' } });
           continue;
         }
@@ -4882,6 +4917,17 @@ The server will execute it immediately and send back the result so you can conti
             lastFailureForLesson = `Reviewer: ${review.findings.slice(0, 300)}`;
             repairRounds++;
             repairBriefOutstanding = true; // R1 M5: the reviewer repair brief is outstanding until a tool executes
+            // R3 M3 (reviewer-gate M40): the in-loop verify already
+            // passed, so verificationDone is true — but the reviewer
+            // just found a real defect the verify does not check (e.g.
+            // a missing footer). If the model answers the brief with
+            // text and no writes, the R1 M5 break exits to the final
+            // check, which is gated on !verificationDone and would
+            // skip — delivering the known defect unverified. Clear the
+            // flag here so the final check re-verifies the (possibly
+            // unfixed) build; a real write resets it the same way, so
+            // this only changes the no-write path.
+            verificationDone = false;
             // R1 F-10: see the verification-failure extension above
             // (R2 F-02: +2 so the repair round actually offers tools).
             if (round === maxRounds - 1) maxRounds += 2;
@@ -5437,7 +5483,7 @@ export async function runGeminiAgentLoop(
         // the first call's result instead of executing it again — unless
         // it is a read of a file mutated after that first call (R2 N3).
         const dupeFirst = geminiDupeOf.get(call);
-        if (dupeFirst && !duplicateReadIsStale(geminiCallIndex.get(dupeFirst) ?? 0, readTargetForToolCall(call.name, call.args), geminiMutatedAt)) {
+        if (dupeFirst && !duplicateReadIsStale(geminiCallIndex.get(dupeFirst) ?? 0, readTargetForToolCall(call.name, call.args, systemOptions.sessionId), geminiMutatedAt)) {
           const dupFr = new FunctionResponse();
           dupFr.name = call.name;
           dupFr.response = { output: geminiResults.get(dupeFirst) ?? JSON.stringify({ error: 'duplicate tool call — answered from the first call' }) };
@@ -5559,7 +5605,7 @@ export async function runGeminiAgentLoop(
         // the first call's result instead of executing it again — unless
         // it is a read of a file mutated after that first call (R2 N3).
         const dupeFirst = geminiTextDupeOf.get(tc);
-        if (dupeFirst && !duplicateReadIsStale(geminiTextCallIndex.get(dupeFirst) ?? 0, readTargetForToolCall(tc.name, tc.args), geminiTextMutatedAt)) {
+        if (dupeFirst && !duplicateReadIsStale(geminiTextCallIndex.get(dupeFirst) ?? 0, readTargetForToolCall(tc.name, tc.args, systemOptions.sessionId), geminiTextMutatedAt)) {
           results.push({ tool: tc.name, result: geminiTextResults.get(dupeFirst) ?? { error: 'duplicate tool call — answered from the first call' } });
           continue;
         }
@@ -5736,6 +5782,13 @@ export async function runGeminiAgentLoop(
           } else if (!review.approved) {
             repairRounds++;
             repairBriefOutstanding = true; // R1 M5: the reviewer repair brief is outstanding until a tool executes
+            // R3 M3 (reviewer-gate M40): see the OpenAI loop — a
+            // reviewer rejection after a passing verify must clear
+            // verificationDone, or the final check (gated on
+            // !verificationDone) skips and the known defect is
+            // delivered unverified when the model answers with text
+            // and no writes.
+            verificationDone = false;
             // R1 F-10: see the verification-failure extension above
             // (R2 F-02: +2 so the repair round actually offers tools).
             if (round === maxRounds - 1) maxRounds += 2;
