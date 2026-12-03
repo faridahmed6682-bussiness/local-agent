@@ -262,8 +262,8 @@ function dedupeResults(results: WebSearchResult[]): WebSearchResult[] {
 const TIME_SENSITIVE_EN_RE =
   /\b(today|now|latest|current|tonight|tomorrow|yesterday|live|update|updates|breaking|news|weather|price|prices|score|scores|result|results|stock|stocks|this week|this month)\b/i;
 const TIME_SENSITIVE_BN = new Set([
-  'আজ', 'আজকের', 'এখন', 'এখনকার', 'সর্বশেষ', 'বর্তমান', 'আগামীকাল',
-  'গতকাল', 'লাইভ', 'আপডেট', 'খবর', 'দাম', 'আবহাওয়া', 'ফলাফল', 'স্কোর',
+  'আজ', 'আজকের', 'এখন', 'এখনকার', 'সর্বশেষ', 'বর্তমান', 'আগামীকাল', 'আগামীকালের',
+  'গতকাল', 'গতকালের', 'লাইভ', 'আপডেট', 'খবর', 'দাম', 'আবহাওয়া', 'ফলাফল', 'স্কোর',
 ]);
 
 /** True when the query asks about something time-sensitive. */

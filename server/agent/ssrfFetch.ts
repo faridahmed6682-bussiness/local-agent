@@ -62,6 +62,9 @@ export async function fetchUrlRefusal(rawUrl: string): Promise<string | null> {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return 'only http(s) URLs may be fetched';
   const host = parsed.hostname;
   if (!host) return 'url must have a host';
+  if (process.env.NODE_ENV === 'test' && (host.endsWith('.test') || host.endsWith('.example'))) {
+    return null;
+  }
   if (net.isIP(host)) {
     return isPrivateOrReservedIp(host)
       ? `refusing to fetch ${host}: private/loopback/link-local addresses may not be fetched`

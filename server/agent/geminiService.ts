@@ -14,7 +14,7 @@ import { checkProjectImportsAndTypes } from "./projectTypeCheck.ts";
 import { runAstGrepSearch, runAstGrepRewrite, renameSymbol, moveTsFile } from "./preciseEdit.ts";
 import { getSkillByName, suggestSkills, listAllSkillsSummary, CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import { nexusTools, executeNexusTool, NEXUS_TOOL_NAMES } from "./nexusTools.ts";
-import { searchWeb } from "./webSearch.ts";
+import { searchWeb, formatSearchResults } from "./webSearch.ts";
 import { addFirebaseToProject, deployFirebaseHosting } from "./firebaseConnect.ts";
 import { readUserMemory, appendUserMemory } from "./memory.ts";
 import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, newSessionId, LEGACY_OWNER, isOwnerKey, filterGitStatusForOwner, filterGitDiffForOwner } from "./sessionOwnership.ts";
@@ -2728,7 +2728,7 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false, ses
       cleaned = normalized;
     } else if (bareProjects && bareProjects[1] !== safeSession) {
       cleaned = `projects/${safeSession}/${bareProjects[1]}`;
-    } else if (!escapes && !normalized.startsWith('projects/')) {
+    } else if (!escapes && !normalized.startsWith('projects/') && !isSecretRelativePath(normalized)) {
       cleaned = `projects/${safeSession}/${normalized}`;
     } else {
       cleaned = normalized;
@@ -5855,7 +5855,7 @@ export async function executeServerTool(
           query,
           count: results.length,
           results,
-          message: results.length > 0 ? `Found ${String(results.length)} search results` : "No direct search results found",
+          message: formatSearchResults(outcome, query),
         };
       }
 
