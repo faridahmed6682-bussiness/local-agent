@@ -3839,7 +3839,11 @@ service cloud.firestore {
         const form = new FormData();
         form.append('file', new Blob([new Uint8Array(audioBody)], { type: req.headers['content-type'] || 'audio/webm' }), 'voice.webm');
         form.append('model', 'whisper-large-v3-turbo');
-        form.append('language', 'bn');
+        // R2 voice N6: NO `language` param — Whisper auto-detects the
+        // spoken language. Forcing 'bn' mistranscribed English speech
+        // (the live-call instruction already expects English input);
+        // Bengali stays the default everywhere else (VoiceInput's
+        // SpeechRecognition default is still 'bn-BD').
         form.append('response_format', 'json');
         let r: Awaited<ReturnType<typeof fetch>>;
         try {

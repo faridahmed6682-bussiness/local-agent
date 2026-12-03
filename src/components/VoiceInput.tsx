@@ -173,6 +173,9 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
       try {
         const recog = new SR();
         recogRef.current = recog;
+        // R2 voice N6: 'bn-BD' is the DEFAULT only — Web Speech has no
+        // auto-detect, so English spoken here still mistranscribes; the
+        // recorder->Whisper fallback below auto-detects instead.
         recog.lang = 'bn-BD';
         recog.interimResults = false;
         recog.maxAlternatives = 1;
@@ -192,6 +195,11 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
       } catch { /* fall through to recorder */ }
     }
     // Fallback: record audio, send to Groq Whisper.
+    // R2 voice N6: the server no longer forces `language: 'bn'` on the
+    // Whisper call — it auto-detects, so English speech transcribes
+    // instead of mistranscribing as Bengali. (The SpeechRecognition
+    // path above keeps 'bn-BD' as its default: Web Speech has no
+    // auto-detect, and Bengali-first is the user's default.)
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const recorder = new MediaRecorder(stream);

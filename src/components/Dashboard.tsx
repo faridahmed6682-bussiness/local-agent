@@ -285,9 +285,14 @@ interface DashboardProps {
       chat's job poll (and Stop button) sees them. Without this the server
       invents a fresh session id and the job is invisible to the chat. */
   currentSessionId?: string | null;
+  /** R2 voice N1: while a live call runs, switching chats would split
+      the record (server keeps recording into the old chat, the UI mirror
+      lands in the new one) — the session-switch controls are disabled
+      until the call ends. App passes liveCallActive. */
+  sessionSwitchDisabled?: boolean;
 }
 
-export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectProject, onSelectSession, currentSessionId }) => {
+export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectProject, onSelectSession, currentSessionId, sessionSwitchDisabled }) => {
   const [tab, setTab] = useState<Tab>('keys');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -812,7 +817,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                     <div className="flex items-center gap-2 shrink-0">
                       <button
                         onClick={() => { onSelectProject(p.sessionId); onClose(); }}
-                        className="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1"
+                        disabled={sessionSwitchDisabled}
+                        title={sessionSwitchDisabled ? 'End the live call to switch chats' : undefined}
+                        className="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg text-xs font-semibold flex items-center gap-1"
                       >
                         <Play className="w-3 h-3" /> Open
                       </button>
@@ -942,15 +949,16 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                         if (onSelectSession) { onSelectSession(selectedJob.sessionId); } else { onSelectProject(selectedJob.sessionId); }
                         onClose();
                       }}
-                      disabled={!selectedJob.sessionId}
+                      disabled={!selectedJob.sessionId || sessionSwitchDisabled}
                       className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold flex items-center gap-1"
-                      title={selectedJob.sessionId ? 'Open this job’s chat session' : 'This job has no chat session to open'}
+                      title={sessionSwitchDisabled ? 'End the live call to switch chats' : selectedJob.sessionId ? 'Open this job’s chat session' : 'This job has no chat session to open'}
                     >
                       <MessageSquare className="w-3.5 h-3.5" /> Open chat
                     </button>
                     <button
                       onClick={() => { if (!selectedJob.sessionId) return; onSelectProject(selectedJob.sessionId); onClose(); }}
-                      disabled={!selectedJob.sessionId}
+                      disabled={!selectedJob.sessionId || sessionSwitchDisabled}
+                      title={sessionSwitchDisabled ? 'End the live call to switch chats' : undefined}
                       className="px-3 py-2 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-white rounded-xl text-xs font-semibold flex items-center gap-1"
                     >
                       <FolderOpen className="w-3.5 h-3.5" /> Open project

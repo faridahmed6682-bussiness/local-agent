@@ -13,7 +13,10 @@
 //   - transcript recorded once via saveTurn (chat history) + recordTurn
 //     (per-chat memory), with the conversationId from the WS URL
 //   - audio relay both ways (16 kHz PCM up, model audio down) + barge-in
-//   - upgrade auth: cookie or ?token= opens, missing/wrong token gets 401
+//   - upgrade auth: cookie or ?token= opens, missing/wrong token gets an
+//     accepted upgrade closed at once with 4401 (unauthenticated) —
+//     R2 voice N3: a browser WebSocket cannot see an HTTP 401, so the
+//     distinct close code is the client's retry-with-token signal
 //   - session cap: over-cap connections get a pre-close pool-full error +
 //     close 1013 (never a bare 503); the GLOBAL cap binds across pairings
 //   - lease heartbeat re-leases the held key while live, stops on close
@@ -42,6 +45,7 @@ import {
   voiceTurnId,
   VOICE_LIVE_MODELS,
   VOICE_TRANSCRIBE_LIVE_MODELS,
+  VOICE_LIVE_UNAUTHENTICATED_CLOSE_CODE,
   type LiveConnectCallbacks,
   type LiveConnectFn,
   type LiveKeyStore,
@@ -634,7 +638,11 @@ async function main(): Promise<void> {
     }
   }
 
-  // 5. Upgrade auth: no token -> 401, wrong token -> 401, cookie -> open.
+  // 5. Upgrade auth (R2 voice N3): no token / wrong token -> the upgrade
+  //    is ACCEPTED and the socket closes at once with 4401
+  //    (unauthenticated) — a browser WebSocket cannot see an HTTP 401,
+  //    so the distinct close code is the client's retry-with-token
+  //    signal. Paired cookie -> open.
   {
     const store = new FakeKeyStore(keys);
     const recorder = new FakeRecorder();
@@ -650,23 +658,19 @@ async function main(): Promise<void> {
       recorder,
     });
     try {
-      let noTokenErr = '';
-      try {
-        await connectClient(t.url, '');
-      } catch (err) {
-        noTokenErr = err instanceof Error ? err.message : String(err);
-      }
-      check('no token is rejected with 401', () => {
-        assert.strictEqual(noTokenErr, 'HTTP 401');
+      const noTokenClient = await connectClient(t.url, '');
+      await waitFor(() => noTokenClient.closeCode !== null, 5000, 'no-token socket closes');
+      check('no token is closed with 4401 (unauthenticated)', () => {
+        assert.strictEqual(noTokenClient.closeCode, 4401);
+        assert.strictEqual(noTokenClient.closeCode, VOICE_LIVE_UNAUTHENTICATED_CLOSE_CODE);
       });
-      let wrongTokenErr = '';
-      try {
-        await connectClient(t.url, '?token=wrong-token');
-      } catch (err) {
-        wrongTokenErr = err instanceof Error ? err.message : String(err);
-      }
-      check('wrong token is rejected with 401', () => {
-        assert.strictEqual(wrongTokenErr, 'HTTP 401');
+      const wrongTokenClient = await connectClient(t.url, '?token=wrong-token');
+      await waitFor(() => wrongTokenClient.closeCode !== null, 5000, 'wrong-token socket closes');
+      check('wrong token is closed with 4401 (unauthenticated)', () => {
+        assert.strictEqual(wrongTokenClient.closeCode, 4401);
+      });
+      check('rejected upgrades create no live session', () => {
+        assert.strictEqual(activeVoiceLiveCount(), 0);
       });
       const cookieClient = await connectClient(t.url, '', { Cookie: `nexus_auth=${TEST_TOKEN}` });
       check('paired cookie opens the socket', () => {

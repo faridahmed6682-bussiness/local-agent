@@ -3,10 +3,13 @@
 // Talks to the Slice-2 proxy at WS /api/voice/live (same origin, same port
 // as the site — Render Free included). The server owns the Gemini keys, the
 // model and the Live session; the client NEVER receives, stores or logs any
-// API key. Auth is the paired cookie the server sets on pairing; if this
-// browser has no cookie, the stored server-lock token is appended ONCE as
-// ?token= at connect (WS cannot set an Authorization header). The token is
-// never logged.
+// API key. Auth is the paired cookie the server sets on pairing. The
+// stored server-lock token is appended as ?token= ONLY as a retry after
+// the server closes a no-token upgrade with close code 4401
+// (unauthenticated) — a paired browser with a valid cookie never sends
+// the token at all (R2 voice N3; the R1 record implied the token rode on
+// every connect — it did, until this fix). WS cannot set an Authorization
+// header. The token is never logged.
 //
 // Message contract (mirrors server/agent/voiceLive.ts — audit A20 C3:
 // the client used to accept a DIFFERENT dialect (user_transcript /
@@ -79,6 +82,17 @@ export const LIVE_ENDED_MESSAGE = 'The live call ended. Use push-to-talk to cont
 
 export const LIVE_POOL_FULL_MESSAGE =
   'Too many live calls — close one and retry.';
+
+/** R2 voice N3: the server closes a no-auth WS upgrade with this code
+ * (see VOICE_LIVE_UNAUTHENTICATED_CLOSE_CODE in
+ * server/agent/voiceLive.ts — the two must match, pinned by
+ * test-r2-voice-fixes.ts). A browser WebSocket cannot see an HTTP
+ * status, so this code is the ONLY signal that the cookie path failed
+ * and a retry with the stored ?token= is worth trying. */
+export const LIVE_UNAUTHENTICATED_CLOSE_CODE = 4401;
+
+export const LIVE_AUTH_FAILED_MESSAGE =
+  'Live voice needs pairing — pair this browser first, then try the call again.';
 
 export type LiveCallState =
   | 'idle'
@@ -231,17 +245,19 @@ export function parseLiveServerMessage(data: unknown): LiveServerMessage | null 
   return null;
 }
 
-/** WS URL for the live proxy: same origin, ws(s) scheme. The server-lock
- * token is appended ONCE at connect when one is stored (paired cookie is
- * the primary auth). Callers must never log the returned URL. Audit A20
- * H34: the active chat's conversationId rides on the URL so the call
- * records into the open chat (the server binds it to the caller).
+/** WS URL for the live proxy: same origin, ws(s) scheme. Callers must
+ * never log the returned URL. Audit A20 H34: the active chat's
+ * conversationId rides on the URL so the call records into the open
+ * chat (the server binds it to the caller).
  * R1 voice L5: `?token=` puts the durable SERVER_AUTH_TOKEN in the
  * query string, so it can land in Render/proxy access logs outside the
  * server's control (the server itself never logs req.url on this path).
- * It stays only as the fallback for browsers where the paired cookie
- * is absent — prefer the cookie, and never put the token in any other
- * URL. */
+ * R2 voice N3: the token is appended ONLY as a retry after the server
+ * closes a no-token upgrade with close code 4401 (unauthenticated) —
+ * connectOnce() passes '' first and only passes the stored token on
+ * that code. A paired browser with a valid cookie therefore never sends
+ * `?token=`; it stays only as the fallback for browsers where the paired cookie
+ * is absent — prefer the cookie, and never put the token in any other URL. */
 export function buildLiveWsUrl(origin: string, token: string, conversationId?: string): string {
   const wsOrigin = origin.replace(/^http/, 'ws');
   const url = new URL(LIVE_WS_PATH, wsOrigin);
@@ -276,6 +292,18 @@ export class LiveCallClient {
    * the same way as poolFullMessage so start() can show the server's
    * diagnosis instead of the generic connect-failed message. */
   private lastPreReadyErrorMessage: string | null = null;
+  /** R2 voice N3: set when the server closes an upgrade with 4401 and
+   * there is no stored token to retry with (or the token was rejected
+   * too) — start() then fails fast with the pairing message instead
+   * of burning wake-retries on an auth failure that cannot succeed. */
+  private authFailedMessage: string | null = null;
+  /** R2 voice N2: the last non-final transcript per side — the
+   * in-progress turn's words. Promoted to final turns by
+   * promoteInterims() when the call ends or the socket dies
+   * unexpectedly, so the visible chat keeps the partial turn the
+   * server already saved. Cleared by any final transcript. */
+  private lastInterimUser = '';
+  private lastInterimAssistant = '';
 
   /** Take (and clear) a recorded pool-full rejection, if any. A method —
    * not a bare field read — so the check in start() sees the declared
@@ -293,6 +321,14 @@ export class LiveCallClient {
   private takeLastPreReadyErrorMessage(): string | null {
     const message = this.lastPreReadyErrorMessage;
     this.lastPreReadyErrorMessage = null;
+    return message;
+  }
+
+  /** Take (and clear) a recorded 4401 auth failure, if any — same
+   * take-and-clear pattern as takePoolFullMessage. */
+  private takeAuthFailedMessage(): string | null {
+    const message = this.authFailedMessage;
+    this.authFailedMessage = null;
     return message;
   }
   private watchdog: ReturnType<typeof setTimeout> | null = null;
@@ -339,6 +375,9 @@ export class LiveCallClient {
     // unmuted (field default false); setMuted owns the flag.
     this.poolFullMessage = null;
     this.lastPreReadyErrorMessage = null;
+    this.authFailedMessage = null;
+    this.lastInterimUser = '';
+    this.lastInterimAssistant = '';
     this.setState('connecting');
 
     // Mic first: a denied/unavailable mic fails fast, before burning a
@@ -373,6 +412,16 @@ export class LiveCallClient {
       if (poolFullMessage) {
         this.cleanupAudio();
         this.fail(poolFullMessage);
+        return false;
+      }
+      // R2 voice N3: an unauthenticated upgrade (4401, no token to
+      // retry with or the token rejected too) can never succeed by
+      // waiting — fail fast with the pairing message instead of
+      // burning the wake-retry sleeps.
+      const authFailedMessage = this.takeAuthFailedMessage();
+      if (authFailedMessage) {
+        this.cleanupAudio();
+        this.fail(authFailedMessage);
         return false;
       }
       if (attempt < this.maxAttempts) {
@@ -428,6 +477,11 @@ export class LiveCallClient {
     if (this.state === 'idle' && !this.socket) return;
     this.ended = true;
     this.sendMessage({ type: 'end' });
+    // R2 voice N2: the socket closes below, so the server's flushed
+    // final for the in-progress turn can no longer arrive — promote
+    // the interim text first, so the visible chat keeps the partial
+    // turn the server already saved.
+    this.promoteInterims();
     this.closeSocket();
     this.cleanupAudio();
     this.frameQueue = [];
@@ -454,79 +508,112 @@ export class LiveCallClient {
   }
 
   /** One connect attempt: resolves true on the server's `ready`, false on
-   * any close/error/timeout before it. The 20 s watchdog bounds the wait. */
+   * any close/error/timeout before it. The 20 s watchdog bounds the wait.
+   * R2 voice N3: the FIRST socket carries NO token — the paired cookie
+   * authenticates it. Only when the server closes that upgrade with
+   * code 4401 (unauthenticated) is the attempt retried ONCE with the
+   * stored token, inside the same watchdog budget. Any other pre-ready
+   * failure (sleeping server, pool-full, no-keys) never sees the token. */
   private connectOnce(): Promise<boolean> {
     return new Promise<boolean>((resolve) => {
-      const url = buildLiveWsUrl(this.origin, getServerToken(), this.conversationId);
-      let socket: LiveSocket;
-      try {
-        socket = this.socketFactory(url);
-      } catch {
-        resolve(false);
-        return;
-      }
-      this.socket = socket;
-      let settled = false;
-      const settle = (ok: boolean): void => {
-        if (settled) return;
-        settled = true;
-        this.clearWatchdog();
-        if (!ok) this.detachSocket(socket);
-        resolve(ok);
-      };
-      this.watchdog = setTimeout(() => { settle(false); }, this.setupTimeoutMs);
-      socket.onopen = () => {
-        // Audit A20 H34 (belt-and-braces): the conversation id rides the
-        // URL, and is also sent as the first config message — the server
-        // binds either to the caller's pairing.
-        if (this.conversationId) {
-          this.sendMessage({ type: 'config', conversationId: this.conversationId });
-        }
-        // R1 voice M1: a fresh socket (wake-retry re-connect) starts
-        // unmuted server-side — re-apply the mute the user still holds,
-        // so the server drops frames until the user unmutes.
-        if (this.muted) {
-          this.sendMessage({ type: 'mute', muted: true });
-        }
-      };
-      socket.onmessage = (ev: MessageEvent) => {
-        const raw: unknown = ev.data;
-        const msg = parseLiveServerMessage(raw);
-        if (!msg) return;
-        if (msg.type === 'ready') {
-          socket.onmessage = (liveEv: MessageEvent) => { this.onLiveMessage(liveEv); };
-          socket.onclose = () => { this.onLiveClose(); };
-          socket.onerror = () => { /* close follows; handled there */ };
-          settle(true);
+      const deadline = Date.now() + this.setupTimeoutMs;
+      const attempt = (withToken: boolean): void => {
+        const url = buildLiveWsUrl(this.origin, withToken ? getServerToken() : '', this.conversationId);
+        let socket: LiveSocket;
+        try {
+          socket = this.socketFactory(url);
+        } catch {
+          resolve(false);
           return;
         }
-        if (msg.type === 'status') {
-          // R1 voice M2: the server's pre-ready status (e.g. the 20 s
-          // failover retry notice) is surfaced like the post-ready path
-          // — the user sees "waking up" instead of a static
-          // "Connecting…" while the server retries.
-          this.callbacks.onState(this.state, msg.message);
-          return;
-        }
-        if (msg.type === 'error') {
-          // Server rejected the session before it opened. A full pool
-          // (audit A20 M78) must fail fast — remember it for start().
-          if (msg.code === 'pool-full') {
-            this.poolFullMessage = msg.message || LIVE_POOL_FULL_MESSAGE;
-          } else if (msg.message) {
-            // R1 voice H2: keep the server's specific diagnosis for
-            // start()'s final failure — no-keys / keys-unavailable /
-            // setup-timeout tell the user what is actually wrong.
-            this.lastPreReadyErrorMessage = msg.message;
+        this.socket = socket;
+        let settled = false;
+        const settle = (ok: boolean): void => {
+          if (settled) return;
+          settled = true;
+          this.clearWatchdog();
+          if (!ok) this.detachSocket(socket);
+          resolve(ok);
+        };
+        // One watchdog budget for both sub-attempts: the 4401 retry
+        // must not double the worst-case wait per outer attempt.
+        this.watchdog = setTimeout(() => { settle(false); }, Math.max(1, deadline - Date.now()));
+        socket.onopen = () => {
+          // Audit A20 H34 (belt-and-braces): the conversation id rides the
+          // URL, and is also sent as the first config message — the server
+          // binds either to the caller's pairing.
+          if (this.conversationId) {
+            this.sendMessage({ type: 'config', conversationId: this.conversationId });
           }
-          this.closeSocket();
+          // R1 voice M1: a fresh socket (wake-retry re-connect) starts
+          // unmuted server-side — re-apply the mute the user still holds,
+          // so the server drops frames until the user unmutes.
+          if (this.muted) {
+            this.sendMessage({ type: 'mute', muted: true });
+          }
+        };
+        socket.onmessage = (ev: MessageEvent) => {
+          const raw: unknown = ev.data;
+          const msg = parseLiveServerMessage(raw);
+          if (!msg) return;
+          if (msg.type === 'ready') {
+            socket.onmessage = (liveEv: MessageEvent) => { this.onLiveMessage(liveEv); };
+            socket.onclose = () => { this.onLiveClose(); };
+            socket.onerror = () => { /* close follows; handled there */ };
+            settle(true);
+            return;
+          }
+          if (msg.type === 'status') {
+            // R1 voice M2: the server's pre-ready status (e.g. the 20 s
+            // failover retry notice) is surfaced like the post-ready path
+            // — the user sees "waking up" instead of a static
+            // "Connecting…" while the server retries.
+            this.callbacks.onState(this.state, msg.message);
+            return;
+          }
+          if (msg.type === 'error') {
+            // Server rejected the session before it opened. A full pool
+            // (audit A20 M78) must fail fast — remember it for start().
+            if (msg.code === 'pool-full') {
+              this.poolFullMessage = msg.message || LIVE_POOL_FULL_MESSAGE;
+            } else if (msg.message) {
+              // R1 voice H2: keep the server's specific diagnosis for
+              // start()'s final failure — no-keys / keys-unavailable /
+              // setup-timeout tell the user what is actually wrong.
+              this.lastPreReadyErrorMessage = msg.message;
+            }
+            this.closeSocket();
+            settle(false);
+            return;
+          }
+          // Audio/transcripts before `ready` are dropped.
+        };
+        socket.onerror = () => { settle(false); };
+        socket.onclose = (ev: CloseEvent) => {
+          // R2 voice N3: 4401 means the cookie path failed — retry once
+          // WITH the stored token, and only when one is stored and this
+          // attempt did not already carry it. Any other close code is a
+          // plain failure: the token stays out of the URL.
+          if (ev.code === LIVE_UNAUTHENTICATED_CLOSE_CODE && !withToken && getServerToken()) {
+            // Clear this attempt's watchdog first: the retry runs under
+            // the same deadline, and a stale timeout would settle the
+            // outer promise false under the retry's feet.
+            this.clearWatchdog();
+            this.detachSocket(socket);
+            attempt(true);
+            return;
+          }
+          if (ev.code === LIVE_UNAUTHENTICATED_CLOSE_CODE) {
+            // No token to retry with, or the token was rejected too —
+            // start() fails fast with the pairing message instead of
+            // burning the wake-retries on an auth failure that cannot
+            // succeed.
+            this.authFailedMessage = LIVE_AUTH_FAILED_MESSAGE;
+          }
           settle(false);
-          return;
-        }
-        // Audio/transcripts before `ready` are dropped.
+        };
       };
-      socket.onerror = () => { settle(false); };
-      socket.onclose = () => { settle(false); };
+      attempt(false);
     });
   }
 
@@ -535,8 +622,17 @@ export class LiveCallClient {
     const msg = parseLiveServerMessage(raw);
     if (!msg) return;
     if (msg.type === 'transcript') {
-      if (msg.role === 'user') this.callbacks.onUserTranscript(msg.text, msg.final, msg.turnId);
-      else this.callbacks.onAssistantTranscript(msg.text, msg.final, msg.turnId);
+      // R2 voice N2: remember the last non-final text per side — it is
+      // the in-progress turn, promoted to a final turn by
+      // promoteInterims() if the call ends or the socket dies before
+      // the server's final arrives. A final clears its side.
+      if (msg.role === 'user') {
+        this.lastInterimUser = msg.final ? '' : msg.text;
+        this.callbacks.onUserTranscript(msg.text, msg.final, msg.turnId);
+      } else {
+        this.lastInterimAssistant = msg.final ? '' : msg.text;
+        this.callbacks.onAssistantTranscript(msg.text, msg.final, msg.turnId);
+      }
       return;
     }
     if (msg.type === 'audio') {
@@ -586,10 +682,33 @@ export class LiveCallClient {
 
   private onLiveClose(): void {
     if (this.ended) return;
-    // Server closed mid-call: end locally and fall back to push-to-talk.
+    // R2 voice N2: the server closed mid-call — the in-progress turn's
+    // interim text is all the client will ever see of it (the server's
+    // flushed final is dropped on the dead socket). Promote it to a
+    // final turn before failing, so the visible chat keeps the partial
+    // turn the server already saved — then end locally and fall back
+    // to push-to-talk.
+    this.promoteInterims();
     this.closeSocket();
     this.cleanupAudio();
     this.fail(LIVE_ENDED_MESSAGE);
+  }
+
+  /** R2 voice N2: promote the last interim text per side to a final
+   * turn (no turnId — the server's id for the in-progress turn is
+   * unknown client-side), then clear, so a second call can never
+   * re-promote the same words. Safe against double-append: after this
+   * runs the socket is closed (end()) or already dead (onLiveClose),
+   * so the server's flushed final for the same turn can no longer
+   * arrive; and a final that DID arrive already cleared the interim
+   * above. Empty sides are skipped, so a quiet call promotes nothing. */
+  private promoteInterims(): void {
+    const user = this.lastInterimUser.trim();
+    const assistant = this.lastInterimAssistant.trim();
+    this.lastInterimUser = '';
+    this.lastInterimAssistant = '';
+    if (user) this.callbacks.onUserTranscript(user, true);
+    if (assistant) this.callbacks.onAssistantTranscript(assistant, true);
   }
 
   private onMicFrame(pcm: Int16Array): void {
