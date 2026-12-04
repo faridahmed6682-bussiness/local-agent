@@ -873,6 +873,18 @@ const lintAppletTool: FunctionDeclaration = {
   parameters: { type: Type.OBJECT, properties: {} },
 };
 
+const runTestsTool: FunctionDeclaration = {
+  name: "run_tests",
+  description: "Runs the current session project's own `test` script from its package.json (never the site repo) and reports pass/fail with the failing output. Runs arbitrary project-authored code, including pre/post hooks (`npm run` always runs them — there is no flag to suppress them), so it is owner-only. Reports honestly when the project has no test script or no tests.",
+  parameters: { type: Type.OBJECT, properties: {} },
+};
+
+const runBuildTool: FunctionDeclaration = {
+  name: "run_build",
+  description: "Runs the current session project's own `build` script from its package.json (never the site repo) and reports success/failure with the failing output. Runs arbitrary project-authored code, including pre/post hooks (`npm run` always runs them — there is no flag to suppress them), so it is owner-only. Falls back to the project's local `vite build` when there is no build script but vite is a devDependency. Reports honestly when the project has no build script.",
+  parameters: { type: Type.OBJECT, properties: {} },
+};
+
 const restartDevServerTool: FunctionDeclaration = {
   name: "restart_dev_server",
   // REAL behaviour (2026-12-02): re-fetches the session preview over HTTP
@@ -1252,6 +1264,8 @@ export const serverTools: FunctionDeclaration[] = [
   installAppletDependenciesTool,
   compileAppletTool,
   lintAppletTool,
+  runTestsTool,
+  runBuildTool,
   restartDevServerTool,
   deleteFileTool,
   deleteDirTool,
@@ -1357,6 +1371,8 @@ export const CORE_TOOL_NAMES: Set<string> = new Set([
   'install_applet_package',
   'compile_applet',
   'lint_applet',
+  'run_tests',
+  'run_build',
   'run_command',
   'omo_coordinate',
   'debug_error_analysis',
@@ -1459,7 +1475,7 @@ export const CORE_TOOL_NAMES: Set<string> = new Set([
 ]);
 
 /** STEP 4 (P0): the declarations a loop may offer the model natively —
- * the 100 core tools. Pass the result, never raw serverTools, to any chat.
+ * the 102 core tools. Pass the result, never raw serverTools, to any chat.
  * R4 S01 F1/F2/F3: when a pairing id is supplied and it is NOT an owner
  * pairing, the owner-only tools (run_command, code_execution_sandbox,
  * cloudsql_execute_sql) are withheld from the declarations as well as
@@ -1481,7 +1497,7 @@ const CODING_DOMAIN_TOOL_NAMES = new Set([
   'write_to_file', 'replace_file_content', 'multi_replace_file_content',
   'read_multiple_files', 'compute_file_diff', 'file_grep',
   'move', 'rename_symbol', 'move_file', 'delete_file', 'delete_dir',
-  'install_applet_package', 'install_applet_dependencies', 'compile_applet', 'lint_applet',
+  'install_applet_package', 'install_applet_dependencies', 'compile_applet', 'lint_applet', 'run_tests', 'run_build',
   'run_command', 'omo_coordinate', 'debug_error_analysis', 'code_execution_sandbox',
   'restart_dev_server', 'verify_live_preview', 'plan', 'manage_task', 'detect_secrets',
   'build_page', 'build_site', 'deploy_site',
@@ -1586,7 +1602,7 @@ export function selectTurnTools(
   if (wantsSchedule) for (const t of KNOWLEDGE_JOB_TOOL_NAMES) allowed.add(t);
   if (wantsImage) for (const t of IMAGE_DOMAIN_TOOL_NAMES) allowed.add(t);
   if (/\b(file|code|edit|fix|bug|test|build|ts|tsx|html|css|js)\b|ফাইল|কোড|বাগ/i.test(p)) {
-    for (const t of ['grep_search', 'find_by_name', 'analyze_project', 'replace_file_content', 'write_to_file', 'compile_applet', 'lint_applet', 'run_command']) {
+    for (const t of ['grep_search', 'find_by_name', 'analyze_project', 'replace_file_content', 'write_to_file', 'compile_applet', 'lint_applet', 'run_tests', 'run_build', 'run_command']) {
       allowed.add(t);
     }
   }
@@ -2596,7 +2612,7 @@ export async function runOmoCoordinate(
     tscSummary = (strField(err, 'stdout') || strField(err, 'stderr') || strField(err, 'message') || 'TS errors detected').trim().slice(0, 600);
   }
 
-  const reviewerOutput = `Baseline tsc --noEmit: ${tscClean ? 'CLEAN' : 'ISSUES FOUND'} (${tscSummary}). Post-edit verification will re-run compile_applet + lint_applet before final report.`;
+  const reviewerOutput = `Baseline tsc --noEmit: ${tscClean ? 'CLEAN' : 'ISSUES FOUND'} (${tscSummary}). Post-edit verification will re-run compile_applet + lint_applet + run_build + run_tests before final report.`;
   execCtx?.onAgentStep?.({
     id: revStepId,
     kind: 'qc',
@@ -2620,7 +2636,7 @@ export async function runOmoCoordinate(
     subAgents,
     consensusStatus: 'consensus_achieved',
     coordinationPhases: phases,
-    handoffDirective: `Architect & Executor aligned on real file edits. Proceed immediately with write_to_file / replace_file_content (never paste code in chat), then verify with compile_applet + lint_applet.`,
+    handoffDirective: `Architect & Executor aligned on real file edits. Proceed immediately with write_to_file / replace_file_content (never paste code in chat), then verify with compile_applet + lint_applet + run_build + run_tests.`,
   };
 }
 
@@ -4754,6 +4770,220 @@ async function verifySandpackReactProject(
   };
 }
 
+/** run_tests / run_build (2026-12-05) — run the session project's OWN
+ * test/build script from its package.json (never the site repo) and
+ * report honestly. The two tools share one execution path, also used by
+ * verifyBuiltSite (apiOrchestrator.ts).
+ *
+ * Safety shape (mirrors compile_applet/lint_applet + install_applet_dependencies):
+ * - Zero parameters: the dir always comes from execCtx.sessionId via
+ *   ownedSessionProjectDir (ownership-checked, id-validated, confined
+ *   under projects/) — never caller-supplied, never bare
+ *   sessionProjectDir (no ownership check, `../` escape).
+ * - Owner-gated INSIDE the executor like run_command (NOT in
+ *   OWNER_ONLY_CORE_TOOLS): `npm run <script>` executes arbitrary
+ *   project-authored code, including pre/post hooks — there is no flag
+ *   to suppress them, so the owner gate is the control. The tool
+ *   descriptions say so.
+ * - argv array via execFilePromise (no shell), scrubbedChildEnv for
+ *   every child process, CI=true + NO_COLOR=1 for deterministic output,
+ *   maxBuffer 4 MB (execFile defaults to 1 MB).
+ * - Runner resolution: never a blind `npm test` — many Vite templates
+ *   ship `vitest` in watch mode, which hangs until timeout. A vitest
+ *   script without `run` runs the project's LOCAL
+ *   node_modules/.bin/vitest run (strictly under the project dir,
+ *   never the site's node_modules/.bin); jest runs the local
+ *   node_modules/.bin/jest --ci; anything else runs `npm run <script>`.
+ *   Build with no script falls back to the local `vite build` when
+ *   vite is a devDependency.
+ * - Output shaping: the tool summarises (command, exit code, duration,
+ *   pass/fail counts) and keeps the TAIL (last 40 lines / 2000 chars),
+ *   where failures live — the orchestrator truncates tool results from
+ *   the HEAD (TOOL_RESULT_MAX_CHARS), so a head-only output would hide
+ *   the failure.
+ * - exitCode -1 means the command never started (no script is NOT an
+ *   error: it returns success:true; no node_modules is a failure naming
+ *   install_applet_dependencies — the tool never auto-installs). */
+export const RUN_TESTS_TIMEOUT_MS = 120_000;
+export const RUN_BUILD_TIMEOUT_MS = 180_000;
+export const RUN_SCRIPT_TAIL_LINES = 40;
+export const RUN_SCRIPT_TAIL_CHARS = 2000;
+export const RUN_SCRIPT_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
+
+export type ProjectScriptKind = 'test' | 'build';
+
+export interface ProjectScriptResult {
+  success: boolean;
+  message: string;
+  /** Tail of the combined stdout/stderr (last 40 lines / 2000 chars). */
+  output: string;
+  /** Process exit code, or -1 when the command never started. */
+  exitCode: number;
+  durationMs: number;
+  command?: string;
+  passed?: number;
+  failed?: number;
+  noScript?: boolean;
+}
+
+/** Last N lines / chars of combined script output — the tail is where
+ * failures live. Exported for tests. */
+export function tailProjectScriptOutput(output: string): string {
+  const lines = output.split('\n');
+  const tailLines = lines.slice(-RUN_SCRIPT_TAIL_LINES).join('\n');
+  return tailLines.length > RUN_SCRIPT_TAIL_CHARS
+    ? tailLines.slice(-RUN_SCRIPT_TAIL_CHARS)
+    : tailLines;
+}
+
+/** Pass/fail counts parsed from test-runner output (vitest/jest/npm
+ * shapes: "N passed", "N failed", "Tests: N passed"). The summary line
+ * comes LAST (vitest prints "Test Files 1 passed" before "Tests 3
+ * passed"), so the last match of each kind wins. Exported for tests. */
+export function parseScriptPassFail(output: string): { passed?: number; failed?: number } {
+  const passedMatches = [...output.matchAll(/(\d+)\s+passed\b/gi)].map((m) => Number(m[1]));
+  const failedMatches = [...output.matchAll(/(\d+)\s+failed\b/gi)].map((m) => Number(m[1]));
+  return {
+    ...(passedMatches.length > 0 ? { passed: passedMatches[passedMatches.length - 1] } : {}),
+    ...(failedMatches.length > 0 ? { failed: failedMatches[failedMatches.length - 1] } : {}),
+  };
+}
+
+type ProjectScriptRunner =
+  | { command: string; argv: string[]; via: string }
+  | { noScript: true; message: string }
+  | { noRunner: true; message: string };
+
+/** Resolve how to run the project's test/build script. Exported for tests. */
+export async function resolveProjectScriptRunner(
+  kind: ProjectScriptKind,
+  pkg: Record<string, unknown>,
+  projectDir: string,
+): Promise<ProjectScriptRunner> {
+  const scripts = isRecord(pkg.scripts) ? pkg.scripts : {};
+  const script = typeof scripts[kind] === 'string' ? scripts[kind] : '';
+  const localBin = async (name: string): Promise<string | null> => {
+    const bin = path.join(projectDir, 'node_modules', '.bin', name);
+    try {
+      const st = await fs.stat(bin);
+      return st.isFile() ? bin : null;
+    } catch {
+      return null;
+    }
+  };
+  if (kind === 'test') {
+    if (!script) return { noScript: true, message: 'No test script in this session project\'s package.json — nothing to test.' };
+    if (/\bvitest\b/.test(script) && !/\bvitest\s+run\b/.test(script)) {
+      const bin = await localBin('vitest');
+      if (bin) return { command: bin, argv: ['run'], via: 'local vitest run' };
+      // L8: do NOT fall through to `npm run test` — with no local vitest,
+      // npm could resolve a globally-installed vitest and run it in watch
+      // mode (no `run` arg). Fail honestly naming the missing runner.
+      return { noRunner: true, message: 'Cannot run tests — the test script uses vitest but no local vitest binary was found in node_modules/.bin (vitest is not installed in this session project). Run install_applet_dependencies first, then re-run run_tests.' };
+    }
+    if (/\bjest\b/.test(script)) {
+      const bin = await localBin('jest');
+      if (bin) return { command: bin, argv: ['--ci'], via: 'local jest --ci' };
+      // L8: same as vitest above — a globally-installed jest reached via
+      // `npm run test` could run in watch mode; fail honestly instead.
+      return { noRunner: true, message: 'Cannot run tests — the test script uses jest but no local jest binary was found in node_modules/.bin (jest is not installed in this session project). Run install_applet_dependencies first, then re-run run_tests.' };
+    }
+    return { command: 'npm', argv: ['run', 'test', '--'], via: 'npm run test' };
+  }
+  if (script) return { command: 'npm', argv: ['run', 'build', '--'], via: 'npm run build' };
+  const devDeps = isRecord(pkg.devDependencies) ? pkg.devDependencies : {};
+  if (typeof devDeps.vite === 'string') {
+    const bin = await localBin('vite');
+    if (bin) return { command: bin, argv: ['build'], via: 'local vite build' };
+  }
+  return { noScript: true, message: 'No build script in this session project\'s package.json and vite is not a devDependency — nothing to build.' };
+}
+
+/** Run the session project's test/build script. Exported for tests and
+ * for verifyBuiltSite (apiOrchestrator.ts). Returns `{ error }` for
+ * owner / session refusals (same shape as run_command), otherwise a
+ * ProjectScriptResult. `timeoutMs` is injectable for tests only — the
+ * tool cases always use the constants above. */
+export async function runProjectScript(
+  kind: ProjectScriptKind,
+  execCtx?: ToolExecutionContext,
+  opts?: { timeoutMs?: number },
+): Promise<ProjectScriptResult | { error: string }> {
+  const startedAt = Date.now();
+  const ownerRefusal = modelToolOwnerRefusal(execCtx);
+  if (ownerRefusal) return { error: `Command refused: run_${kind === 'test' ? 'tests' : 'build'} is ${ownerRefusal}` };
+  const owned = await ownedSessionProjectDir(execCtx);
+  if ('error' in owned) return { error: owned.error };
+  const projectDir = owned.dir;
+  let pkg: Record<string, unknown>;
+  try {
+    pkg = JSON.parse(await fs.readFile(path.join(projectDir, 'package.json'), 'utf-8')) as Record<string, unknown>;
+  } catch (err: unknown) {
+    if (err instanceof Error && 'code' in err && (err as { code?: unknown }).code === 'ENOENT') {
+      return { success: true, message: `No package.json in this session project — nothing to ${kind === 'test' ? 'test' : 'build'}.`, output: '', exitCode: 0, durationMs: Date.now() - startedAt, noScript: true };
+    }
+    return { success: false, message: `Cannot run ${kind} — package.json could not be read: ${err instanceof Error ? err.message : String(err)}`, output: '', exitCode: -1, durationMs: Date.now() - startedAt };
+  }
+  const runner = await resolveProjectScriptRunner(kind, pkg, projectDir);
+  if ('noScript' in runner) {
+    return { success: true, message: runner.message, output: '', exitCode: 0, durationMs: Date.now() - startedAt, noScript: true };
+  }
+  if ('noRunner' in runner) {
+    return { success: false, message: runner.message, output: '', exitCode: -1, durationMs: Date.now() - startedAt };
+  }
+  const hasLocalNodeModules = await fs.stat(path.join(projectDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
+  if (!hasLocalNodeModules) {
+    return {
+      success: false,
+      message: `Cannot run ${kind} — this session project has no node_modules. Run install_applet_dependencies first to install the project's dependencies, then re-run run_${kind === 'test' ? 'tests' : 'build'}.`,
+      output: '',
+      exitCode: -1,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+  const timeoutMs = opts?.timeoutMs ?? (kind === 'test' ? RUN_TESTS_TIMEOUT_MS : RUN_BUILD_TIMEOUT_MS);
+  const commandLabel = `${runner.command} ${runner.argv.join(' ')}`.trim();
+  let combined = '';
+  let exitCode = 0;
+  let timedOut = false;
+  try {
+    const { stdout, stderr } = await execFilePromise(runner.command, runner.argv, {
+      cwd: projectDir,
+      timeout: timeoutMs,
+      maxBuffer: RUN_SCRIPT_MAX_BUFFER_BYTES,
+      env: { ...scrubbedChildEnv(), CI: 'true', NO_COLOR: '1' },
+    });
+    combined = `${stdout || ''}${stderr ? `\n${stderr}` : ''}`;
+  } catch (runErr: unknown) {
+    const stdout = runErr instanceof Error && 'stdout' in runErr && typeof runErr.stdout === 'string' ? runErr.stdout : '';
+    const stderr = runErr instanceof Error && 'stderr' in runErr && typeof runErr.stderr === 'string' ? runErr.stderr : '';
+    const message = runErr instanceof Error ? runErr.message : String(runErr);
+    combined = `${stdout || ''}${stderr ? `\n${stderr}` : ''}` || message;
+    const code = runErr instanceof Error && 'code' in runErr ? (runErr as { code?: unknown }).code : undefined;
+    // execFile's timeout kill arrives as code:null + signal:SIGTERM +
+    // killed:true (NOT ETIMEDOUT) — detect the kill, not the code.
+    const killed = runErr instanceof Error && 'killed' in runErr && (runErr as { killed?: unknown }).killed === true;
+    timedOut = code === 'ETIMEDOUT' || killed || /timed out/i.test(message);
+    exitCode = typeof code === 'number' ? code : 1;
+  }
+  const durationMs = Date.now() - startedAt;
+  const success = exitCode === 0 && !timedOut;
+  const counts = kind === 'test' ? parseScriptPassFail(combined) : {};
+  const countsNote = counts.passed !== undefined || counts.failed !== undefined
+    ? ` (${counts.passed !== undefined ? `${String(counts.passed)} passed` : ''}${counts.passed !== undefined && counts.failed !== undefined ? ', ' : ''}${counts.failed !== undefined ? `${String(counts.failed)} failed` : ''})`
+    : '';
+  const timeoutNote = timedOut ? ` — timed out after ${String(timeoutMs)}ms` : '';
+  return {
+    success,
+    message: `${kind === 'test' ? 'Tests' : 'Build'} ${success ? 'passed' : 'failed'} — ${commandLabel} (${runner.via}) exited ${String(exitCode)} in ${String(durationMs)}ms${countsNote}${timeoutNote}`,
+    output: tailProjectScriptOutput(combined.trim()),
+    exitCode,
+    durationMs,
+    command: commandLabel,
+    ...counts,
+  };
+}
+
 export async function executeServerTool(
   name: string,
   args: unknown,
@@ -4792,6 +5022,8 @@ export async function executeServerTool(
       'compileProject': `Compiling applet & verifying build...`,
       'lint_applet': `Linting codebase for errors...`,
       'lintProject': `Linting codebase for errors...`,
+      'run_tests': `Running project tests...`,
+      'run_build': `Running project build...`,
       'restart_dev_server': `Refreshing dev server...`,
       'restartServer': `Refreshing dev server...`,
       'delete_file': `Deleting ${strField(toolArgs, 'TargetFile') || strField(toolArgs, 'filePath') || ''}...`,
@@ -5844,6 +6076,19 @@ export async function executeServerTool(
             output: stdout || stderr || message
           };
         }
+      }
+
+      case 'run_tests': {
+        // Owner-only (see runProjectScript): runs the project's own test
+        // script, including pre/post hooks — never the site repo.
+        return await runProjectScript('test', execCtx);
+      }
+
+      case 'run_build': {
+        // Owner-only (see runProjectScript): runs the project's own build
+        // script (or local vite build), including pre/post hooks — never
+        // the site repo.
+        return await runProjectScript('build', execCtx);
       }
 
       case 'restart_dev_server': {

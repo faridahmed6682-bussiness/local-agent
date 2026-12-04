@@ -53,7 +53,7 @@ export const CODING_SKILLS_REGISTRY: SkillDefinition[] = [
    - Ensure dev server binds to host '0.0.0.0' and port 3000.
    - Replace incompatible native addons (bcrypt -> bcryptjs, node-sass -> sass) and mock external DBs if offline.
 4. Verification Loop:
-   - Run compile_applet and lint_applet together, fix any missing imports or type errors, then call restart_dev_server.`
+   - Run compile_applet and lint_applet together, fix any missing imports or type errors, then run run_build + run_tests for the project's own build/test scripts, then call restart_dev_server.`
   },
   {
     name: 'github-import-rewrite',
@@ -63,7 +63,7 @@ export const CODING_SKILLS_REGISTRY: SkillDefinition[] = [
     instructions: `# GitHub Cross-Framework Rewrite Skill
 1. Catalog core endpoints, data models, UI routes, and authentication flows from the source repo.
 2. Target Stack: Vite + React + TypeScript + Tailwind CSS + Express (server.ts) on port 3000.
-3. Reimplement core 3-5 workflows cleanly with in-memory or local persistence, verify with compile_applet + lint_applet.`
+3. Reimplement core 3-5 workflows cleanly with in-memory or local persistence, verify with compile_applet + lint_applet + run_build + run_tests.`
   },
   {
     name: 'gemini-api',
@@ -142,7 +142,7 @@ export const CODING_SKILLS_REGISTRY: SkillDefinition[] = [
     instructions: `# Cloud SQL Update Schema Skill
 1. Keep table definitions synchronized in 'src/db/schema.ts'.
 2. Export all tables and relation schemas with strict TypeScript infer types.
-3. Re-verify the app build with compile_applet and lint_applet after schema updates.`
+3. Re-verify the app build with compile_applet and lint_applet, plus run_build and run_tests for the project's own scripts, after schema updates.`
   },
   {
     name: 'figma-import',
@@ -279,7 +279,7 @@ export const CODING_SKILLS_REGISTRY: SkillDefinition[] = [
     instructions: `# Debugging & Error Analysis Skill
 1. Call 'debug_error_analysis' to collect TypeScript/build diagnostics and inspect failing files.
 2. Reproduce or verify logic inside 'code_execution_sandbox' when helpful.
-3. Apply targeted surgical fixes via 'replace_file_content', then re-verify with 'compile_applet' and 'lint_applet'.`
+3. Apply targeted surgical fixes via 'replace_file_content', then re-verify with 'compile_applet', 'lint_applet', 'run_build' and 'run_tests'.`
   },
   {
     name: 'ultraworkers-claw-harness',
@@ -348,7 +348,7 @@ export const CODING_SKILLS_REGISTRY: SkillDefinition[] = [
 1. Review BEFORE presenting: read every file the build wrote (view_file / read_multiple_files) and check:
    - Correctness: does the code do what the user asked? Every button, form, tab and link works with real state — no dead handlers, no placeholder TODOs.
    - Completeness: all requested features present; no missing imports, no undefined variables, no half-written functions.
-   - Errors: compile_applet + lint_applet pass; the live preview loads (verify_live_preview) with no console errors.
+   - Errors: compile_applet + lint_applet pass and run_build + run_tests pass; the live preview loads (verify_live_preview) with no console errors.
 2. Report findings as a short list (file:line — what is wrong — how to fix). Fix every finding, then re-verify. Never present code you have not reviewed.
 3. On a PR (github_pull_request): review the diff the same way and post the findings as a PR comment before merging.`
   },
@@ -359,8 +359,8 @@ export const CODING_SKILLS_REGISTRY: SkillDefinition[] = [
     triggers: ['test', 'tests', 'testing', 'unit test', 'run the tests', 'check it works', 'verify', 'smoke test'],
     instructions: `# Testing Skill
 1. Write tests for the logic you generate: pure functions get unit tests (run them with code_execution_sandbox); pages get a smoke test (load the preview, check the key elements exist, click the main action).
-2. Run the tests with code_execution_sandbox / compile_applet / lint_applet / verify_live_preview. Read the actual output — never claim a test passed without running it.
-3. On failure: fix, re-run, repeat (max 2 repair rounds, then report honestly). Record the failure + fix in lessons.md (save_lesson) so the same mistake is not repeated.
+2. Run the tests with run_tests / run_build (the project's own scripts) or code_execution_sandbox / compile_applet / lint_applet / verify_live_preview. Read the actual output — never claim a test passed without running it.
+3. On failure: fix, re-run, repeat (max 3 repair rounds, then report honestly). Record the failure + fix in lessons.md (save_lesson) so the same mistake is not repeated.
 4. Bug-fix flow: failing test -> github_issues (file the bug, or log it) -> fix -> re-run tests -> github_pull_request -> github_actions (CI green) -> only then present as done.`
   },
   {
@@ -7801,7 +7801,7 @@ Motion Brew (https://motion-brew.com) is a FREE library of 100 animated React co
 4. DEPS BEFORE IMPORT: read the file's import lines FIRST, then call install_applet_package with exactly the packages it needs — BEFORE writing any file that imports them. Always: motion (for motion/react), clsx, tailwind-merge. Add gsap ONLY if the file imports gsap; add three / @react-three/fiber ONLY if it imports three.js. React itself is already a project dependency. A component that lands without its dep is a broken build — the verify step will fail it, so install first.
 5. TAILWIND v4 ONLY: Motion Brew components need Tailwind CSS v4 in the session project (set it up per the tailwind-v4 skill: @tailwindcss/vite plugin + @import "tailwindcss" in src/index.css). React/TSX builds ONLY — single-file HTML builds using the Tailwind Play CDN CANNOT use these components (they are .tsx, not HTML).
 6. USE IT LIKE ANY COMPONENT: import it from ./components/<slug> (e.g. import { BlurText } from './components/blur-text.tsx') and render it with real content (the owner's real words, prices, names — never fake text). Keep the component's reduced-motion behaviour intact (it already shows content at once for reduced-motion users). 360px mobile-first, no horizontal overflow — the component's own classes already comply, do not wrap it in a fixed-width container.
-7. VERIFY: after writing, the normal verify pipeline runs (tsc + vite build + verify_live_preview) — fix any missing-dep or import error it reports, max 2 repair rounds, before finishing.`
+7. VERIFY: after writing, the normal verify pipeline runs (tsc + vite build + verify_live_preview) — fix any missing-dep or import error it reports, max 3 repair rounds, before finishing.`
   },
   // --- Matt Pocock engineering skills (github.com/mattpocock/skills) ---
   {

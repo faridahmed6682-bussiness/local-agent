@@ -1,5 +1,5 @@
 // Token-optimization proof test — verifies all 5 tool-calling token optimizations:
-//  1. Domain-scoped selectTurnTools while preserving CORE_TOOL_NAMES === 100
+//  1. Domain-scoped selectTurnTools while preserving CORE_TOOL_NAMES === 102
 //  2. Capped tool outputs (view_file default 160-line cap, grep_search cap, read_multiple_files budget split)
 //  3. Parallel safe read-only batch execution + cross-round read/skill caching with mutation invalidation
 //  4. Condensing bulky older assistant/model replies in rolling window
@@ -53,10 +53,10 @@ async function check(name: string, fn: () => Promise<void> | void): Promise<void
   }
 }
 
-await check('1. selectTurnTools narrows tool sets per mode/intent while keeping filterCoreTools at 100', () => {
+await check('1. selectTurnTools narrows tool sets per mode/intent while keeping filterCoreTools at 102', () => {
   const allCore = filterCoreTools(serverTools, null);
-  assert.strictEqual(CORE_TOOL_NAMES.size, 100);
-  assert.strictEqual(allCore.length, 100);
+  assert.strictEqual(CORE_TOOL_NAMES.size, 102);
+  assert.strictEqual(allCore.length, 102);
 
   const browserTools = selectTurnTools(serverTools, { mode: 'general', prompt: 'open page', browserWork: true });
   assert.ok(browserTools.length > 10 && browserTools.length <= 28, `browserWork should be compact, got ${String(browserTools.length)}`);

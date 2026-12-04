@@ -428,7 +428,12 @@ async function driveOaLoop(sessionId: string, script: string[]): Promise<{ text:
   });
 }
 // When the repair budget IS spent, the turn reports honestly: the note
-// states the TRUE repair count (the old text always claimed all 2 ran).
+// states the TRUE repair count (the old text always claimed all ran).
+// With MAX_REPAIR_ROUNDS = 3 the 3rd dispatch is gated by the escalation
+// give-up: two repairs dispatch (one from the final-round hook, one from
+// the text hook), the 3rd consecutive failure is verified once more, the
+// gate blocks the repair, and the final check names the give-up —
+// 5 rounds total, with the true count in the note.
 {
   const sessionId = 'r2-f02-oa-spent';
   await fs.promises.mkdir(path.join(tmpDir, 'projects', sessionId), { recursive: true });
@@ -441,7 +446,8 @@ async function driveOaLoop(sessionId: string, script: string[]): Promise<{ text:
   ]);
   await check('F-02 (OA): spent budget reports the true repair count', () => {
     assert.equal(modelRounds, 5, `expected 5 rounds (write, write, text, write, text), got ${String(modelRounds)}`);
-    assert.ok(text.includes('after 2 of 2 repair rounds'), `note must state the true count: ${text.slice(0, 400)}`);
+    assert.ok(text.includes('after 2 of 3 repair rounds'), `note must state the true count: ${text.slice(0, 400)}`);
+    assert.ok(text.includes('gave up after 3 verify failures'), `give-up must be named: ${text.slice(0, 400)}`);
     assert.ok(!text.includes('after 2 repair rounds'), 'old always-max wording must be gone');
     const written = fs.readFileSync(path.join(tmpDir, 'projects', sessionId, 'index.html'), 'utf-8');
     assert.ok(written.includes('<h1>Broken</h1>'), 'the page is still broken, honestly reported');

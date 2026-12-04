@@ -3,7 +3,7 @@
 // external .js fails single-page verification; F-03 explain-gate work
 // objects (build it / update the design / change the colour of my site);
 // F-04 backend mentions no longer veto a front-end signal; F-05 the
-// round cap is 16 base + up to 4 repair rounds; F-06 silent Gemini
+// round cap is 16 base + up to 6 repair rounds; F-06 silent Gemini
 // rounds are estimated, not dropped; F-07 dirContainsSecret fails closed
 // on unreadable dirs; F-08 assets past the cap are HEAD-checked and
 // non-JS bytes are measured, not trusted from content-length; F-09 a
@@ -182,10 +182,10 @@ await check('S06 R3-F02: real frontend prompts still match (incl. Bengali)', () 
 });
 
 // --- F-05: round-cap wording -------------------------------------------------
-await check('F-05: cap wording is 16 base + up to 4 repair rounds (20 total)', () => {
+await check('F-05: cap wording is 16 base + up to 6 repair rounds (22 total)', () => {
   const src = orchestratorSrcReal;
-  assert.ok(src.includes('up to 4 repair rounds'), 'comment must state the +4 repair extension');
-  assert.ok(src.includes('20 total'), 'comment must state the 20-round total');
+  assert.ok(src.includes('up to 6 repair rounds'), 'comment must state the +6 repair extension');
+  assert.ok(src.includes('22 total'), 'comment must state the 22-round total');
   assert.ok(!src.includes('capped at 16 — a'), 'old "capped at 16" wording must be gone');
 });
 

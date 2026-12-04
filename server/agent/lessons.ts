@@ -43,7 +43,7 @@ const DEFAULT_LESSONS = `# Lessons — mistakes this agent has made and fixed (p
 
 ## 2026-11-27 — Never present a broken build as done
 - Error: the agent finished a build and said "done" while the live preview was still failing (blank page / JS error).
-- Fix: after writing files, always run verify_live_preview (HTTP 200, HTML structure, inline-JS syntax, asset links). On failure, feed the error back and repair (max 2 rounds). If still failing, say so honestly in the final message — never claim success.
+- Fix: after writing files, always run verify_live_preview (HTTP 200, HTML structure, inline-JS syntax, asset links). On failure, feed the error back and repair (max 3 rounds). If still failing, say so honestly in the final message — never claim success.
 
 ## 2026-11-27 — Model IDs must be verified live, never assumed
 - Error: the chain used hardcoded free-model IDs (qwen3-coder-480b:free, deepseek-r1:free, llama-3.3-70b:free) that OpenRouter no longer serves free — calls failed with 404/model-not-found.

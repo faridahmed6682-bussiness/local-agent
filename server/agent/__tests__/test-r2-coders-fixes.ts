@@ -271,14 +271,14 @@ await check('N4: finalCheckGiveUpDecision fires only at 2 prior failures', () =>
 });
 
 // N4 (loop): verify fails on every check (no preview server in the
-// sandbox), so the turn burns both repair rounds and the post-loop
-// final check observes the 3rd consecutive failure — the give-up must
-// be named in the delivered text, and no 3rd repair round may be
-// dispatched (exactly 6 model rounds). The script alternates write /
-// text rounds because the verify hook runs on TEXT rounds only (tool
-// branches `continue` past it): each text round triggers one verify,
-// each write round is the model's repair attempt answering the
-// outstanding repair brief.
+// sandbox), so the turn burns two repair rounds and the 3rd consecutive
+// failure hits the escalation gate (no 3rd repair — the 3rd dispatch
+// needs verifyFailures <= 2); the post-loop final check observes the
+// give-up, which must be named in the delivered text (exactly 6 model
+// rounds). The script alternates write / text rounds because the verify
+// hook runs on TEXT rounds only (tool branches `continue` past it): each
+// text round triggers one verify, each write round is the model's repair
+// attempt answering the outstanding repair brief.
 await check('N4: third consecutive verify failure gives up honestly, no third repair', async () => {
   const sessionId = 'r2-n4';
   fs.mkdirSync(path.join(tmpDir, 'projects', sessionId), { recursive: true });
@@ -291,7 +291,7 @@ await check('N4: third consecutive verify failure gives up honestly, no third re
     [{ functionCall: { name: 'write_to_file', args: { TargetFile: target, CodeContent: VALID_PAGE, Overwrite: true } } }],
     [{ text: 'Done.' }],
   ]);
-  assert.ok(text.includes('still failing after 2 of 2 repair rounds'), `final note must state the true repair count, got: ${text.slice(0, 600)}`);
+  assert.ok(text.includes('still failing after 2 of 3 repair rounds'), `final note must state the true repair count, got: ${text.slice(0, 600)}`);
   assert.ok(text.includes('gave up after 3 verify failures'), `give-up must be named in the delivered text, got: ${text.slice(0, 600)}`);
   assert.ok(text.includes('no further repair rounds'), `give-up note must say no further repair follows, got: ${text.slice(0, 600)}`);
   assert.strictEqual(chatRounds, 6, `no 3rd repair round may be dispatched, got ${String(chatRounds)} model rounds`);

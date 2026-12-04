@@ -632,7 +632,7 @@ await check('M24: budget-exhausted Gemini resume runs zero rounds', async () => 
 
 // ---------------------------------------------------------------- Lows
 await check('L25 helper: the verification-failure note is detectable in reply text', () => {
-  const note = '[⚠️ Note: live preview verification still failing after 2 of 2 repair rounds — broken]';
+  const note = '[⚠️ Note: live preview verification still failing after 2 of 3 repair rounds — broken]';
   assert.ok(note.includes('verification still failing after'), 'note marker missing');
 });
 await check('L26: model last turn is kept in history, never sent back as the user prompt', () => {

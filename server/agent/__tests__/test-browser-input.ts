@@ -30,7 +30,7 @@
 //   Static — BROWSER_DRIVE_TOOLS includes the three tools; server.ts has
 //     the /find, /find-clear, /text, /upload, /downloads routes; the
 //     panel has the find bar, shortcuts, upload picker, downloads list;
-//     the matrix names the three tools and says 100 core tools.
+//     the matrix names the three tools and says 102 core tools.
 
 import assert from 'node:assert';
 import { readFileSync } from 'node:fs';
@@ -376,7 +376,7 @@ await check('CORE_TOOL_NAMES: contains the three input tools; size is 100', () =
   // R1 merge: the precise-edit tools were re-registered (R1 H4), so the
   // live core count is 100 again — the 96-pin was the free-models
   // merge's count before the re-registration.
-  assert.strictEqual(CORE_TOOL_NAMES.size, 100, `CORE_TOOL_NAMES must be 100, got ${String(CORE_TOOL_NAMES.size)}`);
+  assert.strictEqual(CORE_TOOL_NAMES.size, 102, `CORE_TOOL_NAMES must be 102, got ${String(CORE_TOOL_NAMES.size)}`);
 });
 
 // ---------------------------------------------------------------------------
@@ -539,12 +539,12 @@ await check('LiveBrowserPanel: Phase 3 toolbar fits 360px (code + test proof)', 
   }
 });
 
-await check('matrix: names the three input tools and says 100 core tools', () => {
+await check('matrix: names the three input tools and says 102 core tools', () => {
   const instruction = getNexusSystemInstruction('general');
   for (const name of ['browser_hover', 'browser_find', 'browser_copy_text']) {
     assert.ok(instruction.includes(`\`${name}\``), `the matrix must name ${name}`);
   }
-  assert.ok(instruction.includes('100 core tools'), 'the matrix must say 100 core tools');
+  assert.ok(instruction.includes('102 core tools'), 'the matrix must say 102 core tools');
 });
 
 // ---------------------------------------------------------------------------

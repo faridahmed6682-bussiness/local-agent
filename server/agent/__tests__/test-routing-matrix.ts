@@ -22,14 +22,14 @@
 //
 // Cases:
 //   A. The instruction carries the routing matrix section, with the
-//      reconciled wordings (max 2 repair rounds, no dev-server process,
+//      reconciled wordings (max 3 repair rounds, no dev-server process,
 //      local SQLite, Google Workspace "not configured", browse_resume
 //      harvests the solved tab's cookies (Phase 4 — the old "carries
 //      no cookies" caveat is gone by design), delete_dir guarded) — and
 //      NOT the user's original "max 3 repair cycles" wording.
 //   B. Every skill/tool name referenced inside the matrix section resolves:
 //      skills in CODING_SKILLS_REGISTRY, tools in CORE_TOOL_NAMES.
-//      CORE_TOOL_NAMES is exactly 100 (the matrix text says 100 — the two
+//      CORE_TOOL_NAMES is exactly 102 (the matrix text says 100 — the two
 //      must move together).
 //   C. restart_dev_server is real: stubbed fetch 200 -> success with
 //      httpStatus + bytes; stubbed fetch failure -> success:false (never
@@ -96,8 +96,8 @@ await check('matrix section headers exist', () => {
   }
 });
 
-await check('repair budget is max 2 rounds, not 3', () => {
-  assert.ok(matrix.includes('max 2 repair rounds'), 'matrix must say max 2 repair rounds');
+await check('repair budget is max 3 rounds, not 2', () => {
+  assert.ok(matrix.includes('max 3 repair rounds'), 'matrix must say max 3 repair rounds');
   assert.ok(!matrix.includes('max 3 repair cycles'), 'matrix must NOT carry the unreconciled "max 3 repair cycles" wording');
   assert.ok(!instruction.includes('max 3 repair cycles'), 'whole instruction must not contain "max 3 repair cycles"');
 });
@@ -121,9 +121,9 @@ await check('honest caveats present', () => {
 });
 
 // --- B. Every referenced name resolves. ----------------------------------
-await check('CORE_TOOL_NAMES is exactly 100', () => {
-  assert.strictEqual(CORE_TOOL_NAMES.size, 100, `CORE_TOOL_NAMES must be 100, got ${String(CORE_TOOL_NAMES.size)}`);
-  assert.ok(matrix.includes('100 core tools'), 'matrix text must say 100 core tools');
+await check('CORE_TOOL_NAMES is exactly 102', () => {
+  assert.strictEqual(CORE_TOOL_NAMES.size, 102, `CORE_TOOL_NAMES must be 102, got ${String(CORE_TOOL_NAMES.size)}`);
+  assert.ok(matrix.includes('102 core tools'), 'matrix text must say 102 core tools');
 });
 
 await check('every skill/tool name in the matrix resolves', () => {
