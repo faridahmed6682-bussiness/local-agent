@@ -316,7 +316,6 @@ export interface KeyStateEntry {
  * prefix. The full fingerprint stays the lookup key and is never logged. */
 export interface KeyStateView extends KeyStateEntry {
   fingerprintPrefix: string;
-  limitLabel?: string;
 }
 
 const PRUNE_AFTER_MS = 30 * 24 * 3600 * 1000;
@@ -359,12 +358,10 @@ function toView(entry: KeyStateEntry, now = Date.now()): KeyStateView {
   const status = effectiveStatus(entry, now);
   // An expired park carries no live error — don't show a stale label.
   const expired = status === 'live' && (entry.status === 'cooldown' || entry.status === 'limited');
-  const effectiveLimitKind = expired ? null : entry.limitKind;
   return {
     ...entry,
     status,
-    limitKind: effectiveLimitKind,
-    limitLabel: effectiveLimitKind ? limitLabel(effectiveLimitKind) : undefined,
+    limitKind: expired ? null : entry.limitKind,
     lastError: expired ? null : entry.lastError,
     fingerprintPrefix: fingerprintPrefix(entry.fingerprint),
   };

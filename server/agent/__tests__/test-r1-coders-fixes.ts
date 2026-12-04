@@ -182,8 +182,8 @@ await check('L3: OMO_PLANNER_SYSTEM names no tool and keeps the three sections',
 // executed by geminiService.executeServerTool via preciseEdit.ts. OCR
 // delegation stays removed (openCodeReview.ts deleted): that half is the
 // prompt/skill correction, and the skill below still says NOT AVAILABLE.
-await check('H4: the four precise-edit tools are declared + registered (102 core tools)', () => {
-  assert.strictEqual(CORE_TOOL_NAMES.size, 102, `CORE_TOOL_NAMES must be 102, got ${String(CORE_TOOL_NAMES.size)}`);
+await check('H4: the four precise-edit tools are declared + registered (100 core tools)', () => {
+  assert.strictEqual(CORE_TOOL_NAMES.size, 100, `CORE_TOOL_NAMES must be 100, got ${String(CORE_TOOL_NAMES.size)}`);
   for (const name of ['ast_grep_search', 'ast_grep_rewrite', 'rename_symbol', 'move_file']) {
     assert.ok(CORE_TOOL_NAMES.has(name), `CORE_TOOL_NAMES must include ${name}`);
     const decl = serverTools.find((t) => t.name === name);
@@ -191,7 +191,7 @@ await check('H4: the four precise-edit tools are declared + registered (102 core
     assert.ok(decl.parameters && typeof decl.parameters === 'object', `${name} must declare parameters`);
   }
   const prompt = getNexusSystemInstruction('general');
-  assert.ok(prompt.includes('102 core tools'), 'prompt header still says 102 core tools');
+  assert.ok(prompt.includes('100 core tools'), 'prompt header still says 100 core tools');
   for (const name of ['ast_grep_search', 'ast_grep_rewrite', 'rename_symbol', 'move_file']) {
     assert.ok(prompt.includes(name), `system prompt names the (now real) ${name}`);
   }

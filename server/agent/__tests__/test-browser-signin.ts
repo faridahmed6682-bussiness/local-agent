@@ -226,7 +226,7 @@ await check('clearSiteCookies: returns cleared + no mirror failure (no secondary
 // ---------------------------------------------------------------------------
 // Tool definition + CORE_TOOL_NAMES (no new tools in Phase 4; 100 after Phase 6 + precise-edit tools)
 // ---------------------------------------------------------------------------
-await check('browse_resume: gains an optional sessionId param; CORE is 102', () => {
+await check('browse_resume: gains an optional sessionId param; CORE is 100 (Phase 6 added three tools after Phase 4; four precise-edit tools later)', () => {
   const tool = nexusTools.find((t) => t.name === 'browse_resume');
   assert.ok(tool, 'nexusTools must define browse_resume');
   const props = tool.parameters?.properties as Record<string, unknown> | undefined;
@@ -235,7 +235,7 @@ await check('browse_resume: gains an optional sessionId param; CORE is 102', () 
   assert.ok(Array.isArray(tool.parameters?.required) && tool.parameters.required.includes('jobId'), 'jobId must stay required');
   assert.ok(!tool.parameters.required.includes('sessionId'), 'sessionId must stay optional');
   assert.ok(typeof tool.description === 'string' && /harvest/i.test(tool.description), 'the description must say it harvests the tab\'s cookies');
-  assert.strictEqual(CORE_TOOL_NAMES.size, 102, `CORE_TOOL_NAMES must be 102, got ${String(CORE_TOOL_NAMES.size)}`);
+  assert.strictEqual(CORE_TOOL_NAMES.size, 100, `CORE_TOOL_NAMES must be 100, got ${String(CORE_TOOL_NAMES.size)}`);
 });
 
 // ---------------------------------------------------------------------------
@@ -358,7 +358,7 @@ await check('matrix + pause message: resume harvests the solved tab\'s cookies',
   const instruction = getNexusSystemInstruction('general');
   assert.ok(instruction.includes('harvests that tab\'s cookies so the job resumes signed in'), 'the matrix must say resume harvests the tab\'s cookies');
   assert.ok(!instruction.includes('does not carry cookies over'), 'the matrix must no longer say resume carries nothing over');
-  assert.ok(instruction.includes('102 core tools'), 'the matrix must say 102 core tools');
+  assert.ok(instruction.includes('100 core tools'), 'the matrix must still say 100 core tools');
   const tools = readFileSync(path.join(repoRoot, 'server', 'agent', 'nexusTools.ts'), 'utf8');
   assert.ok(tools.includes('harvests that tab\'s cookies, so the job resumes signed in'), 'the browse_job pause message must tell the agent resume harvests the tab');
 });

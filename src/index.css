@@ -1,42 +1,20 @@
 @import "tailwindcss";
 
-@theme {
-  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+/* Header "More" menu on phones: show the icon buttons' labels inside
+   the vertical menu (they hide their labels below `sm`). Scoped to the
+   label spans only (R1 S05 L5) — the old `.header-more-menu .hidden`
+   rule also un-hid every conditionally-hidden descendant, including
+   elements inside the header modals, with the wrong display type. */
+@media (max-width: 639px) {
+  .header-more-menu button > span.hidden { display: inline; }
+  .header-more-menu span > span.hidden { display: inline; }
+  .header-more-menu .sm\:hidden { display: none; }
 }
 
-@layer base {
-  html,
-  body,
-  #root {
-    height: 100%;
-    background-color: #090d16;
-    color: #e2e8f0;
-    font-family: var(--font-sans);
-    -webkit-font-smoothing: antialiased;
-  }
-
-  :focus-visible {
-    outline: 2px solid #818cf8;
-    outline-offset: 2px;
-  }
-}
-
-/* Subtle studio scrollbars */
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.22);
-  border-radius: 9999px;
-}
-
-::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.38);
+/* R1 S05 M5 — visible keyboard-focus indicator, shell-wide. The
+   `!important` is deliberate: several controls use `focus:outline-none`
+   with no replacement ring, and the indicator must win over those. */
+:focus-visible {
+  outline: 2px solid #818cf8 !important;
+  outline-offset: 2px;
 }

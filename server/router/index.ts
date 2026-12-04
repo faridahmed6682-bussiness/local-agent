@@ -1,436 +1,778 @@
-import crypto from 'node:crypto';
-import type { Express, NextFunction, Request, Response as ExpressResponse } from 'express';
-import { getRouterApiKey, listRouterKeys, routerKeyCounts, routerKeyStatus, type RouterKey, type RouterProvider } from './keys.ts';
-import { timingSafeTokenEqual } from '../auth.ts';
-import { keyFingerprint, leaseKey, recordKeyFailure, recordKeySuccess, releaseKey, reserveDailyUse, refundDailyUse } from '../agent/keyState.ts';
-import { catalogStatus, getChainForTask, recordModelFailure, recordModelSuccess } from '../agent/modelChain.ts';
+// Embedded router — in-process OpenAI-compatible router.
+//
+// The agent's LLM calls go through here by default (no external FreeLLMAPI
+// service needed). It speaks the same /v1/chat/completions interface, so the
+// agent's streaming loop needs no changes — it just points at the internal
+// endpoint. An external FreeLLMAPI (FREE_LLM_API_URL) remains an optional
+// override; day-to-day work uses this router.
+//
+// Routing: quality-ordered chain (modelChain) across Gemini / Groq /
+// OpenRouter. On 429 / 5xx / timeout -> next model in the chain (same task,
+// same quality tier if possible), with per-key rotation inside each provider.
+// Limits are OBSERVED (429s + Retry-After), never assumed.
+//
+// Usage is tracked per model (requests + tokens when the provider reports
+// them) and per serving key (requests + last use, keyed by the key's 12-char
+// fingerprint prefix — never a key value or a full fingerprint) for the
+// dashboard Usage tab. Streaming responses report requests only — token
+// counts for streams are not visible without reading the stream.
+import fs from 'fs/promises';
+import path from 'path';
+import crypto from 'crypto';
+import type { Express, Request, Response as ExpressResponse } from 'express';
+import {
+  getChainForTask,
+  recordModelFailure,
+  recordModelSuccess,
+  noteModelAttempt,
+  modelChainStatus,
+  listCatalogIds,
+  catalogStatus,
+  resolveUncataloguedModelKey,
+  parseRetryAfter,
+  isModelExcluded,
+  isModelLive,
+  isNonGenerativeModel,
+  type TaskKind,
+} from '../agent/modelChain.ts';
+import { classifyTask } from '../agent/llmClient.ts';
+import { listRouterKeys, recordRouterKeyFailure, recordRouterKeySuccess, routerKeyStatus, getRouterApiKey, hasAnyRouterKey, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE, type RouterProvider } from './keys.ts';
+import { keyFingerprint, fingerprintPrefix, reserveDailyUse, refundDailyUse } from '../agent/keyState.ts';
+import { scrubKeyMaterial } from '../agent/keyScrub.ts';
+import { callProvider, type RouterChatRequest } from './providers.ts';
 
-export interface SseUsage {
-  prompt_tokens: number;
-  completion_tokens: number;
-  total_tokens: number;
-  cached_tokens?: number;
+const DATA_DIR = path.resolve(process.cwd(), 'data');
+const USAGE_FILE = path.join(DATA_DIR, 'router-usage.json');
+
+// ---------------------------------------------------------------------------
+// Model -> provider
+// ---------------------------------------------------------------------------
+export function providerOfModel(model: string): RouterProvider {
+  const m = model.toLowerCase();
+  if (m.endsWith(':free')) return 'openrouter';
+  if (m.startsWith('openrouter/')) return 'openrouter';
+  if (m.startsWith('openai/gpt-oss') || m.startsWith('qwen/qwen3.8')) return 'groq';
+  if (/^(google\/)?gemini/.test(m) || /^gemma/.test(m) || m.startsWith('google/gemma')) return 'gemini';
+  if (m.startsWith('nvidia/') || m.startsWith('particle-ai/') || m.startsWith('inclusionai/') || m.startsWith('baidu/') || m.startsWith('liquid/') || m.startsWith('recursive/')) return 'openrouter';
+  if (m.startsWith('groq/')) return 'groq';
+  return 'gemini'; // bare ids are Gemini models by default
 }
 
-export interface RouterChatRequest {
-  model?: string;
-  messages: Array<{ role: string; content: unknown }>;
-  max_tokens?: number;
-  temperature?: number;
-  reasoning_effort?: string;
-  stream?: boolean;
-  tools?: unknown[];
-  pinKeyId?: string;
-  pinKeyFingerprint?: string;
-  leaseHolder?: string;
-  ownerKey?: string | null;
-}
+/** Cold-boot fallback list (M4 R1, F6 R2): appended when the chain holds
+ * at most the single explicit model because the catalog is empty. Gemini
+ * first (deepest free pool), then one live cross-provider id per other
+ * keyed provider — a Groq-only or OpenRouter-only setup gets depth too,
+ * instead of resting on a single model. Every id here is verified live:
+ * gpt-oss-20b is a configured Groq free model, gemma-4-31b-it:free is
+ * live + $0 on OpenRouter (checked 2026-12-03). */
+export const ROUTER_COLD_BOOT_MODELS: readonly string[] = [
+  'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'openai/gpt-oss-20b',
+  'google/gemma-4-31b-it:free',
+];
 
-interface ModelUsageStat {
-  model: string;
-  requests: number;
-  promptTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-  estimated: boolean;
-}
-
-interface KeyUsageStat {
-  keyPrefix: string;
-  requests: number;
-  promptTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-}
-
-const modelUsageMap = new Map<string, ModelUsageStat>();
-const keyUsageMap = new Map<string, KeyUsageStat>();
-let testKnownModels: string[] | null = null;
-
-export function setRouterKnownModelsForTests(models: string[] | null): void {
-  testKnownModels = models;
-}
-
-export function recordRouterUsageForTests(
+/** F5 (R2): does the explicitly requested model go to the head of the
+ * chain? Same gates as before (not excluded / not non-generative /
+ * provider keyed / not already in the chain) PLUS liveness — but only
+ * when the catalog is known. When the catalog is empty (cold boot) the
+ * model is assumed live: `isModelLive` is false for every id on an empty
+ * catalog, and gating on it there would drop the user's chosen model
+ * entirely. When the catalog IS known and the id is absent, the explicit
+ * model is not attempted first (one wasted 404) — the turn falls through
+ * to the chain head. Exported so tests can pin the decision. */
+export function explicitModelGoesFirst(
   model: string,
-  promptTokens: number,
-  completionTokens: number,
-  keyPrefix = 'env',
-  estimated = false,
-): void {
-  recordRouterUsage(model, promptTokens, completionTokens, keyPrefix, estimated);
+  seenModels: Set<string>,
+  keyedProviders: Set<RouterProvider>,
+): boolean {
+  const catalogKnown = listCatalogIds().length > 0;
+  const live = !catalogKnown || isModelLive(model);
+  return (
+    !isModelExcluded(model) &&
+    !isNonGenerativeModel(model) &&
+    keyedProviders.has(providerOfModel(model)) &&
+    !seenModels.has(model) &&
+    live
+  );
 }
 
-function recordRouterUsage(
-  model: string,
-  promptTokens: number,
-  completionTokens: number,
-  keyPrefix = 'unknown',
-  estimated = false,
-): void {
-  const m = model || 'unknown';
-  const prevM = modelUsageMap.get(m) || {
-    model: m,
-    requests: 0,
-    promptTokens: 0,
-    completionTokens: 0,
-    totalTokens: 0,
-    estimated: false,
+function resolveAutoModel(auto: string): string {
+  const chain = (task: TaskKind): string[] => getChainForTask(task, undefined, 8).map((e) => e.model);
+  const cheap = (): string => {
+    const chat = chain('chat');
+    return chat.find((id) => /flash-lite|gpt-oss-20b|lfm-3/i.test(id)) || chat[chat.length - 1] || 'gemini-3.5-flash-lite';
   };
-  prevM.requests += 1;
-  prevM.promptTokens += promptTokens;
-  prevM.completionTokens += completionTokens;
-  prevM.totalTokens += promptTokens + completionTokens;
-  prevM.estimated = prevM.estimated || estimated;
-  modelUsageMap.set(m, prevM);
-
-  const kp = keyPrefix || 'unknown';
-  const prevK = keyUsageMap.get(kp) || {
-    keyPrefix: kp,
-    requests: 0,
-    promptTokens: 0,
-    completionTokens: 0,
-    totalTokens: 0,
-  };
-  prevK.requests += 1;
-  prevK.promptTokens += promptTokens;
-  prevK.completionTokens += completionTokens;
-  prevK.totalTokens += promptTokens + completionTokens;
-  keyUsageMap.set(kp, prevK);
-}
-
-export function parseSseUsageChunk(chunk: unknown): SseUsage | null {
-  if (!chunk || typeof chunk !== 'object') return null;
-  const rec = chunk as Record<string, unknown>;
-  const usageObj = (rec.usage && typeof rec.usage === 'object' ? rec.usage : null) as Record<string, unknown> | null;
-  if (!usageObj) return null;
-  const prompt = typeof usageObj.prompt_tokens === 'number' ? usageObj.prompt_tokens : 0;
-  const completion = typeof usageObj.completion_tokens === 'number' ? usageObj.completion_tokens : 0;
-  const total = typeof usageObj.total_tokens === 'number' ? usageObj.total_tokens : prompt + completion;
-  const details = (usageObj.prompt_tokens_details && typeof usageObj.prompt_tokens_details === 'object'
-    ? usageObj.prompt_tokens_details
-    : null) as Record<string, unknown> | null;
-  const cached = details && typeof details.cached_tokens === 'number' ? details.cached_tokens : undefined;
-  return {
-    prompt_tokens: prompt,
-    completion_tokens: completion,
-    total_tokens: total,
-    ...(cached !== undefined ? { cached_tokens: cached } : {}),
-  };
-}
-
-function estimateMsgTokens(messages: unknown): number {
-  try {
-    return Math.max(1, Math.ceil(JSON.stringify(messages).length / 4));
-  } catch {
-    return 100;
+  switch (auto) {
+    case 'auto:smart':
+    case 'auto:reliable':
+      return chain('coding')[0] || 'gemini-4-hydrogen';
+    case 'auto:fast':
+    case 'auto:cheap':
+      return cheap();
+    case 'auto:balanced':
+    default:
+      return chain('chat')[0] || 'gemini-3.8-flash';
   }
 }
 
-export function meterStreamUsage(
-  model: string,
-  reqBody: { model?: string; messages?: unknown },
-  upstream: globalThis.Response,
-  keyPrefix = 'unknown',
-): globalThis.Response {
-  if (!upstream.body) {
-    recordRouterUsage(model, estimateMsgTokens(reqBody.messages), 0, keyPrefix, true);
+// ---------------------------------------------------------------------------
+// Usage tracking (dashboard Usage tab)
+// ---------------------------------------------------------------------------
+/** A20 (L105): whether the token numbers are provider-reported (false)
+ * or a ~1-token-per-4-chars estimate (true). The Usage tab shows "~est"
+ * for estimated rows instead of presenting estimates as exact numbers. */
+interface ModelUsage { requests: number; promptTokens: number; completionTokens: number; estimated: boolean; }
+/** Phase 7 (byKey): per-key attribution — requests served by a key plus
+ * when it last served one, keyed by the key's 12-char fingerprint prefix.
+ * Never a key value, never a full fingerprint. */
+interface KeyUsage { requests: number; lastUsedAt: number; }
+/** R3 MEMORY M2: both usage maps are capped — a distinct map entry (plus
+ * a persisted-file entry) used to be created per distinct client-
+ * supplied model string, forever, because the requested id was never
+ * validated against the catalog before it became a key. 500 entries is
+ * far past the live catalog (hundreds of models); the oldest
+ * first-seen entry is evicted when the cap is hit. */
+export const ROUTER_USAGE_MAX_MODELS = 500;
+export const ROUTER_USAGE_MAX_KEYS = 500;
+const usageByModel = new Map<string, ModelUsage>();
+/** R4 S04 M-2: ids admitted to usageByModel while uncatalogued
+ * (at most MODEL_USAGE_MAX_UNCATALOGUED) — the visibility budget.
+ * Shared helper: resolveUncataloguedModelKey in modelChain. */
+const uncataloguedUsageKeys = new Set<string>();
+const usageByKey = new Map<string, KeyUsage>();
+let usageLoaded = false;
+
+// Test-only override for the known-model set (the live catalog is
+// populated by refreshCatalog, which a unit test cannot drive). Same
+// pattern as setSessionOwnersFileForTests: production never calls this.
+let knownModelsOverride: Set<string> | null = null;
+/** Test-only: fix the known-model set used by recordUsage, or null to
+ * use the live catalog again. */
+export function setRouterKnownModelsForTests(ids: string[] | null): void {
+  knownModelsOverride = ids === null ? null : new Set(ids);
+}
+/** Test-only: how many model entries the usage map currently holds. */
+export function routerUsageModelCountForTests(): number {
+  return usageByModel.size;
+}
+/** Test-only: record one usage row through the real recordUsage path
+ * (normalisation + caps). Production calls recordUsage internally. */
+export function recordRouterUsageForTests(model: string, promptTokens: number, completionTokens: number, keyPrefix?: string): void {
+  recordUsage(model, promptTokens, completionTokens, keyPrefix);
+}
+/** Test-only: how many key entries the usage map currently holds. */
+export function routerUsageKeyCountForTests(): number {
+  return usageByKey.size;
+}
+/** Test-only: snapshot of the usage map's keys + the unknown bucket. */
+export function routerUsageSnapshotForTests(): { models: string[]; unknownRequests: number } {
+  return {
+    models: [...usageByModel.keys()],
+    unknownRequests: usageByModel.get('unknown')?.requests ?? 0,
+  };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+function isModelUsage(value: unknown): value is ModelUsage {
+  if (!isRecord(value)) return false;
+  return typeof value.requests === 'number' && typeof value.promptTokens === 'number' && typeof value.completionTokens === 'number'
+    && (value.estimated === undefined || typeof value.estimated === 'boolean');
+}
+function isKeyUsage(value: unknown): value is KeyUsage {
+  if (!isRecord(value)) return false;
+  return typeof value.requests === 'number' && typeof value.lastUsedAt === 'number';
+}
+
+async function loadUsage(): Promise<void> {
+  if (usageLoaded) return;
+  usageLoaded = true;
+  try {
+    const raw = await fs.readFile(USAGE_FILE, 'utf-8');
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) return;
+    for (const [k, v] of Object.entries(parsed)) {
+      // Phase 7: top-level `byKey` holds per-key attribution. A legacy
+      // file has no `byKey` — it loads with an empty per-key map and gains
+      // `byKey` on the next write. Per-model entries load untouched.
+      if (k === 'byKey') {
+        if (isRecord(v)) {
+          for (const [prefix, ku] of Object.entries(v)) {
+            if (isKeyUsage(ku)) usageByKey.set(prefix, ku);
+          }
+        }
+        continue;
+      }
+      if (isModelUsage(v)) usageByModel.set(k, { ...v, estimated: v.estimated });
+    }
+  } catch { /* no usage yet */ }
+}
+
+let saveTimer: NodeJS.Timeout | null = null;
+function saveUsageSoon(): void {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    fs.mkdir(DATA_DIR, { recursive: true })
+      .then(() => fs.writeFile(USAGE_FILE, JSON.stringify({ ...Object.fromEntries(usageByModel), byKey: Object.fromEntries(usageByKey) }, null, 2), 'utf-8'))
+      // LOW bug (silent write failure): the old `.catch(() => {})` dropped
+      // usage data without a trace. Log it as an error.
+      .catch((e: unknown) => { console.error('[router] Failed to persist usage:', e); });
+  }, 5000);
+  saveTimer.unref();
+}
+
+/** R4 S04 F-08: the known-model Set is cached and rebuilt only when
+ * the catalog refreshes (catalogStatus().fetchedAt changes) — the old
+ * code rebuilt it from listCatalogIds() on every recordUsage call, a
+ * few hundred strings allocated and discarded per served reply. */
+let cachedKnownModels: { fetchedAt: number | null; set: Set<string> } | null = null;
+function liveKnownModels(): Set<string> {
+  const at = catalogStatus().fetchedAt;
+  if (cachedKnownModels && cachedKnownModels.fetchedAt === at) return cachedKnownModels.set;
+  const set = new Set(listCatalogIds());
+  cachedKnownModels = { fetchedAt: at, set };
+  return set;
+}
+/** Test-only: the known-model Set recordUsage would use right now
+ * (override when set, else the cached live-catalog Set). Lets a test
+ * assert the F-08 cache reuses one Set instance across calls. */
+export function routerKnownModelsSetForTests(): Set<string> {
+  return knownModelsOverride ?? liveKnownModels();
+}
+
+/** R4 S04 M-2: normalise a model id before it becomes a usage key.
+ * The router's chain models are catalog ids; `auto:*` pseudo-models are
+ * legitimate router input. An uncatalogued id keeps its OWN key while
+ * fewer than MODEL_USAGE_MAX_UNCATALOGUED distinct uncatalogued ids are
+ * tracked, so the owner can still see which model burned quota in the
+ * router usage report; past that bound it collapses into the shared
+ * 'unknown' bucket (the R3 M2 behaviour). The scheme is
+ * resolveUncataloguedModelKey from modelChain — shared with the
+ * modelChain usage map, so the two maps agree. `known` is the live
+ * catalog set, or the test override when set. */
+function normaliseUsageModel(model: string, known: Set<string>): string {
+  return resolveUncataloguedModelKey(model, (id) => known.has(id), uncataloguedUsageKeys);
+}
+
+function recordUsage(model: string, promptTokens: number, completionTokens: number, keyPrefix?: string, estimated = false): void {
+  // R3 MEMORY M2 / R4 F-08: validate against the live catalog (cached
+  // Set, rebuilt only when the catalog refreshes) and cap both maps.
+  const known = knownModelsOverride ?? liveKnownModels();
+  const key = normaliseUsageModel(model, known);
+  const cur = usageByModel.get(key) || { requests: 0, promptTokens: 0, completionTokens: 0, estimated: false };
+  cur.requests++;
+  cur.promptTokens += promptTokens;
+  cur.completionTokens += completionTokens;
+  // A20 (L105): once estimated, the row stays estimated — a mix of
+  // provider-reported and estimated turns must not present as exact.
+  if (estimated) cur.estimated = true;
+  if (!usageByModel.has(key) && usageByModel.size >= ROUTER_USAGE_MAX_MODELS) {
+    const oldest = usageByModel.keys().next().value;
+    if (oldest !== undefined && oldest !== key) {
+      usageByModel.delete(oldest);
+      uncataloguedUsageKeys.delete(oldest);
+    }
+  }
+  usageByModel.set(key, cur);
+  if (keyPrefix) {
+    const keyCur = usageByKey.get(keyPrefix) || { requests: 0, lastUsedAt: 0 };
+    keyCur.requests++;
+    keyCur.lastUsedAt = Date.now();
+    if (!usageByKey.has(keyPrefix) && usageByKey.size >= ROUTER_USAGE_MAX_KEYS) {
+      const oldestKey = usageByKey.keys().next().value;
+      if (oldestKey !== undefined && oldestKey !== keyPrefix) usageByKey.delete(oldestKey);
+    }
+    usageByKey.set(keyPrefix, keyCur);
+  }
+  saveUsageSoon();
+}
+
+// STEP 15 (b): real token counts on the streaming path. Streaming SSE
+// chunks carry the provider's usage in the final chunk — OpenAI shape
+// (`usage: { prompt_tokens, completion_tokens }`, sent when
+// stream_options.include_usage is requested) or Gemini native shape
+// (`usageMetadata: { promptTokenCount, candidatesTokenCount }`). Returns
+// null when the chunk carries no usage. The usage chunk is the LAST chunk,
+// so the last non-null value wins (never summed — it is a turn total).
+export function parseSseUsageChunk(json: unknown): { promptTokens: number; completionTokens: number; cachedTokens?: number } | null {
+  if (!isRecord(json)) return null;
+  const u = isRecord(json.usage) ? json.usage : null;
+  if (u && typeof u.prompt_tokens === 'number') {
+    // Slice 1: provider-reported cached input tokens (OpenAI shape:
+    // usage.prompt_tokens_details.cached_tokens, honoured by OpenRouter
+    // / Groq on the final usage chunk). Absent when not reported.
+    const details = isRecord(u.prompt_tokens_details) ? u.prompt_tokens_details : null;
+    const cached = details && typeof details.cached_tokens === 'number' ? details.cached_tokens : undefined;
+    return {
+      promptTokens: u.prompt_tokens,
+      completionTokens: typeof u.completion_tokens === 'number' ? u.completion_tokens : 0,
+      ...(cached !== undefined ? { cachedTokens: cached } : {}),
+    };
+  }
+  const rawMeta = json.usageMetadata ?? json.usage_metadata;
+  const m = isRecord(rawMeta) ? rawMeta : null;
+  if (m && typeof m.promptTokenCount === 'number') {
+    // Slice 1: Gemini native shape — cachedContentTokenCount is the
+    // implicit-cache read for this request.
+    const cached = typeof m.cachedContentTokenCount === 'number' ? m.cachedContentTokenCount : undefined;
+    return {
+      promptTokens: m.promptTokenCount,
+      completionTokens: typeof m.candidatesTokenCount === 'number' ? m.candidatesTokenCount : 0,
+      ...(cached !== undefined ? { cachedTokens: cached } : {}),
+    };
+  }
+  return null;
+}
+
+/** Rough token estimate (~1 token per 4 chars) — only the fallback when a
+ * provider sends no usage at all. Never record (0, 0) for a served reply. */
+export function estimateTokensFromChars(chars: number): number {
+  return Math.max(0, Math.ceil(chars / 4));
+}
+
+// STEP 15 (b): wrap an upstream SSE response so its bytes pass through
+// unchanged while the final usage chunk is captured. Exactly one
+// recordUsage call happens per stream: the provider-reported numbers when
+// a usage chunk arrived, otherwise an estimate from the streamed content
+// (completion) and the request messages + tools (prompt). The wrapper is
+// transparent to the relay in mountRouter (it just reads response.body).
+export function meterStreamUsage(model: string, req: RouterChatRequest, upstream: Response, keyPrefix?: string): Response {
+  const upstreamBody = upstream.body;
+  if (!upstreamBody) {
+    recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length + JSON.stringify(req.tools ?? []).length), 0, keyPrefix);
     return upstream;
   }
-  const reader = upstream.body.getReader();
+  const promptChars = JSON.stringify(req.messages).length + JSON.stringify(req.tools ?? []).length;
+  let usage: { promptTokens: number; completionTokens: number } | null = null;
+  let completionChars = 0;
+  let recorded = false;
+  const recordOnce = (): void => {
+    if (recorded) return;
+    recorded = true;
+    // A20 (L105): provider-reported usage when a usage chunk arrived,
+    // otherwise a character-count estimate — flagged, never exact.
+    if (usage) recordUsage(model, usage.promptTokens, usage.completionTokens, keyPrefix, false);
+    else recordUsage(model, estimateTokensFromChars(promptChars), estimateTokensFromChars(completionChars), keyPrefix, true);
+  };
+  const reader = upstreamBody.getReader();
   const decoder = new TextDecoder();
-  let sawUsage = false;
-  let lastUsage: SseUsage | null = null;
-  let contentChars = 0;
   let buffer = '';
-
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       try {
         for (;;) {
           const { done, value } = await reader.read();
           if (done) break;
-          if (value) {
-            controller.enqueue(value);
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split('\n');
-            buffer = lines.pop() ?? '';
-            for (const line of lines) {
-              const trimmed = line.trim();
-              if (!trimmed.startsWith('data:')) continue;
-              const payload = trimmed.slice(5).trim();
-              if (!payload || payload === '[DONE]') continue;
-              try {
-                const json = JSON.parse(payload) as Record<string, unknown>;
-                const u = parseSseUsageChunk(json);
-                if (u) {
-                  sawUsage = true;
-                  lastUsage = u;
-                }
-                const choices = Array.isArray(json.choices) ? json.choices : [];
-                const first = choices[0] as Record<string, unknown> | undefined;
-                const delta = (first?.delta && typeof first.delta === 'object' ? first.delta : null) as Record<string, unknown> | null;
-                if (typeof delta?.content === 'string') contentChars += delta.content.length;
-              } catch { /* ignore partial json */ }
-            }
+          controller.enqueue(value);
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed.startsWith('data:') || trimmed === 'data: [DONE]') continue;
+            try {
+              const json: unknown = JSON.parse(trimmed.slice(5).trim());
+              const u = parseSseUsageChunk(json);
+              if (u) usage = u;
+              const choices = isRecord(json) && Array.isArray(json.choices) ? json.choices : null;
+              const first = choices && isRecord(choices[0]) ? choices[0] : null;
+              const delta = first && isRecord(first.delta) ? first.delta : null;
+              const content = delta?.content;
+              if (typeof content === 'string') completionChars += content.length;
+            } catch { /* not a JSON SSE data line — ignore */ }
           }
         }
-        if (sawUsage && lastUsage) {
-          recordRouterUsage(model, lastUsage.prompt_tokens, lastUsage.completion_tokens, keyPrefix, false);
-        } else {
-          const estPrompt = estimateMsgTokens(reqBody.messages);
-          const estComp = Math.max(1, Math.ceil(contentChars / 4));
-          recordRouterUsage(model, estPrompt, estComp, keyPrefix, true);
+        const tail = decoder.decode();
+        if (tail) {
+          buffer += tail;
+          for (const line of buffer.split('\n')) {
+            const trimmed = line.trim();
+            if (!trimmed.startsWith('data:') || trimmed === 'data: [DONE]') continue;
+            try {
+              const u = parseSseUsageChunk(JSON.parse(trimmed.slice(5).trim()));
+              if (u) usage = u;
+            } catch { /* ignore */ }
+          }
         }
-        controller.close();
-      } catch (err) {
-        controller.error(err);
+      } catch { /* upstream read failed — still record what we have */ }
+      finally {
+        recordOnce();
+        try { controller.close(); } catch { /* already closed */ }
       }
     },
     cancel() {
+      recordOnce();
       reader.cancel().catch(() => {});
     },
   });
-
-  return new globalThis.Response(stream, {
-    status: upstream.status,
-    statusText: upstream.statusText,
-    headers: upstream.headers,
-  });
+  return new Response(stream, { status: upstream.status, headers: upstream.headers });
 }
 
-function providerForModel(model: string): RouterProvider {
-  const m = (model || '').toLowerCase();
-  if (m.startsWith('gemini-') || m.startsWith('gemma-3') && !m.includes('/')) return 'gemini';
-  if (m.includes(':free') || m.includes('/')) return 'openrouter';
-  if (m.includes('gpt-oss') || m.includes('qwen3.8') || m.includes('llama') || m.includes('groq')) return 'groq';
-  return 'gemini';
-}
-
-function endpointForProvider(provider: RouterProvider): string {
-  if (provider === 'gemini') return 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
-  if (provider === 'groq') return 'https://api.groq.com/openai/v1/chat/completions';
-  return 'https://openrouter.ai/api/v1/chat/completions';
-}
-
-function modelIdForProvider(provider: RouterProvider, model: string): string {
-  if (provider === 'gemini') {
-    const clean = model.replace(/^models\//, '').replace(/^google\//, '').replace(/:free$/, '');
-    if (clean === 'auto:gemini' || clean === 'auto') return 'gemini-4-hydrogen';
-    return clean;
-  }
-  if (provider === 'groq') {
-    return model.replace(/:free$/, '').replace(/^groq\//, '');
-  }
-  return model;
-}
-
-function sortKeysWithPin(keys: RouterKey[], pinKeyId?: string, pinKeyFingerprint?: string): RouterKey[] {
-  if (!pinKeyId && !pinKeyFingerprint) return keys;
-  const pinned: RouterKey[] = [];
-  const rest: RouterKey[] = [];
-  for (const k of keys) {
-    if ((pinKeyId && k.id === pinKeyId) || (pinKeyFingerprint && keyFingerprint(k.key) === pinKeyFingerprint)) {
-      pinned.push(k);
-    } else {
-      rest.push(k);
-    }
-  }
-  return [...pinned, ...rest];
-}
-
-export async function routeChatCompletion(
-  req: RouterChatRequest,
-): Promise<{ response: globalThis.Response; model: string }> {
-  const requestedModel = req.model && !req.model.startsWith('auto') ? req.model : '';
-  const candidateModels: Array<{ model: string; provider: RouterProvider }> = [];
-  if (requestedModel) {
-    candidateModels.push({ model: requestedModel, provider: providerForModel(requestedModel) });
-  }
-  const chain = getChainForTask('coding');
-  for (const c of chain) {
-    const p = (c.provider === 'gemini' || c.provider === 'groq' || c.provider === 'openrouter')
-      ? c.provider
-      : providerForModel(c.model);
-    if (!candidateModels.some((x) => x.model === c.model && x.provider === p)) {
-      candidateModels.push({ model: c.model, provider: p });
-    }
-  }
-  if (candidateModels.length === 0) {
-    candidateModels.push({ model: 'gemini-4-hydrogen', provider: 'gemini' });
-    candidateModels.push({ model: 'gemini-3.5-flash-lite', provider: 'gemini' });
-  }
-
-  let lastResponse: globalThis.Response | null = null;
-  let lastModel = candidateModels[0].model;
-
-  for (const cand of candidateModels) {
-    const rawKeys = await listRouterKeys(cand.provider, req.leaseHolder, req.ownerKey);
-    const keys = sortKeysWithPin(rawKeys, req.pinKeyId, req.pinKeyFingerprint);
-    if (keys.length === 0) continue;
-
-    const apiModel = modelIdForProvider(cand.provider, cand.model);
-    const endpoint = endpointForProvider(cand.provider);
-
-    for (const keyObj of keys) {
-      const holder = req.leaseHolder || `router-${crypto.randomBytes(4).toString('hex')}`;
-      const leased = await leaseKey(cand.provider, keyObj.key, holder).catch(() => true);
-      if (!leased) continue;
-      const reserved = await reserveDailyUse(cand.provider, keyObj.key).catch(() => true);
-      if (!reserved) {
-        await releaseKey(cand.provider, keyObj.key, holder).catch(() => {});
-        continue;
-      }
-
-      try {
-        const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${keyObj.key}`,
-        };
-        if (cand.provider === 'openrouter') {
-          headers['HTTP-Referer'] = process.env.PUBLIC_URL || process.env.SITE_URL || 'https://nexus-ai.local';
-          headers['X-Title'] = 'Nexus AI';
-        }
-        const body: Record<string, unknown> = {
-          model: apiModel,
-          messages: req.messages,
-          max_tokens: req.max_tokens || 4000,
-          stream: Boolean(req.stream),
-        };
-        if (req.temperature !== undefined) body.temperature = req.temperature;
-        if (req.reasoning_effort && cand.provider !== 'gemini') body.reasoning_effort = req.reasoning_effort;
-        if (Array.isArray(req.tools) && req.tools.length > 0) body.tools = req.tools;
-
-        const upstream = await fetch(endpoint, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(body),
-        });
-
-        lastResponse = upstream;
-        lastModel = cand.model;
-
-        if (upstream.ok) {
-          await recordKeySuccess(cand.provider, keyObj.key, { alreadyReserved: true }).catch(() => {});
-          recordModelSuccess(cand.model);
-          if (req.stream) {
-            return {
-              response: meterStreamUsage(cand.model, req, upstream, keyObj.fingerprintPrefix),
-              model: cand.model,
-            };
-          }
-          const clone = upstream.clone();
-          clone.json().then((j: unknown) => {
-            const u = parseSseUsageChunk(j);
-            if (u) recordRouterUsage(cand.model, u.prompt_tokens, u.completion_tokens, keyObj.fingerprintPrefix, false);
-            else recordRouterUsage(cand.model, estimateMsgTokens(req.messages), 50, keyObj.fingerprintPrefix, true);
-          }).catch(() => {});
-          return { response: upstream, model: cand.model };
-        }
-
-        await refundDailyUse(cand.provider, keyObj.key).catch(() => {});
-        const errText = await upstream.text().catch(() => '');
-        await recordKeyFailure(cand.provider, keyObj.key, {
-          status: upstream.status,
-          retryAfter: upstream.headers.get('retry-after'),
-          message: errText.slice(0, 200),
-        }).catch(() => {});
-        recordModelFailure(cand.model, upstream.status, upstream.headers.get('retry-after'), errText.slice(0, 200));
-        lastResponse = new globalThis.Response(errText, { status: upstream.status, headers: upstream.headers });
-      } catch (err) {
-        await refundDailyUse(cand.provider, keyObj.key).catch(() => {});
-        recordModelFailure(cand.model, undefined, null, err instanceof Error ? err.message : String(err));
-      } finally {
-        await releaseKey(cand.provider, keyObj.key, holder).catch(() => {});
-      }
-    }
-  }
-
+export async function routerUsageSummary(): Promise<{
+  byModel: Array<{ model: string; requests: number; promptTokens: number; completionTokens: number; totalTokens: number; estimated: boolean }>;
+  /** A20 (L106): per-key attribution (12-char fingerprint prefix) —
+   * the usageByKey ledger is now returned, not just recorded. */
+  byKey: Array<{ keyPrefix: string; requests: number; lastUsedAt: number }>;
+  totalRequests: number;
+  totalTokens: number;
+  costUsd: 0;
+}> {
+  await loadUsage();
+  const byModel = [...usageByModel.entries()]
+    .map(([model, u]) => ({ model, requests: u.requests, promptTokens: u.promptTokens, completionTokens: u.completionTokens, totalTokens: u.promptTokens + u.completionTokens, estimated: u.estimated }))
+    .sort((a, b) => b.totalTokens - a.totalTokens);
+  const byKey = [...usageByKey.entries()]
+    .map(([keyPrefix, u]) => ({ keyPrefix, requests: u.requests, lastUsedAt: u.lastUsedAt }))
+    .sort((a, b) => b.requests - a.requests);
   return {
-    response: lastResponse || new globalThis.Response(JSON.stringify({ error: 'No available provider keys or models' }), {
-      status: 503,
-      headers: { 'Content-Type': 'application/json' },
-    }),
-    model: lastModel,
-  };
-}
-
-function requireRouterKey(req: Request, res: ExpressResponse, next: NextFunction): void {
-  const auth = req.headers.authorization || '';
-  const expected = `Bearer ${getRouterApiKey()}`;
-  const aBuf = Buffer.from(auth, 'utf-8');
-  const bBuf = Buffer.from(expected, 'utf-8');
-  if (aBuf.length === bBuf.length && crypto.timingSafeEqual(aBuf, bBuf)) {
-    next();
-    return;
-  }
-  res.status(401).json({ error: 'Invalid or missing router API key.' });
-}
-
-export async function routerStatus(ownerKey?: string | null) {
-  const keys = await routerKeyStatus(ownerKey);
-  const counts = await routerKeyCounts(ownerKey);
-  const catalog = catalogStatus();
-  return {
-    active: true,
-    counts,
-    keys,
-    catalog,
-  };
-}
-
-export async function routerUsageSummary() {
-  const byModel = Array.from(modelUsageMap.values());
-  const byKey = Array.from(keyUsageMap.values());
-  const totalRequests = byModel.reduce((acc, r) => acc + r.requests, 0);
-  const totalTokens = byModel.reduce((acc, r) => acc + r.totalTokens, 0);
-  return {
-    totalRequests,
-    totalTokens,
     byModel,
     byKey,
+    totalRequests: byModel.reduce((n, m) => n + m.requests, 0),
+    totalTokens: byModel.reduce((n, m) => n + m.totalTokens, 0),
+    costUsd: 0, // free tiers only — cost is always $0
   };
 }
 
-export function mountRouter(app: Express): Express {
-  app.post('/v1/chat/completions', requireRouterKey, async (req, res) => {
-    try {
-      const body = req.body as RouterChatRequest;
-      const { response } = await routeChatCompletion(body);
-      res.status(response.status);
-      response.headers.forEach((v, k) => {
-        if (k.toLowerCase() !== 'transfer-encoding' && k.toLowerCase() !== 'content-encoding') {
-          res.setHeader(k, v);
-        }
-      });
-      if (body.stream && response.body) {
-        const reader = response.body.getReader();
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value) res.write(Buffer.from(value));
-        }
-        res.end();
-      } else {
-        const txt = await response.text();
-        res.send(txt);
-      }
-    } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Router completion failed' });
+// ---------------------------------------------------------------------------
+// Core routing
+// ---------------------------------------------------------------------------
+export interface RoutedResult {
+  response: Response;
+  model: string;
+  provider: RouterProvider;
+  keyName: string;
+}
+
+/** The task this turn is really doing, derived from the user messages —
+ * the chain is quality-ordered per task, so a hardcoded 'coding' sent chat
+ * turns down the coding chain and vice versa.
+ * M1 (R1): classifyTask (llmClient) is the single classifier — word
+ * boundaries, the translation override and bare-noun demotion live there.
+ * The router has no TaskKind 'reasoning'; it maps to 'planning'. */
+function taskOfRequest(req: RouterChatRequest): TaskKind {
+  const text = (Array.isArray(req.messages) ? req.messages : [])
+    .filter((m): m is Record<string, unknown> => isRecord(m) && m.role === 'user')
+    .map((m) => (typeof m.content === 'string' ? m.content : ''))
+    .join('\n');
+  const classified = classifyTask(text);
+  return classified === 'reasoning' ? 'planning' : classified;
+}
+
+class RouterCodedError extends Error {
+  code: string;
+  constructor(message: string, code: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+export async function routeChatCompletion(req: RouterChatRequest): Promise<RoutedResult> {
+  await loadUsage();
+  // NO KEYS AT ALL: answer immediately in Bengali and point at the Keys
+  // tab. Never rotate through keyless providers and never surface a
+  // misleading "trying <next model>" error (live QA 2026-11-27).
+  // Phase 6: the gate takes the request's lease holder, so a parallel
+  // run holding every key still sees its own keys as selectable.
+  if (!(await hasAnyRouterKey(req.leaseHolder, req.ownerKey))) {
+    throw new RouterCodedError(NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE);
+  }
+  const task = taskOfRequest(req);
+  let model = req.model || 'auto:balanced';
+  if (model.startsWith('auto:')) model = resolveAutoModel(model);
+  let lastErr = new Error('No provider key is configured. Add Gemini / Groq / OpenRouter keys in the Keys tab or as env vars (GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS).');
+
+  // Chain for this turn, built ONCE (not re-derived per failure):
+  // Gemini first — the user's 10 Gemini keys are the deepest free pool, and
+  // the old quality-ordered chain starved Gemini behind OpenRouter :free
+  // models — then the full cross-provider chain, de-duplicated. Bound by
+  // chain length (40), not a 5-attempt cap: keyless/excluded models are
+  // pre-filtered OUT, so they can no longer burn attempts.
+  const keyedProviders = new Set<RouterProvider>();
+  for (const p of ['gemini', 'groq', 'openrouter'] as RouterProvider[]) {
+    if ((await listRouterKeys(p, { leaseHolder: req.leaseHolder, ownerKey: req.ownerKey })).length) keyedProviders.add(p);
+  }
+  const ordered: string[] = [];
+  const seenModels = new Set<string>();
+  const pushChain = (entries: Array<{ model: string }>) => {
+    for (const e of entries) {
+      if (e.model.startsWith('auto:')) continue; // router pseudo-models, not callable models
+      if (seenModels.has(e.model) || isModelExcluded(e.model)) continue;
+      if (!keyedProviders.has(providerOfModel(e.model))) continue;
+      seenModels.add(e.model);
+      ordered.push(e.model);
     }
+  };
+  pushChain(getChainForTask(task, 'gemini', 12));
+  pushChain(getChainForTask(task, undefined, 40));
+  // The explicitly requested model goes first when it is keyed and live.
+  // L2 (R1): non-generative models (embeddings, Decision 1) are never
+  // a text chain head, even when explicitly requested.
+  // F5 (R2): liveness is part of the gate — see explicitModelGoesFirst.
+  if (explicitModelGoesFirst(model, seenModels, keyedProviders)) {
+    ordered.unshift(model);
+  } else if (seenModels.has(model)) {
+    ordered.splice(ordered.indexOf(model), 1);
+    ordered.unshift(model);
+  }
+  // M4 (R1): cold boot — the catalog is empty, so the chain above holds
+  // at most the single explicit model. Append the cold-boot default list
+  // (ROUTER_COLD_BOOT_MODELS), filtered by keyed provider, so one
+  // dead/rate-limited model does not end the turn. F6 (R2): the list is
+  // no longer Gemini-only — Groq/OpenRouter-only setups get depth too.
+  if (ordered.length <= 1) {
+    for (const fallback of ROUTER_COLD_BOOT_MODELS) {
+      if (seenModels.has(fallback) || isModelExcluded(fallback) || isNonGenerativeModel(fallback)) continue;
+      if (!keyedProviders.has(providerOfModel(fallback))) continue;
+      seenModels.add(fallback);
+      ordered.push(fallback);
+    }
+  }
+  if (!ordered.length) {
+    throw new Error('No keyed provider has a live model for this request. Add a key for Gemini, Groq or OpenRouter in the Keys tab.');
+  }
+
+  // Walk the chain. Per model, iterate ALL keys for its provider (inner key
+  // loop): a 429 rotates to the next key, SAME model — only when every key
+  // for the model is exhausted (or the model itself is unavailable, 404/400)
+  // does the loop drop to the next model. No attempt counter is burned by
+  // skips: the chain was pre-filtered, so every entry here is attempted.
+  for (const chainModel of ordered) {
+    model = chainModel;
+    const provider = providerOfModel(model);
+    const keysForModel = await listRouterKeys(provider, { leaseHolder: req.leaseHolder, ownerKey: req.ownerKey });
+    if (!keysForModel.length) continue;
+    // Parallel-build key pin: a worker's sticky key is tried FIRST for
+    // models of its provider, then the rest in normal order (deduped).
+    // Phase 6: a pin leased to another holder never reaches this list
+    // (listRouterKeys drops it), so the pin falls through to the other
+    // keys; a pin leased to THIS request's holder stays first.
+    // Failover below is untouched — a 429 on the pinned key rotates to the
+    // next key, same model.
+    // Key-pin follow-up (2026-12-01): the pin is matched by FINGERPRINT
+    // first — the pool id is positional for env keys (`gemini-env-1` in
+    // the router vs `env-gemini-1` in the orchestrator for the SAME value),
+    // so an id pin can never match across pools. The fingerprint is the
+    // stable cross-pool identity (provider + SHA-256 of the value). The
+    // id pin stays as a fallback for callers that already hold a router
+    // key id (parallel coders pass both).
+    const pinKeyId = req.pinKeyId;
+    const pinnedKey = req.pinKeyFingerprint
+      ? keysForModel.find((k) => keyFingerprint(k.key) === req.pinKeyFingerprint)
+      : undefined;
+    const pinnedById = !pinnedKey && pinKeyId
+      ? keysForModel.find((k) => k.id === pinKeyId)
+      : undefined;
+    const pinned = pinnedKey ?? pinnedById;
+    const orderedKeys = pinned
+      ? [pinned, ...keysForModel.filter((k) => k !== pinned)]
+      : keysForModel;
+    for (const key of orderedKeys) {
+      noteModelAttempt(model, key.id);
+      // A20 (L103): reserve one daily use BEFORE sending — the
+      // check-then-send race let two turns both pass at 499/500 and
+      // both send. A failed send refunds the reservation below; a
+      // success is recorded with alreadyReserved so the use is counted
+      // exactly once.
+      const reserved = await reserveDailyUse(provider, key.key);
+      if (!reserved) {
+        lastErr = new Error(`Daily budget reached for ${provider} — resets midnight Pacific.`);
+        continue;
+      }
+      try {
+        const res = await callProvider(provider, model, req, key.key);
+        if (res.ok) {
+          recordModelSuccess(model);
+          await recordRouterKeySuccess(key.id, { alreadyReserved: true });
+          // Phase 7 (byKey): attribute the turn to the serving key — its
+          // 12-char fingerprint prefix only, never the key value.
+          const keyPrefix = fingerprintPrefix(keyFingerprint(key.key));
+          if (!req.stream) {
+            const text = await res.text();
+            try {
+              const body: unknown = JSON.parse(text);
+              const u = isRecord(body) && isRecord(body.usage) ? body.usage : null;
+              if (u && typeof u.prompt_tokens === 'number') {
+                const comp = typeof u.completion_tokens === 'number' ? u.completion_tokens : 0;
+                recordUsage(model, u.prompt_tokens, comp, keyPrefix, false);
+              } else {
+                // No usage in the body: estimate from request + reply text
+                // rather than recording (0, 0) (STEP 15 (b)).
+                // A20 (L105): estimates are flagged, never exact.
+                recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length + JSON.stringify(req.tools ?? []).length), estimateTokensFromChars(text.length), keyPrefix, true);
+              }
+            } catch { recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length), estimateTokensFromChars(text.length), keyPrefix, true); }
+            return { response: new Response(text, { status: res.status, headers: { 'Content-Type': 'application/json' } }), model, provider, keyName: key.name };
+          }
+          // Streaming: meter the SSE (usage chunk when the provider sends
+          // one, estimates otherwise) — never recordUsage(model, 0, 0).
+          return { response: meterStreamUsage(model, req, res, keyPrefix), model, provider, keyName: key.name };
+        }
+        const errText = await res.text().catch(() => '');
+        const retryAfter = res.headers.get('retry-after');
+        recordModelFailure(model, res.status, retryAfter, errText);
+        await recordRouterKeyFailure(key.id, res.status, retryAfter, errText);
+        await refundDailyUse(provider, key.key);
+        // R5 M1: errText is the unparsed upstream body — a provider 5xx
+        // echoing the key would ride verbatim into the thrown error and
+        // out through the /v1 mount catch below. Scrub at the throw
+        // boundary; recordModelFailure / recordRouterKeyFailure above
+        // already scrub at their own stores.
+        lastErr = new Error(`Model ${model} failed (HTTP ${String(res.status)}): ${scrubKeyMaterial(errText).slice(0, 200)}`);
+        // Model unavailable for every key — stop burning keys on it.
+        if (res.status === 404 || res.status === 400) { break; }
+        // 429 / 5xx / other: try the next key, SAME model.
+      } catch (err: unknown) {
+        // AbortSignal.timeout aborts with a TimeoutError, not an
+        // AbortError — both are timeouts for cooldown purposes.
+        const errName = err instanceof Error ? err.name : '';
+        const errMsg = err instanceof Error ? err.message : '';
+        const isTimeout = errName === 'AbortError' || errName === 'TimeoutError';
+        recordModelFailure(model, isTimeout ? 408 : undefined, null, errMsg);
+        await recordRouterKeyFailure(key.id, isTimeout ? 408 : undefined, null, errMsg);
+        await refundDailyUse(provider, key.key);
+        lastErr = err instanceof Error ? err : new Error(String(err));
+      }
+    }
+  }
+  throw lastErr;
+}
+
+export async function routerStatus(ownerKey?: string): Promise<{
+  keys: Awaited<ReturnType<typeof routerKeyStatus>>;
+  models: ReturnType<typeof modelChainStatus>;
+  usage: Awaited<ReturnType<typeof routerUsageSummary>>;
+  catalogTotal: number;
+}> {
+  return {
+    keys: await routerKeyStatus(ownerKey),
+    models: modelChainStatus(),
+    usage: await routerUsageSummary(),
+    catalogTotal: listCatalogIds().length,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// HTTP mount (same Express app, same port — one service)
+// ---------------------------------------------------------------------------
+export function mountRouter(app: Express): void {
+  const requireRouterKey = (req: Request, res: ExpressResponse, next: () => void): void => {
+    // A20-L2: timing-safe compare (was `===`) — the server-token check
+    // in server/auth.ts already uses crypto.timingSafeEqual.
+    const expected = Buffer.from(`Bearer ${getRouterApiKey()}`);
+    const actual = Buffer.from(req.headers.authorization || '');
+    const matches = actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+    if (matches) { next(); return; }
+    res.status(401).json({ error: { message: 'Invalid router API key. Set ROUTER_API_KEY env (or use the agent itself, which calls this endpoint internally).', type: 'invalid_request_error' } });
+  };
+
+  app.post('/v1/chat/completions', requireRouterKey, (req, res) => {
+    void (async () => {
+      try {
+        const body: unknown = req.body ?? {};
+        if (!isRecord(body) || typeof body.model !== 'string' || !body.model || !Array.isArray(body.messages)) {
+          res.status(400).json({ error: { message: 'model and messages are required.', type: 'invalid_request_error' } });
+          return;
+        }
+        // Key-pin follow-up (2026-12-01): the HTTP mount used to drop
+        // pinKeyId / leaseHolder — no HTTP caller could pin at all, so the
+        // leased/assigned key never reached the call path over HTTP (the
+        // main loop's router-mode calls and the app's /api/gemini/chat
+        // path both go through here). Forward the validated string
+        // fields; unknown/missing fields simply mean "no pin", exactly
+        // as before. pinKeyFingerprint is a SHA-256 hex, never a value.
+        const pinKeyId = typeof body.pinKeyId === 'string' && body.pinKeyId ? body.pinKeyId : undefined;
+        const pinKeyFingerprint = typeof body.pinKeyFingerprint === 'string' && body.pinKeyFingerprint ? body.pinKeyFingerprint : undefined;
+        const leaseHolder = typeof body.leaseHolder === 'string' && body.leaseHolder ? body.leaseHolder : undefined;
+        const stream = Boolean(body.stream);
+        const { response, model, provider, keyName } = await routeChatCompletion({
+          model: body.model,
+          messages: body.messages as unknown[],
+          tools: Array.isArray(body.tools) ? (body.tools as unknown[]) : undefined,
+          tool_choice: body.tool_choice,
+          stream,
+          max_tokens: typeof body.max_tokens === 'number' ? body.max_tokens : undefined,
+          reasoning_effort: typeof body.reasoning_effort === 'string' ? body.reasoning_effort : undefined,
+          pinKeyId,
+          pinKeyFingerprint,
+          leaseHolder,
+        });
+        res.setHeader('X-Served-Model', model);
+        res.setHeader('X-Served-Provider', provider);
+        res.setHeader('X-Served-Key', keyName);
+        if (stream) {
+          res.setHeader('Content-Type', 'text/event-stream');
+          res.setHeader('Cache-Control', 'no-cache');
+          const reader = response.body?.getReader();
+          if (reader) {
+            try {
+              for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                res.write(Buffer.from(value));
+              }
+            } finally {
+              reader.releaseLock();
+            }
+            res.end();
+            return;
+          }
+          res.status(502).json({ error: { message: 'Upstream stream could not be relayed.', type: 'server_error' } });
+          return;
+        }
+        const text = await response.text();
+        res.setHeader('Content-Type', 'application/json');
+        res.status(response.status).send(text);
+      } catch (err: unknown) {
+        const msg = err instanceof Error
+          ? err.message
+          : typeof err === 'string'
+            ? err
+            : 'Router failed';
+        const code = isRecord(err) ? err.code : undefined;
+        const status = code === NO_PROVIDER_KEYS_CODE || /No .* key is configured/i.test(msg) ? 400 : 502;
+        // R5 M1 (defence in depth): the thrown router error is scrubbed
+        // where it is built, but scrub again at this client-facing
+        // boundary — the catch also sees errors the key loop never built
+        // (e.g. a fetch exception). The status classification above reads
+        // the raw msg, so scrubbing only the returned copy is safe.
+        res.status(status).json({ error: { message: scrubKeyMaterial(msg).slice(0, 500), type: 'server_error' } });
+      }
+    })();
+  });
+
+  // R1 H2: the embedded router has NO free image backend — but a
+  // caller that POSTs here used to get a bare 404 and fall through to
+  // a paid model or a stock photo. Answer an explicit 501 instead, so
+  // the failure is loud and honest. Never invent a paid backend.
+  app.post('/v1/images/generations', requireRouterKey, (_req, res) => {
+    res.status(501).json({ error: { message: 'Image generation is not supported by the embedded router: no free image backend is configured. Set FREE_LLM_API_URL to an external FreeLLMAPI image endpoint.', type: 'unsupported' } });
   });
 
   app.get('/v1/models', requireRouterKey, (_req, res) => {
-    const models = testKnownModels || getChainForTask('coding').map((c) => c.model);
+    const ids = listCatalogIds();
     res.json({
       object: 'list',
-      data: models.map((id) => ({ id, object: 'model', owned_by: providerForModel(id) })),
+      data: ids.map((id) => ({ id, object: 'model', owned_by: providerOfModel(id) })),
     });
   });
 
-  app.get('/v1/router/status', requireRouterKey, async (_req, res) => {
-    res.json(await routerStatus());
+  app.get('/v1/router/status', requireRouterKey, (_req, res) => {
+    void (async () => {
+      try {
+        res.json(await routerStatus());
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Status failed';
+        res.status(500).json({ error: { message: msg, type: 'server_error' } });
+      }
+    })();
   });
-
-  return app;
 }
+
+// Re-export for callers that only need the retry parser.
+export { parseRetryAfter };

@@ -463,14 +463,9 @@ await check('source: Firebase add-to-project requires an owned sessionId', () =>
 await check('source: router keys listing passes the caller owner', () => {
   assert.ok(serverText.includes('routerKeyStatus(ownerKeyForPairing(resolvePairingId(req)))'), 'GET /api/router/keys must pass the owner');
 });
-await check('source: models is legacy-only; test-key is rate-limited-open', () => {
+await check('source: test-key/models are legacy-only', () => {
+  assert.ok(serverText.includes('Testing a key directly belongs to the owner'), 'test-key must be legacy-only');
   assert.ok(serverText.includes('Listing provider models with a key belongs to the owner'), 'models must be legacy-only');
-  // 2026-12-04 (user decision, accepted trade-off): the draft test is
-  // open to every authenticated pairing, bounded by the per-pairing rate
-  // limit — the old owner-only gate is intentionally gone.
-  assert.ok(!serverText.includes('Testing a key directly belongs to the owner'), 'test-key must no longer be owner-only');
-  assert.ok(serverText.includes('checkDraftTestLimit(callerKey)'), 'test-key draft path must be rate-limited per pairing');
-  assert.ok(serverText.includes('resolveSavedKeyForTest(keys, callerOwnerKey, keyId)'), 'test-key must resolve saved keys from the caller pool');
 });
 await check('source: OAuth start binds the state; callback uses the binding, not the cookie', () => {
   assert.ok(serverText.includes('newOAuthState(resolvePairingId(req))'), 'oauth/start must bind the state to the pairing');

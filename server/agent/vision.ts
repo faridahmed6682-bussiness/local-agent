@@ -1,164 +1,207 @@
-import { chatOnce, cheapChain, planningChain, type ChatOnceUsage } from './llmClient.ts';
+// Vision — build from image. The chat accepts an image upload (screenshot /
+// design). A vision-capable FREE model describes the design, and the agent
+// builds a site matching it.
+//
+// The model is Gemini (multimodal on the free tier): Hydrogen for the
+// description (Tier 2 — description quality decides the build), via the
+// planning chain, when the image feeds a BUILD turn. A casual turn that
+// only asks about the image uses the cheap browser vision chain instead
+// (see describeImage) — casual/chat never uses Hydrogen.
+// design brief (~300 words): layout, sections, colours, typography, text
+// content, components — which the agent then builds from like any other brief.
+// The uploaded image is shown in the conversation (client) and stored with
+// the chat turn (server memory), never sent anywhere except the model call.
+import { chatOnce, planningChain } from './llmClient.ts';
 import { verifyLive } from './modelChain.ts';
 
-export interface DescribeImageResult {
+const VISION_SYSTEM = `You are a UI designer describing a screenshot/design image so a website builder can recreate it as a working site. Describe ONLY what you can see. Be concrete and structured:
+
+1. Overall layout (header, hero, sections in order, footer; sidebar or single column)
+2. Colour palette (dominant colours, background, accents — hex when you can tell)
+3. Typography (headings style, body text style, sizes/weights if visible)
+4. Sections in order, each with: what it contains, key text (quote visible headings/buttons exactly), images/icons
+5. Components (buttons, cards, forms, nav links, prices, badges)
+6. Style notes (rounded/sharp, shadows, spacing, mobile feel)
+
+Keep it under ~300 words. Do not invent text or features that are not visible. If text is unreadable, say so.`;
+
+export interface ImageBrief {
   brief: string;
   model: string;
-  usage?: ChatOnceUsage;
+  /** Provider-reported usage when the provider returns it (undefined when
+   * it does not — callers estimate then, and label it as an estimate). */
+  usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number };
 }
 
-export interface LiveViewResult {
-  text: string;
-  model: string;
-  usage?: ChatOnceUsage;
+const CASUAL_IMAGE_SYSTEM = `You are answering a question about an image the user uploaded. Describe ONLY what you can see, briefly and concretely, so the answer can be given in plain words: the main subject, any readable text (quote it exactly), colours, and anything notable. Keep it under ~150 words. Do not invent text or features that are not visible. If text is unreadable, say so. Do not describe it as a website to build.`;
+
+/** Describe an uploaded image as a build brief. Throws when no model answers.
+ * A20 M16: `forBuild: false` is the casual image Q&A path — the turn asks
+ * about the image itself ("what's in this image?") and the brief does NOT
+ * feed a build, so it runs on browserVisionChain() (3.8-flash first, no
+ * Hydrogen), exactly like browse_vision / describeLiveView. The planning
+ * (Hydrogen-first) chain runs only when the brief feeds a build turn
+ * (forBuild, the default — existing callers are unchanged). */
+export async function describeImage(
+  imageBase64: string,
+  mime = 'image/jpeg',
+  opts: { forBuild?: boolean } = {},
+): Promise<ImageBrief> {
+  const forBuild = opts.forBuild !== false;
+  const chain = forBuild ? planningChain() : browserVisionChain();
+  const { text, model, usage } = await chatOnce({
+    system: forBuild ? VISION_SYSTEM : CASUAL_IMAGE_SYSTEM,
+    user: forBuild
+      ? 'Describe this design image as a website build brief.'
+      : 'Describe what is in this image, briefly and concretely.',
+    imageBase64,
+    imageMime: mime,
+    chain,
+    maxTokens: forBuild ? 1200 : 600,
+    timeoutMs: 90000,
+  });
+  const brief = (text || '').trim();
+  if (!brief) throw new Error('Vision model returned an empty description.');
+  return { brief, model, usage };
 }
 
-export interface VisualQAVerdict {
-  passed: boolean;
-  findings: string;
-}
+// --- Vision-in-the-loop: the driving model SEES the live browser ---------
+// browse_vision answers one question about a page; describeLiveView is the
+// automatic counterpart for browser-work turns — after each browser action
+// the agent gets a short description of what is visible NOW, so it can
+// decide its next click/type from the page itself (Muse-like driving)
+// instead of acting blind. The prompt is UI-driving, not a design brief:
+// exact visible labels matter, because the agent clicks them by text
+// (browser_click with selector "text=<label>").
+const LIVE_VIEW_SYSTEM = `You are the eyes of a browser-driving agent. Look at this screenshot of a live web page and describe ONLY what is visible, briefly and concretely, so the driver can decide its next click or keystroke:
+1. Page title / main heading (quote it).
+2. The main visible content in one line.
+3. Interactive elements with their EXACT visible labels: buttons, links, text inputs (with placeholder text), dropdowns. Quote labels exactly.
+4. Any sign-in, CAPTCHA, OTP, payment wall, or error message — quote it.
+5. Whether the page looks fully loaded or still loading.
+Keep it under ~150 words. Do not invent elements, labels, or text that are not visible. If text is unreadable, say so.`;
 
-export interface VisualQACheckResult {
-  passed: boolean;
-  findings: string;
-  model: string;
-  usage?: ChatOnceUsage;
-}
+/** Browser vision seed (2026-12-02, user decision): browsing runs on
+ * cheap models + OpenRouter free only — NO Hydrogen (saved for
+ * planning/coding). 3.8-flash first: it is a cheap flash model and
+ * vision accuracy decides whether the driver clicks the right labels;
+ * Flash-Lite vision is weaker and Gemma 4 free is capped at 50/day per
+ * account, so they sit behind it. */
+export const BROWSER_VISION_SEED = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'google/gemma-4-31b-it:free'];
 
-/**
- * Vision chain for browser screenshots & casual image Q&A:
- * prefers gemini-3.8-flash when live, then cheap Gemini / OpenRouter free models.
- * Never includes Hydrogen (reserved for planning/coding).
- */
+/** Browser vision chain for describeLiveView, browse_vision and
+ * visualQACheck: the seed verified live (a dead ID is dropped) with
+ * auto:smart as the floor. describeImage (build from an uploaded
+ * image) uses planningChain() only when the brief feeds a build turn;
+ * casual image Q&A uses this chain instead (see describeImage). */
 export function browserVisionChain(): string[] {
-  const cheap = cheapChain().filter((m) => !/hydrogen/i.test(m));
-  const flash38 = verifyLive(['gemini-3.8-flash']);
-  const out: string[] = [];
-  for (const m of [...flash38, ...cheap]) {
-    if (!/hydrogen/i.test(m) && !out.includes(m)) {
-      out.push(m);
-    }
-  }
-  return out.length > 0 ? out : ['auto:fast'];
+  return [...verifyLive(BROWSER_VISION_SEED), 'auto:smart'];
 }
+
+/** Describe the current live-browser frame for the driving model. Same
+ * browser vision chain as browse_vision (3.8-flash first, Flash-Lite
+ * second, OpenRouter free Gemma 4 last; no Hydrogen). Throws when no
+ * model answers — callers treat that as "no view this round" and drive
+ * on from the tool result alone. */
+export async function describeLiveView(imageBase64: string, task: string): Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } }> {
+  const chain = browserVisionChain();
+  const { text, model, usage } = await chatOnce({
+    system: LIVE_VIEW_SYSTEM,
+    user: `The agent is doing this in the browser: "${task}". Describe what is visible now so it can choose its next action.`,
+    imageBase64,
+    imageMime: 'image/jpeg',
+    chain,
+    maxTokens: 800,
+    timeoutMs: 60000,
+  });
+  return { text: (text || '').trim(), model, usage };
+}
+
+// --- S4 Visual QA: the verify loop SEES the built site -------------------
+// After verify_live_preview passes its deterministic checks (HTTP, HTML
+// structure, inline-JS syntax, assets), the orchestrator screenshots the
+// live preview and asks the SAME browser vision chain as browse_vision
+// (3.8-flash first, Flash-Lite second, OpenRouter free Gemma 4 last; no
+// Hydrogen) to judge it as a QA reviewer: only
+// concrete, visible defects count — layout breaks, text overflow/clipping,
+// overlapping elements, unreadable or low-contrast text, misalignment,
+// broken/missing images, horizontal scrolling, content cut off at the
+// viewport edge. The reply MUST start with exactly `PASS` (no defects) or
+// `ISSUES:` followed by short bullets (what is wrong + where on the page).
+// Callers parse that prefix; a `PASS` never triggers a repair round.
+const VISUAL_QA_SYSTEM = `You are a visual QA reviewer for a freshly built website. Look at this screenshot of the live site and judge ONLY what is visible. Report ONLY real, concrete defects:
+
+- layout broken (sections overlapping, columns collapsed, elements out of place)
+- text overflowing, clipped, cut off, or overlapping other text/elements
+- text unreadable (too small, too low contrast against its background)
+- elements misaligned (nav, buttons, cards, images not lined up)
+- images broken, missing, or badly cropped
+- horizontal scrolling / content wider than the viewport
+
+Start your reply with exactly PASS if there are no defects. Otherwise start with exactly ISSUES: followed by one short bullet per defect (what is wrong + where on the page, e.g. "hero heading overlaps the nav button"). Keep it under ~200 words. Do NOT invent defects, do NOT comment on taste or style, and do NOT ask for features that are not visible. If the screenshot is blank, still loading, or unreadable, start with ISSUES: and say so in one line.`;
+
+/** H19 (20-agent audit): tolerant parse of a visual-QA verdict. The model
+ * is instructed to start with exactly `PASS` or `ISSUES:`, but real
+ * replies vary — `PASSED`, `No defects found`, `Pass:` — and a `PASS`
+ * prefix with a caveat (`PASS, but the footer text is clipped`) used to
+ * pass outright with the caveat discarded. Accepts
+ * /^(pass(ed)?|no (issues|defects|problems))\b/i as a pass; substantive
+ * text after a PASS prefix is kept as findings and FAILS the verdict
+ * when it names a defect (clipped / overlapping / broken / …).
+ * Exported for tests. */
+const VISUAL_QA_DEFECT_RE = /\b(clipped|clip|overlap(?:s|ping|ped)?|broken|cut off|cutoff|unreadable|misalign\w*|overflow\w*|defect\w*|issue\w*|problem\w*|blank|missing|cropped|scroll\w*|hidden|truncated|distorted|garbled|not visible|invisible)\b/i;
+
+export function parseVisualQAVerdict(raw: string): { passed: boolean; findings: string } {
+  const text = (raw || '').trim();
+  if (!text) return { passed: false, findings: 'empty verdict' };
+  const passMatch = text.match(/^(pass(?:ed)?|no (?:issues|defects|problems))\b[:\s,.-]*/i);
+  if (passMatch) {
+    const rest = text.slice(passMatch[0].length).trim();
+    if (!rest) return { passed: true, findings: '' };
+    // Substantive text after a PASS prefix: fail when it names a
+    // defect ("PASS, but the footer text is clipped"), otherwise a
+    // clean pass with a harmless caveat.
+    if (VISUAL_QA_DEFECT_RE.test(rest)) return { passed: false, findings: rest };
+    return { passed: true, findings: '' };
+  }
+  const findings = text.replace(/^ISSUES:\s*/i, '').trim() || text;
+  return { passed: false, findings };
+}
+
+/** Visual-QA verdict for a screenshot of the built site. Same browser
+ * vision chain as browse_vision / describeLiveView. Throws when no model answers
+ * (incl. an empty reply) — callers treat that as "no QA this round" and
+ * the deterministic verification result stands on its own. */
+export async function visualQACheck(imageBase64: string, task: string): Promise<{ passed: boolean; findings: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } }> {
+  const chain = browserVisionChain();
+  const { text, model, usage } = await chatOnce({
+    system: VISUAL_QA_SYSTEM,
+    user: `Visual QA for this built site (${task}). Start your reply with PASS or ISSUES: as instructed.`,
+    imageBase64,
+    imageMime: 'image/jpeg',
+    chain,
+    maxTokens: 800,
+    timeoutMs: 60000,
+  });
+  const raw = (text || '').trim();
+  if (!raw) throw new Error('Vision model returned an empty visual-QA verdict.');
+  const verdict = parseVisualQAVerdict(raw);
+  return { passed: verdict.passed, findings: verdict.findings, model, usage };
+}
+
+// STEP 17 (P2/F6): does this message ask about the uploaded image itself?
+// Local-only check, no model call. An image noun (image / picture / photo /
+// screenshot / design, ছবি / স্ক্রিনশট / ডিজাইন) PLUS a question mark or a
+// describe/ask verb ("what", "describe", "tell", "show", "explain", "look",
+// "কী", "বলো", "দেখো", ...) means the answer needs the image content —
+// e.g. "what's in this image?", "describe this image", "এই ছবিটা কেমন?".
+// A bare greeting or praise ("hi", "nice pic!") does not: the image is
+// incidental there and no vision call is warranted.
+const IMAGE_NOUN_RE = /\b(image|picture|photo|screenshot|pic|design)\b|ছবি|স্ক্রিনশট|ডিজাইন/i;
+const IMAGE_QUESTION_RE = /[?？]|\b(what|describe|tell|show|explain|look|see|how|why)\b|কী|কি|ব্যাখ্যা|বুঝিয়ে|বুঝিয়ে|দেখো|বলো/i;
 
 export function asksAboutImage(prompt: string): boolean {
-  const p = (prompt || '').toLowerCase();
-  if (!p.trim()) return false;
-  return /(describe|what\s+is\s+in|what['’]?s\s+in|explain|read|ocr|transcribe|analyze|identify|tell\s+me\s+about|what\s+does\s+this|what\s+colou?r|ছবিতে|ছবি|স্ক্রিনশট|কী\s+আছে|কি\s+আছে|বর্ণনা)/i.test(p);
-}
-
-const DEFECT_CAVEAT_RE =
-  /\b(but|however|though|except|clipped|clipping|overlap\w*|overflow\w*|broken|missing|truncat\w*|cut[- ]?off|issue\w*|defect\w*|bug\w*|error\w*|fail\w*|contrast|unreadable|hidden|blank|misaligned|squish\w*|collid\w*)\b/i;
-
-export function parseVisualQAVerdict(raw: string): VisualQAVerdict {
-  const trimmed = (raw || '').trim();
-  if (!trimmed) {
-    return { passed: false, findings: '' };
-  }
-
-  // Handle PASS / PASSED possibly followed by a defect caveat ("PASS, but ...")
-  const passPrefix = trimmed.match(/^pass(?:ed)?\b[\s,:;-]*(.*)$/is);
-  if (passPrefix) {
-    const rest = (passPrefix[1] || '').trim();
-    if (!rest || /^(?:looks\s+good|ok|okay|all\s+good|clean|no\s+(?:defects|issues)\s*(?:found)?\.?)$/i.test(rest)) {
-      return { passed: true, findings: '' };
-    }
-    if (DEFECT_CAVEAT_RE.test(rest)) {
-      return { passed: false, findings: rest };
-    }
-    return { passed: true, findings: '' };
-  }
-
-  if (/^no\s+(?:defects|issues)\s*(?:found)?\.?$/i.test(trimmed)) {
-    return { passed: true, findings: '' };
-  }
-
-  const stripped = trimmed
-    .replace(/^(?:ISSUES|FAIL(?:ED)?|DEFECTS)\s*:\s*/i, '')
-    .trim();
-  return {
-    passed: false,
-    findings: stripped || trimmed,
-  };
-}
-
-export async function describeImage(
-  base64: string,
-  mimeType = 'image/jpeg',
-  opts?: { forBuild?: boolean },
-): Promise<DescribeImageResult> {
-  const forBuild = opts?.forBuild !== false;
-  const chain = forBuild ? planningChain() : browserVisionChain();
-  const system = forBuild
-    ? 'You are a senior website builder and UI architect. Analyze the uploaded design image and describe its layout, color palette, typography, sections, components, and visible text so another engineer can build an accurate website matching it.'
-    : 'You are answering a question about an image. Describe accurately and concisely ONLY what is visible in the image. Never invent details that are not present.';
-  const user = forBuild
-    ? 'Describe this UI/website design in structured detail so we can build a matching website.'
-    : 'Describe what is visible in this image accurately.';
-
-  const { text, model, usage } = await chatOnce({
-    system,
-    user,
-    imageBase64: base64,
-    imageMime: mimeType,
-    chain,
-    maxTokens: 1200,
-    timeoutMs: 45_000,
-  });
-
-  return { brief: text, model, usage };
-}
-
-export async function describeLiveView(
-  base64: string,
-  action?: string,
-): Promise<LiveViewResult> {
-  const system =
-    'You are inspecting a live browser screenshot. Summarize what is currently visible on the page (URL context, headings, forms, buttons, popups, login prompts, errors) concisely and accurately.';
-  const user = action
-    ? `We are trying to: ${action}. What is currently visible in this browser view?`
-    : 'What is currently visible in this browser view?';
-
-  const { text, model, usage } = await chatOnce({
-    system,
-    user,
-    imageBase64: base64,
-    imageMime: 'image/jpeg',
-    chain: browserVisionChain(),
-    maxTokens: 600,
-    timeoutMs: 30_000,
-  });
-
-  return { text, model, usage };
-}
-
-export async function visualQACheck(
-  base64: string,
-  contextLabel: string,
-): Promise<VisualQACheckResult> {
-  const system = [
-    'You are a strict Visual QA reviewer inspecting a rendered website screenshot.',
-    'Check for: blank/empty screen, raw template placeholders, clipped or overlapping text, horizontal overflow, broken images, unreadable contrast, or broken navigation.',
-    'If the page renders cleanly with no visual defects, reply with exactly: PASS',
-    'Otherwise reply with: ISSUES:\\n- <concrete visual defect bullet>',
-  ].join('\n');
-
-  const { text, model, usage } = await chatOnce({
-    system,
-    user: `Inspect this ${contextLabel} screenshot for layout, visual, and rendering defects.`,
-    imageBase64: base64,
-    imageMime: 'image/jpeg',
-    chain: browserVisionChain(),
-    maxTokens: 500,
-    timeoutMs: 30_000,
-  });
-
-  const verdict = parseVisualQAVerdict(text);
-  return {
-    passed: verdict.passed,
-    findings: verdict.findings,
-    model,
-    usage,
-  };
+  const text = (prompt || '').trim();
+  if (!text) return false;
+  return IMAGE_NOUN_RE.test(text) && IMAGE_QUESTION_RE.test(text);
 }

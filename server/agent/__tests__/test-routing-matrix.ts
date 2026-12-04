@@ -121,9 +121,9 @@ await check('honest caveats present', () => {
 });
 
 // --- B. Every referenced name resolves. ----------------------------------
-await check('CORE_TOOL_NAMES is exactly 102', () => {
-  assert.strictEqual(CORE_TOOL_NAMES.size, 102, `CORE_TOOL_NAMES must be 102, got ${String(CORE_TOOL_NAMES.size)}`);
-  assert.ok(matrix.includes('102 core tools'), 'matrix text must say 102 core tools');
+await check('CORE_TOOL_NAMES is exactly 100', () => {
+  assert.strictEqual(CORE_TOOL_NAMES.size, 100, `CORE_TOOL_NAMES must be 100, got ${String(CORE_TOOL_NAMES.size)}`);
+  assert.ok(matrix.includes('100 core tools'), 'matrix text must say 100 core tools');
 });
 
 await check('every skill/tool name in the matrix resolves', () => {

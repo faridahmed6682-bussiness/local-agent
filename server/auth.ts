@@ -1,153 +1,167 @@
-import crypto from 'node:crypto';
-import fs from 'node:fs/promises';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import path from 'node:path';
+// Server lock — per-install bearer token for /api/* (bug-hunt 2026-11-29).
+//
+// The bug: NO auth on any /api/* route + open CORS — anyone with the public
+// Render URL could read the key pool (GET /api/secrets), run shell
+// (POST /api/tools/bash), delete files, burn quota, and read .secrets.json.
+// Only /v1 (the embedded router) was authenticated.
+//
+// The fix: every /api/* call (except /api/health and the GitHub OAuth
+// callback, which cannot carry a header) must present the
+// per-install token — as an `Authorization: Bearer <token>` header or as
+// the `nexus_auth` cookie set by the one-time pairing step below.
+//
+// The token: env SERVER_AUTH_TOKEN when set (durable — survives redeploys),
+// else a boot-generated token persisted in data/.server-auth-token (0600).
+// A boot-generated token is printed ONCE in the server log at startup so
+// the owner can copy it (Render dashboard -> Logs) and paste it once in the
+// app's lock screen; the app then stores it in localStorage and the server
+// sets the HttpOnly cookie, so later loads need no paste. NOTE: on Render
+// free, data/ is wiped on redeploy, so a boot-generated token changes on
+// redeploy and must be re-paired — set SERVER_AUTH_TOKEN in Render env vars
+// for a token that never changes.
+//
+// Why a paste-once step instead of a cookie issued on first visit: a cookie
+// handed to any visitor is no auth at all against a direct attacker (curl
+// GET / and reuse the cookie). The demonstrated attack was a direct request,
+// so only a secret the attacker does not have — the token — stops it. The
+// cookie here is issued ONLY after presenting that token, so it is a
+// bearer credential, not a free pass.
+import crypto from 'crypto';
+import fs from 'fs/promises';
+import path from 'path';
 import type { NextFunction, Request, Response } from 'express';
-import { isOwnerPairing, isPairingRevoked } from './agent/pairingRegistry.ts';
+import { isOwnerPairing } from './agent/pairingRegistry.ts';
 
+const DATA_DIR = path.resolve(process.cwd(), 'data');
+const TOKEN_FILE = path.join(DATA_DIR, '.server-auth-token');
 export const SERVER_AUTH_COOKIE = 'nexus_auth';
-export const PAIRING_ID_COOKIE = 'nexus_pair_id';
 export const SERVER_AUTH_REQUIRED_CODE = 'SERVER_AUTH_REQUIRED';
 
-const COOKIE_MAX_AGE_MS = 365 * 24 * 60 * 60 * 1000;
-const PAIRING_ID_RE = /^[0-9a-f]{32}$/;
+let serverAuthToken: string | null = null;
 
-const AUTH_EXEMPT_PATHS = new Set([
-  '/health',
-  '/api/health',
-  '/auth/pair',
-  '/api/auth/pair',
-  '/github/oauth/callback',
-  '/api/github/oauth/callback',
-]);
-
-let cachedToken: string | null = null;
-
-function tokenFilePath(): string {
-  return path.join(path.resolve(process.cwd(), 'data'), '.server-auth-token');
-}
-
-function readOrInitTokenSync(): string {
-  const envTok = (process.env.SERVER_AUTH_TOKEN || '').trim();
-  if (envTok) {
-    cachedToken = envTok;
-    return envTok;
-  }
-  if (cachedToken) return cachedToken;
-  const file = tokenFilePath();
-  try {
-    if (existsSync(file)) {
-      const stored = readFileSync(file, 'utf-8').trim();
-      if (stored.length >= 32) {
-        cachedToken = stored;
-        return stored;
-      }
-    }
-  } catch { /* fall through */ }
-  const fresh = crypto.randomBytes(32).toString('hex');
-  try {
-    mkdirSync(path.dirname(file), { recursive: true });
-    writeFileSync(file, fresh, { mode: 0o600 });
-  } catch { /* ignore in read-only env */ }
-  cachedToken = fresh;
-  return fresh;
-}
-
+/** Resolve the token (env wins, else the persisted file, else generate). */
 export async function initServerAuth(): Promise<string> {
-  const envTok = (process.env.SERVER_AUTH_TOKEN || '').trim();
-  if (envTok) {
-    cachedToken = envTok;
-    return envTok;
+  if (serverAuthToken) return serverAuthToken;
+  const env = (process.env.SERVER_AUTH_TOKEN || '').trim();
+  if (env) {
+    serverAuthToken = env;
+    return env;
   }
-  const file = tokenFilePath();
+  let existing: string | null = null;
   try {
-    const stored = (await fs.readFile(file, 'utf-8')).trim();
-    if (stored.length >= 32) {
-      cachedToken = stored;
-      return stored;
+    existing = await fs.readFile(TOKEN_FILE, 'utf-8');
+  } catch { /* no token file yet — generate one below */ }
+  if (existing !== null) {
+    const saved = existing.trim();
+    if (saved.length >= 32) {
+      serverAuthToken = saved;
+      return saved;
     }
-  } catch { /* generate below */ }
-  const fresh = crypto.randomBytes(32).toString('hex');
+    // D15: a token file that exists but is too short/corrupt used to be
+    // silently overwritten by the generated token below — the old value
+    // vanished with no trace. Preserve it for inspection first.
+    const backup = `${TOKEN_FILE}.corrupt-${String(Date.now())}`;
+    await fs.rename(TOKEN_FILE, backup).catch((e: unknown) => { console.error('[auth] Could not preserve corrupt server auth token as ' + backup + ':', e); });
+    console.error(`[auth] Server auth token file is corrupt (too short) — preserved as ${backup}; generating a new token. Clients must re-pair with the new token.`);
+  }
+  const generated = crypto.randomBytes(32).toString('hex');
   try {
-    await fs.mkdir(path.dirname(file), { recursive: true });
-    await fs.writeFile(file, fresh, { mode: 0o600 });
-  } catch { /* ignore */ }
-  cachedToken = fresh;
-  return fresh;
+    await fs.mkdir(DATA_DIR, { recursive: true });
+    await fs.writeFile(TOKEN_FILE, generated + '\n', { encoding: 'utf-8', mode: 0o600 });
+  } catch (err) {
+    // The token still works for this boot (in memory), but it will change
+    // on restart — say so loudly instead of failing silently.
+    console.error('[auth] Could not persist the server auth token — it will change on restart:', err);
+  }
+  serverAuthToken = generated;
+  return generated;
 }
 
-export function getServerAuthToken(): string {
-  return readOrInitTokenSync();
+/** The in-memory server token once initServerAuth() has run (null before
+ * boot). Server-side self-fetches (verify_live_preview, worker
+ * screenshots of same-origin previews) authenticate with it — never
+ * send it to any other host. */
+export function getServerAuthToken(): string | null {
+  return serverAuthToken;
 }
 
-export function timingSafeTokenEqual(a: string, b: string): boolean {
-  if (!a || !b) return false;
-  const bufA = Buffer.from(a, 'utf-8');
-  const bufB = Buffer.from(b, 'utf-8');
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
+/** True when the presented token matches (constant-time). */
+export function checkServerAuthToken(presented: string): boolean {
+  if (!serverAuthToken || !presented) return false;
+  const a = Buffer.from(presented);
+  const b = Buffer.from(serverAuthToken);
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
 }
 
-export function checkServerAuthToken(token?: string | null): boolean {
-  if (!token || typeof token !== 'string') return false;
-  return timingSafeTokenEqual(token.trim(), getServerAuthToken());
-}
-
-export function parseCookies(header: string | undefined): Record<string, string> {
+/** Parse the request's Cookie header. Accepts an express Request or a
+ * raw http.IncomingMessage (the WS upgrade handlers pass the latter —
+ * S18-H8 needs the pairing id at upgrade time, before any express
+ * request exists). */
+function parseCookies(req: { headers: { cookie?: string | string[] } }): Record<string, string> {
+  const rawCookie = Array.isArray(req.headers.cookie) ? req.headers.cookie.join('; ') : req.headers.cookie || '';
   const out: Record<string, string> = {};
-  if (!header || typeof header !== 'string') return out;
-  for (const part of header.split(';')) {
-    const eq = part.indexOf('=');
-    if (eq <= 0) continue;
-    const key = part.slice(0, eq).trim();
-    let val = part.slice(eq + 1).trim();
-    if (val.startsWith('"') && val.endsWith('"')) val = val.slice(1, -1);
+  for (const part of rawCookie.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    // R-LOW-3: an undecodable cookie value (bad % escape) used to throw
+    // out of decodeURIComponent and 500 the request — treat it as absent
+    // (401) instead.
     try {
-      out[key] = decodeURIComponent(val);
-    } catch {
-      out[key] = val;
-    }
+      out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+    } catch { /* undecodable cookie — ignore it */ }
   }
   return out;
 }
 
-export function extractRequestAuthToken(req: { headers?: Record<string, string | string[] | undefined> }): string | null {
-  const headers = req.headers || {};
-  const authHeader = typeof headers.authorization === 'string' ? headers.authorization : '';
-  if (authHeader.toLowerCase().startsWith('bearer ')) {
-    return authHeader.slice(7).trim();
-  }
-  const cookieHeader = typeof headers.cookie === 'string' ? headers.cookie : undefined;
-  const cookies = parseCookies(cookieHeader);
-  if (cookies[SERVER_AUTH_COOKIE]) return cookies[SERVER_AUTH_COOKIE];
-  return null;
-}
+/** Paths under /api that must stay open: health, the pair endpoint itself,
+ * and the GitHub OAuth callback. The callback stays open because a redirect
+ * from github.com cannot carry an Authorization header — the one-time
+ * `state` parameter protects that flow, and the token exchange itself
+ * stays server-side. `/github/oauth/start` is deliberately NOT exempt:
+ * it is a same-origin navigation from the paired UI, so the `nexus_auth`
+ * cookie (SameSite=Strict, sent on same-site navigations) authenticates
+ * it. Leaving it open let anyone with the public URL start the flow and
+ * complete it with THEIR GitHub account, overwriting the stored token
+ * with theirs and hijacking the site's GitHub connection. */
+const AUTH_EXEMPT_PATHS = new Set([
+  '/health',
+  '/auth/pair',
+  '/github/oauth/callback',
+]);
 
+/** Express middleware: require the per-install token on /api/*. Mounted as
+ * `app.use('/api', requireServerAuth)` — req.path is relative to /api. */
 export function requireServerAuth(req: Request, res: Response, next: NextFunction): void {
-  const reqPath = (req.path || '').split('?')[0];
-  const origPath = (req.originalUrl || '').split('?')[0];
-  if (AUTH_EXEMPT_PATHS.has(reqPath) || AUTH_EXEMPT_PATHS.has(origPath)) {
-    next();
-    return;
-  }
-  const token = extractRequestAuthToken(req as { headers?: Record<string, string | string[] | undefined> });
-  if (checkServerAuthToken(token)) {
-    next();
-    return;
-  }
+  // A20-H1: NO blanket OPTIONS early-return here. The old code passed
+  // every OPTIONS request straight through to next(), which let a
+  // direct no-Origin OPTIONS request sail past auth and execute the
+  // app.all() tool routes unauthenticated. Legitimate preflights carry
+  // Origin and are already terminated by the CORS middleware in
+  // server.ts (204 for allowed origins, 403 otherwise) before this
+  // middleware ever runs — so nothing legitimate needs this bypass.
+  if (AUTH_EXEMPT_PATHS.has(req.path)) { next(); return; }
+  const auth = req.headers.authorization || '';
+  const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  const cookie = parseCookies(req)[SERVER_AUTH_COOKIE] || '';
+  if (checkServerAuthToken(bearer) || checkServerAuthToken(cookie)) { next(); return; }
   res.status(401).json({
-    success: false,
-    error: 'Authentication required. Enter your server token to pair this browser.',
+    error: 'This server is locked — paste the per-install token once (see the lock screen, or set SERVER_AUTH_TOKEN).',
     code: SERVER_AUTH_REQUIRED_CODE,
   });
 }
 
+/** Set the auth cookie (HttpOnly, SameSite=Strict, 1 year) after pairing.
+ * Same-origin only: the UI and the API are served by this same server, so
+ * the cookie also authenticates EventSource streams, which cannot send an
+ * Authorization header. No `Secure` flag: the site also runs over plain
+ * http on localhost (Termux/dev), where a Secure cookie would never send. */
 export function setServerAuthCookie(res: Response): void {
-  res.cookie(SERVER_AUTH_COOKIE, getServerAuthToken(), {
+  res.cookie(SERVER_AUTH_COOKIE, serverAuthToken || '', {
     httpOnly: true,
     sameSite: 'strict',
     path: '/',
-    maxAge: COOKIE_MAX_AGE_MS,
+    maxAge: 365 * 24 * 60 * 60 * 1000,
   });
 }
 
@@ -155,38 +169,93 @@ export function clearServerAuthCookie(res: Response): void {
   res.clearCookie(SERVER_AUTH_COOKIE, { path: '/' });
 }
 
-export function resolvePairingId(req: { headers?: Record<string, string | string[] | undefined> }): string | null {
-  const headers = req.headers || {};
-  const cookieHeader = typeof headers.cookie === 'string' ? headers.cookie : undefined;
-  const cookies = parseCookies(cookieHeader);
-  const fromCookie = (cookies[PAIRING_ID_COOKIE] || '').trim();
-  if (PAIRING_ID_RE.test(fromCookie)) return fromCookie;
-  const fromHeader = (typeof headers['x-nexus-pairing'] === 'string' ? headers['x-nexus-pairing'] : '').trim();
-  if (PAIRING_ID_RE.test(fromHeader)) return fromHeader;
-  return null;
+// ---------------------------------------------------------------------------
+// Per-pairing id (multi-user GitHub, Feature B).
+//
+// A pairing id identifies ONE paired browser so each person who pairs with
+// the site gets their own GitHub token slot (see githubAuth.ts). It is
+// minted ONLY at pair time (POST /api/auth/pair) — never lazily — and is
+// a 128-bit random hex id stored in an HttpOnly cookie for 1 year.
+// Browsers paired BEFORE this change have no pairing cookie and keep the
+// legacy/default token path (pairingId null); Bearer-only API clients
+// (the app) likewise use the legacy token — unless they present a pairing
+// id in the x-nexus-pairing header (R4 S01 F8), which resolvePairingId
+// accepts as equivalent to the cookie.
+//
+// SameSite=Lax, deliberately NOT Strict: the GitHub OAuth callback is a
+// cross-site top-level navigation from github.com back to this server,
+// and Strict cookies are NOT sent on such navigations — so a Strict
+// pairing cookie would be absent at exactly the moment the exchanged
+// token is stored, and the new browser's connect would land in the
+// legacy slot (overwriting the owner's token). Lax cookies ARE sent on
+// top-level GET navigations, so the callback carries the pairing id.
+// The pairing id is a slot selector, not a credential: every GitHub
+// route still requires the Strict auth cookie / Bearer token, so Lax
+// adds no exploitable surface (a cross-site request cannot authenticate
+// without the auth cookie, which stays Strict).
+// ---------------------------------------------------------------------------
+export const PAIRING_COOKIE = 'nexus_pair_id';
+const PAIRING_ID_RE = /^[0-9a-f]{32}$/;
+
+/** The request's pairing id, or null for legacy/default (no cookie or an
+ * invalid value — never throw on a bad cookie). Accepts an express
+ * Request or a raw http.IncomingMessage (S18-H8: the screencast WS
+ * upgrade handler needs the pairing id before any express request
+ * exists).
+ * R4 S01 F8: Bearer-only clients (the Nexus app) have no cookie jar,
+ * so they can never present the nexus_pair_id cookie — isOwnerRequest
+ * was always false for them and every owner-only route 403'd. A Bearer
+ * client may present its pairing id in the `x-nexus-pairing` header
+ * instead (same 32-hex shape, same registry lookup). The id is a slot
+ * selector, not a credential — every route still needs the server token
+ * (Bearer header / auth cookie) — and an id is 128-bit random, so it
+ * cannot be guessed; presenting an unknown id selects nothing and
+ * presenting a revoked id is still refused by the revocation
+ * middleware, exactly as with the cookie. The cookie wins when both
+ * are present. A client learns its id from POST /api/auth/pair, which
+ * now returns it alongside setting the cookie; the owner can then
+ * adopt that pairing (first-pair-wins / adopt flow) to give the app
+ * owner powers. */
+export function resolvePairingId(req: { headers: { cookie?: string | string[]; 'x-nexus-pairing'?: string | string[] } }): string | null {
+  const raw = parseCookies(req)[PAIRING_COOKIE] || '';
+  if (PAIRING_ID_RE.test(raw)) return raw;
+  const header = req.headers['x-nexus-pairing'];
+  const headerVal = Array.isArray(header) ? header[0] || '' : header || '';
+  return PAIRING_ID_RE.test(headerVal) ? headerVal : null;
 }
 
+/** R3 S01 C-1/M-6 — the owner test for owner-only gates. True ONLY
+ * when the request carries a pairing id recorded server-side as an
+ * owner pairing (first-pair-wins at registration, plus adoptions —
+ * see pairingRegistry.ts). A request with no pairing cookie is NEVER
+ * the owner: cookie-absence used to read as the "legacy owner", so
+ * any paired caller became the owner by dropping the cookie and
+ * bypassed every owner-only gate and revocation itself. Bearer-only
+ * / no-cookie callers are unprivileged for owner-only routes — the
+ * intended path for a cookie-less browser is the pair flow
+ * (POST /api/auth/pair), which mints a pairing id and registers it.
+ * Accepts an express Request or a raw http.IncomingMessage. */
+export function isOwnerRequest(req: { headers: { cookie?: string | string[] } }): boolean {
+  const id = resolvePairingId(req);
+  return id !== null && isOwnerPairing(id);
+}
+
+/** Mint a pairing id and set the cookie. When the request already carries
+ * a valid pairing id (re-pairing the same browser), keep it — re-pairing
+ * must not silently move the browser to a fresh GitHub slot. Returns the
+ * pairing id in use. */
 export function setPairingIdCookie(req: Request, res: Response): string {
-  const existing = resolvePairingId(req as { headers?: Record<string, string | string[] | undefined> });
-  const pairingId = existing && !isPairingRevoked(existing)
-    ? existing
-    : crypto.randomBytes(16).toString('hex');
-  res.cookie(PAIRING_ID_COOKIE, pairingId, {
+  const existing = resolvePairingId(req);
+  const id = existing || crypto.randomBytes(16).toString('hex');
+  res.cookie(PAIRING_COOKIE, id, {
     httpOnly: true,
     sameSite: 'lax',
     path: '/',
-    maxAge: COOKIE_MAX_AGE_MS,
+    maxAge: 365 * 24 * 60 * 60 * 1000,
   });
-  return pairingId;
+  return id;
 }
 
 export function clearPairingIdCookie(res: Response): void {
-  res.clearCookie(PAIRING_ID_COOKIE, { path: '/' });
-}
-
-export function isOwnerRequest(req: { headers?: Record<string, string | string[] | undefined> }): boolean {
-  const pairingId = resolvePairingId(req);
-  if (!pairingId) return false;
-  if (isPairingRevoked(pairingId)) return false;
-  return isOwnerPairing(pairingId);
+  res.clearCookie(PAIRING_COOKIE, { path: '/' });
 }

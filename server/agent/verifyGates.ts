@@ -1,37 +1,52 @@
+/**
+ * Deterministic post-build code-quality gates:
+ *  - Knip dead-code / unused-export / unused-file check (advisory/warning-only)
+ *  - aislop quality-score scan (feeds bounded repair when score < 60, degrades cleanly when null)
+ *
+ * Security & runtime rules:
+ *  - Uses `execFile` with `shell: false` (never shell string interpolation).
+ *  - Resolves binary paths strictly under `process.cwd()/node_modules/.bin`.
+ *  - Resolves target directory with `path.resolve`.
+ *  - Never passes `--include-entry-exports` to Knip.
+ */
 import { execFile } from 'node:child_process';
-import fs from 'node:fs';
+import fs from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 export const AISLOP_REPAIR_THRESHOLD = 60;
+const GATE_TIMEOUT_MS = 30_000;
+const GATE_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
 
-export interface KnipUnusedExport {
-  file: string;
-  symbol: string;
-  line?: number;
-}
-
-export interface KnipSummary {
+export interface KnipIssueSummary {
   unusedFiles: string[];
-  unusedExports: KnipUnusedExport[];
+  unusedExports: Array<{ file: string; symbol: string; line?: number }>;
+  unusedTypes: Array<{ file: string; symbol: string; line?: number }>;
   unusedDependencies: string[];
+  unusedDevDependencies: string[];
+  unlistedDependencies: string[];
+  unresolvedImports: Array<{ file: string; symbol: string }>;
 }
 
 export interface KnipGateResult {
   ran: boolean;
   skipped: boolean;
   skippedReason?: string;
-  summary: KnipSummary;
+  issueCount: number;
+  summary: KnipIssueSummary;
   warnings: string[];
   advisory: string;
 }
 
 export interface AislopDiagnostic {
+  filePath: string;
+  engine: string;
   rule: string;
-  message?: string;
-  file?: string;
+  severity: string;
+  message: string;
   line?: number;
-  severity?: string;
 }
 
 export interface AislopGateResult {
@@ -39,273 +54,534 @@ export interface AislopGateResult {
   skipped: boolean;
   skippedReason?: string;
   score: number | null;
-  label?: string;
+  label: string;
   scoreable: boolean;
+  threshold: number;
   needsRepair: boolean;
   diagnostics: AislopDiagnostic[];
   repairBullets: string[];
+  advisory: string;
 }
 
 export interface PostBuildGatesResult {
   knip: KnipGateResult;
   aislop: AislopGateResult;
-  repairFindings: string[];
+  /** Advisory warnings from Knip + non-failing aislop notes. */
   advisoryNotes: string[];
+  /** Actionable repair findings when aislop score < threshold. */
+  repairFindings: string[];
 }
 
-const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-
-function resolveLocalBin(name: string): string {
-  const candidates = [
-    path.join(REPO_ROOT, 'node_modules', '.bin', name),
-    path.join(process.cwd(), 'node_modules', '.bin', name),
-  ];
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
-  }
-  return name;
+function emptyKnipSummary(): KnipIssueSummary {
+  return {
+    unusedFiles: [],
+    unusedExports: [],
+    unusedTypes: [],
+    unusedDependencies: [],
+    unusedDevDependencies: [],
+    unlistedDependencies: [],
+    unresolvedImports: [],
+  };
 }
 
-function execCapture(cmd: string, args: string[], cwd: string): Promise<{ code: number; stdout: string; stderr: string }> {
-  return new Promise((resolve) => {
-    execFile(cmd, args, { cwd, maxBuffer: 8 * 1024 * 1024, timeout: 45_000 }, (err, stdout, stderr) => {
-      const code = err && typeof (err as { code?: unknown }).code === 'number'
-        ? (err as { code: number }).code
-        : (err ? 1 : 0);
-      resolve({ code, stdout: String(stdout || ''), stderr: String(stderr || '') });
-    });
-  });
+function asObj(val: unknown): Record<string, unknown> | null {
+  return val !== null && typeof val === 'object' && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : null;
 }
 
-export function parseKnipJsonOutput(raw: string): KnipSummary {
-  const out: KnipSummary = { unusedFiles: [], unusedExports: [], unusedDependencies: [] };
-  const trimmed = (raw || '').trim();
-  if (!trimmed) return out;
-  const start = trimmed.indexOf('{');
-  if (start < 0) return out;
-  let parsed: unknown;
+function getStr(obj: Record<string, unknown>, key: string): string {
+  const v = obj[key];
+  return typeof v === 'string' ? v : '';
+}
+
+function getNum(obj: Record<string, unknown>, key: string): number | undefined {
+  const v = obj[key];
+  return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+}
+
+function resolveLocalBin(binName: string): string {
+  const safeName = binName.replace(/[^a-zA-Z0-9._-]/g, '');
+  return path.resolve(process.cwd(), 'node_modules', '.bin', safeName);
+}
+
+async function fileExists(targetPath: string): Promise<boolean> {
   try {
-    parsed = JSON.parse(trimmed.slice(start));
+    const st = await fs.stat(targetPath);
+    return st.isFile() || st.isSymbolicLink();
   } catch {
-    return out;
+    return false;
   }
-  if (!parsed || typeof parsed !== 'object') return out;
-  const rec = parsed as Record<string, unknown>;
-  if (Array.isArray(rec.files)) {
-    for (const f of rec.files) {
-      if (typeof f === 'string') out.unusedFiles.push(f);
-    }
-  }
-  if (Array.isArray(rec.issues)) {
-    for (const issue of rec.issues) {
-      if (!issue || typeof issue !== 'object') continue;
-      const ir = issue as Record<string, unknown>;
-      const file = typeof ir.file === 'string' ? ir.file : '';
-      if (Array.isArray(ir.files)) {
-        for (const f of ir.files) {
-          const fname = typeof f === 'string' ? f : (f && typeof f === 'object' && typeof (f as Record<string, unknown>).name === 'string' ? (f as Record<string, string>).name : '');
-          if (fname && !out.unusedFiles.includes(fname)) out.unusedFiles.push(fname);
-        }
-      }
-      if (Array.isArray(ir.exports)) {
-        for (const exp of ir.exports) {
-          if (exp && typeof exp === 'object') {
-            const er = exp as Record<string, unknown>;
-            if (typeof er.name === 'string') {
-              out.unusedExports.push({
-                file,
-                symbol: er.name,
-                ...(typeof er.line === 'number' ? { line: er.line } : {}),
-              });
-            }
-          }
-        }
-      }
-      if (Array.isArray(ir.dependencies)) {
-        for (const dep of ir.dependencies) {
-          if (dep && typeof dep === 'object' && typeof (dep as Record<string, unknown>).name === 'string') {
-            out.unusedDependencies.push((dep as Record<string, string>).name);
-          } else if (typeof dep === 'string') {
-            out.unusedDependencies.push(dep);
-          }
-        }
-      }
-    }
-  }
-  return out;
 }
 
-export function parseAislopJsonOutput(raw: string): {
-  score: number | null;
-  label?: string;
-  scoreable: boolean;
-  diagnostics: AislopDiagnostic[];
-} | null {
-  const trimmed = (raw || '').trim();
+async function dirExists(targetPath: string): Promise<boolean> {
+  try {
+    const st = await fs.stat(targetPath);
+    return st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function extractExecStdout(err: unknown): string {
+  if (err && typeof err === 'object' && 'stdout' in err) {
+    const out = (err as { stdout?: unknown }).stdout;
+    if (typeof out === 'string') return out;
+    if (Buffer.isBuffer(out)) return out.toString('utf-8');
+  }
+  return '';
+}
+
+function extractExecErrorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  return typeof err === 'string' ? err : 'unknown error';
+}
+
+function extractJsonObject(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim();
   if (!trimmed) return null;
-  const start = trimmed.indexOf('{');
-  if (start < 0) return null;
-  let parsed: unknown;
   try {
-    parsed = JSON.parse(trimmed.slice(start));
+    return asObj(JSON.parse(trimmed));
   } catch {
+    const firstBrace = trimmed.indexOf('{');
+    const lastBrace = trimmed.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      try {
+        return asObj(JSON.parse(trimmed.slice(firstBrace, lastBrace + 1)));
+      } catch {
+        return null;
+      }
+    }
     return null;
   }
-  if (!parsed || typeof parsed !== 'object') return null;
-  const rec = parsed as Record<string, unknown>;
-  const score = typeof rec.score === 'number' ? rec.score : null;
-  const scoreable = typeof rec.scoreable === 'boolean' ? rec.scoreable : score !== null;
-  const label = typeof rec.label === 'string' ? rec.label : undefined;
-  const rawDiags = Array.isArray(rec.diagnostics) ? rec.diagnostics : [];
-  const diagnostics: AislopDiagnostic[] = [];
-  for (const d of rawDiags) {
-    if (!d || typeof d !== 'object') continue;
-    const dr = d as Record<string, unknown>;
-    const rule = typeof dr.rule === 'string' ? dr.rule : (typeof dr.ruleId === 'string' ? dr.ruleId : '');
-    if (!rule) continue;
-    diagnostics.push({
-      rule,
-      message: typeof dr.message === 'string' ? dr.message : undefined,
-      file: typeof dr.file === 'string' ? dr.file : (typeof dr.filePath === 'string' ? dr.filePath : undefined),
-      line: typeof dr.line === 'number' ? dr.line : undefined,
-      severity: typeof dr.severity === 'string' ? dr.severity : undefined,
-    });
-  }
-  return { score, label, scoreable, diagnostics };
 }
 
-export async function runKnipGate(dir: string): Promise<KnipGateResult> {
-  const resolvedDir = path.resolve(dir);
-  const pkgPath = path.join(resolvedDir, 'package.json');
-  if (!fs.existsSync(pkgPath)) {
-    return {
-      ran: false,
-      skipped: true,
-      skippedReason: 'no package.json in project directory',
-      summary: { unusedFiles: [], unusedExports: [], unusedDependencies: [] },
-      warnings: [],
-      advisory: '',
-    };
+function parseSymbolItems(arr: unknown): Array<{ name: string; line?: number }> {
+  if (!Array.isArray(arr)) return [];
+  const items: Array<{ name: string; line?: number }> = [];
+  for (const entry of arr) {
+    if (typeof entry === 'string' && entry.trim()) {
+      items.push({ name: entry.trim() });
+      continue;
+    }
+    const rec = asObj(entry);
+    if (!rec) continue;
+    const name = getStr(rec, 'name').trim();
+    if (!name) continue;
+    const line = getNum(rec, 'line');
+    items.push(line !== undefined ? { name, line } : { name });
   }
-  const args = ['--directory', resolvedDir, '--reporter', 'json'];
-  const { stdout } = await execCapture(resolveLocalBin('knip'), args, resolvedDir);
-  const summary = parseKnipJsonOutput(stdout);
+  return items;
+}
+
+export function parseKnipJsonOutput(raw: string): KnipIssueSummary {
+  const summary = emptyKnipSummary();
+  const parsed = extractJsonObject(raw);
+  if (!parsed) return summary;
+
+  const seenFiles = new Set<string>();
+  const topFiles = parsed.files;
+  if (Array.isArray(topFiles)) {
+    for (const f of topFiles) {
+      if (typeof f === 'string' && f.trim() && !seenFiles.has(f.trim())) {
+        seenFiles.add(f.trim());
+        summary.unusedFiles.push(f.trim());
+      }
+    }
+  }
+
+  const issues = parsed.issues;
+  if (Array.isArray(issues)) {
+    for (const item of issues) {
+      const rec = asObj(item);
+      if (!rec) continue;
+      const file = getStr(rec, 'file').trim();
+      for (const fItem of parseSymbolItems(rec.files)) {
+        const target = fItem.name || file;
+        if (target && !seenFiles.has(target)) {
+          seenFiles.add(target);
+          summary.unusedFiles.push(target);
+        }
+      }
+      for (const exp of parseSymbolItems(rec.exports)) {
+        summary.unusedExports.push({ file, symbol: exp.name, ...(exp.line !== undefined ? { line: exp.line } : {}) });
+      }
+      for (const typ of parseSymbolItems(rec.types)) {
+        summary.unusedTypes.push({ file, symbol: typ.name, ...(typ.line !== undefined ? { line: typ.line } : {}) });
+      }
+      for (const dep of parseSymbolItems(rec.dependencies)) {
+        if (!summary.unusedDependencies.includes(dep.name)) {
+          summary.unusedDependencies.push(dep.name);
+        }
+      }
+      for (const devDep of parseSymbolItems(rec.devDependencies)) {
+        if (!summary.unusedDevDependencies.includes(devDep.name)) {
+          summary.unusedDevDependencies.push(devDep.name);
+        }
+      }
+      for (const unlisted of parseSymbolItems(rec.unlisted)) {
+        if (!summary.unlistedDependencies.includes(unlisted.name)) {
+          summary.unlistedDependencies.push(unlisted.name);
+        }
+      }
+      for (const unres of parseSymbolItems(rec.unresolved)) {
+        summary.unresolvedImports.push({ file, symbol: unres.name });
+      }
+    }
+  }
+  return summary;
+}
+
+function buildKnipWarnings(summary: KnipIssueSummary): string[] {
   const warnings: string[] = [];
   for (const f of summary.unusedFiles) {
     warnings.push(`Unused file: ${f}`);
   }
   for (const e of summary.unusedExports) {
-    warnings.push(`Unused export: ${e.symbol} in ${e.file}`);
+    const loc = e.line ? `:${String(e.line)}` : '';
+    warnings.push(`Unused export: ${e.file}${loc} (${e.symbol})`);
+  }
+  for (const t of summary.unusedTypes) {
+    const loc = t.line ? `:${String(t.line)}` : '';
+    warnings.push(`Unused type: ${t.file}${loc} (${t.symbol})`);
   }
   for (const d of summary.unusedDependencies) {
     warnings.push(`Unused dependency: ${d}`);
   }
-  const advisory = warnings.length > 0
-    ? `Knip dead-code check: ${warnings.slice(0, 6).join('; ')}`
-    : '';
+  for (const d of summary.unusedDevDependencies) {
+    warnings.push(`Unused devDependency: ${d}`);
+  }
+  for (const u of summary.unlistedDependencies) {
+    warnings.push(`Unlisted dependency: ${u}`);
+  }
+  for (const u of summary.unresolvedImports) {
+    warnings.push(`Unresolved import: ${u.file} -> ${u.symbol}`);
+  }
+  return warnings;
+}
+
+/**
+ * Runs Knip dead-code analysis against a project directory in advisory mode.
+ * Never passes `--include-entry-exports` so entry-point exports are respected.
+ */
+export async function runKnipGate(
+  targetDir: string,
+  options?: { binPath?: string; timeoutMs?: number },
+): Promise<KnipGateResult> {
+  const resolvedDir = path.resolve(targetDir);
+  if (!(await dirExists(resolvedDir))) {
+    return {
+      ran: false,
+      skipped: true,
+      skippedReason: 'target directory does not exist',
+      issueCount: 0,
+      summary: emptyKnipSummary(),
+      warnings: [],
+      advisory: '',
+    };
+  }
+  if (!(await fileExists(path.join(resolvedDir, 'package.json')))) {
+    return {
+      ran: false,
+      skipped: true,
+      skippedReason: 'no package.json in target directory (static build)',
+      issueCount: 0,
+      summary: emptyKnipSummary(),
+      warnings: [],
+      advisory: '',
+    };
+  }
+  const knipBin = options?.binPath ?? resolveLocalBin('knip');
+  if (!(await fileExists(knipBin))) {
+    return {
+      ran: false,
+      skipped: true,
+      skippedReason: 'knip binary unavailable',
+      issueCount: 0,
+      summary: emptyKnipSummary(),
+      warnings: [],
+      advisory: '',
+    };
+  }
+
+  // Strictly avoid --include-entry-exports.
+  const args = ['--directory', resolvedDir, '--reporter', 'json'];
+  let stdout = '';
+  try {
+    const execRes = await execFileAsync(knipBin, args, {
+      timeout: options?.timeoutMs ?? GATE_TIMEOUT_MS,
+      maxBuffer: GATE_MAX_BUFFER_BYTES,
+      env: { ...process.env, NO_COLOR: '1' },
+    });
+    stdout = typeof execRes.stdout === 'string' ? execRes.stdout : '';
+  } catch (err: unknown) {
+    // Knip exits with code 1 when unused files/exports exist, while still
+    // emitting valid JSON to stdout.
+    stdout = extractExecStdout(err);
+    if (!stdout.trim()) {
+      return {
+        ran: false,
+        skipped: true,
+        skippedReason: `knip execution failed: ${extractExecErrorMessage(err)}`,
+        issueCount: 0,
+        summary: emptyKnipSummary(),
+        warnings: [],
+        advisory: '',
+      };
+    }
+  }
+
+  const parsed = extractJsonObject(stdout);
+  if (!parsed) {
+    return {
+      ran: false,
+      skipped: true,
+      skippedReason: 'knip returned non-JSON output',
+      issueCount: 0,
+      summary: emptyKnipSummary(),
+      warnings: [],
+      advisory: '',
+    };
+  }
+
+  const summary = parseKnipJsonOutput(stdout);
+  const warnings = buildKnipWarnings(summary);
+  const issueCount = warnings.length;
+  const advisory =
+    issueCount > 0
+      ? `Knip dead-code check (${String(issueCount)} warning${issueCount === 1 ? '' : 's'}): ${warnings.slice(0, 6).join('; ')}${issueCount > 6 ? `; +${String(issueCount - 6)} more` : ''}`
+      : '';
+
   return {
     ran: true,
     skipped: false,
+    issueCount,
     summary,
     warnings,
     advisory,
   };
 }
 
+export interface ParsedAislopReport {
+  score: number | null;
+  label: string;
+  scoreable: boolean;
+  diagnostics: AislopDiagnostic[];
+}
+
+export function parseAislopJsonOutput(raw: string): ParsedAislopReport | null {
+  const parsed = extractJsonObject(raw);
+  if (!parsed) return null;
+
+  const rawScore = parsed.score;
+  const score = typeof rawScore === 'number' && Number.isFinite(rawScore) ? rawScore : null;
+  const label = getStr(parsed, 'label') || (score === null ? 'not scored' : 'unknown');
+  const scoreable =
+    typeof parsed.scoreable === 'boolean'
+      ? parsed.scoreable
+      : score !== null;
+
+  const diagnostics: AislopDiagnostic[] = [];
+  if (Array.isArray(parsed.diagnostics)) {
+    for (const entry of parsed.diagnostics) {
+      const rec = asObj(entry);
+      if (!rec) continue;
+      const rule = getStr(rec, 'rule') || 'unknown';
+      const severity = getStr(rec, 'severity') || 'info';
+      const message = getStr(rec, 'message');
+      if (!message) continue;
+      const line = getNum(rec, 'line');
+      diagnostics.push({
+        filePath: getStr(rec, 'filePath') || '',
+        engine: getStr(rec, 'engine') || '',
+        rule,
+        severity,
+        message,
+        ...(line !== undefined && line > 0 ? { line } : {}),
+      });
+    }
+  }
+
+  return { score, label, scoreable, diagnostics };
+}
+
+function buildAislopRepairBullets(diagnostics: AislopDiagnostic[]): string[] {
+  const actionable = diagnostics.filter(
+    (d) =>
+      d.severity !== 'info' &&
+      d.rule !== 'knip/skipped' &&
+      d.rule !== 'security/dependency-audit-skipped',
+  );
+  const chosen = actionable.length > 0 ? actionable : diagnostics.filter((d) => d.severity !== 'info');
+  return chosen.slice(0, 10).map((d) => {
+    const loc = d.line ? `:${String(d.line)}` : '';
+    const fileLabel = d.filePath ? `${d.filePath}${loc}` : '(project)';
+    return `${fileLabel} [${d.rule}]: ${d.message}`;
+  });
+}
+
+/**
+ * Runs aislop code-quality scan on a project directory.
+ *  - Handles `score === null` (`scoreable: false`) gracefully without failing verify.
+ *  - Sets `needsRepair = true` when `score !== null && score < threshold` (default 60).
+ */
 export async function runAislopGate(
-  dir: string,
-  opts?: { threshold?: number },
+  targetDir: string,
+  options?: { binPath?: string; threshold?: number; timeoutMs?: number },
 ): Promise<AislopGateResult> {
-  const resolvedDir = path.resolve(dir);
-  const threshold = opts?.threshold ?? AISLOP_REPAIR_THRESHOLD;
-  if (!fs.existsSync(path.join(resolvedDir, 'package.json'))) {
+  const threshold = options?.threshold ?? AISLOP_REPAIR_THRESHOLD;
+  const resolvedDir = path.resolve(targetDir);
+
+  if (!(await dirExists(resolvedDir))) {
     return {
       ran: false,
       skipped: true,
-      skippedReason: 'no package.json in project directory',
+      skippedReason: 'target directory does not exist',
       score: null,
+      label: 'not scored',
       scoreable: false,
+      threshold,
       needsRepair: false,
       diagnostics: [],
       repairBullets: [],
+      advisory: '',
     };
   }
-  const { stdout } = await execCapture(resolveLocalBin('aislop'), ['scan', '--json', resolvedDir], resolvedDir);
-  const parsed = parseAislopJsonOutput(stdout);
-  if (!parsed || parsed.score === null || !parsed.scoreable) {
-    return {
-      ran: parsed !== null,
-      skipped: !parsed || !parsed.scoreable,
-      skippedReason: parsed ? 'project not scoreable' : 'aislop produced no JSON output',
-      score: null,
-      label: parsed?.label,
-      scoreable: false,
-      needsRepair: false,
-      diagnostics: parsed?.diagnostics ?? [],
-      repairBullets: [],
-    };
-  }
-  const needsRepair = parsed.score < threshold;
-  const repairBullets = parsed.diagnostics.map((d) => {
-    const loc = d.file ? ` (${d.file}${d.line ? `:${String(d.line)}` : ''})` : '';
-    return `- [${d.rule}]${loc}: ${d.message || 'code quality finding'}`;
-  });
-  return {
-    ran: true,
-    skipped: false,
-    score: parsed.score,
-    label: parsed.label,
-    scoreable: true,
-    needsRepair,
-    diagnostics: parsed.diagnostics,
-    repairBullets,
-  };
-}
 
-export async function runPostBuildGates(
-  dir: string,
-  opts?: { aislopThreshold?: number },
-): Promise<PostBuildGatesResult> {
-  if (!dir || !fs.existsSync(dir)) {
+  const aislopBin = options?.binPath ?? resolveLocalBin('aislop');
+  if (!(await fileExists(aislopBin))) {
     return {
-      knip: {
+      ran: false,
+      skipped: true,
+      skippedReason: 'aislop binary unavailable',
+      score: null,
+      label: 'not scored',
+      scoreable: false,
+      threshold,
+      needsRepair: false,
+      diagnostics: [],
+      repairBullets: [],
+      advisory: '',
+    };
+  }
+
+  const args = ['scan', resolvedDir, '--json'];
+  let stdout = '';
+  try {
+    const execRes = await execFileAsync(aislopBin, args, {
+      timeout: options?.timeoutMs ?? GATE_TIMEOUT_MS,
+      maxBuffer: GATE_MAX_BUFFER_BYTES,
+      env: { ...process.env, NO_COLOR: '1' },
+    });
+    stdout = typeof execRes.stdout === 'string' ? execRes.stdout : '';
+  } catch (err: unknown) {
+    stdout = extractExecStdout(err);
+    if (!stdout.trim()) {
+      return {
         ran: false,
         skipped: true,
-        skippedReason: 'missing project dir',
-        summary: { unusedFiles: [], unusedExports: [], unusedDependencies: [] },
-        warnings: [],
-        advisory: '',
-      },
-      aislop: {
-        ran: false,
-        skipped: true,
-        skippedReason: 'missing project dir',
+        skippedReason: `aislop execution failed: ${extractExecErrorMessage(err)}`,
         score: null,
+        label: 'not scored',
         scoreable: false,
+        threshold,
         needsRepair: false,
         diagnostics: [],
         repairBullets: [],
-      },
-      repairFindings: [],
-      advisoryNotes: [],
+        advisory: '',
+      };
+    }
+  }
+
+  const report = parseAislopJsonOutput(stdout);
+  if (!report) {
+    return {
+      ran: false,
+      skipped: true,
+      skippedReason: 'aislop returned non-JSON output',
+      score: null,
+      label: 'not scored',
+      scoreable: false,
+      threshold,
+      needsRepair: false,
+      diagnostics: [],
+      repairBullets: [],
+      advisory: '',
     };
   }
+
+  if (report.score === null || !report.scoreable) {
+    return {
+      ran: true,
+      skipped: true,
+      skippedReason: 'aislop score is null (no scoreable JS/TS source files)',
+      score: null,
+      label: report.label,
+      scoreable: false,
+      threshold,
+      needsRepair: false,
+      diagnostics: report.diagnostics,
+      repairBullets: [],
+      advisory: '',
+    };
+  }
+
+  const needsRepair = report.score < threshold;
+  const repairBullets = buildAislopRepairBullets(report.diagnostics);
+  const advisory = needsRepair
+    ? `aislop score ${String(report.score)}/100 (${report.label}) is below ${String(threshold)}/100`
+    : repairBullets.length > 0
+      ? `aislop quality score ${String(report.score)}/100 (${report.label})`
+      : '';
+
+  return {
+    ran: true,
+    skipped: false,
+    score: report.score,
+    label: report.label,
+    scoreable: true,
+    threshold,
+    needsRepair,
+    diagnostics: report.diagnostics,
+    repairBullets,
+    advisory,
+  };
+}
+
+/**
+ * Convenience helper invoked by `verifyBuiltSite` after deterministic checks pass.
+ * Runs Knip (if package.json exists) and aislop in parallel.
+ */
+export async function runPostBuildGates(
+  targetDir: string,
+  options?: { aislopThreshold?: number; knipBin?: string; aislopBin?: string },
+): Promise<PostBuildGatesResult> {
   const [knip, aislop] = await Promise.all([
-    runKnipGate(dir),
-    runAislopGate(dir, { threshold: opts?.aislopThreshold }),
+    runKnipGate(targetDir, options?.knipBin ? { binPath: options.knipBin } : undefined),
+    runAislopGate(targetDir, {
+      ...(options?.aislopThreshold !== undefined ? { threshold: options.aislopThreshold } : {}),
+      ...(options?.aislopBin ? { binPath: options.aislopBin } : {}),
+    }),
   ]);
-  const repairFindings: string[] = [];
+
   const advisoryNotes: string[] = [];
   if (knip.advisory) advisoryNotes.push(knip.advisory);
-  if (aislop.needsRepair && aislop.repairBullets.length > 0) {
-    repairFindings.push(...aislop.repairBullets);
-  } else if (aislop.score !== null) {
-    advisoryNotes.push(`aislop quality score: ${String(aislop.score)}/100`);
+  if (!aislop.needsRepair && aislop.advisory) advisoryNotes.push(aislop.advisory);
+
+  const repairFindings: string[] = [];
+  if (aislop.needsRepair) {
+    const scoreText = aislop.score === null ? 'null' : String(aislop.score);
+    repairFindings.push(
+      `Code quality scan (aislop) scored ${scoreText}/100 (${aislop.label}) — below minimum ${String(aislop.threshold)}/100:`,
+    );
+    if (aislop.repairBullets.length > 0) {
+      for (const bullet of aislop.repairBullets) {
+        repairFindings.push(`- ${bullet}`);
+      }
+    } else {
+      repairFindings.push('- Clean up unsafe casts, empty catch blocks, dead code, and lint warnings.');
+    }
   }
-  return {
-    knip,
-    aislop,
-    repairFindings,
-    advisoryNotes,
-  };
+
+  return { knip, aislop, advisoryNotes, repairFindings };
 }

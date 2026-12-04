@@ -1,529 +1,603 @@
+// Shared web search — ONE implementation for the whole site, so a search
+// question is answered from live web results with sources, like Muse AI /
+// Gemini search — never from stale model knowledge, and never from the
+// DuckDuckGo instant-answer API alone (it returns an empty abstract and
+// zero RelatedTopics for prices, news and "latest" queries — live-proven
+// 2026-12-02 for "gold price today", "Bangladesh news today" and "latest
+// Android version"; only encyclopaedic queries answer at all).
+//
+// Legs, in order — first non-empty RELEVANT answer wins, each leg
+// time-boxed so a dead leg cannot hang the turn. Relevance: a result must
+// mention the query (see SEARCH_STOPWORDS) — a leg whose results are all
+// irrelevant falls through to the next leg instead of serving junk.
+//   1. Worker chain (searchWorkerSites -> worker POST /api/search, the
+//      11-leg free chain Tavily -> ... -> Wikipedia; Tavily + Firecrawl
+//      keys live on the worker). Raced at WORKER_RACE_MS so a sleeping
+//      Render worker falls through fast instead of burning the 30 s
+//      workerFetch timeout; returns [] when unconfigured.
+//   2. SearXNG JSON (public instance, no key) — real web results even
+//      when the worker is down/asleep.
+//   3. DuckDuckGo instant answers (abstract + related topics).
+//   4. Wikipedia OpenSearch (last resort).
+// No keys are used here at all (the worker key stays server-side inside
+// browserWorker.ts); no provider URL or key is ever logged or returned.
+// Brave is NOT a leg (user dropped it 2026-11-24, card-gated); Exa and
+// Google CSE are worker-side legs only (Exa is Turnstile-blocked, CSE is
+// example.com-only) — the worker skips them when unconfigured.
+//
+// Used by: nexusTools execWebSearch (agent `web_search` tool),
+// geminiService `search_web`/`webSearch` case, server.ts
+// /api/tools/web-search and GET /api/search. browserWorker.ts is a leaf
+// module (no imports), so this static import cannot create a cycle.
 import { searchWorkerSites } from './browserWorker.ts';
+import { fetchAllowlisted } from './ssrfFetch.ts';
 
-export const MAX_SEARCH_QUERY_CHARS = 500;
-const MAX_RESULTS = 8;
-const SNIPPET_MAX = 300;
-const MAX_RESPONSE_BYTES = 2_000_000;
-const CACHE_TTL_MS = 60_000;
-const DEFAULT_BUDGET_MS = 20_000;
-const DEFAULT_WORKER_RACE_MS = 12_000;
-
-export type SearchProviderName = 'worker' | 'searxng' | 'duckduckgo' | 'wikipedia' | 'none';
-
-export interface SearchResultItem {
+export interface WebSearchResult {
   title: string;
   url: string;
   snippet: string;
 }
 
-export interface SearchOutcome {
-  provider: SearchProviderName;
-  results: SearchResultItem[];
+export type WebSearchProvider = 'worker' | 'searxng' | 'duckduckgo' | 'wikipedia' | 'none';
+
+export interface WebSearchOutcome {
+  provider: WebSearchProvider;
+  results: WebSearchResult[];
+  /**
+   * A20 H23: true when the winning leg is a stale fallback
+   * (duckduckgo/wikipedia) for a time-sensitive query — the live legs
+   * were unreachable (usually a cold Render backend) and the answer
+   * may be stale. Surfaced in formatSearchResults as a note.
+   */
   staleFallback?: boolean;
 }
 
-export interface SearchOptions {
-  budgetMs?: number;
+export interface SearchWebOptions {
+  /** Cap on the worker leg (default 12000 ms). Test override only. */
   workerRaceMs?: number;
+  /** Overall search budget in ms (default SEARCH_BUDGET_MS). Test override only. */
+  budgetMs?: number;
 }
 
-interface CacheEntry {
-  expiresAt: number;
-  outcome: SearchOutcome;
-}
+const WORKER_RACE_MS = 12000;
+const SEARXNG_TIMEOUT_MS = 10000;
+const DDG_TIMEOUT_MS = 5000;
+const WIKIPEDIA_TIMEOUT_MS = 5000;
+const MAX_RESULTS = 8;
+const SNIPPET_MAX = 300;
+/** Overall time budget for one searchWeb call (A20 M50): the legs run
+ * sequentially, so per-leg timeouts alone could burn ~37 s while the
+ * user stares at a spinner. Every leg gets at most the time left in
+ * this budget, and the Wikipedia retry is skipped once it is nearly
+ * spent. */
+export const SEARCH_BUDGET_MS = 20000;
+/** Minimum time left in the budget to start a leg (A20 M50): a leg
+ * started with ~1 ms remaining cannot usefully complete — it would
+ * either race-timeout or (against a stub/instant responder) return
+ * results after the budget was already spent. Legs are skipped once
+ * the budget is nearly spent, not merely once it hits zero. */
+const MIN_LEG_REMAINING_MS = 100;
+/** Identical-query cache TTL (A20 M53): a repeated question inside a
+ * minute reuses the last outcome instead of re-running all legs. */
+const SEARCH_CACHE_TTL_MS = 60000;
+/** Max query length (A20 L53): longer queries make provider URLs
+ * overlong (414) on every leg. */
+export const MAX_SEARCH_QUERY_CHARS = 500;
+/** Max provider response body parsed as JSON (A20 L56). */
+const MAX_RESPONSE_BYTES = 2_000_000;
+/** Tool-result text budget for formatSearchResults (A20 M54): the
+ * orchestrator caps tool results at ~3000 chars, and the Sources
+ * footer must survive it. */
+const FORMAT_BUDGET_CHARS = 3000;
 
-const searchCache = new Map<string, CacheEntry>();
-const providerCooldownUntil = new Map<string, number>();
-
-export function clearSearchCacheForTests(): void {
-  searchCache.clear();
-  providerCooldownUntil.clear();
-}
-
-export function isTimeSensitiveQuery(query: string): boolean {
-  const q = (query || '').toLowerCase();
-  if (!q.trim()) return false;
-  if (/\b(today|now|latest|current|tonight|this\s+week|this\s+month|tomorrow|yesterday|live|score|scores|breaking|weather|price|prices|news|results?|stock|rate|rates)\b/.test(q)) {
-    return true;
-  }
-  return /(?:^|[\s,?.!।])(আজ|আজকের|আগামীকাল|আগামীকালের|গতকাল|গতকালের|এখন|সর্বশেষ|বর্তমান|খবর|দাম|আবহাওয়া|লাইভ|স্কোর|ফলাফল|আপডেট)(?=$|[\s,?.!।ের])/.test(query);
-}
-
-const BENGALI_TO_ENGLISH_MAP: Array<[RegExp, string]> = [
-  [/^সোনা/u, 'gold'],
-  [/^দাম/u, 'price'],
-  [/^খবর/u, 'news'],
-  [/^আবহাওয়া/u, 'weather'],
-  [/^বাংলাদেশ/u, 'bangladesh'],
-  [/^ঢাকা/u, 'dhaka'],
-  [/^চট্টগ্রাম/u, 'chattogram'],
-  [/^বই/u, 'book'],
-  [/^বিশ্ববিদ্যালয়/u, 'university'],
-  [/^চাল/u, 'rice'],
-  [/^ডলার/u, 'dollar'],
-  [/^টাকা/u, 'taka'],
-  [/^ক্রিকেট/u, 'cricket'],
-  [/^ফুটবল/u, 'football'],
-  [/^তেল/u, 'oil'],
-  [/^গ্যাস/u, 'gas'],
-  [/^বাজার/u, 'market'],
-  [/^শিক্ষা/u, 'education'],
-  [/^স্বাস্থ্য/u, 'health'],
-  [/^ফোন/u, 'phone'],
-  [/^ল্যাপটপ/u, 'laptop'],
-  [/^শেয়ার/u, 'stock'],
-  [/^নির্বাচন/u, 'election'],
-  [/^রেল/u, 'train'],
-  [/^বিমান/u, 'flight'],
-  [/^হোটেল/u, 'hotel'],
-  [/^হাসপাতাল/u, 'hospital'],
-  [/^স্কুল/u, 'school'],
-  [/^কলেজ/u, 'college'],
-];
-
-const STOPWORDS = new Set([
-  'the', 'is', 'in', 'at', 'of', 'on', 'to', 'for', 'and', 'or', 'what', 'how',
-  'when', 'where', 'who', 'which', 'why', 'today', 'now', 'latest', 'current',
-  'tonight', 'tomorrow', 'yesterday', 'price', 'prices', 'news', 'weather',
-  'rate', 'rates', 'live', 'score', 'results', 'result', 'schedule', 'guide',
-  'about', 'with', 'from', 'this', 'that', 'are', 'was', 'were', 'can', 'does',
-  'কি', 'কী', 'কেমন', 'কত', 'কবে', 'কোথায়', 'আজ', 'আজকের', 'আগামীকাল',
-  'গতকাল', 'এখন', 'সর্বশেষ', 'বর্তমান', 'দাম', 'খবর', 'নিয়ে', 'একটা', 'একটি',
-  'এবং', 'বা', 'হয়', 'আছে', 'প্রশ্ন',
+// Words too generic to prove a result is about the query ("news", "today",
+// "latest", "price" ...). A result must contain at least one remaining
+// query token (length >= 4) in its title, snippet or URL — otherwise the
+// leg's answer is junk for this query and the next leg runs instead.
+// Live proof 2026-12-02: the SearXNG instance answered "Bangladesh news
+// today" with NBA basketball pages and colouring pages — none of them
+// mentions Bangladesh, so they must not be served as the answer.
+const SEARCH_STOPWORDS = new Set([
+  'what', 'when', 'where', 'how', 'why', 'who', 'is', 'are', 'was', 'were',
+  'the', 'a', 'an', 'of', 'for', 'to', 'in', 'on', 'at', 'and', 'or',
+  'today', 'news', 'latest', 'price', 'prices', 'current', 'breaking',
+  'weather', 'tonight', 'week', 'month', 'this', 'that', 'with', 'about',
+  'from',
+  // A20 H21: Bengali generic words — a result must not have to prove
+  // itself with "দাম" or "খবর" alone; the content word carries it.
+  'কি', 'কী', 'কত', 'আজ', 'এখন', 'দাম', 'খবর', 'আবহাওয়া', 'আজকের',
+  'এখনকার', 'সর্বশেষ', 'বর্তমান', 'এই', 'সেই', 'কোন', 'কোনো', 'আর', 'ও',
+  'এবং', 'হয়', 'হচ্ছে', 'করে', 'করা', 'যায়', 'নতুন', 'সব', 'জন্য',
+  'টা', 'টি', 'গুলো',
 ]);
 
-interface TokenExtraction {
-  latinTokens: string[];
-  unmappedBengaliOnly: boolean;
+/**
+ * A20 H21: Bengali → English keyword map for common nouns, so a
+ * Bengali-script query can match English results. The relevance filter
+ * tests each token in BOTH scripts (see tokenForms) — "সোনার দাম আজ"
+ * matches a result mentioning "gold", and "বাংলাদেশের খবর" matches
+ * one mentioning "bangladesh". Inflected forms are listed explicitly
+ * (বাংলাদেশের, সোনার) because the filter needs the exact stem.
+ */
+const BENGALI_TO_ENGLISH: Record<string, string> = {
+  'সোনা': 'gold', 'সোনার': 'gold',
+  'রুপা': 'silver', 'রুপার': 'silver',
+  'দাম': 'price', 'দামের': 'price',
+  'খবর': 'news', 'খবরের': 'news',
+  'আবহাওয়া': 'weather', 'আবহাওয়ার': 'weather',
+  'বাংলাদেশ': 'bangladesh', 'বাংলাদেশের': 'bangladesh',
+  'ঢাকা': 'dhaka', 'ঢাকার': 'dhaka',
+  'চট্টগ্রাম': 'chittagong',
+  'চাল': 'rice', 'চালের': 'rice',
+  'তেল': 'oil', 'গ্যাস': 'gas', 'চা': 'tea',
+  'ক্রিকেট': 'cricket', 'ফুটবল': 'football',
+  'সিনেমা': 'movie', 'গান': 'song',
+  'ডলার': 'dollar', 'টাকা': 'taka',
+  'শেয়ার': 'stock', 'বাজার': 'market',
+  'নির্বাচন': 'election', 'খেলা': 'match',
+  'আজ': 'today', 'আজকের': 'today', 'এখন': 'now',
+  'আগামীকাল': 'tomorrow', 'গতকাল': 'yesterday',
+  'লাইভ': 'live', 'আপডেট': 'update', 'ফলাফল': 'result', 'স্কোর': 'score',
+  // R1 L8: common nouns, so unmapped Bengali queries stop serving
+  // unfiltered Latin-script results. Inflected -র/-এর forms are
+  // listed explicitly, like the entries above — the filter needs the
+  // exact stem.
+  'বই': 'book', 'বইয়ের': 'book',
+  'বিশ্ববিদ্যালয়': 'university', 'বিশ্ববিদ্যালয়ের': 'university',
+  'স্কুল': 'school', 'স্কুলের': 'school',
+  'চাকরি': 'job', 'চাকরির': 'job',
+  'ভ্রমণ': 'travel', 'ভ্রমণের': 'travel',
+  'খাবার': 'food', 'খাবারের': 'food',
+  'মোবাইল': 'mobile', 'মোবাইলের': 'mobile',
+  'কম্পিউটার': 'computer', 'ইন্টারনেট': 'internet',
+  'স্বাস্থ্য': 'health', 'শিক্ষা': 'education',
+  'রাজনীতি': 'politics', 'সরকার': 'government',
+  'ব্যাংক': 'bank', 'ব্যাংকের': 'bank',
+  'ইতিহাস': 'history', 'বিজ্ঞান': 'science',
+  'অর্থনীতি': 'economy', 'আইন': 'law',
+  'ভাষা': 'language', 'সংস্কৃতি': 'culture',
+  'বাড়ি': 'house', 'বাড়ির': 'house',
+  'গাড়ি': 'car', 'গাড়ির': 'car',
+  'ট্রেন': 'train', 'বিমান': 'flight',
+  'নদী': 'river', 'সাগর': 'sea',
+  'ফল': 'fruit', 'সবজি': 'vegetable',
+  'মাছ': 'fish', 'মাংস': 'meat',
+  'দুধ': 'milk', 'পানি': 'water',
+  'বিদ্যুৎ': 'electricity', 'কৃষি': 'agriculture',
+  'শিল্প': 'industry', 'দোকান': 'shop',
+  'ব্যবসা': 'business', 'বেতন': 'salary',
+  'মানুষ': 'people', 'শহর': 'city',
+  'গ্রাম': 'village', 'দেশ': 'country',
+  'পৃথিবী': 'world', 'পরিবেশ': 'environment',
+  'ধর্ম': 'religion', 'জলবায়ু': 'climate',
+  'ভারত': 'india', 'ভারতের': 'india',
+  'পাকিস্তান': 'pakistan', 'আমেরিকা': 'america',
+  'চীন': 'china', 'বাংলা': 'bengali',
+};
+
+/** Reverse map (English → Bengali) so an English query can also match a
+ * Bengali-script result. Built from BENGALI_TO_ENGLISH, first form wins. */
+const ENGLISH_TO_BENGALI: Record<string, string> = {};
+for (const [bn, en] of Object.entries(BENGALI_TO_ENGLISH)) {
+  if (!(en in ENGLISH_TO_BENGALI)) ENGLISH_TO_BENGALI[en] = bn;
 }
 
-function extractDistinctiveTokens(query: string): TokenExtraction {
-  const rawWords = (query || '')
+/** All script forms a token can match in (itself, plus its translation). */
+function tokenForms(token: string): string[] {
+  const forms = [token];
+  const translated = BENGALI_TO_ENGLISH[token] ?? ENGLISH_TO_BENGALI[token];
+  if (translated && translated !== token) forms.push(translated);
+  return forms;
+}
+
+function distinctiveTokens(query: string): string[] {
+  // A20 M49: 3-letter Latin tokens count as distinctive ("oil", "tea",
+  // "gas", "IPL" previously left the filter with zero tokens, so it
+  // passed EVERYTHING). Floor is 3 for all scripts.
+  return query
     .toLowerCase()
-    .split(/[\s,?.!।;:'"()[\]{}]+/)
-    .map((w) => w.trim())
-    .filter(Boolean);
-
-  const latinTokens: string[] = [];
-  let hasUnmappedBengali = false;
-  let hasMappedBengali = false;
-
-  for (const w of rawWords) {
-    if (STOPWORDS.has(w)) continue;
-    const isBengali = /[\u0980-\u09FF]/.test(w);
-    if (isBengali) {
-      let matched = false;
-      for (const [re, eng] of BENGALI_TO_ENGLISH_MAP) {
-        if (re.test(w)) {
-          if (!STOPWORDS.has(eng) && !latinTokens.includes(eng)) {
-            latinTokens.push(eng);
-          }
-          matched = true;
-          hasMappedBengali = true;
-          break;
-        }
-      }
-      if (!matched && w.length >= 3) {
-        hasUnmappedBengali = true;
-      }
-    } else if (/^[a-z0-9-]+$/i.test(w)) {
-      if (w.length >= 3 && !latinTokens.includes(w)) {
-        latinTokens.push(w);
-      }
-    }
-  }
-
-  return {
-    latinTokens,
-    unmappedBengaliOnly: hasUnmappedBengali && !hasMappedBengali && latinTokens.length === 0,
-  };
+    .split(/[\s,;:.!?()"'’।]+/)
+    .filter((w) => w.length >= 3 && !SEARCH_STOPWORDS.has(w));
 }
 
-function relevantResults(results: SearchResultItem[], query: string): SearchResultItem[] {
-  if (results.length === 0) return [];
-  const { latinTokens, unmappedBengaliOnly } = extractDistinctiveTokens(query);
-
-  // H21 negative: if query is pure unmapped Bengali and all results are Latin-script,
-  // don't drop everything with a false "no results".
-  if (unmappedBengaliOnly) {
-    return results;
-  }
-  if (latinTokens.length === 0) {
-    return results;
-  }
-
-  // Majority rule (M49): for <=2 tokens require all; for 3+ require > 60%.
-  const requiredHits = latinTokens.length <= 2
-    ? latinTokens.length
-    : Math.ceil(latinTokens.length * 0.65);
-
-  return results.filter((r) => {
+/**
+ * Keep only results that mention the query (see SEARCH_STOPWORDS).
+ * A20 M49: ANY-match let one shared token pass a page about the wrong
+ * thing ("Bangladesh cricket schedule" passed a generic "cricket
+ * schedule" page) — a result must now match a STRICT MAJORITY of the
+ * distinctive tokens (floor(n/2)+1), tested in both scripts (H21).
+ * A20 H21 soften: when the query is non-Latin and NONE of its tokens
+ * has an English mapping, relevance cannot be judged against
+ * Latin-script results at all — serve the leg's results rather than a
+ * false "no results".
+ */
+function relevantResults(results: WebSearchResult[], query: string): WebSearchResult[] {
+  const tokens = distinctiveTokens(query);
+  if (tokens.length === 0) return results;
+  const required = Math.floor(tokens.length / 2) + 1;
+  const kept = results.filter((r) => {
     const hay = `${r.title} ${r.snippet} ${r.url}`.toLowerCase();
-    let hits = 0;
-    for (const tok of latinTokens) {
-      if (hay.includes(tok)) hits += 1;
+    let matched = 0;
+    for (const t of tokens) {
+      if (tokenForms(t).some((form) => hay.includes(form))) matched += 1;
     }
-    return hits >= requiredHits;
+    return matched >= required;
+  });
+  if (kept.length > 0) return kept;
+  if (/\P{ASCII}/u.test(query) && tokens.every((t) => tokenForms(t).length <= 1)) return results;
+  return [];
+}
+
+/** A20 L55: dedupe by normalised URL (lowercased, no fragment, no
+ * tracking params, no trailing slash) before returning. */
+function normalizeUrl(url: string): string {
+  try {
+    const u = new URL(url.toLowerCase());
+    u.hash = '';
+    for (const k of [...u.searchParams.keys()]) {
+      if (k.startsWith('utm_')) u.searchParams.delete(k);
+    }
+    return u.toString().replace(/\/$/, '');
+  } catch {
+    return url.toLowerCase().replace(/\/$/, '');
+  }
+}
+
+function dedupeResults(results: WebSearchResult[]): WebSearchResult[] {
+  const seen = new Set<string>();
+  return results.filter((r) => {
+    const key = normalizeUrl(r.url);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
   });
 }
 
-function normalizeUrl(url: string): string {
-  return (url || '').trim().toLowerCase().replace(/\/+$/, '');
+// Time-sensitive questions — a time word, or a current-affairs topic
+// word (news / price / weather / score / stock …), in English or
+// Bengali. Used for the H23 staleness note: a fallback-leg answer to
+// one of these may be stale. Bengali words are matched as whole tokens
+// (split on non-Bengali letters), never as substrings — "আজব" is not
+// "আজ", "বাদাম" is not "দাম" (A20 L54, same rule as intentGate).
+const TIME_SENSITIVE_EN_RE =
+  /\b(today|now|latest|current|tonight|tomorrow|yesterday|live|update|updates|breaking|news|weather|price|prices|score|scores|result|results|stock|stocks|this week|this month)\b/i;
+const TIME_SENSITIVE_BN = new Set([
+  'আজ', 'আজকের', 'এখন', 'এখনকার', 'সর্বশেষ', 'বর্তমান', 'আগামীকাল', 'আগামীকালের',
+  'গতকাল', 'গতকালের', 'লাইভ', 'আপডেট', 'খবর', 'দাম', 'আবহাওয়া', 'ফলাফল', 'স্কোর',
+]);
+
+/** True when the query asks about something time-sensitive. */
+export function isTimeSensitiveQuery(query: string): boolean {
+  if (TIME_SENSITIVE_EN_RE.test(query || '')) return true;
+  const bnTokens = (query || '').split(/[^\u0980-\u09FF]+/).filter(Boolean);
+  return bnTokens.some((t) => TIME_SENSITIVE_BN.has(t));
 }
 
-function dedupeAndCap(items: SearchResultItem[]): SearchResultItem[] {
-  const seen = new Set<string>();
-  const out: SearchResultItem[] = [];
-  for (const item of items) {
-    if (!item.url) continue;
-    const norm = normalizeUrl(item.url);
-    if (seen.has(norm)) continue;
-    seen.add(norm);
-    out.push({
-      title: String(item.title || '').trim(),
-      url: String(item.url || '').trim(),
-      snippet: String(item.snippet || '').trim().slice(0, SNIPPET_MAX),
-    });
-    if (out.length >= MAX_RESULTS) break;
-  }
-  return out;
+/** SearXNG instance: env override, else the user's own public instance. */
+function searxngBaseUrl(): string {
+  const env = (process.env.SEARXNG_URL || '').trim().replace(/\/+$/, '');
+  return env || 'https://nexus-searxng-j6bd.onrender.com';
 }
 
-function isCoolingDown(provider: string): boolean {
-  const until = providerCooldownUntil.get(provider);
-  if (!until) return false;
-  if (Date.now() >= until) {
-    providerCooldownUntil.delete(provider);
-    return false;
-  }
-  return true;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
 }
 
-function setCooldown(provider: string, retryAfterHeader?: string | null): void {
-  let sec = 60;
-  if (retryAfterHeader) {
-    const parsed = Number(retryAfterHeader);
-    if (Number.isFinite(parsed) && parsed > 0) {
-      sec = Math.min(300, Math.max(1, parsed));
+function cleanResult(title: unknown, url: unknown, snippet: unknown): WebSearchResult | null {
+  const t = typeof title === 'string' ? title.trim() : '';
+  const u = typeof url === 'string' ? url.trim() : '';
+  const s = typeof snippet === 'string' ? snippet.trim().slice(0, SNIPPET_MAX) : '';
+  if (!u || (!t && !s)) return null;
+  return { title: t || u, url: u, snippet: s };
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => { setTimeout(resolve, ms); });
+}
+
+/** Per-provider cooldowns after 429/503 (A20 M53): host -> resume time. */
+const providerCooldowns = new Map<string, number>();
+
+/** Identical-query outcome cache (A20 M53): query -> outcome + time. */
+const searchCache = new Map<string, { outcome: WebSearchOutcome; at: number }>();
+
+/** Test-only: clear the outcome cache and provider cooldowns. */
+export function clearSearchCacheForTests(): void {
+  searchCache.clear();
+  providerCooldowns.clear();
+}
+
+function parseRetryAfterSeconds(value: string | null): number | null {
+  if (!value) return null;
+  const secs = Number(value);
+  if (Number.isFinite(secs) && secs >= 0) return Math.min(secs, 120);
+  const date = Date.parse(value);
+  if (Number.isFinite(date)) return Math.max(0, Math.min(120, Math.floor((date - Date.now()) / 1000)));
+  return null;
+}
+
+async function fetchJson(url: string, timeoutMs: number, deadlineMs?: number): Promise<unknown> {
+  // R3 S01 M-3: provider URLs only, but follow redirects solely to
+  // allowlisted targets (a provider 302 to loopback must not be
+  // followed).
+  const host = (() => {
+    try {
+      return new URL(url).hostname;
+    } catch {
+      return url;
     }
+  })();
+  // A20 M53: a provider that just 429/503'd is cooling down — do not
+  // hammer it again this turn.
+  if ((providerCooldowns.get(host) ?? 0) > Date.now()) {
+    throw new Error(`provider ${host} cooling down after rate limit`);
   }
-  providerCooldownUntil.set(provider, Date.now() + sec * 1000);
-}
-
-async function fetchJsonCapped(
-  provider: string,
-  url: string,
-  timeoutMs: number,
-  parentSignal?: AbortSignal,
-): Promise<unknown> {
-  if (isCoolingDown(provider)) {
-    throw new Error(`${provider} is cooling down`);
-  }
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), Math.max(10, timeoutMs));
-  const onParentAbort = () => ctrl.abort();
-  if (parentSignal) {
-    if (parentSignal.aborted) ctrl.abort();
-    else parentSignal.addEventListener('abort', onParentAbort, { once: true });
-  }
-  try {
-    const res = await fetch(url, { signal: ctrl.signal });
+  // A20 M50: the leg gets the smaller of its own timeout and the time
+  // left in the overall search budget.
+  const remaining = deadlineMs === undefined ? timeoutMs : Math.max(0, deadlineMs - Date.now());
+  const effectiveMs = Math.min(timeoutMs, remaining);
+  if (effectiveMs <= 0) throw new Error('search time budget spent');
+  const res = await fetchAllowlisted(url, {
+    headers: { 'User-Agent': 'NexusAI/1.1' },
+    signal: AbortSignal.timeout(effectiveMs),
+  });
+  if (!res.ok) {
+    // A20 M53: 429/503 are quota/overload, not "no results" — honour
+    // Retry-After and cool the provider down briefly so the next leg
+    // (or the next turn) does not hammer it.
     if (res.status === 429 || res.status === 503) {
-      setCooldown(provider, res.headers.get('Retry-After'));
-      throw new Error(`${provider} HTTP ${String(res.status)}`);
+      const retryAfter = parseRetryAfterSeconds(res.headers.get('retry-after'));
+      const waitMs = (retryAfter ?? (res.status === 429 ? 30 : 15)) * 1000;
+      providerCooldowns.set(host, Date.now() + waitMs);
     }
-    if (!res.ok) {
-      throw new Error(`${provider} HTTP ${String(res.status)}`);
-    }
-    const contentLen = Number(res.headers.get('Content-Length') || '0');
-    if (Number.isFinite(contentLen) && contentLen > MAX_RESPONSE_BYTES) {
-      throw new Error(`${provider} response exceeds byte limit`);
-    }
-    const text = await res.text();
-    if (Buffer.byteLength(text, 'utf-8') > MAX_RESPONSE_BYTES) {
-      throw new Error(`${provider} response exceeds byte limit`);
-    }
-    return JSON.parse(text) as unknown;
+    throw new Error(`HTTP ${String(res.status)}`);
+  }
+  // A20 L56: never parse an unbounded provider body — Content-Length
+  // first, then the read body itself.
+  const contentLength = Number(res.headers.get('content-length') || '0');
+  if (Number.isFinite(contentLength) && contentLength > MAX_RESPONSE_BYTES) {
+    throw new Error(`provider response too large (${String(contentLength)} bytes)`);
+  }
+  const text = await res.text();
+  if (text.length > MAX_RESPONSE_BYTES) throw new Error('provider response too large');
+  return JSON.parse(text) as unknown;
+}
+
+/** Leg 1 — worker multi-provider chain. [] when unconfigured or on error. */
+async function searchWorker(query: string, raceMs: number): Promise<WebSearchResult[]> {
+  // A20 L51: the race used to leave the losing fetch running to its own
+  // 30 s timeout. Abort it once the race settles, either way.
+  const controller = new AbortController();
+  const timer = setTimeout(() => { controller.abort(); }, raceMs);
+  try {
+    const raced = await Promise.race([
+      searchWorkerSites(query, controller.signal).catch(() => [] as WebSearchResult[]),
+      sleep(raceMs).then(() => [] as WebSearchResult[]),
+    ]);
+    return raced;
   } finally {
     clearTimeout(timer);
-    if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
+    controller.abort();
   }
 }
 
-async function searchWorkerLeg(
-  query: string,
-  raceMs: number,
-): Promise<SearchResultItem[]> {
-  if (!process.env.BROWSER_WORKER_URL || !process.env.BROWSER_WORKER_KEY) {
-    return [];
+/** Leg 2 — SearXNG JSON API (no key). */
+async function searchSearxng(query: string, deadlineMs?: number): Promise<WebSearchResult[]> {
+  const url = `${searxngBaseUrl()}/search?q=${encodeURIComponent(query)}&format=json`;
+  const body = await fetchJson(url, SEARXNG_TIMEOUT_MS, deadlineMs);
+  if (!isRecord(body) || !Array.isArray(body.results)) return [];
+  const out: WebSearchResult[] = [];
+  for (const r of body.results as unknown[]) {
+    if (out.length >= MAX_RESULTS) break;
+    if (!isRecord(r)) continue;
+    const hit = cleanResult(r.title, r.url, r.content);
+    if (hit) out.push(hit);
   }
-  const ctrl = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  try {
-    const raceTimeout = new Promise<null>((resolve) => {
-      timer = setTimeout(() => {
-        ctrl.abort();
-        resolve(null);
-      }, Math.max(5, raceMs));
-    });
-    const workerPromise = searchWorkerSites(query, ctrl.signal).catch(() => []);
-    const res = await Promise.race([workerPromise, raceTimeout]);
-    if (!res) return [];
-    return res.map((r) => ({
-      title: r.title || '',
-      url: r.url || '',
-      snippet: r.snippet || '',
-    }));
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+  return out;
 }
 
-async function searchSearxngLeg(query: string, timeoutMs: number): Promise<SearchResultItem[]> {
-  const base = (process.env.SEARXNG_URL || '').trim().replace(/\/+$/, '');
-  if (!base) return [];
-  const url = `${base}/search?q=${encodeURIComponent(query)}&format=json`;
-  const data = await fetchJsonCapped('searxng', url, timeoutMs);
-  if (!data || typeof data !== 'object') return [];
-  const raw = (data as { results?: unknown }).results;
-  if (!Array.isArray(raw)) return [];
-  return raw
-    .filter((r): r is Record<string, unknown> => !!r && typeof r === 'object')
-    .map((r) => ({
-      title: typeof r.title === 'string' ? r.title : '',
-      url: typeof r.url === 'string' ? r.url : '',
-      snippet: typeof r.content === 'string' ? r.content : (typeof r.snippet === 'string' ? r.snippet : ''),
-    }));
+/** DDG FirstURL is a plain string in RelatedTopics entries but a nested
+ * { URL } record inside grouped Topics entries — either shape yields the
+ * URL string. R2-F06: the old code only handled the record shape, so a
+ * string FirstURL in a group was dropped (and a record FirstURL passed
+ * raw to cleanResult was dropped too). */
+function firstUrlOf(value: unknown): string | undefined {
+  if (typeof value === 'string') return value;
+  if (isRecord(value) && typeof value.URL === 'string') return value.URL;
+  return undefined;
 }
 
-function collectDdgTopics(items: unknown, out: SearchResultItem[]): void {
-  if (!Array.isArray(items)) return;
-  for (const item of items) {
-    if (!item || typeof item !== 'object') continue;
-    const rec = item as Record<string, unknown>;
-    if (Array.isArray(rec.Topics)) {
-      collectDdgTopics(rec.Topics, out);
-      continue;
-    }
-    const text = typeof rec.Text === 'string' ? rec.Text : '';
-    let firstUrl = '';
-    if (typeof rec.FirstURL === 'string') {
-      firstUrl = rec.FirstURL;
-    } else if (rec.FirstURL && typeof rec.FirstURL === 'object') {
-      const nested = rec.FirstURL as Record<string, unknown>;
-      if (typeof nested.URL === 'string') firstUrl = nested.URL;
-      else if (typeof nested.url === 'string') firstUrl = nested.url;
-    }
-    if (firstUrl && text) {
-      out.push({
-        title: text.slice(0, 80),
-        url: firstUrl,
-        snippet: text,
-      });
-    }
-  }
-}
-
-async function searchDuckDuckGoLeg(query: string, timeoutMs: number): Promise<SearchResultItem[]> {
+/** Leg 3 — DuckDuckGo instant answers (abstract + related topics). */
+async function searchDuckDuckGo(query: string, deadlineMs?: number): Promise<WebSearchResult[]> {
   const url = `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`;
-  const data = await fetchJsonCapped('duckduckgo', url, timeoutMs);
-  if (!data || typeof data !== 'object') return [];
-  const rec = data as Record<string, unknown>;
-  const out: SearchResultItem[] = [];
-  const absText = typeof rec.AbstractText === 'string' ? rec.AbstractText.trim() : '';
-  const absUrl = typeof rec.AbstractURL === 'string' ? rec.AbstractURL.trim() : '';
-  const heading = typeof rec.Heading === 'string' ? rec.Heading.trim() : '';
-  if (absText && absUrl) {
-    out.push({
-      title: heading || query,
-      url: absUrl,
-      snippet: absText,
-    });
+  const body = await fetchJson(url, DDG_TIMEOUT_MS, deadlineMs);
+  if (!isRecord(body)) return [];
+  const out: WebSearchResult[] = [];
+  const abstract = typeof body.AbstractText === 'string' ? body.AbstractText.trim() : '';
+  const abstractUrl = typeof body.AbstractURL === 'string' ? body.AbstractURL.trim() : '';
+  const heading = typeof body.Heading === 'string' && body.Heading ? body.Heading.trim() : query;
+  if (abstract && abstractUrl) {
+    const hit = cleanResult(heading, abstractUrl, abstract);
+    if (hit) out.push(hit);
   }
-  collectDdgTopics(rec.RelatedTopics, out);
-  return out;
-}
-
-async function fetchWikiOpenSearch(term: string, timeoutMs: number): Promise<SearchResultItem[]> {
-  const url = `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(term)}&limit=8&namespace=0&format=json`;
-  const data = await fetchJsonCapped('wikipedia', url, timeoutMs);
-  if (!Array.isArray(data) || data.length < 4) return [];
-  const titles = Array.isArray(data[1]) ? data[1] : [];
-  const descs = Array.isArray(data[2]) ? data[2] : [];
-  const urls = Array.isArray(data[3]) ? data[3] : [];
-  const out: SearchResultItem[] = [];
-  for (let i = 0; i < urls.length; i++) {
-    const link = typeof urls[i] === 'string' ? urls[i] : '';
-    if (!link) continue;
-    out.push({
-      title: typeof titles[i] === 'string' ? titles[i] : '',
-      url: link,
-      snippet: typeof descs[i] === 'string' ? descs[i] : '',
-    });
-  }
-  return out;
-}
-
-async function searchWikipediaLeg(
-  query: string,
-  remainingMs: () => number,
-): Promise<SearchResultItem[]> {
-  const direct = await fetchWikiOpenSearch(query, Math.min(5_000, remainingMs()));
-  if (direct.length > 0) return direct;
-  const { latinTokens } = extractDistinctiveTokens(query);
-  if (latinTokens.length > 0 && remainingMs() > 100) {
-    const retryTerm = latinTokens[0];
-    if (retryTerm.toLowerCase() !== query.trim().toLowerCase()) {
-      return fetchWikiOpenSearch(retryTerm, Math.min(5_000, remainingMs()));
+  if (Array.isArray(body.RelatedTopics)) {
+    for (const t of body.RelatedTopics as unknown[]) {
+      if (out.length >= MAX_RESULTS) break;
+      if (!isRecord(t)) continue;
+      // RelatedTopics may nest a Topics array (category groups).
+      if (Array.isArray(t.Topics)) {
+        for (const st of t.Topics as unknown[]) {
+          if (out.length >= MAX_RESULTS) break;
+          if (!isRecord(st)) continue;
+          const firstUrl = firstUrlOf(st.FirstURL);
+          const hit = cleanResult(st.Text, firstUrl, st.Text);
+          if (hit) out.push(hit);
+        }
+        continue;
+      }
+      const hit = cleanResult(t.Text, firstUrlOf(t.FirstURL), t.Text);
+      if (hit) out.push(hit);
     }
+  }
+  return out;
+}
+
+/** Leg 4 — Wikipedia OpenSearch (last resort). Title search needs an
+ * near-exact title, so "Bangladesh news today" matches no article; when
+ * the full query returns nothing, retry with the most distinctive word
+ * so the leg still returns background on the topic. A20 M50: the retry
+ * is skipped once the overall budget is nearly spent. */
+async function searchWikipedia(query: string, deadlineMs?: number): Promise<WebSearchResult[]> {
+  const direct = await wikipediaOpenSearch(query, deadlineMs);
+  if (direct.length > 0) return direct;
+  if (deadlineMs !== undefined && deadlineMs - Date.now() < 3000) return [];
+  const tokens = distinctiveTokens(query);
+  if (tokens.length > 0 && tokens[0] !== query.trim().toLowerCase()) {
+    return wikipediaOpenSearch(tokens[0], deadlineMs);
   }
   return [];
 }
 
-export async function searchWeb(
-  query: string,
-  opts?: SearchOptions,
-): Promise<SearchOutcome> {
+async function wikipediaOpenSearch(term: string, deadlineMs?: number): Promise<WebSearchResult[]> {
+  const url = `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(term)}&limit=5&namespace=0&format=json`;
+  const body = await fetchJson(url, WIKIPEDIA_TIMEOUT_MS, deadlineMs);
+  if (!Array.isArray(body) || !Array.isArray(body[1])) return [];
+  const titles: unknown[] = body[1] as unknown[];
+  const descriptions: unknown[] = Array.isArray(body[2]) ? (body[2] as unknown[]) : [];
+  const links: unknown[] = Array.isArray(body[3]) ? (body[3] as unknown[]) : [];
+  const out: WebSearchResult[] = [];
+  for (let i = 0; i < titles.length && out.length < 5; i += 1) {
+    const descValue: unknown = descriptions[i];
+    // A20 L52: no description means an empty snippet (title + URL
+    // only) — never invent text and present it as a source snippet.
+    const desc = typeof descValue === 'string' && descValue ? descValue : '';
+    const hit = cleanResult(titles[i], links[i], desc);
+    if (hit) out.push(hit);
+  }
+  return out;
+}
+
+/**
+ * Search the live web. First non-empty leg wins; every leg is time-boxed
+ * and a failed leg falls through to the next. Never throws for "no
+ * results" — that is `{ provider: 'none', results: [] }` so the caller
+ * can say so honestly instead of inventing an answer. It DOES throw for
+ * an overlong query (A20 L53) — the executors/routes turn that into a
+ * clear "query too long" error instead of a false "no results".
+ * A20 M50: the whole call is bounded by SEARCH_BUDGET_MS (default
+ * 20 s) from a shared deadline; A20 M53: identical queries reuse the
+ * cached outcome for 60 s.
+ */
+export async function searchWeb(query: string, opts: SearchWebOptions = {}): Promise<WebSearchOutcome> {
   const q = (query || '').trim();
   if (!q) return { provider: 'none', results: [] };
   if (q.length > MAX_SEARCH_QUERY_CHARS) {
-    throw new Error(`Search query is too long (${String(q.length)} chars; max ${String(MAX_SEARCH_QUERY_CHARS)}).`);
+    throw new Error(`Search query too long (max ${String(MAX_SEARCH_QUERY_CHARS)} characters, got ${String(q.length)})`);
   }
-
-  const cacheKey = q.toLowerCase();
-  const cached = searchCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) {
-    return cached.outcome;
-  }
-
-  const budgetMs = opts?.budgetMs ?? DEFAULT_BUDGET_MS;
-  const workerRaceMs = opts?.workerRaceMs ?? DEFAULT_WORKER_RACE_MS;
-  const startedAt = Date.now();
-  const remainingMs = () => budgetMs - (Date.now() - startedAt);
-  const timeSensitive = isTimeSensitiveQuery(q);
-
-  const cacheAndReturn = (outcome: SearchOutcome): SearchOutcome => {
-    searchCache.set(cacheKey, {
-      expiresAt: Date.now() + CACHE_TTL_MS,
-      outcome,
-    });
-    return outcome;
+  const cached = searchCache.get(q);
+  if (cached && Date.now() - cached.at < SEARCH_CACHE_TTL_MS) return cached.outcome;
+  const raceMs = typeof opts.workerRaceMs === 'number' && opts.workerRaceMs > 0 ? opts.workerRaceMs : WORKER_RACE_MS;
+  const budgetMs = typeof opts.budgetMs === 'number' && opts.budgetMs > 0 ? opts.budgetMs : SEARCH_BUDGET_MS;
+  const deadlineMs = Date.now() + budgetMs;
+  const remainingMs = (): number => deadlineMs - Date.now();
+  // A20 H23: a fallback-leg win on a time-sensitive query is flagged
+  // stale, so the answer can say so instead of presenting encyclopaedic
+  // text as fresh. The flag (and the cached outcome) rides along.
+  const finish = (outcome: WebSearchOutcome): WebSearchOutcome => {
+    const flagged: WebSearchOutcome =
+      (outcome.provider === 'duckduckgo' || outcome.provider === 'wikipedia') && isTimeSensitiveQuery(q)
+        ? { ...outcome, staleFallback: true }
+        : outcome;
+    searchCache.set(q, { outcome: flagged, at: Date.now() });
+    return flagged;
   };
 
-  if (remainingMs() <= 5) {
-    return { provider: 'none', results: [] };
-  }
-
-  // Leg 1: Browser worker multi-provider search
-  if (process.env.BROWSER_WORKER_URL && process.env.BROWSER_WORKER_KEY) {
-    const raceBudget = Math.min(workerRaceMs, remainingMs());
-    if (raceBudget > 5) {
-      try {
-        const raw = await searchWorkerLeg(q, raceBudget);
-        const filtered = dedupeAndCap(relevantResults(raw, q));
-        if (filtered.length > 0) {
-          return cacheAndReturn({ provider: 'worker', results: filtered });
-        }
-      } catch { /* fall through */ }
-    }
-  }
-
-  if (remainingMs() <= 15) {
-    return { provider: 'none', results: [] };
-  }
-
-  // Leg 2: SearXNG
-  if (process.env.SEARXNG_URL && !isCoolingDown('searxng')) {
+  if (remainingMs() >= MIN_LEG_REMAINING_MS) {
     try {
-      const raw = await searchSearxngLeg(q, Math.min(10_000, remainingMs()));
-      const filtered = dedupeAndCap(relevantResults(raw, q));
-      if (filtered.length > 0) {
-        return cacheAndReturn({ provider: 'searxng', results: filtered });
-      }
-    } catch { /* fall through */ }
+      const workerResults = await searchWorker(q, Math.min(raceMs, remainingMs()));
+      const kept = dedupeResults(relevantResults(workerResults, q));
+      if (kept.length > 0) return finish({ provider: 'worker', results: kept.slice(0, MAX_RESULTS) });
+    } catch { /* worker leg failed — fall through */ }
   }
 
-  if (remainingMs() <= 15) {
-    return { provider: 'none', results: [] };
-  }
-
-  // Leg 3: DuckDuckGo instant answers
-  if (!isCoolingDown('duckduckgo')) {
+  if (remainingMs() >= MIN_LEG_REMAINING_MS) {
     try {
-      const raw = await searchDuckDuckGoLeg(q, Math.min(5_000, remainingMs()));
-      const filtered = dedupeAndCap(relevantResults(raw, q));
-      if (filtered.length > 0) {
-        return cacheAndReturn({
-          provider: 'duckduckgo',
-          results: filtered,
-          ...(timeSensitive ? { staleFallback: true } : {}),
-        });
-      }
-    } catch { /* fall through */ }
+      const searxngResults = await searchSearxng(q, deadlineMs);
+      const kept = dedupeResults(relevantResults(searxngResults, q));
+      if (kept.length > 0) return finish({ provider: 'searxng', results: kept });
+    } catch { /* SearXNG failed — fall through */ }
   }
 
-  if (remainingMs() <= 15) {
-    return { provider: 'none', results: [] };
-  }
-
-  // Leg 4: Wikipedia OpenSearch
-  if (!isCoolingDown('wikipedia')) {
+  if (remainingMs() >= MIN_LEG_REMAINING_MS) {
     try {
-      const raw = await searchWikipediaLeg(q, remainingMs);
-      const filtered = dedupeAndCap(relevantResults(raw, q));
-      if (filtered.length > 0) {
-        return cacheAndReturn({
-          provider: 'wikipedia',
-          results: filtered,
-          ...(timeSensitive ? { staleFallback: true } : {}),
-        });
-      }
-    } catch { /* fall through */ }
+      const ddgResults = await searchDuckDuckGo(q, deadlineMs);
+      const kept = dedupeResults(relevantResults(ddgResults, q));
+      if (kept.length > 0) return finish({ provider: 'duckduckgo', results: kept });
+    } catch { /* DDG failed — fall through */ }
   }
 
-  return cacheAndReturn({ provider: 'none', results: [] });
+  if (remainingMs() >= MIN_LEG_REMAINING_MS) {
+    try {
+      const wikiResults = await searchWikipedia(q, deadlineMs);
+      const kept = dedupeResults(relevantResults(wikiResults, q));
+      if (kept.length > 0) return finish({ provider: 'wikipedia', results: kept });
+    } catch { /* Wikipedia failed — no results */ }
+  }
+
+  return finish({ provider: 'none', results: [] });
 }
 
-export async function performWebSearch(query: string): Promise<SearchResultItem[]> {
-  const outcome = await searchWeb(query);
-  return outcome.results;
-}
-
-export function formatSearchResults(outcome: SearchOutcome, query: string): string {
-  if (!outcome || outcome.results.length === 0) {
-    return `No web results found for "${query}". Say so honestly — do not invent an answer or URLs.`;
+/**
+ * Tool-result text for a search outcome: one line per result with its
+ * source URL, plus a Sources footer the model can cite. The answer must
+ * come from these results — the footer is what makes "answer with
+ * sources" possible.
+ * A20 M54: the footer is built FIRST and never truncated — the
+ * orchestrator caps tool text at ~3000 chars and a tail cut used to
+ * remove exactly the footer. Result lines shrink (shorter snippets,
+ * then fewer results) to fit the budget around it, so the text never
+ * exceeds the budget and the footer always survives.
+ * A20 H23: a stale-fallback win carries a staleness note in the
+ * user-visible answer.
+ */
+export function formatSearchResults(outcome: WebSearchOutcome, query: string): string {
+  if (outcome.results.length === 0) {
+    return `No web results found for "${query}". Say so honestly — do not invent an answer.`;
   }
-
-  const MAX_OUT_CHARS = 3000;
-  const header = outcome.staleFallback
-    ? `Web search results for "${query}" (via ${outcome.provider} — note: live search was unavailable, so these fallback results may be stale for time-sensitive queries):\n`
-    : `Web search results for "${query}" (via ${outcome.provider}):\n`;
-  const footerLines = [
-    '',
-    'Sources:',
-    ...outcome.results.map((r) => `- ${r.url}`),
-    'Answer strictly from these results and cite the Sources above.',
-  ];
-  const footer = footerLines.join('\n');
-
-  const availableForBody = Math.max(200, MAX_OUT_CHARS - header.length - footer.length - 4);
-  const perItemCap = Math.max(60, Math.floor(availableForBody / outcome.results.length) - 4);
-
-  const bodyLines: string[] = [];
-  let usedChars = 0;
-  for (let i = 0; i < outcome.results.length; i++) {
-    const r = outcome.results[i];
-    const title = r.title || r.url;
-    const rawLine = r.snippet ? `${String(i + 1)}. ${title} — ${r.snippet}` : `${String(i + 1)}. ${title}`;
-    const line = rawLine.length > perItemCap ? `${rawLine.slice(0, perItemCap - 1)}…` : rawLine;
-    if (usedChars + line.length + 1 <= availableForBody) {
-      bodyLines.push(line);
-      usedChars += line.length + 1;
+  const header = `Search: ${query} (via ${outcome.provider})`;
+  const staleNote = outcome.staleFallback
+    ? 'Note: these came from a fallback source (DuckDuckGo/Wikipedia) because the live search services were unreachable — prices and news here may be stale; say so if you use them.'
+    : '';
+  const build = (results: WebSearchResult[], snippetMax: number): string => {
+    const lines: string[] = [header];
+    if (staleNote) lines.push(staleNote);
+    for (const r of results) {
+      const snippet = r.snippet ? r.snippet.slice(0, snippetMax) : '';
+      lines.push(`• ${r.title}${snippet ? ` — ${snippet}` : ''} (${r.url})`);
     }
+    lines.push('Sources:');
+    for (const r of results) lines.push(`- ${r.url}`);
+    return lines.join('\n');
+  };
+  let snippetMax = SNIPPET_MAX;
+  let included = outcome.results;
+  let text = build(included, snippetMax);
+  while (text.length > FORMAT_BUDGET_CHARS && snippetMax > 40) {
+    snippetMax = Math.max(40, Math.floor(snippetMax / 2));
+    text = build(included, snippetMax);
   }
-
-  const full = `${header}${bodyLines.join('\n')}${footer}`;
-  if (full.length <= MAX_OUT_CHARS) return full;
-  const trimBody = bodyLines.join('\n').slice(0, Math.max(0, MAX_OUT_CHARS - header.length - footer.length - 2));
-  return `${header}${trimBody}${footer}`;
+  while (text.length > FORMAT_BUDGET_CHARS && included.length > 1) {
+    included = included.slice(0, -1);
+    text = build(included, snippetMax);
+  }
+  if (text.length > FORMAT_BUDGET_CHARS) {
+    // Last resort: even one result's title + URL exceeds the budget —
+    // truncate the result line, never the footer.
+    const footer = ['Sources:', ...included.map((r) => `- ${r.url}`)].join('\n');
+    const first = included[0];
+    const room = Math.max(0, FORMAT_BUDGET_CHARS - footer.length - header.length - (staleNote ? staleNote.length + 1 : 0) - 4);
+    const line = included.length ? `• ${first.title.slice(0, Math.max(0, room - first.url.length - 5))} (${first.url})` : '';
+    text = [header, ...(staleNote ? [staleNote] : []), line, footer].filter(Boolean).join('\n');
+  }
+  return text;
 }

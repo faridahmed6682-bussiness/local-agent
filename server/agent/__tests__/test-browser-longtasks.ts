@@ -399,7 +399,7 @@ await check('panel: popup + permission banners, WS popup notice, poll + answer h
   assert.ok(panelSrc.includes('{phase5Banners}'), 'both panel variants must render the Phase 5 banners');
 });
 
-await check('matrix + instruction: 40 actions / 10 minutes; popups + permissions named; CORE is 102 (with run_build & run_tests added)', () => {
+await check('matrix + instruction: 40 actions / 10 minutes; popups + permissions named; CORE is 100 (three tools added in Phase 6, after this phase; four precise-edit tools later)', () => {
   const instruction = getNexusSystemInstruction('general');
   // The DRIVE BUDGET line lives in the browser-work section, which
   // only renders when the turn opened a browser — ask for it directly.
@@ -408,8 +408,8 @@ await check('matrix + instruction: 40 actions / 10 minutes; popups + permissions
   assert.ok(!browserWorkInstruction.includes('at most 12 browser actions'), 'the stale 12-action wording must be gone');
   assert.ok(instruction.includes('A popup the page opens becomes a new live tab (never silently lost'), 'the matrix must say popups become tabs');
   assert.ok(instruction.includes('NEVER decide a permission yourself'), 'the matrix must forbid the agent deciding permissions');
-  assert.ok(instruction.includes('102 core tools'), 'the matrix must say 102 core tools');
-  assert.strictEqual(CORE_TOOL_NAMES.size, 102, `CORE_TOOL_NAMES must be 102, got ${String(CORE_TOOL_NAMES.size)}`);
+  assert.ok(instruction.includes('100 core tools'), 'the matrix must still say 100 core tools');
+  assert.strictEqual(CORE_TOOL_NAMES.size, 100, `CORE_TOOL_NAMES must be 100, got ${String(CORE_TOOL_NAMES.size)}`);
 });
 
 await check('/api/agent/browse is NOT added: no Phase 5 item needs it', () => {

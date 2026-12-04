@@ -57,7 +57,7 @@ export const CODER_TOOL_NAMES: ReadonlySet<string> = new Set([
   'read_multiple_files', 'analyze_project', 'git_status', 'git_diff',
   'compute_file_diff', 'file_grep', 'read_skill',
   'write_to_file', 'replace_file_content', 'multi_replace_file_content',
-  'run_command', 'compile_applet', 'lint_applet', 'run_build', 'run_tests',
+  'run_command', 'compile_applet', 'lint_applet',
   'install_applet_package', 'install_applet_dependencies',
   'verify_live_preview', 'code_execution_sandbox',
   'move', 'delete_file', 'delete_dir',
@@ -71,7 +71,7 @@ export const REVIEWER_TOOL_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 export const TESTER_TOOL_NAMES: ReadonlySet<string> = new Set([
-  'run_command', 'compile_applet', 'lint_applet', 'run_build', 'run_tests', 'verify_live_preview',
+  'run_command', 'compile_applet', 'lint_applet', 'verify_live_preview',
   'code_execution_sandbox', 'view_file', 'list_dir', 'grep_search',
   'read_multiple_files',
 ]);

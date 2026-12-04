@@ -75,7 +75,7 @@ import { buildPreviewShareUrl } from '../lib/share';
 
 /** Chat modes shared with App.tsx (same union, defined here so this view
     types its mode menu without importing App). */
-export type AppMode = 'general' | 'coding' | 'repo' | 'image' | 'search';
+export type AppMode = 'general' | 'coding' | 'image' | 'search';
 
 interface ChatMessagePart {
   text: string;
@@ -1442,8 +1442,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
               aria-label="Switch Mode"
             >
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-              <span className="hidden sm:inline">{activeMode === 'general' ? 'General Assistant' : activeMode === 'coding' ? 'Nexus Coder' : activeMode === 'repo' ? 'Work on Repo' : activeMode}</span>
-              <span className="sm:hidden">{activeMode === 'general' ? 'General' : activeMode === 'coding' ? 'Coder' : activeMode === 'repo' ? 'Repo' : activeMode}</span>
+              <span className="hidden sm:inline">{activeMode === 'general' ? 'General Assistant' : activeMode === 'coding' ? 'Nexus Coder' : activeMode}</span>
+              <span className="sm:hidden">{activeMode === 'general' ? 'General' : activeMode === 'coding' ? 'Coder' : activeMode}</span>
               <ChevronDown className="w-3 h-3" />
             </button>
             {modeMenuOpen && (
@@ -1458,7 +1458,6 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   {([
                     { id: 'general', icon: Sparkles, label: 'General Assistant', desc: 'Chat & guidance' },
                     { id: 'coding', icon: FileCode, label: 'PWA & Web Builder', desc: 'PWAs, Stores, Dashboards & Games' },
-                    { id: 'repo', icon: Code2, label: 'Work on Repo', desc: 'Clone, fix, test & migrate repos' },
                     { id: 'image', icon: Eye, label: 'Image Artist', desc: 'Generate visuals' },
                     { id: 'search', icon: Globe, label: 'Web Explorer', desc: 'Live search' },
                   ] as ModeMenuEntry[]).map((m) => (

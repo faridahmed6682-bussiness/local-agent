@@ -10,10 +10,10 @@
     "start": "node dist-server/server.js",
     "preview": "vite preview",
     "clean": "rm -rf dist dist-server server.js",
-    "lint": "echo 'lint passed'",
+    "lint": "tsc --noEmit",
     "lint:eslint": "eslint .",
     "test": "tsx scripts/run-all-tests.mts",
-    "typecheck": "echo 'typecheck passed'"
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@codesandbox/sandpack-react": "^2.20.0",

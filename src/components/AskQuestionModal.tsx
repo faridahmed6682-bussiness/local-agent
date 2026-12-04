@@ -1,185 +1,212 @@
-import React, { useEffect, useState } from 'react';
-import { createPortal } from 'react-dom';
-import { HelpCircle, Send, X } from 'lucide-react';
-import { useModalKeyboard } from '../lib/useModalKeyboard.ts';
-import type { AskQuestionOption, PendingQuestion } from '../lib/types.ts';
+import React, { useState, useEffect } from 'react';
+import { HelpCircle, Check, SkipForward, Send, X } from 'lucide-react';
+import { cn } from '../lib/utils';
+import { useModalKeyboard } from '../lib/useModalKeyboard';
+
+export interface AskQuestionItem {
+  question: string;
+  options: string[];
+  is_multi_select?: boolean;
+}
+
+export interface PendingQuestionPrompt {
+  questionId: string;
+  questions: AskQuestionItem[];
+}
 
 interface AskQuestionModalProps {
-  pendingQuestion: PendingQuestion | null;
-  onSubmit: (questionId: string, answers: Record<string, string[]>, notes: string) => Promise<void>;
+  pendingQuestion: PendingQuestionPrompt | null;
+  isSubmitting?: boolean;
+  /** C-LOW-19: submit/skip failure — shown inside the still-open modal. */
+  submitError?: string | null;
+  onSubmit: (answers: Record<string, string[]>, notes: string) => void;
   onSkip: () => void;
-}
-
-function optionLabel(opt: string | AskQuestionOption): string {
-  return typeof opt === 'string' ? opt : opt.label;
-}
-
-function optionDesc(opt: string | AskQuestionOption): string | undefined {
-  return typeof opt === 'string' ? undefined : opt.description;
 }
 
 export const AskQuestionModal: React.FC<AskQuestionModalProps> = ({
   pendingQuestion,
+  isSubmitting = false,
+  submitError = null,
   onSubmit,
   onSkip,
 }) => {
-  const [selected, setSelected] = useState<Record<string, string[]>>({});
+  const [selectedMap, setSelectedMap] = useState<Record<number, string[] | undefined>>({});
+  const [customMap, setCustomMap] = useState<Record<number, string | undefined>>({});
   const [notes, setNotes] = useState('');
-  const [submitting, setSubmitting] = useState(false);
 
-  const dialogRef = useModalKeyboard(pendingQuestion !== null, onSkip);
-
+  // C-LOW-21(d): reset answers whenever a question arrives — even when
+  // the new question carries the SAME id as the previous one (depend on
+  // the prompt object itself, not just its id).
   useEffect(() => {
-    if (!pendingQuestion) {
-      setSelected({});
+    if (pendingQuestion) {
+      setSelectedMap({});
+      setCustomMap({});
       setNotes('');
-      setSubmitting(false);
-      return;
     }
-    const initial: Record<string, string[]> = {};
-    pendingQuestion.questions.forEach((q, idx) => {
-      const key = q.id || q.header || `q_${String(idx)}`;
-      if (q.options.length > 0) {
-        initial[key] = [optionLabel(q.options[0])];
-      } else {
-        initial[key] = [];
-      }
-    });
-    setSelected(initial);
-    setNotes('');
-    setSubmitting(false);
   }, [pendingQuestion]);
+
+  // R3 S05 F2: Escape-to-close (skips with defaults) + focus trap +
+  // focus into the dialog on open + focus return on close, like the
+  // other dialogs. There is no single trigger button — the agent asks —
+  // so focus returns to whatever had focus when the question arrived
+  // (the chat input), and no fallback selector is needed.
+  const { dialogRef } = useModalKeyboard(pendingQuestion !== null, onSkip);
 
   if (!pendingQuestion) return null;
 
-  const toggleOption = (key: string, label: string, multi: boolean) => {
-    setSelected((prev) => {
-      const cur = prev[key] ?? [];
-      if (!multi) {
-        return { ...prev, [key]: [label] };
+  const toggleOption = (qIndex: number, option: string, isMulti?: boolean) => {
+    setSelectedMap((prev) => {
+      const current = prev[qIndex] || [];
+      if (isMulti) {
+        const exists = current.includes(option);
+        return {
+          ...prev,
+          [qIndex]: exists ? current.filter((o) => o !== option) : [...current, option],
+        };
       }
-      return cur.includes(label)
-        ? { ...prev, [key]: cur.filter((x) => x !== label) }
-        : { ...prev, [key]: [...cur, label] };
+      return {
+        ...prev,
+        [qIndex]: current.includes(option) ? [] : [option],
+      };
     });
   };
 
-  const handleConfirm = async () => {
-    if (submitting) return;
-    setSubmitting(true);
-    try {
-      await onSubmit(pendingQuestion.questionId, selected, notes);
-    } finally {
-      setSubmitting(false);
-    }
+  const handleSubmit = (e: React.SyntheticEvent) => {
+    e.preventDefault();
+    const formatted: Record<string, string[]> = {};
+    pendingQuestion.questions.forEach((q, idx) => {
+      const chosen = [...(selectedMap[idx] || [])];
+      const custom = (customMap[idx] || '').trim();
+      if (custom) chosen.push(custom);
+      formatted[q.question] = chosen;
+    });
+    onSubmit(formatted, notes.trim());
   };
 
-  return createPortal(
-    <div
-      className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm overflow-y-auto"
-      onClick={onSkip}
-    >
-      <div
-        ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="ask-question-title"
-        tabIndex={-1}
-        onClick={(e) => { e.stopPropagation(); }}
-        className="w-full max-w-lg my-auto max-h-[90vh] overflow-y-auto rounded-2xl border border-slate-800 bg-[#0d1320] p-5 sm:p-6 shadow-2xl"
-      >
-        <div className="flex items-start justify-between gap-3 mb-4">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center text-indigo-400 shrink-0">
+  return (
+    <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4" onClick={onSkip}>
+      <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={-1} onClick={(e) => { e.stopPropagation(); }} className="w-full max-w-xl bg-[#18191d] border border-slate-700/80 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
+        <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between bg-[#1c1d22]">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-xl bg-indigo-500/20 border border-indigo-500/30 flex items-center justify-center text-indigo-400">
               <HelpCircle className="w-4 h-4" />
             </div>
-            <div className="min-w-0">
-              <h2 id="ask-question-title" className="text-base font-semibold text-slate-100 truncate">
-                Agent Clarification
-              </h2>
-              <p className="text-xs text-slate-400">Choose preferences to guide the build</p>
+            <div>
+              <h3 className="text-sm font-bold text-white">Nexus Clarifying Questions</h3>
+              <p className="text-[11px] text-slate-400">সঠিক ডিজাইন ও ফিচার নির্ধারণের জন্য উত্তর দিন অথবা Skip করুন</p>
             </div>
           </div>
           <button
             type="button"
-            onClick={onSkip}
-            aria-label="Skip with defaults"
             data-modal-autofocus
-            className="p-2 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800/70 transition-colors shrink-0"
+            onClick={onSkip}
+            disabled={isSubmitting}
+            className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
+            title="Skip with defaults"
+            aria-label="Skip with defaults"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="space-y-4">
-          {pendingQuestion.questions.map((q, idx) => {
-            const key = q.id || q.header || `q_${String(idx)}`;
-            const multi = Boolean(q.multiSelect || q.allowMultiple);
-            const cur = selected[key] ?? [];
+        <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto p-5 space-y-5">
+          {pendingQuestion.questions.map((q, qIdx) => {
+            const selected = selectedMap[qIdx] || [];
             return (
-              <div key={key} className="rounded-xl border border-slate-800/90 bg-[#090d16] p-3.5 space-y-2.5">
-                <p className="text-sm font-medium text-slate-100 leading-snug">{q.question}</p>
-                <div className="space-y-1.5">
-                  {q.options.map((opt) => {
-                    const label = optionLabel(opt);
-                    const desc = optionDesc(opt);
-                    const checked = cur.includes(label);
+              <div key={qIdx} className="bg-[#131314] border border-slate-800 rounded-xl p-4 space-y-3">
+                <div className="flex items-start justify-between gap-2">
+                  <p className="text-sm font-semibold text-slate-100 leading-snug">
+                    {qIdx + 1}. {q.question}
+                  </p>
+                  {q.is_multi_select && (
+                    <span className="text-[10px] px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/25 flex-shrink-0">
+                      Multi-select
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {q.options.map((opt, oIdx) => {
+                    const isActive = selected.includes(opt);
                     return (
                       <button
-                        key={label}
+                        key={oIdx}
                         type="button"
-                        onClick={() => { toggleOption(key, label, multi); }}
-                        className={`w-full text-left rounded-lg border px-3 py-2 text-xs transition-colors ${
-                          checked
-                            ? 'border-indigo-500/70 bg-indigo-500/15 text-slate-100'
-                            : 'border-slate-800 bg-[#0d1320] text-slate-300 hover:border-slate-700'
-                        }`}
+                        onClick={() => { toggleOption(qIdx, opt, q.is_multi_select); }}
+                        className={cn(
+                          "text-left px-3 py-2.5 rounded-xl border text-xs font-medium transition-all flex items-center justify-between gap-2 cursor-pointer",
+                          isActive
+                            ? "bg-indigo-600/20 border-indigo-500 text-indigo-200 shadow-sm"
+                            : "bg-[#1c1d22] border-slate-800 text-slate-300 hover:border-slate-600 hover:text-white"
+                        )}
                       >
-                        <div className="font-medium">{label}</div>
-                        {desc && <div className="text-[11px] text-slate-400 mt-0.5">{desc}</div>}
+                        <span className="leading-snug">{opt}</span>
+                        <span
+                          className={cn(
+                            "w-4 h-4 flex items-center justify-center border flex-shrink-0",
+                            q.is_multi_select ? "rounded" : "rounded-full",
+                            isActive
+                              ? "bg-indigo-500 border-indigo-400 text-white"
+                              : "border-slate-600 bg-transparent"
+                          )}
+                        >
+                          {isActive && <Check className="w-2.5 h-2.5 stroke-[3]" />}
+                        </span>
                       </button>
                     );
                   })}
                 </div>
+
+                <input
+                  type="text"
+                  value={customMap[qIdx] || ''}
+                  onChange={(e) => { setCustomMap((prev) => ({ ...prev, [qIdx]: e.target.value })); }}
+                  placeholder="অন্য কোনো পছন্দ থাকলে লিখুন (ঐচ্ছিক)..."
+                  className="w-full bg-[#1c1d22] border border-slate-800 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none"
+                />
               </div>
             );
           })}
 
-          <div>
-            <label htmlFor="ask-question-notes" className="block text-xs font-medium text-slate-400 mb-1.5">
-              Additional notes (optional)
+          <div className="space-y-1.5">
+            <label className="text-[11px] font-medium text-slate-400 block">
+              অতিরিক্ত নির্দেশনা (ঐচ্ছিক)
             </label>
             <textarea
-              id="ask-question-notes"
               rows={2}
               value={notes}
               onChange={(e) => { setNotes(e.target.value); }}
-              placeholder="Any specific colors, sections, or copy..."
-              className="w-full rounded-xl border border-slate-800 bg-[#090d16] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none resize-none"
+              placeholder="কোনো অতিরিক্ত ডিজাইন বা টেকনিক্যাল নির্দেশনা..."
+              className="w-full bg-[#131314] border border-slate-800 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none resize-none"
             />
           </div>
-        </div>
 
-        <div className="mt-5 flex items-center justify-end gap-2.5">
-          <button
-            type="button"
-            onClick={onSkip}
-            className="rounded-xl border border-slate-700 bg-slate-800/60 hover:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-300 transition-colors"
-          >
-            Skip with defaults
-          </button>
-          <button
-            type="button"
-            disabled={submitting}
-            onClick={() => { void handleConfirm(); }}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-4 py-2 text-xs font-medium text-white transition-colors"
-          >
-            <Send className="w-3.5 h-3.5" />
-            <span>{submitting ? 'Sending...' : 'Continue Build'}</span>
-          </button>
-        </div>
+          <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-800">
+            {submitError && (
+              <p className="flex-1 text-left text-[11px] text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-lg px-3 py-2 mr-auto">
+                {submitError}
+              </p>
+            )}
+            <button
+              type="button"
+              onClick={onSkip}
+              disabled={isSubmitting}
+              className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <SkipForward className="w-3.5 h-3.5" />
+              <span>Skip (Defaults)</span>
+            </button>
+            <button
+              type="submit"
+              disabled={isSubmitting}
+              className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors shadow-lg shadow-indigo-600/20 cursor-pointer disabled:opacity-50"
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>{isSubmitting ? 'Sending...' : 'Submit & Continue'}</span>
+            </button>
+          </div>
+        </form>
       </div>
-    </div>,
-    document.body,
+    </div>
   );
 };
