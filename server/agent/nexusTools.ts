@@ -16,11 +16,11 @@ import path from 'path';
 import { Octokit } from 'octokit';
 import AdmZip from 'adm-zip';
 import { pushFilesToGitHub, resolveGitHubToken, sanitizeRepoPath } from './githubPush.ts';
-import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, isPoolFullError, isWorkerPausedError, liveFindText, livePageText, getLiveSessionCookies, adoptLiveSession, livePermissionLabel, liveReaderText, liveSetViewport, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, canAccessLiveSession } from './browserWorker.ts';
+import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, getLiveSnapshot, getLiveHistory, isLiveRef, snapshotHasRef, isPoolFullError, isWorkerPausedError, liveFindText, livePageText, getLiveSessionCookies, adoptLiveSession, livePermissionLabel, liveReaderText, liveSetViewport, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, canAccessLiveSession } from './browserWorker.ts';
 import { translateLivePage, normalizeTranslateLang, TRANSLATE_TARGET_LANGS } from './liveTranslate.ts';
 import { searchWeb, formatSearchResults } from './webSearch.ts';
 import { chatOnce, codingChain } from './llmClient.ts';
-import { browserVisionChain } from './vision.ts';
+import { browserVisionChain, isVisionRefusal, isLoginPage, gemmaVisionChain } from './vision.ts';
 import { loadStore, saveStoreSoon, enforceVectorStoreCap, enforceNexusStoreCaps, newId, startNexusScheduler, onReminder, onWatchHit, type VectorEntry, type WatchEntry } from './nexusStore.ts';
 import * as googleApis from './googleApis.ts';
 import { startDeploy } from './deployService.ts';
@@ -935,21 +935,25 @@ export const nexusTools: FunctionDeclaration[] = [
   },
   {
     name: 'browser_click',
-    description: 'Click in a live browser tab (browser_goto first). Coordinates are CSS pixels in the page viewport; pass a selector instead when the element is easier to name than to point at. Needs BROWSER_WORKER_URL + BROWSER_WORKER_KEY.',
+    description: 'Click in a live browser tab (browser_goto first). Prefer ref=e12 from the latest [LIVE ELEMENTS] snapshot — it clicks the exact element instead of guessed coordinates. Otherwise pass a selector, or x + y viewport coordinates. Pass expect_url / expect_text when the click must land somewhere specific — the click is verified and retried once if it does not. Needs BROWSER_WORKER_URL + BROWSER_WORKER_KEY.',
     parameters: { type: Type.OBJECT, properties: {
       x: I('Viewport x coordinate in CSS pixels.'),
       y: I('Viewport y coordinate in CSS pixels.'),
       selector: S('Optional CSS selector to click instead of coordinates.'),
+      ref: S('Element id from the latest [LIVE ELEMENTS] snapshot (e.g. "e12") — clicks that element directly. Refs expire after the next action; use the latest snapshot.'),
+      expect_url: S('Optional URL the click should land on (substring) — verified after the click, retried once if it does not.'),
+      expect_text: S('Optional text that should appear on the page after the click — verified after the click, retried once if it is missing.'),
       button: S('Mouse button: left (default) | right | middle.'),
       tab: S('Which live tab: its number (1-4, e.g. "2") or its session id. Omit for the active tab.'),
     }, required: [] },
   },
   {
     name: 'browser_type',
-    description: 'Type text into a live browser tab (browser_goto first) — focuses the selector first when given, otherwise types into the currently focused field. Needs BROWSER_WORKER_URL + BROWSER_WORKER_KEY.',
+    description: 'Type text into a live browser tab (browser_goto first) — focuses the selector first when given, otherwise types into the currently focused field. A ref from the latest [LIVE ELEMENTS] snapshot (e.g. "e12") also focuses the field. Needs BROWSER_WORKER_URL + BROWSER_WORKER_KEY.',
     parameters: { type: Type.OBJECT, properties: {
       text: S('Text to type.'),
       selector: S('Optional CSS selector of the field to type into.'),
+      ref: S('Element id from the latest [LIVE ELEMENTS] snapshot (e.g. "e12") — types into that field.'),
       tab: S('Which live tab: its number (1-4, e.g. "2") or its session id. Omit for the active tab.'),
     }, required: ['text'] },
   },
@@ -2001,6 +2005,17 @@ async function execBrowseVision(args: ToolArgs): Promise<ToolResult> {
   if (pageText && questionWords.some((w) => pageText.toLowerCase().includes(w))) {
     return { success: true, message: `Answered from the page text (no screenshot needed):\n${cap(pageText)}` };
   }
+  // Item 3 — login pages are describe-only from page text: a sign-in
+  // screenshot is never sent to vision (Gemini refuses it "for
+  // security reasons"), and no credential is ever read, typed, or
+  // submitted. LOGIN_REQUIRED / user-solves-challenge behaviour is
+  // untouched — this only changes how the page is described.
+  if (isLoginPage(url, pageText)) {
+    if (pageText) {
+      return { success: true, message: `This is a sign-in page — described from the page text (screenshots are not sent to vision for login pages):\n${cap(pageText)}` };
+    }
+    return { success: true, message: 'This looks like a sign-in page, but no readable page text was found — I cannot describe it from a screenshot. Open it in the live browser (browser_goto) and read the live tab text, or ask the user what it says.' };
+  }
   // 2. Screenshot (last resort), capped at 120 KB.
   try {
     const shot = await getScreenshot(url);
@@ -2011,16 +2026,35 @@ async function execBrowseVision(args: ToolArgs): Promise<ToolResult> {
     // Browser vision chain (2026-12-02): 3.8-flash first, Flash-Lite
     // second, OpenRouter free Gemma 4 last — NO Hydrogen (saved for
     // planning/coding). See browserVisionChain in vision.ts.
+    // Item 3: a Gemini refusal is TEXT, not an error — a refused
+    // answer must never be returned as if it were an answer. Retry
+    // once on the Gemma-only chain, then fall back to page text.
     const visionChain = browserVisionChain();
-    const { text } = await chatOnce({
-      system: 'You are a vision assistant. Answer the question using ONLY what is visible in the screenshot. If it cannot be answered from the image, say so — never invent an answer.',
+    const visionSystem = 'You are a vision assistant. Answer the question using ONLY what is visible in the screenshot. If it cannot be answered from the image, say so — never invent an answer.';
+    const first = await chatOnce({
+      system: visionSystem,
       user: question,
       imageBase64: shot.jpegBase64,
       imageMime: 'image/jpeg',
       chain: visionChain,
       maxTokens: 2000,
     });
-    return { success: true, message: text || '(The vision model returned no answer.)' };
+    let answer = (first.text || '').trim();
+    if (isVisionRefusal(answer)) {
+      const retry = await chatOnce({
+        system: visionSystem,
+        user: question,
+        imageBase64: shot.jpegBase64,
+        imageMime: 'image/jpeg',
+        chain: gemmaVisionChain(),
+        maxTokens: 2000,
+      });
+      answer = (retry.text || '').trim();
+    }
+    if (!answer || isVisionRefusal(answer)) {
+      return { success: true, message: `Vision would not describe this page, so here is the page text instead:\n${cap(pageText || '(no readable text)')}` };
+    }
+    return { success: true, message: answer };
   } catch (err: unknown) {
     return { success: true, message: `Vision failed (${errMsg(err)}). Page text instead:\n${cap(pageText || '(no readable text)')}` };
   }
@@ -2209,27 +2243,188 @@ async function execBrowserGoto(args: ToolArgs, execCtx?: LiveExecCtx): Promise<T
   }
 }
 
+/** Browser-accuracy Item 2 — verify-after-click: the before/after
+ * state of a click, from artefacts the site side already has (tab URL
+ * + live history URL + live page text). `urlKnown` is false when the
+ * history read failed, `textRead` false when the page-text read
+ * failed — when neither read worked the outcome is inconclusive and
+ * the click is reported unverified, never failed. */
+export interface ClickPageState {
+  url: string;
+  text: string;
+  urlKnown: boolean;
+  textRead: boolean;
+}
+
+export interface ClickExpectation {
+  expectUrl?: string;
+  expectText?: string;
+}
+
+export interface ClickOutcome {
+  urlChanged: boolean;
+  textChanged: boolean;
+  changed: boolean;
+  expectedMet: boolean;
+  conclusive: boolean;
+  summary: string;
+}
+
+/** Pure comparator for a click's before/after state — unit-testable.
+ * With an expectation, `expectedMet` is the verdict (expected URL
+ * landed on / expected text now present); without one, any URL or
+ * text change counts as an effect. Exported for tests. */
+export function compareClickOutcome(before: ClickPageState, after: ClickPageState, expected: ClickExpectation = {}): ClickOutcome {
+  const urlChanged = after.urlKnown && Boolean(before.url) && Boolean(after.url) && before.url !== after.url;
+  const textChanged = before.textRead && after.textRead && before.text !== after.text;
+  const changed = urlChanged || textChanged;
+  const conclusive = after.urlKnown || after.textRead;
+  let expectedMet = changed;
+  if (expected.expectUrl) {
+    expectedMet = after.urlKnown ? after.url.includes(expected.expectUrl) : false;
+    if (expected.expectText) expectedMet = expectedMet && after.textRead && after.text.toLowerCase().includes(expected.expectText.toLowerCase());
+  } else if (expected.expectText) {
+    expectedMet = after.textRead && after.text.toLowerCase().includes(expected.expectText.toLowerCase());
+  }
+  const bits: string[] = [];
+  bits.push(urlChanged ? `URL changed (${before.url} → ${after.url})` : `URL unchanged (${after.urlKnown ? after.url : 'unknown'})`);
+  bits.push(textChanged ? 'page text changed' : 'page text unchanged');
+  if (expected.expectUrl) bits.push(`expected URL "${expected.expectUrl}" ${expectedMet ? 'reached' : 'NOT reached'}`);
+  if (expected.expectText) bits.push(`expected text "${expected.expectText}" ${expectedMet ? 'present' : 'NOT present'}`);
+  return { urlChanged, textChanged, changed, expectedMet, conclusive, summary: bits.join('; ') };
+}
+
+/** Capture the click's before/after state. Each read is fail-soft —
+ * a dead tab or a worker hiccup leaves that half unknown instead of
+ * failing the click itself. */
+async function captureClickState(sessionId: string, fallbackUrl: string): Promise<ClickPageState> {
+  let url = fallbackUrl;
+  let urlKnown = false;
+  let text = '';
+  let textRead = false;
+  try {
+    const history = await getLiveHistory(sessionId);
+    if (history.url) {
+      url = history.url;
+      urlKnown = true;
+    }
+  } catch { /* history unavailable — URL stays unknown */ }
+  try {
+    const page = await livePageText(sessionId);
+    text = page.text;
+    textRead = true;
+  } catch { /* page text unavailable */ }
+  return { url, text, urlKnown, textRead };
+}
+
 async function execBrowserClick(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const { tab, error } = resolveLiveTab(execCtx, args.tab);
   if (!tab) return { error };
   const id = tab.id;
+  const ref = toolString(args.ref, '').trim();
+  const selector = toolString(args.selector, '').trim();
+  const button = toolString(args.button, 'left');
+  const expectUrl = toolString(args.expect_url, '').trim();
+  const expectText = toolString(args.expect_text, '').trim();
+  const x = Number(args.x);
+  const y = Number(args.y);
+  const hasCoords = Number.isFinite(x) && Number.isFinite(y);
+  if (ref && !isLiveRef(ref)) return { error: 'browser_click ref must be an element id like e12 (from the latest [LIVE ELEMENTS] snapshot).' };
+  if (!ref && !selector && !hasCoords) return { error: 'browser_click needs x + y viewport coordinates (or a selector, or a ref).' };
+  const label = ref ? `ref=${ref}` : selector ? selector : `(${String(x)}, ${String(y)})`;
+  const tabNo = liveTabNumber(execCtx, tab);
   try {
-    if (args.selector) {
+    const before = await captureClickState(id, tab.url || execCtx?.liveSessionUrl || '');
+    let result: unknown;
+    let methodNote = '';
+    if (ref) {
+      // Item 1: ref click via /action. If the worker rejects it, the
+      // ref may be stale (page changed since the snapshot) — re-snapshot
+      // once: ref still there means transient, retry it; ref gone means
+      // stale, fall back to coordinates when given. A worker with no
+      // /snapshot route at all cannot support refs — say so plainly.
+      try {
+        result = await liveAction(id, 'click', { ref, button });
+      } catch (firstErr: unknown) {
+        let snap;
+        try {
+          snap = await getLiveSnapshot(id);
+        } catch {
+          return { error: `Ref click failed (${errMsg(firstErr)}) and the worker has no snapshot to re-check against — use x/y coordinates or a selector instead of ref.` };
+        }
+        if (snapshotHasRef(snap, ref)) {
+          result = await liveAction(id, 'click', { ref, button });
+        } else if (hasCoords) {
+          result = await liveInput(id, { type: 'click', x, y, button });
+          methodNote = ` (ref ${ref} was stale — fell back to coordinates)`;
+        } else {
+          throw firstErr;
+        }
+      }
+    } else if (selector) {
       // Selector clicks must go through the worker's /action endpoint
       // (page.click(selector)); liveInput drops the selector and would
       // click (0,0) instead.
-      const result = await liveAction(id, 'click', { selector: toolString(args.selector), button: toolString(args.button, 'left') });
-      const notes = await surfaceLiveResult(result, execCtx, id);
-      const suffix = notes.length > 0 ? ` ${notes.join(' ')}` : '';
-      return { success: true, message: `Clicked ${toolString(args.selector)} in live browser tab ${String(liveTabNumber(execCtx, tab))}.${suffix}`, liveSessionId: id };
+      result = await liveAction(id, 'click', { selector, button });
+    } else {
+      result = await liveInput(id, { type: 'click', x, y, button });
     }
-    const x = Number(args.x);
-    const y = Number(args.y);
-    if (!Number.isFinite(x) || !Number.isFinite(y)) return { error: 'browser_click needs x + y viewport coordinates (or a selector).' };
-    const result = await liveInput(id, { type: 'click', x, y, button: toolString(args.button, 'left') });
-    const notes = await surfaceLiveResult(result, execCtx, id);
+    // Item 2 — verify-after-click, inside this one tool call (no extra
+    // drive step against the 40-action budget; the after-state
+    // description reuses the orchestrator's existing live-view slot).
+    const after = await captureClickState(id, tab.url || execCtx?.liveSessionUrl || '');
+    if (after.urlKnown && after.url) {
+      tab.url = after.url;
+      if (execCtx?.liveSessionId === id) execCtx.liveSessionUrl = after.url;
+    }
+    const expectation: ClickExpectation = {
+      ...(expectUrl ? { expectUrl } : {}),
+      ...(expectText ? { expectText } : {}),
+    };
+    const outcome = compareClickOutcome(before, after, expectation);
+    const verifyNotes: string[] = [];
+    if (outcome.conclusive) {
+      if (outcome.expectedMet) {
+        verifyNotes.push(outcome.changed
+          ? `Clicked ${label} — page now shows the result (${outcome.summary}).`
+          : `Clicked ${label} — no page change was expected and none happened.`);
+      } else if (expectUrl || expectText) {
+        // Strict mismatch (an expectation was given and unmet): retry
+        // ONCE with an alternate method — direct navigation to the
+        // expected URL, else keyboard (Tab to the element + Enter) —
+        // then re-verify. No expectation means no retry: Tab+Enter
+        // with no target could activate the wrong element.
+        let retryNote = '';
+        try {
+          if (expectUrl) {
+            await liveAction(id, 'goto', { url: expectUrl });
+            retryNote = `retried by navigating directly to ${expectUrl}`;
+          } else {
+            await liveInput(id, { type: 'key', key: 'Tab' });
+            await liveInput(id, { type: 'key', key: 'Enter' });
+            retryNote = 'retried with keyboard (Tab + Enter)';
+          }
+          const afterRetry = await captureClickState(id, tab.url || execCtx?.liveSessionUrl || '');
+          if (afterRetry.urlKnown && afterRetry.url) {
+            tab.url = afterRetry.url;
+            if (execCtx?.liveSessionId === id) execCtx.liveSessionUrl = afterRetry.url;
+          }
+          const retryOutcome = compareClickOutcome(before, afterRetry, expectation);
+          if (retryOutcome.expectedMet) {
+            verifyNotes.push(`Clicked ${label} had no visible effect at first (${outcome.summary}) — ${retryNote} and it worked (${retryOutcome.summary}).`);
+          } else {
+            return { error: `Clicked ${label} but the expected result did not happen (${outcome.summary}) — ${retryNote}, still no result (${retryOutcome.summary}). Before URL: ${before.url || '(unknown)'}; after URL: ${afterRetry.url || '(unknown)'}.`, liveSessionId: id };
+          }
+        } catch (retryErr: unknown) {
+          return { error: `Clicked ${label} but the expected result did not happen (${outcome.summary}) — retry failed (${errMsg(retryErr)}). Before URL: ${before.url || '(unknown)'}; after URL: ${after.url || '(unknown)'}.`, liveSessionId: id };
+        }
+      } else {
+        verifyNotes.push(`Clicked ${label} — click had no visible effect (${outcome.summary}).`);
+      }
+    }
+    const notes = await surfaceLiveResult(result, execCtx, id, verifyNotes);
     const suffix = notes.length > 0 ? ` ${notes.join(' ')}` : '';
-    return { success: true, message: `Clicked (${String(x)}, ${String(y)}) in live browser tab ${String(liveTabNumber(execCtx, tab))}.${suffix}`, liveSessionId: id };
+    return { success: true, message: `Clicked ${label} in live browser tab ${String(tabNo)}.${methodNote}${suffix}`, liveSessionId: id };
   } catch (err: unknown) {
     return { error: livePausedError(err) ?? errMsg(err) };
   }
@@ -2241,7 +2436,17 @@ async function execBrowserType(args: ToolArgs, execCtx?: LiveExecCtx): Promise<T
   const id = tab.id;
   const text = toolString(args.text);
   if (!text) return { error: 'browser_type needs text.' };
+  const ref = toolString(args.ref, '').trim();
+  if (ref && !isLiveRef(ref)) return { error: 'browser_type ref must be an element id like e12 (from the latest [LIVE ELEMENTS] snapshot).' };
   try {
+    if (ref) {
+      // Item 1: ref typing via /action (page.fill(ref)); falls back to
+      // the selector / focused-field paths below when no ref is given.
+      const result = await liveAction(id, 'type', { ref, text });
+      const notes = await surfaceLiveResult(result, execCtx, id);
+      const suffix = notes.length > 0 ? ` ${notes.join(' ')}` : '';
+      return { success: true, message: `Typed ${String(text.length)} chars into ref=${ref} in live browser tab ${String(liveTabNumber(execCtx, tab))}.${suffix}`, liveSessionId: id };
+    }
     if (args.selector) {
       // Selector typing must go through /action (page.fill(selector));
       // liveInput drops the selector and would type into whatever is
@@ -2319,6 +2524,7 @@ async function surfaceLiveResult(
   result: unknown,
   execCtx: LiveExecCtx | undefined,
   openerId: string,
+  extraNotes: string[] = [],
 ): Promise<string[]> {
   const notes: string[] = [];
   const opened = liveResultField(result, 'popupsOpened');
@@ -2360,6 +2566,12 @@ async function surfaceLiveResult(
     if (kinds.length > 0) {
       notes.push(`The page is asking for ${kinds.join(', ')} — it is waiting for the user to Allow or Deny it in the Browser tab. Do NOT decide it yourself; tell the user plainly and keep working on anything that does not need it.`);
     }
+  }
+  // Browser-accuracy Item 2 — caller-supplied outcome notes (e.g. the
+  // verify-after-click verdict) ride the same surfacing path as the
+  // popup/permission notes, so the model sees them in one place.
+  for (const note of extraNotes) {
+    if (note) notes.push(note);
   }
   return notes;
 }
