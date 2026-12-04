@@ -6,6 +6,9 @@
 // TOOL_RESULT_MAX_CHARS. Data catalogs live in server/nexusData/ (extracted
 // mechanically from the Kotlin sources — see /tmp/extract-nexus-data.py).
 import { Type, type FunctionDeclaration } from '@google/genai';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
+const execFilePromise = promisify(execFile);
 import { fetchAllowlisted } from './ssrfFetch.ts';
 import fs from 'fs/promises';
 import { readFileSync, type Dirent } from 'fs';
@@ -1382,45 +1385,36 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
   let owner: string, repo: string;
   try { ({ owner, repo } = parseOwnerRepo(repoUrl)); } catch (err: unknown) { return { error: errMsg(err) }; }
   try {
-    const octokit = await githubClient(pairingId);
-    const { data: repoInfo } = await octokit.rest.repos.get({ owner, repo });
-    const branch = repoInfo.default_branch || 'main';
-    const { data: tree } = await octokit.rest.git.getTree({ owner, repo, tree_sha: branch, recursive: 'true' });
-    const entries = tree.tree.filter((e) => e.type === 'blob');
+    const token = await resolveGitHubToken(undefined, pairingId ?? null).catch(() => '');
     const destDir = path.resolve(process.cwd(), 'projects', `import_${repo}_${Date.now().toString(36)}`);
     await fs.mkdir(destDir, { recursive: true });
-        let imported = 0; let totalBytes = 0; const skipped: string[] = []; const importedFiles: string[] = [];
-    for (const entry of entries.slice(0, 200)) {
-      const p = entry.path || '';
-      if (p.startsWith('.git/') || p.includes('node_modules/')) { skipped.push(p); continue; }
-      if ((entry.size || 0) > 200 * 1024) { skipped.push(`${p} (>200 KB)`); continue; }
-      if (totalBytes > 10 * 1024 * 1024) { skipped.push(`${p} (10 MB cap)`); continue; }
-      const clean = sanitizeRepoPath(p);
-      if (!clean) { skipped.push(p); continue; }
-      try {
-        const { data } = await octokit.rest.repos.getContent({ owner, repo, path: p, ref: branch });
-        if (Array.isArray(data) || data.type !== 'file' || !data.content) { skipped.push(p); continue; }
-        const buf = Buffer.from(data.content.replace(/\n/g, ''), 'base64');
-        const abs = path.join(destDir, clean);
-        await fs.mkdir(path.dirname(abs), { recursive: true });
-        await fs.writeFile(abs, buf);
-        totalBytes += buf.length;
-        imported++;
-        importedFiles.push(clean);
-      } catch {
-        skipped.push(p);
+    
+    const cloneUrl = token
+      ? `https://x-access-token:${token}@github.com/${owner}/${repo}.git`
+      : `https://github.com/${owner}/${repo}.git`;
+
+    await execFilePromise('git', ['clone', '--depth', '1', cloneUrl, destDir], { timeout: 60000 });
+    // Remove .git so it's a working directory for the agent
+    await fs.rm(path.join(destDir, '.git'), { recursive: true, force: true }).catch(() => {});
+
+    // Count imported files
+    let importedCount = 0;
+    const walk = async (dir: string) => {
+      const entries = await fs.readdir(dir, { withFileTypes: true });
+      for (const e of entries) {
+        if (e.name === 'node_modules' || e.name === '.git') continue;
+        if (e.isDirectory()) await walk(path.join(dir, e.name));
+        else importedCount++;
       }
-    }
-    const interesting = importedFiles.filter((f) => /^(README|package\.json|index\.html|src\/index|main\.|app\.|vite\.config|tsconfig)/i.test(f)).slice(0, 10);
+    };
+    await walk(destDir);
+
     return {
       success: true,
-      message: `Imported ${owner}/${repo} (@${branch}, ${String(imported)} file(s)) into ${path.relative(process.cwd(), destDir)}/. ` +
-        (interesting.length ? `Entry points: ${interesting.join(', ')}. ` : '') +
-        (skipped.length ? `Skipped ${String(skipped.length)} file(s) (binary/large/git). ` : '') +
-        `Work on it with the file tools (read_file / write_to_file / replace_file_content).`,
+      message: `Successfully cloned and imported full repository ${owner}/${repo} (${String(importedCount)} files) into ${path.relative(process.cwd(), destDir)}/. No size or file count limits applied. Ready for work.`,
     };
   } catch (err: unknown) {
-    return { error: errStatus(err) === 404 ? `Repo ${owner}/${repo} not found (or private).` : errMsg(err) };
+    return { error: `Git clone import failed for ${owner}/${repo}: ${errMsg(err)}` };
   }
 }
 
