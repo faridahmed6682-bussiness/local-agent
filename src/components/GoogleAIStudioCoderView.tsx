@@ -929,13 +929,18 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     // overwrite B with A's content). The controller aborts the
     // in-flight request on selection change; the guard covers a
     // response that already landed.
+    // Artifacts-explorer scope (2026-12-05): the artifact panel reads
+    // through the explorer-scoped file-read, so only projects/ files
+    // are readable from it — the site's own source is unreachable even
+    // if a stale selectedArtifact pointed at it. Every real artifact
+    // path is projects/<session>/... (see sessionIndexPath / auto-select).
     const requestedArtifact = selectedArtifact;
     const requestedSessionId = currentSessionId;
     const controller = new AbortController();
     fetch('/api/tools/file-read', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ filePath: selectedArtifact }),
+      body: JSON.stringify({ filePath: selectedArtifact, explorer: true }),
       signal: controller.signal,
     })
       .then(res => res.json())
@@ -1001,10 +1006,13 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       // C-HIGH-1: pass currentSessionId so the server deploys the save
       // into this session's projects/<sessionId>/ copy (and preview), not
       // just the shared projects/index.html.
+      // Artifacts-explorer scope (2026-12-05): explorer: true confines
+      // the save to projects/ — a session file edit can never touch the
+      // site's own source.
       const res = await fetch('/api/tools/file-write', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ filePath: selectedArtifact, content: editedArtifactContent, sessionId: currentSessionId || undefined }),
+        body: JSON.stringify({ filePath: selectedArtifact, content: editedArtifactContent, sessionId: currentSessionId || undefined, explorer: true }),
       });
       const data: unknown = await res.json().catch(() => ({}));
       const body = isRecord(data) ? data : {};

@@ -103,6 +103,14 @@ const PROTECTED_WRITE_PATHS = new Set([
   'package-lock.json',
 ]);
 
+// Artifacts-explorer scope (2026-12-05): the "সব ফাইল" (All files) view
+// shows ONLY the user's own projects — never the site's own source
+// (server/, src/, package.json, .github, docs, ...). The explorer's
+// workspace root is projects/, not the server working directory, and
+// every explorer call carries `explorer: true` so the server confines
+// it to projects/ too (see server.ts isExplorerScopedRequest).
+const EXPLORER_PROJECTS_ROOT = 'projects';
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
@@ -194,7 +202,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
 
   const [dirCache, setDirCache] = useState<Record<string, DirItem[] | undefined>>({});
   const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean | undefined>>({});
-  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean | undefined>>({ '.': true });
+  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean | undefined>>({ [EXPLORER_PROJECTS_ROOT]: true });
   const [treeError, setTreeError] = useState<string | null>(null);
 
   const [openTabs, setOpenTabs] = useState<string[]>(() => [selectedArtifact]);
@@ -236,7 +244,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
     setOpenTabs([defaultTab]);
     setExplorerScope('session');
     setDirCache({});
-    setExpandedDirs(currentSessionId ? { [`projects/${currentSessionId}`]: true } : { '.': true });
+    setExpandedDirs(currentSessionId ? { [`projects/${currentSessionId}`]: true } : { [EXPLORER_PROJECTS_ROOT]: true });
     setGlobMatches(null);
     setSearchQuery('');
     setTreeError(null);
@@ -262,19 +270,19 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
   }, [selectedArtifact, explorerScope, currentSessionId]);
 
   const fetchDir = useCallback(async (dirPath: string, force = false) => {
-    const key = dirPath === '' ? '.' : normalizeRelPath(dirPath) || '.';
+    const key = dirPath === '' ? EXPLORER_PROJECTS_ROOT : normalizeRelPath(dirPath) || EXPLORER_PROJECTS_ROOT;
     if (!force && key in dirCache) return;
     setLoadingDirs((prev) => ({ ...prev, [key]: true }));
-    if (key === '.' || key === sessionDirPrefix) setTreeError(null);
+    if (key === EXPLORER_PROJECTS_ROOT || key === sessionDirPrefix) setTreeError(null);
     try {
       const res = await fetch('/api/tools/list-dir', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dirPath: key }),
+        body: JSON.stringify({ dirPath: key, explorer: true }),
       });
       const data: unknown = await res.json();
       if (!res.ok || !isRecord(data) || !Array.isArray(data.items)) {
-        if (key === '.') setTreeError('Failed to load workspace files');
+        if (key === EXPLORER_PROJECTS_ROOT) setTreeError('Failed to load project files');
         return;
       }
       const parsed: DirItem[] = [];
@@ -294,19 +302,20 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
       }
       setDirCache((prev) => ({ ...prev, [key]: sortDirItems(parsed) }));
     } catch {
-      if (key === '.') setTreeError('Failed to load workspace files');
+      if (key === EXPLORER_PROJECTS_ROOT) setTreeError('Failed to load project files');
     } finally {
       setLoadingDirs((prev) => ({ ...prev, [key]: false }));
     }
   }, [dirCache, sessionDirPrefix]);
 
-  // Load either only the active session folder (default) or workspace root when toggled
+  // Load either only the active session folder (default) or the projects/
+  // root when toggled — never the server working directory, so the site's
+  // own source can never appear in "সব ফাইল".
   useEffect(() => {
     if (explorerScope === 'workspace') {
-      void fetchDir('.');
+      void fetchDir(EXPLORER_PROJECTS_ROOT);
       if (sessionDirPrefix && sessionFiles.length > 0) {
-        setExpandedDirs((prev) => ({ ...prev, '.': true, projects: true, [sessionDirPrefix]: true }));
-        void fetchDir('projects');
+        setExpandedDirs((prev) => ({ ...prev, [EXPLORER_PROJECTS_ROOT]: true, [sessionDirPrefix]: true }));
         void fetchDir(sessionDirPrefix);
       }
       return;
@@ -317,7 +326,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
     }
   }, [explorerScope, sessionDirPrefix, sessionFiles.length, fetchDir]);
 
-  // Debounced workspace file search via /api/tools/glob
+  // Debounced file search via /api/tools/glob (projects/ only — see below)
   useEffect(() => {
     const q = searchQuery.trim();
     if (!searchOpen || !q) {
@@ -332,7 +341,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
       fetch('/api/tools/glob', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pattern: safePattern }),
+        body: JSON.stringify({ pattern: safePattern, explorer: true }),
       })
         .then((res) => res.json())
         .then((data: unknown) => {
@@ -347,7 +356,9 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                   if (explorerScope === 'session') {
                     return Boolean(sessionDirPrefix && f.startsWith(`${sessionDirPrefix}/`));
                   }
-                  return true;
+                  // "সব ফাইল" searches the user's projects only — the
+                  // site's own source is never a search hit.
+                  return f.startsWith('projects/');
                 })
             : [];
           const combined = Array.from(
@@ -386,6 +397,12 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
 
   const handleOpenFile = (filePath: string) => {
     const normalized = normalizeRelPath(filePath);
+    // Explorer scope: only the user's project files may be opened. The
+    // tree/search can only yield projects/ paths, but a stale tab or a
+    // crafted path must not open the site's own source either. Session
+    // files listed as bare relative paths (legacy) stay openable; the
+    // server's explorer guard on file-read is the second layer.
+    if (!normalized.startsWith('projects/') && !sessionFiles.includes(normalized)) return;
     setSubView('code');
     onSelectArtifact(normalized);
   };
@@ -403,7 +420,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
   };
 
   const handleRefreshAll = () => {
-    const defaultRoot = explorerScope === 'workspace' ? '.' : sessionDirPrefix;
+    const defaultRoot = explorerScope === 'workspace' ? EXPLORER_PROJECTS_ROOT : sessionDirPrefix;
     const dirsToRefresh = Object.keys(expandedDirs).filter((k) => expandedDirs[k]);
     if (defaultRoot && !dirsToRefresh.includes(defaultRoot)) dirsToRefresh.unshift(defaultRoot);
     for (const d of dirsToRefresh) {
@@ -587,8 +604,8 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
             type="button"
             onClick={handleRefreshAll}
             className="p-1.5 text-slate-400 hover:text-white hover:bg-[#26282d] rounded-lg transition-colors cursor-pointer"
-            title="Refresh workspace files"
-            aria-label="Refresh workspace files"
+            title="Refresh project files"
+            aria-label="Refresh project files"
           >
             <RefreshCw className="w-3.5 h-3.5" />
           </button>
@@ -698,7 +715,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                 </div>
               </div>
 
-              {/* Scope Toggle: Current Session (default) vs Full Workspace */}
+              {/* Scope Toggle: Current Session (default) vs All Projects */}
               <div className="px-2 py-1.5 border-b border-[#24252a] flex items-center gap-1 flex-shrink-0">
                 <button
                   type="button"
@@ -851,18 +868,18 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                           onClick={() => { setExplorerScope('workspace'); }}
                           className="w-full py-1.5 px-2 rounded-lg bg-[#23252a] hover:bg-[#2c2f36] text-[11px] text-slate-300 transition-colors cursor-pointer"
                         >
-                          সব Workspace ফাইল দেখুন
+                          সব প্রজেক্ট ফাইল দেখুন
                         </button>
                       </div>
                     )}
                   </>
                 ) : (
                   <>
-                    {/* Full Workspace File Tree (explicit user toggle only) */}
+                    {/* All Projects File Tree (explicit user toggle only) — projects/ only, never the site's own source */}
                     {treeError ? (
                       <div className="px-2 py-2 text-xs text-rose-400">{treeError}</div>
                     ) : (
-                      renderTreeNodes('.', 0)
+                      renderTreeNodes(EXPLORER_PROJECTS_ROOT, 0)
                     )}
                   </>
                 )}

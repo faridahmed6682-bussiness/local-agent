@@ -1,0 +1,265 @@
+// Artifacts-explorer scope (2026-12-05): the explorer's "সব ফাইল"
+// (All files) view used to open the server's workspace root ('.'), so it
+// listed the site's own source (server/, src/, package.json, .github,
+// docs, ...). The fix scopes the explorer to projects/ in the UI AND
+// enforces it server-side for every call the explorer makes (list-dir,
+// glob, file-read, file-write, file-edit) via an `explorer: true` body
+// flag — the agent's own file tools send no flag and keep their
+// existing scoping.
+//
+// Every check below is a NEGATIVE CONTROL: a site path must NOT be
+// listable, searchable, readable or writable through an explorer-scoped
+// call, while a projects/ path stays fully usable and the session scope
+// ("এই সেশন") is unchanged.
+//
+// Run: npx tsx server/agent/__tests__/test-artifacts-explorer-scope.ts
+// Exit 0 on pass, non-zero on failure.
+//
+// No live services needed: the scope helpers are unit-tested directly
+// and the HTTP-route guards (which live inside startServer()) are
+// asserted at the source level, the pattern test-r1-server-auth.ts and
+// test-r2-ownership.ts already use for the same routes.
+
+import assert from 'node:assert';
+import fs from 'node:fs';
+
+process.env.SERVER_AUTH_TOKEN = 'test-server-token';
+
+const { isWithinProjectsDir, isExplorerScopedRequest } = await import('../../../server.ts');
+
+const failures: string[] = [];
+let checks = 0;
+
+async function check(name: string, fn: () => void | Promise<void>): Promise<void> {
+  checks += 1;
+  try {
+    await fn();
+  } catch (err) {
+    failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+const serverText = fs.readFileSync('server.ts', 'utf-8');
+const explorerText = fs.readFileSync('src/components/ArtifactsExplorer.tsx', 'utf-8');
+const coderViewText = fs.readFileSync('src/components/GoogleAIStudioCoderView.tsx', 'utf-8');
+
+// ---- Scope helper: projects/ only ---------------------------------------
+// Canonicalized paths only — a '..' traversal is defeated upstream by
+// canonicalizePath (A20-H2) before this helper ever sees the path, so
+// 'projects/../server.ts' reaches it as 'server.ts'.
+const INSIDE_PROJECTS = [
+  'projects',
+  'projects/index.html',
+  'projects/session_1/index.html',
+  'projects/session_1/src/App.tsx',
+  'projects/a/b/c.ts',
+  // Windows-style separators normalize to '/'.
+  'projects\\session_1\\index.html',
+];
+
+for (const p of INSIDE_PROJECTS) {
+  await check(`within-projects: ${p}`, () => {
+    assert.strictEqual(isWithinProjectsDir(p), true, `${p} must count as inside projects/`);
+  });
+}
+
+const OUTSIDE_PROJECTS = [
+  '',
+  '.',
+  'server.ts',
+  'server/agent/geminiService.ts',
+  'src/App.tsx',
+  'src/components/ArtifactsExplorer.tsx',
+  'package.json',
+  'package-lock.json',
+  'vite.config.ts',
+  'tsconfig.json',
+  'docs/README.md',
+  '.github/workflows/ci.yml',
+  'data/session-owners.json',
+  // Prefix trap: a sibling directory merely starting with 'projects'
+  // is NOT projects/.
+  'projectsx/index.html',
+  'projects-backup/index.html',
+];
+
+for (const p of OUTSIDE_PROJECTS) {
+  await check(`outside-projects: ${p || '(empty)'}`, () => {
+    assert.strictEqual(isWithinProjectsDir(p), false, `${p || '(empty)'} must NOT count as inside projects/`);
+  });
+}
+
+// ---- Explorer flag detection ---------------------------------------------
+await check('flag: { explorer: true } is explorer-scoped', () => {
+  assert.strictEqual(isExplorerScopedRequest({ explorer: true }), true);
+});
+for (const body of [{}, { explorer: false }, { explorer: 'true' }, { explorer: 1 }, null, undefined, 'explorer']) {
+  await check(`flag: ${JSON.stringify(body)} is NOT explorer-scoped`, () => {
+    assert.strictEqual(isExplorerScopedRequest(body), false, 'only a boolean true explorer flag scopes a call');
+  });
+}
+
+// ---- Server: every explorer-used route enforces the scope ---------------
+// Each route section must contain the guard, placed AFTER the
+// canonicalizePath call (so a symlink / '..' is judged as its target).
+function routeSection(startMarker: string, endMarker: string): string {
+  const start = serverText.indexOf(startMarker);
+  assert.ok(start !== -1, `missing route ${startMarker}`);
+  const end = endMarker ? serverText.indexOf(endMarker, start) : serverText.length;
+  assert.ok(end !== -1, `missing route end ${endMarker}`);
+  return serverText.slice(start, end);
+}
+
+const GUARD = "isExplorerScopedRequest(body) && !isWithinProjectsDir(relativePath)";
+const GUARD_ERROR = "'Explorer files are limited to projects/'";
+
+for (const [name, start, end] of [
+  ['file-read', "app.post('/api/tools/file-read'", "app.post('/api/tools/file-write'"],
+  ['file-write', "app.post('/api/tools/file-write'", "app.post('/api/tools/file-edit'"],
+  ['file-edit', "app.post('/api/tools/file-edit'", "app.post('/api/tools/glob'"],
+] as const) {
+  await check(`server: ${name} route refuses non-projects/ explorer calls`, () => {
+    const section = routeSection(start, end);
+    assert.ok(section.includes(GUARD), `${name} must apply the explorer scope guard`);
+    assert.ok(section.includes(GUARD_ERROR), `${name} must refuse with the projects/-only error`);
+    assert.ok(
+      section.indexOf('canonicalizePath(') !== -1 &&
+      section.indexOf('canonicalizePath(') < section.indexOf('isExplorerScopedRequest('),
+      `${name} must canonicalize the path BEFORE the explorer guard (A20-H2: symlinks / '..' judged as their target)`,
+    );
+  });
+}
+
+await check('server: list-dir route refuses non-projects/ explorer calls', () => {
+  const section = routeSection("app.post('/api/tools/list-dir'", "app.post('/api/tools/move-file'");
+  assert.ok(
+    section.includes("isExplorerScopedRequest(body) && !isWithinProjectsDir(relSlash)"),
+    'list-dir must apply the explorer scope guard to the canonicalized directory',
+  );
+  assert.ok(section.includes(GUARD_ERROR), 'list-dir must refuse with the projects/-only error');
+  assert.ok(
+    section.indexOf('canonicalizePath(') < section.indexOf('isExplorerScopedRequest('),
+    'list-dir must canonicalize the directory BEFORE the explorer guard',
+  );
+});
+
+await check('server: glob searches inside projects/ for explorer calls', () => {
+  const section = routeSection("app.post('/api/tools/glob'", "app.post('/api/tools/grep'");
+  assert.ok(
+    section.includes("const searchRoot = explorerScoped ? 'projects' : '.';"),
+    'glob must run find inside projects/ (not the workspace root) for explorer calls',
+  );
+  assert.ok(
+    section.includes('(!explorerScoped || isWithinProjectsDir(f))'),
+    'glob must filter every hit to projects/ for explorer calls',
+  );
+  assert.ok(
+    section.includes('isExplorerScopedRequest(body)'),
+    'glob must detect the explorer flag',
+  );
+});
+
+await check('server: non-explorer calls keep the old behaviour', () => {
+  // The guards are all conditioned on the flag — a call without it
+  // (agent tools, templates, ToolsModal) never hits the projects/-
+  // only refusal. The glob search root proves the same split.
+  assert.ok(serverText.includes("const searchRoot = explorerScoped ? 'projects' : '.';"));
+  assert.ok(!serverText.includes("isExplorerScopedRequest(bodyRecord(req))"), 'guards read the already-parsed body, not a fresh parse');
+});
+
+// ---- Client: explorer UI never asks for the workspace root ---------------
+await check('client: workspace root is projects/, not the server root', () => {
+  assert.ok(
+    explorerText.includes("const EXPLORER_PROJECTS_ROOT = 'projects';"),
+    'explorer must define its workspace root as projects/',
+  );
+  assert.ok(!explorerText.includes("fetchDir('.')"), 'workspace scope must not fetch dir "."');
+  assert.ok(!explorerText.includes("renderTreeNodes('.', 0)"), 'workspace tree must not render from "."');
+  assert.ok(!explorerText.includes("{ '.': true }"), 'no expanded-dir state may root at "."');
+  assert.ok(
+    explorerText.includes('void fetchDir(EXPLORER_PROJECTS_ROOT);'),
+    'workspace scope must fetch the projects/ root',
+  );
+  assert.ok(
+    explorerText.includes('renderTreeNodes(EXPLORER_PROJECTS_ROOT, 0)'),
+    'workspace tree must render from the projects/ root',
+  );
+});
+
+await check('client: explorer list-dir + glob calls carry the explorer flag', () => {
+  assert.ok(
+    explorerText.includes('body: JSON.stringify({ dirPath: key, explorer: true })'),
+    'list-dir calls from the explorer must send explorer: true',
+  );
+  assert.ok(
+    explorerText.includes('body: JSON.stringify({ pattern: safePattern, explorer: true })'),
+    'glob calls from the explorer must send explorer: true',
+  );
+});
+
+await check('client: workspace search shows projects/ hits only', () => {
+  assert.ok(
+    explorerText.includes("return f.startsWith('projects/');"),
+    'workspace-scope search must filter hits to projects/',
+  );
+});
+
+await check('client: opening a file outside projects/ is refused', () => {
+  assert.ok(
+    explorerText.includes("if (!normalized.startsWith('projects/') && !sessionFiles.includes(normalized)) return;"),
+    'handleOpenFile must refuse paths outside projects/ (except legacy session-listed bare paths)',
+  );
+});
+
+// ---- Session scope ("এই সেশন") unchanged ---------------------------------
+await check('client: session scope still roots at the session folder', () => {
+  assert.ok(
+    explorerText.includes('const sessionDirPrefix = currentSessionId ? `projects/${currentSessionId}` : null;'),
+    'session scope must still root at projects/<sessionId>',
+  );
+  assert.ok(
+    explorerText.includes("useState<'session' | 'workspace'>('session')"),
+    'session scope must stay the default',
+  );
+  assert.ok(
+    explorerText.includes('void fetchDir(sessionDirPrefix);'),
+    'session scope must still fetch the session folder',
+  );
+  assert.ok(
+    explorerText.includes("currentSessionId ? `projects/${currentSessionId}/index.html` : 'projects/index.html'"),
+    'default tab must still be the session index.html under projects/',
+  );
+});
+
+// ---- Coder view: artifact read/write go through the explorer scope -------
+await check('client: artifact file-read carries the explorer flag', () => {
+  assert.ok(
+    coderViewText.includes('body: JSON.stringify({ filePath: selectedArtifact, explorer: true })'),
+    'artifact panel file-read must send explorer: true',
+  );
+});
+
+await check('client: artifact file-write carries the explorer flag', () => {
+  assert.ok(
+    coderViewText.includes('sessionId: currentSessionId || undefined, explorer: true })'),
+    'artifact panel file-write (Step 12 edit/save) must send explorer: true',
+  );
+});
+
+await check('client: artifact paths stay projects/-rooted', () => {
+  assert.ok(
+    coderViewText.includes("currentSessionId ? `projects/${currentSessionId}/index.html` : 'projects/index.html'"),
+    'selectedArtifact must still default to projects/<session>/index.html',
+  );
+  assert.ok(
+    coderViewText.includes('const target = entryRel\n        ? `projects/${currentSessionId}/${entryRel}`'),
+    'auto-select must still target a projects/<session>/ entry file',
+  );
+});
+
+if (failures.length > 0) {
+  console.error(`artifacts-explorer-scope: ${String(failures.length)}/${String(checks)} checks failed:`);
+  for (const f of failures) console.error(`  - ${f}`);
+  process.exit(1);
+}
+console.log(`artifacts-explorer-scope: all ${String(checks)} checks passed`);

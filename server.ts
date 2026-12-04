@@ -214,6 +214,25 @@ export function isForbiddenToolWritePath(relativePath: string): boolean {
   return false;
 }
 
+/** Artifacts-explorer scope (2026-12-05): the explorer's "সব ফাইল"
+ * (All files) view must show ONLY the user's own projects — never the
+ * site's own source (server/, src/, package.json, .github, docs, ...),
+ * which the old workspace-root listing exposed. Explorer calls carry
+ * `explorer: true` in the JSON body; those calls are confined to
+ * projects/ (the directory itself, or anything under it). The agent's
+ * own file tools do NOT send the flag and keep their existing scoping,
+ * so agent behaviour is untouched. A `..` traversal out of projects/
+ * canonicalizes outside it and is refused, exactly like any other
+ * out-of-scope path. Exported for tests. */
+export function isWithinProjectsDir(relativePath: string): boolean {
+  const rel = (relativePath || '').replace(/\\/g, '/');
+  return rel === 'projects' || rel.startsWith('projects/');
+}
+
+export function isExplorerScopedRequest(body: unknown): boolean {
+  return isRecord(body) && body.explorer === true;
+}
+
 /** R1 C-1/C-2 (2026-12-02): ownership-aware readability for the file
  * tools (file-read, grep, glob). True when `ownerKey` may read `rel`:
  * - data/chats/<session>.json and .memory.json: only the session's
@@ -2772,7 +2791,8 @@ async function startServer() {
   const TOOL_FILE_READ_MAX_BYTES = 1 * 1024 * 1024; // 1 MB
   app.post('/api/tools/file-read', toAsyncHandler(async (req, res) => {
     try {
-      const filePath = strVal(bodyRecord(req).filePath);
+      const body = bodyRecord(req);
+      const filePath = strVal(body.filePath);
       if (!filePath) return res.status(400).json({ error: 'filePath is required' });
 
       // A20-H2: canonicalize before ANY check — a symlink
@@ -2787,6 +2807,13 @@ async function startServer() {
       // the server token itself (data/.server-auth-token). Never serve
       // secret/key files through this tool.
       const relativePath = path.relative(process.cwd(), absolutePath);
+      // Artifacts-explorer scope (2026-12-05): explorer calls are
+      // confined to projects/ — the site's own source is unreachable
+      // from the explorer even if a stale tab or crafted path asks for
+      // it. Non-explorer callers keep the existing rules.
+      if (isExplorerScopedRequest(body) && !isWithinProjectsDir(relativePath)) {
+        return res.status(403).json({ error: 'Explorer files are limited to projects/' });
+      }
       if (isForbiddenToolFile(relativePath)) {
         return res.status(403).json({ error: 'Access denied' });
       }
@@ -2841,6 +2868,12 @@ async function startServer() {
       // chats, memory — the server writes those itself, never through
       // this route).
       const relativePath = path.relative(process.cwd(), absolutePath);
+      // Artifacts-explorer scope (2026-12-05): explorer edits are
+      // confined to projects/ — the site's own source is uneditable
+      // from the explorer. Non-explorer callers keep the existing rules.
+      if (isExplorerScopedRequest(body) && !isWithinProjectsDir(relativePath)) {
+        return res.status(403).json({ error: 'Explorer files are limited to projects/' });
+      }
       if (relativePath === 'data' || relativePath.startsWith('data/') || isForbiddenToolWritePath(relativePath)) {
         return res.status(403).json({ error: 'Access denied' });
       }
@@ -2919,6 +2952,11 @@ async function startServer() {
       // S18 wave: same secret/protected deny-list as file-read, and the
       // whole data/ directory is off-limits (see file-write).
       const relativePath = path.relative(process.cwd(), absolutePath);
+      // Artifacts-explorer scope (2026-12-05): confined to projects/,
+      // same as file-write (see above).
+      if (isExplorerScopedRequest(body) && !isWithinProjectsDir(relativePath)) {
+        return res.status(403).json({ error: 'Explorer files are limited to projects/' });
+      }
       if (relativePath === 'data' || relativePath.startsWith('data/') || isForbiddenToolWritePath(relativePath)) {
         return res.status(403).json({ error: 'Access denied' });
       }
@@ -2955,14 +2993,21 @@ async function startServer() {
   // inert. A pattern starting with '-' is still just -name's argument.
   app.post('/api/tools/glob', toAsyncHandler(async (req, res) => {
     try {
-      const pattern = bodyRecord(req).pattern;
+      const body = bodyRecord(req);
+      const pattern = body.pattern;
       if (!pattern || typeof pattern !== 'string') return res.status(400).json({ error: 'pattern is required' });
-      const { stdout } = await execFilePromise('find', ['.', '-name', pattern, '-not', '-path', '*/node_modules/*', '-not', '-path', '*/.git/*', '-not', '-path', './data/*'], { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024, timeout: 30_000 });
+      // Artifacts-explorer scope (2026-12-05): an explorer search runs
+      // inside projects/ only, so the site's own filenames are never
+      // even enumerated for it. Non-explorer callers search the whole
+      // workspace as before.
+      const explorerScoped = isExplorerScopedRequest(body);
+      const searchRoot = explorerScoped ? 'projects' : '.';
+      const { stdout } = await execFilePromise('find', [searchRoot, '-name', pattern, '-not', '-path', '*/node_modules/*', '-not', '-path', '*/.git/*', '-not', '-path', './data/*'], { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024, timeout: 30_000 });
       // R1 C-2: never enumerate secret/token filenames or another
       // pairing's data — filter every hit through the same ownership +
       // deny-list rules as file-read.
       const owner = ownerKeyForPairing(resolvePairingId(req));
-      const files = stdout.split('\n').filter(f => f.trim() !== '').map(f => f.replace('./', '')).filter((f) => isToolPathReadableByOwner(f, owner) && !isForbiddenToolFile(f));
+      const files = stdout.split('\n').filter(f => f.trim() !== '').map(f => f.replace('./', '')).filter((f) => isToolPathReadableByOwner(f, owner) && !isForbiddenToolFile(f) && (!explorerScoped || isWithinProjectsDir(f)));
       res.json({ files });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });
@@ -4142,7 +4187,8 @@ service cloud.firestore {
   // List Directory
   app.post('/api/tools/list-dir', toAsyncHandler(async (req, res) => {
     try {
-      const dirPath = strVal(bodyRecord(req).dirPath, '.') || '.';
+      const body = bodyRecord(req);
+      const dirPath = strVal(body.dirPath, '.') || '.';
       // A20-H2: canonicalize before ANY check (see file-read) — a
       // symlinked dir must be judged as its target (data/ is refused).
       const targetDir = canonicalizePath(path.resolve(process.cwd(), dirPath));
@@ -4160,6 +4206,13 @@ service cloud.firestore {
       // listing projects/ itself only names the caller's own sessions.
       const listOwner = ownerKeyForPairing(resolvePairingId(req));
       const relSlash = relDir.replace(/\\/g, '/');
+      // Artifacts-explorer scope (2026-12-05): explorer listings are
+      // confined to projects/ — the workspace root ('.' / '') and every
+      // site directory are refused, so "সব ফাইল" can never list the
+      // site's own source. Non-explorer callers keep the existing rules.
+      if (isExplorerScopedRequest(body) && !isWithinProjectsDir(relSlash)) {
+        return res.status(403).json({ error: 'Explorer files are limited to projects/' });
+      }
       if (relSlash.startsWith('projects/')) {
         const sessionId = relSlash.split('/')[1];
         if (sessionId && !ownerMatches(getSessionOwner(sessionId) ?? 'legacy', listOwner)) {
