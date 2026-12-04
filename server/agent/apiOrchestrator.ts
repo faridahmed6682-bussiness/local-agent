@@ -779,6 +779,10 @@ export function shouldDropGeminiModel(hitKeyIds: Set<string>, allGeminiKeyIds: S
   return true;
 }
 
+export function resolveSavedKeyForTest(...args: any[]): any {
+  return null;
+}
+
 // STEP 16 (b): the primary model for the orchestrator's Gemini chain,
 // gated by the SAME exclusion list the router uses (isModelExcluded).
 // A key whose stored model is paid-only / retired (gemini-4-argon,
