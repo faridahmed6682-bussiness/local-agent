@@ -73,6 +73,19 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
   };
 
   const [showDetails, setShowDetails] = useState(false);
+  const [expandedStepIds, setExpandedStepIds] = useState<Set<string>>(new Set());
+
+  const toggleStep = (stepKey: string) => {
+    setExpandedStepIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(stepKey)) {
+        next.delete(stepKey);
+      } else {
+        next.add(stepKey);
+      }
+      return next;
+    });
+  };
 
   return (
     <div className="w-full rounded-2xl bg-slate-900/90 border border-slate-800 shadow-xl overflow-hidden text-xs transition-all">
@@ -161,13 +174,22 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
           {steps.length > 0 ? (
             <div className="space-y-1.5 font-mono text-[11px] pt-1 border-t border-slate-800/60">
               {steps.map((step, idx) => {
-                const expandedForStep = showDetails || step.status === 'running';
-                const hasMeta = showDetails && Boolean(step.filePath || step.timestamp || step.kind);
+                const stepKey = step.id || `step-${String(idx)}`;
+                const isManuallyExpanded = expandedStepIds.has(stepKey);
+                const isExpanded = showDetails || step.status === 'running' || isManuallyExpanded;
+                const hasDetailsContent = Boolean(step.details || step.output || step.filePath);
+
                 return (
                   <div
-                    key={step.id || idx}
+                    key={stepKey}
+                    onClick={() => {
+                      if (hasDetailsContent && !showDetails) {
+                        toggleStep(stepKey);
+                      }
+                    }}
                     className={cn(
-                      "flex items-start gap-2.5 py-1.5 px-2 rounded-lg transition-colors",
+                      "flex flex-col py-1.5 px-2 rounded-lg transition-all",
+                      hasDetailsContent && !showDetails && "cursor-pointer",
                       step.status === 'running'
                         ? "bg-sky-500/10 border border-sky-500/20"
                         : step.status === 'error' || step.isError
@@ -175,69 +197,128 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
                           : "hover:bg-slate-800/40"
                     )}
                   >
-                    <div className="mt-0.5 flex-shrink-0">
-                      {getStepIcon(step)}
-                    </div>
-                    <div className="flex-1 min-w-0 overflow-hidden">
-                      <div className="flex items-center gap-2">
-                        <span className={cn(
-                          "font-medium truncate",
-                          step.status === 'running' ? "text-sky-200" : step.isError ? "text-rose-200" : "text-slate-200"
-                        )}>
-                          {step.label}
-                        </span>
-                        {step.toolName && (
-                          <span className="px-1.5 py-0.2 rounded bg-slate-800/90 text-[9px] text-slate-400 border border-slate-700/60 flex-shrink-0">
-                            {step.toolName}
+                    <div className="flex items-start gap-2.5 w-full">
+                      <div className="mt-0.5 flex-shrink-0">
+                        {getStepIcon(step)}
+                      </div>
+                      <div className="flex-1 min-w-0 overflow-hidden">
+                        <div className="flex items-center gap-2">
+                          <span className={cn(
+                            "font-medium truncate",
+                            step.status === 'running' ? "text-sky-200" : step.isError ? "text-rose-200" : "text-slate-200"
+                          )}>
+                            {step.label}
+                          </span>
+                          {step.toolName && (
+                            <span className="px-1.5 py-0.2 rounded bg-slate-800/90 text-[9px] text-slate-400 border border-slate-700/60 flex-shrink-0">
+                              {step.toolName}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 flex-shrink-0">
+                        {step.durationSec !== undefined && (
+                          <span className="text-[10px] text-slate-500">
+                            {step.durationSec}s
+                          </span>
+                        )}
+                        {step.status === 'done' && !step.isError && (
+                          <span className="w-3.5 h-3.5 rounded-full bg-emerald-500/15 text-emerald-400 flex items-center justify-center">
+                            <Check className="w-2.5 h-2.5" />
+                          </span>
+                        )}
+                        {hasDetailsContent && !showDetails && (
+                          <span className="text-slate-500">
+                            {isManuallyExpanded ? (
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            )}
                           </span>
                         )}
                       </div>
+                    </div>
 
-                      {hasMeta && (
-                        <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-slate-500">
-                          {step.kind && <span>kind: {step.kind}</span>}
-                          {step.filePath && <span className="text-emerald-400/80 break-all">target: {step.filePath}</span>}
-                          {typeof step.timestamp === 'number' && (
-                            <span>{new Date(step.timestamp).toLocaleTimeString()}</span>
-                          )}
-                        </div>
-                      )}
-
-                      {expandedForStep && step.details && (
-                        <div className="text-[10px] text-slate-300 mt-1 p-2 rounded bg-slate-950 border border-slate-800 whitespace-pre-wrap break-words font-mono max-h-40 overflow-y-auto">
-                          {showDetails && (
-                            <div className="text-[9px] uppercase tracking-wider text-slate-500 mb-0.5">Input / Context</div>
-                          )}
-                          {step.details}
-                        </div>
-                      )}
-
-                      {showDetails && step.output && (
-                        <div className={cn(
-                          "text-[10px] mt-1 p-2 rounded border whitespace-pre-wrap break-words font-mono max-h-56 overflow-y-auto",
-                          step.status === 'error' || step.isError
-                            ? "bg-rose-950/40 border-rose-500/30 text-rose-200"
-                            : "bg-slate-950/90 border-indigo-500/25 text-slate-200"
-                        )}>
-                          <div className="text-[9px] uppercase tracking-wider text-indigo-300/80 mb-0.5">
-                            Execution Output / Trace
+                    {/* Step Details Body */}
+                    {isExpanded && hasDetailsContent && (
+                      <div className="mt-1.5 pl-6 space-y-1.5 w-full">
+                        {(step.filePath || step.kind || typeof step.timestamp === 'number') && (
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-slate-500">
+                            {step.kind && <span>type: {step.kind}</span>}
+                            {step.filePath && (
+                              <span className="text-emerald-400/90 break-all font-mono">
+                                target: {step.filePath}
+                              </span>
+                            )}
+                            {typeof step.timestamp === 'number' && (
+                              <span>{new Date(step.timestamp).toLocaleTimeString()}</span>
+                            )}
                           </div>
-                          {step.output}
-                        </div>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-1.5 flex-shrink-0">
-                      {step.durationSec !== undefined && (
-                        <span className="text-[10px] text-slate-500">
-                          {step.durationSec}s
-                        </span>
-                      )}
-                      {step.status === 'done' && !step.isError && (
-                        <span className="w-3.5 h-3.5 rounded-full bg-emerald-500/15 text-emerald-400 flex items-center justify-center">
-                          <Check className="w-2.5 h-2.5" />
-                        </span>
-                      )}
-                    </div>
+                        )}
+
+                        {step.details && (
+                          <div className={cn(
+                            "text-[10px] p-2 rounded-lg border whitespace-pre-wrap break-words font-mono max-h-48 overflow-y-auto",
+                            step.kind === 'thought'
+                              ? "bg-amber-950/20 border-amber-500/30 text-amber-200"
+                              : "bg-slate-950 border border-slate-800/90 text-slate-300"
+                          )}>
+                            <div className={cn(
+                              "text-[9px] uppercase tracking-wider font-semibold mb-1",
+                              step.kind === 'thought' ? "text-amber-400" : "text-slate-500"
+                            )}>
+                              {step.kind === 'thought'
+                                ? 'Thinking Process & Plan'
+                                : step.kind === 'read'
+                                  ? 'File / Search Target'
+                                  : step.kind === 'edit'
+                                    ? 'Target File & Change Spec'
+                                    : 'Input / Parameters'}
+                            </div>
+                            {step.details}
+                          </div>
+                        )}
+
+                        {step.output && (
+                          <div className={cn(
+                            "text-[10px] p-2 rounded-lg border whitespace-pre-wrap break-words font-mono max-h-60 overflow-y-auto",
+                            step.status === 'error' || step.isError
+                              ? "bg-rose-950/40 border-rose-500/30 text-rose-200"
+                              : step.kind === 'thought'
+                                ? "bg-amber-950/25 border-amber-500/30 text-amber-100"
+                                : step.kind === 'agent'
+                                  ? "bg-violet-950/25 border-violet-500/30 text-violet-200"
+                                  : step.kind === 'read'
+                                    ? "bg-slate-950/90 border-emerald-500/25 text-emerald-100"
+                                    : "bg-slate-950/90 border-indigo-500/25 text-slate-200"
+                          )}>
+                            <div className={cn(
+                              "text-[9px] uppercase tracking-wider font-semibold mb-1",
+                              step.status === 'error' || step.isError
+                                ? "text-rose-400"
+                                : step.kind === 'thought'
+                                  ? "text-amber-300"
+                                  : step.kind === 'agent'
+                                    ? "text-violet-300"
+                                    : step.kind === 'read'
+                                      ? "text-emerald-400"
+                                      : "text-indigo-300"
+                            )}>
+                              {step.status === 'error' || step.isError
+                                ? 'Error Diagnostics'
+                                : step.kind === 'thought'
+                                  ? 'Reasoning Details & Instructions'
+                                  : step.kind === 'agent'
+                                    ? 'Multi-Agent Specification & Work Split'
+                                    : step.kind === 'read'
+                                      ? 'File Content & Matches'
+                                      : 'Execution Result / Trace'}
+                            </div>
+                            {step.output}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               })}

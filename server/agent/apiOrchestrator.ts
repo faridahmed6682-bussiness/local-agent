@@ -1833,18 +1833,40 @@ function formatStepInputSummary(toolName: string, args: Record<string, unknown>,
       const lines = code.split('\n').length;
       safeParts.push(`${String(lines)} lines · ${String(code.length)} chars`);
     }
+    const desc = strField(args, 'Description');
+    if (desc) safeParts.push(`purpose: ${desc}`);
   } else if (toolName === 'replace_file_content' || toolName === 'fileEdit') {
     const startLine = numField(args, 'StartLine');
     const endLine = numField(args, 'EndLine');
     if (startLine !== undefined && endLine !== undefined) {
       safeParts.push(`lines ${String(startLine)}–${String(endLine)}`);
     }
+    const instruction = strField(args, 'Instruction') || strField(args, 'Description');
+    if (instruction) safeParts.push(`instruction: ${instruction}`);
   } else if (toolName === 'multi_replace_file_content' && Array.isArray(args.ReplacementChunks)) {
     safeParts.push(`${String(args.ReplacementChunks.length)} edit chunks`);
+    const instruction = strField(args, 'Instruction') || strField(args, 'Description');
+    if (instruction) safeParts.push(`instruction: ${instruction}`);
   } else if ((toolName === 'view_file' || toolName === 'fileRead') && (numField(args, 'StartLine') !== undefined || numField(args, 'EndLine') !== undefined)) {
     const s = numField(args, 'StartLine') ?? 1;
     const e = numField(args, 'EndLine');
     safeParts.push(e !== undefined ? `lines ${String(s)}–${String(e)}` : `from line ${String(s)}`);
+  } else if (toolName === 'read_multiple_files') {
+    const paths = strArrField(args, 'FilePaths');
+    if (paths && paths.length) safeParts.push(`${String(paths.length)} files: ${paths.slice(0, 5).join(', ')}${paths.length > 5 ? '…' : ''}`);
+  } else if (toolName === 'grep_search' || toolName === 'ast_grep_search') {
+    const pat = strField(args, 'Pattern') || strField(args, 'pattern');
+    const p = strField(args, 'SearchPath') || strField(args, 'path');
+    if (pat && !baseDetail.includes(pat)) safeParts.push(`pattern: "${pat}"`);
+    if (p && !baseDetail.includes(p)) safeParts.push(`in: ${p}`);
+  } else if (toolName === 'find_by_name') {
+    const pat = strField(args, 'Pattern') || strField(args, 'pattern');
+    const dir = strField(args, 'SearchDirectory') || strField(args, 'directory') || strField(args, 'dir');
+    if (pat && !baseDetail.includes(pat)) safeParts.push(`pattern: "${pat}"`);
+    if (dir && !baseDetail.includes(dir)) safeParts.push(`in: ${dir}`);
+  } else if (toolName === 'list_dir' || toolName === 'listDir') {
+    const dir = strField(args, 'DirectoryPath') || strField(args, 'dirPath') || strField(args, 'dir');
+    if (dir && !baseDetail.includes(dir)) safeParts.push(`dir: ${dir}`);
   } else if (toolName === 'run_command' && strField(args, 'Cwd')) {
     safeParts.push(`cwd: ${strField(args, 'Cwd')}`);
   } else if (toolName === 'omo_coordinate' && Array.isArray(args.subAgents)) {
@@ -1903,7 +1925,39 @@ function formatStepResultOutput(toolName: string, toolResult: Record<string, unk
   } else if (toolName === 'view_file' || toolName === 'fileRead') {
     const content = strField(toolResult, 'content');
     if (content) {
-      lines.push(`Read ${String(content.split('\n').length)} lines (${String(content.length)} chars)`);
+      const lineCount = content.split('\n').length;
+      lines.push(`Read ${String(lineCount)} lines (${String(content.length)} chars)`);
+    }
+  } else if (toolName === 'write_to_file' || toolName === 'fileWrite') {
+    const p = strField(toolResult, 'filePath') || strField(toolResult, 'path') || strField(toolResult, 'TargetFile');
+    lines.push(`File written successfully${p ? `: ${p}` : ''}`);
+  } else if (toolName === 'replace_file_content' || toolName === 'multi_replace_file_content' || toolName === 'fileEdit') {
+    const p = strField(toolResult, 'filePath') || strField(toolResult, 'path');
+    lines.push(`File updated successfully${p ? `: ${p}` : ''}`);
+  } else if (toolName === 'find_by_name') {
+    const count = numField(toolResult, 'count') ?? (Array.isArray(toolResult.files) ? toolResult.files.length : 0);
+    lines.push(`Found ${String(count)} matching files:`);
+    if (Array.isArray(toolResult.files) && toolResult.files.length > 0) {
+      lines.push(toolResult.files.slice(0, 15).join('\n'));
+      if (toolResult.files.length > 15) lines.push(`... +${String(toolResult.files.length - 15)} more`);
+    }
+  } else if (toolName === 'grep_search' || toolName === 'ast_grep_search') {
+    const count = numField(toolResult, 'count') ?? (Array.isArray(toolResult.matches) ? toolResult.matches.length : 0);
+    lines.push(`Found ${String(count)} matches:`);
+    if (Array.isArray(toolResult.matches) && toolResult.matches.length > 0) {
+      lines.push(toolResult.matches.slice(0, 10).join('\n'));
+      if (toolResult.matches.length > 10) lines.push(`... +${String(toolResult.matches.length - 10)} more`);
+    }
+  } else if (toolName === 'list_dir' || toolName === 'listDir') {
+    const items = Array.isArray(toolResult.items) ? toolResult.items : [];
+    lines.push(`Directory contents (${String(items.length)} items):`);
+    if (items.length > 0) {
+      const summary = items
+        .slice(0, 20)
+        .map((it) => (isRecord(it) ? `${strField(it, 'type') === 'directory' ? '📁' : '📄'} ${strField(it, 'name') || ''}` : String(it)))
+        .join(', ');
+      lines.push(summary);
+      if (items.length > 20) lines.push(`... +${String(items.length - 20)} more items`);
     }
   } else {
     const msg = strField(toolResult, 'message') || strField(toolResult, 'previewUrl') || strField(toolResult, 'liveView');
@@ -4909,6 +4963,7 @@ The server will execute it immediately and send back the result so you can conti
     const decoder = new TextDecoder();
     let buffer = '';
     let roundText = '';
+    let roundReasoning = '';
     // STEP 15 (b): provider-reported usage for this round, when the final
     // SSE chunk carries it (see parseSseUsageChunk). Null = estimate path.
     let streamUsage: { promptTokens: number; completionTokens: number } | null = null;
@@ -4976,6 +5031,14 @@ The server will execute it immediately and send back the result so you can conti
           const firstChoice = choicesArr && isRecord(choicesArr[0]) ? choicesArr[0] : null;
           const choiceDelta = firstChoice && isRecord(firstChoice.delta) ? firstChoice.delta : null;
           if (!choiceDelta) continue;
+
+          const reasoningChunk =
+            (typeof choiceDelta.reasoning_content === 'string' && choiceDelta.reasoning_content) ||
+            (typeof choiceDelta.reasoning === 'string' && choiceDelta.reasoning) ||
+            '';
+          if (reasoningChunk) {
+            roundReasoning += reasoningChunk;
+          }
 
           if (typeof choiceDelta.content === 'string' && choiceDelta.content.length > 0) {
             roundText += choiceDelta.content;
@@ -5059,6 +5122,23 @@ The server will execute it immediately and send back the result so you can conti
       committedText = committedText ? `${committedText}\n\n${cleanRoundText}` : cleanRoundText;
     }
     sendEvent({ type: 'text', text: committedText });
+
+    const roundHasTools = nativeCalls.length > 0 || textParsedCalls.length > 0;
+    const modelThoughtText = (roundReasoning || (roundHasTools ? cleanRoundText : '')).trim();
+    if (modelThoughtText) {
+      emitActionStep(
+        sendEvent,
+        'thought',
+        'Model thinking & plan',
+        modelThoughtText.length > 180 ? `${modelThoughtText.slice(0, 180)}…` : modelThoughtText,
+        {
+          output: roundReasoning
+            ? `### Thinking Process\n${roundReasoning}${cleanRoundText ? `\n\n### Planned Actions\n${cleanRoundText}` : ''}`
+            : cleanRoundText,
+          status: 'done',
+        }
+      );
+    }
 
     // Usage ledger: one step per model round (R1 F-02 / S13-H1). STEP 15
     // (b): use the provider-reported usage when the stream carried it
@@ -6068,6 +6148,7 @@ export async function runGeminiAgentLoop(
     };
     const currentResult = await chat.sendMessageStream({ message: nextPayload, config: roundConfig });
     let roundText = '';
+    let roundReasoning = '';
     const functionCalls: FunctionCall[] = [];
     // M5: this round's usage (last non-null usageMetadata wins within the
     // round — folded into the turn totals after the chunk loop).
@@ -6112,6 +6193,13 @@ export async function runGeminiAgentLoop(
         roundReported = true;
         roundPromptTokens = usageMeta.promptTokenCount;
         roundCompletionTokens = typeof usageMeta.candidatesTokenCount === 'number' ? usageMeta.candidatesTokenCount : 0;
+      }
+      if (chunk.candidates?.[0]?.content?.parts) {
+        for (const part of chunk.candidates[0].content.parts as Array<{ text?: string; thought?: boolean }>) {
+          if (part.thought && part.text) {
+            roundReasoning += part.text;
+          }
+        }
       }
       if (chunk.text) {
         roundText += chunk.text;
@@ -6164,6 +6252,23 @@ export async function runGeminiAgentLoop(
     }
     sendEvent({ type: 'text', text: committedText });
     syncCheckpoint(); // STEP 15 (a): text produced so far persists
+
+    const hasGeminiTools = functionCalls.length > 0 || textParsedCalls.length > 0;
+    const modelThoughtText = (roundReasoning || (hasGeminiTools ? cleanRoundText : '')).trim();
+    if (modelThoughtText) {
+      emitActionStep(
+        sendEvent,
+        'thought',
+        'Model thinking & plan',
+        modelThoughtText.length > 180 ? `${modelThoughtText.slice(0, 180)}…` : modelThoughtText,
+        {
+          output: roundReasoning
+            ? `### Thinking Process\n${roundReasoning}${cleanRoundText ? `\n\n### Planned Actions\n${cleanRoundText}` : ''}`
+            : cleanRoundText,
+          status: 'done',
+        }
+      );
+    }
 
     // R2 F-02: the OpenAI loop's verifyFinalToolRound, mirrored for
     // Gemini — a tool-call round `continue`s before the verify hook,
