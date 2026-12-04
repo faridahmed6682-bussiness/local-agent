@@ -1187,8 +1187,24 @@ async function liveSessionCountFor(owner: string): Promise<number> {
   return count;
 }
 
+/** BRW-M5: per-owner serialisation for live-tab start/adopt. The cap
+ * check (liveSessionCountFor) and the record insert (liveSessionOwners
+ * .set) used to be check-then-create with no lock, so two concurrent
+ * starts both saw a count below cap and both created, exceeding the
+ * 2-tab cap. Serialising per owner makes the re-check inside the
+ * second start see the first start's record. The chain never rejects
+ * (the stored promise swallows errors) so a failed start cannot wedge
+ * later starts for that owner. */
+const liveCapChains = new Map<string, Promise<void>>();
+function runSerializedByOwner<T>(owner: string, fn: () => Promise<T>): Promise<T> {
+  const prev = liveCapChains.get(owner) ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  liveCapChains.set(owner, next.then(() => undefined, () => undefined));
+  return next;
+}
+
 /** POST /api/live/start {url?, width?, height?} — open a live page. */
-export async function startLiveSession(
+async function startLiveSessionInner(
   url?: string,
   ownerKey?: string,
   opts?: { width?: number; height?: number },
@@ -1301,6 +1317,15 @@ export async function startLiveSession(
   saveLiveSessionOwners();
   await flushLiveSessionOwnersToCloud();
   return { id, url: strField(body, 'url') || url, width: numField(body, 'width'), height: numField(body, 'height'), paused: isRecord(body) ? Boolean(body.paused) : false, ...(createdOn !== cfg.primaryUrl ? { createdOnSecondary: true } : {}) };
+}
+
+/** BRW-M5: start serialised per owner (see runSerializedByOwner). */
+export async function startLiveSession(
+  url?: string,
+  ownerKey?: string,
+  opts?: { width?: number; height?: number },
+): Promise<LiveSessionInfo> {
+  return runSerializedByOwner(ownerKey || 'legacy', () => startLiveSessionInner(url, ownerKey, opts));
 }
 
 /** Browser-accuracy Item 1: an aria-snapshot element id is `e` + a
@@ -1448,8 +1473,11 @@ export function validateLiveInput(
       if (event.clickCount !== undefined && (!Number.isInteger(event.clickCount) || (event.clickCount as number) < 1)) return { error: 'click clickCount must be a positive integer' };
       break;
     case 'scroll':
-      if (event.x !== undefined && !isFiniteNumber(event.x)) return { error: 'scroll x must be a number' };
-      if (event.y !== undefined && !isFiniteNumber(event.y)) return { error: 'scroll y must be a number' };
+      // BRW-M4: a scroll needs a point — the old desktop-centre default
+      // (683, 384) is off-viewport on a 360px mobile tab and wrong for
+      // any non-1366x768 viewport. The panel always sends a point; a
+      // point-less scroll is an error, not a silent desktop scroll.
+      if (!isFiniteNumber(event.x) || !isFiniteNumber(event.y)) return { error: 'scroll requires x and y (numbers)' };
       if (event.deltaX !== undefined && !isFiniteNumber(event.deltaX)) return { error: 'scroll deltaX must be a number' };
       if (event.deltaY !== undefined && !isFiniteNumber(event.deltaY)) return { error: 'scroll deltaY must be a number' };
       break;
@@ -1494,8 +1522,11 @@ export function validateLiveInput(
     // finite number.
     cleaned.type = 'mouse';
     cleaned.kind = 'wheel';
-    cleaned.x = isFiniteNumber(event.x) ? event.x : 683;
-    cleaned.y = isFiniteNumber(event.y) ? event.y : 384;
+    // R-LOW-4: a scroll point of x=0 is a valid left-edge point.
+    // (BRW-M4: a missing point is now a validation error above, never
+    // the old desktop-centre 683,384 default — x/y are finite here.)
+    cleaned.x = event.x;
+    cleaned.y = event.y;
     cleaned.deltaX = isFiniteNumber(event.deltaX) ? event.deltaX : 0;
     cleaned.deltaY = isFiniteNumber(event.deltaY) ? event.deltaY : 0;
   } else if (type === 'key') {
@@ -1529,7 +1560,7 @@ export function validateLiveInput(
  *   type   {text}              -> {type:'type', text} (keyboard.type on the
  *                                   focused element; worker input supports it)
  *   mouse  {...}               -> only its known fields, as-is.
- * Scroll without a point defaults to the viewport centre (683, 384). */
+ * Scroll requires a point (x, y) — BRW-M4: no desktop-centre default. */
 export async function liveInput(
   sessionId: string,
   event: Record<string, unknown>,
@@ -1582,6 +1613,10 @@ export async function setLiveSessionPaused(sessionId: string, paused: boolean): 
   }, 30000);
 }
 
+/** BRW-L2: cap for a single live frame fetch (the SSE stream re-fetches
+ * every 600 ms, so an unbounded frame can eat memory/bandwidth). */
+export const MAX_LIVE_FRAME_BYTES = 5 * 1024 * 1024;
+
 /** GET /api/live/:id/frame — one screencast frame (base64 JPEG).
  * The worker returns raw binary JPEG, so this fetches bytes (not JSON)
  * and base64-encodes them here. */
@@ -1589,7 +1624,7 @@ export async function getLiveFrame(sessionId: string): Promise<{ image: string; 
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('getLiveFrame needs a session id.');
-  const buf = await liveSessionBinaryFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/frame`, 15000);
+  const buf = await liveSessionBinaryFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/frame`, 15000, MAX_LIVE_FRAME_BYTES);
   if (!buf.length) throw new Error('Browser worker returned no live frame.');
   return { image: `data:image/jpeg;base64,${buf.toString('base64')}` };
 }
@@ -2066,7 +2101,7 @@ export async function getLiveSessionStatus(sessionId: string, timeoutMs = 15000)
  * the opener and can be adopted after closing a tab), and the session
  * must exist on the worker (a gone popup is a 404, never a phantom
  * tab). */
-export async function adoptLiveSession(
+export async function adoptLiveSessionInner(
   sessionId: string,
   openerSessionId: string,
   ownerKey?: string,
@@ -2130,6 +2165,16 @@ export async function adoptLiveSession(
   saveLiveSessionOwners();
   await flushLiveSessionOwnersToCloud();
   return { id: status.id, url: status.url, ...(createdOnSecondary ? { createdOnSecondary: true as const } : {}) };
+}
+
+/** BRW-M5: adopt serialised per owner (see runSerializedByOwner) — a
+ * concurrent start + adopt for the same owner share one cap check. */
+export async function adoptLiveSession(
+  sessionId: string,
+  openerSessionId: string,
+  ownerKey?: string,
+): Promise<{ id: string; url?: string; createdOnSecondary?: boolean }> {
+  return runSerializedByOwner(ownerKey || 'legacy', () => adoptLiveSessionInner(sessionId, openerSessionId, ownerKey));
 }
 
 /** POST /api/search {q} — the worker's 11-leg web search (Tavily → … →

@@ -10,7 +10,8 @@ import {
   Wrench,
   Bot,
   AlertCircle,
-  Check
+  Check,
+  RefreshCw
 } from 'lucide-react';
 import { ActionStep } from '../types/secrets';
 import { cn } from '../lib/utils';
@@ -44,7 +45,9 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
     }
   }, [isLoading]);
 
-  const activeRunningStep = steps.find(s => s.status === 'running');
+  // CLI-L2: the header used to show only the first running step — when
+  // several run in parallel, name them all (truncated to two + count).
+  const runningSteps = steps.filter(s => s.status === 'running');
 
   const getStepIcon = (step: ActionStep) => {
     if (step.status === 'running') {
@@ -67,6 +70,14 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
       case 'build':
       case 'qc':
         return <CheckCircle2 className="w-3.5 h-3.5 text-sky-400" />;
+      // CLI-L2: 'tool' / 'respond' / 'restart' are valid ActionStep
+      // kinds but had no icon case and fell to the generic wrench.
+      case 'tool':
+        return <Wrench className="w-3.5 h-3.5 text-slate-400" />;
+      case 'respond':
+        return <Bot className="w-3.5 h-3.5 text-teal-400" />;
+      case 'restart':
+        return <RefreshCw className="w-3.5 h-3.5 text-amber-400" />;
       default:
         return <Wrench className="w-3.5 h-3.5 text-slate-400" />;
     }
@@ -101,7 +112,7 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
             ) : (
               <span className="text-slate-400">📋</span>
             )}
-            <span>{isLoading ? (activeRunningStep?.label || 'Working...') : 'Action history'}</span>
+            <span>{isLoading ? (runningSteps.length > 0 ? runningSteps.slice(0, 2).map(s => s.label).join(' • ') + (runningSteps.length > 2 ? ` (+${String(runningSteps.length - 2)} more)` : '') : 'Working...') : 'Action history'}</span>
           </div>
           <span className="px-2 py-0.5 rounded-full bg-slate-800 text-[10px] text-slate-400 font-mono border border-slate-700/60 flex-shrink-0">
             {steps.length} {steps.length === 1 ? 'step' : 'steps'}
@@ -222,7 +233,11 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
                             {step.durationSec}s
                           </span>
                         )}
-                        {step.status === 'done' && !step.isError && (
+                        {/* CLI-L2: a step with no status (e.g. restored
+                            from an old checkpoint) reads as done once the
+                            turn has finished — neither running nor finished
+                            before this. */}
+                        {(step.status === 'done' || (!step.status && !isLoading)) && !step.isError && (
                           <span className="w-3.5 h-3.5 rounded-full bg-emerald-500/15 text-emerald-400 flex items-center justify-center">
                             <Check className="w-2.5 h-2.5" />
                           </span>

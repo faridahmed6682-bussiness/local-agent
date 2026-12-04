@@ -464,7 +464,10 @@ await check('M1: adopt at a full cap refuses (not a wake error) and keeps the op
 
 await check('M1 static: startLiveSession wakes before the cap probe; adopt does too', () => {
   const workerSrc = readFileSync(path.join(repoRoot, 'server', 'agent', 'browserWorker.ts'), 'utf8');
-  const startFrom = workerSrc.indexOf('export async function startLiveSession(');
+  // BRW-M5: the exported startLiveSession/adoptLiveSession are thin
+  // per-owner serialiser wrappers now; the wake-before-cap-probe logic
+  // lives in the *Inner bodies, so slice those (same assertions).
+  const startFrom = workerSrc.indexOf('async function startLiveSessionInner(');
   const startTo = workerSrc.indexOf('/** POST /api/live/:id/action', startFrom);
   const startFn = workerSrc.slice(startFrom, startTo);
   assert.ok(
@@ -472,7 +475,7 @@ await check('M1 static: startLiveSession wakes before the cap probe; adopt does 
     'startLiveSession must wake the worker before probing the cap',
   );
   assert.ok(!startFn.includes('getLiveFrame'), 'startLiveSession must not probe with a frame fetch');
-  const adoptFrom = workerSrc.indexOf('export async function adoptLiveSession(');
+  const adoptFrom = workerSrc.indexOf('export async function adoptLiveSessionInner(');
   const adoptTo = workerSrc.indexOf('/** POST /api/search', adoptFrom);
   const adoptFn = workerSrc.slice(adoptFrom, adoptTo);
   assert.ok(

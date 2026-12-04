@@ -14,14 +14,15 @@
 //     inconclusive when neither read worked.
 //   executeNexusTool browser_click — URL-change pass reports "page now
 //     shows the result"; no-change with an expectation retries once
-//     with the keyboard (Tab + Enter) and reports failure plainly with
-//     before/after evidence; a missed expected URL retries by direct
-//     navigation and succeeds; inconclusive reads report the click
-//     unverified instead of failing it.
+//     with the SAME click (selector/ref/coords, re-resolved) and reports
+//     failure plainly with before/after evidence — never Tab+Enter and
+//     never a direct navigation to the expected URL (BRW-H3); a click
+//     whose effect lands only on the retry succeeds; inconclusive reads
+//     report the click unverified instead of failing it.
 //   Budget — the retry stays inside the same tool call (no nested
-//     executeNexusTool, direct goto via liveAction) and the 40-action
-//     budget is unchanged; the after-state reuses the live-view slot
-//     (no second vision call is made by the click itself).
+//     executeNexusTool, no goto) and the 40-action budget is unchanged;
+//     the after-state reuses the live-view slot (no second vision call
+//     is made by the click itself).
 
 import assert from 'node:assert';
 import { readFileSync } from 'node:fs';
@@ -74,6 +75,11 @@ let currentUrl = 'https://a.example/page';
 let pageText = 'Welcome to A page';
 let clickNavigatesTo: string | null = null;
 let clickSetsText: string | null = null;
+// BRW-H3: which /action click number first takes effect (default 1 —
+// the first click navigates/sets text; a test sets 2 so only the retry
+// lands, proving the same-click retry can succeed).
+let clickEffectOnNumber = 1;
+let clickCount = 0;
 let historyFails = false;
 let evaluateFails = false;
 let keyPresses: string[] = [];
@@ -102,8 +108,11 @@ globalThis.fetch = (input: unknown, init?: { body?: unknown; method?: string }):
       return Promise.resolve(jsonResponse({ ok: true, sessionId: 's1', result: pageText }));
     }
     if (parsed.action === 'click') {
-      if (clickNavigatesTo) currentUrl = clickNavigatesTo;
-      if (clickSetsText) pageText = clickSetsText;
+      clickCount += 1;
+      if (clickCount >= clickEffectOnNumber) {
+        if (clickNavigatesTo) currentUrl = clickNavigatesTo;
+        if (clickSetsText) pageText = clickSetsText;
+      }
       return Promise.resolve(jsonResponse({ ok: true, sessionId: 's1', url: currentUrl }));
     }
     if (parsed.action === 'goto' && typeof parsed.url === 'string') {
@@ -135,6 +144,8 @@ function resetPage(): void {
   pageText = 'Welcome to A page';
   clickNavigatesTo = null;
   clickSetsText = null;
+  clickEffectOnNumber = 1;
+  clickCount = 0;
   historyFails = false;
   evaluateFails = false;
   keyPresses = [];
@@ -171,6 +182,16 @@ await check('comparator: expected URL / text met and unmet', () => {
   assert.strictEqual(compare(before, landed, { expectUrl: 'b.example/done', expectText: 'goodbye' }).expectedMet, false);
 });
 
+await check('comparator: navigation from a blank/unknown starting URL counts as a change (BRW-L4)', () => {
+  const before = { url: '', text: 'same', urlKnown: false, textRead: true };
+  const after = { url: 'https://b.example/done', text: 'same', urlKnown: true, textRead: true };
+  const out = compare(before, after);
+  assert.strictEqual(out.urlChanged, true, 'unknown-before + known-different-after is a URL change');
+  assert.strictEqual(out.changed, true);
+  const stillBlank = compare(before, { url: '', text: 'same', urlKnown: false, textRead: true });
+  assert.strictEqual(stillBlank.urlChanged, false, 'still-blank after is not a change');
+});
+
 await check('comparator: inconclusive when neither read worked; text change alone counts', () => {
   const before = { url: 'https://a.example/page', text: '', urlKnown: false, textRead: false };
   const after = { url: 'https://a.example/page', text: '', urlKnown: false, textRead: false };
@@ -197,26 +218,39 @@ await check('click: URL change passes and reports "page now shows the result"', 
   assert.ok(message.includes('https://b.example/done'), 'message must carry the after URL as evidence');
 });
 
-await check('click: no-change with an expectation retries once with keyboard, then reports failure with evidence', async () => {
+await check('click: no-change with an expectation retries once with the SAME click, then reports failure with evidence (never Tab+Enter, never goto)', async () => {
   resetPage();
   const ctx = clickCtx();
   const result = await executeNexusTool('browser_click', { selector: '#go', expect_text: 'Welcome aboard' }, ctx);
   assert.ok(result.error, `a click that never produces the expected text must fail, got: ${JSON.stringify(result)}`);
-  assert.deepStrictEqual(keyPresses, ['Tab', 'Enter'], 'the retry must be exactly one Tab + one Enter');
+  assert.strictEqual(clickCount, 2, 'the retry must be exactly one more click of the same kind');
+  assert.deepStrictEqual(keyPresses, [], 'BRW-H3: the retry must never press Tab/Enter');
+  assert.deepStrictEqual(gotoCalls, [], 'BRW-H3: the retry must never navigate directly to the expected URL');
   assert.ok(result.error.includes('did not happen'), `failure must say plainly it did not happen, got: ${result.error}`);
   assert.ok(result.error.includes('Before URL: https://a.example/page'), 'failure must carry the before URL');
   assert.ok(result.error.includes('after URL: https://a.example/page'), 'failure must carry the after URL');
 });
 
-await check('click: missed expected URL retries by direct navigation and succeeds', async () => {
+await check('click: missed expected URL is NOT retried by direct navigation — it fails honestly', async () => {
   resetPage();
   const ctx = clickCtx();
   const result = await executeNexusTool('browser_click', { selector: '#go', expect_url: 'https://b.example/done' }, ctx);
-  assert.ok(!result.error, `navigation retry must succeed, got: ${JSON.stringify(result)}`);
-  assert.deepStrictEqual(gotoCalls, ['https://b.example/done'], 'the retry must navigate directly to the expected URL once');
+  assert.ok(result.error, `an unmet expected URL must fail, not navigate there and claim success, got: ${JSON.stringify(result)}`);
+  assert.deepStrictEqual(gotoCalls, [], 'BRW-H3: a direct navigation must never be reported as a successful click');
+  assert.deepStrictEqual(keyPresses, [], 'BRW-H3: no keyboard retry either');
+});
+
+await check('click: an effect that lands only on the retry succeeds via the same-click retry', async () => {
+  resetPage();
+  clickNavigatesTo = 'https://b.example/done';
+  clickEffectOnNumber = 2;
+  const ctx = clickCtx();
+  const result = await executeNexusTool('browser_click', { selector: '#go', expect_url: 'b.example/done' }, ctx);
+  assert.ok(!result.error, `a retry that lands the expectation must succeed, got: ${JSON.stringify(result)}`);
+  assert.strictEqual(clickCount, 2, 'exactly two clicks: the first plus one same-click retry');
+  assert.deepStrictEqual(gotoCalls, [], 'the success came from the click retry, not a navigation');
   const message = typeof result.message === 'string' ? result.message : '';
-  assert.ok(message.includes('retried by navigating directly'), `message must name the retry, got: ${message}`);
-  assert.deepStrictEqual(keyPresses, [], 'a URL retry must not press keys');
+  assert.ok(message.includes('retried the same selector click'), `message must name the retry, got: ${message}`);
 });
 
 await check('click: no visible effect without an expectation is reported, not retried, still a success', async () => {
@@ -242,13 +276,13 @@ await check('click: inconclusive reads report the click unverified instead of fa
   assert.deepStrictEqual(keyPresses, [], 'an inconclusive click must not retry');
 });
 
-await check('click: bare substring expect_url falls back to keyboard retry instead of invalid goto', async () => {
+await check('click: bare substring expect_url is never navigated to and never keyboard-retried', async () => {
   resetPage();
   const ctx = clickCtx();
   const result = await executeNexusTool('browser_click', { selector: '#go', expect_url: 'checkout' }, ctx);
   assert.ok(result.error, 'unmet bare expect_url still reports mismatch cleanly');
   assert.deepStrictEqual(gotoCalls, [], 'bare non-URL substring must NOT be passed to liveAction goto');
-  assert.deepStrictEqual(keyPresses, ['Tab', 'Enter'], 'bare substring expect_url must fall back to keyboard retry');
+  assert.deepStrictEqual(keyPresses, [], 'BRW-H3: bare substring expect_url must not fall back to Tab+Enter');
 });
 
 // ---------------------------------------------------------------------------
@@ -261,7 +295,9 @@ await check('budget: retry stays inside the same tool call; 40-action budget unc
   assert.ok(at >= 0 && end > at, 'execBrowserClick must exist');
   const body = nexusToolsSrc.slice(at, end);
   assert.ok(!body.includes('executeNexusTool('), 'the click retry must not recurse into executeNexusTool (no extra drive step)');
-  assert.ok(body.includes("liveAction(id, 'goto'"), 'the URL retry must go direct via liveAction, not a new tool call');
+  assert.ok(!body.includes("liveAction(id, 'goto'"), 'BRW-H3: the retry must never navigate directly to the expected URL');
+  assert.ok(!body.includes("key: 'Tab'"), 'BRW-H3: the retry must never press Tab (blind keyboard retry removed)');
+  assert.ok(body.includes('waitForClickSettle'), 'BRW-M2: the after-state capture must settle first');
   assert.ok(body.includes('captureClickState'), 'verification must use the existing history/page-text reads');
   assert.ok(!body.includes('describeLiveView'), 'the click itself must not add a vision call (the after-state reuses the orchestrator live-view slot)');
 });

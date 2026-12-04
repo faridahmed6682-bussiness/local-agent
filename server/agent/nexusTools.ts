@@ -185,6 +185,10 @@ function stripHtmlToText(html: string): string {
     .trim();
 }
 
+/** BRW-L6: cap for fetchText bodies (same ~2 MB order as webSearch
+ * MAX_RESPONSE_BYTES) — a huge page must never be buffered whole. */
+const FETCH_TEXT_MAX_BYTES = 2_000_000;
+
 async function fetchText(url: string, timeoutMs = 20000): Promise<string> {
   const controller = new AbortController();
   const timer = setTimeout(() => { controller.abort(); }, timeoutMs);
@@ -197,7 +201,30 @@ async function fetchText(url: string, timeoutMs = 20000): Promise<string> {
       signal: controller.signal,
     });
     if (!res.ok) throw new Error(`HTTP ${String(res.status)} fetching ${url}`);
-    return await res.text();
+    const contentLength = Number(res.headers.get('content-length') || '0');
+    if (Number.isFinite(contentLength) && contentLength > FETCH_TEXT_MAX_BYTES) {
+      throw new Error(`Page too large (${String(contentLength)} bytes > 2 MB cap) fetching ${url}`);
+    }
+    // Stream the body and stop the moment the cap is crossed, so an
+    // unbounded (or lying Content-Length) response is never buffered.
+    if (!res.body) {
+      const text = await res.text();
+      if (text.length > FETCH_TEXT_MAX_BYTES) throw new Error(`Page too large (over 2 MB cap) fetching ${url}`);
+      return text;
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let text = '';
+    let bytes = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > FETCH_TEXT_MAX_BYTES) throw new Error(`Page too large (over 2 MB cap) fetching ${url}`);
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+    return text;
   } finally {
     clearTimeout(timer);
   }
@@ -2002,7 +2029,13 @@ async function execBrowseVision(args: ToolArgs): Promise<ToolResult> {
   let pageText = '';
   try { pageText = stripHtmlToText(await fetchText(url)); } catch { /* fall through to vision */ }
   const questionWords = question.toLowerCase().split(/[\s,?.!]+/).filter((w) => w.length >= 3);
-  if (pageText && questionWords.some((w) => pageText.toLowerCase().includes(w))) {
+  // BRW-L7: one shared word (e.g. "color" in a footer) used to skip
+  // vision entirely. Require a strict majority of the question's
+  // distinctive words to appear in the page text before answering
+  // from text — the same majority rule webSearch relevantResults uses.
+  const matchedWords = questionWords.filter((w) => pageText.toLowerCase().includes(w));
+  const requiredMatches = Math.floor(questionWords.length / 2) + 1;
+  if (pageText && questionWords.length > 0 && matchedWords.length >= requiredMatches) {
     return { success: true, message: `Answered from the page text (no screenshot needed):\n${cap(pageText)}` };
   }
   // Item 3 — login pages are describe-only from page text: a sign-in
@@ -2275,7 +2308,11 @@ export interface ClickOutcome {
  * landed on / expected text now present); without one, any URL or
  * text change counts as an effect. Exported for tests. */
 export function compareClickOutcome(before: ClickPageState, after: ClickPageState, expected: ClickExpectation = {}): ClickOutcome {
-  const urlChanged = after.urlKnown && Boolean(before.url) && Boolean(after.url) && before.url !== after.url;
+  // BRW-L4: a tab that started blank (before.url === '') has no known
+  // starting URL — a real navigation to a known URL IS a change, not
+  // "URL unchanged".
+  const beforeUrlKnown = before.urlKnown && Boolean(before.url);
+  const urlChanged = after.urlKnown && Boolean(after.url) && (!beforeUrlKnown || before.url !== after.url);
   const textChanged = before.textRead && after.textRead && before.text !== after.text;
   const changed = urlChanged || textChanged;
   const conclusive = after.urlKnown || after.textRead;
@@ -2317,6 +2354,23 @@ async function captureClickState(sessionId: string, fallbackUrl: string): Promis
   return { url, text, urlKnown, textRead };
 }
 
+/** BRW-M2: settle wait before a verify-after-click after-state capture.
+ * Polls the tab's URL/text for up to ~2 s and returns the first state
+ * that differs from `before` — an SPA route that is still rendering
+ * must not be captured as "no visible effect" (which used to trigger
+ * the blind Tab+Enter retry, BRW-H3). Returns the last captured state
+ * when nothing changed within the window. */
+async function waitForClickSettle(sessionId: string, before: ClickPageState, fallbackUrl: string, timeoutMs = 2000): Promise<ClickPageState> {
+  const deadline = Date.now() + timeoutMs;
+  let last = await captureClickState(sessionId, fallbackUrl);
+  while (Date.now() < deadline) {
+    if (last.url !== before.url || last.text !== before.text) return last;
+    await new Promise((resolve) => { setTimeout(resolve, 250); });
+    last = await captureClickState(sessionId, fallbackUrl);
+  }
+  return last;
+}
+
 async function execBrowserClick(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const { tab, error } = resolveLiveTab(execCtx, args.tab);
   if (!tab) return { error };
@@ -2347,13 +2401,23 @@ async function execBrowserClick(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
         result = await liveAction(id, 'click', { ref, button });
       } catch (firstErr: unknown) {
         if (isWorkerPausedError(firstErr)) throw firstErr;
-        let snap;
+        let snap: Awaited<ReturnType<typeof getLiveSnapshot>> | null = null;
+        let snapshotFailed = false;
         try {
           snap = await getLiveSnapshot(id);
         } catch {
-          return { error: `Ref click failed (${errMsg(firstErr)}) and the worker has no snapshot to re-check against — use x/y coordinates or a selector instead of ref.` };
+          snapshotFailed = true;
         }
-        if (snapshotHasRef(snap, ref)) {
+        if (snapshotFailed) {
+          // BRW-M1: a snapshot failure must not discard the coordinates
+          // fallback the code promises — fall back to x/y when given.
+          if (hasCoords) {
+            result = await liveInput(id, { type: 'click', x, y, button });
+            methodNote = ` (snapshot unavailable — fell back to coordinates)`;
+          } else {
+            return { error: `Ref click failed (${errMsg(firstErr)}) and the worker has no snapshot to re-check against — use x/y coordinates or a selector instead of ref.` };
+          }
+        } else if (snap && snapshotHasRef(snap, ref)) {
           result = await liveAction(id, 'click', { ref, button });
         } else if (hasCoords) {
           result = await liveInput(id, { type: 'click', x, y, button });
@@ -2373,7 +2437,9 @@ async function execBrowserClick(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
     // Item 2 — verify-after-click, inside this one tool call (no extra
     // drive step against the 40-action budget; the after-state
     // description reuses the orchestrator's existing live-view slot).
-    const after = await captureClickState(id, tab.url || execCtx?.liveSessionUrl || '');
+    // BRW-M2: settle first — capture only after the SPA route has had
+    // ~2 s to render, so a good click is not misread as "no effect".
+    const after = await waitForClickSettle(id, before, tab.url || execCtx?.liveSessionUrl || '');
     if (after.urlKnown && after.url) {
       tab.url = after.url;
       if (execCtx?.liveSessionId === id) execCtx.liveSessionUrl = after.url;
@@ -2391,29 +2457,38 @@ async function execBrowserClick(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
           : `Clicked ${label} — no page change was expected and none happened.`);
       } else if (expectUrl || expectText) {
         // Strict mismatch (an expectation was given and unmet): retry
-        // ONCE with an alternate method — direct navigation to the
-        // expected URL, else keyboard (Tab to the element + Enter) —
-        // then re-verify. No expectation means no retry: Tab+Enter
-        // with no target could activate the wrong element.
+        // ONCE with the SAME click, re-resolved — never Tab+Enter
+        // (BRW-H3: Tab focuses the first focusable element, which can
+        // submit/delete/toggle the wrong thing), and never a direct
+        // navigation to expectUrl (that would report success while
+        // skipping the click's side effect, e.g. "add to cart" never
+        // happening). A ref click re-snapshots first: ref still there
+        // means transient, retry it; ref gone means stale, fall back
+        // to the coordinates given.
         let retryNote = '';
-        let gotoTarget: string | null = null;
-        if (expectUrl) {
-          if (/^https?:\/\//i.test(expectUrl)) {
-            gotoTarget = expectUrl;
-          } else if (expectUrl.startsWith('/') && /^https?:\/\//i.test(before.url)) {
-            try { gotoTarget = new URL(expectUrl, before.url).href; } catch { gotoTarget = null; }
-          }
-        }
         try {
-          if (gotoTarget) {
-            await liveAction(id, 'goto', { url: gotoTarget });
-            retryNote = `retried by navigating directly to ${gotoTarget}`;
+          if (ref) {
+            const snap = await getLiveSnapshot(id).catch(() => null);
+            if (snap && snapshotHasRef(snap, ref)) {
+              result = await liveAction(id, 'click', { ref, button });
+              retryNote = `retried the same ref click (${ref})`;
+            } else if (snap && hasCoords) {
+              result = await liveInput(id, { type: 'click', x, y, button });
+              retryNote = `retried with coordinates (ref ${ref} was stale)`;
+            } else if (snap) {
+              throw new Error(`ref ${ref} is no longer on the page and no coordinates were given to fall back to`);
+            } else {
+              result = await liveAction(id, 'click', { ref, button });
+              retryNote = `retried the same ref click (${ref})`;
+            }
+          } else if (selector) {
+            result = await liveAction(id, 'click', { selector, button });
+            retryNote = 'retried the same selector click';
           } else {
-            await liveInput(id, { type: 'key', key: 'Tab' });
-            await liveInput(id, { type: 'key', key: 'Enter' });
-            retryNote = 'retried with keyboard (Tab + Enter)';
+            result = await liveInput(id, { type: 'click', x, y, button });
+            retryNote = 'retried the same coordinates click';
           }
-          const afterRetry = await captureClickState(id, tab.url || execCtx?.liveSessionUrl || '');
+          const afterRetry = await waitForClickSettle(id, before, tab.url || execCtx?.liveSessionUrl || '');
           if (afterRetry.urlKnown && afterRetry.url) {
             tab.url = afterRetry.url;
             if (execCtx?.liveSessionId === id) execCtx.liveSessionUrl = afterRetry.url;
@@ -2451,10 +2526,35 @@ async function execBrowserType(args: ToolArgs, execCtx?: LiveExecCtx): Promise<T
     if (ref) {
       // Item 1: ref typing via /action (page.fill(ref)); falls back to
       // the selector / focused-field paths below when no ref is given.
-      const result = await liveAction(id, 'type', { ref, text });
+      // BRW-M3: mirror the click path's stale-ref recovery — on failure
+      // re-snapshot once: ref still there means transient, retry it;
+      // ref gone means stale, fall back to the selector when given,
+      // else to typing into the focused field.
+      let result: unknown;
+      let methodNote = '';
+      try {
+        result = await liveAction(id, 'type', { ref, text });
+      } catch (firstErr: unknown) {
+        if (isWorkerPausedError(firstErr)) throw firstErr;
+        let snap;
+        try {
+          snap = await getLiveSnapshot(id);
+        } catch {
+          throw firstErr;
+        }
+        if (snapshotHasRef(snap, ref)) {
+          result = await liveAction(id, 'type', { ref, text });
+        } else if (args.selector) {
+          result = await liveAction(id, 'type', { selector: toolString(args.selector), text });
+          methodNote = ` (ref ${ref} was stale — fell back to selector)`;
+        } else {
+          result = await liveInput(id, { type: 'type', text });
+          methodNote = ` (ref ${ref} was stale — typed into the focused field)`;
+        }
+      }
       const notes = await surfaceLiveResult(result, execCtx, id);
       const suffix = notes.length > 0 ? ` ${notes.join(' ')}` : '';
-      return { success: true, message: `Typed ${String(text.length)} chars into ref=${ref} in live browser tab ${String(liveTabNumber(execCtx, tab))}.${suffix}`, liveSessionId: id };
+      return { success: true, message: `Typed ${String(text.length)} chars into ref=${ref} in live browser tab ${String(liveTabNumber(execCtx, tab))}.${methodNote}${suffix}`, liveSessionId: id };
     }
     if (args.selector) {
       // Selector typing must go through /action (page.fill(selector));
@@ -2760,9 +2860,18 @@ async function execBrowserViewport(args: ToolArgs, execCtx?: LiveExecCtx): Promi
   const preset = toolString(args.preset, '').trim().toLowerCase();
   const customWidth = Number(args.width);
   const customHeight = Number(args.height);
+  const hasCustomWidth = Number.isFinite(customWidth);
+  const hasCustomHeight = Number.isFinite(customHeight);
+  // BRW-L3: a half-specified custom size used to fall through to the
+  // desktop preset, so the agent thought it set a mobile viewport but
+  // got desktop. Require width and height together (mirrors the HTTP
+  // /viewport route, which 400s on half-specified sizes).
+  if (hasCustomWidth !== hasCustomHeight) {
+    return { error: 'browser_viewport needs width and height together — pass both, or use preset "mobile" / "desktop".' };
+  }
   let width = DESKTOP_VIEWPORT.width;
   let height = DESKTOP_VIEWPORT.height;
-  if (Number.isFinite(customWidth) && Number.isFinite(customHeight)) {
+  if (hasCustomWidth && hasCustomHeight) {
     width = Math.trunc(customWidth);
     height = Math.trunc(customHeight);
   } else if (preset === 'mobile') {

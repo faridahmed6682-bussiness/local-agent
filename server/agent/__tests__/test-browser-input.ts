@@ -298,9 +298,14 @@ await check('validateLiveInput: each known type normalises to the worker shape',
   const click = validateLiveInput({ type: 'click', x: 10, y: 20, button: 'right', clickCount: 2, evil: 1 });
   assert.ok(!('error' in click), 'click must validate');
   assert.deepStrictEqual(click.event, { type: 'mouse', kind: 'click', x: 10, y: 20, button: 'right', clickCount: 2 });
-  const scroll = validateLiveInput({ type: 'scroll', deltaX: 0, deltaY: -120 });
-  assert.ok(!('error' in scroll), 'scroll must validate');
-  assert.deepStrictEqual(scroll.event, { type: 'mouse', kind: 'wheel', x: 683, y: 384, deltaX: 0, deltaY: -120 });
+  // BRW-M4: a point-less scroll is now an error (the old 683,384
+  // desktop-centre default is off-viewport on mobile tabs) — a scroll
+  // with an explicit point, including x=0, still validates.
+  const scrollNoPoint = validateLiveInput({ type: 'scroll', deltaX: 0, deltaY: -120 });
+  assert.ok('error' in scrollNoPoint && /scroll requires x and y/.test(scrollNoPoint.error), `a point-less scroll must error, got: ${JSON.stringify(scrollNoPoint)}`);
+  const scroll = validateLiveInput({ type: 'scroll', x: 100, y: 200, deltaX: 0, deltaY: -120 });
+  assert.ok(!('error' in scroll), 'scroll with a point must validate');
+  assert.deepStrictEqual(scroll.event, { type: 'mouse', kind: 'wheel', x: 100, y: 200, deltaX: 0, deltaY: -120 });
   const scrollEdge = validateLiveInput({ type: 'scroll', x: 0, y: 0, deltaX: 5, deltaY: 5 });
   assert.ok(!('error' in scrollEdge), 'scroll at x=0 must validate');
   assert.deepStrictEqual(scrollEdge.event, { type: 'mouse', kind: 'wheel', x: 0, y: 0, deltaX: 5, deltaY: 5 });

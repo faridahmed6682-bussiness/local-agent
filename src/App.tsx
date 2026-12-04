@@ -296,6 +296,10 @@ export default function App() {
   // cleared/foreign messages into the old session (New Chat / session
   // switch during a run).
   const currentSessionIdRef = useRef<string | null>(null);
+  // CLI-M1: sequence for session switches — an async getSession that
+  // resolves after a newer switch (or a New Chat) must not apply its
+  // stale session's messages/HTML to the now-current session.
+  const sessionSelectSeqRef = useRef(0);
   // Vision (build from image), team status, usage display, unified dashboard.
   const [attachedImage, setAttachedImage] = useState<{ dataUrl: string; base64: string; mime: string } | null>(null);
   const [teamStatuses, setTeamStatuses] = useState<AgentStatus[]>([]);
@@ -363,7 +367,10 @@ export default function App() {
   const [previewKey, setPreviewKey] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [cooldown, setCooldown] = useState(0);
-  const [previewUrl, setPreviewUrl] = useState('/projects/index.html');
+  // CLI-M6: a fresh load starts with NO preview URL — the old initial
+  // value was the shared /projects/index.html, so a brand-new chat
+  // rendered someone else's / an old build as its own site.
+  const [previewUrl, setPreviewUrl] = useState('');
   // STEP 13 (P1): set when the last build was served from the build cache
   // (no model call) — shows the "cached build" label + "rebuild anyway".
   const [cachedBuild, setCachedBuild] = useState<{ model?: string; cacheHits?: number } | null>(null);
@@ -478,7 +485,9 @@ export default function App() {
         }
         setPreviewUrl(`${window.location.origin}/projects/${latest.id}/index.html`);
       } else {
-        setPreviewUrl(`${window.location.origin}/projects/index.html`);
+        // CLI-M6: no session yet — no preview URL (never the shared
+        // /projects/index.html).
+        setPreviewUrl('');
       }
     }).catch((err: unknown) => { console.warn("Failed to load initial session from IndexedDB:", err); });
   }, []);
@@ -616,9 +625,20 @@ export default function App() {
   // cancels a background job running under this session — a job keeps
   // running after the chat stream ends, so stopping the turn alone would
   // leave it working with no way to stop it.
+  // CLI-M2: settle any still-'working' team status at turn end (done on
+  // a clean finish, failed when the turn errored/stopped) — the server
+  // now also emits coder done/failed, but a dropped SSE must not leave
+  // the strip pulsing "Coder …" forever after the turn is over.
+  const settleTeamStatuses = (failed: boolean) => {
+    setTeamStatuses((prev) => prev.map((s) => (s.status === 'working' ? { ...s, status: failed ? 'failed' : 'done' } : s)));
+  };
+
   const stopCurrentTurn = () => {
     chatAbortRef.current?.abort();
     chatAbortRef.current = null;
+    // CLI-M2: Stop settles the strip immediately (the turn's finally
+    // settles it again on the same values — idempotent).
+    settleTeamStatuses(true);
     if (currentSessionId) {
       fetch('/api/gemini/cancel', {
         method: 'POST',
@@ -1070,6 +1090,9 @@ export default function App() {
       setIsLoading(false);
       setPendingQuestion(null);
       setActionLog(null);
+      // CLI-M2: turn over — settle any still-'working' team status
+      // (failed when the turn errored or was stopped).
+      settleTeamStatuses(turnFailedRef.current);
       // A job queued by this turn may already be running — refresh now
       // instead of waiting up to 5 s for the next poll, so the Stop
       // button / Jobs tab never show a stale "nothing running".
@@ -1285,6 +1308,14 @@ export default function App() {
   };
 
   const handleNewChat = async () => {
+    // CLI-M1: invalidate any in-flight session load (see
+    // sessionSelectSeqRef) — its stale result must not land in the
+    // fresh chat.
+    sessionSelectSeqRef.current++;
+    // CLI-M6: hide the preview in the fallback branch too — a new chat
+    // starts with no site, and the fallback iframe used to render the
+    // shared /projects/index.html build in an empty chat.
+    setShowCodePreview(false);
     // Refresh the job list first: a job queued moments ago (e.g. from the
     // Dashboard) may not have reached the 5 s poll yet — without this the
     // UI would not know it exists and could not stop it.
@@ -1330,6 +1361,9 @@ export default function App() {
   };
 
   const handleSelectSession = async (id: string) => {
+    // CLI-M1: stamp this switch — a slow getSession resolving after a
+    // newer switch must be ignored (checked after the await below).
+    const selectSeq = ++sessionSelectSeqRef.current;
     // Same as New Chat: never switch away while work runs — refresh the
     // job list first (a just-queued job may not have reached the poll),
     // then stop the turn/job so it does not keep running under the old
@@ -1347,6 +1381,9 @@ export default function App() {
     }
     try {
       const session = await getSession(id);
+      // CLI-M1: a newer switch (or New Chat) started while this load
+      // was in flight — drop the stale result, never apply it.
+      if (selectSeq !== sessionSelectSeqRef.current) return;
       if (session) {
         setCurrentSessionId(session.id);
         const sessionMessages = toChatMessages(session.messages);
@@ -1513,11 +1550,15 @@ export default function App() {
       currentSessionId={currentSessionId}
       onSelectSession={(sid) => { void handleSelectSession(sid); setDashboardOpen(false); }}
       onSelectProject={(sid) => {
-        // R2 voice N1: opening a project switches the session too — end
-        // a live call first, exactly like handleSelectSession does.
-        if (liveCallActive) liveCallControlRef.current?.end();
-        setCurrentSessionId(sid);
-        setPreviewUrl(`${window.location.origin}/projects/${sid}/index.html?t=${String(Date.now())}`);
+        // CLI-H1: route "Open project" through the full session load —
+        // the old handler only switched currentSessionId + preview URL,
+        // so the chat kept showing the old session's messages and the
+        // next send persisted them under the new ID, overwriting that
+        // session's real history. handleSelectSession loads messages,
+        // title, mode, HTML, preview and live tabs (and ends a live
+        // call first, like a session switch does).
+        void handleSelectSession(sid);
+        setDashboardOpen(false);
         setShowCodePreview(true);
       }}
       sessionSwitchDisabled={liveCallActive}
@@ -1613,7 +1654,14 @@ export default function App() {
           // (C-MED-6: any session-scoped path, not only the shared
           // 'projects/index.html').
           onArtifactSaved={(filePath, content) => {
-            if (filePath.endsWith('/index.html')) setCurrentSessionHtml(content);
+            // CLI-M4: only this session's entry index.html syncs into
+            // the preview/Copy/Download — a sub-page
+            // (projects/<id>/about/index.html) used to hijack all three
+            // as if it were the site's home page.
+            const entryPath = currentSessionId
+              ? `projects/${currentSessionId}/index.html`
+              : 'projects/index.html';
+            if (filePath === entryPath) setCurrentSessionHtml(content);
           }}
           onRestoreCheckpoint={handleRestoreCheckpoint}
         />
@@ -2006,9 +2054,10 @@ export default function App() {
                       }
                       if (currentSessionId) {
                         setPreviewUrl(`${window.location.origin}/projects/${currentSessionId}/index.html?t=${String(Date.now())}`);
-                      } else {
-                        setPreviewUrl(`${window.location.origin}/projects/index.html?t=${String(Date.now())}`);
                       }
+                      // CLI-M6: with no session and no extracted HTML
+                      // there is nothing to preview — never point at
+                      // the shared /projects/index.html.
                       setShowCodePreview(true);
                       setPreviewKey(k => k + 1);
                     }}
@@ -2559,8 +2608,10 @@ export default function App() {
                       // scripts/styles inside it run as normal.
                       const blob = new Blob([currentSessionHtml], { type: 'text/html;charset=utf-8' });
                       window.open(URL.createObjectURL(blob), '_blank');
-                    } else {
-                      window.open(previewUrl || (currentSessionId ? `/projects/${currentSessionId}/index.html` : '/projects/index.html'), '_blank');
+                    } else if (currentSessionId) {
+                      // CLI-M6: a new, empty chat has no site to open —
+                      // never fall back to the shared /projects/index.html.
+                      window.open(previewUrl || `/projects/${currentSessionId}/index.html`, '_blank');
                     }
                   }}
                   className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-all"
@@ -2627,11 +2678,19 @@ export default function App() {
                       title={`Mobile Preview - ${currentSessionTitle}`}
                       sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
                     />
+                  ) : (!currentSessionId && !currentSessionHtml) ? (
+                    // CLI-M6: a new, empty chat has no site — render the
+                    // empty state, never the shared /projects/index.html
+                    // build that used to appear here as if it belonged
+                    // to this chat.
+                    <div className="w-full h-full bg-white pt-5 flex items-center justify-center text-center px-6 text-sm text-slate-500">
+                      এখনো কোনো ওয়েবসাইট তৈরি হয়নি — চ্যাটে বানাতে বলুন।
+                    </div>
                   ) : (
-                    <iframe 
+                    <iframe
                       key={`mob-url-${String(previewKey)}`}
-                      src={previewUrl || (currentSessionId ? `/projects/${currentSessionId}/index.html` : '/projects/index.html')} 
-                      className="w-full h-full border-none bg-white pt-5" 
+                      src={previewUrl || `/projects/${currentSessionId}/index.html`}
+                      className="w-full h-full border-none bg-white pt-5"
                       title={`Mobile Preview - ${currentSessionTitle}`}
                       sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
                     />
@@ -2646,11 +2705,17 @@ export default function App() {
                     title={`Live Preview - ${currentSessionTitle}`}
                     sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
                   />
+                ) : (!currentSessionId && !currentSessionHtml) ? (
+                  // CLI-M6: empty state for a new chat — see the mobile
+                  // branch above; never the shared /projects/index.html.
+                  <div className="w-full h-full bg-white flex items-center justify-center text-center px-6 text-sm text-slate-500">
+                    এখনো কোনো ওয়েবসাইট তৈরি হয়নি — চ্যাটে বানাতে বলুন।
+                  </div>
                 ) : (
-                  <iframe 
+                  <iframe
                     key={`desk-url-${String(previewKey)}`}
-                    src={previewUrl || (currentSessionId ? `/projects/${currentSessionId}/index.html` : '/projects/index.html')} 
-                    className="w-full h-full border-none bg-white" 
+                    src={previewUrl || `/projects/${currentSessionId}/index.html`}
+                    className="w-full h-full border-none bg-white"
                     title={`Live Preview - ${currentSessionTitle}`}
                     sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
                   />

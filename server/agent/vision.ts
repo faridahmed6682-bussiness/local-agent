@@ -130,13 +130,17 @@ export function isVisionRefusal(text: string): boolean {
  * DOM text) instead of sending a screenshot to Gemini at all.
  * Description only — no caller of this ever reads, types, or submits
  * credentials; login pages are describe-only. */
-const LOGIN_URL_RE = /\/(login|log-in|sign-?in|signin|auth|oauth|account|session)\b/i;
+const LOGIN_URL_RE = /\/(login|log-in|sign-?in|signin|auth|oauth|account|session|signup|sign-up|register|challenge|otp|verify|verification|reset-password|forgot-password)\b/i;
 const LOGIN_TEXT_RES = [
   /\bsign in\b/i,
   /\blog ?in\b/i,
   /\bpassword\b/i,
   /continue with (google|facebook|apple|github|email)/i,
   /forgot (your )?password/i,
+  // BRW-M6: sign-up / challenge / OTP pages are login pages too.
+  /create (a|an|your) account/i,
+  /two-step verification/i,
+  /verification code/i,
 ];
 
 export function isLoginPage(url: string, pageText?: string): boolean {
@@ -199,7 +203,10 @@ export async function describeLiveView(imageBase64: string, task: string): Promi
   });
   const first = (text || '').trim();
   if (first && !isVisionRefusal(first)) return { text: first, model, usage };
-  if (!first) return { text: '', model, usage };
+  // BRW-L1: an empty first reply must throw like a refusal (the
+  // docstring's contract) so callers fall back to page text — returning
+  // '' used to leave the agent with no page text at all.
+  if (!first) throw new Error('Vision returned an empty description — falling back to page text.');
   // Refused by the Gemini leg: retry once, Gemma-only (free, no Hydrogen).
   const retry = await chatOnce({
     system: LIVE_VIEW_SYSTEM,

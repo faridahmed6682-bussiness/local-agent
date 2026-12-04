@@ -55,7 +55,12 @@ assert.ok(
 );
 // Parent syncs the preview's in-memory HTML when index.html is edited.
 assert.ok(APP.includes("onArtifactSaved={(filePath, content) => {"), 'App wires onArtifactSaved');
-assert.ok(APP.includes("if (filePath.endsWith('/index.html')) setCurrentSessionHtml(content);"), 'App syncs currentSessionHtml on index.html save');
+// CLI-M4: only the CURRENT session's entry index.html syncs — a
+// sub-page (projects/<id>/about/index.html) used to hijack the preview
+// because the old check was just endsWith('/index.html').
+assert.ok(APP.includes('if (filePath === entryPath) setCurrentSessionHtml(content);'), 'App syncs currentSessionHtml on the session entry index.html save');
+assert.ok(APP.includes('`projects/${currentSessionId}/index.html`'), 'App scopes the sync to the current session entry path');
+assert.ok(!APP.includes("if (filePath.endsWith('/index.html')) setCurrentSessionHtml(content);"), 'App must NOT sync on any */index.html save (sub-page hijack)');
 console.log('✓ component + parent source checks pass');
 
 // --- 2. Live endpoint check (throwaway server, no keys) --------------------

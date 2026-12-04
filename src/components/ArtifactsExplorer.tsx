@@ -79,6 +79,9 @@ interface ArtifactsExplorerProps {
   onRefreshCheckpointHistory: () => void;
   onRestoreHistoryEntry: (entry: CheckpointHistoryEntry) => void;
   onDeleteHistoryEntry: (entry: CheckpointHistoryEntry) => void;
+  /** CLI-L3: refresh the parent's "Active build" file list too — it
+      comes from loadProjectFiles, not from the directory trees below. */
+  onRefreshProjectFiles?: () => void;
 }
 
 const HIDDEN_WORKSPACE_NAMES = new Set([
@@ -177,6 +180,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
   onRefreshCheckpointHistory,
   onRestoreHistoryEntry,
   onDeleteHistoryEntry,
+  onRefreshProjectFiles,
 }) => {
   const [subView, setSubView] = useState<'code' | 'history'>('code');
   const [explorerOpen, setExplorerOpen] = useState(true);
@@ -405,6 +409,10 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
     for (const d of dirsToRefresh) {
       void fetchDir(d, true);
     }
+    // CLI-L3: Refresh must also refresh the "Active build" list, which
+    // comes from the parent's loadProjectFiles — files created on disk
+    // since the last poll otherwise never appear until the next turn.
+    onRefreshProjectFiles?.();
     onSelectArtifact(selectedArtifact);
   };
 

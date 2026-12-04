@@ -123,6 +123,9 @@ interface ProjectFilesPayload {
   dependencies: Record<string, string>;
   files: Record<string, string>;
   filePaths: string[];
+  // CLI-M5: the server caps the file list (80 files / 1.5 MB) — when
+  // true the preview/explorer hold only a partial file set.
+  truncated?: boolean;
 }
 
 // ---- Unknown-JSON narrowing helpers -------------------------------------
@@ -471,6 +474,13 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     currentSessionId ? `projects/${currentSessionId}/index.html` : 'projects/index.html'
   );
   const manuallyPickedArtifactRef = useRef(false);
+  // CLI-H2 / CLI-M1: latest-selection mirrors for async-load guards —
+  // a fetch started for file/session A must never apply its result
+  // after the user has moved to file/session B.
+  const selectedArtifactRef = useRef(selectedArtifact);
+  const currentSessionIdRef = useRef(currentSessionId);
+  selectedArtifactRef.current = selectedArtifact;
+  currentSessionIdRef.current = currentSessionId;
   const [artifactContent, setArtifactContent] = useState<string | null>(null);
   const [artifactReloadTick, setArtifactReloadTick] = useState(0);
   // Step 12 (P1): editable Artifacts panel. Read-only code inspector stays the
@@ -505,11 +515,15 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   const loadCheckpointHistory = useCallback(async (sessionId: string) => {
     setCheckpointHistoryLoading(true);
     try {
-      setCheckpointHistory(await listCheckpointHistory(sessionId));
+      const history = await listCheckpointHistory(sessionId);
+      // CLI-M1: ignore a slow load that resolves after a session switch.
+      if (sessionId !== currentSessionIdRef.current) return;
+      setCheckpointHistory(history);
     } catch {
+      if (sessionId !== currentSessionIdRef.current) return;
       setCheckpointHistory([]);
     } finally {
-      setCheckpointHistoryLoading(false);
+      if (sessionId === currentSessionIdRef.current) setCheckpointHistoryLoading(false);
     }
   }, []);
   const loadVersions = useCallback(async (sessionId: string) => {
@@ -517,11 +531,14 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     try {
       const res = await fetch(`/api/projects/${encodeURIComponent(sessionId)}/versions`);
       const data: unknown = await res.json();
+      // CLI-M1: ignore a slow load that resolves after a session switch.
+      if (sessionId !== currentSessionIdRef.current) return;
       setVersions(isRecord(data) && Array.isArray(data.versions) ? data.versions.filter(isProjectVersion) : []);
     } catch {
+      if (sessionId !== currentSessionIdRef.current) return;
       setVersions([]);
     } finally {
-      setVersionsLoading(false);
+      if (sessionId === currentSessionIdRef.current) setVersionsLoading(false);
     }
   }, []);
   // Refresh the list whenever the Artifacts tab opens for a session —
@@ -548,6 +565,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       if (!res.ok) return;
       const raw: unknown = await res.json();
       if (!isRecord(raw)) return;
+      // CLI-M1: ignore a slow load that resolves after a session switch.
+      if (sessionId !== currentSessionIdRef.current) return;
       const filesObj: Record<string, string> = {};
       if (isRecord(raw.files)) {
         for (const [k, v] of Object.entries(raw.files)) {
@@ -570,6 +589,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         dependencies: depsObj,
         files: filesObj,
         filePaths,
+        // CLI-M5: surface the server's file-list cap.
+        truncated: raw.truncated === true,
       });
     } catch {
       /* ignore transient fetch failure */
@@ -579,8 +600,12 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   useEffect(() => {
     setPreviewEngineOverride('auto');
     setSandpackRuntimeError(false);
+    // CLI-M1: clear the previous session's files/versions/history at
+    // once on switch — never show session A's project while B loads.
+    setProjectFiles(null);
+    setVersions([]);
+    setCheckpointHistory([]);
     if (!currentSessionId) {
-      setProjectFiles(null);
       return;
     }
     void loadProjectFiles(currentSessionId);
@@ -898,27 +923,41 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     }
     setArtifactContent('Loading file...');
     setArtifactLoaded(false);
+    // CLI-H2: guard the fetch with the selection at fetch start AND an
+    // AbortController — a slow read for file A must never seed the
+    // editor/viewer after the user has picked file B (Save would then
+    // overwrite B with A's content). The controller aborts the
+    // in-flight request on selection change; the guard covers a
+    // response that already landed.
+    const requestedArtifact = selectedArtifact;
+    const requestedSessionId = currentSessionId;
+    const controller = new AbortController();
     fetch('/api/tools/file-read', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ filePath: selectedArtifact }),
+      signal: controller.signal,
     })
       .then(res => res.json())
       .then((data: unknown) => {
+        if (requestedArtifact !== selectedArtifactRef.current || requestedSessionId !== currentSessionIdRef.current) return;
         const body = isRecord(data) ? data : {};
         const content = asString(body.content);
         if (content !== undefined) {
           setArtifactContent(content);
           setArtifactLoaded(true);
         } else {
-          setArtifactContent(`// ${selectedArtifact}\n// ${asString(body.error) ?? 'File ready in workspace'}`);
+          setArtifactContent(`// ${requestedArtifact}\n// ${asString(body.error) ?? 'File ready in workspace'}`);
           setArtifactLoaded(false);
         }
       })
-      .catch(() => {
-        setArtifactContent(`// Failed to read ${selectedArtifact}`);
+      .catch((err: unknown) => {
+        if (err instanceof Error && err.name === 'AbortError') return;
+        if (requestedArtifact !== selectedArtifactRef.current || requestedSessionId !== currentSessionIdRef.current) return;
+        setArtifactContent(`// Failed to read ${requestedArtifact}`);
         setArtifactLoaded(false);
       });
+    return () => { controller.abort(); };
   }, [activeCoderTab, selectedArtifact, currentSessionId, currentSessionHtml, sessionIndexPath, projectFiles?.exists, modifiedFiles.length, artifactReloadTick]);
 
   // Step 12 (P1): switching files exits edit mode and clears the save status.
@@ -2203,6 +2242,14 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         {/* --- TAB 2: LIVE PREVIEW VIEW --- */}
         {activeCoderTab === 'preview' && (
           <div className="flex-1 flex flex-col h-full bg-slate-950 overflow-hidden">
+            {/* CLI-M5: the server caps the file list (80 files / 1.5 MB)
+                — a truncated project previews/explores only a partial
+                file set, so say so instead of looking broken. */}
+            {projectFiles?.truncated && (
+              <div className="flex-shrink-0 px-4 py-2 bg-amber-500/10 border-b border-amber-500/30 text-xs text-amber-300">
+                Showing only the first 80 files of this project (server limit) — some files are missing from this preview. Download the ZIP for the full project.
+              </div>
+            )}
             {/* Preview Toolbar */}
             <div className="h-12 border-b border-slate-800 px-4 bg-[#18191d] flex items-center justify-between flex-shrink-0">
               <div className="flex items-center gap-2 truncate min-w-0">
@@ -2635,6 +2682,14 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
         {/* --- TAB 3: ARTIFACTS VIEW (Google AI Studio File Explorer & Code Inspector) --- */}
         {activeCoderTab === 'artifacts' && (
+          <>
+          {/* CLI-M5: same truncation warning as the Preview tab — the
+              "Active build" list below is partial when truncated. */}
+          {projectFiles?.truncated && (
+            <div className="flex-shrink-0 px-4 py-2 bg-amber-500/10 border-b border-amber-500/30 text-xs text-amber-300">
+              Showing only the first 80 files of this project (server limit) — some files are missing from this list. Download the ZIP for the full project.
+            </div>
+          )}
           <ArtifactsExplorer
             currentSessionId={currentSessionId}
             selectedArtifact={selectedArtifact}
@@ -2674,7 +2729,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             onRefreshCheckpointHistory={() => { if (currentSessionId) void loadCheckpointHistory(currentSessionId); }}
             onRestoreHistoryEntry={(entry) => { void handleRestoreHistoryEntry(entry); }}
             onDeleteHistoryEntry={(entry) => { void handleDeleteHistoryEntry(entry); }}
+            onRefreshProjectFiles={() => { if (currentSessionId) void loadProjectFiles(currentSessionId); }}
           />
+          </>
         )}
 
         {activeCoderTab === 'browser' && (

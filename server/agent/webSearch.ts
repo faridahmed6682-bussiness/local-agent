@@ -298,6 +298,11 @@ function sleep(ms: number): Promise<void> {
 /** Per-provider cooldowns after 429/503 (A20 M53): host -> resume time. */
 const providerCooldowns = new Map<string, number>();
 
+/** BRW-L5: bound for the identical-query outcome cache — it used to
+ * grow one entry per distinct query for the process lifetime (the 60 s
+ * TTL was checked on read, entries were never deleted). */
+const SEARCH_CACHE_MAX_ENTRIES = 500;
+
 /** Identical-query outcome cache (A20 M53): query -> outcome + time. */
 const searchCache = new Map<string, { outcome: WebSearchOutcome; at: number }>();
 
@@ -508,7 +513,18 @@ export async function searchWeb(query: string, opts: SearchWebOptions = {}): Pro
       (outcome.provider === 'duckduckgo' || outcome.provider === 'wikipedia') && isTimeSensitiveQuery(q)
         ? { ...outcome, staleFallback: true }
         : outcome;
-    searchCache.set(q, { outcome: flagged, at: Date.now() });
+    // BRW-L5: drop expired entries on write, then evict oldest-first
+    // (Map insertion order) so the cache can never grow past the cap.
+    const now = Date.now();
+    for (const [key, entry] of searchCache) {
+      if (now - entry.at >= SEARCH_CACHE_TTL_MS) searchCache.delete(key);
+    }
+    while (searchCache.size >= SEARCH_CACHE_MAX_ENTRIES) {
+      const oldest = searchCache.keys().next().value;
+      if (oldest === undefined) break;
+      searchCache.delete(oldest);
+    }
+    searchCache.set(q, { outcome: flagged, at: now });
     return flagged;
   };
 

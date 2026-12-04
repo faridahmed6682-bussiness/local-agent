@@ -313,7 +313,9 @@ await check('L-2: a primary-created session does not wait on the secondary — t
 });
 
 await check('L-2 static: the flush is awaited before the secondary create, and no post-create fire-and-forget flush remains', () => {
-  const startFn = workerSrc.slice(workerSrc.indexOf('export async function startLiveSession('), workerSrc.indexOf('/** A20 M43', workerSrc.indexOf('export async function startLiveSession(')));
+  // BRW-M5: startLiveSession is now a thin serialiser wrapper; the
+  // awaited flush lives in startLiveSessionInner — slice that.
+  const startFn = workerSrc.slice(workerSrc.indexOf('async function startLiveSessionInner('), workerSrc.indexOf('/** A20 M43', workerSrc.indexOf('async function startLiveSessionInner(')));
   assert.ok(startFn.includes('await retryPendingCookieStoreMirrors();'), 'startLiveSession must await the pending-mirror flush on the failover path');
   assert.ok(!startFn.includes('void retryPendingCookieStoreMirrors()'), 'startLiveSession must NOT keep a post-create fire-and-forget flush');
   assert.ok(

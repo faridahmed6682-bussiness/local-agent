@@ -155,6 +155,9 @@ export async function chatWithAI(
   let buffer = '';
   let accumulatedText = '';
   let latestImageUrl: string | undefined = undefined;
+  // CLI-L1: track whether the server ever sent `done` — a stream cut
+  // short by a proxy must not present as a clean finish.
+  let sawDone = false;
 
   for (;;) {
     const { done, value } = await reader.read();
@@ -291,6 +294,23 @@ export async function chatWithAI(
           }
           break;
 
+        case 'continuation_available': {
+          // CLI-L1: the server lists remaining plan tasks here — surface
+          // them as an action line instead of silently dropping the event.
+          if (Array.isArray(event.remainingTasks) && event.remainingTasks.length > 0) {
+            onAction(`📋 Remaining tasks: ${event.remainingTasks.slice(0, 6).map(String).join(', ')} — reply "Continue" to finish them.`);
+          }
+          break;
+        }
+
+        case 'rate_limit_wait': {
+          // CLI-L1: the server pauses for a rate-limit window — tell the
+          // user instead of silently dropping the event.
+          const waitSec = typeof event.waitSec === 'number' ? event.waitSec : undefined;
+          onAction(`Rate limit — waiting ${waitSec !== undefined ? `${String(waitSec)}s` : 'briefly'} before continuing…`);
+          break;
+        }
+
         case 'error': {
           const message = typeof event.error === 'string' && event.error ? event.error : 'Server processing error';
           const serverErr = new Error(message) as Error & { isAuthError?: boolean };
@@ -299,6 +319,7 @@ export async function chatWithAI(
         }
 
         case 'done': {
+          sawDone = true;
           const doneKeyId =
             (typeof event.activeKeyId === 'string' && event.activeKeyId) ||
             (typeof event.keyId === 'string' && event.keyId) ||
@@ -317,5 +338,22 @@ export async function chatWithAI(
         }
       }
     }
+  }
+
+  // CLI-L1: flush any leftover buffered event, then require a `done` —
+  // a stream cut short by a proxy used to return normally and App
+  // marked the turn finished with a partial reply. An `error` event
+  // throws inside the loop, so reaching here without `done` means the
+  // stream ended early.
+  buffer += decoder.decode();
+  const tail = buffer.trim();
+  if (tail.startsWith('data:')) {
+    try {
+      const parsed: unknown = JSON.parse(tail.replace(/^data:\s*/, ''));
+      if (isRecord(parsed) && parsed.type === 'done') sawDone = true;
+    } catch { /* unparseable tail — still a truncated stream */ }
+  }
+  if (!sawDone) {
+    throw new Error('The reply stream ended before the server finished (no done event) — the reply may be incomplete. Please send the message again.');
   }
 }

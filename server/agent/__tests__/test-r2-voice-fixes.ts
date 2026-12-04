@@ -126,8 +126,12 @@ const dashboardModalSpan = fnSpan(
   '// GENERAL ASSISTANT (2026-11-29)',
 );
 check('N1: Dashboard onSelectProject ends the live call before switching', () => {
-  assertPresent(dashboardModalSpan, END_CALL, 'dashboardModal onSelectProject');
-  assertOrder(dashboardModalSpan, END_CALL, 'setCurrentSessionId(sid);', 'dashboardModal onSelectProject');
+  // CLI-H1: "Open project" routes through the full session load —
+  // handleSelectSession ends the live call before switching (pinned by
+  // the check above), so the Dashboard handler only has to delegate.
+  assertPresent(dashboardModalSpan, 'void handleSelectSession(sid);', 'dashboardModal onSelectProject');
+  assertPresent(selectSpan, END_CALL, 'handleSelectSession ends the call (Dashboard delegates to it)');
+  assertOrder(selectSpan, END_CALL, 'setCurrentSessionId(session.id);', 'handleSelectSession (Dashboard path)');
 });
 
 // --- N1: session switching is disabled in the UI while live -----------

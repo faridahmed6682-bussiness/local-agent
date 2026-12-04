@@ -2303,10 +2303,26 @@ export async function executeToolWithLiveEvents(
       const liveId = execCtx.liveSessionId;
       let liveElements: string | undefined;
       try {
-        const isLoginUrl = isLoginPage(execCtx.liveSessionUrl || '');
+        // BRW-M6: login detection was URL-only, so a sign-in page at a
+        // non-login URL wasted vision calls (Gemini refuses, Gemma
+        // retries, then text fallback). Fetch the live page text first
+        // when the URL is not already a login URL, and pass it in —
+        // reusing the fetched text as the describe source when it is
+        // a login page, so the extra fetch is not wasted.
+        let isLoginUrl = isLoginPage(execCtx.liveSessionUrl || '');
+        let prefetchedPageText: string | null = null;
+        if (!isLoginUrl) {
+          try {
+            const page = await livePageText(liveId);
+            prefetchedPageText = page.text;
+            isLoginUrl = isLoginPage(execCtx.liveSessionUrl || '', page.text);
+          } catch { /* text unavailable — fall through to frame vision */ }
+        }
         const [snapRes, secondaryRes] = await Promise.allSettled([
           getLiveSnapshot(liveId),
-          isLoginUrl ? livePageText(liveId) : getLiveFrame(liveId),
+          isLoginUrl
+            ? (prefetchedPageText !== null ? Promise.resolve({ text: prefetchedPageText }) : livePageText(liveId))
+            : getLiveFrame(liveId),
         ]);
         if (snapRes.status === 'fulfilled') {
           liveElements = formatLiveElements(snapRes.value);
@@ -5808,13 +5824,21 @@ The server will execute it immediately and send back the result so you can conti
   // already produced text — partial text is never delivered as success.
   // A stop is not a failure: the user took over, so return a short note
   // instead of throwing (which would rotate keys and retry the turn).
+  // CLI-M2: settle the `coder: working` status emitted at the planner
+  // hook — without this the TeamStatus strip pulsed "Coder …" forever
+  // after every finished build. Failed on stop / empty reply, done on
+  // a real finish (the client also settles in handleSend's finally, so
+  // a dropped SSE still clears).
+  if (teamEnabled && isTurnCancelledFor(execCtx)) sendEvent({ type: 'agent_status', agent: 'coder', status: 'failed', detail: 'Stopped' });
   if (isTurnCancelledFor(execCtx)) return '⏹ Turn stopped — you took over the browser.';
   if (!committedText.trim()) {
     // A20-M24: the round budget was already spent before this attempt
     // ran a round — report the exhausted budget, not a generic empty reply.
+    if (teamEnabled) sendEvent({ type: 'agent_status', agent: 'coder', status: 'failed', detail: 'Empty reply' });
     if (maxRounds === 0) throw new Error('Turn round budget already exhausted — no rounds left this turn.');
     throw new Error('The model returned an empty response (no text produced).');
   }
+  if (teamEnabled) sendEvent({ type: 'agent_status', agent: 'coder', status: 'done' });
   recordModelSuccess(targetModel);
   return committedText;
 }
@@ -6862,13 +6886,22 @@ export async function runGeminiAgentLoop(
   // already produced text — partial text is never delivered as success.
   // A stop is not a failure: the user took over, so return a short note
   // instead of throwing (which would rotate keys and retry the turn).
+  // CLI-M2: settle the coder status (see the OpenAI loop's terminal
+  // block) — this loop never emitted `coder: working` at all, but a
+  // `coder: done` here still clears any strip state from a previous
+  // attempt on the same turn. (No teamEnabled here — this loop has no
+  // team-status variable, so the team gate is inlined.)
+  const geminiTeamEnabled = allowTools && requiresImplementation && !browserWorkMode;
+  if (geminiTeamEnabled && isTurnCancelledFor(execCtx)) sendEvent({ type: 'agent_status', agent: 'coder', status: 'failed', detail: 'Stopped' });
   if (isTurnCancelledFor(execCtx)) return '⏹ Turn stopped — you took over the browser.';
   if (!committedText.trim()) {
     // A20-M24: the round budget was already spent before this attempt
     // ran a round — report the exhausted budget, not a generic empty reply.
+    if (geminiTeamEnabled) sendEvent({ type: 'agent_status', agent: 'coder', status: 'failed', detail: 'Empty reply' });
     if (maxRounds === 0) throw new Error('Turn round budget already exhausted — no rounds left this turn.');
     throw new Error('The model returned an empty response (no text produced).');
   }
+  if (geminiTeamEnabled) sendEvent({ type: 'agent_status', agent: 'coder', status: 'done' });
   recordModelSuccess(targetModel);
   return committedText;
 }
@@ -7242,10 +7275,23 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       // rides along so the first click can use a ref; Item 3: a login
       // page is described from live-tab DOM text, never a screenshot.
       try {
-        const isLoginOpen = isLoginPage(browserWork.url);
+        // BRW-M6: as in the post-action loop above — a sign-in page at
+        // a non-login URL must be caught from its page text before any
+        // screenshot is sent to vision.
+        let isLoginOpen = isLoginPage(browserWork.url);
+        let prefetchedOpenText: string | null = null;
+        if (!isLoginOpen) {
+          try {
+            const page = await livePageText(browserWorkLiveSessionId);
+            prefetchedOpenText = page.text;
+            isLoginOpen = isLoginPage(browserWork.url, page.text);
+          } catch { /* text unavailable — fall through to frame vision */ }
+        }
         const [snapRes, secondaryRes] = await Promise.allSettled([
           getLiveSnapshot(browserWorkLiveSessionId),
-          isLoginOpen ? livePageText(browserWorkLiveSessionId) : getLiveFrame(browserWorkLiveSessionId),
+          isLoginOpen
+            ? (prefetchedOpenText !== null ? Promise.resolve({ text: prefetchedOpenText }) : livePageText(browserWorkLiveSessionId))
+            : getLiveFrame(browserWorkLiveSessionId),
         ]);
         if (snapRes.status === 'fulfilled') {
           lastMessage += `\n\n${formatLiveElements(snapRes.value)}`;

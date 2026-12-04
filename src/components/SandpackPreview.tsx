@@ -118,7 +118,8 @@ interface PreparedSandpackConfig {
   signature: string;
 }
 
-function prepareSandpackConfig(
+/** Exported for tests (test-audit-client-browser.ts). */
+export function prepareSandpackConfig(
   rawFiles: Record<string, string>,
   rawDeps?: Record<string, string>,
   rawEntry?: string,
@@ -151,9 +152,19 @@ function prepareSandpackConfig(
   }
 
   // Resolve entry file
-  let entry = rawEntry && normalized[rawEntry]
-    ? rawEntry
+  const rawEntryNorm = rawEntry ? (rawEntry.startsWith('/') ? rawEntry : `/${rawEntry}`) : undefined;
+  let entry = rawEntryNorm && normalized[rawEntryNorm]
+    ? rawEntryNorm
     : ENTRY_CANDIDATES.find((c) => c in normalized);
+
+  // CLI-M3: App.tsx/App.jsx is a component, not an entry — it only
+  // exports App and has no createRoot mount. The server returns it as
+  // the entry for App-only projects, which previewed blank. Fall
+  // through to the synthetic mount entry below when the resolved entry
+  // is an App file.
+  if (entry && APP_CANDIDATES.includes(entry)) {
+    entry = undefined;
+  }
 
   if (!entry) {
     const appPath = APP_CANDIDATES.find((c) => c in normalized);
