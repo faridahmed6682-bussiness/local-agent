@@ -70,14 +70,16 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
     }
   };
 
+  const [showDetails, setShowDetails] = useState(false);
+
   return (
     <div className="w-full rounded-2xl bg-slate-900/90 border border-slate-800 shadow-xl overflow-hidden text-xs transition-all">
       {/* Header bar */}
-      <button
-        onClick={() => { setIsOpen(!isOpen); }}
-        className="w-full px-4 py-3 flex items-center justify-between hover:bg-slate-800/60 transition-colors cursor-pointer text-left gap-2"
-      >
-        <div className="flex items-center gap-2.5 min-w-0">
+      <div className="w-full px-4 py-3 flex items-center justify-between hover:bg-slate-800/60 transition-colors text-left gap-2">
+        <button
+          onClick={() => { setIsOpen(!isOpen); }}
+          className="flex-1 flex items-center gap-2.5 min-w-0 cursor-pointer text-left"
+        >
           <div className="text-slate-200 font-semibold flex items-center gap-2 text-xs flex-shrink-0">
             {isLoading ? (
               <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin" />
@@ -92,19 +94,30 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
           <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-500/10 text-[10px] text-indigo-300 font-mono border border-indigo-500/20 truncate max-w-[180px]">
             ⚡ {modelName}
           </span>
-        </div>
+        </button>
 
-        <div className="flex items-center gap-3 flex-shrink-0">
+        <div className="flex items-center gap-2.5 flex-shrink-0">
+          <button
+            onClick={(e) => { e.stopPropagation(); setShowDetails(!showDetails); }}
+            className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] font-medium border border-slate-700 transition-colors cursor-pointer"
+          >
+            {showDetails ? 'Hide details' : 'Show details'}
+          </button>
           <div className="flex items-center gap-1 text-[11px] text-slate-400 font-mono">
             <span>{isLoading ? `Running ${durationText}` : durationText}</span>
           </div>
-          {isOpen ? (
-            <ChevronDown className="w-4 h-4 text-slate-400" />
-          ) : (
-            <ChevronRight className="w-4 h-4 text-slate-400" />
-          )}
+          <button
+            onClick={() => { setIsOpen(!isOpen); }}
+            className="cursor-pointer text-slate-400 p-1"
+          >
+            {isOpen ? (
+              <ChevronDown className="w-4 h-4 text-slate-400" />
+            ) : (
+              <ChevronRight className="w-4 h-4 text-slate-400" />
+            )}
+          </button>
         </div>
-      </button>
+      </div>
 
       {/* Expanded Accordion Body */}
       {isOpen && (
@@ -167,8 +180,8 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
                         </span>
                       )}
                     </div>
-                    {step.details && (
-                      <div className="text-[10px] text-slate-400 mt-0.5 whitespace-pre-wrap break-all font-sans">
+                    {((showDetails || step.status === 'running') && step.details) && (
+                      <div className="text-[10px] text-slate-300 mt-1 p-2 rounded bg-slate-950 border border-slate-800 whitespace-pre-wrap break-all font-mono">
                         {step.details}
                       </div>
                     )}
