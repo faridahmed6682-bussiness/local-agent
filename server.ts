@@ -73,7 +73,7 @@ import {
   type OrchestratedChatRequest,
   type OrchestratedChatResponse,
 } from './server/agent/apiOrchestrator.ts';
-import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, clientSafeErrorMessage } from './server/agent/browserWorker.ts';
+import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveSnapshot, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, clientSafeErrorMessage } from './server/agent/browserWorker.ts';
 import { initDurableRegistries } from './server/agent/durableRegistries.ts';
 import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTranslate.ts';
 import { registerLiveTabs } from './server/agent/liveKeepAlive.ts';
@@ -1244,6 +1244,31 @@ async function startServer() {
         return;
       }
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to fetch a live browser frame') });
+    }
+  }));
+
+  // Browser-accuracy Item 1 — aria snapshot: the live page's
+  // accessible tree with [ref=eN] markers, so the panel/agent can
+  // click an element by stable id instead of coordinates. Mirrors
+  // GET /frame above: same S18-H8 owner check, same session-gone 502.
+  // An older worker without the snapshot route answers 404, surfaced
+  // as a plain 502 — the caller degrades to coordinates.
+  app.get('/api/browser/live/snapshot', toAsyncHandler(async (req, res) => {
+    try {
+      const sessionId = queryStr(req.query.sessionId);
+      if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
+      // S18-H8: a pairing may only watch a live session it opened.
+      if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+      }
+      const snapshot = await getLiveSnapshot(sessionId);
+      res.json({ success: true, ...snapshot });
+    } catch (err: unknown) {
+      if (isWorkerSessionGoneError(err)) {
+        res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
+        return;
+      }
+      res.status(502).json({ success: false, error: errMsg(err, 'Failed to fetch a live browser snapshot') });
     }
   }));
 

@@ -1303,6 +1303,13 @@ export async function startLiveSession(
   return { id, url: strField(body, 'url') || url, width: numField(body, 'width'), height: numField(body, 'height'), paused: isRecord(body) ? Boolean(body.paused) : false, ...(createdOn !== cfg.primaryUrl ? { createdOnSecondary: true } : {}) };
 }
 
+/** Browser-accuracy Item 1: an aria-snapshot element id is `e` + a
+ * number (`e12`) — the `[ref=eN]` marker the worker's
+ * GET /api/live/:id/snapshot returns. Anything else is not a ref. */
+export function isLiveRef(v: unknown): v is string {
+  return typeof v === 'string' && /^e\d+$/.test(v);
+}
+
 /** A20 M43 — allowlist for POST /api/browser/live/action. The route
  * used to forward any verb + any fields straight to the worker
  * (`rest = {...body}` minus sessionId/action), so a paired caller
@@ -1320,8 +1327,8 @@ export const LIVE_ACTION_ALLOWLIST: Record<string, string[] | undefined> = {
   forward: [],
   reload: [],
   hover: ['x', 'y', 'selector'],
-  click: ['selector', 'button'],
-  type: ['selector', 'text'],
+  click: ['selector', 'button', 'ref'],
+  type: ['selector', 'text', 'ref'],
   evaluate: ['expression'],
   viewport: ['width', 'height'],
   pdf: [],
@@ -1346,14 +1353,21 @@ export function validateLiveAction(
         return { error: 'hover requires x and y (numbers) or selector (a non-empty string)' };
       }
       break;
-    case 'click':
-      if (!isNonEmptyString(body.selector)) return { error: 'click requires selector (a non-empty string)' };
+    case 'click': {
+      // Browser-accuracy Item 1: a click names its element by CSS
+      // selector OR by aria-snapshot ref (eN, from getLiveSnapshot) —
+      // either locates it; a ref must be eN-shaped.
+      if (body.ref !== undefined && !isLiveRef(body.ref)) return { error: 'click ref must be an element id like e12 (from the live snapshot)' };
+      if (!isNonEmptyString(body.selector) && body.ref === undefined) return { error: 'click requires selector (a non-empty string) or ref (an element id like e12)' };
       if (body.button !== undefined && typeof body.button !== 'string') return { error: 'click button must be a string' };
       break;
-    case 'type':
-      if (!isNonEmptyString(body.selector)) return { error: 'type requires selector (a non-empty string)' };
+    }
+    case 'type': {
+      if (body.ref !== undefined && !isLiveRef(body.ref)) return { error: 'type ref must be an element id like e12 (from the live snapshot)' };
+      if (!isNonEmptyString(body.selector) && body.ref === undefined) return { error: 'type requires selector (a non-empty string) or ref (an element id like e12)' };
       if (typeof body.text !== 'string') return { error: 'type requires text (a string)' };
       break;
+    }
     case 'evaluate':
       if (!isNonEmptyString(body.expression)) return { error: 'evaluate requires expression (a non-empty string)' };
       break;
@@ -1578,6 +1592,66 @@ export async function getLiveFrame(sessionId: string): Promise<{ image: string; 
   const buf = await liveSessionBinaryFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/frame`, 15000);
   if (!buf.length) throw new Error('Browser worker returned no live frame.');
   return { image: `data:image/jpeg;base64,${buf.toString('base64')}` };
+}
+
+/** Browser-accuracy Item 1 — an aria snapshot of the live page:
+ * Playwright's `page.ariaSnapshot({ mode: 'ai' })` — the accessible
+ * tree with `[ref=eN]` markers on interactive elements, so the driver
+ * can click an element by stable id instead of guessing coordinates
+ * from a screenshot. The worker serves it at
+ * GET /api/live/:id/snapshot; an older worker without that route
+ * answers 404 and this throws — callers degrade to coordinates. */
+export interface LiveSnapshot {
+  ok: boolean;
+  sessionId: string;
+  url?: string;
+  title?: string;
+  ariaSnapshot: string;
+}
+
+/** Cap for the aria snapshot attached to a turn (chars) — same scale
+ * as the 8,000-char live page-text cap, so the element list never
+ * floods the context. */
+export const MAX_LIVE_SNAPSHOT_CHARS = 8000;
+
+/** GET /api/live/:id/snapshot — the live page's aria snapshot.
+ * Throws when the worker has no snapshot route (older worker) or the
+ * session is gone, so callers can fall back to coordinates. */
+export async function getLiveSnapshot(sessionId: string): Promise<LiveSnapshot> {
+  const cfg = getWorkerConfig();
+  if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
+  if (!sessionId) throw new Error('getLiveSnapshot needs a session id.');
+  const body = await liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/snapshot`, {}, 15000, true);
+  const snap = isRecord(body) ? strField(body, 'ariaSnapshot') : '';
+  if (!snap) throw new Error('Browser worker returned no live snapshot (the worker may not support /snapshot yet).');
+  return {
+    ok: isRecord(body) ? Boolean(body.ok) : false,
+    sessionId: strField(body, 'sessionId') || sessionId,
+    url: strField(body, 'url'),
+    title: strField(body, 'title'),
+    ariaSnapshot: snap,
+  };
+}
+
+/** Format a snapshot as the [LIVE ELEMENTS] context block the driving
+ * model sees: the (truncated) aria tree plus the instruction to click
+ * by ref instead of coordinates. Refs are valid only until the next
+ * snapshot — a navigation or action can renumber them, so the model
+ * must use the latest block. Pure function, exported for tests. */
+export function formatLiveElements(snapshot: LiveSnapshot): string {
+  const tree = snapshot.ariaSnapshot.length > MAX_LIVE_SNAPSHOT_CHARS
+    ? `${snapshot.ariaSnapshot.slice(0, MAX_LIVE_SNAPSHOT_CHARS)}\n…(snapshot truncated at ${String(MAX_LIVE_SNAPSHOT_CHARS)} chars)`
+    : snapshot.ariaSnapshot;
+  const where = snapshot.url || snapshot.title ? ` (${[snapshot.url, snapshot.title].filter(Boolean).join(' — ')})` : '';
+  return `[LIVE ELEMENTS${where} — click elements by their ref (browser_click ref=e12), NOT by x/y coordinates. Refs are valid only until the next action/navigation — use the latest [LIVE ELEMENTS] block:\n${tree}]`;
+}
+
+/** Does this aria snapshot still contain this ref? Pure check for the
+ * stale-ref retry: a ref that is gone from a fresh snapshot no longer
+ * resolves, so the click must fall back to coordinates. */
+export function snapshotHasRef(snapshot: LiveSnapshot, ref: string): boolean {
+  if (!isLiveRef(ref)) return false;
+  return snapshot.ariaSnapshot.includes(`[ref=${ref}]`);
 }
 
 /** Navigation-history state for one live tab (Phase 2). */
