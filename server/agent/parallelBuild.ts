@@ -42,7 +42,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { chatOnce, cheapChain, codingChain } from './llmClient.ts';
 import { antigravityCoderFn } from './antigravityCoder.ts';
-import { planSliceForPart, isProtectedWorkspaceFile, SITE_ASSET_EXTENSIONS } from './planFile.ts';
+import { planSliceForPart, PROTECTED_FILES, SITE_ASSET_EXTENSIONS } from './planFile.ts';
 /** Re-exported for existing importers — the set itself lives in planFile.ts (R1 L13). */
 export { SITE_ASSET_EXTENSIONS };
 import { listRouterKeys, type RouterKey, type RouterProvider } from '../router/keys.ts';
@@ -244,7 +244,7 @@ function normalizePlanFile(raw: string): string | null {
   const prefix = /^(projects|src)\//i.exec(f);
   if (prefix) f = `${prefix[1].toLowerCase()}${f.slice(prefix[1].length)}`;
   const base = (f.split('/').pop() || '').toLowerCase();
-  if (isProtectedWorkspaceFile(f)) return null;
+  if (PROTECTED_FILES.has(base)) return null;
   if (f.startsWith('projects/') || f.startsWith('src/')) return f;
   if (!f.includes('/')) {
     const ext = base.includes('.') ? (base.split('.').pop() || '') : '';
@@ -446,41 +446,52 @@ export function splitPlanIntoParts(planText: string, maxParts: number = PARALLEL
  * (`key:<fingerprint>`), so unlabeled keys never block each other.
  */
 export async function assignDistinctKeys(partCount: number, holder: string = parallelBuildLeaseHolder(), ownerKey?: string): Promise<RouterKey[]> {
-  const providers: RouterProvider[] = ['gemini', 'groq', 'openrouter'];
-  // SEQUENTIAL awaits, not Promise.all: listRouterKeys is cheap here and
-  // sequential keeps the per-provider ordering deterministic.
-  const perProvider: RouterKey[][] = [];
-  for (const p of providers) {
-    // Key-pin follow-up (2026-12-01): pass this run's holder, so keys
-    // leased to THIS holder stay visible — a crashed run's lease can be
-    // re-taken under the same stable holder (`parallel-build:<sessionId>`)
-    // instead of the assignment reading its own keys as reserved. Keys
-    // leased to any OTHER holder are still dropped (see listRouterKeys).
-    // R1 M2: pass the run's owner too — without it a parallel build
-    // queued by a second pairing assigns (and burns) the owner's keys.
-    perProvider.push(await listRouterKeys(p, { leaseHolder: holder, ownerKey }).catch(() => [] as RouterKey[]));
-  }
+  const geminiList = await listRouterKeys('gemini', { leaseHolder: holder, ownerKey }).catch(() => [] as RouterKey[]);
   const assigned: RouterKey[] = [];
   const seen = new Set<string>();
   const usedUnits = new Set<string>();
+
   let round = 0;
   while (assigned.length < partCount) {
-    let progressed = false;
-    for (let pi = 0; pi < perProvider.length; pi++) {
-      if (assigned.length >= partCount) break;
-      const list = perProvider[pi];
-      const provider = providers[pi];
-      const chosen = await pickLeasableKey(list.slice(round), provider, seen, usedUnits, holder);
-      if (chosen) {
-        seen.add(chosen.id);
-        if (provider === 'gemini') usedUnits.add(routerKeyUnit(chosen));
-        assigned.push(chosen);
-        progressed = true;
-      }
+    const chosen = await pickLeasableKey(geminiList.slice(round), 'gemini', seen, usedUnits, holder);
+    if (chosen) {
+      seen.add(chosen.id);
+      usedUnits.add(routerKeyUnit(chosen));
+      assigned.push(chosen);
+    } else {
+      break;
     }
-    if (!progressed) break;
     round++;
   }
+
+  if (assigned.length > 0) {
+    return assigned;
+  }
+
+  // Fallback ONLY when zero Gemini keys are available: Groq first, then OpenRouter.
+  let fallbackProviderUsed: string | null = null;
+  const fallbackProviders: RouterProvider[] = ['groq', 'openrouter'];
+  for (const provider of fallbackProviders) {
+    if (assigned.length >= partCount) break;
+    const list = await listRouterKeys(provider, { leaseHolder: holder, ownerKey }).catch(() => [] as RouterKey[]);
+    if (list.length > 0 && !fallbackProviderUsed) fallbackProviderUsed = provider;
+    let fRound = 0;
+    while (assigned.length < partCount) {
+      const chosen = await pickLeasableKey(list.slice(fRound), provider, seen, usedUnits, holder);
+      if (chosen) {
+        seen.add(chosen.id);
+        assigned.push(chosen);
+      } else {
+        break;
+      }
+      fRound++;
+    }
+  }
+
+  if (fallbackProviderUsed && assigned.length > 0) {
+    console.warn(`All Gemini keys failed — fell back to ${fallbackProviderUsed}/${assigned[0]?.id || 'key'}`);
+  }
+
   return assigned;
 }
 
@@ -1036,13 +1047,11 @@ export async function runParallelCoders(opts: {
 
     // Background status only — workers never talk to the user.
     parts.forEach((part, i) => {
-      const assignedKey = keys[i];
       onAgentStep?.({
         id: stepIds[i],
         kind: 'agent',
         label: `Parallel coder ${String(i + 1)}/${String(n)} — ${part.title}`,
         detail: part.files.join(', '),
-        output: `Engine: ${opts.coderEngine || 'chat'} · Assigned key: ${assignedKey.provider}/${assignedKey.id}\nTarget files (${String(part.files.length)}): ${part.files.join(', ')}`,
         status: 'running',
       });
     });
@@ -1308,12 +1317,6 @@ export async function runParallelCoders(opts: {
           recordError(f, `write failed: ${e instanceof Error ? e.message : 'write failed'}`);
         }
       }
-      const partWritten = part.files.filter((f) => !failedSet.has(f) && writtenSet.has(f));
-      const errLines = Object.entries(perFileErrors).map(([fp, err]) => `${fp}: ${err}`);
-      const partOutput = [
-        partWritten.length ? `Written: ${partWritten.join(', ')}` : 'Written: none',
-        ...(errLines.length ? errLines : writeError ? [writeError] : retryableError ? [retryableError] : []),
-      ].join('\n').slice(0, 900);
       onAgentStep?.({
         id: stepIds[i],
         kind: 'agent',
@@ -1321,7 +1324,6 @@ export async function runParallelCoders(opts: {
           ? `Parallel coder ${String(i + 1)}/${String(n)} wrote ${String(part.files.filter((f) => !failedSet.has(f)).length)}/${String(part.files.length)} file(s)${attempt > 1 ? ' after retry' : ''}`
           : `Parallel coder ${String(i + 1)}/${String(n)} wrote nothing${attempt > 1 ? ' after retry' : ''} — ${part.title}`,
         detail: part.files.join(', '),
-        output: partOutput,
         status: wroteAny ? 'done' : 'error',
         durationSec: Math.max(0.1, durationMs / 1000),
       });
