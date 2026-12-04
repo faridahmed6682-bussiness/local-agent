@@ -11,7 +11,7 @@
 // content, components — which the agent then builds from like any other brief.
 // The uploaded image is shown in the conversation (client) and stored with
 // the chat turn (server memory), never sent anywhere except the model call.
-import { chatOnce, planningChain } from './llmClient.ts';
+import { chatOnce, planningChain, cheapChain } from './llmClient.ts';
 import { verifyLive } from './modelChain.ts';
 
 const VISION_SYSTEM = `You are a UI designer describing a screenshot/design image so a website builder can recreate it as a working site. Describe ONLY what you can see. Be concrete and structured:
@@ -98,11 +98,94 @@ export function browserVisionChain(): string[] {
   return [...verifyLive(BROWSER_VISION_SEED), 'auto:smart'];
 }
 
+/** Browser-accuracy (Item 3) — a vision model refusing to describe a
+ * page. Gemini refuses sign-in / login screenshots ("for security
+ * reasons", "I can't describe this image", ...) as TEXT, not an error,
+ * so the refusal used to be returned as a successful answer. These
+ * patterns catch the refusal wordings (modelled on the tolerant
+ * parseVisualQAVerdict parser below). Exported for tests + callers. */
+const VISION_REFUSAL_RES = [
+  /for security reasons/i,
+  /unable to help with this image/i,
+  /(?:can't|cannot|unable to|not able to)\s+describe\s+(?:this|the|that)?\s*(?:image|screenshot|page|content)\b/i,
+  /i(?:'m| am) (?:unable|not able) to (?:describe|help|assist)(?:\s+\w+){0,4}?\s*(?:this|the)?\s*(?:image|screenshot|page|content)\b/i,
+  /i (?:can't|cannot|won't|will not) (?:describe|help|assist)(?:\s+\w+){0,4}?\s*(?:this|the)?\s*(?:image|screenshot|page|content)\b/i,
+  /refus(?:e|ing) to (?:describe|help|assist|answer|view|process)/i,
+  /(?:can't|cannot|unable to|not able to)\s+(?:view|see|read|access|process)\s+(?:this|the|that)\s+(?:image|screenshot|page|content)/i,
+  /(?:cannot|can't|unable to)\s+(?:provide|share|give)(?:\s+\w+){0,4}?\s*(?:description|details)\b/i,
+  /i (?:don't|do not) have (?:the )?(?:ability|permission) to (?:describe|view|see|read)\s+(?:this|the)\s+(?:image|screenshot|page)/i,
+  /describing (?:this|the) (?:image|screenshot|page) (?:is|would be) (?:against|not allowed|prohibited)/i,
+];
+
+export function isVisionRefusal(text: string): boolean {
+  const t = (text || '').trim();
+  if (!t) return false;
+  return VISION_REFUSAL_RES.some((re) => re.test(t));
+}
+
+/** Browser-accuracy (Item 3) — is this URL / page text a sign-in page?
+ * URL markers (/login, /signin, /auth, /account, /oauth) or visible-text
+ * markers (sign in / log in / password / "continue with"). Used to
+ * route login pages to the text-first path (describe from the live tab's
+ * DOM text) instead of sending a screenshot to Gemini at all.
+ * Description only — no caller of this ever reads, types, or submits
+ * credentials; login pages are describe-only. */
+const LOGIN_URL_RE = /\/(login|log-in|sign-?in|signin|auth|oauth|account|session)\b/i;
+const LOGIN_TEXT_RES = [
+  /\bsign in\b/i,
+  /\blog ?in\b/i,
+  /\bpassword\b/i,
+  /continue with (google|facebook|apple|github|email)/i,
+  /forgot (your )?password/i,
+];
+
+export function isLoginPage(url: string, pageText?: string): boolean {
+  if (url && LOGIN_URL_RE.test(url)) return true;
+  const text = pageText || '';
+  if (!text) return false;
+  return LOGIN_TEXT_RES.some((re) => re.test(text));
+}
+
+/** Gemma-only retry chain for a refused vision call: the free Gemma 4
+ * model already in BROWSER_VISION_SEED, last — with auto:smart as the
+ * floor. No new model, no Hydrogen. Kept separate from
+ * browserVisionChain() (whose exact contents two chain-pinning tests
+ * assert) — this is a fallback chain, not a seed change. */
+export function gemmaVisionChain(): string[] {
+  return [...verifyLive(['google/gemma-4-31b-it:free']), 'auto:smart'];
+}
+
+/** Describe a live page from its DOM text (no screenshot). Used for
+ * login pages: the text goes to a cheap text model (cheapChain — free
+ * only, no Hydrogen) instead of sending the sign-in screenshot to a
+ * vision model. Description only — the text is page content, never
+ * credentials; nothing here types or submits anything. */
+export async function describeLivePageText(pageText: string, task: string): Promise<{ text: string; model: string }> {
+  const text = (pageText || '').trim();
+  if (!text) throw new Error('No page text to describe.');
+  const { text: out, model } = await chatOnce({
+    system: 'You are describing a live web page from its visible text so a browser-driving agent can decide its next action. Describe ONLY what the text shows, briefly and concretely: the page title / main heading, the main content in one line, interactive elements with their EXACT visible labels (buttons, links, text inputs with placeholder text), and any sign-in, CAPTCHA, OTP, payment wall, or error message — quote it. Keep it under ~150 words. Do not invent elements, labels, or text that are not in the page text. Do NOT read, repeat, type, or submit any password or credential — describe the page only.',
+    user: `The agent is doing this in the browser: "${task}". The page text is:\n${text.slice(0, 8000)}`,
+    chain: cheapChain(),
+    maxTokens: 800,
+    timeoutMs: 60000,
+  });
+  const described = (out || '').trim();
+  if (!described) throw new Error('Text model returned an empty page description.');
+  if (isVisionRefusal(described)) throw new Error('Text model refused to describe this page.');
+  return { text: described, model };
+}
+
 /** Describe the current live-browser frame for the driving model. Same
  * browser vision chain as browse_vision (3.8-flash first, Flash-Lite
  * second, OpenRouter free Gemma 4 last; no Hydrogen). Throws when no
  * model answers — callers treat that as "no view this round" and drive
- * on from the tool result alone. */
+ * on from the tool result alone.
+ * Item 3: a Gemini refusal ("for security reasons", ...) is TEXT, not
+ * an error, so the chain never reached Gemma — retry once on the
+ * Gemma-only chain; if that also refuses (or empties), throw so the
+ * caller falls back to page text instead of surfacing the refusal as
+ * an answer. */
 export async function describeLiveView(imageBase64: string, task: string): Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } }> {
   const chain = browserVisionChain();
   const { text, model, usage } = await chatOnce({
@@ -114,7 +197,24 @@ export async function describeLiveView(imageBase64: string, task: string): Promi
     maxTokens: 800,
     timeoutMs: 60000,
   });
-  return { text: (text || '').trim(), model, usage };
+  const first = (text || '').trim();
+  if (first && !isVisionRefusal(first)) return { text: first, model, usage };
+  if (!first) return { text: '', model, usage };
+  // Refused by the Gemini leg: retry once, Gemma-only (free, no Hydrogen).
+  const retry = await chatOnce({
+    system: LIVE_VIEW_SYSTEM,
+    user: `The agent is doing this in the browser: "${task}". Describe what is visible now so it can choose its next action.`,
+    imageBase64,
+    imageMime: 'image/jpeg',
+    chain: gemmaVisionChain(),
+    maxTokens: 800,
+    timeoutMs: 60000,
+  });
+  const second = (retry.text || '').trim();
+  if (!second || isVisionRefusal(second)) {
+    throw new Error('Vision refused to describe this page (sign-in / login pages are describe-only from page text).');
+  }
+  return { text: second, model: retry.model, usage: retry.usage };
 }
 
 // --- S4 Visual QA: the verify loop SEES the built site -------------------
