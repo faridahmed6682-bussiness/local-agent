@@ -449,6 +449,27 @@ await check('H3: a protected basename stays refused even with a session', async 
   assert.match(errText(r), /Protected file/, `bare package.json edit must be refused, got: ${JSON.stringify(r)}`);
   assert.ok(!fs.existsSync(path.join('projects', 'r1-h3prot', 'package.json')), 'protected file must not be re-rooted into the session');
 });
+await check('Session-scoped config files (package.json, tsconfig.json, vite.config.ts) are writable inside projects/<session>/ while server.ts stays protected', async () => {
+  tmpCwd('r1-sesscfg-');
+  assert.strictEqual(normalizePlanFile('projects/r1-sesscfg/package.json'), 'projects/r1-sesscfg/package.json');
+  assert.strictEqual(normalizePlanFile('projects/r1-sesscfg/tsconfig.json'), 'projects/r1-sesscfg/tsconfig.json');
+  assert.strictEqual(normalizePlanFile('projects/r1-sesscfg/vite.config.ts'), 'projects/r1-sesscfg/vite.config.ts');
+  assert.strictEqual(normalizePlanFile('projects/r1-sesscfg/server.ts'), null);
+
+  for (const [name, content] of [
+    ['package.json', '{"name":"demo","private":true}\n'],
+    ['tsconfig.json', '{"compilerOptions":{"strict":true}}\n'],
+    ['vite.config.ts', 'export default {};\n'],
+  ] as const) {
+    const w = await executeServerTool('write_to_file', { TargetFile: `projects/r1-sesscfg/${name}`, CodeContent: content, Overwrite: true }, () => {}, { sessionId: 'r1-sesscfg' });
+    assert.strictEqual(errText(w), '', `projects/r1-sesscfg/${name} must be writable, got: ${JSON.stringify(w)}`);
+    assert.strictEqual(fs.readFileSync(path.join('projects', 'r1-sesscfg', name), 'utf-8'), content);
+  }
+  const srv = await executeServerTool('write_to_file', { TargetFile: 'projects/r1-sesscfg/server.ts', CodeContent: 'x', Overwrite: true }, () => {}, { sessionId: 'r1-sesscfg' });
+  assert.match(errText(srv), /Protected file/, 'server.ts must stay protected even inside session dir');
+  const lock = await executeServerTool('write_to_file', { TargetFile: 'projects/r1-sesscfg/package-lock.json', CodeContent: '{}', Overwrite: true }, () => {}, { sessionId: 'r1-sesscfg' });
+  assert.match(errText(lock), /Protected file/, 'package-lock.json must stay protected even inside session dir');
+});
 
 // --- M2: plan-as-a-file persistence ------------------------------------------
 await check('M2: persistPlanFiles writes PLAN.md + tasks.md under projects/<session>/', async () => {

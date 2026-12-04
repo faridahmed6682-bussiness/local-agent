@@ -34,6 +34,27 @@ import path from 'path';
  */
 export const PROTECTED_FILES = new Set(['server.ts', 'vite.config.ts', 'tsconfig.json', 'package.json', 'package-lock.json']);
 
+/** Config/manifest filenames allowed ONLY inside an explicit user session project (`projects/<sessionId>/...`). */
+export const SESSION_WRITABLE_CONFIG_FILES = new Set(['package.json', 'tsconfig.json', 'vite.config.ts']);
+
+/**
+ * True when `relPath` targets a protected file in a forbidden scope.
+ * Repo-root / bare / `projects/<file>` / `src/...` paths stay strictly
+ * refused for every PROTECTED_FILES basename, as do `server.ts` and
+ * `package-lock.json` everywhere. Inside an explicit session folder
+ * (`projects/<sessionId>/...`), `package.json`, `tsconfig.json`, and
+ * `vite.config.ts` are permitted so React/TS/Vite projects build cleanly.
+ */
+export function isProtectedWorkspaceFile(relPath: string): boolean {
+  const norm = (relPath || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  const base = path.posix.basename(norm).toLowerCase();
+  if (!PROTECTED_FILES.has(base)) return false;
+  if (SESSION_WRITABLE_CONFIG_FILES.has(base) && /^projects\/[A-Za-z0-9_-]+\/.+/.test(norm)) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Site-asset extensions a bare plan file may carry (R1 L13: shared with
  * parallelBuild.ts, same single-source rule as PROTECTED_FILES).
@@ -43,16 +64,14 @@ export const SITE_ASSET_EXTENSIONS = new Set([
 ]);
 
 /** Normalise a planner-mentioned path to a safe workspace-relative file,
- * or null (same rule as parallelBuild.normalizePlanFile — the protected
- * check is on the BASENAME, so `projects/package.json` is refused just
- * like a bare `package.json`; bare site-asset files stay BARE so
- * sessionFileTarget can place them under projects/<session>/ instead of
- * the old session-less `projects/<file>` rewrite). */
+ * or null (same rule as parallelBuild.normalizePlanFile — bare or global
+ * `projects/<file>` protected names stay refused, while explicit
+ * `projects/<sessionId>/package.json|tsconfig.json|vite.config.ts` pass). */
 export function normalizePlanFile(raw: string): string | null {
   const f = (raw || '').trim().replace(/^['"`]+|['"`]+$/g, '').replace(/^[/\\]+/, '');
   if (!f || f.includes('..')) return null;
+  if (isProtectedWorkspaceFile(f)) return null;
   const base = (f.split('/').pop() || '').toLowerCase();
-  if (PROTECTED_FILES.has(base)) return null;
   if (f.startsWith('projects/') || f.startsWith('src/')) return f;
   if (!f.includes('/')) {
     const ext = base.includes('.') ? (base.split('.').pop() || '') : '';
@@ -103,7 +122,7 @@ export function sanityCheckPlan(planText: string): PlanSanity {
   let tm: RegExpExecArray | null;
   while ((tm = tokenRe.exec(text))) {
     const raw = tm[1];
-    if (raw.startsWith('/') || raw.includes('..') || PROTECTED_FILES.has(raw.split('/').pop() || '')) {
+    if (raw.startsWith('/') || raw.includes('..') || isProtectedWorkspaceFile(raw)) {
       if (!bad.includes(raw)) bad.push(raw);
     } else if (raw.includes('/') && !normalizePlanFile(raw)) {
       if (!bad.includes(raw)) bad.push(raw);

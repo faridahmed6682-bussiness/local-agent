@@ -40,7 +40,7 @@ process.chdir(tmpDir);
 await fs.mkdir(path.join(tmpDir, 'data', 'chats'), { recursive: true });
 
 // Dynamic imports AFTER chdir, so server modules bind to the temp dir.
-const { serverTools, CORE_TOOL_NAMES, filterCoreTools } = await import('../server/agent/geminiService.ts');
+const { serverTools, CORE_TOOL_NAMES, filterCoreTools, selectTurnTools } = await import('../server/agent/geminiService.ts');
 const { estimateTokens } = await import('../server/agent/usage.ts');
 const { toOpenAITools, runGeminiAgentLoop } = await import('../server/agent/apiOrchestrator.ts');
 
@@ -185,12 +185,22 @@ assert.ok(fullText.includes('test build summary'), `loop should return the final
 assert.strictEqual(sentConfigs.length, 16, `loop should run all 16 rounds, got ${String(sentConfigs.length)}`);
 assert.strictEqual(sentChatConfigs.length, 1, 'one chat should be created');
 
-// Chat-level declarations: exactly the core tools, none dropped.
+const expectedTurnDecls = selectTurnTools(serverTools, {
+  pairingId: null,
+  mode: 'general',
+  prompt: 'build a test landing page',
+  browserWork: false,
+  isBuildOrAction: true,
+});
+assert.ok(expectedTurnDecls.length > 0 && expectedTurnDecls.length < CORE_TOOL_NAMES.size,
+  `selectTurnTools should narrow build prompt below ${String(CORE_TOOL_NAMES.size)}, got ${String(expectedTurnDecls.length)}`);
+
+// Chat-level declarations: turn-selected core tools, none dropped.
 const chatConfig = sentChatConfigs[0];
 assert.ok(chatConfig, 'chat should be created with a config');
 const firstTool = chatConfig.tools?.[0];
 const chatDecls = firstTool && 'functionDeclarations' in firstTool ? (firstTool.functionDeclarations ?? []) : [];
-assert.strictEqual(chatDecls.length, CORE_TOOL_NAMES.size, `chat should be created with ${String(CORE_TOOL_NAMES.size)} tools, got ${String(chatDecls.length)}`);
+assert.strictEqual(chatDecls.length, expectedTurnDecls.length, `chat should be created with ${String(expectedTurnDecls.length)} turn-scoped tools, got ${String(chatDecls.length)}`);
 for (const d of chatDecls) {
   const name = d.name;
   assert.ok(typeof name === 'string', 'chat declaration must have a name');
@@ -199,8 +209,7 @@ for (const d of chatDecls) {
 }
 // Rounds 0-14 carry a per-request config (H4: the SDK timeout + abort
 // signal live there, so the config replaces the chat config wholesale and
-// the core tools are repeated on every non-final round). No dropped
-// tool may appear in any round's declarations.
+// the turn-selected tools are repeated stably on every non-final round).
 for (let r = 0; r < 15; r++) {
   const cfg = sentConfigs[r];
   assert.ok(cfg && typeof cfg === 'object', `round ${String(r)} must pass a per-request config`);
@@ -208,7 +217,7 @@ for (let r = 0; r < 15; r++) {
   assert.ok(Array.isArray(roundTools) && roundTools.length === 1, `round ${String(r)} must repeat the tool declarations`);
   const roundTool = roundTools[0];
   const roundDecls = 'functionDeclarations' in roundTool ? (roundTool.functionDeclarations ?? []) : [];
-  assert.strictEqual(roundDecls.length, CORE_TOOL_NAMES.size, `round ${String(r)} should offer ${String(CORE_TOOL_NAMES.size)} tools, got ${String(roundDecls.length)}`);
+  assert.strictEqual(roundDecls.length, expectedTurnDecls.length, `round ${String(r)} should offer ${String(expectedTurnDecls.length)} tools, got ${String(roundDecls.length)}`);
   for (const d of roundDecls) {
     const name = d.name;
     assert.ok(typeof name === 'string', 'round declaration must have a name');
@@ -230,6 +239,6 @@ for (const t of executedToolNames) {
   assert.ok(!EXPECTED_DROPPED.includes(t), `loop executed dropped tool ${t}`);
   assert.ok(CORE_TOOL_NAMES.has(t), `loop executed non-core tool ${t}`);
 }
-console.log(`Behavioural: ${String(sentConfigs.length)} rounds; offered tools/round: ${String(CORE_TOOL_NAMES.size)} (rounds 0-14), 0 (final round 15); executed tools: ${[...new Set(executedToolNames)].join(', ')} (no dropped tool offered or executed)`);
+console.log(`Behavioural: ${String(sentConfigs.length)} rounds; offered tools/round: ${String(expectedTurnDecls.length)} turn-scoped of ${String(CORE_TOOL_NAMES.size)} core (rounds 0-14), 0 (final round 15); executed tools: ${[...new Set(executedToolNames)].join(', ')} (no dropped tool offered or executed)`);
 
 console.log('tool-schema proof: PASS');

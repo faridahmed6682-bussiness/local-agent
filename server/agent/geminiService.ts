@@ -9,7 +9,7 @@ import net from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { deployHtmlFile } from "./websiteDeployer.ts";
 import { countExactOccurrences } from "./aiderEditFormat.ts";
-import { PROTECTED_FILES } from "./planFile.ts";
+import { isProtectedWorkspaceFile, SESSION_WRITABLE_CONFIG_FILES } from "./planFile.ts";
 import { checkProjectImportsAndTypes } from "./projectTypeCheck.ts";
 import { runAstGrepSearch, runAstGrepRewrite, renameSymbol, moveTsFile } from "./preciseEdit.ts";
 import { getSkillByName, suggestSkills, listAllSkillsSummary, CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
@@ -1470,6 +1470,129 @@ export function filterCoreTools(declarations: FunctionDeclaration[], pairingId?:
   return declarations.filter((fn) => fn.name && CORE_TOOL_NAMES.has(fn.name) && (owner || !OWNER_ONLY_CORE_TOOLS.has(fn.name)));
 }
 
+const ESSENTIAL_TOOL_NAMES = new Set([
+  'read_skill', 'view_file', 'list_dir', 'read_memory', 'save_memory',
+  'save_lesson', 'ask_question', 'web_search', 'read_page', 'search_web', 'webFetch',
+]);
+
+const CODING_DOMAIN_TOOL_NAMES = new Set([
+  'analyze_project', 'grep_search', 'find_by_name', 'ast_grep_search', 'ast_grep_rewrite',
+  'write_to_file', 'replace_file_content', 'multi_replace_file_content',
+  'read_multiple_files', 'compute_file_diff', 'file_grep',
+  'move', 'rename_symbol', 'move_file', 'delete_file', 'delete_dir',
+  'install_applet_package', 'install_applet_dependencies', 'compile_applet', 'lint_applet',
+  'run_command', 'omo_coordinate', 'debug_error_analysis', 'code_execution_sandbox',
+  'restart_dev_server', 'verify_live_preview', 'plan', 'manage_task', 'detect_secrets',
+  'build_page', 'build_site', 'deploy_site',
+  'git_status', 'git_diff', 'set_up_firebase', 'deploy_firebase', 'cloudsql_execute_sql',
+  'generate_image', 'generate_image_pollinations',
+]);
+
+const GITHUB_DOMAIN_TOOL_NAMES = new Set([
+  'git_status', 'git_diff', 'github_push', 'github_create_repo', 'github_repos',
+  'github_file', 'github_issues', 'github_prs', 'github_create_issue', 'github_create_pr',
+  'github_pull_request', 'github_actions', 'github_release', 'github_code_search', 'github_import',
+]);
+
+const BROWSER_DOMAIN_TOOL_NAMES = new Set([
+  'browse_task', 'browse_job', 'browse_vision', 'browse_resume',
+  'browser_goto', 'browser_click', 'browser_type', 'browser_press_key',
+  'browser_screenshot', 'browser_list_tabs', 'browser_back', 'browser_forward',
+  'browser_reload', 'browser_hover', 'browser_find', 'browser_copy_text',
+  'browser_reader', 'browser_translate', 'browser_viewport',
+]);
+
+const WORKSPACE_DOMAIN_TOOL_NAMES = new Set([
+  'gmail_list', 'gmail_search', 'gmail_send', 'gmail_draft',
+  'calendar_list', 'calendar_create', 'drive_list', 'docs_create', 'docs_read',
+]);
+
+const IMAGE_DOMAIN_TOOL_NAMES = new Set([
+  'generate_image', 'generate_image_pollinations',
+]);
+
+const KNOWLEDGE_JOB_TOOL_NAMES = new Set([
+  'local_rag', 'vector_store', 'public_api_discovery', 'free_tier_directory',
+  'desh_api', 'remind', 'goals', 'scheduled_browse', 'queue_job',
+]);
+
+/**
+ * Select only the tools needed for this turn based on mode, browserWork, and
+ * prompt intent — cutting schema token overhead dramatically while keeping
+ * the selected tool list order-identical across every round of the turn
+ * (preserving Gemini implicit prefix caching).
+ */
+export function selectTurnTools(
+  declarations: FunctionDeclaration[],
+  opts?: { pairingId?: string | null; mode?: string; prompt?: string; browserWork?: boolean; isBuildOrAction?: boolean },
+): FunctionDeclaration[] {
+  const core = filterCoreTools(declarations, opts?.pairingId);
+  if (!opts || (!opts.mode && !opts.prompt && !opts.browserWork && !opts.isBuildOrAction)) {
+    return core;
+  }
+  const p = (opts.prompt || '').toLowerCase();
+  const mode = (opts.mode || 'general').toLowerCase();
+  const allowed = new Set<string>();
+
+  if (opts.browserWork) {
+    allowed.add('read_skill');
+    allowed.add('ask_question');
+    allowed.add('read_memory');
+    allowed.add('save_memory');
+    for (const t of BROWSER_DOMAIN_TOOL_NAMES) allowed.add(t);
+    return core.filter((fn) => fn.name && allowed.has(fn.name));
+  }
+
+  for (const t of ESSENTIAL_TOOL_NAMES) allowed.add(t);
+
+  if (mode === 'image') {
+    for (const t of IMAGE_DOMAIN_TOOL_NAMES) allowed.add(t);
+    allowed.add('write_to_file');
+    return core.filter((fn) => fn.name && allowed.has(fn.name));
+  }
+
+  if (mode === 'search') {
+    for (const t of ['local_rag', 'vector_store', 'public_api_discovery', 'free_tier_directory', 'desh_api']) {
+      allowed.add(t);
+    }
+    return core.filter((fn) => fn.name && allowed.has(fn.name));
+  }
+
+  const wantsGithub = /\b(git|github|repo|repository|commit|branch|pr|pull request|issue|release|clone)\b|গিটহাব|রিপো/i.test(p);
+  const wantsWorkspace = /\b(gmail|email|mail|calendar|drive|docs|document)\b|ইমেইল|মেইল|ক্যালেন্ডার|ড্রাইভ/i.test(p);
+  const wantsBrowser = /\b(browser|screenshot|click|navigate|visit|browse|sign in|login)\b|ব্রাউজার/i.test(p);
+  const wantsSchedule = /\b(remind|reminder|goal|schedule|cron|job|rag|vector|desh|free tier|public api)\b|রিমাইন্ড|শিডিউল/i.test(p);
+  const wantsImage = /\b(image|photo|picture|illustration|logo|banner|icon|draw)\b|ছবি|লোগো/i.test(p);
+
+  if (mode === 'coding' || opts.isBuildOrAction) {
+    for (const t of CODING_DOMAIN_TOOL_NAMES) allowed.add(t);
+    if (wantsGithub || mode === 'coding') {
+      for (const t of GITHUB_DOMAIN_TOOL_NAMES) allowed.add(t);
+    }
+    if (wantsWorkspace) for (const t of WORKSPACE_DOMAIN_TOOL_NAMES) allowed.add(t);
+    if (wantsBrowser) for (const t of BROWSER_DOMAIN_TOOL_NAMES) allowed.add(t);
+    if (wantsSchedule) for (const t of KNOWLEDGE_JOB_TOOL_NAMES) allowed.add(t);
+    return core.filter((fn) => fn.name && allowed.has(fn.name));
+  }
+
+  // General mode: load only the domain groups relevant to the user prompt
+  if (wantsGithub) {
+    for (const t of GITHUB_DOMAIN_TOOL_NAMES) allowed.add(t);
+    for (const t of ['grep_search', 'find_by_name', 'analyze_project']) allowed.add(t);
+  }
+  if (wantsWorkspace) for (const t of WORKSPACE_DOMAIN_TOOL_NAMES) allowed.add(t);
+  if (wantsBrowser) for (const t of BROWSER_DOMAIN_TOOL_NAMES) allowed.add(t);
+  if (wantsSchedule) for (const t of KNOWLEDGE_JOB_TOOL_NAMES) allowed.add(t);
+  if (wantsImage) for (const t of IMAGE_DOMAIN_TOOL_NAMES) allowed.add(t);
+  if (/\b(file|code|edit|fix|bug|test|build|ts|tsx|html|css|js)\b|ফাইল|কোড|বাগ/i.test(p)) {
+    for (const t of ['grep_search', 'find_by_name', 'analyze_project', 'replace_file_content', 'write_to_file', 'compile_applet', 'lint_applet', 'run_command']) {
+      allowed.add(t);
+    }
+  }
+
+  return core.filter((fn) => fn.name && allowed.has(fn.name));
+}
+
 
 /** H45/H46 (round-2): child-process env with every secret-shaped variable
  * removed. The model never needs the server's keys; a command that prints
@@ -2678,11 +2801,10 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false, ses
   // package-lock.json are in the list — parity with
   // isForbiddenToolWritePath on the HTTP routes; npm itself is the only
   // writer of the manifest, via the install tools.)
-  const preRootRelative = isAbsolute
+  const preRootRelative = (isAbsolute
     ? path.relative(process.cwd(), path.resolve(cleaned))
-    : path.relative(process.cwd(), path.resolve(process.cwd(), cleaned));
-  const protectedBase = path.basename(preRootRelative).toLowerCase();
-  const isProtected = PROTECTED_FILES.has(protectedBase);
+    : path.relative(process.cwd(), path.resolve(process.cwd(), cleaned))).replace(/\\/g, '/');
+  const isProtected = isProtectedWorkspaceFile(preRootRelative);
 
   // R1 H3: session re-root (mirrors sessionFileTarget's C1 rule). A bare
   // file (`products.html`, `shop.js`, `posts.json` — not just *.html,
@@ -4754,10 +4876,12 @@ export async function executeServerTool(
           const startLineArg = numField(toolArgs, 'StartLine');
           const startLine = startLineArg ? Math.max(1, startLineArg) : 1;
           const endLineArg = numField(toolArgs, 'EndLine');
-          const endLine = endLineArg ? Math.min(totalLines, endLineArg) : totalLines;
+          const defaultCap = (!startLineArg && !endLineArg && totalLines > 160) ? 160 : totalLines;
+          const endLine = endLineArg ? Math.min(totalLines, endLineArg) : Math.min(totalLines, defaultCap);
           const sliced = lines.slice(startLine - 1, endLine).map((line, idx) => `${String(startLine + idx)}: ${line}`).join('\n');
+          const moreNote = endLine < totalLines ? `\n[... ${String(totalLines - endLine)} more lines — pass StartLine/EndLine to read specific ranges]` : '';
 
-          return `File Path: /${relative}\nTotal Lines: ${String(totalLines)}\nShowing lines ${String(startLine)} to ${String(endLine)}\n${sliced}`;
+          return `File Path: /${relative}\nTotal Lines: ${String(totalLines)}\nShowing lines ${String(startLine)} to ${String(endLine)}\n${sliced}${moreNote}`;
         } catch (err: unknown) {
           return { error: `Failed to read file /${relative}: ${errorText(err)}` };
         }
@@ -4774,7 +4898,12 @@ export async function executeServerTool(
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         if (isSecret) return { error: `Access denied — secret file ${relative} cannot be overwritten.` };
         if (isProtected) {
-          return { error: `Protected file: writing to ${requested} is prohibited — it is a protected system file. Write inside 'projects/'.` };
+          const base = path.basename(requested).toLowerCase();
+          const safeSid = (execCtx?.sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+          const sessionHint = SESSION_WRITABLE_CONFIG_FILES.has(base) && safeSid
+            ? `projects/${safeSid}/${base}`
+            : "'projects/'";
+          return { error: `Protected file: writing to ${requested} is prohibited — it is a protected system file. Write inside ${sessionHint}.` };
         }
         // R3 S06 F01: repo source outside projects/ is owner-only — a
         // second pairing's agent may not write server/agent/*.ts, src/* or
@@ -4872,7 +5001,12 @@ export async function executeServerTool(
         // refused them. Now refused, like write_to_file (and the HTTP
         // file-edit route).
         if (isProtected) {
-          return { error: `Protected file: editing ${requested} is prohibited — it is a protected system file. Edit inside 'projects/'.` };
+          const base = path.basename(requested).toLowerCase();
+          const safeSid = (execCtx?.sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+          const sessionHint = SESSION_WRITABLE_CONFIG_FILES.has(base) && safeSid
+            ? `projects/${safeSid}/${base}`
+            : "'projects/'";
+          return { error: `Protected file: editing ${requested} is prohibited — it is a protected system file. Edit inside ${sessionHint}.` };
         }
         // R3 S06 F01: repo source outside projects/ is owner-only (same
         // rule as the HTTP file-edit route; see modelRepoSourceWriteDenied).
@@ -4973,7 +5107,12 @@ export async function executeServerTool(
         // R3 S01 L-3: multi-replace never checked the protected list either
         // (same gap as replace_file_content above).
         if (isProtected) {
-          return { error: `Protected file: editing ${requested} is prohibited — it is a protected system file. Edit inside 'projects/'.` };
+          const base = path.basename(requested).toLowerCase();
+          const safeSid = (execCtx?.sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+          const sessionHint = SESSION_WRITABLE_CONFIG_FILES.has(base) && safeSid
+            ? `projects/${safeSid}/${base}`
+            : "'projects/'";
+          return { error: `Protected file: editing ${requested} is prohibited — it is a protected system file. Edit inside ${sessionHint}.` };
         }
         // R3 S06 F01: repo source outside projects/ is owner-only (same
         // rule as the HTTP file-edit route; see modelRepoSourceWriteDenied).
@@ -5237,7 +5376,8 @@ export async function executeServerTool(
             // across '.' that hit .secrets.json) — never show key material.
             // R2 S01 H-1: also drop matches under a foreign session project.
             .filter((m) => !isSecretRelativePath(m.split(':')[0]) && isModelPathReadableByOwner(m.split(':')[0], grepOwner))
-            .slice(0, 80);
+            .slice(0, 30)
+            .map((m) => (m.length > 160 ? m.slice(0, 160) + '…' : m));
           return { pattern, count: matches.length, matches };
         } catch (err: unknown) {
           if (isRecord(err) && err.code === 1) return { pattern, count: 0, matches: [] };
@@ -6230,10 +6370,11 @@ export async function executeServerTool(
             try {
               const content = await fs.readFile(abs, 'utf-8');
               const lines = content.split('\n');
+              const perFileCap = Math.max(400, Math.floor(2200 / Math.max(1, paths.length)));
               return {
                 path: `/${relative}`,
                 totalLines: lines.length,
-                content: content.slice(0, 18000),
+                content: content.length > perFileCap ? `${content.slice(0, perFileCap)}\n…[truncated, pass StartLine/EndLine to view_file]` : content,
               };
             } catch (err: unknown) {
               return { path: `/${relative}`, error: err instanceof Error ? err.message : String(err) };

@@ -310,11 +310,19 @@ try {
 }
 assert.ok(oaText.includes('Final summary text.'), `OA loop must return the final text, got: ${oaText.slice(0, 200)}`);
 assert.strictEqual(fetchCalls, 16, `OA loop must run 16 rounds, got ${String(fetchCalls)}`);
+const { selectTurnTools } = await import('../server/agent/geminiService.ts');
+const expectedOaToolCount = selectTurnTools(serverTools, {
+  pairingId: null,
+  mode: 'general',
+  prompt: 'build a test landing page',
+  browserWork: false,
+  isBuildOrAction: true,
+}).length;
 for (let r = 0; r < 15; r++) {
   const body = fetchBodies[r];
   const tools = Array.isArray(body.tools) ? body.tools : [];
-  assert.ok(tools.length === coreToolCount,
-    `round ${String(r)} must send the ${String(coreToolCount)} tools, got ${String(tools.length)}`);
+  assert.ok(tools.length === expectedOaToolCount,
+    `round ${String(r)} must send the ${String(expectedOaToolCount)} turn-scoped tools, got ${String(tools.length)}`);
 }
 assert.ok(!('tools' in fetchBodies[15]), `final round must send NO tools, got keys: ${Object.keys(fetchBodies[15]).join(', ')}`);
 assert.ok(!('tool_choice' in fetchBodies[15]), 'final round must not set tool_choice either');
@@ -337,7 +345,7 @@ const step = oaLedger.steps[15];
 assert.strictEqual(step.estimated, false, 'final-round ledger step must be provider-reported, not estimated');
 assert.strictEqual(step.promptTokens, 200, `final-round prompt tokens must be the real 200, got ${String(step.promptTokens)}`);
 assert.strictEqual(step.completionTokens, 10, `final-round completion tokens must be the real 10, got ${String(step.completionTokens)}`);
-console.log(`(c) OA loop: rounds 0-14 sent ${String(coreToolCount)} tools, final round 15 sent NO tools; (b) ledger step is real usage 200/10, estimated=false`);
+console.log(`(c) OA loop: rounds 0-14 sent ${String(expectedOaToolCount)} turn-scoped tools (of ${String(coreToolCount)} core), final round 15 sent NO tools; (b) ledger step is real usage 200/10, estimated=false`);
 
 // --- (a) OA checkpoint resume: a second drive reuses the messages --------
 let resumeFetchCalls = 0;

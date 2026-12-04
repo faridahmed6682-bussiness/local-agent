@@ -42,7 +42,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { chatOnce, cheapChain, codingChain } from './llmClient.ts';
 import { antigravityCoderFn } from './antigravityCoder.ts';
-import { planSliceForPart, PROTECTED_FILES, SITE_ASSET_EXTENSIONS } from './planFile.ts';
+import { planSliceForPart, isProtectedWorkspaceFile, SITE_ASSET_EXTENSIONS } from './planFile.ts';
 /** Re-exported for existing importers — the set itself lives in planFile.ts (R1 L13). */
 export { SITE_ASSET_EXTENSIONS };
 import { listRouterKeys, type RouterKey, type RouterProvider } from '../router/keys.ts';
@@ -244,7 +244,7 @@ function normalizePlanFile(raw: string): string | null {
   const prefix = /^(projects|src)\//i.exec(f);
   if (prefix) f = `${prefix[1].toLowerCase()}${f.slice(prefix[1].length)}`;
   const base = (f.split('/').pop() || '').toLowerCase();
-  if (PROTECTED_FILES.has(base)) return null;
+  if (isProtectedWorkspaceFile(f)) return null;
   if (f.startsWith('projects/') || f.startsWith('src/')) return f;
   if (!f.includes('/')) {
     const ext = base.includes('.') ? (base.split('.').pop() || '') : '';

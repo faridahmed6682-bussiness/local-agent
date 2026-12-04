@@ -2,7 +2,7 @@ import { GoogleGenAI, Type, ThinkingLevel, FunctionResponse, type FunctionDeclar
 import { fetchAllowlisted } from './ssrfFetch.ts';
 import fs from "fs/promises";
 import path from "path";
-import { serverTools, executeServerTool, isRecord, strField, listSessionHtmlFiles, CORE_TOOL_NAMES, filterCoreTools, type ToolExecutionContext } from "./geminiService.ts";
+import { serverTools, executeServerTool, isRecord, strField, listSessionHtmlFiles, CORE_TOOL_NAMES, filterCoreTools, selectTurnTools, type ToolExecutionContext } from "./geminiService.ts";
 import { matchSkillsForPrompt, getSkillByName } from "./skillsRegistry.ts";
 import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage, type SystemInstructionOptions } from "./websiteDeployer.ts";
 import { routeTurnModel, turnReasoningEffort, classifyTask, modeTurnTask, pickPlanningEffort, planningChain, cheapChain, chatOnce, chatChain, firstCheapOpenRouterFreeModel, type PlanningEffort } from "./llmClient.ts";
@@ -1485,7 +1485,7 @@ export function selectBestKey(
 }
 
 // Smart RPM pacing to protect free models from exhausting per-minute rate limits during multi-step tool loops
-async function paceAndTrackKeyRound(
+export async function paceAndTrackKeyRound(
   trackedKey: KeyConfig | undefined,
   round: number,
   sendEvent?: SseSendEvent
@@ -1507,8 +1507,12 @@ async function paceAndTrackKeyRound(
     }
     await new Promise(resolve => setTimeout(resolve, waitMs));
   } else if (round > 0 && trackedKey.id !== 'studio_primary_key') {
-    // Gentle anti-burst spacing between consecutive agentic tool rounds on free keys
-    await new Promise(resolve => setTimeout(resolve, 650));
+    // Only add brief anti-burst spacing when the key has already used >= 75% of its per-minute quota.
+    // Low/normal load rounds proceed immediately without artificial sleep.
+    const highLoadThreshold = Math.max(4, Math.floor(rpmLimit * 0.75));
+    if (stats.timestamps.length >= highLoadThreshold) {
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
   }
 
   const freshStats = getOrCreateStats(trackedKey.id);
@@ -2735,6 +2739,15 @@ export function convertToOpenAIMessages(
   // summary; this cap also covers any other caller.
   const { dropped } = splitHistoryWindow(formatted.slice(1));
   if (dropped.length > 0) formatted.splice(1, dropped.length);
+  // Condense long older assistant turns (beyond the last 6 messages) so
+  // bulky code dumps from earlier turns do not inflate input tokens on every round.
+  const condenseCutoff = Math.max(1, formatted.length - 6);
+  for (let idx = 1; idx < condenseCutoff; idx++) {
+    const entry = formatted[idx];
+    if (entry.role === 'assistant' && typeof entry.content === 'string' && entry.content.length > 900) {
+      entry.content = `${entry.content.slice(0, 750)}\n[... older reply condensed to save tokens ...]`;
+    }
+  }
   return formatted;
 }
 
@@ -2933,6 +2946,100 @@ function recordBatchMutations(mutatedAt: Map<string, number>, toolName: string, 
   }
 }
 
+const PARALLEL_SAFE_READ_TOOLS = new Set([
+  'view_file', 'fileRead', 'list_dir', 'grep_search', 'find_by_name',
+  'read_multiple_files', 'analyze_project', 'git_status', 'git_diff',
+  'compute_file_diff', 'file_grep', 'ast_grep_search', 'read_memory',
+  'web_search', 'read_page', 'search_web', 'webFetch',
+  'github_repos', 'github_file', 'github_issues', 'github_prs', 'github_code_search', 'detect_secrets',
+]);
+
+const CROSS_ROUND_CACHEABLE_TOOLS = new Set([
+  'view_file', 'fileRead', 'list_dir', 'grep_search', 'find_by_name',
+  'read_multiple_files', 'analyze_project', 'file_grep', 'ast_grep_search',
+  'read_skill',
+]);
+
+interface InTurnCacheEntry {
+  seq: number;
+  target: string | string[] | null;
+  summary: Record<string, unknown>;
+}
+
+/** Per-turn cache for unchanged file/directory reads and already-loaded skills.
+ * Invalidates affected targets automatically whenever any tool mutates a file.
+ * Exported for unit tests. */
+export function createInTurnReadCache(sessionId?: string) {
+  let seq = 0;
+  const mutatedAt = new Map<string, number>();
+  const cache = new Map<string, InTurnCacheEntry>();
+
+  const targetFor = (toolName: string, args: unknown): string | string[] | null => {
+    if (toolName === 'read_skill') return null;
+    if (toolName === 'analyze_project') return '.';
+    if (toolName === 'find_by_name') {
+      const dir = isRecord(args) ? (strField(args, 'SearchDirectory') || strField(args, 'DirectoryPath') || strField(args, 'path')) : '';
+      return dir ? normalizeBatchFilePath(dir, sessionId) : '.';
+    }
+    if (toolName === 'file_grep' || toolName === 'ast_grep_search') {
+      const dir = isRecord(args) ? (strField(args, 'SearchPath') || strField(args, 'DirectoryPath') || strField(args, 'path')) : '';
+      return dir ? normalizeBatchFilePath(dir, sessionId) : '.';
+    }
+    return readTargetForToolCall(toolName, args, sessionId);
+  };
+
+  return {
+    get(toolName: string, args: unknown): Record<string, unknown> | null {
+      if (!CROSS_ROUND_CACHEABLE_TOOLS.has(toolName)) return null;
+      if (toolName === 'read_skill' && isRecord(args) && String(args.SkillName || args.skillName || '').trim().toLowerCase() === 'list') {
+        return null;
+      }
+      const fp = toolCallFingerprint({ name: toolName, args });
+      const entry = cache.get(fp);
+      if (!entry) return null;
+      if (entry.target !== null && duplicateReadIsStale(entry.seq, entry.target, mutatedAt)) {
+        cache.delete(fp);
+        return null;
+      }
+      return entry.summary;
+    },
+    set(toolName: string, args: unknown, toolResult: unknown): void {
+      if (!CROSS_ROUND_CACHEABLE_TOOLS.has(toolName)) return;
+      if (!isRecord(toolResult) || toolResult.error || toolResult.success === false) return;
+      if (toolName === 'read_skill') {
+        const sName = isRecord(args) ? String(args.SkillName || args.skillName || '').trim() : '';
+        if (!sName || sName.toLowerCase() === 'list') return;
+        const fp = toolCallFingerprint({ name: toolName, args });
+        cache.set(fp, {
+          seq,
+          target: null,
+          summary: {
+            cachedFromEarlierRound: true,
+            skill: sName,
+            note: `Skill '${sName}' was already loaded earlier in this turn — follow its instructions already in context above without re-reading.`,
+          },
+        });
+        return;
+      }
+      const fp = toolCallFingerprint({ name: toolName, args });
+      const target = targetFor(toolName, args);
+      cache.set(fp, {
+        seq,
+        target,
+        summary: {
+          cachedFromEarlierRound: true,
+          path: target,
+          note: `Unchanged ${toolName} result already read earlier in this turn — reuse the content already in context above instead of re-reading.`,
+        },
+      });
+    },
+    noteMutation(toolName: string, toolResult: unknown, args: unknown): void {
+      seq++;
+      recordBatchMutations(mutatedAt, toolName, toolResult, args, seq, sessionId);
+    },
+  };
+}
+
 // R3 F-09 + R4 L-6: is this 400/422 a generic parameter rejection of
 // stream_options/include_usage? R3 took the retry on any generic
 // parameter phrasing, but a 400 about a genuinely bad parameter (e.g.
@@ -2989,8 +3096,8 @@ export function isRealPlanResult(toolName: string, toolResult: Record<string, un
 // L8: Number.isFinite guard with fallback (mirror
 // AGENT_LOOP_MAX_OUTPUT_TOKENS just below it) — a non-numeric env value
 // used to become NaN and truncate every tool result to nothing.
-const _toolResultMaxChars = Number(process.env.TOOL_RESULT_MAX_CHARS || 3000);
-const TOOL_RESULT_MAX_CHARS = Number.isFinite(_toolResultMaxChars) && _toolResultMaxChars > 0 ? Math.floor(_toolResultMaxChars) : 3000;
+const _toolResultMaxChars = Number(process.env.TOOL_RESULT_MAX_CHARS || 2400);
+const TOOL_RESULT_MAX_CHARS = Number.isFinite(_toolResultMaxChars) && _toolResultMaxChars > 0 ? Math.floor(_toolResultMaxChars) : 2400;
 // STEP 10 (P1): per-round output cap for the two main agent loops —
 // buildPayload (OpenAI-compatible path) sets max_tokens and the Gemini
 // loop sets maxOutputTokens. One round must be able to emit a whole
@@ -3890,7 +3997,15 @@ export async function streamOpenAICompatible(
     ? checkpoint.openAiMessages
     : convertToOpenAIMessages(messages, mode, systemOptions, enrichedLastMessage);
   if (checkpoint && !checkpoint.openAiMessages) checkpoint.openAiMessages = openAiMessages;
-  const openAiTools = allowTools ? toOpenAITools(filterCoreTools(serverTools, execCtx.pairingId ?? null)) : [];
+  const openAiTools = allowTools
+    ? toOpenAITools(selectTurnTools(serverTools, {
+      pairingId: execCtx.pairingId ?? null,
+      mode,
+      prompt: rawUserPrompt,
+      browserWork: Boolean(systemOptions.browserWork),
+      isBuildOrAction: isActionOrBuildPrompt(rawUserPrompt),
+    }))
+    : [];
   let targetModel = model;
   let toolsEnabled = allowTools;
   let committedText = checkpoint?.committedText ?? '';
@@ -3929,6 +4044,7 @@ export async function streamOpenAICompatible(
     }
   };
   let continuationNudges = checkpoint?.continuationNudges ?? 0;
+  const turnReadCache = createInTurnReadCache(systemOptions.sessionId);
   const requiresImplementation = isActionOrBuildPrompt(rawUserPrompt);
   // BROWSER WORK: the model works in the live browser, never in workspace
   // files — so the file-write nudges below must not fire, and the
@@ -4735,6 +4851,38 @@ The server will execute it immediately and send back the result so you can conti
       // first call's pre-write result.
       const nativeCallIndex = new Map<object, number>(nativeCalls.map((c, i) => [c as object, i]));
       const nativeMutatedAt = new Map<string, number>();
+      // Parallel read-only prefetch for consecutive safe read calls before any barrier (mutating/plan/browser tool)
+      const nativePrefetched = new Map<number, Record<string, unknown>>();
+      {
+        let scanIdx = 0;
+        while (scanIdx < nativeCalls.length) {
+          const runIndices: Array<{ idx: number; argsObj: Record<string, unknown> }> = [];
+          while (scanIdx < nativeCalls.length && PARALLEL_SAFE_READ_TOOLS.has(nativeCalls[scanIdx].function.name)) {
+            const call = nativeCalls[scanIdx];
+            if (!nativeDupeOf.has(call as object)) {
+              let argsObj: Record<string, unknown> = {};
+              try {
+                const rawParsed: unknown = call.function.arguments ? JSON.parse(call.function.arguments) : {};
+                argsObj = isRecord(rawParsed) ? rawParsed : {};
+              } catch { argsObj = {}; }
+              if (!turnReadCache.get(call.function.name, argsObj)) {
+                runIndices.push({ idx: scanIdx, argsObj });
+              }
+            }
+            scanIdx++;
+          }
+          if (runIndices.length >= 2 && !isTurnCancelledFor(execCtx)) {
+            const settled = await Promise.all(
+              runIndices.map(async ({ idx, argsObj }) => {
+                const call = nativeCalls[idx];
+                return { idx, result: await executeToolWithLiveEvents(call.function.name, argsObj, sendEvent, execCtx) };
+              })
+            );
+            for (const item of settled) nativePrefetched.set(item.idx, item.result);
+          }
+          scanIdx++;
+        }
+      }
       for (let nativeCallIdx = 0; nativeCallIdx < nativeCalls.length; nativeCallIdx++) {
         const tc = nativeCalls[nativeCallIdx];
         // A20-M20: Stop ends the batch — a later call in the same batch
@@ -4775,10 +4923,11 @@ The server will execute it immediately and send back the result so you can conti
           sendEvent({ type: 'action', action: '⛔ Plan-first: write blocked until omo_coordinate / read_skill runs.' });
           continue;
         }
-        const toolResult = await executeToolWithLiveEvents(toolName, parsedArgs, sendEvent, execCtx);
+        const cachedResult = nativePrefetched.has(nativeCallIdx) ? null : turnReadCache.get(toolName, parsedArgs);
+        const toolResult = cachedResult ?? nativePrefetched.get(nativeCallIdx) ?? await executeToolWithLiveEvents(toolName, parsedArgs, sendEvent, execCtx);
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
-        if (notePlanTool(toolName, parsedArgs, toolResult)) planCompleted = true;
+        if (!cachedResult && notePlanTool(toolName, parsedArgs, toolResult)) planCompleted = true;
         // R4 M-1: mutation is decided by toolCallMutation — file tools
         // count only on success (R3 F-01), shell commands on real
         // filesystem changes regardless of exit code.
@@ -4789,6 +4938,8 @@ The server will execute it immediately and send back the result so you can conti
         }
         // R2 N3: record this call's mutations for later duplicates.
         recordBatchMutations(nativeMutatedAt, toolName, toolResult, parsedArgs, nativeCallIdx, systemOptions.sessionId);
+        turnReadCache.noteMutation(toolName, toolResult, parsedArgs);
+        if (!cachedResult) turnReadCache.set(toolName, parsedArgs, toolResult);
         noteToolCall(toolName, parsedArgs, toolResult);
         const resultText = truncateToolOutput(toolResult);
         nativeResults.set(tc, resultText);
@@ -4841,6 +4992,30 @@ The server will execute it immediately and send back the result so you can conti
       // batch (see the native-calls branch above).
       const textCallIndex = new Map<object, number>(textParsedCalls.map((c, i) => [c as object, i]));
       const textMutatedAt = new Map<string, number>();
+      const textPrefetched = new Map<number, Record<string, unknown>>();
+      {
+        let scanIdx = 0;
+        while (scanIdx < textParsedCalls.length) {
+          const runIndices: number[] = [];
+          while (scanIdx < textParsedCalls.length && PARALLEL_SAFE_READ_TOOLS.has(textParsedCalls[scanIdx].name)) {
+            const call = textParsedCalls[scanIdx];
+            if (!textDupeOf.has(call as object) && !turnReadCache.get(call.name, call.args)) {
+              runIndices.push(scanIdx);
+            }
+            scanIdx++;
+          }
+          if (runIndices.length >= 2 && !isTurnCancelledFor(execCtx)) {
+            const settled = await Promise.all(
+              runIndices.map(async (idx) => {
+                const call = textParsedCalls[idx];
+                return { idx, result: await executeToolWithLiveEvents(call.name, call.args, sendEvent, execCtx) };
+              })
+            );
+            for (const item of settled) textPrefetched.set(item.idx, item.result);
+          }
+          scanIdx++;
+        }
+      }
       for (let textCallIdx = 0; textCallIdx < textParsedCalls.length; textCallIdx++) {
         const tc = textParsedCalls[textCallIdx];
         // A20-M20: Stop ends the batch (see the native branch above).
@@ -4860,10 +5035,11 @@ The server will execute it immediately and send back the result so you can conti
           resultSummaries.push({ tool: tc.name, result: blocked });
           continue;
         }
-        const toolResult = await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
+        const cachedResult = textPrefetched.has(textCallIdx) ? null : turnReadCache.get(tc.name, tc.args);
+        const toolResult = cachedResult ?? textPrefetched.get(textCallIdx) ?? await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
-        if (notePlanTool(tc.name, tc.args, toolResult)) planCompleted = true;
+        if (!cachedResult && notePlanTool(tc.name, tc.args, toolResult)) planCompleted = true;
         // R4 M-1: mutation is decided by toolCallMutation (see the
         // native-calls branch above).
         if (toolCallMutation(tc.name, toolResult, tc.args).mutated) {
@@ -4873,6 +5049,8 @@ The server will execute it immediately and send back the result so you can conti
         }
         // R2 N3: record this call's mutations for later duplicates.
         recordBatchMutations(textMutatedAt, tc.name, toolResult, tc.args, textCallIdx, systemOptions.sessionId);
+        turnReadCache.noteMutation(tc.name, toolResult, tc.args);
+        if (!cachedResult) turnReadCache.set(tc.name, tc.args, toolResult);
         noteToolCall(tc.name, tc.args, toolResult);
         const resultText = truncateToolOutput(toolResult);
         textResults.set(tc, resultText);
@@ -5210,7 +5388,13 @@ export async function runGeminiAgentLoop(
   // owner-only tools (run_command, code_execution_sandbox,
   // cloudsql_execute_sql) are withheld from non-owner turns here as
   // well as refused at the executor.
-  const coreToolsForTurn = filterCoreTools(serverTools, execCtx.pairingId ?? null);
+  const coreToolsForTurn = selectTurnTools(serverTools, {
+    pairingId: execCtx.pairingId ?? null,
+    mode,
+    prompt: rawUserPrompt,
+    browserWork: Boolean(systemOptions.browserWork),
+    isBuildOrAction: isActionOrBuildPrompt(rawUserPrompt),
+  });
   const chat = client.chats.create({
     model: targetModel,
     config: {
@@ -5297,6 +5481,7 @@ export async function runGeminiAgentLoop(
     }
   };
   let continuationNudges = checkpoint?.continuationNudges ?? 0;
+  const turnReadCache = createInTurnReadCache(systemOptions.sessionId);
   // H3: plan-first + verify-then-fix state, mirroring streamOpenAICompatible.
   // planCompleted tracks whether a plan step ran this turn; verificationDone
   // / repairRounds / lastVerificationBrief drive the repair loop below.
@@ -5619,6 +5804,33 @@ export async function runGeminiAgentLoop(
       // batch (see the OpenAI loop's native-calls branch).
       const geminiCallIndex = new Map<object, number>(functionCalls.map((c, i) => [c as object, i]));
       const geminiMutatedAt = new Map<string, number>();
+      // Parallel read-only prefetch for consecutive safe read calls before any barrier (mutating/plan/browser tool)
+      const geminiPrefetched = new Map<number, Record<string, unknown>>();
+      {
+        let scanIdx = 0;
+        while (scanIdx < functionCalls.length) {
+          const runIndices: number[] = [];
+          while (scanIdx < functionCalls.length && functionCalls[scanIdx].name && PARALLEL_SAFE_READ_TOOLS.has(functionCalls[scanIdx].name!)) {
+            const c = functionCalls[scanIdx];
+            const argsObj = isRecord(c.args) ? c.args : {};
+            if (!geminiDupeOf.has(c as object) && !turnReadCache.get(c.name!, argsObj)) {
+              runIndices.push(scanIdx);
+            }
+            scanIdx++;
+          }
+          if (runIndices.length >= 2 && !isTurnCancelledFor(execCtx)) {
+            const settled = await Promise.all(
+              runIndices.map(async (idx) => {
+                const c = functionCalls[idx];
+                const argsObj = isRecord(c.args) ? c.args : {};
+                return { idx, result: await executeToolWithLiveEvents(c.name!, argsObj, sendEvent, execCtx) };
+              })
+            );
+            for (const item of settled) geminiPrefetched.set(item.idx, item.result);
+          }
+          scanIdx++;
+        }
+      }
       for (let geminiCallIdx = 0; geminiCallIdx < functionCalls.length; geminiCallIdx++) {
         const call = functionCalls[geminiCallIdx];
         // A20-M20: Stop ends the batch — a later call in the same batch
@@ -5650,14 +5862,15 @@ export async function runGeminiAgentLoop(
           continue;
         }
         const callArgs = isRecord(call.args) ? call.args : {};
-        const toolResult = await executeToolWithLiveEvents(call.name, callArgs, sendEvent, execCtx);
+        const cachedResult = geminiPrefetched.has(geminiCallIdx) ? null : turnReadCache.get(call.name, callArgs);
+        const toolResult = cachedResult ?? geminiPrefetched.get(geminiCallIdx) ?? await executeToolWithLiveEvents(call.name, callArgs, sendEvent, execCtx);
         // A20 H6: tool-failure escalation guard (mirrors noteToolCall).
         noteGeminiToolCall(call.name, callArgs, toolResult);
         // A20-H8: analyze-phase death watch (see noteGeminiToolFailure).
         noteGeminiToolFailure(call.name, toolResult);
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
-        if (notePlanTool(call.name, callArgs, toolResult)) planCompleted = true;
+        if (!cachedResult && notePlanTool(call.name, callArgs, toolResult)) planCompleted = true;
         // R4 M-1 + L-2: mutation is decided by toolCallMutation — file
         // tools count only on success (R3 F-01), shell commands on real
         // filesystem changes regardless of exit code, and deletes/moves
@@ -5679,6 +5892,8 @@ export async function runGeminiAgentLoop(
         }
         // R2 N3: record this call's mutations for later duplicates.
         recordBatchMutations(geminiMutatedAt, call.name, toolResult, callArgs, geminiCallIdx, systemOptions.sessionId);
+        turnReadCache.noteMutation(call.name, toolResult, callArgs);
+        if (!cachedResult) turnReadCache.set(call.name, callArgs, toolResult);
         // Parallel build: files the background coders wrote (attached to
         // the omo_coordinate result as modifiedFiles) count as mutations
         // for the checkpoint, so verify / reviewer see the merged result.
@@ -5743,6 +5958,30 @@ export async function runGeminiAgentLoop(
       // batch (see the functionCalls branch above).
       const geminiTextCallIndex = new Map<object, number>(textParsedCalls.map((c, i) => [c as object, i]));
       const geminiTextMutatedAt = new Map<string, number>();
+      const geminiTextPrefetched = new Map<number, Record<string, unknown>>();
+      {
+        let scanIdx = 0;
+        while (scanIdx < textParsedCalls.length) {
+          const runIndices: number[] = [];
+          while (scanIdx < textParsedCalls.length && PARALLEL_SAFE_READ_TOOLS.has(textParsedCalls[scanIdx].name)) {
+            const call = textParsedCalls[scanIdx];
+            if (!geminiTextDupeOf.has(call as object) && !turnReadCache.get(call.name, call.args)) {
+              runIndices.push(scanIdx);
+            }
+            scanIdx++;
+          }
+          if (runIndices.length >= 2 && !isTurnCancelledFor(execCtx)) {
+            const settled = await Promise.all(
+              runIndices.map(async (idx) => {
+                const call = textParsedCalls[idx];
+                return { idx, result: await executeToolWithLiveEvents(call.name, call.args, sendEvent, execCtx) };
+              })
+            );
+            for (const item of settled) geminiTextPrefetched.set(item.idx, item.result);
+          }
+          scanIdx++;
+        }
+      }
       for (let geminiTextCallIdx = 0; geminiTextCallIdx < textParsedCalls.length; geminiTextCallIdx++) {
         const tc = textParsedCalls[geminiTextCallIdx];
         // A20-M20: Stop ends the batch (see the functionCalls branch).
@@ -5766,14 +6005,15 @@ export async function runGeminiAgentLoop(
           sendEvent({ type: 'action', action: '⛔ Plan-first: write blocked until omo_coordinate / read_skill runs.' });
           continue;
         }
-        const toolResult = await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
+        const cachedResult = geminiTextPrefetched.has(geminiTextCallIdx) ? null : turnReadCache.get(tc.name, tc.args);
+        const toolResult = cachedResult ?? geminiTextPrefetched.get(geminiTextCallIdx) ?? await executeToolWithLiveEvents(tc.name, tc.args, sendEvent, execCtx);
         // A20 H6: tool-failure escalation guard (mirrors noteToolCall).
         noteGeminiToolCall(tc.name, tc.args, toolResult);
         // A20-H8: analyze-phase death watch (see noteGeminiToolFailure).
         noteGeminiToolFailure(tc.name, toolResult);
         // H35: a plan step counts only on a successful, non-empty result.
         // R1 F-05: also records which skill was read (frontend-design gate).
-        if (notePlanTool(tc.name, tc.args, toolResult)) planCompleted = true;
+        if (!cachedResult && notePlanTool(tc.name, tc.args, toolResult)) planCompleted = true;
         // R4 M-1 + L-2: mutation is decided by toolCallMutation
         // (see the functionCalls branch above).
         const tcMutation = toolCallMutation(tc.name, toolResult, tc.args);
@@ -5791,6 +6031,8 @@ export async function runGeminiAgentLoop(
         }
         // R2 N3: record this call's mutations for later duplicates.
         recordBatchMutations(geminiTextMutatedAt, tc.name, toolResult, tc.args, geminiTextCallIdx, systemOptions.sessionId);
+        turnReadCache.noteMutation(tc.name, toolResult, tc.args);
+        if (!cachedResult) turnReadCache.set(tc.name, tc.args, toolResult);
         // Parallel build: see the functionCalls branch above.
         const pbFiles = toolResult.modifiedFiles;
         // R3 F-01: a failed parallel build wrote nothing — its claimed
@@ -6260,12 +6502,11 @@ export async function handleOrchestratedChat(
     multiAgent,
     sessionId,
   };
-  // STEP 8 (P1): snapshot ONCE per turn, before any key attempt writes
-  // files, whether this session already has a built site. Snapshotted
-  // here — not inside the agent loop — so a key retry after a failed
-  // attempt does not mistake this turn's own writes for a prior build.
-  // The reviewer gate reads it as "first build of session".
-  systemOptions.isFirstBuildOfSession = !(await sessionHasPriorBuild(sessionId));
+  // STEP 8 (P1): isFirstBuildOfSession is snapshotted once per task turn
+  // right before the agent loop (alongside parallel persona/memory/secrets
+  // preloads) so direct commands, build cache hits, and casual turns never
+  // pay for an extra disk check, while retries within the turn still use
+  // the pre-loop snapshot.
   const explicitGeminiModel = selectedModel && selectedModel !== 'Default' && selectedModel !== 'auto'
     ? normalizeModelName('gemini', selectedModel)
     : null;
@@ -6531,13 +6772,9 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
     }
   }
 
-  // Memory + lessons: read at session start (the model is stateless — this
-  // is the agent's memory). Injected into the system prompt. S18-H3: the
-  // turn only ever reads the calling pairing's memory.
-  try {
-    systemOptions.memory = await readUserMemory(ownerKeyForPairing(req.pairingId ?? null));
-    systemOptions.lessons = await readLessons(ownerKeyForPairing(req.pairingId ?? null));
-  } catch { /* memory/lessons unavailable — continue without them */ }
+  // (Memory + lessons are loaded in parallel with persona/summary/secrets
+  // right after the casual early-return below — casual turns use
+  // getCasualSystem() directly and never read systemOptions.memory/lessons.)
 
   // Intent gate: tools/code ONLY when the message actually needs them.
   // Local check first, then the cheap gate. Casual messages get ONE direct
@@ -6667,53 +6904,99 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   const allowTools = true;
   systemOptions.conversational = false;
 
-  // Persona: loaded once per task turn (local data/persona.json, plus the
-  // Firestore identity doc when cloud is enabled). getNexusSystemInstruction
-  // prepends it to every agent-loop prompt (Gemini + OpenAI-compatible
-  // paths both read systemOptions) and skips its separate USER MEMORY
-  // section — the persona already carries those facts. Placed AFTER the
-  // casual early-return above, so casual turns pay for exactly one persona
-  // load (inside getCasualSystem) and task turns pay for one here.
-  // Never throws: on failure websiteDeployer falls back to the default
-  // persona (warm, "Nexus").
+  const turnOwnerKey = ownerKeyForPairing(req.pairingId ?? null);
+
+  // Auto-detect reference website URLs when build/similar intent is present.
+  // Emitted before the parallel preload batch so the user sees immediate
+  // progress while all local context & external scrape execute together.
+  const BUILD_SIMILAR_RE = /(similar|like this|clone|inspired|recreate|build[^.\n]{0,60}\blike\b|make[^.\n]{0,60}\blike\b)/i;
+  const urlRegex = /(https?:\/\/[^\s<>'"]+)/gi;
+  const foundUrls = initialLastMessage.match(urlRegex);
+  const rawTargetUrl = (foundUrls && foundUrls.length > 0 && !browserWork && BUILD_SIMILAR_RE.test(initialLastMessage))
+    ? foundUrls[0].replace(/[),.]+$/, '')
+    : null;
+  if (rawTargetUrl) {
+    sendEvent({
+      type: "action",
+      action: `🔍 Analyzing reference website: ${rawTargetUrl}...`
+    });
+  }
+
+  // Parallel pre-loop batch: all independent reads (first-build snapshot,
+  // memory, lessons, persona, per-chat recall, rolling summary, disk build
+  // stack, session workspace notes, reference scrape, and secrets pool)
+  // run concurrently instead of chaining 9 sequential awaits.
+  const [
+    hasPriorBuild,
+    userMemory,
+    userLessons,
+    persona,
+    perChatMem,
+    rolling,
+    diskStack,
+    contextNotes,
+    scrapeOutcome,
+    loadedSecrets,
+  ] = await Promise.all([
+    sessionHasPriorBuild(sessionId).catch(() => false),
+    readUserMemory(turnOwnerKey).catch(() => undefined),
+    readLessons(turnOwnerKey).catch(() => undefined),
+    loadPersona(turnOwnerKey).catch(() => undefined),
+    sessionId ? loadPerChatMemory(sessionId).catch(() => undefined) : Promise.resolve(undefined),
+    sessionId ? ensureRollingSummary(sessionId) : Promise.resolve(null),
+    !browserWork ? detectSessionDiskBuildStack(sessionId).catch(() => undefined) : Promise.resolve(undefined),
+    !browserWork ? collectSessionWorkspaceNotes(sessionId).catch(() => [] as string[]) : Promise.resolve([] as string[]),
+    rawTargetUrl
+      ? (async (): Promise<{ ok: true; markdown: string } | { ok: false }> => {
+          try {
+            const jinaRes = await fetchAllowlisted(`https://r.jina.ai/${rawTargetUrl}`, {
+              headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+                'Accept': 'text/plain,text/markdown,*/*',
+              },
+              signal: AbortSignal.timeout(9000),
+            });
+            if (jinaRes.ok) {
+              const pageMarkdown = await jinaRes.text();
+              if (pageMarkdown && pageMarkdown.length > 80) {
+                return { ok: true, markdown: pageMarkdown.slice(0, REFERENCE_SCRAPE_MAX_CHARS) };
+              }
+            }
+            return { ok: true, markdown: '' };
+          } catch (scrapeErr) {
+            console.warn("Auto-scrape failed:", scrapeErr);
+            return { ok: false };
+          }
+        })()
+      : Promise.resolve(null),
+    loadSecrets(),
+  ]);
+
+  systemOptions.isFirstBuildOfSession = !hasPriorBuild;
+  if (userMemory !== undefined) systemOptions.memory = userMemory;
+  if (userLessons !== undefined) systemOptions.lessons = userLessons;
+
   try {
-    systemOptions.personaPrompt = buildBasePrompt(await loadPersona(ownerKeyForPairing(req.pairingId ?? null)));
+    if (persona) {
+      systemOptions.personaPrompt = buildBasePrompt(persona);
+    }
   } catch { /* persona unavailable — default persona applies */ }
 
-  // Per-chat memory (docs/PER_CHAT_MEMORY.md): recall ONLY this
-  // conversation's record and append it after the persona base prompt.
-  // Best-effort — a recall failure never breaks the turn.
   try {
-    if (sessionId && systemOptions.personaPrompt) {
-      const perChatBlock = buildPerChatMemoryBlock(await loadPerChatMemory(sessionId));
+    if (perChatMem && systemOptions.personaPrompt) {
+      const perChatBlock = buildPerChatMemoryBlock(perChatMem);
       if (perChatBlock) systemOptions.personaPrompt = `${systemOptions.personaPrompt}\n\n${perChatBlock}`;
     }
   } catch { /* per-chat recall unavailable — continue without it */ }
 
-  // STEP 3 (P0, continued): this turn reaches a model loop, so refresh the
-  // rolling summary from the server-stored history (one cheap-model call,
-  // ~200-300 tokens) and prepend it when older turns exist beyond the
-  // window — either dropped from this turn's history or known to the server
-  // (the client now sends only the last N turns, so the server may hold
-  // turns the client no longer sends). Only `history` is rebuilt here:
-  // prepending cannot change the last turn, and `lastMessage` may already
-  // carry the vision brief appended above — it must survive untouched.
-  if (sessionId) {
-    const rolling = await ensureRollingSummary(sessionId);
-    if (rolling.summary && (droppedMessages.length > 0 || rolling.coversBeyondWindow)) {
-      messagesForModel = [summaryTurn(rolling.summary), ...recentMessages];
-      history = prepareGeminiHistoryAndLastMessage(messagesForModel).history;
-    }
+  // STEP 3 (P0, continued): prepend rolling summary when older turns exist beyond window.
+  if (rolling && rolling.summary && (droppedMessages.length > 0 || rolling.coversBeyondWindow)) {
+    messagesForModel = [summaryTurn(rolling.summary), ...recentMessages];
+    history = prepareGeminiHistoryAndLastMessage(messagesForModel).history;
   }
 
-  // Skill trigger matching (deterministic, from the registry `triggers` field):
-  // if the user's request matches any of the registered skills, preload
-  // their full instructions into the system prompt so the model follows them
-  // without having to call read_skill first. read_skill stays available for
-  // fetching any skill by name at any time. Browser-work turns need no
-  // Nexus build skills — the work happens in the browser, not the workspace.
+  // Skill trigger matching (deterministic, from the registry `triggers` field).
   if (!browserWork) {
-    const diskStack = await detectSessionDiskBuildStack(sessionId);
     const preferredBuildStack = diskStack ?? (isBuildTurn ? detectPreferredBuildStack(initialLastMessage) : undefined);
     if (preferredBuildStack) {
       systemOptions.preferredBuildStack = preferredBuildStack;
@@ -6738,64 +7021,23 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
     }
   }
 
-  // Inject active workspace & session preview context ONLY for non-casual prompts (saves tokens and prevents tools on "Hi"). Browser-work turns
-  // must not see it — it tells the model to inspect/modify workspace files.
-  if (!browserWork) {
-    try {
-      // Fresh-session isolation: the note covers ONLY this session's preview
-      // file (collectSessionWorkspaceNotes) — the shared projects/index.html
-      // is never consulted, so a new chat starts with no prior-build context
-      // and the model builds fresh instead of reading the previous session's
-      // site first.
-      const contextNotes = await collectSessionWorkspaceNotes(sessionId);
-      if (contextNotes.length > 0) {
-        lastMessage += `\n\n[ACTIVE SESSION WORKSPACE CONTEXT]:
+  // Inject active workspace & session preview context ONLY for non-casual, non-browserWork prompts.
+  if (!browserWork && contextNotes.length > 0) {
+    lastMessage += `\n\n[ACTIVE SESSION WORKSPACE CONTEXT]:
 Existing live preview file(s):
 ${contextNotes.join('\n')}
 When modifying or adding features to the current session app, FIRST inspect the existing file with view_file, then update it directly using write_to_file or replace_file_content.`;
-      }
-    } catch { /* workspace context unavailable */ }
   }
 
-  // Auto-detect reference website URLs and scrape their structure, layout & copy.
-  // Skipped for browser-work turns: the URL there is the site to WORK IN,
-  // not a reference to build a similar site from.
-  // M4: only when the prompt ALSO carries build/similar intent
-  // (similar | like this | clone | inspired | recreate | build … like) —
-  // a bare URL (bug report, pasted link, "look at this") must NOT trigger
-  // the scrape + "build a similar site" directive.
-  const BUILD_SIMILAR_RE = /(similar|like this|clone|inspired|recreate|build[^.\n]{0,60}\blike\b|make[^.\n]{0,60}\blike\b)/i;
-  const urlRegex = /(https?:\/\/[^\s<>'"]+)/gi;
-  const foundUrls = initialLastMessage.match(urlRegex);
-  if (foundUrls && foundUrls.length > 0 && !browserWork && BUILD_SIMILAR_RE.test(initialLastMessage)) {
-    const rawTargetUrl = foundUrls[0].replace(/[),.]+$/, '');
-    sendEvent({
-      type: "action",
-      action: `🔍 Analyzing reference website: ${rawTargetUrl}...`
-    });
-
-    try {
-      // 1. Try Jina Reader for clean, high-fidelity markdown layout extraction
-      // R3 S01 M-3: redirect-safe (a scraped URL that 302s to a
-      // private/loopback host must not be followed).
-      const jinaRes = await fetchAllowlisted(`https://r.jina.ai/${rawTargetUrl}`, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-          'Accept': 'text/plain,text/markdown,*/*',
-        },
-        signal: AbortSignal.timeout(9000),
+  if (rawTargetUrl && scrapeOutcome) {
+    if (scrapeOutcome.ok && scrapeOutcome.markdown) {
+      sendEvent({
+        type: "action",
+        action: `✓ Scraped reference structure from ${rawTargetUrl}! Synthesizing matching design...`
       });
-
-      if (jinaRes.ok) {
-        const pageMarkdown = await jinaRes.text();
-        if (pageMarkdown && pageMarkdown.length > 80) {
-          sendEvent({
-            type: "action",
-            action: `✓ Scraped reference structure from ${rawTargetUrl}! Synthesizing matching design...`
-          });
-          lastMessage += `\n\n[REFERENCE WEBSITE CONTENT - SCRAPED FROM ${rawTargetUrl}]:
+      lastMessage += `\n\n[REFERENCE WEBSITE CONTENT - SCRAPED FROM ${rawTargetUrl}]:
 ---
-${pageMarkdown.slice(0, REFERENCE_SCRAPE_MAX_CHARS)}
+${scrapeOutcome.markdown}
 ---
 BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
 1. The user wants a website LIKE ${rawTargetUrl} — similar layout, sections and style, with FRESH, original content written by you.
@@ -6803,26 +7045,13 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
 3. NEVER copy its copyrighted text, images, logos or branding. NEVER claim to copy its private source code — only the public rendered page is visible.
 4. Make all elements interactive (nav buttons, tabs, modal dialogs, search filters).
 5. Write the complete production HTML/CSS/JS directly to ${sessionPreviewTarget} using write_to_file (NEVER dump code into chat).`;
-        }
-      }
-    } catch (scrapeErr) {
-      console.warn("Auto-scrape failed:", scrapeErr);
+    } else if (!scrapeOutcome.ok) {
       lastMessage += `\n\n[SYSTEM DIRECTIVE: The user linked reference website ${rawTargetUrl}. Call webFetch with this URL or webSearch to inspect its actual features and layout before writing code.]`;
     }
   }
 
-  // Merge user keys with any server-persisted secrets
-  // R2 S01 M-7: a chat turn draws ONLY from the caller's own secrets-pool
-  // keys + the server-wide env keys (same visibility rule as GET
-  // /api/secrets). Before this, a second pairing's turns burned the
-  // owner's keys and quota — and could park them with 429s. Keys the
-  // client sent with the request (userKeys) are the caller's own by
-  // construction and are merged unfiltered below. Env keys stay shared
-  // by design (the operator's env lists); the /v1 router pool has no
-  // pairing dimension (shared ROUTER_API_KEY auth) and stays shared —
-  // see listRouterKeys' ownerKey option.
-  const turnOwnerKey = ownerKeyForPairing(req.pairingId ?? null);
-  const diskSecrets = (await loadSecrets()).filter((k) =>
+  // Merge user keys with any server-persisted secrets (caller-scoped visibility).
+  const diskSecrets = loadedSecrets.filter((k) =>
     isRouterKeyVisibleTo({ id: k.id, source: 'secrets', addedBy: k.addedBy ?? null }, turnOwnerKey),
   );
   const allKeysMap = new Map<string, KeyConfig>();
