@@ -115,8 +115,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-function normalizeRelPath(p: string): string {
-  return p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+export function normalizeRelPath(p: string): string {
+  // Audit follow-up L3 (2026-12-05): the old version stripped only a
+  // leading './' and '/', so 'projects/../server.ts' passed the UI
+  // gate in handleOpenFile. Resolve '.' and '..' segments lexically —
+  // a '..' that would climb above the root is dropped, so
+  // 'projects/../server.ts' becomes 'server.ts' and the projects/-
+  // only gate refuses it. Legitimate explorer paths never contain
+  // '..'; a '..' that stays inside projects/ (e.g.
+  // 'projects/a/../b/index.html') still resolves to a projects/ path.
+  const out: string[] = [];
+  for (const part of p.replace(/\\/g, '/').replace(/^\/+/, '').split('/')) {
+    if (part === '' || part === '.') continue;
+    if (part === '..') {
+      out.pop();
+      continue;
+    }
+    out.push(part);
+  }
+  return out.join('/');
 }
 
 function sortDirItems(items: DirItem[]): DirItem[] {

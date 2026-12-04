@@ -22,10 +22,17 @@
 
 import assert from 'node:assert';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 
 process.env.SERVER_AUTH_TOKEN = 'test-server-token';
 
 const { isWithinProjectsDir, isExplorerScopedRequest } = await import('../../../server.ts');
+const { canonicalizePath } = await import('../pathSafety.ts');
+const { normalizeRelPath } = await import('../../../src/components/ArtifactsExplorer.tsx');
+const execFilePromise = promisify(execFile);
 
 const failures: string[] = [];
 let checks = 0;
@@ -150,13 +157,87 @@ await check('server: glob searches inside projects/ for explorer calls', () => {
     'glob must run find inside projects/ (not the workspace root) for explorer calls',
   );
   assert.ok(
-    section.includes('(!explorerScoped || isWithinProjectsDir(f))'),
+    section.includes('if (!isWithinProjectsDir(f)) return false;'),
     'glob must filter every hit to projects/ for explorer calls',
   );
   assert.ok(
     section.includes('isExplorerScopedRequest(body)'),
     'glob must detect the explorer flag',
   );
+});
+
+// ---- Audit follow-up L1: symlink FILE inside projects/ -------------------
+// find enumerates a symlink file inside projects/ pointing at site
+// source, so the route must judge the CANONICAL target, not the
+// lexical path — and drop a broken symlink, which has no target.
+await check('server: glob judges the canonical target of each hit (L1)', () => {
+  const section = routeSection("app.post('/api/tools/glob'", "app.post('/api/tools/grep'");
+  assert.ok(
+    section.includes('const canonicalRel = path.relative(process.cwd(), canonicalizePath(abs));'),
+    'glob must canonicalize each hit before the projects/ check',
+  );
+  assert.ok(
+    section.includes('return isWithinProjectsDir(canonicalRel);'),
+    'glob must apply the projects/ check to the canonical path',
+  );
+  assert.ok(
+    section.includes('lstatSync(abs).isSymbolicLink()'),
+    'glob must detect symlink hits',
+  );
+  assert.ok(
+    section.includes('if (lstatSync(abs).isSymbolicLink()) statSync(abs);'),
+    'glob must drop a broken symlink (statSync throws, filter returns false)',
+  );
+});
+
+await check('L1: canonical target of a symlink decides projects/ membership', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'artifacts-scope-l1-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'projects'));
+    fs.writeFileSync(path.join(tmp, 'outside.ts'), '// site source\n');
+    fs.writeFileSync(path.join(tmp, 'projects', 'real.ts'), '// project file\n');
+    fs.symlinkSync('../outside.ts', path.join(tmp, 'projects', 'link-out.ts'));
+    fs.symlinkSync('real.ts', path.join(tmp, 'projects', 'link-in.ts'));
+    fs.symlinkSync('../missing.ts', path.join(tmp, 'projects', 'broken.ts'));
+    const rel = (abs: string): string => path.relative(tmp, canonicalizePath(abs));
+    assert.strictEqual(isWithinProjectsDir(rel(path.join(tmp, 'projects', 'real.ts'))), true, 'real projects/ file stays listed');
+    assert.strictEqual(rel(path.join(tmp, 'projects', 'link-out.ts')), 'outside.ts', 'symlink to site source canonicalizes outside projects/');
+    assert.strictEqual(isWithinProjectsDir(rel(path.join(tmp, 'projects', 'link-out.ts'))), false, 'symlink to site source must NOT be listed');
+    assert.strictEqual(isWithinProjectsDir(rel(path.join(tmp, 'projects', 'link-in.ts'))), true, 'symlink to another projects/ file still lists');
+    assert.strictEqual(fs.lstatSync(path.join(tmp, 'projects', 'broken.ts')).isSymbolicLink(), true, 'broken link is a symlink');
+    assert.throws(() => fs.statSync(path.join(tmp, 'projects', 'broken.ts')), 'broken symlink has no stat-able target, so the route drops it');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ---- Audit follow-up L2: explorer glob when projects/ is missing ---------
+// find on a missing dir exits 1 — the route must answer { files: [] },
+// not a 500. projects/ is created at startup, so this is the
+// deleted-while-running case.
+await check('server: glob returns { files: [] } when projects/ is missing (L2)', () => {
+  const section = routeSection("app.post('/api/tools/glob'", "app.post('/api/tools/grep'");
+  assert.ok(
+    section.includes("error.message.includes('No such file or directory')"),
+    'glob catch must detect the find ENOENT message',
+  );
+  assert.ok(
+    section.includes('return res.json({ files: [] });'),
+    'glob catch must answer an empty file list for a missing projects/',
+  );
+});
+
+await check('L2: find on a missing directory fails with the ENOENT message the route detects', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'artifacts-scope-l2-'));
+  try {
+    await assert.rejects(
+      execFilePromise('find', ['projects', '-name', '*.ts'], { cwd: tmp }),
+      (err: unknown) => err instanceof Error && err.message.includes('No such file or directory'),
+      'find on a missing projects/ must fail with "No such file or directory"',
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 await check('server: non-explorer calls keep the old behaviour', () => {
@@ -209,6 +290,45 @@ await check('client: opening a file outside projects/ is refused', () => {
     explorerText.includes("if (!normalized.startsWith('projects/') && !sessionFiles.includes(normalized)) return;"),
     'handleOpenFile must refuse paths outside projects/ (except legacy session-listed bare paths)',
   );
+});
+
+// ---- Audit follow-up L3: normalizeRelPath is '..'-aware ------------------
+// 'projects/../server.ts' used to pass the UI gate; it must now
+// normalize to 'server.ts' and be refused. The legacy bare-relative
+// session-file exception stays intact for genuine session-listed files.
+await check('client: normalizeRelPath resolves .. segments (L3)', () => {
+  assert.ok(
+    explorerText.includes("if (part === '..') {"),
+    'normalizeRelPath must handle .. segments',
+  );
+  assert.strictEqual(normalizeRelPath('projects/../server.ts'), 'server.ts', 'projects/../server.ts must collapse out of projects/');
+  assert.strictEqual(normalizeRelPath('projects/session_1/../../server.ts'), 'server.ts', 'double .. must collapse out of projects/');
+  assert.strictEqual(normalizeRelPath('../server.ts'), 'server.ts', 'leading .. must not escape to a projects/ path');
+  assert.strictEqual(normalizeRelPath('projects/session_1/../session_1/index.html'), 'projects/session_1/index.html', '.. staying inside projects/ still resolves to a projects/ path');
+  assert.strictEqual(normalizeRelPath('./projects/index.html'), 'projects/index.html', 'leading ./ still stripped');
+  assert.strictEqual(normalizeRelPath('/projects/index.html'), 'projects/index.html', 'leading / still stripped');
+  assert.strictEqual(normalizeRelPath('projects\\session_1\\index.html'), 'projects/session_1/index.html', 'backslashes still normalized');
+  assert.strictEqual(normalizeRelPath('projects//index.html'), 'projects/index.html', 'empty segments still skipped');
+  assert.strictEqual(normalizeRelPath('index.html'), 'index.html', 'legacy bare relative path unchanged');
+  assert.strictEqual(normalizeRelPath('src/App.tsx'), 'src/App.tsx', 'legacy bare session path unchanged');
+});
+
+await check('client: UI gate refuses the ..-escaped path (L3)', () => {
+  // Same gate as handleOpenFile: projects/-prefixed, or a
+  // session-listed bare path. A genuine session list never contains
+  // a site-root file.
+  const sessionFiles = ['projects/session_1/index.html', 'src/App.tsx'];
+  const gate = (filePath: string): boolean => {
+    const normalized = normalizeRelPath(filePath);
+    return normalized.startsWith('projects/') || sessionFiles.includes(normalized);
+  };
+  assert.strictEqual(gate('projects/../server.ts'), false, 'projects/../server.ts must be refused by the UI gate');
+  assert.strictEqual(gate('projects/session_1/../../server.ts'), false, 'projects/session_1/../../server.ts must be refused by the UI gate');
+  assert.strictEqual(gate('../server.ts'), false, '../server.ts must be refused by the UI gate');
+  assert.strictEqual(gate('projects/session_1/index.html'), true, 'genuine projects/ file still opens');
+  assert.strictEqual(gate('projects/session_1/../session_1/index.html'), true, '.. resolving inside projects/ still opens');
+  assert.strictEqual(gate('src/App.tsx'), true, 'legacy bare session-listed file still opens');
+  assert.strictEqual(gate('server.ts'), false, 'bare site file not in the session list stays refused');
 });
 
 // ---- Session scope ("এই সেশন") unchanged ---------------------------------

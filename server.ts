@@ -4,6 +4,7 @@ import http from 'http';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import fs from 'fs/promises';
+import { lstatSync, statSync } from 'fs';
 import { exec, execFile } from 'child_process';
 import { promisify } from 'util';
 import { pathToFileURL } from 'url';
@@ -2992,6 +2993,10 @@ async function startServer() {
   // pattern. The pattern is one argv to -name, so shell metacharacters are
   // inert. A pattern starting with '-' is still just -name's argument.
   app.post('/api/tools/glob', toAsyncHandler(async (req, res) => {
+    // L2 (audit follow-up, 2026-12-05): find on a missing projects/
+    // exits 1 — the catch below must know this was an explorer call
+    // to answer { files: [] } instead of a 500.
+    let explorerScoped = false;
     try {
       const body = bodyRecord(req);
       const pattern = body.pattern;
@@ -3000,16 +3005,41 @@ async function startServer() {
       // inside projects/ only, so the site's own filenames are never
       // even enumerated for it. Non-explorer callers search the whole
       // workspace as before.
-      const explorerScoped = isExplorerScopedRequest(body);
+      explorerScoped = isExplorerScopedRequest(body);
       const searchRoot = explorerScoped ? 'projects' : '.';
       const { stdout } = await execFilePromise('find', [searchRoot, '-name', pattern, '-not', '-path', '*/node_modules/*', '-not', '-path', '*/.git/*', '-not', '-path', './data/*'], { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024, timeout: 30_000 });
       // R1 C-2: never enumerate secret/token filenames or another
       // pairing's data — filter every hit through the same ownership +
       // deny-list rules as file-read.
       const owner = ownerKeyForPairing(resolvePairingId(req));
-      const files = stdout.split('\n').filter(f => f.trim() !== '').map(f => f.replace('./', '')).filter((f) => isToolPathReadableByOwner(f, owner) && !isForbiddenToolFile(f) && (!explorerScoped || isWithinProjectsDir(f)));
+      const files = stdout.split('\n').filter(f => f.trim() !== '').map(f => f.replace('./', '')).filter((f) => {
+        if (!isToolPathReadableByOwner(f, owner) || isForbiddenToolFile(f)) return false;
+        if (!explorerScoped) return true;
+        if (!isWithinProjectsDir(f)) return false;
+        // L1 (audit follow-up, 2026-12-05): find enumerates a symlink
+        // FILE inside projects/ pointing at site source, leaking its
+        // name even though opening it is refused. Judge the canonical
+        // target (A20-H2), not the lexical path — and drop a broken
+        // symlink, which has no target to show. A symlink to another
+        // real file inside projects/ still passes.
+        const abs = path.resolve(process.cwd(), f);
+        try {
+          if (lstatSync(abs).isSymbolicLink()) statSync(abs);
+        } catch {
+          return false;
+        }
+        const canonicalRel = path.relative(process.cwd(), canonicalizePath(abs));
+        return isWithinProjectsDir(canonicalRel);
+      });
       res.json({ files });
     } catch (error: unknown) {
+      // L2 (audit follow-up, 2026-12-05): projects/ is created at
+      // startup, but if it is deleted while the server runs, find exits
+      // 1 with ENOENT — an explorer search over an empty workspace,
+      // not a 500.
+      if (explorerScoped && error instanceof Error && error.message.includes('No such file or directory')) {
+        return res.json({ files: [] });
+      }
       res.status(500).json({ error: errMsg(error) });
     }
   }));
