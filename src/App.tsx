@@ -370,10 +370,10 @@ export default function App() {
   const [activeMode, setActiveMode] = useState<'general' | 'coding' | 'image' | 'search'>('general');
   const [showModeMenu, setShowModeMenu] = useState(false);
   const [selectedModel, setSelectedModel] = useState<string>('Default');
-  // Coder engine for the parallel-build stage ('chat' default, or
-  // 'antigravity' for the remote Antigravity agent) — passed to the
+  // Coder engine for the parallel-build stage ('antigravity' default
+  // for the remote Antigravity agent) — passed to the
   // chat call and down to the coder view's engine picker.
-  const [coderEngine, setCoderEngine] = useState<'chat' | 'antigravity'>('chat');
+  const [coderEngine, setCoderEngine] = useState<'chat' | 'antigravity'>('antigravity');
   const [developerPersona, setDeveloperPersona] = useState<string>('');
   const [customSystemInstruction, setCustomSystemInstruction] = useState<string>('');
   const [outputFormat, setOutputFormat] = useState<'auto' | 'markdown' | 'json'>('auto');

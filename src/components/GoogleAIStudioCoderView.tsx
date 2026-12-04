@@ -403,7 +403,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   setActiveMode,
   selectedModel,
   setSelectedModel,
-  coderEngine = 'chat',
+  coderEngine = 'antigravity',
   setCoderEngine,
   developerPersona = '',
   setDeveloperPersona,
