@@ -5088,7 +5088,17 @@ export async function executeServerTool(
           }
         }
 
-        const entries = await fs.readdir(abs, { withFileTypes: true });
+        let entries: import('fs').Dirent[] = [];
+        try {
+          entries = await fs.readdir(abs, { withFileTypes: true });
+        } catch (e: unknown) {
+          if (typeof e === 'object' && e !== null && 'code' in e && (e as { code?: unknown }).code === 'ENOENT') {
+            await fs.mkdir(abs, { recursive: true }).catch(() => {});
+            entries = [];
+          } else {
+            throw e;
+          }
+        }
         const items = entries
           .filter((e) => {
             if (isSecretRelativePath(path.join(relative, e.name))) return false;
