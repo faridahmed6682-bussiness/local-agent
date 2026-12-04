@@ -2152,22 +2152,22 @@ export async function executeToolWithLiveEvents(
   // view never fails the turn — the tool result stands alone.
   if (BROWSER_DRIVE_TOOLS.has(callName) && execCtx.browserWork && !toolResult.error && toolResult.success !== false) {
     if ((execCtx.liveViewCount || 0) < LIVE_VIEW_MAX_PER_TURN && execCtx.liveSessionId) {
+      const liveId = execCtx.liveSessionId;
+      let liveElements: string | undefined;
       try {
-        // Item 1: the latest aria snapshot, so the model clicks by ref
-        // (browser_click ref=e12) instead of guessed coordinates.
-        // Fail-soft — an older worker has no /snapshot route.
-        let liveElements: string | undefined;
-        try {
-          liveElements = formatLiveElements(await getLiveSnapshot(execCtx.liveSessionId));
-        } catch { /* no snapshot — drive from the frame alone */ }
-        // Item 3: a login page is described from the live tab's DOM
-        // text, never from a screenshot (Gemini refuses sign-in
-        // screenshots). Falls through to frame vision if the text
-        // read/describe fails.
+        const isLoginUrl = isLoginPage(execCtx.liveSessionUrl || '');
+        const [snapRes, secondaryRes] = await Promise.allSettled([
+          getLiveSnapshot(liveId),
+          isLoginUrl ? livePageText(liveId) : getLiveFrame(liveId),
+        ]);
+        if (snapRes.status === 'fulfilled') {
+          liveElements = formatLiveElements(snapRes.value);
+        }
+
         let attached = false;
-        if (isLoginPage(execCtx.liveSessionUrl || '')) {
+        if (isLoginUrl && secondaryRes.status === 'fulfilled') {
           try {
-            const page = await livePageText(execCtx.liveSessionId);
+            const page = secondaryRes.value as { text: string };
             const desc = await describeLivePageText(page.text, execCtx.browserWork.task);
             execCtx.liveViewCount = (execCtx.liveViewCount || 0) + 1;
             toolResult = { liveView: `(login page, described from page text — no screenshot sent) ${desc.text.slice(0, 1200)}`, ...(liveElements ? { liveElements } : {}), ...toolResult };
@@ -2177,23 +2177,45 @@ export async function executeToolWithLiveEvents(
             attached = true;
           } catch { /* fall through to frame vision */ }
         }
+
         if (!attached) {
-          const frame = await getLiveFrame(execCtx.liveSessionId);
-          const b64 = (frame.image || '').replace(/^data:image\/\w+;base64,/, '');
+          const frame = !isLoginUrl && secondaryRes.status === 'fulfilled'
+            ? (secondaryRes.value as { image: string })
+            : await getLiveFrame(liveId).catch(() => null);
+          const b64 = (frame?.image || '').replace(/^data:image\/\w+;base64,/, '');
           const byteLen = Math.floor(b64.length * 0.75);
           if (b64 && byteLen <= LIVE_VIEW_MAX_FRAME_BYTES) {
-            const view = await describeLiveView(b64, execCtx.browserWork.task);
-            execCtx.liveViewCount = (execCtx.liveViewCount || 0) + 1;
-            if (view.text) toolResult = { liveView: view.text.slice(0, 1200), ...(liveElements ? { liveElements } : {}), ...toolResult };
-            // Per-agent usage: this live view used to drop its tokens
-            // entirely (no ledger step). Provider-reported when present;
-            // otherwise the image-token estimate, labelled as such.
-            if (view.text && execCtx.usageLedger) {
-              addLlmStep(execCtx.usageLedger, { kind: 'vision', agent: 'vision', model: view.model, tier: costTierOfModel(view.model), promptTokens: view.usage?.prompt_tokens ?? 1000, completionTokens: view.usage?.completion_tokens ?? estimateTokens(view.text), estimated: !view.usage, note: 'live view after browser action' });
+            try {
+              const view = await describeLiveView(b64, execCtx.browserWork.task);
+              execCtx.liveViewCount = (execCtx.liveViewCount || 0) + 1;
+              if (view.text) {
+                toolResult = { liveView: view.text.slice(0, 1200), ...(liveElements ? { liveElements } : {}), ...toolResult };
+                attached = true;
+              }
+              if (view.text && execCtx.usageLedger) {
+                addLlmStep(execCtx.usageLedger, { kind: 'vision', agent: 'vision', model: view.model, tier: costTierOfModel(view.model), promptTokens: view.usage?.prompt_tokens ?? 1000, completionTokens: view.usage?.completion_tokens ?? estimateTokens(view.text), estimated: !view.usage, note: 'live view after browser action' });
+              }
+            } catch {
+              // Vision refused or failed (e.g. unlisted sign-in URL): fall back to DOM page text.
+              try {
+                const page = await livePageText(liveId);
+                const desc = await describeLivePageText(page.text, execCtx.browserWork.task);
+                execCtx.liveViewCount = (execCtx.liveViewCount || 0) + 1;
+                toolResult = { liveView: `(described from page text — vision unavailable) ${desc.text.slice(0, 1200)}`, ...(liveElements ? { liveElements } : {}), ...toolResult };
+                if (execCtx.usageLedger) {
+                  addLlmStep(execCtx.usageLedger, { kind: 'vision', agent: 'vision', model: desc.model, tier: costTierOfModel(desc.model), promptTokens: 1000, completionTokens: estimateTokens(desc.text), estimated: true, note: 'live view after browser action (text fallback)' });
+                }
+                attached = true;
+              } catch { /* fall through — preserve liveElements below */ }
             }
           }
         }
-      } catch { /* no view this round — drive on from the tool result */ }
+        if (!attached && liveElements) {
+          toolResult = { liveElements, ...toolResult };
+        }
+      } catch {
+        if (liveElements) toolResult = { liveElements, ...toolResult };
+      }
     }
   }
 
@@ -6685,13 +6707,18 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       // rides along so the first click can use a ref; Item 3: a login
       // page is described from live-tab DOM text, never a screenshot.
       try {
-        try {
-          lastMessage += `\n\n${formatLiveElements(await getLiveSnapshot(browserWorkLiveSessionId))}`;
-        } catch { /* no snapshot — drive from the frame alone */ }
+        const isLoginOpen = isLoginPage(browserWork.url);
+        const [snapRes, secondaryRes] = await Promise.allSettled([
+          getLiveSnapshot(browserWorkLiveSessionId),
+          isLoginOpen ? livePageText(browserWorkLiveSessionId) : getLiveFrame(browserWorkLiveSessionId),
+        ]);
+        if (snapRes.status === 'fulfilled') {
+          lastMessage += `\n\n${formatLiveElements(snapRes.value)}`;
+        }
         let attached = false;
-        if (isLoginPage(browserWork.url)) {
+        if (isLoginOpen && secondaryRes.status === 'fulfilled') {
           try {
-            const page = await livePageText(browserWorkLiveSessionId);
+            const page = secondaryRes.value as { text: string };
             const desc = await describeLivePageText(page.text, browserWork.action);
             lastMessage += `\n\n[LIVE VIEW — login page, described from page text (no screenshot sent):\n${desc.text.slice(0, 1200)}]`;
             addLlmStep(usageLedger, { kind: 'vision', agent: 'vision', model: desc.model, tier: costTierOfModel(desc.model), promptTokens: 1000, completionTokens: estimateTokens(desc.text), estimated: true, note: 'live view on browser open (login page, text-described)' });
@@ -6699,13 +6726,24 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
           } catch { /* fall through to frame vision */ }
         }
         if (!attached) {
-          const frame = await getLiveFrame(browserWorkLiveSessionId);
-          const b64 = (frame.image || '').replace(/^data:image\/\w+;base64,/, '');
+          const frame = !isLoginOpen && secondaryRes.status === 'fulfilled'
+            ? (secondaryRes.value as { image: string })
+            : await getLiveFrame(browserWorkLiveSessionId).catch(() => null);
+          const b64 = (frame?.image || '').replace(/^data:image\/\w+;base64,/, '');
           if (b64 && Math.floor(b64.length * 0.75) <= LIVE_VIEW_MAX_FRAME_BYTES) {
-            const view = await describeLiveView(b64, browserWork.action);
-            if (view.text) {
-              lastMessage += `\n\n[LIVE VIEW — what is visible in the browser right now:\n${view.text.slice(0, 1200)}]`;
-              addLlmStep(usageLedger, { kind: 'vision', agent: 'vision', model: view.model, tier: costTierOfModel(view.model), promptTokens: view.usage?.prompt_tokens ?? 1000, completionTokens: view.usage?.completion_tokens ?? estimateTokens(view.text), estimated: !view.usage, note: 'live view on browser open' });
+            try {
+              const view = await describeLiveView(b64, browserWork.action);
+              if (view.text) {
+                lastMessage += `\n\n[LIVE VIEW — what is visible in the browser right now:\n${view.text.slice(0, 1200)}]`;
+                addLlmStep(usageLedger, { kind: 'vision', agent: 'vision', model: view.model, tier: costTierOfModel(view.model), promptTokens: view.usage?.prompt_tokens ?? 1000, completionTokens: view.usage?.completion_tokens ?? estimateTokens(view.text), estimated: !view.usage, note: 'live view on browser open' });
+              }
+            } catch {
+              try {
+                const page = await livePageText(browserWorkLiveSessionId);
+                const desc = await describeLivePageText(page.text, browserWork.action);
+                lastMessage += `\n\n[LIVE VIEW — described from page text (vision unavailable):\n${desc.text.slice(0, 1200)}]`;
+                addLlmStep(usageLedger, { kind: 'vision', agent: 'vision', model: desc.model, tier: costTierOfModel(desc.model), promptTokens: 1000, completionTokens: estimateTokens(desc.text), estimated: true, note: 'live view on browser open (text fallback)' });
+              } catch { /* no initial view — the model drives from tool results */ }
             }
           }
         }

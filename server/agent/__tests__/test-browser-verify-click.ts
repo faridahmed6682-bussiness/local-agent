@@ -242,6 +242,15 @@ await check('click: inconclusive reads report the click unverified instead of fa
   assert.deepStrictEqual(keyPresses, [], 'an inconclusive click must not retry');
 });
 
+await check('click: bare substring expect_url falls back to keyboard retry instead of invalid goto', async () => {
+  resetPage();
+  const ctx = clickCtx();
+  const result = await executeNexusTool('browser_click', { selector: '#go', expect_url: 'checkout' }, ctx);
+  assert.ok(result.error, 'unmet bare expect_url still reports mismatch cleanly');
+  assert.deepStrictEqual(gotoCalls, [], 'bare non-URL substring must NOT be passed to liveAction goto');
+  assert.deepStrictEqual(keyPresses, ['Tab', 'Enter'], 'bare substring expect_url must fall back to keyboard retry');
+});
+
 // ---------------------------------------------------------------------------
 // Budget accounting
 // ---------------------------------------------------------------------------

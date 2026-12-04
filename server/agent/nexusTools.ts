@@ -2346,6 +2346,7 @@ async function execBrowserClick(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
       try {
         result = await liveAction(id, 'click', { ref, button });
       } catch (firstErr: unknown) {
+        if (isWorkerPausedError(firstErr)) throw firstErr;
         let snap;
         try {
           snap = await getLiveSnapshot(id);
@@ -2395,10 +2396,18 @@ async function execBrowserClick(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
         // then re-verify. No expectation means no retry: Tab+Enter
         // with no target could activate the wrong element.
         let retryNote = '';
+        let gotoTarget: string | null = null;
+        if (expectUrl) {
+          if (/^https?:\/\//i.test(expectUrl)) {
+            gotoTarget = expectUrl;
+          } else if (expectUrl.startsWith('/') && /^https?:\/\//i.test(before.url)) {
+            try { gotoTarget = new URL(expectUrl, before.url).href; } catch { gotoTarget = null; }
+          }
+        }
         try {
-          if (expectUrl) {
-            await liveAction(id, 'goto', { url: expectUrl });
-            retryNote = `retried by navigating directly to ${expectUrl}`;
+          if (gotoTarget) {
+            await liveAction(id, 'goto', { url: gotoTarget });
+            retryNote = `retried by navigating directly to ${gotoTarget}`;
           } else {
             await liveInput(id, { type: 'key', key: 'Tab' });
             await liveInput(id, { type: 'key', key: 'Enter' });
