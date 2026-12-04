@@ -375,6 +375,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   setInput,
   isLoading,
   actionLog,
+  activityLogs = [],
   actionSteps = [],
   modifiedFiles,
   currentSessionId,
@@ -466,7 +467,10 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   const [showCoderEngineDropdown, setShowCoderEngineDropdown] = useState(false);
   const [showPersonaPopover, setShowPersonaPopover] = useState(false);
   const [isListening, setIsListening] = useState(false);
-  const [selectedArtifact, setSelectedArtifact] = useState<string>('metadata.json');
+  const [selectedArtifact, setSelectedArtifact] = useState<string>(() =>
+    currentSessionId ? `projects/${currentSessionId}/index.html` : 'projects/index.html'
+  );
+  const manuallyPickedArtifactRef = useRef(false);
   const [artifactContent, setArtifactContent] = useState<string | null>(null);
   const [artifactReloadTick, setArtifactReloadTick] = useState(0);
   // Step 12 (P1): editable Artifacts panel. Read-only code inspector stays the
@@ -655,6 +659,22 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     projectFiles?.exists &&
     (projectFiles.isReactProject ? previewEngineOverride !== 'html' : previewEngineOverride === 'sandpack')
   );
+  const hasDiskHtmlEntry = Boolean(
+    projectFiles?.exists &&
+    projectFiles.files &&
+    ('/index.html' in projectFiles.files || 'index.html' in projectFiles.files)
+  );
+  const resolvedPreviewBase =
+    previewUrl && (!currentSessionId || previewUrl.includes(currentSessionId))
+      ? previewUrl
+      : currentSessionId
+        ? `/${sessionIndexPath}`
+        : '/projects/index.html';
+  const previewSep = resolvedPreviewBase.includes('?') ? '&' : '?';
+  const diskPreviewSrc = `${resolvedPreviewBase}${previewSep}v=${String(previewKey)}`;
+  // Serve via same-origin HTTP URL whenever disk files exist so multi-file CSS/JS/subpages
+  // resolve properly; fall back to srcDoc only when disk files aren't present (e.g. Render restart).
+  const shouldUseDiskIframe = hasDiskHtmlEntry || !currentSessionHtml;
   // No project built yet: no generated HTML, no project files, and no files modified in this
   // session — show a friendly Bengali empty state instead of a blank white
   // iframe (live QA 2026-11-27).
@@ -813,17 +833,30 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   const executionTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
+  // Session switch / new chat: clear the previous session's selected file & content immediately
+  useEffect(() => {
+    manuallyPickedArtifactRef.current = false;
+    setSelectedArtifact(sessionIndexPath);
+    setArtifactContent(null);
+    setArtifactLoaded(false);
+    setIsEditingArtifact(false);
+    setArtifactSaveStatus('idle');
+    setArtifactSaveError(null);
+  }, [currentSessionId, sessionIndexPath]);
+
   // Auto-select the best entry file when entering Artifacts or when a session builds files
   useEffect(() => {
     if (activeCoderTab !== 'artifacts') return;
-    if (selectedArtifact !== 'metadata.json' && selectedArtifact !== 'projects/index.html') return;
+    if (manuallyPickedArtifactRef.current) return;
     if (currentSessionId && projectFiles?.exists) {
       const entryRel = projectFiles.entry ? projectFiles.entry.replace(/^\//, '') : '';
       const target = entryRel
         ? `projects/${currentSessionId}/${entryRel}`
         : (projectFiles.filePaths[0] ?? sessionIndexPath);
-      setSelectedArtifact(target);
-    } else if (currentSessionId && currentSessionHtml) {
+      if (target && target !== selectedArtifact) {
+        setSelectedArtifact(target);
+      }
+    } else if (currentSessionId && currentSessionHtml && selectedArtifact !== sessionIndexPath) {
       setSelectedArtifact(sessionIndexPath);
     }
   }, [activeCoderTab, currentSessionId, projectFiles, currentSessionHtml, sessionIndexPath, selectedArtifact]);
@@ -843,11 +876,24 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
   useEffect(() => {
     if (activeCoderTab !== 'artifacts') return;
-    const isSessionHtmlFile =
-      selectedArtifact === sessionIndexPath || selectedArtifact === 'projects/index.html';
+    const isSessionHtmlFile = currentSessionId
+      ? selectedArtifact === sessionIndexPath
+      : selectedArtifact === 'projects/index.html';
     if (isSessionHtmlFile && currentSessionHtml) {
       setArtifactContent(currentSessionHtml);
       setArtifactLoaded(true);
+      return;
+    }
+    if (
+      selectedArtifact === sessionIndexPath &&
+      !projectFiles?.exists &&
+      !currentSessionHtml &&
+      modifiedFiles.length === 0
+    ) {
+      setArtifactContent(
+        '<!-- এই চ্যাটে এখনো কোনো ফাইল তৈরি হয়নি।\n     চ্যাটে ওয়েবসাইট বা অ্যাপ বানাতে বলুন — তারপর এখানে শুধু এই সেশনের কোড দেখা যাবে। -->'
+      );
+      setArtifactLoaded(false);
       return;
     }
     setArtifactContent('Loading file...');
@@ -873,7 +919,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         setArtifactContent(`// Failed to read ${selectedArtifact}`);
         setArtifactLoaded(false);
       });
-  }, [activeCoderTab, selectedArtifact, currentSessionHtml, sessionIndexPath, artifactReloadTick]);
+  }, [activeCoderTab, selectedArtifact, currentSessionId, currentSessionHtml, sessionIndexPath, projectFiles?.exists, modifiedFiles.length, artifactReloadTick]);
 
   // Step 12 (P1): switching files exits edit mode and clears the save status.
   useEffect(() => {
@@ -1603,6 +1649,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                             modelName={m.keyInfo?.model || (currentActiveKeyInfo?.model || (effectiveModel === 'Default' ? 'Gemini 3.8 Flash' : effectiveModel))}
                             durationText={formatDuration(isLatestStreamingModel ? executionDuration : (m.runDuration || lastRunDuration))}
                             defaultExpanded={isLatestStreamingModel}
+                            activityLogs={isLatestStreamingModel ? activityLogs : undefined}
                           />
                         )}
 
@@ -1711,6 +1758,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     modelName={currentActiveKeyInfo?.model || (effectiveModel === 'Default' ? 'Gemini 3.8 Flash' : effectiveModel)}
                     durationText={formatDuration(executionDuration)}
                     defaultExpanded={true}
+                    activityLogs={activityLogs}
                   />
                 </div>
               )}
@@ -2317,14 +2365,15 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 {/* Open in New Tab */}
                 <button
                   onClick={() => {
-                    if (currentSessionHtml) {
-                      // Blob URL instead of the deprecated document.write:
-                      // same result (the built HTML in a new tab), and
-                      // scripts/styles inside it run as normal.
+                    if (shouldUseDiskIframe) {
+                      window.open(resolvedPreviewBase, '_blank');
+                    } else if (currentSessionHtml) {
+                      // Blob URL fallback when disk files aren't present:
+                      // scripts/styles inline still run as normal.
                       const blob = new Blob([currentSessionHtml], { type: 'text/html;charset=utf-8' });
                       window.open(URL.createObjectURL(blob), '_blank');
                     } else {
-                      window.open(previewUrl || (currentSessionId ? `/${sessionIndexPath}` : '/projects/index.html'), '_blank');
+                      window.open(resolvedPreviewBase, '_blank');
                     }
                   }}
                   className="p-1.5 text-slate-400 hover:text-white rounded-lg transition-colors"
@@ -2535,7 +2584,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   <div className="absolute top-0 left-1/2 -translate-x-1/2 w-28 h-4 bg-slate-700 rounded-b-xl z-30 flex items-center justify-center">
                     <div className="w-10 h-1 bg-slate-600 rounded-full" />
                   </div>
-                  {currentSessionHtml ? (
+                  {!shouldUseDiskIframe && currentSessionHtml ? (
                     <iframe
                       key={`mob-${String(previewKey)}`}
                       ref={previewIframeRef}
@@ -2550,7 +2599,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                       key={`mob-url-${String(previewKey)}`}
                       ref={previewIframeRef}
                       onLoad={() => { sendAnnotationModeToPreview(annotationMode); }}
-                      src={previewUrl || (currentSessionId ? `/${sessionIndexPath}` : '/projects/index.html')}
+                      src={diskPreviewSrc}
                       className="w-full h-full border-none bg-white pt-4"
                       title="Mobile Preview"
                       sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
@@ -2558,7 +2607,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   )}
                 </div>
               ) : (
-                currentSessionHtml ? (
+                !shouldUseDiskIframe && currentSessionHtml ? (
                   <iframe
                     key={`desk-${String(previewKey)}`}
                     ref={previewIframeRef}
@@ -2573,7 +2622,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     key={`desk-url-${String(previewKey)}`}
                     ref={previewIframeRef}
                     onLoad={() => { sendAnnotationModeToPreview(annotationMode); }}
-                    src={previewUrl || (currentSessionId ? `/${sessionIndexPath}` : '/projects/index.html')}
+                    src={diskPreviewSrc}
                     className="w-full h-full border-none bg-white"
                     title="Live Preview"
                     sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
@@ -2590,6 +2639,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             currentSessionId={currentSessionId}
             selectedArtifact={selectedArtifact}
             onSelectArtifact={(fp) => {
+              manuallyPickedArtifactRef.current = true;
               if (fp === selectedArtifact) {
                 setArtifactReloadTick((t) => t + 1);
               } else {

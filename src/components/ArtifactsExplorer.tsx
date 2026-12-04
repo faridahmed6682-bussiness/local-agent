@@ -180,6 +180,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
 }) => {
   const [subView, setSubView] = useState<'code' | 'history'>('code');
   const [explorerOpen, setExplorerOpen] = useState(true);
+  const [explorerScope, setExplorerScope] = useState<'session' | 'workspace'>('session');
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -197,6 +198,8 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
   const gutterRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
+  const sessionDirPrefix = currentSessionId ? `projects/${currentSessionId}` : null;
+
   const modifiedSet = useMemo(() => {
     const s = new Set<string>();
     for (const f of modifiedFiles) s.add(normalizeRelPath(f));
@@ -210,24 +213,55 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
         ...modifiedFiles.map(normalizeRelPath),
       ])
     );
-    return merged.filter((fp) => fp.length > 0).sort((a, b) => a.localeCompare(b));
-  }, [projectFilePaths, modifiedFiles]);
+    return merged
+      .filter((fp) => {
+        if (!fp) return false;
+        if (!sessionDirPrefix) return false;
+        // Keep files belonging to the active session (or explicitly scoped relative paths)
+        return fp.startsWith(`${sessionDirPrefix}/`) || fp === sessionDirPrefix || !fp.startsWith('projects/');
+      })
+      .sort((a, b) => a.localeCompare(b));
+  }, [projectFilePaths, modifiedFiles, sessionDirPrefix]);
+
+  // Reset explorer state whenever switching sessions so another session's
+  // open tabs, directory cache, or workspace view never bleed across chats.
+  useEffect(() => {
+    const defaultTab = normalizeRelPath(
+      currentSessionId ? `projects/${currentSessionId}/index.html` : 'projects/index.html'
+    );
+    setOpenTabs([defaultTab]);
+    setExplorerScope('session');
+    setDirCache({});
+    setExpandedDirs(currentSessionId ? { [`projects/${currentSessionId}`]: true } : { '.': true });
+    setGlobMatches(null);
+    setSearchQuery('');
+    setTreeError(null);
+  }, [currentSessionId]);
 
   // Keep selectedArtifact inside openTabs when changed externally
   useEffect(() => {
     if (!selectedArtifact) return;
     const normalized = normalizeRelPath(selectedArtifact);
+    if (
+      explorerScope === 'session' &&
+      currentSessionId &&
+      normalized.startsWith('projects/') &&
+      !normalized.startsWith(`projects/${currentSessionId}/`) &&
+      normalized !== 'projects/index.html'
+    ) {
+      return;
+    }
     setOpenTabs((prev) => {
       if (prev.includes(normalized)) return prev;
       return [...prev.slice(-7), normalized];
     });
-  }, [selectedArtifact]);
+  }, [selectedArtifact, explorerScope, currentSessionId]);
 
   const fetchDir = useCallback(async (dirPath: string, force = false) => {
     const key = dirPath === '' ? '.' : normalizeRelPath(dirPath) || '.';
     if (!force && key in dirCache) return;
     setLoadingDirs((prev) => ({ ...prev, [key]: true }));
-    if (key === '.') setTreeError(null);
+    if (key === '.' || key === sessionDirPrefix) setTreeError(null);
     try {
       const res = await fetch('/api/tools/list-dir', {
         method: 'POST',
@@ -260,24 +294,24 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
     } finally {
       setLoadingDirs((prev) => ({ ...prev, [key]: false }));
     }
-  }, [dirCache]);
+  }, [dirCache, sessionDirPrefix]);
 
-  // Initial load of root directory
+  // Load either only the active session folder (default) or workspace root when toggled
   useEffect(() => {
-    void fetchDir('.');
-  }, [fetchDir]);
-
-  // Auto-expand active session's project folder if present
-  useEffect(() => {
-    if (!currentSessionId || sessionFiles.length === 0) return;
-    const sessionDir = `projects/${currentSessionId}`;
-    setExpandedDirs((prev) => {
-      if (prev.projects && prev[sessionDir]) return prev;
-      return { ...prev, projects: true, [sessionDir]: true };
-    });
-    void fetchDir('projects');
-    void fetchDir(sessionDir);
-  }, [currentSessionId, sessionFiles.length, fetchDir]);
+    if (explorerScope === 'workspace') {
+      void fetchDir('.');
+      if (sessionDirPrefix && sessionFiles.length > 0) {
+        setExpandedDirs((prev) => ({ ...prev, '.': true, projects: true, [sessionDirPrefix]: true }));
+        void fetchDir('projects');
+        void fetchDir(sessionDirPrefix);
+      }
+      return;
+    }
+    if (sessionDirPrefix && sessionFiles.length > 0) {
+      setExpandedDirs((prev) => ({ ...prev, [sessionDirPrefix]: true }));
+      void fetchDir(sessionDirPrefix);
+    }
+  }, [explorerScope, sessionDirPrefix, sessionFiles.length, fetchDir]);
 
   // Debounced workspace file search via /api/tools/glob
   useEffect(() => {
@@ -305,7 +339,11 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                 .map(normalizeRelPath)
                 .filter((f) => {
                   const segs = f.split('/');
-                  return !segs.some((s) => HIDDEN_WORKSPACE_NAMES.has(s));
+                  if (segs.some((s) => HIDDEN_WORKSPACE_NAMES.has(s))) return false;
+                  if (explorerScope === 'session') {
+                    return Boolean(sessionDirPrefix && f.startsWith(`${sessionDirPrefix}/`));
+                  }
+                  return true;
                 })
             : [];
           const combined = Array.from(
@@ -332,7 +370,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [searchOpen, searchQuery, sessionFiles]);
+  }, [searchOpen, searchQuery, sessionFiles, explorerScope, sessionDirPrefix]);
 
   const handleToggleDir = (dirPath: string) => {
     const isExpanded = expandedDirs[dirPath] === true;
@@ -361,8 +399,9 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
   };
 
   const handleRefreshAll = () => {
+    const defaultRoot = explorerScope === 'workspace' ? '.' : sessionDirPrefix;
     const dirsToRefresh = Object.keys(expandedDirs).filter((k) => expandedDirs[k]);
-    if (!dirsToRefresh.includes('.')) dirsToRefresh.unshift('.');
+    if (defaultRoot && !dirsToRefresh.includes(defaultRoot)) dirsToRefresh.unshift(defaultRoot);
     for (const d of dirsToRefresh) {
       void fetchDir(d, true);
     }
@@ -651,6 +690,34 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                 </div>
               </div>
 
+              {/* Scope Toggle: Current Session (default) vs Full Workspace */}
+              <div className="px-2 py-1.5 border-b border-[#24252a] flex items-center gap-1 flex-shrink-0">
+                <button
+                  type="button"
+                  onClick={() => { setExplorerScope('session'); }}
+                  className={cn(
+                    'flex-1 py-1 px-2 rounded-md text-[11px] font-medium transition-colors cursor-pointer truncate',
+                    explorerScope === 'session'
+                      ? 'bg-[#2b2d33] text-white'
+                      : 'text-slate-400 hover:text-slate-200 hover:bg-[#23252a]'
+                  )}
+                >
+                  এই সেশন
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setExplorerScope('workspace'); }}
+                  className={cn(
+                    'flex-1 py-1 px-2 rounded-md text-[11px] font-medium transition-colors cursor-pointer truncate',
+                    explorerScope === 'workspace'
+                      ? 'bg-[#2b2d33] text-white'
+                      : 'text-slate-400 hover:text-slate-200 hover:bg-[#23252a]'
+                  )}
+                >
+                  সব ফাইল
+                </button>
+              </div>
+
               {/* Search input */}
               {searchOpen && (
                 <div className="p-2 border-b border-[#24252a] flex-shrink-0">
@@ -715,50 +782,75 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                       );
                     })
                   )
-                ) : (
+                ) : explorerScope === 'session' ? (
                   <>
-                    {/* Active Session Generated Files Quick Jump */}
-                    {sessionFiles.length > 0 && (
-                      <div className="pb-2 mb-1.5 border-b border-[#24252a]">
-                        <div className="px-2 py-1 text-[11px] font-medium text-slate-400 flex items-center justify-between">
-                          <span className="truncate">Active build</span>
-                          <span className="text-[10px] text-slate-500 tabular-nums">
-                            {sessionFiles.length}
-                          </span>
+                    {/* Active Session Only (prevents cross-session / host workspace bleed) */}
+                    {sessionFiles.length > 0 ? (
+                      <>
+                        <div className="pb-2 mb-1.5 border-b border-[#24252a]">
+                          <div className="px-2 py-1 text-[11px] font-medium text-slate-400 flex items-center justify-between">
+                            <span className="truncate">Active build</span>
+                            <span className="text-[10px] text-slate-500 tabular-nums">
+                              {sessionFiles.length}
+                            </span>
+                          </div>
+                          {sessionFiles.map((fp) => {
+                            const fileName = fp.split('/').pop() || fp;
+                            const isActive = normalizedSelected === fp;
+                            const isModified = modifiedSet.has(fp);
+                            const shortLabel = sessionDirPrefix && fp.startsWith(`${sessionDirPrefix}/`)
+                              ? fp.slice(sessionDirPrefix.length + 1)
+                              : fp;
+                            return (
+                              <button
+                                key={`session-${fp}`}
+                                type="button"
+                                onClick={() => { handleOpenFile(fp); }}
+                                title={fp}
+                                className={cn(
+                                  'w-full flex items-center gap-1.5 px-2 py-1.5 rounded-md text-left text-[12px] transition-colors cursor-pointer',
+                                  isActive
+                                    ? 'bg-[#2c2f36] text-white font-medium'
+                                    : 'text-[#c4c7c5] hover:bg-[#23252a] hover:text-white'
+                                )}
+                              >
+                                {isModified ? (
+                                  <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                ) : (
+                                  <FileIcon fileName={fileName} />
+                                )}
+                                <span className="truncate">{shortLabel}</span>
+                              </button>
+                            );
+                          })}
                         </div>
-                        {sessionFiles.slice(0, 12).map((fp) => {
-                          const fileName = fp.split('/').pop() || fp;
-                          const isActive = normalizedSelected === fp;
-                          const isModified = modifiedSet.has(fp);
-                          const shortLabel = currentSessionId && fp.startsWith(`projects/${currentSessionId}/`)
-                            ? fp.slice(`projects/${currentSessionId}/`.length)
-                            : fp;
-                          return (
-                            <button
-                              key={`session-${fp}`}
-                              type="button"
-                              onClick={() => { handleOpenFile(fp); }}
-                              title={fp}
-                              className={cn(
-                                'w-full flex items-center gap-1.5 px-2 py-1 rounded-md text-left text-[12px] transition-colors cursor-pointer',
-                                isActive
-                                  ? 'bg-[#2c2f36] text-white font-medium'
-                                  : 'text-[#c4c7c5] hover:bg-[#23252a] hover:text-white'
-                              )}
-                            >
-                              {isModified ? (
-                                <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                              ) : (
-                                <FileIcon fileName={fileName} />
-                              )}
-                              <span className="truncate">{shortLabel}</span>
-                            </button>
-                          );
-                        })}
+                        {sessionDirPrefix && dirCache[sessionDirPrefix] && (
+                          <div className="pt-0.5">
+                            <div className="px-2 py-1 text-[10px] uppercase tracking-wider text-slate-500">
+                              Session Folder
+                            </div>
+                            {renderTreeNodes(sessionDirPrefix, 0)}
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <div className="px-2 py-4 text-center space-y-2.5">
+                        <p className="text-[11px] text-slate-400 leading-relaxed">
+                          এই সেশনে এখনো কোনো প্রজেক্ট ফাইল তৈরি হয়নি।
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => { setExplorerScope('workspace'); }}
+                          className="w-full py-1.5 px-2 rounded-lg bg-[#23252a] hover:bg-[#2c2f36] text-[11px] text-slate-300 transition-colors cursor-pointer"
+                        >
+                          সব Workspace ফাইল দেখুন
+                        </button>
                       </div>
                     )}
-
-                    {/* Full Workspace File Tree */}
+                  </>
+                ) : (
+                  <>
+                    {/* Full Workspace File Tree (explicit user toggle only) */}
                     {treeError ? (
                       <div className="px-2 py-2 text-xs text-rose-400">{treeError}</div>
                     ) : (

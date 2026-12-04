@@ -119,6 +119,7 @@ export interface ToolExecutionContext {
     kind: 'agent' | 'thought' | 'qc' | 'command';
     label: string;
     detail?: string;
+    output?: string;
     status: 'running' | 'done' | 'error';
     durationSec?: number;
   }) => void;
@@ -2529,7 +2530,8 @@ export async function runOmoCoordinate(
     id: archStepId,
     kind: 'agent',
     label: 'Architect Agent completed design',
-    detail: architectOutput.slice(0, 140),
+    detail: architectOutput.slice(0, 220),
+    output: architectOutput.slice(0, 1200),
     status: 'done',
     durationSec: Math.max(0.1, Number(((Date.now() - archStart) / 1000).toFixed(1))),
   });
@@ -2562,7 +2564,8 @@ export async function runOmoCoordinate(
     id: execStepId,
     kind: 'agent',
     label: 'Executor Agent mapped implementation',
-    detail: executorOutput.slice(0, 140),
+    detail: executorOutput.slice(0, 220),
+    output: executorOutput.slice(0, 1200),
     status: 'done',
     durationSec: Math.max(0.1, Number(((Date.now() - execStart) / 1000).toFixed(1))),
   });
@@ -2590,7 +2593,7 @@ export async function runOmoCoordinate(
     await execPromise('npx tsc --noEmit', { cwd: process.cwd(), timeout: 15000 });
   } catch (err: unknown) {
     tscClean = false;
-    tscSummary = (strField(err, 'stdout') || strField(err, 'stderr') || strField(err, 'message') || 'TS errors detected').trim().slice(0, 400);
+    tscSummary = (strField(err, 'stdout') || strField(err, 'stderr') || strField(err, 'message') || 'TS errors detected').trim().slice(0, 600);
   }
 
   const reviewerOutput = `Baseline tsc --noEmit: ${tscClean ? 'CLEAN' : 'ISSUES FOUND'} (${tscSummary}). Post-edit verification will re-run compile_applet + lint_applet before final report.`;
@@ -2598,7 +2601,8 @@ export async function runOmoCoordinate(
     id: revStepId,
     kind: 'qc',
     label: tscClean ? 'Reviewer Agent verified baseline (0 errors)' : 'Reviewer Agent captured TS baseline diagnostics',
-    detail: tscClean ? 'Ready for post-edit verification' : tscSummary.slice(0, 120),
+    detail: tscClean ? 'Ready for post-edit verification' : tscSummary.slice(0, 220),
+    output: reviewerOutput.slice(0, 1000),
     status: 'done',
     durationSec: Math.max(0.1, Number(((Date.now() - revStart) / 1000).toFixed(1))),
   });

@@ -1801,6 +1801,7 @@ export function emitActionStep(
     filePath?: string;
     durationSec?: number;
     isError?: boolean;
+    output?: string;
   }
 ): string {
   const stepId = options?.id || `step_${String(Date.now())}_${Math.random().toString(36).slice(2, 6)}`;
@@ -1811,6 +1812,7 @@ export function emitActionStep(
       kind,
       label,
       detail,
+      ...(options?.output ? { output: options.output } : {}),
       status: options?.status || 'done',
       toolName: options?.toolName,
       filePath: options?.filePath,
@@ -1820,6 +1822,97 @@ export function emitActionStep(
     }
   });
   return stepId;
+}
+
+function formatStepInputSummary(toolName: string, args: Record<string, unknown>, baseDetail: string): string {
+  const safeParts: string[] = [];
+  if (baseDetail) safeParts.push(baseDetail);
+  if (toolName === 'write_to_file' || toolName === 'fileWrite') {
+    const code = args.CodeContent !== undefined ? args.CodeContent : args.content;
+    if (typeof code === 'string') {
+      const lines = code.split('\n').length;
+      safeParts.push(`${String(lines)} lines · ${String(code.length)} chars`);
+    }
+  } else if (toolName === 'replace_file_content' || toolName === 'fileEdit') {
+    const startLine = numField(args, 'StartLine');
+    const endLine = numField(args, 'EndLine');
+    if (startLine !== undefined && endLine !== undefined) {
+      safeParts.push(`lines ${String(startLine)}–${String(endLine)}`);
+    }
+  } else if (toolName === 'multi_replace_file_content' && Array.isArray(args.ReplacementChunks)) {
+    safeParts.push(`${String(args.ReplacementChunks.length)} edit chunks`);
+  } else if ((toolName === 'view_file' || toolName === 'fileRead') && (numField(args, 'StartLine') !== undefined || numField(args, 'EndLine') !== undefined)) {
+    const s = numField(args, 'StartLine') ?? 1;
+    const e = numField(args, 'EndLine');
+    safeParts.push(e !== undefined ? `lines ${String(s)}–${String(e)}` : `from line ${String(s)}`);
+  } else if (toolName === 'run_command' && strField(args, 'Cwd')) {
+    safeParts.push(`cwd: ${strField(args, 'Cwd')}`);
+  } else if (toolName === 'omo_coordinate' && Array.isArray(args.subAgents)) {
+    const agents = args.subAgents.filter((s): s is string => typeof s === 'string');
+    if (agents.length) safeParts.push(`agents: ${agents.join(' → ')}`);
+  }
+  return scrubKeyMaterial(safeParts.join(' · ')).slice(0, 800);
+}
+
+function formatStepResultOutput(toolName: string, toolResult: Record<string, unknown>, hasError: boolean): string | undefined {
+  const lines: string[] = [];
+  if (hasError) {
+    const errText = strField(toolResult, 'error') || strField(toolResult, 'message') || 'Execution failed';
+    lines.push(`Error: ${errText}`);
+  } else if (toolName === 'omo_coordinate') {
+    const pb = isRecord(toolResult.parallelBuild) ? toolResult.parallelBuild : null;
+    if (pb && pb.ran === true) {
+      const written = strArrField(pb, 'writtenFiles') || [];
+      const failed = strArrField(pb, 'failedFiles') || [];
+      const workers = Array.isArray(pb.workers) ? pb.workers : [];
+      const workerSummary = workers
+        .map((w, idx) => {
+          if (!isRecord(w)) return null;
+          return `#${String(idx + 1)} ${strField(w, 'provider') || 'coder'}/${strField(w, 'model') || 'auto'} (${strField(w, 'status') || 'done'})`;
+        })
+        .filter((x): x is string => Boolean(x))
+        .join(', ');
+      if (workerSummary) lines.push(`Parallel Workers: ${workerSummary}`);
+      if (written.length) lines.push(`Written (${String(written.length)}): ${written.join(', ')}`);
+      if (failed.length) lines.push(`Pending/Failed (${String(failed.length)}): ${failed.join(', ')}`);
+    }
+    if (Array.isArray(toolResult.coordinationPhases)) {
+      for (const phase of toolResult.coordinationPhases) {
+        if (!isRecord(phase)) continue;
+        const agent = strField(phase, 'agent') || 'Agent';
+        const status = strField(phase, 'status') || '';
+        const output = strField(phase, 'output') || '';
+        lines.push(`[${agent}${status ? ` · ${status}` : ''}]: ${output.slice(0, 260)}`);
+      }
+    }
+  } else if (toolName === 'compileProject' || toolName === 'compile_applet' || toolName === 'lintProject' || toolName === 'lint_applet' || toolName === 'verify_live_preview') {
+    const msg = strField(toolResult, 'message') || strField(toolResult, 'summary') || strField(toolResult, 'brief');
+    if (msg) lines.push(msg);
+    const stdout = strField(toolResult, 'stdout') || strField(toolResult, 'output');
+    if (stdout) lines.push(stdout.slice(0, 500));
+  } else if (toolName === 'run_command') {
+    const stdout = strField(toolResult, 'stdout') || strField(toolResult, 'output');
+    const stderr = strField(toolResult, 'stderr');
+    if (stdout) lines.push(stdout.slice(0, 600));
+    if (stderr) lines.push(`stderr: ${stderr.slice(0, 300)}`);
+  } else if (toolName === 'read_skill') {
+    const title = strField(toolResult, 'title') || strField(toolResult, 'name') || strField(toolResult, 'skill');
+    const inst = strField(toolResult, 'instructions');
+    if (title) lines.push(`Skill: ${title}`);
+    if (inst) lines.push(`Instructions loaded (${String(inst.length)} chars): ${inst.slice(0, 220).replace(/\s+/g, ' ')}…`);
+  } else if (toolName === 'view_file' || toolName === 'fileRead') {
+    const content = strField(toolResult, 'content');
+    if (content) {
+      lines.push(`Read ${String(content.split('\n').length)} lines (${String(content.length)} chars)`);
+    }
+  } else {
+    const msg = strField(toolResult, 'message') || strField(toolResult, 'previewUrl') || strField(toolResult, 'liveView');
+    if (msg) lines.push(msg);
+    const modFiles = strArrField(toolResult, 'modifiedFiles');
+    if (modFiles && modFiles.length) lines.push(`Files: ${modFiles.join(', ')}`);
+  }
+  const joined = scrubKeyMaterial(lines.join('\n').trim());
+  return joined ? joined.slice(0, 1400) : undefined;
 }
 
 function mapToolToActionStep(toolName: string, args: unknown): { kind: ActionStepKind; label: string; detail: string; filePath?: string } {
@@ -2045,9 +2138,10 @@ export async function executeToolWithLiveEvents(
   const mapped = mapToolToActionStep(callName, argsObj);
   const stepId = `step_${String(Date.now())}_${Math.random().toString(36).slice(2, 7)}`;
   const startTime = Date.now();
+  const richInputDetail = formatStepInputSummary(callName, argsObj, mapped.detail);
 
   // Emit live "running" step immediately before execution
-  emitActionStep(sendEvent, mapped.kind, mapped.label, mapped.detail, {
+  emitActionStep(sendEvent, mapped.kind, mapped.label, richInputDetail, {
     id: stepId,
     status: 'running',
     toolName: callName,
@@ -2227,15 +2321,16 @@ export async function executeToolWithLiveEvents(
   // ("14/40 browser actions") in the chat step detail — success or
   // failure, since the step was spent either way (R1 M3).
   const doneDetail = isBudgetedBrowserCall
-    ? `${mapped.detail} · ${browserTaskProgressText(execCtx.browserDriveSteps || 0, execCtx.browserTaskBudget)}`
-    : mapped.detail;
+    ? `${richInputDetail || mapped.detail} · ${browserTaskProgressText(execCtx.browserDriveSteps || 0, execCtx.browserTaskBudget)}`
+    : (richInputDetail || mapped.detail);
+  const stepOutput = formatStepResultOutput(callName, toolResult, hasError);
 
   // Update the same step to "done" or "error"
   emitActionStep(
     sendEvent,
     mapped.kind,
     hasError ? `${mapped.label} (failed)` : mapped.label,
-    hasError ? errorSummary.slice(0, 140) : doneDetail,
+    hasError ? scrubKeyMaterial(errorSummary).slice(0, 600) : doneDetail,
     {
       id: stepId,
       status: hasError ? 'error' : 'done',
@@ -2243,6 +2338,7 @@ export async function executeToolWithLiveEvents(
       filePath: strField(toolResult, 'cleanPath') || mapped.filePath,
       durationSec,
       isError: hasError,
+      output: stepOutput,
     }
   );
 
@@ -3993,6 +4089,106 @@ export function reviewerCheapModel(loopModel: string): string {
 // and scripts/step15-proof.mts), which drive the loop with a stubbed
 // fetch and record the request payloads — same pattern as
 // runGeminiAgentLoop below.
+export interface AccumulatedStreamToolCall {
+  id: string;
+  type: 'function';
+  function: { name: string; arguments: string };
+}
+
+export interface ToolCallDeltaAccumulatorState {
+  callsBySlot: Map<number, AccumulatedStreamToolCall>;
+  idToSlot: Map<string, number>;
+  lastSlotByRawIndex: Map<number, number>;
+  nextSlot: number;
+}
+
+export function createToolCallDeltaAccumulatorState(): ToolCallDeltaAccumulatorState {
+  return {
+    callsBySlot: new Map(),
+    idToSlot: new Map(),
+    lastSlotByRawIndex: new Map(),
+    nextSlot: 0,
+  };
+}
+
+function hasCompleteJsonArguments(raw: string): boolean {
+  const t = raw.trim();
+  if (!t.startsWith('{') || !t.endsWith('}')) return false;
+  try {
+    const parsed: unknown = JSON.parse(t);
+    return isRecord(parsed);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Merge OpenAI-compatible SSE `delta.tool_calls` safely across all providers.
+ * Google Gemini's OpenAI-compatible SSE endpoint frequently omits `index` or
+ * sends `index: 0` on ALL parallel tool calls in a round (with distinct `id`s
+ * or complete `{ name, arguments }` entries). Keying solely by `index ?? 0`
+ * previously collapsed parallel calls into slot 0 and concatenated names like
+ * `read_skillread_skillread_skillomo_coordinate`.
+ */
+export function accumulateStreamToolCallDelta(
+  state: ToolCallDeltaAccumulatorState,
+  rawToolCalls: unknown[],
+  round: number,
+  knownToolNames: ReadonlySet<string> = KNOWN_TOOL_NAMES,
+): void {
+  for (const tcRaw of rawToolCalls) {
+    if (!isRecord(tcRaw)) continue;
+    const rawIdx = numField(tcRaw, 'index');
+    const tcId = strField(tcRaw, 'id');
+    const fnObj = isRecord(tcRaw.function) ? tcRaw.function : null;
+    const fnName = fnObj ? strField(fnObj, 'name') : undefined;
+    const fnArgs = fnObj ? strField(fnObj, 'arguments') : undefined;
+
+    let slot: number;
+    if (tcId) {
+      const mappedSlot = state.idToSlot.get(tcId);
+      if (mappedSlot !== undefined) {
+        slot = mappedSlot;
+      } else if (rawIdx !== undefined && !state.callsBySlot.has(rawIdx)) {
+        slot = rawIdx;
+        state.idToSlot.set(tcId, slot);
+      } else {
+        slot = state.nextSlot;
+        state.idToSlot.set(tcId, slot);
+      }
+    } else {
+      const candidateSlot =
+        rawIdx !== undefined
+          ? state.lastSlotByRawIndex.get(rawIdx)
+          : (rawToolCalls.length > 1 ? undefined : state.lastSlotByRawIndex.get(0));
+      if (candidateSlot !== undefined) {
+        const prevCall = state.callsBySlot.get(candidateSlot);
+        const startsNewCall =
+          Boolean(prevCall?.function.name) &&
+          Boolean(fnName) &&
+          (hasCompleteJsonArguments(prevCall!.function.arguments) ||
+            (knownToolNames.has(prevCall!.function.name) && knownToolNames.has(fnName!)));
+        slot = startsNewCall ? state.nextSlot : candidateSlot;
+      } else {
+        slot = rawIdx !== undefined && !state.callsBySlot.has(rawIdx) ? rawIdx : state.nextSlot;
+      }
+    }
+
+    state.lastSlotByRawIndex.set(rawIdx ?? 0, slot);
+    if (slot >= state.nextSlot) state.nextSlot = slot + 1;
+
+    const existing = state.callsBySlot.get(slot) || {
+      id: tcId || `call_${String(round)}_${String(slot)}_${String(Date.now())}`,
+      type: 'function' as const,
+      function: { name: '', arguments: '' },
+    };
+    if (tcId) existing.id = tcId;
+    if (fnName) existing.function.name += fnName;
+    if (fnArgs) existing.function.arguments += fnArgs;
+    state.callsBySlot.set(slot, existing);
+  }
+}
+
 export async function streamOpenAICompatible(
   endpoint: string,
   apiKey: string,
@@ -4589,7 +4785,8 @@ The server will execute it immediately and send back the result so you can conti
     // SSE chunk carries it (see parseSseUsageChunk). Null = estimate path.
     let streamUsage: { promptTokens: number; completionTokens: number } | null = null;
     let streamError: { message: string; status: number } | null = null;
-    const toolCallsMap = new Map<number, { id: string; type: 'function'; function: { name: string; arguments: string } }>();
+    const toolCallState = createToolCallDeltaAccumulatorState();
+    const toolCallsMap = toolCallState.callsBySlot;
 
     for (;;) {
       // H4: each read races a 60 s stall timer, and a Stop aborts the
@@ -4661,23 +4858,7 @@ The server will execute it immediately and send back the result so you can conti
           }
 
           if (Array.isArray(choiceDelta.tool_calls)) {
-            for (const tcRaw of choiceDelta.tool_calls) {
-              if (!isRecord(tcRaw)) continue;
-              const idx = numField(tcRaw, 'index') ?? 0;
-              const tcId = strField(tcRaw, 'id');
-              const fnObj = isRecord(tcRaw.function) ? tcRaw.function : null;
-              const existing = toolCallsMap.get(idx) || {
-                id: tcId || `call_${String(round)}_${String(idx)}_${String(Date.now())}`,
-                type: 'function' as const,
-                function: { name: '', arguments: '' },
-              };
-              if (tcId) existing.id = tcId;
-              const fnName = fnObj ? strField(fnObj, 'name') : undefined;
-              const fnArgs = fnObj ? strField(fnObj, 'arguments') : undefined;
-              if (fnName) existing.function.name += fnName;
-              if (fnArgs) existing.function.arguments += fnArgs;
-              toolCallsMap.set(idx, existing);
-            }
+            accumulateStreamToolCallDelta(toolCallState, choiceDelta.tool_calls, round);
           }
         }
       }
@@ -7380,6 +7561,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               status: agentStep.status,
               durationSec: agentStep.durationSec,
               isError: agentStep.status === 'error',
+              output: agentStep.output,
             });
           },
         };
@@ -8013,6 +8195,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               status: agentStep.status,
               durationSec: agentStep.durationSec,
               isError: agentStep.status === 'error',
+              output: agentStep.output,
             });
           },
         };

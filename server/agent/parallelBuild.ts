@@ -1036,11 +1036,13 @@ export async function runParallelCoders(opts: {
 
     // Background status only — workers never talk to the user.
     parts.forEach((part, i) => {
+      const assignedKey = keys[i];
       onAgentStep?.({
         id: stepIds[i],
         kind: 'agent',
         label: `Parallel coder ${String(i + 1)}/${String(n)} — ${part.title}`,
         detail: part.files.join(', '),
+        output: `Engine: ${opts.coderEngine || 'chat'} · Assigned key: ${assignedKey.provider}/${assignedKey.id}\nTarget files (${String(part.files.length)}): ${part.files.join(', ')}`,
         status: 'running',
       });
     });
@@ -1306,6 +1308,12 @@ export async function runParallelCoders(opts: {
           recordError(f, `write failed: ${e instanceof Error ? e.message : 'write failed'}`);
         }
       }
+      const partWritten = part.files.filter((f) => !failedSet.has(f) && writtenSet.has(f));
+      const errLines = Object.entries(perFileErrors).map(([fp, err]) => `${fp}: ${err}`);
+      const partOutput = [
+        partWritten.length ? `Written: ${partWritten.join(', ')}` : 'Written: none',
+        ...(errLines.length ? errLines : writeError ? [writeError] : retryableError ? [retryableError] : []),
+      ].join('\n').slice(0, 900);
       onAgentStep?.({
         id: stepIds[i],
         kind: 'agent',
@@ -1313,6 +1321,7 @@ export async function runParallelCoders(opts: {
           ? `Parallel coder ${String(i + 1)}/${String(n)} wrote ${String(part.files.filter((f) => !failedSet.has(f)).length)}/${String(part.files.length)} file(s)${attempt > 1 ? ' after retry' : ''}`
           : `Parallel coder ${String(i + 1)}/${String(n)} wrote nothing${attempt > 1 ? ' after retry' : ''} — ${part.title}`,
         detail: part.files.join(', '),
+        output: partOutput,
         status: wroteAny ? 'done' : 'error',
         durationSec: Math.max(0.1, durationMs / 1000),
       });

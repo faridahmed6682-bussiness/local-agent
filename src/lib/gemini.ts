@@ -203,6 +203,7 @@ export async function chatWithAI(
             onActionStep({
               ...step,
               details: step.details || step.detail,
+              output: typeof step.output === 'string' ? step.output : undefined,
             });
           }
           break;
