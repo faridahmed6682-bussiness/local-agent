@@ -102,15 +102,18 @@ assert.ok(!result.coordinationPhases[0].output.includes('FILE OPERATIONS'), 'Arc
 assert.ok(result.coordinationPhases[1].output.includes('write_to_file src/App.tsx'), 'Executor phase must carry the FILE OPERATIONS section');
 console.log('4. Single plan split across Architect + Executor phases, 3 phases + consensus kept — OK');
 
-// --- 5. Fail-soft: cheap call down -> static templates, still one attempt ----
+// --- 5. Fail-honest: cheap call down -> planner failure is reported, no fabricated plan ----
 failMode = true;
 const before = requests.length;
 const fallback = await runOmoCoordinate('Build a small landing page with a hero section', 'test context');
 assert.strictEqual(requests.length, before + 1, 'a failed cheap call must be exactly one attempt (no retry/fan-out)');
-assert.ok(fallback.coordinationPhases[0].output.includes('Architectural plan for'), 'Architect phase must fall back to the static template');
-assert.ok(fallback.coordinationPhases[1].output.includes('Ready to apply direct workspace edits'), 'Executor phase must fall back to the static template');
-assert.strictEqual(fallback.consensusStatus, 'consensus_achieved', 'fallback result must keep its shape');
-console.log('5. Cheap call failing -> static templates, no throw, still one attempt — OK');
+assert.ok(fallback.coordinationPhases[0].output.includes('Planner call failed'), 'Architect phase must report the planner failure, not a fabricated plan');
+assert.ok(!fallback.coordinationPhases[0].output.includes('Architectural plan for'), 'Architect phase must not fabricate a design when the planner never ran');
+assert.strictEqual(fallback.coordinationPhases[0].status, 'failed', 'Architect phase must be failed, not completed');
+assert.ok(fallback.coordinationPhases[1].output.includes('Planner call failed'), 'Executor phase must report the planner failure, not a fabricated blueprint');
+assert.ok(!fallback.coordinationPhases[1].output.includes('Ready to apply direct workspace edits'), 'Executor phase must not claim a blueprint that does not exist');
+assert.strictEqual(fallback.consensusStatus, 'planner_failed', 'fallback result must report planner_failed, never consensus_achieved for a plan that does not exist');
+console.log('5. Cheap call failing -> honest planner failure, no fabricated plan, still one attempt — OK');
 
 server.close();
 console.log('\nSTEP-9 OMO PROOF: ALL CHECKS PASSED');

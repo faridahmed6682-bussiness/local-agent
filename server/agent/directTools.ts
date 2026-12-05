@@ -550,20 +550,19 @@ export function matchDirectCommand(prompt: string, sessionId?: string, origin?: 
   return null;
 }
 
-/** Resolve an edit target: named file (project dir first, then workspace
- * root) or the session's index.html. Returns null when the path would
- * escape the workspace. When the named file exists nowhere, the
- * project-dir path is returned so the error names the file the user meant. */
+/** Resolve an edit target: the named file inside the session project
+ * dir, or the session's index.html. L4: the old workspace-root
+ * fallback ("project dir first, then workspace root") let a routine
+ * edit request silently mutate site source (e.g. the repo-root
+ * README.md / server.ts / index.html) when the session project
+ * lacked the file — it is gone. When the named file exists nowhere,
+ * the project-dir path is returned so the error names the file the
+ * user meant. Returns null when the path would escape the workspace. */
 export function resolveEditFile(named: string | undefined, projectDir: string): string | null {
   const cwd = process.cwd();
   const rel = named ? named : 'index.html';
   const inProject = path.resolve(cwd, projectDir, rel);
-  const inWorkspace = path.resolve(cwd, rel);
-  if (!inProject.startsWith(cwd + path.sep) || !inWorkspace.startsWith(cwd + path.sep)) return null;
-  if (named) {
-    if (fsSync.existsSync(inProject)) return inProject;
-    if (fsSync.existsSync(inWorkspace)) return inWorkspace;
-  }
+  if (!inProject.startsWith(cwd + path.sep)) return null;
   return inProject;
 }
 
@@ -734,10 +733,39 @@ function cacheKey(tool: string, args: Record<string, unknown>, ownerKey?: string
   return `${ownerKey ?? 'legacy'}:${tool}:${JSON.stringify(args)}`;
 }
 
-async function fileFingerprint(args: Record<string, unknown>): Promise<{ mtimeMs: number; size: number } | null> {
+/** L5: fingerprint the file a cached read actually read. A bare
+ * relative path (`index.html`) is re-rooted into the session project
+ * by the read (resolveSafePath) — the old candidate list stat'ed the
+ * repo-root file first, so cache validation compared the wrong
+ * file's mtime/size and a stale result could be served after the
+ * session file changed (or a fresh entry invalidated spuriously).
+ * The session re-root below mirrors resolveSafePath: absolute paths
+ * stay absolute, `projects/<session>/…` stays put, a bare
+ * `projects/<file>` lands in the session, every other relative path
+ * lands in the session; escaping paths keep cwd resolution. When a
+ * re-root applies, only the re-rooted path is stat'ed — the read
+ * never touches the repo root for that path, so a repo-root fallback
+ * would fingerprint the wrong file again. */
+async function fileFingerprint(args: Record<string, unknown>, sessionId?: string): Promise<{ mtimeMs: number; size: number } | null> {
   const p = (args.AbsolutePath || args.filePath || args.path) as string | undefined;
   if (!p || typeof p !== 'string') return null;
-  const candidates = [p, path.join(process.cwd(), p), path.join(process.cwd(), 'projects', p)];
+  const candidates: string[] = [];
+  const safeSession = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (safeSession && !path.isAbsolute(p)) {
+    const normalized = path.posix.normalize(p.replace(/^[/\\]+/, '').replace(/\\/g, '/'));
+    const escapes = normalized === '..' || normalized.startsWith('../');
+    if (!escapes) {
+      const bareProjects = /^projects\/([^/]+)$/.exec(normalized);
+      let reRooted: string;
+      if (bareProjects && bareProjects[1] !== safeSession) reRooted = `projects/${safeSession}/${bareProjects[1]}`;
+      else if (!normalized.startsWith('projects/')) reRooted = `projects/${safeSession}/${normalized}`;
+      else reRooted = normalized;
+      candidates.push(path.join(process.cwd(), reRooted));
+    }
+  }
+  if (candidates.length === 0) {
+    candidates.push(p, path.join(process.cwd(), p), path.join(process.cwd(), 'projects', p));
+  }
   for (const c of candidates) {
     try {
       const st = await fs.stat(c);
@@ -747,7 +775,7 @@ async function fileFingerprint(args: Record<string, unknown>): Promise<{ mtimeMs
   return null;
 }
 
-export async function getCachedToolResult(tool: string, args: Record<string, unknown>, ownerKey?: string): Promise<{ hit: boolean; result?: unknown }> {
+export async function getCachedToolResult(tool: string, args: Record<string, unknown>, ownerKey?: string, sessionId?: string): Promise<{ hit: boolean; result?: unknown }> {
   if (!CACHEABLE_TOOLS.has(tool)) return { hit: false };
   await loadPersistedCache();
   const key = cacheKey(tool, args, ownerKey);
@@ -755,7 +783,7 @@ export async function getCachedToolResult(tool: string, args: Record<string, unk
   if (!entry) { CACHE_STATS.misses++; return { hit: false }; }
   if (Date.now() - entry.at > entry.ttlMs) { CACHE.delete(key); CACHE_STATS.misses++; return { hit: false }; }
   if (entry.mtimeMs !== undefined) {
-    const fp = await fileFingerprint(args);
+    const fp = await fileFingerprint(args, sessionId);
     if (!fp || fp.mtimeMs !== entry.mtimeMs || fp.size !== entry.size) {
       CACHE.delete(key);
       CACHE_STATS.misses++;
@@ -766,7 +794,7 @@ export async function getCachedToolResult(tool: string, args: Record<string, unk
   return { hit: true, result: entry.result };
 }
 
-export async function setCachedToolResult(tool: string, args: Record<string, unknown>, result: unknown, ownerKey?: string): Promise<void> {
+export async function setCachedToolResult(tool: string, args: Record<string, unknown>, result: unknown, ownerKey?: string, sessionId?: string): Promise<void> {
   if (!CACHEABLE_TOOLS.has(tool)) return;
   // R2 MEMORY F12: refuse oversized entries — never cache a raw
   // result whose serialised size exceeds the per-entry cap.
@@ -780,7 +808,7 @@ export async function setCachedToolResult(tool: string, args: Record<string, unk
   }
   if (sizeBytes > DIRECT_CACHE_MAX_ENTRY_BYTES) return;
   await loadPersistedCache();
-  const fp = await fileFingerprint(args);
+  const fp = await fileFingerprint(args, sessionId);
   const ttlMs = 120_000;
   if (CACHE.size >= CACHE_MAX) {
     const oldest = CACHE.keys().next().value;

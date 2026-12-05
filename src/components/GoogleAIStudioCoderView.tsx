@@ -1238,11 +1238,19 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   };
 
   const handleDownloadZip = () => {
+    // M5: /api/project/download no longer zips the repo — with no
+    // session it 404s. Download the current session's project only
+    // when it has files on disk (the per-project route 404s as a bare
+    // JSON page otherwise); a session with no files on disk gets the
+    // honest toast instead of a navigation to that 404.
     if (currentSessionId && projectFiles?.exists) {
       window.location.href = `/api/projects/${encodeURIComponent(currentSessionId)}/download`;
       return;
     }
-    window.location.href = '/api/project/download';
+    // Genuinely no project on disk: say so in the UI instead of
+    // navigating to a 404 JSON page.
+    setCheckpointToast('⚠ No project to download yet — build or open a project first');
+    setTimeout(() => { setCheckpointToast(null); }, 3000);
   };
 
   useEffect(() => {

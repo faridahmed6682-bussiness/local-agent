@@ -1168,6 +1168,19 @@ export async function runParallelCoders(opts: {
     // round-boundary semantics as the main loops — in-flight calls finish,
     // but their output is discarded, never merged).
     if (opts.isCancelled?.()) {
+      // M16: the launch steps above were emitted `running` — close each
+      // one as cancelled so the UI stops spinning on work that was
+      // discarded (the result itself records status 'skipped').
+      parts.forEach((part, i) => {
+        onAgentStep?.({
+          id: stepIds[i],
+          kind: 'agent',
+          label: `Parallel coder ${String(i + 1)}/${String(n)} cancelled — ${part.title}`,
+          detail: part.files.join(', '),
+          status: 'error',
+          durationSec: Math.max(0.1, (Date.now() - startedAt) / 1000),
+        });
+      });
       return {
         ...empty,
         cancelled: true,
@@ -1253,6 +1266,12 @@ export async function runParallelCoders(opts: {
         aiderByFile.set(e.file, list);
       }
       let wroteAny = false;
+      // L14: count only files THIS merge call actually wrote
+      // (writtenSet additions in this call). The old label counted
+      // `part.files` minus failures — a file an earlier part already
+      // wrote (skipped via writtenSet above) was still credited to
+      // this part, so one file written once counted for two coders.
+      const writtenBefore = writtenSet.size;
       // R1 M3: TWO error channels. `writeError` is a DETERMINISTIC write
       // denial (S18 ownership / protected path / write refusal) — the
       // same writes would be denied again, so the part is NOT retried
@@ -1364,11 +1383,14 @@ export async function runParallelCoders(opts: {
           recordError(f, `write failed: ${e instanceof Error ? e.message : 'write failed'}`);
         }
       }
+      // L14: files this merge call actually wrote (writtenSet
+      // additions), not files another part already wrote.
+      const wroteCount = writtenSet.size - writtenBefore;
       onAgentStep?.({
         id: stepIds[i],
         kind: 'agent',
         label: wroteAny
-          ? `Parallel coder ${String(i + 1)}/${String(n)} wrote ${String(part.files.filter((f) => !failedSet.has(f)).length)}/${String(part.files.length)} file(s)${attempt > 1 ? ' after retry' : ''}`
+          ? `Parallel coder ${String(i + 1)}/${String(n)} wrote ${String(wroteCount)}/${String(part.files.length)} file(s)${attempt > 1 ? ' after retry' : ''}`
           : `Parallel coder ${String(i + 1)}/${String(n)} wrote nothing${attempt > 1 ? ' after retry' : ''} — ${part.title}`,
         detail: part.files.join(', '),
         status: wroteAny ? 'done' : 'error',
@@ -1571,7 +1593,17 @@ export async function runParallelCoders(opts: {
         const rs = retrySettled[p];
         const prev = partResults[i];
         if (retryCancelled) {
+          // M16: the retrying step above was emitted `running` — close
+          // it as cancelled so it never spins forever after Stop.
           partResults[i] = { ...prev, retried: true, status: 'failed' };
+          onAgentStep?.({
+            id: stepIds[i],
+            kind: 'agent',
+            label: `Parallel coder ${String(i + 1)}/${String(n)} cancelled — ${parts[i].title}`,
+            detail: parts[i].files.join(', '),
+            status: 'error',
+            durationSec: Math.max(0.1, (Date.now() - (retryStartedAt[p] ?? startedAt)) / 1000),
+          });
           continue;
         }
         if (rs.status === 'rejected') {

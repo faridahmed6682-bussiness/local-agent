@@ -52,6 +52,10 @@ export interface ProjectCheckResult {
   filesChecked: number;
   issues: ProjectIssue[];
   typeCheckRan: boolean;
+  /** M14: set when the in-process type-check itself threw (so no TS
+   * verdict exists). Callers must not claim TypeScript was verified
+   * when this is set — `ok` is false in that case too. */
+  typeCheckError?: string;
 }
 
 interface ExportSummary {
@@ -472,6 +476,116 @@ function runInProcessTypeCheck(
 }
 
 /**
+ * M9: per-turn type-check result cache. checkProjectImportsAndTypes is
+ * called up to three times per build turn (compile_applet, lint_applet,
+ * Sandpack verify) over identical files, and the in-process TS program
+ * is the expensive part. Cache keyed by project dir + the mtime/size of
+ * every checked file plus package.json/tsconfig.json, so a repeat call
+ * with unchanged files returns the same result without re-running the
+ * program. Any edit changes the fingerprint and re-runs the check.
+ * Exported clear function is for tests.
+ */
+interface ProjectCheckCacheEntry {
+  fingerprint: string;
+  result: ProjectCheckResult;
+}
+/** Audit #5: the cache is BOUNDED — a 32-entry capped FIFO (oldest
+ * inserted entry evicted first). It used to grow for the server's
+ * lifetime with no eviction. Audit #2 F6: this is NOT a true LRU — a
+ * cache hit never refreshes recency, so the name says FIFO, not LRU. */
+const PROJECT_CHECK_CACHE_MAX_ENTRIES = 32;
+const projectCheckCache = new Map<string, ProjectCheckCacheEntry>();
+
+export function clearProjectCheckCache(): void {
+  projectCheckCache.clear();
+}
+
+function fingerprintProjectFiles(resolvedDir: string, relFiles: string[]): string {
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  for (const rel of [...relFiles, 'package.json', 'tsconfig.json']) {
+    if (seen.has(rel)) continue;
+    seen.add(rel);
+    try {
+      const st = fsSync.statSync(path.join(resolvedDir, rel));
+      parts.push(`${rel}:${String(st.mtimeMs)}:${String(st.size)}`);
+    } catch {
+      parts.push(`${rel}:missing`);
+    }
+  }
+  // Audit #5 (H7/M9 staleness): the old fingerprint ignored dependency
+  // inputs, so installing @types between checks reused the stale
+  // verdict. Include the lockfile mtime/size, the sorted name@version
+  // list from the lockfile (so a same-mtime content change still
+  // invalidates), node_modules/.package-lock.json, and every tsconfig
+  // reached via `extends`.
+  for (const rel of ['package-lock.json', 'node_modules/.package-lock.json']) {
+    try {
+      const st = fsSync.statSync(path.join(resolvedDir, rel));
+      parts.push(`${rel}:${String(st.mtimeMs)}:${String(st.size)}`);
+    } catch {
+      parts.push(`${rel}:missing`);
+    }
+  }
+  try {
+    const lock = JSON.parse(fsSync.readFileSync(path.join(resolvedDir, 'package-lock.json'), 'utf-8')) as unknown;
+    const versions: string[] = [];
+    if (typeof lock === 'object' && lock !== null && !Array.isArray(lock)) {
+      const packages = (lock as Record<string, unknown>).packages;
+      if (typeof packages === 'object' && packages !== null && !Array.isArray(packages)) {
+        for (const [key, entry] of Object.entries(packages as Record<string, unknown>)) {
+          if (key.startsWith('node_modules/') && typeof entry === 'object' && entry !== null && typeof (entry as Record<string, unknown>).version === 'string') {
+            versions.push(`${key.slice('node_modules/'.length)}@${String((entry as Record<string, unknown>).version)}`);
+          }
+        }
+      } else {
+        const deps = (lock as Record<string, unknown>).dependencies;
+        if (typeof deps === 'object' && deps !== null && !Array.isArray(deps)) {
+          for (const [name, entry] of Object.entries(deps as Record<string, unknown>)) {
+            if (typeof entry === 'object' && entry !== null && typeof (entry as Record<string, unknown>).version === 'string') {
+              versions.push(`${name}@${String((entry as Record<string, unknown>).version)}`);
+            }
+          }
+        }
+      }
+    }
+    versions.sort();
+    parts.push(`lockversions:${versions.slice(0, 500).join(',')}`);
+  } catch {
+    parts.push('lockversions:missing');
+  }
+  let tsconfigPath = path.join(resolvedDir, 'tsconfig.json');
+  for (let depth = 0; depth < 5; depth++) {
+    let extendsTarget: string | undefined;
+    try {
+      const parsed = JSON.parse(fsSync.readFileSync(tsconfigPath, 'utf-8')) as unknown;
+      if (typeof parsed === 'object' && parsed !== null && typeof (parsed as Record<string, unknown>).extends === 'string') {
+        extendsTarget = (parsed as Record<string, unknown>).extends as string;
+      }
+    } catch { break; }
+    if (!extendsTarget) break;
+    const targetAbs = path.resolve(path.dirname(tsconfigPath), extendsTarget);
+    try {
+      const st = fsSync.statSync(targetAbs);
+      parts.push(`tsconfig-extends:${targetAbs}:${String(st.mtimeMs)}:${String(st.size)}`);
+    } catch {
+      parts.push(`tsconfig-extends:${targetAbs}:missing`);
+      break;
+    }
+    tsconfigPath = targetAbs;
+  }
+  return parts.join('|');
+}
+
+function setProjectCheckCache(key: string, entry: ProjectCheckCacheEntry): void {
+  if (!projectCheckCache.has(key) && projectCheckCache.size >= PROJECT_CHECK_CACHE_MAX_ENTRIES) {
+    const oldest = projectCheckCache.keys().next().value;
+    if (oldest !== undefined) projectCheckCache.delete(oldest);
+  }
+  projectCheckCache.set(key, entry);
+}
+
+/**
  * Validate cross-file imports, named/default exports, declared dependencies, and
  * TypeScript semantics inside a session project directory.
  */
@@ -500,6 +614,12 @@ export async function checkProjectImportsAndTypes(projectDir: string): Promise<P
   if (codeRelFiles.length === 0) {
     return { ok: true, filesChecked: 0, issues: [], typeCheckRan: false };
   }
+
+  // M9: share one result across compile_applet / lint_applet /
+  // Sandpack-check in the same turn when nothing changed.
+  const fingerprint = fingerprintProjectFiles(resolvedDir, codeRelFiles);
+  const cached = projectCheckCache.get(resolvedDir);
+  if (cached && cached.fingerprint === fingerprint) return cached.result;
 
   const allRelSet = new Set(allRelFiles);
   let hasPkgJson = false;
@@ -597,19 +717,27 @@ export async function checkProjectImportsAndTypes(projectDir: string): Promise<P
   }
 
   let typeCheckRan = false;
+  let typeCheckError: string | undefined;
   try {
     const codeAbs = codeRelFiles.map((rel) => path.join(resolvedDir, rel));
     const tsIssues = runInProcessTypeCheck(resolvedDir, codeAbs, declaredDeps);
     typeCheckRan = codeRelFiles.some((f) => /\.(?:ts|tsx)$/i.test(f));
     for (const issue of tsIssues) pushIssue(issue);
-  } catch {
-    // Non-fatal: AST import/export checks above still hold
+  } catch (err: unknown) {
+    // M14: a crashed type-check used to be swallowed and the project
+    // reported as cleanly verified — including the TypeScript the check
+    // never ran. Surface it: the result is not ok and callers must not
+    // claim TypeScript was verified (see typeCheckError / typeCheckRan).
+    typeCheckError = err instanceof Error ? err.message : String(err);
   }
 
-  return {
-    ok: issues.length === 0,
+  const result: ProjectCheckResult = {
+    ok: issues.length === 0 && typeCheckError === undefined,
     filesChecked: codeRelFiles.length,
     issues,
     typeCheckRan,
+    ...(typeCheckError !== undefined ? { typeCheckError } : {}),
   };
+  setProjectCheckCache(resolvedDir, { fingerprint, result });
+  return result;
 }

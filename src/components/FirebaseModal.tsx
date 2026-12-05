@@ -1,10 +1,18 @@
 import React, { useState, useEffect } from 'react';
 import { X, Flame, Shield, CheckCircle, AlertCircle, Loader2, Save } from 'lucide-react';
 import { useModalKeyboard } from '../lib/useModalKeyboard';
+import { getAllSessions } from '../lib/db';
 
 interface FirebaseModalProps {
   isOpen: boolean;
   onClose: () => void;
+  // Active chat/project session — Firestore rules live in
+  // projects/<sessionId>/firestore.rules (the file the deploy reads),
+  // so the modal must send the session with every rules/status call.
+  // App.tsx should pass its currentSessionId here. When omitted, the
+  // modal falls back to the owner's most recently updated session
+  // (the one App restores as current on startup).
+  sessionId?: string | null;
 }
 
 // ---- Unknown-JSON narrowing helpers -------------------------------------
@@ -18,16 +26,38 @@ function asString(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
-export const FirebaseModal: React.FC<FirebaseModalProps> = ({ isOpen, onClose }) => {
+export const FirebaseModal: React.FC<FirebaseModalProps> = ({ isOpen, onClose, sessionId }) => {
   const [projectId, setProjectId] = useState('');
   const [rules, setRules] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [isError, setIsError] = useState(false);
+  // Session the rules belong to, resolved when the modal opens (null
+  // while resolving / when the owner has no project session at all).
+  const [resolvedSessionId, setResolvedSessionId] = useState<string | null>(null);
 
   useEffect(() => {
-    if (isOpen) {
-      fetch('/api/firebase/status')
+    if (!isOpen) return;
+    let cancelled = false;
+    void (async () => {
+      // M4: GET /api/firebase/status and /api/firebase/rules are scoped
+      // to the caller's session project (?sessionId=) — without one the
+      // status reports hasRules/hasSdk: false and the rules GET returns
+      // the default template, not the project's real rules.
+      let sid: string | null = sessionId ?? null;
+      if (!sid) {
+        try {
+          const sessions = await getAllSessions();
+          sid = sessions.length > 0 ? sessions[0].id : null;
+        } catch {
+          sid = null;
+        }
+      }
+      if (cancelled) return;
+      setResolvedSessionId(sid);
+
+      const qs = sid ? `?sessionId=${encodeURIComponent(sid)}` : '';
+      fetch(`/api/firebase/status${qs}`)
         .then((res): Promise<unknown> => res.json())
         .then((data: unknown) => {
           if (isRecord(data)) {
@@ -42,7 +72,16 @@ export const FirebaseModal: React.FC<FirebaseModalProps> = ({ isOpen, onClose })
         })
         .catch(() => {});
 
-      fetch('/api/firebase/rules')
+      if (!sid) {
+        // No project session: there are no real rules to show. Say so
+        // instead of displaying the default template as if it were the
+        // project's rules (and saving would 400 without a sessionId).
+        setIsError(true);
+        setStatusMessage('No project open yet — Firestore rules belong to a project. Build or open a project first, then reopen Firebase settings.');
+        return;
+      }
+
+      fetch(`/api/firebase/rules${qs}`)
         .then((res): Promise<unknown> => res.json())
         .then((data: unknown) => {
           if (isRecord(data)) {
@@ -51,8 +90,9 @@ export const FirebaseModal: React.FC<FirebaseModalProps> = ({ isOpen, onClose })
           }
         })
         .catch(() => {});
-    }
-  }, [isOpen]);
+    })();
+    return () => { cancelled = true; };
+  }, [isOpen, sessionId]);
 
   // R2 S05 M-B: Escape-to-close + focus into the dialog on open + focus
   // return on close. R2 S05 M-C: scroll containment on short viewports
@@ -69,6 +109,13 @@ export const FirebaseModal: React.FC<FirebaseModalProps> = ({ isOpen, onClose })
   if (!isOpen) return null;
 
   const handleSaveRules = async () => {
+    // M4: POST /api/firebase/rules requires sessionId in the body and
+    // writes projects/<sessionId>/firestore.rules — without one it 400s.
+    if (!resolvedSessionId) {
+      setIsError(true);
+      setStatusMessage('No project open yet — Firestore rules belong to a project. Build or open a project first.');
+      return;
+    }
     setIsLoading(true);
     setStatusMessage(null);
     setIsError(false);
@@ -76,7 +123,7 @@ export const FirebaseModal: React.FC<FirebaseModalProps> = ({ isOpen, onClose })
       const res = await fetch('/api/firebase/rules', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rules }),
+        body: JSON.stringify({ rules, sessionId: resolvedSessionId }),
       });
       const data: unknown = await res.json();
       if (res.ok) {
@@ -177,7 +224,8 @@ export const FirebaseModal: React.FC<FirebaseModalProps> = ({ isOpen, onClose })
               </label>
               <button
                 onClick={() => { void handleSaveRules(); }}
-                disabled={isLoading}
+                disabled={isLoading || !resolvedSessionId}
+                title={resolvedSessionId ? undefined : 'No project open yet — Firestore rules belong to a project'}
                 // R4 N2: py-1 (24.5px) — was unpadded ~17px.
                 className="text-amber-400 hover:text-amber-300 flex items-center gap-1 text-[11px] font-semibold py-1"
               >

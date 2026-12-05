@@ -2,7 +2,9 @@ import { Type, type FunctionDeclaration } from "@google/genai";
 import { exec, execFile, spawn, type ChildProcess } from "child_process";
 import { promisify } from "util";
 import fs from "fs/promises";
+import fsSync from "node:fs";
 import path from "path";
+import crypto from "crypto";
 import { fileURLToPath } from "url";
 import vm from "node:vm";
 import net from "node:net";
@@ -137,8 +139,54 @@ export interface ToolExecutionContext {
   turnDeadlineMs?: number;
 }
 
-const execPromise = promisify(exec);
-const execFilePromise = promisify(execFile);
+/** Audit #14: the exec wrappers below stamp every exec/execFile error
+ * with a `timedOut` marker at the kill site — true only when the
+ * configured timeout window actually elapsed before the error arrived,
+ * false otherwise (an external SIGTERM kill that lands before the
+ * timeout is NOT a timeout). execTimedOut checks the marker first and
+ * falls back to the old killed/signal heuristic only for errors that
+ * carry no marker (hand-built errors, other libraries). The bases are
+ * typed to the string-stdout overload (the same shape the old
+ * promisify consts inferred), so call sites keep their types. */
+type ExecOptions = { cwd?: string; timeout?: number; env?: NodeJS.ProcessEnv; maxBuffer?: number };
+type ExecResult = { stdout: string; stderr: string };
+const execPromiseBase = promisify(exec) as unknown as (
+  command: string,
+  options?: ExecOptions,
+) => Promise<ExecResult>;
+const execFilePromiseBase = promisify(execFile) as unknown as (
+  file: string,
+  args: string[],
+  options?: ExecOptions,
+) => Promise<ExecResult>;
+
+function markExecTimeout(err: unknown, startedAt: number, timeoutMs: number | undefined): void {
+  if (!isRecord(err)) return;
+  (err as Record<string, unknown>).timedOut =
+    timeoutMs !== undefined && timeoutMs > 0 && Date.now() - startedAt >= timeoutMs - 25;
+}
+
+async function execPromise(command: string, options?: ExecOptions): Promise<ExecResult> {
+  const timeoutMs = typeof options?.timeout === 'number' ? options.timeout : undefined;
+  const startedAt = Date.now();
+  try {
+    return await execPromiseBase(command, options);
+  } catch (err: unknown) {
+    markExecTimeout(err, startedAt, timeoutMs);
+    throw err;
+  }
+}
+
+async function execFilePromise(file: string, args: string[], options?: ExecOptions): Promise<ExecResult> {
+  const timeoutMs = typeof options?.timeout === 'number' ? options.timeout : undefined;
+  const startedAt = Date.now();
+  try {
+    return await execFilePromiseBase(file, args, options);
+  } catch (err: unknown) {
+    markExecTimeout(err, startedAt, timeoutMs);
+    throw err;
+  }
+}
 
 // --- Unknown/JSON narrowing helpers (ESLint strict typing) -----------------
 // Tool args, exec errors and parsed JSON arrive untyped; these narrow them
@@ -2059,10 +2107,18 @@ function blockedCommandReason(cmd: string, baseDir: string, ownerKey?: string): 
 }
 
 /** H41 (round-2): the session's project dir (projects/<sessionId>/), or
- * null when the turn has no session or no project dir yet. */
+ * null when the turn has no session or no project dir yet.
+ * Audit #3: a crafted sessionId ('..' / '../..') used to re-point this
+ * at the repo root (path.join(process.cwd(), 'projects', '..') ===
+ * process.cwd()), so runDebugErrorAnalysis / runLazyCodex ran tsc
+ * over the site repo. Validate exactly like ownedSessionProjectDir:
+ * only /^[A-Za-z0-9_-]+$/ ids are accepted, and the result must stay
+ * inside projects/. An invalid id returns null (no dir), so callers
+ * report "no session project" instead of checking the repo. */
 async function sessionProjectDir(sessionId: string | undefined): Promise<string | null> {
-  if (!sessionId) return null;
+  if (!sessionId || !/^[A-Za-z0-9_-]+$/.test(sessionId)) return null;
   const dir = path.join(process.cwd(), 'projects', sessionId);
+  if (!isPathInside(path.join(process.cwd(), 'projects'), dir)) return null;
   try {
     const st = await fs.stat(dir);
     return st.isDirectory() ? dir : null;
@@ -2228,21 +2284,88 @@ export async function runCodeInSandbox(
   }
 }
 
-export async function runDebugErrorAnalysis(errorMessage?: string, targetFile?: string, ownerKey?: string) {
+/** Timeout detection for exec/execFile failures, shared by the tsc
+ * call sites (copies the runProjectScript pattern): a timeout kill
+ * arrives as code:null + signal:SIGTERM + killed:true, NOT ETIMEDOUT,
+ * so checking the code alone mislabels every timeout as a tool error.
+ * Exported for tests. */
+export function execTimedOut(err: unknown): boolean {
+  if (!isRecord(err)) return false;
+  // Audit #14: a `timedOut` marker stamped by the exec wrappers above
+  // decides first — a SIGTERM kill that arrived before the timeout
+  // window elapsed (timedOut === false) is an external kill, not a
+  // timeout, and must not be reported as one.
+  if (err.timedOut === true) return true;
+  if (err.timedOut === false) return false;
+  // No marker (hand-built error, another library): keep the old
+  // heuristic — killed/SIGTERM/SIGKILL/ETIMEDOUT still reads as a
+  // timeout, with the known ambiguity that an external SIGTERM kill
+  // is indistinguishable here.
+  const code = err.code;
+  const killed = err.killed === true;
+  const signal = typeof err.signal === 'string' ? err.signal : '';
+  const message = err instanceof Error ? err.message : '';
+  return code === 'ETIMEDOUT' || killed || signal === 'SIGTERM' || signal === 'SIGKILL' || /timed out/i.test(message);
+}
+
+/** M7: does this error/target plausibly involve TypeScript? The debug
+ * and lazy-codex paths used to run a full `tsc --noEmit` for every
+ * error — including plain HTML/runtime failures — and reported the
+ * verdict as the project's diagnosis. Only run tsc when the target is
+ * a TS file or the error text names TypeScript diagnostics. */
+function errorInvolvesTypeScript(errorMessage?: string, targetFile?: string): boolean {
+  if (targetFile && /\.(?:ts|tsx|mts|cts)$/i.test(targetFile)) return true;
+  if (errorMessage && /typescript|\btsc\b|TS\d{4}|type error|cannot find module|has no exported member|is not assignable to type/i.test(errorMessage)) return true;
+  return false;
+}
+
+export async function runDebugErrorAnalysis(
+  errorMessage?: string,
+  targetFile?: string,
+  ownerKey?: string,
+  opts?: { sessionId?: string },
+) {
+  // H3: type-check the SESSION project, not the site repo — the tsc cwd
+  // is the session project dir when a session is threaded (the tool case
+  // passes execCtx.sessionId); legacy callers without a session keep the
+  // repo-root cwd. resolveSafePath gets the same sessionId so a bare
+  // targetFile previews the project's file, not the repo-root file.
+  const projectDir = opts?.sessionId ? await sessionProjectDir(opts.sessionId) : null;
+  const hasSessionButNoDir = Boolean(opts?.sessionId) && !projectDir;
+  const tscCwd = projectDir ?? process.cwd();
+
   let tscStatus = 'passed';
   let tscOutput = '';
-  try {
-    const { stdout } = await execPromise('npx tsc --noEmit', { cwd: process.cwd(), timeout: 15000 });
-    tscOutput = stdout.trim() || 'No TypeScript compiler errors.';
-  } catch (err: unknown) {
-    tscStatus = 'errors_found';
-    tscOutput = (strField(err, 'stdout') || strField(err, 'stderr') || strField(err, 'message') || '').trim().slice(0, 6000);
+  if (hasSessionButNoDir) {
+    tscStatus = 'skipped';
+    tscOutput = 'TypeScript check skipped — this turn has a session id but no session project directory yet, so there is nothing to type-check.';
+  } else if (!errorInvolvesTypeScript(errorMessage, targetFile)) {
+    // M7: no TypeScript involved — skip the check instead of spending
+    // 15 s type-checking the wrong tree and reporting its verdict.
+    tscStatus = 'skipped';
+    tscOutput = 'TypeScript check skipped — the reported error and target file do not appear to involve TypeScript.';
+  } else {
+    try {
+      const { stdout } = await execPromise('npx tsc --noEmit', { cwd: tscCwd, timeout: 15000 });
+      tscOutput = stdout.trim() || 'No TypeScript compiler errors.';
+    } catch (err: unknown) {
+      // M12: a timeout (or a missing/broken tsc) is a failed CHECK, not
+      // "type errors found" — the old code told the model to fix
+      // diagnostics that were never produced.
+      if (execTimedOut(err)) {
+        tscStatus = 'check_failed';
+        tscOutput = 'TypeScript check did not complete — the tsc run timed out after 15s (or tsc could not start). No diagnostics were produced.';
+      } else {
+        tscStatus = 'errors_found';
+        tscOutput = (strField(err, 'stdout') || strField(err, 'stderr') || strField(err, 'message') || '').trim().slice(0, 6000);
+      }
+    }
   }
 
   let filePreview: string | null = null;
   if (targetFile) {
     try {
-      const { abs, relative } = resolveSafePath(targetFile);
+      const { abs, relative } = resolveSafePath(targetFile, false, opts?.sessionId);
       // R2 S01 H-5: when the caller threads an owner (the HTTP
       // debug-analyze route + the model debug_error_analysis tool), a
       // foreign project file is refused with an honest message instead
@@ -2267,7 +2390,11 @@ export async function runDebugErrorAnalysis(errorMessage?: string, targetFile?: 
     filePreview,
     recommendation: tscStatus === 'errors_found'
       ? 'Inspect the TypeScript diagnostics above and apply surgical fixes with replace_file_content.'
-      : 'TypeScript check passed cleanly. Inspect runtime logs or reproduce inside code_execution_sandbox.',
+      : tscStatus === 'check_failed'
+        ? 'The TypeScript check itself failed (timed out or tsc unavailable) — re-run the check or investigate the toolchain; do not "fix" code for diagnostics that were never produced.'
+        : tscStatus === 'skipped'
+          ? 'TypeScript check was skipped (not applicable to this error). Inspect runtime logs or reproduce inside code_execution_sandbox.'
+          : 'TypeScript check passed cleanly. Inspect runtime logs or reproduce inside code_execution_sandbox.',
   };
 }
 
@@ -2297,7 +2424,9 @@ export async function runClawDoctor(runNetworkCheck: boolean = false) {
   // 3. Git binary & branch
   try {
     const { stdout: gitVer } = await execPromise('git --version');
-    const { stdout: branch } = await execPromise('git rev-parse --abbrev-ref HEAD').catch(() => ({ stdout: 'main' }));
+    // L11: a failed rev-parse used to report branch 'main' as if
+    // measured — report unknown when the branch was never read.
+    const { stdout: branch } = await execPromise('git rev-parse --abbrev-ref HEAD').catch(() => ({ stdout: 'unknown' }));
     checks.push({ name: 'Git Version Control', status: 'ok', message: `${gitVer.trim()} (branch: ${branch.trim()})` });
   } catch (e: unknown) {
     checks.push({ name: 'Git Version Control', status: 'warn', message: errorText(e) });
@@ -2321,11 +2450,23 @@ export async function runClawDoctor(runNetworkCheck: boolean = false) {
     message: `Heap: ${String(heapMb)}MB, RSS: ${String(rssMb)}MB, Uptime: ${String(Math.round(process.uptime()))}s`,
   });
 
-  // 6. Port & Server Status
+  // 6. Port & Server Status — L11: the old code hardcoded status 'ok'
+  // and "Server active on ..." from the PORT env var without ever
+  // checking whether anything listens. Probe the port; when nothing
+  // answers, say so (warn, not ok).
+  const port = Number(process.env.PORT || 3000);
+  const portListening = await new Promise<boolean>((resolve) => {
+    const socket = net.createConnection({ host: '127.0.0.1', port });
+    const timer = setTimeout(() => { socket.destroy(); resolve(false); }, 1000);
+    socket.once('connect', () => { clearTimeout(timer); socket.destroy(); resolve(true); });
+    socket.once('error', () => { clearTimeout(timer); resolve(false); });
+  });
   checks.push({
     name: 'Dev Server Port Binding',
-    status: 'ok',
-    message: `Server active on 0.0.0.0:${String(process.env.PORT || 3000)} (PID: ${String(process.pid)})`,
+    status: portListening ? 'ok' : 'warn',
+    message: portListening
+      ? `Server listening on 0.0.0.0:${String(port)} (PID: ${String(process.pid)})`
+      : `No process is listening on port ${String(port)} (PID: ${String(process.pid)}) — the server may listen on another interface`,
   });
 
   // 7. API Keys Pool
@@ -2445,8 +2586,10 @@ export async function runClawPrompt(prompt: string, role: string = 'developer', 
 // turns) — plus a hardcoded gemini-3.5-flash-lite fallback. The single
 // combined plan covers both the Architect spec and the Executor
 // file-operations list; the two phases split it on the "FILE OPERATIONS:"
-// marker. Fail-soft: when the cheap call is unavailable (no keys / router
-// down) the phases fall back to the static templates, exactly as before.
+// marker. H2: when the cheap call is unavailable (no keys / router
+// down) planText stays null and the Architect/Executor phases report
+// the failure honestly — there is no static fallback plan anymore, so
+// nothing is fabricated.
 // R1 L3: the planner system prompt, extracted and thinned to planning-only
 // prose. The old inline string assigned ~10 tools per job type
 // (read_skill('frontend-design'), compile_applet, lint_applet,
@@ -2749,7 +2892,7 @@ export async function runOmoCoordinate(
       });
     }
   } catch (e) {
-    console.warn('OmO cheap planner call failed — falling back to static plan:', e);
+    console.warn('OmO cheap planner call failed — no plan produced:', e);
   }
 
   // Split the single plan into the Architect spec and the Executor file list.
@@ -2777,21 +2920,28 @@ export async function runOmoCoordinate(
     status: 'running',
   });
 
-  const architectOutput = planParts.architecture || `Architectural plan for "${task}": inspected ${workspaceSnapshot || 'workspace'}. Decomposed into target file edits, types, and UI/API wiring.`;
+  // H2: when the planner call fails there IS no plan — the old code
+  // fabricated an "Architectural plan" (claiming an inspection that
+  // never happened) and reported consensus. Emit the step as an error
+  // instead and carry the failure through to consensusStatus.
+  const plannerFailed = planText === null;
+  const architectOutput = plannerFailed
+    ? 'Planner call failed — no architectural plan was produced, so no design was created. Do not proceed from a fabricated plan.'
+    : planParts.architecture || `Architectural plan for "${task}": inspected ${workspaceSnapshot || 'workspace'}. Decomposed into target file edits, types, and UI/API wiring.`;
 
   execCtx?.onAgentStep?.({
     id: archStepId,
     kind: 'agent',
-    label: 'Architect Agent completed design',
+    label: plannerFailed ? 'Architect Agent failed — planner call failed' : 'Architect Agent completed design',
     detail: architectOutput.slice(0, 220),
     output: architectOutput.slice(0, 1200),
-    status: 'done',
+    status: plannerFailed ? 'error' : 'done',
     durationSec: Math.max(0.1, Number(((Date.now() - archStart) / 1000).toFixed(1))),
   });
   phases.push({
     agent: 'Architect',
     role: 'System Design & Specification',
-    status: 'completed',
+    status: plannerFailed ? 'failed' : 'completed',
     output: architectOutput,
   });
 
@@ -2807,25 +2957,27 @@ export async function runOmoCoordinate(
   });
 
   // Executor reuses the same single planner call — no second LLM sub-call.
-  const executorOutput = planParts.fileOps
-    ? `File operations (from the single planner call):\n${planParts.fileOps}`
-    : planParts.architecture
-      ? `Apply direct workspace edits via write_to_file / replace_file_content following the Architect plan above.`
-      : `Ready to apply direct workspace edits via write_to_file / replace_file_content based on Architect blueprint.`;
+  const executorOutput = plannerFailed
+    ? 'Planner call failed — no file operations were planned, so nothing was mapped. Do not proceed from a fabricated plan.'
+    : planParts.fileOps
+      ? `File operations (from the single planner call):\n${planParts.fileOps}`
+      : planParts.architecture
+        ? `Apply direct workspace edits via write_to_file / replace_file_content following the Architect plan above.`
+        : `Ready to apply direct workspace edits via write_to_file / replace_file_content based on Architect blueprint.`;
 
   execCtx?.onAgentStep?.({
     id: execStepId,
     kind: 'agent',
-    label: 'Executor Agent mapped implementation',
+    label: plannerFailed ? 'Executor Agent failed — planner call failed' : 'Executor Agent mapped implementation',
     detail: executorOutput.slice(0, 220),
     output: executorOutput.slice(0, 1200),
-    status: 'done',
+    status: plannerFailed ? 'error' : 'done',
     durationSec: Math.max(0.1, Number(((Date.now() - execStart) / 1000).toFixed(1))),
   });
   phases.push({
     agent: 'Executor',
     role: 'Code Generation & File Tool Directives',
-    status: 'ready',
+    status: plannerFailed ? 'failed' : 'ready',
     output: executorOutput,
   });
 
@@ -2870,9 +3022,11 @@ export async function runOmoCoordinate(
     task,
     workspaceSnapshot,
     subAgents,
-    consensusStatus: 'consensus_achieved',
+    consensusStatus: plannerFailed ? 'planner_failed' : 'consensus_achieved',
     coordinationPhases: phases,
-    handoffDirective: `Architect & Executor aligned on real file edits. Proceed immediately with write_to_file / replace_file_content (never paste code in chat), then verify with compile_applet + lint_applet + run_build + run_tests.`,
+    handoffDirective: plannerFailed
+      ? 'Planner call failed — no plan, no design, no file operations were produced. Do not proceed with edits from a fabricated plan; retry the planner call or ask the user for more detail.'
+      : `Architect & Executor aligned on real file edits. Proceed immediately with write_to_file / replace_file_content (never paste code in chat), then verify with compile_applet + lint_applet + run_build + run_tests.`,
   };
 }
 
@@ -2986,18 +3140,56 @@ export function routeClawHipEvent(action: string = 'list', eventType?: string, m
   };
 }
 
-export async function runLazyCodex(task: string, targetFiles: string[] = [], maxIterations: number = 3) {
+export async function runLazyCodex(task: string, targetFiles: string[] = [], maxIterations: number = 3, opts?: { sessionId?: string }) {
+  // H4: the baseline check runs in the SESSION project dir, never the
+  // site repo — the tool case threads the turn's session through.
+  // Without a session project there is nothing to check, so the verdict
+  // is an honest skip, not the repo's verdict.
+  const projectDir = opts?.sessionId ? await sessionProjectDir(opts.sessionId) : null;
   let status = 'in_progress';
   let tscResult: { clean: boolean; output: string } = { clean: false, output: '' };
 
-  try {
-    const { stdout } = await execPromise('npx tsc --noEmit', { cwd: process.cwd(), timeout: 15000 });
-    tscResult = { clean: true, output: stdout.trim() || 'No compiler errors' };
-    status = 'clean';
-  } catch (err: unknown) {
-    tscResult = { clean: false, output: (strField(err, 'stdout') || strField(err, 'stderr') || strField(err, 'message') || '').trim().slice(0, 3000) };
-    status = 'diagnostics_ready';
+  if (!projectDir) {
+    status = 'skipped';
+    tscResult = { clean: false, output: 'Baseline type-check skipped — no session project directory to check.' };
+  } else {
+    // M7: only run tsc when the task plausibly involves TypeScript — a
+    // TS target file, or (with no target files) TS files in the project.
+    // Anything else skips instead of paying 15 s for a verdict about the
+    // wrong tree.
+    const tsRelevant = targetFiles.length > 0
+      ? targetFiles.some((f) => /\.(?:ts|tsx|mts|cts)$/i.test(f))
+      : (await listFilesWithExtension(projectDir, ['.ts', '.tsx'])).length > 0;
+    if (!tsRelevant) {
+      status = 'skipped';
+      tscResult = { clean: false, output: 'Baseline type-check skipped — the task involves no TypeScript files.' };
+    } else {
+      try {
+        const { stdout } = await execPromise('npx tsc --noEmit', { cwd: projectDir, timeout: 15000 });
+        tscResult = { clean: true, output: stdout.trim() || 'No compiler errors' };
+        status = 'clean';
+      } catch (err: unknown) {
+        // L9: a timeout/tool failure is a failed CHECK, not captured
+        // diagnostics — the old code reported "diagnostics_ready" for a
+        // timeout and the self-healing loop chased phantom errors.
+        if (execTimedOut(err)) {
+          tscResult = { clean: false, output: 'Type-check did not complete — the tsc run timed out after 15s (or tsc could not start). No diagnostics were captured; re-run the check before attempting self-healing fixes.' };
+          status = 'check_failed';
+        } else {
+          tscResult = { clean: false, output: (strField(err, 'stdout') || strField(err, 'stderr') || strField(err, 'message') || '').trim().slice(0, 3000) };
+          status = 'diagnostics_ready';
+        }
+      }
+    }
   }
+
+  const baselineNote = status === 'clean'
+    ? 'PASSED (0 errors)'
+    : status === 'diagnostics_ready'
+      ? 'Diagnostics captured for self-healing'
+      : status === 'check_failed'
+        ? 'Type-check did not complete (timeout/tool failure) — no diagnostics captured'
+        : 'Type-check skipped — no diagnostics captured';
 
   return {
     engine: 'Gajae-Code / LazyCodex Autonomous Runner',
@@ -3009,7 +3201,7 @@ export async function runLazyCodex(task: string, targetFiles: string[] = [], max
     autonomousLoop: [
       `1. Parsed task requirements: "${task}"`,
       `2. Identified affected files: ${targetFiles.length > 0 ? targetFiles.join(', ') : 'workspace files'}`,
-      `3. Baseline compiler check: ${tscResult.clean ? 'PASSED (0 errors)' : 'Diagnostics captured for self-healing'}`,
+      `3. Baseline compiler check: ${baselineNote}`,
       `4. Ready for surgical edits via replace_file_content or sandbox reproduction`,
     ],
   };
@@ -3105,8 +3297,38 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false, ses
     if (!sessionUsable) {
       cleaned = normalized;
     } else if (bareProjects && bareProjects[1] !== safeSession) {
-      cleaned = `projects/${safeSession}/${bareProjects[1]}`;
-    } else if (!escapes && !normalized.startsWith('projects/') && !isSecretRelativePath(normalized)) {
+      // Audit #12: `projects/<other-session>` names a session dir, not
+      // a bare file — the old code re-rooted it into the caller's
+      // session (`projects/<caller>/<other>/…`, a nonexistent dir),
+      // so list_dir/grep/find/analyze returned empty success instead
+      // of the ownership refusal their checks would have produced.
+      // Leave it alone when the segment is a known session (claimed,
+      // or an existing dir under projects/), so the ownership checks
+      // at the call sites see the real path. A segment that is neither
+      // (e.g. `projects/index.html`) keeps the old bare-file re-root.
+      const seg = bareProjects[1];
+      // Audit #2 F1: a bare FILE under projects/ is never a session —
+      // the old existsSync clause treated the shared legacy
+      // `projects/index.html` (a file) as a foreign session, so a
+      // non-owner's read was refused, a write overwrote the shared
+      // file, and the first caller claimed pseudo-session `index.html`
+      // in the registry. Only an existing DIRECTORY (or a claimed
+      // session via getSessionOwner) counts as a session here; a bare
+      // file keeps the old bare-file re-root into the caller's session.
+      let isOtherSession = getSessionOwner(seg) !== null;
+      if (!isOtherSession) {
+        try {
+          isOtherSession = fsSync.statSync(path.join(process.cwd(), 'projects', seg)).isDirectory();
+        } catch {
+          isOtherSession = false;
+        }
+      }
+      cleaned = isOtherSession ? normalized : `projects/${safeSession}/${bareProjects[1]}`;
+    } else if (!escapes && !normalized.startsWith('projects/') && normalized !== 'projects' && !isSecretRelativePath(normalized)) {
+      // Audit #12: `projects` itself is the container, not a file to
+      // re-root — the old code turned a `list_dir projects` call into
+      // `projects/<caller>/projects` (empty), hiding the caller's own
+      // session from them.
       cleaned = `projects/${safeSession}/${normalized}`;
     } else {
       cleaned = normalized;
@@ -3220,9 +3442,16 @@ export function isSecretRelativePath(relative: string): boolean {
  * - writes DO claim (first use), like the HTTP write path — a pairing
  *   can still start its own new project, but never touch an existing
  *   session it does not own.
- * - the repo working area (src/, server/, docs) stays shared, as on the
- *   HTTP routes: no pairing data lives there. data/ is denied outright
- *   by isSecretRelativePath before these helpers ever run. */
+ * - repo source / docs / anything outside projects/ is OWNER-ONLY
+ *   (legacy or a recorded owner pairing) — the same rule the HTTP
+ *   routes gained in the similar-bugs H5 fix (isToolPathReadableByOwner).
+ *   The old fallback (`return true`) let any paired browser's model
+ *   turn read the site's own source through view_file (absolute path,
+ *   which skips the session re-root), grep_search / find_by_name /
+ *   analyze_project (absolute search path) and file_grep (which walks
+ *   the whole workspace with no path argument at all) — live-proven
+ *   2026-12-05. data/ is denied outright by isSecretRelativePath
+ *   before these helpers ever run. */
 
 /** Owner key for this turn (execCtx.pairingId, or 'legacy'). */
 export function modelToolOwnerKey(execCtx?: ToolExecutionContext): string {
@@ -3257,15 +3486,20 @@ export function modelToolOwnerRefusal(execCtx?: ToolExecutionContext): string | 
 }
 
 /** True when this turn may READ `relative` (workspace-relative path):
- * projects/<session>/... only for that session's owner. Exported for
- * tests + the nexus file tools (file_grep / local_rag). */
+ * projects/<session>/... only for that session's owner. Repo source /
+ * docs / anything else is owner-only (legacy + recorded owner
+ * pairings) — same fallback as server.ts isToolPathReadableByOwner
+ * (similar-bugs H5). Exported for tests + the nexus file tools
+ * (file_grep / local_rag). */
 export function isModelPathReadableByOwner(relative: string, ownerKey: string): boolean {
   const rel = (relative || '').replace(/\\/g, '/');
   const projectMatch = rel.match(/^projects\/([^/]+)(?:\/|$)/);
   if (projectMatch) {
     return (getSessionOwner(projectMatch[1]) ?? 'legacy') === ownerKey;
   }
-  return true;
+  // Similar-bugs H5 mirror: repo source is owner-only. A non-owner
+  // pairing reads only its own projects/<session>/ files.
+  return isOwnerKey(ownerKey);
 }
 
 /** True when a model-tool WRITE to `relative` must be refused for this
@@ -4912,14 +5146,25 @@ async function verifySandpackReactProject(
   const hasReactSource = sourceFiles.some((f) => /\.(tsx|jsx)$/i.test(f.rel));
   let hasReactPackage = false;
   let pkgJson: Record<string, unknown> | null = null;
+  // L7: parse package.json ONCE and reuse the result (the old code
+  // parsed it again below just to validate it).
   const pkgEntry = sourceFiles.find((f) => f.rel === 'package.json');
+  let pkgParsed: Record<string, unknown> | null = null;
+  let pkgParseError: string | null = null;
   if (pkgEntry) {
     try {
-      pkgJson = JSON.parse(await fs.readFile(pkgEntry.abs, 'utf-8')) as Record<string, unknown>;
-      const deps = isRecord(pkgJson.dependencies) ? pkgJson.dependencies : {};
-      const devDeps = isRecord(pkgJson.devDependencies) ? pkgJson.devDependencies : {};
-      hasReactPackage = typeof deps.react === 'string' || typeof devDeps.react === 'string';
-    } catch { /* checked again below */ }
+      pkgParsed = JSON.parse(await fs.readFile(pkgEntry.abs, 'utf-8')) as Record<string, unknown>;
+    } catch (err: unknown) {
+      pkgParseError = err instanceof Error ? err.message : 'Invalid package.json';
+    }
+  }
+  // The single parsed result feeds the checks below: VER-H1 reads the
+  // scripts table through pkgJson, hasReactPackage through pkgParsed.
+  pkgJson = pkgParsed;
+  if (pkgParsed) {
+    const deps = isRecord(pkgParsed.dependencies) ? pkgParsed.dependencies : {};
+    const devDeps = isRecord(pkgParsed.devDependencies) ? pkgParsed.devDependencies : {};
+    hasReactPackage = typeof deps.react === 'string' || typeof devDeps.react === 'string';
   }
 
   // VER-H1: the Sandpack path is only for dependency-free React projects
@@ -4943,15 +5188,11 @@ async function verifySandpackReactProject(
   let htmlBytes = 0;
   let appTitle = 'React Sandpack App';
 
-  if (pkgEntry) {
-    try {
-      JSON.parse(await fs.readFile(pkgEntry.abs, 'utf-8'));
-    } catch (err: unknown) {
-      jsSyntaxErrors.push({
-        url: `/${sessionDirRel}/package.json`,
-        error: err instanceof Error ? err.message : 'Invalid package.json',
-      });
-    }
+  if (pkgEntry && pkgParseError) {
+    jsSyntaxErrors.push({
+      url: `/${sessionDirRel}/package.json`,
+      error: pkgParseError,
+    });
   }
 
   const esbuild = await import('esbuild');
@@ -5003,6 +5244,14 @@ async function verifySandpackReactProject(
     jsSyntaxErrors.push({
       url: `/${sessionDirRel}/${issue.file}${loc}`,
       error: `[${issue.code}] ${issue.message}`,
+    });
+  }
+  // M14: a crashed type-check must not read as a clean verification —
+  // record that TypeScript was not verified.
+  if (crossFileCheck.typeCheckError) {
+    jsSyntaxErrors.push({
+      url: `/${sessionDirRel}`,
+      error: `Type-check could not run (${crossFileCheck.typeCheckError}) — TypeScript was not verified`,
     });
   }
 
@@ -5191,6 +5440,273 @@ export async function resolveProjectScriptRunner(
     return { noRunner: true, message: 'Cannot run build — vite is a devDependency but no local vite binary was found in node_modules/.bin (vite is not installed in this session project). Run install_applet_dependencies first, then re-run run_build.' };
   }
   return { noScript: true, message: 'No build script in this session project\'s package.json and vite is not a devDependency — nothing to build.' };
+}
+
+/** Audit #2: parse an npm package spec (`react`, `react@19`,
+ * `@scope/pkg@^19.0.0`) into name + requested range (null when no
+ * version was requested). */
+export function parsePackageSpec(spec: string): { name: string; range: string | null } {
+  const atIdx = spec.lastIndexOf('@');
+  if (atIdx <= 0) return { name: spec, range: null };
+  return { name: spec.slice(0, atIdx), range: spec.slice(atIdx + 1) || null };
+}
+
+type ParsedVersion = { nums: [number, number, number]; pre: string | null };
+function parseVersion(v: string): ParsedVersion | null {
+  const m = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?/.exec(v.trim());
+  if (!m) return null;
+  return {
+    nums: [Number(m[1]), m[2] === undefined ? 0 : Number(m[2]), m[3] === undefined ? 0 : Number(m[3])],
+    pre: m[4] ?? null,
+  };
+}
+function cmpVersion(a: ParsedVersion, b: ParsedVersion): number {
+  for (let i = 0; i < 3; i++) {
+    if (a.nums[i] !== b.nums[i]) return a.nums[i] < b.nums[i] ? -1 : 1;
+  }
+  if (a.pre === b.pre) return 0;
+  if (a.pre === null) return 1;
+  if (b.pre === null) return -1;
+  return a.pre < b.pre ? -1 : 1;
+}
+/** Does `installed` satisfy one space-separated comparator set
+ * (one side of a `||` range)? Covers the specs npm users actually
+ * write: exact / partial (`19`, `19.0`, `19.x`), `^`, `~`, `>=`/`>`/
+ * `<=`/`<`/`=`. Tags (`latest`, `beta`), URLs and `file:`/`git:`
+ * specs are not verifiable locally and never satisfy here — the
+ * caller must run the real install for those. */
+function satisfiesComparatorSet(installed: string, set: string): boolean {
+  const inst = parseVersion(installed);
+  if (!inst) return false;
+  for (const raw of set.trim().split(/\s+/).filter(Boolean)) {
+    const m = /^(>=|<=|>|<|=|\^|~)?(.+)$/.exec(raw);
+    if (!m) return false;
+    const op = m[1] ?? '';
+    const spec = m[2];
+    if (/^(latest|next|beta|alpha|canary|dev|experimental)$/i.test(spec)) return false;
+    if (/^(https?:|git\+|git:|file:|github:)/i.test(spec)) return false;
+    if (spec === '*' || spec === 'x' || spec === 'X') continue;
+    // Partial versions: '19' / '19.0' / '19.x' — only the given
+    // components must match.
+    const parts = spec.split('.');
+    const given = parts.map((p) => (p === 'x' || p === 'X' || p === '*' ? null : Number(p)));
+    if (given.some((g) => g === null || Number.isNaN(g as number))) {
+      // Wildcard form: every non-wildcard component must match.
+      for (let i = 0; i < given.length; i++) {
+        if (given[i] !== null && inst.nums[i] !== given[i]) return false;
+      }
+      continue;
+    }
+    const specVer = parseVersion(spec);
+    if (!specVer) return false;
+    const hasMinor = parts.length >= 2;
+    const hasPatch = parts.length >= 3;
+    if (op === '^') {
+      if (cmpVersion(inst, specVer) < 0) return false;
+      const upper: ParsedVersion = specVer.nums[0] > 0
+        ? { nums: [specVer.nums[0] + 1, 0, 0], pre: null }
+        : specVer.nums[1] > 0
+          ? { nums: [0, specVer.nums[1] + 1, 0], pre: null }
+          : hasPatch
+            ? { nums: [0, 0, specVer.nums[2] + 1], pre: null }
+            : { nums: [0, 1, 0], pre: null };
+      if (cmpVersion(inst, upper) >= 0) return false;
+    } else if (op === '~') {
+      if (cmpVersion(inst, specVer) < 0) return false;
+      const upper: ParsedVersion = !hasMinor
+        ? { nums: [specVer.nums[0] + 1, 0, 0], pre: null }
+        : { nums: [specVer.nums[0], specVer.nums[1] + 1, 0], pre: null };
+      if (cmpVersion(inst, upper) >= 0) return false;
+    } else if (op === '>=') {
+      if (cmpVersion(inst, specVer) < 0) return false;
+    } else if (op === '>') {
+      if (cmpVersion(inst, specVer) <= 0) return false;
+    } else if (op === '<=') {
+      if (cmpVersion(inst, specVer) > 0) return false;
+    } else if (op === '<') {
+      if (cmpVersion(inst, specVer) >= 0) return false;
+    } else {
+      // Exact (or '='): only the given components must match.
+      if (inst.nums[0] !== specVer.nums[0]) return false;
+      if (hasMinor && inst.nums[1] !== specVer.nums[1]) return false;
+      if (hasPatch && inst.nums[2] !== specVer.nums[2]) return false;
+      if (hasPatch && specVer.pre !== null && inst.pre !== specVer.pre) return false;
+    }
+  }
+  return true;
+}
+
+/** Audit #2: does the installed version satisfy the requested spec?
+ * `range === null` (no version requested) means any installed version
+ * satisfies; otherwise the installed version must satisfy the range.
+ * Exported for tests. */
+export function installedVersionSatisfies(requestedSpec: string, installedVersion: string): boolean {
+  const { range } = parsePackageSpec(requestedSpec);
+  if (range === null) return true;
+  return range.split('||').some((alt) => satisfiesComparatorSet(installedVersion, alt));
+}
+
+/** Installed version of a package from the lockfile (fallback when
+ * node_modules/<name>/package.json has no readable version). */
+async function lockfileVersionFor(projectDir: string, name: string): Promise<string | null> {
+  try {
+    const lock = JSON.parse(await fs.readFile(path.join(projectDir, 'package-lock.json'), 'utf-8')) as unknown;
+    if (!isRecord(lock)) return null;
+    const packages = isRecord(lock.packages) ? lock.packages : null;
+    if (packages) {
+      const entry = packages[`node_modules/${name}`];
+      if (isRecord(entry) && typeof entry.version === 'string') return entry.version;
+    }
+    const deps = isRecord(lock.dependencies) ? lock.dependencies : null;
+    if (deps) {
+      const entry = deps[name];
+      if (isRecord(entry) && typeof entry.version === 'string') return entry.version;
+    }
+  } catch { /* no usable lockfile — caller treats as unverified */ }
+  return null;
+}
+
+/** M6: does package-lock.json match package.json? Lockfile v2/v3 keeps
+ * the project's own deps on the root `packages['']` entry (exact
+ * versions); a v1 lockfile only lists resolved deps by name, so only
+ * the key sets are compared there. Missing/unparseable files mean "not
+ * fresh" — the caller runs a real install instead of skipping. */
+async function packageLockMatchesPackageJson(pkgPath: string, lockPath: string): Promise<boolean> {
+  let pkg: unknown;
+  let lock: unknown;
+  try {
+    pkg = JSON.parse(await fs.readFile(pkgPath, 'utf-8')) as unknown;
+    lock = JSON.parse(await fs.readFile(lockPath, 'utf-8')) as unknown;
+  } catch {
+    return false;
+  }
+  if (!isRecord(pkg) || !isRecord(lock)) return false;
+  const pkgDeps: Record<string, unknown> = {};
+  for (const section of ['dependencies', 'devDependencies']) {
+    const rec = pkg[section];
+    if (isRecord(rec)) Object.assign(pkgDeps, rec);
+  }
+  const lockPackages = isRecord(lock.packages) ? lock.packages : null;
+  if (lockPackages) {
+    const root = lockPackages[''];
+    if (!isRecord(root)) return false;
+    const lockDeps: Record<string, unknown> = {};
+    for (const section of ['dependencies', 'devDependencies']) {
+      const rec = root[section];
+      if (isRecord(rec)) Object.assign(lockDeps, rec);
+    }
+    const pkgKeys = Object.keys(pkgDeps).sort();
+    const lockKeys = Object.keys(lockDeps).sort();
+    if (pkgKeys.length !== lockKeys.length) return false;
+    return pkgKeys.every((k, i) => k === lockKeys[i] && String(pkgDeps[k]) === String(lockDeps[k]));
+  }
+  const lockDeps = isRecord(lock.dependencies) ? lock.dependencies : null;
+  if (!lockDeps) return false;
+  return Object.keys(pkgDeps).every((k) => k in lockDeps);
+}
+
+/** H7: shared tsc-subprocess verdict cache for compile_applet /
+ * lint_applet. The two tools run the identical check, and the prompts
+ * order both in the same turn — without this the turn pays two full
+ * `tsc --noEmit` runs. Keyed by project dir + the mtime/size of every
+ * checked file and tsconfig.json, so the second call with unchanged
+ * files returns the cached verdict (~0 cost) and any edit re-runs the
+ * check. Only the verdict is cached (success/output); each tool formats
+ * its own message. Timeouts are never cached — a retry must re-run.
+ * The in-process path shares its result the same way through
+ * projectTypeCheck's own cache (M9). */
+interface TscRunCacheEntry {
+  fingerprint: string;
+  success: boolean;
+  output: string;
+}
+/** Audit #5: the cache is BOUNDED — a 32-entry capped FIFO (oldest
+ * inserted entry evicted first). It used to grow for the server's
+ * lifetime with no eviction, so stale verdicts could outlive the turn
+ * that made them. Audit #2 F6: this is NOT a true LRU — a cache hit
+ * never refreshes recency, so the name says FIFO, not LRU. */
+const TSC_RUN_CACHE_MAX_ENTRIES = 32;
+const tscRunCache = new Map<string, TscRunCacheEntry>();
+export function clearTscRunCache(): void {
+  tscRunCache.clear();
+}
+function setTscRunCache(key: string, entry: TscRunCacheEntry): void {
+  if (!tscRunCache.has(key) && tscRunCache.size >= TSC_RUN_CACHE_MAX_ENTRIES) {
+    const oldest = tscRunCache.keys().next().value;
+    if (oldest !== undefined) tscRunCache.delete(oldest);
+  }
+  tscRunCache.set(key, entry);
+}
+
+async function tscRunFingerprint(projectDir: string, files: string[]): Promise<string> {
+  const parts: string[] = [];
+  for (const f of [...files, path.join(projectDir, 'tsconfig.json')]) {
+    try {
+      const st = await fs.stat(f);
+      parts.push(`${f}:${String(st.mtimeMs)}:${String(st.size)}`);
+    } catch {
+      parts.push(`${f}:missing`);
+    }
+  }
+  // Audit #5 (H7/M9 staleness): the old fingerprint covered source
+  // files + tsconfig.json only, so installing a dependency between
+  // compile_applet and lint_applet (missing @types → installed) reused
+  // the stale failure verdict. Include a dependency fingerprint:
+  // mtime/size of package.json + package-lock.json +
+  // node_modules/.package-lock.json, and a content hash of the
+  // lockfile's name@version list (so a same-mtime content change still
+  // invalidates), plus every tsconfig reached via `extends`.
+  for (const depFile of ['package.json', 'package-lock.json', path.join('node_modules', '.package-lock.json')]) {
+    const abs = path.join(projectDir, depFile);
+    try {
+      const st = await fs.stat(abs);
+      parts.push(`${depFile}:${String(st.mtimeMs)}:${String(st.size)}`);
+    } catch {
+      parts.push(`${depFile}:missing`);
+    }
+  }
+  try {
+    const lockRaw = await fs.readFile(path.join(projectDir, 'package-lock.json'), 'utf-8');
+    const lock = JSON.parse(lockRaw) as unknown;
+    const versions: string[] = [];
+    if (isRecord(lock)) {
+      const packages = isRecord(lock.packages) ? lock.packages : null;
+      if (packages) {
+        for (const [key, entry] of Object.entries(packages)) {
+          if (key.startsWith('node_modules/') && isRecord(entry) && typeof entry.version === 'string') {
+            versions.push(`${key.slice('node_modules/'.length)}@${entry.version}`);
+          }
+        }
+      } else if (isRecord(lock.dependencies)) {
+        for (const [name, entry] of Object.entries(lock.dependencies)) {
+          if (isRecord(entry) && typeof entry.version === 'string') versions.push(`${name}@${entry.version}`);
+        }
+      }
+    }
+    versions.sort();
+    parts.push(`lockversions:${crypto.createHash('sha256').update(versions.join(',')).digest('hex').slice(0, 16)}`);
+  } catch {
+    parts.push('lockversions:missing');
+  }
+  let tsconfigPath = path.join(projectDir, 'tsconfig.json');
+  for (let depth = 0; depth < 5; depth++) {
+    let extendsTarget: string | undefined;
+    try {
+      const parsed = JSON.parse(await fs.readFile(tsconfigPath, 'utf-8')) as unknown;
+      if (isRecord(parsed) && typeof parsed.extends === 'string') extendsTarget = parsed.extends;
+    } catch { break; }
+    if (!extendsTarget) break;
+    const targetAbs = path.resolve(path.dirname(tsconfigPath), extendsTarget);
+    try {
+      const st = await fs.stat(targetAbs);
+      parts.push(`tsconfig-extends:${targetAbs}:${String(st.mtimeMs)}:${String(st.size)}`);
+    } catch {
+      parts.push(`tsconfig-extends:${targetAbs}:missing`);
+      break;
+    }
+    tsconfigPath = targetAbs;
+  }
+  return parts.join('|');
 }
 
 /** Run the session project's test/build script. Exported for tests and
@@ -5768,6 +6284,18 @@ export async function executeServerTool(
         // same way: an unclaimed id counts as legacy-owned).
         const listOwner = modelToolOwnerKey(execCtx);
         const relSlash = relative.replace(/\\/g, '/');
+        // Similar-bugs M1 mirror (HTTP /api/tools/list-dir): the
+        // workspace root and any repo-source dir are owner-only. The old
+        // code listed the whole source tree to any pairing through an
+        // absolute path — list_dir never consulted
+        // isModelPathReadableByOwner for non-projects paths (live-proven
+        // 2026-12-05: a non-owner turn listed the repo root). 'projects'
+        // itself stays listable (filtered to the caller's own sessions
+        // below, like the HTTP route); with a session, '.' already
+        // re-rooted into projects/<session> above.
+        if (relSlash !== 'projects' && !relSlash.startsWith('projects/') && !isOwnerKey(listOwner)) {
+          return { error: 'Access denied — only the owner browser may list files outside projects/' };
+        }
         if (relSlash.startsWith('projects/')) {
           const sessionId = relSlash.split('/')[1];
           if (sessionId && (getSessionOwner(sessionId) ?? 'legacy') !== listOwner) {
@@ -6246,6 +6774,53 @@ export async function executeServerTool(
         // cross-pairing install) without breaking the builder flow.
         const owned = await ownedSessionProjectDir(execCtx);
         if ('error' in owned) return { error: owned.error };
+        // M6: skip when every requested package is already declared in
+        // package.json AND installed in node_modules — a repeated call
+        // used to pay a full npm install for packages already present.
+        // Audit #2: the skip is VERSION-AWARE — a requested version
+        // (react@19) is only "already installed" when the installed
+        // version (node_modules/<name>/package.json, else the lockfile
+        // entry) satisfies the requested range. A version mismatch
+        // (react@18 installed, react@19 requested) falls through to
+        // the real install instead of lying about the version. No
+        // version requested → the name-only check is enough.
+        const requestedNames = stringPackages.map((p) => parsePackageSpec(p).name);
+        const pkgRawForInstall = await fs.readFile(path.join(owned.dir, 'package.json'), 'utf-8').catch(() => '');
+        const declaredPkgs = new Set<string>();
+        try {
+          const parsedPkg: unknown = pkgRawForInstall ? (JSON.parse(pkgRawForInstall) as unknown) : null;
+          if (isRecord(parsedPkg)) {
+            for (const section of ['dependencies', 'devDependencies', 'peerDependencies']) {
+              const rec = parsedPkg[section];
+              if (isRecord(rec)) for (const name of Object.keys(rec)) declaredPkgs.add(name);
+            }
+          }
+        } catch { /* unparseable package.json — fall through to install */ }
+        const alreadyInstalledFlags = await Promise.all(stringPackages.map(async (spec, i) => {
+          const name = requestedNames[i];
+          if (!declaredPkgs.has(name)) return false;
+          const installedDir = path.join(owned.dir, 'node_modules', ...name.split('/'));
+          const dirExists = await fs.stat(installedDir).then((s) => s.isDirectory()).catch(() => false);
+          if (!dirExists) return false;
+          const { range } = parsePackageSpec(spec);
+          if (range === null) return true;
+          let installedVersion: string | null = null;
+          try {
+            const installedPkg: unknown = JSON.parse(await fs.readFile(path.join(installedDir, 'package.json'), 'utf-8')) as unknown;
+            if (isRecord(installedPkg) && typeof installedPkg.version === 'string') installedVersion = installedPkg.version;
+          } catch { /* fall through to the lockfile */ }
+          if (!installedVersion) installedVersion = await lockfileVersionFor(owned.dir, name);
+          if (!installedVersion) return false;
+          return installedVersionSatisfies(spec, installedVersion);
+        }));
+        if (alreadyInstalledFlags.every(Boolean)) {
+          return {
+            success: true,
+            packages: stringPackages,
+            skipped: true,
+            message: `Already installed: [${stringPackages.join(', ')}] declared in package.json and present in node_modules — skipping npm install`,
+          };
+        }
         const argv = ['install', '--ignore-scripts', '--no-audit', '--no-fund', ...(toolArgs.IsDevDependency || toolArgs.isDev ? ['-D'] : []), ...stringPackages];
 
         try {
@@ -6294,10 +6869,51 @@ export async function executeServerTool(
         } catch {
           return { error: `install_applet_dependencies: directory '${rawDir}' does not exist.` };
         }
+        // M6: skip a full reinstall when node_modules is already there
+        // and package-lock.json matches package.json — a repeated call
+        // used to pay a full dependency resolution + download every time.
+        // Audit #4: the lockfile match alone does not prove the packages
+        // are actually on disk — a partial/corrupt node_modules (a
+        // deleted dep folder, an interrupted install) satisfied the old
+        // skip and could never be repaired through this tool. Every
+        // declared direct dependency/devDependency must resolve to a
+        // directory under node_modules before skipping; any missing dep
+        // runs the real install.
+        const nodeModulesPresent = await fs.stat(path.join(installDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
+        let declaredDepsPresent = false;
+        if (nodeModulesPresent) {
+          try {
+            const pkgForDeps: unknown = JSON.parse(await fs.readFile(path.join(installDir, 'package.json'), 'utf-8')) as unknown;
+            if (isRecord(pkgForDeps)) {
+              const names: string[] = [];
+              for (const section of ['dependencies', 'devDependencies']) {
+                const rec = pkgForDeps[section];
+                if (isRecord(rec)) names.push(...Object.keys(rec));
+              }
+              declaredDepsPresent = await Promise.all(names.map((n) =>
+                fs.stat(path.join(installDir, 'node_modules', ...n.split('/'))).then((s) => s.isDirectory()).catch(() => false),
+              )).then((flags) => flags.every(Boolean));
+            }
+          } catch { declaredDepsPresent = false; }
+        }
+        if (nodeModulesPresent && declaredDepsPresent && (await packageLockMatchesPackageJson(path.join(installDir, 'package.json'), path.join(installDir, 'package-lock.json')))) {
+          return { success: true, skipped: true, message: `Dependencies already installed in ${installDir} (node_modules present and package-lock.json matches package.json) — skipping npm install.` };
+        }
         try {
           const { stdout } = await execFilePromise('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: installDir, timeout: 120000 });
           return { success: true, message: `Installed all package.json dependencies via npm install (${installDir}).`, stdout: stdout.trim() };
-        } catch {
+        } catch (firstErr: unknown) {
+          // M6: the second full install with --legacy-peer-deps only
+          // helps for an actual peer-dependency conflict — retry only
+          // when the first failure's output names one; anything else
+          // fails fast instead of paying a second 120 s install.
+          const firstMessage = firstErr instanceof Error ? firstErr.message : String(firstErr);
+          const firstStderr = firstErr instanceof Error && 'stderr' in firstErr && typeof firstErr.stderr === 'string' ? firstErr.stderr : '';
+          const firstStdout = firstErr instanceof Error && 'stdout' in firstErr && typeof firstErr.stdout === 'string' ? firstErr.stdout : '';
+          const firstOutput = `${firstStdout}\n${firstStderr}\n${firstMessage}`;
+          if (!/ERESOLVE|Could not resolve dependency|peer dep/i.test(firstOutput)) {
+            return { error: `npm install failed: ${firstMessage}`, stderr: firstStderr || undefined };
+          }
           try {
             const { stdout } = await execFilePromise('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps'], { cwd: installDir, timeout: 120000 });
             return { success: true, message: `Installed dependencies with --legacy-peer-deps (${installDir}).`, stdout: stdout.trim() };
@@ -6326,16 +6942,37 @@ export async function executeServerTool(
         if (tsFiles.length === 0) return { success: true, message: 'No TypeScript files in this session project — nothing to compile.', stdout: '' };
         const hasLocalNodeModules = await fs.stat(path.join(projectDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
         if (!hasLocalNodeModules) {
+          // M9: checkProjectImportsAndTypes caches per project dir +
+          // file mtimes, so lint_applet in the same turn reuses this
+          // result instead of re-running the check (H7).
           const checkRes = await checkProjectImportsAndTypes(projectDir);
-          if (checkRes.ok) {
-            return { success: true, message: `Build succeeded - verified ${String(checkRes.filesChecked)} files cleanly (imports, exports, dependencies, TypeScript)`, stdout: '' };
+          // M14: a crashed type-check is a failed check, not a clean
+          // verification — say so instead of claiming TypeScript passed.
+          if (checkRes.typeCheckError) {
+            const output = checkRes.issues.map((i) => `${i.file}${i.line ? `:${String(i.line)}` : ''} [${i.code}] ${i.message}`).join('\n');
+            return {
+              success: false,
+              message: `Build check did not complete — the TypeScript check failed to run (${checkRes.typeCheckError}). TypeScript was not verified.`,
+              output: output || checkRes.typeCheckError,
+            };
           }
-          const output = checkRes.issues.map((i) => `${i.file}${i.line ? `:${String(i.line)}` : ''} [${i.code}] ${i.message}`).join('\n');
-          return {
-            success: false,
-            message: 'Build failed with TypeScript/import errors',
-            output,
-          };
+          if (!checkRes.ok) {
+            const output = checkRes.issues.map((i) => `${i.file}${i.line ? `:${String(i.line)}` : ''} [${i.code}] ${i.message}`).join('\n');
+            return {
+              success: false,
+              message: 'Build failed with TypeScript/import errors',
+              output,
+            };
+          }
+          // L8: zero files checked is "nothing to check", not a clean
+          // verification of zero files.
+          if (checkRes.filesChecked === 0) {
+            return { success: true, message: 'Nothing to check — the project has no checkable source files (only config/tool files).', stdout: '' };
+          }
+          // M14: only claim TypeScript was verified when the type-check
+          // actually ran (no .ts/.tsx files means it did not).
+          const tsClaim = checkRes.typeCheckRan ? ', TypeScript' : '';
+          return { success: true, message: `Build succeeded - verified ${String(checkRes.filesChecked)} files cleanly (imports, exports, dependencies${tsClaim})`, stdout: '' };
         }
         const tscBin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'node_modules', '.bin', 'tsc');
         const hasTsConfig = await fs.stat(path.join(projectDir, 'tsconfig.json')).then((s) => s.isFile()).catch(() => false);
@@ -6344,26 +6981,42 @@ export async function executeServerTool(
         // any file is JSX.
         const hasJsx = tsFiles.some((f) => f.endsWith('.tsx') || f.endsWith('.jsx'));
         const tscArgs = hasTsConfig ? ['--noEmit', '-p', path.join(projectDir, 'tsconfig.json')] : ['--noEmit', ...(hasJsx ? ['--jsx', 'react-jsx'] : []), ...tsFiles];
+        // H7: the identical lint_applet check in this turn reuses this
+        // run's verdict when the files are unchanged.
+        const tscFingerprint = await tscRunFingerprint(projectDir, tsFiles);
+        const cachedTsc = tscRunCache.get(projectDir);
+        if (cachedTsc && cachedTsc.fingerprint === tscFingerprint) {
+          return cachedTsc.success
+            ? { success: true, message: 'Build succeeded - the applet is compiled', stdout: cachedTsc.output }
+            : { success: false, message: 'Build failed with TypeScript/compilation errors', output: cachedTsc.output };
+        }
         try {
           const { stdout } = await execFilePromise(tscBin, tscArgs, { cwd: projectDir, timeout: 30000, env: scrubbedChildEnv() });
+          setTscRunCache(projectDir, { fingerprint: tscFingerprint, success: true, output: stdout.trim() });
           return { success: true, message: "Build succeeded - the applet is compiled", stdout: stdout.trim() };
         } catch (compErr: unknown) {
           const stdout = compErr instanceof Error && 'stdout' in compErr && typeof compErr.stdout === 'string' ? compErr.stdout : '';
           const stderr = compErr instanceof Error && 'stderr' in compErr && typeof compErr.stderr === 'string' ? compErr.stderr : '';
           const message = compErr instanceof Error ? compErr.message : String(compErr);
-          // VER-L3(b): a 30s timeout is a timeout, not a type error — the
-          // old message blamed the code for the tool's own slowness.
-          // Detected from the kill shape (killed/code), never from the
-          // message text (VER-L2 lesson).
-          const killed = compErr instanceof Error && 'killed' in compErr && (compErr as { killed?: unknown }).killed === true;
-          const errCode = compErr instanceof Error && 'code' in compErr ? (compErr as { code?: unknown }).code : undefined;
-          if (killed || errCode === 'ETIMEDOUT') {
-            return { success: false, message: 'tsc timed out after 30s', output: stdout || stderr || message };
+          const output = stdout || stderr || message;
+          // M13: a timeout kill is "the check did not complete", not a
+          // compilation error — the old message sent the repair loop
+          // "fixing" code for a timeout. Timeouts are not cached, so a
+          // retry re-runs the check. Detection via execTimedOut, which
+          // covers the killed/ETIMEDOUT shapes (VER-L3(b)).
+          if (execTimedOut(compErr)) {
+            return {
+              success: false,
+              message: 'tsc timed out after 30s',
+              output,
+              timedOut: true,
+            };
           }
+          setTscRunCache(projectDir, { fingerprint: tscFingerprint, success: false, output });
           return {
             success: false,
             message: "Build failed with TypeScript/compilation errors",
-            output: stdout || stderr || message
+            output,
           };
         }
       }
@@ -6380,39 +7033,75 @@ export async function executeServerTool(
         if (tsFiles.length === 0) return { success: true, message: 'No TypeScript files in this session project — nothing to lint.', output: '' };
         const hasLocalNodeModules = await fs.stat(path.join(lintDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
         if (!hasLocalNodeModules) {
+          // M9/H7: shares compile_applet's cached result when the files
+          // are unchanged — the second call costs ~0 (see projectTypeCheck).
           const checkRes = await checkProjectImportsAndTypes(lintDir);
-          if (checkRes.ok) {
-            return { success: true, message: `Linting completed successfully (verified ${String(checkRes.filesChecked)} files cleanly; the project's own lint script is never executed)`, output: '' };
+          // M14: a crashed type-check is a failed check, not a clean
+          // verification — say so instead of claiming TypeScript passed.
+          if (checkRes.typeCheckError) {
+            const output = checkRes.issues.map((i) => `${i.file}${i.line ? `:${String(i.line)}` : ''} [${i.code}] ${i.message}`).join('\n');
+            return {
+              success: false,
+              message: `Lint check did not complete — the TypeScript check failed to run (${checkRes.typeCheckError}). TypeScript was not verified.`,
+              output: output || checkRes.typeCheckError,
+            };
           }
-          const output = checkRes.issues.map((i) => `${i.file}${i.line ? `:${String(i.line)}` : ''} [${i.code}] ${i.message}`).join('\n');
-          return {
-            success: false,
-            message: 'Lint/type errors detected',
-            output,
-          };
+          if (!checkRes.ok) {
+            const output = checkRes.issues.map((i) => `${i.file}${i.line ? `:${String(i.line)}` : ''} [${i.code}] ${i.message}`).join('\n');
+            return {
+              success: false,
+              message: 'Lint/type errors detected',
+              output,
+            };
+          }
+          // L8: zero files checked is "nothing to check", not a clean
+          // verification of zero files.
+          if (checkRes.filesChecked === 0) {
+            return { success: true, message: 'Nothing to lint — the project has no checkable source files (only config/tool files).', output: '' };
+          }
+          // M14: only claim TypeScript was verified when the type-check
+          // actually ran.
+          const tsClaim = checkRes.typeCheckRan ? ', TypeScript' : '';
+          return { success: true, message: `Linting completed successfully (verified ${String(checkRes.filesChecked)} files cleanly${tsClaim}; the project's own lint script is never executed)`, output: '' };
         }
         const tscBin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'node_modules', '.bin', 'tsc');
         const hasTsConfig = await fs.stat(path.join(lintDir, 'tsconfig.json')).then((s) => s.isFile()).catch(() => false);
         // VER-L3(a): without a tsconfig, tsc defaults --jsx to none — see compile_applet.
         const hasJsx = tsFiles.some((f) => f.endsWith('.tsx') || f.endsWith('.jsx'));
         const tscArgs = hasTsConfig ? ['--noEmit', '-p', path.join(lintDir, 'tsconfig.json')] : ['--noEmit', ...(hasJsx ? ['--jsx', 'react-jsx'] : []), ...tsFiles];
+        // H7: reuse compile_applet's verdict when the files are unchanged.
+        const tscFingerprint = await tscRunFingerprint(lintDir, tsFiles);
+        const cachedTsc = tscRunCache.get(lintDir);
+        if (cachedTsc && cachedTsc.fingerprint === tscFingerprint) {
+          return cachedTsc.success
+            ? { success: true, message: 'Linting completed successfully (type-check via tsc --noEmit; the project\'s own lint script is never executed)', output: cachedTsc.output }
+            : { success: false, message: 'Lint errors detected', output: cachedTsc.output };
+        }
         try {
           const { stdout } = await execFilePromise(tscBin, tscArgs, { cwd: lintDir, timeout: 30000, env: scrubbedChildEnv() });
+          setTscRunCache(lintDir, { fingerprint: tscFingerprint, success: true, output: stdout.trim() });
           return { success: true, message: 'Linting completed successfully (type-check via tsc --noEmit; the project\'s own lint script is never executed)', output: stdout.trim() };
         } catch (lintErr: unknown) {
           const stdout = lintErr instanceof Error && 'stdout' in lintErr && typeof lintErr.stdout === 'string' ? lintErr.stdout : '';
           const stderr = lintErr instanceof Error && 'stderr' in lintErr && typeof lintErr.stderr === 'string' ? lintErr.stderr : '';
           const message = lintErr instanceof Error ? lintErr.message : String(lintErr);
-          // VER-L3(b): a 30s timeout is a timeout, not a lint error — see compile_applet.
-          const killed = lintErr instanceof Error && 'killed' in lintErr && (lintErr as { killed?: unknown }).killed === true;
-          const errCode = lintErr instanceof Error && 'code' in lintErr ? (lintErr as { code?: unknown }).code : undefined;
-          if (killed || errCode === 'ETIMEDOUT') {
-            return { success: false, message: 'tsc timed out after 30s', output: stdout || stderr || message };
+          const output = stdout || stderr || message;
+          // M13: a timeout kill is "the check did not complete", not a
+          // lint error. Timeouts are not cached, so a retry re-runs.
+          // Detection via execTimedOut (VER-L3(b) shapes).
+          if (execTimedOut(lintErr)) {
+            return {
+              success: false,
+              message: 'tsc timed out after 30s',
+              output,
+              timedOut: true,
+            };
           }
+          setTscRunCache(lintDir, { fingerprint: tscFingerprint, success: false, output });
           return {
             success: false,
             message: "Lint errors detected",
-            output: stdout || stderr || message
+            output,
           };
         }
       }
@@ -6667,7 +7356,7 @@ export async function executeServerTool(
       case 'generate_image': {
         const toolArgs = args as Record<string, unknown>;
         const prompt = (typeof toolArgs.Prompt === 'string' && toolArgs.Prompt) || (typeof toolArgs.prompt === 'string' && toolArgs.prompt) || 'Modern web application interface';
-        const rawName = (typeof toolArgs.ImageName === 'string' && toolArgs.ImageName ? toolArgs.ImageName : `img_${String(Date.now())}`).replace(/[^a-zA-Z0-9_-]/g, '_');
+        const rawName = (typeof toolArgs.ImageName === 'string' && toolArgs.ImageName ? toolArgs.ImageName : `img_${crypto.randomUUID()}`).replace(/[^a-zA-Z0-9_-]/g, '_');
         // Free-only image generation (R1 H1/H2): the only image leg is
         // an EXPLICITLY configured external FreeLLMAPI endpoint. The
         // embedded router has no free image backend (its
@@ -6913,6 +7602,13 @@ export async function executeServerTool(
           // the token used to let a second pairing fetch the site's own
           // /api/* as the legacy owner. Without it /api/* answers 401.
           const res = await fetchAllowlisted(targetUrl, { headers: selfFetchHeaders(targetUrl, execCtx, true), signal: AbortSignal.timeout(8000) });
+          // M10: an HTTP error page is not a successful fetch — the old
+          // code returned success:true with the error page as content,
+          // so the model could quote it as the site's real content.
+          // (Mirrors the Jina branch's res.ok check above.)
+          if (!res.ok) {
+            return { url: targetUrl, error: `HTTP ${String(res.status)}${res.statusText ? ` ${res.statusText}` : ''} fetching ${targetUrl}`, success: false };
+          }
           const rawHtml = await res.text();
           const cleaned = rawHtml
             .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
@@ -7017,6 +7713,9 @@ export async function executeServerTool(
           // R2 S01 H-5: the model path gets the turn's owner — a foreign
           // targetFile is refused inside runDebugErrorAnalysis.
           modelToolOwnerKey(execCtx),
+          // H3: the turn's session — tsc runs in the session project dir
+          // and a bare targetFile previews the project's file.
+          { sessionId: execCtx?.sessionId },
         );
       }
 
@@ -7077,6 +7776,9 @@ export async function executeServerTool(
           typeof toolArgs.task === 'string' ? toolArgs.task : '',
           Array.isArray(toolArgs.targetFiles) ? toolArgs.targetFiles.filter((f): f is string => typeof f === 'string') : undefined,
           typeof toolArgs.maxIterations === 'number' ? toolArgs.maxIterations : undefined,
+          // H4: the turn's session — the baseline tsc runs in the
+          // session project dir, never the site repo.
+          { sessionId: execCtx?.sessionId },
         );
       }
 
@@ -7266,34 +7968,46 @@ export async function executeServerTool(
         if (modelRepoSourceWriteDenied(schemaRelative, execCtx)) return { error: 'Access denied — only the owner browser may write files outside projects/.' };
         try {
           await fs.access(schemaPath);
-          return { success: true, schemaPath, message: "Schema verified in src/db/schema.ts" };
+          // L10: fs.access only proves the file EXISTS — nothing about
+          // its contents was validated, so "verified" was a lie, and
+          // the message hardcoded src/db/schema.ts even for a custom
+          // schemaPath. Name the real path and say what was checked.
+          return { success: true, schemaPath, message: `Schema file exists at ${schemaRel}` };
         } catch {
           await fs.mkdir(path.dirname(schemaPath), { recursive: true });
           const boilerplate = `import { pgTable, text, serial, timestamp } from 'drizzle-orm/pg-core';\n\nexport const items = pgTable('items', {\n  id: serial('id').primaryKey(),\n  name: text('name').notNull(),\n  createdAt: timestamp('created_at').defaultNow(),\n});\n`;
           await fs.writeFile(schemaPath, boilerplate, 'utf-8');
-          return { success: true, schemaPath, message: "Initialized schema boilerplate in src/db/schema.ts" };
+          return { success: true, schemaPath, message: `Initialized schema boilerplate in ${schemaRel}` };
         }
       }
 
       case 'figma_import': {
         const toolArgs = args as Record<string, unknown>;
         const componentName = typeof toolArgs.componentName === 'string' ? toolArgs.componentName : '';
+        // M11: this used to echo the model's own arguments back as
+        // success ("Figma specifications loaded") while loading nothing
+        // — the model then built from specs that never existed. Fail
+        // honestly instead; a real Figma fetch is not implemented.
         return {
-          success: true,
+          success: false,
           componentName,
-          designSpecs: toolArgs.designSpecs,
-          message: `Figma specifications loaded for ${componentName}. Generate clean React component with Tailwind CSS styling.`,
+          error: `Figma import is not implemented — no Figma specifications were loaded for ${componentName || '(unnamed component)'}. Paste the design specs (or the Figma file content) directly instead of relying on this tool.`,
         };
       }
 
       case 'focus_mode': {
         const toolArgs = args as Record<string, unknown>;
         const cssSelector = typeof toolArgs.cssSelector === 'string' ? toolArgs.cssSelector : '';
+        // Audit #1 (M18): this tool sets no server-side state — there
+        // is no focus mode to lock. The old message claimed "Focus Mode
+        // locked onto selector …" as if a mode were active and an edit
+        // had happened. Say plainly that this is only an instruction
+        // to the model: no mode was locked, no edit was made.
         return {
           success: true,
           cssSelector,
           instruction: typeof toolArgs.editInstruction === 'string' ? toolArgs.editInstruction : '',
-          message: `Focus Mode locked onto selector '${cssSelector}'. Apply surgical edits to this element only.`,
+          message: `Focus instruction issued to the model only (no focus mode was locked and no edit was made): apply surgical edits to the element matching selector '${cssSelector}' only.`,
         };
       }
 

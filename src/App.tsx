@@ -1697,6 +1697,7 @@ export default function App() {
         <FirebaseModal
           isOpen={showFirebaseModal}
           onClose={() => { setShowFirebaseModal(false); }}
+          sessionId={currentSessionId}
         />
 
         <SettingsModal
@@ -2758,6 +2759,7 @@ export default function App() {
       <FirebaseModal
         isOpen={showFirebaseModal}
         onClose={() => { setShowFirebaseModal(false); }}
+        sessionId={currentSessionId}
       />
 
       <SettingsModal

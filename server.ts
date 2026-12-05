@@ -245,8 +245,13 @@ export function isExplorerScopedRequest(body: unknown): boolean {
  * - every other data/ path: nobody's through these tools (jobs, usage,
  *   session-owners, tokens, Firebase config — the scoped accessors own them).
  * - projects/<session>/...: only that session's owner.
- * - everything else (repo source, docs): readable by any pairing, as
- *   before — the agent needs its own code, and no pairing data lives there.
+ * - everything else (repo source, docs): the OWNER only (legacy or a
+ *   recorded owner pairing). A non-owner pairing may read only its own
+ *   projects/<session>/ files through these tools — the old fallback
+ *   (`return true`) let any paired browser read the site's own source
+ *   (similar-bugs H5/H6/M1/M2: file-read, glob, grep, analyze-project,
+ *   debug-analyze). The agent's own model tools do not go through this
+ *   function for repo source.
  * Exported for tests. */
 export function isToolPathReadableByOwner(relativePath: string, ownerKey: string): boolean {
   const rel = (relativePath || '').replace(/\\/g, '/');
@@ -271,7 +276,9 @@ export function isToolPathReadableByOwner(relativePath: string, ownerKey: string
   if (projectMatch) {
     return ownerMatches(getSessionOwner(projectMatch[1]) ?? 'legacy', ownerKey);
   }
-  return true;
+  // Similar-bugs H5: repo source / docs / anything else is owner-only.
+  // A non-owner pairing reads only its own projects/<session>/ files.
+  return isOwnerKey(ownerKey);
 }
 
 /** R3 S01 C-1/M-6 (2026-12-02): owner-only gates use isOwnerRequest
@@ -332,6 +339,16 @@ export function repoSourceWriteDenied(relativePath: string, req: Request): boole
   const rel = (relativePath || '').replace(/\\/g, '/');
   if (rel === 'data' || rel.startsWith('data/')) return false;
   return !rel.startsWith('projects/');
+}
+
+/** Similar-bugs M4: the session project dir for a Firebase rules/status
+ * call. The session id is sanitized to a single path segment, so the
+ * result always stays inside projects/ — the repo-root
+ * firestore.rules / src/lib/firebase.ts are never the target. Callers
+ * still check ensureSessionAccess on the raw id first. Exported for tests. */
+export function sessionProjectDir(sessionId: string): string {
+  const safeId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  return path.resolve(process.cwd(), 'projects', safeId);
 }
 
 function bodyRecord(req: Request): Record<string, unknown> {
@@ -2443,18 +2460,47 @@ async function startServer() {
 
   // --- Tool Endpoints ---
 
-  // Project Download (ZIP) — the whole workspace source. S18-H5: it
-  // includes every pairing's projects/, so only the legacy owner may
-  // download it. (Per-project downloads are /api/projects/:id/download.)
-  // R3 MEMORY M1: streamed with StreamingZipWriter instead of AdmZip's
-  // toBuffer() — the old code held every file's Buffer plus the final
-  // archive copy (~2× the workspace, no per-file cap at all). The
-  // stream holds one file at a time (≤ 5 MB); oversized files are
-  // listed in _skipped-large-files.txt instead of being read.
+  // Project Download (ZIP) — one session project only, never the repo
+  // root. Similar-bugs M5: this used to zip the whole workspace source
+  // (process.cwd()) whenever the caller had no active project, so a
+  // "download project" click with no project handed out the site's own
+  // code. Now a sessionId query (?sessionId=<id>) is required: without
+  // one there is no project to download (404), and with one only that
+  // session's project dir is zipped (ownership-checked, like
+  // /api/projects/:id/download below). The repo root is never zipped
+  // from this route. R3 MEMORY M1: streamed with StreamingZipWriter
+  // instead of AdmZip's toBuffer() — the old code held every file's
+  // Buffer plus the final archive copy (~2× the workspace, no per-file
+  // cap at all). The stream holds one file at a time (≤ 5 MB);
+  // oversized files are listed in _skipped-large-files.txt instead of
+  // being read.
   app.get('/api/project/download', toAsyncHandler(async (req, res) => {
     try {
       if (!isOwnerRequest(req)) {
         return res.status(403).json({ error: 'This download belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
+      }
+      // Similar-bugs M5: no session project, no download — never fall
+      // back to zipping the repo root.
+      const downloadSessionId = queryStr(req.query.sessionId);
+      if (!downloadSessionId) {
+        return res.status(404).json({ error: 'No project to download — build a project first, then download it from that project.' });
+      }
+      if (!ownerMatches(getSessionOwner(downloadSessionId) ?? 'legacy', ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ error: 'This project belongs to another browser.' });
+      }
+      const downloadProjectsDir = path.resolve(process.cwd(), 'projects');
+      const downloadSafeId = downloadSessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const projectDir = path.resolve(downloadProjectsDir, downloadSafeId);
+      if (!isPathInside(downloadProjectsDir, projectDir)) {
+        return res.status(400).json({ error: 'Invalid project id.' });
+      }
+      try {
+        const downloadStat = await fs.stat(projectDir);
+        if (!downloadStat.isDirectory()) {
+          return res.status(404).json({ error: 'No project to download — build a project first, then download it from that project.' });
+        }
+      } catch {
+        return res.status(404).json({ error: 'No project to download — build a project first, then download it from that project.' });
       }
       const ignoreList = ['node_modules', 'dist', '.git', '.next', 'nexus-project.zip'];
       // CRITICAL bug fix: the ZIP used to include the secret stores
@@ -2496,8 +2542,8 @@ async function startServer() {
       };
 
       res.set('Content-Type', 'application/zip');
-      res.set('Content-Disposition', 'attachment; filename=nexus-project.zip');
-      await addFilesToZip(process.cwd(), "", true);
+      res.set('Content-Disposition', `attachment; filename=project-${downloadSafeId}.zip`);
+      await addFilesToZip(projectDir, "", true);
       if (skipped.length > 0) {
         await zip.addBuffer(
           '_skipped-large-files.txt',
@@ -2526,9 +2572,10 @@ async function startServer() {
   }));
 
   // S2 (AI Studio parity): Per-project Download (ZIP) — GET /api/projects/:id/download
-  // Zips ONLY projects/<id>/ — the endpoint above zips the whole repo, which
-  // is the wrong scope for handing a single built site to someone (or to the
-  // Nexus app's site-build client). R3 MEMORY M1: streamed with
+  // Zips ONLY projects/<id>/ — the sibling /api/project/download route
+  // above zips one named session project too (never the repo root since
+  // similar-bugs M5); this one takes the id in the path instead of a
+  // query. R3 MEMORY M1: streamed with
   // StreamingZipWriter (one file ≤ 5 MB at a time) instead of AdmZip's
   // toBuffer(), with the same per-file cap the whole-repo endpoint has. Exclusion logic mirrors the whole-repo
   // endpoint exactly: node_modules/dist/.git/.next skipped, secret files
@@ -3256,10 +3303,34 @@ async function startServer() {
   // pairings' session projects. The list is now filtered through the
   // same ownership rule as file-read (foreign session projects + secret
   // files never appear), and only the caller's readable files are read.
+  // Similar-bugs H6: when the caller passes a sessionId, the walk is
+  // scoped to that session's project dir (which must belong to the
+  // caller); without one, the ownership filter above still confines a
+  // non-owner pairing to its own projects/<session>/ files.
   app.post('/api/tools/analyze-project', toAsyncHandler(async (req, res) => {
     try {
-      const analysisType = bodyRecord(req).type;
+      const analysisBody = bodyRecord(req);
+      const analysisType = analysisBody.type;
       const owner = ownerKeyForPairing(resolvePairingId(req));
+      const requestedSessionId = strVal(analysisBody.sessionId);
+      let analyzeRoot = process.cwd();
+      if (requestedSessionId) {
+        if (!ensureSessionAccess(requestedSessionId, owner)) {
+          return res.status(403).json({ error: 'This project belongs to another browser.' });
+        }
+        const safeSessionId = requestedSessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+        const projectsRoot = path.resolve(process.cwd(), 'projects');
+        analyzeRoot = path.resolve(projectsRoot, safeSessionId);
+        if (!isPathInside(projectsRoot, analyzeRoot)) {
+          return res.status(400).json({ error: 'Invalid project id.' });
+        }
+        try {
+          const stat = await fs.stat(analyzeRoot);
+          if (!stat.isDirectory()) return res.json({ files: [], analysisType });
+        } catch {
+          return res.json({ files: [], analysisType });
+        }
+      }
       const getFilesRecursively = async (dir: string): Promise<string[]> => {
         const entries = await fs.readdir(dir, { withFileTypes: true });
         const files = await Promise.all(entries.map(async (entry) => {
@@ -3269,7 +3340,7 @@ async function startServer() {
         }));
         return files.flat();
       };
-      const allFiles = await getFilesRecursively(process.cwd());
+      const allFiles = await getFilesRecursively(analyzeRoot);
       const relevantFiles = allFiles
         .map((f) => path.relative(process.cwd(), f))
         .filter((rel) => (rel.endsWith('.html') || rel.endsWith('.tsx') || rel.endsWith('.ts') || rel.endsWith('.css'))
@@ -3465,15 +3536,28 @@ async function startServer() {
 
   // Firebase Status (legacy shape, now sourced from the encrypted store —
   // projectId/authDomain only, never the API key)
-  app.get('/api/firebase/status', toAsyncHandler(async (_req, res) => {
+  // Similar-bugs M4: hasRules/hasSdk describe the CALLER'S session
+  // project (projects/<session>/firestore.rules and
+  // src/lib/firebase.ts there — the files addFirebaseToProject writes
+  // and deployFirebaseHosting deploys), never the repo root. Pass
+  // ?sessionId=<id>; without one there is no project to report on, so
+  // both are false instead of reporting on the site's own wiring.
+  app.get('/api/firebase/status', toAsyncHandler(async (req, res) => {
     try {
       const status = await getFirebaseStatus();
-      const rulesPath = path.resolve(process.cwd(), 'firestore.rules');
-      const libPath = path.resolve(process.cwd(), 'src/lib/firebase.ts');
+      const statusSessionId = queryStr(req.query.sessionId);
       let hasRules = false;
       let hasSdk = false;
-      try { await fs.access(rulesPath); hasRules = true; } catch { /* absent */ }
-      try { await fs.access(libPath); hasSdk = true; } catch { /* absent */ }
+      if (statusSessionId) {
+        if (!ensureSessionAccess(statusSessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+          return res.status(403).json({ error: 'This project belongs to another browser.' });
+        }
+        const projectDir = sessionProjectDir(statusSessionId);
+        const rulesPath = path.join(projectDir, 'firestore.rules');
+        const libPath = path.join(projectDir, 'src', 'lib', 'firebase.ts');
+        try { await fs.access(rulesPath); hasRules = true; } catch { /* absent */ }
+        try { await fs.access(libPath); hasSdk = true; } catch { /* absent */ }
+      }
       res.json({
         configured: status.connected,
         config: status.connected ? { projectId: status.projectId, authDomain: status.authDomain, storageBucket: status.storageBucket } : null,
@@ -3619,10 +3703,33 @@ async function startServer() {
   }));
 
 
-  // Get firestore.rules
-  app.get('/api/firebase/rules', toAsyncHandler(async (_req, res) => {
+  // Get firestore.rules — Similar-bugs M4: reads the CALLER'S session
+  // project rules (projects/<session>/firestore.rules, via
+  // ?sessionId=<id>), never the repo-root file. Without a sessionId
+  // there is no project file to read, so the default template is
+  // returned (as before when the file was absent).
+  app.get('/api/firebase/rules', toAsyncHandler(async (req, res) => {
     try {
-      const rulesPath = path.resolve(process.cwd(), 'firestore.rules');
+      const rulesSessionId = queryStr(req.query.sessionId);
+      if (!rulesSessionId) {
+        return res.json({
+          rules: `rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /users/{userId} {
+      allow read, write: if request.auth != null && request.auth.uid == userId;
+    }
+    match /{document=**} {
+      allow read, write: if request.auth != null;
+    }
+  }
+}`
+        });
+      }
+      if (!ensureSessionAccess(rulesSessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ error: 'This project belongs to another browser.' });
+      }
+      const rulesPath = path.join(sessionProjectDir(rulesSessionId), 'firestore.rules');
       const content = await fs.readFile(rulesPath, 'utf-8');
       res.json({ rules: content });
     } catch {
@@ -3643,14 +3750,25 @@ service cloud.firestore {
   }));
 
   // Save / Deploy firestore.rules — R2 S01 H-3: legacy-only (see
-  // /api/firebase/connect). Reading the rules stays open (GET above):
-  // it is a repo file with no key material, like the other repo sources.
+  // /api/firebase/connect). Reading the rules stays open to any pairing
+  // for its OWN project (GET above, session-scoped).
+  // Similar-bugs M4: writes the CALLER'S session project rules
+  // (projects/<session>/firestore.rules — the file the deploy reads),
+  // never the repo-root file. sessionId is required.
   app.post('/api/firebase/rules', toAsyncHandler(async (req, res) => {
     try {
       if (!isOwnerRequest(req)) return res.status(403).json({ error: 'Firebase configuration belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
-      const rules = bodyRecord(req).rules;
+      const rulesBody = bodyRecord(req);
+      const rules = rulesBody.rules;
       if (typeof rules !== 'string' || !rules) return res.status(400).json({ error: 'Rules content is required' });
-      const rulesPath = path.resolve(process.cwd(), 'firestore.rules');
+      const rulesSessionId = strVal(rulesBody.sessionId);
+      if (!rulesSessionId) return res.status(400).json({ error: 'sessionId is required — Firebase rules belong to a project.' });
+      if (!ensureSessionAccess(rulesSessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        return res.status(403).json({ error: 'This project belongs to another browser.' });
+      }
+      const projectDir = sessionProjectDir(rulesSessionId);
+      const rulesPath = path.join(projectDir, 'firestore.rules');
+      await fs.mkdir(projectDir, { recursive: true });
       await fs.writeFile(rulesPath, rules, 'utf-8');
       res.json({ success: true, message: 'firestore.rules updated and validated!' });
     } catch (err: unknown) {
@@ -4221,13 +4339,13 @@ service cloud.firestore {
       const dirPath = strVal(body.dirPath, '.') || '.';
       // A20-H2: canonicalize before ANY check (see file-read) — a
       // symlinked dir must be judged as its target (data/ is refused).
-      const targetDir = canonicalizePath(path.resolve(process.cwd(), dirPath));
+      let targetDir = canonicalizePath(path.resolve(process.cwd(), dirPath));
       if (!isPathInside(process.cwd(), targetDir)) return res.status(403).json({ error: 'Access denied' });
       // S18 wave: the data/ directory holds every key/token store plus
       // chats and memory — its listing would enumerate per-pairing token
       // files and other pairings' session ids. Never list it (the model
       // has list_chats / list_projects / read_memory for those).
-      const relDir = path.relative(process.cwd(), targetDir);
+      let relDir = path.relative(process.cwd(), targetDir);
       if (relDir === 'data' || relDir.startsWith('data/')) {
         return res.status(403).json({ error: 'Access denied' });
       }
@@ -4235,7 +4353,35 @@ service cloud.firestore {
       // /api/files/list — listing a foreign session dir is refused, and
       // listing projects/ itself only names the caller's own sessions.
       const listOwner = ownerKeyForPairing(resolvePairingId(req));
-      const relSlash = relDir.replace(/\\/g, '/');
+      let relSlash = relDir.replace(/\\/g, '/');
+      // Similar-bugs M1: the workspace root (dirPath '.') is owner-only
+      // — it used to enumerate the site's whole source tree to any
+      // pairing (the reconnaissance step for H5/H6). A non-owner caller
+      // that passes its sessionId gets that session's project dir
+      // instead; without one the root listing is refused. Any other
+      // repo-source dir (src/, server/, docs/, ...) is owner-only too.
+      if (relDir === '') {
+        if (isOwnerKey(listOwner)) {
+          // Owner: root listing as before.
+        } else {
+          const listSessionId = strVal(body.sessionId);
+          if (!listSessionId || !ensureSessionAccess(listSessionId, listOwner)) {
+            return res.status(403).json({ error: 'Access denied — listing the workspace root belongs to the owner; pass sessionId to list your project.' });
+          }
+          const safeListSessionId = listSessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+          targetDir = path.resolve(process.cwd(), 'projects', safeListSessionId);
+          relDir = `projects/${safeListSessionId}`;
+          relSlash = relDir;
+          try {
+            const listStat = await fs.stat(targetDir);
+            if (!listStat.isDirectory()) return res.json({ items: [] });
+          } catch {
+            return res.json({ items: [] });
+          }
+        }
+      } else if (relSlash !== 'projects' && !relSlash.startsWith('projects/') && !isOwnerKey(listOwner)) {
+        return res.status(403).json({ error: 'Access denied — only the owner browser may list files outside projects/' });
+      }
       // Artifacts-explorer scope (2026-12-05): explorer listings are
       // confined to projects/ — the workspace root ('.' / '') and every
       // site directory are refused, so "সব ফাইল" can never list the
@@ -4726,6 +4872,10 @@ service cloud.firestore {
       // or any key material — data/ is hidden entirely, secret files
       // are never named, and projects/ shows only the caller's own
       // session directories (unclaimed dirs belong to the owner).
+      // Similar-bugs M1: the workspace-root tree itself is owner-only.
+      // A non-owner caller that passes ?sessionId=<id> gets that one
+      // session's project tree instead; without one the listing is
+      // refused rather than enumerating the site's source tree.
       const owner = ownerKeyForPairing(resolvePairingId(req));
       const getFiles = async (dir: string): Promise<FileTreeNode[]> => {
         const entries = await fs.readdir(dir, { withFileTypes: true });
@@ -4749,6 +4899,27 @@ service cloud.firestore {
         }));
         return files.filter((f): f is FileTreeNode => f !== null);
       };
+      if (!isOwnerKey(owner)) {
+        const treeSessionId = queryStr(req.query.sessionId);
+        if (!treeSessionId) {
+          return res.status(403).json({ error: 'Access denied — the workspace file listing belongs to the owner; pass ?sessionId=... to list your project.' });
+        }
+        if (!ensureSessionAccess(treeSessionId, owner)) {
+          return res.status(403).json({ error: 'This project belongs to another browser.' });
+        }
+        const safeTreeSessionId = treeSessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+        const treeProjectDir = path.resolve(process.cwd(), 'projects', safeTreeSessionId);
+        try {
+          const treeStat = await fs.stat(treeProjectDir);
+          if (!treeStat.isDirectory()) {
+            return res.status(404).json({ error: 'Project not found.' });
+          }
+        } catch {
+          return res.status(404).json({ error: 'Project not found.' });
+        }
+        const children = await getFiles(treeProjectDir);
+        return res.json([{ name: safeTreeSessionId, path: `projects/${safeTreeSessionId}`, type: 'directory', children }]);
+      }
       const fileTree = await getFiles(process.cwd());
       res.json(fileTree);
     } catch (error: unknown) {
@@ -4819,7 +4990,16 @@ service cloud.firestore {
       const targetFile = typeof body.targetFile === 'string' ? body.targetFile : undefined;
       const filePath = typeof body.filePath === 'string' ? body.filePath : undefined;
       const target = targetFile || filePath;
+      const sessionId = typeof body.sessionId === 'string' ? body.sessionId : undefined;
       const owner = ownerKeyForPairing(resolvePairingId(req));
+      // Audit #6 (H3 incomplete): the route never threaded a sessionId,
+      // so the owner debugging via ToolsModal got the repo-root tsc
+      // verdict. Accept sessionId, refuse a foreign session, and pass
+      // it through so runDebugErrorAnalysis type-checks (and previews)
+      // inside the caller's session project.
+      if (sessionId && !ensureSessionAccess(sessionId, owner)) {
+        return res.status(403).json({ error: 'Access denied — this project belongs to another browser.' });
+      }
       if (target) {
         const abs = path.resolve(process.cwd(), target);
         const rel = path.relative(process.cwd(), abs);
@@ -4827,7 +5007,7 @@ service cloud.firestore {
           return res.status(403).json({ error: 'Access denied — this file belongs to another browser.' });
         }
       }
-      const result = await runDebugErrorAnalysis(errorMessage || errorLog, target, owner);
+      const result = await runDebugErrorAnalysis(errorMessage || errorLog, target, owner, { sessionId });
       res.json(result);
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });

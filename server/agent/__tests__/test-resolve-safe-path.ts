@@ -123,11 +123,12 @@ await check('view_file relative traversal outside cwd is refused', async () => {
   assert.ok(errText(r).includes('Access denied'), `expected Access denied, got ${asString(r)}`);
 });
 
-await check('M95 paired: view_file absolute in-cwd path reads with a non-legacy pairingId', async () => {
+await check('M95 paired: view_file absolute in-cwd REPO-SOURCE path is refused with a non-legacy pairingId (owner-only since the similar-bugs fix)', async () => {
   const abs = path.join(tmp, 'src', 'index.html');
   const r = await callToolPaired('view_file', { AbsolutePath: abs });
-  assert.equal(errText(r), '', `expected no error, got ${asString(r)}`);
-  assert.ok(asString(r).includes('tea shop marker'), `expected file content, got ${asString(r)}`);
+  const e = errText(r);
+  assert.ok(e.includes('Access denied'), `expected Access denied, got ${asString(r)}`);
+  assert.ok(!asString(r).includes('tea shop marker'), 'repo-source content must never leak to a non-owner');
 });
 
 await check('M95 paired: view_file absolute OUTSIDE cwd is refused with a non-legacy pairingId (no leak)', async () => {

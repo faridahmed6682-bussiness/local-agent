@@ -383,7 +383,7 @@ await check('M-1 model git_diff hides another pairing content', async () => {
   const ra = await toolA('git_diff', {});
   assert.ok(asStr(ra).includes(MARKER_A), `A should see its own diff: ${JSON.stringify(ra)}`);
 });
-await check('M-1 filterGitStatusForOwner drops foreign + rename lines, keeps own + repo source', () => {
+await check('M-1 filterGitStatusForOwner drops foreign + repo-source + rename lines, keeps own', () => {
   const input = [
     ' M projects/session_a/notes.txt',
     ' M projects/session_b/index.html',
@@ -395,7 +395,9 @@ await check('M-1 filterGitStatusForOwner drops foreign + rename lines, keeps own
   const out = filterGitStatusForOwner(input, PAIRING_B);
   assert.ok(!out.includes('session_a'), `foreign lines leaked: ${out}`);
   assert.ok(out.includes('projects/session_b/index.html'), `own line dropped: ${out}`);
-  assert.ok(out.includes('src/allowed.txt'), `repo-source line dropped: ${out}`);
+  // Similar-bugs M3: repo-source lines are owner-only — a non-owner
+  // pairing sees only its own projects/<session>/ sections.
+  assert.ok(!out.includes('src/allowed.txt'), `repo-source line leaked: ${out}`);
   assert.ok(out.includes('projects/session_b/new2.txt'), `own rename dropped: ${out}`);
   assert.equal(filterGitStatusForOwner(input, 'legacy'), input, 'legacy owner must see the full status');
   // Regression: the caller used to trim() the whole output before filtering,
@@ -403,7 +405,7 @@ await check('M-1 filterGitStatusForOwner drops foreign + rename lines, keeps own
   // must still be dropped (fallback mention scan).
   assert.ok(!filterGitStatusForOwner(input.trimStart(), PAIRING_B).includes('session_a'), `trimmed foreign first line leaked: ${filterGitStatusForOwner(input.trimStart(), PAIRING_B)}`);
 });
-await check('M-1 filterGitDiffForOwner drops foreign sections, keeps own + repo source, drops unparseable headers', () => {
+await check('M-1 filterGitDiffForOwner drops foreign + repo-source sections, keeps own, drops unparseable headers', () => {
   const input = [
     'diff --git a/projects/session_a/notes.txt b/projects/session_a/notes.txt',
     '--- a/projects/session_a/notes.txt',
@@ -421,7 +423,9 @@ await check('M-1 filterGitDiffForOwner drops foreign sections, keeps own + repo 
   const out = filterGitDiffForOwner(input, PAIRING_B);
   assert.ok(!out.includes(MARKER_A), `foreign diff leaked: ${out}`);
   assert.ok(!out.includes('mystery line'), `unparseable section leaked: ${out}`);
-  assert.ok(out.includes('shared line'), `repo-source diff dropped: ${out}`);
+  // Similar-bugs M3: repo-source sections are owner-only — a non-owner
+  // pairing sees only its own projects/<session>/ sections.
+  assert.ok(!out.includes('shared line'), `repo-source diff leaked: ${out}`);
   assert.ok(out.includes(MARKER_B), `own diff dropped: ${out}`);
   assert.equal(filterGitDiffForOwner(input, 'legacy'), input, 'legacy owner must see the full diff');
 });

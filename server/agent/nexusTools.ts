@@ -13,6 +13,7 @@ import { fetchAllowlisted } from './ssrfFetch.ts';
 import fs from 'fs/promises';
 import { readFileSync, type Dirent } from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import { Octokit } from 'octokit';
 import AdmZip from 'adm-zip';
 import { pushFilesToGitHub, resolveGitHubToken, sanitizeRepoPath } from './githubPush.ts';
@@ -284,13 +285,19 @@ const SKIP_RAG_DIRS = new Set(['node_modules', 'dist', '.git', 'data']);
  * — a file under projects/<session>/ is readable only by that session's
  * owner (unclaimed = legacy, same rule as the HTTP file-read route and
  * geminiService's isModelPathReadableByOwner). Repo files outside
- * projects/ stay readable (shared working area); data/ is already
- * skipped by the callers. */
+ * projects/ are owner-only (legacy + recorded owner pairings) — the
+ * same fallback as server.ts isToolPathReadableByOwner (similar-bugs
+ * H5): file_grep walks the whole workspace with no path argument, so
+ * the old `return true` fallback let any paired browser's model turn
+ * grep the site's own source (live-proven 2026-12-05). data/ is
+ * already skipped by the callers. */
 function isNexusPathReadableByOwner(rel: string, ownerKey: string): boolean {
   const r = (rel || '').replace(/\\/g, '/');
   const m = r.match(/^projects\/([^/]+)(?:\/|$)/);
   if (m) return (getSessionOwner(m[1]) ?? 'legacy') === ownerKey;
-  return true;
+  // Similar-bugs H5 mirror: repo source is owner-only. A non-owner
+  // pairing reads only its own projects/<session>/ files.
+  return isOwnerKey(ownerKey);
 }
 
 /** R2 MEMORY F11: every local_rag / vector_store search re-walked
@@ -1693,7 +1700,7 @@ async function execGenerateImage(args: ToolArgs): Promise<ToolResult> {
     if (!res.ok) throw new Error(`Pollinations HTTP ${String(res.status)}`);
     const buf = Buffer.from(await res.arrayBuffer());
     if (buf.length < 1024) return { error: 'Pollinations returned an empty image. Try a different prompt.' };
-    const fileName = `image-${String(Date.now())}.png`;
+    const fileName = `image-${crypto.randomUUID()}.png`;
     const dir = path.resolve(process.cwd(), 'public/generated');
     await fs.mkdir(dir, { recursive: true });
     await fs.writeFile(path.join(dir, fileName), buf);
@@ -1725,7 +1732,14 @@ async function execFileGrep(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Tool
       if (hits.length >= 20) return;
       if (e.isDirectory()) {
         const dirRel = rel ? `${rel}/${e.name}` : e.name;
-        if (!skipDirs.has(e.name) && isNexusPathReadableByOwner(dirRel, grepOwner)) await walk(path.join(dir, e.name), dirRel);
+        // 'projects' is a container, not content: descend through it so
+        // a non-owner turn can still reach its OWN session files below
+        // it — the helper itself stays strict (like server.ts
+        // isToolPathReadableByOwner, which the HTTP call sites also
+        // special-case for 'projects'), and every session dir and file
+        // below it still goes through isNexusPathReadableByOwner.
+        const traversable = dirRel === 'projects' || isNexusPathReadableByOwner(dirRel, grepOwner);
+        if (!skipDirs.has(e.name) && traversable) await walk(path.join(dir, e.name), dirRel);
       } else if (e.isFile()) {
         // H2: never grep secret files — a match would leak key material
         // into the model's context (mirrors geminiService grep_search).

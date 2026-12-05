@@ -196,10 +196,10 @@ await check('C-1 nobody reads jobs/usage/session-owners through file tools', () 
     assert.strictEqual(isToolPathReadableByOwner(p, 'legacy'), false, p);
   }
 });
-await check('C-1 B cannot read A project; A can; repo source stays shared', () => {
+await check('C-1 B cannot read A project; A can; repo source is owner-only (similar-bugs fix)', () => {
   assert.strictEqual(isToolPathReadableByOwner('projects/session_a/index.html', PAIRING_B), false);
   assert.strictEqual(isToolPathReadableByOwner('projects/session_a/index.html', PAIRING_A), true);
-  assert.strictEqual(isToolPathReadableByOwner('src/App.tsx', PAIRING_B), true);
+  assert.strictEqual(isToolPathReadableByOwner('src/App.tsx', PAIRING_B), false);
 });
 
 // ---------------------------------------------------------------------------

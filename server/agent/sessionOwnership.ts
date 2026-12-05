@@ -467,15 +467,18 @@ export function filterOwnedSessionIds(
   return out;
 }
 
-/** R3 S01 M-1 (2026-12-02): true when the workspace-relative `rel` path
- * lives under a session project the `ownerKey` may see. Repo-source paths
- * (src/, server/, …) are shared working area and always visible; a
- * projects/<session>/ path is visible only to that session's owner. The
+/** R3 S01 M-1 (2026-12-02), tightened by similar-bugs M3: true when the
+ * workspace-relative `rel` path lives under a session project the
+ * `ownerKey` may see. Repo-source paths (src/, server/, …) are
+ * OWNER-ONLY (legacy or a recorded owner pairing) — the old rule
+ * returned true for every non-projects/ path, so a non-owner pairing
+ * received the full diff/status of the site's own in-progress edits. A
+ * non-owner pairing sees only its own projects/<session>/ paths. The
  * legacy owner sees everything. */
 export function isGitPathVisibleToOwner(rel: string, ownerKey: string): boolean {
-  if (ownerKey === LEGACY_OWNER) return true;
+  if (isOwnerKey(ownerKey)) return true;
   const m = (rel || '').replace(/\\/g, '/').match(/^projects\/([^/]+)(?:\/|$)/);
-  if (!m) return true;
+  if (!m) return false;
   return (getSessionOwner(m[1]) ?? LEGACY_OWNER) === ownerKey;
 }
 
@@ -483,10 +486,11 @@ export function isGitPathVisibleToOwner(rel: string, ownerKey: string): boolean 
  * `git status` is repo-wide, so an unfiltered call enumerates every other
  * pairing's session ids (from `?? projects/<session>/…` lines) and their
  * changed files. Lines under a foreign session project are dropped;
- * repo-source lines and the caller's own session lines are kept. The
- * legacy owner sees the full output. */
+ * repo-source lines are owner-only (similar-bugs M3) and the caller's own
+ * session lines are kept. The owner (legacy or an owner pairing) sees
+ * the full output. */
 export function filterGitStatusForOwner(status: string, ownerKey: string): string {
-  if (ownerKey === LEGACY_OWNER) return status;
+  if (isOwnerKey(ownerKey)) return status;
   const kept: string[] = [];
   for (const line of (status || '').split('\n')) {
     if (!line.trim()) continue;
@@ -511,10 +515,11 @@ export function filterGitStatusForOwner(status: string, ownerKey: string): strin
  * changed repo-wide, including another pairing's committed project files.
  * The output is split into per-file sections on `diff --git` / `diff
  * --cc` headers and sections for foreign session projects are dropped;
- * sections whose header cannot be parsed are dropped too (fail closed).
- * The legacy owner sees the full output. */
+ * repo-source sections are owner-only (similar-bugs M3). Sections whose
+ * header cannot be parsed are dropped too (fail closed). The owner
+ * (legacy or an owner pairing) sees the full output. */
 export function filterGitDiffForOwner(diff: string, ownerKey: string): string {
-  if (ownerKey === LEGACY_OWNER) return diff;
+  if (isOwnerKey(ownerKey)) return diff;
   const text = diff || '';
   const headerRe = /^diff --(?:git|cc) /;
   const lines = text.split('\n');

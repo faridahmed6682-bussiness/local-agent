@@ -1887,11 +1887,100 @@ function formatStepInputSummary(toolName: string, args: Record<string, unknown>,
   return scrubKeyMaterial(safeParts.join(' · ')).slice(0, 800);
 }
 
-function formatStepResultOutput(toolName: string, toolResult: Record<string, unknown>, hasError: boolean): string | undefined {
+/** H1: failure brief for a `verify_live_preview` result. The executor
+ * signals failure only via `ok: false` (no `error`/`message` field),
+ * so the step output must be built from the check's own finding
+ * lists — otherwise the step shows "Verified live preview ✓" with
+ * no output at all. Exported for tests. */
+export function verifyPreviewFailureBrief(toolResult: Record<string, unknown>): string {
+  const parts: string[] = ['Preview verification FAILED'];
+  const errText = strField(toolResult, 'error');
+  if (errText) parts.push(`fetch error: ${errText}`);
+  if (toolResult.isBuiltInReadyPage === true) parts.push('the preview served the built-in "Live Canvas Ready" placeholder — no real build exists at this URL yet');
+  if (toolResult.hasVisibleText === false) parts.push('the page has no visible text (empty body or a JS-rendered shell)');
+  if (toolResult.hasDocStructure === false) parts.push('missing HTML document structure (no <!doctype>/<html>/<body>)');
+  const broken = Array.isArray(toolResult.brokenAssets) ? toolResult.brokenAssets : [];
+  for (const b of broken.slice(0, 5)) {
+    if (isRecord(b)) parts.push(`broken asset: ${strField(b, 'url') || ''} (HTTP ${String(numField(b, 'status') ?? '?')})`);
+  }
+  if (broken.length > 5) parts.push(`+${String(broken.length - 5)} more broken assets`);
+  const markers = Array.isArray(toolResult.placeholderMarkers)
+    ? toolResult.placeholderMarkers.filter((m): m is string => typeof m === 'string')
+    : [];
+  if (markers.length > 0) parts.push(`placeholder / fake content: ${markers.slice(0, 5).join(', ')}`);
+  const jsErrs = Array.isArray(toolResult.jsSyntaxErrors) ? toolResult.jsSyntaxErrors : [];
+  for (const j of jsErrs.slice(0, 3)) {
+    if (isRecord(j)) parts.push(`local JS syntax error: ${strField(j, 'url') || ''} — ${strField(j, 'error') || 'unknown'}`);
+  }
+  const synErrs = Array.isArray(toolResult.syntaxErrors) ? toolResult.syntaxErrors : [];
+  for (const e of synErrs.slice(0, 3)) {
+    if (isRecord(e)) parts.push(`inline script #${String(numField(e, 'scriptIndex') ?? '?')} JS syntax error: ${strField(e, 'error') || 'unknown'}`);
+  }
+  const seoIssues = Array.isArray(toolResult.seoIssues)
+    ? toolResult.seoIssues.filter((m): m is string => typeof m === 'string')
+    : [];
+  for (const s of seoIssues.slice(0, 3)) parts.push(`SEO: ${s}`);
+  const a11yIssues = Array.isArray(toolResult.a11yIssues)
+    ? toolResult.a11yIssues.filter((m): m is string => typeof m === 'string')
+    : [];
+  for (const a of a11yIssues.slice(0, 3)) parts.push(`Accessibility: ${a}`);
+  const perfIssues = Array.isArray(toolResult.perfIssues)
+    ? toolResult.perfIssues.filter((m): m is string => typeof m === 'string')
+    : [];
+  for (const p of perfIssues.slice(0, 3)) parts.push(`Performance: ${p}`);
+  const pages = Array.isArray(toolResult.pages) ? toolResult.pages : [];
+  const failedPages = pages.filter((p): p is Record<string, unknown> => isRecord(p) && p.ok === false);
+  for (const p of failedPages.slice(0, 5)) parts.push(`page failed: ${strField(p, 'url') || ''}`);
+  if (parts.length === 1) parts.push('failed for an unknown reason');
+  return parts.join('; ');
+}
+
+/** L13: brief for a `detect_secrets` result that found secrets. Lists
+ * file:line only — the `preview` snippets may contain the secret
+ * values themselves, so they must never reach the UI. Exported for
+ * tests. */
+export function detectSecretsBrief(toolResult: Record<string, unknown>): string {
+  const count = numField(toolResult, 'detectedCount') ?? (Array.isArray(toolResult.detected) ? toolResult.detected.length : 0);
+  const lines = [`Found ${String(count)} hardcoded secret(s) in source files:`];
+  if (Array.isArray(toolResult.detected)) {
+    for (const d of toolResult.detected.slice(0, 10)) {
+      if (!isRecord(d)) continue;
+      const f = strField(d, 'file') || '';
+      const line = numField(d, 'line');
+      if (f) lines.push(`- ${f}${line !== undefined ? `:${String(line)}` : ''}`);
+    }
+    if (toolResult.detected.length > 10) lines.push(`… +${String(toolResult.detected.length - 10)} more`);
+  }
+  return lines.join('\n');
+}
+
+/** H1/L13: whether a tool result is a failure for step reporting.
+ * Most tools signal failure with `error` or `success: false`, but
+ * `verify_live_preview` signals it only via `ok: false` and
+ * `detect_secrets` only via `safe: false` — without these two cases
+ * the step rendered `done` with a green check on a failed check.
+ * Exported for tests. */
+export function toolResultHasError(toolName: string, toolResult: Record<string, unknown>): boolean {
+  if (toolResult.error || toolResult.success === false) return true;
+  if (toolName === 'verify_live_preview' && toolResult.ok === false) return true;
+  if (toolName === 'detect_secrets' && toolResult.safe === false) return true;
+  return false;
+}
+
+export function formatStepResultOutput(toolName: string, toolResult: Record<string, unknown>, hasError: boolean): string | undefined {
   const lines: string[] = [];
   if (hasError) {
-    const errText = strField(toolResult, 'error') || strField(toolResult, 'message') || 'Execution failed';
-    lines.push(`Error: ${errText}`);
+    // H1/L13: tools that signal failure without an `error`/`success`
+    // field still deserve a failure brief in the step output — the
+    // step's job is to say what failed, not print "Execution failed".
+    if (toolName === 'verify_live_preview') {
+      lines.push(verifyPreviewFailureBrief(toolResult));
+    } else if (toolName === 'detect_secrets') {
+      lines.push(detectSecretsBrief(toolResult));
+    }
+    const errText = strField(toolResult, 'error') || strField(toolResult, 'message');
+    if (errText) lines.push(`Error: ${errText}`);
+    else if (lines.length === 0) lines.push('Error: Execution failed');
   } else if (toolName === 'omo_coordinate') {
     const pb = isRecord(toolResult.parallelBuild) ? toolResult.parallelBuild : null;
     if (pb && pb.ran === true) {
@@ -1918,7 +2007,22 @@ function formatStepResultOutput(toolName: string, toolResult: Record<string, unk
         lines.push(`[${agent}${status ? ` · ${status}` : ''}]: ${output.slice(0, 260)}`);
       }
     }
-  } else if (toolName === 'compileProject' || toolName === 'compile_applet' || toolName === 'lintProject' || toolName === 'lint_applet' || toolName === 'verify_live_preview') {
+  } else if (toolName === 'verify_live_preview') {
+    // H1: a passing preview carries no message/summary/brief/stdout,
+    // so the step used to show no output at all — name the check.
+    const msg = strField(toolResult, 'message') || strField(toolResult, 'summary') || strField(toolResult, 'brief');
+    if (msg) lines.push(msg);
+    else {
+      const status = numField(toolResult, 'status');
+      const assets = numField(toolResult, 'assetsCheckedCount');
+      const pagesChecked = numField(toolResult, 'pagesChecked');
+      const pagesTotal = numField(toolResult, 'pagesTotal');
+      lines.push(`Preview OK (HTTP ${String(status ?? '?')}${assets !== undefined ? `, ${String(assets)} assets checked` : ''}${pagesTotal !== undefined && pagesTotal > 1 ? `, ${String(pagesChecked ?? '?')} of ${String(pagesTotal)} pages verified` : ''})`);
+    }
+  } else if (toolName === 'detect_secrets') {
+    // L13: a clean scan deserves its own line, not silence.
+    lines.push('No hardcoded secrets found.');
+  } else if (toolName === 'compileProject' || toolName === 'compile_applet' || toolName === 'lintProject' || toolName === 'lint_applet') {
     const msg = strField(toolResult, 'message') || strField(toolResult, 'summary') || strField(toolResult, 'brief');
     if (msg) lines.push(msg);
     const stdout = strField(toolResult, 'stdout') || strField(toolResult, 'output');
@@ -2096,10 +2200,15 @@ function mapToolToActionStep(toolName: string, args: unknown): { kind: ActionSte
     label = 'Updated database schema (Drizzle ORM)';
   } else if (toolName === 'figma_import') {
     kind = 'edit';
-    label = 'Imported Figma design spec';
+    // M17: the tool loads no Figma data (it fails honestly) — the
+    // label must not claim an import happened.
+    label = 'Figma spec noted for generation';
   } else if (toolName === 'focus_mode') {
     kind = 'edit';
-    label = `Focus Mode edit (${strField(a, 'cssSelector') || 'target'})`;
+    // M18: focus_mode sets no server-side state and edits nothing —
+    // it only issues an instruction to the model. The label must say
+    // so instead of claiming a mode-lock/edit.
+    label = `Focus instruction issued (${strField(a, 'cssSelector') || 'target'})`;
   } else if (toolName === 'schedule') {
     kind = 'command';
     const dur = numField(a, 'DurationSeconds') ?? strField(a, 'DurationSeconds') ?? 5;
@@ -2402,8 +2511,16 @@ export async function executeToolWithLiveEvents(
   }
 
   const durationSec = Math.max(0.1, Number(((Date.now() - startTime) / 1000).toFixed(1)));
-  const hasError = Boolean(toolResult.error || toolResult.success === false);
-  const errorSummary = strField(toolResult, 'error') || strField(toolResult, 'message') || mapped.detail;
+  // H1/L13: `ok: false` (verify_live_preview) and `safe: false`
+  // (detect_secrets) are failures too — see toolResultHasError.
+  const hasError = toolResultHasError(callName, toolResult);
+  const stepOutput = formatStepResultOutput(callName, toolResult, hasError);
+  // H1/L13: when a tool fails without an `error`/`message`, the step
+  // detail falls back to the failure brief built above, not the bare
+  // input detail — otherwise the "(failed)" label has no reason.
+  const errorSummary = strField(toolResult, 'error') || strField(toolResult, 'message')
+    || ((callName === 'verify_live_preview' || callName === 'detect_secrets') && hasError && stepOutput ? stepOutput.split('\n')[0] : undefined)
+    || mapped.detail;
   // Phase 5 — live progress for a long browser task: a gated drive/job
   // step shows where the task stands against its budget
   // ("14/40 browser actions") in the chat step detail — success or
@@ -2411,7 +2528,6 @@ export async function executeToolWithLiveEvents(
   const doneDetail = isBudgetedBrowserCall
     ? `${richInputDetail || mapped.detail} · ${browserTaskProgressText(execCtx.browserDriveSteps || 0, execCtx.browserTaskBudget)}`
     : (richInputDetail || mapped.detail);
-  const stepOutput = formatStepResultOutput(callName, toolResult, hasError);
 
   // Update the same step to "done" or "error"
   emitActionStep(
@@ -3390,9 +3506,10 @@ export function writtenCharsForToolCall(toolName: string, args: unknown): number
 // of session" = no projects/<session>/index.html on disk when the turn
 // starts. Same location the preview target and buildReviewBrief use.
 export async function sessionHasPriorBuild(sessionId: string | undefined): Promise<boolean> {
-  const dirName = sessionId
-    ? `projects/${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
-    : 'projects';
+  // L3: no session means no prior build — never read the shared
+  // 'projects/index.html' (another session's site / the legacy file).
+  if (!sessionId) return false;
+  const dirName = `projects/${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
   try {
     await fs.stat(path.resolve(process.cwd(), dirName, 'index.html'));
     return true;
@@ -3411,8 +3528,12 @@ export async function sessionHasPriorBuild(sessionId: string | undefined): Promi
 // building anything new. A fresh session has no prior build, so it gets no
 // note at all; a session WITH a prior build still gets its own file noted,
 // so same-chat modify keeps working. The no-session path is unchanged:
-// the target IS 'projects/index.html' there. baseDir is injectable so
-// tests can point it at a temp workspace.
+// the target IS 'projects/index.html' there — the legacy global file a
+// no-session build writes/reads (pinned by
+// test-fresh-session-isolation.ts: "no-session path still notes the shared
+// file (legacy preserved)"). L3's no-shared-dir rule does NOT apply here:
+// this file is the legacy global file itself, not another session's site.
+// baseDir is injectable so tests can point it at a temp workspace.
 export async function collectSessionWorkspaceNotes(
   sessionId: string | undefined,
   baseDir: string = process.cwd(),
@@ -3620,6 +3741,47 @@ function previewPublicUrl(targetUrl: string, execCtx: ToolExecutionContext): str
   return base ? `${base}${targetUrl.startsWith('/') ? targetUrl : `/${targetUrl}`}` : '';
 }
 
+// L6: per-turn record of the last axe scan's project fingerprint
+// (ToolExecutionContext lives in geminiService.ts, which this fix may
+// not edit, so the fingerprint rides in a WeakMap keyed by the turn's
+// execCtx instead of a new field on it — the entry dies with the turn).
+const axeScanFingerprints = new WeakMap<ToolExecutionContext, { fingerprint: string }>();
+
+/** L6: fingerprint of the session project's files for the axe
+ * re-scan skip — relative path + mtime + size for every file under
+ * the session dir (bounded walk, skips node_modules / dot dirs).
+ * Null when there is no session (nothing to compare against).
+ * Exported for tests. */
+export function axeScanFingerprint(sessionId?: string): string | null {
+  if (!sessionId) return null;
+  const dir = path.resolve(process.cwd(), 'projects', sessionId.replace(/[^a-zA-Z0-9_-]/g, '_'));
+  const parts: string[] = [];
+  const walk = (d: string, rel: string): void => {
+    if (parts.length >= 500) return;
+    let entries: import('node:fs').Dirent[];
+    try {
+      entries = fsSync.readdirSync(d, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (parts.length >= 500) return;
+      if (e.name.startsWith('.') || e.name === 'node_modules') continue;
+      const childRel = rel ? `${rel}/${e.name}` : e.name;
+      const childAbs = path.join(d, e.name);
+      try {
+        if (e.isDirectory()) walk(childAbs, childRel);
+        else if (e.isFile()) {
+          const st = fsSync.statSync(childAbs);
+          parts.push(`${childRel}:${String(st.mtimeMs)}:${String(st.size)}`);
+        }
+      } catch { /* unreadable entry — ignore */ }
+    }
+  };
+  walk(dir, '');
+  return parts.sort().join('|');
+}
+
 export async function runVisualQA(
   targetUrl: string,
   sendEvent: SseSendEvent,
@@ -3695,26 +3857,45 @@ export async function runVisualQA(
     if (!desktop) skippedReasons.push('desktop screenshot unavailable');
     if (!mobile) skippedReasons.push('mobile 360px screenshot unavailable');
     if (!desktop && !mobile) return skipped(skippedReasons);
-    execCtx.axeCaveatNote = undefined;
     const findings: string[] = [];
     if (desktop && !desktop.passed) findings.push(desktop.findings);
     if (mobile && !mobile.passed) findings.push(`Mobile 360px: ${mobile.findings}`);
 
-    // Item 6 (axe-core runtime scan): best-effort automated WCAG check via
-    // chunked browser-worker evaluate. Never skips visual QA when unavailable,
-    // triggers at most 1 bounded repair round for critical/serious violations,
-    // and attaches the ~57% WCAG coverage caveat via execCtx.axeCaveatNote.
-    const axe = await runAxeAccessibilityScan(publicUrl, execCtx);
-    if (axe.ran) {
-      execCtx.axeCaveatNote = axe.caveat;
-      if (axe.violations.length > 0) {
-        const axeFindings = formatAxeViolationFindings(axe.violations);
-        if (!execCtx.axeRepairTriggered) {
-          execCtx.axeRepairTriggered = true;
-          findings.push(...axeFindings, axe.caveat);
-        } else {
-          execCtx.axeCaveatNote = `Accessibility warning (after 1 repair round): ${axeFindings.slice(0, 4).join('; ')}. ${axe.caveat}`;
+    // L6: the axe pass is a full ~72-chunk browser-worker injection —
+    // skip it when desktop + mobile visual QA already failed (the
+    // verify outcome is already "fail" and a repair round is already
+    // guaranteed), and skip re-scanning when no file changed since the
+    // last axe scan in this turn (the previous scan's findings still
+    // stand, and its caveat note stays on execCtx — it is only reset
+    // when a scan actually runs).
+    const visualAlreadyFailed = desktop !== null && mobile !== null && !desktop.passed && !mobile.passed;
+    const axeFingerprint = visualAlreadyFailed ? null : axeScanFingerprint(execCtx.sessionId);
+    const axeUnchanged = axeFingerprint !== null && axeScanFingerprints.get(execCtx)?.fingerprint === axeFingerprint;
+    if (visualAlreadyFailed) {
+      console.warn('[visual-qa] axe scan skipped: desktop + mobile visual QA already failed');
+    } else if (axeUnchanged) {
+      console.warn('[visual-qa] axe scan skipped: no file changed since the last scan in this turn');
+    } else {
+      execCtx.axeCaveatNote = undefined;
+      // Item 6 (axe-core runtime scan): best-effort automated WCAG check via
+      // chunked browser-worker evaluate. Never skips visual QA when unavailable,
+      // triggers at most 1 bounded repair round for critical/serious violations,
+      // and attaches the ~57% WCAG coverage caveat via execCtx.axeCaveatNote.
+      const axe = await runAxeAccessibilityScan(publicUrl, execCtx);
+      if (axe.ran) {
+        execCtx.axeCaveatNote = axe.caveat;
+        if (axe.violations.length > 0) {
+          const axeFindings = formatAxeViolationFindings(axe.violations);
+          if (!execCtx.axeRepairTriggered) {
+            execCtx.axeRepairTriggered = true;
+            findings.push(...axeFindings, axe.caveat);
+          } else {
+            execCtx.axeCaveatNote = `Accessibility warning (after 1 repair round): ${axeFindings.slice(0, 4).join('; ')}. ${axe.caveat}`;
+          }
         }
+        // L6: remember the scanned state only when the scan actually
+        // ran — a failed scan must not suppress the next attempt.
+        if (axeFingerprint !== null) axeScanFingerprints.set(execCtx, { fingerprint: axeFingerprint });
       }
     }
 
@@ -3769,9 +3950,13 @@ export async function verifyProjectBuildAndTests(
       const message = strField(result, 'message') || `${toolName} failed`;
       const output = strField(result, 'output') || '';
       const label = toolName === 'run_build' ? 'Build failed (run_build)' : 'Tests failed (run_tests)';
+      // L12: a failure here does not erase an earlier skip — the
+      // other step may have skipped (no script / owner refusal), and
+      // the brief must say so instead of implying it ran.
       return {
         ok: false,
         brief: `${label}: ${message}${output ? `\n${output}` : ''}`,
+        skipped: skipped.length > 0 ? skipped.join('; ') : undefined,
       };
     }
   }
@@ -3807,9 +3992,11 @@ export function shellWrittenChars(toolName: string, toolResult: unknown, session
     ? res.changedFiles.filter((f): f is string => typeof f === 'string')
     : [];
   if (changed.length === 0) return 0;
-  const base = sessionId
-    ? path.resolve(process.cwd(), 'projects', sessionId.replace(/[^a-zA-Z0-9_-]/g, '_'))
-    : process.cwd();
+  // L2: no session means no session project dir — never stat
+  // same-named repo-root files (that inflated the count and could
+  // skip the reviewer on the chars leg).
+  if (!sessionId) return 0;
+  const base = path.resolve(process.cwd(), 'projects', sessionId.replace(/[^a-zA-Z0-9_-]/g, '_'));
   let total = 0;
   for (const f of changed) {
     try {
@@ -3843,7 +4030,7 @@ export async function verifyBuiltSite(
   targetUrl: string,
   sendEvent: SseSendEvent,
   execCtx: ToolExecutionContext
-): Promise<{ ok: boolean; brief: string; visualQaSkipped?: string; buildTestSkipped?: string; deterministicFailure?: boolean }> {
+): Promise<{ ok: boolean; brief: string; visualQaSkipped?: string; buildTestSkipped?: string; deterministicFailure?: boolean; skipped?: string }> {
   // ORC-L3: the turn deadline — a verify that starts past it must not
   // run (its build/test/visual steps would overrun the 10-min cap). A
   // timeout here is NOT deterministic: no repair round is spent on it.
@@ -3865,8 +4052,18 @@ export async function verifyBuiltSite(
     const sessionDir = path.resolve(process.cwd(), sessionDirName);
     let multiPage = false;
     try {
-      const htmlFiles = await listSessionHtmlFiles(sessionDir);
-      multiPage = htmlFiles.length > 1;
+      // L7: only the ">1 page?" decision is needed here — cap the walk
+      // at 2 files instead of listing the whole session dir. The full
+      // listing inside verify_live_preview (geminiService) is the
+      // remaining duplication; passing this listing down needs an
+      // executor change, left as follow-up.
+      // L3: with no session there is no single session dir to count —
+      // never count the shared 'projects/' dir (all sessions' pages).
+      // Single-page is the honest answer for a session-less verify.
+      if (execCtx.sessionId) {
+        const htmlFiles = await listSessionHtmlFiles(sessionDir, 2);
+        multiPage = htmlFiles.length > 1;
+      }
     } catch { multiPage = false; }
     const result = await executeToolWithLiveEvents('verify_live_preview', { targetUrl, checkAssets: true, checkAllPages: multiPage }, sendEvent, execCtx);
     const statusVal = numField(result, 'status');
@@ -3915,7 +4112,11 @@ export async function verifyBuiltSite(
       ? result.a11yNotes.filter((m): m is string => typeof m === 'string')
       : [];
     if (result.ok) {
-      const gates = await runPostBuildGates(sessionDir);
+      // L3: post-build gates scan a session project dir — with no session
+      // there is no project to gate, so never scan the shared 'projects/' dir.
+      const gates = execCtx.sessionId
+        ? await runPostBuildGates(sessionDir)
+        : { repairFindings: [] as string[], advisoryNotes: [] as string[] };
       if (gates.repairFindings.length > 0) {
         return {
           ok: false,
@@ -3944,8 +4145,13 @@ export async function verifyBuiltSite(
       const spentBeforeBuildTest = deadlineSpent();
       if (spentBeforeBuildTest) return spentBeforeBuildTest;
       const buildTest = await verifyProjectBuildAndTests(sendEvent, execCtx);
+      // L12: name the skipped build/test runs in every delivered
+      // brief — a verdict that never ran the project's build or tests
+      // must not imply they ran. Defined once here so the failure
+      // returns below share the ok-path note.
+      const skippedNote = buildTest.skipped ? ` — build/tests skipped: ${buildTest.skipped}` : '';
       if (!buildTest.ok) {
-        return { ok: false, brief: buildTest.brief, deterministicFailure: true };
+        return { ok: false, brief: `${buildTest.brief}${skippedNote}`, deterministicFailure: true, skipped: buildTest.skipped };
       }
       // VER-M4: pages past the check cap are NOT verified — a success
       // brief must not claim the site is verified when pages were never
@@ -3984,7 +4190,7 @@ export async function verifyBuiltSite(
       ];
       const advisoryNote = advisory.length > 0 ? ` Advisory — ${advisory.join('; ')}` : '';
       if (visual.ran && !visual.passed) {
-        return { ok: false, brief: `Preview loads OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes), but VISUAL QA found issues:\n- ${visual.brief}`, visualQaSkipped, deterministicFailure: false };
+        return { ok: false, brief: `Preview loads OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes), but VISUAL QA found issues:\n- ${visual.brief}${skippedNote}`, visualQaSkipped, deterministicFailure: false, skipped: buildTest.skipped };
       }
       // R1 H2 (narrowed — F-03): a SKIPPED visual QA is a verification
       // failure ONLY when a public URL exists but QA still did not run
@@ -4002,7 +4208,7 @@ export async function verifyBuiltSite(
       // cannot fix an infra skip, so after the budget the turn reports
       // honestly instead of claiming "Preview OK".
       if (!visual.ran && previewPublicUrl(targetUrl, execCtx)) {
-        return { ok: false, brief: `Preview loads OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes), but VISUAL QA did not run — ${visual.brief} — so the build is unverified, not confirmed good.`, visualQaSkipped: visual.brief, deterministicFailure: false };
+        return { ok: false, brief: `Preview loads OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes), but VISUAL QA did not run — ${visual.brief} — so the build is unverified, not confirmed good.${skippedNote}`, visualQaSkipped: visual.brief, deterministicFailure: false, skipped: buildTest.skipped };
       }
       // H19: visual QA covers the above-fold viewports only — say so,
       // and name any pass that was skipped, instead of implying full
@@ -4011,7 +4217,7 @@ export async function verifyBuiltSite(
       const visualNote = visual.ran
         ? ` — visual QA passed (above-fold viewports only; below-fold content was not visually checked)${visualQaSkipped ? `; skipped: ${visualQaSkipped}` : ''}.${axeSuffix}`
         : ` — ${visual.brief}`;
-      return { ok: true, brief: `Preview OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes, ${String(scriptsCheckedVal)} inline scripts, ${String(assetsCheckedVal)} assets${pagesNote}${perfTotal !== null ? `, page weight ${String(perfTotal)} bytes (${String(perfImages ?? 0)} image bytes)` : ''}${unknownBytesNote}${uncheckedAssetsNote})${visualNote}${advisoryNote}${buildTestNote}`, visualQaSkipped, buildTestSkipped };
+      return { ok: true, brief: `Preview OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes, ${String(scriptsCheckedVal)} inline scripts, ${String(assetsCheckedVal)} assets${pagesNote}${perfTotal !== null ? `, page weight ${String(perfTotal)} bytes (${String(perfImages ?? 0)} image bytes)` : ''}${unknownBytesNote}${uncheckedAssetsNote})${visualNote}${advisoryNote}${buildTestNote}`, visualQaSkipped, buildTestSkipped, skipped: buildTest.skipped };
     }
     const problems: string[] = [];
     const errStr = strField(result, 'error');
@@ -4107,9 +4313,13 @@ export async function verifyBuiltSite(
     const buildTest = await verifyProjectBuildAndTests(sendEvent, execCtx);
     if (!buildTest.ok) {
       const previewBrief = problems.length > 0 ? problems.join('\n- ') : 'Live preview verification failed for an unknown reason.';
-      return { ok: false, brief: `${buildTest.brief}\n- ${previewBrief}`, deterministicFailure: true };
+      return { ok: false, brief: `${buildTest.brief}\n- ${previewBrief}`, deterministicFailure: true, skipped: buildTest.skipped };
     }
-    return { ok: false, brief: problems.length > 0 ? problems.join('\n- ') : 'Live preview verification failed for an unknown reason.', deterministicFailure: true };
+    // L12: when the build/test step itself was skipped, say so in the
+    // delivered brief — a failed verification must not imply the
+    // project's build or tests ran.
+    const buildTestsSkippedNote = buildTest.skipped ? ` — build/tests skipped: ${buildTest.skipped}` : '';
+    return { ok: false, brief: `${problems.length > 0 ? problems.join('\n- ') : 'Live preview verification failed for an unknown reason.'}${buildTestsSkippedNote}`, deterministicFailure: true, skipped: buildTest.skipped };
   } catch (err: unknown) {
     return { ok: false, brief: `verification crashed: ${errMsgText(err, 'unknown error')}`, deterministicFailure: false };
   }
@@ -4118,9 +4328,14 @@ export async function verifyBuiltSite(
 // Compact brief for the reviewer pass: file list + head of the main page.
 // Exported for the round-2 coders proof (test-r2-coders-fixes.ts).
 export async function buildReviewBrief(sessionId: string | undefined, rawUserPrompt: string): Promise<string> {
-  const dirName = sessionId
-    ? `projects/${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
-    : 'projects';
+  // L3: no session means no project to review — never list the shared
+  // 'projects/' dir or read 'projects/index.html' (another session's
+  // site). The reviewer gets the request alone and cannot approve a
+  // build it cannot see.
+  if (!sessionId) {
+    return `User request: ${rawUserPrompt.slice(0, 500)}\n(No session project to review — no built files were listed.)`;
+  }
+  const dirName = `projects/${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
   try {
     const dir = path.resolve(process.cwd(), dirName);
     const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
@@ -7403,7 +7618,10 @@ export async function handleOrchestratedChat(
             : `✅ Opened in the Browser tab: ${targetUrl}`;
         }
       } else {
-        const cached = await getCachedToolResult(direct.tool, direct.args, ownerKeyForPairing(req.pairingId ?? null));
+        // L5: thread the session so the file fingerprint validates
+        // against the session file the read actually read, not the
+        // repo-root file of the same bare name.
+        const cached = await getCachedToolResult(direct.tool, direct.args, ownerKeyForPairing(req.pairingId ?? null), sessionId);
         if (cached.hit) {
           servedFromCache = true;
           resultText = formatDirectResult(direct.tool, cached.result);
@@ -7411,7 +7629,7 @@ export async function handleOrchestratedChat(
           // R2 S01 H-1: thread the pairing — a direct tool call runs for
           // this caller, so its file tools must enforce ownership.
           const result = await executeServerTool(direct.tool, direct.args, (a) => { sendEvent({ type: 'action', action: a }); }, { sessionId, pairingId: req.pairingId ?? null });
-          await setCachedToolResult(direct.tool, direct.args, result, ownerKeyForPairing(req.pairingId ?? null));
+          await setCachedToolResult(direct.tool, direct.args, result, ownerKeyForPairing(req.pairingId ?? null), sessionId);
           resultText = formatDirectResult(direct.tool, result);
         }
       }
@@ -8041,7 +8259,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   // search/image are always chat. This feeds buildGeminiModelChain
   // (orderGeminiChain) below and the OpenRouter/Groq branch's
   // routeTurnModel, so no provider bypasses mode routing. The
-  // "Connected …" step reads chain[0], so it shows the model that will
+  // "Selected key …" step reads chain[0], so it shows the model that will
   // actually answer under mode routing too.
   // A20 L22: routing-off falls back to the text classification
   // (modeTurnTask's routingOff parameter).
@@ -8143,12 +8361,20 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         type: "action",
         action: `Routing via ${key.name} (${key.provider.toUpperCase()} • ${activeModel})...`
       });
-      emitActionStep(
+      // M15: this step must not claim "Connected" before any
+      // connection exists — no network call has happened yet. Emit
+      // it as a running "Selected key" step and upgrade it to
+      // "Connected" only after the first successful model round on
+      // this key (recordKeySuccess, both provider branches below);
+      // a key that never serves a round is marked error in the
+      // catch below, so it never spins forever.
+      let keyConnected = false;
+      const keyStepId = emitActionStep(
         sendEvent,
         'command',
-        `Connected ${key.name} (${activeModel})`,
+        `Selected key ${key.name} (${activeModel})`,
         `${key.provider.toUpperCase()} • ${activeModel}`,
-        { status: 'done' }
+        { status: 'running' }
       );
 
       const buildExecCtx = (invoker: (sys: string, usr: string) => Promise<string>): ToolExecutionContext => {
@@ -8447,6 +8673,10 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
 
           await recordKeySuccess(key.id, key.provider, key.apiKey, { alreadyReserved: true });
           attemptReserved = null;
+          // M15: first successful model round on this key — the
+          // "Selected key" step may now honestly say "Connected".
+          keyConnected = true;
+          emitActionStep(sendEvent, 'command', `Connected ${key.name} (${usedModel})`, `${key.provider.toUpperCase()} • ${usedModel}`, { id: keyStepId, status: 'done' });
           lastUsedModel = usedModel;
           addSystemLog({
             level: 'success',
@@ -8596,6 +8826,10 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
 
           await recordKeySuccess(key.id, key.provider, key.apiKey, { alreadyReserved: true });
           attemptReserved = null;
+          // M15: first successful model round on this key — the
+          // "Selected key" step may now honestly say "Connected".
+          keyConnected = true;
+          emitActionStep(sendEvent, 'command', `Connected ${key.name} (${targetModel})`, `${key.provider.toUpperCase()} • ${targetModel}`, { id: keyStepId, status: 'done' });
           lastUsedModel = targetModel;
           addSystemLog({
             level: 'success',
@@ -8655,6 +8889,12 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         // steer the next selection at an OpenRouter key, and skip the
         // cooldown/auth handling below (no cooldown for a healthy key).
         if (isEscalateToOpenRouterError(err)) {
+          // M15: the escalation came after successful model rounds on
+          // this key, so the key did connect — close its step as done
+          // (the model that served may be a chain fallback, not the
+          // head, so the label stays "Selected key").
+          keyConnected = true;
+          emitActionStep(sendEvent, 'command', `Selected key ${key.name} (${activeModel})`, `Connected — continuing on OpenRouter ${err.model}`, { id: keyStepId, status: 'done' });
           sawEscalation = true;
           escalatedModel = err.model;
           effectivePreferredProvider = 'openrouter';
@@ -8671,6 +8911,14 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             action: `⬆️ Tool failures — continuing on OpenRouter ${err.model}...`,
           });
           continue;
+        }
+        // M15: this key never served a model round — close its
+        // "Selected key" step as failed instead of leaving it
+        // spinning while the loop rotates to the next key. (A later
+        // failure after recordKeySuccess is not a key failure, so
+        // keyConnected guards the marking.)
+        if (!keyConnected) {
+          emitActionStep(sendEvent, 'command', `Selected key ${key.name} (${activeModel}) (failed)`, scrubKeyMaterial(errMsg).slice(0, 600), { id: keyStepId, status: 'error', isError: true });
         }
         const isDailyFreeLimit = /free-models-per-day/i.test(errMsg);
         const is429 = errStatus === 429 || errMsg.includes("429") || /quota|rate limit|free-models-per-day/i.test(errMsg);

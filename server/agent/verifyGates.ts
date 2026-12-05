@@ -421,6 +421,35 @@ function buildAislopRepairBullets(diagnostics: AislopDiagnostic[]): string[] {
   });
 }
 
+const AISLOP_SCOREABLE_EXTS = new Set(['js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'mts', 'cts']);
+
+/** M8: does the dir hold any JS/TS source aislop could score? Bounded
+ * recursive walk (skips node_modules / dist / .git / dot dirs), stops
+ * at the first scoreable file. Exported for tests. */
+export async function hasScoreableJsTsFiles(targetDir: string): Promise<boolean> {
+  const walk = async (dir: string, depth: number): Promise<boolean> => {
+    if (depth > 6) return false;
+    let entries: import('node:fs').Dirent[];
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      return false;
+    }
+    for (const e of entries) {
+      if (e.name.startsWith('.') || e.name === 'node_modules' || e.name === 'dist') continue;
+      const child = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        if (await walk(child, depth + 1)) return true;
+      } else if (e.isFile()) {
+        const ext = e.name.includes('.') ? (e.name.split('.').pop() || '').toLowerCase() : '';
+        if (AISLOP_SCOREABLE_EXTS.has(ext)) return true;
+      }
+    }
+    return false;
+  };
+  return walk(path.resolve(targetDir), 0);
+}
+
 /**
  * Runs aislop code-quality scan on a project directory.
  *  - Handles `score === null` (`scoreable: false`) gracefully without failing verify.
@@ -438,6 +467,26 @@ export async function runAislopGate(
       ran: false,
       skipped: true,
       skippedReason: 'target directory does not exist',
+      score: null,
+      label: 'not scored',
+      scoreable: false,
+      threshold,
+      needsRepair: false,
+      diagnostics: [],
+      repairBullets: [],
+      advisory: '',
+    };
+  }
+
+  // M8: mirror Knip's guard — a static-HTML project has nothing
+  // scoreable, and the scan can only return score: null. Skip before
+  // spawning the (up to 30 s) subprocess when the dir has no
+  // package.json AND no scoreable JS/TS files.
+  if (!(await fileExists(path.join(resolvedDir, 'package.json'))) && !(await hasScoreableJsTsFiles(resolvedDir))) {
+    return {
+      ran: false,
+      skipped: true,
+      skippedReason: 'no package.json and no scoreable JS/TS files in target directory (static build)',
       score: null,
       label: 'not scored',
       scoreable: false,

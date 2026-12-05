@@ -118,11 +118,12 @@ await check('H-1 B cannot view_file A project', async () => {
   const r = await toolB('view_file', { AbsolutePath: 'projects/session_a/index.html' });
   assert.ok(errText(r).includes('belongs to another browser'), `expected ownership refusal, got ${JSON.stringify(r)}`);
 });
-await check('H-1 A can view_file its own project; B can read shared repo files', async () => {
+await check('H-1 A can view_file its own project; B cannot read repo source files', async () => {
   const own = await toolA('view_file', { AbsolutePath: 'projects/session_a/index.html' });
   assert.ok(asStr(own).includes(MARKER_A), `A should read its own file, got ${JSON.stringify(own)}`);
   const shared = await toolB('view_file', { AbsolutePath: 'src/allowed.txt' });
-  assert.ok(asStr(shared).includes(SHARED_MARKER), `repo working area stays shared, got ${JSON.stringify(shared)}`);
+  assert.ok(!asStr(shared).includes(SHARED_MARKER), `repo source must not leak to a non-owner, got ${JSON.stringify(shared)}`);
+  assert.ok(errText(shared).length > 0, `expected an error/denial for repo source, got ${JSON.stringify(shared)}`);
 });
 await check('H-1 B cannot write_to_file into A project (new file)', async () => {
   const r = await toolB('write_to_file', { TargetFile: 'projects/session_a/pwned.txt', CodeContent: 'x', Description: 'x' });
@@ -165,7 +166,7 @@ await check('H-1 modelPathWriteDenied mirrors the HTTP rule (incl. first-use cla
   assert.strictEqual(modelPathWriteDenied('src/allowed.txt', { sessionId: 'session_a', pairingId: PAIRING_B }), false);
   assert.strictEqual(isModelPathReadableByOwner('projects/session_a/index.html', PAIRING_B), false);
   assert.strictEqual(isModelPathReadableByOwner('projects/session_a/index.html', PAIRING_A), true);
-  assert.strictEqual(isModelPathReadableByOwner('src/allowed.txt', PAIRING_B), true);
+  assert.strictEqual(isModelPathReadableByOwner('src/allowed.txt', PAIRING_B), false);
   assert.strictEqual(modelToolOwnerKey({ pairingId: PAIRING_B }), PAIRING_B);
   assert.strictEqual(modelToolOwnerKey({}), 'legacy');
   assert.strictEqual(modelToolOwnerKey(undefined), 'legacy');
@@ -485,7 +486,7 @@ await check('source: SSRF gate wired into all four server-side fetch routes', ()
 });
 await check('source: chat-turn key pool filtered to the caller’s keys', () => {
   assert.ok(orchestratorText.includes('isRouterKeyVisibleTo({ id: k.id, source: \'secrets\', addedBy: k.addedBy ?? null }, turnOwnerKey)'), 'handleOrchestratedChat must filter diskSecrets by owner');
-  assert.ok(orchestratorText.includes('getCachedToolResult(direct.tool, direct.args, ownerKeyForPairing(req.pairingId ?? null))'), 'direct-tool cache lookups must be owner-scoped');
+  assert.ok(orchestratorText.includes('getCachedToolResult(direct.tool, direct.args, ownerKeyForPairing(req.pairingId ?? null), sessionId)'), 'direct-tool cache lookups must be owner-scoped');
 });
 await check('source: HTTP list-dir filters projects/ by ownership', () => {
   assert.ok(serverText.includes("if (relSlash === 'projects' && !ownerMatches(getSessionOwner(entry.name) ?? 'legacy', listOwner)) return false;"), 'list-dir must filter projects/ entries by owner (owner pairing still sees legacy-owned entries, R3 S01 C-1)');
