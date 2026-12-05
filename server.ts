@@ -2386,7 +2386,16 @@ async function startServer() {
   // key, only the free-standing oracle goes away.
   app.post('/api/secrets/test-key', toAsyncHandler(async (req, res) => {
     try {
-      if (!isOwnerRequest(req)) return res.status(403).json({ success: false, error: 'Testing a key directly belongs to the owner — save the key in the Keys tab instead; saving verifies it and reports the result.', code: OWNER_PAIRING_REQUIRED_CODE });
+      // Google sign-in (2026-12-06): a signed-in user may test their own
+      // keys. The legacy-owner gate predates per-login pools and blocks
+      // every signed-in user from the Test button. The uid is resolved
+      // server-side from the pairing's stored identity (never from the
+      // body); the live call uses only the key the caller submitted, and
+      // a successful non-draft test re-enables only keys in the caller's
+      // own pool (reenableIfDisabled is namespaced by ownerUid). Draft
+      // tests never re-enable. Anonymous callers still get the 403.
+      const googleSub = await googleSubForRequest(req);
+      if (!isOwnerRequest(req) && !googleSub) return res.status(403).json({ success: false, error: 'Testing a key directly belongs to the owner — save the key in the Keys tab instead; saving verifies it and reports the result.', code: OWNER_PAIRING_REQUIRED_CODE });
       const body = bodyRecord(req);
       const provider = strVal(body.provider);
       const apiKey = strVal(body.apiKey);
@@ -2396,7 +2405,7 @@ async function startServer() {
       if (!provider || !apiKey) {
         return res.status(400).json({ success: false, error: "Provider and apiKey are required" });
       }
-      const result = await testApiKey(provider, apiKey, model, baseUrl, draft ? { draft: true } : { googleSub: await googleSubForRequest(req) });
+      const result = await testApiKey(provider, apiKey, model, baseUrl, draft ? { draft: true } : { googleSub });
       res.json(result);
     } catch (err: unknown) {
       res.status(500).json({ success: false, error: errMsg(err) });

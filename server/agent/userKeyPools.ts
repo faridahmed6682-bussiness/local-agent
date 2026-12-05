@@ -194,6 +194,17 @@ export function isUserKeyPoolsAvailable(uid: string | null | undefined): boolean
   return getCloudHandle(uid) !== null;
 }
 
+/** True when the per-login Firestore pool store is configured — the Admin
+ * SDK is initialised (or a test cloud handle is set) — i.e. users CAN
+ * hold pool keys. This is a STORE-level fact, not a per-user one: the
+ * model catalog seeder has no acting user, so it cannot ask "does THIS
+ * user have keys", and it must never read key material to answer a
+ * catalog question. False = fail closed (no seeding), never a fallback. */
+export function isPoolStoreAvailable(): boolean {
+  if (cloudOverride) return true;
+  return getFirestoreDb() !== null;
+}
+
 function poolDocRef(db: Firestore, uid: string, provider: UserKeyProvider) {
   return db
     .collection('nexus_users').doc(uid)

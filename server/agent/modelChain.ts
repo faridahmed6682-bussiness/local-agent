@@ -47,7 +47,7 @@ import fs from 'fs/promises';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'path';
 import { isOwnerPairing } from './pairingRegistry.ts';
-import { readPoolKeysForCall, type UserKeyProvider } from './userKeyPools.ts';
+import { isPoolStoreAvailable, readPoolKeysForCall, type UserKeyProvider } from './userKeyPools.ts';
 
 export type TaskKind = 'coding' | 'planning' | 'chat';
 export type ModelTier = 1 | 2 | 3;
@@ -858,7 +858,9 @@ export const CONFIGURED_FREE_MODELS: Array<{ id: string; providers: string[]; en
   // record instead of Groq's live deprecation list.)
 ];
 
-async function seedConfiguredProviderModels(skipGemini = false): Promise<number> {
+// Exported so tests can pin the seeding rule (test-pool-key-catalog-seed.ts),
+// like CONFIGURED_FREE_MODELS above.
+export async function seedConfiguredProviderModels(skipGemini = false): Promise<number> {
   let added = 0;
   // A provider counts as configured when a key exists in ANY store (env,
   // dashboard Keys tab, or the synced secrets pool) — env-only gating hid
@@ -867,8 +869,21 @@ async function seedConfiguredProviderModels(skipGemini = false): Promise<number>
   // it passes the explicit { unfiltered: true } flag.
   const geminiKeys = await readProviderKeysFromStores('gemini', undefined, { unfiltered: true });
   const groqKeys = await readProviderKeysFromStores('groq', undefined, { unfiltered: true });
-  const hasGemini = geminiKeys.length > 0;
-  const hasGroq = groqKeys.length > 0;
+  // Per-login pools (2026-12-06): pool keys live in Firestore under each
+  // user's uid, invisible to this uid-less server-side read — so a user
+  // whose keys live ONLY in their pool would never seed their provider's
+  // models, and every turn would fail with an empty chain ("provider
+  // error") before any call to Google. The catalog is a global model
+  // list, not a capability grant: the per-turn key check (an empty
+  // activePool ends the turn with the honest NO_PROVIDER_KEYS message,
+  // before any chain is built) is what enforces access, so seeding the
+  // configured ids when the pool store is available is safe — a caller
+  // without keys still fails closed with "no keys", never with another
+  // user's key. (OpenRouter needs no seeding here: its live list is
+  // fetched keyless.)
+  const poolStoreAvailable = isPoolStoreAvailable();
+  const hasGemini = geminiKeys.length > 0 || poolStoreAvailable;
+  const hasGroq = groqKeys.length > 0 || poolStoreAvailable;
   for (const m of CONFIGURED_FREE_MODELS) {
     if (isModelExcluded(m.id)) continue;
     // When the live Gemini fetch succeeded, its list is authoritative —

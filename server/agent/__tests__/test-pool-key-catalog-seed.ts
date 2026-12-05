@@ -1,0 +1,151 @@
+// Per-login pool keys must seed the Gemini model chain.
+//
+// BUG (2026-12-06, live): after the env API keys were removed and the
+// Render redeploys wiped data/, the Gemini model chain was EMPTY — every
+// build turn failed with "provider error" before any call to Google, even
+// though the user's per-login pool keys were found and readable (6 keys
+// were selected, then each "failed" on the hardcoded fallback model
+// gemini-3.8-flash). Root cause: seedConfiguredProviderModels() asked
+// readProviderKeysFromStores() with no googleSub, and the Firestore pool
+// branch only runs when googleSub is set — so a user whose keys live
+// ONLY in their pool never seeded their provider's models.
+//
+// FIX: the catalog is a global model list, not a capability grant — the
+// per-turn key check (an empty activePool ends the turn with the honest
+// NO_PROVIDER_KEYS message, before any chain is built) is what enforces
+// access. So the seeder treats a provider as configured when its keys
+// exist in ANY store OR the per-login pool store is available
+// (isPoolStoreAvailable). A caller without keys still fails closed with
+// "no keys", never with another user's key.
+//
+// Proves, with no live keys and no network:
+//   - with no keys anywhere and the pool store unavailable, the seeder
+//     adds nothing and the Gemini chain stays empty (fail-closed);
+//   - with the pool store available (test cloud handle), the configured
+//     Gemini ids seed and verifyLive / getChainForTask / cheapChain all
+//     return them — the turn can actually call Google;
+//   - Groq seeds symmetrically (same code path, same bug);
+//   - seeded chain entries carry no key material;
+//   - the test-key route lets a signed-in user test their own keys while
+//     anonymous callers still get the legacy-owner 403.
+//
+// Run: npx tsx server/agent/__tests__/test-pool-key-catalog-seed.ts (exit 0 = pass)
+import assert from 'node:assert';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
+// No keys anywhere: env lists empty, Firestore creds empty (so the pool
+// store is unavailable unless the test cloud handle is set). Set before
+// the dynamic imports below, which read env at call time.
+process.env.GEMINI_API_KEYS = '';
+process.env.GEMINI_API_KEY = '';
+process.env.GROQ_API_KEYS = '';
+process.env.GROQ_API_KEY = '';
+process.env.FIREBASE_SERVICE_ACCOUNT_JSON = '';
+process.env.AGENT_FIRESTORE_UID = '';
+process.env.KEY_POOL_ENCRYPTION_KEY = 'aa'.repeat(32);
+
+// Fake Firebase uid (test fixture only — not a real account id).
+const UID = 'firebase-uid-test-00000000000000000002';
+
+const {
+  setUserKeyPoolsCloudHandleForTests,
+  isPoolStoreAvailable,
+} = await import('../userKeyPools.ts');
+
+const {
+  seedConfiguredProviderModels,
+  verifyLive,
+  getChainForTask,
+  isModelLive,
+} = await import('../modelChain.ts');
+
+const { cheapChain } = await import('../llmClient.ts');
+
+// The seeder only asks whether the pool store exists — it never reads a
+// pool doc, so the fake db is never called; the override just has to exist.
+const fakeDb = {};
+
+const GEMINI_IDS = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-4-hydrogen'] as const;
+const GROQ_IDS = ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'] as const;
+
+const failures: string[] = [];
+let checks = 0;
+
+async function check(name: string, fn: () => void | Promise<void>): Promise<void> {
+  checks += 1;
+  try {
+    await fn();
+  } catch (err) {
+    failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function main(): Promise<void> {
+  try {
+    await check('fail-closed: no keys + pool store unavailable seeds nothing', async () => {
+      assert.equal(isPoolStoreAvailable(), false);
+      const added = await seedConfiguredProviderModels();
+      assert.equal(added, 0);
+      assert.deepEqual(verifyLive([...GEMINI_IDS]), []);
+      assert.deepEqual(verifyLive([...GROQ_IDS]), []);
+      assert.deepEqual(getChainForTask('coding', 'gemini', 12), []);
+      assert.equal(isModelLive('gemini-3.5-flash-lite'), false);
+    });
+
+    await check('pool store available seeds the configured Gemini ids', async () => {
+      setUserKeyPoolsCloudHandleForTests({ db: fakeDb as never, uid: UID } as never);
+      assert.equal(isPoolStoreAvailable(), true);
+      const added = await seedConfiguredProviderModels();
+      assert.ok(added > 0, `expected models seeded, got ${String(added)}`);
+      assert.deepEqual(verifyLive([...GEMINI_IDS]), [...GEMINI_IDS]);
+      assert.equal(isModelLive('gemini-3.5-flash-lite'), true);
+      assert.equal(isModelLive('gemini-3.8-flash'), true);
+      const chain = getChainForTask('coding', 'gemini', 12);
+      assert.ok(chain.length > 0, 'coding chain for gemini must be non-empty');
+      assert.ok(chain.every((e) => e.provider === 'gemini'), 'filtered chain must contain only gemini models');
+      assert.ok(chain.some((e) => e.model === 'gemini-3.5-flash-lite'), 'chain must include gemini-3.5-flash-lite');
+      const cheap = cheapChain();
+      assert.ok(cheap.includes('gemini-3.5-flash-lite'), `cheap chain must include gemini-3.5-flash-lite, got ${cheap.join(', ')}`);
+    });
+
+    await check('Groq seeds symmetrically when the pool store is available', () => {
+      assert.deepEqual(verifyLive([...GROQ_IDS]), [...GROQ_IDS]);
+      const chain = getChainForTask('coding', 'groq', 12);
+      assert.ok(chain.length > 0, 'coding chain for groq must be non-empty');
+      assert.ok(chain.every((e) => e.provider === 'groq'), 'filtered chain must contain only groq models');
+    });
+
+    await check('seeded chain entries carry no key material', () => {
+      for (const e of getChainForTask('coding', 'gemini', 12)) {
+        const keys = Object.keys(e).sort();
+        assert.deepEqual(keys, ['model', 'provider', 'score', 'tier']);
+        assert.ok(!/AIza|AQ\.|sk-|gsk_/.test(JSON.stringify(e)), 'chain entry must never contain key material');
+      }
+    });
+
+    await check('source: test-key route allows a signed-in user, anonymous still 403', async () => {
+      const testDir = path.dirname(new URL(import.meta.url).pathname);
+      const serverText = await fs.readFile(path.join(testDir, '..', '..', '..', 'server.ts'), 'utf-8');
+      assert.ok(
+        serverText.includes('if (!isOwnerRequest(req) && !googleSub)'),
+        'test-key gate must allow the legacy owner OR a signed-in googleSub',
+      );
+      assert.ok(
+        serverText.includes('Testing a key directly belongs to the owner'),
+        'anonymous callers must still get the legacy-owner 403 message',
+      );
+    });
+  } finally {
+    setUserKeyPoolsCloudHandleForTests(null);
+  }
+
+  if (failures.length > 0) {
+    console.error(`\ntest-pool-key-catalog-seed: ${String(checks - failures.length)}/${String(checks)} checks passed`);
+    for (const f of failures) console.error(`  FAIL: ${f}`);
+    process.exit(1);
+  }
+  console.log(`test-pool-key-catalog-seed: ${String(checks)}/${String(checks)} checks passed`);
+}
+
+await main();
