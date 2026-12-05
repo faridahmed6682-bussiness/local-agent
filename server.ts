@@ -33,7 +33,7 @@ import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsReg
 import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
 import { getGitHubConnection, getGitHubToken, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, deleteStoredGitHubToken, getGitHubTokenReadError, disconnectGitHubToken } from './server/agent/githubAuth.ts';
 import { isGoogleSignInConfigured, signInWithFirebaseIdToken, getGoogleConnection, disconnectFirebaseIdentity, getGoogleIdentity } from './server/agent/googleSignIn.ts';
-import { canRestoreServerKeys } from './server/agent/userKeyPools.ts';
+import { canRestoreServerKeys, isPoolStoreAvailable } from './server/agent/userKeyPools.ts';
 import { startDeploy, getDeployJob, deployStatus } from './server/agent/deployService.ts';
 import { deployHtmlFile, refreshBlogRssForSessionDir } from './server/agent/websiteDeployer.ts';
 import {
@@ -101,7 +101,7 @@ import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTr
 import { registerLiveTabs } from './server/agent/liveKeepAlive.ts';
 import { searchWeb } from './server/agent/webSearch.ts';
 import { attachVoiceLive, closeAllVoiceLiveSessions, closeVoiceLiveSessionsForOwner, bindVoiceConversationId, VOICE_LIVE_MODELS } from './server/agent/voiceLive.ts';
-import { registerPairing, removePairing, revokePairing, listPairings, adoptOwnerPairing, isPairingRevoked, isOwnerPairing } from './server/agent/pairingRegistry.ts';
+import { registerPairing, removePairing, revokePairing, listPairings, adoptOwnerPairing, isPairingRevoked, isOwnerPairing, getOwnerPairingIds } from './server/agent/pairingRegistry.ts';
 import { attachLiveScreencast, closeLiveScreencastsForOwner, acquireLiveStreamSlot, releaseLiveStreamSlot } from './server/agent/liveScreencastProxy.ts';
 import { flushStoreSave } from './server/agent/nexusStore.ts';
 import { handleVoiceSpeak, TTS_MODELS } from './server/agent/voiceTts.ts';
@@ -3935,7 +3935,33 @@ service cloud.firestore {
       if (!idToken) {
         return res.status(400).json({ success: false, error: 'A Firebase ID token is required — sign in with Google and try again.' });
       }
-      const identity = await signInWithFirebaseIdToken(idToken, resolvePairingId(req));
+      // Google sign-in mints a pairing id (2026-12-06): pairing minting
+      // via POST /api/auth/pair is dead since the lock removal (the
+      // server token is never initialised), so a browser without a
+      // pairing cookie stored its identity in the legacy (null-pairing)
+      // slot — which the test-key gate (and every owner gate)
+      // deliberately never reads. That made the Test button 403 for a
+      // signed-in admin with no pairing, and left the turn's key
+      // loading on the legacy slot alone. Minting here restores the
+      // invariant "signed-in user ⇒ has a pairing with a stored
+      // identity", with no client change (same-origin fetch sends the
+      // HttpOnly cookie). setPairingIdCookie keeps an existing id, so
+      // already-paired browsers are unaffected. The identity stored
+      // under the new pairing still comes only from the verified token.
+      let pairingId = resolvePairingId(req);
+      if (!pairingId) pairingId = setPairingIdCookie(req, res);
+      const identity = await signInWithFirebaseIdToken(idToken, pairingId);
+      // Owner-claim guard: registerPairing is first-pair-wins — when
+      // no owner is recorded yet, registration claims isOwner. Only
+      // claim that power when an owner already exists (a known pairing
+      // joining) or the verified identity is an admin. A non-admin
+      // first sign-in mints the cookie + stores the identity but does
+      // NOT register, so it can never claim owner powers. Registration
+      // failure never fails sign-in (the test-key gate reads the stored
+      // identity's admin role, not the registry).
+      try {
+        if (getOwnerPairingIds().length > 0 || identity.role === 'admin') registerPairing(pairingId);
+      } catch { /* registry write failed — sign-in still succeeds */ }
       res.json({ success: true, uid: identity.uid, email: identity.email, name: identity.name ?? null, picture: identity.picture ?? null, role: identity.role });
     } catch (err: unknown) { res.status(400).json({ success: false, error: errMsg(err) }); }
   }));
@@ -5557,6 +5583,13 @@ service cloud.firestore {
   } else {
     console.log('[startup] Model catalog refresh timed out after 25 s — starting with persisted/empty catalog.');
   }
+  // Boot self-check (2026-12-06): the per-login Firestore pool is the
+  // only key source left (env keys deleted, data/ wiped on redeploy).
+  // Log whether it is reachable at boot so a later "no API key added"
+  // is pinnable from the Render log as a boot problem vs. a turn-time
+  // read failure. A false here means signed-in turns will see no keys
+  // until the store recovers.
+  console.log(`[startup] Per-login key pool store available: ${String(isPoolStoreAvailable())}`);
   wireNexusScheduler();
   startJobWorker(runJobTurn);
   void resumeInterruptedChatTurns().catch((e: unknown) => {

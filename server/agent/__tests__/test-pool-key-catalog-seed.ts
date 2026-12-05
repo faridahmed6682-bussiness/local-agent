@@ -144,6 +144,27 @@ async function main(): Promise<void> {
         'anonymous callers must still get the legacy-owner 403 message',
       );
     });
+
+    await check('source: Google sign-in mints a pairing when none is presented, with an owner-claim guard', async () => {
+      const testDir = path.dirname(new URL(import.meta.url).pathname);
+      const serverText = await fs.readFile(path.join(testDir, '..', '..', '..', 'server.ts'), 'utf-8');
+      assert.ok(
+        serverText.includes('if (!pairingId) pairingId = setPairingIdCookie(req, res);'),
+        'sign-in must mint a pairing id when the browser presents none (pairing via /api/auth/pair is dead since the lock removal)',
+      );
+      assert.ok(
+        serverText.includes('signInWithFirebaseIdToken(idToken, pairingId)'),
+        'sign-in must store the verified identity under the minted pairing, not the legacy null-pairing slot',
+      );
+      assert.ok(
+        serverText.includes("if (getOwnerPairingIds().length > 0 || identity.role === 'admin') registerPairing(pairingId);"),
+        'registration must be guarded: only when an owner already exists or the verified identity is an admin, so a non-admin first sign-in can never claim owner powers',
+      );
+      assert.ok(
+        !serverText.includes('signInWithFirebaseIdToken(idToken, resolvePairingId(req))'),
+        'sign-in must not pass the raw (possibly null) pairing id through anymore',
+      );
+    });
   } finally {
     setUserKeyPoolsCloudHandleForTests(null);
   }

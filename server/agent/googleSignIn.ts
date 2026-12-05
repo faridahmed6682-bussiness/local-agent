@@ -261,9 +261,24 @@ async function persistIdentity(identity: GoogleIdentity, pairingId?: string | nu
       await fs.unlink(identityFileFor(pairing)).catch(() => undefined);
       return stored;
     } catch (err) {
-      console.error('[google-signin] Failed to persist Google identity to Firestore; falling back to local file:', err);
+      // FAIL LOUD (2026-12-06): a Firestore write failure used to
+      // fall back silently to the ephemeral data/ file — on Render
+      // Free data/ is wiped on every redeploy, so the identity died
+      // at the next deploy and the next turn/test saw a signed-out
+      // caller ("no API key added" / Test 403) while the Keys page
+      // still showed the pool live. A sign-in whose identity cannot
+      // be persisted must fail loudly instead of succeeding with an
+      // identity that cannot survive a restart. The raw error is
+      // logged server-side only; the caller gets a clean retryable
+      // message (no credential or store detail leaves the server).
+      console.error('[google-signin] Failed to persist Google identity to Firestore; refusing file-only fallback:', err);
+      throw new Error('Could not save your Google sign-in — please try again.');
     }
   }
+  // No cloud store configured (local dev / tests): the file fallback
+  // is the only store. Loud warning — on Render this must never
+  // happen; a file-only identity will not survive a redeploy.
+  console.warn('[google-signin] No cloud store configured — identity is file-only and will not survive a redeploy.');
   await fs.mkdir(DATA_DIR, { recursive: true });
   await fs.writeFile(identityFileFor(pairing), JSON.stringify(stored, null, 2), { mode: 0o600 });
   return stored;
