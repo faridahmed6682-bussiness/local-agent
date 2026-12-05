@@ -5,14 +5,20 @@
 // coder switch where the loop supports it.
 //
 // The rule: tester and reviewer stay cheap always; the coder escalates
-// to the OpenRouter :free model ONLY if verify fails twice:
-//   cheap -> cheap retry with the failing-test output only -> OpenRouter :free.
-//   Beyond that: give up and report honestly — reached in the post-loop
-//   final check, not the repair hooks (R2 N4): the hooks are guarded by
-//   the repair cap (MAX_REPAIR_ROUNDS = 3), so verifyFailures never
-//   exceeds 3 in-loop; the final check observes the 4th consecutive
-//   failure after the budget is spent and enforces the give-up by
-//   dispatching no further repair. See finalCheckGiveUpDecision.
+// to the OpenRouter :free model when verify fails twice, and STAYS
+// escalated on the third failure — the give-up fires only on the 4th
+// consecutive verify failure, so the promised 3rd repair round actually
+// dispatches on the pure verify-failure path (VER-M1, 2026-12-05: the
+// old rule gave up at 3 failures, so the 3rd round was reachable only
+// via a mixed reviewer-rejection sequence and the advertised "max 3
+// rounds" was never delivered for all-verify-failure turns):
+//   cheap -> cheap retry with the failing-test output only -> OpenRouter :free (2nd failure) -> OpenRouter :free again (3rd failure) -> give up (4th).
+// Beyond that: give up and report honestly — reached in the post-loop
+// final check, not the repair hooks (R2 N4): the hooks are guarded by
+// the repair cap (MAX_REPAIR_ROUNDS = 3), so verifyFailures never
+// exceeds 3 in-loop; the final check observes the 4th consecutive
+// failure after the budget is spent and enforces the give-up by
+// dispatching no further repair. See finalCheckGiveUpDecision.
 //   CAP DESYNC FIX (2026-12-05): with the cap at 3, the old loop guards
 //   (`repairRounds < MAX_REPAIR_ROUNDS`) would still dispatch a repair
 //   after escalationDecision(3) said give-up. Every dispatch site now
@@ -74,6 +80,14 @@ export const MAX_VERIFY_CHEAP_RETRIES = 2;
 export const MAX_REPAIR_ROUNDS = 3;
 export const TURN_REPAIR_MAX_OUTPUT_TOKENS = 3 * 8192;
 export const TURN_MAX_MS = 10 * 60 * 1000;
+/** ORC-M1: max A20-M21 final-round extensions per turn (one per loop —
+ * the OpenAI loop and the Gemini loop each hold their own counter).
+ * A final-round tool batch whose result the model never sees extends
+ * the budget once (one tool round + the summary round); without the
+ * cap the extension fired on ANY final-round tool batch and repeated,
+ * so a turn whose final rounds kept passing verify extended forever
+ * instead of ending. */
+export const MAX_FINAL_ROUND_EXTENSIONS = 1;
 
 export type RepairCapHit = 'rounds' | 'escalation' | 'tokens' | 'time' | 'visual-only-third-round';
 
@@ -101,7 +115,7 @@ export interface RepairBudgetCheck {
 /**
  * The single gate for dispatching one more repair round. Checks, in
  * order, rounds, the escalation give-up (verifyFailures reaching the
- * round cap means escalationDecision already said give-up — the two
+ * round cap + 1 means escalationDecision already said give-up — the two
  * must never disagree), repair output tokens, wall clock, and the
  * 3rd-round gate: the final repair round is allowed ONLY for a
  * deterministic build/test failure, never for a visual-QA judgement
@@ -118,7 +132,7 @@ export function repairBudgetCheck(
       detail: `repair round budget spent (${String(state.repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} repair rounds already used)`,
     };
   }
-  if (state.verifyFailures >= MAX_REPAIR_ROUNDS) {
+  if (state.verifyFailures >= MAX_REPAIR_ROUNDS + 1) {
     return {
       allowed: false,
       capHit: 'escalation',
@@ -165,13 +179,16 @@ export interface EscalationDecision {
 
 /**
  * The escalation decision for a verify failure count (consecutive verify
- * failures this turn). 1st failure: cheap retry. 2nd failure: escalate
- * the coder to the OpenRouter :free model. Beyond that: give up and
- * report honestly — see finalCheckGiveUpDecision for where that step is
- * reached and enforced (R2 N4).
+ * failures this turn). 1st failure: cheap retry. 2nd and 3rd failures:
+ * escalate the coder to the OpenRouter :free model (it stays escalated —
+ * the 3rd failure still dispatches a repair round, so the advertised
+ * "max 3 rounds" is real on the pure verify-failure path). 4th failure
+ * and beyond: give up and report honestly — see
+ * finalCheckGiveUpDecision for where that step is reached and enforced
+ * (R2 N4).
  * `maxRounds` (default MAX_REPAIR_ROUNDS) is the repair-round cap the
  * decision must agree with: give-up starts exactly when the failure
- * count reaches the cap, so a loop guard and this decision can never
+ * count reaches the cap + 1, so a loop guard and this decision can never
  * disagree about whether one more repair is due.
  */
 export function escalationDecision(verifyFailures: number, maxRounds: number = MAX_REPAIR_ROUNDS): EscalationDecision {
@@ -182,17 +199,17 @@ export function escalationDecision(verifyFailures: number, maxRounds: number = M
       reason: 'first verify failure — cheap retry with the failing-test output only',
     };
   }
-  if (verifyFailures < maxRounds) {
+  if (verifyFailures <= maxRounds) {
     return {
       step: 'escalate-openrouter',
       coderChain: 'openrouter',
-      reason: 'verify failed twice — coder escalates to the OpenRouter :free model',
+      reason: `verify failed ${verifyFailures === 2 ? 'twice' : `${String(verifyFailures)} times`} — coder escalates to the OpenRouter :free model`,
     };
   }
   return {
     step: 'give-up',
     coderChain: 'openrouter',
-    reason: `verify failed ${String(maxRounds)} times — no further repair rounds; report honestly`,
+    reason: `verify failed ${String(verifyFailures)} times — no further repair rounds; report honestly`,
   };
 }
 
@@ -229,9 +246,17 @@ export function verifyRepairPrompt(
   repairRound: number,
   maxRounds: number,
   escalated: boolean,
+  /** Consecutive verify failures so far (drives the escalated marker's
+   * count — the 3rd failure's repair is escalated too, so the marker
+   * must say "3 times", not "twice". Omitted: keeps the old "twice"
+   * wording for callers that do not thread the count. */
+  verifyFailures?: number,
 ): string {
+  const failWord = verifyFailures === undefined
+    ? 'twice'
+    : verifyFailures === 1 ? 'once' : verifyFailures === 2 ? 'twice' : `${String(verifyFailures)} times`;
   const marker = escalated
-    ? `[BUILD VERIFICATION FAILED — repair round ${String(repairRound)}/${String(maxRounds)} — ESCALATED REPAIR (verify failed twice)]`
+    ? `[BUILD VERIFICATION FAILED — repair round ${String(repairRound)}/${String(maxRounds)} — ESCALATED REPAIR (verify failed ${failWord})]`
     : `[BUILD VERIFICATION FAILED — repair round ${String(repairRound)}/${String(maxRounds)}]`;
   return `${marker}:\n- ${brief}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it.`;
 }

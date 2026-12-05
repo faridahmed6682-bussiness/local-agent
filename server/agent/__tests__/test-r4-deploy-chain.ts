@@ -204,6 +204,8 @@ const behaviour = {
   serviceList: [] as Array<Record<string, unknown>>,
   /** GET /v1/services/<id>/deploys/<dep> poll outcome. */
   poll: 'live' as 'live' | 'build_failed' | '404' | '500' | 'running',
+  /** VER-M3: HTTP status the live probe (GET the service URL) answers. */
+  probeStatus: 200,
   /** GitHub: repos.get outcome. */
   repoGet: 'missing' as 'missing' | 'exists',
   /** GitHub: login returned by GET /user. */
@@ -318,6 +320,12 @@ globalThis.fetch = (input: unknown, init?: RequestInit): Promise<Response> => {
       return Promise.resolve(jsonResponse(200, {}));
     }
     return Promise.resolve(jsonResponse(404, { message: 'not found (test stub)' }));
+  }
+
+  // VER-M3: the live probe — Render says "live", startDeploy fetches the
+  // service URL once. Answered from behaviour (default 200).
+  if (/^https:\/\/[A-Za-z0-9-]+\.onrender\.com\/?$/.test(url)) {
+    return Promise.resolve(jsonResponse(behaviour.probeStatus, { ok: behaviour.probeStatus === 200 }));
   }
 
   return Promise.resolve(jsonResponse(404, { message: 'unexpected URL in test stub' }));

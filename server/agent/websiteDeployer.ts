@@ -53,6 +53,10 @@ export interface DeployResult {
   path?: string;
   url?: string;
   isPWA?: boolean;
+  /** VER-L5: why a failed deploy failed — the old `{success: false}`
+   * with no reason left callers guessing (and the PWA preview silently
+   * missing). Present on failure; absent on success. */
+  reason?: string;
 }
 
 /**
@@ -521,7 +525,7 @@ export async function deployHtmlFile(
   try {
     let htmlContent = (rawHtml || '').trim();
     if (!htmlContent || htmlContent.length < 30 || !htmlContent.includes('<')) {
-      return { success: false };
+      return { success: false, reason: 'HTML too short or not HTML — deploy refused (needs >= 30 chars with markup)' };
     }
 
     if (!htmlContent.toLowerCase().includes('<!doctype html>')) {
@@ -1027,7 +1031,7 @@ self.addEventListener('fetch', (event) => {
     };
   } catch (err) {
     console.warn("Failed to deploy HTML and PWA files:", err);
-    return { success: false };
+    return { success: false, reason: err instanceof Error ? err.message : String(err) };
   }
 }
 

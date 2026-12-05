@@ -366,27 +366,34 @@ await check('cap constants are exactly 3 rounds / 24576 tokens / 600000ms', () =
   assert.equal(TURN_REPAIR_MAX_OUTPUT_TOKENS, 24576);
   assert.equal(TURN_MAX_MS, 10 * 60 * 1000);
 });
-await check('round 1 and round 2 dispatch; round 4 does not', () => {
+await check('rounds 1, 2 and 3 dispatch; round 4 does not', () => {
   const base = { repairRounds: 0, verifyFailures: 1, repairOutputTokens: 0, turnStartedAtMs: 1000 };
   assert.equal(repairBudgetCheck(base, { nowMs: 2000, deterministicFailure: true }).allowed, true);
   assert.equal(repairBudgetCheck({ ...base, repairRounds: 1, verifyFailures: 2 }, { nowMs: 2000, deterministicFailure: true }).allowed, true);
+  assert.equal(repairBudgetCheck({ ...base, repairRounds: 2, verifyFailures: 3 }, { nowMs: 2000, deterministicFailure: true }).allowed, true, 'the 3rd repair round dispatches after the 3rd verify failure (VER-M1)');
   const fourth = repairBudgetCheck({ ...base, repairRounds: 3, verifyFailures: 3 }, { nowMs: 2000, deterministicFailure: true });
   assert.equal(fourth.allowed, false);
   assert.equal(fourth.capHit, 'rounds');
 });
-await check('escalation desync fixed: 3rd verify failure gives up and blocks dispatch', () => {
+await check('escalation desync fixed: 4th verify failure gives up and blocks dispatch', () => {
   assert.equal(escalationDecision(1).step, 'cheap-retry');
   assert.equal(escalationDecision(2).step, 'escalate-openrouter');
-  assert.equal(escalationDecision(3).step, 'give-up');
-  assert.equal(escalationDecision(3, 3).step, 'give-up');
-  const blocked = repairBudgetCheck(
+  assert.equal(escalationDecision(3).step, 'escalate-openrouter', '3rd failure stays escalated — the 3rd repair round still dispatches (VER-M1)');
+  assert.equal(escalationDecision(4).step, 'give-up');
+  assert.equal(escalationDecision(4, 3).step, 'give-up');
+  const allowed = repairBudgetCheck(
     { repairRounds: 2, verifyFailures: 3, repairOutputTokens: 0, turnStartedAtMs: 1000 },
+    { nowMs: 2000, deterministicFailure: true },
+  );
+  assert.equal(allowed.allowed, true, '3rd verify failure must not block the 3rd repair round');
+  const blocked = repairBudgetCheck(
+    { repairRounds: 2, verifyFailures: 4, repairOutputTokens: 0, turnStartedAtMs: 1000 },
     { nowMs: 2000, deterministicFailure: true },
   );
   assert.equal(blocked.allowed, false);
   assert.equal(blocked.capHit, 'escalation');
   assert.equal(finalCheckGiveUpDecision(1), null, 'final check after 1 failure must not give up');
-  assert.notEqual(finalCheckGiveUpDecision(2), null, 'final check after 2 failures must give up (3rd failure)');
+  assert.equal(finalCheckGiveUpDecision(2), null, 'final check after 2 failures must not give up (3rd failure still repairs)');
   assert.notEqual(finalCheckGiveUpDecision(3), null, 'final check after 3 failures must give up (4th failure)');
 });
 await check('token budget stops dispatch at 24576 repair output tokens', () => {
@@ -576,27 +583,32 @@ function freshLoopCheckpoint(): ReturnType<typeof newTurnCheckpoint> {
 const WRITE_LOOP = sseToolCall('write_to_file', { TargetFile: 'projects/session_loop/index.html', CodeContent: GOOD_HTML, Overwrite: true });
 const TEXT_LOOP = sseText('Fixed the issues.');
 
-await check('loop stops after 2 repairs on 3 consecutive verify failures (escalation give-up wins)', async () => {
-  // The cap/escalation desync fix: the 3rd consecutive verify failure
-  // is the escalation give-up (verifyFailures 3), so NO 3rd repair round
-  // dispatches even though repairRounds (2) is still under the cap of
-  // 3 — the 3rd round is reserved for a deterministic failure with
-  // verifyFailures <= 2 (pure-level test D). A reviewer dispatch at
-  // repairRounds = 2 is always gated off (deterministicFailure: false,
-  // pure-level test '3rd round gated'), so the 3rd round is in fact
-  // reachable only via a mixed sequence — e.g. a reviewer repair at
-  // rounds 0–1 followed by deterministic verify failures.
+await check('loop dispatches all 3 repairs on consecutive verify failures; 4th failure gives up (VER-M1)', async () => {
+  // The promised "max 3 repair rounds" is real on the pure verify-failure
+  // path: failures 1–3 each dispatch a repair (the 3rd stays escalated),
+  // the 4th consecutive failure hits the rounds cap (repairRounds 3),
+  // and the post-loop final check names the give-up after 4 verify
+  // failures. A reviewer dispatch at repairRounds = 2 is always gated
+  // off (deterministicFailure: false, pure-level test '3rd round
+  // gated'), so the 3rd round is reachable on verify failures alone.
   const cp = freshLoopCheckpoint();
-  const { text, error } = await driveLoop('session_loop', [WRITE_LOOP, TEXT_LOOP, WRITE_LOOP, TEXT_LOOP, WRITE_LOOP, TEXT_LOOP, WRITE_LOOP, TEXT_LOOP], cp);
+  const { text, error, modelCalls } = await driveLoop('session_loop', [WRITE_LOOP, TEXT_LOOP, WRITE_LOOP, TEXT_LOOP, WRITE_LOOP, TEXT_LOOP, WRITE_LOOP, TEXT_LOOP], cp);
   assert.strictEqual(error, null, `loop must not throw, got ${String(error)}`);
   assert.ok(text, 'loop must return text');
+  assert.equal(modelCalls, 8, `expected 8 model rounds (write/text x4), got ${String(modelCalls)}`);
   const rounds = repairRoundActions();
   assert.ok(rounds.length > 0, 'at least one repair round must dispatch');
-  assert.equal(Math.max(...rounds), 2, `max repair round must be 2 after the give-up, got ${JSON.stringify(rounds)}`);
-  assert.ok(!text.includes('repair round 3'), 'no 3rd repair round may dispatch after the escalation give-up');
-  assert.ok(text.includes('gave up after 3 verify failures'), `final note must name the give-up: ${text.slice(-800)}`);
-  assert.ok(text.includes('2 of 3 repair rounds'), `final note must state the true count: ${text.slice(-800)}`);
-  assert.ok(text.includes('verify escalation gave up'), `cap note must name the escalation gate: ${text.slice(-800)}`);
+  assert.equal(Math.max(...rounds), 3, `max repair round must be 3 after the fix, got ${JSON.stringify(rounds)}`);
+  // (The dispatch itself is proven by max(...rounds) === 3 above — the
+  // delivered text names the count as "3 of 3 repair rounds", not as
+  // the literal "repair round 3", which only appears in action events.)
+  assert.ok(text.includes('gave up after 4 verify failures'), `final note must name the give-up: ${text.slice(-800)}`);
+  assert.ok(text.includes('3 of 3 repair rounds'), `final note must state the true count: ${text.slice(-800)}`);
+  // (No 'repair round budget spent' note is expected here: the loop ends
+  // after the 8 scripted rounds and the 4th failure is observed by the
+  // post-loop final check — the rounds-cap note only fires when an
+  // in-loop hook hits the cap. The pure §D tests already prove the
+  // rounds cap blocks a 4th dispatch.)
 });
 await check('loop stops at the token budget with a clear report', async () => {
   const cp = freshLoopCheckpoint();

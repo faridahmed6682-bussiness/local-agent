@@ -356,6 +356,14 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
   const useEmbeddedRouter = !baseUrl || !apiKey;
   const chain = opts.chain?.length ? opts.chain : chatChain();
   const timeoutMs = Math.min(Math.max(opts.timeoutMs || 60000, 5000), 120000);
+  // ORC-M7: an OVERALL deadline for the whole chain — the old code gave
+  // every model its own full timeoutMs, so a 12-model chain could run
+  // 12x the budget (up to 24 min). The deadline caps the total at
+  // min(chain.length * timeoutMs, 180s); each attempt gets only the
+  // time left on it, and no new attempt starts once it is spent.
+  const overallBudgetMs = Math.min(chain.length * timeoutMs, 180_000);
+  const deadlineMs = Date.now() + overallBudgetMs;
+  const remainingMs = (): number => deadlineMs - Date.now();
   const userContent: MessageContent = opts.imageBase64
     ? [
         { type: 'text', text: opts.user },
@@ -390,12 +398,16 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
       ownerKey: opts.ownerKey,
     });
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    // ORC-M7: the race uses the overall deadline, not the full per-model
+    // timeout — a chain that already burned most of its budget must not
+    // grant the router another full timeoutMs.
+    const embeddedTimeoutMs = Math.min(timeoutMs, Math.max(remainingMs(), 1));
     const timeoutPromise = new Promise<never>((_, reject) => {
       timeoutId = setTimeout(() => {
-        const err = new Error(`Embedded router timed out after ${String(timeoutMs)}ms`);
+        const err = new Error(`Embedded router timed out after ${String(embeddedTimeoutMs)}ms`);
         err.name = 'AbortError';
         reject(err);
-      }, timeoutMs);
+      }, embeddedTimeoutMs);
     });
     let response: Response;
     let usedModel: string;
@@ -404,25 +416,69 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
     } finally {
       if (timeoutId) clearTimeout(timeoutId);
     }
-    const text = await response.text();
+    // ORC-M7: the body read is bounded by the same overall deadline — a
+    // slow body could otherwise run past the budget after the route
+    // itself answered in time. The timer is named AbortError so a
+    // timeout here reads as a router timeout, not a crash.
+    let bodyTimer: ReturnType<typeof setTimeout> | undefined;
+    let text: string;
+    try {
+      text = await Promise.race([
+        response.text(),
+        new Promise<never>((_, reject) => {
+          bodyTimer = setTimeout(() => {
+            const err = new Error('Embedded router body read timed out');
+            err.name = 'AbortError';
+            reject(err);
+          }, Math.max(remainingMs(), 1));
+        }),
+      ]);
+    } finally {
+      if (bodyTimer) clearTimeout(bodyTimer);
+    }
     if (!response.ok) {
       throw new Error(`Embedded router failed (HTTP ${String(response.status)}): ${text.slice(0, 200)}`);
     }
-    const body: unknown = JSON.parse(text);
+    // ORC-M7: a SyntaxError from JSON.parse is a clean error here, not a
+    // raw SyntaxError — mirroring the external path's model-failure
+    // handling (the embedded router already walked its own chain, so
+    // there is no next model to try; the caller sees a readable error).
+    let body: unknown;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      throw new Error('Embedded router returned unparseable JSON');
+    }
     const out = extractContent(body);
     const usage = extractUsage(body);
     return { text: out, model: usedModel, usage };
   }
   let lastErr = new Error('No model in the chain answered.');
+  // ORC-M7: transport failures get ONE retry on the next model, then the
+  // call gives up — the old code `break` (next model) on every transport
+  // failure, so a dead network walked the whole chain burning a timeout
+  // per model.
+  let transportFailures = 0;
   for (const model of chain) {
+    // ORC-M7: no new attempt starts once the overall deadline is spent.
+    if (remainingMs() <= 0) {
+      lastErr = new Error(`LLM chain deadline spent (${String(overallBudgetMs)}ms); no further model attempted.`);
+      break;
+    }
     // One attempt with reasoning_effort, plus one retry without it if the
     // router rejects the value (HTTP 400) — never burn the chain on it.
     const effortAttempts = opts.reasoningEffort ? [opts.reasoningEffort, undefined] : [undefined];
     for (const effort of effortAttempts) {
+      // ORC-M7: per-attempt timeout — declared here so the catch below
+      // can name it in the timeout message.
+      let attemptTimeoutMs = timeoutMs;
       try {
         noteModelAttempt(model);
         const controller = new AbortController();
-        const timer = setTimeout(() => { controller.abort(); }, timeoutMs);
+        // ORC-M7: this attempt gets only the time left on the overall
+        // deadline, never a fresh full timeoutMs.
+        attemptTimeoutMs = Math.min(timeoutMs, Math.max(remainingMs(), 1));
+        const timer = setTimeout(() => { controller.abort(); }, attemptTimeoutMs);
         let res: Response;
         try {
           res = await fetch(`${baseUrl}/chat/completions`, {
@@ -440,7 +496,26 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
         } finally {
           clearTimeout(timer);
         }
-        const text = await res.text();
+        // ORC-M7: the body read is bounded by the remaining deadline
+        // too — headers arriving in time must not let a stalled body
+        // run past the budget. Named AbortError so the catch below
+        // treats it as a model timeout (next model), not a crash.
+        let textTimer: ReturnType<typeof setTimeout> | undefined;
+        let text: string;
+        try {
+          text = await Promise.race([
+            res.text(),
+            new Promise<never>((_, reject) => {
+              textTimer = setTimeout(() => {
+                const err = new Error(`Model ${model} body read timed out`);
+                err.name = 'AbortError';
+                reject(err);
+              }, Math.max(remainingMs(), 1));
+            }),
+          ]);
+        } finally {
+          if (textTimer) clearTimeout(textTimer);
+        }
         if (!res.ok) {
           if (res.status === 400 && effort) {
             lastErr = new Error(`Model ${model} rejected reasoning_effort=${effort}; retrying without it.`);
@@ -498,7 +573,7 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
       } catch (err) {
         if (caughtName(err) === 'AbortError') {
           recordModelFailure(model, 408);
-          lastErr = new Error(`Model ${model} timed out after ${String(timeoutMs)}ms; trying next in chain.`);
+          lastErr = new Error(`Model ${model} timed out after ${String(attemptTimeoutMs)}ms; trying next in chain.`);
           break; // next model (don't retry a timeout with/without effort)
         }
         // M3 (catch path): a SyntaxError from JSON.parse is a model
@@ -511,7 +586,14 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
         }
         lastErr = err instanceof Error ? err : new Error(caughtMessage(err) || String(err));
         // Transport errors: try the next model once, then give up.
-        if (/fetch failed|ECONNREFUSED|ENOTFOUND|EAI_AGAIN/i.test(caughtMessage(err))) break;
+        // ORC-M7: the second transport failure throws instead of walking
+        // the rest of the chain (a dead network must not burn a timeout
+        // per model).
+        if (/fetch failed|ECONNREFUSED|ENOTFOUND|EAI_AGAIN/i.test(caughtMessage(err))) {
+          transportFailures += 1;
+          if (transportFailures >= 2) throw lastErr;
+          break; // next model, once
+        }
         throw lastErr;
       }
     }
@@ -594,15 +676,17 @@ export function classifyTask(prompt: string): 'coding' | 'reasoning' | 'chat' {
   // noun ("what style is this website?", "what does this API do?") is
   // 'chat', not 'coding'. A question-form prompt (leading what|why|how|
   // which|who|when|where) whose only coding hits are bare nouns
-  // (design|style|page|preview|app|form|button|api) and which carries
+  // (design|style|page|preview|app|form|button|api|code) and which carries
   // no build/action verb is demoted before the coding test; a verb
   // ("what button should I add?", "how do I fix this bug?") keeps it
-  // coding.
+  // coding. ORC-L2: `code` is a bare noun here, NOT a build verb —
+  // "what does this code do?" asks ABOUT code, it does not ask to
+  // write any, so it demotes to 'chat'.
   if (codingRe.test(p)) {
     const questionLeadRe = /^\s*(what|why|how|which|who|when|where)\b/i;
-    const bareNounRe = /\b(design|style|page|preview|app|form|button|api)\b/;
+    const bareNounRe = /\b(design|style|page|preview|app|form|button|api|code)\b/;
     const buildVerbRe =
-      /\b(build|make|create|fix|repair|debug|deploy|write|edit|change|update|add|remove|delete|generate|improve|refactor|clone|import|code|coding|install|publish)\b/;
+      /\b(build|make|create|fix|repair|debug|deploy|write|edit|change|update|add|remove|delete|generate|improve|refactor|clone|import|coding|install|publish)\b/;
     if (!(questionLeadRe.test(p) && bareNounRe.test(p) && !buildVerbRe.test(p))) return 'coding';
   }
   if (reasoningRe.test(p)) return 'reasoning';

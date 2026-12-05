@@ -109,7 +109,7 @@ await check('M6: reviewerCheapModel returns the cheap-chain gemini head, loop mo
 });
 
 // --- H1: the verify-escalation decision table -------------------------------
-await check('H1: escalationDecision — cheap retry, then OpenRouter :free, then give up', () => {
+await check('H1: escalationDecision — cheap retry, then OpenRouter :free (2nd + 3rd), then give up at 4', () => {
   assert.strictEqual(MAX_VERIFY_CHEAP_RETRIES, 2);
   assert.deepEqual(
     escalationDecision(1),
@@ -119,13 +119,20 @@ await check('H1: escalationDecision — cheap retry, then OpenRouter :free, then
     escalationDecision(2),
     { step: 'escalate-openrouter', coderChain: 'openrouter', reason: 'verify failed twice — coder escalates to the OpenRouter :free model' },
   );
-  const giveUp = escalationDecision(3);
+  // VER-M1: the 3rd failure stays escalated — the 3rd repair round
+  // dispatches, so "max 3 rounds" is real on the pure verify path.
+  assert.deepEqual(
+    escalationDecision(3),
+    { step: 'escalate-openrouter', coderChain: 'openrouter', reason: 'verify failed 3 times — coder escalates to the OpenRouter :free model' },
+  );
+  const giveUp = escalationDecision(4);
   assert.strictEqual(giveUp.step, 'give-up');
   assert.strictEqual(giveUp.coderChain, 'openrouter');
   assert.match(giveUp.reason, /report honestly/);
   const brief = 'broken asset: /projects/x/app.js (HTTP 404)';
   assert.ok(!verifyRepairPrompt(brief, 1, 2, false).includes('ESCALATED'), 'cheap repair prompt is not marked escalated');
   assert.ok(verifyRepairPrompt(brief, 2, 2, true).includes('repair round 2/2 — ESCALATED REPAIR'), 'escalated prompt carries the marker');
+  assert.ok(verifyRepairPrompt(brief, 3, 3, true, 3).includes('(verify failed 3 times)'), '3rd-failure escalated marker names the count');
   const line = escalationLogLine('session-h1', 2, escalationDecision(2));
   assert.ok(line.includes('step=escalate-openrouter coderChain=openrouter'), `log line names the retargeted step, got: ${line}`);
   assert.ok(!/hydrogen/i.test(line), 'log line never names Hydrogen');

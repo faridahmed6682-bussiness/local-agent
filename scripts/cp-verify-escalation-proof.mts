@@ -4,15 +4,17 @@
 // Proves:
 //  1. The decision rule: 1st verify failure -> cheap retry on the cheap
 //     chain; 2nd failure -> escalate the coder to the OpenRouter :free
-//     model (never Hydrogen — R1 C1, user order 2026-12-02); 3rd+ ->
-//     give up and report honestly. The 3rd failure is observed by the
-//     post-loop final check (R2 N4) — the repair hooks are capped at 2,
-//     so finalCheckGiveUpDecision fires only at 2 prior failures.
+//     model (never Hydrogen — R1 C1, user order 2026-12-02); 3rd failure
+//     -> STAYS escalated (VER-M1, 2026-12-05: the promised "max 3 repair
+//     rounds" is real on the pure verify-failure path); 4th+ ->
+//     give up and report honestly. The 4th failure is observed by the
+//     post-loop final check (R2 N4) — the repair hooks are capped at 3,
+//     so finalCheckGiveUpDecision fires only at 3 prior failures.
 //  2. The repair prompt carries ONLY the failing-test output (the
 //     verification brief) plus the round marker — never re-sent history
 //     or the plan — in both the cheap and the escalated variant.
-//  3. The escalated variant is marked ESCALATED and only fires on the
-//     2nd failure (repair round 2/2).
+//  3. The escalated variant is marked ESCALATED and fires on the
+//     2nd and 3rd failures (repair rounds 2/3 and 3/3).
 //  4. MAX_VERIFY_CHEAP_RETRIES is 2 (the loops alias MAX_REPAIR_ROUNDS
 //     to it, so the rule and the loop budget cannot drift apart).
 //  5. The escalation log line names session, failure count, step and chain.
@@ -49,16 +51,24 @@ assert.deepEqual(
   { step: 'escalate-openrouter', coderChain: 'openrouter', reason: 'verify failed twice — coder escalates to the OpenRouter :free model' },
   '2nd failure: escalate to the OpenRouter :free model',
 );
-const giveUp = escalationDecision(3);
-assert.equal(giveUp.step, 'give-up', '3rd failure: give up');
+// VER-M1: the 3rd failure stays escalated — the 3rd repair round
+// dispatches, so "max 3 rounds" is real on the pure verify path.
+assert.deepEqual(
+  escalationDecision(3),
+  { step: 'escalate-openrouter', coderChain: 'openrouter', reason: 'verify failed 3 times — coder escalates to the OpenRouter :free model' },
+  '3rd failure: still escalated (3rd repair round dispatches)',
+);
+const giveUp = escalationDecision(4);
+assert.equal(giveUp.step, 'give-up', '4th failure: give up');
 assert.equal(giveUp.coderChain, 'openrouter', 'give-up keeps the openrouter chain named (no more rounds to run)');
 assert.match(giveUp.reason, /report honestly/, 'give-up reason says so');
 
-// --- 1b. Final-check give-up: reachable only at 2 prior failures (R2 N4) ---
+// --- 1b. Final-check give-up: reachable only at 3 prior failures (R2 N4) ---
 assert.equal(finalCheckGiveUpDecision(0), null, '0 prior failures: a final-check failure is not a give-up (a cheap retry would be the lie — no round follows)');
 assert.equal(finalCheckGiveUpDecision(1), null, '1 prior failure: a final-check failure is not a give-up');
-const finalGiveUp = finalCheckGiveUpDecision(2);
-assert.ok(finalGiveUp, '2 prior failures: the final-check failure IS the give-up');
+assert.equal(finalCheckGiveUpDecision(2), null, '2 prior failures: a final-check failure is the 3rd, which still repairs');
+const finalGiveUp = finalCheckGiveUpDecision(3);
+assert.ok(finalGiveUp, '3 prior failures: the final-check failure IS the give-up (4th failure)');
 assert.equal(finalGiveUp.step, 'give-up', 'final-check give-up step');
 assert.match(finalGiveUp.reason, /report honestly/, 'final-check give-up reason says so');
 

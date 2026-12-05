@@ -209,6 +209,8 @@ const behaviour = {
   serviceList: [] as Array<Record<string, unknown>>,
   /** GET /v1/services/<id>/deploys/<dep> poll outcome. */
   poll: 'live' as 'live' | 'build_failed' | '404' | '500' | 'running',
+  /** VER-M3: HTTP status the live probe (GET the service URL) answers. */
+  probeStatus: 200,
   /** GitHub: repos.get outcome. */
   repoGet: 'missing' as 'missing' | 'exists',
   /** GitHub: login returned by GET /user. */
@@ -323,6 +325,12 @@ globalThis.fetch = (input: unknown, init?: RequestInit): Promise<Response> => {
       return Promise.resolve(jsonResponse(behaviour.updateRefStatus, behaviour.updateRefStatus === 200 ? {} : { message: 'Unprocessable Entity' }));
     }
     return Promise.resolve(jsonResponse(404, { message: 'not found (test stub)' }));
+  }
+
+  // VER-M3: the live probe — Render says "live", startDeploy fetches the
+  // service URL once. Answered from behaviour (default 200).
+  if (/^https:\/\/[A-Za-z0-9-]+\.onrender\.com\/?$/.test(url)) {
+    return Promise.resolve(jsonResponse(behaviour.probeStatus, { ok: behaviour.probeStatus === 200 }));
   }
 
   return Promise.resolve(jsonResponse(404, { message: 'unexpected URL in test stub' }));
@@ -497,6 +505,24 @@ await check('R3-L2: a mixed-case repo deploys under the lowercased canonical ser
   const record = await getDeployServiceRecord('alice/My-Shop', 'main', null);
   assert.ok(record, 'record stored under the canonical repo');
   assert.equal(record.serviceId, 'srv-created-1');
+});
+
+await check('VER-M3: Render says live but the URL probe 404s — stage is error, not live', async () => {
+  behaviour.repoGet = 'missing';
+  behaviour.ghLogin = 'alice';
+  behaviour.serviceList = [];
+  behaviour.poll = 'live';
+  behaviour.probeStatus = 404;
+  try {
+    const job = await startDeploy({ sessionId: 'session_test', repo: 'alice/shop' });
+    const stage = await waitForTerminal(job.id);
+    assert.equal(stage, 'error', `a 404ing live URL must not be reported live, got ${stage}`);
+    const err = getDeployJob(job.id)?.error || '';
+    assert.match(err, /onrender\.com/, `error must name the probed URL, got: ${err}`);
+    assert.match(err, /404/, `error must name the probe status, got: ${err}`);
+  } finally {
+    behaviour.probeStatus = 200;
+  }
 });
 
 // ---------------------------------------------------------------------------

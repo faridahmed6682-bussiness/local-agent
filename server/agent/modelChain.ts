@@ -674,25 +674,36 @@ async function fetchOpenRouter(): Promise<Array<{ id: string; contextLength?: nu
 // retired 1.0/1.5 generations, strip the `models/` prefix. Exclusion of
 // paid/media models happens at ingestion (isModelExcluded), not here.
 export async function fetchGeminiModels(apiKey: string): Promise<string[]> {
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`, {
-    headers: { Accept: 'application/json' },
-    signal: AbortSignal.timeout(20000),
-  });
-  if (!res.ok) throw new Error(`Gemini /v1beta/models HTTP ${String(res.status)}`);
-  const body: unknown = await res.json();
-  const models = isRecord(body) && Array.isArray(body.models) ? body.models : [];
-  // STEP 16 (a): NO cap on the live list. The old `.slice(0, 25)` silently
-  // dropped any free model past position 25. Paid/retired models are
-  // dropped at ingestion (isModelExcluded in refreshCatalog), never by
-  // position, so the full live list is safe to keep.
-  return models
-    .filter((m): m is Record<string, unknown> =>
-      isRecord(m) &&
-      Array.isArray(m.supportedGenerationMethods) &&
-      m.supportedGenerationMethods.includes('generateContent'),
-    )
-    .map((m) => (typeof m.name === 'string' ? m.name.replace(/^models\//, '') : ''))
-    .filter((id) => id && !id.includes('1.0') && !id.includes('1.5'));
+  // ORC-M6: follow nextPageToken — the old single fetch silently dropped
+  // every model past the first page (the live list is ~100+ models, and
+  // the API pages at 50 by default). Safety cap: 10 pages.
+  const ids: string[] = [];
+  let pageToken: string | undefined;
+  for (let page = 0; page < 10; page++) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}&pageSize=100${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
+    const res = await fetch(url, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!res.ok) throw new Error(`Gemini /v1beta/models HTTP ${String(res.status)}`);
+    const body: unknown = await res.json();
+    const models = isRecord(body) && Array.isArray(body.models) ? body.models : [];
+    // STEP 16 (a): NO cap on the live list. The old `.slice(0, 25)` silently
+    // dropped any free model past position 25. Paid/retired models are
+    // dropped at ingestion (isModelExcluded in refreshCatalog), never by
+    // position, so the full live list is safe to keep.
+    ids.push(...models
+      .filter((m): m is Record<string, unknown> =>
+        isRecord(m) &&
+        Array.isArray(m.supportedGenerationMethods) &&
+        m.supportedGenerationMethods.includes('generateContent'),
+      )
+      .map((m) => (typeof m.name === 'string' ? m.name.replace(/^models\//, '') : ''))
+      .filter((id) => id && !id.includes('1.0') && !id.includes('1.5')));
+    pageToken = isRecord(body) && typeof body.nextPageToken === 'string' && body.nextPageToken ? body.nextPageToken : undefined;
+    if (!pageToken) break;
+  }
+  return ids;
 }
 
 // R1 M2 — owner filter for the two JSON key stores. Mirrors
@@ -1196,7 +1207,13 @@ function isHealthy(id: string): boolean {
   if (u.cooldownUntil > Date.now()) return false;
   pruneMinuteStamps(u, Date.now());
   if (u.minuteStamps.length >= rpmCap(id)) return false;
-  if (u.dayCount >= dailyCap(id)) return false;
+  // ORC-L4: the per-model dayCount park must not apply to OpenRouter
+  // models — the persisted served-count check (openRouterPoolExhausted
+  // below) is the documented authority for the shared 50/day pool, and
+  // noteModelAttempt increments dayCount per ATTEMPT (not per served
+  // request), so the park fired after 50 attempts even when the pool
+  // still had quota. Non-OpenRouter models keep the park.
+  if (!isOpenRouterModel(id) && u.dayCount >= dailyCap(id)) return false;
   if (isOpenRouterModel(id) && openRouterPoolExhausted()) {
     return false; // OpenRouter free 50/day shared pool exhausted (persisted)
   }
@@ -1244,8 +1261,14 @@ export function getChainForTask(task: TaskKind, providerFilter?: string, limit =
     if (chain.length >= limit) break;
   }
   // Floor: the router's own live-ranked chains (never a hardcoded model ID).
-  for (const m of ROUTER_CHAINS[task]) {
-    chain.push({ model: m, provider: 'freellmapi', tier: 3, score: 40 });
+  // ORC-M5: only when no provider filter is set — a filtered chain must
+  // contain only that provider's models. An 'auto:*' entry is a
+  // freellmapi router pseudo-model, not a Gemini/OpenRouter model, and
+  // orderGeminiChain was passing it to the Gemini SDK as a model id.
+  if (!providerFilter) {
+    for (const m of ROUTER_CHAINS[task]) {
+      chain.push({ model: m, provider: 'freellmapi', tier: 3, score: 40 });
+    }
   }
   return chain;
 }

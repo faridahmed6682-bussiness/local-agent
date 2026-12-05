@@ -56,6 +56,31 @@ const BINARY_PROBE_BYTES = 8192;
 const ANTIGRAVITY_WORKSPACE_NOTE =
   "Work in your sandbox workspace: create each assigned file there with its complete contents — the files in your workspace are the deliverable. Do not paste file contents into your reply; the workspace snapshot is collected automatically.";
 
+/** PAR-M4: the Antigravity agent is a background worker with its own
+ * sandbox workspace — it writes files there, it does NOT print them.
+ * The chat coder's system prompt (CODER_SYSTEM: `--- FILE: ---` blocks
+ * + Aider SEARCH/REPLACE) is wrong for it: pasted file contents burn
+ * the token budget and the Aider format is meaningless to a workspace
+ * agent. This prompt replaces opts.system wholesale; the snapshot
+ * collection (not the reply) is the deliverable. */
+const ANTIGRAVITY_SYSTEM_PROMPT = [
+  'You are a background Coder worker in a parallel multi-agent build. You NEVER talk to the user — the main agent does that.',
+  'Write ONLY the files assigned to you, in your sandbox workspace, with their complete contents — the files in your workspace are the deliverable.',
+  'Follow the shared design in the architecture spec so your files match the other parts. Do not write any file outside your assigned list.',
+  'Token discipline (nonhuman): minimal correct diff, no narration, no filler, no unrequested comments/blank-line padding, and no re-printing unchanged code. Never cut validation, auth, or escaping to save tokens.',
+].join('\n');
+
+/** PAR-M4: the chat coder's output-format reminder (`--- FILE: ---` /
+ * Aider blocks) is appended to every coder user prompt — cut it before
+ * the prompt reaches the workspace agent. The marker is matched
+ * literally here, never imported from parallelBuild.ts (that would
+ * create an import cycle: parallelBuild imports this adapter). */
+const FORMAT_SUFFIX_MARKER = 'Output-format reminder (read last):';
+function stripCoderFormatSuffix(user: string): string {
+  const idx = user.indexOf(FORMAT_SUFFIX_MARKER);
+  return (idx >= 0 ? user.slice(0, idx) : user).trimEnd();
+}
+
 export interface AntigravityCoderDeps {
   /** Injectable for hermetic tests (defaults to the real client). */
   startTask?: typeof startAntigravityTask;
@@ -193,7 +218,11 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
     const snapshotDir = await mkdtemp(path.join(tmpdir(), "antigravity-coder-"));
     let extractedDir: string | undefined;
     try {
-      const prompt = [opts.system, opts.user, ANTIGRAVITY_WORKSPACE_NOTE].join("\n\n");
+      // PAR-M4: the workspace agent gets its own system prompt and a
+      // user prompt WITHOUT the chat coder's `--- FILE: ---` / Aider
+      // output-format reminder — it writes files in its sandbox, it
+      // does not print them.
+      const prompt = [ANTIGRAVITY_SYSTEM_PROMPT, stripCoderFormatSuffix(opts.user), ANTIGRAVITY_WORKSPACE_NOTE].join("\n\n");
       const result = await startTask({
         apiKey: leased.key,
         prompt,

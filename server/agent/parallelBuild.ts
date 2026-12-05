@@ -112,13 +112,25 @@ export function extractFileContracts(planText: string): Map<string, string> {
   const after = text.slice(start).replace(/^FILE OPERATIONS:\s*/i, '');
   const end = after.search(/^PARTS:/im);
   const section = end >= 0 ? after.slice(0, end) : after;
+  // A FILE OPERATIONS line may name several files ("create a, b, c.") or
+  // one file per contract ("a — hero + grid. b — cards."). Split each
+  // line at every file token: the contract for a file is the prose up to
+  // the NEXT file token, so a bare file list yields no contracts at all
+  // (the old code took only the first token and swallowed the other
+  // filenames on the line as that file's "contract" — leaking other
+  // parts' files into a coder's prompt, cp-plan-file-proof §5).
+  const fileRe = /([\w./\\-]+\.(?:tsx|ts|jsx|js|css|html|json|svg|xml|webmanifest|md))\b/gi;
   for (const line of section.split('\n')) {
-    const tok = /([\w./\\-]+\.(?:tsx|ts|jsx|js|css|html|json|svg|xml|webmanifest|md))\b/i.exec(line);
-    if (!tok) continue;
-    const f = normalizePlanFile(tok[1]);
-    if (!f || out.has(f)) continue;
-    const contract = line.replace(tok[0], '').replace(/^[\s\-–—:•]+/, '').trim().slice(0, 160);
-    if (contract) out.set(f, contract);
+    const toks = [...line.matchAll(fileRe)];
+    for (let i = 0; i < toks.length; i++) {
+      const tok = toks[i]!;
+      const f = normalizePlanFile(tok[1]!);
+      if (!f || out.has(f)) continue;
+      const segStart = (tok.index ?? 0) + tok[0].length;
+      const segEnd = i + 1 < toks.length ? (toks[i + 1]!.index ?? line.length) : line.length;
+      const contract = line.slice(segStart, segEnd).replace(/^[\s\-–—:•,;]+/, '').replace(/[\s.,;]+$/, '').trim().slice(0, 160);
+      if (contract) out.set(f, contract);
+    }
   }
   return out;
 }
@@ -246,6 +258,13 @@ function normalizePlanFile(raw: string): string | null {
   const base = (f.split('/').pop() || '').toLowerCase();
   if (PROTECTED_FILES.has(base)) return null;
   if (f.startsWith('projects/') || f.startsWith('src/')) return f;
+  // PAR-M1: any other relative path with a directory component is a real
+  // file (components/Navbar.tsx, lib/utils.ts, ...) — the old code dropped
+  // it, so coders never received it. sessionFileTarget places it under
+  // projects/<session>/; the executor ownership guard still enforces
+  // foreign paths. Bare names keep the site-asset allowlist, so a stray
+  // word never becomes a file.
+  if (f.includes('/')) return f;
   if (!f.includes('/')) {
     const ext = base.includes('.') ? (base.split('.').pop() || '') : '';
     if (ext && SITE_ASSET_EXTENSIONS.has(ext)) return f;
@@ -451,9 +470,11 @@ export async function assignDistinctKeys(partCount: number, holder: string = par
   const seen = new Set<string>();
   const usedUnits = new Set<string>();
 
-  let round = 0;
+  // PAR-L2: iterate the FULL list every round — pickLeasableKey already
+  // skips `seen` keys, so slicing by round only shrank the pool (a key
+  // skipped for a leased unit in round 0 never came back).
   while (assigned.length < partCount) {
-    const chosen = await pickLeasableKey(geminiList.slice(round), 'gemini', seen, usedUnits, holder);
+    const chosen = await pickLeasableKey(geminiList, 'gemini', seen, usedUnits, holder);
     if (chosen) {
       seen.add(chosen.id);
       usedUnits.add(routerKeyUnit(chosen));
@@ -461,7 +482,6 @@ export async function assignDistinctKeys(partCount: number, holder: string = par
     } else {
       break;
     }
-    round++;
   }
 
   if (assigned.length > 0) {
@@ -474,17 +494,18 @@ export async function assignDistinctKeys(partCount: number, holder: string = par
   for (const provider of fallbackProviders) {
     if (assigned.length >= partCount) break;
     const list = await listRouterKeys(provider, { leaseHolder: holder, ownerKey }).catch(() => [] as RouterKey[]);
-    if (list.length > 0 && !fallbackProviderUsed) fallbackProviderUsed = provider;
-    let fRound = 0;
     while (assigned.length < partCount) {
-      const chosen = await pickLeasableKey(list.slice(fRound), provider, seen, usedUnits, holder);
+      const chosen = await pickLeasableKey(list, provider, seen, usedUnits, holder);
       if (chosen) {
+        // PAR-L1: only record the fallback provider when a key is
+        // actually leased from it — a non-empty list whose keys are all
+        // leased/unusable is not a fallback.
+        if (!fallbackProviderUsed) fallbackProviderUsed = provider;
         seen.add(chosen.id);
         assigned.push(chosen);
       } else {
         break;
       }
-      fRound++;
     }
   }
 
@@ -1058,12 +1079,33 @@ export async function runParallelCoders(opts: {
 
     // Slice 8c: per-part architecture — the slice, not the full plan.
     // Computed once here so the first attempt and the retry use the same
-    // slice for a part. R1 M7: the slice is the shared architecture only
-    // (byte-identical across parts); the per-part title is added by
-    // coderUserPrompt's YOUR PART tail, not by the slice.
-    const partArchitectures = parts.map(() =>
-      opts.planText ? planSliceForPart(opts.planText).architecture : opts.architecture,
-    );
+    // slice for a part. PAR-H1: a caller-supplied architecture wins as
+    // the base (the old code silently REPLACED it with the bare slice
+    // whenever planText was set, dropping those contracts). Either way,
+    // THIS part's per-file contracts are APPENDED to the base — never
+    // another part's (cp-plan-file-proof §5: a shared architecture
+    // carrying every part's contracts leaks cross-part files into each
+    // coder's prompt). Without them the coder never saw e.g.
+    // "index.html: dark hero, Bengali copy" and built a generic page.
+    // R1 M7: the slice is the shared architecture only (byte-identical
+    // across parts); the per-part title is added by coderUserPrompt's
+    // YOUR PART tail, not by the slice.
+    const sliceContracts = opts.planText ? extractFileContracts(opts.planText) : null;
+    const partArchitectures = parts.map((part) => {
+      const base = opts.architecture?.trim()
+        ? opts.architecture
+        : opts.planText
+          ? planSliceForPart(opts.planText).architecture
+          : opts.architecture;
+      if (!sliceContracts || !base) return base;
+      const contractLines = part.files.map((f) => {
+        const c = sliceContracts.get(f);
+        return c ? `- ${f}: ${c}` : null;
+      }).filter((x): x is string => !!x);
+      return contractLines.length
+        ? `${base}\n\nPer-file contracts from the plan:\n${contractLines.join('\n')}`
+        : base;
+    });
 
     // Launch ALL workers together — this is the parallelism (not serial rounds).
     const settled = await Promise.allSettled(
@@ -1195,7 +1237,7 @@ export async function runParallelCoders(opts: {
     // the first concrete merge error (write denial / read failure) so the
     // caller can report the real cause instead of the parser diagnosis.
     // `filesOverride` (H13 truncated retry) merges only the listed files.
-    const mergePart = async (i: number, text: string, attempt: number, durationMs: number, filesOverride?: string[]): Promise<{ wroteAny: boolean; writeError?: string; retryableError?: string; perFileErrors: Record<string, string> }> => {
+    const mergePart = async (i: number, text: string, attempt: number, durationMs: number, filesOverride?: string[]): Promise<{ wroteAny: boolean; writeError?: string; retryableError?: string; perFileErrors: Record<string, string>; deterministicErrorFiles: string[] }> => {
       const part = parts[i];
       const files = filesOverride ?? part.files;
       const parsed = parseCoderOutput(text, part.files);
@@ -1222,12 +1264,17 @@ export async function runParallelCoders(opts: {
       let writeError: string | undefined;
       let retryableError: string | undefined;
       const perFileErrors: Record<string, string> = {};
+      // PAR-M2: the files whose write was DETERMINISTICALLY denied
+      // (recordError with retryable=false) — the retry excludes exactly
+      // these files, not the whole part.
+      const deterministicErrorFiles: string[] = [];
       const recordError = (f: string, msg: string, retryable = false): void => {
         perFileErrors[f] = msg;
         if (retryable) {
           if (!retryableError) retryableError = msg;
-        } else if (!writeError) {
-          writeError = msg;
+        } else {
+          if (!deterministicErrorFiles.includes(f)) deterministicErrorFiles.push(f);
+          if (!writeError) writeError = msg;
         }
       };
       for (const f of files) {
@@ -1327,13 +1374,14 @@ export async function runParallelCoders(opts: {
         status: wroteAny ? 'done' : 'error',
         durationSec: Math.max(0.1, durationMs / 1000),
       });
-      return { wroteAny, perFileErrors, ...(writeError ? { writeError } : {}), ...(retryableError ? { retryableError } : {}) };
+      return { wroteAny, perFileErrors, deterministicErrorFiles, ...(writeError ? { writeError } : {}), ...(retryableError ? { retryableError } : {}) };
     };
 
     // Pass 1 — merge every coder's first attempt (coding chain).
     const wroteAnyByPart: boolean[] = [];
-    const writeErrorByPart: Array<string | undefined> = [];
     const retryableErrorByPart: Array<string | undefined> = [];
+    // PAR-M2: per-file deterministic denials, for the retry exclusion.
+    const deterministicErrorFilesByPart: Array<string[]> = [];
     const perFileErrorsByPart: Array<Record<string, string>> = [];
     const lastTextByPart: Array<string | null> = [];
     for (let i = 0; i < n; i++) {
@@ -1362,8 +1410,8 @@ export async function runParallelCoders(opts: {
         for (const f of part.files) failedSet.add(f);
         lastTextByPart.push(null);
         wroteAnyByPart.push(false);
-        writeErrorByPart.push(undefined);
         retryableErrorByPart.push(undefined);
+        deterministicErrorFilesByPart.push([]);
         perFileErrorsByPart.push({});
         partResults.push({ ...base, failureReason: `coder call failed: ${reasonMsg.slice(0, 200)}`, rawPreview: '' });
         onAgentStep?.({
@@ -1380,8 +1428,8 @@ export async function runParallelCoders(opts: {
       const merged = await mergePart(i, s.value.text, 1, durationMs);
       const wroteAny = merged.wroteAny;
       wroteAnyByPart.push(wroteAny);
-      writeErrorByPart.push(merged.writeError);
       retryableErrorByPart.push(merged.retryableError);
+      deterministicErrorFilesByPart.push(merged.deterministicErrorFiles);
       perFileErrorsByPart.push(merged.perFileErrors);
       if (!wroteAny) {
         // Server-side log: key id + model + diagnosis only — never key
@@ -1411,12 +1459,21 @@ export async function runParallelCoders(opts: {
     // a prompt that names the failure. A part that wrote even one file
     // is not retried — the main agent finishes its missing files.
     // M26: a part whose merge returned a DETERMINISTIC writeError
-    // (S18 ownership, protected path) is NOT retried: the same writes
-    // would be denied again on the cheap chain. R1 M3: a part whose
-    // only failure is a RETRYABLE content error (Aider SEARCH miss,
-    // read failure — retryableError, no writeError) IS retried, and
-    // the retry hint names that failure so the retry can fix it.
-    const failedIdx = wroteAnyByPart.map((w, i) => (w || writeErrorByPart[i] ? -1 : i)).filter((i) => i >= 0);
+    // (S18 ownership, protected path) is NOT retried for THOSE files:
+    // the same writes would be denied again on the cheap chain. PAR-M2:
+    // the exclusion is PER FILE, not per part — a part with one denied
+    // file and one retryable file IS retried, for the retryable file
+    // only. A part is skipped only when every file is deterministically
+    // denied or already written. R1 M3: a part whose only failure is a
+    // RETRYABLE content error (Aider SEARCH miss, read failure —
+    // retryableError, no writeError) IS retried, and the retry hint
+    // names that failure so the retry can fix it.
+    const failedIdx = wroteAnyByPart.map((w, i) => {
+      if (w) return -1;
+      const denied = new Set(deterministicErrorFilesByPart[i] ?? []);
+      const hasRetryableFile = parts[i].files.some((f) => !denied.has(f) && !writtenSet.has(f));
+      return hasRetryableFile ? i : -1;
+    }).filter((i) => i >= 0);
     if (failedIdx.length && !opts.isCancelled?.()) {
       // Element type carries `| undefined`: the spare list may be
       // shorter than failedIdx (pool short, or a test passing fewer
@@ -1448,14 +1505,19 @@ export async function runParallelCoders(opts: {
           const spare = spareKeys[p];
           const firstText = lastTextByPart[i];
           const diagnosis = firstText !== null ? diagnoseCoderOutput(firstText, parts[i].files) : null;
-          const missing = parts[i].files.filter((f) => !writtenSet.has(f));
+          // PAR-M2: retry only files that are neither written nor
+          // deterministically denied — a denied file is never re-asked
+          // (it would be denied again), and a written file is never
+          // re-written.
+          const denied = new Set(deterministicErrorFilesByPart[i] ?? []);
+          const missing = parts[i].files.filter((f) => !writtenSet.has(f) && !denied.has(f));
           // Truncation is deterministic at the same cap for the whole
           // part, so the retry asks for ONE missing file only — 8000
           // tokens is ample for a single file, and the rest fall to the
           // main agent exactly like a partial success.
           const retryFiles = diagnosis?.kind === 'truncated' && missing.length > 0
             ? missing.slice(0, 1)
-            : parts[i].files;
+            : missing;
           retryFilesByPart.set(i, retryFiles);
           const retryPart: BuildPart = {
             title: retryFiles.length === parts[i].files.length ? parts[i].title : `${parts[i].title} (missing: ${retryFiles.join(', ')})`,
@@ -1693,15 +1755,11 @@ export async function tryRunParallelBuild(opts: {
   // (H13) instead of folding dropped parts into the last one.
   const useParts = parts.length > keys.length ? balanceParts(parts, keys.length) : parts;
   // M31: coders get the plan's design section (not a blind 3000-char
-  // prefix) plus a one-line contract per planned file when the plan
-  // states one.
-  let architecture = opts.architecture || extractArchitecture(opts.planText);
-  const contracts = extractFileContracts(opts.planText);
-  const contractLines = parts.flatMap((p) => p.files).map((f) => {
-    const c = contracts.get(f);
-    return c ? `- ${f}: ${c}` : null;
-  }).filter((x): x is string => !!x);
-  if (contractLines.length) architecture += `\n\nPer-file contracts from the plan:\n${contractLines.join('\n')}`;
+  // prefix). Per-file contracts are NOT appended here: a shared
+  // architecture carrying every part's contracts would leak other
+  // parts' files into each coder's prompt (cp-plan-file-proof §5) —
+  // runParallelCoders appends each part's OWN contracts per part.
+  const architecture = opts.architecture || extractArchitecture(opts.planText);
   const result = await runParallelCoders({
     task: opts.task,
     architecture,

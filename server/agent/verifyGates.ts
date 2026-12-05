@@ -13,6 +13,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { scrubbedChildEnv } from './geminiService.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -311,7 +312,7 @@ export async function runKnipGate(
     const execRes = await execFileAsync(knipBin, args, {
       timeout: options?.timeoutMs ?? GATE_TIMEOUT_MS,
       maxBuffer: GATE_MAX_BUFFER_BYTES,
-      env: { ...process.env, NO_COLOR: '1' },
+      env: { ...scrubbedChildEnv(), NO_COLOR: '1' },
     });
     stdout = typeof execRes.stdout === 'string' ? execRes.stdout : '';
   } catch (err: unknown) {
@@ -471,7 +472,7 @@ export async function runAislopGate(
     const execRes = await execFileAsync(aislopBin, args, {
       timeout: options?.timeoutMs ?? GATE_TIMEOUT_MS,
       maxBuffer: GATE_MAX_BUFFER_BYTES,
-      env: { ...process.env, NO_COLOR: '1' },
+      env: { ...scrubbedChildEnv(), NO_COLOR: '1' },
     });
     stdout = typeof execRes.stdout === 'string' ? execRes.stdout : '';
   } catch (err: unknown) {
@@ -512,7 +513,10 @@ export async function runAislopGate(
 
   if (report.score === null || !report.scoreable) {
     return {
-      ran: true,
+      // VER-L7: a null score means the gate did NOT run to a verdict —
+      // the old `ran: true` let callers treat "no scoreable files" as a
+      // passed gate.
+      ran: false,
       skipped: true,
       skippedReason: 'aislop score is null (no scoreable JS/TS source files)',
       score: null,

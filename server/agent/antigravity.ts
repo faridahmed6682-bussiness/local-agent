@@ -369,7 +369,28 @@ export async function startAntigravityTask(
         `Antigravity task ${interactionId} timed out after ${String(timeoutMs)}ms; interaction cancelled`,
       );
     }
-    const current = await client.interactions.get(interactionId);
+    // PAR-M3: a transient poll failure (network blip, 5xx) must not kill
+    // a minutes-long remote run — retry the GET up to 3 times with
+    // backoff. Only after the last attempt fails is the interaction
+    // cancelled (a leftover run keeps burning quota) and the error thrown.
+    let current: AntigravityInteractionLike | null = null;
+    let pollError: unknown = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        current = await client.interactions.get(interactionId);
+        pollError = null;
+        break;
+      } catch (err) {
+        pollError = err;
+        if (attempt < 3) await sleep(1000 * attempt);
+      }
+    }
+    if (!current) {
+      await cancelAntigravityTask({ apiKey, interactionId, clientFactory });
+      throw new Error(
+        `Antigravity task ${interactionId} poll failed after 3 attempts: ${pollError instanceof Error ? pollError.message : String(pollError)}`,
+      );
+    }
     polls += 1;
     opts.onProgress?.({
       interactionId,

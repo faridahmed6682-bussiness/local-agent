@@ -129,6 +129,12 @@ export interface ToolExecutionContext {
   /** Item 6 (axe-core): carries the WCAG ~57% coverage caveat (and any post-cap
    * warning-only findings) into verifyBuiltSite's user-facing verdict. */
   axeCaveatNote?: string;
+  /** ORC-L3: wall-clock deadline for this turn (Date.now() ms) — set by
+   * the agent loops from turnStartedAtMs + TURN_MAX_MS. executeToolWithLiveEvents
+   * refuses to START a tool call past it, and verifyBuiltSite checks it
+   * before its expensive steps, so a turn that already spent its 10
+   * minutes cannot start new work that would overrun the cap. */
+  turnDeadlineMs?: number;
 }
 
 const execPromise = promisify(exec);
@@ -3502,6 +3508,9 @@ export interface PreviewPageCheck {
    * count as 0 in perfNumbers — never silently treated as known —
    * so a caller can report the weight budget as understated. */
   assetsWithUnknownBytes?: string[];
+  /** VER-M2: asset refs past the 100-ref check cap (checkPreviewPage) —
+   * never fetched, never silently dropped; the caller reports them. */
+  assetsUnchecked?: string[];
 }
 
 /**
@@ -4295,6 +4304,8 @@ export async function checkPreviewPage(
   const brokenAssets: Array<{ url: string; status: number | string }> = [];
   const jsSyntaxErrors: Array<{ url: string; error: string }> = [];
   const assetsWithUnknownBytes: string[] = [];
+  // VER-M2: refs past the total check cap (filled inside checkAssets).
+  const assetsUnchecked: string[] = [];
   const measureBodyBytes = async (res: Response): Promise<number | null> => {
     const reader = res.body?.getReader();
     if (!reader) return null;
@@ -4358,7 +4369,7 @@ export async function checkPreviewPage(
       }
     }
     const baseUrlObj = new URL(pageUrl);
-    const assetList = Array.from(assetMatches);
+    let assetList = Array.from(assetMatches);
     // L44: imports of inline module scripts are additional assets —
     // resolved against the page URL; an import target always loads as
     // a module.
@@ -4369,6 +4380,12 @@ export async function checkPreviewPage(
         scriptSrcTypes.set(abs, true);
       } catch { /* unresolvable specifier — ignored */ }
     }
+    // VER-M2: cap the TOTAL asset refs checked. The old code capped GET
+    // at 30 but HEAD-checked an unbounded tail at 3s each — a page with
+    // hundreds of refs could overrun the turn. Refs past the cap are
+    // listed in assetsUnchecked, never silently dropped.
+    assetsUnchecked.push(...assetList.slice(100));
+    assetList = assetList.slice(0, 100);
     // L44: imports found inside fetched .js bodies, fetched after the
     // main asset loop (one level deep).
     const pendingImportTargets: Array<{ spec: string; base: string }> = [];
@@ -4554,6 +4571,7 @@ export async function checkPreviewPage(
     perfIssues: perf.issues,
     perfNumbers: perf.numbers,
     assetsWithUnknownBytes,
+    assetsUnchecked,
   };
 }
 
@@ -4653,15 +4671,26 @@ async function verifySandpackReactProject(
 
   const hasReactSource = sourceFiles.some((f) => /\.(tsx|jsx)$/i.test(f.rel));
   let hasReactPackage = false;
+  let pkgJson: Record<string, unknown> | null = null;
   const pkgEntry = sourceFiles.find((f) => f.rel === 'package.json');
   if (pkgEntry) {
     try {
-      const pkgJson = JSON.parse(await fs.readFile(pkgEntry.abs, 'utf-8')) as Record<string, unknown>;
+      pkgJson = JSON.parse(await fs.readFile(pkgEntry.abs, 'utf-8')) as Record<string, unknown>;
       const deps = isRecord(pkgJson.dependencies) ? pkgJson.dependencies : {};
       const devDeps = isRecord(pkgJson.devDependencies) ? pkgJson.devDependencies : {};
       hasReactPackage = typeof deps.react === 'string' || typeof devDeps.react === 'string';
     } catch { /* checked again below */ }
   }
+
+  // VER-H1: the Sandpack path is only for dependency-free React projects
+  // (no node_modules, no build script) — a project WITH installed deps or
+  // a build script has a real build pipeline, so it must fall through to
+  // the normal preview + run_build/run_tests + visual QA instead of being
+  // "verified" by a syntax-only scan that never runs the build.
+  const hasNodeModules = await fs.stat(path.join(sessionDirAbs, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
+  const scripts = pkgJson && isRecord(pkgJson.scripts) ? pkgJson.scripts : null;
+  const hasBuildScript = !!scripts && typeof scripts.build === 'string' && scripts.build.trim().length > 0;
+  if (hasNodeModules || hasBuildScript) return null;
 
   const hasNonSwScript = sourceFiles.some((f) => /\.(tsx|jsx|ts|js)$/i.test(f.rel) && f.rel !== 'sw.js');
   if (!hasReactSource && !(hasReactPackage && hasNonSwScript)) {
@@ -4854,6 +4883,16 @@ type ProjectScriptRunner =
   | { noScript: true; message: string }
   | { noRunner: true; message: string };
 
+/** VER-L6: extra args carried from a test/build script after its runner
+ * token (e.g. `vitest --coverage` → ['--coverage']). Watch flags are
+ * dropped — a watch-mode run never exits, so it would hang the tool. */
+function scriptExtraArgs(script: string, runner: string): string[] {
+  const tokens = script.split(/\s+/).filter(Boolean);
+  const idx = tokens.findIndex((t) => t === runner || t.endsWith(`/${runner}`) || t === `${runner}.cmd` || t === `${runner}.exe`);
+  if (idx < 0) return [];
+  return tokens.slice(idx + 1).filter((t) => !/^(--watch|--watchAll)$/.test(t));
+}
+
 /** Resolve how to run the project's test/build script. Exported for tests. */
 export async function resolveProjectScriptRunner(
   kind: ProjectScriptKind,
@@ -4875,7 +4914,9 @@ export async function resolveProjectScriptRunner(
     if (!script) return { noScript: true, message: 'No test script in this session project\'s package.json — nothing to test.' };
     if (/\bvitest\b/.test(script) && !/\bvitest\s+run\b/.test(script)) {
       const bin = await localBin('vitest');
-      if (bin) return { command: bin, argv: ['run'], via: 'local vitest run' };
+      // VER-L6(a): carry the script's extra args (e.g. --coverage) —
+      // the old code ran bare `vitest run` and silently dropped them.
+      if (bin) return { command: bin, argv: ['run', ...scriptExtraArgs(script, 'vitest')], via: 'local vitest run' };
       // L8: do NOT fall through to `npm run test` — with no local vitest,
       // npm could resolve a globally-installed vitest and run it in watch
       // mode (no `run` arg). Fail honestly naming the missing runner.
@@ -4883,18 +4924,31 @@ export async function resolveProjectScriptRunner(
     }
     if (/\bjest\b/.test(script)) {
       const bin = await localBin('jest');
-      if (bin) return { command: bin, argv: ['--ci'], via: 'local jest --ci' };
+      // VER-L6(a): carry the script's extra args (e.g. --coverage) —
+      // the old code ran bare `jest --ci` and silently dropped them.
+      if (bin) return { command: bin, argv: ['--ci', ...scriptExtraArgs(script, 'jest')], via: 'local jest --ci' };
       // L8: same as vitest above — a globally-installed jest reached via
       // `npm run test` could run in watch mode; fail honestly instead.
       return { noRunner: true, message: 'Cannot run tests — the test script uses jest but no local jest binary was found in node_modules/.bin (jest is not installed in this session project). Run install_applet_dependencies first, then re-run run_tests.' };
     }
     return { command: 'npm', argv: ['run', 'test', '--'], via: 'npm run test' };
   }
+  // VER-L6(b): a build script with --watch never exits — running it
+  // would hang the tool until the timeout. Fail honestly instead.
+  if (script && /(?:^|\s)--watch(All)?\b/.test(script)) {
+    return { noRunner: true, message: 'Cannot run build — the build script uses --watch mode, which never exits. Remove --watch from the build script, then re-run run_build.' };
+  }
   if (script) return { command: 'npm', argv: ['run', 'build', '--'], via: 'npm run build' };
   const devDeps = isRecord(pkg.devDependencies) ? pkg.devDependencies : {};
   if (typeof devDeps.vite === 'string') {
     const bin = await localBin('vite');
     if (bin) return { command: bin, argv: ['build'], via: 'local vite build' };
+    // ORC-M4: vite IS a devDependency but no local binary — the project
+    // HAS a build (vite build), it is just not installed. The old code
+    // fell through to "vite is not a devDependency — nothing to build",
+    // which lied about the project having nothing to build. Fail honestly
+    // naming the missing install (mirror of the vitest/jest branches).
+    return { noRunner: true, message: 'Cannot run build — vite is a devDependency but no local vite binary was found in node_modules/.bin (vite is not installed in this session project). Run install_applet_dependencies first, then re-run run_build.' };
   }
   return { noScript: true, message: 'No build script in this session project\'s package.json and vite is not a devDependency — nothing to build.' };
 }
@@ -4962,8 +5016,11 @@ export async function runProjectScript(
     const code = runErr instanceof Error && 'code' in runErr ? (runErr as { code?: unknown }).code : undefined;
     // execFile's timeout kill arrives as code:null + signal:SIGTERM +
     // killed:true (NOT ETIMEDOUT) — detect the kill, not the code.
+    // VER-L2: never match the message text — a vitest per-test timeout
+    // prints "timed out" into stderr, which the old /timed out/i test
+    // misreported as a 120s tool timeout.
     const killed = runErr instanceof Error && 'killed' in runErr && (runErr as { killed?: unknown }).killed === true;
-    timedOut = code === 'ETIMEDOUT' || killed || /timed out/i.test(message);
+    timedOut = code === 'ETIMEDOUT' || killed;
     exitCode = typeof code === 'number' ? code : 1;
   }
   const durationMs = Date.now() - startedAt;
@@ -5181,12 +5238,16 @@ export async function executeServerTool(
 
         let previewUrl: string | undefined;
         let deployedHtml: string | undefined;
+        // VER-L5: a failed PWA preview deploy must be named, not swallowed.
+        let deployError: string | undefined;
         if ((relative.startsWith('projects/') || relative === 'index.html') && relative.endsWith('.html')) {
           const fullHtml = toolArgs.Append ? await fs.readFile(abs, 'utf-8') : code;
           const deployed = await deployHtmlFile(fullHtml, execCtx?.sessionId, path.basename(relative), { baseUrl: execCtx?.origin });
           if (deployed.success) {
             previewUrl = deployed.url;
             deployedHtml = deployed.html;
+          } else {
+            deployError = deployed.reason;
           }
         } else if (relative.startsWith('projects/') && /\.(tsx|jsx|ts|css)$/i.test(relative)) {
           const seg = relative.split('/')[1];
@@ -5202,7 +5263,8 @@ export async function executeServerTool(
           cleanPath: relative,
           previewUrl,
           deployedHtml,
-          description: strField(toolArgs, 'Description') || "File written successfully"
+          ...(deployError ? { deployError } : {}),
+          description: `${strField(toolArgs, 'Description') || "File written successfully"}${deployError ? ` (warning: PWA preview deploy failed — ${deployError})` : ''}`
         };
       }
 
@@ -5305,11 +5367,15 @@ export async function executeServerTool(
 
         let previewUrl: string | undefined;
         let deployedHtml: string | undefined;
+        // VER-L5: a failed PWA preview deploy must be named, not swallowed.
+        let deployError: string | undefined;
         if (relative.startsWith('projects/') && relative.endsWith('.html')) {
           const deployed = await deployHtmlFile(content, execCtx?.sessionId, path.basename(relative), { baseUrl: execCtx?.origin });
           if (deployed.success) {
             previewUrl = deployed.url;
             deployedHtml = deployed.html;
+          } else {
+            deployError = deployed.reason;
           }
         } else if (relative.startsWith('projects/') && /\.(tsx|jsx|ts|css)$/i.test(relative)) {
           const seg = relative.split('/')[1];
@@ -5325,7 +5391,8 @@ export async function executeServerTool(
           cleanPath: relative,
           previewUrl,
           deployedHtml,
-          description: strField(toolArgs, 'Description') || "Content replaced successfully"
+          ...(deployError ? { deployError } : {}),
+          description: `${strField(toolArgs, 'Description') || "Content replaced successfully"}${deployError ? ` (warning: PWA preview deploy failed — ${deployError})` : ''}`
         };
       }
 
@@ -5406,11 +5473,15 @@ export async function executeServerTool(
 
         let previewUrl: string | undefined;
         let deployedHtml: string | undefined;
+        // VER-L5: a failed PWA preview deploy must be named, not swallowed.
+        let deployError: string | undefined;
         if (relative.startsWith('projects/') && relative.endsWith('.html')) {
           const deployed = await deployHtmlFile(content, execCtx?.sessionId, path.basename(relative), { baseUrl: execCtx?.origin });
           if (deployed.success) {
             previewUrl = deployed.url;
             deployedHtml = deployed.html;
+          } else {
+            deployError = deployed.reason;
           }
         }
 
@@ -5420,6 +5491,7 @@ export async function executeServerTool(
           cleanPath: relative,
           previewUrl,
           deployedHtml,
+          ...(deployError ? { deployError, description: `(warning: PWA preview deploy failed — ${deployError})` } : {}),
           chunksReplaced: chunks.length
         };
       }
@@ -6003,8 +6075,12 @@ export async function executeServerTool(
         // use the in-process cross-file import/export/type checker with workspace
         // @types fallback instead of raw `tsc ...files` (which fails on JSX and
         // ignores tsconfig.json).
-        const projectDir = await sessionProjectDir(execCtx?.sessionId);
-        if (!projectDir) return { success: false, message: 'No session project to compile — this turn has no session id or no project dir yet.' };
+        // VER-L4: the owned dir (ownership-checked) instead of the bare
+        // session dir — a foreign session id must not type-check another
+        // pairing's project.
+        const owned = await ownedSessionProjectDir(execCtx);
+        if ('error' in owned) return { success: false, message: owned.error };
+        const projectDir = owned.dir;
         let tsFiles: string[] = [];
         try { tsFiles = await listFilesWithExtension(projectDir, ['.ts', '.tsx']); } catch { /* fall through */ }
         if (tsFiles.length === 0) return { success: true, message: 'No TypeScript files in this session project — nothing to compile.', stdout: '' };
@@ -6023,7 +6099,11 @@ export async function executeServerTool(
         }
         const tscBin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'node_modules', '.bin', 'tsc');
         const hasTsConfig = await fs.stat(path.join(projectDir, 'tsconfig.json')).then((s) => s.isFile()).catch(() => false);
-        const tscArgs = hasTsConfig ? ['--noEmit', '-p', path.join(projectDir, 'tsconfig.json')] : ['--noEmit', ...tsFiles];
+        // VER-L3(a): without a tsconfig, tsc defaults --jsx to none and
+        // rejects every .tsx file as a syntax error — add react-jsx when
+        // any file is JSX.
+        const hasJsx = tsFiles.some((f) => f.endsWith('.tsx') || f.endsWith('.jsx'));
+        const tscArgs = hasTsConfig ? ['--noEmit', '-p', path.join(projectDir, 'tsconfig.json')] : ['--noEmit', ...(hasJsx ? ['--jsx', 'react-jsx'] : []), ...tsFiles];
         try {
           const { stdout } = await execFilePromise(tscBin, tscArgs, { cwd: projectDir, timeout: 30000, env: scrubbedChildEnv() });
           return { success: true, message: "Build succeeded - the applet is compiled", stdout: stdout.trim() };
@@ -6031,6 +6111,15 @@ export async function executeServerTool(
           const stdout = compErr instanceof Error && 'stdout' in compErr && typeof compErr.stdout === 'string' ? compErr.stdout : '';
           const stderr = compErr instanceof Error && 'stderr' in compErr && typeof compErr.stderr === 'string' ? compErr.stderr : '';
           const message = compErr instanceof Error ? compErr.message : String(compErr);
+          // VER-L3(b): a 30s timeout is a timeout, not a type error — the
+          // old message blamed the code for the tool's own slowness.
+          // Detected from the kill shape (killed/code), never from the
+          // message text (VER-L2 lesson).
+          const killed = compErr instanceof Error && 'killed' in compErr && (compErr as { killed?: unknown }).killed === true;
+          const errCode = compErr instanceof Error && 'code' in compErr ? (compErr as { code?: unknown }).code : undefined;
+          if (killed || errCode === 'ETIMEDOUT') {
+            return { success: false, message: 'tsc timed out after 30s', output: stdout || stderr || message };
+          }
           return {
             success: false,
             message: "Build failed with TypeScript/compilation errors",
@@ -6042,8 +6131,10 @@ export async function executeServerTool(
       case 'lint_applet': {
         // R3 S01 C-2: never reads or executes the session project's own lint script.
         // Uses the same safe fixed type & cross-file import check as compile_applet.
-        const lintDir = await sessionProjectDir(execCtx?.sessionId);
-        if (!lintDir) return { success: false, message: 'No session project to lint — this turn has no session id or no project dir yet.' };
+        // VER-L4: the owned dir (ownership-checked) — see compile_applet.
+        const ownedLint = await ownedSessionProjectDir(execCtx);
+        if ('error' in ownedLint) return { success: false, message: ownedLint.error };
+        const lintDir = ownedLint.dir;
         let tsFiles: string[] = [];
         try { tsFiles = await listFilesWithExtension(lintDir, ['.ts', '.tsx']); } catch { /* fall through */ }
         if (tsFiles.length === 0) return { success: true, message: 'No TypeScript files in this session project — nothing to lint.', output: '' };
@@ -6062,7 +6153,9 @@ export async function executeServerTool(
         }
         const tscBin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'node_modules', '.bin', 'tsc');
         const hasTsConfig = await fs.stat(path.join(lintDir, 'tsconfig.json')).then((s) => s.isFile()).catch(() => false);
-        const tscArgs = hasTsConfig ? ['--noEmit', '-p', path.join(lintDir, 'tsconfig.json')] : ['--noEmit', ...tsFiles];
+        // VER-L3(a): without a tsconfig, tsc defaults --jsx to none — see compile_applet.
+        const hasJsx = tsFiles.some((f) => f.endsWith('.tsx') || f.endsWith('.jsx'));
+        const tscArgs = hasTsConfig ? ['--noEmit', '-p', path.join(lintDir, 'tsconfig.json')] : ['--noEmit', ...(hasJsx ? ['--jsx', 'react-jsx'] : []), ...tsFiles];
         try {
           const { stdout } = await execFilePromise(tscBin, tscArgs, { cwd: lintDir, timeout: 30000, env: scrubbedChildEnv() });
           return { success: true, message: 'Linting completed successfully (type-check via tsc --noEmit; the project\'s own lint script is never executed)', output: stdout.trim() };
@@ -6070,6 +6163,12 @@ export async function executeServerTool(
           const stdout = lintErr instanceof Error && 'stdout' in lintErr && typeof lintErr.stdout === 'string' ? lintErr.stdout : '';
           const stderr = lintErr instanceof Error && 'stderr' in lintErr && typeof lintErr.stderr === 'string' ? lintErr.stderr : '';
           const message = lintErr instanceof Error ? lintErr.message : String(lintErr);
+          // VER-L3(b): a 30s timeout is a timeout, not a lint error — see compile_applet.
+          const killed = lintErr instanceof Error && 'killed' in lintErr && (lintErr as { killed?: unknown }).killed === true;
+          const errCode = lintErr instanceof Error && 'code' in lintErr ? (lintErr as { code?: unknown }).code : undefined;
+          if (killed || errCode === 'ETIMEDOUT') {
+            return { success: false, message: 'tsc timed out after 30s', output: stdout || stderr || message };
+          }
           return {
             success: false,
             message: "Lint errors detected",

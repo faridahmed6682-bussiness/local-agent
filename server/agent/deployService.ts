@@ -1022,7 +1022,27 @@ export function startDeploy(opts: {
         const { outcome, detail } = await pollRenderDeploy(serviceId, deployId, apiKey);
         if (outcome === 'live') {
           const url = serviceUrl || (await fetchRenderServiceUrl(serviceId, apiKey)) || envLiveUrl || undefined;
-          update({ stage: 'live', message: 'Deployed — the site is live.', liveUrl: url });
+          // VER-M3: Render saying "live" is not proof the site serves —
+          // probe the URL once. A missing index.html at the publish root
+          // (the classic failure) answers 404 while Render still says
+          // live, and the old code reported success. No URL to probe
+          // means the deploy cannot be confirmed live either.
+          if (!url) {
+            update({ stage: 'triggered', message: 'Render reports the deploy as live, but no service URL is known to probe — check the Render dashboard.', liveUrl: undefined });
+          } else {
+            let probeStatus: number | null = null;
+            try {
+              const probe = await globalThis.fetch(url, { signal: AbortSignal.timeout(10000) });
+              probeStatus = probe.status;
+            } catch {
+              probeStatus = null;
+            }
+            if (probeStatus === 200) {
+              update({ stage: 'live', message: 'Deployed — the site is live.', liveUrl: url });
+            } else {
+              update({ stage: 'error', message: `Render reports the deploy as live, but the site did not answer HTTP 200 at ${url} (got ${probeStatus === null ? 'no response' : `HTTP ${String(probeStatus)}`}) — check that index.html is at the publish root.`, error: `Live probe of ${url} failed (HTTP ${probeStatus === null ? 'no response' : String(probeStatus)}).` });
+            }
+          }
         } else if (outcome === 'canceled') {
           update({ stage: 'error', message: 'Render deploy was canceled — see the Render dashboard.', error: 'Render reported the deploy as canceled.' });
         } else if (outcome === 'failed') {

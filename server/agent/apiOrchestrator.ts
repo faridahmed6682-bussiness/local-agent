@@ -25,7 +25,7 @@ import { persistPlanFiles, readPersistedPlan, syncPlanTasksProgress } from "./pl
 // verify-gated escalation decisions, and Qwen-style loop discipline
 // (duplicate-call answers + stuck-loop detection). All three modules are
 // pure / filesystem-only — no import cycles with this orchestrator.
-import { escalationDecision, verifyRepairPrompt, escalationLogLine, finalCheckGiveUpDecision, MAX_REPAIR_ROUNDS, TURN_MAX_MS, repairBudgetCheck, repairCapStopNote, type RepairBudgetCheck } from "./verifyEscalation.ts";
+import { escalationDecision, verifyRepairPrompt, escalationLogLine, finalCheckGiveUpDecision, MAX_REPAIR_ROUNDS, MAX_FINAL_ROUND_EXTENSIONS, TURN_MAX_MS, repairBudgetCheck, repairCapStopNote, type RepairBudgetCheck } from "./verifyEscalation.ts";
 import {
   dedupeToolCalls,
   createLoopTracker,
@@ -868,7 +868,11 @@ export function orderGeminiChain(opts: {
   const ordered = opts.primary
     ? [opts.primary, ...base.filter((m) => m !== opts.primary)]
     : base;
-  return ordered.filter((m) => !opts.failed.has(m));
+  // ORC-L1: the non-cheap branch must apply the same liveOnly filter as
+  // the cheap branch above — a catalog-seeded retired primary (e.g. a
+  // stale opts.primary) was ordered and attempted even though the
+  // catalog says it is dead.
+  return ordered.filter((m) => !opts.failed.has(m) && liveOnly(m));
 }
 
 // Build the FreeLLMAPI key entry.
@@ -2188,6 +2192,13 @@ export async function executeToolWithLiveEvents(
     if (!budgetState.allowed) {
       return { error: formatBrowserTaskBudgetSpent(budgetState, execCtx.browserTaskBudget) };
     }
+  }
+  // ORC-L3: refuse to START a tool call past the turn deadline — a turn
+  // that already spent its 10 minutes must not start new work. A tool
+  // already running is left alone; there is no Promise.race timeout
+  // here, which would leave in-flight work running (the ERR-L2 pattern).
+  if (execCtx.turnDeadlineMs !== undefined && Date.now() >= execCtx.turnDeadlineMs) {
+    return { error: 'Turn time budget spent (10 min) — tool call not started.' };
   }
   const mapped = mapToolToActionStep(callName, argsObj);
   const stepId = `step_${String(Date.now())}_${Math.random().toString(36).slice(2, 7)}`;
@@ -3820,7 +3831,16 @@ export async function verifyBuiltSite(
   sendEvent: SseSendEvent,
   execCtx: ToolExecutionContext
 ): Promise<{ ok: boolean; brief: string; visualQaSkipped?: string; deterministicFailure?: boolean }> {
+  // ORC-L3: the turn deadline — a verify that starts past it must not
+  // run (its build/test/visual steps would overrun the 10-min cap). A
+  // timeout here is NOT deterministic: no repair round is spent on it.
+  const deadlineSpent = (): { ok: boolean; brief: string; deterministicFailure: boolean } | null =>
+    execCtx.turnDeadlineMs !== undefined && Date.now() >= execCtx.turnDeadlineMs
+      ? { ok: false, brief: 'verification stopped — turn time budget spent (10 min)', deterministicFailure: false }
+      : null;
   try {
+    const spentAtStart = deadlineSpent();
+    if (spentAtStart) return spentAtStart;
     // Multi-page (shop phase, 2026-12-02): when the session holds more
     // than one .html page, verify every page (checkAllPages) so a broken
     // sub-page or a missing SEO pack is caught before delivery.
@@ -3864,6 +3884,14 @@ export async function verifyBuiltSite(
     const unknownBytesNote = unknownBytesAssets.length > 0
       ? `; note: ${String(unknownBytesAssets.length)} asset(s) have unknown byte sizes (${unknownBytesAssets.slice(0, 5).join(', ')}${unknownBytesAssets.length > 5 ? ', …' : ''}) so the page weight above understates the real total`
       : '';
+    // VER-M2: asset refs past the check cap — named in the success
+    // brief so a pass never implies every asset was checked.
+    const assetsUnchecked = Array.isArray(result.assetsUnchecked)
+      ? result.assetsUnchecked.filter((u): u is string => typeof u === 'string')
+      : [];
+    const uncheckedAssetsNote = assetsUnchecked.length > 0
+      ? `; note: ${String(assetsUnchecked.length)} asset(s) unchecked (past the 100-asset check cap: ${assetsUnchecked.slice(0, 5).join(', ')}${assetsUnchecked.length > 5 ? ', …' : ''})`
+      : '';
     const seoIssues = Array.isArray(result.seoIssues)
       ? result.seoIssues.filter((m): m is string => typeof m === 'string')
       : [];
@@ -3900,13 +3928,25 @@ export async function verifyBuiltSite(
       // failure — no second repair loop. Deterministic: a failing
       // build/test is a deterministic failure, so a 3rd repair round
       // may be spent on it.
+      const spentBeforeBuildTest = deadlineSpent();
+      if (spentBeforeBuildTest) return spentBeforeBuildTest;
       const buildTest = await verifyProjectBuildAndTests(sendEvent, execCtx);
       if (!buildTest.ok) {
         return { ok: false, brief: buildTest.brief, deterministicFailure: true };
       }
+      // VER-M4: pages past the check cap are NOT verified — a success
+      // brief must not claim the site is verified when pages were never
+      // checked. Fail deterministically (the repair round writes or
+      // removes the unchecked pages, or the cap is raised separately)
+      // instead of silently passing with unchecked pages.
+      if (uncheckedPages.length > 0) {
+        return { ok: false, brief: `unchecked pages (past the ${String(pagesCheckedVal ?? 0)}-page check cap — verify them separately): ${uncheckedPages.join(', ')}`, deterministicFailure: true };
+      }
       // S4: deterministic checks passed — now LOOK at the page. Visual
       // findings feed the same repair rounds as a failed check: the brief
       // goes back to the model with the usual "fix every issue" prompt.
+      const spentBeforeVisual = deadlineSpent();
+      if (spentBeforeVisual) return spentBeforeVisual;
       const visual = await runVisualQA(targetUrl, sendEvent, execCtx);
       // M41: surface a skipped (or partially skipped) visual QA so the
       // caller can tell the USER, not only the model — the deterministic
@@ -3952,7 +3992,7 @@ export async function verifyBuiltSite(
       const visualNote = visual.ran
         ? ` — visual QA passed (above-fold viewports only; below-fold content was not visually checked)${visualQaSkipped ? `; skipped: ${visualQaSkipped}` : ''}.${axeSuffix}`
         : ` — ${visual.brief}`;
-      return { ok: true, brief: `Preview OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes, ${String(scriptsCheckedVal)} inline scripts, ${String(assetsCheckedVal)} assets${pagesNote}${perfTotal !== null ? `, page weight ${String(perfTotal)} bytes (${String(perfImages ?? 0)} image bytes)` : ''}${unknownBytesNote})${visualNote}${advisoryNote}`, visualQaSkipped };
+      return { ok: true, brief: `Preview OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes, ${String(scriptsCheckedVal)} inline scripts, ${String(assetsCheckedVal)} assets${pagesNote}${perfTotal !== null ? `, page weight ${String(perfTotal)} bytes (${String(perfImages ?? 0)} image bytes)` : ''}${unknownBytesNote}${uncheckedAssetsNote})${visualNote}${advisoryNote}`, visualQaSkipped };
     }
     const problems: string[] = [];
     const errStr = strField(result, 'error');
@@ -4038,6 +4078,18 @@ export async function verifyBuiltSite(
     if (statusVal && statusVal !== 200) problems.push(`preview HTTP ${String(statusVal)}`);
     // M38: pages past the check cap are reported, not silently dropped.
     if (uncheckedPages.length > 0) problems.push(`unchecked pages (past the ${String(pagesCheckedVal ?? 0)}-page check cap — verify them separately): ${uncheckedPages.join(', ')}`);
+    // ORC-M3: a preview failure (usually a 404/placeholder) can hide a
+    // build/test failure underneath — run the project's build and tests
+    // on this path too, and put a failing build/test FIRST in the brief
+    // (it is the root cause; the preview symptoms follow). A passing or
+    // skipped build/test leaves the preview brief unchanged.
+    const spentBeforeBuildTest = deadlineSpent();
+    if (spentBeforeBuildTest) return spentBeforeBuildTest;
+    const buildTest = await verifyProjectBuildAndTests(sendEvent, execCtx);
+    if (!buildTest.ok) {
+      const previewBrief = problems.length > 0 ? problems.join('\n- ') : 'Live preview verification failed for an unknown reason.';
+      return { ok: false, brief: `${buildTest.brief}\n- ${previewBrief}`, deterministicFailure: true };
+    }
     return { ok: false, brief: problems.length > 0 ? problems.join('\n- ') : 'Live preview verification failed for an unknown reason.', deterministicFailure: true };
   } catch (err: unknown) {
     return { ok: false, brief: `verification crashed: ${errMsgText(err, 'unknown error')}`, deterministicFailure: false };
@@ -4604,6 +4656,9 @@ export async function streamOpenAICompatible(
   let teamPlannerDone = false;
   let teamTesterDone = false;
   let lastFailureForLesson = '';
+  // ORC-M1: A20-M21 final-round extensions this turn (capped at
+  // MAX_FINAL_ROUND_EXTENSIONS = 1) — the Gemini loop holds its own.
+  let finalRoundExtensions = 0;
   if (teamEnabled) {
     sendEvent({ type: 'agent_status', agent: 'planner', status: 'working' });
   }
@@ -4626,6 +4681,9 @@ export async function streamOpenAICompatible(
   const turnStartedAtMs = checkpoint?.turnStartedAtMs && checkpoint.turnStartedAtMs > 0
     ? checkpoint.turnStartedAtMs
     : Date.now();
+  // ORC-L3: thread the turn deadline through execCtx so tools and verify
+  // can refuse new work past it (see ToolExecutionContext.turnDeadlineMs).
+  execCtx.turnDeadlineMs = turnStartedAtMs + TURN_MAX_MS;
   let repairCapStop: RepairBudgetCheck | null = null;
   /** The single gate for dispatching one more repair round — all three
    * bounds (rounds + tokens + wall clock) plus the escalation desync
@@ -4646,6 +4704,16 @@ export async function streamOpenAICompatible(
     lastVerificationBrief = brief;
     sendEvent({ type: 'action', action: `⚠️ Repair stopped — ${check.detail}.` });
     committedText += `\n\n${repairCapStopNote(check, brief)}`;
+  };
+  // VER-M4: surface a skipped visual QA in the delivered text — the
+  // verify brief carries it, but callers ignore the brief on success,
+  // so the user would never learn the appearance was not reviewed.
+  // Appended once per turn (every verify success site calls this).
+  let visualQaSkippedNoted = false;
+  const noteVisualQaSkipped = (verification: { visualQaSkipped?: string }): void => {
+    if (!verification.visualQaSkipped || visualQaSkippedNoted) return;
+    visualQaSkippedNoted = true;
+    committedText += `\n\n[Note: visual QA was skipped (${verification.visualQaSkipped}) — the build passed the deterministic checks but its appearance was not reviewed.]`;
   };
   // R1 H1/M5: verify-gated escalation state, counted SEPARATELY from the
   // shared repair budget (repairRounds) — the escalation decision keys on
@@ -4743,6 +4811,11 @@ export async function streamOpenAICompatible(
     if (repairStopped) break;
     if (Date.now() - turnStartedAtMs >= TURN_MAX_MS) {
       const detail = `turn time budget spent (${String(Math.floor((Date.now() - turnStartedAtMs) / 1000))}s of ${String(TURN_MAX_MS / 1000)}s used)`;
+      // VER-M2(b): record the time cap as the repair stop so the post-loop
+      // final check can skip its re-verify (a re-verify after the time cap
+      // would burn more time reporting what is already known). No extra
+      // note here — the branch appends its own note below.
+      if (!repairCapStop) repairCapStop = { allowed: false, capHit: 'time', detail };
       sendEvent({ type: 'action', action: `⏱ Turn time budget spent — stopping and reporting what is still failing.` });
       committedText += `\n\n[⚠️ Repair stopped — ${detail}. Still failing: ${(lastVerificationBrief || 'the build is unverified').slice(0, 500)}]`;
       break;
@@ -5252,6 +5325,7 @@ The server will execute it immediately and send back the result so you can conti
       if (teamEnabled) sendEvent({ type: 'agent_status', agent: 'tester', status: verification.ok ? 'done' : 'failed' });
       if (verification.ok) {
         verificationDone = true;
+        noteVisualQaSkipped(verification);
         if (teamEnabled && !teamTesterDone) {
           teamTesterDone = true;
           sendEvent({ type: 'agent_status', agent: 'tester', status: 'done' });
@@ -5414,7 +5488,19 @@ The server will execute it immediately and send back the result so you can conti
       // not already extend it. Extending before the hook moves the
       // final-round boundary, so the in-loop verification is skipped
       // and the repair count shifts by one (R2 F-02 spent-budget).
-      if (round === maxRounds - 1) maxRounds += 2;
+      // ORC-M1: capped at MAX_FINAL_ROUND_EXTENSIONS (1) per turn — the
+      // old unconditional extension fired on ANY final-round tool batch
+      // and repeated, so a turn whose final rounds kept passing verify
+      // extended forever instead of ending. (The "extend only when the
+      // verify hook dispatched a repair" clause cannot apply here:
+      // verifyFinalToolRound ALREADY extends on dispatch, which makes
+      // `round === maxRounds - 1` false — this site can only fire when
+      // NO repair was dispatched. Gating it on dispatch would make it
+      // dead code and reintroduce blind final-round tool execution.)
+      if (round === maxRounds - 1 && finalRoundExtensions < MAX_FINAL_ROUND_EXTENSIONS) {
+        maxRounds += 2;
+        finalRoundExtensions += 1;
+      }
       recordRoundUsage(); // R1 F-02: meter tool-call rounds before the continue
       syncCheckpoint(); // STEP 15 (a): tool results persist for the next key
       // R1 C1: a parked cross-provider escalation throws now — the batch
@@ -5527,7 +5613,19 @@ The server will execute it immediately and send back the result so you can conti
       // not already extend it. Extending before the hook moves the
       // final-round boundary, so the in-loop verification is skipped
       // and the repair count shifts by one (R2 F-02 spent-budget).
-      if (round === maxRounds - 1) maxRounds += 2;
+      // ORC-M1: capped at MAX_FINAL_ROUND_EXTENSIONS (1) per turn — the
+      // old unconditional extension fired on ANY final-round tool batch
+      // and repeated, so a turn whose final rounds kept passing verify
+      // extended forever instead of ending. (The "extend only when the
+      // verify hook dispatched a repair" clause cannot apply here:
+      // verifyFinalToolRound ALREADY extends on dispatch, which makes
+      // `round === maxRounds - 1` false — this site can only fire when
+      // NO repair was dispatched. Gating it on dispatch would make it
+      // dead code and reintroduce blind final-round tool execution.)
+      if (round === maxRounds - 1 && finalRoundExtensions < MAX_FINAL_ROUND_EXTENSIONS) {
+        maxRounds += 2;
+        finalRoundExtensions += 1;
+      }
       recordRoundUsage(); // R1 F-02: meter tool-call rounds before the continue
       syncCheckpoint(); // STEP 15 (a): tool results persist for the next key
       // R1 C1: a parked cross-provider escalation throws now (see the
@@ -5655,6 +5753,7 @@ The server will execute it immediately and send back the result so you can conti
           continue;
         }
         verificationDone = true;
+        noteVisualQaSkipped(verification);
         if (teamEnabled && !teamTesterDone) {
           teamTesterDone = true;
           sendEvent({ type: 'agent_status', agent: 'tester', status: 'done' });
@@ -5746,13 +5845,18 @@ The server will execute it immediately and send back the result so you can conti
   // honestly instead of delivering a known-broken build silently —
   // and the note states the TRUE repair count (the old text always
   // claimed all MAX_REPAIR_ROUNDS ran, even when zero did).
-  if (didMutateFiles && !verificationDone) {
+  // VER-M2(b): skip this re-verify when the TIME cap stopped the turn —
+  // the turn already reported what is still failing at the round
+  // boundary; a re-verify here would burn more time (and another
+  // build/test run) reporting what is already known.
+  if (didMutateFiles && !verificationDone && (repairCapStop as RepairBudgetCheck | null)?.capHit !== 'time') {
     const previewTarget = systemOptions.sessionId
       ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
       : '/projects/index.html';
     const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
     if (verification.ok) {
       verificationDone = true;
+      noteVisualQaSkipped(verification);
     } else {
       lastVerificationBrief = verification.brief;
       // R2 N4: the give-up step is reachable HERE — the repair hooks are
@@ -5983,6 +6087,9 @@ export async function runGeminiAgentLoop(
   const turnStartedAtMs = checkpoint?.turnStartedAtMs && checkpoint.turnStartedAtMs > 0
     ? checkpoint.turnStartedAtMs
     : Date.now();
+  // ORC-L3: thread the turn deadline through execCtx so tools and verify
+  // can refuse new work past it (see ToolExecutionContext.turnDeadlineMs).
+  execCtx.turnDeadlineMs = turnStartedAtMs + TURN_MAX_MS;
   let repairCapStop: RepairBudgetCheck | null = null;
   const checkRepairBudget = (deterministicFailure: boolean, prospectiveVerifyFailures: number): RepairBudgetCheck =>
     repairBudgetCheck(
@@ -5996,14 +6103,29 @@ export async function runGeminiAgentLoop(
     sendEvent({ type: 'action', action: `⚠️ Repair stopped — ${check.detail}.` });
     committedText += `\n\n${repairCapStopNote(check, brief)}`;
   };
+  // VER-M4: surface a skipped visual QA in the delivered text (see the
+  // OpenAI loop — same once-per-turn note).
+  let visualQaSkippedNoted = false;
+  const noteVisualQaSkipped = (verification: { visualQaSkipped?: string }): void => {
+    if (!verification.visualQaSkipped || visualQaSkippedNoted) return;
+    visualQaSkippedNoted = true;
+    committedText += `\n\n[Note: visual QA was skipped (${verification.visualQaSkipped}) — the build passed the deterministic checks but its appearance was not reviewed.]`;
+  };
   // R1 H1/M5: verify-gated escalation state — same shape as the OpenAI
   // loop (verifyFailures counted separately from the shared repair
   // budget; repairBriefOutstanding marks a pushed-but-unanswered repair
   // brief; verifyEscalationParked names a decided-but-unswitched
   // escalation for the final note).
   let verifyFailures = 0;
+  // VER-M5: the last verify/reviewer failure, recorded as a lesson when
+  // a later repair round fixes it (mirror of the OpenAI loop — the
+  // Gemini loop never recorded lessons, so its fixes taught nothing).
+  let lastFailureForLesson = '';
   let repairBriefOutstanding = false;
   let verifyEscalationParked = ''; // '' = none parked (empty-string sentinel: a `string | null = null` here is assigned only inside applyVerifyEscalation, which the linter narrows to never at the read site)
+  // ORC-M1: A20-M21 final-round extensions this turn (capped at
+  // MAX_FINAL_ROUND_EXTENSIONS = 1) — the OpenAI loop holds its own.
+  let finalRoundExtensions = 0;
   // R1 M1: stuck-loop detection (agentLoop.ts) — two repeats above the
   // escalation guard's threshold: the guard always gets first say where
   // it applies, and an in-place escalation deserves a round on the new
@@ -6138,6 +6260,11 @@ export async function runGeminiAgentLoop(
     if (repairStopped) break;
     if (Date.now() - turnStartedAtMs >= TURN_MAX_MS) {
       const detail = `turn time budget spent (${String(Math.floor((Date.now() - turnStartedAtMs) / 1000))}s of ${String(TURN_MAX_MS / 1000)}s used)`;
+      // VER-M2(b): record the time cap as the repair stop so the post-loop
+      // final check can skip its re-verify (a re-verify after the time cap
+      // would burn more time reporting what is already known). No extra
+      // note here — the branch appends its own note below.
+      if (!repairCapStop) repairCapStop = { allowed: false, capHit: 'time', detail };
       sendEvent({ type: 'action', action: `⏱ Turn time budget spent — stopping and reporting what is still failing.` });
       committedText += `\n\n[⚠️ Repair stopped — ${detail}. Still failing: ${(lastVerificationBrief || 'the build is unverified').slice(0, 500)}]`;
       break;
@@ -6324,9 +6451,17 @@ export async function runGeminiAgentLoop(
       const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
       if (verification.ok) {
         verificationDone = true;
+        noteVisualQaSkipped(verification);
+        // VER-M5: learning from mistakes — a repair round fixed a real
+        // failure (mirror of the OpenAI loop's verifyFinalToolRound).
+        if (lastFailureForLesson && repairRounds > 0) {
+          recordLesson(lastFailureForLesson, 'Fixed in a verify-then-fix repair round — the repaired files now pass the live-preview check.', rawUserPrompt, ownerKeyForPairing(execCtx.pairingId ?? null)).catch(() => {});
+          lastFailureForLesson = '';
+        }
         return null;
       }
       lastVerificationBrief = verification.brief;
+      lastFailureForLesson = verification.brief;
       verificationFailedThisTurn = true;
       // Repair budget gate (2026-12-05): see the OpenAI loop's
       // verifyFinalToolRound. On a hit: return null (no repair brief) —
@@ -6447,6 +6582,13 @@ export async function runGeminiAgentLoop(
           // R1 F-03: only successful writes grow the diff — the reviewer
           // gate's "large diff" signal (mirrors the OpenAI loop's noteToolCall).
           mutatedChars += writtenCharsForToolCall(call.name, callArgs);
+          // ORC-M2: a shell command that changed files grows the diff too
+          // (mirror of the OpenAI loop's A20-L30) — writtenCharsForToolCall
+          // returns 0 for run_command, so a build written entirely via the
+          // shell never tripped the reviewer's large-diff chars leg.
+          if (call.name === 'run_command' || call.name === 'bash') {
+            mutatedChars += shellWrittenChars(call.name, toolResult, execCtx.sessionId);
+          }
           // R2 F-04: only WRITES join mutatedFiles. The old unconditional
           // add counted every read-only call (view_file/fileRead carry
           // filePath/AbsolutePath and return cleanPath), inflating the
@@ -6491,7 +6633,19 @@ export async function runGeminiAgentLoop(
       // not already extend it. Extending before the hook moves the
       // final-round boundary, so the in-loop verification is skipped
       // and the repair count shifts by one (R2 F-02 spent-budget).
-      if (round === maxRounds - 1) maxRounds += 2;
+      // ORC-M1: capped at MAX_FINAL_ROUND_EXTENSIONS (1) per turn — the
+      // old unconditional extension fired on ANY final-round tool batch
+      // and repeated, so a turn whose final rounds kept passing verify
+      // extended forever instead of ending. (The "extend only when the
+      // verify hook dispatched a repair" clause cannot apply here:
+      // verifyFinalToolRound ALREADY extends on dispatch, which makes
+      // `round === maxRounds - 1` false — this site can only fire when
+      // NO repair was dispatched. Gating it on dispatch would make it
+      // dead code and reintroduce blind final-round tool execution.)
+      if (round === maxRounds - 1 && finalRoundExtensions < MAX_FINAL_ROUND_EXTENSIONS) {
+        maxRounds += 2;
+        finalRoundExtensions += 1;
+      }
       nextPayload = repairBrief ? [...validResponses, { text: repairBrief }] : validResponses;
       geminiHasProgress = true;
       if (checkpoint) checkpoint.geminiLastToolResults = JSON.stringify(validResponses).slice(0, 1000);
@@ -6588,6 +6742,12 @@ export async function runGeminiAgentLoop(
           // R1 F-03: only successful writes grow the diff (see the
           // functionCalls branch above).
           mutatedChars += writtenCharsForToolCall(tc.name, tc.args);
+          // ORC-M2: a shell command that changed files grows the diff too
+          // (mirror of the OpenAI loop's A20-L30 — see the functionCalls
+          // branch above).
+          if (tc.name === 'run_command' || tc.name === 'bash') {
+            mutatedChars += shellWrittenChars(tc.name, toolResult, execCtx.sessionId);
+          }
           // R2 F-04: only WRITES join mutatedFiles (see the
           // functionCalls branch above) — read-only calls must not
           // inflate the reviewer large-diff gate.
@@ -6621,7 +6781,19 @@ export async function runGeminiAgentLoop(
       // not already extend it. Extending before the hook moves the
       // final-round boundary, so the in-loop verification is skipped
       // and the repair count shifts by one (R2 F-02 spent-budget).
-      if (round === maxRounds - 1) maxRounds += 2;
+      // ORC-M1: capped at MAX_FINAL_ROUND_EXTENSIONS (1) per turn — the
+      // old unconditional extension fired on ANY final-round tool batch
+      // and repeated, so a turn whose final rounds kept passing verify
+      // extended forever instead of ending. (The "extend only when the
+      // verify hook dispatched a repair" clause cannot apply here:
+      // verifyFinalToolRound ALREADY extends on dispatch, which makes
+      // `round === maxRounds - 1` false — this site can only fire when
+      // NO repair was dispatched. Gating it on dispatch would make it
+      // dead code and reintroduce blind final-round tool execution.)
+      if (round === maxRounds - 1 && finalRoundExtensions < MAX_FINAL_ROUND_EXTENSIONS) {
+        maxRounds += 2;
+        finalRoundExtensions += 1;
+      }
       nextPayload = browserWorkMode
         ? `[TOOL EXECUTION RESULTS]:\n${JSON.stringify(results)}\n\nContinue immediately in the live browser using the browser_* tools (browser_click / browser_type / browser_press_key). Do NOT write any files and do NOT call omo_coordinate.`
         : `[TOOL EXECUTION RESULTS]:\n${JSON.stringify(results)}\n\nContinue immediately using real function calls (write_to_file / replace_file_content) to write all requested code into workspace files. Do NOT output tool_calls JSON in chat.${repairBrief ? `\n\n${repairBrief}` : ''}`;
@@ -6699,6 +6871,7 @@ export async function runGeminiAgentLoop(
         const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
         if (!verification.ok) {
           lastVerificationBrief = verification.brief;
+          lastFailureForLesson = verification.brief;
           // STEP 8 (P1): condition (a) for the reviewer gate — a real
           // defect slipped through once this turn; the repair deserves a
           // second pair of eyes even if the diff is small.
@@ -6726,6 +6899,13 @@ export async function runGeminiAgentLoop(
           continue;
         }
         verificationDone = true;
+        noteVisualQaSkipped(verification);
+        // VER-M5: learning from mistakes — a repair round fixed a real
+        // failure (mirror of the OpenAI loop's in-loop hook).
+        if (lastFailureForLesson && repairRounds > 0) {
+          recordLesson(lastFailureForLesson, 'Fixed in a verify-then-fix repair round — the repaired files now pass the live-preview check.', rawUserPrompt, ownerKeyForPairing(execCtx.pairingId ?? null)).catch(() => {});
+          lastFailureForLesson = '';
+        }
       }
       if (!reviewed) {
         reviewed = true;
@@ -6755,6 +6935,10 @@ export async function runGeminiAgentLoop(
           if (review.skipped) {
             sendEvent({ type: 'action', action: `⏭️ Reviewer unavailable (${review.findings}) — delivering without a reviewer pass.` });
           } else if (!review.approved) {
+            // VER-M5: a reviewer rejection is a lesson candidate too
+            // (mirror of the OpenAI loop) — if the repair fixes it and
+            // verify then passes, the lesson is recorded above.
+            lastFailureForLesson = `Reviewer: ${review.findings.slice(0, 300)}`;
             // Repair budget gate (2026-12-05): see the OpenAI loop's
             // reviewer pass — a reviewer rejection is not a deterministic
             // build/test failure, so the 3rd round is gated off it. On a
@@ -6796,13 +6980,17 @@ export async function runGeminiAgentLoop(
   // exited abnormally (Stop / empty-response break), where another
   // model round would be wrong. The note states the TRUE repair
   // count, not the maximum.
-  if (didMutateFiles && !verificationDone) {
+  // VER-M2(b): skip this re-verify when the TIME cap stopped the turn
+  // (see the OpenAI loop's final check) — the turn already reported what
+  // is still failing at the round boundary.
+  if (didMutateFiles && !verificationDone && (repairCapStop as RepairBudgetCheck | null)?.capHit !== 'time') {
     const previewTarget = systemOptions.sessionId
       ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
       : '/projects/index.html';
     const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
     if (verification.ok) {
       verificationDone = true;
+      noteVisualQaSkipped(verification);
     } else {
       lastVerificationBrief = verification.brief;
       // R2 N4: the give-up step is reachable HERE (see the OpenAI

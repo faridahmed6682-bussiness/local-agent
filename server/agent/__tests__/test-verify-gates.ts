@@ -161,6 +161,9 @@ try {
     assert.equal(res.scoreable, false);
     assert.equal(res.skipped, true);
     assert.equal(res.needsRepair, false);
+    // VER-L7: a null score means the gate did not run — ran must be
+    // false, not true (the old code reported ran:true for a skipped gate).
+    assert.equal(res.ran, false);
   });
 
   // 5. Parser unit checks for Knip and aislop edge JSON

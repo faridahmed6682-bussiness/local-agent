@@ -119,7 +119,10 @@ async function recordLessonNow(error: string, fix: string, context?: string, own
   const stamp = now.toISOString().slice(0, 16).replace('T', ' ');
   const entry = `\n## ${stamp}${context ? ` — ${context.slice(0, 80)}` : ''}\n- Error: ${e}\n- Fix: ${f}\n`;
   const current = await readLessonsFile(file, seed);
-  if (current.includes(e.slice(0, 120))) return; // same lesson already recorded
+  // VER-L9: dedup on the full normalised `Error:` line — the old
+  // 120-char substring match treated two different errors sharing a
+  // 120-char prefix as the same lesson and dropped the second.
+  if (current.includes(`- Error: ${e}\n`)) return; // same lesson already recorded
   let next = current + entry;
   if (next.length > 64 * 1024) {
     // Trim oldest lesson entries, keeping the header.
@@ -139,6 +142,13 @@ async function recordLessonNow(error: string, fix: string, context?: string, own
   // must never share one tmp path. The tmp sits beside the caller's own
   // lessons file (per-pairing), not the legacy file.
   const tmp = `${file}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
-  await fs.writeFile(tmp, next, 'utf-8').catch(() => {});
-  await fs.rename(tmp, file).catch(() => {});
+  // VER-L9: a failed persist must be LOUD, not swallowed — the old
+  // `.catch(() => {})` dropped lessons silently (a full disk or a
+  // permissions fault looked like "no lessons yet").
+  await fs.writeFile(tmp, next, 'utf-8').catch((err: unknown) => {
+    console.error('[lessons] Failed to persist lesson:', err instanceof Error ? err.message : String(err));
+  });
+  await fs.rename(tmp, file).catch((err: unknown) => {
+    console.error('[lessons] Failed to persist lesson:', err instanceof Error ? err.message : String(err));
+  });
 }

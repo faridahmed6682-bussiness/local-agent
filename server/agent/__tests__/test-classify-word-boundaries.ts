@@ -161,6 +161,14 @@ check('mixed Bengali build prompt stays coding', () => {
   assert.strictEqual(classifyTask('বাংলায় একটা landing page বানাও'), 'coding');
 });
 
+// --- 9. ORC-L2: 'code' as a bare noun is a question topic, not a build verb
+check('"what does this code do?" is chat, not coding', () => {
+  assert.strictEqual(classifyTask('what does this code do?'), 'chat');
+  // Genuine code work still routes to coding.
+  assert.strictEqual(classifyTask('write code for a login form'), 'coding');
+  assert.strictEqual(classifyTask('how do I fix this bug?'), 'coding');
+});
+
 if (failures.length) {
   console.error(`FAIL (${String(failures.length)}/${String(checks)}):\n- ${failures.join('\n- ')}`);
   process.exit(1);

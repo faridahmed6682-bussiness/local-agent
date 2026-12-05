@@ -279,6 +279,8 @@ interface RecordedCall { method: string; url: string; body: unknown }
 const renderCalls: RecordedCall[] = [];
 const createdServiceNames = new Map<string, string>();
 let ghLogin = 'alice';
+/** VER-M3: HTTP status the live probe (GET the service URL) answers. */
+let probeStatus = 200;
 
 function parseBody(init: RequestInit | undefined): unknown {
   if (!init || typeof init.body !== 'string') return undefined;
@@ -365,6 +367,12 @@ globalThis.fetch = (input: unknown, init?: RequestInit): Promise<Response> => {
       return Promise.resolve(jsonResponse(201, {}));
     }
     return Promise.resolve(jsonResponse(404, { message: 'not found (test stub)' }));
+  }
+
+  // VER-M3: the live probe — Render says "live", startDeploy fetches the
+  // service URL once. Answered from probeStatus (default 200).
+  if (/^https:\/\/[A-Za-z0-9-]+\.onrender\.com\/?$/.test(url)) {
+    return Promise.resolve(jsonResponse(probeStatus, { ok: probeStatus === 200 }));
   }
 
   return Promise.resolve(jsonResponse(404, { message: 'unexpected URL in test stub' }));

@@ -116,6 +116,8 @@ const renderBehaviour = {
   createId: 'srv-new',
   /** POST /v1/services: url of the created service. */
   createUrl: 'https://my-shop.onrender.com',
+  /** VER-M3: HTTP status the live probe (GET the service URL) answers. */
+  probeStatus: 200,
 };
 
 function jsonResponse(status: number, body: unknown): Response {
@@ -224,6 +226,12 @@ globalThis.fetch = (input: unknown, init?: RequestInit): Promise<Response> => {
       return Promise.resolve(jsonResponse(200, {}));
     }
     return Promise.resolve(jsonResponse(404, { message: 'not found (test stub)' }));
+  }
+
+  // VER-M3: the live probe — Render says "live", startDeploy fetches the
+  // service URL once. Answered from renderBehaviour (default 200).
+  if (/^https:\/\/[A-Za-z0-9-]+\.onrender\.com\/?$/.test(url)) {
+    return Promise.resolve(jsonResponse(renderBehaviour.probeStatus, { ok: renderBehaviour.probeStatus === 200 }));
   }
 
   return Promise.resolve(jsonResponse(404, { message: 'unexpected URL in test stub' }));
