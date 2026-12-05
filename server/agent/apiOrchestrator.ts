@@ -6,7 +6,7 @@ import { serverTools, executeServerTool, isRecord, strField, listSessionHtmlFile
 import { matchSkillsForPrompt, getSkillByName } from "./skillsRegistry.ts";
 import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage, type SystemInstructionOptions } from "./websiteDeployer.ts";
 import { routeTurnModel, turnReasoningEffort, classifyTask, modeTurnTask, pickPlanningEffort, planningChain, cheapChain, chatOnce, chatChain, firstCheapOpenRouterFreeModel, type PlanningEffort } from "./llmClient.ts";
-import { getRouterApiKey, isRouterKeyVisibleTo, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE } from "../router/keys.ts";
+import { getRouterApiKey, isRouterKeyVisibleTo, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE, KEY_POOL_READ_FAILED_MESSAGE } from "../router/keys.ts";
 import { decideIntent, getCasualSystem, TASK_VERBS, isMidTaskConfirmation, detectPreferredBuildStack, type BuildStack } from "./intentGate.ts";
 import { loadPerChatMemory, buildPerChatMemoryBlock, recordChatTurn } from "./perChatMemory.ts";
 import { buildBasePrompt, loadPersona } from "./persona.ts";
@@ -66,7 +66,7 @@ import {
   type TaskKind, type RateLimitKind,
 } from "./modelChain.ts";
 import { getGoogleIdentity, verifyFirebaseIdToken } from './googleSignIn.ts';
-import { readPoolKeysForCall, type UserKeyProvider } from './userKeyPools.ts';
+import { readPoolKeysForCall, isKeyPoolReadFailed, KEY_POOL_READ_FAILED_CODE, type UserKeyProvider } from './userKeyPools.ts';
 import {
   getKeyState as getPersistedKeyState,
   isOverDailyBudget,
@@ -1059,7 +1059,17 @@ function pruneKeyStatesSoon(): void {
 // only) after the env + JSON pools; without one the pool is env + JSON
 // exactly as before. Env keys STAY functional in this phase (the Render
 // env removal happens only after the live proof, as a separate step).
-export async function loadSecrets(googleSub?: string | null): Promise<KeyConfig[]> {
+// F1b (2026-12-06): a pool READ failure is NOT "no pool keys". On the
+// turn path (opts.failOnPoolReadError) the coded KEY_POOL_READ_FAILED
+// error is rethrown with the gate's honest message, so a persistent
+// read failure surfaces as "could not read your key pool" instead of
+// the misleading "no API key". Every other caller keeps the old
+// fail-closed behaviour (a pool failure reads as no pool keys) so the
+// Keys page, verify-on-save and catalog seeding are unaffected.
+export async function loadSecrets(
+  googleSub?: string | null,
+  opts?: { failOnPoolReadError?: boolean },
+): Promise<KeyConfig[]> {
   let parsed: KeyConfig[] = [];
   try {
     const raw = await fs.readFile(SECRETS_FILE, 'utf-8');
@@ -1133,10 +1143,20 @@ export async function loadSecrets(googleSub?: string | null): Promise<KeyConfig[
   let all = head.length ? [...head, ...withoutEnv] : withoutEnv;
   // Google sign-in: the caller's own Firestore pool keys, as KeyConfigs
   // (id `pool-<provider>-<keyId>`, googleSub stamped). Decrypted in
-  // memory only; a pool failure reads as no pool keys (fail closed).
+  // memory only. A pool READ failure is not "no pool keys": on the turn
+  // path it is rethrown (coded KEY_POOL_READ_FAILED, gate message) so
+  // the turn fails honestly instead of reporting "no API key" for a
+  // pool that exists; other callers keep the fail-closed `[]`.
   if (googleSub) {
     for (const provider of ['gemini', 'groq', 'openrouter'] as UserKeyProvider[]) {
-      const poolRows = await readPoolKeysForCall(googleSub, provider).catch(() => []);
+      const poolRows = await readPoolKeysForCall(googleSub, provider).catch((err: unknown) => {
+        if (opts?.failOnPoolReadError && isKeyPoolReadFailed(err)) {
+          const coded = new Error(KEY_POOL_READ_FAILED_MESSAGE);
+          (coded as { code?: string }).code = KEY_POOL_READ_FAILED_CODE;
+          throw coded;
+        }
+        return [];
+      });
       for (const row of poolRows) {
         if (all.some((k) => (k.apiKey || '').trim() === row.apiKey)) continue;
         all.push({
@@ -8434,7 +8454,11 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
           }
         })()
       : Promise.resolve(null),
-    loadSecrets(turnGoogleSub ?? undefined),
+    // F1b: the turn's pool load fails honestly — a persistent pool-read
+    // failure throws KEY_POOL_READ_FAILED (surfaced by the turn catch as
+    // "Could not read your key pool — please try again.") instead of
+    // silently reading as no pool keys.
+    loadSecrets(turnGoogleSub ?? undefined, { failOnPoolReadError: true }),
   ]);
 
   systemOptions.isFirstBuildOfSession = !hasPriorBuild;
