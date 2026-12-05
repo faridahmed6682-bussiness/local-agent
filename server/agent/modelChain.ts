@@ -47,7 +47,7 @@ import fs from 'fs/promises';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'path';
 import { isOwnerPairing } from './pairingRegistry.ts';
-import { isPoolStoreAvailable, readPoolKeysForCall, type UserKeyProvider } from './userKeyPools.ts';
+import { isPoolStoreAvailable, isKeyPoolReadFailed, readPoolKeysForCall, type UserKeyProvider } from './userKeyPools.ts';
 
 export type TaskKind = 'coding' | 'planning' | 'chat';
 export type ModelTier = 1 | 2 | 3;
@@ -779,8 +779,17 @@ async function readProviderKeysFromStores(provider: 'gemini' | 'groq', ownerKey?
   } catch { /* no secrets pool yet */ }
   // Google sign-in (2026-12-06): the signed-in account's own Firestore
   // pool keys (decrypted in memory only, for this call path).
+  // F12b: a failed pool read is NOT an empty pool — readPoolKeysForCall
+  // throws the coded KEY_POOL_READ_FAILED error after retries, and it
+  // propagates unchanged from here so callers can tell "pool read
+  // failed" from "pool empty" (a missing/empty pool doc still returns
+  // [] — no error, no seeding, identical to before). Callers that must
+  // degrade (refreshCatalog's live-discovery step) catch the coded
+  // error explicitly; per-turn paths surface it honestly at the gate
+  // instead of listing/seeding as if the pool were empty. No key
+  // material is ever in the error.
   if (opts?.googleSub) {
-    for (const row of await readPoolKeysForCall(opts.googleSub, provider as UserKeyProvider).catch(() => [])) {
+    for (const row of await readPoolKeysForCall(opts.googleSub, provider as UserKeyProvider)) {
       add(row.apiKey);
     }
   }
@@ -796,6 +805,9 @@ async function readProviderKeysFromStores(provider: 'gemini' | 'groq', ownerKey?
  * R1 M2: pass the caller's ownerKey to scope the JSON stores to their
  * own keys (+ shared env keys); without it the pool is env-only
  * (R3 L1 — fail-closed, unless { unfiltered: true } is passed).
+ * F12b: when a googleSub is passed, a Firestore pool-read failure
+ * propagates as the coded KEY_POOL_READ_FAILED error — never an empty
+ * list — so the caller can tell "pool read failed" from "pool empty".
  */
 export async function listProviderKeys(provider: 'gemini' | 'groq', ownerKey?: string, opts?: { unfiltered?: boolean; googleSub?: string | null }): Promise<string[]> {
   return readProviderKeysFromStores(provider, ownerKey, opts);
@@ -809,6 +821,9 @@ export async function listProviderKeys(provider: 'gemini' | 'groq', ownerKey?: s
  * R1 M2: pass the caller's ownerKey (see listProviderKeys).
  * R3 L1: without an ownerKey the pool is env-only unless
  * { unfiltered: true } is passed (server-side catalog reads only).
+ * F12b: when a googleSub is passed, a Firestore pool-read failure
+ * propagates as the coded KEY_POOL_READ_FAILED error — never an empty
+ * list — so the caller can tell "pool read failed" from "pool empty".
  */
 export async function readGeminiKeysFromStores(ownerKey?: string, opts?: { unfiltered?: boolean; googleSub?: string | null }): Promise<string[]> {
   return readProviderKeysFromStores('gemini', ownerKey, opts);
@@ -942,7 +957,17 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
       }
     }
   } catch (err: unknown) {
-    console.warn(`[model-chain] Gemini live catalog fetch failed: ${err instanceof Error ? err.message : String(err)}`);
+    // F12b: a pool-read failure is not a fetch failure and not an empty
+    // pool — the coded error propagates out of readProviderKeysFromStores
+    // and is caught here, where the catalog refresh degrades honestly:
+    // live Gemini discovery is skipped for this refresh, the pool keys
+    // are treated as unknown (not absent), and the other catalog sources
+    // still run. No crash, no silent empty-list.
+    if (isKeyPoolReadFailed(err)) {
+      console.warn('[model-chain] Gemini live catalog fetch skipped: key pool read failed (KEY_POOL_READ_FAILED) — pool keys unknown, not empty; using other catalog sources.');
+    } else {
+      console.warn(`[model-chain] Gemini live catalog fetch failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
   try {
     const ids = await fetchFreeLLMAPI();
