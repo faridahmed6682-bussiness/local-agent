@@ -561,7 +561,7 @@ await check('M4 200 sessions x 5 turns x 30 steps retain at most 4,000 steps tot
 // ---------------------------------------------------------------------------
 // L3 + L6 — chat images and the summary file budget
 // ---------------------------------------------------------------------------
-const { saveChatTurn, loadChat, updateChatSummary, CHAT_MAX_FILE_BYTES, CHAT_IMAGES_MAX_FILES } = await import('../memory.ts');
+const { saveChatTurn, loadChat, chatFileStem, updateChatSummary, CHAT_MAX_FILE_BYTES, CHAT_IMAGES_MAX_FILES } = await import('../memory.ts');
 
 const CHAT_IMAGES_DIR = path.join(TMP_DIR, 'data', 'chat-images');
 
@@ -601,10 +601,10 @@ await check('L6 updateChatSummary keeps a capped chat file within 512 KB', async
   for (let i = 0; i < 40; i++) {
     await saveChatTurn(sessionId, `user ${String(i)} ` + 'u'.repeat(8000), `assistant ${String(i)} ` + 'a'.repeat(8000));
   }
-  const before = await fs.stat(path.join(TMP_DIR, 'data', 'chats', `${sessionId}.json`));
+  const before = await fs.stat(path.join(TMP_DIR, 'data', 'chats', `${chatFileStem(sessionId)}.json`));
   assert.ok(before.size <= CHAT_MAX_FILE_BYTES, `chat file already over budget before summary: ${String(before.size)}`);
   await updateChatSummary(sessionId, 's'.repeat(8000), 10);
-  const after = await fs.stat(path.join(TMP_DIR, 'data', 'chats', `${sessionId}.json`));
+  const after = await fs.stat(path.join(TMP_DIR, 'data', 'chats', `${chatFileStem(sessionId)}.json`));
   assert.ok(after.size <= CHAT_MAX_FILE_BYTES, `chat file is ${String(after.size)} bytes after updateChatSummary, budget is ${String(CHAT_MAX_FILE_BYTES)}`);
 });
 
@@ -777,6 +777,15 @@ await check('L1 100 /api/skills polls return identical bytes, tree RSS grows < 1
   await fs.mkdir(path.join(TMP_DIR, 'projects', 'boot-proj'), { recursive: true });
   await fs.writeFile(path.join(TMP_DIR, 'projects', 'boot-proj', 'index.html'), '<html>boot</html>', 'utf-8');
   await fs.writeFile(path.join(TMP_DIR, 'projects', 'boot-proj', 'big.bin'), Buffer.alloc(ZIP_ENTRY_MAX_BYTES + 1, 'd'));
+  // SEC-H1: the backup route is owner-filtered, and the seeded m1 chat
+  // + projects are unclaimed (legacy-owned) — the polling pairing must
+  // be a REGISTERED owner pairing or the backup omits them. Seed the
+  // registry with the polling pairing as owner (first-pair-wins).
+  await fs.writeFile(
+    path.join(TMP_DIR, 'data', 'pairings.json'),
+    JSON.stringify({ ffffffffffffffffffffffffffffffff: { createdAt: 1, lastSeenAt: 1, isOwner: true } }),
+    'utf-8',
+  );
 
   const tsxCli = path.join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'cli.mjs');
   const child: ChildProcess = spawn(process.execPath, [tsxCli, path.join(REPO_ROOT, 'server.ts')], {
@@ -794,7 +803,9 @@ await check('L1 100 /api/skills polls return identical bytes, tree RSS grows < 1
     childDone.done = true;
   });
   const base = `http://127.0.0.1:${String(BOOT_PORT)}`;
-  const auth = { Authorization: `Bearer ${BOOT_TOKEN}` };
+  // SEC-H1 (Phase 2): /api requires a pairing id now — the Bearer
+  // token alone no longer passes the gate.
+  const auth = { Authorization: `Bearer ${BOOT_TOKEN}`, 'x-nexus-pairing': 'ffffffffffffffffffffffffffffffff' };
   try {
     const deadline = Date.now() + 120_000;
     for (;;) {
@@ -838,7 +849,10 @@ await check('L1 100 /api/skills polls return identical bytes, tree RSS grows < 1
     assert.strictEqual(backupRes.status, 200, `/api/backup returned ${String(backupRes.status)}`);
     const backupZip = new AdmZip(Buffer.from(await backupRes.arrayBuffer()));
     const backupNames = backupZip.getEntries().map((e) => e.entryName);
-    assert.ok(backupNames.includes('chats/m1-chat.json'), `backup missing chat: ${backupNames.join(', ')}`);
+    // MEM-L2: module-written chat files are hash-suffixed
+    // (m1-chat-<hash>.json), but this seed writes the legacy name
+    // directly — the backup carries whichever on-disk name exists.
+    assert.ok(backupNames.some((n) => n === 'chats/m1-chat.json' || (n.startsWith('chats/m1-chat-') && n.endsWith('.json'))), `backup missing chat: ${backupNames.join(', ')}`);
     assert.ok(backupNames.includes('projects/m1-proj/index.html'), `backup missing project: ${backupNames.join(', ')}`);
     assert.ok(!backupNames.some((n) => n.includes('big.bin')), 'backup must NOT include the >5 MB file');
     assert.ok(!backupNames.some((n) => n.includes('.secrets.json')), 'backup must NOT include key material');

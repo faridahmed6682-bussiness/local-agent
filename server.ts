@@ -9,7 +9,7 @@ import { promisify } from 'util';
 import { pathToFileURL } from 'url';
 import dotenv from 'dotenv';
 import { Octokit } from 'octokit';
-import { initServerAuth, requireServerAuth, checkServerAuthToken, setServerAuthCookie, clearServerAuthCookie, resolvePairingId, isOwnerRequest, setPairingIdCookie, clearPairingIdCookie, SERVER_AUTH_REQUIRED_CODE } from './server/auth.ts';
+import { initServerAuth, requireServerAuth, checkServerAuthToken, setServerAuthCookie, clearServerAuthCookie, resolvePairingId, isOwnerRequest, setPairingIdCookie, clearPairingIdCookie, pairingAccessDecision, SERVER_AUTH_REQUIRED_CODE } from './server/auth.ts';
 import { scrubKeyMaterial } from './server/agent/keyScrub.ts';
 import {
   executeServerTool,
@@ -48,9 +48,9 @@ import { isSecretBasename, isArchiveExcludedBasename } from './server/agent/secr
 import { canonicalizePath, canonicalInside } from './server/agent/pathSafety.ts';
 import { createJob, listJobs, getJob, cancelJob, startJobWorker, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
-import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion } from './server/agent/usage.ts';
+import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion, flushPersistedUsage } from './server/agent/usage.ts';
 import { addRouterKey, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo } from './server/router/keys.ts';
-import { recordKeySuccess } from './server/agent/keyState.ts';
+import { recordKeySuccess, recordKeyFailure } from './server/agent/keyState.ts';
 import {
   handleOrchestratedChat,
   resolvePendingQuestion,
@@ -583,6 +583,15 @@ export async function verifyRouterKey(
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
+  // ERR-H1 (full-code audit, Phase 2): Node 22 defaults requestTimeout
+  // to 300 s, but a build turn legitimately runs 300–600 s (TURN_MAX_MS
+  // is 10 min, each round up to 120 s) — the SSE stream was cut off
+  // mid-turn with no error event. Disable the request timeout (the
+  // turn's own budget + round aborts are the bound) and set
+  // headersTimeout explicitly above the 60 s keep-alive window so a
+  // slow header send cannot trip it either.
+  httpServer.requestTimeout = 0;
+  httpServer.headersTimeout = 65_000;
   const PORT = resolvePort();
 
   await fs.mkdir(path.join(process.cwd(), 'projects'), { recursive: true }).catch(() => {});
@@ -614,7 +623,7 @@ async function startServer() {
       if (req.method === 'OPTIONS') {
         if (allowed) {
           res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-          res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+          res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Nexus-Pairing');
           res.setHeader('Access-Control-Max-Age', '86400');
         }
         return res.status(allowed ? 204 : 403).end();
@@ -677,28 +686,41 @@ async function startServer() {
   // browsers carry no pairing id and are unaffected. The WS upgrades
   // (voice live, screencast) check revocation the same way (R2 L-4)
   // and revoking closes the pairing's open voice/screencast sessions
-  // (server.ts revoke handler). Residual (R3 S01 C-1, measured R4 S01
-  // F6 — CARRIED, not closed): a revoked browser that drops its
-  // pairing cookie is indistinguishable from a genuine legacy browser,
-  // so it keeps reading/writing the owner's legacy-owned data
-  // (chats/memory/projects/jobs) — it is NOT the owner (owner gates
-  // need a recorded owner pairing), and it cannot reach any session
-  // recorded under its revoked id, but revocation must NOT be presented
-  // to the owner as a full lockout. A clean close needs "no pairing
-  // cookie means no data access", which would lock out the Bearer-only
-  // app until it presents a pairing id (R4 S01 F8 now gives it the
-  // x-nexus-pairing header path — the app client still has to adopt
-  // it) and force every legacy browser to re-pair once; until the app
-  // adopts the header, that close risks locking the owner out, so it
-  // stays open with this warning instead of a half-close.
+  // (server.ts revoke handler).
+  // SEC-H1 (full-code audit, Phase 2): the carried residual below is
+  // NOW CLOSED — "no pairing cookie means no data access". A caller
+  // with no pairing id (cookie or x-nexus-pairing header) gets no data
+  // access at all, so a revoked browser that drops its pairing cookie
+  // can no longer pass as a legacy browser and keep reading/writing
+  // the owner's legacy-owned chats, memory, projects, jobs, keys, or
+  // live tabs. The same rule is enforced on the /projects and
+  // /generated static mounts and on the WS upgrades below, and the
+  // agent path filters client-supplied liveTabs through
+  // canAccessLiveSession (BRW-H1). The cost is the one the residual
+  // comment named: every legacy (pre-Feature-B) browser must re-pair
+  // once through POST /api/auth/pair, and a Bearer-only client must
+  // present its pairing id in the x-nexus-pairing header (R4 S01 F8;
+  // the CORS preflight now allows that header — SEC-L3). The recovery
+  // path is deliberate: a missing pairing answers 401 with the
+  // SERVER_AUTH_REQUIRED code, so the client pops the lock screen and
+  // the pair flow mints the pairing + auth cookies in one step.
+  // Server-side self-fetches (verify_live_preview, worker screenshots)
+  // present the turn's pairing id (see selfFetchHeaders /
+  // screenshotAuthCookies), so verification keeps working.
+  // The ONE exception is the GitHub OAuth callback: it is a cross-site
+  // navigation that may arrive without a pairing cookie, and its
+  // authorization is the single-use pairing-bound state minted by
+  // /oauth/start — which IS pairing-gated by this middleware, so a
+  // revoked browser cannot mint a legacy-bound state any more.
   app.use('/api', (req, res, next) => {
     const url = req.originalUrl || '';
-    if (url.startsWith('/api/auth/') || url === '/api/health' || url.startsWith('/api/health?')) {
-      next();
+    const decision = pairingAccessDecision(url, resolvePairingId(req), isPairingRevoked(resolvePairingId(req)));
+    if (decision === 'revoked') {
+      res.status(403).json({ success: false, error: 'This browser pairing was revoked by the owner. Pair again to continue.' });
       return;
     }
-    if (isPairingRevoked(resolvePairingId(req))) {
-      res.status(403).json({ success: false, error: 'This browser pairing was revoked by the owner. Pair again to continue.' });
+    if (decision === 'pairing-required') {
+      res.status(401).json({ success: false, error: 'This browser is not paired with the server. Pair again to continue.', code: SERVER_AUTH_REQUIRED_CODE });
       return;
     }
     next();
@@ -708,7 +730,35 @@ async function startServer() {
   // the server sets the HttpOnly cookie (and the UI stores the token in
   // localStorage for the Authorization header). No auth needed here — this
   // endpoint IS the way in (it checks the token itself).
+  // SEC-L7 (full-code audit, Phase 2): pairing attempts were unthrottled
+  // — each success mints a pairing id and writes to data/pairings.json,
+  // so an unbounded caller could grow the registry without limit (the
+  // 256-bit token itself is not brute-forceable). Small per-IP brake:
+  // 10 attempts per 10-minute window; legitimate pairing is one attempt.
+  // Same lazy-prune + bounded-map shape as the search throttle below.
+  const pairThrottle = new Map<string, { windowStart: number; count: number }>();
+  const PAIR_THROTTLE_MAX = 10;
+  const PAIR_THROTTLE_WINDOW_MS = 10 * 60 * 1000;
+  function pairAttemptAllowed(req: Request): boolean {
+    const key = req.ip || 'unknown';
+    const now = Date.now();
+    if (pairThrottle.size > 1000) {
+      for (const [k, v] of pairThrottle) {
+        if (now - v.windowStart > PAIR_THROTTLE_WINDOW_MS) pairThrottle.delete(k);
+      }
+    }
+    const entry = pairThrottle.get(key);
+    if (!entry || now - entry.windowStart > PAIR_THROTTLE_WINDOW_MS) {
+      pairThrottle.set(key, { windowStart: now, count: 1 });
+      return true;
+    }
+    entry.count += 1;
+    return entry.count <= PAIR_THROTTLE_MAX;
+  }
   app.post('/api/auth/pair', (req, res) => {
+    if (!pairAttemptAllowed(req)) {
+      return res.status(429).json({ success: false, error: 'Too many pairing attempts — please wait a few minutes and try again.' });
+    }
     const token = strVal(bodyRecord(req).token).trim();
     if (!token || !checkServerAuthToken(token)) {
       return res.status(401).json({ success: false, error: 'Wrong token.', code: SERVER_AUTH_REQUIRED_CODE });
@@ -857,7 +907,17 @@ async function startServer() {
   // static mount without auth (unlike /projects below). Generated images
   // are the user's builds, so the same paired-cookie/Bearer check gates
   // them; the preview iframe is same-origin, so its cookie still works.
-  app.use('/generated', requireServerAuth, express.static(path.join(process.cwd(), 'public', 'generated')));
+  // SEC-H1 (Phase 2): a pairing id is required too — a revoked browser
+  // that drops its cookie must not fetch another pairing's generated
+  // images as "legacy". The worker screenshot path sets the pairing
+  // cookie (screenshotAuthCookies), so screenshots keep working.
+  app.use('/generated', requireServerAuth, (req, res, next) => {
+    if (resolvePairingId(req) === null) {
+      res.status(401).send('Access denied');
+      return;
+    }
+    next();
+  }, express.static(path.join(process.cwd(), 'public', 'generated')));
 
   // C1 (2026-12-02): /projects was served with NO auth — anyone with the
   // public URL could fetch a project's .env / google-services.json /
@@ -892,7 +952,17 @@ async function startServer() {
   // Sessions with no record but stored data belong to the legacy owner
   // (same rule as the download route); a bare /projects request has no
   // segment and passes through to the fallback handler.
+  // SEC-H1 (Phase 2): no pairing id means no data access here either —
+  // a revoked browser that drops its cookie must not read legacy-owned
+  // builds straight from the static mount. Server self-fetches present
+  // the turn's pairing id via the x-nexus-pairing header (see
+  // selfFetchHeaders), and the worker screenshot path sets the pairing
+  // cookie (screenshotAuthCookies).
   app.use('/projects', (req, res, next) => {
+    if (resolvePairingId(req) === null) {
+      res.status(401).send('Access denied');
+      return;
+    }
     const segment = (req.path || '').split('/').filter(Boolean)[0];
     if (!segment) {
       next();
@@ -1022,7 +1092,8 @@ async function startServer() {
       }
       await handleOrchestratedChat({ ...parsed, pairingId }, res);
     } catch (err: unknown) {
-      console.error("Orchestrated chat error:", err);
+      // ERR-M2: scrub the log line — a provider error can embed a key.
+      console.error("Orchestrated chat error:", scrubKeyMaterial(errMsg(err)));
       if (!res.headersSent) {
         // R5 M1: same boundary as the global /api handler below — this
         // route-level catch bypasses it, so scrub here too. errMsg is
@@ -2695,11 +2766,15 @@ async function startServer() {
   }));
 
   // File Read
+  // ERR-L1: cap single-file reads — the tool used to read an unbounded
+  // file into memory (a multi-GB log or data file could OOM the server).
+  // Stat first; refuse anything over the cap instead of reading it.
+  const TOOL_FILE_READ_MAX_BYTES = 1 * 1024 * 1024; // 1 MB
   app.post('/api/tools/file-read', toAsyncHandler(async (req, res) => {
     try {
       const filePath = strVal(bodyRecord(req).filePath);
       if (!filePath) return res.status(400).json({ error: 'filePath is required' });
-      
+
       // A20-H2: canonicalize before ANY check — a symlink
       // projects/<own>/leak -> data/ must be judged as data/, not as
       // the caller's own project.
@@ -2723,6 +2798,10 @@ async function startServer() {
         return res.status(403).json({ error: 'Access denied' });
       }
 
+      const st = await fs.stat(absolutePath);
+      if (st.size > TOOL_FILE_READ_MAX_BYTES) {
+        return res.status(413).json({ error: `File too large to read (${String(st.size)} bytes exceeds the ${String(TOOL_FILE_READ_MAX_BYTES)} byte limit).` });
+      }
       const content = await fs.readFile(absolutePath, 'utf-8');
       res.json({ content });
     } catch (error: unknown) {
@@ -2852,6 +2931,10 @@ async function startServer() {
         return res.status(403).json({ error: 'This project belongs to another browser.' });
       }
 
+      const st = await fs.stat(absolutePath);
+      if (st.size > TOOL_FILE_READ_MAX_BYTES) {
+        return res.status(413).json({ error: `File too large to edit through this route (${String(st.size)} bytes exceeds the ${String(TOOL_FILE_READ_MAX_BYTES)} byte limit).` });
+      }
       const content = await fs.readFile(absolutePath, 'utf-8');
       if (!content.includes(oldText)) {
         return res.status(400).json({ error: 'Target text not found in file.' });
@@ -2874,7 +2957,7 @@ async function startServer() {
     try {
       const pattern = bodyRecord(req).pattern;
       if (!pattern || typeof pattern !== 'string') return res.status(400).json({ error: 'pattern is required' });
-      const { stdout } = await execFilePromise('find', ['.', '-name', pattern, '-not', '-path', '*/node_modules/*', '-not', '-path', '*/.git/*', '-not', '-path', './data/*'], { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024 });
+      const { stdout } = await execFilePromise('find', ['.', '-name', pattern, '-not', '-path', '*/node_modules/*', '-not', '-path', '*/.git/*', '-not', '-path', './data/*'], { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024, timeout: 30_000 });
       // R1 C-2: never enumerate secret/token filenames or another
       // pairing's data — filter every hit through the same ownership +
       // deny-list rules as file-read.
@@ -2918,7 +3001,7 @@ async function startServer() {
         const { stdout } = await execFilePromise(
           'grep',
           ['-rnE', pattern, '--exclude-dir=node_modules', '--exclude-dir=.git', '--exclude-dir=dist', '--exclude-dir=data', '--', searchRoot],
-          { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024 }
+          { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024, timeout: 30_000 }
         );
         const matches = stdout.split('\n').filter(f => f.trim() !== '').map(f => f.replace(/^\.\//, '')).slice(0, 100)
           // R1 C-2: drop any match that landed in a secret file or in
@@ -2939,7 +3022,7 @@ async function startServer() {
   }));
 
   // Bash Execution — owner-only (R1 C-3).
-  app.post('/api/tools/bash', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/bash', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       // R1 C-3: an unrestricted shell as the server user nullifies every
       // file guard and all S18 isolation (one `cat` reads any pairing's
@@ -2951,7 +3034,7 @@ async function startServer() {
       }
       const command = strVal(bodyRecord(req).command);
       if (!command) return res.status(400).json({ error: 'command is required' });
-      const { stdout, stderr } = await execPromise(command, { cwd: process.cwd() });
+      const { stdout, stderr } = await execPromise(command, { cwd: process.cwd(), timeout: 120_000 });
       res.json({ stdout, stderr });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error), stdout: strField(error, 'stdout'), stderr: strField(error, 'stderr') });
@@ -3011,6 +3094,38 @@ async function startServer() {
     entry.count += 1;
     return entry.count <= SEARCH_THROTTLE_MAX;
   }
+  // ERR-L7: the same lightweight per-pairing throttle for the heavy
+  // exec routes (bash / tsc / npm install / npm audit / claw / OmO /
+  // lazycodex / verify-build) — an accidental (or malicious) loop used
+  // to run unbounded shell work per pairing. 10/min is plenty for the
+  // human Tools-modal flows these routes serve; the agent's own turns
+  // run their tools in-process, not through these HTTP routes.
+  const execThrottle = new Map<string, { windowStart: number; count: number }>();
+  const EXEC_THROTTLE_MAX = 10;
+  const EXEC_THROTTLE_WINDOW_MS = 60_000;
+  function execRouteAllowed(req: Request): boolean {
+    const key = resolvePairingId(req) || req.ip || 'unknown';
+    const now = Date.now();
+    if (execThrottle.size > 1000) {
+      for (const [k, v] of execThrottle) {
+        if (now - v.windowStart > EXEC_THROTTLE_WINDOW_MS) execThrottle.delete(k);
+      }
+    }
+    const entry = execThrottle.get(key);
+    if (!entry || now - entry.windowStart > EXEC_THROTTLE_WINDOW_MS) {
+      execThrottle.set(key, { windowStart: now, count: 1 });
+      return true;
+    }
+    entry.count += 1;
+    return entry.count <= EXEC_THROTTLE_MAX;
+  }
+  function execThrottleGuard(req: Request, res: Response, next: NextFunction): void {
+    if (!execRouteAllowed(req)) {
+      res.status(429).json({ error: 'Too many exec requests — please wait a minute and try again.' });
+      return;
+    }
+    next();
+  }
   app.post('/api/tools/web-search', toAsyncHandler(async (req, res) => {
     const query = strVal(bodyRecord(req).query);
     try {
@@ -3031,7 +3146,8 @@ async function startServer() {
       if (errMsg(error).includes('too long')) {
         return res.status(400).json({ error: errMsg(error) });
       }
-      console.error('Search error:', error);
+      // ERR-M2: scrub — a search-provider error can embed a key.
+      console.error('Search error:', scrubKeyMaterial(errMsg(error)));
       res.status(500).json({
         error: "Search failed. You can use the direct link below.",
         searchUrl: `https://www.google.com/search?q=${encodeURIComponent(query)}`
@@ -3114,7 +3230,7 @@ async function startServer() {
       if (readError) return res.json({ configured: false, error: readError });
       const token = resolved?.token;
       if (!token) return res.json({ configured: false });
-      const octokit = new Octokit({ auth: token });
+      const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
       const { data: user } = await octokit.rest.users.getAuthenticated();
       res.json({
         configured: true,
@@ -3137,7 +3253,7 @@ async function startServer() {
       }
       const token = strVal(bodyRecord(req).token);
       if (!token) return res.status(400).json({ error: 'Token is required' });
-      const octokit = new Octokit({ auth: token });
+      const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
       const { data: user } = await octokit.rest.users.getAuthenticated();
       res.json({
         valid: true,
@@ -3185,7 +3301,7 @@ async function startServer() {
       if (!rawRepo) return res.status(400).json({ error: 'Repository name is required.' });
       const commitMessage = (bodyCommitMessage || bodyMessage).trim() || 'Sync project from Nexus AI';
 
-      const octokit = new Octokit({ auth: token });
+      const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
       const { data: user } = await octokit.rest.users.getAuthenticated();
 
       const repoParts = rawRepo.split('/').filter(Boolean);
@@ -3221,32 +3337,32 @@ async function startServer() {
       // interpolated user.name / user.email / commitMessage / the token
       // remote URL into shell strings (only quotes escaped), so $(...) /
       // backticks in any of them executed as shell.
-      await execFilePromise('git', ['config', '--global', '--add', 'safe.directory', '*'], { cwd: process.cwd() }).catch(() => {});
+      await execFilePromise('git', ['config', '--global', '--add', 'safe.directory', '*'], { cwd: process.cwd(), timeout: 60_000 }).catch(() => {});
       try {
-        await execFilePromise('git', ['init', '-b', 'main'], { cwd: process.cwd() });
+        await execFilePromise('git', ['init', '-b', 'main'], { cwd: process.cwd(), timeout: 60_000 });
       } catch {
-        await execFilePromise('git', ['checkout', '-B', 'main'], { cwd: process.cwd() });
+        await execFilePromise('git', ['checkout', '-B', 'main'], { cwd: process.cwd(), timeout: 60_000 });
       }
-      await execFilePromise('git', ['config', 'user.name', user.name || user.login], { cwd: process.cwd() });
-      await execFilePromise('git', ['config', 'user.email', user.email || `${user.login}@users.noreply.github.com`], { cwd: process.cwd() });
+      await execFilePromise('git', ['config', 'user.name', user.name || user.login], { cwd: process.cwd(), timeout: 60_000 });
+      await execFilePromise('git', ['config', 'user.email', user.email || `${user.login}@users.noreply.github.com`], { cwd: process.cwd(), timeout: 60_000 });
 
       // Stage files and commit — never projects/ (every pairing's built
       // sites) or public/generated/ (generated assets): a sync used to
       // force-push all of them into the caller's repo (A20-H39).
-      await execFilePromise('git', ['add', '-A', '--', ':!projects', ':!public/generated'], { cwd: process.cwd() });
+      await execFilePromise('git', ['add', '-A', '--', ':!projects', ':!public/generated'], { cwd: process.cwd(), timeout: 60_000 });
       // R1 L5: defence in depth — the same staged-secret check
       // git-commit does. .gitignore covers the secret files, but a
       // secret force-added to the index earlier (or a removed
       // .gitignore entry) would otherwise be staged and force-pushed.
       // Unstage + refuse instead of pushing.
-      const { stdout: cached } = await execFilePromise('git', ['diff', '--cached', '--name-only'], { cwd: process.cwd() }).catch(() => ({ stdout: '' }));
+      const { stdout: cached } = await execFilePromise('git', ['diff', '--cached', '--name-only'], { cwd: process.cwd(), timeout: 60_000 }).catch(() => ({ stdout: '' }));
       const stagedSecret = cached.split('\n').map((s) => s.trim()).filter(Boolean)
         .filter((f) => isSecretBasename(path.basename(f)) || isForbiddenToolFile(f));
       if (stagedSecret.length > 0) {
-        await execFilePromise('git', ['reset', '-q', '--', ...stagedSecret], { cwd: process.cwd() }).catch(() => {});
+        await execFilePromise('git', ['reset', '-q', '--', ...stagedSecret], { cwd: process.cwd(), timeout: 60_000 }).catch(() => {});
         return res.status(400).json({ error: `Refusing to sync: these files hold key material and were unstaged: ${stagedSecret.join(', ')}` });
       }
-      await execFilePromise('git', ['commit', '-m', commitMessage], { cwd: process.cwd() }).catch(() => { /* nothing to commit */ });
+      await execFilePromise('git', ['commit', '-m', commitMessage], { cwd: process.cwd(), timeout: 60_000 }).catch(() => { /* nothing to commit */ });
 
       // Configure remote and push. A20-H39: the token NEVER persists in
       // .git/config (the old code embedded it in the remote URL, readable
@@ -3254,9 +3370,9 @@ async function startServer() {
       // through a one-shot credential helper fed from the child-process
       // env — the token travels in memory only, never in a file or argv.
       const remoteUrl = `https://github.com/${targetOwner}/${targetRepo}.git`;
-      await execFilePromise('git', ['remote', 'remove', 'origin'], { cwd: process.cwd() }).catch(() => {});
-      await execFilePromise('git', ['remote', 'add', 'origin', remoteUrl], { cwd: process.cwd() });
-      const { stdout, stderr } = await execFilePromise('git', ['-c', 'credential.helper=!f() { echo username=x-access-token; echo password="$GIT_SYNC_TOKEN"; }; f', 'push', '-u', 'origin', 'main', '--force'], { cwd: process.cwd(), env: { ...process.env, GIT_SYNC_TOKEN: token } });
+      await execFilePromise('git', ['remote', 'remove', 'origin'], { cwd: process.cwd(), timeout: 60_000 }).catch(() => {});
+      await execFilePromise('git', ['remote', 'add', 'origin', remoteUrl], { cwd: process.cwd(), timeout: 60_000 });
+      const { stdout, stderr } = await execFilePromise('git', ['-c', 'credential.helper=!f() { echo username=x-access-token; echo password="$GIT_SYNC_TOKEN"; }; f', 'push', '-u', 'origin', 'main', '--force'], { cwd: process.cwd(), timeout: 120_000, env: { ...process.env, GIT_SYNC_TOKEN: token } });
 
       res.json({
         success: true,
@@ -3266,7 +3382,8 @@ async function startServer() {
         stderr
       });
     } catch (error: unknown) {
-      console.error('GitHub Sync Error:', error);
+      // ERR-M2: scrub — a GitHub error can embed a token.
+      console.error('GitHub Sync Error:', scrubKeyMaterial(errMsg(error)));
       res.status(500).json({ error: errMsg(error, 'Failed to sync to GitHub.') });
     }
   }));
@@ -3622,7 +3739,7 @@ service cloud.firestore {
     if (!isOwnerRequest(req)) {
       return res.status(403).json({ error: 'Refreshing the model catalog belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
     }
-    refreshCatalog().then((counts) => {
+    refreshCatalog(ownerKeyForPairing(resolvePairingId(req))).then((counts) => {
       res.json({ success: true, ...counts, catalog: catalogStatus() });
     }).catch((err: unknown) => {
       res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Catalog refresh failed.' });
@@ -3634,12 +3751,13 @@ service cloud.firestore {
   // R2 S01 M-2: the listing is filtered by pairing (routerKeyStatus takes
   // the caller's owner key) — a pairing sees only its own keys + the
   // server-wide env keys, the same rule as GET /api/secrets. Usage is
-  // NOT filtered here: routerUsageSummary aggregates by model with no
-  // owner field on the records (see server/router/index.ts) — scoping it
-  // needs a usage-schema change, out of this cluster. The per-pairing
-  // agent-usage endpoint (/api/agent-usage, ownerMatches-filtered since
-  // R2 — R1 filtered it by strict equality, which hid legacy history
-  // from a re-paired owner pairing) is the scoped usage view.
+  // scoped here: routerUsageSummary aggregates by model with no owner
+  // field on the records, so the per-key fingerprint ledger (byKey) is
+  // omitted for non-owner callers (SEC-L2) while the global byModel
+  // totals stay visible. The per-pairing agent-usage endpoint
+  // (/api/agent-usage, ownerMatches-filtered since R2 — R1 filtered it
+  // by strict equality, which hid legacy history from a re-paired owner
+  // pairing) is the scoped usage view.
   app.get('/api/router/keys', toAsyncHandler(async (req, res) => { res.json({ keys: await routerKeyStatus(ownerKeyForPairing(resolvePairingId(req))) }); }));
   app.post('/api/router/keys', toAsyncHandler(async (req, res) => {
     const body = bodyRecord(req);
@@ -3677,7 +3795,7 @@ service cloud.firestore {
   // R2 S01 M-2: the key list inside the status payload is filtered by
   // pairing (usage stays global — see the /api/router/keys note).
   app.get('/api/router/status', toAsyncHandler(async (req, res) => { res.json(await routerStatus(ownerKeyForPairing(resolvePairingId(req)))); }));
-  app.get('/api/router/usage', toAsyncHandler(async (_req, res) => { res.json(await routerUsageSummary()); }));
+  app.get('/api/router/usage', toAsyncHandler(async (req, res) => { res.json(await routerUsageSummary(isOwnerKey(ownerKeyForPairing(resolvePairingId(req))))); }));
 
   // ---- Per-agent usage (Feature 1): tokens per agent + per-turn history --
   // Persisted per-turn ledger (data/agent-usage.json). Auth-gated like the
@@ -3902,18 +4020,30 @@ service cloud.firestore {
         try {
           r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: `Bearer ${groqKey}` }, body: form, signal: AbortSignal.timeout(Math.min(60000, Math.max(1, transcribeDeadline - Date.now()))) });
         } catch (err: unknown) {
-          // Network/timeout failure — try the next key.
+          // Network/timeout failure — record it (60 s cooldown, like
+          // any other provider failure) and try the next key.
+          // SEC-M3: transcription used to be invisible to key accounting.
+          await recordKeyFailure('groq', groqKey, { message: errMsg(err, 'Groq Whisper request failed.') }).catch(() => { /* accounting must never fail the transcription */ });
           lastError = { status: 502, message: errMsg(err, 'Groq Whisper request failed.') };
           continue;
         }
         const j: unknown = await r.json().catch(() => null);
         if (r.ok) {
+          // SEC-M3: a transcription is a real Groq use — record it so
+          // the daily-budget gate and the Keys tab see voice traffic.
+          await recordKeySuccess('groq', groqKey).catch(() => { /* accounting must never fail the transcription */ });
           return res.json({
             text: isRecord(j) && typeof j.text === 'string' ? j.text : '',
             language: isRecord(j) && typeof j.language === 'string' ? j.language : 'bn',
           });
         }
-        const jErr = isRecord(j) && isRecord(j.error) && typeof j.error.message === 'string' ? j.error.message : '';
+        // SEC-M3: the provider error text reaches the client verbatim
+        // below — scrub key-shaped material first (a provider 5xx can
+        // echo the key that was sent). recordKeyFailure also stores the
+        // failure (401 disables the key, 429 parks it) so a dead Groq
+        // key is not retried on every transcription call.
+        const jErr = scrubKeyMaterial(isRecord(j) && isRecord(j.error) && typeof j.error.message === 'string' ? j.error.message : '');
+        await recordKeyFailure('groq', groqKey, { status: r.status, message: jErr || undefined }).catch(() => { /* accounting must never fail the transcription */ });
         // 429 / 5xx: the key (or Groq) is throttled — try the next key.
         if (r.status === 429 || r.status >= 500) {
           lastError = { status: r.status, message: jErr || `Groq Whisper failed (HTTP ${String(r.status)}).` };
@@ -3926,8 +4056,8 @@ service cloud.firestore {
       if (Date.now() >= transcribeDeadline) {
         return res.status(502).json({ error: 'Groq Whisper timed out (30 s failover deadline).' });
       }
-      return res.status(lastError?.status === 429 ? 429 : 502).json({ error: lastError?.message || 'Groq Whisper failed on every configured key.' });
-    } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }
+      return res.status(lastError?.status === 429 ? 429 : 502).json({ error: scrubKeyMaterial(lastError?.message || 'Groq Whisper failed on every configured key.') });
+    } catch (err: unknown) { res.status(500).json({ error: scrubKeyMaterial(errMsg(err)) }); }
   }));
 
   // ---- Voice reply (free Gemini TTS, Slice 1 of voice calling) -----------
@@ -4118,7 +4248,7 @@ service cloud.firestore {
   // with @version); anything else is rejected before it reaches npm, so
   // `; rm -rf` / $(...) / flags like --ignore-scripts can never be smuggled
   // in. The old code interpolated it straight into a shell string.
-  app.post('/api/tools/install-package', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/install-package', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       // R2 C-1: an npm install runs the package's preinstall/install/
       // postinstall scripts as the server user — one call with a
@@ -4140,7 +4270,7 @@ service cloud.firestore {
         return res.status(400).json({ error: 'Invalid package name.' });
       }
       const argv = ['install', '--ignore-scripts', ...(isDev ? ['-D'] : []), packageName];
-      const { stdout, stderr } = await execFilePromise('npm', argv, { cwd: process.cwd() });
+      const { stdout, stderr } = await execFilePromise('npm', argv, { cwd: process.cwd(), timeout: 300_000 });
       res.json({ success: true, message: `Installed ${packageName}`, stdout, stderr });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error), stderr: strField(error, 'stderr') });
@@ -4148,7 +4278,7 @@ service cloud.firestore {
   }));
 
   // Compile / Build Project
-  app.post('/api/tools/compile-project', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/compile-project', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       // R2 C-1: the fixed tsc binary still runs as the server user, and
       // a planted node_modules/.bin/tsc would execute instead — owner-
@@ -4157,7 +4287,7 @@ service cloud.firestore {
       if (!isOwnerRequest(req)) {
         return res.status(403).json({ error: 'Compiling the project is available only to the owner browser.', code: OWNER_PAIRING_REQUIRED_CODE });
       }
-      const { stdout, stderr } = await execPromise(`npx tsc --noEmit`, { cwd: process.cwd() });
+      const { stdout, stderr } = await execPromise(`npx tsc --noEmit`, { cwd: process.cwd(), timeout: 180_000 });
       res.json({ success: true, message: 'Compilation succeeded with 0 errors.', stdout, stderr });
     } catch (error: unknown) {
       res.status(400).json({ 
@@ -4171,7 +4301,7 @@ service cloud.firestore {
   }));
 
   // Lint Project
-  app.post('/api/tools/lint-project', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/lint-project', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       // R2 C-1: this used to run `npm run lint`, i.e. the "lint" script
       // from package.json — and package.json was writable by any pairing
@@ -4183,7 +4313,7 @@ service cloud.firestore {
       if (!isOwnerRequest(req)) {
         return res.status(403).json({ error: 'Linting the project is available only to the owner browser.', code: OWNER_PAIRING_REQUIRED_CODE });
       }
-      const { stdout, stderr } = await execPromise(`npx tsc --noEmit`, { cwd: process.cwd() });
+      const { stdout, stderr } = await execPromise(`npx tsc --noEmit`, { cwd: process.cwd(), timeout: 180_000 });
       res.json({ success: true, message: 'Lint passed successfully.', stdout, stderr });
     } catch (error: unknown) {
       res.status(400).json({ 
@@ -4197,19 +4327,23 @@ service cloud.firestore {
   }));
 
   // Restart Dev Server
+  // ERR-M7: this used to return a fake success ("refreshed and ready")
+  // while doing nothing — the production server never restarts itself,
+  // so the client believed a restart had happened. Answer honestly: a
+  // redeploy is required (same honest-501 pattern as geminiService's
+  // restart handling).
   app.post('/api/tools/restart-server', (_req, res) => {
-    try {
-      res.json({ success: true, message: 'Development server refreshed and ready.' });
-    } catch (error: unknown) {
-      res.status(500).json({ error: errMsg(error) });
-    }
+    res.status(501).json({
+      success: false,
+      error: 'Server restart is not available from the running server — redeploy the service (e.g. push to main and let Render rebuild) to pick up the new code.',
+    });
   });
 
   // Git Status
   app.post('/api/tools/git-status', toAsyncHandler(async (req, res) => {
     try {
-      const { stdout: branch } = await execPromise('git branch --show-current || echo "main"', { cwd: process.cwd() });
-      const { stdout: status } = await execPromise('git status -s || echo ""', { cwd: process.cwd() });
+      const { stdout: branch } = await execPromise('git branch --show-current || echo "main"', { cwd: process.cwd(), timeout: 60_000 });
+      const { stdout: status } = await execPromise('git status -s || echo ""', { cwd: process.cwd(), timeout: 60_000 });
       // R3 S01 M-1: git status is repo-wide — filter to the caller's own
       // paths so a pairing never learns another pairing's session ids or
       // changed files (the legacy owner sees the full output).
@@ -4238,7 +4372,7 @@ service cloud.firestore {
       // A20-M84: refuse to stage secret files — `git add .` would
       // otherwise stage .secrets.json.corrupt-*, *.pem, *.key,
       // google-services.json and friends (see .gitignore).
-      const { stdout: statusOut } = await execFilePromise('git', ['status', '--porcelain', '--', '.'], { cwd: process.cwd() }).catch(() => ({ stdout: '' }));
+      const { stdout: statusOut } = await execFilePromise('git', ['status', '--porcelain', '--', '.'], { cwd: process.cwd(), timeout: 60_000 }).catch(() => ({ stdout: '' }));
       const changed = statusOut.split('\n')
         .map((l) => l.slice(3).trim().replace(/^"(.+)"$/, '$1'))
         .filter(Boolean)
@@ -4247,17 +4381,17 @@ service cloud.firestore {
       if (secret.length > 0) {
         return res.status(400).json({ error: `Refusing to commit: these files hold key material and must never be staged: ${secret.join(', ')}` });
       }
-      await execFilePromise('git', ['add', '.'], { cwd: process.cwd() });
+      await execFilePromise('git', ['add', '.'], { cwd: process.cwd(), timeout: 60_000 });
       // Defence in depth: verify nothing secret actually landed in the
       // index (e.g. a force-add elsewhere) — unstage it and refuse.
-      const { stdout: cached } = await execFilePromise('git', ['diff', '--cached', '--name-only'], { cwd: process.cwd() }).catch(() => ({ stdout: '' }));
+      const { stdout: cached } = await execFilePromise('git', ['diff', '--cached', '--name-only'], { cwd: process.cwd(), timeout: 60_000 }).catch(() => ({ stdout: '' }));
       const stagedSecret = cached.split('\n').map((s) => s.trim()).filter(Boolean)
         .filter((f) => isSecretBasename(path.basename(f)) || isForbiddenToolFile(f));
       if (stagedSecret.length > 0) {
-        await execFilePromise('git', ['reset', '-q', '--', ...stagedSecret], { cwd: process.cwd() }).catch(() => {});
+        await execFilePromise('git', ['reset', '-q', '--', ...stagedSecret], { cwd: process.cwd(), timeout: 60_000 }).catch(() => {});
         return res.status(400).json({ error: `Refusing to commit: these files hold key material and were unstaged: ${stagedSecret.join(', ')}` });
       }
-      const { stdout } = await execFilePromise('git', ['commit', '-m', message], { cwd: process.cwd() }).catch((e: unknown) => ({ stdout: strField(e, 'stdout') || 'Nothing to commit' }));
+      const { stdout } = await execFilePromise('git', ['commit', '-m', message], { cwd: process.cwd(), timeout: 60_000 }).catch((e: unknown) => ({ stdout: strField(e, 'stdout') || 'Nothing to commit' }));
       res.json({ success: true, stdout: stdout.trim() });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });
@@ -4267,7 +4401,7 @@ service cloud.firestore {
   // Git Diff
   app.post('/api/tools/git-diff', toAsyncHandler(async (req, res) => {
     try {
-      const { stdout } = await execPromise('git diff || echo ""', { cwd: process.cwd() });
+      const { stdout } = await execPromise('git diff || echo ""', { cwd: process.cwd(), timeout: 60_000 });
       // R3 S01 M-1: git diff is repo-wide — drop file sections that belong
       // to another pairing's session project (the legacy owner sees the
       // full diff).
@@ -4386,12 +4520,12 @@ service cloud.firestore {
   // Scan Security Vulnerabilities — R1 M3: owner-only like
   // compile-project (it runs `npm audit` as the server user, and a
   // looped call spawns unbounded npm processes on a 512 MB instance).
-  app.post('/api/tools/scan-vulnerabilities', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/scan-vulnerabilities', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       if (!isOwnerRequest(req)) {
         return res.status(403).json({ error: 'Scanning for vulnerabilities belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
       }
-      const { stdout, stderr } = await execPromise('npm audit --audit-level=moderate || true', { cwd: process.cwd() });
+      const { stdout, stderr } = await execPromise('npm audit --audit-level=moderate || true', { cwd: process.cwd(), timeout: 120_000 });
       res.json({ report: stdout || stderr || 'No vulnerabilities found.' });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });
@@ -4572,7 +4706,7 @@ service cloud.firestore {
   // Code Execution Sandbox endpoint — owner-only (R1 C-3, same hole as
   // /api/tools/bash in a different shape: the snippet runs as a real
   // node/python/bash process with full filesystem access).
-  app.post('/api/tools/sandbox', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/sandbox', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       if (!isOwnerRequest(req)) {
         return res.status(403).json({ error: 'Code execution is available only to the owner browser.', code: OWNER_PAIRING_REQUIRED_CODE });
@@ -4594,7 +4728,7 @@ service cloud.firestore {
   // projects/<session>/index.html). A foreign project file is refused
   // here with a 403 before runDebugErrorAnalysis ever sees it (which
   // also guards the same path when the owner is threaded through).
-  app.post('/api/tools/debug-analyze', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/debug-analyze', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       const body = bodyRecord(req);
       const errorMessage = typeof body.errorMessage === 'string' ? body.errorMessage : undefined;
@@ -4638,8 +4772,8 @@ service cloud.firestore {
       res.status(500).json({ error: errMsg(error) });
     }
   });
-  app.get('/api/tools/claw-doctor', clawDoctorHandler);
-  app.post('/api/tools/claw-doctor', clawDoctorHandler);
+  app.get('/api/tools/claw-doctor', execThrottleGuard, clawDoctorHandler);
+  app.post('/api/tools/claw-doctor', execThrottleGuard, clawDoctorHandler);
 
   // Claw Status: Harness runtime state & metrics (GET only)
   app.get('/api/tools/claw-status', toAsyncHandler(async (_req, res) => {
@@ -4663,11 +4797,11 @@ service cloud.firestore {
       res.status(500).json({ error: errMsg(error) });
     }
   };
-  app.get('/api/tools/claw-acp', clawAcpHandler);
-  app.post('/api/tools/claw-acp', clawAcpHandler);
+  app.get('/api/tools/claw-acp', execThrottleGuard, clawAcpHandler);
+  app.post('/api/tools/claw-acp', execThrottleGuard, clawAcpHandler);
 
   // Claw Prompt: Direct task execution harness
-  app.post('/api/tools/claw-prompt', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/claw-prompt', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       const body = bodyRecord(req);
       const prompt = strVal(body.prompt);
@@ -4686,7 +4820,7 @@ service cloud.firestore {
   // (600 max tokens, 30 s timeout) with no throttle, so a looped call
   // burns shared quota; the sibling LLM/compute routes are owner-gated
   // for the same reason.
-  app.post('/api/tools/omo-coordinate', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/omo-coordinate', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       if (!isOwnerRequest(req)) {
         return res.status(403).json({ error: 'Running multi-agent coordination belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
@@ -4706,7 +4840,7 @@ service cloud.firestore {
   }));
 
   // OmX (oh-my-codex): Structured Execution Protocol
-  app.post('/api/tools/omx-protocol', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/omx-protocol', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       const body = bodyRecord(req);
       const goal = strVal(body.goal);
@@ -4733,13 +4867,13 @@ service cloud.firestore {
       res.status(500).json({ error: errMsg(error) });
     }
   };
-  app.get('/api/tools/clawhip', clawHipHandler);
-  app.post('/api/tools/clawhip', clawHipHandler);
+  app.get('/api/tools/clawhip', execThrottleGuard, clawHipHandler);
+  app.post('/api/tools/clawhip', execThrottleGuard, clawHipHandler);
 
   // Gajae-Code / LazyCodex: Autonomous Task Runner with compiler verification
   // R1 M3: owner-only like compile-project — it runs `npx tsc --noEmit`
   // as the server user, with no throttle.
-  app.post('/api/tools/lazycodex', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/lazycodex', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       if (!isOwnerRequest(req)) {
         return res.status(403).json({ error: 'Running LazyCodex belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
@@ -4772,7 +4906,7 @@ service cloud.firestore {
   });
 
   // Dual verification: compile + lint
-  app.post('/api/tools/verify-build', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/verify-build', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       // R2 C-1: this used to run `npm run build`, i.e. the "build" script
       // from package.json — writable by any pairing through file-write,
@@ -4785,8 +4919,8 @@ service cloud.firestore {
       if (!isOwnerRequest(req)) {
         return res.status(403).json({ error: 'Verifying the build is available only to the owner browser.', code: OWNER_PAIRING_REQUIRED_CODE });
       }
-      const { stdout: lintOut } = await execPromise('npx tsc --noEmit', { cwd: process.cwd() });
-      const { stdout: buildOut } = await execPromise('npx vite build', { cwd: process.cwd() });
+      const { stdout: lintOut } = await execPromise('npx tsc --noEmit', { cwd: process.cwd(), timeout: 180_000 });
+      const { stdout: buildOut } = await execPromise('npx vite build', { cwd: process.cwd(), timeout: 300_000 });
       res.json({ success: true, lintOutput: lintOut.trim() || 'No TypeScript errors', buildOutput: buildOut.trim() });
     } catch (error: unknown) {
       res.status(500).json({
@@ -4929,7 +5063,8 @@ service cloud.firestore {
   // D11: final error middleware — logs the error and returns JSON for
   // /api/* (instead of Express's default HTML error page).
   app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
-    console.error('[api-error]', req.method, req.path, err);
+    // ERR-M2: scrub — the raw error can embed key material.
+    console.error('[api-error]', req.method, req.path, scrubKeyMaterial(errMsg(err)));
     if (res.headersSent) { next(err); return; }
     // R2 obs-1: body-parser errors carry their own status (413 entity
     // too large, 400 malformed JSON) — the old code answered 500 for
@@ -4992,24 +5127,52 @@ service cloud.firestore {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[shutdown] ${signal} received — stopping...`);
+    // ERR-M1: arm the forced-exit timer FIRST — a hung cleanup used to
+    // block shutdown forever, because the timer was only armed after
+    // the two awaits below. Each cleanup is also raced against the
+    // grace period so a stuck flush cannot outlive it.
+    const forcedExit = setTimeout(() => {
+      console.error('[shutdown] Forced exit after 10 s grace.');
+      process.exit(0);
+    }, 10000);
+    forcedExit.unref();
+    const withTimeout = async <T>(p: Promise<T>, label: string): Promise<T | undefined> => {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        return await Promise.race([
+          p,
+          new Promise<undefined>((resolve) => {
+            timer = setTimeout(() => {
+              console.error(`[shutdown] ${label} timed out — continuing shutdown.`);
+              resolve(undefined);
+            }, 8000);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
     try {
-      await closeAllVoiceLiveSessions();
+      await withTimeout(closeAllVoiceLiveSessions(), 'close voice live sessions');
     } catch (e) {
       console.error('[shutdown] Failed to close voice live sessions:', e);
     }
     try {
-      await flushStoreSave();
+      await withTimeout(flushStoreSave(), 'flush nexus store');
     } catch (e) {
       console.error('[shutdown] Failed to flush nexus store:', e);
+    }
+    // MEM-L6: flush the persisted usage ledger too, or the last turns'
+    // usage never reaches disk on a clean shutdown.
+    try {
+      await withTimeout(flushPersistedUsage(), 'flush persisted usage');
+    } catch (e) {
+      console.error('[shutdown] Failed to flush persisted usage:', e);
     }
     httpServer.close(() => {
       console.log('[shutdown] HTTP server closed.');
       process.exit(0);
     });
-    setTimeout(() => {
-      console.error('[shutdown] Forced exit after 10 s grace.');
-      process.exit(0);
-    }, 10000).unref();
   };
   process.once('SIGTERM', () => void gracefulShutdown('SIGTERM'));
   process.once('SIGINT', () => void gracefulShutdown('SIGINT'));
@@ -5052,13 +5215,20 @@ service cloud.firestore {
     });
 }
 
-// D8: never let an unhandled rejection / uncaught exception die silently
-// (and never crash the process without a log line explaining why).
+// D8: never let an unhandled rejection / uncaught exception die silently.
+// ERR-M5: log first, then exit(1) — a process that keeps serving after a
+// fatal process error is in an unknown state (a half-dead server that
+// still accepts turns is worse than a clean restart).
 process.on('unhandledRejection', (reason) => {
-  console.error('[unhandledRejection]', reason);
+  // ERR-M2 + ERR-M5: scrub the reason, then exit — a process that
+  // keeps serving after an unhandled rejection is in an unknown state.
+  console.error('[unhandledRejection]', scrubKeyMaterial(errMsg(reason)));
+  process.exit(1);
 });
 process.on('uncaughtException', (err) => {
-  console.error('[uncaughtException]', err);
+  // ERR-M2 + ERR-M5: scrub, then exit — same unknown-state rule.
+  console.error('[uncaughtException]', scrubKeyMaterial(errMsg(err)));
+  process.exit(1);
 });
 
 // Phase 4A: only boot the HTTP server when this file is the entry point
@@ -5070,7 +5240,8 @@ const isMainModule = Boolean(process.argv[1])
   && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMainModule) {
   startServer().catch((err: unknown) => {
-    console.error('[startup] Fatal server error:', err);
+    // ERR-M2: scrub the fatal startup error before logging it.
+    console.error('[startup] Fatal server error:', scrubKeyMaterial(errMsg(err)));
     process.exit(1);
   });
 }

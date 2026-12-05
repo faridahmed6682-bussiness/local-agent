@@ -3168,14 +3168,24 @@ export function selfFetchHeaders(url: string, execCtx?: ToolExecutionContext, mo
   } catch {
     return {};
   }
+  // SEC-H1 (Phase 2): "no pairing cookie means no data access" — the
+  // /projects mount refuses a self-fetch that carries the server token
+  // but no pairing id, so the turn's own pairing id rides along as the
+  // x-nexus-pairing header. Without it every verify_live_preview of a
+  // session project would 403. A turn with no pairing id (pre-stamp
+  // jobs only — no new legacy turn can start after the close) sends no
+  // header and the fetch fails closed, as intended.
+  const pairingHeader: Record<string, string> = execCtx?.pairingId
+    ? { 'x-nexus-pairing': execCtx.pairingId }
+    : {};
   if (host === '127.0.0.1' || host === 'localhost' || host === '::1') {
-    return { Authorization: `Bearer ${token}` };
+    return { Authorization: `Bearer ${token}`, ...pairingHeader };
   }
   const origins = [execCtx?.origin, process.env.RENDER_EXTERNAL_URL, process.env.SITE_URL, process.env.PUBLIC_URL];
   for (const origin of origins) {
     if (!origin) continue;
     try {
-      if (new URL(origin).hostname.toLowerCase() === host) return { Authorization: `Bearer ${token}` };
+      if (new URL(origin).hostname.toLowerCase() === host) return { Authorization: `Bearer ${token}`, ...pairingHeader };
     } catch {
       /* bad origin env — ignore */
     }

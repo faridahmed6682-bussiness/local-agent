@@ -234,14 +234,14 @@ await check('P4 bundled server boots under plain node, /api/health 200', async (
 });
 
 await check('P4 /api/skills 200 under plain node', async () => {
-  const r = await fetch(`${base}/api/skills`, { headers: { Authorization: `Bearer ${TOKEN}` } });
+  const r = await fetch(`${base}/api/skills`, { headers: { Authorization: `Bearer ${TOKEN}`, 'x-nexus-pairing': 'ffffffffffffffffffffffffffffffff' } });
   assert.strictEqual(r.status, 200, `skills status ${String(r.status)}`);
   const body = (await r.json()) as { skills?: unknown[] };
   assert.ok(Array.isArray(body.skills) && body.skills.length > 0, 'skills list empty');
 });
 
 await check('P4 /api/memory/status 200, mode local — bundled durableMemory executes', async () => {
-  const r = await fetch(`${base}/api/memory/status`, { headers: { Authorization: `Bearer ${TOKEN}` } });
+  const r = await fetch(`${base}/api/memory/status`, { headers: { Authorization: `Bearer ${TOKEN}`, 'x-nexus-pairing': 'ffffffffffffffffffffffffffffffff' } });
   assert.strictEqual(r.status, 200, `memory/status status ${String(r.status)}`);
   const body = (await r.json()) as Record<string, unknown>;
   assert.strictEqual(body.mode, 'local', `memory mode is ${String(body.mode)}, expected local with no cloud creds`);

@@ -178,12 +178,14 @@ function chatsDir(): string {
   return dir;
 }
 
+// MEM-L2: per-chat memory files are hash-suffixed now — seed/read
+// through the module's stem so the file lands where the module reads it.
 function writeMemoryFile(id: string, data: Record<string, unknown>): void {
-  fs.writeFileSync(path.join(chatsDir(), `${id}.memory.json`), JSON.stringify(data), 'utf-8');
+  fs.writeFileSync(path.join(chatsDir(), `${pcm.memoryFileStem(id)}.memory.json`), JSON.stringify(data), 'utf-8');
 }
 
 function readMemoryFile(id: string): Record<string, unknown> {
-  return JSON.parse(fs.readFileSync(path.join(chatsDir(), `${id}.memory.json`), 'utf-8')) as Record<
+  return JSON.parse(fs.readFileSync(path.join(chatsDir(), `${pcm.memoryFileStem(id)}.memory.json`), 'utf-8')) as Record<
     string,
     unknown
   >;
@@ -283,7 +285,7 @@ async function main(): Promise<void> {
     );
     assert.equal(refused, null, 'recordChatTurn into a foreign chat must return null');
     assert.equal(
-      fs.existsSync(path.join(chatsDir(), 'chat-foreign.memory.json')),
+      fs.existsSync(path.join(chatsDir(), `${pcm.memoryFileStem('chat-foreign')}.memory.json`)),
       false,
       'refused record still wrote a memory file',
     );
@@ -355,7 +357,7 @@ async function main(): Promise<void> {
     memory.updatedAtMs = Date.now();
     await pcm.savePerChatMemory(memory, 'legacy');
     assert.equal(
-      fs.existsSync(path.join(chatsDir(), 'chat-save-foreign.memory.json')),
+      fs.existsSync(path.join(chatsDir(), `${pcm.memoryFileStem('chat-save-foreign')}.memory.json`)),
       false,
       'savePerChatMemory wrote a foreign record',
     );

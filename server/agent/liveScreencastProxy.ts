@@ -245,6 +245,16 @@ export function attachLiveScreencast(
       rejectUpgrade(socket, 403, 'Forbidden', 'This browser pairing has been revoked.');
       return;
     }
+    // SEC-H1 (Phase 2): no pairing id means no data access. The WS
+    // upgrade path never goes through the /api middleware, so without
+    // this a revoked browser that drops its pairing cookie could still
+    // watch a legacy-owned live tab. A paired browser always carries
+    // its cookie on a same-origin WS upgrade; anything else must pair
+    // first (the lock screen is the recovery path, as for /api).
+    if (resolvePairingId(req) === null) {
+      rejectUpgrade(socket, 403, 'Forbidden', 'This browser is not paired with the server. Pair again to continue.');
+      return;
+    }
     // S18-H8: the screencast stream shows the live page — a second
     // pairing must never be able to watch (or keep-alive) a session it
     // did not open. Sessions that predate ownership tracking belong to

@@ -69,6 +69,15 @@ export interface RouterChatRequest {
    * stays shared by design, see apiOrchestrator's turnOwnerKey note).
    */
   ownerKey?: string;
+  /**
+   * ERR-L2: the caller's abort signal (chatOnce's timeout, or a Stop).
+   * callProvider combines it with the per-call timeout bound, so an
+   * abort cancels the in-flight provider fetch instead of leaving the
+   * router call running after the caller gave up. Absent for the /v1
+   * HTTP mount (an HTTP client disconnect aborts the response, not the
+   * provider call — same as before).
+   */
+  signal?: AbortSignal;
 }
 
 const PROVIDER_ENDPOINTS: Record<RouterProvider, string> = {
@@ -128,6 +137,10 @@ export async function callProvider(
     method: 'POST',
     headers,
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs),
+    // ERR-L2: combine the caller's abort with the per-call timeout
+    // bound — either one cancels the provider fetch.
+    signal: req.signal
+      ? AbortSignal.any([req.signal, AbortSignal.timeout(timeoutMs)])
+      : AbortSignal.timeout(timeoutMs),
   });
 }

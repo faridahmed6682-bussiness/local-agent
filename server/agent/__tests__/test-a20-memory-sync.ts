@@ -206,15 +206,17 @@ function writeLocalChat(
   updatedAt: number,
   messages: Array<{ role: 'user' | 'model'; text: string; at: number }>,
 ): void {
+  // MEM-L2: chat files are hash-suffixed now — seed through the
+  // module's stem so the file lands where the module reads it.
   fs.writeFileSync(
-    path.join(chatsDir(), `${id}.json`),
+    path.join(chatsDir(), `${dm.localChatFileStem(id)}.json`),
     JSON.stringify({ id, title: `Chat ${id}`, createdAt: updatedAt - 1000, updatedAt, messages }),
     'utf-8',
   );
 }
 
 function readLocalChat(id: string): { updatedAt: number; messages: Array<{ role: string; text: string; at: number }> } {
-  return JSON.parse(fs.readFileSync(path.join(chatsDir(), `${id}.json`), 'utf-8')) as {
+  return JSON.parse(fs.readFileSync(path.join(chatsDir(), `${dm.localChatFileStem(id)}.json`), 'utf-8')) as {
     updatedAt: number;
     messages: Array<{ role: string; text: string; at: number }>;
   };

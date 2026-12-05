@@ -6,9 +6,9 @@
 // BROWSER_WORKER_KEY. All functions return clean errors when unconfigured.
 import fs from 'fs';
 import path from 'path';
-import { getServerAuthToken, SERVER_AUTH_COOKIE } from "../auth.ts";
+import { getServerAuthToken, SERVER_AUTH_COOKIE, PAIRING_COOKIE } from "../auth.ts";
 import { isOwnerPairing } from './pairingRegistry.ts';
-import { isOwnerKey } from './sessionOwnership.ts';
+import { isOwnerKey, ownerMatches, LEGACY_OWNER } from './sessionOwnership.ts';
 import type { CloudMirror } from './cloudMirror.ts';
 export interface WorkerConfig {
   primaryUrl: string;
@@ -561,12 +561,12 @@ export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSeconda
  * R2 M-3: through the primary→secondary failover — visual QA and
  * browse_vision used to die with a primary outage while the spare sat
  * idle (same single-shot retry discipline as runBrowseTask). */
-export async function getScreenshot(url: string, selector?: string, viewport?: { width: number; height: number }): Promise<{ jpegBase64: string; width?: number; height?: number }> {
+export async function getScreenshot(url: string, selector?: string, viewport?: { width: number; height: number }, pairingId?: string | null): Promise<{ jpegBase64: string; width?: number; height?: number }> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   let body: unknown;
   try {
-    const cookies = screenshotAuthCookies(url);
+    const cookies = screenshotAuthCookies(url, pairingId);
     ({ body } = await workerFetchWithFallback(cfg, '/api/screenshot', {
       method: 'POST',
       body: JSON.stringify({ url, ...(selector ? { selector } : {}), ...(viewport ? { viewport } : {}), ...(cookies ? { cookies } : {}) }),
@@ -583,8 +583,13 @@ export async function getScreenshot(url: string, selector?: string, viewport?: {
 
 /** The nexus_auth cookie for a same-origin screenshot, or undefined for
  * any other URL. The worker applies it before loading the page
- * (POST /api/screenshot accepts Playwright-shape cookies). */
-function screenshotAuthCookies(url: string): Array<{ name: string; value: string; domain: string; path: string }> | undefined {
+ * (POST /api/screenshot accepts Playwright-shape cookies).
+ * SEC-H1 (Phase 2): the turn's pairing id rides along as the
+ * nexus_pair_id cookie — "no pairing cookie means no data access", so
+ * a screenshot of the site's own /projects preview would 403 without
+ * it. Only a well-formed 32-hex id is ever sent. Exported for tests
+ * (SEC-H1 close: the pairing cookie must ride along). */
+export function screenshotAuthCookies(url: string, pairingId?: string | null): Array<{ name: string; value: string; domain: string; path: string }> | undefined {
   const token = getServerAuthToken();
   if (!token) return undefined;
   let host = '';
@@ -604,7 +609,13 @@ function screenshotAuthCookies(url: string): Array<{ name: string; value: string
     })
     .filter((h) => h.length > 0);
   if (!selfHosts.includes(host)) return undefined;
-  return [{ name: SERVER_AUTH_COOKIE, value: token, domain: host, path: '/' }];
+  const cookies: Array<{ name: string; value: string; domain: string; path: string }> = [
+    { name: SERVER_AUTH_COOKIE, value: token, domain: host, path: '/' },
+  ];
+  if (pairingId && /^[0-9a-f]{32}$/.test(pairingId)) {
+    cookies.push({ name: PAIRING_COOKIE, value: pairingId, domain: host, path: '/' });
+  }
+  return cookies;
 }
 
 /** POST /api/job/:id/resume {cookies} — resume a paused job after the user solved a challenge.
@@ -1010,8 +1021,16 @@ export function getLiveSessionOwner(sessionId: string): string | undefined {
 export function canAccessLiveSession(sessionId: string, ownerKey: string): boolean {
   pruneLiveSessionOwners();
   const rec = liveSessionOwners.get(sessionId);
-  if (!rec) return ownerKey === 'legacy';
-  return rec.owner === ownerKey;
+  // SEC-H1 follow-through (Phase 2): the old strict equality made an
+  // unrecorded (legacy-owned) session reachable ONLY with ownerKey
+  // 'legacy' — but the pairing close now requires every caller to
+  // present a pairing id, whose ownerKey is the id itself. The owner's
+  // own pre-tracking sessions would have been locked out for every
+  // paired browser. ownerMatches is the designed rule (R3 S01 C-1):
+  // an owner pairing claims the legacy slot's data. A non-owner
+  // pairing still fails both branches.
+  if (!rec) return ownerMatches(LEGACY_OWNER, ownerKey);
+  return ownerMatches(rec.owner, ownerKey);
 }
 
 /** R1 H2 — the worker a live session runs on, or undefined when the

@@ -129,6 +129,7 @@ const {
 } = await import('../liveScreencastProxy.ts');
 const {
   registerPairing,
+  adoptOwnerPairing,
   setPairingRegistryFileForTests,
 } = await import('../pairingRegistry.ts');
 
@@ -140,6 +141,12 @@ await initServerAuth();
 // from a non-owner one. pair-b is never registered: a plain pairing.
 setPairingRegistryFileForTests(path.join(tmpdir(), `r2-pairings-${String(process.pid)}.json`));
 registerPairing('pair-a');
+// SEC-H1 (Phase 2): the screencast upgrade needs a well-formed (32-hex)
+// pairing id, and the caller must be an owner pairing to reach the
+// legacy-owned sessions below — adopt a 32-hex owner pairing for the
+// WS clients (pair-a is the first-pair-wins owner but is not 32-hex).
+registerPairing('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+adoptOwnerPairing('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
 
 // R3: cookie claims persist to disk — point the registry at a temp file
 // so these tests never touch the real data/cookie-store-owners.json.
@@ -842,7 +849,10 @@ await check('L3: worker WS dies after frames flowed -> browser socket closes wit
     startKeepAlive: () => () => undefined,
   });
   const port = (server.address() as AddressInfo).port;
-  const client = new WebSocket(`http://127.0.0.1:${String(port)}${LIVE_SCREENCAST_WS_PATH}?sessionId=${TEST_SESSION_ID}&token=${TEST_SERVER_TOKEN}`);
+  // SEC-H1 (Phase 2): the screencast upgrade now requires a pairing
+  // id — 'pair-a' is the registered owner pairing in this file, so it
+  // reaches the legacy-owned session via ownerMatches.
+  const client = new WebSocket(`http://127.0.0.1:${String(port)}${LIVE_SCREENCAST_WS_PATH}?sessionId=${TEST_SESSION_ID}&token=${TEST_SERVER_TOKEN}`, { headers: { 'x-nexus-pairing': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' } });
   const messages: unknown[] = [];
   let closeCode: number | null = null;
   client.on('message', (d) => {
@@ -921,7 +931,10 @@ await check('M-1: the screencast proxy dials the secondary for a secondary-creat
     startKeepAlive: () => () => undefined,
   });
   const port = (server.address() as AddressInfo).port;
-  const client = new WebSocket(`http://127.0.0.1:${String(port)}${LIVE_SCREENCAST_WS_PATH}?sessionId=${TEST_SESSION_ID}&token=${TEST_SERVER_TOKEN}`);
+  // SEC-H1 (Phase 2): the screencast upgrade now requires a pairing
+  // id — 'pair-a' is the registered owner pairing in this file, so it
+  // reaches the legacy-owned session via ownerMatches.
+  const client = new WebSocket(`http://127.0.0.1:${String(port)}${LIVE_SCREENCAST_WS_PATH}?sessionId=${TEST_SESSION_ID}&token=${TEST_SERVER_TOKEN}`, { headers: { 'x-nexus-pairing': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' } });
   const messages: unknown[] = [];
   let closeCode: number | null = null;
   client.on('message', (d) => {

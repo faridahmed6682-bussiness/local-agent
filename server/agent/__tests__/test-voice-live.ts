@@ -239,8 +239,17 @@ interface ClientCapture {
 }
 
 /** Connect a browser client. Rejects with `HTTP <status>` on upgrade refusal. */
+/** SEC-H1 (Phase 2): the WS upgrade now requires a pairing id — a
+ * token alone no longer opens a live call. The harness presents a
+ * pairing by default (a caller may override it via extraHeaders, or
+ * pass an empty value to test the unpaired path) so the checks below
+ * exercise session behaviour, not the gate; the gate itself is
+ * covered by test-sec-h1-close.ts and the unpaired check in §5. */
+const TEST_PAIRING = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 async function connectClient(url: string, query: string, extraHeaders: Record<string, string> = {}): Promise<ClientCapture> {
-  const ws = new WebSocket(`${url}/api/voice/live${query}`, { headers: extraHeaders });
+  const ws = new WebSocket(`${url}/api/voice/live${query}`, {
+    headers: { 'x-nexus-pairing': TEST_PAIRING, ...extraHeaders },
+  });
   const cap: ClientCapture = { ws, messages: [], closeCode: null, closeReason: null };
   ws.on('message', (d) => {
     const text = rawDataToString(d);
@@ -570,8 +579,10 @@ async function main(): Promise<void> {
       check('close-time recordTurn forwards the session owner (H35, two layers)', () => {
         // The merge branch's recordChatTurn defaults a missing owner to
         // 'legacy' and silently refuses a paired owner's conversation —
-        // the session must forward its owner explicitly.
-        assert.strictEqual(recorder.recorded[0].ownerKey, 'legacy');
+        // the session must forward its owner explicitly. SEC-H1: this
+        // client now presents TEST_PAIRING (a token alone no longer
+        // opens a call), so the forwarded owner is that pairing.
+        assert.strictEqual(recorder.recorded[0].ownerKey, TEST_PAIRING);
       });
       check('turn leaks no key to the client', () => {
         assertNoKeyLeak(client.messages, keys);
@@ -668,6 +679,16 @@ async function main(): Promise<void> {
       await waitFor(() => wrongTokenClient.closeCode !== null, 5000, 'wrong-token socket closes');
       check('wrong token is closed with 4401 (unauthenticated)', () => {
         assert.strictEqual(wrongTokenClient.closeCode, 4401);
+      });
+      // SEC-H1: a valid token WITHOUT a pairing id is refused at the
+      // upgrade (HTTP 403) — the token is shared across browsers, so
+      // it cannot stand in for the pairing the way it did before.
+      await assert.rejects(
+        connectClient(t.url, '?token=' + TEST_TOKEN, { 'x-nexus-pairing': '' }),
+        (err: unknown) => err instanceof Error && err.message === 'HTTP 403',
+      );
+      check('valid token without a pairing is refused (HTTP 403)', () => {
+        assert.strictEqual(activeVoiceLiveCount(), 0);
       });
       check('rejected upgrades create no live session', () => {
         assert.strictEqual(activeVoiceLiveCount(), 0);

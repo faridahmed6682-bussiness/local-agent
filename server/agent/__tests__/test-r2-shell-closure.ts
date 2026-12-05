@@ -366,19 +366,19 @@ if (!bootFailed) {
   });
 
   // --- R3 S01 C-1: dropping the cookie no longer makes B the owner -----
-  await check('C-1 no-cookie install-package is refused (403) — the R3 proof case', async () => {
+  await check('C-1 no-cookie install-package is refused (401 pairing-required) — the R3 proof case', async () => {
     const r = await api('/api/tools/install-package', null, { packageName: 'r2-pwn-pkg' });
-    assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
+    assert.strictEqual(r.status, 401, `expected 401, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
     assert.strictEqual(await exists(path.join(TMP_DIR, 'node_modules', 'r2-pwn-pkg')), false);
   });
-  await check('C-1 no-cookie lint-project is refused (403) — the R3 proof case', async () => {
+  await check('C-1 no-cookie lint-project is refused (401 pairing-required) — the R3 proof case', async () => {
     const r = await api('/api/tools/lint-project', null);
-    assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
+    assert.strictEqual(r.status, 401, `expected 401, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
     assert.strictEqual(await exists(path.join(TMP_DIR, 'pwned-lint')), false, 'pwned-lint marker exists — the lint script executed');
   });
-  await check('C-1 no-cookie bash is refused (403) — the R3 proof case', async () => {
+  await check('C-1 no-cookie bash is refused (401 pairing-required) — the R3 proof case', async () => {
     const r = await api('/api/tools/bash', null, { command: 'echo PROBE_NOCOOKIE' });
-    assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
+    assert.strictEqual(r.status, 401, `expected 401, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
   });
   await check('C-1 no-cookie pairing-list is refused (403)', async () => {
     const r = await apiGet('/api/auth/pairings', null);
@@ -404,9 +404,9 @@ if (!bootFailed) {
   // first-claim rule is owner-only, so a non-owner may not claim an
   // unclaimed store by importing into it (the old 502 expectation
   // contradicted the B-read 403 directly above it).
-  await check('C-1 no-cookie google-cookies read is refused (403)', async () => {
+  await check('C-1 no-cookie google-cookies read is refused (401 pairing-required)', async () => {
     const r = await apiGet('/api/browser/live/google-cookies', null);
-    assert.strictEqual(r.status, 403, `expected 403, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
+    assert.strictEqual(r.status, 401, `expected 401, got ${String(r.status)}: ${r.text.slice(0, 200)}`);
   });
   await check('C-1 B google-cookies read is refused (403): the store is unclaimed and may hold the owner\'s pre-fix cookies', async () => {
     const r = await apiGet('/api/browser/live/google-cookies', B_ID);
@@ -546,7 +546,12 @@ if (!bootFailed) {
     const lintCookie = await api('/api/tools/lint-project', B_ID);
     assert.strictEqual(lintCookie.status, 403, `expected 403, got ${String(lintCookie.status)}: ${lintCookie.text.slice(0, 200)}`);
     const lintNoCookie = await api('/api/tools/lint-project', null);
-    assert.strictEqual(lintNoCookie.status, 403, `expected 403, got ${String(lintNoCookie.status)}: ${lintNoCookie.text.slice(0, 200)}`);
+    // SEC-H1 (Phase 2): a caller with no pairing id at all is refused
+    // by the pairing gate with 401 + SERVER_AUTH_REQUIRED (pair again)
+    // instead of reaching the route's 403 — the refusal still holds,
+    // and the lock screen is the recovery path.
+    assert.strictEqual(lintNoCookie.status, 401, `expected 401, got ${String(lintNoCookie.status)}: ${lintNoCookie.text.slice(0, 200)}`);
+    assert.ok(lintNoCookie.text.includes('SERVER_AUTH_REQUIRED'), 'the pairing-required 401 must carry the lock-screen code');
   });
 }
 

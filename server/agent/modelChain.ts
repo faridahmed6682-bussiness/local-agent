@@ -879,7 +879,7 @@ async function seedConfiguredProviderModels(skipGemini = false): Promise<number>
   return added;
 }
 
-export async function refreshCatalog(): Promise<{ freellmapi: number; openrouter: number; geminiLive: number; total: number; live: boolean }> {
+export async function refreshCatalog(ownerKey?: string): Promise<{ freellmapi: number; openrouter: number; geminiLive: number; total: number; live: boolean }> {
   const counts = { freellmapi: 0, openrouter: 0, geminiLive: 0, total: 0 };
   const sources: string[] = [];
   // Live Gemini discovery FIRST: the live list is authoritative for which
@@ -887,8 +887,15 @@ export async function refreshCatalog(): Promise<{ freellmapi: number; openrouter
   // when this fetch returns nothing (no key, or Google unreachable).
   let liveGeminiIds: string[] = [];
   try {
-    // R3 L1: server-side catalog read — explicit { unfiltered: true }.
-    const geminiKeys = await readProviderKeysFromStores('gemini', undefined, { unfiltered: true });
+    // SEC-L8 (full-code audit, Phase 2): the discovery fetch must not
+    // burn another pairing's key. readProviderKeysFromStores puts the
+    // shared env keys first, then the requesting owner's own store keys
+    // (owner-scoped, never unfiltered) — so geminiKeys[0] is an env key
+    // when one exists, else the requester's own key. A server-side
+    // refresh with no requester (boot / 24 h timer) sees env keys only
+    // and skips the live fetch when there is no env key, instead of
+    // spending the first key in the whole pool.
+    const geminiKeys = await readProviderKeysFromStores('gemini', ownerKey);
     if (geminiKeys.length) {
       liveGeminiIds = await fetchGeminiModels(geminiKeys[0]);
       let excluded = 0;

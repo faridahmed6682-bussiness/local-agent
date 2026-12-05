@@ -30,7 +30,7 @@
 //   local 'model' -> cloud ASSISTANT on the way back up.
 import fs from 'fs/promises';
 import path from 'path';
-import { listChats, loadChat } from './memory.ts';
+import { chatFileStem, listChats, loadChat } from './memory.ts';
 import { claimSession, getSessionOwner, ownerMatches } from './sessionOwnership.ts';
 import { isOwnerPairing } from './pairingRegistry.ts';
 import type { ChatMessage, StoredChat } from './memory.ts';
@@ -214,8 +214,11 @@ async function cloudAvailable(): Promise<boolean> {
 
 // ---------------------------------------------------------------------------
 // Local chat file helpers (mirror of server/agent/memory.ts — it exports
-// no writer for an arbitrary message list, so the same filename rule and
-// directory are reproduced here; the StoredChat JSON shape is unchanged).
+// no writer for an arbitrary message list, so the writer is reproduced
+// here; the StoredChat JSON shape is unchanged). The filename MUST use
+// the shared hash-suffixed stem (MEM-L2): the legacy sanitised-only
+// name would collide for ids that sanitise identically, and a file
+// written here must be findable by memory.ts loadChat.
 // ---------------------------------------------------------------------------
 const CHATS_DIR = path.resolve(process.cwd(), 'data', 'chats');
 
@@ -224,7 +227,7 @@ function safeSessionId(sessionId: string): string {
 }
 
 function chatPath(sessionId: string): string {
-  return path.join(CHATS_DIR, `${safeSessionId(sessionId)}.json`);
+  return path.join(CHATS_DIR, `${chatFileStem(sessionId)}.json`);
 }
 
 async function writeLocalChat(chat: StoredChat): Promise<void> {
@@ -533,8 +536,11 @@ export async function syncSiteTurnToCloud(sessionId: string): Promise<SyncResult
     messagesSkipped: 0,
   };
   try {
-    const safeId = safeSessionId(sessionId || '');
-    const chat = await loadChat(safeId);
+    // Pass the raw id: loadChat hashes it (the same stem saveChatTurn
+    // wrote) and falls back to the pre-hash name. Sanitising first
+    // would hash the sanitised id and miss the file for ids with
+    // characters the sanitiser rewrites.
+    const chat = await loadChat(sessionId || '');
     if (!chat) return { ...empty, error: 'Local chat not found.' };
     if (!(await cloudAvailable())) {
       return { ...empty, error: 'Cloud memory is not configured.' };

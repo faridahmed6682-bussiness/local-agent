@@ -131,11 +131,14 @@ import {
   releaseKey,
   recordKeySuccess,
   recordKeyFailure,
+  reserveDailyUse,
+  refundDailyUse,
   disableKey,
   INVALID_KEY_MESSAGE,
   KEY_LEASE_TTL_MS,
 } from './keyState.ts';
 import { saveChatTurn } from './memory.ts';
+import { newTurnUsage, addLlmStep, usageTotals, recordTurnUsage, costTierOfModel, estimateTokens } from './usage.ts';
 import { recordChatTurn } from './perChatMemory.ts';
 import { ensureSessionAccess, ownerKeyForPairing } from './sessionOwnership.ts';
 import { isPairingRevoked, isOwnerPairing } from './pairingRegistry.ts';
@@ -390,6 +393,16 @@ const VOICE_LIVE_SYSTEM_INSTRUCTION =
 // ---------------------------------------------------------------------------
 export interface LiveInboundMessage {
   setupComplete?: boolean;
+  /** MEM-L5: provider-reported token usage for the live session
+   * (cumulative session totals, sent with responses). Mapped from
+   * LiveServerMessage.usageMetadata — previously dropped entirely,
+   * so live calls were unmetered. */
+  usageMetadata?: {
+    promptTokenCount?: number;
+    responseTokenCount?: number;
+    cachedContentTokenCount?: number;
+    totalTokenCount?: number;
+  };
   serverContent?: {
     modelTurn?: {
       parts?: Array<{
@@ -404,10 +417,21 @@ export interface LiveInboundMessage {
   };
 }
 
-function mapLiveServerMessage(msg: LiveServerMessage): LiveInboundMessage {
+/** Exported for tests (MEM-L5): the Live usageMetadata mapping. */
+export function mapLiveServerMessage(msg: LiveServerMessage): LiveInboundMessage {
   const sc = msg.serverContent;
   const out: LiveInboundMessage = {};
   if (msg.setupComplete) out.setupComplete = true;
+  // MEM-L5: the Live API reports cumulative session token usage here.
+  if (msg.usageMetadata) {
+    const u = msg.usageMetadata;
+    out.usageMetadata = {
+      promptTokenCount: typeof u.promptTokenCount === 'number' ? u.promptTokenCount : undefined,
+      responseTokenCount: typeof u.responseTokenCount === 'number' ? u.responseTokenCount : undefined,
+      cachedContentTokenCount: typeof u.cachedContentTokenCount === 'number' ? u.cachedContentTokenCount : undefined,
+      totalTokenCount: typeof u.totalTokenCount === 'number' ? u.totalTokenCount : undefined,
+    };
+  }
   if (!sc) return out;
   out.serverContent = {
     modelTurn: sc.modelTurn
@@ -469,7 +493,13 @@ export interface LiveKeyStore {
   isOverBudget(apiKey: string): Promise<boolean>;
   lease(apiKey: string, holder: string): Promise<boolean>;
   release(apiKey: string, holder: string): Promise<void>;
-  recordSuccess(apiKey: string): Promise<void>;
+  // MEM-L4: reserve-then-send for live calls (optional — test fakes
+  // omit it and keep the old check-then-send behaviour; the
+  // production store always implements it). A reservation held when
+  // the call goes live is consumed by recordSuccess({alreadyReserved}).
+  reserveDailyUse?(apiKey: string): Promise<boolean>;
+  refundDailyUse?(apiKey: string): Promise<void>;
+  recordSuccess(apiKey: string, opts?: { alreadyReserved?: boolean }): Promise<void>;
   recordFailure(apiKey: string, status?: number, message?: string | null): Promise<void>;
 }
 
@@ -478,7 +508,9 @@ export const defaultLiveKeyStore: LiveKeyStore = {
   isOverBudget: (key) => isKeyOverDailyBudget('gemini', key),
   lease: (key, holder) => leaseKey('gemini', key, holder, KEY_LEASE_TTL_MS),
   release: (key, holder) => releaseKey('gemini', key, holder),
-  recordSuccess: (key) => recordKeySuccess('gemini', key).then(() => undefined),
+  reserveDailyUse: (key) => reserveDailyUse('gemini', key),
+  refundDailyUse: (key) => refundDailyUse('gemini', key),
+  recordSuccess: (key, opts) => recordKeySuccess('gemini', key, { alreadyReserved: opts?.alreadyReserved }).then(() => undefined),
   recordFailure: (key, status, message) =>
     recordKeyFailure('gemini', key, { status, message })
       .then(async () => {
@@ -687,6 +719,17 @@ export class VoiceLiveSession {
   private state: VoiceLiveState = 'connecting';
   private liveHandle: LiveSessionHandle | null = null;
   private leasedKey: string | null = null;
+  /** MEM-L5: the model the live socket actually connected with. */
+  private connectedModel: string | null = null;
+  /** MEM-L5: latest provider-reported live usage (cumulative session
+   * totals — each message carries the running total, so the latest
+   * values win; per-field max keeps them monotonic if a message ever
+   * reports a smaller number). */
+  private liveUsage: { promptTokenCount: number; responseTokenCount: number; cachedContentTokenCount: number; totalTokenCount: number } | null = null;
+  /** MEM-L4: true while the leased key holds an unconsumed daily-use
+   * reservation (set by connectWithFailover, consumed by the ready
+   * branch's recordSuccess, refunded on setup failure). */
+  private leasedKeyReserved = false;
   private watchdog: NodeJS.Timeout | null = null;
   /** Audit A20 M74: re-lease timer while live (cleared on every close). */
   private leaseHeartbeat: NodeJS.Timeout | null = null;
@@ -840,11 +883,37 @@ export class VoiceLiveSession {
           if (!(await this.deps.keyStore.isUsable(key).catch(() => false))) continue;
           if (await this.deps.keyStore.isOverBudget(key).catch(() => false)) continue;
           if (!(await this.deps.keyStore.lease(key, this.holder).catch(() => false))) continue;
+          // MEM-L4: reserve one daily use BEFORE the Live connect — the
+          // isOverBudget check above is check-then-send, so two
+          // concurrent calls could both pass at 499/500 and both open.
+          // A store without reserve support (test fakes) skips this and
+          // keeps the old behaviour. An exhausted budget releases the
+          // lease and moves to the next key instead of opening past it.
+          const reserved = (await this.deps.keyStore.reserveDailyUse?.(key).catch(() => false)) ?? true;
+          if (!reserved) {
+            // Release THIS key's lease directly — leasedKey is not set
+            // yet, so releaseLease() would release nothing and leak it.
+            await this.deps.keyStore.release(key, this.holder).catch(() => undefined);
+            continue;
+          }
           this.leasedKey = key;
+          this.leasedKeyReserved = true;
           triedAny = true;
           const attempt = await this.attemptConnect(key, model, deadline);
+          if (!attempt.ok) {
+            // MEM-L4: the setup failed — refund the reservation (the
+            // send never became a live call) before the failure handling
+            // below parks the key and releases the lease.
+            if (this.leasedKeyReserved) {
+              this.leasedKeyReserved = false;
+              await this.deps.keyStore.refundDailyUse?.(key).catch(() => undefined);
+            }
+          }
           if (this.isClosed()) return { ok: false, code: 'closed', message: 'Session closed.' };
-          if (attempt.ok) return { ok: true };
+          if (attempt.ok) {
+            this.connectedModel = model;
+            return { ok: true };
+          }
           // Failed attempt: close the half-open Live session so its late
           // messages can never mark a later attempt ready.
           const stale = this.liveHandle;
@@ -1016,6 +1085,18 @@ export class VoiceLiveSession {
     epoch?: number,
   ): void {
     if (epoch !== undefined && epoch !== this.setupEpoch) return;
+    // MEM-L5: accumulate the provider's cumulative live usage — the
+    // latest totals are the session's metered consumption.
+    if (msg.usageMetadata) {
+      const u = msg.usageMetadata;
+      const prev = this.liveUsage ?? { promptTokenCount: 0, responseTokenCount: 0, cachedContentTokenCount: 0, totalTokenCount: 0 };
+      this.liveUsage = {
+        promptTokenCount: Math.max(prev.promptTokenCount, u.promptTokenCount ?? 0),
+        responseTokenCount: Math.max(prev.responseTokenCount, u.responseTokenCount ?? 0),
+        cachedContentTokenCount: Math.max(prev.cachedContentTokenCount, u.cachedContentTokenCount ?? 0),
+        totalTokenCount: Math.max(prev.totalTokenCount, u.totalTokenCount ?? 0),
+      };
+    }
     if (this.isClosed()) return;
     if (!this.ready) {
       // R4 voice R4-1: only the attempt currently awaiting setup may
@@ -1029,7 +1110,11 @@ export class VoiceLiveSession {
         this.state = 'live';
         this.clearWatchdog();
         if (this.leasedKey) {
-          void this.deps.keyStore.recordSuccess(this.leasedKey).catch(() => undefined);
+          // MEM-L4: consume the reservation held since connect — the
+          // success is counted exactly once, not twice.
+          const alreadyReserved = this.leasedKeyReserved;
+          this.leasedKeyReserved = false;
+          void this.deps.keyStore.recordSuccess(this.leasedKey, { alreadyReserved }).catch(() => undefined);
         }
         this.startLeaseHeartbeat();
         this.sendToBrowser({ type: 'ready' });
@@ -1392,6 +1477,50 @@ export class VoiceLiveSession {
    * watchdog, shutdown). Cancels the Live session, releases the key lease,
    * records the transcript, then closes the browser socket.
    */
+  /** MEM-L5: meter the live call. The Live socket's audio tokens are
+   * real model consumption — without this the Usage tab showed nothing
+   * for live calls (they read as free). Provider-reported cumulative
+   * totals when the socket sent usageMetadata; otherwise a transcript
+   * estimate, explicitly labelled estimated so it never reads as a
+   * measured number. Only for calls that actually went live — a
+   * failed setup consumed no live tokens. */
+  private recordLiveCallUsage(): void {
+    if (!this.ready) return;
+    const model = this.connectedModel ?? this.deps.models[0] ?? 'gemini-3.8-flash';
+    const u = newTurnUsage(this.conversationId);
+    if (this.liveUsage) {
+      const { promptTokenCount, responseTokenCount, cachedContentTokenCount } = this.liveUsage;
+      addLlmStep(u, {
+        kind: 'llm',
+        model,
+        tier: costTierOfModel(model),
+        promptTokens: promptTokenCount,
+        completionTokens: responseTokenCount,
+        cachedTokens: cachedContentTokenCount,
+        estimated: false,
+        note: 'live-call',
+      });
+    } else {
+      // The provider sent no usageMetadata for this call — estimate
+      // from the transcript and label it, rather than recording zero
+      // (zero would claim the call was free).
+      addLlmStep(u, {
+        kind: 'llm',
+        model,
+        tier: costTierOfModel(model),
+        promptTokens: estimateTokens(this.userLines.join('\n')),
+        completionTokens: estimateTokens(this.assistantLines.join('\n')),
+        estimated: true,
+        note: 'live-call (provider sent no usageMetadata — transcript estimate)',
+      });
+    }
+    try {
+      recordTurnUsage(this.conversationId, usageTotals(u));
+    } catch {
+      // Usage recording must never fail the close.
+    }
+  }
+
   async close(reason: string): Promise<void> {
     if (this.state === 'closed') return;
     this.state = 'closed';
@@ -1404,6 +1533,17 @@ export class VoiceLiveSession {
     waiter?.({ ok: false, message: 'Session closed.' });
     // Flush the in-progress turn so a mid-turn disconnect keeps its words.
     this.flushTurn();
+    // MEM-L4: refund an unconsumed reservation — the user can end the
+    // call during the "Connecting…" window, after the reserve but before
+    // the ready branch consumes it (the setup waiter above settles the
+    // in-flight attempt as failed, and the failover loop's own refund
+    // block then sees the flag already cleared — the check-and-clear
+    // here is synchronous, so the two paths can never double-refund).
+    if (this.leasedKeyReserved && this.leasedKey) {
+      this.leasedKeyReserved = false;
+      const keyToRefund = this.leasedKey;
+      await this.deps.keyStore.refundDailyUse?.(keyToRefund).catch(() => undefined);
+    }
     const handle = this.liveHandle;
     this.liveHandle = null;
     try {
@@ -1434,6 +1574,10 @@ export class VoiceLiveSession {
         console.error('[voice-live] Failed to record voice turn in per-chat memory:', err);
       }
     }
+    // MEM-L5: meter the live call's token consumption (provider totals
+    // when reported, transcript estimate otherwise) before the socket
+    // closes — the Usage tab must show the call, not silence.
+    this.recordLiveCallUsage();
     try {
       if (this.socket.readyState === WebSocket.OPEN) {
         this.sendToBrowser({ type: 'ended', reason });
@@ -1550,6 +1694,18 @@ export function attachVoiceLive(
     // /api middleware refuses it, but the WS upgrade path never checked).
     if (isPairingRevoked(resolvePairingId(req))) {
       rejectUpgrade(socket, 403, 'Forbidden', 'This browser pairing has been revoked.');
+      return;
+    }
+    // SEC-H1 (Phase 2): no pairing id means no data access. The WS
+    // upgrade path never goes through the /api middleware, and a spoken
+    // turn runs the typed-message path in-process with no /api hop — so
+    // without this check a revoked browser that drops its pairing
+    // cookie could still open a live call as the legacy owner. A paired
+    // browser always carries its cookie on a same-origin WS upgrade;
+    // anything else must pair first (the lock screen is the recovery
+    // path, as for /api).
+    if (resolvePairingId(req) === null) {
+      rejectUpgrade(socket, 403, 'Forbidden', 'This browser is not paired with the server. Pair again to continue.');
       return;
     }
     // S18-M3 (R1): the 4-call cap is per pairing, not global — a

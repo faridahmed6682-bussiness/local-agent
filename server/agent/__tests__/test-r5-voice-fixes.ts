@@ -223,8 +223,14 @@ interface ClientCapture {
   closeCode: number | null;
 }
 
-async function connectClient(url: string, query: string): Promise<ClientCapture> {
-  const ws = new WebSocket(`${url}/api/voice/live${query}`);
+async function connectClient(url: string, query: string, extraHeaders: Record<string, string> = {}): Promise<ClientCapture> {
+  // SEC-H1 (Phase 2): the voice upgrade now requires a pairing id — a
+  // token alone no longer opens a live call. The harness presents one
+  // by default (a caller may override it via extraHeaders) so the
+  // checks below exercise session behaviour, not the gate.
+  const ws = new WebSocket(`${url}/api/voice/live${query}`, {
+    headers: { 'x-nexus-pairing': 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', ...extraHeaders },
+  });
   const cap: ClientCapture = { ws, messages: [], closeCode: null };
   ws.on('message', (d) => {
     const text = rawDataToString(d);

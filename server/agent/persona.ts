@@ -361,7 +361,9 @@ export async function loadPersonaWithSource(ownerKey = 'legacy'): Promise<{ snap
   // Mirror the cloud win locally (best-effort; a failure here changes
   // nothing — the next load re-reads the cloud doc).
   await fs.mkdir(DATA_DIR, { recursive: true }).catch(() => {});
-  await fs.writeFile(personaFileFor(ownerKey), JSON.stringify(merged, null, 2), 'utf-8').catch(() => {});
+  // ERR-L4: log the mirror failure — a silent loss here used to
+  // leave the local copy stale with no trace (the cloud copy is fine).
+  await fs.writeFile(personaFileFor(ownerKey), JSON.stringify(merged, null, 2), 'utf-8').catch((e: unknown) => { console.error('[persona] Failed to mirror cloud persona locally:', e instanceof Error ? e.message : String(e)); });
   return { snapshot: merged, source: 'cloud' };
 }
 

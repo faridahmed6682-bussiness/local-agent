@@ -307,6 +307,14 @@ export interface ChatOnceOptions {
   maxTokens?: number;
   timeoutMs?: number;
   /**
+   * ERR-L2: the caller's abort signal (a Stop, or an outer timeout).
+   * Threaded into the embedded router (RouterChatRequest.signal) and
+   * into the external fetch, so an abort cancels the in-flight
+   * provider call instead of leaving it running after the caller gave
+   * up. Absent for ordinary calls, which keep the timeoutMs bound.
+   */
+  signal?: AbortSignal;
+  /**
    * Parallel multi-agent build (2026-11-29): the router tries this key id
    * FIRST for models of its provider (see RouterChatRequest.pinKeyId). The
    * external FreeLLMAPI path ignores it — pinning only applies to the
@@ -379,42 +387,37 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
   ];
   if (useEmbeddedRouter) {
     const { routeChatCompletion } = await import('../router/index.ts');
-    // M2: the embedded router takes no abort signal (RouterChatRequest has
-    // no signal field — that would be a server/router change, outside this
-    // fix's files), so race it against the same timeoutMs the external
-    // path enforces with AbortSignal.timeout. NOTE: a timeout here only
-    // rejects chatOnce — the in-flight router call keeps running in the
-    // background until the provider answers; a true abort needs the router
-    // to accept a signal.
-    const routePromise = routeChatCompletion({
-      model: chain[0],
-      messages,
-      max_tokens: opts.maxTokens || 4000,
-      reasoning_effort: opts.reasoningEffort,
-      stream: false,
-      pinKeyId: opts.pinKeyId,
-      pinKeyFingerprint: opts.pinKeyFingerprint,
-      leaseHolder: opts.leaseHolder,
-      ownerKey: opts.ownerKey,
-    });
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    // ORC-M7: the race uses the overall deadline, not the full per-model
-    // timeout — a chain that already burned most of its budget must not
-    // grant the router another full timeoutMs.
+    // ERR-L2 + ORC-M7 (server-core): the timeout now ABORTS the router
+    // call (the signal is threaded through RouterChatRequest into
+    // callProvider) instead of merely rejecting chatOnce while the
+    // router call kept running in the background. The deadline is the
+    // overall remaining budget, not a fresh full timeoutMs — a chain
+    // that already burned most of its budget must not grant the router
+    // another full timeout. The caller's own signal is combined with
+    // it, so a Stop cancels the in-flight provider fetch too.
+    const controller = new AbortController();
     const embeddedTimeoutMs = Math.min(timeoutMs, Math.max(remainingMs(), 1));
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      timeoutId = setTimeout(() => {
-        const err = new Error(`Embedded router timed out after ${String(embeddedTimeoutMs)}ms`);
-        err.name = 'AbortError';
-        reject(err);
-      }, embeddedTimeoutMs);
-    });
+    const timeoutErr = new Error(`Embedded router timed out after ${String(embeddedTimeoutMs)}ms`);
+    timeoutErr.name = 'AbortError';
+    const timer = setTimeout(() => { controller.abort(timeoutErr); }, embeddedTimeoutMs);
+    const signal = opts.signal ? AbortSignal.any([opts.signal, controller.signal]) : controller.signal;
     let response: Response;
     let usedModel: string;
     try {
-      ({ response, model: usedModel } = await Promise.race([routePromise, timeoutPromise]));
+      ({ response, model: usedModel } = await routeChatCompletion({
+        model: chain[0],
+        messages,
+        max_tokens: opts.maxTokens || 4000,
+        reasoning_effort: opts.reasoningEffort,
+        stream: false,
+        pinKeyId: opts.pinKeyId,
+        pinKeyFingerprint: opts.pinKeyFingerprint,
+        leaseHolder: opts.leaseHolder,
+        ownerKey: opts.ownerKey,
+        signal,
+      }));
     } finally {
-      if (timeoutId) clearTimeout(timeoutId);
+      clearTimeout(timer);
     }
     // ORC-M7: the body read is bounded by the same overall deadline — a
     // slow body could otherwise run past the budget after the route
@@ -491,7 +494,8 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
               ...(effort ? { reasoning_effort: effort } : {}),
               stream: false,
             }),
-            signal: controller.signal,
+            // ERR-L2: the caller's abort cancels this fetch too.
+            signal: opts.signal ? AbortSignal.any([controller.signal, opts.signal]) : controller.signal,
           });
         } finally {
           clearTimeout(timer);

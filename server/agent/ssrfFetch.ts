@@ -72,7 +72,14 @@ export async function fetchUrlRefusal(rawUrl: string): Promise<string | null> {
   }
   let addrs: string[];
   try {
-    addrs = (await dns.promises.lookup(host, { all: true })).map((a) => a.address);
+    // ERR-L3: race the DNS lookup against a short timeout — a hung
+    // resolver used to stall the fetch (and the turn) indefinitely.
+    // A timeout lands in the same 'could not resolve' refusal below.
+    addrs = (await Promise.race([
+      dns.promises.lookup(host, { all: true }),
+      new Promise<never>((_resolve, reject) =>
+        setTimeout(() => reject(new Error(`DNS lookup timed out for ${host}`)), 5000)),
+    ])).map((a) => a.address);
   } catch {
     return `could not resolve ${host}`;
   }

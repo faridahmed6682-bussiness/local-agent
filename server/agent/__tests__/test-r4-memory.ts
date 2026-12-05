@@ -243,7 +243,9 @@ await check('F-02 live POST /api/memory over 512 KB is rejected with 413, small 
     childDone.done = true;
   });
   const base = `http://127.0.0.1:${String(BOOT_PORT)}`;
-  const auth = { Authorization: `Bearer ${BOOT_TOKEN}`, 'Content-Type': 'application/json' };
+  // SEC-H1 (Phase 2): /api requires a pairing id now — the Bearer
+  // token alone no longer passes the gate.
+  const auth = { Authorization: `Bearer ${BOOT_TOKEN}`, 'x-nexus-pairing': 'ffffffffffffffffffffffffffffffff', 'Content-Type': 'application/json' };
   try {
     const deadline = Date.now() + 120_000;
     for (;;) {
@@ -267,7 +269,7 @@ await check('F-02 live POST /api/memory over 512 KB is rejected with 413, small 
       body: JSON.stringify({ append: 'r4-live-fact' }),
     });
     assert.strictEqual(small.status, 200, `small POST /api/memory returned ${String(small.status)}, expected 200`);
-    const got = await fetch(`${base}/api/memory`, { headers: { Authorization: `Bearer ${BOOT_TOKEN}` } });
+    const got = await fetch(`${base}/api/memory`, { headers: { Authorization: `Bearer ${BOOT_TOKEN}`, 'x-nexus-pairing': 'ffffffffffffffffffffffffffffffff' } });
     assert.strictEqual(got.status, 200, `GET /api/memory returned ${String(got.status)}`);
     const body = (await got.json()) as { memory?: string };
     assert.ok(typeof body.memory === 'string' && body.memory.includes('r4-live-fact'), 'the small append must be stored');

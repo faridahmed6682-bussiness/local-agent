@@ -238,7 +238,7 @@ function parseOwnerRepo(input: string): { owner: string; repo: string } {
 
 async function githubClient(pairingId?: string | null): Promise<Octokit> {
   const token = await resolveGitHubToken(undefined, pairingId ?? null).catch(() => '');
-  return new Octokit(token ? { auth: token } : {});
+  return new Octokit(token ? { auth: token, request: { timeout: 30_000 } } : { request: { timeout: 30_000 } });
 }
 
 // ---------------------------------------------------------------------------
@@ -1202,7 +1202,7 @@ async function execGithubCreateRepo(args: ToolArgs, pairingId?: string | null): 
   if (!name || /[/\s]/.test(name)) return { error: 'Repository name must not contain "/" or spaces.' };
   try {
     const token = await resolveGitHubToken(undefined, pairingId ?? null);
-    const octokit = new Octokit({ auth: token });
+    const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
     const { data } = await octokit.rest.repos.createForAuthenticatedUser({
       name,
       description: typeof args.description === 'string' && args.description ? args.description : 'Built with Nexus AI Studio',
@@ -1265,7 +1265,7 @@ async function execGithubIssues(args: ToolArgs, kind: 'issues' | 'prs', pairingI
 async function execGithubCreateIssue(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   try {
     const token = await resolveGitHubToken(undefined, pairingId ?? null);
-    const octokit = new Octokit({ auth: token });
+    const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
     const { data } = await octokit.rest.issues.create({
       owner: toolString(args.owner), repo: toolString(args.repo),
       title: toolString(args.title), body: args.body ? toolString(args.body) : undefined,
@@ -1279,7 +1279,7 @@ async function execGithubCreateIssue(args: ToolArgs, pairingId?: string | null):
 async function execGithubCreatePr(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   try {
     const token = await resolveGitHubToken(undefined, pairingId ?? null);
-    const octokit = new Octokit({ auth: token });
+    const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
     const { data } = await octokit.rest.pulls.create({
       owner: toolString(args.owner), repo: toolString(args.repo),
       title: toolString(args.title), body: args.body ? toolString(args.body) : undefined,
@@ -1294,7 +1294,7 @@ async function execGithubCreatePr(args: ToolArgs, pairingId?: string | null): Pr
 async function execGithubPullRequest(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   try {
     const action = toolString(args.action, 'list');
-    const octokit = action === 'list' ? await githubClient(pairingId) : new Octokit({ auth: await resolveGitHubToken(undefined, pairingId ?? null) });
+    const octokit = action === 'list' ? await githubClient(pairingId) : new Octokit({ auth: await resolveGitHubToken(undefined, pairingId ?? null), request: { timeout: 30_000 } });
     const owner = toolString(args.owner);
     const repo = toolString(args.repo);
     if (action === 'create') {
@@ -1319,7 +1319,7 @@ async function execGithubIssuesUnified(args: ToolArgs, pairingId?: string | null
     if (action === 'create') return await execGithubCreateIssue(args, pairingId);
     if (action === 'comment') {
       const token = await resolveGitHubToken(undefined, pairingId ?? null);
-      const octokit = new Octokit({ auth: token });
+      const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
       if (!args.number) return { error: 'number is required to comment on an issue.' };
       if (!args.body) return { error: 'body is required for a comment.' };
       const { data } = await octokit.rest.issues.createComment({
@@ -1344,7 +1344,7 @@ async function execGithubActions(args: ToolArgs, pairingId?: string | null): Pro
       if (!workflow) return { error: 'workflow is required to trigger a run (e.g. "ci.yml").' };
       const ref = typeof args.ref === 'string' && args.ref ? args.ref : 'main';
       const token = await resolveGitHubToken(undefined, pairingId ?? null);
-      const octokit = new Octokit({ auth: token });
+      const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
       await octokit.rest.actions.createWorkflowDispatch({ owner, repo, workflow_id: workflow, ref });
       return { success: true, message: `Triggered workflow ${workflow} on ${ref}. Check github_actions list_runs in a minute for the result.` };
     }
@@ -1363,7 +1363,7 @@ async function execGithubActions(args: ToolArgs, pairingId?: string | null): Pro
 async function execGithubRelease(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   try {
     const token = await resolveGitHubToken(undefined, pairingId ?? null);
-    const octokit = new Octokit({ auth: token });
+    const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
     const owner = toolString(args.owner);
     const repo = toolString(args.repo);
     const tag = toolString(args.tag);
@@ -2021,7 +2021,7 @@ async function execBrowseJob(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Too
   }
 }
 
-async function execBrowseVision(args: ToolArgs): Promise<ToolResult> {
+async function execBrowseVision(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const url = toolString(args.url, '').trim();
   const question = toolString(args.question, '').trim();
   if (!url || !question) return { error: 'browse_vision needs url + question.' };
@@ -2051,7 +2051,11 @@ async function execBrowseVision(args: ToolArgs): Promise<ToolResult> {
   }
   // 2. Screenshot (last resort), capped at 120 KB.
   try {
-    const shot = await getScreenshot(url);
+    // SEC-H1 (Phase 2): the turn's pairing id rides along so a
+    // screenshot of the site's own preview passes the pairing gate on
+    // /projects; foreign URLs never get the cookie (see
+    // screenshotAuthCookies).
+    const shot = await getScreenshot(url, undefined, undefined, execCtx?.pairingId ?? undefined);
     const byteLen = Math.floor(shot.jpegBase64.length * 0.75);
     if (byteLen > 120 * 1024) {
       return { success: true, message: `The screenshot is too large for vision (${String(Math.round(byteLen / 1024))} KB > 120 KB cap), so here is the page text instead:\n${cap(pageText || '(no readable text)')}` };
@@ -3141,7 +3145,7 @@ export async function executeNexusTool(
       case 'desh_api': return await execDeshApi(args);
       case 'browse_task': return await execBrowseTask(args);
       case 'browse_job': return await execBrowseJob(args, execCtx);
-      case 'browse_vision': return await execBrowseVision(args);
+      case 'browse_vision': return await execBrowseVision(args, execCtx);
       case 'browse_resume': return await execBrowseResume(args, execCtx);
       case 'browser_goto': return await execBrowserGoto(args, execCtx);
       case 'browser_click': return await execBrowserClick(args, execCtx);

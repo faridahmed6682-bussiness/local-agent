@@ -361,7 +361,7 @@ export async function storeGitHubToken(
   pairingId?: string | null,
 ): Promise<GitHubConnectionMeta> {
   const pairing = normalizePairingId(pairingId ?? null);
-  const octokit = new Octokit({ auth: token });
+  const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
   const userRes = await octokit.rest.users.getAuthenticated();
   const user = userRes.data;
   // L-R2-9: validate the `repo` scope at connect time, not mid-deploy.
@@ -608,7 +608,7 @@ export async function getGitHubConnection(pairingId?: string | null): Promise<
   const envToken = process.env.GITHUB_TOKEN;
   if (envToken) {
     try {
-      const octokit = new Octokit({ auth: envToken });
+      const octokit = new Octokit({ auth: envToken, request: { timeout: 30_000 } });
       const userRes = await octokit.rest.users.getAuthenticated();
       const user = userRes.data;
       // L-R2-9 (env path): an env token without `repo` scope is not a
@@ -744,8 +744,11 @@ async function persistOAuthStates(): Promise<void> {
         if (rec.expiry > now) obj[s] = rec;
       }
       const tmp = `${STATES_FILE}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
-      await fs.writeFile(tmp, JSON.stringify(obj), 'utf-8');
+      // SEC-L4: OAuth states bind a pairing to a one-time flow — write
+      // them 0600 like the other secret stores, not the default umask.
+      await fs.writeFile(tmp, JSON.stringify(obj), { encoding: 'utf-8', mode: 0o600 });
       await fs.rename(tmp, STATES_FILE);
+      await fs.chmod(STATES_FILE, 0o600).catch(() => {});
     } catch (e) {
       console.error('[github-auth] Failed to persist OAuth states:', e);
     }
@@ -801,8 +804,10 @@ export function buildAuthorizeUrl(callbackUrl: string, state: string): string {
 }
 
 export async function exchangeCodeForToken(code: string, redirectUri: string): Promise<string> {
+  // ERR-H4: bound the OAuth exchange — a hung GitHub used to stall the login callback forever.
   const res = await fetch('https://github.com/login/oauth/access_token', {
     method: 'POST',
+    signal: AbortSignal.timeout(30_000),
     headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
     body: JSON.stringify({
       client_id: process.env.GITHUB_OAUTH_CLIENT_ID,
@@ -836,6 +841,8 @@ export async function revokeOAuthToken(token: string): Promise<boolean> {
       `https://api.github.com/applications/${encodeURIComponent(clientId)}/token`,
       {
         method: 'DELETE',
+        // ERR-H4: bound the revocation call (same 30 s as the token exchange).
+        signal: AbortSignal.timeout(30_000),
         headers: {
           Authorization: `Basic ${basic}`,
           Accept: 'application/vnd.github+json',

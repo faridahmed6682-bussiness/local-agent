@@ -283,8 +283,15 @@ interface ClientCapture {
   closeCode: number | null;
 }
 
-async function connectClient(url: string, query: string): Promise<ClientCapture> {
-  const ws = new WebSocket(`${url}${LIVE_SCREENCAST_WS_PATH}${query}`);
+// SEC-H1 (Phase 2): the screencast upgrade now requires a pairing id.
+// The harness presents one by default (a caller may override it via
+// extraHeaders) so the checks below exercise proxy behaviour, not the
+// gate; the gate itself is covered by test-sec-h1-close.ts.
+const TEST_PAIRING = 'cccccccccccccccccccccccccccccccc';
+async function connectClient(url: string, query: string, extraHeaders: Record<string, string> = {}): Promise<ClientCapture> {
+  const ws = new WebSocket(`${url}${LIVE_SCREENCAST_WS_PATH}${query}`, {
+    headers: { 'x-nexus-pairing': TEST_PAIRING, ...extraHeaders },
+  });
   const cap: ClientCapture = { ws, messages: [], closeCode: null };
   ws.on('message', (d) => {
     const text = rawDataToString(d);
@@ -312,6 +319,13 @@ process.env.BROWSER_WORKER_URL = fakeWorker.url;
 const keepAliveStarts: string[] = [];
 const keepAliveStops: string[] = [];
 const testServer = await startTestServer(keepAliveStarts, keepAliveStops);
+
+// SEC-H1: the session must be owned by the caller's pairing
+// (canAccessLiveSession). Point the owners file at tmp (never data/)
+// and record this session under the test pairing — the
+// unrecorded-legacy path is covered by test-sec-h1-close.ts.
+setLiveSessionOwnersFileForTests(path.join(tmpdir(), `phase1-live-owners-${String(process.pid)}.json`));
+setLiveSessionOwnerForTests(TEST_SESSION_ID, TEST_PAIRING);
 
 await check('proxy: hello + frame forwarded to the browser; keep-alive starts', async () => {
   const client = await connectClient(testServer.url, `?sessionId=${TEST_SESSION_ID}&token=${TEST_SERVER_TOKEN}`);
@@ -350,8 +364,9 @@ await check('proxy: worker WS down -> browser socket closes (SSE fallback signal
 });
 
 await check('proxy: foreign pairing upgrade -> 403 (R1 M2)', async () => {
-  // The session belongs to another pairing: a legacy (token-authed)
-  // caller must be refused before the slot or the worker is touched.
+  // The session belongs to another pairing: a caller that does not
+  // own the session must be refused before the slot or the worker is
+  // touched.
   // The owners file goes to tmp so this never touches data/.
   setLiveSessionOwnersFileForTests(path.join(tmpdir(), `phase1-live-owners-${String(process.pid)}.json`));
   setLiveSessionOwnerForTests(TEST_SESSION_ID, 'pair-other');

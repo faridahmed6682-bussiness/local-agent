@@ -220,7 +220,8 @@ async function main(): Promise<void> {
   try {
     // Raw browser socket: observe exactly what the server sends.
     const wsUrl = `${t.url.replace(/^http/, 'ws')}/api/voice/live?conversationId=chat-task&token=${TEST_TOKEN}`;
-    const ws = new WebSocket(wsUrl);
+    // SEC-H1 (Phase 2): the voice upgrade now requires a pairing id.
+    const ws = new WebSocket(wsUrl, { headers: { 'x-nexus-pairing': 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee' } });
     const frames: Array<Record<string, unknown>> = [];
     ws.on('message', (d: WebSocket.RawData) => {
       try {
@@ -256,7 +257,11 @@ async function main(): Promise<void> {
       const req = runnerRequests[0];
       assert.deepStrictEqual(req.messages, [{ role: 'user', parts: [{ text: 'একটা ওয়েবসাইট বানাও' }] }]);
       assert.strictEqual(req.sessionId, 'chat-task');
-      assert.strictEqual(req.pairingId, null);
+      // SEC-H1 (Phase 2): the spoken turn runs the typed-message path
+      // with the caller's pairing id, so the turn's self-fetches and
+      // live-tab access pass the pairing gate exactly like a typed
+      // turn from the same browser.
+      assert.strictEqual(req.pairingId, 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee');
     });
     check('turn progress reaches the browser (live_browser + status + preview)', () => {
       const browser = frames.find((f) => f.type === 'live_browser');

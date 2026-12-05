@@ -19,6 +19,8 @@
 // a second text that can drift and contradict it.
 import fs from 'fs/promises';
 import path from 'path';
+import crypto from 'node:crypto';
+import { readChatFileRaw } from './memory.ts';
 import type { Firestore } from 'firebase-admin/firestore';
 import {
   getFirestoreDb,
@@ -98,7 +100,21 @@ function safeConversationId(id: string): string {
   return (id || 'default').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80) || 'default';
 }
 
+// MEM-L2: same hash-suffixed filename as memory.ts chatFileStem — two
+// raw ids that sanitise identically no longer share one memory file.
+// The stored conversationId is unchanged; only the filename gains the
+// hash. Reads fall back to the pre-hash filename.
+export function memoryFileStem(rawId: string): string {
+  const safe = safeConversationId(rawId);
+  const hash = crypto.createHash('sha256').update(rawId || 'default').digest('hex').slice(0, 12);
+  return `${safe}-${hash}`;
+}
+
 function memoryFilePath(conversationId: string): string {
+  return path.join(CHATS_DIR, `${memoryFileStem(conversationId)}.memory.json`);
+}
+
+function legacyMemoryFilePath(conversationId: string): string {
   return path.join(CHATS_DIR, `${safeConversationId(conversationId)}.memory.json`);
 }
 
@@ -217,12 +233,15 @@ function clean<T extends Record<string, unknown>>(obj: T): T {
 }
 
 async function readLocalMemory(conversationId: string): Promise<PerChatMemory | null> {
-  try {
-    const raw = await fs.readFile(memoryFilePath(conversationId), 'utf-8');
-    return toPerChatMemory(conversationId, JSON.parse(raw));
-  } catch {
-    return null;
+  for (const file of [memoryFilePath(conversationId), legacyMemoryFilePath(conversationId)]) {
+    try {
+      const raw = await fs.readFile(file, 'utf-8');
+      return toPerChatMemory(conversationId, JSON.parse(raw));
+    } catch {
+      // try the legacy filename next
+    }
   }
+  return null;
 }
 
 async function writeLocalMemory(memory: PerChatMemory): Promise<void> {
@@ -439,10 +458,10 @@ async function readStoredChatSummary(
   conversationId: string,
 ): Promise<{ summary: string; summaryUpTo: number; messages: LocalChatMessage[] } | null> {
   try {
-    const raw = await fs.readFile(
-      path.join(CHATS_DIR, `${safeConversationId(conversationId)}.json`),
-      'utf-8',
-    );
+    // MEM-L2: read through memory.ts so the hash-suffixed filename
+    // (and the legacy fallback) applies here too.
+    const raw = await readChatFileRaw(conversationId);
+    if (raw === null) return null;
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return null;
     const obj = parsed as { summary?: unknown; summaryUpTo?: unknown };
@@ -462,10 +481,8 @@ async function readStoredChatSummary(
  * user+assistant message pairs. 0 when the file is absent. */
 export async function countLocalChatTurns(conversationId: string): Promise<number> {
   try {
-    const raw = await fs.readFile(
-      path.join(CHATS_DIR, `${safeConversationId(conversationId)}.json`),
-      'utf-8',
-    );
+    const raw = await readChatFileRaw(conversationId);
+    if (raw === null) return 0;
     const msgs = parseLocalChatMessages(raw);
     if (!msgs) return 0;
     return Math.ceil(msgs.length / 2);
@@ -477,10 +494,8 @@ export async function countLocalChatTurns(conversationId: string): Promise<numbe
 /** New turns since summarizedUpToMs, from the local chat file only. */
 async function newTurnsText(conversationId: string, summarizedUpToMs: number): Promise<string> {
   try {
-    const raw = await fs.readFile(
-      path.join(CHATS_DIR, `${safeConversationId(conversationId)}.json`),
-      'utf-8',
-    );
+    const raw = await readChatFileRaw(conversationId);
+    if (raw === null) return '';
     const msgs = parseLocalChatMessages(raw);
     if (!msgs) return '';
     const fresh = msgs.filter((m) => (m.at || 0) > summarizedUpToMs).slice(-20);
@@ -687,9 +702,15 @@ export async function getPerChatMemoryStatus(ownerKey?: string): Promise<PerChat
     const localFiles = await listLocalMemoryFiles();
     const chatIds = new Set<string>();
     for (const file of localFiles) {
-      const id = file.replace(/\.memory\.json$/, '');
-      const record = await readLocalMemory(id);
-      if (record && pairingAllows(record, owner)) chatIds.add(id);
+      // MEM-L2: the filename stem is hash-suffixed now, so it is NOT
+      // the conversation id — the stored record's conversationId is.
+      // Keying the union by the stem double-counted a chat that also
+      // exists in the cloud (stem != cloud id). readLocalMemory takes
+      // the stem here: the new-path lookup misses and the legacy
+      // fallback finds the file (the stem is already sanitised).
+      const stem = file.replace(/\.memory\.json$/, '');
+      const record = await readLocalMemory(stem);
+      if (record && pairingAllows(record, owner)) chatIds.add(record.conversationId);
     }
     fallback.counts.chatsWithMemory = chatIds.size;
     if (!isCloudEnabled()) return fallback;

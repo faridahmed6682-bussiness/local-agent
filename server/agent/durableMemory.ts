@@ -36,6 +36,7 @@ import {
 import { getFirestore, type Firestore, type QueryDocumentSnapshot, type QuerySnapshot } from 'firebase-admin/firestore';
 import fs from 'fs/promises';
 import path from 'path';
+import crypto from 'node:crypto';
 import { claimSession, getSessionOwner, isOwnerKey, ownerMatches } from './sessionOwnership.ts';
 
 // ---------------------------------------------------------------------------
@@ -321,9 +322,15 @@ function hashText(s: string): string {
   return (h >>> 0).toString(16).padStart(8, '0');
 }
 
-/** Stable cloud fact id for a local memory.md line (local lines carry no id). */
+/** Stable cloud fact id for a local memory.md line (local lines carry no id).
+ * MEM-L3: the old 32-bit FNV-1a hash (8 hex chars) could collide between
+ * two different fact texts — the later fact would overwrite the earlier
+ * one in the cloud. A 16-hex-char SHA-256 prefix (64 bits) makes a
+ * collision negligible at this scale. Old `md-<8hex>` cloud docs linger
+ * but are harmless: syncDown dedupes facts by text, so they never
+ * duplicate locally. */
 export function factIdForText(text: string): string {
-  return `md-${hashText(text.trim())}`;
+  return `md-${crypto.createHash('sha256').update(text.trim()).digest('hex').slice(0, 16)}`;
 }
 
 /** Fact lines ("- ...") from memory.md text, in file order, deduped. */
@@ -384,15 +391,31 @@ async function appendLocalMemoryFacts(texts: string[], owner = 'legacy'): Promis
   }
 }
 
+// MEM-L2: same hash-suffixed filename as memory.ts chatFileStem
+// (the stored LocalChat.id is unchanged — only the filename gains
+// the hash, so two raw ids that sanitise identically no longer share
+// one file). Reads fall back to the pre-hash filename.
+export function localChatFileStem(rawId: string): string {
+  const safe = safeSessionId(rawId);
+  const hash = crypto.createHash('sha256').update(rawId || 'default').digest('hex').slice(0, 12);
+  return `${safe}-${hash}`;
+}
+
 async function readLocalChat(id: string): Promise<LocalChat | null> {
-  try {
-    const raw = await fs.readFile(path.join(CHATS_DIR, `${safeSessionId(id)}.json`), 'utf-8');
-    const chat: unknown = JSON.parse(raw);
-    if (!chat || typeof chat !== 'object' || !Array.isArray((chat as { messages?: unknown }).messages)) return null;
-    return chat as LocalChat;
-  } catch {
-    return null;
+  for (const file of [
+    path.join(CHATS_DIR, `${localChatFileStem(id)}.json`),
+    path.join(CHATS_DIR, `${safeSessionId(id)}.json`),
+  ]) {
+    try {
+      const raw = await fs.readFile(file, 'utf-8');
+      const chat: unknown = JSON.parse(raw);
+      if (!chat || typeof chat !== 'object' || !Array.isArray((chat as { messages?: unknown }).messages)) return null;
+      return chat as LocalChat;
+    } catch {
+      // try the legacy filename next
+    }
   }
+  return null;
 }
 
 async function listLocalChats(): Promise<LocalChat[]> {
@@ -424,7 +447,7 @@ async function listLocalChats(): Promise<LocalChat[]> {
 async function writeLocalChat(chat: LocalChat): Promise<void> {
   await fs.mkdir(CHATS_DIR, { recursive: true });
   await fs.writeFile(
-    path.join(CHATS_DIR, `${safeSessionId(chat.id)}.json`),
+    path.join(CHATS_DIR, `${localChatFileStem(chat.id)}.json`),
     JSON.stringify(chat, null, 2),
     'utf-8',
   );
@@ -664,11 +687,11 @@ function toFact(id: string, data: Record<string, unknown>): Fact {
  * updatedAtMs) instead of silently truncating at the first 500 — the
  * old `.limit(500)` dropped every fact past 500 with no log or count.
  * listFactsPaged also reports the total so callers can surface it. */
-export async function listFactsPaged(ownerKey?: string): Promise<{ facts: Fact[]; total: number }> {
+export async function listFactsPaged(ownerKey?: string): Promise<{ facts: Fact[]; total: number; degraded: boolean }> {
   try {
     const db = getDb();
     const uid = getUid();
-    if (!db || !uid) return { facts: [], total: 0 };
+    if (!db || !uid) return { facts: [], total: 0, degraded: false };
     const owner = ownerKey || 'legacy';
     const all: Fact[] = [];
     // Paginate with startAfter on the last doc snapshot of each page.
@@ -690,9 +713,14 @@ export async function listFactsPaged(ownerKey?: string): Promise<{ facts: Fact[]
     // pairing, not just to 'legacy' itself. Strict equality split the
     // owner's fact pool across their own browsers.
     const visible = all.filter((f) => ownerMatches(f.pairing || 'legacy', owner));
-    return { facts: visible, total: visible.length };
-  } catch {
-    return { facts: [], total: 0 };
+    return { facts: visible, total: visible.length, degraded: false };
+  } catch (err) {
+    // ERR-L6: a Firestore failure used to return an empty list — the
+    // caller could not tell "no facts" from "the cloud is down", and a
+    // merge (syncDown) could then treat the cloud as empty. Flag it so
+    // callers skip the merge instead of merging against nothing.
+    console.error('[durableMemory] listFactsPaged failed:', err instanceof Error ? err.message : String(err));
+    return { facts: [], total: 0, degraded: true };
   }
 }
 
@@ -874,7 +902,19 @@ function mergeLocalAndCloudMessages(
   cloud.forEach((cm, i) => {
     merged.set(cm.id, cloudLocal[i]);
   });
-  for (const lm of localOnly) merged.set(localMessageToCloudId(lm), lm);
+  // A turn the cloud holds under its own app id (not the derived id)
+  // already exists locally as the down-synced copy — same role/text/at,
+  // different key. Adding the local copy under its derived id would
+  // duplicate the turn on every re-merge (the skip-branch merge in
+  // syncDown re-merges already-merged files). The cloud copy already
+  // represents it, so skip the local twin. Two genuinely distinct
+  // turns with identical role/text/at already collide under the
+  // derived-id scheme, so this loses nothing the id union kept.
+  const cloudContent = new Set(cloudLocal.map((m) => `${m.role}\n${String(m.at)}\n${m.text}`));
+  for (const lm of localOnly) {
+    if (cloudContent.has(`${lm.role}\n${String(lm.at)}\n${lm.text}`)) continue;
+    merged.set(localMessageToCloudId(lm), lm);
+  }
   const sorted = [...merged.values()].sort((a, b) => a.at - b.at);
   const kept = sorted.slice(-500);
   // Local-only turns are the same object references in `kept` when they
@@ -926,6 +966,38 @@ export async function syncDown(ownerKey = 'legacy'): Promise<SyncDownResult> {
           continue;
         }
         if (local.updatedAt >= conv.updatedAtMs) {
+          // MEM-M1: the local row wins on updatedAt/title — but the
+          // cloud may still hold messages this device never saw (two
+          // devices appending at once: the other device's messages
+          // landed in the cloud without moving this row's updatedAt
+          // past the local one). Merge cloud-only messages by id
+          // WITHOUT touching the local updatedAt/title/createdAt.
+          // The merge applies the same 500-cap as the cloud-newer
+          // branch below (oldest first — the winning row is the
+          // newest, so the cap cannot eat it); a failed cloud fetch
+          // yields no new messages, so it simply skips.
+          try {
+            const cloudMessages = await getCloudMessages(conv.id);
+            const localDerivedIds = new Set(local.messages.map((m) => localMessageToCloudId(m)));
+            const newCloud = cloudMessages.filter((cm) => !localDerivedIds.has(cm.id));
+            if (newCloud.length > 0) {
+              const merged = mergeLocalAndCloudMessages(local.messages, cloudMessages);
+              if (merged.messages.length !== local.messages.length) {
+                await writeLocalChat({ ...local, messages: merged.messages });
+                // Net change, floored at 0 — a hand-crafted over-cap
+                // local file can drop more old turns than the new cloud
+                // messages add, and the sync result must never report a
+                // negative message count (the dropped counter reports
+                // the cap separately). Real files are capped at 500 by
+                // the writers, so the delta is >= 0 in practice.
+                out.messages += Math.max(0, merged.messages.length - local.messages.length);
+                out.messagesPreserved += merged.preserved;
+                out.messagesDropped += merged.dropped;
+              }
+            }
+          } catch {
+            // A failed merge attempt leaves the skip in place — the next sync retries.
+          }
           out.skipped++;
           continue;
         }

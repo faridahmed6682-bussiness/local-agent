@@ -197,6 +197,29 @@ export function clearServerAuthCookie(res: Response): void {
 export const PAIRING_COOKIE = 'nexus_pair_id';
 const PAIRING_ID_RE = /^[0-9a-f]{32}$/;
 
+/** SEC-H1 (Phase 2): the pairing gate for data access — "no pairing
+ * cookie means no data access". Pure decision function (exported for
+ * tests); the /api middleware in server.ts applies it. `url` is the
+ * original URL, `pairingId` the resolved id (null = none presented),
+ * `revoked` whether that id is revoked. Returns:
+ * - 'allow': the request may proceed (exempt path, or a pairing id is
+ *   present and not revoked);
+ * - 'revoked': the pairing was revoked by the owner;
+ * - 'pairing-required': no pairing id was presented at all — a revoked
+ *   browser that drops its cookie must not pass as a legacy browser.
+ * Exemptions: /api/auth/* (the pair flow itself), /api/health, and the
+ * GitHub OAuth callback — a cross-site navigation that may arrive
+ * without a pairing cookie, whose authorization is the single-use
+ * pairing-bound state minted by /oauth/start (which IS gated). */
+export type PairingGateDecision = 'allow' | 'revoked' | 'pairing-required';
+export function pairingAccessDecision(url: string, pairingId: string | null, revoked: boolean): PairingGateDecision {
+  if (url.startsWith('/api/auth/') || url === '/api/health' || url.startsWith('/api/health?')) return 'allow';
+  if (revoked) return 'revoked';
+  if (url === '/api/github/oauth/callback' || url.startsWith('/api/github/oauth/callback?')) return 'allow';
+  if (pairingId === null) return 'pairing-required';
+  return 'allow';
+}
+
 /** The request's pairing id, or null for legacy/default (no cookie or an
  * invalid value — never throw on a bad cookie). Accepts an express
  * Request or a raw http.IncomingMessage (S18-H8: the screencast WS

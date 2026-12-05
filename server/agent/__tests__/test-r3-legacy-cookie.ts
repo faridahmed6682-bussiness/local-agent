@@ -472,10 +472,23 @@ await check('D voice: the owner opens a call (upgrade passes)', async () => {
   assert.strictEqual(ws.readyState, WebSocket.OPEN);
   ws.close();
 });
-await check('D voice: a cookie-less caller still opens (unprivileged use preserved)', async () => {
-  const ws = await connectWs(`${base}/api/voice/live?token=${TOKEN}`, { Cookie: cookieFor(null) });
-  assert.strictEqual(ws.readyState, WebSocket.OPEN);
-  ws.close();
+await check('D voice: a cookie-less caller is refused (SEC-H1 close)', async () => {
+  // SEC-H1 (full-code audit, Phase 2): the old "unprivileged use
+  // preserved" behaviour let a token-authenticated caller with no
+  // pairing cookie open a voice call as the legacy owner — and a
+  // spoken turn runs the typed-message path in-process, so that call
+  // could read/write the owner's legacy-owned data. A revoked browser
+  // knows the server token (it was given it at pair time), so the
+  // token alone cannot stand in for a pairing any more. Pair first
+  // (the lock screen is the recovery path, as for /api).
+  let err: unknown = null;
+  try {
+    const ws = await connectWs(`${base}/api/voice/live?token=${TOKEN}`, { Cookie: cookieFor(null) });
+    ws.close();
+  } catch (e: unknown) {
+    err = e;
+  }
+  assert.ok(err instanceof Error && err.message.includes('403'), `expected HTTP 403, got ${String(err)}`);
 });
 
 await closeAllVoiceLiveSessions();

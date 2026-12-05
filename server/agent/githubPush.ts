@@ -160,7 +160,7 @@ export async function resolveGitHubToken(provided?: string, pairingId?: string |
 }
 
 export async function getGitHubLogin(token: string): Promise<string> {
-  const octokit = new Octokit({ auth: token });
+  const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
   const { data: user } = await apiCall(() => octokit.rest.users.getAuthenticated());
   return user.login;
 }
@@ -250,7 +250,7 @@ export async function pushFilesToGitHub(opts: {
   description?: string;
 }): Promise<PushResult> {
   const token = await resolveGitHubToken(opts.token, opts.pairingId ?? null);
-  const octokit = new Octokit({ auth: token });
+  const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
   const owner = opts.owner || (await getGitHubLogin(token));
   const branch = opts.branch || 'main';
   const repo = opts.repo;

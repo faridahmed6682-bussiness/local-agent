@@ -60,6 +60,10 @@ const {
   summaryTurn,
 } = await import('../server/agent/historyWindow.ts');
 const { estimateTokens } = await import('../server/agent/usage.ts');
+// MEM-L2: chat files are hash-suffixed now — the stored path must use
+// the module's stem or the summary lands in a different file than the
+// one this proof reads back.
+const { chatFileStem } = await import('../server/agent/memory.ts');
 const { prepareGeminiHistoryAndLastMessage } = await import('../server/agent/websiteDeployer.ts');
 const { convertToOpenAIMessages } = await import('../server/agent/apiOrchestrator.ts');
 const { trimMessagesToWindow } = await import('../src/lib/gemini.ts');
@@ -100,7 +104,7 @@ console.log(`4. trimMessagesToWindow (client): sends ${String(sent.length)} of $
 
 // --- 5. Rolling summary: produced, persisted, refreshed incrementally --------
 const sessionId = 'proof-session';
-const storedPath = path.join(tmpDir, 'data', 'chats', `${sessionId}.json`);
+const storedPath = path.join(tmpDir, 'data', 'chats', `${chatFileStem(sessionId)}.json`);
 await fs.writeFile(
   storedPath,
   JSON.stringify({

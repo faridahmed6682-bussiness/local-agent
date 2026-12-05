@@ -104,7 +104,8 @@ export async function recordLesson(error: string, fix: string, context?: string,
   const task = saveQueue.then(() => recordLessonNow(error, fix, context, ownerKey));
   // The chain itself must never break on a failure — the caller still
   // sees the rejection via `task`, while the next save runs normally.
-  saveQueue = task.catch(() => {});
+  // ERR-L4: log the failure anyway, like the secrets queue does.
+  saveQueue = task.catch((e: unknown) => { console.error('[lessons] Failed to persist lesson:', e); });
   return task;
 }
 
@@ -151,4 +152,5 @@ async function recordLessonNow(error: string, fix: string, context?: string, own
   await fs.rename(tmp, file).catch((err: unknown) => {
     console.error('[lessons] Failed to persist lesson:', err instanceof Error ? err.message : String(err));
   });
+
 }

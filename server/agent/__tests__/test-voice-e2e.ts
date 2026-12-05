@@ -178,7 +178,11 @@ class WsAdapter implements LiveSocket {
 
   constructor(url: string) {
     this.urls.push(url);
-    this.ws = new WebSocket(url);
+    // SEC-H1 (Phase 2): the voice upgrade now requires a pairing id.
+    // A real browser sends the nexus_pair_id cookie automatically on
+    // the same-origin upgrade; this raw ws client has no cookie jar,
+    // so it presents the pairing as a header instead.
+    this.ws = new WebSocket(url, { headers: { 'x-nexus-pairing': 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee' } });
     this.ws.on('open', (ev: unknown) => {
       this.onopen?.(ev as Event);
     });

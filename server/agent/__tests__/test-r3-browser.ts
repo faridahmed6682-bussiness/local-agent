@@ -522,8 +522,15 @@ await check('L5: a second proxy socket on one session is refused 429 (A20 L46); 
   });
   const port = (server.address() as AddressInfo).port;
   const url = `http://127.0.0.1:${String(port)}${LIVE_SCREENCAST_WS_PATH}?sessionId=${TEST_SESSION_ID}&token=${TEST_SERVER_TOKEN}`;
-  const client1 = new WebSocket(url);
-  const client2 = new WebSocket(url);
+  // SEC-H1 (Phase 2): the upgrade now requires a pairing id, and the
+  // slot cap is per (ownerKey, session) — both sockets present the same
+  // pairing, and the session is recorded under it, so the second socket
+  // still hits the 429 cap instead of the 403 gate.
+  const TEST_PAIRING = 'dddddddddddddddddddddddddddddddd';
+  setLiveSessionOwnerForTests(TEST_SESSION_ID, TEST_PAIRING);
+  const headers = { 'x-nexus-pairing': TEST_PAIRING };
+  const client1 = new WebSocket(url, { headers });
+  const client2 = new WebSocket(url, { headers });
   // Attach the second socket's handlers IMMEDIATELY: its 429 refusal
   // can arrive while the first socket is still opening, and an
   // 'error' with no listener crashes the process (unhandled 'error'

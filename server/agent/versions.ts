@@ -11,6 +11,9 @@
 // Limits (disk is the honest cost — Render Free disk is ephemeral, same
 // as the chat/project store in memory.ts):
 // - MAX_VERSIONS_PER_PROJECT (20): oldest versions are pruned on create.
+// - MEM-L7 global budget (500 versions / 500 MB across ALL projects):
+//   oldest-first pruning on create, so one busy project cannot fill
+//   the disk with checkpoints while others keep theirs.
 // - Files over MAX_FILE_BYTES (10 MB) are skipped, mirroring the copy
 //   cap in memory.ts `copyDirRecursive`.
 // - Identical content creates NO new version: the fingerprint (sorted
@@ -27,6 +30,8 @@ import crypto from 'crypto';
 import { isArchiveExcludedBasename } from './secretDenyList.ts';
 
 export const MAX_VERSIONS_PER_PROJECT = 20;
+export const MAX_VERSIONS_GLOBAL = 500; // max version dirs across all projects
+export const MAX_VERSIONS_GLOBAL_BYTES = 500 * 1024 * 1024; // 500 MB across all projects
 const MAX_FILE_BYTES = 10 * 1024 * 1024; // mirror memory.ts copy cap
 const META_FILENAME = '.nexus-version.json';
 
@@ -224,6 +229,47 @@ async function pruneOldVersions(sessionId: string): Promise<void> {
   }
 }
 
+/** MEM-L7: global versions budget — oldest-first pruning ACROSS all
+ * projects until the total count and byte budgets hold. The per-project
+ * cap (20) alone is unbounded: 50 busy projects hold 1,000 versions.
+ * The version that triggered the prune (`keepSessionId`/`keepVersionId`)
+ * is never deleted — the newest version always survives; older ones
+ * pay. Best-effort: never throws. */
+export async function pruneGlobalVersions(keepSessionId?: string, keepVersionId?: string): Promise<void> {
+  try {
+    let sessions: string[];
+    try {
+      sessions = await fs.readdir(VERSIONS_DIR);
+    } catch {
+      return; // no versions dir yet
+    }
+    const all: Array<{ sessionId: string; id: string; createdAt: number; sizeBytes: number }> = [];
+    for (const sessionId of sessions) {
+      if (!isSafeVersionId(sessionId)) continue;
+      for (const v of await listVersions(sessionId)) {
+        all.push({ sessionId, id: v.id, createdAt: v.createdAt, sizeBytes: typeof v.sizeBytes === 'number' ? v.sizeBytes : 0 });
+      }
+    }
+    let totalBytes = all.reduce((n, v) => n + v.sizeBytes, 0);
+    // Oldest first (createdAt ascending; id breaks ties deterministically).
+    // Iterate a snapshot — deleting from `all` mid-loop would skip entries.
+    const sorted = [...all].sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
+    let remaining = all.length;
+    let remainingBytes = totalBytes;
+    for (const v of sorted) {
+      if (remaining <= MAX_VERSIONS_GLOBAL && remainingBytes <= MAX_VERSIONS_GLOBAL_BYTES) break;
+      if (v.sessionId === keepSessionId && v.id === keepVersionId) continue;
+      const dir = versionDir(v.sessionId, v.id);
+      if (!isPathInside(VERSIONS_DIR, dir)) continue;
+      await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+      remaining -= 1;
+      remainingBytes -= v.sizeBytes;
+    }
+  } catch {
+    // Best-effort — a failed prune must never fail the turn.
+  }
+}
+
 /**
  * Snapshot `projects/<sessionId>/` as a new version. Returns the version
  * (or the existing newest one when the content is unchanged), or null
@@ -275,6 +321,7 @@ export async function createVersion(sessionId: string, labelText?: string): Prom
     };
     await fs.writeFile(metaPath(sessionId, versionId), JSON.stringify(meta, null, 2), 'utf-8');
     await pruneOldVersions(sessionId).catch(() => {});
+    await pruneGlobalVersions(sessionId, versionId).catch(() => {});
     const pub: ProjectVersion = {
       id: meta.id,
       createdAt: meta.createdAt,
@@ -286,6 +333,48 @@ export async function createVersion(sessionId: string, labelText?: string): Prom
   } catch {
     return null;
   }
+}
+
+/** MEM-H1: collect the live entries a snapshot does NOT cover — the
+ * entries the restore must preserve, not destroy. A snapshot skips
+ * ignored dirs (node_modules, dist, .git, …), secret basenames and
+ * files over MAX_FILE_BYTES, so a wholesale `rm` of the project dir
+ * used to destroy them: .git history and >10 MB user assets are not
+ * rebuildable, and even a live .env the user still needs was deleted
+ * and never restored. This walk mirrors walkDir's skip rules exactly
+ * (same predicate, same size cap) and returns the TOP-MOST excluded
+ * entries (an excluded dir is one entry — its subtree moves as one).
+ * Symlinks are excluded from snapshots too, so they are preserved
+ * like any other uncovered entry. */
+async function collectExcludedEntries(dir: string, base: string): Promise<string[]> {
+  const out: string[] = [];
+  let entries: import('fs').Dirent[];
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const e of entries) {
+    const abs = path.join(dir, e.name);
+    const rel = path.relative(base, abs);
+    if (isSnapshotSkipped(e.name)) {
+      out.push(rel);
+      continue;
+    }
+    if (e.isSymbolicLink()) {
+      out.push(rel);
+      continue;
+    }
+    if (e.isDirectory()) {
+      out.push(...(await collectExcludedEntries(abs, base)));
+    } else if (e.isFile()) {
+      try {
+        const st = await fs.stat(abs);
+        if (st.size > MAX_FILE_BYTES) out.push(rel);
+      } catch { /* unreadable — the restore's rm would drop it anyway; leave it to the snapshot */ }
+    }
+  }
+  return out;
 }
 
 /**
@@ -313,20 +402,81 @@ export async function restoreVersion(sessionId: string, versionId: string): Prom
   }
   // Safety net first: snapshot the live state so this restore is undoable.
   await createVersion(sessionId, 'ফেরানোর আগে সংরক্ষিত').catch(() => {});
-  // Replace wholesale: remove the live dir, then copy the snapshot back
-  // (skipping the snapshot's own meta file — it is not a project file).
-  await fs.rm(dest, { recursive: true, force: true });
-  await fs.mkdir(dest, { recursive: true });
-  const entries = await fs.readdir(src, { withFileTypes: true });
-  for (const e of entries) {
-    if (e.name === META_FILENAME) continue;
-    const s = path.join(src, e.name);
-    const d = path.join(dest, e.name);
-    if (e.isDirectory()) {
-      await copyDirRecursive(s, d);
-    } else if (e.isFile()) {
-      await fs.copyFile(s, d);
+  // MEM-H1: move the snapshot-excluded entries aside BEFORE the
+  // wholesale rm, and move them back after the snapshot copy — the old
+  // code deleted .git, node_modules, dist, >10 MB files and live secret
+  // files outright, and the (same-exclusion) safety snapshot could not
+  // bring them back. The keep dir is a sibling of the project dir (same
+  // filesystem, so the moves are renames). If any move-aside fails, the
+  // restore is ABORTED — a half-moved project must never meet the rm.
+  const keepDir = path.join(PROJECTS_DIR, `.restore-keep-${sessionId}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`);
+  const kept: string[] = [];
+  try {
+    await fs.mkdir(keepDir, { recursive: true });
+    const excluded = await collectExcludedEntries(dest, dest);
+    for (const rel of excluded) {
+      const from = path.join(dest, rel);
+      const to = path.join(keepDir, rel);
+      await fs.mkdir(path.dirname(to), { recursive: true });
+      await fs.rename(from, to);
+      kept.push(rel);
     }
+  } catch (e) {
+    // Move back whatever was already moved aside, then abort — the live
+    // project is untouched and no data is lost.
+    for (const rel of kept.reverse()) {
+      try {
+        await fs.mkdir(path.dirname(path.join(dest, rel)), { recursive: true });
+        await fs.rename(path.join(keepDir, rel), path.join(dest, rel));
+      } catch { /* best effort — the keep dir below names where it is */ }
+    }
+    // Never delete the keep dir while it still holds entries — a failed
+    // move-back leaves live user data in it; log its path for recovery.
+    try {
+      const leftovers = await fs.readdir(keepDir);
+      if (leftovers.length === 0) {
+        await fs.rm(keepDir, { recursive: true, force: true }).catch(() => {});
+      } else {
+        console.error(`[versions] Restore of ${sessionId} aborted with ${String(leftovers.length)} preserved entries left in ${keepDir} — move them back by hand.`);
+      }
+    } catch { /* the keep dir is already gone */ }
+    throw new Error(`Restore aborted: could not preserve the project's snapshot-excluded files (${e instanceof Error ? e.message : String(e)}). Nothing was changed.`);
+  }
+  try {
+    // Replace wholesale: remove the live dir, then copy the snapshot back
+    // (skipping the snapshot's own meta file — it is not a project file).
+    await fs.rm(dest, { recursive: true, force: true });
+    await fs.mkdir(dest, { recursive: true });
+    const entries = await fs.readdir(src, { withFileTypes: true });
+    for (const e of entries) {
+      if (e.name === META_FILENAME) continue;
+      const s = path.join(src, e.name);
+      const d = path.join(dest, e.name);
+      if (e.isDirectory()) {
+        await copyDirRecursive(s, d);
+      } else if (e.isFile()) {
+        await fs.copyFile(s, d);
+      }
+    }
+    // Move the preserved entries back (the snapshot cannot contain them
+    // by construction, so there is nothing to overwrite).
+    for (const rel of kept) {
+      const from = path.join(keepDir, rel);
+      const to = path.join(dest, rel);
+      await fs.mkdir(path.dirname(to), { recursive: true });
+      await fs.rename(from, to);
+    }
+  } finally {
+    // The keep dir must be empty now; if a move-back failed, NEVER
+    // delete it — it holds live user data. Log its path for recovery.
+    try {
+      const leftovers = await fs.readdir(keepDir);
+      if (leftovers.length === 0) {
+        await fs.rm(keepDir, { recursive: true, force: true });
+      } else {
+        console.error(`[versions] Restore of ${sessionId} left ${String(leftovers.length)} preserved entries in ${keepDir} — move them back by hand.`);
+      }
+    } catch { /* the keep dir is already gone */ }
   }
   const pub: ProjectVersion = {
     id: meta.id,

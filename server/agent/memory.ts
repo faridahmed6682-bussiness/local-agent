@@ -19,6 +19,7 @@
 // GET /api/backup (zip of memory.md + chats + projects).
 import fs from 'fs/promises';
 import path from 'path';
+import crypto from 'node:crypto';
 import { claimSession, filterOwnedSessionIds, ownerKeyForPairing } from './sessionOwnership.ts';
 import { isArchiveExcludedBasename, isSecretBasename } from './secretDenyList.ts';
 import { StreamingZipWriter, ZIP_ENTRY_MAX_BYTES, ZIP_MAX_ENTRIES } from './streamZip.ts';
@@ -26,6 +27,9 @@ import { StreamingZipWriter, ZIP_ENTRY_MAX_BYTES, ZIP_MAX_ENTRIES } from './stre
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const MEMORY_FILE = path.join(DATA_DIR, 'memory.md');
 const CHATS_DIR = path.join(DATA_DIR, 'chats');
+const VERSIONS_DIR = path.join(DATA_DIR, 'versions');
+// Mirror of versions.ts META_FILENAME — the per-version meta file.
+const VERSION_META_FILENAME = '.nexus-version.json';
 const CHAT_IMAGES_DIR = path.join(DATA_DIR, 'chat-images');
 const PROJECTS_DIR = path.resolve(process.cwd(), 'projects');
 
@@ -320,13 +324,47 @@ function safeSessionId(sessionId: string): string {
   return (sessionId || 'default').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80) || 'default';
 }
 
+/** MEM-L2: the chat FILE name carries a hash of the RAW id. Sanitising
+ * alone collides: `a/b`, `a:b` and `a b` all become `a_b`, and two ids
+ * sharing an 80-char prefix truncate identically — the second chat
+ * used to silently overwrite the first. The hash suffix (12 hex chars
+ * of SHA-256) makes the filename unique per raw id. The STORED chat.id
+ * is deliberately unchanged (listings, project dirs and the ownership
+ * registry key off it) — only the filename gains the hash. */
+export function chatFileStem(rawId: string): string {
+  const safe = safeSessionId(rawId);
+  const hash = crypto.createHash('sha256').update(rawId || 'default').digest('hex').slice(0, 12);
+  return `${safe}-${hash}`;
+}
+
 function chatPath(sessionId: string): string {
+  return path.join(CHATS_DIR, `${chatFileStem(sessionId)}.json`);
+}
+
+/** Pre-MEM-L2 filename (sanitised id only) — read as a fallback so
+ * chats written before the hash suffix stay reachable. */
+function legacyChatPath(sessionId: string): string {
   return path.join(CHATS_DIR, `${safeSessionId(sessionId)}.json`);
+}
+
+/** Raw chat-file text with the same new-then-legacy fallback (shared
+ * by perChatMemory's summary/turn-count readers). */
+export async function readChatFileRaw(sessionId: string): Promise<string | null> {
+  try {
+    return await fs.readFile(chatPath(sessionId), 'utf-8');
+  } catch {
+    try {
+      return await fs.readFile(legacyChatPath(sessionId), 'utf-8');
+    } catch {
+      return null;
+    }
+  }
 }
 
 export async function loadChat(sessionId: string): Promise<StoredChat | null> {
   try {
-    const raw = await fs.readFile(chatPath(sessionId), 'utf-8');
+    const raw = await readChatFileRaw(sessionId);
+    if (raw === null) return null;
     return JSON.parse(raw) as StoredChat;
   } catch {
     return null;
@@ -362,7 +400,12 @@ export async function saveChatTurn(sessionId: string, userText: string, assistan
   if (image) imageRef = (await storeChatImage(sessionId, image)) ?? undefined;
   const push = (m: ChatMessage) => {
     const prev = chat.messages.at(-1);
-    if (prev && prev.role === m.role && prev.text === m.text) return; // dedupe retries
+    // MEM-L1: dedupe ONLY a same-message retry — an identical message
+    // arriving within a few seconds of the previous one (a double-submit
+    // or a retried save). The old stored-text equality dropped a genuine
+    // repeat the user sent minutes or hours later. A missing timestamp
+    // never dedupes (NaN < window is false).
+    if (prev && prev.role === m.role && prev.text === m.text && now - prev.at < 5000) return; // dedupe retries
     chat.messages.push(m);
   };
   push({ role: 'user', text: truncateStoredText(userText), at: now, ...(imageRef ? { image: imageRef } : {}) });
@@ -630,6 +673,78 @@ async function addProjectDirToZip(
   }
 }
 
+/** MEM-M2: version checkpoints (`data/versions/<session>/<version>/`)
+ * were NOT in the backup — a backup/restore lost every checkpoint.
+ * Same deny-list discipline as the project walker (secret basenames
+ * never land in the zip), but the version META file
+ * (`.nexus-version.json`) is allowed through: it holds only the
+ * version id, label, counts and fingerprint — no key material — and
+ * without it a backed-up version cannot be listed or restored. */
+async function addVersionsDirToZip(
+  zip: StreamingZipWriter,
+  sessionId: string,
+  skipped: string[],
+): Promise<void> {
+  const dir = path.join(VERSIONS_DIR, sessionId);
+  let versionIds: import('fs').Dirent[];
+  try {
+    versionIds = await fs.readdir(dir, { withFileTypes: true });
+  } catch {
+    return; // no checkpoints for this session
+  }
+  for (const v of versionIds) {
+    if (!v.isDirectory()) continue;
+    const versionDir = path.join(dir, v.name);
+    let entries: import('fs').Dirent[];
+    try {
+      entries = await fs.readdir(versionDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of entries) {
+      const zp = `versions/${sessionId}/${v.name}/${e.name}`;
+      if (e.name !== VERSION_META_FILENAME && (isSecretBasename(e.name) || isArchiveExcludedBasename(e.name))) {
+        skipped.push(zp);
+        continue;
+      }
+      if (e.isDirectory()) {
+        await addVersionFilesToZip(zip, path.join(versionDir, e.name), zp, skipped);
+      } else if (e.isFile()) {
+        const res = await zip.addFile(zp, path.join(versionDir, e.name));
+        if (res === 'skipped-too-large' || res === 'skipped-too-many') skipped.push(zp);
+      }
+    }
+  }
+}
+
+async function addVersionFilesToZip(
+  zip: StreamingZipWriter,
+  dir: string,
+  zipPrefix: string,
+  skipped: string[],
+): Promise<void> {
+  let entries: import('fs').Dirent[];
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const e of entries) {
+    const fp = path.join(dir, e.name);
+    const zp = `${zipPrefix}/${e.name}`;
+    if (isSecretBasename(e.name) || isArchiveExcludedBasename(e.name)) {
+      skipped.push(zp);
+      continue;
+    }
+    if (e.isDirectory()) {
+      await addVersionFilesToZip(zip, fp, zp, skipped);
+    } else if (e.isFile()) {
+      const res = await zip.addFile(zp, fp);
+      if (res === 'skipped-too-large' || res === 'skipped-too-many') skipped.push(zp);
+    }
+  }
+}
+
 /** Backup / export (zip: the caller's memory + chats + projects),
  * STREAMED to `out` (an Express `res` or any Writable) instead of
  * built in memory. The old `exportBackup` returned a Buffer holding
@@ -650,15 +765,25 @@ export async function streamBackup(out: NodeJS.WritableStream, ownerKey?: string
   await zip.addBuffer('memory.md', Buffer.from(memory, 'utf-8'));
   try {
     const chats = await fs.readdir(CHATS_DIR);
-    const owned = ownerKey === undefined
-      ? null
-      : new Set(filterOwnedSessionIds(
-          chats.filter((f) => f.endsWith('.json')).map((f) => f.slice(0, -'.json'.length)),
-          ownerKey === 'legacy' ? null : ownerKey,
-        ));
+    // MEM-L2: the owned set is built from the STORED chat.id inside each
+    // file, not the filename stem — filenames now carry a hash suffix
+    // (chatFileStem), so a stem is no longer the session id and the
+    // ownership lookup would miss every chat.
+    let ownedFiles: Set<string> | null = null;
+    if (ownerKey !== undefined) {
+      ownedFiles = new Set<string>();
+      for (const f of chats) {
+        if (!f.endsWith('.json')) continue;
+        try {
+          const chat = JSON.parse(await fs.readFile(path.join(CHATS_DIR, f), 'utf-8')) as StoredChat;
+          const id = typeof chat.id === 'string' ? chat.id : '';
+          if (filterOwnedSessionIds([id], ownerKey === 'legacy' ? null : ownerKey).length > 0) ownedFiles.add(f);
+        } catch { /* corrupt file — leave it out of an owner-filtered backup */ }
+      }
+    }
     for (const f of chats) {
       if (!f.endsWith('.json')) continue;
-      if (owned && !owned.has(f.slice(0, -'.json'.length))) continue;
+      if (ownedFiles && !ownedFiles.has(f)) continue;
       const res = await zip.addFile(`chats/${f}`, path.join(CHATS_DIR, f));
       if (res === 'skipped-too-large' || res === 'skipped-too-many') skipped.push(`chats/${f}`);
     }
@@ -666,6 +791,8 @@ export async function streamBackup(out: NodeJS.WritableStream, ownerKey?: string
   const projects = await listProjects(ownerKey);
   for (const p of projects) {
     await addProjectDirToZip(zip, path.join(PROJECTS_DIR, p.sessionId), `projects/${p.sessionId}`, skipped);
+    // MEM-M2: checkpoints for the same owned sessions ride along.
+    await addVersionsDirToZip(zip, p.sessionId, skipped);
   }
   if (skipped.length > 0) {
     await zip.addBuffer(

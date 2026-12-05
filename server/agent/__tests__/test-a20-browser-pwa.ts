@@ -10,9 +10,10 @@
 // like test-builder-polish-phase) so no real projects/ dir is touched.
 //
 // Carried (NOT fixed — asserted as still present so a later fix knows):
-//   M46 — the legacy fallback in canAccessLiveSession (deliberately
-//     carried revocation hole, R4 S01 F6; fix deferred until the Bearer
-//     app client presents x-nexus-pairing).
+//   (M46 was carried here until the SEC-H1 close landed — see the M46
+//   section below: the deferred condition (Bearer client presents
+//   x-nexus-pairing, R4 S01 F8) is met by the close itself, so the
+//   fallback is now fixed, not carried.)
 //   L45 — the worker key as ?key= on the WS URL (accepted risk: the
 //     worker WS only accepts the query param).
 //   L50 — NOT applied: a blind recorded-count fast-path would break the
@@ -377,11 +378,22 @@ await check('L45 carried: ?key= is documented as accepted risk; the URL format i
 });
 
 // ---------------------------------------------------------------------------
-// M46 — carried residual (NOT fixed)
+// M46 — FIXED by the SEC-H1 close (full-code audit, Phase 2). The old
+// strict-legacy fallback (`if (!rec) return ownerKey === 'legacy'`) was
+// the carried revocation hole (R4 S01 F6): a revoked browser dropping
+// its pairing cookie passed as 'legacy' and reached unrecorded live
+// sessions. The close requires a pairing id on every path, and
+// canAccessLiveSession now uses ownerMatches — an owner pairing claims
+// the legacy slot (R3 S01 C-1), so the owner keeps reaching their
+// pre-tracking sessions while a non-owner pairing cannot. The deferred
+// condition (Bearer client presents x-nexus-pairing, R4 S01 F8) is met
+// by the close itself.
 // ---------------------------------------------------------------------------
-await check('M46 carried: the legacy fallback is still present (deliberate, R4 S01 F6)', () => {
+await check('M46 fixed: canAccessLiveSession uses ownerMatches, not a strict legacy fallback', () => {
   const workerSrc = readSrc('server/agent/browserWorker.ts');
-  assert.ok(workerSrc.includes("if (!rec) return ownerKey === 'legacy'"), 'canAccessLiveSession must still carry the legacy fallback — do not "fix" it here');
+  assert.ok(!workerSrc.includes("if (!rec) return ownerKey === 'legacy'"), 'the strict legacy fallback must be gone');
+  assert.ok(workerSrc.includes('ownerMatches(LEGACY_OWNER, ownerKey)'), 'unrecorded sessions must use ownerMatches (owner claims legacy)');
+  assert.ok(workerSrc.includes('ownerMatches(rec.owner, ownerKey)'), 'recorded sessions must use ownerMatches');
 });
 
 // ---------------------------------------------------------------------------

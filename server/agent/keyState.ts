@@ -514,8 +514,13 @@ async function writeKeyStateAtomic(): Promise<void> {
     providerDayCounts: Object.fromEntries(providerDayCounts),
   };
   const tmp = `${KEY_STATE_FILE}.tmp-${String(process.pid)}`;
-  await fs.writeFile(tmp, JSON.stringify(file, null, 2), 'utf-8');
+  // SEC-L4: key-state.json holds full SHA-256 fingerprints of every key
+  // value — write it 0600 like the other secret stores (.secrets.json,
+  // router-keys.json), not the default umask. The chmod after the
+  // rename covers a pre-existing 0644 file.
+  await fs.writeFile(tmp, JSON.stringify(file, null, 2), { encoding: 'utf-8', mode: 0o600 });
   await fs.rename(tmp, KEY_STATE_FILE);
+  await fs.chmod(KEY_STATE_FILE, 0o600).catch(() => {});
 }
 
 // Writes serialised through one in-process promise chain (the

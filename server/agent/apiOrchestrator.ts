@@ -36,7 +36,7 @@ import {
   LOOP_DETECTION_REPEATS,
 } from "./agentLoop.ts";
 import { describeImage, describeLiveView, describeLivePageText, isLoginPage, visualQACheck, asksAboutImage } from "./vision.ts";
-import { getLiveFrame, getLiveSnapshot, formatLiveElements, livePageText, getScreenshot } from "./browserWorker.ts";
+import { getLiveFrame, getLiveSnapshot, formatLiveElements, livePageText, getScreenshot, canAccessLiveSession } from "./browserWorker.ts";
 import { runPostBuildGates } from "./verifyGates.ts";
 import { runAxeAccessibilityScan, formatAxeViolationFindings } from "./axeScan.ts";
 import { checkBrowserTaskBudget, formatBrowserTaskBudgetSpent, browserTaskProgressText, newBrowserTaskBudget, BROWSER_TASK_MAX_ROUNDS, BROWSER_TASK_LIVE_VIEW_MAX } from "./browserTaskBudget.ts";
@@ -53,6 +53,8 @@ import {
   recordKeySuccess as persistKeySuccess,
   recordKeyCooldown as persistKeyCooldown,
   recordKeyFailure as persistKeyFailure,
+  reserveDailyUse as persistReserveDailyUse,
+  refundDailyUse as persistRefundDailyUse,
   disableKey as persistDisableKey,
   reenableIfDisabled as persistReenableIfDisabled,
   dailyBudgetFor,
@@ -779,10 +781,6 @@ export function shouldDropGeminiModel(hitKeyIds: Set<string>, allGeminiKeyIds: S
   return true;
 }
 
-export function resolveSavedKeyForTest(...args: any[]): any {
-  return null;
-}
-
 // STEP 16 (b): the primary model for the orchestrator's Gemini chain,
 // gated by the SAME exclusion list the router uses (isModelExcluded).
 // A key whose stored model is paid-only / retired (gemini-4-argon,
@@ -1259,7 +1257,9 @@ export async function saveSecrets(keys: KeyConfig[]): Promise<void> {
   const task = saveSecretsQueue.then(() => writeSecretsAtomic(toSave));
   // The chain itself must never break on a failure — the caller still
   // sees the rejection via `task`, while the next save runs normally.
-  saveSecretsQueue = task.catch(() => {});
+  // ERR-L4: log the failure anyway — a caller that ignores the
+  // rejection used to lose the write with no trace at all.
+  saveSecretsQueue = task.catch((e: unknown) => { console.error('[secrets] Failed to persist secrets:', e); });
   return task;
 }
 
@@ -1543,8 +1543,11 @@ function rollStatsDayBucket(stats: KeyRuntimeStats, now: number): void {
 // provider + key value identify the entry, so the same value under another
 // pool id shares the state). In-memory behaviour is unchanged — the store
 // is the one that clears limitKind on success (rehydrated next turn).
-export async function recordKeySuccess(keyId: string, provider?: ApiProviderId, apiKey?: string): Promise<void> {
-  persistStickyKeyId(keyId);
+export async function recordKeySuccess(keyId: string, provider?: ApiProviderId, apiKey?: string, opts: { alreadyReserved?: boolean; skipSticky?: boolean } = {}): Promise<void> {
+  // SEC-M1: skipSticky lets the studio fallback record its use without
+  // overwriting the sticky key id (it persists "studio_primary", a
+  // legacy value that never matches a pool id).
+  if (!opts.skipSticky) persistStickyKeyId(keyId);
   const stats = getOrCreateStats(keyId);
   const now = Date.now();
   stats.totalRequests++;
@@ -1557,7 +1560,11 @@ export async function recordKeySuccess(keyId: string, provider?: ApiProviderId, 
   stats.cooldownUntil = 0;
   stats.lastError = null;
   if (provider && apiKey) {
-    await persistKeySuccess(provider, apiKey).catch((e: unknown) => { console.error('[key-state] Failed to persist key success:', e); });
+    // SEC-M1: when the use was already reserved (reserveDailyUse before
+    // the send), the persisted counter must not count it twice — the
+    // in-memory bump above is independent of the persisted counter and
+    // always applies.
+    await persistKeySuccess(provider, apiKey, opts).catch((e: unknown) => { console.error('[key-state] Failed to persist key success:', e); });
     // Phase 5: bump this key's project unit in memory, so selectBestKey
     // sees the success without waiting for the next turn's rehydrate.
     // The label is read from the persisted store (loadSecrets pushed it
@@ -3643,7 +3650,7 @@ export async function runVisualQA(
       let lastReason = 'unknown error';
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          const shot = await getScreenshot(publicUrl, undefined, viewport);
+          const shot = await getScreenshot(publicUrl, undefined, viewport, execCtx.pairingId ?? undefined);
           const b64 = shot.jpegBase64 || '';
           const byteLen = Math.floor(b64.length * 0.75);
           if (!b64 || byteLen > LIVE_VIEW_MAX_FRAME_BYTES) {
@@ -3734,6 +3741,12 @@ export async function runVisualQA(
  * the failing tail in the brief so the repair round knows what to fix.
  * Exported for tests.
  */
+// ERR-L5: a noScript result (no build/test script in package.json)
+// is UNVERIFIED, never a pass. The tool contract returns
+// success:true + noScript:true for it (the harness just shipped that
+// shape — do not change it); this verifier records it in `skipped`
+// and the caller must surface it, so a project with no scripts is
+// never reported as "build passed / tests passed".
 export async function verifyProjectBuildAndTests(
   sendEvent: SseSendEvent,
   execCtx: ToolExecutionContext,
@@ -3830,7 +3843,7 @@ export async function verifyBuiltSite(
   targetUrl: string,
   sendEvent: SseSendEvent,
   execCtx: ToolExecutionContext
-): Promise<{ ok: boolean; brief: string; visualQaSkipped?: string; deterministicFailure?: boolean }> {
+): Promise<{ ok: boolean; brief: string; visualQaSkipped?: string; buildTestSkipped?: string; deterministicFailure?: boolean }> {
   // ORC-L3: the turn deadline — a verify that starts past it must not
   // run (its build/test/visual steps would overrun the 10-min cap). A
   // timeout here is NOT deterministic: no repair round is spent on it.
@@ -3942,6 +3955,12 @@ export async function verifyBuiltSite(
       if (uncheckedPages.length > 0) {
         return { ok: false, brief: `unchecked pages (past the ${String(pagesCheckedVal ?? 0)}-page check cap — verify them separately): ${uncheckedPages.join(', ')}`, deterministicFailure: true };
       }
+      // ERR-L5 (Phase 2): a skipped build/test is unverified, not
+      // passed — say so in the success brief (and as its own channel)
+      // instead of letting "Preview OK" imply the build and tests ran
+      // and passed.
+      const buildTestSkipped = buildTest.skipped;
+      const buildTestNote = buildTestSkipped ? ` — build/test NOT verified: ${buildTestSkipped}` : '';
       // S4: deterministic checks passed — now LOOK at the page. Visual
       // findings feed the same repair rounds as a failed check: the brief
       // goes back to the model with the usual "fix every issue" prompt.
@@ -3992,7 +4011,7 @@ export async function verifyBuiltSite(
       const visualNote = visual.ran
         ? ` — visual QA passed (above-fold viewports only; below-fold content was not visually checked)${visualQaSkipped ? `; skipped: ${visualQaSkipped}` : ''}.${axeSuffix}`
         : ` — ${visual.brief}`;
-      return { ok: true, brief: `Preview OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes, ${String(scriptsCheckedVal)} inline scripts, ${String(assetsCheckedVal)} assets${pagesNote}${perfTotal !== null ? `, page weight ${String(perfTotal)} bytes (${String(perfImages ?? 0)} image bytes)` : ''}${unknownBytesNote}${uncheckedAssetsNote})${visualNote}${advisoryNote}`, visualQaSkipped };
+      return { ok: true, brief: `Preview OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes, ${String(scriptsCheckedVal)} inline scripts, ${String(assetsCheckedVal)} assets${pagesNote}${perfTotal !== null ? `, page weight ${String(perfTotal)} bytes (${String(perfImages ?? 0)} image bytes)` : ''}${unknownBytesNote}${uncheckedAssetsNote})${visualNote}${advisoryNote}${buildTestNote}`, visualQaSkipped, buildTestSkipped };
     }
     const problems: string[] = [];
     const errStr = strField(result, 'error');
@@ -7200,6 +7219,20 @@ export interface OrchestratedChatResponse {
   end(): unknown;
 }
 
+/** BRW-H1 (full-code audit, Phase 2): filter client-supplied liveTabs
+ * down to the sessions the caller owns, through the same owner gate the
+ * HTTP live routes enforce (S18-H8 / canAccessLiveSession). A foreign
+ * session id is dropped silently — its existence is not confirmed to the
+ * caller — so a non-owner pairing can never drive another pairing's
+ * signed-in tab through the agent path. Exported for tests. */
+export function filterOwnedLiveTabs(
+  tabs: Array<{ id: string; url?: string }>,
+  pairingId: string | null | undefined,
+): Array<{ id: string; url?: string }> {
+  const callerOwnerKey = ownerKeyForPairing(pairingId ?? null);
+  return tabs.filter((t) => canAccessLiveSession(t.id, callerOwnerKey));
+}
+
 export async function handleOrchestratedChat(
   req: OrchestratedChatRequest,
   res: OrchestratedChatResponse
@@ -7870,6 +7903,41 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     k.model = normalizeModelName(k.provider, k.model);
     allKeysMap.set(k.id, k);
   }
+  // SEC-L5 (full-code audit, Phase 2): client-supplied userKeys arrive
+  // with fresh in-memory stats keyed by client id — disk keys get their
+  // persisted disabled/cooldown state rehydrated per turn (loadSecrets),
+  // but a userKeys entry whose VALUE the store disabled with a 401 (or
+  // parked after a 429) would be retried as if live. Rehydrate each
+  // userKeys entry against the persisted store by value, the same lookup
+  // rehydrateKeyStats uses for disk keys. A disabled value is dropped
+  // outright; a parked value keeps its persisted cooldown/counters so
+  // selectBestKey skips it until the park expires. (A full
+  // rehydrateKeyStats(activePool) call would be wrong here: its prune
+  // drops stats for ids absent from the list, which would evict other
+  // pairings' keys from the shared in-memory map.)
+  for (const k of userKeys) {
+    const st = await getPersistedKeyState(k.provider, k.apiKey).catch(() => null);
+    if (!st) continue;
+    if (st.status === 'disabled') {
+      allKeysMap.delete(k.id);
+      continue;
+    }
+    const stats = getOrCreateStats(k.id);
+    stats.cooldownUntil = st.cooldownUntil;
+    stats.limitKind = st.limitKind;
+    stats.limitAt = st.lastUsedAt;
+    stats.dailyResetAt = st.limitKind === 'rpd' ? st.cooldownUntil : 0;
+    stats.disabled = false;
+    stats.disabledReason = st.disabledReason;
+    const today = pacificDayString(Date.now());
+    const persistedToday = st.dayBucket === today ? st.usesToday : 0;
+    const memToday = stats.dayBucket === today ? stats.usesToday : 0;
+    stats.usesToday = Math.max(persistedToday, memToday);
+    stats.dayBucket = today;
+    stats.lastError = st.lastError;
+    stats.totalRequests = Math.max(stats.totalRequests, st.totalRequests);
+    stats.lastUsedAt = Math.max(stats.lastUsedAt, st.lastUsedAt);
+  }
   const activePool = Array.from(allKeysMap.values()).filter(k => 
     Boolean(k.isActive && k.apiKey)
   );
@@ -8011,9 +8079,29 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     });
   };
 
+  // SEC-M1 (full-code audit, Phase 2): reserve-then-send for the direct
+  // agent path. selectBestKey's budget gate is check-then-send on
+  // in-memory maps, so two concurrent turns could both pass at 499/500
+  // and both send. reserveDailyUse is the atomic check+increment (the
+  // serialised save chain in keyState.ts); a failed attempt refunds its
+  // reservation (settled at the top of the next iteration, and once more
+  // after the loop), and a success records with alreadyReserved so the
+  // use is counted exactly once. `attemptReserved` holds the pending
+  // reservation for the attempt currently running.
+  let attemptReserved: { provider: string; apiKey: string } | null = null;
+  const settleAttemptReservation = async (): Promise<void> => {
+    if (!attemptReserved || succeeded) return;
+    const pending = attemptReserved;
+    attemptReserved = null;
+    await persistRefundDailyUse(pending.provider, pending.apiKey).catch(() => { /* a failed refund only under-counts by one use — fail safe */ });
+  };
+
   while (attempts < maxAttempts && !succeeded) {
     attempts++;
-    
+    // Settle the previous attempt's reservation before selecting the
+    // next key, so a failed attempt's held use is freed promptly.
+    await settleAttemptReservation();
+
     // Select the best key: prioritizes remembered working key, otherwise rotates through every remaining active key.
     // A parked tool-failure escalation overrides the provider preference:
     // the next attempt must land on an OpenRouter key (selectBestKey falls
@@ -8022,6 +8110,16 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
 
     if (key) {
       excludedKeyIds.add(key.id);
+      // SEC-M1: reserve one daily use BEFORE any send on this key. When
+      // the budget is already exhausted the key is skipped (like the
+      // router path's `continue`) instead of sending past the cap.
+      const reserved = await persistReserveDailyUse(key.provider, key.apiKey).catch(() => false);
+      if (!reserved) {
+        sawDailyFreeLimit = true;
+        sendEvent({ type: 'action', action: `⏳ ${key.name}: daily budget reached — trying the next key...` });
+        continue;
+      }
+      attemptReserved = { provider: key.provider, apiKey: key.apiKey };
       if (selectionReason) {
         sendEvent({ type: "action", action: `🔑 ${selectionReason}: ${key.name}` });
       }
@@ -8064,16 +8162,27 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               .slice(0, 4)
               .map((t) => ({ id: t.id, url: typeof t.url === 'string' ? t.url : undefined }))
           : [];
+        // BRW-H1 (full-code audit, Phase 2): the agent path must not
+        // drive a live session the caller does not own. Client-supplied
+        // liveTabs are filtered through the same owner gate the HTTP
+        // live routes enforce (S18-H8 / canAccessLiveSession) — a
+        // foreign session id is dropped silently (its existence is not
+        // confirmed to the caller), so a non-owner pairing can never
+        // click, type, navigate, screenshot, or read page text inside
+        // another pairing's signed-in tab. The pre-turn browser-work
+        // session below is opened by this turn itself, so it is already
+        // owned by the caller and is not filtered.
+        const ownedSeededTabs = filterOwnedLiveTabs(seededTabs, req.pairingId ?? null);
         // BROWSER WORK: the browser was opened before the loop — every
         // browser_* tool call in this turn reuses that same session, so
         // the model never starts a second one (and never sees "no live
         // browser session yet"). It becomes the active tab (prepended to
         // the seeded list when not already there).
         const liveSessions = browserWorkLiveSessionId
-          ? (seededTabs.some((t) => t.id === browserWorkLiveSessionId)
-              ? seededTabs
-              : [{ id: browserWorkLiveSessionId, url: browserWork?.url }, ...seededTabs].slice(0, 4))
-          : seededTabs;
+          ? (ownedSeededTabs.some((t) => t.id === browserWorkLiveSessionId)
+              ? ownedSeededTabs
+              : [{ id: browserWorkLiveSessionId, url: browserWork?.url }, ...ownedSeededTabs].slice(0, 4))
+          : ownedSeededTabs;
         const seededActive = liveSessions.find((t) => t.id === req.activeLiveTabId) ?? liveSessions.at(0);
         const activeTab = browserWorkLiveSessionId
           ? { id: browserWorkLiveSessionId, url: browserWork?.url }
@@ -8160,10 +8269,13 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           const cleanGeminiKey = key.apiKey.trim().replace(/^["']|["']$/g, '');
           let client = new GoogleGenAI({
             apiKey: cleanGeminiKey,
+            // ERR-H3: bound the planner call — a hung provider used to
+            // stall the turn forever (120 s matches the per-round abort).
             httpOptions: {
               headers: {
                 "User-Agent": "aistudio-build"
-              }
+              },
+              timeout: 120_000
             }
           });
           const geminiChain = buildGeminiModelChain(explicitGeminiModel || normalizeModelName('gemini', key.model), Boolean(explicitGeminiModel));
@@ -8226,7 +8338,8 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
                   client = new GoogleGenAI({
                     vertexai: true,
                     apiKey: cleanGeminiKey,
-                    httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+                    // ERR-H3: same 120 s bound as the main-loop client.
+                    httpOptions: { headers: { "User-Agent": "aistudio-build" }, timeout: 120_000 }
                   });
                   const vExecCtx = buildExecCtx(async (sys, usr) => {
                     const subRes = await client.models.generateContent({
@@ -8332,7 +8445,8 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               : new Error(errMsgText(geminiChainErr, 'Gemini model chain failed'));
           }
 
-          await recordKeySuccess(key.id, key.provider, key.apiKey);
+          await recordKeySuccess(key.id, key.provider, key.apiKey, { alreadyReserved: true });
+          attemptReserved = null;
           lastUsedModel = usedModel;
           addSystemLog({
             level: 'success',
@@ -8351,7 +8465,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             const deployed = await autoDeployWebsiteFromText(fullText, sessionId);
             if (deployed.success) {
               const previewUrl = deployed.url || "/projects/index.html";
-              const verification = await verifyBuiltSite(previewUrl, sendEvent, { sessionId, jobId: req.jobId, origin: req.origin, usageLedger });
+              const verification = await verifyBuiltSite(previewUrl, sendEvent, { sessionId, jobId: req.jobId, origin: req.origin, usageLedger, pairingId: req.pairingId ?? null });
               sendEvent({ type: "file_modified", filePath: deployed.path || 'projects/index.html', action: 'created' });
               if (verification.ok) {
                 sendEvent({ type: "action", action: `✓ Website deployed to ${previewUrl}! Live Preview ready.` });
@@ -8417,8 +8531,11 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             for (const model of chain) {
               try {
                 noteModelAttempt(model, key.id);
+                // ERR-H3: bound the planner fetch — a hung provider
+                // used to stall the turn forever.
                 const subRes = await fetch(endpoint, {
                   method: 'POST',
+                  signal: AbortSignal.timeout(60_000),
                   headers: {
                     'Authorization': `Bearer ${key.apiKey}`,
                     'Content-Type': 'application/json',
@@ -8477,7 +8594,8 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             turnCheckpoint
           );
 
-          await recordKeySuccess(key.id, key.provider, key.apiKey);
+          await recordKeySuccess(key.id, key.provider, key.apiKey, { alreadyReserved: true });
+          attemptReserved = null;
           lastUsedModel = targetModel;
           addSystemLog({
             level: 'success',
@@ -8496,7 +8614,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             const deployed = await autoDeployWebsiteFromText(fullText, sessionId);
             if (deployed.success) {
               const previewUrl = deployed.url || "/projects/index.html";
-              const verification = await verifyBuiltSite(previewUrl, sendEvent, { sessionId, jobId: req.jobId, origin: req.origin, usageLedger });
+              const verification = await verifyBuiltSite(previewUrl, sendEvent, { sessionId, jobId: req.jobId, origin: req.origin, usageLedger, pairingId: req.pairingId ?? null });
               sendEvent({ type: "file_modified", filePath: deployed.path || 'projects/index.html', action: 'created' });
               if (verification.ok) {
                 sendEvent({ type: "action", action: `✓ Website deployed to ${previewUrl}! Live Preview ready.` });
@@ -8606,7 +8724,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               existing.lastError = 'Invalid API key format or unauthorized';
               saveSecrets(allSecrets).catch((e: unknown) => { console.error("[secrets] Failed to persist key state:", e); });
             }
-          }).catch(() => {});
+          }).catch((e: unknown) => { console.error('[secrets] Failed to load secrets to persist key state:', e); });
           await recordKeyCooldown(key.id, 86400, "Invalid API key", key.provider, key.apiKey, 401);
           sendEvent({
             type: "action",
@@ -8628,7 +8746,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
                 existing.model = 'gemini-3.5-flash-lite';
                 saveSecrets(allSecrets).catch((e: unknown) => { console.error("[secrets] Failed to persist key state:", e); });
               }
-            }).catch(() => {});
+            }).catch((e: unknown) => { console.error('[secrets] Failed to load secrets to persist auto-healed model:', e); });
             addSystemLog({
               level: 'warn',
               category: 'rotation',
@@ -8737,15 +8855,31 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     }
   }
 
+  // SEC-M1: settle the last attempt's reservation — a failed final
+  // attempt never reaches the top of a next iteration, so its held use
+  // is refunded here (a succeeded attempt already recorded with
+  // alreadyReserved, so the settle is a no-op for it).
+  await settleAttemptReservation();
+
   // Seamless Fallback: If custom keys hit errors or rate limits, auto-fallback across resilient Gemini Studio models
   if (!succeeded && !preferOnlyCustomKeys && process.env.GEMINI_API_KEY) {
     const client = new GoogleGenAI({
       apiKey: process.env.GEMINI_API_KEY,
-      httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+      // ERR-H3: same 120 s bound as the main-loop client.
+      httpOptions: { headers: { "User-Agent": "aistudio-build" }, timeout: 120_000 }
     });
     const fallbackChain = buildGeminiModelChain(explicitGeminiModel, Boolean(explicitGeminiModel));
 
     for (const fallbackModel of fallbackChain) {
+      // SEC-M1: the studio fallback used to send with no budget
+      // accounting at all — reserve one daily use per fallback-model
+      // attempt (same reserve-then-send as the main loop), refund on
+      // failure, record with alreadyReserved on success.
+      const fbReserved = await persistReserveDailyUse('gemini', process.env.GEMINI_API_KEY).catch(() => false);
+      if (!fbReserved) {
+        sawDailyFreeLimit = true;
+        continue;
+      }
       try {
         addSystemLog({
           level: 'info',
@@ -8767,6 +8901,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
 
         const fbExecCtx: ToolExecutionContext = {
           sessionId,
+          // SEC-H1 (Phase 2): the fallback loop's verify self-fetch needs
+          // the turn's pairing id for the /projects pairing gate.
+          pairingId: req.pairingId ?? null,
           // S13-H3: the fallback loop stops when this job is cancelled.
           jobId: req.jobId,
           llmInvoker: async (sys, usr) => {
@@ -8809,6 +8946,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         succeeded = true;
         lastUsedModel = fallbackModel;
         persistStickyKeyId("studio_primary");
+        // SEC-M1: record the fallback send against the reserved use
+        // (skipSticky keeps the legacy "studio_primary" sticky value).
+        await recordKeySuccess('studio_primary_key', 'gemini', process.env.GEMINI_API_KEY, { alreadyReserved: true, skipSticky: true });
 
         // H32 (round-2): see the main-loop sites above — chat HTML deploys
         // only when the turn wrote no files, and success is announced only
@@ -8833,6 +8973,8 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         sendEvent({ type: "done", keyId: "studio_primary", model: fallbackModel });
         break;
       } catch (fbErr: unknown) {
+        // SEC-M1: the fallback attempt failed — refund its reservation.
+        await persistRefundDailyUse('gemini', process.env.GEMINI_API_KEY).catch(() => {});
         const fbMsg = errMsgText(fbErr);
         lastFailureMessage = fbMsg;
         // R1 C1: the fallback Gemini loop escalated too — there is no

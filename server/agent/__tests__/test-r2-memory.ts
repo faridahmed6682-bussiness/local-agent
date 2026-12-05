@@ -237,14 +237,14 @@ await check('F3 read hits do NOT rewrite the cache file', async () => {
 // ---------------------------------------------------------------------------
 // F4 — chat history
 // ---------------------------------------------------------------------------
-const { saveChatTurn, loadChat, CHAT_MAX_FILE_BYTES, CHAT_MAX_MESSAGE_CHARS } = await import('../memory.ts');
+const { saveChatTurn, loadChat, chatFileStem, CHAT_MAX_FILE_BYTES, CHAT_MAX_MESSAGE_CHARS } = await import('../memory.ts');
 
 await check('F4 500-message chat with 20 KB turns stays within the file budget', async () => {
   const sessionId = 'r2-memory-chat';
   for (let i = 0; i < 250; i++) {
     await saveChatTurn(sessionId, `user turn ${String(i)} ` + 'u'.repeat(20_000), `assistant turn ${String(i)} ` + 'a'.repeat(20_000));
   }
-  const file = await fs.readFile(path.join(TMP_DIR, 'data', 'chats', `${sessionId}.json`), 'utf-8');
+  const file = await fs.readFile(path.join(TMP_DIR, 'data', 'chats', `${chatFileStem(sessionId)}.json`), 'utf-8');
   assert.ok(
     Buffer.byteLength(file, 'utf-8') <= CHAT_MAX_FILE_BYTES,
     `chat file is ${String(Buffer.byteLength(file, 'utf-8'))} bytes > ${String(CHAT_MAX_FILE_BYTES)}`,
@@ -271,7 +271,7 @@ await check('F4 attached image is stored as a file reference, never inline', asy
   assert.ok(userMsg.image.startsWith('chat-images/'), `image stored inline or elsewhere: ${userMsg.image.slice(0, 40)}`);
   const stored = await fs.readFile(path.join(TMP_DIR, 'data', userMsg.image), 'utf-8').catch(() => null);
   assert.ok(stored !== null, 'referenced image file does not exist on disk');
-  const raw = await fs.readFile(path.join(TMP_DIR, 'data', 'chats', `${sessionId}.json`), 'utf-8');
+  const raw = await fs.readFile(path.join(TMP_DIR, 'data', 'chats', `${chatFileStem(sessionId)}.json`), 'utf-8');
   assert.ok(!raw.includes(tinyPngBase64), 'chat JSON still contains inline base64');
 });
 

@@ -40,6 +40,7 @@ import { listRouterKeys, recordRouterKeyFailure, recordRouterKeySuccess, routerK
 import { keyFingerprint, fingerprintPrefix, reserveDailyUse, refundDailyUse } from '../agent/keyState.ts';
 import { scrubKeyMaterial } from '../agent/keyScrub.ts';
 import { callProvider, type RouterChatRequest } from './providers.ts';
+import { isOwnerKey } from '../agent/sessionOwnership.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const USAGE_FILE = path.join(DATA_DIR, 'router-usage.json');
@@ -400,7 +401,16 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
             } catch { /* ignore */ }
           }
         }
-      } catch { /* upstream read failed — still record what we have */ }
+      } catch (err) {
+        // ERR-M3: an upstream read failure used to close the stream
+        // silently — the client saw a normal end and treated a truncated
+        // reply as complete. Enqueue an SSE error event so the client
+        // can tell a failed stream from a finished one.
+        try {
+          const msg = err instanceof Error ? err.message : 'Upstream stream failed';
+          controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ error: { message: scrubKeyMaterial(msg).slice(0, 300), type: 'server_error' } })}\n\n`));
+        } catch { /* the controller is already closed — nothing to send to */ }
+      }
       finally {
         recordOnce();
         try { controller.close(); } catch { /* already closed */ }
@@ -414,10 +424,14 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
   return new Response(stream, { status: upstream.status, headers: upstream.headers });
 }
 
-export async function routerUsageSummary(): Promise<{
+export async function routerUsageSummary(includeByKey = true): Promise<{
   byModel: Array<{ model: string; requests: number; promptTokens: number; completionTokens: number; totalTokens: number; estimated: boolean }>;
   /** A20 (L106): per-key attribution (12-char fingerprint prefix) —
-   * the usageByKey ledger is now returned, not just recorded. */
+   * the usageByKey ledger is now returned, not just recorded.
+   * SEC-L2 (full-code audit, Phase 2): the byKey ledger is owner-only —
+   * a non-owner pairing must not see every pairing's key fingerprint
+   * prefixes and request counts. Pass includeByKey=false for
+   * non-owner callers (they still get the global byModel totals). */
   byKey: Array<{ keyPrefix: string; requests: number; lastUsedAt: number }>;
   totalRequests: number;
   totalTokens: number;
@@ -427,9 +441,11 @@ export async function routerUsageSummary(): Promise<{
   const byModel = [...usageByModel.entries()]
     .map(([model, u]) => ({ model, requests: u.requests, promptTokens: u.promptTokens, completionTokens: u.completionTokens, totalTokens: u.promptTokens + u.completionTokens, estimated: u.estimated }))
     .sort((a, b) => b.totalTokens - a.totalTokens);
-  const byKey = [...usageByKey.entries()]
-    .map(([keyPrefix, u]) => ({ keyPrefix, requests: u.requests, lastUsedAt: u.lastUsedAt }))
-    .sort((a, b) => b.requests - a.requests);
+  const byKey = includeByKey
+    ? [...usageByKey.entries()]
+      .map(([keyPrefix, u]) => ({ keyPrefix, requests: u.requests, lastUsedAt: u.lastUsedAt }))
+      .sort((a, b) => b.requests - a.requests)
+    : [];
   return {
     byModel,
     byKey,
@@ -628,6 +644,14 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         if (res.status === 404 || res.status === 400) { break; }
         // 429 / 5xx / other: try the next key, SAME model.
       } catch (err: unknown) {
+        // ERR-L2: a caller abort is not a provider failure — stop the
+        // failover loop at once (every remaining key would abort
+        // instantly anyway) instead of recording a 408 against each
+        // of them. The reservation is still refunded below.
+        if (req.signal?.aborted) {
+          await refundDailyUse(provider, key.key);
+          throw err;
+        }
         // AbortSignal.timeout aborts with a TimeoutError, not an
         // AbortError — both are timeouts for cooldown purposes.
         const errName = err instanceof Error ? err.name : '';
@@ -652,7 +676,8 @@ export async function routerStatus(ownerKey?: string): Promise<{
   return {
     keys: await routerKeyStatus(ownerKey),
     models: modelChainStatus(),
-    usage: await routerUsageSummary(),
+    // SEC-L2: the per-key fingerprint ledger is owner-only.
+    usage: await routerUsageSummary(isOwnerKey(ownerKey ?? '')),
     catalogTotal: listCatalogIds().length,
   };
 }
@@ -710,14 +735,41 @@ export function mountRouter(app: Express): void {
           res.setHeader('Cache-Control', 'no-cache');
           const reader = response.body?.getReader();
           if (reader) {
+            // ERR-M3: a stalled upstream used to hang this response
+            // forever (reader.read() never resolves, never rejects).
+            // Race each read against a 60 s stall timer; on stall, end
+            // the stream with an SSE error event instead of hanging.
+            const readWithStallTimeout = async () => {
+              let timer: NodeJS.Timeout | undefined;
+              try {
+                return await Promise.race([
+                  reader.read(),
+                  new Promise<never>((_resolve, reject) => {
+                    timer = setTimeout(() => reject(new Error('Upstream stream stalled (no data for 60 s)')), 60_000);
+                  }),
+                ]);
+              } finally {
+                if (timer) clearTimeout(timer);
+              }
+            };
             try {
               for (;;) {
-                const { done, value } = await reader.read();
+                const { done, value } = await readWithStallTimeout();
                 if (done) break;
                 res.write(Buffer.from(value));
               }
+            } catch (err) {
+              try {
+                const msg = err instanceof Error ? err.message : 'Upstream stream failed';
+                res.write(`data: ${JSON.stringify({ error: { message: scrubKeyMaterial(msg).slice(0, 300), type: 'server_error' } })}\n\n`);
+              } catch { /* the client already went away */ }
             } finally {
-              reader.releaseLock();
+              // A stall-timer rejection leaves the reader's read pending —
+              // releaseLock throws then, so guard it (the response is
+              // ended below regardless).
+              try {
+                reader.releaseLock();
+              } catch { /* a stalled read is still pending */ }
             }
             res.end();
             return;

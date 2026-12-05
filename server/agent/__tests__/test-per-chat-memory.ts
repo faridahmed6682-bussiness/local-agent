@@ -24,6 +24,7 @@ const {
   buildSummaryPrompt,
   getPerChatMemoryStatus,
   emptyMemory,
+  memoryFileStem,
 } = await import('../perChatMemory.ts');
 const { isCloudEnabled } = await import('../durableMemory.ts');
 
@@ -61,6 +62,9 @@ const CHAT_E = '__test_pcm_epsilon__';
 async function cleanup(): Promise<void> {
   const dir = path.resolve(process.cwd(), 'data', 'chats');
   for (const id of [CHAT_A, CHAT_B, CHAT_C, CHAT_D, CHAT_E]) {
+    // MEM-L2: memory files are hash-suffixed now — remove both the new
+    // name and any pre-hash file so the run starts clean.
+    await fs.rm(path.join(dir, `${memoryFileStem(id)}.memory.json`), { force: true }).catch(() => {});
     await fs.rm(path.join(dir, `${id}.memory.json`), { force: true }).catch(() => {});
   }
 }
@@ -126,7 +130,7 @@ async function main(): Promise<void> {
     assert.equal(recorded.decisions[0].text, 'Blue theme for the shop');
     assert.ok(recorded.workDone[0].text.includes('projects/alpha/index.html'));
     const file = await fs.readFile(
-      path.resolve(process.cwd(), 'data', 'chats', `${CHAT_A}.memory.json`),
+      path.resolve(process.cwd(), 'data', 'chats', `${memoryFileStem(CHAT_A)}.memory.json`),
       'utf-8',
     );
     assert.ok(file.includes('Blue theme for the shop'));
@@ -189,7 +193,7 @@ async function main(): Promise<void> {
     const loaded = await loadPerChatMemory(CHAT_C);
     assert.equal(loaded, null);
     await assert.rejects(
-      fs.readFile(path.resolve(process.cwd(), 'data', 'chats', `${CHAT_C}.memory.json`), 'utf-8'),
+      fs.readFile(path.resolve(process.cwd(), 'data', 'chats', `${memoryFileStem(CHAT_C)}.memory.json`), 'utf-8'),
     );
   });
 

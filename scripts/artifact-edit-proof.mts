@@ -86,7 +86,7 @@ const server: ChildProcess = spawn(
   // Bearer header on the file-write / file-read calls below.
   { cwd: ROOT, env: { ...process.env, PORT: String(PORT), SERVER_AUTH_TOKEN: 'step12-proof-token' }, stdio: ['ignore', 'pipe', 'pipe'] },
 );
-const AUTH_HEADERS = { 'Content-Type': 'application/json', Authorization: 'Bearer step12-proof-token' };
+const AUTH_HEADERS = { 'Content-Type': 'application/json', Authorization: 'Bearer step12-proof-token', 'x-nexus-pairing': 'ffffffffffffffffffffffffffffffff' };
 let serverOut = '';
 server.stdout?.on('data', (d) => { serverOut += String(d); });
 server.stderr?.on('data', (d) => { serverOut += String(d); });

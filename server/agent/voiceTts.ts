@@ -25,6 +25,7 @@ import { isKeyUsable, recordKeyFailure, recordKeySuccess, disableKey, INVALID_KE
 import { recordChatTurn } from './perChatMemory.ts';
 import { bindVoiceConversationId } from './voiceLive.ts';
 import { ownerKeyForPairing } from './sessionOwnership.ts';
+import { scrubKeyMaterial } from './keyScrub.ts';
 
 /** Free-tier Gemini TTS models — flash first, flash-lite as the fallback.
  * C4 (2026-12-02): the 2.5 preview TTS models shut down 18 Dec 2026 —
@@ -116,7 +117,13 @@ function upstreamErrorMessage(body: unknown, fallback: string): string {
   if (!isRecord(body)) return fallback;
   const err = body.error;
   if (!isRecord(err)) return fallback;
-  return typeof err.message === 'string' && err.message ? err.message : fallback;
+  // SEC-L10 (full-code audit, Phase 2): the upstream message reaches the
+  // client verbatim through handleVoiceSpeak — scrub key-shaped material
+  // first (a provider error can echo the key that was sent). With the
+  // SEC-M2 AQ./freellmapi- gap closed, the scrub now covers every key
+  // shape this system uses.
+  const raw = typeof err.message === 'string' && err.message ? err.message : fallback;
+  return scrubKeyMaterial(raw);
 }
 
 /** First inlineData audio part in a generateContent response, if any. */
@@ -424,10 +431,13 @@ export async function handleVoiceSpeak(
   } catch (err: unknown) {
     if (err instanceof TtsUpstreamError) {
       res.status(err.status === 429 ? 429 : err.status === 400 ? 400 : 502).json({
-        error: err.message,
+        // SEC-L10: scrub at the client-facing boundary too — the message
+        // is built from upstream text (see upstreamErrorMessage) and
+        // from local failures, neither of which may carry key material.
+        error: scrubKeyMaterial(err.message),
       });
       return;
     }
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Voice synthesis failed.' });
+    res.status(500).json({ error: scrubKeyMaterial(err instanceof Error ? err.message : 'Voice synthesis failed.') });
   }
 }

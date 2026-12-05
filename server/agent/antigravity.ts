@@ -54,6 +54,16 @@ export const DEFAULT_POLL_MS = 5000;
 export const DEFAULT_TIMEOUT_MS = 600000; // 10 min
 /** Timeout for the create call itself (per the verified call shape). */
 export const CREATE_TIMEOUT_MS = 300000; // 5 min
+/** Timeout for each poll GET — a hung poll used to stall the task loop
+ * forever (the wall-clock cap only fires between polls). */
+export const POLL_GET_TIMEOUT_MS = 30000;
+/** Timeout for the snapshot tar download (a whole sandbox archive). */
+export const SNAPSHOT_DOWNLOAD_TIMEOUT_MS = 120000;
+/** Hard cap on the snapshot tar size — a runaway sandbox must not fill
+ * the disk (checked before the bytes are written or extracted). */
+export const MAX_SNAPSHOT_BYTES = 200 * 1024 * 1024; // 200 MB
+/** Timeout for extracting the snapshot tar. */
+export const TAR_TIMEOUT_MS = 60000;
 
 const SNAPSHOT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 
@@ -122,7 +132,9 @@ export interface AntigravityClientLike {
       params: Record<string, unknown>,
       options?: { timeout?: number },
     ): Promise<AntigravityInteractionLike>;
-    get(id: string): Promise<AntigravityInteractionLike>;
+    // The SDK's get is get(id, params?, options?) — the timeout lives
+    // in the third arg (options), not the second (params).
+    get(id: string, params?: unknown, options?: { timeout?: number }): Promise<AntigravityInteractionLike>;
     cancel(id: string): Promise<AntigravityInteractionLike>;
   };
   environments: {
@@ -142,7 +154,10 @@ export async function defaultAntigravityClientFactory(
   const { GoogleGenAI } = await import("@google/genai");
   const client: GoogleGenAI = new GoogleGenAI({
     apiKey,
-    httpOptions: { apiVersion: "v1beta" },
+    // ERR-M4: default request bound — the SDK calls that pass no
+    // per-call timeout (poll get, cancel, environment delete) used to
+    // hang forever on a stalled connection.
+    httpOptions: { apiVersion: "v1beta", timeout: 60000 },
   });
   // The SDK's typed client satisfies AntigravityClientLike structurally
   // (its environments.delete is the runtime method name in 2.32.0; the
@@ -152,7 +167,7 @@ export async function defaultAntigravityClientFactory(
 
 export type FetchLike = (
   url: string,
-  init?: { headers?: Record<string, string> },
+  init?: { headers?: Record<string, string>; signal?: AbortSignal },
 ) => Promise<{
   ok: boolean;
   status: number;
@@ -234,8 +249,12 @@ async function downloadSnapshot(opts: {
   const url =
     `${SNAPSHOT_BASE_URL}/files/environment-${opts.environmentId}:download` +
     `?alt=media`;
+  // ERR-M4: bound the download (a hung snapshot fetch used to stall
+  // the task forever) and cap the bytes (a runaway sandbox must not
+  // fill the disk before extraction).
   const res = await opts.fetchImpl(url, {
     headers: { "x-goog-api-key": opts.apiKey },
+    signal: AbortSignal.timeout(SNAPSHOT_DOWNLOAD_TIMEOUT_MS),
   });
   if (!res.ok) {
     throw new Error(
@@ -245,8 +264,14 @@ async function downloadSnapshot(opts: {
   const stageDir = await mkdtemp(path.join(tmpdir(), "antigravity-tar-"));
   try {
     const tarPath = path.join(stageDir, "snapshot.tar");
-    await writeFile(tarPath, Buffer.from(await res.arrayBuffer()));
-    await execFileAsync("tar", ["-xf", tarPath, "-C", opts.snapshotDir]);
+    const tarBytes = Buffer.from(await res.arrayBuffer());
+    if (tarBytes.byteLength > MAX_SNAPSHOT_BYTES) {
+      throw new Error(
+        `Antigravity snapshot too large: ${String(tarBytes.byteLength)} bytes exceeds the ${String(MAX_SNAPSHOT_BYTES)} byte cap for environment ${opts.environmentId}`,
+      );
+    }
+    await writeFile(tarPath, tarBytes);
+    await execFileAsync("tar", ["-xf", tarPath, "-C", opts.snapshotDir], { timeout: TAR_TIMEOUT_MS });
   } finally {
     await rm(stageDir, { recursive: true, force: true });
   }
@@ -369,15 +394,17 @@ export async function startAntigravityTask(
         `Antigravity task ${interactionId} timed out after ${String(timeoutMs)}ms; interaction cancelled`,
       );
     }
-    // PAR-M3: a transient poll failure (network blip, 5xx) must not kill
-    // a minutes-long remote run — retry the GET up to 3 times with
-    // backoff. Only after the last attempt fails is the interaction
-    // cancelled (a leftover run keeps burning quota) and the error thrown.
+    // PAR-M3 (server-core) + ERR-M4 (Phase 2): a transient poll failure
+    // (network blip, 5xx) must not kill a minutes-long remote run —
+    // retry the GET up to 3 times with backoff, each attempt bounded
+    // by POLL_GET_TIMEOUT_MS (a hung GET used to stall the loop past
+    // the wall-clock cap). Only after the last attempt fails is the
+    // interaction cancelled and the error thrown.
     let current: AntigravityInteractionLike | null = null;
     let pollError: unknown = null;
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
-        current = await client.interactions.get(interactionId);
+        current = await client.interactions.get(interactionId, undefined, { timeout: POLL_GET_TIMEOUT_MS });
         pollError = null;
         break;
       } catch (err) {
