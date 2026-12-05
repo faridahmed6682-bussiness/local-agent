@@ -2412,6 +2412,38 @@ async function startServer() {
   // already verifies new keys and reports the result — so no pairing
   // loses the ability to check its own key, only the free-standing
   // oracle goes away.
+  // F10c: rate limit on POST /api/secrets/test-key — the route is a
+  // key-validity oracle reachable by the two admin accounts' own
+  // browsers, so a compromised admin session could probe unbounded.
+  // Same lightweight per-pairing/IP fixed-window bucket as the search
+  // (20/min) and exec (10/min) throttles. 10/min: each test is a live
+  // provider call (~10 s round trip), so a human owner testing keys
+  // one by one cannot plausibly exceed ~5/min; 10 is generous for
+  // legitimate use and bounds probing to 10 guesses per minute per
+  // pairing/IP. Applies to this route only, checked after the
+  // owner/admin gate — anonymous and non-admin callers still get
+  // their 403 and never consume the budget. Entries are pruned
+  // lazily and the map is bounded by the prune.
+  const testKeyThrottle = new Map<string, { windowStart: number; count: number }>();
+  const TEST_KEY_THROTTLE_MAX = 10;
+  const TEST_KEY_THROTTLE_WINDOW_MS = 60_000;
+  function testKeyThrottleCheck(req: Request): { allowed: boolean; retryAfterSeconds: number } {
+    const key = resolvePairingId(req) || req.ip || 'unknown';
+    const now = Date.now();
+    if (testKeyThrottle.size > 1000) {
+      for (const [k, v] of testKeyThrottle) {
+        if (now - v.windowStart > TEST_KEY_THROTTLE_WINDOW_MS) testKeyThrottle.delete(k);
+      }
+    }
+    const entry = testKeyThrottle.get(key);
+    if (!entry || now - entry.windowStart > TEST_KEY_THROTTLE_WINDOW_MS) {
+      testKeyThrottle.set(key, { windowStart: now, count: 1 });
+      return { allowed: true, retryAfterSeconds: 0 };
+    }
+    entry.count += 1;
+    if (entry.count <= TEST_KEY_THROTTLE_MAX) return { allowed: true, retryAfterSeconds: 0 };
+    return { allowed: false, retryAfterSeconds: Math.ceil((entry.windowStart + TEST_KEY_THROTTLE_WINDOW_MS - now) / 1000) };
+  }
   app.post('/api/secrets/test-key', toAsyncHandler(async (req, res) => {
     try {
       // Google sign-in (2026-12-06): an admin-signed-in user may test
@@ -2443,6 +2475,13 @@ async function startServer() {
       }
       const googleSub = identity ? identity.uid : null;
       if (!isOwnerRequest(req) && !(identity && identity.role === 'admin')) return res.status(403).json({ success: false, error: 'Testing a key directly belongs to the owner — save the key in the Keys tab instead; saving verifies it and reports the result.', code: OWNER_PAIRING_REQUIRED_CODE });
+      // F10c: throttle AFTER the gate — only an admin/owner caller
+      // can reach the oracle, so only their requests consume budget.
+      const throttle = testKeyThrottleCheck(req);
+      if (!throttle.allowed) {
+        res.setHeader('Retry-After', String(throttle.retryAfterSeconds));
+        return res.status(429).json({ success: false, error: 'Too many key tests — please wait a minute and try again.' });
+      }
       const body = bodyRecord(req);
       const provider = strVal(body.provider);
       const apiKey = strVal(body.apiKey);
