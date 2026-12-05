@@ -244,13 +244,15 @@ function sleep(ms: number): Promise<void> {
  * of the pool collection (limit 1, no doc data read, nothing logged).
  * True = Firestore answered; false = unreachable, timed out, or the
  * Admin SDK is not initialised. Never throws. This is the check
- * isPoolStoreAvailable() cannot do (config-presence only). Wiring is
- * NOT in this file — see the implementation report for the one-line
- * server.ts boot call. */
+ * isPoolStoreAvailable() cannot do (config-presence only). Wired at
+ * boot in server.ts (startup log, alongside isPoolStoreAvailable).
+ * Honours the module test cloud handle — like the pool reads and
+ * isPoolStoreAvailable() — so the true path is exercisable in tests;
+ * production never sets the override. */
 export async function probeKeyPoolStore(timeoutMs = 2500): Promise<boolean> {
-  const db = getFirestoreDb();
-  if (!db) return false;
   try {
+    const db = cloudOverride?.db ?? getFirestoreDb();
+    if (!db) return false;
     await Promise.race([
       db.collection('nexus_users').limit(1).get(),
       sleep(timeoutMs).then(() => { throw new Error('probe timeout'); }),
