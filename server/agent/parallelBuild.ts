@@ -1066,16 +1066,12 @@ export async function runParallelCoders(opts: {
     // update looked like a new step. One stable id per coder per run.
     const stepIds = parts.map((_, i) => `parallel_coder_${String(i)}_${String(startedAt)}`);
 
-    // Background status only — workers never talk to the user.
-    parts.forEach((part, i) => {
-      onAgentStep?.({
-        id: stepIds[i],
-        kind: 'agent',
-        label: `Parallel coder ${String(i + 1)}/${String(n)} — ${part.title}`,
-        detail: part.files.join(', '),
-        status: 'running',
-      });
-    });
+    // Failed files as a set: a retry that later writes a file removes it
+    // again, so the result never reports a file as both written and failed.
+    // Declared here (not with the merge state below) because the
+    // per-file Show-details renderers below read writtenSet.
+    const writtenSet = new Set<string>();
+    const failedSet = new Set<string>();
 
     // Slice 8c: per-part architecture — the slice, not the full plan.
     // Computed once here so the first attempt and the retry use the same
@@ -1105,6 +1101,130 @@ export async function runParallelCoders(opts: {
       return contractLines.length
         ? `${base}\n\nPer-file contracts from the plan:\n${contractLines.join('\n')}`
         : base;
+    });
+
+    // ------------------------------------------------------------------
+    // Show details: per-file progress for each parallel coder.
+    //
+    // The UI renders a step's `detail` as its details box and `output`
+    // as its output box (src/lib/gemini.ts maps the SSE step's `detail`
+    // onto the client's `details`; ActionHistoryAccordion shows both
+    // only when Show details is on). Every update below goes out on the
+    // SAME stable step id (`parallel_coder_<i>_<startedAt>`) — the
+    // client upserts by id, so the per-file list accumulates on the one
+    // step instead of spawning a step per file. Labels never carry file
+    // names or statuses (labels-only rule when Show details is off).
+    //
+    // Status transitions are honest: a file is `done` only after its
+    // write actually landed on disk (line count from the written
+    // content); a file whose write/apply threw is `failed` with the
+    // error; a file the coder never produced stays `pending` and is
+    // named missing at completion. The state lives OUTSIDE mergePart so
+    // the retry pass (same step id, same map) resumes it instead of
+    // resetting it.
+    // ------------------------------------------------------------------
+    type PerFileStatus = 'pending' | 'writing' | 'done' | 'failed';
+    interface PerFileState {
+      status: PerFileStatus;
+      /** Line count of the content actually written (done only). */
+      lines?: number;
+      /** Write/apply error (failed only). */
+      error?: string;
+      /** e.g. 'written by another coder' — done without this part writing it. */
+      note?: string;
+    }
+    const perFileStateByPart: Array<Map<string, PerFileState>> = parts.map((part) =>
+      new Map(part.files.map((f) => [f, { status: 'pending' as PerFileStatus }])),
+    );
+
+    /** Per-file list for the step's details box: one line per file with
+     * its status, line count when done, error when failed, and what the
+     * file is FOR (the per-file contract from the plan, when the plan
+     * states one). */
+    const renderFileDetail = (i: number): string => {
+      const part = parts[i];
+      const states = perFileStateByPart[i];
+      return part.files.map((f) => {
+        const st = states.get(f);
+        const contract = sliceContracts?.get(f);
+        const what = contract ? ` — ${contract}` : '';
+        if (st?.status === 'done') {
+          const lines = st.lines !== undefined ? ` (${String(st.lines)} lines)` : '';
+          const note = st.note ? ` — ${st.note}` : '';
+          return `${f} — done${lines}${note}${what}`;
+        }
+        if (st?.status === 'failed') return `${f} — failed: ${st.error ?? 'write failed'}${what}`;
+        if (st?.status === 'writing') return `${f} — writing…${what}`;
+        return `${f} — pending${what}`;
+      }).join('\n');
+    };
+
+    /** Running summary for the step's output box, e.g.
+     * `2/3 files done — writing src/components/Navbar.tsx…`. */
+    const renderFileSummary = (i: number, currentFile?: string): string => {
+      const part = parts[i];
+      const states = perFileStateByPart[i];
+      const done = part.files.filter((f) => states.get(f)?.status === 'done').length;
+      const failed = part.files.filter((f) => states.get(f)?.status === 'failed').length;
+      const total = part.files.length;
+      const head = currentFile
+        ? `${String(done)}/${String(total)} files done — writing ${currentFile}…`
+        : `${String(done)}/${String(total)} files done`;
+      return failed > 0 ? `${head} · ${String(failed)} failed` : head;
+    };
+
+    /** Completion output: keeps the existing `wrote X/Y file(s)` line
+     * (cumulative across attempts, so a retry that finishes the part
+     * reports the part total, not just the retry's writes) and the
+     * engine/key line, and names every failed and every missing file.
+     * NOTE: no `Engine: … · Assigned key: …` line existed in the code
+     * before this change (the spec's "keep the engine/key line" refers
+     * to the step's assigned engine + key, which were previously only
+     * in the part result / usage ledger) — this ADDS it to the step
+     * output, in the spec's exact format, so Show details shows which
+     * engine and key ran this coder. */
+    const renderCompletionOutput = (i: number, attempt: number): string => {
+      const part = parts[i];
+      const states = perFileStateByPart[i];
+      const writtenTotal = part.files.filter((f) => writtenSet.has(f)).length;
+      const failed = part.files.filter((f) => states.get(f)?.status === 'failed');
+      const missing = part.files.filter((f) => !writtenSet.has(f) && states.get(f)?.status !== 'failed');
+      const key = keys[i];
+      const lines = [
+        `wrote ${String(writtenTotal)}/${String(part.files.length)} file(s)${attempt > 1 ? ' after retry' : ''}`,
+        `Engine: ${opts.coderEngine ?? 'chat'} · Assigned key: ${key.provider}/${key.id}`,
+      ];
+      if (failed.length > 0) {
+        lines.push(`Failed: ${failed.map((f) => `${f} (${states.get(f)?.error ?? 'write failed'})`).join('; ')}`);
+      }
+      if (missing.length > 0) {
+        lines.push(`Missing (not produced by the coder): ${missing.join(', ')}`);
+      }
+      return lines.join('\n');
+    };
+
+    /** Emit a parallel-coder update on its stable step id, carrying the
+     * current per-file list (details) and summary (output). */
+    const emitCoderStep = (i: number, label: string, status: 'running' | 'done' | 'error', output: string, durationSec?: number): void => {
+      onAgentStep?.({
+        id: stepIds[i],
+        kind: 'agent',
+        label,
+        detail: renderFileDetail(i),
+        output,
+        status,
+        ...(durationSec !== undefined ? { durationSec } : {}),
+      });
+    };
+
+    const coderLaunchLabel = (i: number): string =>
+      `Parallel coder ${String(i + 1)}/${String(n)} — ${parts[i].title}`;
+
+    // Background status only — workers never talk to the user.
+    // Launch detail is the per-file list (all pending, with contracts),
+    // not the bare comma-joined file list.
+    parts.forEach((part, i) => {
+      emitCoderStep(i, coderLaunchLabel(i), 'running', renderFileSummary(i));
     });
 
     // Launch ALL workers together — this is the parallelism (not serial rounds).
@@ -1172,14 +1292,13 @@ export async function runParallelCoders(opts: {
       // one as cancelled so the UI stops spinning on work that was
       // discarded (the result itself records status 'skipped').
       parts.forEach((part, i) => {
-        onAgentStep?.({
-          id: stepIds[i],
-          kind: 'agent',
-          label: `Parallel coder ${String(i + 1)}/${String(n)} cancelled — ${part.title}`,
-          detail: part.files.join(', '),
-          status: 'error',
-          durationSec: Math.max(0.1, (Date.now() - startedAt) / 1000),
-        });
+        emitCoderStep(
+          i,
+          `Parallel coder ${String(i + 1)}/${String(n)} cancelled — ${part.title}`,
+          'error',
+          `Cancelled before merge — coder output discarded.\n${renderCompletionOutput(i, 1)}`,
+          Math.max(0.1, (Date.now() - startedAt) / 1000),
+        );
       });
       return {
         ...empty,
@@ -1200,10 +1319,6 @@ export async function runParallelCoders(opts: {
 
     // Deterministic merge, part order, each file exactly once.
     const writtenFiles: string[] = [];
-    const writtenSet = new Set<string>();
-    // Failed files as a set: a retry that later writes a file removes it
-    // again, so the result never reports a file as both written and failed.
-    const failedSet = new Set<string>();
     const partResults: ParallelCoderPartResult[] = [];
     let previewUrl: string | undefined;
     let deployedHtml: string | undefined;
@@ -1297,7 +1412,16 @@ export async function runParallelCoders(opts: {
         }
       };
       for (const f of files) {
-        if (writtenSet.has(f)) continue;
+        const fileState = perFileStateByPart[i].get(f);
+        if (writtenSet.has(f)) {
+          // Another part already wrote this file — it IS done on disk,
+          // just not by this coder (L14: never credit it to this part).
+          if (fileState && fileState.status !== 'done') {
+            fileState.status = 'done';
+            fileState.note = 'written by another coder';
+          }
+          continue;
+        }
         let content = parsed.get(f);
         // R1 M3: an Aider apply overwrites the file it just patched — the
         // write below must carry Overwrite: true for it. Without the flag
@@ -1352,8 +1476,24 @@ export async function runParallelCoders(opts: {
         }
         if (content === undefined) {
           failedSet.add(f);
+          // Show details: a file the coder never produced stays
+          // `pending` and is named missing at completion — EXCEPT when
+          // producing it was attempted and failed (Aider read/apply),
+          // which is `failed` with the error, never silently dropped.
+          const attemptError = perFileErrors[f];
+          if (fileState && attemptError !== undefined) {
+            fileState.status = 'failed';
+            fileState.error = attemptError;
+            emitCoderStep(i, coderLaunchLabel(i), 'running', renderFileSummary(i));
+          }
           continue;
         }
+        // Show details: content is available — the file is `writing`
+        // now, before its write lands (not only after all files are
+        // written). The retry reuses this same emit, so a retried file
+        // shows as `writing` again on the same step.
+        if (fileState) fileState.status = 'writing';
+        emitCoderStep(i, coderLaunchLabel(i), 'running', renderFileSummary(i, f));
         try {
           const res = await executeServerTool(
             'write_to_file',
@@ -1366,6 +1506,11 @@ export async function runParallelCoders(opts: {
             failedSet.add(f);
             const msg = typeof resObj.error === 'string' && resObj.error ? resObj.error : 'write failed';
             recordError(f, /access denied/i.test(msg) ? `write denied: ${msg}` : `write failed: ${msg}`);
+            if (fileState) {
+              fileState.status = 'failed';
+              fileState.error = perFileErrors[f];
+            }
+            emitCoderStep(i, coderLaunchLabel(i), 'running', renderFileSummary(i));
           } else {
             wroteAny = true;
             writtenSet.add(f);
@@ -1377,25 +1522,35 @@ export async function runParallelCoders(opts: {
               previewUrl = resObj.previewUrl;
               deployedHtml = typeof resObj.deployedHtml === 'string' ? resObj.deployedHtml : undefined;
             }
+            // `done` only now — the write actually landed on disk.
+            if (fileState) {
+              fileState.status = 'done';
+              fileState.lines = content.split('\n').length;
+            }
+            emitCoderStep(i, coderLaunchLabel(i), 'running', renderFileSummary(i));
           }
         } catch (e) {
           failedSet.add(f);
           recordError(f, `write failed: ${e instanceof Error ? e.message : 'write failed'}`);
+          if (fileState) {
+            fileState.status = 'failed';
+            fileState.error = perFileErrors[f];
+          }
+          emitCoderStep(i, coderLaunchLabel(i), 'running', renderFileSummary(i));
         }
       }
       // L14: files this merge call actually wrote (writtenSet
       // additions), not files another part already wrote.
       const wroteCount = writtenSet.size - writtenBefore;
-      onAgentStep?.({
-        id: stepIds[i],
-        kind: 'agent',
-        label: wroteAny
+      emitCoderStep(
+        i,
+        wroteAny
           ? `Parallel coder ${String(i + 1)}/${String(n)} wrote ${String(wroteCount)}/${String(part.files.length)} file(s)${attempt > 1 ? ' after retry' : ''}`
           : `Parallel coder ${String(i + 1)}/${String(n)} wrote nothing${attempt > 1 ? ' after retry' : ''} — ${part.title}`,
-        detail: part.files.join(', '),
-        status: wroteAny ? 'done' : 'error',
-        durationSec: Math.max(0.1, durationMs / 1000),
-      });
+        wroteAny ? 'done' : 'error',
+        renderCompletionOutput(i, attempt),
+        Math.max(0.1, durationMs / 1000),
+      );
       return { wroteAny, perFileErrors, deterministicErrorFiles, ...(writeError ? { writeError } : {}), ...(retryableError ? { retryableError } : {}) };
     };
 
@@ -1436,14 +1591,15 @@ export async function runParallelCoders(opts: {
         deterministicErrorFilesByPart.push([]);
         perFileErrorsByPart.push({});
         partResults.push({ ...base, failureReason: `coder call failed: ${reasonMsg.slice(0, 200)}`, rawPreview: '' });
-        onAgentStep?.({
-          id: stepIds[i],
-          kind: 'agent',
-          label: `Parallel coder ${String(i + 1)}/${String(n)} failed — ${part.title}`,
-          detail: reasonMsg.slice(0, 120),
-          status: 'error',
-          durationSec: Math.max(0.1, durationMs / 1000),
-        });
+        // The coder produced nothing, so every file stays `pending` and
+        // is named missing in the completion output — never shown done.
+        emitCoderStep(
+          i,
+          `Parallel coder ${String(i + 1)}/${String(n)} failed — ${part.title}`,
+          'error',
+          `Coder call failed: ${reasonMsg.slice(0, 200)}\n${renderCompletionOutput(i, 1)}`,
+          Math.max(0.1, durationMs / 1000),
+        );
         continue;
       }
       lastTextByPart.push(s.value.text);
@@ -1504,13 +1660,12 @@ export async function runParallelCoders(opts: {
       const spareKeys: Array<RouterKey | undefined> = opts.spareKeys ?? await assignSpareKeys(new Set(keys.map((k) => k.id)), failedIdx.length, leaseHolder, runOwnerKey);
       for (const sk of spareKeys) if (sk) leasedKeys.push(sk);
       for (const i of failedIdx) {
-        onAgentStep?.({
-          id: stepIds[i],
-          kind: 'agent',
-          label: `Parallel coder ${String(i + 1)}/${String(n)} retrying — ${parts[i].title}`,
-          detail: parts[i].files.join(', '),
-          status: 'running',
-        });
+        emitCoderStep(
+          i,
+          `Parallel coder ${String(i + 1)}/${String(n)} retrying — ${parts[i].title}`,
+          'running',
+          `${renderFileSummary(i)} · retrying missing files`,
+        );
       }
       // H13: on a TRUNCATED first attempt the retry asks for the MISSING
       // files only (or one file) — re-asking for the whole part at the
@@ -1596,14 +1751,13 @@ export async function runParallelCoders(opts: {
           // M16: the retrying step above was emitted `running` — close
           // it as cancelled so it never spins forever after Stop.
           partResults[i] = { ...prev, retried: true, status: 'failed' };
-          onAgentStep?.({
-            id: stepIds[i],
-            kind: 'agent',
-            label: `Parallel coder ${String(i + 1)}/${String(n)} cancelled — ${parts[i].title}`,
-            detail: parts[i].files.join(', '),
-            status: 'error',
-            durationSec: Math.max(0.1, (Date.now() - (retryStartedAt[p] ?? startedAt)) / 1000),
-          });
+          emitCoderStep(
+            i,
+            `Parallel coder ${String(i + 1)}/${String(n)} cancelled — ${parts[i].title}`,
+            'error',
+            `Cancelled before retry merge — retry output discarded.\n${renderCompletionOutput(i, 2)}`,
+            Math.max(0.1, (Date.now() - (retryStartedAt[p] ?? startedAt)) / 1000),
+          );
           continue;
         }
         if (rs.status === 'rejected') {
@@ -1617,15 +1771,16 @@ export async function runParallelCoders(opts: {
             failureReason: prev.failureReason ? `first attempt: ${prev.failureReason}; retry failed: ${reasonMsg.slice(0, 200)}` : `retry failed: ${reasonMsg.slice(0, 200)}`,
             rawPreview: lastTextByPart[i]?.slice(0, 500) ?? '',
           };
-          onAgentStep?.({
-            id: stepIds[i],
-            kind: 'agent',
-            label: `Parallel coder ${String(i + 1)}/${String(n)} retry failed — ${parts[i].title}`,
-            detail: reasonMsg.slice(0, 120),
-            status: 'error',
+          // The retry produced nothing, so the files stay as attempt 1
+          // left them (pending, never shown done) and are named missing.
+          emitCoderStep(
+            i,
+            `Parallel coder ${String(i + 1)}/${String(n)} retry failed — ${parts[i].title}`,
+            'error',
+            `Coder retry failed: ${reasonMsg.slice(0, 200)}\n${renderCompletionOutput(i, 2)}`,
             // L36: real elapsed time, not a hardcoded 0.1s.
-            durationSec: Math.max(0.1, (Date.now() - (retryStartedAt[p] ?? Date.now())) / 1000),
-          });
+            Math.max(0.1, (Date.now() - (retryStartedAt[p] ?? Date.now())) / 1000),
+          );
           continue;
         }
         const v = rs.value;
